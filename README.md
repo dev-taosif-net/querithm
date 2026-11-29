@@ -13,6 +13,7 @@ Microsoft.Data.Sqlite, DuckDB.NET),
 React + Monaco + Glide Data Grid, Apache Arrow over IPC.
 The architecture and every decision live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 See the [development backlog](docs/plans/README.md) for open work and where to start.
+Find project audit reports under [docs/AuditReport/](docs/AuditReport/).
 
 It runs fully offline: fonts, editor, grid and plan renderer are bundled; the only network traffic is to your
 databases (and Microsoft Entra ID when you choose that sign-in) and the update check, which you can turn off in Settings.

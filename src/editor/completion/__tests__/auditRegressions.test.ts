@@ -1,4 +1,4 @@
-// Tier-1 regressions from the completion audit of 2026-11-25 (docs/completion-audit-2026-11-25.md), every engine.
+// Tier-1 regressions from the completion audit of 2026-11-25 (docs/AuditReport/completion-audit-2026-11-25.md), every engine.
 // Each case returned no columns (or the wrong statement) before its fix; the "still" cases pin what the fixes keep.
 import { describe, expect, it } from "vitest";
 import type { Dialect, SchemaSnapshot, SnapColumn, SnapObject } from "../../../ipc/contract";

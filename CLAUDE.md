@@ -66,6 +66,10 @@ Release notes (`docs/release-notes/vX.Y.Z.md`, published as the GitHub release t
 - **Call out what matters:** anything that needs the user to act, changes a default, touches production safety or security, or removes something gets its own clear line.
 - **Facts only:** no "faster" or "improved" without the measured number (§4 "No Unsupported Claims"); keep numbers simple ("about 1.8 MB down to about 90 KB").
 
+## 7. Audit Reports
+
+Create every new project audit report in [`docs/AuditReport/`](docs/AuditReport/).
+
 ## Useful Commands
 - Test all: `pnpm test`
 - Integration tests (Docker): `QUERITHM_IT=1 dotnet test sidecar`
