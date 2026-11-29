@@ -1,5 +1,5 @@
-// App Theme data (plans/app-themes): the nine themes' UI tokens, component states and Default SQL palettes. Designed and
-// reviewed in plans/app-themes (themes.json; check.mjs and check-states.mjs measure it); src/theme/__tests__ re-checks
+// App Theme data (docs/app-themes): the nine themes' UI tokens, component states and Default SQL palettes. Designed and
+// reviewed in docs/app-themes (themes.json; check.mjs and check-states.mjs measure it); src/theme/__tests__ re-checks
 // every value against the same rules. Querithm Dark and Light mirror the frozen blocks in tokens.css (a test keeps them
 // equal) and carry no states: their components keep today's colors.
 import type { AppThemeData } from "./appThemes";

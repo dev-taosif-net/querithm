@@ -1,4 +1,4 @@
-# Phase E — AI Copilot (Local-First)
+# Local-first AI Copilot (Phase E)
 
 Goal: schema-aware natural language → SQL, "explain this query/plan", and fix-the-error help — local
 model first (Ollama), cloud providers only behind explicit opt-in and the PII scrubber (CLAUDE.md §3).
@@ -6,7 +6,8 @@ model first (Ollama), cloud providers only behind explicit opt-in and the PII sc
 Slices: **E1** provider abstraction + settings → **E2** prompt context + scrubber → **E3** editor
 features (Ctrl+I, explain, fix error) → **E4** plan "Explain & optimize" → **E5** cloud providers (opt-in).
 
----
+**Start with E1.** Add the disabled-by-default setting, a sidecar provider interface, and a local fixture
+that verifies the loopback-only network policy. Then implement E2 before wiring editor actions.
 
 ## Ground rules (write these as Security tests first)
 1. **Off by default.** No AI request without the user enabling AI in Settings.
@@ -21,7 +22,7 @@ features (Ctrl+I, explain, fix error) → **E4** plan "Explain & optimize" → *
 7. **Prompts and responses are user data:** not logged; optional local AI history in `store.db`, off by default.
 
 ## Network decision (§16 row needed)
-The sidecar today only talks to databases and the SSH bastion. AI adds outbound HTTP from the
+This feature adds outbound AI HTTP from the
 **sidecar** (`HttpClient`, no new package), never from Rust/webview (Tauri keeps no `http`
 capability). Ollama: `http://127.0.0.1:11434` only. Cloud: HTTPS only, host allow-list per provider,
 TLS validation on, proxy from OS settings. Document in §13 and §16.
@@ -83,8 +84,8 @@ RPC: `ai.settings.get/set`, `ai.models` (list from Ollama `/api/tags`), `ai.run`
 - Rate limit / 401 → clear message, key re-entry for 401.
 
 ## Performance
-- §14 row **35** (next free number; 29–34 are taken): "AI context build for the fixture schema — `SchemaContextBuilder` ≤ 50 ms;
-  first token latency reported, not gated (depends on model)". Opening AI features must not touch cold start (metric 1).
+- Allocate a free §14 metric ID when implementing the context builder. Target ≤ 50 ms to build fixture
+  schema context. Report first-token latency by model. Keep the AI work off the app's cold-start path.
 
 ## Phase E done when
 - E1–E4 on every active engine with the local provider set, E5 behind opt-in, all Security tests green, release notes explain privacy.

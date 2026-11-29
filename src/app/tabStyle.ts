@@ -121,7 +121,7 @@ function subscribeTheme(cb: () => void): () => void {
       fitted.clear();
       for (const l of [...themeListeners]) l();
     });
-    // The mode and the App Theme (plans/app-themes): two dark themes share data-theme, so both attributes are watched.
+    // The mode and the App Theme (docs/app-themes): two dark themes share data-theme, so both attributes are watched.
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-app-theme"] });
   }
   return () => {

@@ -83,7 +83,7 @@ let lastPaletteKey = "";
 let lastDefinition = "";
 
 /**
- * The Monaco theme (plans/app-themes §4.3): chrome from the CSS variables of the App Theme on the document; token rules
+ * The Monaco theme (docs/app-themes §4.3): chrome from the CSS variables of the App Theme on the document; token rules
  * from Syntax colors (data-syntax: "default" = the App Theme's own palette, else one of the six, unchanged) in the
  * theme's mode; comments upright when data-comments="upright". Returns whether semantic coloring was switched on or off.
  */
@@ -129,7 +129,7 @@ export function applyMonacoTheme(): boolean {
       "diffEditor.removedLineBackground": hex("--q-diff-remove"),
       "diffEditor.removedTextBackground": hex("--q-diff-remove"),
       "focusBorder": hex("--q-accent"),
-      // Find (plans/app-themes §4.3, DA2 R1): Monaco's opaque default dropped tokens to 2.3–2.7:1. A warn tint at 10 % keeps
+      // Find (docs/app-themes §4.3, DA2 R1): Monaco's opaque default dropped tokens to 2.3–2.7:1. A warn tint at 10 % keeps
       // every token at 4.5:1 (comments 4.0) and is never read as the selection or the accent; the current match gets a
       // 2 px warn border, the others 1 px at 60 %.
       "editor.findMatchBackground": tint("--q-warn", "1a"),

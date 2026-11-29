@@ -50,7 +50,7 @@ nullif percent_rank rank regexp_replace regexp_matches repeat replace right roun
 sum to_char to_date to_json to_jsonb to_number to_timestamp trim unnest upper`.split(/\s+/);
 
 /**
- * Lexical token kinds decided from the word alone (plans/app-themes §5.2). `constantKeywords` and `wordOperators` are
+ * Lexical token kinds decided from the word alone (docs/app-themes §5.2). `constantKeywords` and `wordOperators` are
  * keywords of the dialect, so a palette without the new roles colors them as keywords, exactly as before;
  * `constantIdents` are words that were plain identifiers. languages.test.ts holds these relations.
  */
@@ -123,7 +123,7 @@ export function tsqlLanguage(): Monaco.languages.IMonarchLanguage {
         [/^\s*go\b(\s+\d+)?\s*$/i, "keyword.batch"],
         // Monarch reads `@@` in a rule as one literal `@` (monarchCompile compileRegExp), so `@@@@` is the two
         // characters `@@`. With `@@` alone this rule was /@\w+/: `@x` and the tail of `@@x` painted as functions, the
-        // first `@` of `@@x` plain (fixed 2026-11-24, plans/app-themes §5.2).
+        // first `@` of `@@x` plain (fixed 2026-11-24, docs/app-themes §5.2).
         [/@@@@\w+/, "predefined.global"],
         [/@[\w$#]+/, "variable"],
         [/#{1,2}[\w$#@]+/, "identifier.temp"],

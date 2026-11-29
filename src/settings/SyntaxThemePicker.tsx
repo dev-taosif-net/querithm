@@ -1,4 +1,4 @@
-// Settings → Appearance → Syntax colors: Default (the color theme's own palette, plans/app-themes §7.2) first, then the
+// Settings → Appearance → Syntax colors: Default (the color theme's own palette, docs/app-themes §7.2) first, then the
 // six syntax themes, which keep their colors on every color theme. Each card previews a few lines in the current mode.
 // Native radios (arrow keys move and apply at once); the preview is pre-split text, so no editor is created.
 import { useSyncExternalStore } from "react";

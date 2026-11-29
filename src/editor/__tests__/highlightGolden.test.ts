@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// T1 highlight golden (plans/app-themes §9 T1, invariant I1): what every character of a per-dialect corpus looks like
+// T1 highlight golden (docs/app-themes §9 T1, invariant I1): what every character of a per-dialect corpus looks like
 // under each of the six syntax themes in both modes, through Monaco's real Monarch tokenizer and Monaco's real theme
 // service (the one `applyMonacoTheme` drives: base theme + editor.foreground + our rules, inherit: true). The snapshot
 // files must stay byte-identical: a lexer or rule change that keeps the look passes, one that changes a colour or a
@@ -125,7 +125,7 @@ function golden(d: Dialect): string {
   const widths = COMBOS.map((c) => c.name.length);
   const row = (cells: string[]) => cells.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd();
   return [
-    `# T1 highlight golden, ${DIALECTS[d].language} (plans/app-themes §9 T1, I1). Written by highlightGolden.test.ts:`,
+    `# T1 highlight golden, ${DIALECTS[d].language} (docs/app-themes §9 T1, I1). Written by highlightGolden.test.ts:`,
     "# never update it to make a change pass. Each style is the foreground and font style (b bold, i italic,",
     "# u underline, s strikethrough) Monaco resolves for a character, under each syntax theme and mode.",
     `id  ${row(COMBOS.map((c) => c.name))}`,

@@ -50,7 +50,7 @@ function themeToShow(s = useSettings.getState()) {
 /**
  * The theme choice to show, as themeToShow for the word: the settings once they have loaded; before that the App Theme
  * picks and syntax colors the window last had (the boot cache, which public/boot-theme.js already put on the document,
- * plans/app-themes §6.2). The store's defaults here switched a Cortado window to Querithm Dark and back while loading.
+ * docs/app-themes §6.2). The store's defaults here switched a Cortado window to Querithm Dark and back while loading.
  */
 function choiceToShow(s = useSettings.getState()) {
   const live = { theme: s.theme, darkTheme: s.darkTheme, lightTheme: s.lightTheme, syntaxColors: s.syntaxColors };
@@ -72,7 +72,7 @@ function setIfChanged(root: HTMLElement, key: string, value: string) {
 }
 
 /**
- * Names the shown App Theme on the document (plans/app-themes §4.4): data-theme = its mode (every existing reader keeps
+ * Names the shown App Theme on the document (docs/app-themes §4.4): data-theme = its mode (every existing reader keeps
  * working), data-app-theme = its id (selects its generated token block), data-syntax = Syntax colors, data-comments =
  * upright when italic comments are off, and the start screen's colours (shown again by Restart engine). Then the editor
  * theme follows; semantic coloring is switched with the palette.
@@ -124,7 +124,7 @@ async function boot() {
   if (!(await restoreWorkspace())) newQueryTab();
   installAutosave();
   splashStage(4);
-  // Once, on the start that moved a saved Standard to Default: say so, with the way back (plans/app-themes §3.6).
+  // Once, on the start that moved a saved Standard to Default: say so, with the way back (docs/app-themes §3.6).
   if (takeSyntaxMigrationNotice())
     toast("info", "Syntax colors now follow your color theme (Default): NULL, AND/OR, CTE names and schema prefixes have their own colors.", {
       label: "Use Standard",
@@ -159,7 +159,7 @@ function SettingsEffects() {
   // not the default they fall back to when they could not be read.
   const loaded = useSettings((s) => s.loaded);
   const unread = useSettingsStatus((s) => s.loadFailed);
-  // Both picks' start colours for the next start: the shell's window colour and the first frame (plans/app-themes §6);
+  // Both picks' start colours for the next start: the shell's window colour and the first frame (docs/app-themes §6);
   // an unknown pick keeps Querithm's. A syntax-only change tells the shell nothing new (keepTheme dedupes its line).
   useLayoutEffect(() => {
     if (!loaded || unread) return;

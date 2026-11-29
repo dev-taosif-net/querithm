@@ -1,4 +1,4 @@
-// Settings → Appearance → Color theme (plans/app-themes §7.1): "Single theme" shows one App Theme; "Match system" keeps a
+// Settings → Appearance → Color theme (docs/app-themes §7.1): "Single theme" shows one App Theme; "Match system" keeps a
 // dark pick and a light pick and follows the OS between them. The theme in use is always one of the two picks, so the
 // light/dark toggle command flips between them. Cards are native radios (arrow keys move and apply at once) and draw
 // their mini window from the theme's own data, never from var(--q-*), which would be the active theme's.

@@ -1,4 +1,4 @@
-// T2 frozen (plans/app-themes §9 T2, invariant I1): the six syntax themes and the Monaco rules for the 16 tokens they
+// T2 frozen (docs/app-themes §9 T2, invariant I1): the six syntax themes and the Monaco rules for the 16 tokens they
 // style are pinned as literals, so a later slice (Default palettes, new token kinds) cannot move a single hex or font
 // style. A deliberate change to one of these themes updates this file in the same change, and T1 with it.
 import { describe, expect, it } from "vitest";

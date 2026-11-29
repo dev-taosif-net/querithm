@@ -416,7 +416,7 @@ describe("settings store", () => {
     await vi.advanceTimersByTimeAsync(400);
     expect(db.read()).toMatchObject({ theme: "light", minimap: false, futureThing: { a: 1 } });
     const [patch] = patchesOf(rpc.mock.calls);
-    // syntaxTheme is the mirror older builds read (plans/app-themes §3.5): Default reads there as Standard.
+    // syntaxTheme is the mirror older builds read (docs/app-themes §3.5): Default reads there as Standard.
     expect(JSON.parse(patch.set!.syntaxTheme)).toBe("standard");
     expect(db.read()!.syntaxTheme).toBe("standard");
     const sent = [...Object.keys(patch.set!), ...Object.keys(patch.setWhenNew!)];

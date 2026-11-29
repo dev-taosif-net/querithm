@@ -1,4 +1,4 @@
-// The lexical token kinds of plans/app-themes §5.2, per dialect, through Monaco's own Monarch compiler and tokenizer.
+// The lexical token kinds of docs/app-themes §5.2, per dialect, through Monaco's own Monarch compiler and tokenizer.
 // T1 (highlightGolden.test.ts) proves they look as before under the six syntax themes; these tests pin the kinds.
 import { describe, expect, it } from "vitest";
 import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";

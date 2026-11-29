@@ -1,4 +1,4 @@
-# T1 highlight golden, duckdb (plans/app-themes §9 T1, I1). Written by highlightGolden.test.ts:
+# T1 highlight golden, duckdb (docs/app-themes §9 T1, I1). Written by highlightGolden.test.ts:
 # never update it to make a change pass. Each style is the foreground and font style (b bold, i italic,
 # u underline, s strikethrough) Monaco resolves for a character, under each syntax theme and mode.
 id  standard/dark  standard/light  color-blind/dark  color-blind/light  neon/dark  neon/light  forest/dark  forest/light  ember/dark  ember/light  ocean/dark  ocean/light
@@ -345,8 +345,8 @@ K   aed992 b       23703a b        c9fdb7 b          5f5a00 b           acf56a b
      |
 
 == forms.sql
-   1 | -- T1 corpus, every dialect: the token kinds of plans/app-themes §5.2 (constants, word operators, casts, binds,
-     | 0-111 A
+   1 | -- T1 corpus, every dialect: the token kinds of docs/app-themes §5.2 (constants, word operators, casts, binds,
+     | 0-110 A
    2 | -- system variables) and the semantic forms of §5.3 (CTE names, schema prefixes), in upper and lower case.
      | 0-106 A
    3 | SELECT TRUE, FALSE, NULL, true AS t, false AS f, null AS n, NOT NULL;

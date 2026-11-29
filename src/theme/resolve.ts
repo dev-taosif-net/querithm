@@ -1,4 +1,4 @@
-// Which App Theme and which SQL palette show (plans/app-themes §4.1). Pure: no store; the document is passed in.
+// Which App Theme and which SQL palette show (docs/app-themes §4.1). Pure: no store; the document is passed in.
 import { appThemeById, appThemeStylesInstalled, LEGACY_APP_THEME, type AppTheme, type ThemeMode } from "./appThemes";
 import { BASE_FONT_STYLE, SYNTAX_THEMES, type FontStyle, type SyntaxChoice, type SyntaxPalette, type SyntaxRole } from "../editor/syntaxTheme";
 

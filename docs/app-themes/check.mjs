@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Shared color checker for the Querithm App Theme plan.
-// Usage: node plans/app-themes/check.mjs plans/app-themes/themes.json [--verbose] [--theme <id>]
-// themes.json: { "themes": [ Theme, ... ] }  (schema: plans/APP-THEMES.md, "Data file")
+// Usage: node docs/app-themes/check.mjs docs/app-themes/themes.json [--verbose] [--theme <id>]
+// themes.json: { "themes": [ Theme, ... ] }  (schema: docs/app-themes/README.md, "Data file")
 // Metrics match the repo's test math (src/editor/__tests__/colorScience.ts): WCAG 2 contrast, CIEDE2000,
 // Machado 2009 CVD simulation (severity 1), OKLCH. APCA is SAPC/APCA-W3 0.0.98G-4g.
 import { readFileSync } from "node:fs";

@@ -179,7 +179,7 @@ function paintedWhen(done: () => boolean, limitMs = 5000): Promise<number> {
 }
 
 /**
- * Metric 39switch (plans/app-themes §14): with 30 tabs open, what a click on an App Theme card does in Settings ›
+ * Metric 39switch (docs/app-themes §14): with 30 tabs open, what a click on an App Theme card does in Settings ›
  * Appearance › Single theme (`set({ theme, darkTheme | lightTheme })`, Settings itself closed) → the frame showing the
  * theme rendered. Steps through all nine themes in turn, so switches within a mode and across modes (Juniper → Querithm
  * Light, Vellum → Querithm Dark) are both measured, after one warm-up round. Measured twice: with the tab that is

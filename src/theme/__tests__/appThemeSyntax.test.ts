@@ -1,4 +1,4 @@
-// Every SQL palette a user can pick reads on every App Theme (plans/app-themes T8): the theme's own Default palette and
+// Every SQL palette a user can pick reads on every App Theme (docs/app-themes T8): the theme's own Default palette and
 // the six syntax themes, on the editor, the current line, a selection (alone and over the current line), both diff
 // tints, the find match and the word highlight; plus the rules the Default palettes promise (side-by-side pairs, CTE
 // names, squiggle marks).

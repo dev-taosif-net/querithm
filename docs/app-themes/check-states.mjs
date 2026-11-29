@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // State checker for Querithm App Themes: buttons, controls and status/feedback colors per theme.
-// Usage: node plans/app-themes/check-states.mjs plans/app-themes/themes.json [--verbose] [--theme id] [--table]
-// Reads each theme's `ui` (plans/app-themes/themes.json) and its optional `states` block (the new per-theme component
+// Usage: node docs/app-themes/check-states.mjs docs/app-themes/themes.json [--verbose] [--theme id] [--table]
+// Reads each theme's `ui` (docs/app-themes/themes.json) and its optional `states` block (the new per-theme component
 // tokens). Resolves every component state the way tokens.css / the components draw it today unless `states` overrides
 // it, then checks the rules from src/theme/__tests__/contrast.test.ts plus the state rules of this design round.
 import { readFileSync } from "node:fs";

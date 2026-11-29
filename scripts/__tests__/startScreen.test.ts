@@ -97,7 +97,7 @@ describe("the shell's start colour", () => {
     for (const body of [command, keep]) expect(body).not.toMatch(/write\([^)]*theme\b(?!\.)/);
   });
 
-  it("never knows a theme id: adding an App Theme changes no Rust (plans/app-themes I8)", () => {
+  it("never knows a theme id: adding an App Theme changes no Rust (docs/app-themes I8)", () => {
     const ids = [...file("src/theme/appThemeData.ts").matchAll(/\bid: "([a-z][a-z0-9-]*)"/g)].map((m) => m[1]).filter((id) => id !== "dark" && id !== "light");
     expect(ids.length).toBeGreaterThan(0);
     for (const id of ids) expect(themeRs).not.toMatch(new RegExp(`\\b${id}\\b`, "i"));

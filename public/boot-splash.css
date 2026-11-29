@@ -212,7 +212,7 @@ html[data-theme="light"] #splash {
   }
 }
 
-/* App Themes (plans/app-themes §6): with a valid boot cache, boot-theme.js names the App Theme (data-app-theme) and sets
+/* App Themes (docs/app-themes §6): with a valid boot cache, boot-theme.js names the App Theme (data-app-theme) and sets
    its start colours (--boot-*), so a Cortado or Vellum window starts in its own colours. Without one, the two rules
    above stand (Querithm Dark / Light). Later rules of equal specificity win. */
 html[data-app-theme] {

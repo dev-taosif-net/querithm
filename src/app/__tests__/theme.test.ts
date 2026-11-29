@@ -65,7 +65,7 @@ describe("the theme kept for the next start (§16 start screen)", () => {
     expect(h.themeKeep.mock.calls).toEqual([["light #0f1117 #ffffff"], ["system #0f1117 #ffffff"]]);
   });
 
-  it("tells the shell both picks' window colours, and again when only a pick changes (plans/app-themes §6.3)", async () => {
+  it("tells the shell both picks' window colours, and again when only a pick changes (docs/app-themes §6.3)", async () => {
     keepTheme("system", appThemeById("cortado")!, appThemeById("vellum")!);
     await settle();
     keepTheme("system", appThemeById("cortado")!, Q_LIGHT);
@@ -179,7 +179,7 @@ describe("boot-theme.js", () => {
     expect(document.documentElement.dataset.theme).toBe("dark");
   });
 
-  it("names the kept App Theme of the shown mode and its start colours, and the syntax choice (plans/app-themes §6.2)", () => {
+  it("names the kept App Theme of the shown mode and its start colours, and the syntax choice (docs/app-themes §6.2)", () => {
     const root = document.documentElement;
     root.removeAttribute("data-app-theme");
     root.removeAttribute("style");

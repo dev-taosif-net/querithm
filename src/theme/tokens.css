@@ -206,7 +206,7 @@
   --q-chart-other: #768390;
 }
 
-/* Component-state defaults (plans/app-themes §13): the alphas every theme used before App Themes. An App Theme's own
+/* Component-state defaults (docs/app-themes §13): the alphas every theme used before App Themes. An App Theme's own
    block (more specific) sets its tuned values; Querithm Dark and Light keep these. Utilities read them as
    bg-err/(--q-err-row-alpha). Not part of the frozen dark/light blocks above. */
 html {
@@ -346,7 +346,7 @@ select {
     white-space: nowrap;
     cursor: default;
   }
-  /* Component states (plans/app-themes §13): an App Theme may set --q-btn-hover / -pressed / -border-hover and the other
+  /* Component states (docs/app-themes §13): an App Theme may set --q-btn-hover / -pressed / -border-hover and the other
      state tokens below; Querithm Dark and Light set none, so each var() falls back to the color they had before. */
   .q-btn:hover:not(:disabled):not([aria-disabled="true"]) {
     background: var(--q-btn-hover, var(--q-hover));

@@ -9,7 +9,7 @@ export type SyntaxThemeId = "standard" | "color-blind" | "neon" | "forest" | "em
 /**
  * What a token is, for coloring. `delimiter` defaults to the editor foreground, `temp` to ident, `batch` to keyword,
  * `escape` to string. The extended roles (constant … schema) are for Default palettes only: a palette without one colors
- * its tokens as before, through `TOKEN_ROLES[].legacy` (plans/app-themes §2.4, §4.2).
+ * its tokens as before, through `TOKEN_ROLES[].legacy` (docs/app-themes §2.4, §4.2).
  */
 export type SyntaxRole =
   | "keyword" | "type" | "string" | "number" | "comment" | "variable" | "function" | "operator" | "ident"
@@ -149,7 +149,7 @@ export const SYNTAX_THEMES: readonly SyntaxTheme[] = [
 export const DEFAULT_SYNTAX_THEME: SyntaxThemeId = "standard";
 export const SYNTAX_THEME_IDS = SYNTAX_THEMES.map((t) => t.id);
 
-/** A Syntax colors choice: the App Theme's own palette ("default") or one of the six themes (plans/app-themes §2.4). */
+/** A Syntax colors choice: the App Theme's own palette ("default") or one of the six themes (docs/app-themes §2.4). */
 export type SyntaxChoice = "default" | SyntaxThemeId;
 export const SYNTAX_CHOICES: readonly SyntaxChoice[] = ["default", ...SYNTAX_THEME_IDS];
 export const DEFAULT_SYNTAX_CHOICE: SyntaxChoice = "default";
@@ -164,7 +164,7 @@ export function syntaxThemeById(id: string | undefined): SyntaxTheme {
  * ".tsql" postfix); the most specific rule wins, so `number.hex` and `delimiter` need rules of their own or Monaco's
  * base theme colors them (0x1F ignored the theme before 2026-10-31).
  *
- * The entries with `legacy` are the newer token kinds (plans/app-themes §4.2, §5): a palette that does not color their
+ * The entries with `legacy` are the newer token kinds (docs/app-themes §4.2, §5): a palette that does not color their
  * role gives them the legacy role, which is how the token was colored before it existed, so the six themes look the
  * same character for character (T1 highlightGolden.test.ts). None of their names is a rule of Monaco's base themes.
  */

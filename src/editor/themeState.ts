@@ -1,5 +1,5 @@
 // What the editor theme decided, shared between monaco.ts (which applies the theme) and editors.ts (which owns the editor
-// options and the models), without either importing the other (plans/app-themes §4.3).
+// options and the models), without either importing the other (docs/app-themes §4.3).
 
 /** The warning squiggle's own mark when a theme sets none: Monaco's amber on dark, a deeper amber that reaches 3:1 on light. */
 export const WARN_MARK_FALLBACK = { dark: "#cca700", light: "#a87000" } as const;

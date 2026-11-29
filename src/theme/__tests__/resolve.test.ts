@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Which App Theme and which SQL palette show (plans/app-themes §4.1): Standard is the same on every theme; Default
+// Which App Theme and which SQL palette show (docs/app-themes §4.1): Standard is the same on every theme; Default
 // follows the App Theme; a wrong or unknown id never mixes tokens.
 import { describe, expect, it } from "vitest";
 import { appThemeById, installAppThemeStyles, LEGACY_APP_THEME } from "../appThemes";

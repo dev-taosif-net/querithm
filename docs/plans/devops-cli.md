@@ -1,11 +1,12 @@
-# Phase F — DevOps: Headless CLI and Team Snippet Folders
+# Headless CLI and team snippets (Phase F)
 
 Goal: run schema compare / drift checks in CI without the UI, and share snippets/scripts through a
 folder the team keeps in git.
 
 Slices: **F1** `querithm-cli` → **F2** CI examples and packaging → **F3** team snippet folders.
 
----
+**Start with F1.** Define the process exit codes and implement read-only schema compare against one fixture.
+Add write-capable commands after the guard tests. Team snippet folders can start independently using the existing local snippets.
 
 ## F1 — `querithm-cli`
 
@@ -30,8 +31,9 @@ querithm-cli run             --conn <conn.json> --file script.sql [--allow-destr
 - File engines (SQLite, DuckDB): the connection file names a `file` path, opened read-only unless
   `--allow-write` is passed; the CLI has no grant registry (user-invoked tool, see Filesystem). Memory
   databases are not applicable to the CLI.
-- Output JSON (`--format json`) or human text; exit codes: 0 no diff, 1 diff found, 2 usage error,
-  3 connection error, 4 guard refused, 5 not supported for this engine (capability refusal with reason).
+- Output JSON (`--format json`) or human text. Reserve 0 for success, 1 for differences treated as a
+  failure, 2 for usage errors, 3 for connection errors, 4 for a guard refusal, and 5 for an unsupported
+  capability. Define and test whether each diff command fails by default or requires `--fail-on-diff`.
 - `run` keeps the sidecar guards: destructive statements need `--allow-destructive`; Prod environment
   needs `--allow-prod`.
 - `.qschema.json`: versioned, validated on read (size ≤ 100 MB, version check) — untrusted input.
@@ -43,9 +45,10 @@ passes. Add a §16 row stating this boundary.
 ### Tests
 - xUnit: argument validation, exit codes, secrets refused as arguments (Security test), env-var lookup,
   `.qschema.json` malformed/oversize refused.
-- Integration (`QUERITHM_IT=1`; file engines without Docker), every active engine: compare fixture db
-  with a modified copy → exit 1 and a script that, applied, makes the next run exit 0. Engines whose
-  compare apply is refused by capability (e.g. ClickHouse in D5, SQLite schema compare if D1 degrades it)
+- Integration (`QUERITHM_IT=1`; file engines without Docker), every active engine: run the compare in
+  fail-on-diff mode against a modified copy, check exit 1, and verify that applying the generated script
+  makes the next run exit 0. Engines whose
+  compare apply is refused by capability
   exit 5 with the reason instead of emitting a script.
 
 ## F2 — CI packaging
@@ -54,7 +57,7 @@ passes. Add a §16 row stating this boundary.
 - `docs/cli.md` with a GitHub Actions example (Docker service DB, `drift --fail-on-diff`).
 
 ## F3 — Team snippet folders
-- Extends A3: Settings → "Snippet folders" (user picks folders via Tauri dialog; read via the existing
+- Extend the [local snippet library](../../src/snippets/): Settings → "Snippet folders" (user picks folders via Tauri dialog; read via the existing
   picked-path mechanism). Files: `*.sql` with a front-matter comment header (`-- title:`, `-- prefix:`,
   `-- dialect:`), parsed by the dialect tokenizer (comment tokens), not regex.
 - Read-only in the app by default; "Edit" opens the file as a normal script tab; saving uses the Tauri fs
@@ -64,8 +67,8 @@ passes. Add a §16 row stating this boundary.
 - Tests: header parsing, invalid files skipped with a visible list of errors, ≥ 2,000 files scan time.
 
 ## Performance
-- §14 row **36** (next free number after Phase E's 35): "CLI compare of the fixture database with itself — process start to exit ≤ 4 s"
-  (metric 21 + startup).
+- Allocate a free §14 metric ID when implementing CLI benchmarks. Target ≤ 4 s from process start to
+  exit when comparing the fixture database with itself (metric 21 plus startup).
 
 ## Phase F done when
 - CLI binaries in releases, CI example verified against the Docker fixture, team folders working on all OSes.

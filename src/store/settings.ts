@@ -10,7 +10,7 @@ import { DARK_APP_THEME_IDS, LIGHT_APP_THEME_IDS } from "../theme/appThemes";
 export interface Settings {
   /** The mode (§12 Theme): the dark pick, the light pick, or follow the OS between them ("system"). */
   theme: "dark" | "light" | "system";
-  /** The App Theme shown in dark mode (plans/app-themes §3): a dark theme id; "dark" = Querithm Dark. */
+  /** The App Theme shown in dark mode (docs/app-themes §3): a dark theme id; "dark" = Querithm Dark. */
   darkTheme: string;
   /** The App Theme shown in light mode: a light theme id; "light" = Querithm Light. */
   lightTheme: string;
@@ -255,12 +255,12 @@ const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 
 /** The value older builds read in `syntaxTheme`: the five other 2026-11 themes as themselves, anything else (Default, a
- *  later id) as "standard". A contract for every later version (plans/app-themes §3.5). */
+ *  later id) as "standard". A contract for every later version (docs/app-themes §3.5). */
 export const legacySyntaxMirror = (c: string): SyntaxThemeId =>
   c !== "standard" && (SYNTAX_THEME_IDS as readonly string[]).includes(c) ? (c as SyntaxThemeId) : "standard";
 
 /** Old `syntaxTheme` → `syntaxColors`: an explicit non-Standard theme is kept; Standard (which cannot be told from the old
- *  default), a removed id, junk or nothing become Default (plans/app-themes §3.4). */
+ *  default), a removed id, junk or nothing become Default (docs/app-themes §3.4). */
 export const migrateSyntaxTheme = (v: unknown): SyntaxChoice =>
   typeof v === "string" && v !== "standard" && (SYNTAX_THEME_IDS as readonly string[]).includes(v) ? (v as SyntaxThemeId) : "default";
 
@@ -326,7 +326,7 @@ const limited = <T>(p: Promise<T>, what: string) =>
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 /**
- * Keys set in this session since their last successful write, each with the version of its last set() (plans/app-themes
+ * Keys set in this session since their last successful write, each with the version of its last set() (docs/app-themes
  * §3.5): a save sends only these, merged into ui.settings by the sidecar under the store's write lock (settings.patch),
  * so a second window's or a newer version's keys are kept, and from now on a saved key means a choice. A set() during a
  * write keeps the key dirty.
@@ -509,7 +509,7 @@ export const useSettings = create<SettingsStore>((set) => ({
       set({ ...defaultSettings, ...saved, loaded: true });
       useSettingsStatus.setState({ loadFailed: false });
       // A saved object that predates Syntax colors (or one an older build changed) is written back once, now, so the
-      // migration never runs twice and its notice shows once (plans/app-themes §3.2, §3.6).
+      // migration never runs twice and its notice shows once (docs/app-themes §3.2, §3.6).
       if (lastRead.hadSaved && (lastRead.migrated || lastRead.adopted)) {
         useSettings.getState().set({ syntaxColors: saved.syntaxColors });
         if (lastRead.migrated && saved.syntaxColors === "default") syntaxNoticeDue = true;

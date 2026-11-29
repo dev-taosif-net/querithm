@@ -1,4 +1,4 @@
--- T1 corpus, every dialect: the token kinds of plans/app-themes §5.2 (constants, word operators, casts, binds,
+-- T1 corpus, every dialect: the token kinds of docs/app-themes §5.2 (constants, word operators, casts, binds,
 -- system variables) and the semantic forms of §5.3 (CTE names, schema prefixes), in upper and lower case.
 SELECT TRUE, FALSE, NULL, true AS t, false AS f, null AS n, NOT NULL;
 SELECT a FROM t WHERE a AND b OR NOT c IN (1, 2) AND d LIKE 'x%' AND e BETWEEN 1 AND 2 AND f IS NULL AND g IS NOT TRUE;

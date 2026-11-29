@@ -2,7 +2,7 @@
 // and jumps to the other. The settings load only after the engine answers; the theme last shown is kept in the
 // webview's own storage (src/app/theme.ts, same keys). Nothing kept means the setting's default, dark.
 // A file of its own: the CSP allows no inline script, and the app's bundle runs too late for the first frame.
-// App Themes (plans/app-themes §6.2): querithm.themeBoot keeps, for the dark and the light pick, the App Theme id and
+// App Themes (docs/app-themes §6.2): querithm.themeBoot keeps, for the dark and the light pick, the App Theme id and
 // its start colours; they are applied only when every field is well formed (the script never knows a theme list: an id
 // with no token block falls back to Querithm Dark / Light in the app).
 (function () {

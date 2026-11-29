@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// App Theme data and generation (plans/app-themes §2, §13): the legacy mirror matches tokens.css, ids stay stable, the
+// App Theme data and generation (docs/app-themes §2, §13): the legacy mirror matches tokens.css, ids stay stable, the
 // generated blocks are complete and scoped, and building them costs little at start.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

@@ -22,7 +22,7 @@ const varsOf = (selector: string): Vars => Object.fromEntries([...block(selector
 const stateDefaults = varsOf("html");
 const legacyVars = { dark: { ...stateDefaults, ...varsOf(':root[data-theme="dark"]') }, light: { ...stateDefaults, ...varsOf(':root[data-theme="light"]') } };
 /** Every App Theme as the browser cascades it: the state defaults, its mode's Querithm block, then its generated block
- *  (plans/app-themes §2.2). Querithm Dark and Light keep their own names, so failures read as before. */
+ *  (docs/app-themes §2.2). Querithm Dark and Light keep their own names, so failures read as before. */
 const themes: Record<string, Vars> = Object.fromEntries(
   APP_THEMES.map((t) => [t.legacy ? t.mode : t.id, { ...legacyVars[t.mode], ...tokenVars(t) }]),
 );
@@ -226,7 +226,7 @@ describe("Object Explorer row contrast (tokens.css)", () => {
   });
 });
 
-// ---- Component states (plans/app-themes §13): labels other than the variant's own sit on button and toolbar fills
+// ---- Component states (docs/app-themes §13): labels other than the variant's own sit on button and toolbar fills
 // (`q-btn text-err`, `q-tb text-accent`, a muted server name), and status surfaces paint by data-kind.
 const stateFill = (token: string, fallbacks: string[], vars: Vars) => color(`var(${token}, ${fallbacks.map((f) => `var(${f}`).join(", ")}${")".repeat(fallbacks.length)})`, vars);
 const tintOver = (kind: string, pctToken: string, pctDefault: string, under: string, vars: Vars) =>
@@ -374,7 +374,7 @@ describe("diff tint contrast (tokens.css)", () => {
     const failures: string[] = [];
     const bg = color("var(--q-bg)", vars);
     // Every syntax theme's colors in this mode (src/editor/syntaxTheme.ts), then the text and line-number tokens.
-    // …and the App Theme's own Default palette (plans/app-themes): every palette a user can pick shows on this theme.
+    // …and the App Theme's own Default palette (docs/app-themes): every palette a user can pick shows on this theme.
     const app = themeOf[theme];
     const syntax = [
       ...SYNTAX_THEMES.flatMap((t) => Object.entries(t[app.mode]).map(([role, hex]) => [`${t.id}.${role}`, hex] as const)),
@@ -576,7 +576,7 @@ function paints(classes: string, vars: Vars): Map<string, Paint> {
     const comp = key === "" ? componentPaint[util] : undefined;
     if (comp?.background) p.compFill = color(comp.background, vars);
     if (comp?.color) p.compText = color(comp.color, vars);
-    // An opacity is a number (`bg-err/10`) or a state token (`bg-err/(--q-err-row-alpha)`, plans/app-themes §13).
+    // An opacity is a number (`bg-err/10`) or a state token (`bg-err/(--q-err-row-alpha)`, docs/app-themes §13).
     const m = /^(bg|text)-([\w-]+?)(?:\/(\d+|\(--[\w-]+\)))?$/.exec(util);
     const name = m?.[2];
     if (m?.[1] === "text" && name && EXEMPT_TEXT.has(name)) p.exempt = true;

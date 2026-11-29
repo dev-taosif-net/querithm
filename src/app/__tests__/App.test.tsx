@@ -368,7 +368,7 @@ describe("App", () => {
       expect(seen).not.toContain("dark");
     });
 
-    // Regression (plans/app-themes §6.2, review): before the settings loaded, the store's default picks and syntax
+    // Regression (docs/app-themes §6.2, review): before the settings loaded, the store's default picks and syntax
     // colors replaced the App Theme boot-theme.js had named (Cortado → Querithm Dark → Cortado once the engine answered).
     it("keeps the App Theme and syntax colors the window last had while the settings load, then the setting", async () => {
       const root = document.documentElement;
@@ -427,7 +427,7 @@ describe("App", () => {
       act(() => useSettings.getState().set({ theme: "system" }));
       await waitFor(() => expect(localStorage.getItem("querithm.theme")).toBe("system"));
       await waitFor(() => expect(h.themeKeep.mock.calls).toEqual([["light #0f1117 #ffffff"], ["system #0f1117 #ffffff"]]));
-      // A new pick is a new window colour for the shell (plans/app-themes §6.3); a syntax-only change is not.
+      // A new pick is a new window colour for the shell (docs/app-themes §6.3); a syntax-only change is not.
       act(() => useSettings.getState().set({ darkTheme: "cortado" }));
       await waitFor(() => expect(h.themeKeep.mock.calls.at(-1)).toEqual(["system #221a13 #ffffff"]));
       act(() => useSettings.getState().set({ syntaxColors: "neon" }));

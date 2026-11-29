@@ -10,7 +10,7 @@ import { installTextDrop } from "./textDrop";
 import { languageOf } from "../engines";
 import type { Engine } from "../ipc/contract";
 
-// V7 (plans/app-themes §4.3): semantic tokens already drawn hold color ids of the previous palette; drop them on every
+// V7 (docs/app-themes §4.3): semantic tokens already drawn hold color ids of the previous palette; drop them on every
 // palette change (the provider is asked again and paints them in the new colors).
 setPaletteChangeHook(() => {
   for (const m of monaco.editor.getModels()) clearSemanticTokens(m);

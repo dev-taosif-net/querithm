@@ -112,7 +112,7 @@ describe("monaco bootstrap", () => {
     expect(c["editorLineNumber.foreground"]).toBe("#8c949e");
   });
 
-  it("find, squiggles, word highlight and bracket match follow the theme tokens (plans/app-themes §4.3)", () => {
+  it("find, squiggles, word highlight and bracket match follow the theme tokens (docs/app-themes §4.3)", () => {
     const s = document.documentElement.style;
     s.setProperty("--q-warn", "#f59e0b");
     s.setProperty("--q-err", "#f97b7b");

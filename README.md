@@ -12,6 +12,7 @@ Tauri v2 shell, .NET 10 engine (ScriptDom, Microsoft.Data.SqlClient, Npgsql, MyS
 Microsoft.Data.Sqlite, DuckDB.NET),
 React + Monaco + Glide Data Grid, Apache Arrow over IPC.
 The architecture and every decision live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See the [development backlog](docs/plans/README.md) for open work and where to start.
 
 It runs fully offline: fonts, editor, grid and plan renderer are bundled; the only network traffic is to your
 databases (and Microsoft Entra ID when you choose that sign-in) and the update check, which you can turn off in Settings.
@@ -85,5 +86,5 @@ src-tauri/   Rust shell: window, keyring, sidecar supervision, IPC relay (no SQL
 src/         React webview: editor, completion (tier 1), results, explorer, plans, trace, debugger
 sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB), intelligence
 scripts/     build, contract generation, dev bridge, bench, notices
-docs/        ARCHITECTURE.md (the spec)
+docs/        Architecture spec, release notes, audits and plans/ (the open backlog)
 ```

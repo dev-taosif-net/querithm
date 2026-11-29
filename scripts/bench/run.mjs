@@ -46,7 +46,7 @@ const TARGETS = {
   6: ["Full parse of 12k-line proc", "ms", 100],
   7: ["Tab switch between connected sessions (p95)", "ms", 50],
   "7b": ["Tab switch 1 ↔ 30 with 30 tabs open (p95)", "ms", 50],
-  // App Themes (plans/app-themes): a theme card's setting change → the frame showing the theme rendered, all nine in turn.
+  // App Themes (docs/app-themes): a theme card's setting change → the frame showing the theme rendered, all nine in turn.
   "39switch": ["App Theme switch with 30 tabs open: theme card → frame rendered (p95)", "ms", 50],
   8: ["DB switch, SQL Server, existing connection (overhead over one roundtrip)", "ms", 20],
   9: ["Metadata snapshot load from SQLite", "ms", 80],

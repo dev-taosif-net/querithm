@@ -35,7 +35,7 @@ export function isDark(theme: Theme): boolean {
 }
 
 /**
- * The line the shell keeps (src-tauri/src/theme.rs, plans/app-themes §6.3): the setting's word and the window colour of
+ * The line the shell keeps (src-tauri/src/theme.rs, docs/app-themes §6.3): the setting's word and the window colour of
  * the dark and of the light pick, e.g. "system #221a13 #ffede0". Colours, never theme ids: a new App Theme changes no Rust.
  */
 export function shellThemeText(theme: Theme, dark: AppTheme, light: AppTheme): string {
@@ -93,7 +93,7 @@ export function resetKeptTheme() {
   wanted = null;
 }
 
-/** The App Themes' start colours for public/boot-theme.js (plans/app-themes §6.2): same key, same shape. */
+/** The App Themes' start colours for public/boot-theme.js (docs/app-themes §6.2): same key, same shape. */
 export const THEME_BOOT_CACHE = "querithm.themeBoot";
 export interface BootColors {
   id: string;
@@ -113,7 +113,7 @@ export function bootColors(t: AppTheme): BootColors {
 
 /**
  * The choice the window last showed, read back from both boot caches for the time before the settings have loaded
- * (plans/app-themes §6.2), so the app keeps what public/boot-theme.js put on the document instead of switching to the
+ * (docs/app-themes §6.2), so the app keeps what public/boot-theme.js put on the document instead of switching to the
  * defaults and back. Each part only when valid: the Theme word, each pick only if it is an App Theme of its mode, the
  * syntax colors only if a known choice. Storage that throws or a damaged cache gives nothing.
  */

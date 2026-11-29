@@ -6,7 +6,7 @@
 // before the window is shown.
 //
 // The line is the Theme setting's word and the background of the dark and of the light App Theme picked
-// (plans/app-themes §6.3): `system #221a13 #ffede0`. Colours, never theme ids, so a new App Theme changes nothing here.
+// (docs/app-themes §6.3): `system #221a13 #ffede0`. Colours, never theme ids, so a new App Theme changes nothing here.
 // A file written before App Themes holds the word alone and starts in Querithm Dark's or Light's background.
 //
 // The file is only a copy: missing, unreadable or holding anything else, the window starts dark (the setting's

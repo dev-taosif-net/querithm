@@ -88,7 +88,7 @@ function emittedTokens(lang: ReturnType<typeof tsqlLanguage>): Set<string> {
 }
 /** `invalid` (SQLite's non-hex X'' digits) is left to Monaco's base themes on purpose: every one paints it as an error. */
 const UNSTYLED = new Set(["", "white", "@brackets", "invalid"]);
-/** T9 (plans/app-themes §9): every dialect's tokenizer, not a sample. */
+/** T9 (docs/app-themes §9): every dialect's tokenizer, not a sample. */
 const DIALECT_LANGUAGES = DIALECT_LIST.map((d) => [d, LANGUAGES[d].tokens()] as const);
 /** How specific a rule is for a token, as Monaco ranks it: segments matched, or -1 when it does not match. */
 const specificity = (rule: string, token: string) => (rule === "" ? 0 : token === rule || token.startsWith(`${rule}.`) ? rule.split(".").length : -1);
@@ -145,7 +145,7 @@ describe("SQL syntax themes: token coverage", () => {
     }
   });
 
-  it("a palette with the newer roles colors their tokens with them (the Default palettes, plans/app-themes §4.2)", () => {
+  it("a palette with the newer roles colors their tokens with them (the Default palettes, docs/app-themes §4.2)", () => {
     const t = SYNTAX_THEMES[0];
     const extended = { ...t.dark, constant: "#010101", wordOperator: "#020202", cast: "#030303", bind: "#040404", systemVariable: "#050505", cte: "#060606", schema: "#070707" };
     const rules = new Map(rulesFor(extended, { ...t.fontStyle, wordOperator: "bold" }, "#123456").map((r) => [r.token, r]));

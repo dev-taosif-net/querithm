@@ -1,8 +1,10 @@
 # Querithm App Themes: theme state, schema and migration architecture (v2)
 
+This is the historical design record for the shipped themes. For current behavior, see the [architecture spec](../ARCHITECTURE.md).
+
 Seat: Theme State & Schema Architect. Scope: data model, settings schema and migration, resolution, editor chrome,
 tokenizer and semantic tokens, start screen and shell, Settings UI, file-by-file plan, tests, slices, risks, doc text.
-Palette values (hexes) belong to the palette seat (`plans/app-themes/themes.json`).
+Palette values (hexes) belong to the palette seat (`docs/app-themes/themes.json`).
 This plan does not depend on the values: `<theme-id>` stands for the seven new ids.
 Every claim about current code cites `path:line` in `C:/Taosif/Project/querithm`. This document replaces v1.
 
@@ -558,7 +560,7 @@ export function applyMonacoTheme(): boolean {
   - Querithm Light's warn is frozen, so no token fix is possible there.
   - A squiggle is a non-text mark and needs only 3:1, so it can be a lighter, yellower amber.
   - With `WARN_MARK_FALLBACK`, all 9 themes reach ≥ 3.24:1 on the four squiggle layers. Every pair among err, mark and
-    info stays ≥ ΔE 10.5 in normal vision and under protan, deutan and tritan (a design-session script; `plans/app-themes/check.mjs` re-measures the marks).
+    info stays ≥ ΔE 10.5 in normal vision and under protan, deutan and tritan (a design-session script; `docs/app-themes/check.mjs` re-measures the marks).
   - Dark keeps `#cca700`, Monaco's current colour, so Querithm Dark's squiggles do not change.
 - **Decoration fills (V6).** Outside the frozen blocks, in `tokens.css:1110-1133`, the fills become:
   - `.q-debug-line`: warn 12 % (was 18 %);
@@ -967,7 +969,7 @@ The one-time toast of §3.6 (non-modal) with its **Use Standard** action.
 - **T1 Highlight golden** (`highlightGolden.test.ts`).
   - **Corpus**, one per dialect: every lexical form plus the new ones: TRUE/FALSE/NULL, every word operator, `::int`,
     `::"T"[]`, `$1`, `:p`, `?`, `?1`, `@p`, `$x`, `@@x`, MySQL `?`, `WITH recent AS`, `sales.Orders`, PG `$$` bodies,
-    and Oracle q-quotes and hints. It is seeded from `plans/app-themes/stress.sql` and every Monarch rule.
+    and Oracle q-quotes and hints. It is seeded from `docs/app-themes/stress.sql` and every Monarch rule.
   - **Method.** Run the real `compile` and `MonarchTokenizer` (as `oracleLanguage.test.ts:3-33` does). Style each
     character with Monaco's real `TokenTheme.createFromRawTokenTheme([...baseRules, { token: "", foreground: fg },
     ...rules])` (`tokenization.js:133-148`), composed as `standaloneThemeService.js:109-126` does.
@@ -1320,9 +1322,9 @@ Round 2 added each new theme's button states and its status colors on every surf
 - **Status colors:** info, success, warning and error.
 
 Two design seats and one State Critic produced them.
-- **Where the values are:** each theme's `states` block in `plans/app-themes/themes.json`, plus a few changed `ui`
+- **Where the values are:** each theme's `states` block in `docs/app-themes/themes.json`, plus a few changed `ui`
   status hues.
-- **How they are checked:** `node plans/app-themes/check-states.mjs plans/app-themes/themes.json` prints
+- **How they are checked:** `node docs/app-themes/check-states.mjs docs/app-themes/themes.json` prints
   `TOTAL FAILURES: 0`. Today's formulas, applied to the 7 new themes under the same rules, gave 117 failures.
 
 ### 13.1 New tokens

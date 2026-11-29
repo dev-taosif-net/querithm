@@ -1,4 +1,4 @@
-// Theme settings across versions and windows (plans/app-themes §3): the one-time move of a saved Standard to Default,
+// Theme settings across versions and windows (docs/app-themes §3): the one-time move of a saved Standard to Default,
 // the mirror older builds read, a choice made in an older build adopted on return, and saves that send only what this
 // session changed, merged by the sidecar (another window's or a newer version's keys are kept).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

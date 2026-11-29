@@ -1,4 +1,4 @@
-// App Themes (plans/app-themes §2, §13): nine themes, each a full --q-* token set with a mode (dark | light).
+// App Themes (docs/app-themes §2, §13): nine themes, each a full --q-* token set with a mode (dark | light).
 // Querithm Dark and Light are the hand-written blocks in tokens.css (unchanged; `ui` here only mirrors them). The seven
 // new themes are generated into one <style> at start (installAppThemeStyles), each block applying only when
 // data-theme (the mode) and data-app-theme (the id) agree, so a wrong or unknown id shows Querithm Dark/Light, never a
