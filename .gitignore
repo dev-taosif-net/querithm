@@ -11,6 +11,12 @@ coverage/
 # UI smoke and release staging output (screenshots, installers).
 /out/
 /smoke-screens/
+/smoke-screens-oracle/
+# Local Git status snapshot and one-off audit scripts.
+/.git_modified_files.txt
+/scratch/code_audit.cjs
+/scratch/code_audit.js
+/scratch/code_audit2.cjs
 # Secrets, local databases and diagnostics never belong in the repo (§13). Ignoring a file does not remove a copy that
 # is already in history. The SSH fixture keys under scripts/bench/docker/ssh/ have no such extension and stay tracked.
 .env
