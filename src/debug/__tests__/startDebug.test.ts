@@ -37,7 +37,7 @@ beforeEach(() => {
   m.newQueryTab.mockReturnValue("tab1");
   m.ensureSession.mockResolvedValue("sess");
   useDiag.setState({ debugs: {}, traces: {} });
-  useTabs.setState({ tabs: { tab1: { id: "tab1", title: "d", txState: "none", busy: false } as never }, order: ["tab1"] } as never);
+  useTabs.setState({ tabs: { tab1: { id: "tab1", title: "d", sessionId: "sess", txState: "none", busy: false } as never }, order: ["tab1"] } as never);
 });
 
 describe("call template", () => {

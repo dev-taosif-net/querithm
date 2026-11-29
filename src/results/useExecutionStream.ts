@@ -8,7 +8,11 @@ import { ExecutionData, executionData } from "./model";
 export function useExecutionStream(executionId: string | undefined): ExecutionData | undefined {
   const [data, setData] = useState<ExecutionData | undefined>();
   useEffect(() => {
-    if (!executionId) return;
+    // No stream any more (a preview closed, a compare cleared): drop the last one's rows instead of holding them.
+    if (!executionId) {
+      setData(undefined);
+      return;
+    }
     const d = new ExecutionData(executionId);
     executionData.set(executionId, d);
     setData(d);

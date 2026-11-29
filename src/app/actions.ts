@@ -28,6 +28,7 @@ import { dropStagings, pendingIn } from "../results/staging";
 import { engineGone } from "../store/engine";
 import { resolvePendingEdits } from "../results/gridEdit";
 import { keptPins } from "../results/resultLayout";
+import { budgetText, RESULT_BUDGET_BYTES, runsToRelease, type HeldRun } from "../results/budget";
 import { notebookHooks } from "../notebook/hooks";
 
 const KEEP_EXECUTIONS = 3;
@@ -134,6 +135,7 @@ export function activeTabState(): TabState | undefined {
 
 /** Wired by the Dockview workspace (adds/activates/removes panels). */
 export const workspaceHooks: {
+  isTabVisible?(id: string): boolean;
   onTabAdded?: (id: string, activate: boolean, atEnd?: boolean) => void;
   /** Opens a tool tab (ER diagram, compare) as its own panel. */
   onToolAdded?: (id: string, title: string) => void;
@@ -406,7 +408,7 @@ export async function changeDatabase(tabId: string, database: string) {
     try {
       const r = await rpc("session.changeDatabase", { sessionId: t.sessionId, database });
       useTabs.getState().update(tabId, { database: r.database });
-      benchMarks.dbSwitch.push(performance.now() - t0);
+      if (benchMarks.on) benchMarks.dbSwitch.push(performance.now() - t0);
     } catch (e) {
       toast("error", `Could not switch to ${database}: ${(e as Error).message}`);
       return;
@@ -417,7 +419,8 @@ export async function changeDatabase(tabId: string, database: string) {
   ensureTabSnapshot(tab(tabId));
 }
 
-export const benchMarks = { dbSwitch: [] as number[], firstBatch: [] as number[] };
+/** Timings for the bench harness; recorded only while it is installed (L3: never grows in normal use). */
+export const benchMarks = { on: false, dbSwitch: [] as number[], firstBatch: [] as number[] };
 
 // ---------------------------------------------------------------------------------------------------- execution
 
@@ -648,6 +651,56 @@ function keepRun(tabId: string, executionId: string, t: TabState): Pick<Partial<
   return { executions, ...(lostCompare ? { compare: undefined } : {}), ...(pins !== cur.pins ? { pins } : {}) };
 }
 
+/** A streaming run checks the result budget again each time it has added this many Arrow bytes. */
+const BUDGET_CHECK_BYTES = 32 * 1024 * 1024;
+
+/** What a notebook cell whose result the budget released says. */
+export const RESULT_RELEASED_NOTE = "Result cleared to save memory. Run the cell again to see all of it.";
+
+/**
+ * The result memory budget (H1, H2): when the Arrow bytes of every open result pass `budget`, the oldest runs nobody is
+ * looking at are released through `disposeExecution` (which closes them on the sidecar), and the user is told once.
+ * Never released: the active tab's runs, a run still going, a tab's latest and shown run, a pinned or compared run.
+ * A notebook's cells count too; a released cell keeps a text preview of its first rows. Returns how many were released.
+ */
+export function enforceResultBudget(budget = RESULT_BUDGET_BYTES): number {
+  let total = 0;
+  for (const d of executionData.values()) total += d.bytes;
+  if (total <= budget) return 0;
+  const s = useTabs.getState();
+  const views = useExecutions.getState().views;
+  const runs: HeldRun[] = [];
+  const owner = new Map<string, TabState>();
+  for (const t of Object.values(s.tabs)) {
+    const ids = t.notebook ? (notebookHooks.heldRuns?.(t.id) ?? []) : t.executions;
+    const keep = new Set([t.notebook ? undefined : ids.at(-1), t.activeExecutionId, t.compare?.executionId, ...(t.pins ?? []).map((p) => p.executionId)]);
+    for (const id of ids) {
+      const v = views[id];
+      const d = executionData.get(id);
+      if (!v || !d) continue;
+      owner.set(id, t);
+      // A run whose grid holds unsaved edits is never released: that would drop the user's changes without a word.
+      runs.push({ executionId: id, startedAt: v.startedAt, bytes: d.bytes, releasable: t.id !== s.activeId && !workspaceHooks.isTabVisible?.(t.id) && d.streamEnded && ended(v.state) && !keep.has(id) && !pendingIn([id]).length });
+    }
+  }
+  const release = runsToRelease(runs, total, budget);
+  if (!release.length) return 0;
+  const byTab = new Map<TabState, string[]>();
+  for (const id of release) byTab.set(owner.get(id)!, [...(byTab.get(owner.get(id)!) ?? []), id]);
+  for (const [t, ids] of byTab) {
+    if (t.notebook) {
+      notebookHooks.release?.(t.id, ids, RESULT_RELEASED_NOTE);
+      continue;
+    }
+    for (const id of ids) disposeExecution(id);
+    const cur = tab(t.id);
+    if (cur) useTabs.getState().update(t.id, { executions: cur.executions.filter((x) => !ids.includes(x)) });
+  }
+  const n = release.length;
+  toast("info", `To save memory, the results of ${n === 1 ? "1 older run" : `${n} older runs`} in other tabs were cleared (open results passed ${budgetText(budget)}). Run them again to see them.`);
+  return n;
+}
+
 /** Why an in-memory tab has no database any more: its session (and the database in it) is gone. */
 export const MEMORY_GONE = "This tab's in-memory database is gone (its session closed), with its tables and data. The next run starts a new, empty database.";
 /** The same, after an engine restart. */
@@ -688,15 +741,20 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
   register?.();
   const t0 = performance.now();
   let first = true;
+  let budgetChecked = 0;
   const stream = streamExecution(executionId, {
     onSchema: (ri, schema) => data.get(ri).setSchema(schema),
     onBatch: (ri, batch) => {
       if (first) {
         first = false;
-        benchMarks.firstBatch.push(performance.now() - t0);
+        if (benchMarks.on) benchMarks.firstBatch.push(performance.now() - t0);
       }
       data.get(ri).append(batch);
       data.notify();
+      if (data.bytes - budgetChecked >= BUDGET_CHECK_BYTES) {
+        budgetChecked = data.bytes;
+        enforceResultBudget();
+      }
     },
     onEndResultSet: (ri, truncated) => {
       data.get(ri).finish(truncated);
@@ -705,6 +763,7 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
     onEnd: () => {
       data.finishStream();
       useExecutions.getState().patch(executionId, { resultSetCount: data.resultSets.length });
+      enforceResultBudget();
     },
   });
   // The stream broke off before its end (frames the shell dropped, a frame that does not decode): what arrived stays,
@@ -736,6 +795,7 @@ function lingerStream(executionId: string) {
     if (!isStreaming(executionId)) return;
     stopStream(executionId);
     executionData.get(executionId)?.finishStream();
+    enforceResultBudget();
   }, STREAM_LINGER_MS);
 }
 
@@ -933,6 +993,7 @@ export function installExecutionListeners() {
         announceQueryDone(v.tabId, e.state, e.elapsedMs, { resultSets: effectiveResultSets, errors: hasError ? errorsOf(ex().views[e.executionId]) : [] });
         if (patch.database && t?.profileId) ensureTabSnapshot(tab(v.tabId));
         markErrors(v.tabId, v.messages);
+        if (data?.streamEnded) enforceResultBudget();
       }),
     ),
     onNotify("session.stateChanged", (s) => {
@@ -1122,10 +1183,22 @@ export async function applyProcedure(tabId: string) {
   // was applied to the execution's view through the early buffer, so read the outcome there first.
   const ended = useExecutions.getState().views[execId]?.state;
   if (ended === "done" || ended === "failed" || ended === "cancelled") return void applied(ended);
-  const off = onNotify("query.done", (e) => {
-    if (e.executionId !== execId) return;
-    off();
+  // L3: the listener goes on every path: the done event, the run's view ending another way (an engine restart marks it
+  // failed), or the view going away with its tab — never left waiting for an event that cannot come.
+  let seen = !!useExecutions.getState().views[execId];
+  let stopped = false;
+  const stop = () => { stopped = true; offDone(); offView(); };
+  const offDone = onNotify("query.done", (e) => {
+    if (e.executionId !== execId || stopped) return;
+    stop();
     void applied(e.state);
+  });
+  const offView = useExecutions.subscribe((s) => {
+    if (stopped) return;
+    const v = s.views[execId];
+    if (!v) { if (seen) stop(); return; }
+    seen = true;
+    if (v.state === "done" || v.state === "failed" || v.state === "cancelled") { stop(); void applied(v.state); }
   });
 }
 

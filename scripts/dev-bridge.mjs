@@ -90,6 +90,21 @@ function connectData(attempt = 0) {
   const sock = net.createConnection(endpoint);
   const generation = relay.generation();
   let buf = Buffer.alloc(0);
+  // Chunks not yet joined to buf: joined only once they complete the frame being read (or its header), so a large frame
+  // arriving in many chunks is copied once, not once per chunk (N-misc: concat per chunk was quadratic).
+  let chunks = [];
+  let queued = 0;
+  // Until the length and kind bytes are in buf, everything is joined (small): framing and kind errors are seen at once.
+  const fill = () => {
+    if (!chunks.length) return;
+    if (buf.length >= 5) {
+      const want = 4 + buf.readUInt32LE(0);
+      if (buf.length >= want || buf.length + queued < want) return;
+    }
+    buf = Buffer.concat([buf, ...chunks], buf.length + queued);
+    chunks = [];
+    queued = 0;
+  };
   let connected = false;
   sock.on("connect", () => {
     connected = true;
@@ -113,13 +128,15 @@ function connectData(attempt = 0) {
     if (draining) return;
     draining = true;
     try {
-      while (buf.length >= 4) {
+      for (fill(); buf.length >= 4; fill()) {
         const len = buf.readUInt32LE(0);
         const lost = framingError(len) ?? (buf.length >= 5 ? kindError(buf[4]) : null);
         if (lost) {
           // Never allocated or waited for: the connection closes and reconnects, as the shell's does.
           console.error(`[bridge] ${lost}`);
           buf = Buffer.alloc(0);
+          chunks = [];
+          queued = 0;
           sock.destroy();
           return;
         }
@@ -144,7 +161,8 @@ function connectData(attempt = 0) {
   });
   sock.on("close", () => offSpace());
   sock.on("data", (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
+    chunks.push(chunk);
+    queued += chunk.length;
     drain();
   });
   dataSock = sock;

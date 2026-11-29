@@ -21,6 +21,7 @@ import { DropMenu } from "./ToolbarMenu";
 import { PanelIconButton, PanelWidthContext, useWidthBucket, type PanelWidth } from "./panelKit";
 import { displayKeys, keysFor, commands } from "./commands";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { useTabVisible } from "./tabVisibility";
 
 // Loaded on first use: keeps React Flow + dagre out of startup memory.
 const PlanView = lazy(() => import("../plans/PlanView").then((m) => ({ default: m.PlanView })));
@@ -72,7 +73,8 @@ export function BottomPanel({ tab }: { tab: TabState }) {
 function PanelHeader({ tab, width }: { tab: TabState; width: PanelWidth }) {
   const view = useExecutions((s) => (tab.activeExecutionId ? s.views[tab.activeExecutionId] : undefined));
   const data = tab.activeExecutionId ? executionData.get(tab.activeExecutionId) : undefined;
-  useThrottledVersion(data);
+  // A hidden tab's header does not follow the stream; showing the tab renders the counts as they are then.
+  useThrottledVersion(useTabVisible() ? data : undefined);
   const hits = useUsages((s) => s.byTab[tab.id]?.result?.hits.length);
   const debugState = useDiag((s) => (tab.debugId ? s.debugs[tab.debugId]?.state : undefined));
   const dock = useSettings((s) => s.panelDock);

@@ -7,6 +7,32 @@ import type { DetailsCell, KindFilter } from "./tree";
 /** Keys saved with the workspace, at most (a whole expanded 20,000-table folder is one key, not 20,000). */
 export const MAX_SAVED_KEYS = 2000;
 
+/**
+ * H7: objects whose keys and indexes are kept read, at most. Past it the oldest read are dropped first, except those
+ * still expanded (the tree shows them, and would only ask again) and those still loading.
+ */
+export const MAX_DETAILS = 200;
+
+function capDetails(details: Readonly<Record<string, DetailsCell>>, expanded: ReadonlySet<string>): Readonly<Record<string, DetailsCell>> {
+  const keys = Object.keys(details);
+  let over = keys.length - MAX_DETAILS;
+  if (over <= 0) return details;
+  const out: Record<string, DetailsCell> = { ...details };
+  for (const k of keys) {
+    if (over <= 0) break;
+    if (expanded.has(k) || details[k].d === "loading") continue;
+    delete out[k];
+    over--;
+  }
+  return out;
+}
+
+/** Keys of one profile's rows: objects (o:), category folders (c:). */
+const ofProfile = (profileId: string) => {
+  const o = `o:${profileId}:`, c = `c:${profileId}:`;
+  return (k: string) => k.startsWith(o) || k.startsWith(c);
+};
+
 interface ExplorerState {
   expanded: ReadonlySet<string>;
   collapsedEnvs: ReadonlySet<EnvironmentKind>;
@@ -22,6 +48,8 @@ interface ExplorerState {
   setExpanded(f: (prev: ReadonlySet<string>) => ReadonlySet<string>): void;
   toggle(key: string, open?: boolean): boolean;
   set(p: Partial<Pick<ExplorerState, "collapsedEnvs" | "collapsedGroups" | "details" | "kind" | "folderFilters" | "query" | "uncapped" | "selected">>): void;
+  /** H7: a disconnected or deleted profile's object details and folder filters are dropped (read again on reconnect). */
+  forgetProfile(profileId: string): void;
 }
 
 export const useExplorer = create<ExplorerState>((set, get) => ({
@@ -50,7 +78,25 @@ export const useExplorer = create<ExplorerState>((set, get) => ({
     return now;
   },
   set(p) {
-    set(p);
+    const next = { ...p };
+    if (p.details) next.details = capDetails(p.details, get().expanded);
+    // A cleared filter ("") is dropped rather than kept as a key.
+    if (p.folderFilters && Object.values(p.folderFilters).includes("")) next.folderFilters = Object.fromEntries(Object.entries(p.folderFilters).filter(([, v]) => v !== ""));
+    set(next);
+  },
+  forgetProfile(profileId) {
+    const mine = ofProfile(profileId);
+    const { details, folderFilters } = get();
+    const dk = Object.keys(details).filter(mine);
+    const fk = Object.keys(folderFilters).filter(mine);
+    if (!dk.length && !fk.length) return;
+    const drop = <T>(r: Readonly<Record<string, T>>, ks: string[]) => {
+      if (!ks.length) return r;
+      const out = { ...r };
+      for (const k of ks) delete out[k];
+      return out;
+    };
+    set({ details: drop(details, dk), folderFilters: drop(folderFilters, fk) });
   },
 }));
 

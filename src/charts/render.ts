@@ -78,8 +78,10 @@ export function renderChartImage(data: ChartData, title: string, width: number, 
   // uPlot measures its root: lay it out off screen while it draws.
   Object.assign(host.style, { position: "fixed", left: "-10000px", top: "0", width: `${width}px`, height: `${height}px` });
   document.body.append(host);
+  // L3: the plot is destroyed on every path (a missing 2D context or a throw included), not only on success.
+  let drawn: ReturnType<typeof drawChart> = null;
   try {
-    const drawn = drawChart(host, data, width, height, t, () => {});
+    drawn = drawChart(host, data, width, height, t, () => {});
     if (!drawn) return null;
     const plot = drawn.canvas();
     const plotH = plot.height / (plot.width / width || 1);
@@ -113,9 +115,9 @@ export function renderChartImage(data: ChartData, title: string, width: number, 
         x += 16 + ctx.measureText(label).width + 16;
       });
     }
-    drawn.destroy();
     return out;
   } finally {
+    drawn?.destroy();
     host.remove();
   }
 }

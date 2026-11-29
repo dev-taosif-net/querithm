@@ -62,6 +62,7 @@ import { editInfo, makeBatch, ordersSet, registerExecution, view } from "./fixtu
 import { openRowPopups } from "../../app/__tests__/rowPopups";
 import { Int32, Utf8 } from "apache-arrow";
 import { renderHook } from "@testing-library/react";
+import { TabVisibleContext } from "../../app/tabVisibility";
 
 // ResultsPanel lazy-loads ResultGrid; the mock pulls in the real module (Glide), which under full-suite load can take
 // longer than findByTestId's 1s default on the first render. Warm the module cache once so each lazy() resolves at once.
@@ -333,6 +334,27 @@ describe("ResultsPanel with data", () => {
     fireEvent.click(within(screen.getByRole("group", { name: "Show the result as" })).getByRole("button", { name: /Grid/ }));
     await screen.findByTestId("grid");
     expect(useTabs.getState().tabs.tab1.charts?.[0]).toMatchObject({ view: "grid", spec: { kind: "bar" } });
+  });
+
+  it("N-W1: a hidden tab unmounts its grid and chart but keeps the chips; showing it mounts them again", async () => {
+    setup();
+    useTabs.setState({ tabs: { tab1: tab({ charts: { 0: { view: "grid", spec: null } } }) } });
+    const at = (shown: boolean) => <TabVisibleContext.Provider value={shown}><LivePanel /></TabVisibleContext.Provider>;
+    const { rerender, container } = render(at(true));
+    await screen.findByTestId("grid");
+    rerender(at(false));
+    expect(screen.queryByTestId("grid")).toBeNull();
+    expect(container.querySelector("[data-q-results-parked]")).not.toBeNull();
+    expect(screen.getByRole("tab", { name: /Result set 1/ })).toBeTruthy(); // the ledger still counts the run
+    rerender(at(true));
+    await screen.findByTestId("grid");
+    // A chart is a worker and its column copies: hidden, it goes too.
+    act(() => useTabs.getState().update("tab1", { charts: { 0: { view: "chart", spec: null } } }));
+    await screen.findByTestId("chart");
+    rerender(at(false));
+    expect(screen.queryByTestId("chart")).toBeNull();
+    rerender(at(true));
+    await screen.findByTestId("chart");
   });
 
   it("activating a cell opens the side viewer for it; re-sorting or closing removes it", async () => {

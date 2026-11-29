@@ -1141,7 +1141,7 @@ describe.each<Engine>(["mssql", "pg"])("Explorer review fixes, 2026-10-30 (%s)",
     openMenu(`view ${dflt}.orders_view`);
     menuClick("Reveal in tree");
     expect(item(`view ${dflt}.orders_view`).getAttribute("aria-selected")).toBe("true");
-    expect(ex().folderFilters["c:p1:AppDb:views"]).toBe("");
+    expect(ex().folderFilters["c:p1:AppDb:views"] ?? "").toBe(""); // cleared (H7: an empty filter is not kept as a key)
     expect(ex().collapsedEnvs.has("dev")).toBe(false);
   });
 

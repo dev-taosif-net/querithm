@@ -190,6 +190,15 @@ describe("text cache", () => {
     expect(COLUMNS.find((x) => x.id === "text")!.display(m.rows[0], m)).toBe("text no longer available (session ended)");
   });
 
+  it("L2: known-missing ids are bounded like the texts, the oldest forgotten first", async () => {
+    const fetch = vi.fn(async (ids: string[]) => ({ texts: {}, missing: ids }));
+    const c = new TextCache(fetch, () => {}, 3);
+    await c.ensure(["a", "b", "c", "d", "e"]);
+    expect(c.missingSize).toBe(3);
+    expect(c.isMissing("a")).toBe(false);
+    expect(c.isMissing("e")).toBe(true);
+  });
+
   it("asks in batches of at most 500 ids", async () => {
     const fetch = vi.fn(async (ids: string[]) => ({ texts: Object.fromEntries(ids.map((i) => [i, "t"])), missing: [] as string[] }));
     const c = new TextCache(fetch);

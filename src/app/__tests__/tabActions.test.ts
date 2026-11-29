@@ -285,6 +285,17 @@ describe("tab actions: reopen a closed tab", () => {
     expect(useUi.getState().toasts).toEqual([]);
   });
 
+  it("N-W3: a script kept only in part comes back unlinked from its file and object, marked changed, with a warning", () => {
+    useClosedTabs.getState().push({ closedAt: 2, title: "big.sql", profileId: "pg1", database: "app", sql: "x".repeat(9 * 1024 * 1024), filePath: "/w/big.sql", boundObject: bound });
+    expect(useClosedTabs.getState().list[0].truncated).toBe(true);
+    expect(reopenClosed()).toBe("new1");
+    const o = newQueryTab.mock.calls.at(-1)![0];
+    expect(o).toMatchObject({ title: "big.sql", filePath: undefined, boundObject: undefined });
+    expect(o.text.length).toBe(8 * 1024 * 1024);
+    expect(useTabs.getState().tabs.new1.dirty).toBe(true);
+    expect(useUi.getState().toasts.map((t) => t.text).join()).toMatch(/larger than 8 MB.*only its start was kept.*\/w\/big\.sql/);
+  });
+
   it("a bulk close comes back whole, in its old order and place, as one entry (D28)", () => {
     const place = vi.fn();
     (hooks as any).place = place;

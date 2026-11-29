@@ -5,7 +5,7 @@ import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt } from "./
 import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, tokenize, type Token } from "./completion/lexer";
+import { getStream, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
 import { MATCH_NONE, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
@@ -697,22 +697,39 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
 
 // ---- diagnostics (debounced 300 ms) ----
 const diagTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/**
+ * N-W2 / M15: model key → the model version and language the markers on it were last computed for. Diagnostics read
+ * only the text and the dialect (`lang.diagnostics` takes nothing else), so an editor switching back to a model in that
+ * same state does not send the whole text again. An edit bumps the version and an engine switch changes the language,
+ * so both still re-check; a failed request records nothing.
+ */
+const lastDiagnosed = new Map<string, string>();
+const diagKey = (model: monaco.editor.ITextModel) => `${model.getVersionId()}|${model.getLanguageId()}`;
 
-function scheduleDiagnostics(tabId: string, model: monaco.editor.ITextModel) {
+/** Test hook: whether markers for `tabId` are current for `model`. */
+export function diagnosedFor(tabId: string, model: monaco.editor.ITextModel): boolean {
+  return lastDiagnosed.get(tabId) === diagKey(model);
+}
+
+function scheduleDiagnostics(tabId: string, model: monaco.editor.ITextModel, skipIfCurrent = false) {
+  if (skipIfCurrent && !diagTimers.has(tabId) && lastDiagnosed.get(tabId) === diagKey(model)) return;
   clearTimeout(diagTimers.get(tabId));
   diagTimers.set(
     tabId,
     setTimeout(async () => {
+      diagTimers.delete(tabId);
       if (model.isDisposed()) return;
+      const key = diagKey(model);
       const dialect = dialectOfLanguage(model.getLanguageId());
       if (!dialect || !DIALECTS[dialect].serverDiagnostics) {
         monaco.editor.setModelMarkers(model, "querithm", []);
+        lastDiagnosed.set(tabId, key);
         return;
       }
-      const version = model.getVersionId();
       try {
         const diags = await rpc("lang.diagnostics", { docId: tabId, text: model.getValue(), dialect });
-        if (model.isDisposed() || model.getVersionId() !== version) return;
+        if (model.isDisposed() || diagKey(model) !== key) return;
+        lastDiagnosed.set(tabId, key);
         monaco.editor.setModelMarkers(
           model,
           "querithm",
@@ -963,6 +980,11 @@ export function installProviders() {
   onModelDisposed((key) => {
     clearTimeout(diagTimers.get(key));
     diagTimers.delete(key);
+    lastDiagnosed.delete(key);
+    // M4: the token cache keeps the texts it lexed; drop those no open model still has (matched by length, cheap).
+    const live = new Set<number>();
+    for (const m of monaco.editor.getModels()) if (!m.isDisposed()) live.add(m.getValueLength());
+    retainTokenStreams((n) => live.has(n));
     cancelTier2(key);
     rpc("lang.forget", { docId: key }).catch(() => {});
   });
@@ -1039,7 +1061,13 @@ export function installProviders() {
       cancelPairs();
       const m = editor.getModel();
       const tabId = tabIdOfModel(m);
-      if (m && tabId) scheduleDiagnostics(tabId, m);
+      if (m && tabId) scheduleDiagnostics(tabId, m, true);
+    });
+    // An engine switch changes the model's language without an edit: re-check so markers follow the new dialect.
+    editor.onDidChangeModelLanguage?.(() => {
+      const m = editor.getModel();
+      const tabId = tabIdOfModel(m);
+      if (m && tabId) scheduleDiagnostics(tabId, m, true);
     });
   });
 }

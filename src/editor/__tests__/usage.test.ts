@@ -52,4 +52,16 @@ describe("completion usage", () => {
     expect(U.usageScores("p", "db").get("orders")).toBeGreaterThan(0);
     await expect(U.flushUsage()).resolves.toBeUndefined();
   });
+
+  it("L2: forgetUsage drops a profile's rankings from memory but still writes its batched uses", async () => {
+    vi.useFakeTimers();
+    rpc.mockResolvedValue([]);
+    U.recordUsage("orders", "p", "db");
+    U.usageScores("q", "db");
+    expect(U.usageDbCount()).toBe(2);
+    U.forgetUsage("p");
+    expect(U.usageDbCount()).toBe(1);
+    await U.flushUsage();
+    expect(rpc).toHaveBeenCalledWith("lang.usage.record", { profileId: "p", database: "db", items: ["orders"] });
+  });
 });

@@ -34,14 +34,28 @@ public static class TSqlParsing
     /// </summary>
     public const int MaxTexts = MaxDocuments;
 
+    /// <summary>
+    /// Parses by text alone that no document holds (a run, lang.classify, lang.format of text the editor did not parse):
+    /// the newest few only, so a run that parses the same text again right after (classification, then the plan) still
+    /// hits. Memory audit 2026-11-27 N-S2: before, each one took a <see cref="ByHash"/> slot that no lang.forget could reach,
+    /// up to 16 full trees of scripts already run.
+    /// </summary>
+    public const int MaxLooseTexts = 2;
+
     static readonly LruCache<string, CacheEntry> ByDoc = new(MaxDocuments);
+    // The parses documents hold, by text (the run right after the editor parsed the same text reuses the tree).
     static readonly LruCache<int, CacheEntry> ByHash = new(MaxTexts);
+    static readonly LruCache<int, CacheEntry> Loose = new(MaxLooseTexts);
 
     /// <summary>Documents holding a parse (tests).</summary>
     internal static int CachedDocuments => ByDoc.Count;
     internal static int CachedTexts => ByHash.Count;
+    internal static int CachedLooseTexts => Loose.Count;
     internal static bool IsCached(string docId) => ByDoc.Contains(docId);
-    internal static bool IsCachedText(string text) => ByHash.TryGet(text.GetHashCode(), out var e) && e.Text == text;
+    internal static bool IsCachedText(string text) => Peek(ByHash, text) != null || Peek(Loose, text) != null;
+
+    static CacheEntry? Peek(LruCache<int, CacheEntry> cache, string text) =>
+        cache.TryGet(text.GetHashCode(), out var e) && e.Text == text ? e : null;
 
     public static TSqlParser NewParser() => new TSql160Parser(initialQuotedIdentifiers: true);
 
@@ -269,18 +283,68 @@ public static class TSqlParsing
     /// <summary>Parses, reusing the last parse of the same docId when the text is unchanged.</summary>
     public static ParsedScript Parse(string text, string? docId = null)
     {
-        if (docId != null && ByDoc.TryGet(docId, out var hit) && hit.Text == text) return hit.Parsed;
+        CacheEntry? previous = null;
+        if (docId != null && ByDoc.TryGet(docId, out previous) && previous.Text == text) return previous.Parsed;
         var h = text.GetHashCode();
-        if (ByHash.TryGet(h, out var byHash) && byHash.Text == text)
+        if (Peek(ByHash, text) is { } held)
         {
-            if (docId != null) ByDoc.Set(docId, byHash);
-            return byHash.Parsed;
+            if (docId != null) Hold(docId, held, previous);
+            return held.Parsed;
+        }
+        if (Peek(Loose, text) is { } loose)
+        {
+            // A document now holds what a run parsed: it moves to the documents' cache, where lang.forget reaches it.
+            if (docId != null)
+            {
+                Loose.Remove(h);
+                ByHash.Set(h, loose);
+                Hold(docId, loose, previous);
+            }
+            return loose.Parsed;
         }
         var parsed = ParseUncached(text);
         var entry = new CacheEntry(text, parsed);
-        if (docId != null) ByDoc.Set(docId, entry);
-        ByHash.Set(h, entry);
+        if (docId == null) Loose.Set(h, entry);
+        else
+        {
+            ByHash.Set(h, entry);
+            Hold(docId, entry, previous);
+        }
         return parsed;
+    }
+
+    /// <summary>
+    /// A parse no document holds: kept with the docId-less parses (the <see cref="MaxLooseTexts"/> newest), so a run or
+    /// classification of the same text right after still reuses the tree (§14 execute → first batch) while at most that
+    /// many such trees stay. Reuses the document's own parse of this text or one by the text; the document's parse of an
+    /// older version goes (it is out of date and would stay until the LRU reached it).
+    /// </summary>
+    public static ParsedScript ParseTransient(string text, string? docId)
+    {
+        if (docId != null && ByDoc.TryGet(docId, out var own) && own.Text == text) return own.Parsed;
+        if ((Peek(ByHash, text) ?? Peek(Loose, text)) is { } held) return held.Parsed;
+        if (docId != null) Forget(docId);
+        var parsed = ParseUncached(text);
+        Loose.Set(text.GetHashCode(), new CacheEntry(text, parsed));
+        return parsed;
+    }
+
+    /// <summary>
+    /// The document's parse is now <paramref name="entry"/>. Its previous one (an edit) leaves the text cache too unless
+    /// another document still holds it (two tabs with the same text): memory audit 2026-11-27 C2, editing one tab 16 times
+    /// filled every text slot with trees of versions no tab showed any more, and lang.forget dropped only the last one.
+    /// </summary>
+    static void Hold(string docId, CacheEntry entry, CacheEntry? previous)
+    {
+        ByDoc.Set(docId, entry);
+        if (previous != null && !ReferenceEquals(previous, entry)) Release(previous);
+    }
+
+    /// <summary>Drops <paramref name="entry"/> from the text cache when no document holds it any more.</summary>
+    static void Release(CacheEntry entry)
+    {
+        if (ByDoc.Any((_, e) => ReferenceEquals(e, entry))) return;
+        ByHash.RemoveWhere((_, e) => ReferenceEquals(e, entry));
     }
 
     /// <summary>
@@ -323,8 +387,8 @@ public static class TSqlParsing
     {
         if (!ByDoc.TryGet(docId, out var entry)) return;
         ByDoc.Remove(docId);
-        // The same parse is also reachable by its text: drop it there too (a document with the same text keeps its own entry).
-        ByHash.RemoveWhere((_, e) => ReferenceEquals(e, entry));
+        // The same parse is also reachable by its text: drop it there too, unless another document holds the same parse.
+        Release(entry);
     }
 
     /// <summary>

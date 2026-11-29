@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections;
 using System.Data.Common;
 using System.Globalization;
@@ -176,12 +177,31 @@ public sealed class ResultSetEncoder
     public static byte[] ToIpc(Schema schema, RecordBatch? batch)
     {
         using var ms = new MemoryStream(batch == null ? 512 : 64 * 1024);
-        using (var w = new ArrowStreamWriter(ms, schema, leaveOpen: true))
-        {
-            if (batch == null) w.WriteStart(); else w.WriteRecordBatch(batch);
-            w.WriteEnd();
-        }
+        Write(ms, schema, batch);
         return ms.ToArray();
+    }
+
+    MemoryStream? _ipc;
+
+    /// <summary>
+    /// This result set's schema + at most one batch as a self-contained Arrow IPC stream (§5), written into one stream the
+    /// encoder reuses (memory audit 2026-11-27, C1): no per-batch stream regrowth and no final copy. The bytes stay valid
+    /// only until the next call, so the frame sink must be done with them when its write returns (DataPlaneServer is; a
+    /// sink that keeps them copies them).
+    /// </summary>
+    public ReadOnlyMemory<byte> ToIpc(RecordBatch? batch)
+    {
+        var ms = _ipc ??= new MemoryStream(batch == null ? 512 : 64 * 1024);
+        ms.SetLength(0);
+        Write(ms, Schema, batch);
+        return ms.TryGetBuffer(out var bytes) ? bytes.AsMemory() : ms.ToArray();
+    }
+
+    static void Write(MemoryStream ms, Schema schema, RecordBatch? batch)
+    {
+        using var w = new ArrowStreamWriter(ms, schema, leaveOpen: true);
+        if (batch == null) w.WriteStart(); else w.WriteRecordBatch(batch);
+        w.WriteEnd();
     }
 }
 
@@ -191,6 +211,15 @@ public sealed class TruncatedCellStore
     public const long BudgetBytes = 64L * 1024 * 1024;
     readonly Dictionary<(int, long, int), object> _cells = new();
     long _bytes;
+
+    /// <summary>
+    /// Bytes still free. An encoder reading a large value stops buffering it once it cannot fit (N-S8): such a value is
+    /// never stored, exactly as when <see cref="TryAdd"/> refuses it, so buffering it only cost memory.
+    /// </summary>
+    public long Remaining
+    {
+        get { lock (_cells) return BudgetBytes - _bytes; }
+    }
 
     public bool TryAdd(int resultIndex, long row, int col, object value, long bytes)
     {
@@ -499,9 +528,9 @@ sealed class TimeEncoder(int ordinal) : ColumnEncoder(ordinal)
 sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int resultIndex, Func<DbDataReader, string>? read,
     CancellationToken ct = default, Func<DbDataReader, int, TextReader>? open = null) : ColumnEncoder(ordinal)
 {
+    const int ChunkChars = 64 * 1024;
     StringArray.Builder _b = new();
     BooleanArray.Builder _flag = new();
-    readonly char[] _buf = new char[64 * 1024];
     public override IArrowType ArrowType => StringType.Default;
     public override bool HasFlag => large;
 
@@ -531,28 +560,42 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
         }
         else
         {
-            using var tr = open != null ? open(r, Ordinal) : r.GetTextReader(Ordinal);
-            var sb = new StringBuilder();
-            int n;
-            while (sb.Length <= ResultSetEncoder.TextLimitChars && (n = tr.Read(_buf, 0, _buf.Length)) > 0)
+            // C1: the chunk buffer (128 KB, an LOH size) is pooled and taken only while a large value streams, never per column.
+            var buf = ArrayPool<char>.Shared.Rent(ChunkChars);
+            try
             {
-                sb.Append(_buf, 0, n);
-                ct.ThrowIfCancellationRequested();
-            }
-            truncated = sb.Length > ResultSetEncoder.TextLimitChars;
-            if (truncated)
-            {
-                // Keep reading for query.cell while the per-execution budget allows; otherwise drain.
-                while ((n = tr.Read(_buf, 0, _buf.Length)) > 0)
+                using var tr = open != null ? open(r, Ordinal) : r.GetTextReader(Ordinal);
+                var sb = new StringBuilder();
+                int n;
+                while (sb.Length <= ResultSetEncoder.TextLimitChars && (n = tr.Read(buf, 0, ChunkChars)) > 0)
                 {
+                    sb.Append(buf, 0, n);
                     ct.ThrowIfCancellationRequested();
-                    if (sb.Length < TruncatedCellStore.BudgetBytes / 2) sb.Append(_buf, 0, n);
                 }
-                var full = sb.ToString();
-                cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
-                value = full[..ResultSetEncoder.TextLimitChars];
+                truncated = sb.Length > ResultSetEncoder.TextLimitChars;
+                if (truncated)
+                {
+                    // Keep reading for query.cell while the per-execution budget has room for the whole value. Past that it
+                    // could never be stored (N-S8), so the rest is drained without buffering it.
+                    var room = cells.Remaining / 2;
+                    var keep = sb.Length <= room;
+                    while ((n = tr.Read(buf, 0, ChunkChars)) > 0)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (keep && sb.Length + n > room) keep = false;
+                        if (keep) sb.Append(buf, 0, n);
+                    }
+                    if (keep)
+                    {
+                        var full = sb.ToString();
+                        cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
+                        value = full[..ResultSetEncoder.TextLimitChars];
+                    }
+                    else value = sb.ToString(0, ResultSetEncoder.TextLimitChars);
+                }
+                else value = sb.ToString();
             }
-            else value = sb.ToString();
+            finally { ArrayPool<char>.Shared.Return(buf, clearArray: true); }
         }
         _b.Append(value);
         _flag.Append(truncated);
@@ -571,31 +614,47 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
 sealed class BinaryEncoder(int ordinal, TruncatedCellStore cells, int resultIndex, CancellationToken ct = default,
     Func<DbDataReader, int, Stream>? open = null) : ColumnEncoder(ordinal)
 {
+    const int ChunkBytes = 81920;
+    const int ReuseCapacity = 1024 * 1024;
     BinaryArray.Builder _b = new();
     BooleanArray.Builder _flag = new();
+    MemoryStream? _ms;
     public override IArrowType ArrowType => BinaryType.Default;
     public override bool HasFlag => true;
 
     public override void Append(DbDataReader r, long rowIndex)
     {
         if (r.IsDBNull(Ordinal)) { _b.AppendNull(); _flag.Append(false); return; }
-        using var s = open != null ? open(r, Ordinal) : r.GetStream(Ordinal);
-        using var ms = new MemoryStream();
-        var buf = new byte[81920];
-        int n;
-        while ((n = s.Read(buf, 0, buf.Length)) > 0)
+        var buf = ArrayPool<byte>.Shared.Rent(ChunkBytes);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            if (ms.Length < TruncatedCellStore.BudgetBytes / 2) ms.Write(buf, 0, n);
-            else if (ms.Length > ResultSetEncoder.BinaryLimitBytes) continue;
+            using var s = open != null ? open(r, Ordinal) : r.GetStream(Ordinal);
+            var ms = _ms ??= new MemoryStream();
+            ms.SetLength(0);
+            // The whole value is buffered for query.cell only while the per-execution budget has room for it. Past that it
+            // could never be stored (N-S8), so only the shown prefix is kept and the rest is drained.
+            var room = Math.Max(cells.Remaining, ResultSetEncoder.BinaryLimitBytes + 1);
+            var keep = true;
+            long total = 0;
+            int n;
+            while ((n = s.Read(buf, 0, ChunkBytes)) > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                total += n;
+                if (keep && ms.Length + n > room) keep = false;
+                if (keep) ms.Write(buf, 0, n);
+                else if (ms.Length <= ResultSetEncoder.BinaryLimitBytes)
+                    ms.Write(buf, 0, (int)Math.Min(n, ResultSetEncoder.BinaryLimitBytes + 1 - ms.Length));
+            }
+            var truncated = total > ResultSetEncoder.BinaryLimitBytes;
+            if (truncated && keep) cells.TryAdd(resultIndex, rowIndex, Ordinal, ms.ToArray(), total);
+            var value = ms.GetBuffer().AsSpan(0, (int)Math.Min(ms.Length, ResultSetEncoder.BinaryLimitBytes));
+            _b.Append(value);
+            _flag.Append(truncated);
+            Bytes += value.Length + 5;
+            if (ms.Capacity > ReuseCapacity) _ms = null; // a large value's buffer is not kept for the rest of the result set
         }
-        var all = ms.ToArray();
-        var truncated = all.Length > ResultSetEncoder.BinaryLimitBytes;
-        if (truncated) cells.TryAdd(resultIndex, rowIndex, Ordinal, all, all.Length);
-        var value = truncated ? all.AsSpan(0, ResultSetEncoder.BinaryLimitBytes) : all;
-        _b.Append(value);
-        _flag.Append(truncated);
-        Bytes += value.Length + 5;
+        finally { ArrayPool<byte>.Shared.Return(buf, clearArray: true); }
     }
 
     public override void BuildInto(List<IArrowArray> arrays)

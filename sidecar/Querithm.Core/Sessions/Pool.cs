@@ -219,8 +219,26 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         return conn.Move(ConnLifecycle.Probing, ConnLifecycle.Leased) ? conn : null;
     }
 
-    /// <summary>Set when the profile changed or was deleted: returned connections are closed, not reused.</summary>
-    public bool Retired { get; private set; }
+    volatile bool _retired;
+
+    /// <summary>Set when the profile changed or was deleted, or the empty pool was pruned: returned connections are closed, not reused.</summary>
+    public bool Retired { get => _retired; private set => _retired = value; }
+
+    /// <summary>
+    /// L5: retires the pool when it holds nothing — no connection (idle, leased or opening) and no waiter — so the sweep
+    /// can drop it from the manager's list. A borrower that took the pool just before still gets a connection; that
+    /// connection is closed when returned (it counts in the slots, so the pool cannot be retired while it is out, and
+    /// <see cref="Return"/> sees the flag) instead of idling in a pool nobody sweeps.
+    /// </summary>
+    internal bool TryRetireIfEmpty()
+    {
+        lock (_gate)
+        {
+            if (_retired || _total != 0 || _waiters.Count != 0) return false;
+            _retired = true;
+            return true;
+        }
+    }
 
     /// <summary>Leased → Idle (or straight to the next waiter). Anything else — a second return, a discarded connection — is ignored.</summary>
     public void Return(PhysicalConnection conn)

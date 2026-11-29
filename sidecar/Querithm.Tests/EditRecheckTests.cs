@@ -379,6 +379,30 @@ public class EditRecheckTests
     }
 
     [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_finished_run_lets_go_of_its_text_and_rechecks_but_keeps_what_edits_and_cells_read(string engine)
+    {
+        // Memory audit 2026-11-27 H8: a finished execution stays open until its tab closes (12 h at most), and kept the
+        // whole script, its parameters and the edit rechecks (each with the batch text and the reader's column schema).
+        await using var rig = new Rig(engine, rows: [[1, 10], [2, 20]]);
+        var sql = "SELECT id, v FROM app.t -- " + new string('x', 10_000);
+        var id = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = sql }).ExecutionId!;
+        Assert.Null((await rig.Notifier.WaitDone(id)).Error);
+        Assert.True((await rig.FinalAsync(id)).Editable); // the recheck still ran on what it was handed
+        var exec = rig.Executions.Find(id)!;
+        Assert.True(SpinWait.SpinUntil(() => exec.Sql.Length == 0, TestTime.Of(TimeSpan.FromSeconds(5))));
+        Assert.Null(exec.Rechecks);
+        // Parameters go too (the fake engine takes none, so on a run of its own).
+        var withParams = new Execution(Ulid.New(), null, sql, new ExecuteOptions { Parameters = [new QueryParameter { Name = "p", Value = "v" }], MaxRows = 7 });
+        withParams.ReleaseRunState();
+        Assert.Equal((null, 7, ""), (withParams.Options.Parameters, withParams.Options.MaxRows, withParams.Sql));
+        // What later calls read is still there: the recorded result for grid edits, the cell store for query.cell.
+        Assert.True(rig.Recorded(id).Editable);
+        Assert.Equal([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "v")], rig.Executions.Recorded(rig.SessionId, id, 0)!.Origins);
+        Assert.True(rig.Executions.Cell(new CellParams { ExecutionId = id, ResultIndex = 0, Row = 0, Col = 0 }).Unavailable);
+        Assert.Contains(rig.Notifier.Of<QueryDoneEvent>(), e => e.ExecutionId == id);
+    }
+
+    [Theory, MemberData(nameof(AllEngines))]
     public async Task A_check_that_throws_says_so_instead_of_leaving_no_verdict(string engine)
     {
         await using var rig = new Rig(engine, rows: [[1, 10]]);

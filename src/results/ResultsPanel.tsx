@@ -30,6 +30,7 @@ import { useSettings } from "../store/settings";
 import { chosenLayout, LAYOUT_LABEL, MAX_SIDE, pinUnavailable, samePin, setResultLayout, shownLayout, sideColumns, togglePin, type ResultLayout } from "./resultLayout";
 import { SideSets, StackedSets, paneTitle, type PaneModel, type StackItem } from "./ResultLayouts";
 import { plural } from "../app/plural";
+import { useTabVisible } from "../app/tabVisibility";
 
 // The cell viewer side panel (Phase C2) loads the first time a cell is opened in it.
 const CellViewerPanel = lazy(() => import("./viewers/CellViewerPanel").then((m) => ({ default: m.CellViewerPanel })));
@@ -75,15 +76,17 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const executionId = tab.activeExecutionId;
   const view = useExecutions((s) => (executionId ? s.views[executionId] : undefined));
   const data = executionId ? executionData.get(executionId) : undefined;
+  // N-W1: while the tab is hidden its grids and charts are not mounted and the chrome does not follow the stream.
+  const shown = useTabVisible();
   // The chrome follows a streaming result at most 4 times a second; the grid follows every batch itself.
-  useThrottledVersion(data);
+  useThrottledVersion(shown ? data : undefined);
   const prevId = previousRun(tab, executionId);
   const prevView = useExecutions((s) => (prevId ? s.views[prevId] : undefined));
   const items = ledgerItems(view, data, prevId ? { view: prevView, data: executionData.get(prevId) } : undefined);
   const item = selectedItem(items, tab);
   const rs = item?.kind === "set" ? data?.byIndex(item.resultIndex) : undefined;
   // Sorting and filtering notify the shown set itself (not the execution): follow it too, at the same pace.
-  useThrottledVersion(rs);
+  useThrottledVersion(shown ? rs : undefined);
   const latest = isLatestRun(tab);
   const width = usePanelWidth();
 
@@ -439,7 +442,10 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       {staging && <EnvRule profileId={tab.profileId} />}
       <RunNotice tab={tab} view={view} data={data} />
       <div key={executionId ?? "empty"} className="flex-1 min-h-0 flex">
-        {layout === "stacked" ? (
+        {!shown ? (
+          // Scroll, selection and column widths live with the result set (ResultGrid's gridViews) and come back on show.
+          <div className="flex-1" data-q-results-parked />
+        ) : layout === "stacked" ? (
           <StackedSets
             items={stackItems()}
             chartKeys={new Set(sets.filter((x) => (x === rs ? chartOn : tab.charts?.[x.index]?.view === "chart")).map((x) => `${executionId}:${x.index}`))}
@@ -485,7 +491,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
           )}
         </div>
         )}
-        {rs && !chartOn && !comparing && viewer?.key === key && viewer.order === rs.viewVersion && viewer.col < rs.columns.length && (
+        {shown && rs && !chartOn && !comparing && viewer?.key === key && viewer.order === rs.viewVersion && viewer.col < rs.columns.length && (
           <Suspense fallback={null}>
             <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={engine} onClose={() => setViewer(null)} />
           </Suspense>

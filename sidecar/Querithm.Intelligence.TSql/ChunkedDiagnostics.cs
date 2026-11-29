@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using Querithm.Contract;
 
@@ -17,14 +19,33 @@ public static class ChunkedDiagnostics
     public const int MinLength = 100_000;
     const int MinChunk = 24_000;
 
-    static readonly ConcurrentDictionary<string, ParseError[]> Cache = new(StringComparer.Ordinal);
+    /// <summary>Cached chunks past which the cache starts over (it held every chunk of every version ever diagnosed).</summary>
+    internal const int MaxCachedChunks = 512;
+
+    /// <summary>
+    /// A chunk's identity: SHA-256 of its characters plus the BEGIN depths it is wrapped in. Memory audit 2026-11-27 C2:
+    /// the cache was keyed by the wrapped chunk text, so it kept a copy of every chunk diagnosed (up to 512 strings of
+    /// 24–96K characters on the large object heap) and every request built all those strings again before looking up.
+    /// </summary>
+    internal readonly record struct ChunkKey(ulong A, ulong B, ulong C, ulong D, int Length, int StartDepth, int EndDepth);
+
+    static readonly ConcurrentDictionary<ChunkKey, ParseError[]> Cache = new();
+
+    /// <summary>The chunks each document's last diagnostics used, so lang.forget (and an edit) can let go of them.</summary>
+    static readonly ConcurrentDictionary<string, ChunkKey[]> ByDoc = new(StringComparer.Ordinal);
+    static readonly object DocGate = new();
 
     public readonly record struct Chunk(int Start, int End, int StartDepth, int EndDepth);
 
-    public static Diagnostic[]? TryDiagnose(string text) => TryDiagnose(text, out _);
+    public static Diagnostic[]? TryDiagnose(string text) => TryDiagnose(text, null, out _);
 
+    public static Diagnostic[]? TryDiagnose(string text, string? docId) => TryDiagnose(text, docId, out _);
+
+    internal static Diagnostic[]? TryDiagnose(string text, out int parsed) => TryDiagnose(text, null, out parsed);
+
+    /// <param name="docId">The document the chunks belong to: they stay cached while it holds them (null: until the bound).</param>
     /// <param name="parsed">How many chunks missed the cache and were parsed by this call.</param>
-    internal static Diagnostic[]? TryDiagnose(string text, out int parsed)
+    internal static Diagnostic[]? TryDiagnose(string text, string? docId, out int parsed)
     {
         parsed = 0;
         if (text.Length < MinLength) return null;
@@ -33,23 +54,31 @@ public static class ChunkedDiagnostics
         var lineOf = TSqlParsing.LineIndex(text);
         var lineStarts = LineStarts(text);
         var results = new ParseError[chunks.Count][];
-        var parseTexts = chunks.Select(c => Wrap(text, c)).ToArray();
+        var keys = new ChunkKey[chunks.Count];
         var misses = 0;
         Parallel.For(0, chunks.Count, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, i =>
         {
-            results[i] = Cache.GetOrAdd(parseTexts[i], t =>
+            var key = keys[i] = KeyOf(text, chunks[i]);
+            if (Cache.TryGetValue(key, out var hit)) { results[i] = hit; return; }
+            Interlocked.Increment(ref misses);
+            // Built only for a chunk the cache does not hold. Lex and parse on one deep-stack thread.
+            var wrapped = Wrap(text, chunks[i]);
+            results[i] = Cache.GetOrAdd(key, DeepStack.Run(() =>
             {
-                Interlocked.Increment(ref misses);
-                // Lex and parse on one deep-stack thread (a chunk with many comments lexed on a second one before).
-                return DeepStack.Run(() =>
-                {
-                    TSqlParsing.ParseText(TSqlParsing.NewParser(), t, out var errors);
-                    return errors.ToArray();
-                });
-            });
+                TSqlParsing.ParseText(TSqlParsing.NewParser(), wrapped, out var errors);
+                return errors.ToArray();
+            }));
         });
         parsed = misses;
-        if (Cache.Count > 512) Cache.Clear();
+        if (Cache.Count > MaxCachedChunks)
+        {
+            lock (DocGate)
+            {
+                Cache.Clear();
+                ByDoc.Clear();
+            }
+        }
+        else if (docId != null) Hold(docId, keys);
         var list = new List<Diagnostic>();
         for (var i = 0; i < chunks.Count; i++)
         {
@@ -65,6 +94,50 @@ public static class ChunkedDiagnostics
         }
         return list.ToArray();
     }
+
+    internal static ChunkKey KeyOf(string text, Chunk c)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan(c.Start, c.End - c.Start)), hash);
+        var words = MemoryMarshal.Cast<byte, ulong>(hash);
+        return new ChunkKey(words[0], words[1], words[2], words[3], c.End - c.Start, c.StartDepth, c.EndDepth);
+    }
+
+    /// <summary>The document now uses <paramref name="keys"/>: chunks only its previous version used leave the cache.</summary>
+    static void Hold(string docId, ChunkKey[] keys)
+    {
+        lock (DocGate)
+        {
+            ByDoc.TryGetValue(docId, out var previous);
+            ByDoc[docId] = keys;
+            if (previous != null) Release(previous.Except(keys));
+        }
+    }
+
+    /// <summary>A closed tab or deleted notebook cell (lang.forget): the chunks no other document uses go now.</summary>
+    public static void Forget(string docId)
+    {
+        lock (DocGate)
+        {
+            if (ByDoc.TryRemove(docId, out var keys)) Release(keys);
+        }
+    }
+
+    // Under DocGate.
+    static void Release(IEnumerable<ChunkKey> keys)
+    {
+        HashSet<ChunkKey>? held = null;
+        foreach (var key in keys)
+        {
+            held ??= [.. ByDoc.Values.SelectMany(k => k)];
+            if (!held.Contains(key)) Cache.TryRemove(key, out _);
+        }
+    }
+
+    /// <summary>Whether the chunk's parse is cached (tests).</summary>
+    internal static bool IsCached(string text, Chunk c) => Cache.ContainsKey(KeyOf(text, c));
+
+    internal static bool Holds(string docId) => ByDoc.ContainsKey(docId);
 
     /// <summary>The chunk inside the BEGIN blocks it sits in; its text starts <c>6 * StartDepth</c> characters in.</summary>
     public static string Wrap(string text, Chunk c) =>

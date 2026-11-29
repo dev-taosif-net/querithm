@@ -407,7 +407,7 @@ public class DataCompareTests
     // ------------------------------------------------------------------ batch and kept-diff sizes (L21)
 
     /// <summary>A fake SQL Server with tables dbo.s and dbo.t (id int, v nvarchar) whose ordered reads return the rows given.</summary>
-    static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, string Sid)> FakeCompareAsync(IFrameSink frames, object?[][] source, object?[][] target,
+    internal static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, string Sid)> FakeCompareAsync(IFrameSink frames, object?[][] source, object?[][] target,
         Action<Fakes.FakeDbProvider>? setup = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit() };
@@ -434,7 +434,7 @@ public class DataCompareTests
         return (services, notifier, sid);
     }
 
-    static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid)
+    internal static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid)
     {
         var start = await services.DataCompare.StartAsync(new DataCompareParams
         {
@@ -453,7 +453,7 @@ public class DataCompareTests
         return (start, done);
     }
 
-    static object?[][] Rows(int count, int chars) => Enumerable.Range(1, count).Select(i => new object?[] { i.ToString(), new string('x', chars) + i }).ToArray();
+    internal static object?[][] Rows(int count, int chars) => Enumerable.Range(1, count).Select(i => new object?[] { i.ToString(), new string('x', chars) + i }).ToArray();
 
     [Fact]
     public async Task Diff_batches_flush_at_4_MB_as_query_batches_do_not_only_at_1000_rows()

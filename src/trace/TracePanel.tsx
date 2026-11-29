@@ -16,6 +16,17 @@ const TRACE_ELSEWHERE = `Trace (Extended Events) is available for ${engineNames(
 
 const decorations = new Map<string, monaco.editor.IEditorDecorationsCollection>();
 
+/** L2: a closed tab's trace-line highlight is cleared and forgotten. */
+export function forgetTraceDecorations(tabId: string) {
+  decorations.get(tabId)?.clear();
+  decorations.delete(tabId);
+}
+
+/** Test hook: tabs holding a trace-line highlight. */
+export function traceDecorationTabs(): string[] {
+  return [...decorations.keys()];
+}
+
 /** Highlights the selected event's line in the procedure's definition tab, or in this tab for ad-hoc batches. */
 function highlight(tabs: Record<string, TabState>, current: TabState, procName: string | null | undefined, line: number | null | undefined) {
   if (!line) return;

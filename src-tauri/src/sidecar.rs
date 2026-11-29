@@ -135,7 +135,23 @@ pub struct Process {
     pub pid: u32,
     pub endpoint: String,
     #[cfg(windows)]
-    _job: isize,
+    _job: Job,
+}
+
+/// The engine's job object (§4 step 4), closed with its `Process` (M9: one kernel handle per restart was never closed).
+/// The engine is gone by then (killed or stopped); closing the last handle kills anything still in the job.
+#[cfg(windows)]
+struct Job(isize);
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+            }
+        }
+    }
 }
 
 impl Process {
@@ -154,7 +170,7 @@ impl Process {
             pid,
             endpoint,
             #[cfg(windows)]
-            _job: 0,
+            _job: Job(0),
         })
     }
 
@@ -168,28 +184,43 @@ impl Process {
         self.child.lock().unwrap().as_mut().map_or(false, |c| c.try_wait().ok().flatten().is_some())
     }
 
+    /// Kills the engine and reaps it (M9: no `<defunct>` entry is left on Unix). The wait runs on a thread of its own: a
+    /// process stuck in the kernel can take a while to go even after SIGKILL, and the caller is the async monitor.
     fn kill(&self) {
-        if let Some(c) = self.child.lock().unwrap().as_mut() {
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut c) = child {
             let _ = c.kill();
+            if !matches!(c.try_wait(), Ok(Some(_))) {
+                let _ = std::thread::Builder::new().name("sidecar-reap".into()).spawn(move || {
+                    let _ = c.wait();
+                });
+            }
         }
     }
 
     /// One line from the engine's stdout: a reply resolves its call; a notification is returned for the webview.
     fn on_line(&self, line: &str) -> Option<Value> {
-        let msg = serde_json::from_str::<Value>(line).ok()?;
+        let mut msg = serde_json::from_str::<Value>(line).ok()?;
         if let Some(id) = msg.get("id").and_then(Value::as_u64) {
             // R1-1: a reply means the engine is up and reading its requests.
             self.writer.arm();
             if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
-                let reply = match msg.get("error") {
-                    Some(err) => Err(err.clone()),
-                    None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                // H14: the line's own tree is moved into the reply, never copied (a result can be megabytes).
+                let reply = match msg.get_mut("error").map(Value::take) {
+                    Some(err) => Err(err),
+                    None => Ok(msg.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
                 };
                 let _ = tx.send(reply);
             }
             return None;
         }
-        msg.get("method").is_some().then(|| json!({ "method": msg["method"], "params": msg.get("params").cloned().unwrap_or(Value::Null) }))
+        // N-R1: the same for a notification's params (`json!` would serialize a copy of them).
+        let method = msg.get_mut("method")?.take();
+        let params = msg.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+        let mut notification = serde_json::Map::new();
+        notification.insert("method".to_string(), method);
+        notification.insert("params".to_string(), params);
+        Some(Value::Object(notification))
     }
 
     /// One JSON-RPC request; the reply comes back on the stdout reader thread. Queuing the line is the only work done
@@ -200,7 +231,10 @@ impl Process {
         if !params.is_null() {
             msg["params"] = params;
         }
-        let mut line = serde_json::to_vec(&msg).map_err(|e| json!({ "code": -32700, "message": e.to_string() }))?;
+        let line = serde_json::to_vec(&msg);
+        // M14: the request's tree (a whole script for lang.* / query.execute) is not held while the reply is awaited.
+        drop(msg);
+        let mut line = line.map_err(|e| json!({ "code": -32700, "message": e.to_string() }))?;
         line.push(b'\n');
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -574,7 +608,7 @@ fn spawn(app: &AppHandle) -> Result<Arc<Process>, String> {
 
     let process = Process::new(Some(child), Box::new(stdin), pid, endpoint.clone()).map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    let process = Process { _job: job, ..process };
+    let process = Process { _job: Job(job), ..process };
     let process = Arc::new(process);
 
     // Control plane reader: replies resolve pending calls; notifications become Tauri events.
@@ -598,8 +632,12 @@ fn spawn(app: &AppHandle) -> Result<Arc<Process>, String> {
         .name("sidecar-stderr".into())
         .spawn(move || {
             // M21: kept in the shell log (scrubbed); a release build on Windows has no console to print it to.
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                crate::shell_log::write("sidecar", &line);
+            // N-R3: a line is read up to shell_log::MAX_INPUT bytes (the rest is dropped), so output with no line break
+            // cannot grow one buffer without bound; a cut line is scrubbed as one.
+            let mut stderr = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while let Ok(Some(cut)) = crate::shell_log::read_line_capped(&mut stderr, crate::shell_log::MAX_INPUT, &mut line) {
+                crate::shell_log::write_part("sidecar", &String::from_utf8_lossy(&line), cut);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -1137,6 +1175,53 @@ mod tests {
         let n = p.on_line(r#"{"jsonrpc":"2.0","method":"query.messages","params":{"executionId":"e1"}}"#).unwrap();
         assert_eq!((n["method"].as_str(), n["params"]["executionId"].as_str()), (Some("query.messages"), Some("e1")));
         assert!(p.on_line("not json").is_none());
+    }
+
+    #[test]
+    fn a_reply_and_a_notification_keep_their_shape_when_moved_out_of_the_line() {
+        // H14 / N-R1: result, error and params are moved out of the parsed line instead of copied; what comes out is the same.
+        let p = Process::new(None, Box::new(std::io::sink()), 1, String::new()).unwrap();
+        let mut replies = Vec::new();
+        for id in 1..=4u64 {
+            let (tx, rx) = oneshot::channel();
+            p.pending.lock().unwrap().insert(id, tx);
+            replies.push(rx);
+        }
+        assert!(p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"rows":[1,2,3]}}"#).is_none());
+        assert!(p.on_line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no"}}"#).is_none());
+        assert!(p.on_line(r#"{"jsonrpc":"2.0","id":3}"#).is_none());
+        // An error that is null is still an error, as before.
+        assert!(p.on_line(r#"{"jsonrpc":"2.0","id":4,"error":null,"result":1}"#).is_none());
+        let got: Vec<Reply> = replies.into_iter().map(|mut rx| rx.try_recv().unwrap()).collect();
+        assert_eq!(got[0], Ok(json!({ "rows": [1, 2, 3] })));
+        assert_eq!(got[1], Err(json!({ "code": -32000, "message": "no" })));
+        assert_eq!(got[2], Ok(Value::Null));
+        assert_eq!(got[3], Err(Value::Null));
+        assert!(p.pending.lock().unwrap().is_empty());
+        let n = p.on_line(r#"{"jsonrpc":"2.0","method":"query.plan","params":{"xml":"<a/>","n":[1]}}"#).unwrap();
+        assert_eq!(n, json!({ "method": "query.plan", "params": { "xml": "<a/>", "n": [1] } }));
+        assert_eq!(p.on_line(r#"{"jsonrpc":"2.0","method":"trace.end"}"#).unwrap(), json!({ "method": "trace.end", "params": null }));
+        assert!(p.on_line(r#"{"jsonrpc":"2.0","params":{}}"#).is_none(), "neither a reply nor a notification");
+        assert!(p.on_line("[1,2]").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_engine_is_reaped_and_leaves_no_zombie() {
+        // M9: a killed child that is never waited for stays a <defunct> entry for the shell's life.
+        let child = Command::new("sleep").arg("30").stdin(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let p = Process::new(Some(child), Box::new(std::io::sink()), pid, String::new()).unwrap();
+        p.kill();
+        assert!(p.child.lock().unwrap().is_none());
+        let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+        let started = Instant::now();
+        while proc_entry.exists() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!proc_entry.exists(), "the killed engine was not reaped");
+        // A second kill (the monitor, then a restart) does nothing.
+        p.kill();
     }
 
     #[test]

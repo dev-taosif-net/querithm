@@ -22,6 +22,8 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
     {
         internal SshClient Client { get; init; } = null!;
         internal ForwardedPortLocal Forward { get; init; } = null!;
+        /// <summary>M8: what the sign-in made that the client does not dispose (the key file); disposed with the tunnel.</summary>
+        internal IReadOnlyList<IDisposable> Owned { get; init; } = [];
         public required string Key { get; init; }
         public required string ProfileId { get; init; }
         readonly List<Ticket> _tickets = [];
@@ -57,8 +59,18 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
             Dead = true;
             try { Forward.Stop(); } catch { /* already stopped */ }
             try { Client.Dispose(); } catch { /* already gone */ }
+            DisposeAll(Owned);
         }
     }
+
+    static void DisposeAll(IEnumerable<IDisposable> items)
+    {
+        foreach (var d in items)
+            try { d.Dispose(); } catch { /* already gone */ }
+    }
+
+    /// <summary>Test seam: sees the SSH client and each key file an open makes, as it makes them.</summary>
+    internal static readonly AsyncLocal<Action<IDisposable>?> Created = new();
 
     sealed class Releaser(Action release) : IDisposable
     {
@@ -123,8 +135,36 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         var s = p.Ssh ?? throw QuerithmException.Invalid("The profile has no SSH settings.");
         var port = s.Port is > 0 ? s.Port.Value : 22;
         LogScrubber.RegisterSecret(sshSecret);
-        var info = Harden(new ConnectionInfo(s.Host, port, s.Username, Authentication(s, sshSecret)) { Timeout = TimeSpan.FromSeconds(Math.Max(1, p.TimeoutS ?? 15)) });
-        var client = new SshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(30) };
+        var owned = new List<IDisposable>();
+        SshClient client;
+        try
+        {
+            var info = Harden(new ConnectionInfo(s.Host, port, s.Username, Authentication(s, sshSecret, owned)) { Timeout = TimeSpan.FromSeconds(Math.Max(1, p.TimeoutS ?? 15)) });
+            client = new SshClient(info) { KeepAliveInterval = TimeSpan.FromSeconds(30) };
+        }
+        catch
+        {
+            DisposeAll(owned);
+            throw;
+        }
+        Created.Value?.Invoke(client);
+        try
+        {
+            return await ConnectAndForwardAsync(p, s, port, client, owned, targetHost, targetPort, key, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // M8: whatever ended the open (a cancel, an error no branch below names, the forward failing to start), the
+            // client and its key file go with it; a tunnel that opened owns them from then on.
+            try { client.Dispose(); } catch { /* already gone */ }
+            DisposeAll(owned);
+            throw;
+        }
+    }
+
+    async Task<Tunnel> ConnectAndForwardAsync(Profile p, SshSettings s, int port, SshClient client, List<IDisposable> owned, string targetHost, int targetPort, string key,
+        CancellationToken ct)
+    {
         SshHostKey? untrusted = null;
         client.HostKeyReceived += (_, e) =>
         {
@@ -164,7 +204,7 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         }
 
         var forward = new ForwardedPortLocal("127.0.0.1", 0, targetHost, (uint)targetPort);
-        var tunnel = new Tunnel { Client = client, Forward = forward, Key = key, ProfileId = p.Id };
+        var tunnel = new Tunnel { Client = client, Forward = forward, Key = key, ProfileId = p.Id, Owned = owned };
         // SSH.NET raises this before it opens the channel; throwing makes it close the accepted socket (nothing is forwarded).
         forward.RequestReceived += (_, e) => Admit(tunnel, e.OriginatorHost, e.OriginatorPort);
         forward.Exception += (_, e) => log.LogDebug("SSH forward {Key}: {Message}", key, LogScrubber.Scrub(e.Exception.Message));
@@ -207,7 +247,7 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         return info;
     }
 
-    static AuthenticationMethod[] Authentication(SshSettings s, string? secret)
+    static AuthenticationMethod[] Authentication(SshSettings s, string? secret, List<IDisposable> owned)
     {
         switch (s.Auth)
         {
@@ -219,10 +259,21 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
                 {
                     foreach (var prompt in e.Prompts) if (prompt.Request.Contains("password", StringComparison.OrdinalIgnoreCase)) prompt.Response = secret;
                 };
-                return [new PasswordAuthenticationMethod(s.Username, secret), interactive];
+                owned.Add(interactive);
+                var password = new PasswordAuthenticationMethod(s.Username, secret);
+                owned.Add(password);
+                return [password, interactive];
             }
             case SshAuthKind.PrivateKey:
-                return [new PrivateKeyAuthenticationMethod(s.Username, LoadKey(s.KeyPath, secret))];
+            {
+                // A client given its ConnectionInfo does not own it: the methods and the key file are disposed with the tunnel.
+                var file = LoadKey(s.KeyPath, secret);
+                owned.Add(file);
+                Created.Value?.Invoke(file);
+                var method = new PrivateKeyAuthenticationMethod(s.Username, file);
+                owned.Add(method);
+                return [method];
+            }
             default:
                 throw new QuerithmException("sshAgent", "Signing in through an SSH agent is not supported yet. Choose a key file or a password for the tunnel.");
         }

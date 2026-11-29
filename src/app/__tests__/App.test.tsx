@@ -33,6 +33,7 @@ vi.mock("../../editor/providers", () => ({ installProviders: () => h.calls.push(
 vi.mock("../../editor/editors", () => ({ refreshEditorOptions: () => h.refresh() }));
 vi.mock("../../store/snapshots", () => ({ installSnapshotListeners: () => h.calls.push("snapshots") }));
 vi.mock("../../store/diag", () => ({ installDiagListeners: () => h.calls.push("diag") }));
+vi.mock("../stateCleanup", () => ({ installStateCleanup: () => h.calls.push("cleanup") }));
 vi.mock("../../explorer/ExplorerHost", () => ({ ExplorerHost: () => <div>explorer</div> }));
 vi.mock("../TopBar", () => ({ TopBar: () => { h.topBarRenders++; return <div>topbar</div>; } }));
 vi.mock("../StatusBar", () => ({ StatusBar: () => <div>statusbar</div> }));
@@ -194,7 +195,7 @@ describe("App", () => {
     const App = await loadApp();
     render(<App />);
     await screen.findByText("workspace");
-    expect(h.calls).toEqual(["quit", "initMonaco", "providers", "exec", "snapshots", "diag", "engine", "notices", "keys", "paste", "navigation", "newQueryTab", "autosave"]);
+    expect(h.calls).toEqual(["quit", "initMonaco", "providers", "exec", "snapshots", "diag", "cleanup", "engine", "notices", "keys", "paste", "navigation", "newQueryTab", "autosave"]);
     expect(h.rpc).toHaveBeenCalledWith("system.ping");
     expect(useProfiles.getState().loaded).toBe(true);
     expect(useSettings.getState().loaded).toBe(true);
@@ -298,6 +299,12 @@ describe("App", () => {
     await screen.findByText("workspace");
     await waitFor(() => expect(err).toHaveBeenCalledWith("app bench failed", expect.any(Error)));
     err.mockRestore();
+  });
+
+  it("M5: the bench harness is not part of the app's startup code (loaded with import() only in bench mode)", () => {
+    const src = readFileSync(resolve(process.cwd(), "src/app/App.tsx"), "utf8");
+    expect(src).not.toMatch(/^import[^;]*from "\.\/bench";/m);
+    expect(src).toContain('await import("./bench")');
   });
 
   it("without app info (browser dev) no bench is installed", async () => {

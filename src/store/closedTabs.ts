@@ -21,18 +21,50 @@ export interface ClosedTabSnapshot {
   index?: number;
   /** A notebook (Phase C3): `sql` holds its .sqlbook document. */
   notebook?: boolean;
+  /** N-W3: the text was larger than the cap when closed: `sql` holds only its start. */
+  truncated?: boolean;
 }
 
-/** Closed tabs are kept up to this much SQL (characters), oldest dropped first: a size cap, not a count (D28). */
-export const MAX_CLOSED_CHARS = 8 * 1024 * 1024;
+/**
+ * Closed tabs are kept up to this much text in memory (bytes), oldest dropped first: a size cap, not a count (D28).
+ * N-W3: one entry never holds more than this either.
+ */
+export const MAX_CLOSED_BYTES = 8 * 1024 * 1024;
 
-/** The newest entries whose SQL fits the cap; an entry larger than the cap alone is still kept. */
+/** Bytes a string takes in memory: one per character when all fit in Latin-1, else two (UTF-16). */
+export function textBytes(s: string): number {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0xff) return s.length * 2;
+  return s.length;
+}
+
+/**
+ * N-W3: an entry larger than the cap keeps only its start (never split inside a surrogate pair) and says so; a notebook
+ * is not kept, as part of its document would not open.
+ */
+function fitted(s: ClosedTabSnapshot): ClosedTabSnapshot | undefined {
+  const bytes = textBytes(s.sql);
+  if (bytes <= MAX_CLOSED_BYTES) return s;
+  if (s.notebook) return undefined;
+  let n = bytes === s.sql.length ? MAX_CLOSED_BYTES : MAX_CLOSED_BYTES / 2;
+  const c = s.sql.charCodeAt(n - 1);
+  if (c >= 0xd800 && c <= 0xdbff) n--;
+  // Copy the UTF-16 units so a V8 sliced string cannot retain the original script.
+  const parts: string[] = [];
+  for (let start = 0; start < n; start += 8192) {
+    const units = new Uint16Array(Math.min(8192, n - start));
+    for (let i = 0; i < units.length; i++) units[i] = s.sql.charCodeAt(start + i);
+    parts.push(String.fromCharCode(...units));
+  }
+  return { ...s, sql: parts.join(""), truncated: true };
+}
+
+/** The newest entries whose text fits the cap. */
 function capped(list: ClosedTabSnapshot[]): ClosedTabSnapshot[] {
   let size = 0;
   const out: ClosedTabSnapshot[] = [];
   for (const s of list) {
-    size += s.sql.length;
-    if (out.length && size > MAX_CLOSED_CHARS) break;
+    size += textBytes(s.sql);
+    if (size > MAX_CLOSED_BYTES) break;
     out.push(s);
   }
   return out;
@@ -76,7 +108,8 @@ interface ClosedTabsStore {
 export const useClosedTabs = create<ClosedTabsStore>((set) => ({
   list: [],
   push(s) {
-    set((st) => ({ list: capped([s, ...st.list]) }));
+    const kept = fitted(s);
+    if (kept) set((st) => ({ list: capped([kept, ...st.list]) }));
   },
   remove(index) {
     set((st) => ({ list: st.list.filter((_, i) => i !== index) }));

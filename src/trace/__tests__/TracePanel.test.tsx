@@ -13,7 +13,7 @@ vi.mock("../../editor/editors", () => ({ editorForTab: (id: string) => m.editors
 vi.mock("../../editor/monaco", () => ({ monaco: { Range: class { constructor(public a: number, public b: number, public c: number, public d: number) {} } } }));
 vi.mock("../../results/ResultsPanel", () => ({ Empty: ({ text }: { text: string }) => <div data-testid="empty">{text}</div> }));
 
-const { TracePanel } = await import("../TracePanel");
+const { TracePanel, forgetTraceDecorations, traceDecorationTabs } = await import("../TracePanel");
 
 const ev = (seq: number, o: Partial<TraceEvent> = {}): TraceEvent => ({ seq, ts: seq, eventName: "sp_statement_completed", procName: "dbo.usp_a", line: seq * 10, durationUs: 100 * seq, rowCount: 5, statement: `stmt ${seq}`, ...o });
 const baseTab = { id: "t", profileId: "p", traceId: "tr1", spid: 55 };
@@ -92,6 +92,19 @@ describe("TracePanel", () => {
     expect(procEd.revealLineInCenter).toHaveBeenCalledWith(10);
     fireEvent.click(screen.getByText("stmt 1"));
     expect(procEd.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it("L2: forgetTraceDecorations clears a closed tab's highlight and forgets it", () => {
+    useDiag.setState({ traces: { tr1: { traceId: "tr1", sessionId: "s", stopped: false, events: [ev(1, { procName: null })] } } });
+    const own = editor();
+    m.editors.set("t", own);
+    setup();
+    fireEvent.click(screen.getByText("stmt 1"));
+    expect(traceDecorationTabs()).toContain("t");
+    forgetTraceDecorations("t");
+    expect(own.clear).toHaveBeenCalledTimes(1);
+    expect(traceDecorationTabs()).not.toContain("t");
+    m.editors.clear();
   });
 
   it("falls back to this tab for ad-hoc batches or unknown procedures, and ignores events without a line", () => {

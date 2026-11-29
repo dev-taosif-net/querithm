@@ -75,6 +75,17 @@ export class TextCache {
     }
   }
 
+  /** L2: known-missing ids are bounded like the texts (the oldest forgotten first: at worst it is asked for again). */
+  private markMissing(id: string) {
+    this.missingIds.delete(id);
+    this.missingIds.add(id);
+    while (this.missingIds.size > this.maxTexts) this.missingIds.delete(this.missingIds.values().next().value as string);
+  }
+
+  get missingSize() {
+    return this.missingIds.size;
+  }
+
   putAll(texts: Record<string, string> | null | undefined) {
     if (!texts) return;
     for (const [id, t] of Object.entries(texts)) this.put(id, t);
@@ -92,7 +103,7 @@ export class TextCache {
         this.fetches++;
         const r = await this.fetch(batch);
         this.putAll(r.texts);
-        for (const id of r.missing) this.missingIds.add(id);
+        for (const id of r.missing) this.markMissing(id);
       }
     } catch {
       // the monitor may have stopped; a later snapshot asks again

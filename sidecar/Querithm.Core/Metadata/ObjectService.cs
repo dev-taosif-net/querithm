@@ -306,7 +306,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
     public Task<Diagnostic[]> DiagnosticsAsync(DiagnosticsParams p)
     {
         CheckDocument(p.DocId, p.Text, null);
-        return Task.Run(() => For(p.Dialect).Diagnostics(p));
+        return Tracked(p.DocId, () => For(p.Dialect).Diagnostics(p));
     }
 
     public Task<FormatResult> FormatAsync(FormatParams p)
@@ -325,7 +325,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
     public Task<FoldingRange[]> FoldingAsync(FoldingParams p)
     {
         CheckDocument(p.DocId, p.Text, null);
-        return Task.Run(() => For(p.Dialect).Folding(p));
+        return Tracked(p.DocId, () => For(p.Dialect).Folding(p));
     }
 
     /// <summary>
@@ -349,9 +349,41 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
             cts.Dispose();
             // Forgotten while this ran: whatever it cached for the document after the forget goes now (Gemini review
             // 2026-11-26: a cancel is only a request, and the work could store the closed tab's text after it).
-            if (_forgotten.ContainsKey(docId) && !_completing.ContainsKey(docId) && !_signing.ContainsKey(docId) && _forgotten.TryRemove(docId, out _))
-                ForgetEngines(docId);
+            ForgetIfForgotten(docId);
         }
+    }
+
+    /// <summary>
+    /// Diagnostics and folding of a document, counted while they run so a lang.forget meanwhile is honoured (memory audit
+    /// 2026-11-27 N-S3: a diagnostics parse still running when the tab closed cached the closed tab's tree after the
+    /// forget). Not cancelled by a newer request: the dialect services take no token for them (CPU work only, bounded by
+    /// the document size limit), and the webview shows every answer it asked for.
+    /// </summary>
+    async Task<T> Tracked<T>(string docId, Func<T> work)
+    {
+        _plain.AddOrUpdate(docId, 1, (_, n) => n + 1);
+        try { return await Task.Run(work).ConfigureAwait(false); }
+        finally
+        {
+            while (true)
+            {
+                if (!_plain.TryGetValue(docId, out var n)) break;
+                if (n <= 1 ? _plain.TryRemove(new KeyValuePair<string, int>(docId, n)) : _plain.TryUpdate(docId, n - 1, n)) break;
+            }
+            ForgetIfForgotten(docId);
+        }
+    }
+
+    /// <summary>Diagnostics and folding requests running per document (see <see cref="Tracked{T}"/>).</summary>
+    readonly ConcurrentDictionary<string, int> _plain = new(StringComparer.Ordinal);
+
+    bool Running(string docId) => _completing.ContainsKey(docId) || _signing.ContainsKey(docId) || _plain.ContainsKey(docId);
+
+    /// <summary>The last request of a document forgotten while it ran forgets the document again once it is done.</summary>
+    void ForgetIfForgotten(string docId)
+    {
+        if (_forgotten.ContainsKey(docId) && !Running(docId) && _forgotten.TryRemove(docId, out _))
+            ForgetEngines(docId);
     }
 
     readonly ConcurrentDictionary<string, byte> _forgotten = new(StringComparer.Ordinal);
@@ -398,7 +430,10 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
                 _forgotten[docId] = 0; // the request's own end forgets the document again
                 try { cts.Cancel(); } catch (ObjectDisposedException) { /* it finished meanwhile */ }
             }
+        if (_plain.ContainsKey(docId)) _forgotten[docId] = 0; // diagnostics or folding: not cancellable, forgotten at its end
         ForgetEngines(docId);
+        // Every request ended meanwhile (before it saw the mark): nothing is left to forget the document later.
+        if (!Running(docId)) _forgotten.TryRemove(docId, out _);
     }
 
     /// <summary>A webview model key (a tab id, or a notebook id and cell id); far longer is not a document id.</summary>

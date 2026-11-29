@@ -29,14 +29,61 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
     /// <summary>Tests only: runs after a snapshot was loaded from SQLite and before it is cached.</summary>
     internal Action<string>? AfterLoad { get; set; }
 
+    /// <summary>
+    /// H9 (memory audit 2026-11-27): the most shared snapshots kept in memory. Every database a tab ever looked at stayed
+    /// here until its connection was forgotten; past the limit the least recently read one is dropped. That only costs a
+    /// reload from SQLite (store.db) the next time it is read: the cache is never the only copy, so freshness is unchanged.
+    /// </summary>
+    internal int MaxSnapshots { get; set; } = 16;
+
+    /// <summary>When each shared snapshot was last read (Stopwatch ticks), for <see cref="MaxSnapshots"/>.</summary>
+    readonly ConcurrentDictionary<string, long> _used = new();
+
+    /// <summary>Tests only: the number of shared snapshots held.</summary>
+    internal int SnapshotCount => _snapshots.Count;
+
     SchemaSnapshot Fill(ConcurrentDictionary<string, SchemaSnapshot> map, string key, Func<SchemaSnapshot> load)
     {
-        if (map.TryGetValue(key, out var hit)) return hit;
+        var shared = ReferenceEquals(map, _snapshots);
+        if (map.TryGetValue(key, out var hit))
+        {
+            if (shared)
+                lock (_fillGate)
+                    if (map.TryGetValue(key, out var current) && ReferenceEquals(hit, current))
+                        _used[key] = Stopwatch.GetTimestamp();
+            return hit;
+        }
         var epoch = Volatile.Read(ref _epoch);
         var loaded = load();
         AfterLoad?.Invoke(key);
         lock (_fillGate)
-            return _epoch == epoch ? map.GetOrAdd(key, loaded) : loaded;
+        {
+            if (_epoch != epoch) return loaded;
+            var cached = map.GetOrAdd(key, loaded);
+            if (shared)
+            {
+                _used[key] = Stopwatch.GetTimestamp();
+                if (_snapshots.Count > MaxSnapshots) EvictLocked(key);
+            }
+            return cached;
+        }
+    }
+
+    /// <summary>Under the fill gate: drops the least recently read shared snapshots (never <paramref name="keep"/>) down to the limit.</summary>
+    void EvictLocked(string keep)
+    {
+        var over = _snapshots.Count - MaxSnapshots;
+        if (over <= 0) return;
+        var oldest = _snapshots.Keys.Where(k => k != keep)
+            .Select(k => (Key: k, Used: _used.TryGetValue(k, out var t) ? t : long.MinValue))
+            .OrderBy(x => x.Used).Take(over).ToList();
+        foreach (var (k, _) in oldest)
+        {
+            if (_snapshots.TryRemove(k, out var removed))
+                foreach (var pair in _merged)
+                    if (ReferenceEquals(pair.Value.Shared, removed)) _merged.TryRemove(pair);
+            _used.TryRemove(k, out _);
+        }
     }
 
     void Drop(Action remove)
@@ -81,12 +128,21 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
         var merged = shared == null
             ? own with { Database = database, SessionId = sessionId }
             : shared with { Objects = [.. shared.Objects, .. own.Objects], Fks = [.. shared.Fks, .. own.Fks], SessionId = sessionId };
-        _merged[key] = (shared, own, merged);
+        lock (_fillGate)
+        {
+            if (_scopes.ContainsKey(sessionId) &&
+                _session.TryGetValue(key, out var currentOwn) && ReferenceEquals(currentOwn, own) &&
+                (shared == null || (_snapshots.TryGetValue(Key(profileId, database), out var currentShared) &&
+                    ReferenceEquals(currentShared, shared))))
+                _merged[key] = (shared, own, merged);
+        }
         return merged;
     }
 
     /// <summary>A session's merged view, kept while the shared snapshot and the session's own are the same instances.</summary>
     readonly ConcurrentDictionary<string, (SchemaSnapshot? Shared, SchemaSnapshot Own, SchemaSnapshot Merged)> _merged = new();
+    /// <summary>Tests only: merged session views held.</summary>
+    internal int MergedCount => _merged.Count;
 
     public SchemaSnapshot SessionView(string profileId, string database, string sessionId)
     {
@@ -121,13 +177,29 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
 
     public IReadOnlyList<string> Databases(string? profileId) => profileId == null ? [] : store.KnownDatabases(profileId);
 
-    public void Invalidate(string profileId, string database) => Drop(() => _snapshots.TryRemove(Key(profileId, database), out _));
+    /// <summary>
+    /// Drops the shared snapshot and every session view merged over it (H9: a merged view kept the old snapshot alive until
+    /// that session's next read, although it could never be served again).
+    /// </summary>
+    public void Invalidate(string profileId, string database) => Drop(() =>
+    {
+        var key = Key(profileId, database);
+        _snapshots.TryRemove(key, out _);
+        _used.TryRemove(key, out _);
+        var merged = Key(profileId, SessionDatabase(database, ""));
+        foreach (var k in _merged.Keys.Where(k => k.StartsWith(merged, StringComparison.Ordinal)).ToList()) _merged.TryRemove(k, out _);
+    });
 
-    public void InvalidateSession(string profileId, string database, string sessionId) => Drop(() => _session.TryRemove(Key(profileId, SessionDatabase(database, sessionId)), out _));
+    public void InvalidateSession(string profileId, string database, string sessionId) => Drop(() =>
+    {
+        var key = Key(profileId, SessionDatabase(database, sessionId));
+        _session.TryRemove(key, out _);
+        _merged.TryRemove(key, out _);
+    });
 
     public void InvalidateProfile(string profileId) => Drop(() =>
     {
-        foreach (var key in _snapshots.Keys.Where(k => k.StartsWith(profileId + "|", StringComparison.Ordinal)).ToList()) _snapshots.TryRemove(key, out _);
+        foreach (var key in _snapshots.Keys.Where(k => k.StartsWith(profileId + "|", StringComparison.Ordinal)).ToList()) { _snapshots.TryRemove(key, out _); _used.TryRemove(key, out _); }
         foreach (var key in _session.Keys.Where(k => k.StartsWith(profileId + "|", StringComparison.Ordinal)).ToList()) _session.TryRemove(key, out _);
         foreach (var key in _merged.Keys.Where(k => k.StartsWith(profileId + "|", StringComparison.Ordinal)).ToList()) _merged.TryRemove(key, out _);
     });
@@ -151,6 +223,8 @@ public sealed class MetadataService
     readonly INotifier _notifier;
     readonly ILogger _log;
     readonly ConcurrentDictionary<string, (string JobId, Task Task)> _running = new();
+    /// <summary>Tests only: refresh chains listed as running.</summary>
+    internal int RunningCount => _running.Count;
     readonly ConcurrentDictionary<string, byte> _refreshedThisLaunch = new();
     /// <summary>Per profile, bumped by <see cref="ForgetConnection"/>: a refresh begun under an older value writes nothing.</summary>
     readonly ConcurrentDictionary<string, long> _generation = new();
@@ -320,6 +394,8 @@ public sealed class MetadataService
                 _active.Remove(key);
                 _readStarted.Remove(key);
                 _lastFull.Remove(key);
+                // L5: the finished chain's entry goes (WaitAsync then answers at once, as it did with the completed task).
+                _running.TryRemove(key, out _);
                 return;
             }
         }

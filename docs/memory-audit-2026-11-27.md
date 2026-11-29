@@ -293,3 +293,191 @@ Measured with Chrome `--enable-precise-memory-info --js-flags=--expose-gc` + CDP
 - **Measured in this audit:** Live `/proc/<pid>/smaps_rollup` & `/proc/<pid>/smaps` of `/usr/bin/querithm` (v0.1.7, PIDs 102953/102970/103002/103003 at ~25 min and ~52 min uptime); isolated S1 single-file compression A/B test; isolated S1–S4 Sidecar runs on `/usr/bin/querithm-sidecar` (default vs `DOTNET_GCConserveMemory=9`); isolated S1–S4 uncompressed Release Sidecar `GCMemoryInfo` (`Gen0/1`, `Gen2`, `LOH`, `POH`, `Fragmented`, `Committed`) vs `Unmanaged Anon` runs (natural vs forced compacting GC); Headless Chrome + `dist/` + Release Sidecar S1–S5 cumulative peak and post-close tab/result/chart recovery runs; production `dist/assets/` bundle sizes.
 - **Not run in this audit (environment constraints / read-only scope):** Windows WebView2 Private Working Set measurements; Docker SQL Server / PostgreSQL / MySQL / Oracle live-container integration fixtures; production test suites (`pnpm test`) were not run because zero production files were modified.
 - **Untouched production tree:** All temporary measurement scripts and hooks lived exclusively under the scratch directory; zero tracked repository source files were edited.
+
+---
+
+## 8. Cross-Check Addendum — 2026-11-29 (`dev` HEAD `ee60875`)
+
+A second read-only pass re-verified every finding above against current code (4 commits after `17074b1`; none touched the memory paths, so cited lines still hold unless noted) and hunted for issues the first pass missed. **Nothing in this section was benchmarked**; new findings are **Read** unless marked. §1–§7 are left as written; where they disagree with this section, this section wins.
+
+### 8.1 Context corrections that change the severity picture
+
+1. **Windows footprint is different from the Linux one in §2.1.** The installed release was running on the owner's Windows 11 machine (read-only `Get-Process`, ~uptime since 09:40). **Private bytes:**
+   - Rust shell (`querithm.exe`, 20 threads): 10.2 MB.
+   - Sidecar: 23.1 MB.
+   - WebView2 renderer: 96.6 MB.
+   - WebView2 GPU: 83–90 MB.
+   - WebView2 browser: 33.1 MB.
+   - WebView2 network: 11.3 MB.
+   - WebView2 storage: 7.4 MB.
+   - WebView2 crashpad: 3.0 MB.
+
+   That is **≈ 268 MB private in total** (≈ 488 MB if working sets are summed). On Windows, WebView2 is ≈ 88 % of the private idle footprint and the Rust shell ≈ 4 %. The 700 MB+ reports therefore come from **WebView growth (results, charts, hidden tabs) plus sidecar GC retention**, not from the Rust shell.
+2. **Linux/macOS-only findings:**
+   - H4: glibc arenas and `mallopt`. Windows uses HeapAlloc/VirtualAlloc.
+   - M11: WebKitGTK cache model.
+   - H3, compression part only: `Querithm.Host.csproj:26` already turns off `EnableCompressionInSingleFile` for `win*` RIDs.
+   - M9, zombie part only.
+3. **Default row cap is `maxRows: 50_000`** (`src/store/settings.ts:165`). The §2.4 cases of 1M × 40 and 200k rows exceed it, so per-result estimates for default users are ≈ 5–20 MB, not 30–315 MB. Users who raise `maxRows` (max 10M) still hit the full numbers.
+4. **Glide uses `single-buffer` on Chromium**, so its two offscreen canvases stay at 0 size in WebView2. Canvas cost per grid is the visible canvas plus the header canvas only.
+
+### 8.2 Verdicts on §3 findings
+
+| ID | Verdict | Correction / note | Windows? |
+|---|---|---|---|
+| **C1** | **Confirmed, one detail wrong** | No `ConserveMemory` is set anywhere: not in the csproj, `Directory.Build.props` or a runtimeconfig template, and Rust passes no `DOTNET_GC*` env var. `RuntimeHostConfigurationOption` is valid and trimming-safe. Note that runtimeconfig takes a decimal value; env vars are hex. `ToIpc` doubling plus `ToArray()` is confirmed (≈ 3× each ~4 MB batch in LOH garbage), and so is the 128 KB `char[]` per `TextEncoder`, which is allocated **even for non-`large` columns**. **Wrong:** `new byte[81920]` is below the 85,000-byte LOH threshold, so it lands in Gen0. The real LOB driver is buffering each truncated cell up to 32 MB (text: 32M chars) and then copying it, even after `TruncatedCellStore` is full (see **N-S8**). **Fix caveat:** a `[ThreadStatic]` MemoryStream is unsafe across `await`; use one reusable stream per `ResultSetEncoder` (`SetLength(0)` + `TryGetBuffer`). `DataPlaneServer.WriteFrameAsync` (`:156-210`) finishes with the buffer before it returns. | Yes |
+| **C2** | **Partially correct** | Counts 16/512/64 and the `ByHash` edit-orphan bug are confirmed (`TSqlParsing.cs:281`, `Forget` uses `ReferenceEquals` at `:327`). **Wrong:** "`ChunkedDiagnostics.Cache` never cleared" — `ChunkedDiagnostics.cs:52` clears it at > 512; the real defect is that `lang.forget` never touches it. Every call also builds `Wrap` strings for every chunk (`:36`) before the cache lookup, so the whole document is copied onto the LOH per request. `PgDocument` clears at > 64 (`:81`) but has no byte cap. **Fix notes:** `System.IO.Hashing` is not a pinned package, so use built-in `SHA256.HashData` over the chunk span plus depths and skip `Wrap` on a hit. Remove an orphan from `ByHash` only if no other `ByDoc` entry references it (two tabs can hold the same text). `GCCollectionMode.Optimized` may skip the collection, so measure ConserveMemory first, then use `Forced` + `LargeObjectHeapCompactionMode = CompactOnce` if still needed. | Yes |
+| **H1** | **Confirmed, impact overstated** | 3 runs per tab, no global byte budget. At the 50k default, "multi-GB" needs a raised `maxRows`. Eviction must use `disposeExecution` and tell the user, like the existing "keeps its last 3 runs" message. | Yes |
+| **H2** | **Confirmed** | Corrected lines: `Cell.tsx:124-127, 237`. | Yes |
+| **H3** | **Partially correct** | Eager warm-up of all 6 engines (including Oracle) is confirmed. `"__warmup"` is never forgotten, but its text is ~90 chars (KB, not part of the 43.5 MiB). Attributing the 39.1 MiB `/memfd:doublemapper` to TieredPGO is unproven: that is W^X double-mapping of all JIT code, and TieredPGO is the .NET 8+ default. Compression is Linux/macOS only. | Warm-up: yes |
+| **H4** | **Partially correct (Linux only)** | Feasible without new crates: `libc` is in `Cargo.lock` but not a direct dependency, so declare `extern "C" fn mallopt` under `cfg(all(target_os="linux", target_env="gnu"))`. `tauri::async_runtime::set` works with tokio `rt-multi-thread`. | **No** |
+| **H5** | **Partially correct** | `edcore.main` does land in `index-*.js`, but adding it to `manualChunks` only moves bytes between eagerly loaded chunks and saves nothing. The real saving is importing fewer contributions. "40–80 MiB" is a WebKitGTK guess; V8 compiles lazily. | Partly |
+| **H6** | **Confirmed, fix needs rework** | The worker keeps `Float64Array` copies of the plotted columns only. `maxPoints` follows the plot width, so every resize or spec change recomputes in the worker; "terminate on complete" would re-send all batches on each resize. Prefer a `{type:"clear"}` after N s idle, or keep it and fix **N-W1** first. | Yes |
+| **H7** | **Confirmed, impact overstated** | `details` grows per object the user expands (KB each). `useDiag` has no drop action; `clearTrace` empties events but keeps the key. `orphans` is capped at 50 events per id, but its keys are never pruned. "100s MB" is unlikely. | Yes |
+| **H8** | **Partially correct** | The cap is real, but only cells over 1 MB text or 64 KB binary fill it, so 1.92 GB is a theoretical ceiling. 12 h retention bites only if the webview dies, because the webview sends `query.close` on discard (`actions.ts:289`, `useExecutionStream.ts:31`, `importActions.ts:101`). `Cts` is a plain `new()` with no timer, so not disposing it costs nothing. Session-less runs keep only a short label as `Sql`. | Yes |
+| **H9** | **Partially correct** | `_snapshots` is unbounded: it is evicted only on forget-connection or profile delete, never on session close. `Invalidate` not clearing `_merged` keeps at most one stale snapshot per scoped session, and `ReferenceEquals` prevents it being served. The SQLite page cache fills lazily, so "16–32 MiB forever" is a guess. `_keepAlive` belongs to the process-lifetime in-memory store, so not disposing it is a non-issue. | Yes |
+| **H10** | **Partially correct — timer claim wrong** | `new CancellationTokenSource(TimeSpan)` disposes its own timer when it fires. Each undisposed `timeout` lives at most `TickTimeoutMs` (5 s), so ≤ ~3 are outstanding: hygiene, not a leak. `_lastBySession` is **already truncated** by every engine's activity query (SQL Server/PG `LEFT(…,4096)`, MySQL `LEFT(INFO,4096)`, Oracle `SQL_TEXT` 1000) and pruned on every `Commit`. "Unredacted" is true and is a §13 crash-dump concern, so the hash design is still better. Stopped-monitor history is dead weight until the next `StartAsync` prune (`MonitorService.cs:83`); "~650 MB" is exaggerated. | Yes |
+| **H11** | **Partially correct** | Keeping the last 4 compares with no close RPC is confirmed; the 200–600 MiB schema figure is unmeasured. The linked `State.Cts` has no timer, and evicted states are cancelled. **Wrong:** `RunAsync` *does* remove the inspection in `finally` (`ImportService.cs:285`). **Wrong:** the XLSX is opened twice but one after the other (`using var` in a block), so peak is ~1× plus garbage, not 2×. | Yes |
+| **H12** | **Partially correct** | `memory_limit` is a ceiling, not a reservation, and DuckDB's own default is 80 %, so the current code is already stricter. A per-instance cap is still worth adding. `ByIdentity` entries are tiny. | Yes |
+| **H13** | **Partially correct → Medium** | The count-only cap and allocate-before-discard are real, but frames are ~4 MB and the allocation is short-lived. "Abandoned queues sit indefinitely" is wrong for full queues: the parked reader wakes after `stale_after - silent` (`ipc.rs:175`) and drops the queue (`:211`). Only a non-full queue with no consumer waits for the next push or poll. | Yes |
+| **H14** | **Partially correct → Medium** | The deep clones are real (`sidecar.rs:185, 186, 192`), but the peak is short-lived. "Multi-GiB before `arm()`" needs 1,024 multi-MB calls queued while the sidecar is not reading. The 1 MiB BufReader is trivial. | Yes (transient) |
+| **H15** | **Confirmed** | Only after the user clicks Download and then defers. | Yes |
+| **M1** | **Confirmed → Low** | apache-arrow 18.1 reads in place, so the copy is required while the header is 3 bytes. Each `invoke` frame is a fresh ArrayBuffer that becomes garbage at once: 2× peak per frame and GC churn, nothing retained. The dev-bridge part does not affect users. | Yes |
+| **M2** | **Confirmed** | Holds one stale preview or compare result until unmount. | Yes |
+| **M3** | **Confirmed (transient)** | The object URL is revoked (`saveBytes.ts:19`). | Yes |
+| **M4** | **Confirmed, partly overstated** | Lexer cache and `useUsages.clear` (zero callers) are confirmed. `rowCounts` is ~300 KB max. **Wrong:** snapshots *are* dropped on disconnect (`snapshots.ts:589-597`). | Yes |
+| **M5** | **Partially correct** | The `bench.ts` static import is confirmed but small. **Wrong:** `ActivityTab` is lazy (`ToolTab.tsx:18`), and `PlanView-*.js` is its own chunk, not part of startup. | Yes |
+| **M6** | **Mostly already fixed** | `OracleCompletion.Statements()` already releases `_shared` once the document build reads the split (`OracleCompletion.cs:138`), and `_last` is released per request (`:276, 397`). What remains is the `DocModel` 256-count with no byte cap, and a small window on schema-switch scans. | Yes |
+| **M7** | **Confirmed, one fix wrong** | Oracle line drift: `OracleProvider.cs:425-427`; `InitialLONGFetchSize=-1` is deliberate (avoids ROWID) and LONG is rare. Oracle `TrustWallet` leaks certs on **every** connection-string build. **MySQL fix is wrong:** `roots` is captured by the validation callback, so disposing it in `finally` breaks TLS validation. | Yes |
+| **M8** | **Confirmed, one fix unsafe** | The SSH client leaks on cancel; a dead tunnel is replaced on the next `EnsureAsync`. **Reject the `LogScrubber` LRU fix:** an evicted secret could then reach the logs, a §13 violation, to save a few bytes per secret. | Yes |
+| **M9** | **Partially correct → Low** | The `pending` entry is not leaked: a late reply removes it (`sidecar.rs:183`), and three misses lead to `kill` + `fail_pending`. The zombie is Unix only. The Windows job handle leaks one kernel handle per restart. | Handle only |
+| **M10** | **Confirmed, impact exaggerated** | "~262 MiB" is allocation churn, not memory held; peak ≈ 3× the line. | Yes |
+| **M11** | **Confirmed (Linux only)** | The `unstable` feature is not needed: `with_webview` plus a Linux-only `webkit2gtk` dependency (already in the lockfile) is enough. | **No** |
+| **M12** | **Partially correct** | The transient spike is real, but most definitions are < 42.5K chars, so mostly not LOH. `_scans` is bounded (`Clear` at 20k). **Fix risk:** SQLite `lower()`/`instr` only case-fold ASCII, so a pre-filter could miss non-ASCII identifiers (a refactor that misses references). Keep the current path for non-ASCII needles. | Yes |
+| **M13** | **Partially correct / unverified** | SqlClient pooling is off; Core's `Pool` (≤ 8/profile, 5-min idle sweep) bounds how long any SMO graph lives. Handler retention is plausible but unverified without decompiling ConnectionInfo.dll. Oracle Self Tuning with `Pooling=false` is unverified and low impact. | Yes |
+| **M14** | **Confirmed, impact overstated** | `line` is moved out (`sidecar.rs:207`), so the held copy is 1× the params DOM, not 2×. `ipc.rs:430` clones a KB-size `profile.list`. | Yes |
+| **M15** | **Partially correct** | The **tab-close storm** is real but narrower than claimed: a pending timer is cleared on dispose (`providers.ts:964`) and the callback checks `isDisposed()`, so it fires only when each tab in between stays alive > 300 ms. The underlying issue is **N-W2**. **Wrong:** `tier2Cache` is capped at 8 × 500 items, so it is not a memory issue. The `sql` field used only by `sameSql` is confirmed. **Do not drop `plans[].raw`**: the raw plan viewer and copy use it (`PlanView.tsx:148, 181`). The `.slice()` after `tableToIPC` is needless (`joinUint8Arrays` already returns a fresh buffer). | Yes |
+| **L1–L3** | **Confirmed** | L3: `benchMarks.dbSwitch` also pushes in production (`actions.ts:409`). L2 is trivial. | Yes |
+| **L4** | **Confirmed, negligible** | Bytes to KB. | Yes |
+| **L5** | **Confirmed (hygiene)** | Line drift: `SessionManager.cs:1111-1120`. A `SemaphoreSlim`/CTS with no wait handle or timer needs no `Dispose` for memory. | Yes |
+
+### 8.3 New findings (not in §3)
+
+| ID | Sev | Layer | Location | Root cause | Impact (est.) | Recommended fix |
+|---|---|---|---|---|---|---|
+| **N-W1** | **High** (needs measurement) | WebView | `src/app/Workspace.tsx:391`, `src/app/QueryTab.tsx:50-67` | `defaultRenderer="onlyWhenVisible"` (dockview-core 4.13.1, `content.js:72-79, 113-114`) only detaches the panel element from the DOM; **the React tree stays mounted**. `QueryTab` uses `visible` only to attach the shared editor (`if (!visible \|\| !slot.current \|\| !tab) return;`). Every hidden tab keeps its ResultGrid canvas and header canvas, any live `ChartView` worker with its column copies, and all listeners. Likely the mechanism behind §2.4's "~296 listeners/tab" and H6 multiplying across tabs. | ≈ 5–15 MB per hidden tab that shows a result or chart (canvases ≈ 3.5 MB each at 1400×400, DPR 1.25), growing with tab count. | Render the results panel (at least `ResultGrid` and `ChartView`) only while `visible`. Scroll and selection already survive in the `gridViews` WeakMap (`ResultGrid.tsx:30`). Measure renderer private bytes with 10 result tabs before and after. |
+| **N-S1** | **Medium** | Sidecar (T-SQL) | `Querithm.Intelligence.TSql/Completion/StatementParser.cs:21-31, 104-130`, `TSqlLanguageService.cs:17-21` | Static `ParseCache` holds up to 4,096 entries / 512K chars of statement text **with full ScriptDom trees**; its own comment says a tree "holds tens of times its text". Stale entries are removed only inside `Add` when a newcomer doesn't fit. `TSqlLanguageService.Forget` calls only `TSqlParsing` and `DocModel`, so `lang.forget` never reaches it. | ≈ 10–30+ MiB of trees held indefinitely after all T-SQL tabs close. | Add a tree-aware budget, sweep on `Forget` or idle, or `Clear()` when the last T-SQL doc is forgotten. |
+| **N-S2** | **Medium** | Sidecar (T-SQL) | `TSqlLanguageService.cs:13`, `Formatting.cs:48`, `ExecutionService.cs:282, 316`, `DebugService.cs:22` | Every SQL Server query run, `lang.classify` and `lang.format` calls `TSqlParsing.Parse(text)` with **no docId**. Each stores a full tree in `ByHash` that no `ByDoc` links to, so no `Forget` can remove it. Running a selection creates a new text, and a new entry, each time. | Up to 16 full trees (≈ 24 MiB each for a 10k-line script) of already-run scripts until the LRU pushes them out. A separate cause from the C2 edit orphans. | Don't cache docId-less parses beyond the one-shot "editor parsed, then run" reuse, or put them under the shared byte budget proposed in C2. |
+| **N-S3** | **Low-Med** | Sidecar (T-SQL) | `Core/.../ObjectService.cs:305-309, 323-327` (LanguageService), `TSqlLanguageService.cs:29, 49` | `DiagnosticsAsync`/`FoldingAsync` are plain `Task.Run` with no token. They skip `Latest`, and the `_forgotten` re-forget covers only completion and signature help. A diagnostics call still running when `lang.forget` arrives re-inserts `ByDoc[docId]` after the forget. Overlapping requests are never cancelled, and each allocates its own full parse plus `Parallel.For` across all cores. | An orphaned tree per closed tab (bounded by the LRU of 16); peak memory × requests in flight. | Route diagnostics and folding through `Latest` (or check `_forgotten`) and pass the request token. Also needed for the §4 "No Unbounded Waits" rule. |
+| **N-S4** | **Low** | Sidecar (T-SQL) | `TSqlLanguageService.cs:27, 49` | For text ≥ 100k chars, diagnostics use the chunked path, but folding still builds and caches a **whole-document** tree. | Chunk cache and full tree resident together. | Fold from tokens for large text. |
+| **N-S5** | **Medium** | Sidecar (Import) | `Import/ImportService.cs:69-70`, `FileInspector.cs:8, 147` | `Inspection.Preview` (up to `MaxPreviewChars` = 16M chars ≈ 32 MiB) is used once by `StaticResultAsync` (`:70`), then kept in `_inspections` for up to 2 h (`Keep`) or until the run. Pruning happens only inside `Get()`. | Up to 32 MiB per abandoned import wizard. | Store `ins with { Preview = [] }` after streaming it, and prune on insert. |
+| **N-S6** | **Medium** | Sidecar (Compare) | `Compare/DataCompareService.cs:518-590` | `SyncSql` builds the whole INSERT/UPDATE/DELETE script for up to 64 MB of kept diffs in one `StringBuilder`, then returns it as one JSON-RPC string. | Transient ≈ 3× script size (builder chunks, `ToString`, UTF-8 JSON) on the LOH; likely 100+ MB at the cap. Then held again in the webview editor. | Cap script size with a clear user-facing reason, or write it to `<appDataDir>/querithm` and return a token. |
+| **N-S7** | **Low** | Sidecar (Compare) | `Compare/SchemaCompareService.cs:210` | `ExportModel` serialises the whole model to a `string`, which is JSON-escaped again inside the RPC result. | Double copy of a model up to 64 MB. | Stream to a file in `<appDataDir>/querithm`, or return UTF-8 bytes. |
+| **N-S8** | **Medium** | Sidecar (Arrow) | `Execution/ArrowEncoder.cs:546-552, 586-594` | Once `TruncatedCellStore` is full, `TryAdd` fails, but the encoders still buffer each later truncated cell up to 32 MB (text: 32M chars) and copy it (`if (sb.Length < TruncatedCellStore.BudgetBytes / 2) sb.Append(...)`). | The main LOH driver for LOB-heavy results, larger than the `byte[81920]` blamed in C1. | Expose the remaining budget; when there is no room, drain or skip the stream without appending. |
+| **N-R1** | **Medium** | Rust | `src-tauri/src/sidecar.rs:587-591, 192` | Every sidecar notification goes through `app.emit`, i.e. a JavaScript string evaluated in WebView2 (`ExecuteScript`, UTF-16). This includes multi-MB ones: `query.plan` carries the parsed `Plan` **and** the raw XML (`ExecutionService.cs:410, 775`), plus `trace.event`, `query.messages` (≤ 20,000 messages) and `monitor.snapshot`. | One multi-MB plan exists at once as the stdout String, the `Value` DOM, cloned params, the JSON string, a UTF-16 copy in the browser process and the script source in the renderer: ≈ 5–7× the payload, transient. | Send large payloads by id (the webview fetches them through `rpc`) or a `tauri::ipc::Channel`. At minimum, move `params` out of `msg` instead of cloning. |
+| **N-R2** | **Medium** | Rust (Windows) | `src-tauri/tauri.conf.json` `app.windows[0]`, `main.rs` | No WebView2 memory tuning: only wry's default `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection` (confirmed from the live command line), and no `MemoryUsageTargetLevel`. WebView2 is ≈ 235 of the 268 MB private idle total; the GPU process alone is ≈ 90 MB. | Idle and minimized footprint. | On minimize or hide, `with_webview` → `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)`, and back to NORMAL on restore. This needs `webview2-com`/`windows` as Windows-only direct dependencies (both already in `Cargo.lock`, so no new crates, but they need a §2 row). **Do not** add `--js-flags=--max-old-space-size`: it turns memory pressure into renderer crashes, and Arrow ArrayBuffers live outside V8 old space anyway. If `additionalBrowserArgs` is ever set, repeat wry's three disabled features, because the setting replaces them. Measure the GPU process before changing GPU flags. |
+| **N-W2** | **Low** | WebView | `src/editor/providers.ts:717, 1038-1043` | Every tab switch calls `scheduleDiagnostics`, which builds the full `getValue()` string and JSON request, and the sidecar parses again, even when that model version was already diagnosed. Root cause of the M15 storm and a feeder of N-S3 overlap. | Transient multi-MB strings per switch on both sides. | Keep a `lastDiagnosed` map (model URI → version id) and skip when it matches. |
+| **N-W3** | **Low** | WebView | `src/store/closedTabs.ts:27-38` | The first entry is always kept even if larger than the cap (`if (out.length && size > MAX_CLOSED_CHARS) break;`), so one huge closed script is kept whole. The cap also counts UTF-16 chars, so it can be ≈ 16 MB for non-Latin text. | One closed script of any size. | Cap the size of a single entry; keep a truncated preview plus a pointer to the autosave file instead. |
+| **N-R3** | **Low** | Rust | `src-tauri/src/sidecar.rs:601` | `BufReader::new(stderr).lines()` buffers until it finds a newline, so native output with no newline grows one String without bound (and feeds M10). | Rare; unbounded in theory. | Read into a bounded buffer and cut at `MAX_LINE * 6` before scrubbing. |
+| **N-R4** | **Low** | Rust | `src-tauri/src/ipc.rs:336` | `frame.resize(.., 0)` zero-fills the whole payload even for discarded runs. | CPU and page touching, not retention. | Fold into the H13 "check discarded before allocating" change. |
+| **N-misc** | Trivial | WebView / dev | `src/app/TabList.tsx:29` (`sqlCache` never pruned on close); `src/store/diag.ts:52-60` (`orphans` keys for debug ids that never attach); `scripts/dev-bridge.mjs:147` (`Buffer.concat` per chunk, quadratic, dev only) | — | — | Prune on tab close / TTL. |
+
+**Re-verified clean in this pass:**
+- **Rust shell:**
+  - Data frames reach the webview as raw `tauri::ipc::Response` bytes (no base64 or JSON).
+  - No `unbounded_channel`; the only queue is `sync_channel(1024)`.
+  - devtools are off in release (`tauri features = []`).
+  - `Relay::clear` replaces the whole struct.
+- **WebView:**
+  - Standalone diff and preview editors dispose their models (`Dialogs.tsx:558-566, 769-781`, `GridDialogs.tsx`, `SchemaCompareTab.tsx`, `RenameDialog.tsx`).
+  - Notebook cell models are disposed (`runtime.ts:113, 133, 349`).
+  - Monaco 0.52.2's `editor.worker` stops syncing a model after 60 s unused and ends itself after 5 min idle.
+  - Every component `setInterval` is cleared; every object URL is revoked.
+- **Sidecar:**
+  - No full result buffering (no `ExecuteReader` → `List<object[]>`).
+  - `SqlServerProvider.SubscribeMessages`/`ChangeDatabaseAsync` unsubscribe.
+  - `_settled`, `_resolvedNames`, PG `_pssTexts`, `_terminated`, `BackgroundBuild.Running`, `DocumentScan<T>` and the rules caches are bounded or pruned.
+
+### 8.4 Revised priority for the "> 700 MB" symptom (Windows first)
+
+Ordered by likely contribution on the owner's platform, not by the §3 IDs:
+
+1. **C1 config only**: `System.GC.ConserveMemory` in `Querithm.Host.csproj`. One line, measured −80 % post-close sidecar retention on Linux; re-measure on Windows (private bytes) against §14 #5/#11.
+2. **N-W1**: unmount results and charts in hidden tabs. Likely the largest WebView2 multiplier with many tabs.
+3. **H1 + H2**: a global Arrow byte budget across tabs and notebook cells (matters most for users who raised `maxRows`).
+4. **C2 + N-S1 + N-S2 + N-S3**: make `lang.forget` actually release T-SQL trees, the statement cache and the chunk cache; stop caching docId-less parses.
+5. **N-S8 + C1 encoder parts**: stop LOB buffering once the cell store is full; reuse the `ToIpc` stream per encoder.
+6. **N-R2**: WebView2 `MemoryUsageTargetLevel` on minimize.
+7. **H6 (reworked)**, **N-S5**, **N-S6**, **H3 (warm the opened engine only)**, then the rest.
+
+**Rejected or changed fixes** (do not implement as written in §3/§5):
+- M8 `LogScrubber` LRU (breaks §13).
+- M7 MySQL cert dispose (breaks TLS validation).
+- M15 dropping `plans[].raw` (breaks the raw plan viewer).
+- H6 "terminate worker on complete" (re-sends all batches on every resize).
+- C1 `[ThreadStatic]` stream (unsafe across `await`).
+- H5 `manualChunks` change alone (moves bytes, saves nothing).
+- C2 `GCCollectionMode.Optimized` (may not collect).
+- M12 SQLite `lower()` pre-filter (ASCII-only case folding).
+
+**Gaps in this pass:** nothing was benchmarked or re-measured apart from the one read-only Windows `Get-Process` sample. N-W1, N-S1 and N-R1 impact figures are code-based estimates. Next step: capture WebView2 renderer and GPU private bytes plus sidecar private bytes on Windows across the §6.1 scenarios, with 10–30 tabs.
+
+### 8.5 Fix status (2026-11-29, uncommitted on `dev`)
+
+**Fixed, each with a regression test:**
+- Sidecar:
+  - C1: `System.GC.ConserveMemory=7`; `ToIpc` reuses one stream per encoder; `TextEncoder` borrows its buffer only for large values.
+  - C2, M6 remainder.
+  - H3: warm-up runs only for the opened engine, once per engine, and forgets `__warmup`.
+  - H8: a finished run lets go of its text, parameters and rechecks.
+  - H9: shared snapshots capped at 16; merged views cleared on invalidate.
+  - H10: CTS disposed per job; `TextStore` keeps a fingerprint, not raw SQL; a self-stopped monitor is removed.
+  - H11: 15-minute idle eviction for compares; tab close drops data compares; import keeps ≤ 4 inspections.
+  - H12: DuckDB `memory_limit` = RAM/8, clamped 256 MiB–2 GiB; entry removed on last close.
+  - M7: Oracle certificates only.
+  - M8: everything except the `LogScrubber` part.
+  - M12: ASCII-only SQLite pre-filter; non-ASCII needles keep the old path.
+  - L5.
+  - N-S1 to N-S6, N-S8.
+- WebView:
+  - N-W1: hidden tabs park their grids and charts.
+  - H1/H2: 512 MiB result budget, never releasing the active tab, a running run, a shown, pinned or compared run, or a run with unsaved grid edits. Notebook cells mount near the viewport only.
+  - H6: chart worker drops its columns after 30 s idle.
+  - M2, M4, M5.
+  - M15: diagnostics skip an already-checked version; `sql` stored as a fingerprint; no extra `.slice()`.
+  - H7, L1–L3.
+  - N-W2, N-W3, N-misc.
+- Rust:
+  - H13 + N-R4: dropped frames skipped through an 8 KiB buffer.
+  - H14 + N-R1: values moved, not cloned.
+  - M14, H15.
+  - M10 + N-R3: input bounded before scrubbing; a secret across the cut never shows.
+  - M9: reaped on kill; Windows job handle closed.
+  - L4: files and keyring.
+
+**Not done:**
+- Rejected (§8.4): `LogScrubber` LRU, MySQL certificate dispose, dropping `plans[].raw`, terminating the chart worker, `[ThreadStatic]` stream.
+- Deferred:
+  - M1: frame header protocol change across three layers; Low.
+  - M3: streaming export, transient only.
+  - M13: leak unverified.
+  - N-S7: needs a contract change.
+  - H4 and M11: Linux only; no local Rust toolchain.
+  - N-R2: WebView2 `MemoryUsageTargetLevel`; needs new direct Windows dependencies and COM code.
+  - H5: Monaco contributions can't be verified in jsdom.
+  - L4 grants.
+  - `LocalStore` / SQLite `cache_size`.
+  - Global `TruncatedCellStore` cap.
+
+**Verified in this session:**
+- `pnpm typecheck` clean.
+- Vitest: 268 files / 7,391 tests passed.
+- `dotnet test sidecar`: 5,828 passed, 0 failed, 403 skipped (Docker-gated).
+- `gen:contract` unchanged.
+
+**Not run:**
+- Rust compile/tests: no local toolchain; CI only.
+- `QUERITHM_IT=1` integration and `smoke-ui.mjs`: Docker fixture down, port 14333 held by another project.
+- `pnpm bench`: needs the SQL Server fixture.
+
+**Memory not re-measured yet.** The next step is a before/after Windows private-bytes run of §6.1 scenarios.

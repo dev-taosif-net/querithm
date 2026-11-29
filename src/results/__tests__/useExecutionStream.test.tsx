@@ -35,6 +35,14 @@ describe("useExecutionStream", () => {
     expect(stream).not.toHaveBeenCalled();
   });
 
+  it("M2: the id going away drops the previous stream's data instead of holding its rows", () => {
+    const { result, rerender } = renderHook(({ id }: { id: string | undefined }) => useExecutionStream(id), { initialProps: { id: "e9" as string | undefined } });
+    expect(result.current).toBeDefined();
+    rerender({ id: undefined });
+    expect(result.current).toBeUndefined();
+    expect(executionData.has("e9")).toBe(false);
+  });
+
   it("feeds frames into an ExecutionData registered for the grid", () => {
     const { result } = renderHook(() => useExecutionStream("e1"));
     expect(executionData.get("e1")).toBe(result.current);

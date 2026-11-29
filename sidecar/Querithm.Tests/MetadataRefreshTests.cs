@@ -112,6 +112,31 @@ public class MetadataRefreshTests
     }
 
     [Fact]
+    public async Task A_finished_refresh_is_no_longer_listed_as_running()
+    {
+        // Memory audit 2026-11-27 L5: every database ever refreshed kept its finished job (task and id) for good.
+        var store = LocalStore.InMemory();
+        var profiles = new ProfileStore(store);
+        var profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Pg, Host = "h" });
+        var metaStore = new MetadataStore(store);
+        var slow = new SlowMetadata();
+        var sessions = new SessionManager(profiles, new ProviderRegistry([new FakeProvider(slow)]), new CapturingNotifier(), Log.Null);
+        sessions.RememberSecret(profile.Id, "x");
+        var metadata = new MetadataService(sessions, metaStore, new SchemaCache(metaStore), new CapturingNotifier(), Log.Null);
+
+        metadata.Refresh(new RefreshParams { ProfileId = profile.Id, Database = "db" });
+        var running = metadata.WaitAsync(profile.Id, "db");
+        Assert.False(running.IsCompleted); // held at the gate: WaitAsync hands out the running job
+        Assert.Equal(1, metadata.RunningCount);
+        slow.Gate.SetResult();
+        await running.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, metadata.RunningCount);
+        Assert.True(metadata.WaitAsync(profile.Id, "db").IsCompleted);
+        Assert.Equal(SnapshotStatus.Fresh, metaStore.GetSnapshotRow(profile.Id, "db")!.Status);
+        await sessions.DisposeAsync();
+    }
+
+    [Fact]
     public async Task A_refresh_the_last_run_left_unfinished_does_not_block_every_later_one()
     {
         // Regression: the app closed (or the engine restarted) while a refresh ran, so its row stayed 'refreshing' in

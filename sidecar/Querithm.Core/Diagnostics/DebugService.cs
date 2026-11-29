@@ -10,6 +10,29 @@ namespace Querithm.Core.Diagnostics;
 public sealed class DebugService(SessionManager sessions, INotifier notifier, ILogger log, Execution.QueryGuard guard) : IAsyncDisposable
 {
     readonly ConcurrentDictionary<string, IDebugSession> _sessions = new();
+    /// <summary>M8: the tab each debug session was attached from; closing that tab detaches it.</summary>
+    readonly ConcurrentDictionary<string, string> _owners = new();
+    int _hooked;
+
+    /// <summary>Hooked on the first attach (startup stays lazy).</summary>
+    void Hook()
+    {
+        if (Interlocked.Exchange(ref _hooked, 1) == 0) sessions.SessionClosed += OnSessionClosed;
+    }
+
+    /// <summary>
+    /// A closed tab's debug sessions are detached: their target and control are connections of their own, so nothing
+    /// else would close them, and the target would wait inside the function until the sidecar exits.
+    /// </summary>
+    void OnSessionClosed(Session closed)
+    {
+        foreach (var (debugId, owner) in _owners)
+            if (owner == closed.Id)
+            {
+                log.LogInformation("Debug session {Id}: detached, its tab closed", debugId);
+                _ = DetachAsync(new DebugRef { DebugId = debugId });
+            }
+    }
 
     /// <summary>
     /// The call runs on a target connection of its own, so it is caller SQL like any query: guarded first (§13 rule 7 —
@@ -39,7 +62,15 @@ public sealed class DebugService(SessionManager sessions, INotifier notifier, IL
             await session.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+        Hook();
+        _owners[id] = s.Id;
         _sessions[id] = session;
+        // Closed while it attached: the close found nothing to detach.
+        if (s.Closed)
+        {
+            await DetachAsync(new DebugRef { DebugId = id }).ConfigureAwait(false);
+            throw QuerithmException.NotFound("Session", s.Id);
+        }
         return new DebugAttachResult { DebugId = id };
     }
 
@@ -54,6 +85,7 @@ public sealed class DebugService(SessionManager sessions, INotifier notifier, IL
 
     public async Task DetachAsync(DebugRef p)
     {
+        _owners.TryRemove(p.DebugId, out _);
         if (_sessions.TryRemove(p.DebugId, out var s))
         {
             try { await s.DisposeAsync().ConfigureAwait(false); }

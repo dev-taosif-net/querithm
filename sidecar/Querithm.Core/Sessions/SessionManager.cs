@@ -414,13 +414,8 @@ public sealed class SessionManager : IAsyncDisposable
     public const string MemoryLostMessage =
         "The in-memory database is gone: its connection closed, and its data went with it. Open a new tab on the connection to start an empty one.";
 
-    /// <summary>Runs once, on the first session.open (startup stays lazy, §15 rule 9).</summary>
-    public event Action? FirstSessionOpened;
-    int _opened;
-
     public SessionOpenResult Open(SessionOpenParams p)
     {
-        if (Interlocked.Exchange(ref _opened, 1) == 0) FirstSessionOpened?.Invoke();
         var profile = GetProfile(p.ProfileId);
         var provider = _providers.TryGet(profile.Engine);
         if (ProfileRules.Validate(profile, provider) is { } invalid)
@@ -514,11 +509,20 @@ public sealed class SessionManager : IAsyncDisposable
     /// <summary>The pool for a pooled session; refused once its profile's connection settings changed (PT10-1).</summary>
     public Pool PoolFor(Session s) => PoolFor(s.Profile, s.Provider, s.Database);
 
+    static string SessionPoolKey(Session s) => $"{s.Profile.Id}|session:{s.Id}";
+    static bool IsSessionPoolKey(string key) => key.Contains("|session:", StringComparison.Ordinal);
+
+    /// <summary>Tests only: the pools the manager lists.</summary>
+    internal int PoolCount => _pools.Count;
+
+    /// <summary>Tests only: runs the idle sweep now.</summary>
+    internal Task SweepNowAsync() => SweepAsync();
+
     /// <summary>
     /// Phase D0d: the one-slot pool behind a session-owned connection, so it goes through the same probing and lifecycle
     /// rules (identity read, no I/O under the lock, discard once) as pooled ones. Removed when the session closes.
     /// </summary>
-    Pool PoolForSession(Session s) => _pools.GetOrAdd($"{s.Profile.Id}|session:{s.Id}", k =>
+    Pool PoolForSession(Session s) => _pools.GetOrAdd(SessionPoolKey(s), k =>
     {
         var pool = new Pool(k, s.Profile, s.Provider, s.Database,
             (db, ct) => OpenRememberedAsync(s.Profile, s.Provider, db, ct), 1, _log, TransportAlive, ReidentifyAsync);
@@ -758,7 +762,7 @@ public sealed class SessionManager : IAsyncDisposable
                 // connection always closes with its tab (an in-memory database ends here, as the user asked).
                 await pinned.Pool.DiscardAsync(pinned).ConfigureAwait(false);
             }
-            if (s.SessionOwned && _pools.TryRemove($"{s.Profile.Id}|session:{s.Id}", out var own)) await own.CloseAllAsync().ConfigureAwait(false);
+            if (s.SessionOwned && _pools.TryRemove(SessionPoolKey(s), out var own)) await own.CloseAllAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -1110,10 +1114,13 @@ public sealed class SessionManager : IAsyncDisposable
 
     async Task SweepAsync()
     {
-        foreach (var pool in _pools.Values)
+        foreach (var (key, pool) in _pools)
         {
             try { await pool.SweepAsync(5 * 60_000).ConfigureAwait(false); }
             catch (Exception ex) { _log.LogDebug("Sweep failed: {Message}", ex.Message); }
+            // L5: a pool left with nothing (every connection idled out) leaves the list; the next borrow makes a new one.
+            // A session-owned pool stays until its session closes: it is the session's one connection slot.
+            if (!IsSessionPoolKey(key) && pool.TryRetireIfEmpty()) _pools.TryRemove(new KeyValuePair<string, Pool>(key, pool));
         }
         Registry.Prune();
     }

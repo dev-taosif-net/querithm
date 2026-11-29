@@ -87,6 +87,7 @@ public sealed class MonitorService : IAsyncDisposable
                 _killLocks.GetOrAdd(profile.Id, _ => new SemaphoreSlim(1, 1)), interval, panes, p.DatabaseFilter, InlineSchedulers,
                 _terminated.GetOrAdd(profile.Id, _ => new()));
             _monitors[m.Id] = m;
+            m.StoppedItself += OnStoppedItself;
         }
         MonitorStarted?.Invoke(m);
         m.Start();
@@ -113,6 +114,12 @@ public sealed class MonitorService : IAsyncDisposable
         if (!_monitors.TryRemove(monitorId, out var m)) return;
         await m.StopAsync().ConfigureAwait(false);
         MonitorStopped?.Invoke(m);
+    }
+
+    /// <summary>H10: a monitor that stopped itself leaves the list at once (it had stayed until the next start).</summary>
+    void OnStoppedItself(ActivityMonitor m)
+    {
+        if (_monitors.TryRemove(new KeyValuePair<string, ActivityMonitor>(m.Id, m))) MonitorStopped?.Invoke(m);
     }
 
     /// <summary>Profile disconnected, deleted, forgotten or edited: its monitors stop and say why (L3).</summary>

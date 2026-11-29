@@ -373,6 +373,46 @@ notebookHooks.outputsLost = (tabId, note) => {
   }));
 };
 
+notebookHooks.heldRuns = (tabId) => (notebookOf(tabId)?.cells ?? []).flatMap((c) => (c.executionId ? [c.executionId] : []));
+// H2: a cell whose result the budget released keeps its first rows as text (like a saved output) and says why.
+notebookHooks.release = (tabId, ids, note) => {
+  const doc = notebookOf(tabId);
+  if (!doc) return;
+  const releasing = new Set(ids);
+  let remainingChars = 128 * 1024;
+  for (const notebook of Object.values(useNotebooks.getState().docs)) {
+    for (const cell of notebook.cells) {
+      if (cell.note !== note || !cell.saved) continue;
+      for (const name of cell.saved.columns) remainingChars -= name.length + 16;
+      for (const row of cell.saved.rows)
+        for (const value of row) remainingChars -= (value?.length ?? 0) + 16;
+    }
+  }
+  const previews = new Map<string, SavedOutput | undefined>();
+  for (const cell of doc.cells) {
+    const id = cell.executionId;
+    if (!id || !releasing.has(id)) continue;
+    const rs = executionData.get(id)?.resultSets[0];
+    let output: SavedOutput | undefined;
+    if (rs?.columns.length && remainingChars >= 8192) {
+      const columns = rs.columns.slice(0, 16).map(c => c.name.slice(0, 256));
+      remainingChars -= columns.reduce((sum, c) => sum + c.length + 16, 0);
+      const rows: SavedOutput["rows"] = [];
+      const rowCost = columns.length * (256 + 16);
+      for (let row = 0; row < Math.min(rs.rowCount, 20) && remainingChars >= rowCost; row++) {
+        rows.push(columns.map((_, col) => rs.previewText(row, col, 256)));
+        remainingChars -= rowCost;
+      }
+      output = { columns, rows, rowCount: rs.rowCount };
+    }
+    previews.set(cell.id, output);
+    disposeExecution(id);
+  }
+  useNotebooks.getState().patch(tabId, (d) => ({
+    cells: d.cells.map((c) => (previews.has(c.id) ? { ...c, executionId: undefined, saved: previews.get(c.id), note } : c)),
+  }));
+};
+
 // A notebook moved to another engine: its cells' models switch language with it.
 useTabs.subscribe((s, prev) => {
   for (const id of Object.keys(s.tabs)) {

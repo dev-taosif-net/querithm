@@ -63,23 +63,10 @@ public sealed class Services : IAsyncDisposable
         sessions.SessionOpened += s => { if (s.SessionOwned) cache.AddScope(s.Id, s.Profile.Id, s.InMemory); };
         sessions.SessionClosed += metadata.ForgetSession;
         sessions.TransactionEnded += metadata.OnTransactionEnded;
-        // JIT warm-up of the parser and completion paths, off the RPC thread, once the user starts working.
-        sessions.FirstSessionOpened += () => Task.Run(() =>
-        {
-            foreach (var provider in providers.All)
-            {
-                var sql = "WITH c AS (SELECT a.x FROM dbo.t a WHERE a.y = 1) SELECT c.x FROM c JOIN dbo.u u ON u.x = c.x;";
-                // A deadline per provider (A#8): one shared by all, a slow first one (ScriptDom's JIT) left the others an
-                // expired token, and their warm-up did nothing.
-                using var warmup = new CancellationTokenSource(LanguageService.Tier2Deadline);
-                try
-                {
-                    provider.Language.Classify(sql);
-                    provider.Language.Complete(new CompleteParams { DocId = "__warmup", Text = sql, Offset = 40 }, cache, warmup.Token);
-                }
-                catch { /* warm-up only */ }
-            }
-        });
+        // JIT warm-up of the parser and completion paths, off the RPC thread, once the user opens a tab of an engine:
+        // that engine only, once (memory audit 2026-11-27 H3: the first session warmed all of them).
+        var warmup = new LanguageWarmup(cache);
+        sessions.SessionOpened += s => warmup.Request(s.Provider);
         // The PostgreSQL family's tier 2 answers nothing when its own analysis fails (tier 1 fills in): logged, never its
         // message, which may quote the document (review 2026-11-25, C#7: it was swallowed without a trace).
         var tier2Log = logs.CreateLogger("tier2");

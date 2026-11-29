@@ -180,22 +180,36 @@ public sealed class OracleProvider : IDbProvider
     /// in a directory named by the certificates' hash under &lt;appDataDir&gt;/querithm/oracle/trust. Null without a CA file:
     /// the driver then checks the chain against the system's trusted roots.
     /// </summary>
+    /// <summary>Test seam: sees the certificates <see cref="TrustWallet"/> read, just before it disposes them.</summary>
+    internal static readonly AsyncLocal<Action<X509Certificate2Collection>?> TrustWalletRead = new();
+
     internal string? TrustWallet(Profile p)
     {
         if (string.IsNullOrEmpty(p.CaPath)) return null;
         X509Certificate2Collection roots = [];
+        string text;
         try
         {
-            roots.ImportFromPemFile(p.CaPath);
-            if (roots.Count == 0) roots.Add(X509CertificateLoader.LoadCertificateFromFile(p.CaPath)); // DER
+            try
+            {
+                roots.ImportFromPemFile(p.CaPath);
+                if (roots.Count == 0) roots.Add(X509CertificateLoader.LoadCertificateFromFile(p.CaPath)); // DER
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+            {
+                throw new InvalidOperationException($"The CA file {Path.GetFileName(p.CaPath)} could not be read as a certificate: {ex.Message}", ex);
+            }
+            var pem = new StringBuilder();
+            foreach (var cert in roots) pem.Append(cert.ExportCertificatePem()).Append('\n');
+            text = pem.ToString();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        finally
         {
-            throw new InvalidOperationException($"The CA file {Path.GetFileName(p.CaPath)} could not be read as a certificate: {ex.Message}", ex);
+            // M7: only their PEM text is kept; each certificate holds a native handle until disposed, and every connection
+            // string build reads the file again.
+            TrustWalletRead.Value?.Invoke(roots);
+            foreach (var cert in roots) cert.Dispose();
         }
-        var pem = new StringBuilder();
-        foreach (var cert in roots) pem.Append(cert.ExportCertificatePem()).Append('\n');
-        var text = pem.ToString();
         var dir = Path.Combine(_oracleDir, "trust", Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(text)))[..32].ToLowerInvariant());
         Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, "ewallet.pem");

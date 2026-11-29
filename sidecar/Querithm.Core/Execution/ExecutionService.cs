@@ -14,8 +14,9 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     public Ulid Id { get; } = id;
     public string IdText { get; } = id.ToString();
     public Session? Session { get; } = session;
-    public string Sql { get; } = sql;
-    public ExecuteOptions Options { get; } = options;
+    /// <summary>The run's text; empty once the run ended (<see cref="ReleaseRunState"/>).</summary>
+    public string Sql { get; private set; } = sql;
+    public ExecuteOptions Options { get; private set; } = options;
     public CancellationTokenSource Cts { get; } = new();
     public volatile DbCommand? CurrentCommand;
     public ExecState State { get; set; } = ExecState.Queued;
@@ -55,6 +56,19 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     internal int CancelRequested;
     /// <summary>The escalation claimed the connection to close it: the run discards it, never pools it.</summary>
     bool _aborting;
+
+    /// <summary>
+    /// H8 (memory audit 2026-11-27): once the run has ended and written its history, it lets go of what only the run itself
+    /// reads — the script text, its parameters and the pending edit rechecks (handed to the recheck task already). What later
+    /// RPCs read stays: <see cref="Results"/> (grid edits), <see cref="Cells"/> (query.cell) and <see cref="Session"/>.
+    /// </summary>
+    internal void ReleaseRunState()
+    {
+        Sql = string.Empty;
+        if (Options.Parameters != null) Options = Options with { Parameters = null };
+        Rechecks = null;
+        StaleDatabase = null;
+    }
 
     internal void Hold(PhysicalConnection conn) { lock (Gate) Connection = conn; }
 
@@ -738,6 +752,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 var database = pending.Count > 0 ? pending[0].Trace.Database! : exec.StaleDatabase!;
                 _ = Task.Run(() => RecheckAsync(exec, session, pending, database, ended));
             }
+            exec.ReleaseRunState();
         }
     }
 
@@ -940,7 +955,7 @@ public sealed class ExecutionService : IAsyncDisposable
             }
         }
         exec.Results[resultIndex] = new RecordedResult(enc.Columns, enc.Origins, snapshot?.ProfileId, snapshot?.Database, edit);
-        await WriteFrame(FrameKind.Schema, exec, ri, ResultSetEncoder.ToIpc(enc.Schema, null), ct).ConfigureAwait(false);
+        await WriteFrame(FrameKind.Schema, exec, ri, enc.ToIpc(null), ct).ConfigureAwait(false);
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
         long row = 0;
@@ -954,13 +969,13 @@ public sealed class ExecutionService : IAsyncDisposable
                 if (enc.ShouldFlush)
                 {
                     using var batch = enc.Flush();
-                    await WriteFrame(FrameKind.Batch, exec, ri, ResultSetEncoder.ToIpc(enc.Schema, batch), ct).ConfigureAwait(false);
+                    await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
                 }
             }
             if (enc.PendingRows > 0)
             {
                 using var batch = enc.Flush();
-                await WriteFrame(FrameKind.Batch, exec, ri, ResultSetEncoder.ToIpc(enc.Schema, batch), ct).ConfigureAwait(false);
+                await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
             }
             await WriteFrame(FrameKind.EndOfResultSet, exec, ri, new[] { truncated ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
             if (truncated)
@@ -1120,6 +1135,9 @@ public sealed class ExecutionService : IAsyncDisposable
             catch (Exception ex) { _log.LogWarning("Execution {Id}: closing its connection failed: {Message}", exec.IdText, ex.Message); }
         }));
     }
+
+    /// <summary>Test seam: the execution behind an id, while it is open.</summary>
+    internal Execution? Find(string executionId) => _executions.GetValueOrDefault(executionId);
 
     /// <summary>Test seam for the real drivers (a real server always acknowledges a cancel, so the escalation never fires there).</summary>
     internal bool CloseConnectionOf(string executionId) => _executions.TryGetValue(executionId, out var exec) && CloseConnectionOf(exec);
@@ -1286,6 +1304,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     AddHistory(session, historySql, sw.Elapsed.TotalMilliseconds, affected, EnumText.Of(exec.State), error);
                 }
                 catch (Exception ex) { _log.LogWarning("History write failed: {Message}", ex.Message); }
+            exec.ReleaseRunState();
         }
     }
 

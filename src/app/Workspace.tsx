@@ -263,6 +263,7 @@ export function Workspace() {
         ], 150);
       }
     };
+    workspaceHooks.isTabVisible = (id) => !!e.api.getPanel(id)?.api.isVisible;
     workspaceHooks.activate = (id) => e.api.getPanel(id)?.api.setActive();
     // Strip order holds query and tool tabs alike (D17): positions are Dockview's, so moves land where they should.
     workspaceHooks.stripOrder = (tabId) => {
@@ -369,6 +370,7 @@ export function Workspace() {
     workspaceHooks.onTabAdded = undefined;
     workspaceHooks.onToolAdded = undefined;
     workspaceHooks.onTabRemoved = undefined;
+    workspaceHooks.isTabVisible = undefined;
     workspaceHooks.activate = undefined;
     workspaceHooks.stripOrder = undefined;
     workspaceHooks.allOrder = undefined;

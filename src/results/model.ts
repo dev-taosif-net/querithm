@@ -1,6 +1,6 @@
 // Result data held as Arrow batches (§7 Grid wiring): no row objects are materialized. Sorting and filtering
 // build an index array over the batches. Instances live outside React state; components subscribe to `version`.
-import { Precision, Type, type DataType, type RecordBatch, type Schema, type Vector } from "apache-arrow";
+import { Precision, Type, type Data, type DataType, type RecordBatch, type Schema, type Vector } from "apache-arrow";
 
 export type CellKind = "number" | "text" | "bool" | "temporal" | "binary";
 
@@ -254,6 +254,30 @@ export function buildColumns(schema: Schema): ColumnModel[] {
   return cols;
 }
 
+/**
+ * Bytes a batch keeps alive: the sizes of the distinct ArrayBuffers under its columns (a decoded frame's columns are
+ * views into the frame's one buffer). `seen` skips buffers counted before, by this batch or an earlier one of the set.
+ */
+export function batchBytes(batch: RecordBatch, seen: WeakSet<ArrayBufferLike> = new WeakSet()): number {
+  let bytes = 0;
+  const add = (a: ArrayBufferView | undefined) => {
+    const buf = a?.buffer;
+    if (!buf || seen.has(buf)) return;
+    seen.add(buf);
+    bytes += buf.byteLength;
+  };
+  const walk = (d: Data) => {
+    add(d.values as ArrayBufferView | undefined);
+    add(d.valueOffsets as ArrayBufferView | undefined);
+    add(d.nullBitmap);
+    add(d.typeIds as ArrayBufferView | undefined);
+    for (const c of d.children) walk(c);
+    for (const dd of d.dictionary?.data ?? []) walk(dd);
+  };
+  walk(batch.data);
+  return bytes;
+}
+
 /** One result set: Arrow batches + an optional view (sorted/filtered row indices). */
 export class ArrowResultSet {
   schema: Schema | null = null;
@@ -272,6 +296,9 @@ export class ArrowResultSet {
   filterColumns: number[] | null = null;
   /** Bumped whenever view rows are re-ordered or re-filtered: a grid selection made before refers to other rows. */
   viewVersion = 0;
+  /** Bytes the set's batches keep alive (`batchBytes`), for the result memory budget across tabs. */
+  bytes = 0;
+  private buffers = new WeakSet<ArrayBufferLike>();
   private view: Uint32Array | null = null;
   private lastBatch = 0;
   private vectors: Vector[][] = [];
@@ -303,6 +330,7 @@ export class ArrowResultSet {
     if (!this.schema) this.setSchema(batch.schema);
     this.starts.push(this.rowCount);
     this.batches.push(batch);
+    this.bytes += batchBytes(batch, this.buffers);
     this.vectors.push(batch.schema.fields.map((_, i) => batch.getChildAt(i)!));
     this.rowCount += batch.numRows;
     if (this.view && !this.filter && this.sort == null) this.view = null;
@@ -352,6 +380,24 @@ export class ArrowResultSet {
     const vec = this.vectors[b][col.field];
     if (!vec.isValid(i)) return NULL;
     return formatValue(col, vec, i, this.vectors[b]);
+  }
+
+  /** A small preview can decode an Arrow UTF-8 prefix without materializing the whole cell. */
+  previewText(row: number, colIndex: number, maxChars: number): string | null {
+    const col = this.columns[colIndex];
+    const [b, i] = this.locate(row);
+    const vec = this.vectors[b][col.field];
+    if (!vec.isValid(i)) return null;
+    if (col.arrowTypeId === Type.Utf8 || col.arrowTypeId === Type.LargeUtf8) {
+      const data = vec.data[0];
+      const start = Number(data.valueOffsets[i]);
+      const end = Number(data.valueOffsets[i + 1]);
+      const bytes = data.values as Uint8Array;
+      const stop = Math.min(end, start + 3 * maxChars);
+      const text = new TextDecoder().decode(bytes.subarray(start, stop), { stream: stop < end });
+      return text.slice(0, maxChars);
+    }
+    return formatValue(col, vec, i, this.vectors[b]).slice(0, maxChars);
   }
 
   /** The raw Arrow value of any field (hidden ones included) at a view row; null for SQL NULL. */
@@ -468,12 +514,17 @@ export class ArrowResultSet {
       this.sortDynamic(rows, this.columns[this.sort.col], this.sort.dir === "asc" ? 1 : -1);
     } else if (this.sort) {
       const col = this.columns[this.sort.col];
-      const keys = new Map<number, number | bigint | string | null>();
-      for (const r of rows) keys.set(r, this.key(r, col));
+      // Keys by physical row in a plain array (L1): no Map entry per row on a 1M-row sort.
+      const sparseKeys = rows.length < this.rowCount / 4
+        ? new Map(rows.map(r => [r, this.key(r, col)]))
+        : undefined;
+      const keys = sparseKeys ? undefined : new Array<number | bigint | string | null>(this.rowCount);
+      if (keys) for (const r of rows) keys[r] = this.key(r, col);
+      const key = (r: number) => keys ? keys[r] : sparseKeys!.get(r)!;
       const dir = this.sort.dir === "asc" ? 1 : -1;
       rows.sort((a, b) => {
-        const ka = keys.get(a)!;
-        const kb = keys.get(b)!;
+        const ka = key(a);
+        const kb = key(b);
         if (ka === kb) return a - b;
         if (ka === null) return 1;
         if (kb === null) return -1;
@@ -652,8 +703,22 @@ export class ExecutionData {
   get totalRows(): number {
     return this.resultSets.reduce((n, r) => n + r.rowCount, 0);
   }
+
+  /** Bytes the run's result sets keep alive (the result memory budget). */
+  get bytes(): number {
+    return this.resultSets.reduce((n, r) => n + r.bytes, 0);
+  }
 }
 
 export const executionData = new Map<string, ExecutionData>();
+
+/**
+ * The ArrayBuffer to transfer for Arrow IPC bytes: the bytes' own buffer when they fill it (what `tableToIPC` returns,
+ * a freshly joined buffer), else a copy of just these bytes (a view into a larger buffer must not hand all of it over).
+ */
+export function ipcBuffer(ipc: Uint8Array): ArrayBuffer {
+  const buf = ipc.buffer as ArrayBuffer;
+  return ipc.byteOffset === 0 && ipc.byteLength === buf.byteLength ? buf : buf.slice(ipc.byteOffset, ipc.byteOffset + ipc.byteLength);
+}
 
 export const __test = { decimalToString, decimalToBigInt, formatMicros, formatTimeMicros };

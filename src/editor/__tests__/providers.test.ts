@@ -899,6 +899,66 @@ describe("diagnostics", () => {
     await vi.advanceTimersByTimeAsync(310);
     expect(rpc).not.toHaveBeenCalled();
   });
+
+  it("N-W2: switching back to a model already checked at that version sends nothing; an edit or engine switch re-checks", async () => {
+    vi.useFakeTimers();
+    const a = doc("tsql", "select 1");
+    const b = doc("tsql", "select 2");
+    const editor = new FakeEditor(null, {});
+    hooks.created.forEach((l) => l(editor));
+    rpc.mockResolvedValue([]);
+    editor.setModel(a);
+    await vi.advanceTimersByTimeAsync(310);
+    editor.setModel(b);
+    await vi.advanceTimersByTimeAsync(310);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    rpc.mockClear();
+    // Tab switches back and forth (the tab-close storm): nothing is sent again.
+    for (let i = 0; i < 5; i++) {
+      editor.setModel(a);
+      await vi.advanceTimersByTimeAsync(310);
+      editor.setModel(b);
+      await vi.advanceTimersByTimeAsync(310);
+    }
+    expect(rpc).not.toHaveBeenCalled();
+    // An edit bumps the version: the next switch to it re-checks.
+    a.text = "selec 1";
+    a.version++;
+    editor.setModel(a);
+    await vi.advanceTimersByTimeAsync(310);
+    expect(rpc).toHaveBeenCalledWith("lang.diagnostics", { docId: a.tabId, text: "selec 1", dialect: "tsql" });
+    // An engine switch on the shown model re-checks for the new dialect (PostgreSQL: markers cleared, no request).
+    rpc.mockClear();
+    fake.monaco.editor.setModelMarkers.mockClear();
+    a.lang = "pgsql";
+    editor.languageCbs.forEach((c) => c());
+    await vi.advanceTimersByTimeAsync(310);
+    expect(fake.monaco.editor.setModelMarkers).toHaveBeenCalledWith(a, "querithm", []);
+    // Back to T-SQL: a request again, though the text did not change.
+    a.lang = "tsql";
+    editor.languageCbs.forEach((c) => c());
+    await vi.advanceTimersByTimeAsync(310);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("N-W2: a failed request records nothing, and a disposed model is forgotten", async () => {
+    vi.useFakeTimers();
+    const a = doc("tsql", "select 1");
+    const editor = new FakeEditor(null, {});
+    hooks.created.forEach((l) => l(editor));
+    rpc.mockRejectedValueOnce(new Error("down"));
+    editor.setModel(a);
+    await vi.advanceTimersByTimeAsync(310);
+    expect(P.diagnosedFor(a.tabId, a as never)).toBe(false);
+    rpc.mockResolvedValue([]);
+    editor.setModel(null);
+    editor.setModel(a);
+    await vi.advanceTimersByTimeAsync(310);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(P.diagnosedFor(a.tabId, a as never)).toBe(true);
+    hooks.disposed.forEach((l) => l(a.tabId));
+    expect(P.diagnosedFor(a.tabId, a as never)).toBe(false);
+  });
 });
 
 describe("keyword case on type", () => {

@@ -68,6 +68,17 @@ public sealed class LruCache<TKey, TValue>(int capacity) where TKey : notnull
         }
     }
 
+    /// <summary>Whether any entry matches <paramref name="match"/> (O(n) under the lock), without touching the order.</summary>
+    public bool Any(Func<TKey, TValue, bool> match)
+    {
+        lock (_gate)
+        {
+            foreach (var (key, node) in _map)
+                if (match(key, node.Value.Value)) return true;
+            return false;
+        }
+    }
+
     /// <summary>Removes every entry <paramref name="match"/> accepts (a document cached under several keys).</summary>
     public int RemoveWhere(Func<TKey, TValue, bool> match)
     {

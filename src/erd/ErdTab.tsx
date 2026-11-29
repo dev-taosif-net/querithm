@@ -82,9 +82,10 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
 
   useEffect(() => {
     let live = true;
+    const ctl = new AbortController();
     const t0 = performance.now();
     setPositions(null);
-    void layoutAsync({ nodes: graph.nodes.map((n) => ({ id: n.id, width: n.width, height: n.height })), edges: graph.edges })
+    void layoutAsync({ nodes: graph.nodes.map((n) => ({ id: n.id, width: n.width, height: n.height })), edges: graph.edges }, ctl.signal)
       .then((p) => {
         if (!live) return;
         setPositions(p);
@@ -92,9 +93,12 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
         erdBench.lastLayoutMs = performance.now() - t0;
         erdBench.lastNodes = graph.nodes.length;
       })
-      .catch((e) => toast("error", `Layout failed: ${(e as Error).message}`));
+      .catch((e) => {
+        if (live) toast("error", `Layout failed: ${(e as Error).message}`);
+      });
     return () => {
       live = false;
+      ctl.abort(); // L3: a layout still running in the worker stops with the diagram
     };
   }, [graph]);
 

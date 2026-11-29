@@ -238,6 +238,8 @@ async function bigResult(rows = 1_000_000, columns = 40, scrollFrames = 240) {
   // Warm the sidecar's encoder (JIT) the way any first real query would, then measure.
   const warm = await rpc("bench.synthetic", { rows: 20_000, columns });
   await streamExecution(warm.executionId!, { onSchema() {}, onBatch() {}, onEndResultSet() {}, onEnd() {} }).done;
+  // L3: the warm-up run is released in the sidecar like any closed run.
+  void rpc("query.close", { executionId: warm.executionId! }).catch(() => {});
   const t0 = performance.now();
   const r = await rpc("bench.synthetic", { rows, columns });
   const exId = r.executionId!;
@@ -371,6 +373,8 @@ async function resultLayouts(sets = 500) {
     onEndResultSet: (ri, tr) => tmp.get(ri).finish(tr),
     onEnd: () => {},
   }).done;
+  // L3: only the rows are reused below; the source run is released in the sidecar.
+  void rpc("query.close", { executionId: src.executionId! }).catch(() => {});
   const one = tmp.get(0);
   const exId = `bench-layouts-${Date.now()}`;
   const data = new ExecutionData(exId);
@@ -799,6 +803,7 @@ async function disconnect(profileId: string) {
 }
 
 export function installBench() {
+  benchMarks.on = true; // L3: the app records bench timings only while the harness is installed
   /** Smoke diagnostics: each grid staging's table, whether its rows finished loading, and why each cell of row 0 is locked. */
   const stagingInfo = async () => {
     const { stagings } = await import("../results/staging");

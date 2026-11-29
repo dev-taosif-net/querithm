@@ -53,6 +53,24 @@ export interface StagedCounts {
 }
 
 const MAX_UNDO = 200;
+/**
+ * Undo steps are whole copies of the staged state (L1): past this many characters of copies (staged text plus a small
+ * per-cell cost) the oldest steps go, so a large paste undone in place cannot hold 200 copies of itself.
+ * The newest step always stays.
+ */
+export const MAX_UNDO_CHARS = 8_000_000;
+const CELL_COST = 16;
+
+/** The characters an undo step holds (its staged texts plus CELL_COST per cell or deleted row). */
+function snapshotChars(s: StateSnapshot): number {
+  let n = s.deleted.length * CELL_COST;
+  const cells = (list: [number, Cell][]) => {
+    for (const [, c] of list) n += CELL_COST + (c.value?.length ?? 0);
+  };
+  for (const [, list] of s.edits) cells(list);
+  for (const r of s.inserted) cells(r.values);
+  return n;
+}
 /** Rows one Duplicate copies at most. */
 export const MAX_DUPLICATE = 1000;
 export const CHANGED_ON_SERVER = "This row changed on the server after the query ran (or it was deleted). Re-run the query to edit it.";
@@ -75,6 +93,8 @@ export class GridStaging {
   outcomeUnknown?: string;
   version = 0;
   private undoStack: StateSnapshot[] = [];
+  /** `snapshotChars` of every step in undoStack. */
+  private undoChars = 0;
   private redoStack: StateSnapshot[] = [];
   private nextId = 1;
   private listeners = new Set<() => void>();
@@ -238,9 +258,8 @@ export class GridStaging {
     }
     // Nothing changed: no undo step, and redo survives.
     if (JSON.stringify(before) !== JSON.stringify(this.snapshot())) {
-      this.undoStack.length = undoLen;
-      this.undoStack.push(before);
-      if (this.undoStack.length > MAX_UNDO) this.undoStack.shift();
+      while (this.undoStack.length > undoLen) this.undoChars -= snapshotChars(this.undoStack.pop()!);
+      this.pushUndo(before);
       this.redoStack = [];
       this.changed();
     }
@@ -250,9 +269,22 @@ export class GridStaging {
   /** Records the state before a change, for undo. */
   private record() {
     if (this.batching) return;
-    this.undoStack.push(this.snapshot());
-    if (this.undoStack.length > MAX_UNDO) this.undoStack.shift();
+    this.pushUndo(this.snapshot());
     this.redoStack = [];
+  }
+
+  /** Adds an undo step; the oldest go past MAX_UNDO steps or MAX_UNDO_CHARS characters. */
+  private pushUndo(s: StateSnapshot) {
+    this.undoStack.push(s);
+    this.undoChars += snapshotChars(s);
+    while (this.undoStack.length > 1 && (this.undoStack.length > MAX_UNDO || this.undoChars > MAX_UNDO_CHARS)) {
+      this.undoChars -= snapshotChars(this.undoStack.shift()!);
+    }
+  }
+
+  /** Undo steps held and their size (tests). */
+  get undoDepth(): { steps: number; chars: number } {
+    return { steps: this.undoStack.length, chars: this.undoChars };
   }
 
   /** Stages one or more cell values as one undo step. Cells that cannot be edited are skipped; returns how many were staged. */
@@ -422,6 +454,7 @@ export class GridStaging {
   undo(): boolean {
     const s = this.undoStack.pop();
     if (!s) return false;
+    this.undoChars -= snapshotChars(s);
     this.redoStack.push(this.snapshot());
     this.restore(s);
     this.changed();
@@ -431,7 +464,7 @@ export class GridStaging {
   redo(): boolean {
     const s = this.redoStack.pop();
     if (!s) return false;
-    this.undoStack.push(this.snapshot());
+    this.pushUndo(this.snapshot());
     this.restore(s);
     this.changed();
     return true;
@@ -596,6 +629,7 @@ export class GridStaging {
     });
     this.revalidate();
     this.undoStack = [];
+    this.undoChars = 0;
     this.redoStack = [];
     this.changed();
   }

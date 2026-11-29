@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { closedAgo, entryAt, MAX_CLOSED_CHARS, snapshotOf, useClosedTabs, type ClosedTabSnapshot } from "../closedTabs";
+import { closedAgo, entryAt, MAX_CLOSED_BYTES, snapshotOf, textBytes, useClosedTabs, type ClosedTabSnapshot } from "../closedTabs";
 import type { BoundObject, TabState } from "../tabs";
 
 const s = () => useClosedTabs.getState();
@@ -25,8 +25,35 @@ describe("useClosedTabs store", () => {
     expect(s().list).toHaveLength(27);
     s().push(big("b3.sql")); // 9 MB: b1 and everything older go
     expect(s().list.map((x) => x.title)).toEqual(["b3.sql", "b2.sql"]);
-    s().push({ ...snap("huge.sql"), sql: "x".repeat(MAX_CLOSED_CHARS + 1) });
-    expect(s().list.map((x) => x.title)).toEqual(["huge.sql"]); // a single tab larger than the cap is still kept
+    s().push({ ...snap("huge.sql"), sql: "x".repeat(MAX_CLOSED_BYTES + 1) });
+    expect(s().list.map((x) => x.title)).toEqual(["huge.sql"]);
+  });
+
+  it("N-W3: a single tab larger than the cap keeps only its start, flagged; a notebook that large is not kept", () => {
+    s().push(snap("small.sql", "select 1"));
+    s().push({ ...snap("huge.sql"), sql: "x".repeat(MAX_CLOSED_BYTES + 100) });
+    expect(s().list).toHaveLength(1); // the cap is full: the older one went
+    expect(s().list[0]).toMatchObject({ title: "huge.sql", truncated: true });
+    expect(s().list[0].sql.length).toBe(MAX_CLOSED_BYTES);
+    s().push({ ...snap("big.sqlbook"), notebook: true, sql: "{" + "x".repeat(MAX_CLOSED_BYTES) });
+    expect(s().list.map((x) => x.title)).toEqual(["huge.sql"]);
+  });
+
+  it("N-W3: counts two bytes per character for text outside Latin-1, and never splits a surrogate pair", () => {
+    expect(textBytes("abc")).toBe(3);
+    expect(textBytes("é")).toBe(1);
+    expect(textBytes("日本")).toBe(4);
+    s().push({ ...snap("cjk.sql"), sql: "日".repeat(MAX_CLOSED_BYTES / 2 - 1) }); // fits: 8 MB - 2 bytes
+    expect(s().list[0].truncated).toBeUndefined();
+    s().push({ ...snap("cjk2.sql"), sql: "日".repeat(MAX_CLOSED_BYTES / 2 - 1) }); // both: 16 MB, the older goes
+    expect(s().list.map((x) => x.title)).toEqual(["cjk2.sql"]);
+    // An emoji (a surrogate pair) across the cut: the cut moves before it.
+    const text = "a".repeat(MAX_CLOSED_BYTES / 2 - 1) + "😀" + "b".repeat(10);
+    s().push({ ...snap("emoji.sql"), sql: text });
+    const kept = s().list[0];
+    expect(kept.truncated).toBe(true);
+    expect(kept.sql.length).toBe(MAX_CLOSED_BYTES / 2 - 1);
+    expect(kept.sql.endsWith("a")).toBe(true);
   });
 
   it("a bulk close is one entry: entryAt finds its tabs; removeMany drops them together", () => {

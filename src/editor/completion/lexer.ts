@@ -487,7 +487,22 @@ export function tokenize(text: string, dialect: Dialect): Token[] {
 // ---------------------------------------------------------------------------------------------
 
 const CACHE_SIZE = 4;
+/**
+ * M4: older entries are kept only while the cache holds at most this many characters in all. The newest entry is always
+ * kept (it is the one being typed in), so a single large script still lexes incrementally; a large text that is no
+ * longer typed in does not stay pinned behind it.
+ */
+export const CACHE_MAX_CHARS = 2_000_000;
 const cache: TokenStream[] = [];
+
+function trimCache(): void {
+  if (cache.length > CACHE_SIZE) cache.length = CACHE_SIZE;
+  let total = cache.length ? cache[0].text.length : 0;
+  for (let i = 1; i < cache.length; i++) {
+    total += cache[i].text.length;
+    if (total > CACHE_MAX_CHARS) { cache.length = i; return; }
+  }
+}
 
 /** Length of the common prefix of two strings, compared 2,048 characters at a time. */
 export function commonPrefix(a: string, b: string): number {
@@ -648,8 +663,22 @@ export function getStream(text: string, dialect: Dialect): TokenStream {
     stream = fullLex(text, dialect);
   }
   cache.unshift(stream);
-  if (cache.length > CACHE_SIZE) cache.length = CACHE_SIZE;
+  trimCache();
   return stream;
+}
+
+/**
+ * M4: drops the cached streams whose text length `isLive` rejects. Called when an editor model goes away, with the
+ * lengths of the models still open, so a closed tab's text and tokens are not kept (a stream kept by mistake only
+ * costs memory; one dropped by mistake only costs one full lex).
+ */
+export function retainTokenStreams(isLive: (textLength: number) => boolean): void {
+  for (let i = cache.length - 1; i >= 0; i--) if (!isLive(cache[i].text.length)) cache.splice(i, 1);
+}
+
+/** Test hook: the number of cached token streams. */
+export function tokenCacheSize(): number {
+  return cache.length;
 }
 
 /** Test hook: drop all cached token streams. */

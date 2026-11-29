@@ -42,23 +42,25 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
             sessions.Pin(s, conn);
         }
         s.TracePinned = true;
-        var spid = await s.Provider.GetSpidAsync(s.Pinned!.Db, ct).ConfigureAwait(false)
-                   ?? throw new QuerithmException("noSpid", "Could not determine the session's SPID.");
-        s.Spid = spid;
-
-        var control = await sessions.PoolFor(s).BorrowAsync(s.Database, null, ct).ConfigureAwait(false);
-        var check = await provider.CheckAsync(control.Db, ct).ConfigureAwait(false);
-        if (!check.Available)
+        PhysicalConnection? control = null;
+        int spid;
+        string name;
+        try
         {
-            await control.Pool.ReturnAsync(control).ConfigureAwait(false);
-            await UnpinAsync(s).ConfigureAwait(false);
-            throw new QuerithmException("permission", check.Reason ?? "Trace is not available.");
+            spid = await s.Provider.GetSpidAsync(s.Pinned!.Db, ct).ConfigureAwait(false)
+                   ?? throw new QuerithmException("noSpid", "Could not determine the session's SPID.");
+            s.Spid = spid;
+            control = await sessions.PoolFor(s).BorrowAsync(s.Database, null, ct).ConfigureAwait(false);
+            var check = await provider.CheckAsync(control.Db, ct).ConfigureAwait(false);
+            if (!check.Available) throw new QuerithmException("permission", check.Reason ?? "Trace is not available.");
+            name = $"{Prefix}{spid}";
+            await provider.StartAsync(control.Db, name, spid, ct).ConfigureAwait(false);
         }
-        var name = $"{Prefix}{spid}";
-        try { await provider.StartAsync(control.Db, name, spid, ct).ConfigureAwait(false); }
         catch
         {
-            await control.Pool.ReturnAsync(control).ConfigureAwait(false);
+            // M8: whatever failed (the SPID read, the borrow, the check, the start, or a cancel), the borrowed control
+            // goes back and the session is no longer pinned for a trace.
+            if (control != null) await control.Pool.ReturnAsync(control).ConfigureAwait(false);
             await UnpinAsync(s).ConfigureAwait(false);
             throw;
         }

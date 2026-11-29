@@ -54,7 +54,7 @@ export const Cell = memo(function Cell(p: CellProps) {
         <CellBar {...p} />
         {cell.kind === "sql" ? <SqlBody {...p} /> : <MarkdownBody {...p} />}
         {cell.note && <div className="text-[11px] text-muted mt-1">{cell.note}</div>}
-        {cell.kind === "sql" && <CellOutput tabId={tabId} cell={cell} engine={knownEngine(p.engine)} />}
+        {cell.kind === "sql" && <CellOutput tabId={tabId} cell={cell} engine={knownEngine(p.engine)} visible={p.visible} />}
       </div>
     </section>
   );

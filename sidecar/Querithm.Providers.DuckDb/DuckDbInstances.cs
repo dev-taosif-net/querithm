@@ -39,8 +39,18 @@ public static class DuckDbInstances
     /// <summary>Test seam (L20): awaited inside a file's gate, before the driver opens it, with the Data Source string.</summary>
     internal static readonly AsyncLocal<Func<string, CancellationToken, Task>?> BeforeOpen = new();
 
-    /// <summary>The memory cap of each instance: a quarter of the memory this process may use, at least 256 MB (DuckDB's default is 80 %).</summary>
-    public static long MemoryLimitBytes => Math.Max(256L << 20, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 4);
+    /// <summary>The memory cap of each instance (DuckDB's default is 80 %): <see cref="MemoryLimitFor"/> of the memory this process may use.</summary>
+    public static long MemoryLimitBytes => MemoryLimitFor(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+
+    public const long MinMemoryLimitBytes = 256L << 20;
+    public const long MaxMemoryLimitBytes = 2L << 30;
+
+    /// <summary>
+    /// H12: an eighth of <paramref name="totalBytes"/>, between 256 MiB and 2 GiB. Each DuckDB tab is an instance of its
+    /// own, so a quarter each let three or four tabs reach all of the machine's memory; the cap is a ceiling, not a
+    /// reservation (past it DuckDB spills to its temp directory or fails the query with its out-of-memory error).
+    /// </summary>
+    public static long MemoryLimitFor(long totalBytes) => Math.Clamp(totalBytes / 8, MinMemoryLimitBytes, MaxMemoryLimitBytes);
 
     public static async Task<DuckDBConnection> OpenAsync(string? dataDir, FileGrant? file, CancellationToken ct, long? memoryLimitBytes = null, int? threads = null)
     {
@@ -63,6 +73,7 @@ public static class DuckDbInstances
                 if (BeforeOpen.Value is { } hook) await hook(entry.DataSource, ct).ConfigureAwait(false);
                 var c = await OpenConnectionAsync(entry.DataSource, entry.Mode, dataDir, memoryLimitBytes, threads, isFile: true, ct).ConfigureAwait(false);
                 lock (Sync) entry.Connections.Add(c);
+                c.StateChange += OnStateChange;
                 return c;
             }
             finally
@@ -143,6 +154,26 @@ public static class DuckDbInstances
             e.Connections.RemoveAll(c => c.State != System.Data.ConnectionState.Open);
             if (e.Connections.Count == 0 && e.Pending == 0) ByIdentity.Remove(identity);
         }
+    }
+
+    /// <summary>
+    /// H12: a file's entry goes when its last connection closes, not at the next open (which may never come). Raised by
+    /// the driver; only the short lock is taken.
+    /// </summary>
+    static void OnStateChange(object? sender, System.Data.StateChangeEventArgs e)
+    {
+        if (e.CurrentState == System.Data.ConnectionState.Open || sender is not DuckDBConnection c) return;
+        c.StateChange -= OnStateChange;
+        lock (Sync)
+            foreach (var (identity, entry) in ByIdentity.ToList())
+                if (entry.Connections.Remove(c) && entry.Connections.Count == 0 && entry.Pending == 0)
+                    ByIdentity.Remove(identity);
+    }
+
+    /// <summary>Test hook: whether the file's entry is held right now, without pruning first.</summary>
+    internal static bool Tracks(string identity)
+    {
+        lock (Sync) return ByIdentity.ContainsKey(identity);
     }
 
     /// <summary>Test hook: the files with an open connection, as (identity, data source, mode).</summary>

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { useExecutions, type ExecutionView } from "../executions";
+import { sqlFingerprint, useExecutions, type ExecutionView } from "../executions";
 
 const view = (id: string, o: Partial<ExecutionView> = {}): ExecutionView => ({
   id, tabId: "t1", sessionId: "s1", state: "running", startedAt: 0, resultSetCount: 0, truncated: false,
@@ -28,6 +28,16 @@ describe("executions store", () => {
     s().patch("nope", () => { called = true; return {}; });
     expect(called).toBe(false);
     expect(s()).toBe(before);
+  });
+  it("M15: put keeps a compact fingerprint of a long script, not the script itself", () => {
+    const script = `SELECT 1;\n${"-- filler line of a long script\n".repeat(50_000)}`;
+    s().put(view("e1", { sql: script }));
+    const kept = s().views.e1.sql;
+    expect(kept.length).toBeLessThan(40);
+    expect(kept).toBe(sqlFingerprint(`  ${script}\n`)); // same text, other surrounding whitespace: same fingerprint
+    expect(kept).not.toBe(sqlFingerprint(script.replace("SELECT 1", "SELECT 2")));
+    expect(sqlFingerprint(kept)).toBe(kept); // idempotent
+    expect(sqlFingerprint("  select 1 ")).toBe("select 1"); // short texts are their own fingerprint
   });
   it("drop removes only that view", () => {
     s().put(view("e1"));

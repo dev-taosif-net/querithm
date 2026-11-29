@@ -42,6 +42,11 @@ function useDebugDecorations(tab: TabState) {
     }
     deco.current = ed.createDecorationsCollection(items);
   }, [tab.id, dbg?.line, dbg?.breakpoints, dbg?.currentOid, dbg?.functionOid, dbg]);
+  // L2: the panel going away (tab closed, view switched) takes its decorations off the editor.
+  useEffect(() => () => {
+    deco.current?.clear();
+    deco.current = null;
+  }, []);
 }
 
 /** `lead`: the Runtime view's Trace | Debug switch, at the start of the tool row. */

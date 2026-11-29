@@ -36,7 +36,7 @@ vi.mock("../tabActions", async (orig) => {
 });
 
 import { Banner, Palette, Toasts } from "../Palette";
-import { TabList, TabSwitcher } from "../TabList";
+import { sqlCacheIds, TabList, TabSwitcher } from "../TabList";
 import { TOAST_MS, TOAST_RESUME_MS, useUi } from "../../store/ui";
 import { ANNOUNCE_GAP_MS, resetAnnouncer, useAnnounce } from "../../store/announce";
 import { Announcer } from "../Announcer";
@@ -610,6 +610,18 @@ describe("TabList", () => {
     await user.type(screen.getByLabelText("Search open tabs"), "77");
     expect(screen.getAllByRole("option").map((o) => o.getAttribute("aria-label")!.split(",")[0])).toEqual(["two"]);
     delete h.models.t1;
+  });
+
+  it("N-misc: a closed tab's cached search text is dropped when the list is built again", () => {
+    h.models.t2 = "select 1";
+    const first = render(<TabList onClose={() => {}} />);
+    expect(sqlCacheIds()).toContain("t2");
+    first.unmount();
+    const { t2: _, ...rest } = useTabs.getState().tabs;
+    useTabs.setState({ tabs: rest, order: ["t1", "empty1"], mru: ["t1", "empty1"] });
+    render(<TabList onClose={() => {}} />);
+    expect(sqlCacheIds()).not.toContain("t2");
+    delete h.models.t2;
   });
 
   it("shows the first statement of a tab's SQL as a third line", () => {

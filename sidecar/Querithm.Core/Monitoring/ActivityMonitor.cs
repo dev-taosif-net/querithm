@@ -203,7 +203,14 @@ public sealed class ActivityMonitor : IAsyncDisposable
         Publish(statusOnly: true);
         _notifier.Notify("monitor.stopped", new MonitorStoppedEvent { MonitorId = Id, Reason = reason });
         _stop.Cancel();
+        // H10: no RPC reads a stopped monitor (MonitorService.Get refuses it) and the UI already has the reason, so its
+        // history goes now rather than when the next monitor starts or the UI stops this one.
+        lock (_state) _history.Clear();
+        StoppedItself?.Invoke(this);
     }
+
+    /// <summary>The monitor stopped on its own (refused, sign-in rejected), after it told the UI why.</summary>
+    public event Action<ActivityMonitor>? StoppedItself;
 
     string Describe(Exception ex) =>
         ex is QuerithmException q ? q.Message : Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;

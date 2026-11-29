@@ -1,6 +1,6 @@
 // A SQL cell's output (Phase C3/C4): what the run did (rows, time, errors, messages), then its result as a compact grid
 // or a chart. A result read from the file is shown as a plain table until the cell runs again.
-import { lazy, memo, Suspense, useCallback, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useExecutions } from "../store/executions";
 import { useExecutionData } from "../results/ResultsPanel";
 import type { ArrowResultSet } from "../results/model";
@@ -21,13 +21,39 @@ const SAVED_ROWS_SHOWN = 200;
 const noSubscribe = () => () => {};
 const zero = () => 0;
 
-export const CellOutput = memo(function CellOutput({ tabId, cell, engine }: { tabId: string; cell: CellState; engine: Engine }) {
-  if (cell.executionId) return <LiveOutput tabId={tabId} cell={cell} executionId={cell.executionId} engine={engine} />;
+/** How far outside the notebook's scroll view a cell's grid or chart stays mounted (H2: only cells near the view hold one). */
+export const NEAR_VIEW_MARGIN = "600px 0px";
+
+/**
+ * Whether the element is on screen or within NEAR_VIEW_MARGIN of it. Changes only when the element crosses that edge
+ * (IntersectionObserver), never per scroll frame; true where there is no IntersectionObserver.
+ */
+export function useNearViewport(el: HTMLElement | null): boolean {
+  // Unknown until the observer's first report (it comes at once): a notebook opening mounts only the cells it shows.
+  const [near, setNear] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined" || !el) return;
+    const io = new IntersectionObserver((entries) => {
+      const e = entries[entries.length - 1];
+      if (e) setNear(e.isIntersecting);
+    }, { rootMargin: NEAR_VIEW_MARGIN });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [el]);
+  return near;
+}
+
+export const CellOutput = memo(function CellOutput({ tabId, cell, engine, visible = true }: { tabId: string; cell: CellState; engine: Engine; visible?: boolean }) {
+  if (cell.executionId) return <LiveOutput tabId={tabId} cell={cell} executionId={cell.executionId} engine={engine} visible={visible} />;
   if (cell.saved) return <SavedTable saved={cell.saved} />;
   return null;
 });
 
-function LiveOutput({ tabId, cell, executionId, engine }: { tabId: string; cell: CellState; executionId: string; engine: Engine }) {
+function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: string; cell: CellState; executionId: string; engine: Engine; visible: boolean }) {
+  const [box, setBox] = useState<HTMLDivElement | null>(null);
+  // A grid or chart (canvases, a chart worker) only for cells near the view of a shown notebook; the others keep its size.
+  const near = useNearViewport(box);
+  const mounted = visible && near;
   const view = useExecutions((s) => s.views[executionId]);
   const data = useExecutionData(executionId);
   const [selected, setSelected] = useState(0);
@@ -107,23 +133,29 @@ function LiveOutput({ tabId, cell, executionId, engine }: { tabId: string; cell:
         </div>
       )}
       {rs && rs.columns.length > 0 && (
-        <div className="mt-1">
+        <div className="mt-1" ref={setBox}>
+          {!mounted ? (
+            <div className="border border-line rounded" data-q-cell-parked style={{ height: chartOn ? CHART_HEIGHT + 60 : gridHeight(rs) }} />
+          ) : (
           <Suspense fallback={<div className="h-[60px]" />}>
             {chartOn ? (
               <div className="flex flex-col border border-line rounded" style={{ height: CHART_HEIGHT + 60 }}>
                 <ChartView key={`${executionId}:${rs.index}`} rs={rs} spec={cell.chart} onSpecChange={onSpec} title={`cell-${cell.runNumber ?? 0}`} height={CHART_HEIGHT} />
               </div>
             ) : (
-              <div className="relative border border-line rounded overflow-hidden" style={{ height: Math.min(GRID_MAX, (rs.visibleRows + 1) * ROW_H + 14) }}>
+              <div className="relative border border-line rounded overflow-hidden" style={{ height: gridHeight(rs) }}>
                 <ResultGrid key={`${executionId}:${rs.index}`} rs={rs} executionId={executionId} engine={engine} />
               </div>
             )}
           </Suspense>
+          )}
         </div>
       )}
     </div>
   );
 }
+
+const gridHeight = (rs: ArrowResultSet) => Math.min(GRID_MAX, (rs.visibleRows + 1) * ROW_H + 14);
 
 /** A result saved in the file: text only, the first rows shown. */
 function SavedTable({ saved }: { saved: SavedOutput }) {

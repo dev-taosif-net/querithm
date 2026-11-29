@@ -214,6 +214,24 @@ impl Relay {
         Push::Wait(self.stale_after - silent)
     }
 
+    /// H13: whether a frame for `exec_id` goes nowhere — an earlier engine's, a run that ended, or a discarded run — so
+    /// `read_frames` skips its payload instead of allocating it. Does the bookkeeping `try_push` would: a discarded run's
+    /// end removes its entry. Makes no entry. A run that is not dropped here may still be dropped by `try_push`.
+    fn drops(&self, generation: u64, exec_id: &str, kind: u8) -> bool {
+        let mut queues = self.queues.lock().unwrap();
+        if queues.generation != generation || queues.ended_set.contains(exec_id) {
+            return true;
+        }
+        if !queues.by_id.get(exec_id).is_some_and(|q| q.discarded) {
+            return false;
+        }
+        if kind == KIND_END_OF_EXECUTION {
+            queues.by_id.remove(exec_id);
+            queues.remember_end(exec_id.to_owned());
+        }
+        true
+    }
+
     /// The next frame of an execution, waiting up to `wait`. Empty = nothing yet; `[KIND_GONE, 0, 0]` = its frames were
     /// dropped (or it already ended), so there is nothing to wait for.
     async fn next(&self, exec_id: &str, wait: Duration) -> Vec<u8> {
@@ -329,6 +347,11 @@ pub async fn read_frames<R: AsyncRead + Unpin>(relay: &Relay, generation: u64, m
             ));
         }
         let exec_id = ulid_string(&header[1..17]);
+        // H13 / N-R4: a frame that goes nowhere is read through a small buffer, never allocated (or zero-filled) whole.
+        if relay.drops(generation, &exec_id, kind) {
+            skip(&mut stream, len - FRAME_HEADER_LEN).await?;
+            continue;
+        }
         // The webview gets [kind][resultIndex u16][payload]; the id is implied by the call.
         let mut frame = Vec::with_capacity(3 + len - FRAME_HEADER_LEN);
         frame.push(kind);
@@ -337,6 +360,17 @@ pub async fn read_frames<R: AsyncRead + Unpin>(relay: &Relay, generation: u64, m
         stream.read_exact(&mut frame[3..]).await?;
         relay.push(generation, exec_id, kind, frame).await;
     }
+}
+
+/// Reads and drops `n` bytes of `stream` through an 8 KiB buffer.
+async fn skip<R: AsyncRead + Unpin>(stream: &mut R, mut n: usize) -> std::io::Result<()> {
+    let mut buf = [0u8; 8 * 1024];
+    while n > 0 {
+        let take = n.min(buf.len());
+        stream.read_exact(&mut buf[..take]).await?;
+        n -= take;
+    }
+    Ok(())
 }
 
 /// Next frame of an execution as raw bytes (never JSON, §15 rule 4). Empty response = nothing yet; poll again.
@@ -719,6 +753,40 @@ mod tests {
         want.extend_from_slice(b"schema");
         assert_eq!(relay.next(&ulid_string(&a), Duration::from_secs(1)).await, want);
         assert_eq!(relay.next(&ulid_string(&b), Duration::from_millis(50)).await, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn read_frames_skips_the_payload_of_a_discarded_or_ended_run_and_keeps_the_stream_framed() {
+        // H13 / N-R4: such a frame is drained through a small buffer, not allocated; the frames after it still arrive whole.
+        let relay = Relay::with_stale_after(Duration::from_secs(60));
+        let (a, b, c) = ([4u8; 16], [5u8; 16], [6u8; 16]);
+        relay.discard(ulid_string(&a));
+        push(&relay, &ulid_string(&c), end()).await;
+        assert_eq!(relay.next(&ulid_string(&c), Duration::from_secs(1)).await, end());
+        assert!(relay.drops(relay.generation(), &ulid_string(&a), KIND_BATCH));
+        assert!(relay.drops(relay.generation(), &ulid_string(&c), KIND_BATCH), "an ended run");
+        assert!(relay.drops(relay.generation() + 1, &ulid_string(&b), KIND_BATCH), "another engine's");
+        assert!(!relay.drops(relay.generation(), &ulid_string(&b), KIND_BATCH));
+        assert_eq!(entries(&relay), 1, "asking makes no entry: the discarded run only");
+
+        // Payloads larger than the skip buffer, then a frame of a run that is read.
+        let mut bytes = wire(KIND_BATCH, &a, &vec![9u8; 100_000]);
+        bytes.extend(wire(KIND_BATCH, &c, &vec![8u8; 20_000]));
+        bytes.extend(wire(KIND_END_OF_EXECUTION, &a, b"end"));
+        bytes.extend(wire(KIND_BATCH, &b, b"rows"));
+        let err = read_frames(&relay, relay.generation(), &bytes[..]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut want = vec![KIND_BATCH, 0, 0];
+        want.extend_from_slice(b"rows");
+        assert_eq!(relay.next(&ulid_string(&b), Duration::from_secs(1)).await, want);
+        // The discarded run's end removed its entry; it is remembered as ended.
+        assert!(!relay.queues.lock().unwrap().by_id.contains_key(&ulid_string(&a)));
+        assert_eq!(relay.next(&ulid_string(&a), Duration::from_secs(1)).await, vec![KIND_GONE, 0, 0]);
+        assert_eq!(entries(&relay), 1, "B only");
+        // A torn payload of a dropped frame still ends the read as a torn stream.
+        let torn = wire(KIND_BATCH, &a, &vec![1u8; 50_000]);
+        let err = read_frames(&relay, relay.generation(), &torn[..torn.len() - 10]).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

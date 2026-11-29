@@ -5,6 +5,7 @@ import { onSidecarFailed, onSidecarRestarted } from "./actions";
 import { shell } from "../ipc/client";
 import { retrySettingsSave } from "../store/settings";
 import { useEngineStatus } from "../store/engine";
+import { useDiag } from "../store/diag";
 
 export { useEngineStatus };
 
@@ -79,6 +80,8 @@ export function installEngineStatus() {
     const ui = useUi.getState();
     if (s.state === "dead") ui.setBanner({ kind: "warn", text: "The Querithm engine stopped responding and is restarting…" });
     else if (s.state === "restarted") {
+      // H7: traces and debug sessions ran in the engine that went away.
+      useDiag.getState().dropAll();
       onSidecarRestarted();
       void retrySettingsSave();
     }

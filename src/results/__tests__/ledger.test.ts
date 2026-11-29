@@ -4,6 +4,7 @@ import type { ServerMessage } from "../../ipc/contract";
 import { ArrowResultSet, ExecutionData } from "../model";
 import { isLatestRun, ledgerItems, lineOf, noticesFor, previousRun, runErrors, selectPatch, selectedItem, stepLedger } from "../ledger";
 import { makeBatch, ordersSet, view } from "./fixtures";
+import { sqlFingerprint } from "../../store/executions";
 
 const msg = (severity: ServerMessage["severity"], message: string, over: Partial<ServerMessage> = {}): ServerMessage =>
   ({ executionId: "e1", severity, message, batchIndex: 0, ts: 1, ...over }) as ServerMessage;
@@ -58,6 +59,13 @@ describe("ledgerItems", () => {
     expect(ledgerItems(now, data("e2", setOf(0, 5)), { view: before, data: data("e1", setOf(0, 3, { truncated: true })) })[0]).toMatchObject({ delta: undefined });
     expect(ledgerItems(now, data("e2", setOf(0, 5, { complete: false })), { view: before, data: data("e1", setOf(0, 3)) })[0]).toMatchObject({ delta: undefined });
     expect(ledgerItems(now, data("e2", setOf(1, 5)), { view: before, data: data("e1", setOf(0, 3)) })[0]).toMatchObject({ delta: undefined });
+  });
+
+  it("M15: a long script's fingerprint (what the store keeps) compares like its text", () => {
+    const long = `select * from t -- ${"x".repeat(10_000)}`;
+    const now = view("e2", { sql: sqlFingerprint(long) });
+    expect(ledgerItems(now, data("e2", setOf(0, 5)), { view: view("e1", { sql: `${long}\n` }), data: data("e1", setOf(0, 3)) })[0]).toMatchObject({ delta: 2 });
+    expect(ledgerItems(now, data("e2", setOf(0, 5)), { view: view("e1", { sql: sqlFingerprint(`${long}y`) }), data: data("e1", setOf(0, 3)) })[0]).toMatchObject({ delta: undefined });
   });
 });
 

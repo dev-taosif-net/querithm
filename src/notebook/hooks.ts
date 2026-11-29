@@ -13,6 +13,10 @@ export const notebookHooks: {
   dispose?: (tabId: string) => void;
   /** The database the cells ran on is gone (an in-memory one, lost in an engine restart): their results go, `note` says why. */
   outputsLost?: (tabId: string, note: string) => void;
+  /** The executions the cells show (the result memory budget counts them). */
+  heldRuns?: (tabId: string) => string[];
+  /** The result memory budget releases these cells' results: each keeps a text preview and `note` says why. */
+  release?: (tabId: string, executionIds: string[], note: string) => void;
   /** Reopens a closed notebook from its document; undefined when the document cannot be read. */
   reopen?: (o: { text: string; title: string; filePath?: string; profileId: string; database?: string; dirty?: boolean; activate: boolean; atEnd: boolean }) => string | undefined;
 } = {};

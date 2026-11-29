@@ -94,6 +94,8 @@ interface BlockingStore {
   muted: Record<string, number>;
   set(e: SessionBlockingEvent): void;
   mute(sessionId: string, ms?: number): void;
+  /** L2: a session that closed (its tab closed or disconnected) has no banner any more. */
+  forget(sessionId: string): void;
 }
 
 export const MUTE_MS = 5 * 60_000;
@@ -108,6 +110,14 @@ export const useBlocking = create<BlockingStore>((set) => ({
   },
   mute(sessionId, ms = MUTE_MS) {
     set((s) => ({ muted: { ...s.muted, [sessionId]: Date.now() + ms } }));
+  },
+  forget(sessionId) {
+    set((s) => {
+      if (!(sessionId in s.bySession) && !(sessionId in s.muted)) return s;
+      const { [sessionId]: _a, ...bySession } = s.bySession;
+      const { [sessionId]: _b, ...muted } = s.muted;
+      return { bySession, muted };
+    });
   },
 }));
 

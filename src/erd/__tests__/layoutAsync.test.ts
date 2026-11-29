@@ -45,4 +45,15 @@ describe("layoutAsync", () => {
     await expect(b).rejects.toThrow("script error");
     expect(workers[1].terminated).toBe(true);
   });
+
+  it("L3: an abort terminates the worker at once and rejects; an aborted signal starts none", async () => {
+    const ctl = new AbortController();
+    const p = layoutAsync(req(WORKER_THRESHOLD + 1), ctl.signal);
+    expect(workers[0].terminated).toBe(false);
+    ctl.abort();
+    await expect(p).rejects.toMatchObject({ name: "AbortError" });
+    expect(workers[0].terminated).toBe(true);
+    await expect(layoutAsync(req(WORKER_THRESHOLD + 1), ctl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(workers).toHaveLength(1);
+  });
 });

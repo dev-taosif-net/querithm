@@ -16,6 +16,7 @@ export class FakeModel {
   options: unknown;
   constructor(public text: string, public lang: string, public uri: { toString(): string }) {}
   getValue() { return this.text; }
+  getValueLength() { return this.text.length; }
   getLanguageId() { return this.lang; }
   getVersionId() { return this.version; }
   isDisposed() { return this.disposed; }
@@ -88,6 +89,8 @@ export class FakeEditor {
   pressKey(keyCode: number) { this.keyDownCbs.forEach((cb) => cb({ keyCode })); }
   onDidChangeModelContent(cb: (e: unknown) => void) { this.contentCbs.push(cb); return { dispose() {} }; }
   onDidChangeModel(cb: () => void) { this.modelCbs.push(cb); return { dispose() {} }; }
+  languageCbs: Array<() => void> = [];
+  onDidChangeModelLanguage(cb: () => void) { this.languageCbs.push(cb); return { dispose() {} }; }
 }
 
 export function makeFakeMonaco() {

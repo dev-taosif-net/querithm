@@ -13,7 +13,7 @@ const { rpc, onNotify, handlers } = vi.hoisted(() => {
 });
 vi.mock("../../ipc/client", () => ({ rpc, onNotify, shell: {}, RpcError: class extends Error {} }));
 
-import { useDiag, installDiagListeners } from "../diag";
+import { useDiag, installDiagListeners, MAX_ORPHAN_IDS, ORPHAN_TTL_MS, orphanIds } from "../diag";
 import { useSettings, useSettingsStatus, defaultSettings, flushSettings, parseProdGuardSetting, retrySettingsSave, schemaGroupKey, settingLimits, SETTINGS_RPC_LIMIT_MS, TAB_LAYOUTS, isSingleLineLayout } from "../settings";
 import { fakeSettingsDb, patchesOf } from "./fakeSettingsDb";
 import { useToolTabs, isToolId, newToolId } from "../toolTabs";
@@ -79,6 +79,42 @@ describe("diag store", () => {
     // stash is consumed
     useDiag.getState().putDebug(dbg({ debugId: "late", line: 1 }));
     expect(useDiag.getState().debugs.late.line).toBe(1);
+  });
+
+  it("H7: dropTrace / dropDebug forget an entry (and its stashed events); dropAll forgets everything", () => {
+    installDiagListeners();
+    handlers.get("trace.event")!({ traceId: "x", sessionId: "s", events: [{ n: 1 }], stopped: false });
+    useDiag.getState().putDebug(dbg());
+    handlers.get("debug.event")!({ debugId: "never", kind: "paused", line: 1 });
+    useDiag.getState().dropTrace("x");
+    useDiag.getState().dropTrace("missing");
+    expect(useDiag.getState().traces).toEqual({});
+    useDiag.getState().dropDebug("d1");
+    useDiag.getState().dropDebug("never");
+    expect(useDiag.getState().debugs).toEqual({});
+    expect(orphanIds()).not.toContain("never");
+    handlers.get("debug.event")!({ debugId: "o2", kind: "paused", line: 1 });
+    useDiag.getState().putDebug(dbg({ debugId: "d2" }));
+    useDiag.getState().dropAll();
+    expect(useDiag.getState().debugs).toEqual({});
+    expect(orphanIds()).toEqual([]);
+  });
+
+  it("H7: stashed events of debug ids that never attach are bounded by count and age", () => {
+    vi.useFakeTimers();
+    try {
+      installDiagListeners();
+      const e = handlers.get("debug.event")!;
+      for (let i = 0; i < MAX_ORPHAN_IDS + 10; i++) e({ debugId: `o${i}`, kind: "paused", line: 1 });
+      expect(orphanIds()).toHaveLength(MAX_ORPHAN_IDS);
+      expect(orphanIds()).not.toContain("o0");
+      vi.advanceTimersByTime(ORPHAN_TTL_MS + 1);
+      e({ debugId: "fresh", kind: "paused", line: 1 });
+      expect(orphanIds()).toEqual(["fresh"]);
+    } finally {
+      useDiag.getState().dropAll();
+      vi.useRealTimers();
+    }
   });
 
   it("patchDebug ignores unknown ids", () => {

@@ -634,8 +634,14 @@ describe("changeConnection / changeDatabase", () => {
     expect(useTabs.getState().tabs[id].database).toBe("b");
     useTabs.getState().update(id, { sessionId: "s1" });
     h.rpc.mockResolvedValueOnce({ database: "c" });
+    A.benchMarks.dbSwitch.length = 0;
     await A.changeDatabase(id, "c");
     expect(useTabs.getState().tabs[id].database).toBe("c");
+    expect(A.benchMarks.dbSwitch).toHaveLength(0); // L3: not recorded without the bench harness
+    A.benchMarks.on = true;
+    h.rpc.mockResolvedValueOnce({ database: "c" });
+    await A.changeDatabase(id, "c2");
+    A.benchMarks.on = false;
     expect(A.benchMarks.dbSwitch.length).toBeGreaterThan(0);
     h.rpc.mockRejectedValueOnce(new Error("denied"));
     await A.changeDatabase(id, "d");
@@ -836,6 +842,7 @@ describe("runQuery", () => {
     h.stream.mockImplementation((_id: string, s: any) => { Object.assign(sink, s); return { done: Promise.reject(new Error("end")), cancel() {} }; });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const id = mkTab();
+    A.benchMarks.on = true;
     await A.runQuery(id);
     const data = executionData.get("e1")!;
     const get = vi.spyOn(data, "get").mockReturnValue({ setSchema: vi.fn(), append: vi.fn(), finish: vi.fn() } as any);
@@ -846,6 +853,7 @@ describe("runQuery", () => {
     sink.onEnd();
     expect(get).toHaveBeenCalledTimes(4);
     expect(A.benchMarks.firstBatch.length).toBeGreaterThan(0);
+    A.benchMarks.on = false;
     await tick();
     expect(warn).toHaveBeenCalled();
     warn.mockRestore();
@@ -1488,6 +1496,27 @@ describe("objects", () => {
       off();
       expect(useTabs.getState().tabs[id].boundObject).toMatchObject({ definitionHash: "h2", objectId: 8 });
       expect(toasts().join()).toMatch(/dbo\.p applied/);
+    });
+    it("L3: stops listening for the done event when the run's view goes away or ends without one", async () => {
+      h.rpc.mockImplementation(async (m: string) => (m === "meta.definition" ? { sql: "x", definitionHash: "h1" } : m === "query.execute" ? { executionId: "ex1" } : {}));
+      const listeners = () => (h.notify.get("query.done") ?? []).length;
+      const n0 = listeners();
+      await A.applyProcedure(id);
+      expect(useExecutions.getState().views.ex1).toBeDefined();
+      expect(listeners()).toBe(n0 + 1);
+      useExecutions.getState().drop("ex1"); // the tab closed: no done event will come
+      expect(listeners()).toBe(n0);
+    });
+    it("L3: stops listening too when the run's view ends another way (an engine restart marks it failed)", async () => {
+      h.rpc.mockImplementation(async (m: string) => (m === "meta.definition" ? { sql: "x", definitionHash: "h1" } : m === "query.execute" ? { executionId: "ex2" } : {}));
+      const listeners = () => (h.notify.get("query.done") ?? []).length;
+      const n0 = listeners();
+      await A.applyProcedure(id);
+      expect(listeners()).toBe(n0 + 1);
+      useExecutions.getState().patch("ex2", { state: "failed" });
+      expect(listeners()).toBe(n0);
+      await tick();
+      expect(useTabs.getState().tabs[id].boundObject!.definitionHash).toBe("h1");
     });
     it("does not update the hash when the execution failed", async () => {
       h.rpc.mockImplementation(async (m: string) => (m === "meta.definition" ? { sql: "x", definitionHash: "h1" } : m === "query.execute" ? { executionId: "ex1" } : {}));

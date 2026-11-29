@@ -29,7 +29,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { shell } from "../ipc/client";
 import { installAutosave, restoreWorkspace } from "./persistence";
 import { installQuitGuard } from "./quit";
-import { installBench, runAppBench } from "./bench";
+import { installStateCleanup } from "./stateCleanup";
 import { installUpdateChecks } from "../store/updates";
 import { getAppInfo } from "./appInfo";
 import { applyUiScale } from "./uiScale";
@@ -114,6 +114,7 @@ async function boot() {
   installExecutionListeners();
   installSnapshotListeners();
   installDiagListeners();
+  installStateCleanup();
   installEngineStatus();
   void showStartupNotices();
   installKeybindings();
@@ -132,8 +133,12 @@ async function boot() {
   const info = await getAppInfo().catch(() => null);
   // window.__bench only for a harness (L10): the shell or the dev bridge reports bench when launched with QUERITHM_BENCH=1;
   // ?bench is honoured in the browser (dev bridge) only, never in the shell's webview.
-  if (info?.bench || (!isTauri && new URLSearchParams(location.search).has("bench"))) installBench();
-  if (info?.bench && isTauri) void runAppBench(performance.now()).catch((e) => console.error("app bench failed", e));
+  // M5: the harness is its own chunk, loaded only then; the scripts wait for window.__bench.ready, set once it is installed.
+  if (info?.bench || (!isTauri && new URLSearchParams(location.search).has("bench"))) {
+    const bench = await import("./bench");
+    bench.installBench();
+    if (info?.bench && isTauri) void bench.runAppBench(performance.now()).catch((e) => console.error("app bench failed", e));
+  }
   // Only the installed app updates itself; bench runs stay offline.
   if (isTauri && !info?.bench) installUpdateChecks();
 }

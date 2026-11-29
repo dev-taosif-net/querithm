@@ -91,6 +91,10 @@
     <TrimmerRootAssembly Include="Oracle.ManagedDataAccess" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Memory audit 2026-11-27 C1 (§16 "GC conserve memory"): the GC compacts the large object heap and gives memory
+         back once fragmentation passes this level (0-9; runtimeconfig takes it in decimal, the DOTNET_GCConserveMemory
+         variable in hex). Default 0 kept most of a closed result's memory. -->
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
     <InternalsVisibleTo Include="Querithm.Tests" />
   </ItemGroup>
   <Import Project="..\build\ThinMachO.targets" />

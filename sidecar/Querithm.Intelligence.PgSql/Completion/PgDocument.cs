@@ -78,9 +78,15 @@ sealed class PgDocument
 
     static void Store(string key, PgDocument d)
     {
-        if (Cache.Count > 64) Cache.Clear();
+        if (Cache.Count > MaxDocuments) Cache.Clear();
         Cache[key] = d;
+        // Memory audit 2026-11-27 C2: 64 large documents' tokens and statements stayed cached together (276.8 MiB measured).
+        Querithm.Contract.Providers.CacheBudget.Trim(Cache, key, doc => doc.Text.Length);
     }
+
+    internal const int MaxDocuments = 64;
+
+    internal static long CachedChars => Cache.Values.Sum(doc => (long)doc.Text.Length);
 
     /// <summary>M12: drops the document under every dialect's key (rules.Id|docId).</summary>
     internal static void Forget(string docId)

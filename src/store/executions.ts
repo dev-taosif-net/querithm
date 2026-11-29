@@ -18,6 +18,10 @@ export interface ExecutionView {
   messages: ServerMessage[];
   statistics: StatementStats[];
   plans: { batchIndex: number; plan: PlanTree; raw: string }[];
+  /**
+   * A compact fingerprint of the SQL the run executed (`sqlFingerprint`), not the text itself: `put` stores it, so three
+   * runs of a multi-MB script per tab do not each keep a copy. Only the ledger reads it (same SQL as the previous run?).
+   */
   sql: string;
   lineOffset: number;
   queued?: boolean;
@@ -32,6 +36,26 @@ export interface ExecutionView {
   notRun?: boolean;
 }
 
+/** Texts up to this length are their own fingerprint (trimmed); longer ones become their length and a 64-bit hash. */
+const SHORT_SQL = 256;
+
+/**
+ * Whether two runs executed the same SQL, without keeping the SQL: the trimmed text when short, else its length and an
+ * FNV-1a hash (two 32-bit lanes) of it, behind a NUL no trimmed SQL text starts with. Idempotent: a fingerprint is short.
+ */
+export function sqlFingerprint(sql: string): string {
+  const t = sql.trim();
+  if (t.length <= SHORT_SQL) return t;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193 ^ t.length;
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x5bd1e995) ^ (h2 >>> 15);
+  }
+  return `\u0000${t.length}:${(h1 >>> 0).toString(16)}${(h2 >>> 0).toString(16)}`;
+}
+
 interface ExecStore {
   views: Record<string, ExecutionView>;
   put(v: ExecutionView): void;
@@ -42,7 +66,8 @@ interface ExecStore {
 export const useExecutions = create<ExecStore>((set) => ({
   views: {},
   put(v) {
-    set((s) => ({ views: { ...s.views, [v.id]: v } }));
+    const view = { ...v, sql: sqlFingerprint(v.sql) };
+    set((s) => ({ views: { ...s.views, [v.id]: view } }));
   },
   patch(id, p) {
     set((s) => {

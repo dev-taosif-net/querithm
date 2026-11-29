@@ -27,6 +27,12 @@ interface DiagStore {
   traces: Record<string, TraceState>;
   debugs: Record<string, DebugState>;
   clearTrace(traceId: string): void;
+  /** H7: forgets a trace (its tab closed): `clearTrace` only empties the events and keeps the entry. */
+  dropTrace(traceId: string): void;
+  /** H7: forgets a debug session (its tab closed) and any events stashed for it. */
+  dropDebug(debugId: string): void;
+  /** H7: the engine restarted: every trace and debug session it ran is gone with it. */
+  dropAll(): void;
   putDebug(d: DebugState): void;
   patchDebug(id: string, p: Partial<DebugState>): void;
 }
@@ -37,26 +43,65 @@ export const useDiag = create<DiagStore>((set) => ({
   clearTrace(traceId) {
     set((s) => (s.traces[traceId] ? { traces: { ...s.traces, [traceId]: { ...s.traces[traceId], events: [] } } } : s));
   },
+  dropTrace(traceId) {
+    set((s) => {
+      if (!s.traces[traceId]) return s;
+      const { [traceId]: _, ...traces } = s.traces;
+      return { traces };
+    });
+  },
+  dropDebug(debugId) {
+    orphans.delete(debugId);
+    set((s) => {
+      if (!s.debugs[debugId]) return s;
+      const { [debugId]: _, ...debugs } = s.debugs;
+      return { debugs };
+    });
+  },
+  dropAll() {
+    orphans.clear();
+    set({ traces: {}, debugs: {} });
+  },
   putDebug(d) {
     set((s) => ({ debugs: { ...s.debugs, [d.debugId]: d } }));
     // Events sent while debug.attach was still running (e.g. the first pause) are replayed now.
     const stashed = orphans.get(d.debugId);
     orphans.delete(d.debugId);
-    stashed?.forEach(onDebug);
+    stashed?.events.forEach(onDebug);
   },
   patchDebug(id, p) {
     set((s) => (s.debugs[id] ? { debugs: { ...s.debugs, [id]: { ...s.debugs[id], ...p } } } : s));
   },
 }));
 
-const orphans = new Map<string, DebugEvent[]>();
+/**
+ * Events for a debug session that debug.attach has not registered yet, at most 50 each. H7/N-misc: an id that never
+ * attaches (the attach failed) is not kept for good: at most MAX_ORPHAN_IDS ids, the oldest dropped first, and an entry
+ * older than ORPHAN_TTL_MS is dropped when the next orphan event arrives.
+ */
+const orphans = new Map<string, { at: number; events: DebugEvent[] }>();
+export const MAX_ORPHAN_IDS = 32;
+export const ORPHAN_TTL_MS = 5 * 60_000;
+
+/** Test hook: the debug ids with stashed events. */
+export function orphanIds(): string[] {
+  return [...orphans.keys()];
+}
+
+function stash(e: DebugEvent, now = Date.now()) {
+  for (const [id, o] of orphans) if (now - o.at > ORPHAN_TTL_MS) orphans.delete(id);
+  const prev = orphans.get(e.debugId);
+  orphans.delete(e.debugId); // re-inserted last: the newest id is dropped last
+  const events = prev?.events ?? [];
+  events.push(e);
+  orphans.set(e.debugId, { at: prev?.at ?? now, events: events.length > 50 ? events.slice(-50) : events });
+  while (orphans.size > MAX_ORPHAN_IDS) orphans.delete(orphans.keys().next().value as string);
+}
 
 function onDebug(e: DebugEvent) {
   const d = useDiag.getState().debugs[e.debugId];
   if (!d) {
-    const list = orphans.get(e.debugId) ?? [];
-    list.push(e);
-    orphans.set(e.debugId, list.slice(-50));
+    stash(e);
     return;
   }
   const p: Partial<DebugState> = {};

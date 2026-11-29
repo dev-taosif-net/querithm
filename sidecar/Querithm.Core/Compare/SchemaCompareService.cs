@@ -15,11 +15,29 @@ namespace Querithm.Core.Compare;
 /// </summary>
 public sealed class SchemaCompareService(SessionManager sessions, ObjectService objects, ProviderRegistry providers, DefinitionFetcher definitions, ILogger log)
 {
-    sealed record Entry(Comparison Comparison, CompareSideInfo Source, CompareSideInfo Target, string? Refusal, DateTime At);
+    sealed record Entry(Comparison Comparison, CompareSideInfo Source, CompareSideInfo Target, string? Refusal, DateTime At)
+    {
+        /// <summary>When the diff view or the script last read it (UTC ticks): an entry idle past <see cref="IdleLimit"/> goes.</summary>
+        public long LastUsed = At.Ticks;
+    }
     sealed record Loaded(SchemaModel Model, CompareSideInfo Info, ISchemaCompareDialect? Dialect);
 
     readonly ConcurrentDictionary<string, Entry> _compares = new();
     const int Keep = 4;
+
+    /// <summary>
+    /// H11: a comparison nobody read for this long is dropped (there is no close RPC; the tab that showed it may be long
+    /// gone). Both models can be large, so they do not stay for the life of the process. Comparing again brings it back.
+    /// </summary>
+    public static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(15);
+
+    /// <summary>Test seam: the clock the idle limit reads.</summary>
+    internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+
+    readonly object _idleGate = new();
+    Timer? _sweeper;
+
+    internal const string Gone = "This comparison is no longer available: comparisons are let go after 15 minutes without use, or when a newer one replaces them. Compare again.";
     public const long MaxModelFileBytes = 64L * 1024 * 1024;
 
     /// <summary>The background definitions warm-up after a compare read: far above a full fetch on the §14 fixture (metric #24).</summary>
@@ -155,15 +173,39 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
     internal string Remember(Comparison cmp, CompareSideInfo source, CompareSideInfo target, string? refusal)
     {
         var id = Ulid.New().ToString();
-        _compares[id] = new Entry(cmp, source, target, refusal, DateTime.UtcNow);
+        _compares[id] = new Entry(cmp, source, target, refusal, UtcNow());
         foreach (var old in _compares.OrderByDescending(kv => kv.Value.At).Skip(Keep).ToList()) _compares.TryRemove(old.Key, out _);
+        // Started on the first compare only (startup stays lazy); it stops when the service goes.
+        if (_sweeper == null && Interlocked.CompareExchange(ref _sweeper, IdleSweep.Start(this, static s => s.Sweep()), null) is { } extra) extra.Dispose();
         return id;
     }
 
+    /// <summary>Drops the comparisons idle past <see cref="IdleLimit"/> (the sweeper's tick; tests call it).</summary>
+    internal int Sweep()
+    {
+        var cutoff = (UtcNow() - IdleLimit).Ticks;
+        var dropped = 0;
+        foreach (var (id, e) in _compares)
+            lock (_idleGate)
+                if (e.LastUsed < cutoff && _compares.TryRemove(id, out _)) dropped++;
+        if (dropped > 0) log.LogInformation("Schema compare: dropped {Count} comparison(s) unused for {Minutes:0} min", dropped, IdleLimit.TotalMinutes);
+        return dropped;
+    }
+
+    /// <summary>Test hook: the comparisons kept.</summary>
+    internal int Count => _compares.Count;
+
     static string EngineName(Engine e) => ProfileRules.EngineName(e);
 
-    Entry Get(string compareId) =>
-        _compares.TryGetValue(compareId, out var e) ? e : throw new QuerithmException("compareGone", "This comparison is no longer available. Compare again.");
+    Entry Get(string compareId)
+    {
+        lock (_idleGate)
+        {
+            if (!_compares.TryGetValue(compareId, out var e)) throw new QuerithmException("compareGone", Gone);
+            Interlocked.Exchange(ref e.LastUsed, UtcNow().Ticks);
+            return e;
+        }
+    }
 
     public CompareObjectSql ObjectSql(CompareObjectParams p)
     {

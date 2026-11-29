@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import type { Dialect } from "../../../ipc/contract";
-import { clearTokenCache, getStream, tokenize, type Token } from "../lexer";
+import { CACHE_MAX_CHARS, clearTokenCache, getStream, retainTokenStreams, tokenCacheSize, tokenize, type Token } from "../lexer";
 
 /** "kind:source text" per token. */
 const kt = (text: string, dialect: Dialect = "tsql") => tokenize(text, dialect).map((t) => `${t.kind}:${text.slice(t.start, t.end)}`);
@@ -184,6 +184,22 @@ describe("lexer: token stream cache", () => {
     getStream("e", "tsql"); // evicts b, the least recently used
     expect(getStream("a", "tsql")).toBe(a);
     expect(getStream("b", "tsql")).not.toBe(b);
+  });
+  it("M4: a large text no longer typed in is not kept behind the newest one (total character cap)", () => {
+    const big = "SELECT 1; ".repeat(Math.ceil(CACHE_MAX_CHARS / 10) + 10);
+    const a = getStream(big, "tsql");
+    expect(getStream(big, "tsql")).toBe(a); // the newest entry is kept whatever its size
+    getStream("select 2", "tsql");
+    expect(tokenCacheSize()).toBe(1); // the big one went
+    expect(getStream(big, "tsql")).not.toBe(a);
+  });
+  it("M4: retainTokenStreams drops the streams of texts no open model has", () => {
+    const a = getStream("SELECT 1", "tsql");
+    const b = getStream("SELECT 22", "tsql");
+    retainTokenStreams((n) => n === "SELECT 22".length);
+    expect(tokenCacheSize()).toBe(1);
+    expect(getStream("SELECT 22", "tsql")).toBe(b);
+    expect(getStream("SELECT 1", "tsql")).not.toBe(a);
   });
   it("incremental re-lex of a large pg script matches a fresh tokenization", () => {
     let text = Array.from({ length: 200 }, (_, i) => `SELECT o.order_id, 'v${i}'::text FROM orders o -- row ${i}`).join("\n");

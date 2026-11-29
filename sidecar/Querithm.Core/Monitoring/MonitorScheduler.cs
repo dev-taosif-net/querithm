@@ -277,7 +277,7 @@ public sealed class MonitorScheduler : IAsyncDisposable
             var isTick = false;
             long due = 0, start = 0, waitUntil = long.MaxValue;
             Task wake;
-            CancellationTokenSource? cts = null;
+            CancellationTokenSource? cts = null, timeout = null;
             lock (_gate)
             {
                 if (_stopped) return;
@@ -290,7 +290,7 @@ public sealed class MonitorScheduler : IAsyncDisposable
                     _interactive.RemoveFirst();
                     interactive.Started = true;
                     run = interactive.Run;
-                    cts = Linked(interactive.TimeoutMs);
+                    cts = Linked(interactive.TimeoutMs, out timeout);
                 }
                 // A secondary job already due when the last tick ended runs before the next tick even if that tick is
                 // already due: a tick longer than the interval would otherwise always win and starve them (C8). One that
@@ -300,14 +300,14 @@ public sealed class MonitorScheduler : IAsyncDisposable
                     secondary = s;
                     _secondaryAllowed = false;
                     run = s.Run;
-                    cts = Linked(s.TimeoutMs);
+                    cts = Linked(s.TimeoutMs, out timeout);
                 }
                 else if (!_paused && now >= _nextTickMs)
                 {
                     isTick = true;
                     due = _nextTickMs;
                     run = _tick;
-                    cts = Linked(TickTimeoutMs);
+                    cts = Linked(TickTimeoutMs, out timeout);
                 }
                 else if (!_paused)
                 {
@@ -379,18 +379,20 @@ public sealed class MonitorScheduler : IAsyncDisposable
                     idle = _idle;
                     _idle = null;
                 }
+                // H10: both sources go with the job. The time limit was disposed only by a cancel of the linked token, which
+                // a job that ends in time never sees, so each such job left its limit (and, until it fired, its timer) behind.
                 cts!.Dispose();
+                timeout?.Dispose();
                 idle?.TrySetResult();
             }
         }
     }
 
-    CancellationTokenSource Linked(long timeoutMs)
+    /// <summary>The job's token: the scheduler's stop or the job's own time limit (<paramref name="timeout"/>, disposed by the caller).</summary>
+    CancellationTokenSource Linked(long timeoutMs, out CancellationTokenSource timeout)
     {
-        var timeout = _clock.After(timeoutMs);
-        var linked = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, timeout.Token);
-        linked.Token.Register(() => timeout.Dispose());
-        return linked;
+        timeout = _clock.After(timeoutMs);
+        return CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, timeout.Token);
     }
 
     Periodic? MostOverdue(long now)

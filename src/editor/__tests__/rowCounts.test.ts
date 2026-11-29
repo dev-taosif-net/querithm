@@ -89,4 +89,16 @@ describe("row counts for completion", () => {
     expect(one.find((i) => i.label === "Orders")?.detail).toBe("dbo · 1 row");
     expect([formatRows(999), formatRows(1000), formatRows(15_400), formatRows(5_600_000), formatRows(2e9)]).toEqual(["999", "1k", "15k", "5.6M", "2B"]);
   });
+
+  it("M4: forgetRowCounts drops a disconnected profile's counts only", async () => {
+    rpc.mockResolvedValue([{ objectId: 1, rows: 1, estimated: true }]);
+    servers = { p: { sessionId: "s1" }, q: { sessionId: "s2" } };
+    R.rowCountsFor(idx, 1, "p", "app");
+    R.rowCountsFor(idx, 1, "q", "app");
+    await settle();
+    expect(R.rowCountEntries()).toBe(2);
+    R.forgetRowCounts("p");
+    expect(R.rowCountEntries()).toBe(1);
+    expect(R.rowCountsFor(idx, 1, "q", "app")?.get(1)?.rows).toBe(1);
+  });
 });

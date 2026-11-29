@@ -44,6 +44,10 @@ export async function startDebug(profileId: string, database: string, o: SnapObj
       getModel(tabId)?.setValue("-- The debug call was not run (the confirmation was declined).");
       return;
     }
+    if (useTabs.getState().tabs[tabId]?.sessionId !== sessionId) {
+      await rpc("debug.detach", { debugId });
+      return;
+    }
     useDiag.getState().putDebug({ debugId, tabId, functionOid: o.id, state: "attaching", stack: [], variables: [], log: [], breakpoints: [] });
     useTabs.getState().update(tabId, { debugId });
     const src = await rpc("debug.source", { debugId, functionOid: o.id });

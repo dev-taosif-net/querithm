@@ -148,6 +148,34 @@ public class MonitorHardeningTests
     });
 
     [Fact]
+    public Task H10_a_monitor_that_stops_itself_leaves_the_list_and_drops_its_history_at_once() => Sim(async () =>
+    {
+        // Memory audit 2026-11-27 H10: a monitor stopped by the server's answer (here a sign-in rejected on reconnect) kept
+        // its whole history (up to 50 MB) in the service's table until another monitor started or the UI stopped it.
+        await using var rig = new Rig();
+        ActivityMonitor? m = null;
+        rig.Monitors.MonitorStarted += x => m = x;
+        var stoppedEvents = 0;
+        rig.Monitors.MonitorStopped += _ => stoppedEvents++;
+        rig.Activity.NewSession = () => { var session = new FakeActivitySession(); session.Rows.AddRange([Row(1), Row(2, "running")]); return session; };
+        var id = rig.Start().MonitorId;
+        rig.Clock.Run(10_000);
+        Assert.True(m!.History.Count > 0);
+        rig.Provider.OnOpen = _ => throw new FakeActivity.LoginRejectedException();
+        rig.Provider.Opened.Last().Break();
+        rig.Clock.Run(30_000);
+        var stopped = Assert.Single(rig.Notifier.Of<MonitorStoppedEvent>(), e => e.MonitorId == id);
+        Assert.Contains("rejected the monitor's sign-in", stopped.Reason); // the UI still gets the reason
+        Assert.Empty(rig.Monitors.All);
+        Assert.Equal(0, m.History.Count);
+        Assert.Equal(1, stoppedEvents);
+        // The UI's own stop afterwards is a no-op, and the id is refused like any stopped monitor.
+        await rig.Monitors.StopAsync(id);
+        Assert.Equal(1, stoppedEvents);
+        Assert.Equal("notFound", Assert.Throws<QuerithmException>(() => rig.Monitors.Get(id)).Code);
+    });
+
+    [Fact]
     public Task L4_an_unreachable_server_is_still_retried_with_a_growing_back_off() => Sim(async () =>
     {
         // The other side of the rule above: only a rejected sign-in is final.

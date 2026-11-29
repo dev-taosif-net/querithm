@@ -52,6 +52,11 @@ impl Updates {
             _ => None,
         }
     }
+
+    /// Frees a downloaded package (50–150 MB) that was not installed.
+    fn drop_download(&self) {
+        *self.downloaded.lock().unwrap() = None;
+    }
 }
 
 fn fail(kind: &str, message: impl Into<String>) -> Value {
@@ -102,6 +107,9 @@ pub async fn update_check(app: AppHandle, updates: State<'_, Updates>) -> Result
         return Err(fail("disabled", "Updates are available in installed release builds only."));
     }
     let _busy = updates.claim()?;
+    // H15: a package downloaded earlier and not installed (the tabs could not be saved first) is not held any longer;
+    // every install downloads and verifies its package again.
+    updates.drop_download();
     let updater = app.updater().map_err(|e| describe(&e))?;
     let found = updater.check().await.map_err(|e| describe(&e))?;
     let reply = found.as_ref().map(info);
@@ -215,6 +223,17 @@ mod tests {
         u.keep_download("0.1.2", vec![1, 2, 3]);
         assert_eq!(u.take_download("0.1.2"), Some(vec![1, 2, 3]));
         assert!(u.take_download("0.1.2").is_none(), "taken once");
+    }
+
+    #[test]
+    fn a_package_that_was_not_installed_is_freed_by_the_next_check() {
+        // H15: what update_check does first; an install after it needs a new download.
+        let u = Updates::default();
+        u.keep_download("0.1.2", vec![0; 1024]);
+        u.drop_download();
+        assert!(u.downloaded.lock().unwrap().is_none());
+        assert!(u.take_download("0.1.2").is_none());
+        u.drop_download(); // nothing held: still fine
     }
 
     // tests-data/latest.sample.json is what scripts/release-manifest.mjs writes (a dry run with the release key).

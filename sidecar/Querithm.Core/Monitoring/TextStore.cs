@@ -34,7 +34,12 @@ public sealed class TextStore
     readonly LinkedList<string> _lru = new();
     readonly HashSet<string> _sent = new(StringComparer.Ordinal);
     HashSet<string> _live = new(StringComparer.Ordinal);
-    readonly Dictionary<SessionKey, (string Text, string Id)> _lastBySession = new();
+    /// <summary>
+    /// H10 (memory audit 2026-11-27): each session's last text as a 128-bit fingerprint, not the text itself. It is only
+    /// compared, and the raw text is the unredacted one (the store keeps only the redacted preview), so holding it put
+    /// another session's secrets in the heap — and in any crash dump — for as long as the session stayed on screen.
+    /// </summary>
+    readonly Dictionary<SessionKey, (ulong A, ulong B, string Id)> _lastBySession = new();
     long _unrefBytes;
 
     public long UnreferencedCap { get; init; } = UnreferencedCapBytes;
@@ -86,14 +91,53 @@ public sealed class TextStore
         return id;
     }
 
-    /// <summary>Like <see cref="Intern"/>, but reuses the id when the session's text equals the previous tick's (ordinal).</summary>
+    /// <summary>
+    /// Like <see cref="Intern"/>, but reuses the id when the session's text equals the previous tick's (ordinal, compared by
+    /// a 128-bit fingerprint: no preview, redaction or content hash for an unchanged text).
+    /// </summary>
     public string InternForSession(SessionKey key, string text)
     {
-        if (_lastBySession.TryGetValue(key, out var last) && string.Equals(last.Text, text, StringComparison.Ordinal) && _byId.ContainsKey(last.Id))
+        var (a, b) = Fingerprint(text);
+        if (_lastBySession.TryGetValue(key, out var last) && last.A == a && last.B == b && _byId.ContainsKey(last.Id))
             return last.Id;
         var id = Intern(text);
-        _lastBySession[key] = (text, id);
+        _lastBySession[key] = (a, b, id);
         return id;
+    }
+
+    /// <summary>Tests only: sessions whose last text is remembered.</summary>
+    internal int SessionEntries => _lastBySession.Count;
+
+    // Per process, so texts cannot be crafted ahead to collide (a collision would only show a session its previous text).
+    static readonly ulong SeedA = (ulong)Random.Shared.NextInt64() | 1, SeedB = (ulong)Random.Shared.NextInt64() | 1;
+
+    /// <summary>Two independent 64-bit multiply-rotate lanes over the UTF-16 bytes, each finished with the murmur3 mix.</summary>
+    internal static (ulong A, ulong B) Fingerprint(string text)
+    {
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(text.AsSpan());
+        ulong a = SeedA ^ (ulong)bytes.Length, b = SeedB + (ulong)bytes.Length;
+        var i = 0;
+        for (; i + 8 <= bytes.Length; i += 8)
+        {
+            var v = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes[i..]);
+            a = System.Numerics.BitOperations.RotateLeft((a ^ v) * 0x9E3779B97F4A7C15UL, 31);
+            b = System.Numerics.BitOperations.RotateLeft((b + v) * 0xC2B2AE3D27D4EB4FUL, 29) ^ a;
+        }
+        for (; i < bytes.Length; i++)
+        {
+            a = (a ^ bytes[i]) * 0x100000001B3UL;
+            b = (b + bytes[i]) * 0xFF51AFD7ED558CCDUL;
+        }
+        return (Mix(a), Mix(b ^ a));
+    }
+
+    static ulong Mix(ulong h)
+    {
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDUL;
+        h ^= h >> 33;
+        h *= 0xC4CEB9FE1A85EC53UL;
+        return h ^ (h >> 33);
     }
 
     void Add(string id, string preview)

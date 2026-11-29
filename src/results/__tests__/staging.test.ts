@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
-import { CHANGED_ON_SERVER, GridStaging, gridValue, pendingIn, stagingKey, stagings, type StagingSource } from "../staging";
+import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, pendingIn, stagingKey, stagings, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
 function source(rows: (string | null)[][], truncated: Set<string> = new Set()): StagingSource {
@@ -92,6 +92,22 @@ describe("GridStaging", () => {
     expect(s.problems()).toHaveLength(3);
     s.setCell(ex(1), 2, { value: "12" });
     expect(s.errorFor(ex(1), 2)).toBeUndefined();
+  });
+
+  it("L1: undo history is capped by size as well as steps; the newest steps stay and still undo", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    const big = (i: number) => `${i}:${"x".repeat(1_000_000)}`;
+    for (let i = 0; i < 20; i++) s.setCell(ex(0), 3, { value: big(i) });
+    const { steps, chars } = s.undoDepth;
+    expect(steps).toBeLessThan(20);
+    expect(steps).toBeGreaterThan(1);
+    expect(chars).toBeLessThanOrEqual(MAX_UNDO_CHARS);
+    s.undo();
+    expect(s.cell(ex(0), 3).value).toBe(big(18));
+    expect(s.undoDepth.steps).toBe(steps - 1);
+    s.redo();
+    expect(s.cell(ex(0), 3).value).toBe(big(19));
+    expect(s.undoDepth.chars).toBeLessThanOrEqual(MAX_UNDO_CHARS);
   });
 
   it("undo and redo restore whole steps (a paste is one step)", () => {

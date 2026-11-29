@@ -1,5 +1,5 @@
 import { Table, tableToIPC } from "apache-arrow";
-import type { ArrowResultSet } from "./model";
+import { ipcBuffer, type ArrowResultSet } from "./model";
 import ExportWorker from "./export.worker?worker";
 import type { ExportFormat, ExportRequest } from "./export.worker";
 import { isTauri } from "../ipc/transport";
@@ -13,7 +13,7 @@ export const exportFormats: { format: ExportFormat; label: string; filter: strin
   { format: "json", label: "JSON", filter: "JSON", mime: "application/json" },
 ];
 
-const toBuffer = (ipc: Uint8Array) => ipc.buffer.slice(ipc.byteOffset, ipc.byteOffset + ipc.byteLength) as ArrayBuffer;
+const toBuffer = ipcBuffer;
 
 /** A set's rows as Arrow IPC streams; a set without rows sends its schema, so its export still has the header. */
 function setBuffers(rs: ArrowResultSet): ArrayBuffer[] {

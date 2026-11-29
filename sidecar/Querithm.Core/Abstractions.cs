@@ -16,7 +16,9 @@ public static class FrameKind
 
 /// <summary>
 /// Data plane (§5): [u32 length][u8 kind][16-byte executionId][u16 resultIndex][payload], little-endian.
-/// Writes await when the reader (Rust) applies backpressure.
+/// Writes await when the reader (Rust) applies backpressure. <c>payload</c> may be a buffer the caller reuses for its next
+/// frame (<c>ResultSetEncoder.ToIpc(batch)</c>, memory audit C1): a sink is done with it when its write completes, and a
+/// sink that keeps the bytes longer copies them.
 /// </summary>
 public interface IFrameSink
 {

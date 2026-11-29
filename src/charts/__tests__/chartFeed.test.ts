@@ -100,6 +100,43 @@ describe("chart feed (main thread → chart worker)", () => {
     expect(errors).toEqual(["boom"]);
   });
 
+  it("H6: a finished, drawn chart lets the worker drop its column copies when idle; a resize sends the batches again", async () => {
+    const rs = new ArrowResultSet(0);
+    for (let i = 0; i < 3; i++) rs.append(batch(4));
+    rs.finish(false);
+    const w = new FakeWorker();
+    const results: unknown[] = [];
+    const feed = new ChartFeed(rs, wantedColumns(spec, rs.columns), (d) => results.push(d), () => {}, () => w as unknown as Worker, 5);
+    await feed.update(spec, 800);
+    expect(w.of("append").flatMap((m) => m.batches)).toHaveLength(3);
+    w.reply({ type: "result", seq: 1, data: { drawn: 1 }, ms: 1 });
+    expect(results).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(w.sent.at(-1)).toEqual({ type: "reset", columns: wantedColumns(spec, rs.columns) }); // copies dropped, worker kept
+    expect(w.terminated).toBe(false);
+    // Nothing to redraw: nothing is sent again.
+    await feed.update(spec, 800);
+    expect(w.of("append").flatMap((m) => m.batches)).toHaveLength(3);
+    expect(w.of("compute")).toHaveLength(1);
+    // A resize (other points per line) re-derives from the result set's batches.
+    await feed.update(spec, 500);
+    expect(w.of("append").flatMap((m) => m.batches)).toHaveLength(6);
+    expect(w.of("compute").at(-1)).toEqual({ type: "compute", seq: 2, spec, maxPoints: 500 });
+    feed.dispose();
+  });
+
+  it("H6: a chart still streaming keeps its copies (more batches will come)", async () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(batch(4));
+    const w = new FakeWorker();
+    const feed = new ChartFeed(rs, wantedColumns(spec, rs.columns), () => {}, () => {}, () => w as unknown as Worker, 5);
+    await feed.update(spec);
+    w.reply({ type: "result", seq: 1, data: {}, ms: 1 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(w.of("reset")).toHaveLength(1); // only the first one
+    feed.dispose();
+  });
+
   it("stops talking to the worker once disposed", async () => {
     const { w, feed, results } = setup();
     feed.dispose();

@@ -17,6 +17,7 @@ import { TabLine1, TabLine2, tooltipText, useFullDatabase, useTabSemantics, type
 import { TabContextMenu } from "./TabMenu";
 import { folderSuffix, tabTitleText } from "./tabTitle";
 import { middleClickClose } from "./tabActions";
+import { TabVisibleContext } from "./tabVisibility";
 
 
 type Params = { tabId: string };
@@ -140,7 +141,10 @@ export function QueryTabPanel(props: IDockviewPanelProps<Params>) {
             className={`bg-panel flex flex-col min-h-0 min-w-0 ${max ? "flex-1" : "shrink-0"} ${right ? "border-l border-line" : "border-t border-line"}`}
             style={max ? undefined : right ? { width: size, minWidth: 420 } : { height: size }}
           >
-            <BottomPanel tab={tab} />
+            {/* A hidden tab keeps its panel's state but not its grids and charts (N-W1). */}
+            <TabVisibleContext.Provider value={visible}>
+              <BottomPanel tab={tab} />
+            </TabVisibleContext.Provider>
           </div>
         </>
       )}

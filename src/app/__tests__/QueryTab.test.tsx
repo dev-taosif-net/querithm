@@ -25,7 +25,10 @@ vi.mock("../../editor/editors", () => ({
   onModelContent: (cb: any) => { h.contentCbs.push(cb); return () => h.contentCbs.splice(h.contentCbs.indexOf(cb), 1); },
 }));
 // The panel's views have their own tests (BottomPanel.test and each view's); here only the frame around them.
-vi.mock("../BottomPanel", () => ({ BottomPanel: () => <div>bottom-panel</div> }));
+vi.mock("../BottomPanel", async () => {
+  const { useTabVisible } = await import("../tabVisibility");
+  return { BottomPanel: () => <div>{useTabVisible() ? "bottom-panel" : "bottom-panel (hidden)"}</div> };
+});
 // The banner subscribes to monitor notifications through the real transport; it has its own tests (ActivityTab O8/O9).
 vi.mock("../../monitor/BlockingBanner", () => ({ BlockingBanner: () => null }));
 
@@ -99,6 +102,16 @@ describe("QueryTabPanel", () => {
     f.api.group.id = "g2";
     f.emit("grp");
     expect(h.attach).toHaveBeenLastCalledWith("g2", expect.any(HTMLElement), "t1", true);
+  });
+
+  it("N-W1: tells the panel whether the tab is shown, so a hidden tab's grids and charts unmount", () => {
+    const f = fakeApi({ visible: false });
+    panel(f.api);
+    expect(screen.getByText("bottom-panel (hidden)")).toBeTruthy();
+    f.emit("vis", { isVisible: true });
+    expect(screen.getByText("bottom-panel")).toBeTruthy();
+    f.emit("vis", { isVisible: false });
+    expect(screen.getByText("bottom-panel (hidden)")).toBeTruthy();
   });
 
   it("hides the bottom panel when closed, and the splitter double-click toggles it", () => {

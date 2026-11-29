@@ -3,7 +3,7 @@ import {
   Binary, Bool, Decimal, Field, Float32, Float64, Int16, Int32, makeData, RecordBatch, Schema, Struct, TimeMicrosecond, TimestampMicrosecond, Type, Utf8,
   vectorFromArray, type Data, type DataType,
 } from "apache-arrow";
-import { ArrowResultSet, buildColumns, classBit, exactNumber, ExecutionData, numericTextKey, shortestFloat32, shortestFloat32Uncached, StorageClass, __test } from "../model";
+import { ArrowResultSet, batchBytes, buildColumns, classBit, exactNumber, ExecutionData, ipcBuffer, numericTextKey, shortestFloat32, shortestFloat32Uncached, StorageClass, __test } from "../model";
 import { decimalData, dynamicColumn, makeBatch, utcMicros, type DynamicCell } from "./fixtures";
 
 const { decimalToString, formatMicros, formatTimeMicros } = __test;
@@ -522,4 +522,35 @@ it("only removes empty unfinished sets after the Arrow stream ends", () => {
   expect(data.resultSets.map((r) => r.index)).toEqual([0, 1]);
   expect(partial.interrupted).toBe(true);
   expect(partial.complete).toBe(false);
+});
+
+describe("model: bytes a result keeps alive (H1)", () => {
+  it("counts each distinct buffer under a batch once, across the set's batches, and sums per execution", async () => {
+    const { tableToIPC, tableFromIPC, Table } = await import("apache-arrow");
+    const b = people([1, 2, 3], ["a", "b", null]);
+    // A decoded frame: every column is a view into the frame's one buffer.
+    const frame = tableFromIPC(tableToIPC(new Table([b]), "stream")).batches[0];
+    const one = batchBytes(frame);
+    expect(one).toBe((frame.getChildAt(0)!.data[0].values as Int32Array).buffer.byteLength);
+    const rs = new ArrowResultSet(0);
+    rs.append(frame);
+    rs.append(frame); // the same buffer again: no new bytes
+    expect(rs.bytes).toBe(one);
+    rs.append(people([4], ["d"]));
+    expect(rs.bytes).toBeGreaterThan(one);
+    const d = new ExecutionData("e1");
+    d.resultSets.push(rs, new ArrowResultSet(1));
+    expect(d.bytes).toBe(rs.bytes);
+  });
+});
+
+describe("model: ipcBuffer (M15)", () => {
+  it("hands over the bytes' own buffer when they fill it, else copies just them", () => {
+    const whole = new Uint8Array([1, 2, 3]);
+    expect(ipcBuffer(whole)).toBe(whole.buffer);
+    const view = new Uint8Array(whole.buffer, 1, 2);
+    const copy = ipcBuffer(view);
+    expect(copy).not.toBe(whole.buffer);
+    expect([...new Uint8Array(copy)]).toEqual([2, 3]);
+  });
 });

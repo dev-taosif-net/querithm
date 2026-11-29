@@ -55,6 +55,11 @@ internal static class OracleTunnelTls
             throw new CertificateRefusedException(
                 $"The TLS (TCPS) handshake with {serverName} through the SSH tunnel failed: {ex.Message} Check that the profile's port is the server's TCPS listener (usually 2484).", ex);
         }
+        finally
+        {
+            // M7: the handshake (the only reader of the roots) is over; each holds a native handle until disposed.
+            if (roots != null) foreach (var root in roots) root.Dispose();
+        }
         return subject ?? throw new CertificateRefusedException($"{serverName} presented no certificate.");
     }
 

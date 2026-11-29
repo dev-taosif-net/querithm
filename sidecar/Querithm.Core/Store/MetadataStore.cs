@@ -388,6 +388,42 @@ public sealed class MetadataStore(LocalStore store)
         return map;
     }
 
+    /// <summary>
+    /// The non-ASCII characters whose Unicode upper case is an ASCII letter (dotless ı is I, long ſ is S). .NET's
+    /// <see cref="StringComparison.OrdinalIgnoreCase"/> does not fold them today (a test checks), but SQLite's lower()
+    /// leaves them alone either way, so a definition holding one is never filtered out: the filter stays a superset.
+    /// </summary>
+    internal const string AsciiFoldingExceptions = "ıſ";
+
+    /// <summary>
+    /// M12: the cached definitions <paramref name="keep"/> accepts, plus every null one (encrypted / not available), read
+    /// one row at a time so only those stay in memory. For a pure-ASCII <paramref name="needle"/> SQLite first skips the
+    /// rows that cannot contain it ignoring case: its lower() folds ASCII only, which is exact for an ASCII needle once the
+    /// <see cref="AsciiFoldingExceptions"/> are let through. A non-ASCII needle reads every row (SQLite would miss a
+    /// non-ASCII case variant) and <paramref name="keep"/> decides alone. Same result as filtering <see cref="Definitions"/>.
+    /// </summary>
+    public Dictionary<long, string?> DefinitionsContaining(string profileId, string database, string needle, Func<string, bool> keep)
+    {
+        using var c = store.Open();
+        using var cmd = needle.Length > 0 && System.Text.Ascii.IsValid(needle)
+            ? c.Cmd("""
+                SELECT object_id, definition FROM definition_cache
+                WHERE profile_id=$p AND database=$d
+                  AND (definition IS NULL OR instr(lower(definition), $n) > 0 OR instr(definition, $x0) > 0 OR instr(definition, $x1) > 0)
+                """, null, ("$p", profileId), ("$d", database), ("$n", needle.ToLowerInvariant()),
+                ("$x0", AsciiFoldingExceptions[..1]), ("$x1", AsciiFoldingExceptions[1..]))
+            : c.Cmd("SELECT object_id, definition FROM definition_cache WHERE profile_id=$p AND database=$d", null, ("$p", profileId), ("$d", database));
+        using var r = cmd.ExecuteReader();
+        var map = new Dictionary<long, string?>();
+        while (r.Read())
+        {
+            if (r.IsDBNull(1)) { map[r.GetInt64(0)] = null; continue; }
+            var def = r.GetString(1);
+            if (keep(def)) map[r.GetInt64(0)] = def;
+        }
+        return map;
+    }
+
     /// <summary>Drops everything recorded for (profile, database): a closed session's own view (Phase D0d).</summary>
     public void Forget(string profileId, string database)
     {

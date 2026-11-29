@@ -265,7 +265,7 @@ public sealed class FakeDbProvider : IDbProvider
     public IPlanProvider? PlansImpl { get; set; }
     public IPlanProvider Plans => PlansImpl ?? throw new NotSupportedException();
     public IObjectScripter Scripter => throw new NotSupportedException();
-    public ITraceProvider? Trace => null;
+    public ITraceProvider? Trace { get; set; }
     public IDebugProvider? Debugger { get; set; }
     public ILinkedServerProvider? LinkedServers { get; set; }
     /// <summary>Data compare tests: a real engine's dialects over the fake connections; null = not supported, as before.</summary>

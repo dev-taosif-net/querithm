@@ -23,6 +23,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
     const string Savepoint = "querithm_import";
     static readonly TimeSpan Keep = TimeSpan.FromHours(2);
 
+    readonly object _inspectionGate = new();
     readonly ConcurrentDictionary<string, (Inspection Inspection, DateTime At)> _inspections = new();
     readonly ConcurrentDictionary<string, CancellationTokenSource> _profiling = new();
 
@@ -38,10 +39,30 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         return full;
     }
 
+    /// <summary>H11: the inspections kept at once (newest first); an older one is let go when a newer one is stored.</summary>
+    internal const int KeepCount = 4;
+
+    /// <summary>Test seam: the clock <see cref="Keep"/> reads.</summary>
+    internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+
+    /// <summary>Test hook: the inspections kept.</summary>
+    internal IReadOnlyCollection<Inspection> Kept => _inspections.Values.Select(v => v.Inspection).ToList();
+
+    /// <summary>Drops inspections older than <see cref="Keep"/>, and all but the newest <paramref name="max"/>.</summary>
+    void Prune(int max)
+    {
+        var now = UtcNow();
+        foreach (var (k, v) in _inspections) if (now - v.At > Keep) _inspections.TryRemove(k, out _);
+        foreach (var (k, _) in _inspections.OrderByDescending(kv => kv.Value.At).Skip(max).ToList()) _inspections.TryRemove(k, out _);
+    }
+
     Inspection Get(string id)
     {
-        foreach (var (k, v) in _inspections) if (DateTime.UtcNow - v.At > Keep) _inspections.TryRemove(k, out _);
-        return _inspections.TryGetValue(id, out var e) ? e.Inspection : throw new QuerithmException("inspectionGone", "The file inspection expired. Pick the file again.");
+        lock (_inspectionGate)
+        {
+            Prune(KeepCount);
+            return _inspections.TryGetValue(id, out var e) ? e.Inspection : throw new QuerithmException("inspectionGone", "The file inspection expired. Pick the file again.");
+        }
     }
 
     // ---------------------------------------------------------------------------------------------- inspect
@@ -66,8 +87,15 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
             throw new QuerithmException("importFile", $"{Path.GetFileName(path)} could not be read: {ex.Message}");
         }
         finally { _profiling.TryRemove(p.FileToken, out _); }
-        _inspections[id] = (ins, DateTime.UtcNow);
         var preview = await executions.StaticResultAsync(ins.Plan.Columns, ins.Preview).ConfigureAwait(false);
+        // N-S5: the preview rows (up to 16M characters) went out as the frames above and nothing reads them again (the
+        // target check and the run read the profile and the file), so the kept inspection does without them.
+        // H11: pruned on insert too, not only when one is read.
+        lock (_inspectionGate)
+        {
+            Prune(KeepCount - 1);
+            _inspections[id] = (ins with { Preview = [] }, UtcNow());
+        }
         notifier.Notify("import.progress", new ImportProgressEvent
         {
             JobId = p.FileToken, Phase = "profiling", RowsProcessed = ins.RowCount, BytesProcessed = new FileInfo(path).Length, TotalBytes = new FileInfo(path).Length,

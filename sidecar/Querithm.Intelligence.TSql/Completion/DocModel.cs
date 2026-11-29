@@ -70,16 +70,28 @@ sealed class DocModel
         var model = hit != null ? Build(text, SqlLexer.LexIncremental(hit.Text, hit.Lexed, text)) : Build(text);
         if (docId != null)
         {
-            if (ByDoc.Count > 256) ByDoc.Clear();
+            if (ByDoc.Count > MaxDocuments) ByDoc.Clear();
             ByDoc[docId] = model;
+            // Memory audit 2026-11-27 M6: a count alone let 256 large documents' tokens stay cached together.
+            Querithm.Contract.Providers.CacheBudget.Trim(ByDoc, docId, m => m.Text.Length);
         }
         return model;
     }
+
+    internal const int MaxDocuments = 256;
 
     /// <summary>A closed tab or deleted notebook cell (lang.forget).</summary>
     public static void Forget(string docId) => ByDoc.TryRemove(docId, out _);
 
     internal static bool IsCached(string docId) => ByDoc.ContainsKey(docId);
+
+    /// <summary>Documents holding a model: none means no T-SQL document is open for completion any more.</summary>
+    internal static int CachedDocuments => ByDoc.Count;
+
+    internal static long CachedChars => ByDoc.Values.Sum(m => (long)m.Text.Length);
+
+    /// <summary>Drops every document's model (tests that need the cache to start empty).</summary>
+    internal static void ClearCache() => ByDoc.Clear();
 
     public static DocModel Build(string text) => Build(text, SqlLexer.Lex(text));
 

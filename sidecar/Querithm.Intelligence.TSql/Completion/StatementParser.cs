@@ -37,6 +37,17 @@ static class StatementParser
     /// <summary>Empties the shared cache (tests that measure it: other tests' declarations, still in use, fill it).</summary>
     internal static void ClearCache() => Cache.Clear();
 
+    /// <summary>
+    /// lang.forget of a T-SQL document (memory audit 2026-11-27 N-S1): the cached declarations' trees were dropped only to
+    /// make room for a newcomer, so they stayed after every tab closed. When no document is left
+    /// (<paramref name="lastDocument"/>) the cache empties; otherwise entries unused for <see cref="StaleAfter"/> go.
+    /// </summary>
+    internal static void Release(bool lastDocument)
+    {
+        if (lastDocument) Cache.Clear();
+        else Cache.SweepStale();
+    }
+
     public static Parsed Parse(string text, bool cache = true) => Parse(text, cache ? Cache : null);
 
     internal static Parsed Parse(string text, ParseCache? cache)
@@ -128,6 +139,24 @@ sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan sta
             }
             if (_entries.TryAdd(text, new Entry(parsed, text.Length, now))) Interlocked.Add(ref _chars, text.Length);
         }
+    }
+
+    /// <summary>Drops every entry unused for longer than <c>staleAfter</c>; returns how many went.</summary>
+    public int SweepStale()
+    {
+        var cutoff = clockMs() - (long)staleAfter.TotalMilliseconds;
+        var removed = 0;
+        lock (_gate)
+        {
+            foreach (var (key, e) in _entries)
+                if (Volatile.Read(ref e.LastUsed) < cutoff && _entries.TryRemove(key, out _))
+                {
+                    Interlocked.Add(ref _chars, -e.Chars);
+                    removed++;
+                }
+            _nextSweep = long.MinValue;
+        }
+        return removed;
     }
 
     public void Clear()

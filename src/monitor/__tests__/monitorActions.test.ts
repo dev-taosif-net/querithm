@@ -6,7 +6,7 @@ vi.mock("../../ipc/client", () => ({ rpc: vi.fn(), onNotify: () => () => {}, onS
 vi.mock("../../app/actions", () => ({ newQueryTab: vi.fn(), txAction: vi.fn(), workspaceHooks: { activate: vi.fn() }, activeTabState: () => undefined }));
 vi.mock("../../app/toolActions", () => ({ openTool: m.openTool }));
 
-import { modelsFor, openActivityMonitor, registerModel } from "../monitorActions";
+import { modelsFor, openActivityMonitor, registerModel, useBlocking } from "../monitorActions";
 import { MonitorModel } from "../model";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
@@ -47,5 +47,20 @@ describe("registerModel", () => {
     expect(modelsFor("p1")).toEqual([fresh]);
     unregisterFresh();
     expect(modelsFor("p1")).toEqual([]);
+  });
+});
+
+describe("blocking banner state (L2)", () => {
+  it("forget drops a closed session's banner state and mute", () => {
+    const e = { sessionId: "s1", blockedCount: 1, maxWaitMs: 5, source: "dmv" } as never;
+    useBlocking.getState().set(e);
+    useBlocking.getState().set({ ...(e as object), sessionId: "s2" } as never);
+    useBlocking.getState().mute("s1");
+    const before = useBlocking.getState();
+    useBlocking.getState().forget("nope");
+    expect(useBlocking.getState()).toBe(before);
+    useBlocking.getState().forget("s1");
+    expect(Object.keys(useBlocking.getState().bySession)).toEqual(["s2"]);
+    expect(useBlocking.getState().muted).toEqual({});
   });
 });

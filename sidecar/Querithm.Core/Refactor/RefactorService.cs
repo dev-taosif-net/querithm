@@ -192,7 +192,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var r = new ScanResult { Session = s, Database = db, Snapshot = snap, Finder = f, Target = resolved, Names = names };
         var rt = new RefTarget(Map(resolved.Kind), resolved.Schema, resolved.Name, resolved.Column);
         var needle = resolved.Column ?? resolved.Name;
-        var defs = metadata.Store.Definitions(s.Profile.Id, db);
+        // Cheap pre-filter: a module that does not name it as a word cannot reference it — nor a column of a table it
+        // never names (the finder resolves a column only through its table in the same statement). M12: applied while the
+        // rows are read, so only the definitions that pass stay in memory (not every module of the database at once).
+        bool Candidate(string def) => RefText.ContainsWord(def, needle) && (resolved.Column == null || RefText.ContainsWord(def, resolved.Name));
+        var defs = metadata.Store.DefinitionsContaining(s.Profile.Id, db, needle, Candidate);
         var found = new ConcurrentBag<Found>();
         // Packages too (Oracle, D4 S11): a body that reads the target breaks with it like any routine.
         var modules = snap.Objects.Where(o => o.Kind is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Trigger
@@ -205,9 +209,6 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                 r.Unchecked.Add(new UncheckedObject { Object = Ref(r, o), Reason = "Encrypted, wrapped or not visible to this login (VIEW DEFINITION): its definition is not available, so it cannot be checked." });
                 return;
             }
-            // Cheap pre-filter: a module that does not name it as a word cannot reference it — nor a column of a table
-            // it never names (the finder resolves a column only through its table in the same statement).
-            if (!RefText.ContainsWord(def, needle) || (resolved.Column != null && !RefText.ContainsWord(def, resolved.Name))) return;
             Interlocked.Increment(ref r.Scanned);
             // Unqualified names in a module resolve against the module's schema (SQL Server) or the default one.
             var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names);
@@ -220,7 +221,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (f.ServerTracked(def, o.Kind)) r.ServerUpdated.Add(o);
             foreach (var h in scan.Hits) found.Add(new Found(o, null, def, h));
         });
-        foreach (var o in modules) if (defs.TryGetValue(o.Id, out var d) && d != null) r.Definitions[o.Id] = d;
+        // Only the modules with a hit are read again (the rename preview rewrites those, and only those).
+        foreach (var hit in found) if (hit.Object is { } o && !r.Definitions.ContainsKey(o.Id)) r.Definitions[o.Id] = hit.Text;
         if (_scans.Count > 20_000) _scans.Clear();
         var mentioned = (tabs ?? []).Where(t => t.Text.Length <= 4_000_000 && RefText.ContainsWord(t.Text, needle) &&
                                                 (resolved.Column == null || RefText.ContainsWord(t.Text, resolved.Name)));

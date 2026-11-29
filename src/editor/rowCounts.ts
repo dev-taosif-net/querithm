@@ -60,6 +60,17 @@ export function rowCountsFor(idx: SchemaIndex | null, version: number | undefine
   return entry.counts;
 }
 
+/** M4: a disconnected or deleted profile's counts are dropped (loaded again after it reconnects). */
+export function forgetRowCounts(profileId: string) {
+  const prefix = `${profileId}`;
+  for (const k of [...entries.keys()]) if (k.startsWith(prefix)) entries.delete(k);
+}
+
+/** Tests only: the number of schemas with counts held. */
+export function rowCountEntries() {
+  return entries.size;
+}
+
 /** Tests only. */
 export function resetRowCounts() {
   entries.clear();

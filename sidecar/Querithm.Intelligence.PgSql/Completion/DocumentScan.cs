@@ -35,7 +35,11 @@ public static class DocumentScan<T>
     {
         if (Cache.Count > 64) Cache.Clear();
         Cache[key] = (text, value);
+        // The text is kept to compare the next request's with: bounded in characters too (memory audit 2026-11-27).
+        Querithm.Contract.Providers.CacheBudget.Trim(Cache, key, e => e.Text.Length);
     }
+
+    internal static long CachedChars => Cache.Values.Sum(e => (long)e.Text.Length);
 }
 
 /// <summary>

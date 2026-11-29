@@ -14,10 +14,11 @@ struct Credential {
     /// R1-9: the profile was deleted. A caller that found this slot before it went (a secret_set waiting on its lock)
     /// must not write the secret back to the vault.
     forgotten: bool,
+    ephemeral_lookup: bool,
 }
 impl Credential {
     fn new(policy: Policy) -> Self {
-        Self { policy, secret: None, entered: Instant::now(), expires_at: None, forgotten: false }
+        Self { policy, secret: None, entered: Instant::now(), expires_at: None, forgotten: false, ephemeral_lookup: false }
     }
     fn valid(&self, now: Instant, wall_now: u64) -> bool {
         self.expires_at.map_or(true, |expiry| wall_now < expiry)
@@ -46,6 +47,29 @@ fn accounts() -> std::sync::MutexGuard<'static, HashMap<String, Slot>> {
 /// The account's slot, made with `fresh` when there is none.
 fn slot(id: &str, fresh: impl FnOnce() -> Credential) -> Slot {
     accounts().entry(id.to_owned()).or_insert_with(|| Arc::new(Mutex::new(fresh()))).clone()
+}
+/// Creates a temporary slot for a vault read or delete of an unknown account.
+fn lookup_slot(id: &str) -> Slot {
+    slot(id, || {
+        let mut credential = Credential::new(Policy::Forever);
+        credential.ephemeral_lookup = true;
+        credential
+    })
+}
+/// Drop the borrow before counting so concurrent completions cannot both skip cleanup.
+fn release_lookup(id: &str, slot: Slot) {
+    let mut all = accounts();
+    let same = all.get(id).is_some_and(|current| Arc::ptr_eq(current, &slot));
+    drop(slot);
+    if !same { return; }
+    let removable = all.get(id).is_some_and(|current| {
+        if Arc::strong_count(current) != 1 { return false; }
+        current.try_lock().is_ok_and(|c| {
+            c.ephemeral_lookup && c.secret.is_none() && c.policy == Policy::Forever
+                && !c.forgotten && c.expires_at.is_none()
+        })
+    });
+    if removable { all.remove(id); }
 }
 fn existing(id: &str) -> Option<Slot> {
     accounts().get(id).cloned()
@@ -129,6 +153,7 @@ pub async fn configure(profile: &serde_json::Value, migrate: bool) -> Result<(),
     // A profile seen for the first time gets a fresh credential of its policy; nothing to migrate.
     let slot = slot(id, || Credential::new(policy.clone()));
     let mut old = slot.lock().await;
+    old.ephemeral_lookup = false;
     if old.policy == policy { return Ok(()) }
     let mut next = Credential::new(policy);
     if migrate {
@@ -146,26 +171,32 @@ pub async fn configure(profile: &serde_json::Value, migrate: bool) -> Result<(),
 
 pub async fn get(id: String) -> Result<Option<String>, String> {
     validate_id(&id)?;
-    let slot = slot(&id, || Credential::new(Policy::Forever));
+    let slot = lookup_slot(&id);
     let mut c = slot.lock().await;
-    load_secret(&id, &mut c).await
+    let found = load_secret(&id, &mut c).await;
+    drop(c);
+    release_lookup(&id, slot);
+    found
 }
 #[tauri::command]
 pub async fn secret_set(profile_id: String, secret: String) -> Result<(), String> {
     validate_id(&profile_id)?;
     let slot = slot(&profile_id, || Credential::new(Policy::Forever));
     let mut c = slot.lock().await;
+    c.ephemeral_lookup = false;
     store_secret(&profile_id, &mut c, secret).await
 }
 #[tauri::command]
 pub async fn secret_delete(profile_id: String) -> Result<(), String> {
     validate_id(&profile_id)?;
     // Held while the entries go, so a read of this account meanwhile cannot bring the old secret back.
-    let slot = slot(&profile_id, || Credential::new(Policy::Forever));
+    let slot = lookup_slot(&profile_id);
     let mut c = slot.lock().await;
     c.secret = None;
     let plain = write_disk(profile_id.clone(), None).await;
     let timed = write_disk(format!("{profile_id}:timed"), None).await;
+    drop(c);
+    release_lookup(&profile_id, slot);
     plain.and(timed)
 }
 /// L2: a deleted profile takes every vault entry along — `<id>`, `<id>:timed`, `<id>:ssh`, `<id>:ssh:timed` — and its
@@ -444,6 +475,29 @@ mod tests {
         assert_eq!(first.await.unwrap().unwrap().as_deref(), Some("once"));
         assert_eq!(second.await.unwrap().unwrap().as_deref(), Some("once"));
         assert_eq!(reads("shared"), 1, "two vault reads (two prompts) for one account");
+    }
+
+    #[tokio::test]
+    async fn a_miss_or_a_delete_keeps_no_memory_entry_but_a_found_or_configured_one_stays() {
+        // L4: every secret_exists / get / secret_delete of an account with nothing saved left a slot for the app's life.
+        assert!(get("never-saved".into()).await.unwrap().is_none());
+        assert!(!secret_exists("never-saved:ssh".into()).await.unwrap());
+        secret_delete("never-saved-2".into()).await.unwrap();
+        {
+            let all = accounts();
+            assert!(!all.contains_key("never-saved") && !all.contains_key("never-saved:ssh") && !all.contains_key("never-saved-2"));
+        }
+        // Found in the vault: kept in memory, as before.
+        write_disk("saved-once".into(), Some("pw".into())).await.unwrap();
+        assert_eq!(get("saved-once".into()).await.unwrap().as_deref(), Some("pw"));
+        assert!(accounts().contains_key("saved-once"));
+        // A configured slot keeps its retention through a miss and a delete.
+        configure(&profile("kept-policy", "session"), false).await.unwrap();
+        assert!(get("kept-policy".into()).await.unwrap().is_none());
+        secret_delete("kept-policy".into()).await.unwrap();
+        assert!(accounts().contains_key("kept-policy"));
+        secret_set("kept-policy".into(), "typed".into()).await.unwrap();
+        assert!(read_disk("kept-policy".into()).await.unwrap().is_none(), "a session password reached the vault");
     }
 
     #[test]

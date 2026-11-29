@@ -456,6 +456,18 @@ describe("data plane", () => {
     expect((await nextFrame(ws, 2, 3))!.subarray(7).toString()).toBe("BB");
   });
 
+  it("N-misc: a large frame in many reads is joined once it is complete, not copied again on every read", async () => {
+    const { sock, ws } = await connected();
+    const body = "x".repeat(200_000);
+    const f = frame(2, 4, body);
+    const concat = vi.spyOn(Buffer, "concat");
+    for (let i = 0; i < f.length; i += 1000) sock.emit("data", f.subarray(i, Math.min(f.length, i + 1000)));
+    const joins = concat.mock.calls.filter((c) => (c[0] as Buffer[]).some((b) => b.length === 1000)).length;
+    concat.mockRestore();
+    expect(joins).toBeLessThanOrEqual(2); // the header read, then the completed frame (was one per read: 200)
+    expect((await nextFrame(ws, 1, 4))!.subarray(7).toString()).toBe(body);
+  });
+
   it("waits for a frame that has not arrived yet", async () => {
     const { sock, ws } = await connected();
     ws.emit("message", JSON.stringify({ id: 5, cmd: "results_next", args: { executionId: ulid(idBytes(9)) } }));

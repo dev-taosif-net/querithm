@@ -325,3 +325,26 @@ describe("the notebook as a document", () => {
     expect(notebookOf(id)).toBeUndefined();
   });
 });
+
+describe("the result memory budget (H2)", () => {
+  it("lists the cells' executions; a released cell keeps its first rows as text and says why", () => {
+    const id = notebook(["select 1", "select 2"]);
+    const rs = new ArrowResultSet(0);
+    rs.append(ordersBatch());
+    rs.finish(false);
+    const d = new ExecutionData("x1");
+    d.resultSets.push(rs);
+    executionData.set("x1", d);
+    useNotebooks.getState().patchCell(id, "c0", { executionId: "x1", status: "done", runNumber: 1 });
+    useNotebooks.getState().patchCell(id, "c1", { executionId: "x2", status: "done", runNumber: 2 });
+    expect(notebookHooks.heldRuns!(id)).toEqual(["x1", "x2"]);
+    notebookHooks.release!(id, ["x1"], "Result cleared to save memory.");
+    expect(act.disposeExecution).toHaveBeenCalledWith("x1");
+    expect(act.disposeExecution).not.toHaveBeenCalledWith("x2");
+    const c0 = notebookOf(id)!.cells[0];
+    expect(c0).toMatchObject({ executionId: undefined, status: "done", note: "Result cleared to save memory." });
+    expect(c0.saved).toMatchObject({ rowCount: 3, columns: rs.columns.map((c) => c.name) });
+    expect(notebookOf(id)!.cells[1].executionId).toBe("x2");
+    executionData.delete("x1");
+  });
+});

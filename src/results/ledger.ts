@@ -1,7 +1,7 @@
 // The statement ledger and the notice line of the bottom panel (§12 bottom panel). Pure functions over what the UI
 // already holds for a run (the execution view and its Arrow result sets): no contract change, no React.
 import type { ServerMessage } from "../ipc/contract";
-import type { ExecutionView } from "../store/executions";
+import { sqlFingerprint, type ExecutionView } from "../store/executions";
 import type { TabState } from "../store/tabs";
 import type { ExecutionData } from "./model";
 import { errorsIn } from "./messageLog";
@@ -50,7 +50,8 @@ export function previousRun(tab: Pick<TabState, "executions">, executionId: stri
 export const isLatestRun = (tab: Pick<TabState, "executions" | "activeExecutionId">) =>
   !tab.activeExecutionId || tab.executions[tab.executions.length - 1] === tab.activeExecutionId;
 
-const sameSql = (a: string, b: string) => a.trim() === b.trim();
+/** Views hold a fingerprint of their SQL (`put`); a view built by hand may hold the text: both compare the same. */
+const sameSql = (a: string, b: string) => sqlFingerprint(a) === sqlFingerprint(b);
 
 /**
  * The ledger of a run: its result sets and errors in arrival order. A result set is placed after the messages that

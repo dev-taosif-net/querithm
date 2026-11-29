@@ -12,7 +12,6 @@ use tauri::{AppHandle, State};
 
 struct Picked {
     path: PathBuf,
-    used: bool,
     running: bool,
 }
 
@@ -38,7 +37,7 @@ fn new_token() -> String {
 impl PickedFiles {
     pub fn register(&self, path: PathBuf) -> String {
         let token = new_token();
-        self.map.lock().unwrap().insert(token.clone(), Picked { path, used: false, running: false });
+        self.map.lock().unwrap().insert(token.clone(), Picked { path, running: false });
         token
     }
 
@@ -47,7 +46,7 @@ impl PickedFiles {
     pub fn resolve(&self, token: &str, run: bool) -> Option<PathBuf> {
         let mut map = self.map.lock().unwrap();
         let p = map.get_mut(token)?;
-        if p.used || (run && p.running) {
+        if run && p.running {
             return None;
         }
         if run {
@@ -56,14 +55,15 @@ impl PickedFiles {
         Some(p.path.clone())
     }
 
-    /// Ends the import.run holding the token: `started` (the reply carried a jobId) makes it one-time; a guard block
-    /// or a failed call leaves it usable for the retry.
+    /// Ends the import.run holding the token: `started` (the reply carried a jobId) spends it — it is removed (L4: a
+    /// spent token is not kept; an unknown token is refused the same way); a guard block or a failed call leaves it
+    /// usable for the retry.
     pub fn settle_run(&self, token: &str, started: bool) {
-        if let Some(p) = self.map.lock().unwrap().get_mut(token) {
+        let mut map = self.map.lock().unwrap();
+        if started {
+            map.remove(token);
+        } else if let Some(p) = map.get_mut(token) {
             p.running = false;
-            if started {
-                p.used = true;
-            }
         }
     }
 }
@@ -311,6 +311,7 @@ mod tests {
         let mut busy = params(json!({ "fileToken": token }));
         assert!(inject("import.run", &mut busy, &files).is_err(), "one import.run at a time");
         files.settle_run(&token, true);
+        assert!(files.map.lock().unwrap().is_empty(), "a spent token is not kept (L4)");
         let mut c = params(json!({ "fileToken": token }));
         assert!(inject("import.run", &mut c, &files).is_err(), "a token runs one import only");
         let mut d = params(json!({ "fileToken": token }));

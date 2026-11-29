@@ -18,13 +18,16 @@ public sealed class TSqlLanguageService : IDialectService
     {
         TSqlParsing.Forget(docId);
         Completion.DocModel.Forget(docId);
+        ChunkedDiagnostics.Forget(docId);
+        // The statement parses completion cached are shared by every document: they go with the last one.
+        Completion.StatementParser.Release(lastDocument: Completion.DocModel.CachedDocuments == 0);
     }
 
     /// <summary>
     /// A large text's chunks parse on their own deep stacks (one per worker), so the chunked path runs outside one: a
     /// deep thread held only to wait for the workers would reserve another 256 MiB for nothing (review 2026-11-26).
     /// </summary>
-    public Diagnostic[] Diagnostics(DiagnosticsParams p) => ChunkedDiagnostics.TryDiagnose(p.Text) ?? DeepStack.Run(() =>
+    public Diagnostic[] Diagnostics(DiagnosticsParams p) => ChunkedDiagnostics.TryDiagnose(p.Text, p.DocId) ?? DeepStack.Run(() =>
     {
         var parsed = TSqlParsing.Parse(p.Text, p.DocId);
         return parsed.Errors.Select(e =>
@@ -46,7 +49,14 @@ public sealed class TSqlLanguageService : IDialectService
 
     public FormatResult Format(FormatParams p) => DeepStack.Run(() => Formatting.Format(p.Text, p.Options));
 
-    public FoldingRange[] Folding(FoldingParams p) => DeepStack.Run(() => TSql.Folding.Ranges(TSqlParsing.Parse(p.Text, p.DocId)));
+    /// <summary>
+    /// Folding needs the whole tree. A large text (diagnosed in chunks, never parsed whole otherwise) is not cached for its
+    /// document (memory audit 2026-11-27 N-S4: its tree stayed resident beside the chunk cache until the LRU reached it):
+    /// it joins the docId-less parses, at most <see cref="TSqlParsing.MaxLooseTexts"/> trees, so running the same text
+    /// reuses it. The ranges are the same either way.
+    /// </summary>
+    public FoldingRange[] Folding(FoldingParams p) => DeepStack.Run(() => TSql.Folding.Ranges(
+        p.Text.Length >= ChunkedDiagnostics.MinLength ? TSqlParsing.ParseTransient(p.Text, p.DocId) : TSqlParsing.Parse(p.Text, p.DocId)));
 
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) => DeepStack.Run(() => Completion.TSqlCompletion.Complete(p, schema, ct));
 

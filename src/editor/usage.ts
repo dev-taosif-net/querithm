@@ -89,6 +89,20 @@ export async function flushUsage() {
   }
 }
 
+/**
+ * L2: a disconnected or deleted profile's ranking is dropped from memory (it is read again from store.db on the next
+ * completion there). Uses not yet written stay batched and are still written.
+ */
+export function forgetUsage(profileId: string) {
+  const prefix = `${profileId}`;
+  for (const k of [...dbs.keys()]) if (k.startsWith(prefix)) dbs.delete(k);
+}
+
+/** Tests only: the (profile, database) rankings held in memory. */
+export function usageDbCount() {
+  return dbs.size;
+}
+
 /** Tests only. */
 export function resetUsage() {
   dbs.clear();

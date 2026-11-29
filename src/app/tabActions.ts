@@ -5,7 +5,7 @@ import { notebookHooks } from "../notebook/hooks";
 import { useTabs } from "../store/tabs";
 import { useToolTabs } from "../store/toolTabs";
 import { closeTool } from "./toolActions";
-import { entryAt, useClosedTabs } from "../store/closedTabs";
+import { entryAt, MAX_CLOSED_BYTES, useClosedTabs } from "../store/closedTabs";
 import { useProfiles } from "../store/profiles";
 import { ask, toast, useUi } from "../store/ui";
 import { closePlan, closeReport, nthTab, pinnedFirst, reusableTab, stepTab, switcherOrder, unsavedAmong, type ClosePlan, type CloseScope } from "./tabNav";
@@ -169,14 +169,18 @@ export function reopenClosed(index = 0): string | undefined {
       last = nb ?? last;
       continue;
     }
+    // N-W3: only the start of a very large script was kept. It comes back unlinked from its file and object, so a save
+    // cannot overwrite them with the partial text, and the user is told.
+    const partial = !!s.truncated;
+    if (partial) toast("warn", `"${s.title}" was larger than ${MAX_CLOSED_BYTES / (1024 * 1024)} MB when it was closed: only its start was kept${s.filePath ? `. Open ${s.filePath} again for the whole file` : ""}.`);
     const id = newQueryTab({
       // "" = no connection (undefined would inherit the active tab's).
       profileId: profile?.id ?? "", database: profile ? s.database : undefined,
-      text: s.sql, title: s.title, filePath: s.filePath, boundObject: profile ? s.boundObject : undefined, readOnly: s.readOnly,
+      text: s.sql, title: s.title, filePath: partial ? undefined : s.filePath, boundObject: profile && !partial ? s.boundObject : undefined, readOnly: s.readOnly,
       activate: snaps.length === 1, atEnd: s.index !== undefined,
     });
     if (s.index !== undefined) workspaceHooks.place?.(id, s.groupId, s.index);
-    if (s.dirty) useTabs.getState().update(id, { dirty: true });
+    if (s.dirty || partial) useTabs.getState().update(id, { dirty: true });
     last = id;
   }
   if (snaps.length > 1) {

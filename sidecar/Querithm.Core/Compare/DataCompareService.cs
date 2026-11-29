@@ -50,10 +50,47 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         public volatile bool Done;
         public string? Error;
         public DateTime At { get; } = DateTime.UtcNow;
+        /// <summary>When it last finished or was read (UTC ticks): a finished compare idle past <see cref="IdleLimit"/> goes.</summary>
+        public long LastUsed = DateTime.UtcNow.Ticks;
+
+        /// <summary>
+        /// Cancel that never throws: the run disposes <see cref="Cts"/> when it ends, so a cancel or an eviction that comes
+        /// after it finds nothing left to stop.
+        /// </summary>
+        public void Stop()
+        {
+            try { Cts.Cancel(); }
+            catch (ObjectDisposedException) { /* the run already ended */ }
+        }
     }
 
     readonly ConcurrentDictionary<string, State> _compares = new();
     const int Keep = 4;
+
+    /// <summary>
+    /// H11: a finished comparison nobody read for this long is dropped with its kept differences (there is no close RPC).
+    /// A running one stays: query.close on its execution or a cancel ends it. A closed session's comparisons go at once.
+    /// </summary>
+    public static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(15);
+
+    /// <summary>Test seam: the clock the idle limit reads.</summary>
+    internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+
+    internal const string Gone =
+        "This comparison is no longer available: comparisons are let go after 15 minutes without use, when a newer one replaces them, or when a tab they read closes. Compare again.";
+
+    readonly object _idleGate = new();
+    Timer? _sweeper;
+    int _hooked;
+
+    /// <summary>
+    /// N-S6: the longest sync script returned (characters). The script is one RPC string, built, copied to JSON and opened
+    /// in the editor; past this it is refused with the reason instead of being built in full.
+    /// </summary>
+    public const int DefaultMaxSyncScriptChars = 32_000_000;
+
+    /// <summary>Test seam: <see cref="DefaultMaxSyncScriptChars"/> unless a test lowers it.</summary>
+    internal int MaxSyncScriptChars { get; set; } = DefaultMaxSyncScriptChars;
     /// <summary>A diff batch flushes at this many rows or at <see cref="ResultSetEncoder.MaxBatchBytes"/>, as a query batch does.</summary>
     const int BatchRows = 1000;
 
@@ -289,12 +326,11 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         if (plan.EmptyIsNull) notes.Add("An empty string and NULL count as one value: Oracle stores '' as NULL.");
         var exec = executions.OpenStream("-- data compare");
         var state = new State(Ulid.New().ToString(), src, tgt, keyPairs, valuePairs, plan, exec);
+        Hook();
         _compares[state.Id] = state;
-        foreach (var old in _compares.Values.OrderByDescending(x => x.At).Skip(Keep).ToList())
-        {
-            old.Cts.Cancel();
-            _compares.TryRemove(old.Id, out _);
-        }
+        foreach (var old in _compares.Values.OrderByDescending(x => x.At).Skip(Keep).ToList()) Evict(old);
+        // A side's tab closed while the compare was being set up: its close found nothing to stop.
+        if (src.Session.Closed || tgt.Session.Closed) Evict(state);
         _ = Task.Run(() => RunAsync(state));
         return new DataCompareStart { CompareId = state.Id, ExecutionId = exec.IdText, Key = keyPairs, Columns = valuePairs, Notes = notes.ToArray() };
     }
@@ -387,9 +423,18 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         }
         finally
         {
+            Interlocked.Exchange(ref st.LastUsed, UtcNow().Ticks); // the idle limit counts from the end of the run
             st.Done = true;
-            await executions.EndStreamAsync(st.Exec, st.Truncated, state).ConfigureAwait(false);
-            Progress(true);
+            try
+            {
+                await executions.EndStreamAsync(st.Exec, st.Truncated, state).ConfigureAwait(false);
+                Progress(true);
+            }
+            finally
+            {
+                // H11: the linked source is registered on the execution's token until disposed; nothing reads it after the run.
+                st.Cts.Dispose();
+            }
             log.LogInformation("Data compare {Id}: {Rows} source rows, {Diff} different, {S} source only, {T} target only in {Ms} ms",
                 st.Id, st.Counts.SourceRows, st.Counts.Different, st.Counts.SourceOnly, st.Counts.TargetOnly, sw.ElapsedMilliseconds);
         }
@@ -481,13 +526,67 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
 
     // ---------------------------------------------------------------------------------------------- cancel / sync
 
-    State Get(string id) => _compares.TryGetValue(id, out var s) ? s : throw new QuerithmException("compareGone", "This comparison is no longer available. Compare again.");
+    State Get(string id)
+    {
+        lock (_idleGate)
+        {
+            if (!_compares.TryGetValue(id, out var s)) throw new QuerithmException("compareGone", Gone);
+            Interlocked.Exchange(ref s.LastUsed, UtcNow().Ticks);
+            return s;
+        }
+    }
+
+    /// <summary>
+    /// The sweeper and the session-close eviction, set up by the first compare (startup stays lazy). A closing tab's
+    /// compares are cancelled before its connection closes, as its own runs are: a running read lets go of the pool.
+    /// </summary>
+    void Hook()
+    {
+        if (Interlocked.Exchange(ref _hooked, 1) != 0) return;
+        sessions.SessionClosing += OnSessionClosing;
+        _sweeper = IdleSweep.Start(this, static s => s.Sweep());
+    }
+
+    void OnSessionClosing(Session s)
+    {
+        foreach (var st in _compares.Values.Where(x => x.Source.Session == s || x.Target.Session == s).ToList())
+        {
+            log.LogInformation("Data compare {Id}: dropped, a tab it reads closed", st.Id);
+            Evict(st);
+        }
+    }
+
+    /// <summary>Forgets a compare and stops its run; the run disposes the token source when it ends.</summary>
+    void Evict(State st)
+    {
+        _compares.TryRemove(st.Id, out _);
+        st.Stop();
+    }
+
+    /// <summary>Drops the finished compares idle past <see cref="IdleLimit"/> (the sweeper's tick; tests call it).</summary>
+    internal int Sweep()
+    {
+        var cutoff = (UtcNow() - IdleLimit).Ticks;
+        var dropped = 0;
+        foreach (var st in _compares.Values.ToList())
+        {
+            lock (_idleGate)
+                if (!st.Done || st.LastUsed >= cutoff || !_compares.TryRemove(st.Id, out _)) continue;
+            st.Stop();
+            dropped++;
+        }
+        if (dropped > 0) log.LogInformation("Data compare: dropped {Count} comparison(s) unused for {Minutes:0} min", dropped, IdleLimit.TotalMinutes);
+        return dropped;
+    }
+
+    /// <summary>Test hook: the compares kept.</summary>
+    internal int Count => _compares.Count;
 
     public CancelResult Cancel(DataCompareRef p)
     {
         var st = Get(p.CompareId);
         if (st.Done) return new CancelResult { Cancelled = false };
-        st.Cts.Cancel();
+        st.Stop();
         return new CancelResult { Cancelled = true };
     }
 
@@ -512,18 +611,52 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             return e.LockReason(new SnapColumn { Name = c.Name, Type = c.Type }) == null;
         }
         string Lit(string name, string? text) => e.PreviewLiteral(col[name].Type, text == null ? new GridValue { IsNull = true } : new GridValue { Text = text });
-        string Where(string?[] row) =>
-            string.Join(" AND ", st.Key.Select((k, i) => $"{e.Quote(k.Target)} = {Lit(k.Target, row[i])}"));
         var term = e.PreviewTerminator;
         var body = new StringBuilder();
         var statements = 0;
         long rows = 0;
         var kept = st.Diffs;
+        // N-S6: refused as it grows, so a script too large to open is never built in full (graceful degradation).
+        void CheckSize(int additional = 0)
+        {
+            if (additional <= MaxSyncScriptChars - body.Length) return;
+            log.LogInformation("Data compare {Id}: sync script refused past {Limit} characters", st.Id, MaxSyncScriptChars);
+            throw new QuerithmException("compareSyncTooLarge",
+                $"The sync script would be longer than {MaxSyncScriptChars:N0} characters, too large to open in the editor. " +
+                "Script one kind of change at a time (inserts, updates or deletes), or compare fewer rows or columns.");
+        }
+
+        void Append(string value)
+        {
+            CheckSize(value.Length);
+            body.Append(value);
+        }
+
+        void AppendLiteral(string name, string? value)
+        {
+            // Refuse a very large value before asking a provider to escape it.
+            if (value != null) CheckSize(value.Length);
+            Append(Lit(name, value));
+        }
+
+        void AppendWhere(string?[] row)
+        {
+            for (var i = 0; i < st.Key.Length; i++)
+            {
+                if (i > 0) Append(" AND ");
+                var name = st.Key[i].Target;
+                Append(e.Quote(name));
+                Append(" = ");
+                AppendLiteral(name, row[i]);
+            }
+        }
 
         if (p.Delete)
             foreach (var d in kept.Where(d => d.Kind == DiffKind.TargetOnly))
             {
-                body.Append($"DELETE FROM {table} WHERE {Where(d.Target!)}{term}\n");
+                Append($"DELETE FROM {table} WHERE ");
+                AppendWhere(d.Target!);
+                Append(term + "\n");
                 statements++;
                 rows++;
             }
@@ -532,16 +665,22 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             var skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var d in kept.Where(d => d.Kind == DiffKind.Different))
             {
-                var sets = new List<string>();
+                var hasSet = false;
                 for (var i = 0; i < st.Columns.Length; i++)
                 {
                     if (!d.Differs(i)) continue;
                     var target = st.Columns[i].Target;
                     if (!Writable(target, false)) { skipped.Add(target); continue; }
-                    sets.Add($"{e.Quote(target)} = {Lit(target, d.Source![st.Key.Length + i])}");
+                    Append(hasSet ? ", " : $"UPDATE {table} SET ");
+                    Append(e.Quote(target));
+                    Append(" = ");
+                    AppendLiteral(target, d.Source![st.Key.Length + i]);
+                    hasSet = true;
                 }
-                if (sets.Count == 0) continue;
-                body.Append($"UPDATE {table} SET {string.Join(", ", sets)} WHERE {Where(d.Source!)}{term}\n");
+                if (!hasSet) continue;
+                Append(" WHERE ");
+                AppendWhere(d.Source!);
+                Append(term + "\n");
                 statements++;
                 rows++;
             }
@@ -555,17 +694,26 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             {
                 var identity = cols.Any(c => col[c.Target].Identity);
                 var wrap = identity ? t.Compare.IdentityInsert(table) : null;
-                if (wrap is { } w1) body.Append(w1.On).Append('\n');
+                if (wrap is { } w1) { Append(w1.On); Append("\n"); }
                 var overriding = identity && t.Compare.InsertOverriding is { } o ? $" {o}" : "";
                 foreach (var chunk in inserts.Chunk(t.Compare.InsertBatch))
                 {
-                    body.Append($"INSERT INTO {table} ({string.Join(", ", cols.Select(c => e.Quote(c.Target)))}){overriding} VALUES\n");
-                    body.Append(string.Join(",\n", chunk.Select(d => "  (" + string.Join(", ", cols.Select(c => Lit(c.Target, d.Source![c.Index]))) + ")")));
-                    body.Append(term).Append('\n');
+                    Append($"INSERT INTO {table} ({string.Join(", ", cols.Select(c => e.Quote(c.Target)))}){overriding} VALUES\n");
+                    for (var row = 0; row < chunk.Length; row++)
+                    {
+                        Append(row == 0 ? "  (" : ",\n  (");
+                        for (var i = 0; i < cols.Count; i++)
+                        {
+                            if (i > 0) Append(", ");
+                            AppendLiteral(cols[i].Target, chunk[row].Source![cols[i].Index]);
+                        }
+                        Append(")");
+                    }
+                    Append(term + "\n");
                     statements++;
                 }
                 rows += inserts.Count;
-                if (wrap is { } w2) body.Append(w2.Off).Append('\n');
+                if (wrap is { } w2) { Append(w2.Off); Append("\n"); }
                 if (identity) notes.Add("Identity values are copied from the source.");
             }
         }
@@ -583,6 +731,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             notes.Add(msg);
         }
         header.Append("-- One transaction: if any statement fails, nothing is changed.\n\n");
+        CheckSize(header.Length + (statements == 0 ? "-- Nothing to change.\n".Length : begin.Length + commit.Length + 2));
         var sql = statements == 0 ? header + "-- Nothing to change.\n" : $"{header}{begin}\n{body}{commit}\n";
         return new DataSyncSqlResult { Sql = sql, Statements = statements, Rows = rows, Notes = notes.ToArray() };
     }

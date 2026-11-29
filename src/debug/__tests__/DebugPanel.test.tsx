@@ -38,6 +38,17 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("DebugPanel", () => {
+  it("L2: unmounting the panel takes its decorations off the editor", () => {
+    const ed = fakeEditor();
+    m.editors.set("t", ed);
+    setDbg();
+    const r = render(<DebugPanel tab={tab} />);
+    expect(ed.created).toHaveLength(1);
+    const before = ed.cleared;
+    r.unmount();
+    expect(ed.cleared).toBe(before + 1);
+  });
+
   it("explains how to start debugging (PostgreSQL only) when there is no session", () => {
     render(<DebugPanel tab={{ id: "t" } as never} />);
     expect(screen.getByTestId("empty").textContent).toMatch(/PostgreSQL step debugging.*pldebugger/);

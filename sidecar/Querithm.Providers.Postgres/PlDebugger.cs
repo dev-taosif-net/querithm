@@ -30,9 +30,25 @@ public sealed class PlDebugger : IDebugProvider
     public async Task<IDebugSession> AttachAsync(Func<CancellationToken, Task<DbConnection>> open, long functionOid, string callSql,
         Action<DebugEvent> onEvent, string debugId, CancellationToken ct)
     {
-        var target = (NpgsqlConnection)await open(ct).ConfigureAwait(false);
-        var control = (NpgsqlConnection)await open(ct).ConfigureAwait(false);
-        var s = new Session(debugId, target, control, functionOid, onEvent);
+        var target = await open(ct).ConfigureAwait(false);
+        DbConnection control;
+        try
+        {
+            control = await open(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // M8: no session owns the target yet; a control that could not open (or a cancel) must not leave it connected.
+            await target.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        if (target is not NpgsqlConnection t || control is not NpgsqlConnection c)
+        {
+            await target.DisposeAsync().ConfigureAwait(false);
+            await control.DisposeAsync().ConfigureAwait(false);
+            throw new InvalidOperationException("The debugger needs PostgreSQL connections.");
+        }
+        var s = new Session(debugId, t, c, functionOid, onEvent);
         try
         {
             await s.StartAsync(callSql, ct).ConfigureAwait(false);

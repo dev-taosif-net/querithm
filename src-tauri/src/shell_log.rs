@@ -11,7 +11,7 @@
 // recently are (one handed again moves to the newest place), so a secret still in use is never dropped for a stale one.
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,10 @@ pub const KEEP_DAYS: u64 = 7;
 pub const MAX_FILES: usize = 14;
 /// A line longer than this is cut: the log is for diagnosis, not for copies of whatever a native library printed.
 const MAX_LINE: usize = 4000;
+/// M10 / N-R3: at most this much of a line is scrubbed (and read from the engine's stderr); the rest is dropped unread.
+/// Room for the escapes (`%XX`, `\uXXXX`) a MAX_LINE cut of the scrubbed line may hold. A line cut here is scrubbed by
+/// `scrub_cut`, so a secret that straddles the cut never shows its first part.
+pub const MAX_INPUT: usize = MAX_LINE * 6;
 /// Secrets remembered for scrubbing; past this, the one handed least recently goes.
 const MAX_SECRETS: usize = 256;
 /// Launch tokens kept apart from the secrets, never pushed out by them: the current engine's and a few before it.
@@ -138,12 +142,18 @@ pub fn remembers(secret: &str) -> bool {
 
 /// Writes one scrubbed line. Never fails the caller: a log that cannot be written is skipped.
 pub fn write(level: &str, message: &str) {
+    write_part(level, message, false);
+}
+
+/// Like `write`; `cut`: `message` is only the start of a longer line (`read_line_capped` cut it), scrubbed as such.
+pub fn write_part(level: &str, message: &str, cut: bool) {
     let (dir, secrets) = {
         let s = state().lock().unwrap_or_else(|e| e.into_inner());
         (s.log_dir(), s.all_secrets())
     };
     if let Some(dir) = dir {
-        let _ = write_line(&dir, SystemTime::now(), level, &scrub(message, &secrets));
+        let line = if cut { scrub_cut(message, &secrets) } else { scrub(message, &secrets) };
+        let _ = write_line(&dir, SystemTime::now(), level, &line);
     }
     #[cfg(debug_assertions)]
     eprintln!("[{level}] {message}");
@@ -177,7 +187,85 @@ pub fn install_panic_hook() {
 
 /// The secret values and every value of a name ending in `password` / `passphrase` / `pwd` / `secret` / `token` /
 /// `authorization` (`=` or `:`, quoted or bare, JSON field names such as `"sshSecret"` included) become `***`.
+/// M10: a line longer than MAX_INPUT is cut there first and scrubbed as a cut line (`scrub_cut`).
 pub fn scrub(line: &str, secrets: &[String]) -> String {
+    if line.len() > MAX_INPUT {
+        let mut cut = MAX_INPUT;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return scrub_cut(&line[..cut], secrets);
+    }
+    let out = scrubbed(line, secrets);
+    if out.len() > MAX_LINE {
+        finish(out, MAX_LINE)
+    } else {
+        out.replace(['\r', '\n'], " ")
+    }
+}
+
+/// `scrub` for a `line` that is only the start of a longer one. A secret cut at its end does not match, so its first
+/// part would show: whatever came from the last `longest_spelling` bytes of `line` is dropped too. Scrubbing copies
+/// those bytes and adds at most one `***` per 4 of them (`pwd=` with no value), and masking a secret only shortens the
+/// text, so they make at most the last 2 × that + 3 bytes of the result.
+pub fn scrub_cut(line: &str, secrets: &[String]) -> String {
+    let out = scrubbed(line, secrets);
+    let keep = out.len().saturating_sub(2 * longest_spelling(secrets) + 3).min(MAX_LINE);
+    finish(out, keep)
+}
+
+/// The most bytes one secret can take when spelled: 12 per character (`\uXXXX\uXXXX`, or `%XX` for each of 4 bytes).
+fn longest_spelling(secrets: &[String]) -> usize {
+    secrets.iter().map(|s| s.chars().count() * 12).max().unwrap_or(0)
+}
+
+/// `out` cut at `keep` bytes (back to a character boundary) and marked `…`, its line breaks as spaces.
+fn finish(mut out: String, keep: usize) -> String {
+    let mut cut = keep.min(out.len());
+    while !out.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.truncate(cut);
+    out.push('…');
+    out.replace(['\r', '\n'], " ")
+}
+
+/// N-R3: reads one line of `r` into `out` (without its line break), keeping at most `max` bytes of it; the rest of a
+/// longer line is read and dropped, so output with no line break never grows one buffer without bound. `Some(cut)`:
+/// a line was read (`cut`: it was longer than `max`); `None`: the stream ended.
+pub fn read_line_capped<R: BufRead>(r: &mut R, max: usize, out: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let (mut any, mut cut) = (false, false);
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(any.then_some(cut));
+        }
+        any = true;
+        let newline = buf.iter().position(|&b| b == b'\n');
+        let chunk = &buf[..newline.unwrap_or(buf.len())];
+        let room = max.saturating_sub(out.len());
+        if chunk.len() > room {
+            cut = true;
+        }
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let used = newline.map_or(buf.len(), |i| i + 1);
+        r.consume(used);
+        if newline.is_some() {
+            if !cut && out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(Some(cut));
+        }
+    }
+}
+
+/// Every masking rule of `scrub`, without the length rule.
+fn scrubbed(line: &str, secrets: &[String]) -> String {
     const KEYS: [&str; 6] = ["password", "passphrase", "pwd", "secret", "token", "authorization"];
     let lower = line.to_ascii_lowercase();
     let b = line.as_bytes();
@@ -206,31 +294,28 @@ pub fn scrub(line: &str, secrets: &[String]) -> String {
     }
     for s in secrets {
         if s.chars().count() >= MIN_SECRET {
-            out = mask(&out, s);
+            // M10: a secret the line does not hold costs no copy of the line.
+            if let Some(masked) = mask(&out, s) {
+                out = masked;
+            }
         }
     }
-    if out.len() > MAX_LINE {
-        let mut cut = MAX_LINE;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-        out.push('…');
-    }
-    out.replace(['\r', '\n'], " ")
+    out
 }
 
-/// `text` with every occurrence of `secret` — raw, JSON-escaped or URL-encoded, character by character — as `***`.
-fn mask(text: &str, secret: &str) -> String {
+/// `text` with every occurrence of `secret` — raw, JSON-escaped or URL-encoded, character by character — as `***`;
+/// None when it holds none (M10: no copy of the text is made then).
+fn mask(text: &str, secret: &str) -> Option<String> {
     let b = text.as_bytes();
     let first = secret.as_bytes()[0];
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
     let (mut i, mut last) = (0, 0);
     while i < b.len() {
         // Only where the secret's first byte, or an escape that may spell it, stands: a match always starts on a
         // character boundary (a UTF-8 lead byte or ASCII never equals a continuation byte).
         if matches!(b[i], b'%' | b'\\' | b'+') || b[i] == first {
             if let Some(end) = match_at(b, i, secret) {
+                let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
                 out.push_str(&text[last..i]);
                 out.push_str("***");
                 i = end;
@@ -240,8 +325,9 @@ fn mask(text: &str, secret: &str) -> String {
         }
         i += 1;
     }
+    let mut out = out?;
     out.push_str(&text[last..]);
-    out
+    Some(out)
 }
 
 /// Where `secret` spelled from byte `at` ends, if it does: each character raw, as its UTF-8 bytes in `%XX` (any case;
@@ -514,6 +600,55 @@ mod tests {
         assert_eq!(scrub(r#"x "k\ud83d\ude00ey" y"#, &["k😀ey".to_string()]), r#"x "***" y"#);
         // Shorter than MIN_SECRET: not matched (it would mask ordinary text).
         assert_eq!(scrub("ab is short", &["ab".to_string()]), "ab is short");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_before_scrubbing_and_a_secret_across_the_cut_never_shows_its_start() {
+        // M10: the whole line is not scrubbed, only its first MAX_INPUT bytes.
+        let long = scrub(&"x".repeat(MAX_INPUT * 4), &[]);
+        assert_eq!(long.chars().count(), MAX_LINE + 1);
+        assert!(long.ends_with('…'));
+        // Encoded copies of the secret shrink to `***`, so the cut falls inside the visible part: the secret written raw
+        // across the cut must not show its first characters.
+        let secret = "S3cr3tValue-0123456789";
+        let encoded: String = secret.bytes().map(|b| format!("%{b:02X}")).collect();
+        let mut line = encoded.repeat((MAX_INPUT - 10) / encoded.len());
+        line.push_str(&"y".repeat(MAX_INPUT - 10 - line.len()));
+        line.push_str(secret);
+        line.push_str(" and more");
+        let out = scrub(&line, &[secret.to_string()]);
+        assert!(out.len() < MAX_LINE, "the shrunk line is shown whole: {}", out.len());
+        assert!(!out.contains("S3cr"), "{out}");
+        assert!(out.ends_with('…'));
+        // A line the stderr reader cut: the same rule.
+        assert_eq!(scrub_cut("abc S3cr", &[secret.to_string()]), "…");
+        assert!(scrub_cut(&format!("{} S3cr", "z".repeat(MAX_LINE * 2)), &[secret.to_string()]).starts_with(&"z".repeat(MAX_LINE)));
+    }
+
+    #[test]
+    fn a_secret_the_text_does_not_hold_makes_no_copy() {
+        assert!(mask("plain text with nothing", "hunter2").is_none());
+        assert_eq!(mask("a hunter2 b hunter2", "hunter2").as_deref(), Some("a *** b ***"));
+    }
+
+    #[test]
+    fn stderr_lines_are_read_up_to_a_cap_and_the_rest_of_a_long_line_is_dropped() {
+        // N-R3: a small buffer, so one line spans several reads.
+        let mut r = std::io::BufReader::with_capacity(3, &b"short\r\nabcdefghijkl\nlast"[..]);
+        let mut line = Vec::new();
+        assert_eq!(read_line_capped(&mut r, 8, &mut line).unwrap(), Some(false));
+        assert_eq!(line, b"short");
+        assert_eq!(read_line_capped(&mut r, 8, &mut line).unwrap(), Some(true));
+        assert_eq!(line, b"abcdefgh");
+        assert_eq!(read_line_capped(&mut r, 8, &mut line).unwrap(), Some(false));
+        assert_eq!(line, b"last");
+        assert_eq!(read_line_capped(&mut r, 8, &mut line).unwrap(), None);
+        // A flood with no line break holds at most the cap.
+        let flood = vec![b'q'; 100_000];
+        let mut r = &flood[..];
+        assert_eq!(read_line_capped(&mut r, 1000, &mut line).unwrap(), Some(true));
+        assert_eq!(line.len(), 1000);
+        assert_eq!(read_line_capped(&mut r, 1000, &mut line).unwrap(), None);
     }
 
     #[test]

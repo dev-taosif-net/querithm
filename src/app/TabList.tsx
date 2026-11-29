@@ -28,9 +28,22 @@ import { closedAgo, entryAt, useClosedTabs, type ClosedTabSnapshot } from "../st
 const SEARCH_CHARS = 4096;
 const sqlCache = new Map<string, { version: number; text: string; line?: string }>();
 
+/** N-misc: entries of closed tabs go when the list is built again (the cache never outlives the tabs by more). */
+function pruneSqlCache(tabs: Record<string, TabState>) {
+  for (const id of sqlCache.keys()) if (!(id in tabs)) sqlCache.delete(id);
+}
+
+/** Test hook: the tabs whose search text is cached. */
+export function sqlCacheIds(): string[] {
+  return [...sqlCache.keys()];
+}
+
 function modelEntry(id: string) {
   const model = getModel(id);
-  if (!model) return undefined;
+  if (!model) {
+    sqlCache.delete(id);
+    return undefined;
+  }
   const version = model.getVersionId?.() ?? 0;
   let e = sqlCache.get(id);
   if (!e || e.version !== version) {
@@ -101,6 +114,7 @@ function useRows(only?: string[]): TabRow[] {
   const tools = useToolTabs((s) => s.tools);
   const profiles = useProfiles((s) => s.profiles);
   return useMemo(() => {
+    pruneSqlCache(tabs);
     const byId = new Map(profiles.map((p) => [p.id, p]));
     const keep = only ? new Set(only) : undefined;
     return switcherOrder(mru, allTabsOrder())

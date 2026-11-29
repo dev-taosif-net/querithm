@@ -1,7 +1,7 @@
 // Main-thread side of a chart (Phase C1): forwards the result set's batches to the chart worker (only the columns the
 // spec reads, a few batches per task so no task blocks a frame) and asks it to recompute. React never sees batches.
 import { Table, tableToIPC } from "apache-arrow";
-import { classBit, StorageClass, type ArrowResultSet } from "../results/model";
+import { classBit, ipcBuffer, StorageClass, type ArrowResultSet } from "../results/model";
 import { MAX_POINTS, type ChartData } from "./chartData";
 import { specColumns, type ChartColumn, type ChartSpec } from "./chartSpec";
 import type { ChartWorkerIn, ChartWorkerOut, WantedColumn } from "./chartData.worker";
@@ -62,6 +62,12 @@ const nextTask = () => new Promise<void>((r) => setTimeout(r, 0));
 /** Main-thread work per task while forwarding batches (ms). */
 const SLICE_MS = 8;
 
+/**
+ * How long a finished chart's worker keeps its copies of the plotted columns with nothing to redraw (H6). Then it drops
+ * them and keeps the worker: a later resize or spec change sends the result set's batches again (they stay in `rs`).
+ */
+export const CHART_IDLE_RELEASE_MS = 30_000;
+
 export class ChartFeed {
   private worker: Worker;
   private sent = 0;
@@ -70,13 +76,17 @@ export class ChartFeed {
   private fields: number[];
   private last = { spec: "", rows: -1, complete: false, maxPoints: 0 };
   private disposed = false;
+  /** The worker dropped its column copies (idle release): the next redraw sends every batch again. */
+  private released = false;
+  private idle: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private rs: ArrowResultSet,
-    wanted: WantedColumn[],
+    private wanted: WantedColumn[],
     private onResult: (data: ChartData, workerMs: number) => void,
     private onError: (message: string) => void,
     makeWorker: () => Worker = () => new ChartWorker(),
+    private idleMs = CHART_IDLE_RELEASE_MS,
   ) {
     // A dynamically typed column travels with its storage-class sibling: the worker reads numbers by class.
     this.fields = wanted.flatMap((w) => {
@@ -87,8 +97,10 @@ export class ChartFeed {
     this.worker.onmessage = (e: MessageEvent<ChartWorkerOut>) => {
       const m = e.data;
       if (this.disposed || m.seq !== this.seq) return; // a newer computation is on its way
-      if (m.type === "result") this.onResult(m.data, m.ms);
-      else this.onError(m.message);
+      if (m.type === "result") {
+        this.onResult(m.data, m.ms);
+        this.armIdle();
+      } else this.onError(m.message);
     };
     this.worker.onerror = (e) => this.onError(e.message || "The chart worker failed.");
     this.post({ type: "reset", columns: wanted });
@@ -104,23 +116,43 @@ export class ChartFeed {
       const t0 = performance.now();
       const out: ArrayBuffer[] = [];
       while (this.sent < this.rs.batches.length && performance.now() - t0 < SLICE_MS) {
-        const ipc = tableToIPC(new Table([this.rs.batches[this.sent++].selectAt(this.fields)]), "stream");
-        out.push(ipc.buffer.slice(ipc.byteOffset, ipc.byteOffset + ipc.byteLength) as ArrayBuffer);
+        out.push(ipcBuffer(tableToIPC(new Table([this.rs.batches[this.sent++].selectAt(this.fields)]), "stream")));
       }
       this.post({ type: "append", batches: out }, out);
       if (this.sent < this.rs.batches.length) await nextTask();
     }
   };
 
+  /** A finished chart that was drawn: drop the worker's column copies after `idleMs` with nothing new to draw. */
+  private armIdle() {
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    if (!this.rs.complete || this.idleMs <= 0 || this.disposed) return;
+    this.idle = setTimeout(() => {
+      this.idle = undefined;
+      this.chain = this.chain.then(() => {
+        if (this.disposed || this.released || !this.rs.complete) return;
+        this.post({ type: "reset", columns: this.wanted });
+        this.sent = 0;
+        this.released = true;
+      });
+    }, this.idleMs);
+  }
+
   /** Forwards new batches, then recomputes; nothing happens when neither the rows nor the spec changed. */
   update(spec: ChartSpec, maxPoints = MAX_POINTS) {
     const key = JSON.stringify(spec);
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    const same = () => key === this.last.spec && this.rs.rowCount === this.last.rows && this.rs.complete === this.last.complete && maxPoints === this.last.maxPoints;
     this.chain = this.chain
-      .then(this.forward)
-      .then(() => {
-        const rows = this.rs.rowCount;
-        if (key === this.last.spec && rows === this.last.rows && this.rs.complete === this.last.complete && maxPoints === this.last.maxPoints) return;
-        this.last = { spec: key, rows, complete: this.rs.complete, maxPoints };
+      .then(async () => {
+        // Released copies stay released while there is nothing to redraw; a redraw sends every batch again first.
+        if (this.released && same()) return this.armIdle();
+        this.released = false;
+        await this.forward();
+        if (same()) return this.armIdle();
+        this.last = { spec: key, rows: this.rs.rowCount, complete: this.rs.complete, maxPoints };
         this.post({ type: "compute", seq: ++this.seq, spec, maxPoints });
       })
       .catch((e) => this.onError(e instanceof Error ? e.message : String(e)));
@@ -129,6 +161,7 @@ export class ChartFeed {
 
   dispose() {
     this.disposed = true;
+    clearTimeout(this.idle);
     this.worker.terminate();
   }
 }

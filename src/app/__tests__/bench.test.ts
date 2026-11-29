@@ -6,7 +6,7 @@ vi.mock("../../ipc/frames", () => ({ streamExecution: vi.fn() }));
 vi.mock("../../editor/completion", () => ({ complete: vi.fn() }));
 vi.mock("../../editor/editors", () => ({ editorForTab: vi.fn(), getModel: vi.fn() }));
 vi.mock("../../editor/providers", () => ({ completionStats: { n: 3 } }));
-vi.mock("../actions", () => ({ activateTab: vi.fn(), changeConnection: vi.fn(), newQueryTab: vi.fn(), runQuery: vi.fn(), benchMarks: { dbSwitch: [12], firstBatch: [34] } }));
+vi.mock("../actions", () => ({ activateTab: vi.fn(), changeConnection: vi.fn(), newQueryTab: vi.fn(), runQuery: vi.fn(), benchMarks: { on: false, dbSwitch: [12], firstBatch: [34] } }));
 
 import { bigProcedure, installBench } from "../bench";
 
@@ -36,5 +36,11 @@ describe("installBench", () => {
     expect(b.completionStats()).toEqual({ n: 3 });
     expect(b.ipcTimings()).toEqual({ x: [1] });
     expect(b.marks().navigationToNow).toBeGreaterThanOrEqual(0);
+  });
+  it("L3: turns the app's bench timings on only when installed", async () => {
+    const benchMarks = (await import("../actions")).benchMarks as { on: boolean };
+    benchMarks.on = false;
+    installBench();
+    expect(benchMarks.on).toBe(true);
   });
 });
