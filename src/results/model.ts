@@ -58,6 +58,25 @@ function decimalToString(words: Uint32Array, scale: number): string {
   return neg ? `-${s}` : s;
 }
 
+/** Decimal digits of a non-negative integer below 1e21 (1 for 0). */
+function digits(v: number): number {
+  let n = 1;
+  for (let p = 10; p <= v; p *= 10) n++;
+  return n;
+}
+
+/** Orders two decimals of one column (two's complement words, least significant first) without building a BigInt. */
+function compareDecimal(words: Uint32Array, a: number, b: number, stride: number): number {
+  const top = stride - 1;
+  const x = words[a * stride + top] | 0, y = words[b * stride + top] | 0; // the sign word, signed
+  if (x !== y) return x < y ? -1 : 1;
+  for (let k = top - 1; k >= 0; k--) {
+    const p = words[a * stride + k], q = words[b * stride + k];
+    if (p !== q) return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
 /** A Decimal128's unscaled value: exact, and within one column (one scale) it orders like the decimals (M11). */
 function decimalToBigInt(words: Uint32Array): bigint {
   let v = 0n;
@@ -439,6 +458,118 @@ export class ArrowResultSet {
       }
     }
     return seen.mask;
+  }
+
+  /**
+   * Whether `numberWidth` builds a string per row for this column (a float, or a number type without a fast path):
+   * the grid reads those in time-bounded slices instead of all at once. Integers, decimals and number text are cheap.
+   */
+  slowNumberScan(colIndex: number): boolean {
+    const col = this.columns[colIndex];
+    if (!col || col.kind !== "number" || col.classField != null) return false;
+    return !(col.arrowTypeId === Type.Int || col.arrowTypeId === Type.Decimal || col.arrowTypeId === Type.Utf8);
+  }
+
+  /**
+   * The widest number of column `colIndex` in batch `b`, in characters, read over every row (the grid sizes number
+   * columns so no number is ever cut, §12). Integers and decimals compare values and format only the two extremes (a
+   * number's text is longest at its largest or its most negative value); a number sent as text (M11) and a dynamically
+   * typed column's integer and real cells are ASCII, so their length is the byte length; a float is formatted per row.
+   * `numbers` counts number cells (integer / real cells of a dynamically typed column), `others` its non-NULL cells of
+   * another class, `nulls` the NULLs (not in `chars`: the caller sizes NULL itself). `from` / `to` read part of the
+   * batch (a slice of a chunked scan).
+   */
+  numberWidth(colIndex: number, b: number, from = 0, to?: number): { chars: number; numbers: number; others: number; nulls: number } {
+    const col = this.columns[colIndex];
+    const row = this.vectors[b];
+    const vec = row?.[col?.field];
+    const out = { chars: 0, numbers: 0, others: 0, nulls: 0 };
+    if (!vec) return out;
+    const n = Math.min(to ?? vec.length, vec.length);
+    const data = vec.data[0];
+    const plain = vec.data.length === 1 && data.nullCount === 0;
+    const valid = (i: number) => plain || vec.isValid(i);
+    const utf8 = col.arrowTypeId === Type.Utf8 && vec.data.length === 1;
+    if (col.classField != null) {
+      for (let i = from; i < n; i++) {
+        const cls = storageClassAt(col, row, i);
+        if (cls === StorageClass.Null) out.nulls++;
+        else if (cls === StorageClass.Integer || cls === StorageClass.Real) {
+          out.numbers++;
+          const len = utf8 ? Number(data.valueOffsets[i + 1]) - Number(data.valueOffsets[i]) : formatValue(col, vec, i, row).length;
+          if (len > out.chars) out.chars = len;
+        } else out.others++;
+      }
+      return out;
+    }
+    if (col.kind !== "number") return out;
+    if (utf8) {
+      const offsets = data.valueOffsets;
+      for (let i = from; i < n; i++) {
+        if (!valid(i)) {
+          out.nulls++;
+          continue;
+        }
+        out.numbers++;
+        const len = Number(offsets[i + 1]) - Number(offsets[i]);
+        if (len > out.chars) out.chars = len;
+      }
+      return out;
+    }
+    if (vec.data.length === 1 && (col.arrowTypeId === Type.Int || col.arrowTypeId === Type.Decimal)) {
+      const decimal = col.arrowTypeId === Type.Decimal;
+      const values = data.values as ArrayLike<number | bigint>;
+      const stride = decimal ? (data.values as Uint32Array).length / Math.max(1, data.length) : 1;
+      let lo = -1, hi = -1;
+      for (let i = from; i < n; i++) {
+        if (!valid(i)) {
+          out.nulls++;
+          continue;
+        }
+        out.numbers++;
+        if (lo < 0) lo = hi = i;
+        else if (decimal) {
+          if (compareDecimal(values as Uint32Array, i, lo, stride) < 0) lo = i;
+          else if (compareDecimal(values as Uint32Array, i, hi, stride) > 0) hi = i;
+        } else {
+          const v = values[i];
+          if (v < values[lo]) lo = i;
+          else if (v > values[hi]) hi = i;
+        }
+      }
+      if (lo >= 0) out.chars = Math.max(formatValue(col, vec, lo, row).length, formatValue(col, vec, hi, row).length);
+      return out;
+    }
+    const floats = data.values;
+    if (vec.data.length === 1 && col.arrowTypeId === Type.Float && (floats instanceof Float64Array || floats instanceof Float32Array)) {
+      // formatValue's text, by length: an integral float below 1e21 prints its digits (counted, no string); any other
+      // float prints as String(v) (formatValue's toFixed path gives the same length). A repeated value is not re-read.
+      let last = Number.NaN;
+      for (let i = from; i < n; i++) {
+        if (!valid(i)) {
+          out.nulls++;
+          continue;
+        }
+        out.numbers++;
+        let v = floats[i];
+        if (v === last) continue;
+        last = v;
+        if (col.single) v = shortestFloat32(v);
+        const len = Number.isInteger(v) && Math.abs(v) < 1e21 ? (v < 0 ? 1 : 0) + digits(Math.abs(v)) : String(v).length;
+        if (len > out.chars) out.chars = len;
+      }
+      return out;
+    }
+    for (let i = from; i < n; i++) {
+      if (!valid(i)) {
+        out.nulls++;
+        continue;
+      }
+      out.numbers++;
+      const len = formatValue(col, vec, i, row).length;
+      if (len > out.chars) out.chars = len;
+    }
+    return out;
   }
 
   isTruncatedPhysical(row: number, colIndex: number): boolean {

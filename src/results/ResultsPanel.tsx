@@ -31,6 +31,8 @@ import { chosenLayout, LAYOUT_LABEL, MAX_SIDE, pinUnavailable, samePin, setResul
 import { SideSets, StackedSets, paneTitle, type PaneModel, type StackItem } from "./ResultLayouts";
 import { plural } from "../app/plural";
 import { useTabVisible } from "../app/tabVisibility";
+import { createVisibleColumns, GOTO_COLUMN, gotoColumnKeys, registerGoToColumn } from "./goToColumn";
+import { ColumnReadout, GoToColumnPopover, type GotoClose } from "./GoToColumnBox";
 
 // The cell viewer side panel (Phase C2) loads the first time a cell is opened in it.
 const CellViewerPanel = lazy(() => import("./viewers/CellViewerPanel").then((m) => ({ default: m.CellViewerPanel })));
@@ -127,6 +129,35 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   // Stable, so the memoized chart view does not re-render for every arriving batch.
   const onViewCell = useCallback((row: number, col: number) => key && rs && setViewer({ key, row, col, order: rs.viewVersion }), [key, rs]);
   const onSpecChange = useCallback((spec: ChartSpec) => shownIndex !== undefined && setChartSpec(tab.id, shownIndex, spec), [tab.id, shownIndex]);
+
+  // Go to column (Ctrl+G, the tools button, the footer readout): one box for the selected set's grid in every layout.
+  // The footer readout follows the grid's scroll through `visibleCols`, never through this component's state.
+  const visibleCols = useMemo(() => createVisibleColumns(), []);
+  const [gotoBox, setGotoBox] = useState<{ anchor: HTMLElement | null; back: HTMLElement | null } | null>(null);
+  const gotoButton = useRef<HTMLButtonElement>(null);
+  const readoutButton = useRef<HTMLButtonElement>(null);
+  const resultsRoot = useRef<HTMLDivElement>(null);
+  const gotoKeys = gotoColumnKeys(useSettings((st) => st.keybindings[GOTO_COLUMN]));
+  const canGoto = shown && !!rs && !chartOn && rs.columns.length > 0;
+  const openGoto = (from?: HTMLElement | null) => {
+    if (!canGoto) return false;
+    const back = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setGotoBox({ anchor: from ?? gotoButton.current ?? readoutButton.current ?? resultsRoot.current, back });
+    return true;
+  };
+  const gotoOpener = useRef(openGoto);
+  gotoOpener.current = openGoto;
+  useEffect(() => registerGoToColumn(tab.id, () => gotoOpener.current()), [tab.id]);
+  if (gotoBox && !canGoto) setGotoBox(null);
+  /** `back`: Esc — focus returns to where it was, else (that control is gone: the palette, a menu item) to the grid;
+   *  `grid`: Tab left the box — focus goes to the grid, never to the page; `stay`: a press elsewhere moves it. */
+  const closeGoto = (how: GotoClose) => {
+    const back = gotoBox?.back;
+    setGotoBox(null);
+    if (how === "stay") return;
+    if (how === "back" && back?.isConnected && back !== document.body) back.focus();
+    else handle.current?.focus?.();
+  };
 
   // Several result sets: Tabs (one at a time behind the chips), Stacked or Side by side — the tab's choice, else the
   // Settings default. One set (and no pinned set) always shows alone, as does a comparison or a maximized set.
@@ -275,7 +306,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
             handleRef: handle, staging,
             onStaged: staging ? () => scheduleTokens(executionId!, staging) : undefined,
             onApply: staging ? () => void applyChanges(tab.id, executionId!, staging) : undefined,
-            onStatsChange: setStats, onViewCell,
+            onStatsChange: setStats, onViewCell, visibleColumns: visibleCols,
           } : {})}
           tone={other ? (r, c) => (differs(p.rs, other, r, c) ? "changed" : null) : undefined}
         />
@@ -384,7 +415,10 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   ) : undefined;
 
   const tools = rs && staging ? (
-    <EditTools tabId={tab.id} executionId={executionId!} rs={rs} staging={staging} handle={handle} filterBox={filterBox} onDone={() => setEditKey(null)} />
+    <EditTools
+      tabId={tab.id} executionId={executionId!} rs={rs} staging={staging} handle={handle} filterBox={filterBox} onDone={() => setEditKey(null)}
+      goto={canGoto ? { keys: gotoKeys.shown, open: () => openGoto() } : undefined}
+    />
   ) : rs ? (
     <>
       {layoutTools && <>{layoutTools}<span aria-hidden className="w-px h-4 bg-line shrink-0" /></>}
@@ -399,6 +433,25 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         onChange={(v) => !(v === "chart" && editable?.hasChanges) && setResultChart(tab.id, rs.index, { view: v })}
       />
       {!chartOn && filterBox}
+      {!chartOn && rs.columns.length >= 2 && (
+        <button
+          ref={gotoButton}
+          type="button"
+          className="q-btn h-[22px] px-2 shrink-0"
+          aria-haspopup="dialog"
+          aria-expanded={!!gotoBox}
+          aria-keyshortcuts={gotoKeys.aria || undefined}
+          // Icon-only unless the row is wide: the tools row has little room left beside the filter.
+          aria-label={width !== "wide" ? "Go to column" : undefined}
+          title={gotoKeys.shown ? `Go to column (${gotoKeys.shown})` : "Go to column"}
+          onClick={() => (gotoBox ? closeGoto("stay") : openGoto(gotoButton.current))}
+          data-q-goto-column
+        >
+          <Icon name="column" size={13} strokeWidth={2} />
+          {width === "wide" && "Go to column"}
+          {width === "wide" && gotoKeys.shown && <kbd aria-hidden className="text-[10px] text-muted font-sans">{gotoKeys.shown}</kbd>}
+        </button>
+      )}
       {!chartOn && <EditButton editable={!!editable} checking={checking} why={readOnly} onEdit={() => setEditKey(key)} compact={width === "narrow"} />}
       <span aria-hidden className="w-px h-4 bg-line shrink-0" />
       {!chartOn && width !== "narrow" && (
@@ -430,6 +483,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
 
   return (
     <div
+      ref={resultsRoot}
       className="flex-1 flex flex-col min-h-0" data-q-results data-q-result-layout={layout}
       onKeyDown={(e) => {
         // Esc leaves a maximized set, unless it belongs to a field or an open cell editor.
@@ -475,6 +529,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
                     onApply={staging ? () => void applyChanges(tab.id, executionId!, staging) : undefined}
                     onStatsChange={setStats}
                     onViewCell={onViewCell}
+                    visibleColumns={visibleCols}
                     tone={comparing ? (r, c) => (differs(rs, compareRs!, r, c) ? "changed" : null) : undefined}
                   />
                   {!rs.complete && rs.rowCount === 0 && <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><LoadingStatus label="Waiting for rows…" startedAt={view.startedAt} /></div>}
@@ -497,7 +552,25 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
           </Suspense>
         )}
       </div>
-      <ResultsFooter rs={rs} item={item} view={view} stats={stats} staging={staging} comparing={comparing ? compareRs : sideOther} readOnly={chartOn ? undefined : readOnly} />
+      <ResultsFooter
+        rs={rs} item={item} view={view} stats={stats} staging={staging} comparing={comparing ? compareRs : sideOther} readOnly={chartOn ? undefined : readOnly}
+        readout={canGoto && rs ? (
+          <ColumnReadout
+            store={visibleCols} owner={rs} total={rs.columns.length} open={!!gotoBox} keys={gotoKeys.shown} buttonRef={readoutButton}
+            onOpen={() => (gotoBox ? closeGoto("stay") : openGoto(readoutButton.current))}
+          />
+        ) : undefined}
+      />
+      {gotoBox && rs && (
+        <GoToColumnPopover
+          columns={rs.columns} anchor={gotoBox.anchor} inside={[gotoButton, readoutButton]}
+          onPick={(col) => {
+            setGotoBox(null);
+            handle.current?.goToColumn?.(col);
+          }}
+          onClose={closeGoto}
+        />
+      )}
     </div>
   );
 }
@@ -612,10 +685,12 @@ function RunSummary({ tab, view }: { tab: TabState; view: ExecutionView }) {
   );
 }
 
-function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly }: {
+function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, readout }: {
   rs: ArrowResultSet | undefined; item: LedgerItem | undefined; view: ExecutionView; stats: SelectionStats | null; staging?: GridStaging; comparing?: ArrowResultSet;
   /** Why the shown set cannot be edited (or that it is being checked): said in words, not only on the lock's tooltip. */
   readOnly?: string;
+  /** "Cols a–b of N" (a grid is shown): replaces the column count and opens Go to column. */
+  readout?: ReactNode;
 }) {
   useSyncExternalStore(staging?.subscribe ?? EMPTY.subscribe, staging?.getVersion ?? EMPTY.getVersion);
   if (!rs) {
@@ -630,7 +705,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly }: 
   let left: ReactNode = (
     <>
       <span className="truncate" title={`Arrow stream · ${rs.batches.length} batch${rs.batches.length === 1 ? "" : "es"} · ${rs.columns.length} columns`}>
-        Result set {rs.index + 1} · {shown !== rs.rowCount ? `${fmt(shown)} of ` : ""}{rowsText(rs.rowCount)} · {rs.columns.length} {rs.columns.length === 1 ? "column" : "columns"}{state}
+        Result set {rs.index + 1} · {shown !== rs.rowCount ? `${fmt(shown)} of ` : ""}{rowsText(rs.rowCount)} · {readout ?? `${rs.columns.length} ${rs.columns.length === 1 ? "column" : "columns"}`}{state}
       </span>
       {/* The reason gives way first when the footer is narrow; its tooltip always has all of it. */}
       {readOnly && <span className="truncate min-w-0 shrink-[99]" title={readOnly} data-q-edit-note>· {readOnly}</span>}
@@ -775,8 +850,10 @@ function EnvRule({ profileId }: { profileId?: string }) {
 }
 
 /** Edit mode replaces the tool row (no extra height) and keeps the filter, which is how people find the row to change. */
-function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone }: {
+function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone, goto }: {
   tabId: string; executionId: string; rs: ArrowResultSet; staging: GridStaging; handle: React.MutableRefObject<ResultGridHandle | null>; filterBox: ReactNode; onDone: () => void;
+  /** Go to column from the ⋯ menu (the edit row has no room for its button): its shortcut as shown, and the opener. */
+  goto?: { keys: string; open: () => void };
 }) {
   useSyncExternalStore(staging.subscribe, staging.getVersion);
   const width = usePanelWidth();
@@ -870,6 +947,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone 
         disabled={busy ? WAIT : undefined}
         items={() => [
           { label: "Duplicate selected rows", unavailable: insertBlocked, run: duplicate },
+          ...(goto ? [{ label: "Go to column…", hint: goto.keys || undefined, run: goto.open }] : []),
           { label: "Revert selected rows", unavailable: any ? undefined : "Nothing is staged", run: () => staging.revert(selected()) },
           { label: "Discard all", unavailable: any ? undefined : "Nothing is staged", run: () => staging.discardAll() },
           {

@@ -1633,7 +1633,11 @@ Apply keeps the grid in edit mode, so edit → Apply → edit needs no new Edit 
 PROD…" button always shows the SQL first (`applyChanges`; the sidecar's ProdWrite guard still decides); the ledger is
 locked while changes are staged. The
 **footer** describes the shown result set (rows, "212 of 1,234" when filtered, streaming, row limit, incomplete; the
-Arrow batch count is its tooltip) and the selection statistics next to the data: Count · NULL · Distinct · Sum · Avg ·
+Arrow batch count is its tooltip; for a grid the column count is the **position readout** "Cols a–b of N", the first
+to last fully visible column, "N columns" until the grid reports its visible region — a button that opens Go to
+column; the grid's `onVisibleRegionChanged` writes a small store (`src/results/goToColumn.ts`) and the readout sets its
+own text at most once a frame, so a scroll renders no React and the readout is not a live region) and the selection
+statistics next to the data: Count · NULL · Distinct · Sum · Avg ·
 Min · Max, "≈" when sampled; run timing lives in the status bar, with elapsed seconds also shown in the Results waiting state until rows arrive. **Messages** is the run's log in arrival order with a
 "Result set N began" marker where each set started, All | Errors, Copy all (split: errors only), Clear; STATISTICS IO /
 TIME and Diagnostics collapse to one summary line each (other engines say why and point to Explain › Actual); logs over
@@ -1642,6 +1646,45 @@ operators (↑/↓/Home/End, Enter opens the inspector) with #1–#3 rank badges
 than estimated"); the graph's flame emoji became a "#1" badge and skewed edges are labelled. The panel's chrome
 (ledger counts, badges, footer) follows a streaming result at most every 250 ms (`useThrottledVersion`); the grid
 follows every batch itself (§14 metric 35).
+
+**Results grid columns and cells** (`src/results/ResultGrid.tsx`, redesign 2026-11-30). A column starts **as wide as
+its data**: once per result set and view, when the first batch is in, in the grid's monospace advance (0.6 em, never
+measured; East Asian wide / fullwidth characters and emoji count two, a code-unit scan): text from the display text of
+up to its first 200 rows (NULL counts as 4 characters), up to 34 characters; numbers from **every row of every batch**
+(`ArrowResultSet.numberWidth`: integers and decimals format only their extremes, exact-text numbers read their byte
+length, at batch time; floats are read per row in time-bounded slices, one per frame, and grow the column when done), widest value + 2 characters, never capped. A dynamically typed (SQLite) column counts
+as numbers once its non-NULL cells so far are all integer / real, so one that starts with NULLs still sizes for the
+numbers that come later. The header gets min(name, max(value + 6, 12)) characters and a longer name loses its
+**middle** to "…" (customer_ad…line1 / customer_ad…line2: the end tells similar names apart; the tooltip, which starts
+with the full name, holds it whole); 48–240 px for text. Before rows arrive the width comes from the column's type; a
+finished set without rows also fits each whole name (names are all it shows). A later batch, or a staged / pasted
+value, only **widens a number column** that needs it (at batch or staging time, never while scrolling); text columns
+are not recomputed. A width the user drags wins and is kept by column id (the model index), never the view position.
+A number is **never cut**: a right-aligned cell whose value still does not fit (a user-narrowed column, a mixed
+SQLite column) draws "###" in the muted ink, and its tooltip and the cell viewer show the whole value. **Header marks** are letters drawn with the title, not Glide icons (no 24 px icon slot): a bold
+**P** (primary key, `--q-warn`), **F** (foreign key, `--q-accent`) or **PF** before the name, and **?** in `--q-null`
+after it when the column allows NULL (nothing when nullability is unknown; `--q-muted` instead where `--q-null` is
+under 4.5:1 on a hovered or focused header — Querithm Light); on a selected header every mark takes the selected ink. A number column's title is right-aligned over its values, and the title never runs under the sort
+arrow. A **real NULL** (no value, shown "NULL"; never the text 'NULL') is drawn as an outlined chip — 1 px, 3 px
+radius, outline in the text color, no fill — in `--q-null` on a plain cell and in `--q-fg` on a tinted (staged, new,
+deleted, error, compare, search hit) or selected cell; a cell too narrow for the chip shows an italic NULL. Copy is unchanged.
+Contrast (tests in `contrast.test.ts`, every App Theme): the selected header's ink is `--q-accent-fg` or `--q-bg`,
+whichever reads better on the accent fill (≥ 4.5:1; accent-fg alone was 2.54:1 on Querithm Dark and 2.72:1 on
+Inkwell); `--q-null` on `--q-bg`, the marks on `--q-panel`, `--q-hover` and `--q-raised`, and `--q-fg` on every cell tint and
+on a search hit reach 4.5:1; search hits are
+`--q-warn` at `--q-mark-dim-alpha`. Sizing cost: §14 metric 40.
+**Go to column** (Ctrl+G with focus in the results panel, the palette, the tools row's button after the filter box —
+hidden for a chart and for one column, icon-only below the wide width — the edit row's ⋯ menu, or the footer readout) opens a box portaled to the
+body: an ARIA 1.2 combobox (`aria-activedescendant`, one tab stop) over a listbox of the shown set's columns, each with
+its type, "primary key" / "foreign key" / "nullable" in words and "col N of M", so duplicate names stay apart.
+Matching is a case-insensitive substring, ordered by match position then column order; the match count is read
+through the app's polite status region. ↑/↓/Home/End move, Enter scrolls the selected set's grid (any layout; edit mode
+too) to the column on the cursor's row, else the first visible row, puts the cursor there (whole-column selections
+stay; whole-row selections stay only when the cursor keeps its row, so Copy and Ctrl+Delete never reach rows away from
+the cursor) and focuses the grid; Esc gives focus back to where it was, or to the grid when that control is gone (the
+palette, a menu item), and Tab leaves the box for the grid. The list shows at most 200 columns ("N more — keep
+typing"). The readout reads only refs on scroll: column offsets are summed when widths change, the viewport width
+comes from a ResizeObserver, and a width change or a resize updates the readout without waiting for a scroll.
 
 Monaco models are created once per tab and disposed on close; switching tabs calls `editor.setModel()` on a shared
 editor instance — one per visible Dockview group (normally one; a split adds one, `src/editor/editors.ts`, §16), never
@@ -1679,6 +1722,7 @@ one per tab.
 | Move focus: top bar → Explorer → tab strip → editor → results (the keyboard way out of the editor, where Tab indents) | F6 / Shift+F6 |
 | Maximize or restore the results panel | Ctrl+Shift+R |
 | Results panel (focus in the panel): next / previous result set or error · next / previous kept run | Alt+PageDown / Alt+PageUp · Ctrl+Alt+PageDown / Ctrl+Alt+PageUp |
+| Go to column of the shown result set (focus in the results panel; in the editor Ctrl+G stays Monaco's Go to line; also in the palette and the tools row) | Ctrl+G |
 | Next / previous error line of the shown run (the ledger shows it) | F4 / Shift+F4 |
 | Open tabs: search titles, connections, files, SQL and SPIDs | Ctrl+P |
 | Recent tabs (hold Ctrl) / next and previous tab / tab N | Ctrl+Tab, Ctrl+Shift+Tab / Ctrl+PageDown, Ctrl+PageUp / Alt+1–9, Alt+0 |
@@ -2117,6 +2161,7 @@ record loops, a temp table); a 1,000,000-row, 40-column result query. 5 runs, me
 | 37 | Results layouts: a run of 500 result sets (20 rows × 10 columns each) in one tab | `pnpm bench` metrics `37switch` / `37frames` / `37mounted` / `37memory` (`window.__bench.resultLayouts`): Tabs → Stacked painted (median of 3 after one warm-up), the stack scrolled top to bottom 400 px per frame (every frame interval, the most mounted grids at any frame), JS heap in Stacked minus Tabs; `resultLayout.test.ts` and `ResultsPanel.layouts.test.tsx` check the mount cap, the collapse after 20 and the fit heights | switch ≤ 100 ms; 0 frames > 32 ms; ≤ 8 grids mounted; ≤ +60 MB. Measured 2026-11-14 in headless Chrome against the dev bridge (synthetic rows, no fixture): 87.5 ms, 0 of 37 frames (p95 16.8 ms at 60 Hz), 4 grids, +12.5 MB; before the profile-led fixes (a number formatter per call, a forced layout of every pane, every pane re-rendering on each visibility change, several grids mounting in one frame) 206 ms, 21 of 37 frames, 7 grids, +33 MB. WebKitGTK not measured yet |
 | 38 | Semantic SQL colors (CTE names, schema prefixes) for the visible range of the 12k-line procedure | Vitest `perf.test.ts` (`bigScript()`, warm token cache, 60-line viewport, 200 calls after one cold call); the provider's whole path (`model.getValue()`, offsets, `semanticSpans`, encoding) in `semanticProviderPerf.test.ts`, on Monaco's own piece-tree text buffer, as a file just opened (one piece) and as an edited one (5,000 pieces) | Target: warm p95 ≤ 4 ms, first call ≤ 30 ms. Measured 2026-11-24: p50 0.075 ms, p95 0.24–0.37 ms, first call 2.1–3.3 ms. The provider's whole path, 2026-11-25 (3 runs): one piece p50 0.10–0.12 ms, p95 0.34–0.50 ms; 5,000 pieces p50 0.35–0.42 ms, p95 1.2–1.7 ms (`getValue()` joins the pieces into a new string, which the token cache then compares in full). A per-version text cache measured p95 0.24–0.33 ms on the edited buffer but was not added: the path is inside the target without it, and it is off the keystroke path (Monaco asks on its debounced viewport pass). One ~5,000-line statement, where the work cannot be narrowed to the statements in view (one-off run, same method): T-SQL `WITH` of 500 CTEs p95 2.2 ms (first 15 ms), `INSERT … VALUES` of 5,000 rows p95 1.3 ms (first 7 ms), PostgreSQL function with a 5,000-line `$$` body p95 0.4 ms (first 20 ms) |
 | 39 | App Theme stylesheet built at start (7 generated blocks); App Theme switch with 30 tabs open | Stylesheet: Vitest `appThemes.test.ts`, 50 runs after a warm-up. Switch: `pnpm bench` UI metric `39switch` (`window.__bench.themeSwitch30`): with 30 tabs open and the 12k-line procedure of #3 in front, what a theme card does (`set({ theme, darkTheme \| lightTheme })`) → the frame showing it rendered (a task posted from that frame's rAF), all nine themes in turn, one warm-up round, 27 samples; also with a one-line tab in front | Stylesheet: p95 ≤ 5 ms; cold start (#1) unchanged. Switch: p95 ≤ 50 ms. Measured 2026-11-24 on Windows, headless Chrome against the dev bridge, tabs without a connection (the fixture was not up): p95 31–36 ms in 5 of 6 runs of 27, one run 54 ms (worst sample 61 ms), median 29–31 ms; one-line tab in front p95 22–24 ms (one run 40.5 ms). Re-run on the final build of the change (3 runs, #7b 38 ms in that session against 20–27 ms in the quiet ones): median 28.9–30.6 ms, p95 33.7–45 ms; one-line tab median 23.7–27.2 ms, p95 29.8–63.4 ms. Runs right after a build measured 91–98 ms with #7b doubled (20 → 39 ms) in the same session: a busy machine. Profile (Chrome CPU profile + trace, one run): about two thirds is Monaco's own work after a colour-map change (`setColorMap` marks every language changed: the shown model is re-tokenized, mostly in the background, its bracket pairs re-parsed and its lines re-rendered), and about 20 ms is the document's style recalculation, forced by `applyMonacoTheme` reading `--q-*` with `getComputedStyle`. WebKitGTK not measured yet |
+| 40 | Results grid fit-to-data widths: the first batch of a 120-column result (60 Utf8, 60 Int32) | The sizing loop of `updateAutoWidths` (200 rows × 120 columns of `textPhysical`, then `fitWidth`), 30 runs in Vitest (Node, a throwaway timing test, not committed) | ≤ 16 ms once per result set and view, at first-batch time (none on scroll). Measured 2026-11-30 on Windows: median 3.18 ms, min 2.72 ms, max 6.05 ms (the text sample; measured before number columns were read in full). **Number scan per batch** (every row, `ArrowResultSet.numberWidth`, at batch time): a 10,000-row × 30-number-column batch, 30 runs after 5 warm-up in a throwaway Vitest timing test, Node 26.13, Windows dev laptop, two runs — mixed (10 Int32, 10 Decimal(18,2), 10 Float64): median 10.08 / 7.44 ms, min 5.79 / 6.34 ms, max 26.09 / 11.66 ms; all Int32: median 0.80 / 0.83 ms; all Decimal: median 3.49 / 2.69 ms; all Float64 (15–17 significant digits, the worst case: one `String(v)` per distinct value) read at once: median 18.19 / 25.30 ms, max 38.82 ms — over a frame, so **float columns are read in slices** (`runNumberScans`, one per animation frame: chunks of 1,024 rows, at most 16,384 rows, stopping once 4 ms have passed; the column grows once when its scan finishes, "###" covers it meanwhile). Sliced, same 10,000 × 30 Float64 batch, two runs on the same laptop under load from other work: **per slice** median 3.06 / 3.08 ms, p95 4.20 / 4.28 ms, min 0.12 / 0.30 ms, max 9.38 / 7.46 ms (the max is a rare outlier, over the 4 ms budget, not explained by the chunk size); **total per batch** median 56.43 / 58.50 ms, min 43.43 / 37.77 ms, max 86.71 / 95.94 ms over 18–24 frames. Not yet in `pnpm bench` on its own (#11, execute → first batch painted, covers it end to end) |
 
 **Last verified per OS** (`bench/results/`; engine metrics drive the sidecar, UI metrics run the built
 webview in headless Chrome through the dev bridge):

@@ -38,6 +38,8 @@ vi.mock("../navigation", () => nav);
 vi.mock("../../results/panelActions", () => panel);
 const { regions } = vi.hoisted(() => ({ regions: { cycleFocus: vi.fn() } }));
 vi.mock("../focusRegions", () => regions);
+const { gotoColumn } = vi.hoisted(() => ({ gotoColumn: vi.fn() }));
+vi.mock("../../results/goToColumn", async (orig) => ({ ...(await orig<typeof import("../../results/goToColumn")>()), openGoToColumn: gotoColumn }));
 
 type KeyInit = Partial<Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing">> & { target?: unknown };
 const key = (o: KeyInit) => ({
@@ -147,6 +149,34 @@ describe("commands: keyboard dispatch", () => {
     expect(panel.stepOutput.mock.calls).toEqual([["t1", 1], ["t1", -1]]);
     handler(key({ key: "PageUp", code: "PageUp", altKey: true, ctrlKey: true, target: inPanel }));
     expect(actions.stepRun).toHaveBeenCalledWith("t1", -1);
+  });
+
+  it("Ctrl+G is Go to column in the results panel only (Monaco keeps its Go to line); it is in the palette and can be remapped", () => {
+    const c = cmd("results.gotoColumn");
+    expect(c).toMatchObject({ title: "Go to column…", keys: ["Ctrl+G"], scope: "results", category: "View" });
+    const inPanel = { tagName: "CANVAS", closest: (s: string) => (s === '[data-focus-region="results"]' ? {} : null) };
+    const inFilter = { tagName: "INPUT", closest: (s: string) => (s === '[data-focus-region="results"]' ? {} : null) };
+    const inEditor = { tagName: "TEXTAREA", closest: (s: string) => (s === ".monaco-editor" ? {} : null) };
+    const editor = key({ key: "g", code: "KeyG", ctrlKey: true, target: inEditor });
+    handler(editor);
+    handler(key({ key: "g", code: "KeyG", ctrlKey: true }));
+    expect(gotoColumn).not.toHaveBeenCalled();
+    expect(editor.preventDefault).not.toHaveBeenCalled(); // Monaco's Ctrl+G (go to line) still gets the key
+    const grid = key({ key: "g", code: "KeyG", ctrlKey: true, target: inPanel });
+    handler(grid);
+    expect(gotoColumn).toHaveBeenCalledWith("t1");
+    expect(grid.preventDefault).toHaveBeenCalled();
+    handler(key({ key: "g", code: "KeyG", ctrlKey: true, target: inFilter })); // a Ctrl chord works from the filter box too
+    expect(gotoColumn).toHaveBeenCalledTimes(2);
+    // Remapped in Settings › Keyboard: the new key works and Ctrl+G no longer does.
+    useSettings.setState({ keybindings: { "results.gotoColumn": "Alt+G" } });
+    handler(key({ key: "g", code: "KeyG", ctrlKey: true, target: inPanel }));
+    expect(gotoColumn).toHaveBeenCalledTimes(2);
+    handler(key({ key: "g", code: "KeyG", altKey: true, target: inPanel }));
+    expect(gotoColumn).toHaveBeenCalledTimes(3);
+    // The palette runs it directly.
+    void c.run();
+    expect(gotoColumn).toHaveBeenCalledTimes(4);
   });
 
   it("F4 / Shift+F4 go to the next / previous error of the run; Ctrl+Shift+R maximizes the panel", () => {

@@ -26,6 +26,7 @@ import { showResultAs } from "../results/resultViews";
 import { compareNext, stepError, stepOutput } from "../results/panelActions";
 import { pinShown, setResultLayout, toggleResultMaximized } from "../results/resultLayout";
 import { stepUiScale } from "./uiScale";
+import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
 
 export interface Command {
   id: string;
@@ -80,6 +81,8 @@ export const commands: Command[] = [
   { id: "panel.previousOutput", title: "Results panel: previous result set or error", keys: ["Alt+PageUp"], category: "View", scope: "results", run: withTab((id) => stepOutput(id, -1)) },
   { id: "panel.nextRun", title: "Results panel: next kept run", keys: ["Ctrl+Alt+PageDown"], category: "View", scope: "results", run: withTab((id) => stepRun(id, 1)) },
   { id: "panel.previousRun", title: "Results panel: previous kept run", keys: ["Ctrl+Alt+PageUp"], category: "View", scope: "results", run: withTab((id) => stepRun(id, -1)) },
+  // Results only: in the editor Ctrl+G stays Monaco's Go to line. From the palette it acts on the active tab's results.
+  { id: GOTO_COLUMN, title: "Go to column…", keys: GOTO_COLUMN_KEYS, category: "View", scope: "results", run: withTab(openGoToColumn) },
   { id: "panel.compare", title: "Compare the shown result set with another", category: "View", run: withTab(compareNext) },
   // Results layouts (§12): palette only by default (owner decision 2026-11-14); a shortcut can be bound in Settings.
   { id: "results.layoutTabs", title: "Results layout: Tabs (one result set at a time)", category: "View", run: withTab((id) => setResultLayout(id, "tabs")) },

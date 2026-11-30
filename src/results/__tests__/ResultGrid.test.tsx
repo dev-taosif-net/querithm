@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { Bool, Int32, Utf8 } from "apache-arrow";
-import { forwardRef, useImperativeHandle } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
+import { forwardRef, Profiler, useImperativeHandle } from "react";
 
-const { latest, scrollTo, rpc } = vi.hoisted(() => ({ latest: { props: null as any }, scrollTo: vi.fn(), rpc: vi.fn() }));
+const { latest, scrollTo, focusGrid, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0 }, scrollTo: vi.fn(), focusGrid: vi.fn(), rpc: vi.fn() }));
 
 vi.mock("@glideapps/glide-data-grid", async (orig) => {
   const actual = await orig<typeof import("@glideapps/glide-data-grid")>();
@@ -12,7 +12,8 @@ vi.mock("@glideapps/glide-data-grid", async (orig) => {
     ...actual,
     DataEditor: forwardRef(function FakeEditor(props: unknown, ref) {
       latest.props = props;
-      useImperativeHandle(ref, () => ({ scrollTo }) as never);
+      latest.renders++;
+      useImperativeHandle(ref, () => ({ scrollTo, focus: focusGrid }) as never);
       return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" /></div>;
     }),
   };
@@ -24,8 +25,11 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, drawFitted, fitText, gridTheme, tint, type ResultGridHandle } from "../ResultGrid";
-import { dynamicColumn, editInfo, makeBatch } from "./fixtures";
+import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, GRID_SCALE, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { decimalData, dynamicColumn, editInfo, makeBatch } from "./fixtures";
+import { EngineValues } from "../../ipc/contract";
+import { columnDetail, columnOffsets, createVisibleColumns, fullyVisibleColumns, matchColumns, readoutText } from "../goToColumn";
+import { ColumnReadout } from "../GoToColumnBox";
 
 function build(): ArrowResultSet {
   const rs = new ArrowResultSet(0);
@@ -58,6 +62,23 @@ const handle = () => {
   const ref = { current: null as ResultGridHandle | null };
   return ref;
 };
+
+/** A canvas that records every fillText with the ink and font it was drawn in; monospace, 7 px per character. */
+function headerCtx() {
+  const texts: { text: string; x: number; fill: string; font: string }[] = [];
+  const ctx = {
+    font: "", fillStyle: "", strokeStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "middle", globalAlpha: 1,
+    save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
+    measureText: vi.fn((t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 })),
+    fillText: vi.fn((text: string, x: number) => texts.push({ text, x, fill: ctx.fillStyle, font: ctx.font })),
+  };
+  return { ctx, texts };
+}
+/** A header theme with its own font string (the advance cache is per font). */
+const headerTheme = (font: string) => ({
+  accentColor: "#2563eb", textHeaderSelected: "#ffffff", textHeader: "#1e293b", cellHorizontalPadding: 8, fontFamily: "mono",
+  headerFontStyle: "600 10px", headerFontFull: `600 10px ${font}`,
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -92,6 +113,286 @@ describe("tint / gridTheme", () => {
     s.removeProperty("--q-accent-fg");
     expect(gridTheme()).toMatchObject({ accentFg: "#ffffff", textHeaderSelected: "#ffffff" });
   });
+  it("labels a selected header in --q-accent-fg or --q-bg, whichever reads better on the accent (C8)", () => {
+    const s = document.documentElement.style;
+    // Querithm Dark: white on #60a5fa is 2.54:1; the canvas color reads far better.
+    s.setProperty("--q-accent", "#60a5fa");
+    s.setProperty("--q-accent-fg", "#ffffff");
+    s.setProperty("--q-bg", "#0f1117");
+    expect(gridTheme()).toMatchObject({ accentFg: "#ffffff", textHeaderSelected: "#0f1117" });
+    // Cortado: the theme's dark label beats its dark-brown canvas.
+    s.setProperty("--q-accent", "#dbb970");
+    s.setProperty("--q-accent-fg", "#1f160f");
+    s.setProperty("--q-bg", "#221a13");
+    expect(gridTheme().textHeaderSelected).toBe("#1f160f");
+    // Light: white on a dark accent stays.
+    s.setProperty("--q-accent", "#2252cd");
+    s.setProperty("--q-accent-fg", "#ffffff");
+    s.setProperty("--q-bg", "#ffffff");
+    expect(gridTheme().textHeaderSelected).toBe("#ffffff");
+    s.removeProperty("--q-bg");
+    s.removeProperty("--q-accent-fg");
+  });
+  it("readableOn: the preferred ink when it reads at 4.5:1 on every background, else the fallback that reads best", () => {
+    // Querithm Light: --q-null #a16207 is 3.92:1 on --q-hover #e1e6ec; --q-muted #59636e reads.
+    expect(readableOn("#a16207", ["#59636e"], ["#f6f8fa", "#e1e6ec", "#eaeef2"])).toBe("#59636e");
+    expect(readableOn("#a16207", ["#59636e"], ["#ffffff"])).toBe("#a16207");
+    expect(readableOn("var(--x)", ["#59636e"], ["#ffffff"])).toBe("#59636e");
+    expect(readableOn("#a16207", ["#59636e"], ["rgba(0, 0, 0, 0.1)"])).toBe("#a16207"); // not hex: not judged
+  });
+  it("tints search hits from --q-warn at --q-mark-dim-alpha (25 % when unset)", () => {
+    const s = document.documentElement.style;
+    s.setProperty("--q-warn", "#805000");
+    s.setProperty("--q-mark-dim-alpha", "30%");
+    expect(gridTheme().bgSearchResult).toBe("rgba(128, 80, 0, 0.3)");
+    s.removeProperty("--q-mark-dim-alpha");
+    expect(gridTheme().bgSearchResult).toBe("rgba(128, 80, 0, 0.25)");
+  });
+});
+
+describe("fit-to-data widths", () => {
+  const S = GRID_SCALE;
+  const textCol = (name: string, values: (string | null)[], meta: Record<string, string> = {}) => ({ name, type: new Utf8(), values, meta: { "q:typeName": "nvarchar", ...meta } });
+  const intCol = (name: string, values: (number | null)[], meta: Record<string, string> = {}) => ({ name, type: new Int32(), values, meta: { "q:typeName": "int", ...meta } });
+  const widthOf = (i: number) => P().columns[i].width;
+
+  it("sizes text from the values (at most 34 characters) and numbers to the widest value + 2, with the header's marks", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      textCol("code", ["ab", "abcdef"]),
+      intCol("amount", [5, 123456]),
+      textCol("note", ["x".repeat(100), "y"]),
+      textCol("customer_lifetime_value_bucket", ["A", "B"]),
+      intCol("id", [1, 2], { "q:pk": "1", "q:nullable": "0" }),
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="w" />);
+    // 6 characters of value, a 4-character header: the value decides (6 × 6.696 + 2 × 7.44).
+    expect(widthOf(0)).toBe(Math.round(6 * 0.6 * 12 * S + 16 * S));
+    expect(widthOf(0)).toBe(55);
+    // 123456 + 2 characters of headroom.
+    expect(widthOf(1)).toBe(Math.round(8 * 0.6 * 12 * S + 16 * S));
+    // 100 characters are capped at 34, then at 240 px.
+    expect(widthOf(2)).toBe(240);
+    // A long name over a short value: the header gets max(1 + 6, 12) characters and loses its middle to "…".
+    expect(widthOf(3)).toBe(Math.round(12 * 0.6 * 11 * S + 16 * S));
+    // A tiny value never makes a column narrower than 48 px.
+    expect(widthOf(4)).toBe(48);
+    expect(fitWidth(rs.columns[4], 40, true)).toBeGreaterThan(240); // numbers are never capped (never cut)
+  });
+
+  it("counts NULL as 4 characters and makes room for P / F / PF and ? in the header", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      textCol("abcdefgh", [null]),
+      textCol("bcdefghi", ["a"], { "q:pk": "1", "q:fk": "x.y.z" }),
+      textCol("cdefghij", ["a"], { "q:fk": "x.y.z", "q:nullable": "1" }),
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="w" />);
+    const label = 8 * 0.6 * 11 * S;
+    expect(widthOf(0)).toBe(Math.round(Math.max(4 * 0.6 * 12 * S, label) + 16 * S));
+    expect(widthOf(1)).toBe(Math.round(label + 14 * S + 16 * S));
+    expect(widthOf(2)).toBe(Math.round(label + 9 * S + 8 * S + 16 * S));
+  });
+
+  it("uses a type-based width until rows arrive (and for a set without rows)", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([textCol("customer_name", []), intCol("n", [])]));
+    render(<ResultGrid rs={rs} executionId="w" />);
+    expect(widthOf(0)).toBe(Math.round(118 * S));
+    expect(widthOf(1)).toBe(Math.round(64 * S));
+    act(() => rs.append(makeBatch([textCol("customer_name", ["Contoso"]), intCol("n", [7])])));
+    expect(widthOf(1)).toBe(48);
+    expect(widthOf(0)).toBe(Math.round(13 * 0.6 * 11 * S + 16 * S));
+  });
+
+  it("grows a number column once when a later batch holds a wider value, never shrinks it, and leaves text columns alone", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([intCol("n", [1, 2]), textCol("t", ["ab", "cd"])]));
+    render(<ResultGrid rs={rs} executionId="w" />);
+    const n0 = widthOf(0), t0 = widthOf(1);
+    act(() => rs.append(makeBatch([intCol("n", [1234567890, 3]), textCol("t", ["a much longer text value than before", "x"])])));
+    expect(widthOf(0)).toBe(Math.round(12 * 0.6 * 12 * S + 16 * S));
+    expect(widthOf(0)).toBeGreaterThan(n0);
+    expect(widthOf(1)).toBe(t0);
+    const grown = widthOf(0);
+    const cols = P().columns;
+    act(() => rs.append(makeBatch([intCol("n", [4, 5]), textCol("t", ["e", "f"])])));
+    expect(widthOf(0)).toBe(grown);
+    expect(P().columns).toBe(cols); // nothing changed: the column list is not rebuilt
+  });
+
+  it("a user-resized width wins, survives later batches and is kept under the column's id", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([intCol("n", [1]), textCol("t", ["ab"])]));
+    render(<ResultGrid rs={rs} executionId="w" />);
+    const t0 = widthOf(1);
+    // Glide reports the view index; the width is stored by the column's id.
+    act(() => P().onColumnResize({ id: "0" }, 300, 1));
+    expect(widthOf(0)).toBe(300);
+    expect(widthOf(1)).toBe(t0);
+    act(() => rs.append(makeBatch([intCol("n", [1234567890]), textCol("t", ["c"])])));
+    expect(widthOf(0)).toBe(300);
+  });
+
+  it("right-aligns the title of a dynamically typed column whose sampled cells are all numbers", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([...dynamicColumn("v", [[1, "42"], [2, "1.5"]], 0), ...dynamicColumn("w", [[1, "42"], [3, "x"]], 1)]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="w" />);
+    const rect = { x: 0, y: 0, width: 100, height: 28 };
+    const draw = (col: number) => {
+      const { ctx, texts } = headerCtx();
+      P().drawHeader({ ctx, columnIndex: col, menuBounds: { x: 70, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("dyn"), rect }, vi.fn());
+      return texts[0].x;
+    };
+    expect(draw(0)).toBeCloseTo(100 - 8 - 7);
+    expect(draw(1)).toBe(8);
+  });
+});
+
+describe("header marks", () => {
+  const S = GRID_SCALE;
+  const menuBounds = { x: 70, y: 0, width: 30, height: 28 };
+  const rect = { x: 0, y: 0, width: 100, height: 28 };
+  const header = (col: number, opts: { selected?: boolean; hovered?: boolean; width?: number; font?: string; rs?: ArrowResultSet } = {}) => {
+    const { ctx, texts } = headerCtx();
+    P().drawHeader({ ctx, columnIndex: col, menuBounds, isHovered: !!opts.hovered, isSelected: !!opts.selected, theme: headerTheme(opts.font ?? "marks"), rect: { ...rect, width: opts.width ?? 100 } }, vi.fn());
+    return texts;
+  };
+  beforeEach(() => document.documentElement.style.setProperty("--q-accent", "#3b82f6"));
+
+  it("draws P before a key, F before a foreign key, PF for both, and ? after a nullable name; nothing when nullability is unknown", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    // id: key, NOT NULL, a number (right-aligned): "P" then "id".
+    const id = header(0);
+    expect(id.map((t) => t.text)).toEqual(["P", "id"]);
+    expect(id[0]).toMatchObject({ fill: "#f59e0b" });
+    expect(id[0].font).toContain("800");
+    expect(id[1]).toMatchObject({ fill: "#1e293b", x: id[0].x + 9 * S });
+    // name: foreign key, nullable: "F", "name", "?".
+    const name = header(1);
+    expect(name.map((t) => t.text)).toEqual(["F", "name", "?"]);
+    expect(name[0]).toMatchObject({ x: 8, fill: "#3b82f6" });
+    expect(name[2]).toMatchObject({ fill: "#999", x: 8 + 9 * S + 4 * 7 });
+    expect(name[2].font).toContain("400");
+    // qty: key and foreign key, nullability unknown: "PF", no "?".
+    expect(header(2).map((t) => [t.text, t.fill])).toEqual([["PF", "#f59e0b"], ["qty", "#1e293b"]]);
+    // doc: no marks at all.
+    expect(header(3).map((t) => t.text)).toEqual(["doc"]);
+  });
+
+  it("on a selected header every mark takes the selected ink", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    for (const col of [0, 1, 2]) for (const t of header(col, { selected: true })) expect(t.fill).toBe("#ffffff");
+  });
+
+  it("cuts a long name in the middle with … and keeps the marks", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    const texts = header(1, { width: 55, font: "marks-narrow" });
+    expect(texts.map((t) => t.text)).toEqual(["F", "n…e", "?"]);
+  });
+
+  it("right-aligns a number column's title over its values", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    const [p, idText] = header(0, { font: "marks-right" });
+    // Block = P (9 × S) + "id" (2 × 7), ending at the right padding.
+    expect(p.x).toBeCloseTo(100 - 8 - (9 * S + 14));
+    expect(idText.x + 14).toBeCloseTo(92);
+    // A text column stays on the left.
+    expect(header(1)[0].x).toBe(8);
+  });
+
+  it("never draws under the sort arrow or the hover hint", () => {
+    const rs = build();
+    rs.setSort(1, "asc");
+    render(<ResultGrid rs={rs} executionId="h" />);
+    const sorted = header(1, { width: 100, font: "marks-sort" });
+    const end = (t: { text: string; x: number }) => t.x + (t.text === "?" ? 8 * S : t.text.length * 7);
+    for (const t of sorted) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    const hovered = header(0, { hovered: true, font: "marks-hover" });
+    for (const t of hovered) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    expect(hovered[1].x + 14).toBeCloseTo(menuBounds.x); // right-aligned to the arrow's slot
+  });
+
+  it("the header tooltip starts with the full column name", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    act(() => P().onItemHovered({ kind: "header", location: [0, -1], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toBe("id · int · Primary key · NOT NULL");
+  });
+});
+
+describe("NULL chip", () => {
+  const rect = { x: 0, y: 0, width: 100, height: 22 };
+  const theme = (font: string) => ({ cellHorizontalPadding: 8, baseFontFull: `12px ${font}`, textDark: "#nullink", textBubble: "#fgink" }) as never;
+  const nullCell = (extra: Record<string, unknown> = {}) => ({ kind: GridCellKind.Text, data: "", displayData: "NULL", allowOverlay: false, readonly: true, ...extra });
+  const draw = (cell: unknown, opts: { width?: number; highlighted?: boolean; font?: string } = {}) => {
+    const { ctx, texts } = headerCtx();
+    const content = vi.fn();
+    drawFitted({ ctx, rect: { ...rect, width: opts.width ?? 100 }, theme: theme(opts.font ?? "chip"), cell, highlighted: !!opts.highlighted } as never, content);
+    return { ctx, texts, content };
+  };
+
+  it("draws a real NULL as an outlined chip in the NULL color, with no fill", () => {
+    const { ctx, texts, content } = draw(nullCell());
+    expect(content).not.toHaveBeenCalled();
+    expect(ctx.stroke).toHaveBeenCalledTimes(1);
+    expect(ctx.arcTo).toHaveBeenCalledTimes(4); // rounded corners
+    expect(ctx.fill).not.toHaveBeenCalled();
+    expect(ctx.strokeStyle).toBe("#nullink");
+    expect(texts).toEqual([{ text: "NULL", x: 8 + 4, fill: "#nullink", font: "" }]);
+  });
+
+  it("the text 'NULL' and the empty string are plain text, never a chip", () => {
+    for (const cell of [{ kind: GridCellKind.Text, data: "NULL", displayData: "NULL", allowOverlay: true }, { kind: GridCellKind.Text, data: "", displayData: "", allowOverlay: true }]) {
+      const { ctx, content } = draw(cell);
+      expect(content).toHaveBeenCalled();
+      expect(ctx.stroke).not.toHaveBeenCalled();
+    }
+  });
+
+  it("switches to the base text color on a tinted or selected cell", () => {
+    const tinted = draw(nullCell({ themeOverride: { bgCell: "rgba(1, 2, 3, 0.16)", textDark: "#nullink" } }));
+    expect(tinted.texts[0].fill).toBe("#fgink");
+    expect(tinted.ctx.strokeStyle).toBe("#fgink");
+    expect(draw(nullCell(), { highlighted: true }).texts[0].fill).toBe("#fgink");
+  });
+
+  it("a search hit (Glide's fill differs from the canvas) takes the base text color too; a plain fill keeps the NULL color", () => {
+    const at = (cellFillColor: string) => {
+      const { ctx, texts } = headerCtx();
+      drawFitted({ ctx, rect, theme: { ...(theme("chip-hit") as object), bgCell: "#canvas" }, cell: nullCell(), highlighted: false, cellFillColor } as never, vi.fn());
+      return texts[0].fill;
+    };
+    expect(at("rgba(151, 67, 13, 0.25)")).toBe("#fgink");
+    expect(at("#canvas")).toBe("#nullink");
+  });
+
+  it("aligns like the cell: right for numbers", () => {
+    const { texts } = draw(nullCell({ contentAlign: "right" }));
+    // chip = 4 × 7 + 8 = 36 px, ending at the right padding; the word sits 4 px inside it.
+    expect(texts[0].x).toBe(100 - 8 - 36 + 4);
+  });
+
+  it("falls back to an italic NULL, no outline, in a cell too narrow for the chip", () => {
+    const { ctx, texts } = draw(nullCell(), { width: 40, font: "chip-narrow" });
+    expect(ctx.stroke).not.toHaveBeenCalled();
+    expect(texts[0]).toMatchObject({ text: "NULL", fill: "#nullink", font: "italic 12px chip-narrow" });
+  });
+
+  it("the grid hands real NULLs to the chip: read-only and editable cells keep data '' and show NULL", () => {
+    const rs = build();
+    render(<ResultGrid rs={rs} executionId="e1" />);
+    expect(cell(2, 1)).toMatchObject({ data: "", displayData: "NULL", copyData: "NULL" });
+    cleanup();
+    const staging = new GridStaging(editFor(), rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="e1" staging={staging} />);
+    const { ctx, texts } = headerCtx();
+    P().drawCell({ ctx, rect, col: 2, row: 1, theme: theme("chip-edit"), cell: cell(2, 1), highlighted: false }, vi.fn());
+    expect(ctx.stroke).toHaveBeenCalledTimes(1);
+    expect(texts[0].text).toBe("NULL");
+  });
 });
 
 describe("read-only grid", () => {
@@ -100,7 +401,7 @@ describe("read-only grid", () => {
     const first = render(<ResultGrid rs={rs} executionId="remember" />);
     const selected = { columns: CompactSelection.fromSingleSelection(1), rows: CompactSelection.empty() };
     act(() => {
-      P().onColumnResize({}, 320, 1);
+      P().onColumnResize({ id: "1" }, 320, 1);
       P().onGridSelectionChange(selected);
     });
     const scroll = first.getByTestId("scroll");
@@ -127,11 +428,14 @@ describe("read-only grid", () => {
     expect(P().rowMarkers.theme).toMatchObject({ bgCell: "#abcdef", bgCellMedium: "#abcdef" });
     expect(P().rowMarkers.theme.bgCell).toBe(gridTheme().bgHeader);
   });
-  it("names the grid for screen readers by its result set and rows, without listening to scrolling (L32)", () => {
+  it("names the grid for screen readers by its result set and rows; a scroll renders nothing (L32)", () => {
     const rs = build();
     render(<ResultGrid rs={rs} executionId="e1" />);
     expect(document.querySelector('[role="group"]')!.getAttribute("aria-label")).toBe("Results: result set 1, 3 rows");
-    expect(P().onVisibleRegionChanged).toBeUndefined();
+    // The visible region goes to refs: scrolling re-renders neither the grid nor anything above it.
+    const before = latest.renders;
+    act(() => P().onVisibleRegionChanged({ x: 1, y: 2, width: 2, height: 10 }, 0, 0, {}));
+    expect(latest.renders).toBe(before);
     cleanup();
     const streaming = new ArrowResultSet(1);
     streaming.append(makeBatch([{ name: "id", type: new Int32(), values: [1], meta: { "q:typeName": "int", "q:ordinal": "0" } }]));
@@ -139,7 +443,7 @@ describe("read-only grid", () => {
     expect(document.querySelector('[role="group"]')!.getAttribute("aria-label")).toBe("Results: result set 2, 1 row so far");
   });
 
-  it("builds columns with markers, type-based widths and clean titles", () => {
+  it("builds columns with clean titles and no icon sprites (the marks are drawn with the title)", () => {
     const rs = build();
     rs.setSort(0, "desc");
     render(<ResultGrid rs={rs} executionId="e1" />);
@@ -147,15 +451,12 @@ describe("read-only grid", () => {
     expect(cols.map((c: { title: string }) => c.title)).toEqual(["id", "name", "qty", "doc"]);
     expect(cols[0].hasMenu).toBe(true);
     expect(cols[0].menuIcon).toBe("qEmpty");
-    expect(cols[0].icon).toBe("qPk");
-    expect(cols[1]).toMatchObject({ icon: "qFk", overlayIcon: "qNullDot" });
-    expect(cols[2]).toMatchObject({ icon: "qPk", overlayIcon: "qLinkBadge" });
-    expect(cols[3].icon).toBe("qNull" === cols[3].icon ? "qNull" : cols[3].icon);
-    // Compact defaults: a text column starts at 110px (+ marker icon + padding), well under the old 182px.
-    expect(cols[1].width).toBe(Math.round((110 + 20 + 8) * 0.93));
+    for (const c of cols) {
+      expect(c.icon).toBeUndefined();
+      expect(c.overlayIcon).toBeUndefined();
+    }
+    expect(Object.keys(P().headerIcons)).toEqual(["qEmpty"]);
     expect(P().rows).toBe(3);
-    // header icon sprites render svg strings
-    for (const f of Object.values(P().headerIcons) as (() => string)[]) expect(f()).toContain("<svg");
   });
 
   it("reads cell text: numbers right-aligned, NULL highlighted, multi-line and long text shortened, truncated flagged", () => {
@@ -240,43 +541,33 @@ describe("read-only grid", () => {
     expect(P().gridSelection.columns.toArray()).toEqual([2]);
   });
 
-  it("drawHeader renders sort direction indicator when sorted and subtle hint on hover", () => {
+  it("drawHeader renders sort direction indicator when sorted and subtle hint on hover, drawing the title itself", () => {
     const rs = build();
     rs.setSort(0, "asc");
     render(<ResultGrid rs={rs} executionId="e1" />);
-    const ctx = {
-      save: vi.fn(),
-      restore: vi.fn(),
-      beginPath: vi.fn(),
-      closePath: vi.fn(),
-      moveTo: vi.fn(),
-      lineTo: vi.fn(),
-      fill: vi.fn(),
-      fillStyle: "",
-      globalAlpha: 1,
-    };
+    const { ctx } = headerCtx();
     const drawContent = vi.fn();
     const menuBounds = { x: 70, y: 0, width: 30, height: 28 };
-    const theme = { accentColor: "#2563eb", textHeaderSelected: "#ffffff", textHeader: "#1e293b" };
+    const theme = headerTheme("sort");
+    const rect = { x: 0, y: 0, width: 100, height: 28 };
 
     // Column 0 is sorted asc: draws upward arrow
-    P().drawHeader({ ctx, columnIndex: 0, menuBounds, isHovered: false, isSelected: false, theme }, drawContent);
-    expect(drawContent).toHaveBeenCalled();
+    P().drawHeader({ ctx, columnIndex: 0, menuBounds, isHovered: false, isSelected: false, theme, rect }, drawContent);
     expect(ctx.fill).toHaveBeenCalled();
     expect(ctx.fillStyle).toBe("#2563eb");
 
     // Column 1 is not sorted and not hovered: draws nothing extra
     vi.clearAllMocks();
-    P().drawHeader({ ctx, columnIndex: 1, menuBounds, isHovered: false, isSelected: false, theme }, drawContent);
-    expect(drawContent).toHaveBeenCalled();
+    P().drawHeader({ ctx, columnIndex: 1, menuBounds, isHovered: false, isSelected: false, theme, rect }, drawContent);
     expect(ctx.fill).not.toHaveBeenCalled();
 
     // Column 1 is hovered: draws subtle unsorted affordance
     vi.clearAllMocks();
-    P().drawHeader({ ctx, columnIndex: 1, menuBounds, isHovered: true, isSelected: false, theme }, drawContent);
-    expect(drawContent).toHaveBeenCalled();
+    P().drawHeader({ ctx, columnIndex: 1, menuBounds, isHovered: true, isSelected: false, theme, rect }, drawContent);
     expect(ctx.fill).toHaveBeenCalledTimes(2);
     expect(ctx.globalAlpha).toBe(0.4);
+    // Glide has painted the background; its own title (and icon slot) is never drawn.
+    expect(drawContent).not.toHaveBeenCalled();
   });
 
   it("copySelection with selected column formats as plain, headers, IN clause, and Markdown", () => {
@@ -292,7 +583,7 @@ describe("read-only grid", () => {
 
   it("resizing a column updates its width", () => {
     render(<ResultGrid rs={build()} executionId="e1" />);
-    act(() => P().onColumnResize({}, 321, 1));
+    act(() => P().onColumnResize({ id: "1" }, 321, 1));
     expect(P().columns[1].width).toBe(321);
   });
 
@@ -365,14 +656,14 @@ describe("read-only grid", () => {
     render(<ResultGrid rs={rs} executionId="e1" />);
     act(() => P().onItemHovered({ kind: "header", location: [2, -1], bounds: { x: 10, y: 0, width: 80, height: 28 } }));
     const tip = document.querySelector('[role="tooltip"]')!;
-    expect(tip.textContent).toBe("int · Primary key · Foreign key → dbo.p.id · Nullability unknown · From dbo.orders.qty");
+    expect(tip.textContent).toBe("qty · int · Primary key · Foreign key → dbo.p.id · Nullability unknown · From dbo.orders.qty");
     act(() => P().onItemHovered({ kind: "header", location: [99, -1], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
     act(() => P().onItemHovered({ kind: "header", location: [1, -1], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
-    expect(document.querySelector('[role="tooltip"]')!.textContent).toContain("NULL allowed");
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toBe("name · nvarchar · Foreign key → dbo.cust.id · NULL allowed");
     act(() => P().onMouseMove({ kind: "out-of-bounds" }));
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
-    act(() => P().onItemHovered({ kind: "cell", location: [0, 0], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
+    act(() => P().onItemHovered({ kind: "cell", location: [0, 0], bounds: { x: 0, y: 0, width: 100, height: 22 } }));
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
   });
 });
@@ -810,5 +1101,536 @@ describe("cell text ellipsis (Glide 6 clips overflowing text with no mark)", () 
   it("the grid draws with it when read-only (the editing grid adds its marks on top)", () => {
     render(<ResultGrid rs={build()} executionId="e1" />);
     expect(P().drawCell).toBe(drawFitted);
+  });
+});
+
+/** A ResizeObserver whose callbacks the test fires (`resized`). */
+let resized: (() => void)[] = [];
+class FakeRO {
+  constructor(private f: () => void) {}
+  observe() {
+    resized.push(this.f);
+  }
+  disconnect() {
+    resized = resized.filter((f) => f !== this.f);
+  }
+  unobserve() {}
+}
+
+describe("Go to column and the footer's column readout", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  /** 50 rows of four columns, two of them named "id" (a join). */
+  function wide(): ArrowResultSet {
+    const rs = new ArrowResultSet(0);
+    const n = Array.from({ length: 50 }, (_, i) => i);
+    rs.append(
+      makeBatch([
+        { name: "id", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:ordinal": "0" } },
+        { name: "name", type: new Utf8(), values: n.map((i) => `n${i}`), meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+        { name: "id", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:ordinal": "2" } },
+        { name: "qty", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:ordinal": "3" } },
+      ]),
+    );
+    rs.finish(false);
+    return rs;
+  }
+
+  it("Enter's jump: scrolls to the column on the first visible row when there is no cursor, puts the cursor there and focuses the grid", () => {
+    const h = handle();
+    render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 7, width: 4, height: 10 }, 0, 0, {}));
+    act(() => h.current!.goToColumn!(2));
+    expect(scrollTo).toHaveBeenCalledWith(2, 7); // the first visible row, not row 0
+    expect(P().gridSelection.current.cell).toEqual([2, 7]);
+    expect(focusGrid).toHaveBeenCalled();
+  });
+
+  it("keeps the cursor's row and any whole-column or whole-row selection", () => {
+    const h = handle();
+    render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 3, width: 4, height: 10 }, 0, 0, {}));
+    act(() => P().onGridSelectionChange({
+      current: { cell: [0, 12], range: { x: 0, y: 12, width: 1, height: 1 }, rangeStack: [] },
+      columns: CompactSelection.fromSingleSelection(1), rows: CompactSelection.fromSingleSelection(20),
+    }));
+    act(() => h.current!.goToColumn!(3));
+    expect(scrollTo).toHaveBeenCalledWith(3, 12);
+    const sel = P().gridSelection;
+    expect(sel.current.cell).toEqual([3, 12]);
+    expect([...sel.columns]).toEqual([1]);
+    expect([...sel.rows]).toEqual([20]);
+  });
+
+  it("an empty result scrolls to the column without placing a cursor; an unknown column does nothing", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "a", type: new Int32(), values: [] }, { name: "b", type: new Int32(), values: [] }]));
+    rs.finish(false);
+    const h = handle();
+    render(<ResultGrid rs={rs} executionId="e1" handleRef={h} />);
+    act(() => h.current!.goToColumn!(1));
+    expect(scrollTo).toHaveBeenCalledWith(1, 0);
+    expect(P().gridSelection.current).toBeUndefined();
+    scrollTo.mockClear();
+    act(() => h.current!.goToColumn!(9));
+    expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("a visible-region event writes 'Cols a–b of N' (fully visible columns only) with zero React renders", async () => {
+    resized = [];
+    vi.stubGlobal("ResizeObserver", FakeRO);
+    const rs = wide();
+    const store = createVisibleColumns();
+    let commits = 0;
+    const btn = { current: null as HTMLButtonElement | null };
+    render(
+      <Profiler id="results" onRender={() => commits++}>
+        <ResultGrid rs={rs} executionId="e1" visibleColumns={store} />
+        <ColumnReadout store={store} owner={rs} total={rs.columns.length} open={false} onOpen={() => {}} buttonRef={btn} />
+      </Profiler>,
+    );
+    // Before the grid says what it shows: the column count.
+    expect(btn.current!.textContent).toBe("4 columns");
+    const widths: number[] = P().columns.map((c: { width: number }) => c.width);
+    const marker: number = P().rowMarkers.width;
+    // Column 0 is cut by 5 px on the left, columns 1 and 2 fit, column 3 is cut on the right.
+    Object.defineProperty(screen.getByTestId("scroll"), "clientWidth", { configurable: true, value: marker + widths[0] - 5 + widths[1] + widths[2] + 3 });
+    act(() => resized.forEach((f) => f()));
+    const before = commits;
+    const renders = latest.renders;
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, -5, 0, {}));
+    await waitFor(() => expect(btn.current!.textContent).toBe("Cols 2–3 of 4"));
+    expect(commits).toBe(before);
+    expect(latest.renders).toBe(renders);
+    expect(btn.current!.getAttribute("aria-live")).toBeNull();
+  });
+});
+
+describe("goToColumn helpers", () => {
+  const cols = ["order_id", "refund_amount", "fx_rate", "refund_reason", "Refund", "id", "id"].map((name) => ({ name }));
+  it("matches case-insensitively by substring, ordered by match position then column order", () => {
+    expect(matchColumns(cols, "refund").map((m) => m.col)).toEqual([1, 3, 4]);
+    expect(matchColumns(cols, "ID").map((m) => m.col)).toEqual([5, 6, 0]);
+    expect(matchColumns(cols, "  ").map((m) => m.col)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(matchColumns(cols, "zzz")).toEqual([]);
+  });
+  it("describes a column in words: type, primary key, foreign key, nullable", () => {
+    expect(columnDetail({ typeName: "int", pk: true, fk: "dbo.c.id", nullable: false })).toBe("int · primary key · foreign key");
+    expect(columnDetail({ typeName: "decimal(18,2)", pk: false, fk: null, nullable: true })).toBe("decimal(18,2) · nullable");
+  });
+  it("fully visible columns: cut columns are left out; one column wider than the view counts alone", () => {
+    const off = (w: number[]) => columnOffsets(w);
+    expect([...off([10, 20, 5])]).toEqual([0, 10, 30, 35]);
+    expect(fullyVisibleColumns({ x: 2, width: 4 }, -10, off([100, 100, 100, 100, 100, 100]), 290)).toEqual({ first: 3, last: 4 });
+    expect(fullyVisibleColumns({ x: 0, width: 2 }, 0, off([100, 100]), 250)).toEqual({ first: 0, last: 1 });
+    expect(fullyVisibleColumns({ x: 1, width: 1 }, -20, off([100, 900]), 300)).toEqual({ first: 1, last: 1 });
+    expect(fullyVisibleColumns({ x: 1, width: 3 }, 0, off([1, 1, 1, 1]), 0)).toEqual({ first: 1, last: 3 });
+  });
+  it("readout text", () => {
+    expect(readoutText(120, null)).toBe("120 columns");
+    expect(readoutText(1, null)).toBe("1 column");
+    expect(readoutText(1200, { first: 49, last: 56 })).toBe("Cols 50–57 of 1,200");
+    expect(readoutText(120, { first: 4, last: 4 })).toBe("Col 5 of 120");
+  });
+});
+
+// ---- Review fixes (B1, S1–S6, S10): numbers are never cut, Go to column keeps no stray rows, the readout stays current.
+describe("number widths read every row (B1)", () => {
+  const S = GRID_SCALE;
+  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * 12 * S + 16 * S);
+  const ints = (n: number, wide: { at: number; value: number }) => Array.from({ length: n }, (_, i) => (i === wide.at ? wide.value : i % 10));
+
+  it("the first batch: a wide number past the first 200 rows sizes the column", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "n", type: new Int32(), values: ints(1000, { at: 750, value: -1234567890 }), meta: { "q:typeName": "int" } }]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="b1" />);
+    expect(P().columns[0].width).toBe(numPx(11));
+  });
+
+  it("a later batch: a wide number past its first 200 rows grows the column", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "n", type: new Int32(), values: [1, 2], meta: { "q:typeName": "int" } }]));
+    render(<ResultGrid rs={rs} executionId="b1" />);
+    act(() => rs.append(makeBatch([{ name: "n", type: new Int32(), values: ints(5000, { at: 4321, value: 987654321 }), meta: { "q:typeName": "int" } }])));
+    expect(P().columns[0].width).toBe(numPx(9));
+  });
+
+  it("decimals, big integers, floats and exact-text numbers are measured over every row (the most negative value too)", () => {
+    const rs = new ArrowResultSet(0);
+    const many = <T,>(n: number, fill: T, at: number, wide: T) => Array.from({ length: n }, (_, i) => (i === at ? wide : fill));
+    rs.append(makeBatch([
+      { name: "d", type: new Decimal(2, 38, 128), values: [], data: decimalData(many<bigint | null>(600, 100n, 555, -12345678901234n), 2), meta: { "q:typeName": "decimal(38,2)" } },
+      { name: "b", type: new Int64(), values: many(600, 1n, 444, 9223372036854775807n), meta: { "q:typeName": "bigint" } },
+      { name: "f", type: new Float64(), values: many(600, 1.5, 333, 0.1 + 0.2), meta: { "q:typeName": "float" } },
+      { name: "t", type: new Utf8(), values: many(600, "1", 222, "123456789012345678901234567890123456789012"), meta: { "q:typeName": "numeric", "q:numeric": "1" } },
+      { name: "z", type: new Int32(), values: many<number | null>(600, null, 599, 7), meta: { "q:typeName": "int" } },
+    ]));
+    rs.finish(false);
+    const widest = (c: number) => rs.numberWidth(c, 0).chars;
+    expect(widest(0)).toBe("-123456789012.34".length);
+    expect(widest(1)).toBe(19);
+    expect(widest(2)).toBe(String(0.1 + 0.2).length);
+    expect(widest(3)).toBe(42);
+    expect(rs.numberWidth(4, 0)).toEqual({ chars: 1, numbers: 1, others: 0, nulls: 599 });
+    render(<ResultGrid rs={rs} executionId="b1" />);
+    expect(P().columns[0].width).toBe(numPx(16));
+    expect(P().columns[3].width).toBe(numPx(42)); // never capped: a number is never cut
+    expect(P().columns[4].width).toBe(numPx(4)); // NULL counts as 4 characters
+  });
+
+  it("floats: the length of the shown text, integral or not, negative too; repeated values change nothing", () => {
+    const rs = new ArrowResultSet(0);
+    const f = (values: (number | null)[]) => ({ name: "f", type: new Float64(), values, meta: { "q:typeName": "float" } });
+    const cases: [number[], number][] = [[[1, 2, -1234567, 3], 8], [[0.5, -0.25, 0.5], 5], [[1e21, 1], String(1e21).length], [[-0, 0], 1], [[100, 100, 100], 3]];
+    for (const [values] of cases) rs.append(makeBatch([f(values)]));
+    cases.forEach(([values, chars], b) => {
+      expect(rs.numberWidth(0, b).chars).toBe(chars);
+      // The same length formatValue's text has (what the grid draws).
+      expect(Math.max(...values.map((_, i) => rs.textPhysical(rs.starts[b] + i, 0)!.length))).toBe(chars);
+    });
+  });
+
+  it("SQLite: a dynamically typed column whose first 200 rows are NULL is a number column once numbers arrive", () => {
+    const cells: [number, string | null][] = Array.from({ length: 400 }, (_, i) => (i < 300 ? [0, null] : [1, i === 350 ? "-98765432109" : "5"]));
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch(dynamicColumn("v", cells, 0)));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="b1" />);
+    expect(P().columns[0].width).toBe(numPx(12));
+    // Its title sits over the right-aligned numbers.
+    const { ctx, texts } = headerCtx();
+    P().drawHeader({ ctx, columnIndex: 0, menuBounds: { x: 70, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("dyn-null"), rect: { x: 0, y: 0, width: 100, height: 28 } }, vi.fn());
+    expect(texts[0].x).toBeCloseTo(100 - 8 - 7);
+  });
+
+  it("SQLite: a batch whose number cells sit beside text keeps the text cap (its numbers draw ### when too wide)", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch(dynamicColumn("v", [[3, "ab"], [1, "1"]], 0)));
+    render(<ResultGrid rs={rs} executionId="b1" />);
+    const w = P().columns[0].width;
+    act(() => rs.append(makeBatch(dynamicColumn("v", [[3, "x"], [1, "1".repeat(60)]], 0))));
+    expect(P().columns[0].width).toBe(w);
+  });
+
+  it("a staged value wider than its number column grows it once; a narrower one never shrinks it", () => {
+    const rs = build();
+    const staging = new GridStaging(editFor(), rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="b1" staging={staging} />);
+    const before = P().columns[2].width;
+    act(() => P().onCellEdited([2, 0], { kind: GridCellKind.Text, data: "123456789012", displayData: "", allowOverlay: true }));
+    expect(P().columns[2].width).toBe(numPx(12));
+    expect(P().columns[2].width).toBeGreaterThan(before);
+    act(() => P().onCellEdited([2, 0], { kind: GridCellKind.Text, data: "1", displayData: "", allowOverlay: true }));
+    expect(P().columns[2].width).toBe(numPx(12));
+    // A user's width still wins.
+    act(() => P().onColumnResize({ id: "2" }, 50, 2));
+    act(() => P().onCellEdited([2, 1], { kind: GridCellKind.Text, data: "12345678901234567890", displayData: "", allowOverlay: true }));
+    expect(P().columns[2].width).toBe(50);
+  });
+
+  it("a number that still does not fit draws ### in the muted ink, never a cut number; its tooltip holds the value", () => {
+    const { ctx, texts } = headerCtx();
+    const content = vi.fn();
+    const theme = { cellHorizontalPadding: 8, baseFontFull: "12px num-overflow", textDark: "#fg", textMedium: "#muted", baseFontStyle: "12px", fontFamily: "mono" };
+    drawFitted({ ctx, rect: { x: 0, y: 0, width: 60, height: 22 }, theme, cell: { kind: GridCellKind.Text, data: "1234567890123", displayData: "1234567890123", allowOverlay: true, contentAlign: "right" } } as never, content);
+    expect(content).not.toHaveBeenCalled();
+    expect(texts.map((t) => [t.text, t.fill])).toEqual([[NUMBER_OVERFLOW, "#muted"]]);
+    expect(texts.some((t) => t.text.includes("…"))).toBe(false);
+    // A left-aligned text cell is still cut with "…".
+    const text = headerCtx();
+    drawFitted({ ctx: text.ctx, rect: { x: 0, y: 0, width: 60, height: 22 }, theme, cell: { kind: GridCellKind.Text, data: "x", displayData: "abcdefghijklmnop", allowOverlay: true } } as never, vi.fn());
+    expect(text.texts[0].text.endsWith("…")).toBe(true);
+    // The grid's tooltip shows the whole number over a ### cell.
+    render(<ResultGrid rs={build()} executionId="b1" />);
+    act(() => P().onItemHovered({ kind: "cell", location: [2, 2], bounds: { x: 0, y: 0, width: 20, height: 22 } }));
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toBe("30");
+  });
+});
+
+describe("header names keep their end (S3) and wide characters count double (S4)", () => {
+  const S = GRID_SCALE;
+  it("similar long names cut in the middle stay distinct, with at least 12 characters of name", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "customer_address_line1", type: new Utf8(), values: ["a"], meta: { "q:typeName": "varchar" } },
+      { name: "customer_address_line2", type: new Utf8(), values: ["b"], meta: { "q:typeName": "varchar" } },
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="s3" />);
+    expect(P().columns[0].width).toBe(Math.round(12 * 0.6 * 11 * S + 16 * S));
+    const draw = (col: number) => {
+      const { ctx, texts } = headerCtx();
+      // 12 characters of room at 7 px.
+      P().drawHeader({ ctx, columnIndex: col, menuBounds: { x: 200, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("mid-cut"), rect: { x: 0, y: 0, width: 16 + 12 * 7, height: 28 } }, vi.fn());
+      return texts[0].text;
+    };
+    expect(draw(0)).toBe("custom…line1");
+    expect(draw(1)).toBe("custom…line2");
+  });
+
+  it("fitMiddle keeps the start and the end, never splits a surrogate pair, and leaves short text alone", () => {
+    const ctx = { font: "", measureText: (t: string) => ({ width: [...t].reduce((w, ch) => w + (ch.charCodeAt(0) > 0x24f ? 14 : 7), 0) }) } as never;
+    expect(fitMiddle(ctx, "short", 100, "10px fm-a")).toBe("short");
+    expect(fitMiddle(ctx, "abcdefghijklmnop", 70, "10px fm-a")).toBe("abcde…mnop");
+    const emoji = fitMiddle(ctx, "a😀😀😀😀😀😀😀😀b", 60, "10px fm-b");
+    expect(emoji).toContain("…");
+    for (const part of emoji.split("…")) {
+      const first = part.charCodeAt(0), last = part.charCodeAt(part.length - 1);
+      expect(first >= 0xdc00 && first <= 0xdfff).toBe(false);
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+    }
+  });
+
+  it("CJK, fullwidth and emoji take two advances when sizing; Latin one", () => {
+    expect(advances("abc")).toBe(3);
+    expect(advances("東京都")).toBe(6);
+    expect(advances("ＡＢ")).toBe(4);
+    expect(advances("한글")).toBe(4);
+    expect(advances("a😀")).toBe(3);
+    expect(advances("é—")).toBe(2);
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "c", type: new Utf8(), values: ["東京都千代田区"], meta: { "q:typeName": "nvarchar" } },
+      { name: "l", type: new Utf8(), values: ["abcdefg"], meta: { "q:typeName": "nvarchar" } },
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="s4" />);
+    expect(P().columns[0].width).toBe(Math.round(14 * 0.6 * 12 * S + 16 * S));
+    expect(P().columns[1].width).toBe(Math.round(7 * 0.6 * 12 * S + 16 * S));
+  });
+});
+
+describe("a finished set without rows (S2)", () => {
+  it("fits the whole column name (names are all it shows); before the set finishes it uses the type's width", () => {
+    const S = GRID_SCALE;
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "customer_lifetime_value_bucket", type: new Int32(), values: [], meta: { "q:typeName": "int", "q:pk": "1" } }]));
+    render(<ResultGrid rs={rs} executionId="s2" />);
+    expect(P().columns[0].width).toBe(Math.round(64 * S));
+    act(() => rs.finish(false));
+    expect(P().columns[0].width).toBe(Math.round(30 * 0.6 * 11 * S + 9 * S + 16 * S));
+  });
+});
+
+function twelveRows() {
+  const rs = new ArrowResultSet(0);
+  const n = Array.from({ length: 12 }, (_, i) => i);
+  rs.append(makeBatch([
+    { name: "id", type: new Int32(), values: n, meta: { "q:pk": "1", "q:typeName": "int", "q:ordinal": "0" } },
+    { name: "name", type: new Utf8(), values: n.map((i) => `n${i}`), meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+    { name: "qty", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:ordinal": "2" } },
+  ]));
+  rs.finish(false);
+  return rs;
+}
+const existing = (row: number) => ({ kind: "existing" as const, row });
+
+describe("Go to column with whole rows selected (S1)", () => {
+  const key = (k: string, extra: Record<string, unknown> = {}) => act(() => P().onKeyDown({ key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault: vi.fn(), cancel: vi.fn(), ...extra }));
+
+  it("rows 5 and 9 selected, Go to column on row 3: the rows are dropped, so Ctrl+Delete marks only row 3", () => {
+    const rs = twelveRows();
+    const staging = new GridStaging(editInfo(), rs, "mssql");
+    const h = handle();
+    render(<ResultGrid rs={rs} executionId="s1" staging={staging} handleRef={h} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 3, width: 3, height: 8 }, 0, 0, {}));
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection(2), rows: CompactSelection.empty().add(5).add(9) }));
+    act(() => h.current!.goToColumn!(1));
+    const sel = P().gridSelection;
+    expect(sel.current.cell).toEqual([1, 3]);
+    expect([...sel.rows]).toEqual([]);
+    expect([...sel.columns]).toEqual([2]); // whole columns stay
+    key("Delete", { ctrlKey: true });
+    expect([...staging.deleted]).toEqual([3]);
+  });
+});
+
+describe.each(EngineValues)("Go to column, then paste in edit mode (%s)", (engine) => {
+  it("the paste lands on the cell Go to column put the cursor on", () => {
+    const rs = twelveRows();
+    const staging = new GridStaging(editInfo(), rs, engine);
+    const h = handle();
+    render(<ResultGrid rs={rs} executionId="p1" staging={staging} handleRef={h} engine={engine} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 4, width: 3, height: 8 }, 0, 0, {}));
+    act(() => h.current!.goToColumn!(1));
+    const target = P().gridSelection.current.cell;
+    expect(target).toEqual([1, 4]);
+    act(() => P().onPaste(target, [["pasted", "77"]]));
+    expect(staging.cell(existing(4), 1).value).toBe("pasted");
+    expect(staging.cell(existing(4), 2).value).toBe("77");
+    expect(staging.cell(existing(3), 1).value).toBe("n3");
+  });
+
+  it("with a filter, the cursor's row is the visible (view) row and the paste reaches the row shown there", () => {
+    const rs = twelveRows();
+    act(() => rs.setFilter("n1", [1])); // view rows 0, 1, 2 = physical rows 1, 10, 11
+    const staging = new GridStaging(editInfo(), rs, engine);
+    const h = handle();
+    render(<ResultGrid rs={rs} executionId="p2" staging={staging} handleRef={h} engine={engine} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 1, width: 3, height: 3 }, 0, 0, {}));
+    act(() => h.current!.goToColumn!(2));
+    expect(scrollTo).toHaveBeenCalledWith(2, 1);
+    const target = P().gridSelection.current.cell;
+    expect(target).toEqual([2, 1]);
+    act(() => P().onPaste(target, [["55"]]));
+    expect(staging.cell(existing(10), 2).value).toBe("55");
+    expect(staging.cell(existing(1), 2).value).toBe("1");
+  });
+});
+
+describe("the footer readout stays current (S5, S6)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  function mount() {
+    resized = [];
+    vi.stubGlobal("ResizeObserver", FakeRO);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (f(0), 0));
+    const rs = new ArrowResultSet(0);
+    const n = Array.from({ length: 5 }, (_, i) => i);
+    rs.append(makeBatch(["a", "b", "c", "d"].map((name) => ({ name, type: new Int32(), values: n, meta: { "q:typeName": "int" } }))));
+    rs.finish(false);
+    const store = createVisibleColumns();
+    const btn = { current: null as HTMLButtonElement | null };
+    render(
+      <>
+        <ResultGrid rs={rs} executionId="r1" visibleColumns={store} />
+        <ColumnReadout store={store} owner={rs} total={4} open={false} onOpen={() => {}} buttonRef={btn} />
+      </>,
+    );
+    const scroller = screen.getByTestId("scroll");
+    const marker: number = P().rowMarkers.width;
+    let width = marker + 48 * 2 + 1; // two 48 px columns fit
+    const reads = vi.fn(() => width);
+    Object.defineProperty(scroller, "clientWidth", { configurable: true, get: reads });
+    act(() => resized.forEach((f) => f()));
+    return { btn, reads, setWidth: (w: number) => (width = marker + w) };
+  }
+
+  it("a scroll event reads no layout: no querySelector and no clientWidth", () => {
+    const { btn, reads } = mount();
+    const query = vi.spyOn(Element.prototype, "querySelector");
+    reads.mockClear();
+    for (let x = 0; x < 3; x++) act(() => P().onVisibleRegionChanged({ x, y: 0, width: 2, height: 5 }, 0, 0, {}));
+    expect(query).not.toHaveBeenCalled();
+    expect(reads).not.toHaveBeenCalled();
+    expect(btn.current!.textContent).toBe("Cols 3–4 of 4");
+    query.mockRestore();
+  });
+
+  it("a width change or a viewport resize updates the readout without a region event", () => {
+    const { btn, setWidth } = mount();
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 5 }, 0, 0, {}));
+    expect(btn.current!.textContent).toBe("Cols 1–2 of 4");
+    // The user widens column 1: only column 1 still fits whole.
+    act(() => P().onColumnResize({ id: "0" }, 90, 0));
+    expect(btn.current!.textContent).toBe("Col 1 of 4");
+    // The panel grows: four columns fit.
+    setWidth(90 + 48 * 3 + 1);
+    act(() => resized.forEach((f) => f()));
+    expect(btn.current!.textContent).toBe("Cols 1–4 of 4");
+  });
+});
+
+describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
+  const S = GRID_SCALE;
+  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * 12 * S + 16 * S);
+  /** A frame queue the test runs by hand: what is pending, and what was cancelled. */
+  function frames() {
+    const pending = new Map<number, FrameRequestCallback>();
+    let next = 1;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (pending.set(next, f), next++));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => void pending.delete(id));
+    return {
+      pending,
+      run() {
+        const [[id, f]] = [...pending];
+        pending.delete(id);
+        act(() => f(0));
+      },
+    };
+  }
+  /** `n` float rows of 1.5, one 0.1 + 0.2 (19 characters) at row `at`. */
+  const floats = (n: number, at: number) => makeBatch([{ name: "f", type: new Float64(), values: Array.from({ length: n }, (_, i) => (i === at ? 0.1 + 0.2 : 1.5)), meta: { "q:typeName": "float" } }]);
+
+  it("a large float batch is read in several slices within the row budget, and the column grows once when done", () => {
+    const q = frames();
+    const rs = new ArrowResultSet(0);
+    rs.append(floats(60_000, 59_000));
+    rs.finish(false);
+    const reads: [number, number][] = [];
+    const real = rs.numberWidth.bind(rs);
+    vi.spyOn(rs, "numberWidth").mockImplementation((c, b, from = 0, to?: number) => {
+      reads.push([from, to ?? Infinity]);
+      return real(c, b, from, to);
+    });
+    render(<ResultGrid rs={rs} executionId="fs" />);
+    // Nothing read synchronously at batch time: the first rows' width (1.5) holds meanwhile ("###" covers wider ones).
+    expect(reads).toEqual([]);
+    const first = P().columns[0].width;
+    expect(first).toBe(48);
+    const slices: number[] = [];
+    let columnsBefore = P().columns;
+    while (q.pending.size) {
+      expect(q.pending.size).toBe(1); // one frame pending at most
+      const before = reads.length;
+      q.run();
+      const slice = reads.slice(before);
+      for (const [from, to] of slice) expect(to - from).toBeLessThanOrEqual(SCAN_CHUNK);
+      slices.push(slice.reduce((n, [from, to]) => n + to - from, 0));
+      if (q.pending.size) {
+        expect(P().columns).toBe(columnsBefore); // no width change until the scan is done
+        expect(P().columns[0].width).toBe(first);
+      }
+      columnsBefore = P().columns;
+    }
+    expect(slices.length).toBeGreaterThanOrEqual(Math.ceil(60_000 / SLICE_ROWS));
+    for (const rows of slices) expect(rows).toBeLessThanOrEqual(SLICE_ROWS);
+    expect(slices.reduce((a, b) => a + b, 0)).toBe(60_000);
+    expect(P().columns[0].width).toBe(numPx(19));
+  });
+
+  it("a slice stops once its time budget has passed", () => {
+    const q = frames();
+    const rs = new ArrowResultSet(0);
+    rs.append(floats(20_000, 0));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="ft" />);
+    const spy = vi.spyOn(rs, "numberWidth");
+    let t = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (t += SLICE_MS / 2.5));
+    q.run();
+    clock.mockRestore();
+    // start, then a check before each chunk: 1.6, 3.2 ms read; 4.8 ms stops.
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(q.pending.size).toBe(1);
+  });
+
+  it("the column grows once more when a later float batch holds a wider value; a user's width still wins", () => {
+    const q = frames();
+    const rs = new ArrowResultSet(0);
+    rs.append(floats(10, 99));
+    render(<ResultGrid rs={rs} executionId="fl" />);
+    while (q.pending.size) q.run();
+    expect(P().columns[0].width).toBe(48);
+    act(() => rs.append(floats(5_000, 4_000)));
+    expect(q.pending.size).toBe(1); // the new batch replaced the frame, never added one
+    while (q.pending.size) q.run();
+    expect(P().columns[0].width).toBe(numPx(19));
+    act(() => P().onColumnResize({ id: "0" }, 60, 0));
+    act(() => rs.append(makeBatch([{ name: "f", type: new Float64(), values: [-1.2345678901234567e-300], meta: { "q:typeName": "float" } }])));
+    while (q.pending.size) q.run();
+    expect(P().columns[0].width).toBe(60);
+  });
+
+  it("a released grid cancels its pending scan: no frame is left behind", () => {
+    const q = frames();
+    const rs = new ArrowResultSet(0);
+    rs.append(floats(60_000, 1));
+    rs.finish(false);
+    const { unmount } = render(<ResultGrid rs={rs} executionId="fr" />);
+    q.run();
+    expect(q.pending.size).toBe(1);
+    unmount();
+    expect(q.pending.size).toBe(0);
+    expect(window.cancelAnimationFrame).toHaveBeenCalled();
   });
 });

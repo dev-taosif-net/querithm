@@ -396,6 +396,53 @@ describe("diff tint contrast (tokens.css)", () => {
   });
 });
 
+// ---- Results grid (src/results/ResultGrid.tsx gridTheme, drawHeaderTitle, the NULL chip): canvas colors read from the
+// tokens. The selected header's ink is --q-accent-fg or --q-bg, whichever reads better on the accent fill (accent-fg alone
+// was 2.54:1 on Querithm Dark and 2.72:1 on Inkwell).
+describe("results grid contrast (tokens.css)", () => {
+  const c = (token: string, vars: Vars) => color(`var(${token})`, vars);
+  it.each(Object.entries(themes))("%s: the selected header's ink reaches 4.5:1 on the accent fill", (theme, vars) => {
+    const accent = c("--q-accent", vars);
+    const best = Math.max(ratio(c("--q-accent-fg", vars), accent), ratio(c("--q-bg", vars), accent));
+    expect(best, theme).toBeGreaterThanOrEqual(MIN);
+  });
+  it.each(Object.entries(themes))("%s: the NULL chip's ink reaches 4.5:1 on the grid's canvas", (theme, vars) => {
+    expect(ratio(c("--q-null", vars), c("--q-bg", vars)), theme).toBeGreaterThanOrEqual(MIN);
+  });
+  it.each(Object.entries(themes))("%s: cell text reaches 4.5:1 on every cell tint (staged, new, deleted, error, selected)", (theme, vars) => {
+    const bg = c("--q-bg", vars);
+    const fg = c("--q-fg", vars);
+    const tints: [string, Rgba][] = [
+      ["warn 0.16", withAlpha(c("--q-warn", vars), 0.16)],
+      ["ok 0.14", withAlpha(c("--q-ok", vars), 0.14)],
+      ["err 0.14", withAlpha(c("--q-err", vars), 0.14)],
+      ["err 0.30", withAlpha(c("--q-err", vars), 0.3)],
+      ["--q-sel", c("--q-sel", vars)],
+    ];
+    const failures = tints.map(([name, t]) => [name, ratio(fg, over(t, bg))] as const).filter(([, r]) => r < MIN).map(([n, r]) => `${n}: ${r.toFixed(2)}`);
+    expect(failures, theme).toEqual([]);
+  });
+  // The header's background is --q-panel, --q-hover when hovered and --q-raised when the grid has focus (gridTheme).
+  // "?" is --q-null, or --q-muted where --q-null is under 4.5:1 on one of them (ResultGrid's readableOn: Querithm Light).
+  const headerBacks = (vars: Vars) => ["--q-panel", "--q-hover", "--q-raised"].map((bg) => [bg, over(c(bg, vars), c("--q-bg", vars))] as const);
+  const nullMark = (vars: Vars) => {
+    const worstOn = (t: string) => Math.min(...headerBacks(vars).map(([, b]) => ratio(c(t, vars), b)));
+    return worstOn("--q-null") >= MIN || worstOn("--q-null") >= worstOn("--q-muted") ? "--q-null" : "--q-muted";
+  };
+  it.each(Object.entries(themes))("%s: the header marks (P, F, ?) reach 4.5:1 on the header, hovered and focused too", (theme, vars) => {
+    const failures = headerBacks(vars).flatMap(([bg, back]) =>
+      ["--q-warn", "--q-accent", nullMark(vars)].map((t) => [`${t} on ${bg}`, ratio(c(t, vars), back)] as const),
+    ).filter(([, r]) => r < MIN).map(([n, r]) => `${n}: ${r.toFixed(2)}`);
+    expect(failures, theme).toEqual([]);
+  });
+  // A search hit tints the cell with --q-warn at --q-mark-dim-alpha (gridTheme().bgSearchResult). A NULL chip on a tinted
+  // cell takes --q-fg (--q-null alone is 3.31:1 there on Querithm Light, 4.29:1 on Damson, 4.40:1 on Cortado).
+  it.each(Object.entries(themes))("%s: the NULL chip's ink (--q-fg on a tinted cell) reaches 4.5:1 on a search hit", (theme, vars) => {
+    const hit = over(withAlpha(c("--q-warn", vars), percent(vars["--q-mark-dim-alpha"] ?? "25%", vars) / 100), c("--q-bg", vars));
+    expect(ratio(c("--q-fg", vars), hit), theme).toBeGreaterThanOrEqual(MIN);
+  });
+});
+
 // ---- React Flow (ER diagram, plan view): the zoom controls were React Flow's white box in the dark theme (1.17:1).
 describe("React Flow controls (tokens.css)", () => {
   const flow = Object.fromEntries([...block(".react-flow").matchAll(/(--xy-[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));

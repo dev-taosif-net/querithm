@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
-  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]) },
+  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn() },
   chart: { props: null as Record<string, unknown> | null },
   exportResultSet: vi.fn(async (..._a: unknown[]) => {}),
   actions: { runQuery: vi.fn(), setBottomTab: vi.fn(), showRun: vi.fn() },
@@ -20,7 +20,7 @@ vi.mock("../ResultGrid", async (orig) => {
       grid.all.push(props as never);
       if (props.handleRef) {
         grid.props = props as never;
-        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected };
+        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus };
       }
       return <div data-testid="grid" />;
     },
@@ -63,6 +63,10 @@ import { openRowPopups } from "../../app/__tests__/rowPopups";
 import { Int32, Utf8 } from "apache-arrow";
 import { renderHook } from "@testing-library/react";
 import { TabVisibleContext } from "../../app/tabVisibility";
+import { Profiler } from "react";
+import { PanelWidthContext } from "../../app/panelKit";
+import { resetAnnouncer, useAnnounce } from "../../store/announce";
+import { openGoToColumn, type VisibleColumnsStore } from "../goToColumn";
 
 // ResultsPanel lazy-loads ResultGrid; the mock pulls in the real module (Glide), which under full-suite load can take
 // longer than findByTestId's 1s default on the first render. Warm the module cache once so each lazy() resolves at once.
@@ -171,8 +175,10 @@ describe("ResultsPanel with data", () => {
     expect(row.className.split(/\s+/)).toContain("h-[28px]");
     expect(row.className).not.toMatch(/\bflex-wrap\b/); // never wraps; overflow goes into menus
     expect(screen.getByRole("tab", { name: "Result set 1, 3 rows" })).toBeTruthy();
-    const foot = screen.getByText(/Result set 1 · 3 rows · 3 columns/);
-    expect(foot.getAttribute("title")).toBe("Arrow stream · 1 batch · 3 columns");
+    // "3 columns" is the Go to column readout until the grid reports what it shows.
+    const foot = screen.getByTitle("Arrow stream · 1 batch · 3 columns");
+    expect(foot.textContent).toBe("Result set 1 · 3 rows · 3 columns");
+    expect(within(foot).getByRole("button", { name: "3 columns" })).toBeTruthy();
     expect(screen.getByPlaceholderText("Filter 3 rows…")).toBeTruthy();
     // Copy is one split button; Export is a menu. No "Compare with…" button (owner, 2026-11-14): compare starts from a
     // chip (Ctrl+click or its menu).
@@ -187,7 +193,7 @@ describe("ResultsPanel with data", () => {
     setup([ordersSet(0, false)], { state: "streaming" });
     render(<ResultsPanel tab={tab()} />);
     await screen.findByTestId("grid");
-    expect(screen.getByText(/3 rows · 3 columns · streaming…/)).toBeTruthy();
+    expect(document.querySelector("[data-q-panel-footer]")!.textContent).toMatch(/3 rows · 3 columns · streaming…/);
     expect(screen.getByRole("tab", { name: "Result set 1, 3 rows, still loading" })).toBeTruthy();
   });
 
@@ -923,5 +929,264 @@ describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("
     await screen.findByTestId("chart");
     expect(note()).toBeUndefined();
     expect(toggle()).toBeNull();
+  });
+});
+
+describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("ResultsPanel: Go to column (%s)", (engine) => {
+  beforeEach(() => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+    resetAnnouncer();
+  });
+  function setup(sets = [ordersSet()], over = {}) {
+    useExecutions.setState({ views: { e1: view("e1", over) } });
+    registerExecution("e1", ...sets);
+  }
+  /** order_id, refund_amount, id, refund_reason, id: a join with a duplicate name. */
+  function joinSet() {
+    const rs = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);
+    const n = [1, 2];
+    rs.append(makeBatch([
+      { name: "order_id", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:pk": "1", "q:nullable": "0" } },
+      { name: "refund_amount", type: new Utf8(), values: ["1", "2"], meta: { "q:typeName": "decimal(18,2)", "q:nullable": "1" } },
+      { name: "id", type: new Int32(), values: n, meta: { "q:typeName": "int", "q:fk": "dbo.c.id" } },
+      { name: "refund_reason", type: new Utf8(), values: ["a", "b"], meta: { "q:typeName": "varchar", "q:nullable": "1" } },
+      { name: "id", type: new Int32(), values: n, meta: { "q:typeName": "int" } },
+    ]));
+    rs.finish(false);
+    return rs;
+  }
+  const button = () => screen.getByRole("button", { name: /^Go to column/ });
+  const box = () => screen.getByRole("combobox", { name: "Go to column" });
+  const options = () => screen.getAllByRole("option");
+
+  it("the tools button opens an ARIA combobox over the columns; ↑/↓/Home/End move; Enter goes to the column", async () => {
+    setup([joinSet()]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(button().getAttribute("aria-keyshortcuts")).toBe("Control+G");
+    expect(button().getAttribute("aria-haspopup")).toBe("dialog");
+    fireEvent.click(button());
+    expect(button().getAttribute("aria-expanded")).toBe("true");
+    const dialog = screen.getByRole("dialog", { name: "Go to column" });
+    expect(dialog.closest("[data-q-panel-row]")).toBeNull(); // portaled: the tools row clips
+    expect(document.activeElement).toBe(box());
+    const list = screen.getByRole("listbox", { name: "Columns" });
+    expect(box().getAttribute("aria-expanded")).toBe("true");
+    expect(box().getAttribute("aria-autocomplete")).toBe("list");
+    expect(box().getAttribute("aria-controls")).toBe(list.id);
+    // Each option says the type and the key / foreign key / nullable in words, and its position.
+    expect(options().map((o) => o.getAttribute("aria-label"))).toEqual([
+      "order_id, int · primary key, column 1 of 5",
+      "refund_amount, decimal(18,2) · nullable, column 2 of 5",
+      "id, int · foreign key, column 3 of 5",
+      "refund_reason, varchar · nullable, column 4 of 5",
+      "id, int, column 5 of 5",
+    ]);
+    expect(within(options()[1]).getByText("col 2 of 5")).toBeTruthy();
+    const active = () => box().getAttribute("aria-activedescendant");
+    expect(active()).toBe(options()[0].id);
+    expect(options()[0].getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(box(), { key: "ArrowDown" });
+    expect(active()).toBe(options()[1].id);
+    fireEvent.keyDown(box(), { key: "End" });
+    expect(active()).toBe(options()[4].id);
+    fireEvent.keyDown(box(), { key: "ArrowDown" });
+    expect(active()).toBe(options()[4].id);
+    fireEvent.keyDown(box(), { key: "Home" });
+    fireEvent.keyDown(box(), { key: "ArrowUp" });
+    expect(active()).toBe(options()[0].id);
+    // Typing filters (case-insensitive substring, by match position), the match is bold, the count is read politely.
+    fireEvent.change(box(), { target: { value: "REFUND" } });
+    expect(options().map((o) => o.getAttribute("aria-label")?.split(",")[0])).toEqual(["refund_amount", "refund_reason"]);
+    expect(within(options()[0]).getByText("refund").tagName).toBe("B");
+    expect(useAnnounce.getState()).toMatchObject({ text: "2 of 5 columns match.", level: "polite" });
+    fireEvent.keyDown(box(), { key: "ArrowDown" });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(grid.goTo).toHaveBeenCalledWith(3);
+    expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+  });
+
+  it("duplicate names stay distinct by position; no match says so", async () => {
+    setup([joinSet()]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(button());
+    fireEvent.change(box(), { target: { value: "id" } });
+    // "id" (col 3, col 5) match at 0, before order_id (at 6).
+    expect(options().map((o) => o.getAttribute("aria-label"))).toEqual(["id, int · foreign key, column 3 of 5", "id, int, column 5 of 5", "order_id, int · primary key, column 1 of 5"]);
+    fireEvent.keyDown(box(), { key: "ArrowDown" });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(grid.goTo).toHaveBeenCalledWith(4);
+    fireEvent.click(button());
+    fireEvent.change(box(), { target: { value: "zzz" } });
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+    expect(box().getAttribute("aria-expanded")).toBe("false");
+    expect(box().getAttribute("aria-activedescendant")).toBeNull();
+    expect(screen.getByRole("dialog").textContent).toMatch(/No column matches/);
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(grid.goTo).toHaveBeenCalledTimes(1);
+  });
+
+  it("Esc closes the box and gives focus back to where it came from; the box is a popup of the tools row like the others", async () => {
+    setup();
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    button().focus();
+    fireEvent.click(button());
+    expect(document.activeElement).toBe(box());
+    fireEvent.keyDown(box(), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+    expect(document.activeElement).toBe(button());
+    expect(button().getAttribute("aria-expanded")).toBe("false");
+    expect(openRowPopups()).toEqual(expect.arrayContaining([expect.stringMatching(/^Go to column/)]));
+  });
+
+  it("the button is hidden for a chart and for a set with one column; icon-only when narrow", async () => {
+    const one = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);
+    one.append(makeBatch([{ name: "x", type: new Int32(), values: [1] }]));
+    one.finish(false);
+    setup([one]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(document.querySelector("[data-q-goto-column]")).toBeNull();
+    cleanup();
+    setup();
+    useTabs.setState({ tabs: { tab1: tab({ charts: { 0: { view: "chart", spec: null } } }) } });
+    render(<LivePanel />);
+    await screen.findByTestId("chart");
+    expect(document.querySelector("[data-q-goto-column]")).toBeNull();
+    expect(document.querySelector("[data-q-column-readout]")).toBeNull(); // no grid: the footer just counts
+    expect(document.querySelector("[data-q-panel-footer]")!.textContent).toMatch(/3 columns/);
+    // The command says why instead of doing nothing.
+    act(() => openGoToColumn("tab1"));
+    expect(toast).toHaveBeenCalledWith("info", expect.stringMatching(/Show a result set as a grid/));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    cleanup();
+    setup();
+    useTabs.setState({ tabs: { tab1: tab() } });
+    render(<PanelWidthContext.Provider value="narrow"><LivePanel /></PanelWidthContext.Provider>);
+    await screen.findByTestId("grid");
+    const b = document.querySelector("[data-q-goto-column]")!;
+    expect(b.getAttribute("aria-label")).toBe("Go to column");
+    expect(b.textContent).toBe("");
+  });
+
+  it("the footer readout follows the grid's visible region with zero panel or grid renders, and opens the same box", async () => {
+    setup([joinSet()]);
+    let commits = 0;
+    render(<Profiler id="panel" onRender={() => commits++}><LivePanel /></Profiler>);
+    await screen.findByTestId("grid");
+    const readout = document.querySelector("[data-q-column-readout]") as HTMLButtonElement;
+    expect(readout.textContent).toBe("5 columns");
+    expect(readout.getAttribute("aria-live")).toBeNull();
+    const store = grid.props!.visibleColumns as VisibleColumnsStore;
+    const rs = executionData.get("e1")!.resultSets[0];
+    const before = commits;
+    const gridRenders = grid.all.length;
+    act(() => store.set({ owner: rs, first: 1, last: 3 }));
+    await waitFor(() => expect(readout.textContent).toBe("Cols 2–4 of 5"));
+    expect(commits).toBe(before);
+    expect(grid.all.length).toBe(gridRenders);
+    // A value another set left behind is not shown for this one.
+    act(() => store.set({ owner: {}, first: 0, last: 0 }));
+    await waitFor(() => expect(readout.textContent).toBe("5 columns"));
+    fireEvent.click(readout);
+    expect(screen.getByRole("dialog", { name: "Go to column" })).toBeTruthy();
+    expect(readout.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("focus never lands on the page: Esc with the opener gone (the palette) and Tab out of the box go to the grid", async () => {
+    setup();
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    // The command palette's field had focus, then closed.
+    const palette = document.createElement("input");
+    document.body.appendChild(palette);
+    palette.focus();
+    act(() => openGoToColumn("tab1"));
+    palette.remove();
+    expect(document.activeElement).toBe(box());
+    fireEvent.keyDown(box(), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+    expect(grid.focus).toHaveBeenCalledTimes(1);
+    // Tab: the box has one tab stop, so Tab leaves for the grid (not for what follows the portal).
+    button().focus();
+    fireEvent.click(button());
+    const tab = fireEvent.keyDown(box(), { key: "Tab" });
+    expect(tab).toBe(false); // default prevented
+    expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+    expect(grid.focus).toHaveBeenCalledTimes(2);
+    fireEvent.click(button());
+    fireEvent.keyDown(box(), { key: "Tab", shiftKey: true });
+    expect(grid.focus).toHaveBeenCalledTimes(3);
+    // Esc with the opener still there gives focus back to it, not the grid.
+    button().focus();
+    fireEvent.click(button());
+    fireEvent.keyDown(box(), { key: "Escape" });
+    expect(document.activeElement).toBe(button());
+    expect(grid.focus).toHaveBeenCalledTimes(3);
+  });
+
+  it("the tools button is icon-only in the mid width bucket too; its label shows only when wide", async () => {
+    setup();
+    render(<PanelWidthContext.Provider value="mid"><LivePanel /></PanelWidthContext.Provider>);
+    await screen.findByTestId("grid");
+    const b = document.querySelector("[data-q-goto-column]")!;
+    expect(b.getAttribute("aria-label")).toBe("Go to column");
+    expect(b.getAttribute("aria-keyshortcuts")).toBe("Control+G");
+    expect(b.getAttribute("title")).toBe("Go to column (Ctrl+G)");
+    expect(b.textContent).toBe("");
+    cleanup();
+    setup();
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    const wideButton = document.querySelector("[data-q-goto-column]")!;
+    expect(wideButton.getAttribute("aria-label")).toBeNull();
+    expect(wideButton.textContent).toMatch(/^Go to column/);
+  });
+
+  it("a very wide result lists at most 200 options and says how many more there are", async () => {
+    const rs = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);
+    rs.append(makeBatch(Array.from({ length: 250 }, (_, i) => ({ name: `c${i}`, type: new Int32(), values: [i], meta: { "q:typeName": "int" } }))));
+    rs.finish(false);
+    setup([rs]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(button());
+    expect(options()).toHaveLength(200);
+    expect(screen.getByRole("dialog").querySelector("[data-q-goto-more]")!.textContent).toBe("50 more — keep typing");
+    fireEvent.keyDown(box(), { key: "End" });
+    expect(box().getAttribute("aria-activedescendant")).toBe(options()[199].id);
+    fireEvent.change(box(), { target: { value: "c24" } });
+    expect(options()).toHaveLength(11); // c24, c240–c249
+    expect(screen.getByRole("dialog").querySelector("[data-q-goto-more]")).toBeNull();
+  });
+
+  it("edit mode: the ⋯ menu offers Go to column with its shortcut; the fixed buttons stay as they were", async () => {
+    setup([ordersSet()], { edits: { 0: editInfo() } });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    const item = menuItem("Go to column…");
+    expect(item.getAttribute("aria-keyshortcuts")).toBe("Ctrl+G");
+    fireEvent.click(item);
+    expect(document.activeElement).toBe(box());
+    fireEvent.change(box(), { target: { value: "qty" } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(grid.goTo).toHaveBeenCalledWith(2);
+  });
+
+  it("Ctrl+G (the command) opens the box in edit mode too, where the edit row replaces the tools", async () => {
+    setup([ordersSet()], { edits: { 0: editInfo() } });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(document.querySelector("[data-q-goto-column]")).toBeNull();
+    act(() => openGoToColumn("tab1"));
+    fireEvent.change(box(), { target: { value: "qty" } });
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(grid.goTo).toHaveBeenCalledWith(2);
+    expect((grid.props as { staging?: unknown }).staging).toBeDefined();
   });
 });

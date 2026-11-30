@@ -13,7 +13,8 @@ export const SUBTITLE_CONTRAST = 4.5;
 
 type Rgb = [number, number, number];
 
-function parseHex(c: string): Rgb | null {
+/** `#rgb` / `#rrggbb` → sRGB 0–255; null for anything else. */
+export function parseHex(c: string): Rgb | null {
   const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(c.trim());
   if (!m) return null;
   const h = m[1].length === 3 ? [...m[1]].map((x) => x + x).join("") : m[1];
