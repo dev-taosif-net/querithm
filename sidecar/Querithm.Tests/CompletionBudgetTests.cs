@@ -205,6 +205,26 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
         await Assert.ThrowsAsync<Core.QuerithmException>(() => svc.DiagnosticsAsync(new DiagnosticsParams { DocId = new string('d', 600), Text = "x", Dialect = Dialect.Tsql }));
         await Assert.ThrowsAsync<Core.QuerithmException>(() => svc.FoldingAsync(new FoldingParams { DocId = "", Text = "x", Dialect = Dialect.Tsql }));
     }
+
+    [Fact]
+    public void Nearest_rank_p95_of_twenty_samples_is_the_nineteenth_not_the_max()
+    {
+        // Regression (release v0.1.8, macos-15): times[19] on 20 samples checked the max (p100), so a single
+        // 54.2 ms outlier failed Chained_ctes_eight_by_thirty_per_engine while the median was 4.67 ms.
+        var distinct = Enumerable.Range(1, 20).Select(i => (double)i).ToList();
+        Assert.Equal(1.0, CompletionBudgetTimingTests.Percentile(distinct, 0.0));
+        Assert.Equal(10.0, CompletionBudgetTimingTests.Percentile(distinct, 0.5));
+        Assert.Equal(19.0, CompletionBudgetTimingTests.Percentile(distinct, 0.95));
+        Assert.Equal(20.0, CompletionBudgetTimingTests.Percentile(distinct, 1.0));
+        var oneSlow = Enumerable.Repeat(5.0, 19).Append(55.0).ToList();
+        Assert.Equal(5.0, CompletionBudgetTimingTests.Percentile(oneSlow, 0.95));
+        var twoSlow = Enumerable.Repeat(5.0, 18).Concat([55.0, 60.0]).ToList();
+        Assert.Equal(55.0, CompletionBudgetTimingTests.Percentile(twoSlow, 0.95));
+        Assert.Throws<ArgumentException>(() => CompletionBudgetTimingTests.Percentile([], 0.95));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompletionBudgetTimingTests.Percentile(distinct, double.NaN));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompletionBudgetTimingTests.Percentile(distinct, -0.1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompletionBudgetTimingTests.Percentile(distinct, 1.1));
+    }
 }
 
 /// <summary>
@@ -218,6 +238,14 @@ public class CompletionBudgetTimingTests(Xunit.Abstractions.ITestOutputHelper ou
     static string CteChain(string engine, int levels, int cols) => CompletionBudgetTests.CteChain(engine, levels, cols);
     static (LanguageService Service, CompletionBudgetTests.BlockingLanguage Language) Rpc(TimeSpan? deadline = null) => CompletionBudgetTests.Rpc(deadline);
     static CompleteParams Req(string doc, string text) => CompletionBudgetTests.Req(doc, text);
+
+    /// <summary>Nearest-rank percentile of a non-empty sorted sample list (matches Tier2CompletionTests.P and MonitorBench.P).</summary>
+    internal static double Percentile(IReadOnlyList<double> sorted, double q)
+    {
+        if (sorted.Count == 0) throw new ArgumentException("samples cannot be empty", nameof(sorted));
+        if (double.IsNaN(q) || q < 0 || q > 1) throw new ArgumentOutOfRangeException(nameof(q));
+        return sorted[Math.Clamp((int)Math.Ceiling(q * sorted.Count) - 1, 0, sorted.Count - 1)];
+    }
 
     [Fact]
     public async Task Another_documents_request_leaves_a_running_one_alone_until_its_deadline()
@@ -249,8 +277,10 @@ public class CompletionBudgetTimingTests(Xunit.Abstractions.ITestOutputHelper ou
                 times.Add(sw.Elapsed.TotalMilliseconds);
             }
             times.Sort();
-            output.WriteLine($"{engine}: 8 CTEs x 30 columns, median {times[10]:F2} ms, p95 {times[19]:F2} ms");
-            Assert.True(times[19] < TestTime.Budget(50), $"{engine}: p95 {times[19]:F1} ms");
+            var p50 = Percentile(times, 0.5);
+            var p95 = Percentile(times, 0.95);
+            output.WriteLine($"{engine}: 8 CTEs x 30 columns, median {p50:F2} ms, p95 {p95:F2} ms, max {times[^1]:F2} ms");
+            Assert.True(p95 < TestTime.Budget(50), $"{engine}: p95 {p95:F1} ms (median {p50:F1} ms, max {times[^1]:F1} ms)");
         }
     }
 
