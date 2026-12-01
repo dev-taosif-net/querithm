@@ -246,11 +246,20 @@ public class MonitorTests
     {
         var rows = Enumerable.Range(1, 1_000).Select(i => Row(i, blockedBy: i == 1 ? [] : [Math.Max(1, i / 2)])).ToArray();
         BlockingGraph.Build(rows); // warm
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var g = BlockingGraph.Build(rows);
-        sw.Stop();
+        // 20 runs, nearest-rank p95: a single GC/scheduling blip on a shared CI runner failed a 1-shot run (CI 46682071534, macos-15).
+        var times = new List<double>(20);
+        BlockingInfo g = null!;
+        for (var i = 0; i < 20; i++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            g = BlockingGraph.Build(rows);
+            times.Add(sw.Elapsed.TotalMilliseconds);
+        }
+        times.Sort();
+        var p50 = CompletionBudgetTimingTests.Percentile(times, 0.5);
+        var p95 = CompletionBudgetTimingTests.Percentile(times, 0.95);
         Assert.Equal([1L], g.HeadBlockers);
-        Assert.True(sw.Elapsed.TotalMilliseconds <= TestTime.Budget(5), $"{sw.Elapsed.TotalMilliseconds:0.00} ms");
+        Assert.True(p95 <= TestTime.Budget(5), $"p95 {p95:0.00} ms (median {p50:0.00} ms, max {times[^1]:0.00} ms)");
     }
 
     // ------------------------------------------------------------------ kill guard

@@ -93,6 +93,12 @@ public sealed class OracleMonitorTests
 
         public MonitorCapabilities Caps(string monitorId) => H.Notifier.Of<MonitorSnapshot>().Last(s => s.MonitorId == monitorId && s.Capabilities != null).Capabilities!;
 
+        public string? TextOf(string monitorId, string? textId) =>
+            textId == null ? null : H.Notifier.Of<MonitorSnapshot>()
+                .Where(s => s.MonitorId == monitorId && s.Texts != null)
+                .Select(s => s.Texts!.GetValueOrDefault(textId))
+                .LastOrDefault(t => t != null);
+
         public async ValueTask DisposeAsync()
         {
             await _stop.CancelAsync();
@@ -199,12 +205,17 @@ public sealed class OracleMonitorTests
         var running = Task.Run(async () =>
         {
             await using var cmd = busy.CreateCommand();
-            cmd.CommandText = "SELECT /* q_s12_long */ COUNT(*) FROM all_objects a, all_objects b, all_objects c";
+            // Pure DUAL join (no ALL_OBJECTS dictionary view): avoids transient recursive SELECTs during cold parse
+            // that can finish before ALTER SYSTEM CANCEL SQL and trigger ORA-00866 (CI 46682071534); 300^4 = 8.1B rows
+            // keeps any BUFFER SORT tiny (~5 KB–1.5 MB) while staying active well past the cancel.
+            cmd.CommandText = "SELECT /* q_s12_long */ SUM(a.n + b.n + c.n + d.n) FROM (SELECT LEVEL n FROM DUAL CONNECT BY LEVEL <= 300) a, (SELECT LEVEL n FROM DUAL CONNECT BY LEVEL <= 300) b, (SELECT LEVEL n FROM DUAL CONNECT BY LEVEL <= 300) c, (SELECT LEVEL n FROM DUAL CONNECT BY LEVEL <= 300) d";
             cmd.CommandTimeout = 120;
             await cmd.ExecuteScalarAsync(rig.Stop);
         });
         var m = await rig.H.Rpc.MonitorStart(new MonitorStartParams { ProfileId = rig.P.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions] });
-        var snap = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Sessions?.Any(r => r.Key.Id == b && r.StatementStart != null && r.Command == "SELECT") == true);
+        var snap = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Sessions?.Any(r =>
+            r.Key.Id == b && r.StatementStart != null && r.Command == "SELECT"
+            && rig.TextOf(m.MonitorId, r.TextId)?.Contains("q_s12_long", StringComparison.Ordinal) == true) == true);
         var row = snap.Sessions!.Single(r => r.Key.Id == b);
         Assert.Matches("^[0-9a-z]{13}:[0-9]+$", row.StatementStart);
         Assert.Equal(row.StatementStart![..13], row.QueryHash);

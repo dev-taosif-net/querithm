@@ -728,6 +728,23 @@ sealed class OracleActivitySession(OracleActivity.Probe probe, MonitorCapabiliti
         return await RunAsync(connection, cmd, key, cancel: false, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Maps known server errors from ALTER SYSTEM CANCEL SQL / KILL SESSION. Sets <paramref name="recheck"/> on
+    /// ORA-00866 (the statement finished or changed between the V$SESSION check and CANCEL SQL) so the caller falls
+    /// through to <see cref="WhyNotAsync"/>; returns null with <paramref name="recheck"/> false for unexpected errors.
+    /// </summary>
+    internal static KillResult? KillOutcomeForError(int code, long sid, bool cancel, out bool recheck)
+    {
+        recheck = false;
+        if (code == 1031) return Refused("denied", OracleActivity.NoAlterSystem);
+        if (code == 30) return new KillResult { Outcome = KillOutcome.Gone, Code = "gone", Message = "The session ended; nothing was sent." };
+        if (!cancel && code == 31)
+            // ORA-00031: marked for kill — the server ends it as soon as the session can be interrupted.
+            return new KillResult { Outcome = KillOutcome.Done, Message = $"Session {sid} is marked for kill; the server ends it and rolls back its transaction as soon as it can." };
+        if (cancel && code == 866) { recheck = true; return null; }
+        return null;
+    }
+
     async Task<KillResult> RunAsync(DbConnection connection, OracleCommand cmd, SessionKey key, bool cancel, CancellationToken ct)
     {
         var done = new OracleParameter("p_done", OracleDbType.Int32, ParameterDirection.Output);
@@ -740,18 +757,10 @@ sealed class OracleActivitySession(OracleActivity.Probe probe, MonitorCapabiliti
                     ? new KillResult { Outcome = KillOutcome.Done, Message = $"Cancel sent to session {key.Id}; it stays connected and its statement ends with ORA-01013." }
                     : new KillResult { Outcome = KillOutcome.Done, Message = $"Session {key.Id} was terminated; the server rolls back its open transaction." };
         }
-        catch (OracleException ex) when (OracleErrors.Code(ex) == 1031)
+        catch (OracleException ex)
         {
-            return Refused("denied", OracleActivity.NoAlterSystem);
-        }
-        catch (OracleException ex) when (OracleErrors.Code(ex) == 30) // the session ended between the check and the statement
-        {
-            return new KillResult { Outcome = KillOutcome.Gone, Code = "gone", Message = "The session ended; nothing was sent." };
-        }
-        catch (OracleException ex) when (!cancel && OracleErrors.Code(ex) == 31)
-        {
-            // ORA-00031: marked for kill — the server ends it as soon as the session can be interrupted.
-            return new KillResult { Outcome = KillOutcome.Done, Message = $"Session {key.Id} is marked for kill; the server ends it and rolls back its transaction as soon as it can." };
+            if (KillOutcomeForError(OracleErrors.Code(ex), key.Id, cancel, out var recheck) is { } mapped) return mapped;
+            if (!recheck) throw;
         }
         return await WhyNotAsync(connection, key, ct).ConfigureAwait(false);
     }

@@ -152,4 +152,32 @@ public sealed class OracleActivityRulesTests
         Assert.Null(KillGuard.ValidateShape(P("f2tts8m7sb5cv:16777216"), a, Engine.Oracle));
         Assert.Null(KillGuard.ValidateShape(P(null, KillMode.TerminateSession), a, Engine.Oracle));
     }
+
+    [Fact]
+    public void Server_errors_from_cancel_or_terminate_map_or_recheck_without_leaking_ora_00866()
+    {
+        var denied = OracleActivitySession.KillOutcomeForError(1031, 42, cancel: true, out var recheck);
+        Assert.False(recheck);
+        Assert.Equal((KillOutcome.Refused, "denied"), (denied?.Outcome, denied?.Code));
+
+        var gone = OracleActivitySession.KillOutcomeForError(30, 42, cancel: true, out recheck);
+        Assert.False(recheck);
+        Assert.Equal((KillOutcome.Gone, "gone"), (gone?.Outcome, gone?.Code));
+
+        var marked = OracleActivitySession.KillOutcomeForError(31, 42, cancel: false, out recheck);
+        Assert.False(recheck);
+        Assert.Equal(KillOutcome.Done, marked?.Outcome);
+        Assert.Null(OracleActivitySession.KillOutcomeForError(31, 42, cancel: true, out recheck));
+        Assert.False(recheck);
+
+        // Regression (CI 46682071534): ORA-00866 during ALTER SYSTEM CANCEL SQL means the SQL_ID finished or switched
+        // after the V$SESSION check; recheck via WhyNotAsync instead of surfacing a raw server error.
+        Assert.Null(OracleActivitySession.KillOutcomeForError(866, 42, cancel: true, out recheck));
+        Assert.True(recheck);
+        Assert.Null(OracleActivitySession.KillOutcomeForError(866, 42, cancel: false, out recheck));
+        Assert.False(recheck);
+
+        Assert.Null(OracleActivitySession.KillOutcomeForError(600, 42, cancel: true, out recheck));
+        Assert.False(recheck);
+    }
 }

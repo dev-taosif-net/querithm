@@ -790,6 +790,9 @@ describe("history", () => {
     const user = userEvent.setup();
     await user.click(screen.getByText("FROM t6"));
     expect(h.a.newQueryTab).toHaveBeenCalledWith({ profileId: "dk1", database: "lake", text: "FROM t6", title: "history.sql" });
+    // PresenceList keeps the closed dialog mounted (inert) for EXIT_MS (130 ms): wait for it to unmount before reopening,
+    // or getByText("SELECT 7 FROM dual") matches the exiting dialog and the exit timer can detach it mid-click (CI 46682071534).
+    await waitFor(() => expect(screen.queryByText("FROM t6")).toBeNull());
     show({ kind: "history" });
     await waitFor(() => expect(screen.getByText("SELECT 7 FROM dual")).toBeInTheDocument(), { timeout: 2000 });
     await user.click(screen.getByText("SELECT 7 FROM dual"));
