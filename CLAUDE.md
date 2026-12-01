@@ -56,6 +56,7 @@ Read `docs/ARCHITECTURE.md` first (§2, §4, §5, §12, §13, §15 before writin
    - Every test must pass before calling the task finished; never claim completion on a red run — fix failures or report the exact output.
    - **Never claim tests passed without running them in this session.** Report which suites ran; name any that were skipped (e.g. Docker fixture not up) and why, instead of implying they passed.
 4. **Keep Spec in Sync:** If implementation requires deviating from `docs/ARCHITECTURE.md`, document the deviation and rationale in `docs/ARCHITECTURE.md §16` in the same change.
+5. **Self-Review Loop (Definition of Done):** Before calling any code change done, run the `/review-fix` skill (`.claude/skills/review-fix/SKILL.md`): a fresh subagent reviews the diff for bugs, performance, security, concurrency, error handling and regressions; fix every confirmed in-scope issue, re-run the tests, and repeat until a round finds nothing to fix (max 3 rounds). Report issues left open. The `review-gate` Stop hook (`.claude/settings.json`) blocks finishing until a review round leaves the code unchanged.
 
 ## 6. Release Notes: Human-Friendly, Easy English
 Release notes (`docs/release-notes/vX.Y.Z.md`, published as the GitHub release text by `release.yml`) are written for the people who use Querithm, not for its developers.
