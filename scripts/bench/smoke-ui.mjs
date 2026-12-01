@@ -23,6 +23,34 @@ const appVersion = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.c
 const out = path.resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? path.join(os.tmpdir(), "querithm-smoke"));
 mkdirSync(out, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/**
+ * Puts the grid cursor on column `name` of the first row, the way a user would: click the first row's first cell, then
+ * Go to column (Ctrl+G) by name. Column widths fit the data, so a fixed x offset no longer lands on a known column.
+ * `grid` is the canvas's top-left. Returns an error text, or null when the cursor is there and the grid has focus.
+ */
+async function cursorToColumn(page, grid, name) {
+  // The first column of the first row: the row numbers are 44 px wide below 1,000 rows, the header 26 px tall.
+  await page.mouse.click(grid.x + 52, grid.y + 28 + 12);
+  const gridFocused = () => page.waitForFunction(() => !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
+  if (!(await gridFocused())) return "the grid did not take focus after the click on its first row";
+  await page.keyboard.down("Control"); await page.keyboard.press("g"); await page.keyboard.up("Control");
+  // Typed before the box has focus, the letters would start a cell edit in the grid.
+  const opened = await page.waitForFunction(() => !!document.activeElement?.matches("[data-q-goto-column-box] [role=combobox]"), { timeout: 3_000 }).then(() => true, () => false);
+  if (!opened) return "Go to column (Ctrl+G) did not open";
+  await page.keyboard.type(name);
+  await sleep(150);
+  const option = await page.evaluateHandle((n) => [...document.querySelectorAll("[data-q-goto-option]")].find((o) => o.getAttribute("aria-label")?.startsWith(`${n},`)) ?? null, name);
+  const el = option.asElement();
+  if (!el) {
+    await option.dispose();
+    await page.keyboard.press("Escape"); // close the box: the caller's keys must not pick a column in it
+    return `Go to column did not list ${name}`;
+  }
+  await el.click();
+  await option.dispose();
+  const back = await page.waitForFunction(() => !document.querySelector("[data-q-goto-column-box]") && !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
+  return back ? null : `Go to column ${name} did not return focus to the grid`;
+}
 // QUERITHM_UI_PORT / QUERITHM_BRIDGE_PORT move the smoke run off 1420/1421 while `pnpm dev:web` + `dev:bridge` run.
 const uiPort = Number(process.env.QUERITHM_UI_PORT ?? 1420);
 const bridgePort = Number(process.env.QUERITHM_BRIDGE_PORT ?? 1421);
@@ -422,8 +450,8 @@ try {
         return c ? { x: c.left, y: c.top } : null;
       });
       if (oraGrid) {
-        await page.mouse.click(oraGrid.x + 180, oraGrid.y + 28 + 12); // NAME of the first row
-        await sleep(200);
+        const at = await cursorToColumn(page, oraGrid, "NAME"); // NAME of the first row
+        if (at) errors.push(`oracle: ${at}`);
         await page.keyboard.press("Enter");
         await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
           .catch(() => errors.push("oracle: grid cell editor did not open"));
@@ -784,8 +812,8 @@ try {
     return c ? { x: c.left, y: c.top } : null;
   });
   if (grid) {
-    await page.mouse.click(grid.x + 220, grid.y + 28 + 12); // FullName of the first row
-    await sleep(200);
+    const at = await cursorToColumn(page, grid, "FullName"); // FullName of the first row
+    if (at) errors.push(at);
     await page.keyboard.press("Enter"); // open the cell editor, then type into it
     await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
       .catch(() => errors.push("grid cell editor did not open"));
@@ -1451,10 +1479,9 @@ try {
           return c ? { x: c.left, y: c.top } : null;
         });
         if (sqGrid) {
-          await page.mouse.click(sqGrid.x + 180, sqGrid.y + 28 + 12, { clickCount: 2 }); // double-click v of the first row
-          // The grid takes focus after the click; keys typed before that reach the editor instead.
-          await page.waitForFunction(() => !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 })
-            .catch(() => errors.push(`${e.key}: the grid did not take focus after the double-click`));
+          // v of the first row; the grid has focus after it (keys typed before that would reach the editor instead).
+          const at = await cursorToColumn(page, sqGrid, "v");
+          if (at) errors.push(`${e.key}: ${at}`);
           // Typing opens the grid's overlay editor (glide's .gdg-input) over the selected cell with what was typed.
           await page.keyboard.type("edited");
           const editorText = await page.waitForFunction(() => document.querySelector(".gdg-input")?.value, { timeout: 5_000 }).then((h) => h.jsonValue(), () => null);
@@ -1545,8 +1572,8 @@ try {
       return c ? { x: c.left, y: c.top } : null;
     });
     if (myGrid) {
-      await page.mouse.click(myGrid.x + 180, myGrid.y + 28 + 12); // name of the first row
-      await sleep(200);
+      const at = await cursorToColumn(page, myGrid, "name"); // name of the first row
+      if (at) errors.push(`mysql: ${at}`);
       await page.keyboard.press("Enter");
       await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
         .catch(() => errors.push("mysql: grid cell editor did not open"));

@@ -103,6 +103,15 @@ describe("choosing the layout", () => {
     expect(within(switchGroup()!).getByRole("button", { name: "Stacked: one under another" }).getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("with the layout switch in the row, Go to column is icon-only even when wide (the result set chips need the room)", async () => {
+    setup(2, "side");
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    const b = document.querySelector("[data-q-goto-column]")!;
+    expect(b.getAttribute("aria-label")).toBe("Go to column");
+    expect(b.textContent).toBe("");
+  });
+
   it("the layout switch and Differences sit left of Grid / Chart, so switching to a chart does not move them", async () => {
     setup(2, "side");
     render(<LivePanel />);

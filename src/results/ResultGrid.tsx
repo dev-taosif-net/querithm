@@ -1279,7 +1279,8 @@ export function ResultGrid({
     if (e.kind === "cell") {
       // A number too wide for its column shows "###": its tooltip holds the value (a validation error still wins).
       const [col, row] = e.location;
-      const shown = row < totalRows && col < rs.columns.length ? getCellContent([col, row]) : null;
+      // The row-number column reports column -1: only a real cell is read.
+      const shown = row >= 0 && row < totalRows && col >= 0 && col < rs.columns.length ? getCellContent([col, row]) : null;
       const err = staging && shown ? staging.errorFor(refAt(row), rs.columns[col].ordinal) : undefined;
       if (!err && shown?.kind === GridCellKind.Text && shown.contentAlign === "right" && shown.data !== ""
         && advances(shown.displayData) * CELL_ADVANCE > e.bounds.width - 2 * CELL_PADDING) {

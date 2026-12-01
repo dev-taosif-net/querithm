@@ -930,6 +930,15 @@ describe("editable grid", () => {
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
     hover(1, 50); // below the last row
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
+    // The row-number column reports column -1: hovering it must not read rs.columns[-1] (it threw, breaking grid edits).
+    expect(() => hover(-1, 0)).not.toThrow();
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it("hovering the row-number column (column -1) of a read-only grid shows no tooltip and does not throw", () => {
+    render(<ResultGrid rs={build()} executionId="b1" />);
+    expect(() => act(() => P().onItemHovered({ kind: "cell", location: [-1, 0], bounds: { x: 0, y: 0, width: 20, height: 22 } }))).not.toThrow();
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
   });
 
   it("copySelection reads staged values (DEFAULT for defaults)", () => {

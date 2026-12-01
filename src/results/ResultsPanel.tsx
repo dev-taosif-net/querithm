@@ -436,6 +436,9 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     </>
   ) : undefined;
 
+  // Go to column's label shows only on a wide row without the layout tools: beside them it pushed the result set chips
+  // out of view (side by side at 1440 px, smoke layout check).
+  const gotoLabel = width === "wide" && !layoutTools;
   const tools = rs && staging ? (
     <EditTools
       tabId={tab.id} executionId={executionId!} rs={rs} staging={staging} handle={handle} filterBox={filterBox} onDone={() => setEditKey(null)}
@@ -463,15 +466,15 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
           aria-haspopup="dialog"
           aria-expanded={!!gotoBox}
           aria-keyshortcuts={gotoKeys.aria || undefined}
-          // Icon-only unless the row is wide: the tools row has little room left beside the filter.
-          aria-label={width !== "wide" ? "Go to column" : undefined}
+          // Icon-only unless the row is wide and roomy: the tools row has little room left beside the filter.
+          aria-label={gotoLabel ? undefined : "Go to column"}
           title={gotoKeys.shown ? `Go to column (${gotoKeys.shown})` : "Go to column"}
           onClick={() => (gotoBox ? closeGoto("stay") : openGoto(gotoButton.current))}
           data-q-goto-column
         >
           <Icon name="column" size={13} strokeWidth={2} />
-          {width === "wide" && "Go to column"}
-          {width === "wide" && gotoKeys.shown && <kbd aria-hidden className="text-[10px] text-muted font-sans">{gotoKeys.shown}</kbd>}
+          {gotoLabel && "Go to column"}
+          {gotoLabel && gotoKeys.shown && <kbd aria-hidden className="text-[10px] text-muted font-sans">{gotoKeys.shown}</kbd>}
         </button>
       )}
       {!chartOn && <EditButton editable={!!editable} checking={checking} why={readOnly} onEdit={() => setEditKey(key)} compact={width === "narrow"} />}
