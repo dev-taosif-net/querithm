@@ -88,7 +88,11 @@ beforeEach(() => {
   document.documentElement.style.setProperty("--q-ok", "rgb(10, 200, 10)");
   document.documentElement.style.setProperty("--q-err", "#f00");
 });
-afterEach(cleanup);
+// Spies on rAF / performance.now / model methods must not leak into later tests (a -t run would differ from a full one).
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("tint / gridTheme", () => {
   it("converts #rgb, #rrggbb and rgb() colors; passes unknown through", () => {
@@ -1219,6 +1223,29 @@ describe("Go to column and the footer's column readout", () => {
     expect(latest.renders).toBe(renders);
     expect(btn.current!.getAttribute("aria-live")).toBeNull();
   });
+
+  it("a grid that goes away leaves nothing in the panel's store that holds its result set (review: retention)", () => {
+    resized = [];
+    vi.stubGlobal("ResizeObserver", FakeRO);
+    const rs = wide();
+    const other = wide();
+    const store = createVisibleColumns();
+    const btn = { current: null as HTMLButtonElement | null };
+    const { unmount } = render(
+      <>
+        <ResultGrid rs={rs} executionId="e1" visibleColumns={store} />
+        <ColumnReadout store={store} owner={rs} total={rs.columns.length} open={false} onOpen={() => {}} buttonRef={btn} />
+      </>,
+    );
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 2, height: 10 }, 0, 0, {}));
+    expect(store.get()?.owner).toBe(rs);
+    // Another set's value is not this grid's to forget.
+    store.release(other);
+    expect(store.get()?.owner).toBe(rs);
+    unmount();
+    // The tab is hidden: the panel (and its store) stay, the grid is gone — the store must not keep the rows reachable.
+    expect(store.get()).toBeNull();
+  });
 });
 
 describe("goToColumn helpers", () => {
@@ -1360,6 +1387,30 @@ describe("number widths read every row (B1)", () => {
     render(<ResultGrid rs={build()} executionId="b1" />);
     act(() => P().onItemHovered({ kind: "cell", location: [2, 2], bounds: { x: 0, y: 0, width: 20, height: 22 } }));
     expect(document.querySelector('[role="tooltip"]')!.textContent).toBe("30");
+  });
+
+  it("### takes the cell's own text color on a selected or tinted cell (muted on --q-sel is under 4.5:1)", () => {
+    const theme = { cellHorizontalPadding: 8, baseFontFull: "12px num-ink", textDark: "#fg", textMedium: "#muted", bgCell: "#bg", baseFontStyle: "12px", fontFamily: "mono" };
+    const num = { kind: GridCellKind.Text, data: "1234567890123", displayData: "1234567890123", allowOverlay: true, contentAlign: "right" };
+    const ink = (extra: object, cell: object = num) => {
+      const { ctx, texts } = headerCtx();
+      drawFitted({ ctx, rect: { x: 0, y: 0, width: 60, height: 22 }, theme, cell, ...extra } as never, vi.fn());
+      return texts.map((t) => [t.text, t.fill]);
+    };
+    expect(ink({})).toEqual([[NUMBER_OVERFLOW, "#muted"]]);
+    expect(ink({ highlighted: true })).toEqual([[NUMBER_OVERFLOW, "#fg"]]);
+    expect(ink({ cellFillColor: "#search-hit" })).toEqual([[NUMBER_OVERFLOW, "#fg"]]);
+    expect(ink({}, { ...num, themeOverride: { bgCell: "#staged" } })).toEqual([[NUMBER_OVERFLOW, "#fg"]]);
+  });
+
+  it("a number cell without a value — (default) on a new row, … while unknown — is cut like text, never ###", () => {
+    const theme = { cellHorizontalPadding: 8, baseFontFull: "12px num-default", textDark: "#fg", textMedium: "#muted", baseFontStyle: "12px", fontFamily: "mono" };
+    for (const shown of ["(default)", "(default) and more words"]) {
+      const { ctx, texts } = headerCtx();
+      drawFitted({ ctx, rect: { x: 0, y: 0, width: 50, height: 22 }, theme, cell: { kind: GridCellKind.Text, data: "", displayData: shown, allowOverlay: false, readonly: true, contentAlign: "right" } } as never, vi.fn());
+      expect(texts.map((t) => t.text)).not.toContain(NUMBER_OVERFLOW);
+      expect(texts[0].text.endsWith("…")).toBe(true);
+    }
   });
 });
 

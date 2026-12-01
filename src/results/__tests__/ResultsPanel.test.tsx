@@ -1013,6 +1013,20 @@ describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("
     expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
   });
 
+  it("a second click on the tools button or the readout closes the box (WebView2 focuses the button on mousedown)", async () => {
+    setup([joinSet()]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    for (const toggle of [button, () => document.querySelector("[data-q-column-readout]") as HTMLButtonElement]) {
+      fireEvent.click(toggle());
+      expect(screen.getByRole("dialog", { name: "Go to column" })).toBeTruthy();
+      // mousedown moves focus from the box to the toggle, then the click arrives.
+      fireEvent.focusOut(box(), { relatedTarget: toggle() });
+      fireEvent.click(toggle());
+      expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+    }
+  });
+
   it("duplicate names stay distinct by position; no match says so", async () => {
     setup([joinSet()]);
     render(<LivePanel />);

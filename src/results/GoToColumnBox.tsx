@@ -94,7 +94,9 @@ export function GoToColumnPopover({ columns, anchor, inside, onPick, onClose }: 
       data-q-goto-column-box
       onBlur={(e) => {
         const next = e.relatedTarget as Node | null;
-        if (next && !pop.current?.contains(next)) onClose("stay");
+        // Focus moving to the box's own toggles (the tools button, the readout) is not "elsewhere": their click closes
+        // the box. Closing here first would let that click open it again (WebView2 focuses a button on mousedown).
+        if (next && !pop.current?.contains(next) && !inside.some((r) => r.current?.contains(next))) onClose("stay");
       }}
     >
       <input

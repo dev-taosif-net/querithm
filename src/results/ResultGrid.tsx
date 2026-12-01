@@ -277,10 +277,15 @@ export const drawFitted: DrawCellCallback = (args, drawContent) => {
   const fitted = fitText(ctx, cell.displayData, rect.width - 2 * theme.cellHorizontalPadding, font);
   if (fitted === cell.displayData) drawContent();
   // Glide passes its full draw args (cellFillColor, spriteManager…); DrawCellCallback's type lists fewer. drawTextCell reads ctx, rect, theme.
-  else if (cell.contentAlign !== "right") drawTextCell(args as Parameters<typeof drawTextCell>[0], fitted, cell.contentAlign);
+  // "###" is for a value that does not fit; a cell without one ("(default)", "…" while unknown) is cut like text.
+  else if (cell.contentAlign !== "right" || cell.data === "") drawTextCell(args as Parameters<typeof drawTextCell>[0], fitted, cell.contentAlign);
   else {
     const full = args as Parameters<typeof drawTextCell>[0];
-    drawTextCell({ ...full, theme: { ...full.theme, textDark: theme.textMedium } }, NUMBER_OVERFLOW, "right");
+    // Muted on a plain cell; the cell's own text color on a tinted or selected one (muted on --q-sel is 4.46:1 in
+    // Querithm Dark), as the NULL chip does.
+    const fill = (args as { cellFillColor?: string }).cellFillColor;
+    const tinted = cell.themeOverride?.bgCell !== undefined || (fill !== undefined && fill !== theme.bgCell);
+    drawTextCell({ ...full, theme: { ...full.theme, textDark: tinted || args.highlighted ? theme.textDark : theme.textMedium } }, NUMBER_OVERFLOW, "right");
   }
 };
 
@@ -1138,6 +1143,11 @@ export function ResultGrid({
   }, [publishVisible]);
   // Widths changed (first batch fitted, a number grew, a user resize): the same region shows other columns.
   useEffect(publishVisible, [offsets, markerWidth, visibleColumns, publishVisible]);
+  // The panel's store outlives this grid (a hidden tab unmounts only its grids): leave nothing that holds this result set.
+  useEffect(() => {
+    if (!visibleColumns) return;
+    return () => visibleColumns.release(rs);
+  }, [visibleColumns, rs]);
   useLayoutEffect(() => {
     const scroller = box.current?.querySelector<HTMLElement>(".dvn-scroller");
     if (!scroller) return;

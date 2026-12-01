@@ -80,6 +80,9 @@ export interface VisibleColumns {
 export interface VisibleColumnsStore {
   get(): VisibleColumns | null;
   set(v: VisibleColumns): void;
+  /** Forgets the value when `owner` showed it: a grid that goes away must not leave its result set reachable through
+   *  the panel's store (the store lives as long as the panel; the result budget releases hidden runs). */
+  release(owner: object): void;
   subscribe(f: () => void): () => void;
 }
 
@@ -91,6 +94,11 @@ export function createVisibleColumns(): VisibleColumnsStore {
     set(v) {
       if (value && value.owner === v.owner && value.first === v.first && value.last === v.last) return;
       value = v;
+      for (const f of subs) f();
+    },
+    release(owner) {
+      if (value?.owner !== owner) return;
+      value = null;
       for (const f of subs) f();
     },
     subscribe(f) {

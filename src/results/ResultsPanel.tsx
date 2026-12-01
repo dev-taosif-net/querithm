@@ -86,6 +86,8 @@ export function chipOf(item: LedgerItem): ChipModel {
  * setters kept the first render's for the panel's life.
  */
 const specSetterFor = (tabId: string, index: number) => (spec: ChartSpec) => setChartSpec(tabId, index, spec);
+/** Ctrl+G's opener for a panel: calls the panel's latest open function, holding nothing from the render that made it. */
+const openerOf = (ref: { readonly current: () => boolean }) => () => ref.current();
 const NO_SPEC_SETTER = () => {};
 function useSpecSetter(tabId: string, index: number | undefined): (spec: ChartSpec) => void {
   return useMemo(() => (index === undefined ? NO_SPEC_SETTER : specSetterFor(tabId, index)), [tabId, index]);
@@ -164,7 +166,9 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   };
   const gotoOpener = useRef(openGoto);
   gotoOpener.current = openGoto;
-  useEffect(() => registerGoToColumn(tab.id, () => gotoOpener.current()), [tab.id]);
+  // The opener lives in a module map for the panel's life: made outside render (openerOf), so it does not keep this
+  // render's scope — and with it the result set shown when the effect ran — alive (as specSetterFor, above).
+  useEffect(() => registerGoToColumn(tab.id, openerOf(gotoOpener)), [tab.id]);
   if (gotoBox && !canGoto) setGotoBox(null);
   /** `back`: Esc — focus returns to where it was, else (that control is gone: the palette, a menu item) to the grid;
    *  `grid`: Tab left the box — focus goes to the grid, never to the page; `stay`: a press elsewhere moves it. */
