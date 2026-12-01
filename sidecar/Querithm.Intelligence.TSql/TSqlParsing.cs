@@ -16,7 +16,8 @@ public sealed class ParsedScript
 
 public static class TSqlParsing
 {
-    sealed record CacheEntry(string Text, ParsedScript Parsed);
+    /// <param name="Owner">For a loose parse made for a document (<see cref="ParseTransient"/>): that document, so lang.forget reaches it.</param>
+    sealed record CacheEntry(string Text, ParsedScript Parsed, string? Owner = null);
 
     /// <summary>
     /// M12: how many documents keep their last parse. Each entry holds a full ScriptDom AST and token stream, the heaviest
@@ -325,7 +326,7 @@ public static class TSqlParsing
         if ((Peek(ByHash, text) ?? Peek(Loose, text)) is { } held) return held.Parsed;
         if (docId != null) Forget(docId);
         var parsed = ParseUncached(text);
-        Loose.Set(text.GetHashCode(), new CacheEntry(text, parsed));
+        Loose.Set(text.GetHashCode(), new CacheEntry(text, parsed, docId));
         return parsed;
     }
 
@@ -385,10 +386,34 @@ public static class TSqlParsing
     /// <summary>A closed tab or deleted notebook cell (lang.forget): its parse goes now, not when the LRU reaches it.</summary>
     public static void Forget(string docId)
     {
+        // Performance stress 2026-11-30 P4: a large document's folding parses (ParseTransient) wait here, not in ByDoc —
+        // before, a closed 12,000-line tab left its last two whole trees (~60 MB, 1.3 million objects) until other
+        // parses pushed them out.
+        Loose.RemoveWhere((_, e) => e.Owner == docId);
         if (!ByDoc.TryGet(docId, out var entry)) return;
         ByDoc.Remove(docId);
         // The same parse is also reachable by its text: drop it there too, unless another document holds the same parse.
         Release(entry);
+    }
+
+    /// <summary>
+    /// When no document holds a parse any more (none in <see cref="ByDoc"/>, no large document's folding tree in
+    /// <see cref="Loose"/>), the parses by text alone go too (a run's, lang.classify's): nothing an editor shows needs
+    /// them, and a run right after would only parse its text once more. A document's own folding tree goes with its
+    /// lang.forget (<see cref="Forget"/>), never here.
+    /// </summary>
+    public static void ReleaseUnheld()
+    {
+        if (ByDoc.Count > 0 || Loose.Any((_, e) => e.Owner != null)) return;
+        Loose.RemoveWhere((_, e) => e.Owner == null);
+    }
+
+    /// <summary>Tests that need no other document's parse around (the lang-caches collection runs alone).</summary>
+    internal static void ClearCache()
+    {
+        ByDoc.RemoveWhere((_, _) => true);
+        ByHash.RemoveWhere((_, _) => true);
+        Loose.RemoveWhere((_, _) => true);
     }
 
     /// <summary>

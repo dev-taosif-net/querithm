@@ -15,6 +15,10 @@ public sealed class PgLanguageService : IDialectService
 
     public void Forget(string docId) => Completion.DocumentCaches.Forget(docId);
 
+    // No IsPlainQuery: a PostgreSQL statement the row limit cuts short is never stopped (the interface's default, false).
+    // Four review rounds (2026-11-30) each found hidden code a text cannot see — row-level security policies, inheritance
+    // and foreign partitions, domain CHECKs, user aggregates and casts, temporary views — and a stop rolls back what it wrote.
+
     /// <summary>
     /// Completion audit 2026-11-25 S1, as for MySQL's sql_mode: a session can <c>SET standard_conforming_strings = off</c>
     /// (deprecated, still accepted), and then a backslash escapes a quote in '…' too. Read the standard way,

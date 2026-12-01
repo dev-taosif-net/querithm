@@ -243,6 +243,18 @@ public sealed record StatementStats
     public double? ElapsedMs { get; init; }
 }
 
+/// <summary>What the Messages summary lines show, over every statistics row of a run (performance stress 2026-11-30 P1).</summary>
+public sealed record StatisticsTotals
+{
+    /// <summary>STATISTICS IO rows (one per table per statement).</summary>
+    public int IoRows { get; init; }
+    public long LogicalReads { get; init; }
+    /// <summary>STATISTICS TIME rows, parse-and-compile and execution together.</summary>
+    public int TimeRows { get; init; }
+    /// <summary>CPU of those rows, compile included.</summary>
+    public double CpuMs { get; init; }
+}
+
 public sealed record QueryDoneEvent
 {
     public required string ExecutionId { get; init; }
@@ -257,7 +269,12 @@ public sealed record QueryDoneEvent
     public ErrorInfo? Error { get; init; }
     public bool Truncated { get; init; }
     public int ResultSetCount { get; init; }
+    /// <summary>The first STATISTICS IO / TIME rows of the run (at most 1,000); <see cref="StatisticsTotals"/> counts all.</summary>
     public StatementStats[]? Statistics { get; init; }
+    /// <summary>Rows past <see cref="Statistics"/>' limit that were not sent (a loop sends a pair per statement); 0 when all were.</summary>
+    public int StatisticsOmitted { get; init; }
+    /// <summary>Totals over every statistics row of the run, also the omitted ones; null when there were none.</summary>
+    public StatisticsTotals? StatisticsTotals { get; init; }
     /// <summary>Session database after the execution (USE inside the batch).</summary>
     public string? Database { get; init; }
     public bool HadDdl { get; init; }

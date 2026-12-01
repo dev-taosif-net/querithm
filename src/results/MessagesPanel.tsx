@@ -2,7 +2,7 @@
 // happened — server messages, errors with their editor line, and a marker where each result set began — then the run
 // summary, STATISTICS IO / TIME and Diagnostics as collapsible sections. The ledger is the same as Results': picking a
 // chip scrolls to and marks its place in the log.
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTabs, type TabState } from "../store/tabs";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { useProfiles } from "../store/profiles";
@@ -61,7 +61,7 @@ export function MessagesPanel({ tab }: { tab: TabState }) {
       toast("error", error instanceof Error ? error.message : "Could not copy messages.");
     }
   };
-  const clear = () => tab.activeExecutionId && useExecutions.getState().patch(tab.activeExecutionId, { messages: [], statistics: [] });
+  const clear = () => tab.activeExecutionId && useExecutions.getState().patch(tab.activeExecutionId, { messages: [], statistics: [], statisticsTotals: null, statisticsOmitted: 0 });
   const select = (k: string) => {
     const it = items.find((i) => i.key === k);
     if (it) useTabs.getState().update(tab.id, selectPatch(it));
@@ -194,6 +194,11 @@ function MessageLog({ tab, view, data, errorsOnly, selected }: { tab: TabState; 
           )}
         </div>
       )}
+      {done && !errorsOnly && view.released && !data && (
+        <div className="px-3 py-0.5 font-sans text-[11.5px] text-muted" data-q-released>
+          The rows of this run were cleared to save memory while the tab was in the background. Run the query again to see them.
+        </div>
+      )}
       {done && !errorsOnly && <RunSections tab={tab} view={view} data={data} />}
     </div>
   );
@@ -240,22 +245,45 @@ const EntryLine = memo(function EntryLine({ tabId, entry: e, rows = 0, marked }:
   );
 });
 
+/**
+ * A `<details>` whose body exists only while it is open (performance stress 2026-11-30 P1): a closed one kept its whole
+ * table in the DOM — 300,004 rows for a 100,000-iteration loop — although only the summary line showed.
+ */
+export function LazyDetails({ summary, children }: { summary: ReactNode; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      {summary}
+      {open && children}
+    </details>
+  );
+}
+
 /** STATISTICS IO / TIME (SQL Server) and Diagnostics, collapsed to one summary line each. */
 function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; data: ExecutionData | undefined }) {
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
   const traits = engineTraits(engine);
   const io = view.statistics.filter((s) => s.kind === "io");
   const times = view.statistics.filter((s) => s.kind !== "io");
-  const reads = io.reduce((n, s) => n + (s.logicalReads ?? 0), 0);
-  const cpu = times.reduce((n, s) => n + (s.cpuMs ?? 0), 0);
+  // Performance stress 2026-11-30 P1: the engine sends at most 1,000 rows and exact totals over all of them.
+  const totals = view.statisticsTotals;
+  const ioRows = totals?.ioRows ?? io.length;
+  const timeRows = totals?.timeRows ?? times.length;
+  const reads = totals?.logicalReads ?? io.reduce((n, s) => n + (s.logicalReads ?? 0), 0);
+  const cpu = totals?.cpuMs ?? times.reduce((n, s) => n + (s.cpuMs ?? 0), 0);
   const sets = data?.resultSets ?? [];
   const batches = sets.reduce((n, s) => n + s.batches.length, 0);
   const summary = "px-3 py-0.5 font-sans text-[11.5px] text-muted cursor-pointer select-none hover:text-fg";
+  // A section whose rows the engine did not all keep says how many it shows; each section counts its own.
+  const more = (total: number, shown: number) => total > shown && (
+    <div className="ml-3 mb-1 font-sans text-[11px] text-muted" data-q-stats-omitted>
+      {(total - shown).toLocaleString()} more {total - shown === 1 ? "row was" : "rows were"} not kept (a run keeps its first {view.statistics.length.toLocaleString()} statistics rows); the totals above count every row.
+    </div>
+  );
   return (
     <div className="pt-2 space-y-0.5">
-      {io.length > 0 && (
-        <details>
-          <summary className={summary}><b className="text-fg font-semibold">STATISTICS IO</b> · {io.length} {io.length === 1 ? "table" : "tables"} · {reads.toLocaleString()} logical reads</summary>
+      {ioRows > 0 && (
+        <LazyDetails summary={<summary className={summary}><b className="text-fg font-semibold">STATISTICS IO</b> · {ioRows.toLocaleString()} {ioRows === 1 ? "table" : "tables"} · {reads.toLocaleString()} logical reads</summary>}>
           <table className="q-profile-reveal ml-3 my-1 text-[11px] border border-line">
             <thead className="bg-panel text-muted">
               <tr>
@@ -278,11 +306,11 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
               ))}
             </tbody>
           </table>
-        </details>
+          {more(ioRows, io.length)}
+        </LazyDetails>
       )}
-      {times.length > 0 && (
-        <details>
-          <summary className={summary}><b className="text-fg font-semibold">STATISTICS TIME</b> · {times.length} {times.length === 1 ? "phase" : "phases"} · CPU {cpu.toLocaleString()} ms</summary>
+      {timeRows > 0 && (
+        <LazyDetails summary={<summary className={summary}><b className="text-fg font-semibold">STATISTICS TIME</b> · {timeRows.toLocaleString()} {timeRows === 1 ? "phase" : "phases"} · CPU {cpu.toLocaleString()} ms</summary>}>
           <table className="q-profile-reveal ml-3 my-1 text-[11px] border border-line">
             <thead className="bg-panel text-muted">
               <tr>
@@ -302,7 +330,8 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
               ))}
             </tbody>
           </table>
-        </details>
+          {more(timeRows, times.length)}
+        </LazyDetails>
       )}
       {!traits.statisticsIo && !view.notRun && (
         <div className="px-3 py-0.5 font-sans text-[11.5px] text-muted" data-q-capability="statistics">

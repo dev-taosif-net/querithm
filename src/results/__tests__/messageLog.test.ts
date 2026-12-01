@@ -143,6 +143,8 @@ describe("MessageLogIndex", () => {
   it("places sets that began together in result-set order, and none past the end of the log", () => {
     const messages = [msg("info", "x")];
     const index = new MessageLogIndex();
+    // P3: a released run has no rows but keeps where its sets began.
+    expect(setMarks({ setAfter: { 1: 5, 0: 2 } }, undefined)).toEqual([[2, 0], [5, 1]]);
     const marks = setMarks({ setAfter: { 0: 1, 1: 1, 2: 0, 3: 9 } }, { resultSets: [0, 1, 2, 3].map((i) => new ArrowResultSet(i)) });
     expect(index.sync(messages, marks, false).entries.map((e) => e.key)).toEqual(["s2", "m0", "s0", "s1"]);
     same(index, messages, marks, false);

@@ -254,6 +254,13 @@ public interface IDbProvider
 
     /// <summary>Statement that cancels server work for this connection out of band.</summary>
     void Cancel(DbCommand command);
+
+    /// <summary>
+    /// Performance stress 2026-11-30 P2: <paramref name="error"/> is the error a statement ends with when
+    /// <see cref="Cancel"/> stopped it (SQL Server's "Operation cancelled by user", PostgreSQL 57014, MySQL 1317), and
+    /// nothing else — a dropped connection or the statement's own error is not. The row limit's stop swallows only this.
+    /// </summary>
+    bool IsCancelError(Exception error) => false;
 }
 
 /// <summary>
@@ -290,6 +297,13 @@ public sealed record EngineTraits
     /// The engine is listed with the reason (the picker shows it disabled), and every profile of it is refused with it.
     /// </summary>
     public string? Unavailable { get; init; }
+    /// <summary>
+    /// Performance stress 2026-11-30 P2: the driver reads every row the server still sends before it leaves a result set
+    /// it was not read to its end (SqlClient over TDS, Npgsql, MySqlConnector), so a result the row limit cut short
+    /// costs the rest of its rows unless the statement is stopped (<see cref="IDialectService.IsPlainQuery"/>). False:
+    /// closing the reader stops the server's work at once (Oracle's cursor, SQLite's and DuckDB's steps).
+    /// </summary>
+    public bool ReadsRemainingRows { get; init; }
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>

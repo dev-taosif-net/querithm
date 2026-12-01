@@ -14,6 +14,8 @@ public sealed record FakeResult(DataTable[]? Tables = null, object? Scalar = nul
     public static readonly FakeResult None = new();
     /// <summary>Thrown by the reader when the batch moves past its last table (a server error after the sets streamed).</summary>
     public Exception? FailAfterTables { get; init; }
+    /// <summary>Wraps the reader the command returns (a driver that blocks or fails in a way the tables cannot say).</summary>
+    public Func<FakeDbCommand, DbDataReader, DbDataReader>? WrapReader { get; init; }
     public static FakeResult Value(object? v) => new(Scalar: v);
 
     public static FakeResult Rows(params (string Name, Type Type)[] columns) => new([Table(columns)]);
@@ -161,7 +163,8 @@ public sealed class FakeDbCommand(FakeDbConnection connection) : DbCommand
     {
         var r = await connection.RunAsync(this, ct).ConfigureAwait(false);
         var reader = new DataTableReader(r.Tables is { Length: > 0 } ts ? ts : [new DataTable()]);
-        return r.FailAfterTables is { } fail ? new FailingReader(reader, fail) : reader;
+        DbDataReader result = r.FailAfterTables is { } fail ? new FailingReader(reader, fail) : reader;
+        return r.WrapReader is { } wrap ? wrap(this, result) : result;
     }
 }
 
@@ -398,7 +401,17 @@ public sealed class FakeDbProvider : IDbProvider
         await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
     }
 
-    public void Cancel(DbCommand command) => command.Cancel();
+    /// <summary>P2 tests: the error a statement the fake's cancel stopped ends with (as SqlClient's "Operation cancelled by user").</summary>
+    public bool IsCancelError(Exception error) => error.Message.Contains("cancelled by user", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>P2 tests: thrown by <see cref="Cancel"/> instead of cancelling (a cancel that could not be sent).</summary>
+    public Exception? CancelFails { get; set; }
+
+    public void Cancel(DbCommand command)
+    {
+        if (CancelFails is { } fail) throw fail;
+        command.Cancel();
+    }
 
     sealed class Nop : IDisposable
     {
@@ -508,6 +521,45 @@ public sealed class FailingReader(DataTableReader inner, Exception fail) : DbDat
     public override decimal GetDecimal(int ordinal) => inner.GetDecimal(ordinal);
     public override double GetDouble(int ordinal) => inner.GetDouble(ordinal);
     public override IEnumerator GetEnumerator() => ((IEnumerable)inner).GetEnumerator();
+    public override Type GetFieldType(int ordinal) => inner.GetFieldType(ordinal);
+    public override float GetFloat(int ordinal) => inner.GetFloat(ordinal);
+    public override Guid GetGuid(int ordinal) => inner.GetGuid(ordinal);
+    public override short GetInt16(int ordinal) => inner.GetInt16(ordinal);
+    public override int GetInt32(int ordinal) => inner.GetInt32(ordinal);
+    public override long GetInt64(int ordinal) => inner.GetInt64(ordinal);
+    public override string GetName(int ordinal) => inner.GetName(ordinal);
+    public override int GetOrdinal(string name) => inner.GetOrdinal(name);
+    public override string GetString(int ordinal) => inner.GetString(ordinal);
+    public override object GetValue(int ordinal) => inner.GetValue(ordinal);
+    public override int GetValues(object[] values) => inner.GetValues(values);
+    public override bool IsDBNull(int ordinal) => inner.IsDBNull(ordinal);
+    public override DataTable? GetSchemaTable() => inner.GetSchemaTable();
+}
+
+/// <summary>A reader whose move to the next result set is the test's (a driver that blocks, or fails after a cancel).</summary>
+public sealed class HookedReader(DbDataReader inner, Func<CancellationToken, Task<bool>> nextResult) : DbDataReader
+{
+    public override bool NextResult() => nextResult(CancellationToken.None).GetAwaiter().GetResult();
+    public override Task<bool> NextResultAsync(CancellationToken ct) => nextResult(ct);
+    public override bool Read() => inner.Read();
+    public override Task<bool> ReadAsync(CancellationToken ct) => Task.FromResult(inner.Read());
+    public override object this[int ordinal] => inner[ordinal];
+    public override object this[string name] => inner[name];
+    public override int Depth => inner.Depth;
+    public override int FieldCount => inner.FieldCount;
+    public override bool HasRows => inner.HasRows;
+    public override bool IsClosed => inner.IsClosed;
+    public override int RecordsAffected => inner.RecordsAffected;
+    public override bool GetBoolean(int ordinal) => inner.GetBoolean(ordinal);
+    public override byte GetByte(int ordinal) => inner.GetByte(ordinal);
+    public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => inner.GetBytes(ordinal, dataOffset, buffer, bufferOffset, length);
+    public override char GetChar(int ordinal) => inner.GetChar(ordinal);
+    public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => inner.GetChars(ordinal, dataOffset, buffer, bufferOffset, length);
+    public override string GetDataTypeName(int ordinal) => inner.GetDataTypeName(ordinal);
+    public override DateTime GetDateTime(int ordinal) => inner.GetDateTime(ordinal);
+    public override decimal GetDecimal(int ordinal) => inner.GetDecimal(ordinal);
+    public override double GetDouble(int ordinal) => inner.GetDouble(ordinal);
+    public override IEnumerator GetEnumerator() => inner.GetEnumerator();
     public override Type GetFieldType(int ordinal) => inner.GetFieldType(ordinal);
     public override float GetFloat(int ordinal) => inner.GetFloat(ordinal);
     public override Guid GetGuid(int ordinal) => inner.GetGuid(ordinal);

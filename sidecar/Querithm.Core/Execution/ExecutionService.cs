@@ -463,7 +463,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var session = exec.Session!;
         var ct = exec.Cts.Token;
         var sw = Stopwatch.StartNew();
-        var messages = new ConcurrentQueue<StatementStats>();
+        var statistics = new StatisticsCollector();
         long? affected = null;
         var truncatedAny = false;
         var hadError = false;
@@ -477,6 +477,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var lockTaken = false;
         string? startDatabase = null;
         var txWasOpen = false;
+        var stopSafe = false;
         // M10: the run is Cancelled only when the cancel stopped work still to do — requested while a statement was still
         // running (even one the driver then returns normally) or before a later one. Once the last statement completed (or
         // the run stopped at an error), a cancel that lands in the remaining steps changes nothing the server did.
@@ -504,6 +505,9 @@ public sealed class ExecutionService : IAsyncDisposable
             startDatabase = session.Database;
             exec.Hold(conn);
             txWasOpen = session.TxState == TxState.Open;
+            // P2: only a session known to hold no transaction (Unknown may be one: a cancelled commit, a failed state read)
+            // and no pinned connection.
+            stopSafe = session.TxState == TxState.None && session.Pinned == null;
             session.Spid = await session.Provider.GetSpidAsync(conn.Db, ct).ConfigureAwait(false);
 
             using var sub = session.Provider.SubscribeMessages(conn.Db, m =>
@@ -516,7 +520,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     hadError = true;
                     firstError ??= new ErrorInfo { Message = m.Message, Number = m.Number, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn, Procedure = m.Procedure, BatchIndex = batchIndex };
                 }
-                if (StatisticsParser.Parse(m.Message, batchIndex) is { } stat) messages.Enqueue(stat);
+                if (StatisticsParser.Parse(m.Message, batchIndex) is { } stat) statistics.Add(stat);
                 Message(exec, new ServerMessage
                 {
                     ExecutionId = exec.IdText, Severity = m.Severity, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
@@ -548,12 +552,18 @@ public sealed class ExecutionService : IAsyncDisposable
                     var batch = batches[batchIndex];
                     var text = exec.Sql.Substring(batch.StartOffset, batch.Length);
                     var reps = Math.Max(1, batch.RepeatCount);
+                    // P2 (performance stress 2026-11-30): a run of one batch, run once, outside any transaction, without an
+                    // actual plan (it arrives as a result set after the rows) may stop a statement the row limit cut short.
+                    // One batch: no earlier batch changed the session (SET IMPLICIT_TRANSACTIONS, a BEGIN) and no later one
+                    // can meet a cancel that landed late. No transaction: a cancel aborts one on PostgreSQL and rolls one
+                    // back on SQL Server with XACT_ABORT ON.
+                    var mayStopAtLimit = batches.Length == 1 && reps == 1 && stopSafe && !classification.BeginsTransaction && !exec.Options.ActualPlan;
                     for (var rep = 0; rep < reps; rep++)
                     {
                         ct.ThrowIfCancellationRequested();
                         try
                         {
-                            var (rows, trunc) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, ct).ConfigureAwait(false);
+                            var (rows, trunc, stoppedAtLimit) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
@@ -562,6 +572,9 @@ public sealed class ExecutionService : IAsyncDisposable
                             if (batchIndex == batches.Length - 1 && rep == reps - 1) workDone = true;
                             foreach (var m in await session.Provider.AfterBatchMessagesAsync(conn.Db, text, ct).ConfigureAwait(false))
                             {
+                                // P2: the server's own record of the stop the row limit asked for (MariaDB lists 1317 "Query
+                                // execution was interrupted" in SHOW WARNINGS) is not an error of the run.
+                                if (stoppedAtLimit && m.Severity == Severity.Error && !m.FailsRun) continue;
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
                                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, batch, m.Line, m.Column) : null;
                                 if (m.Severity == Severity.Error && m.FailsRun) // the batch's own failure only (D4 S13: not a stale SHOW WARNINGS row)
@@ -711,8 +724,7 @@ public sealed class ExecutionService : IAsyncDisposable
             }
             await WriteFrameSafe(FrameKind.EndOfExecution, exec, 0, ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
 
-            var stats = messages.ToArray();
-            var timeStats = stats.Where(s => s.Kind == "time").ToArray();
+            var stats = statistics.Snapshot();
             exec.Finished = true;
             exec.LastTouchedMs = Time.NowMs();
             if (lockTaken) session.ActiveExecutionId = null; // a queued run that never ran must not clear the running one's id
@@ -720,10 +732,10 @@ public sealed class ExecutionService : IAsyncDisposable
             _notifier.Notify("query.done", new QueryDoneEvent
             {
                 ExecutionId = exec.IdText, SessionId = session.Id, State = exec.State, AffectedRows = affected, ElapsedMs = sw.Elapsed.TotalMilliseconds,
-                ServerElapsedMs = timeStats.Length > 0 ? timeStats.Sum(s => s.ElapsedMs ?? 0) : null,
-                ServerCpuMs = timeStats.Length > 0 ? timeStats.Sum(s => s.CpuMs ?? 0) : null,
+                ServerElapsedMs = stats.ServerElapsedMs, ServerCpuMs = stats.ServerCpuMs,
                 Error = cancelled ? null : firstError, Truncated = truncatedAny, ResultSetCount = exec.NextResultIndex,
-                Statistics = stats.Length > 0 ? stats : null, Database = session.Database, HadDdl = classification.HasDdl,
+                Statistics = stats.Kept, StatisticsOmitted = stats.Omitted, StatisticsTotals = stats.Totals,
+                Database = session.Database, HadDdl = classification.HasDdl,
             });
             _notifier.Notify("session.stateChanged", session.State());
             var endDatabase = session.Database; // before the lock goes: the next queued run may USE another database
@@ -756,8 +768,8 @@ public sealed class ExecutionService : IAsyncDisposable
         }
     }
 
-    async Task<(long Rows, bool Truncated)> RunBatchAsync(Execution exec, Session session, DbConnection db, string text, int batchIndex,
-        int maxRows, CancellationToken ct)
+    async Task<(long Rows, bool Truncated, bool Stopped)> RunBatchAsync(Execution exec, Session session, DbConnection db, string text, int batchIndex,
+        int maxRows, bool mayStopAtLimit, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand();
         cmd.CommandText = text;
@@ -825,13 +837,94 @@ public sealed class ExecutionService : IAsyncDisposable
                 try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap).ConfigureAwait(false); }
                 finally { exec.NextResultIndex = resultIndex + 1; }
                 truncatedAny |= truncated;
+                if (!truncated) continue;
+                var stop = session.Provider.Traits.ReadsRemainingRows && mayStopAtLimit
+                    ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct).ConfigureAwait(false)
+                    : LimitStop.NotTried;
+                RowLimitMessage(exec, session, resultIndex, batchIndex, maxRows, stop);
+                if (stop != LimitStop.NotTried) return (-1, true, stop == LimitStop.Stopped);
             } while (await reader.NextResultAsync(ct).ConfigureAwait(false));
-            return (reader.RecordsAffected, truncatedAny);
+            return (reader.RecordsAffected, truncatedAny, false);
         }
         finally
         {
             exec.CurrentCommand = null;
         }
+    }
+
+    /// <summary>What the row limit did to a statement it cut short (P2).</summary>
+    enum LimitStop
+    {
+        /// <summary>The statement may not be stopped (or the cancel could not be sent): the driver reads on.</summary>
+        NotTried,
+        /// <summary>Cancelled on the server: it ended with the engine's cancel error.</summary>
+        Stopped,
+        /// <summary>The cancel came too late (the server had sent everything) or had no effect: the rest was read.</summary>
+        ReadToEnd,
+    }
+
+    /// <summary>
+    /// Performance stress 2026-11-30 P2: the row limit cut a result set of a statement that only reads
+    /// (<see cref="Contract.Providers.IDialectService.IsPlainQuery"/>), so the statement is cancelled on the server instead
+    /// of the driver reading every remaining row (a 1M-row table capped at 50,000: SQL Server 3.0 → 0.4 s). The driver
+    /// then ends the statement: with the engine's cancel error (<see cref="Contract.Providers.IDbProvider.IsCancelError"/>,
+    /// the stop itself, not the run's error), or plainly when the server had already sent everything. Any other error — a
+    /// dropped connection, the statement's own error — is the run's, as it was before. The user's Cancel still ends the
+    /// wait (<paramref name="ct"/>, and the command stays the one the escalation stops).
+    /// </summary>
+    async Task<LimitStop> StopAtLimitAsync(Execution exec, Session session, DbCommand cmd, DbDataReader reader, string text, SchemaSnapshot? snapshot, CancellationToken ct)
+    {
+        try
+        {
+            // A database never read is an empty snapshot, and a failed first read too: they prove nothing. A snapshot read
+            // at least once proves its objects also while a refresh runs (Refreshing) or after one failed (Error): it keeps
+            // the last complete read, as a Stale one does (measured 2026-12-01: a background refresh after the first runs
+            // kept MariaDB snapshots Refreshing for several runs, and each of them read on).
+            var schema = snapshot is { RefreshedAt: not null, Status: not SnapshotStatus.Empty } ? snapshot : null;
+            if (!session.Provider.Language.IsPlainQuery(text, schema)) return LimitStop.NotTried;
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug("Execution {Id}: could not tell whether the statement only reads, so its remaining rows are read: {Message}", exec.IdText, Logging.LogScrubber.Scrub(ex.Message));
+            return LimitStop.NotTried;
+        }
+        try { session.Provider.Cancel(cmd); }
+        catch (Exception ex)
+        {
+            _log.LogInformation("Execution {Id}: stopping the statement at the row limit failed, so its remaining rows are read: {Message}", exec.IdText, Logging.LogScrubber.Scrub(ex.Message));
+            return LimitStop.NotTried;
+        }
+        try
+        {
+            while (await reader.NextResultAsync(ct).ConfigureAwait(false)) { /* one statement: nothing follows but the stop */ }
+            await reader.DisposeAsync().ConfigureAwait(false);
+            return LimitStop.ReadToEnd;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && session.Provider.IsCancelError(ex) && cmd.Connection?.State == ConnectionState.Open)
+        {
+            _log.LogDebug("Execution {Id}: the statement stopped at the row limit: {Message}", exec.IdText, Logging.LogScrubber.Scrub(ex.Message));
+            try { await reader.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception again) when (session.Provider.IsCancelError(again)) { /* the same stop, reported again */ }
+            return LimitStop.Stopped;
+        }
+    }
+
+    /// <summary>What happened to the rows past the limit, as it is: stopped, read and dropped, or never fetched.</summary>
+    void RowLimitMessage(Execution exec, Session session, int resultIndex, int batchIndex, int maxRows, LimitStop stop)
+    {
+        var rest = stop switch
+        {
+            LimitStop.Stopped => "the statement was stopped on the server, so the remaining rows were not fetched.",
+            LimitStop.ReadToEnd => "stopping the statement had no effect (it had already sent everything, or the server did not take the cancel), so the remaining rows were read and dropped.",
+            _ when session.Provider.Traits.ReadsRemainingRows => "the remaining rows the server sends are read and dropped until it ends — Cancel stops that and keeps the rows shown.",
+            _ => "the remaining rows were not fetched.",
+        };
+        // A server line in the run's count (M13): a loop of capped SELECTs is capped like any flood of messages.
+        Message(exec, new ServerMessage
+        {
+            ExecutionId = exec.IdText, Severity = Severity.Info, BatchIndex = batchIndex, Ts = Time.NowMs(),
+            Message = $"Result set {resultIndex + 1}: row limit of {maxRows:N0} reached; {rest}",
+        });
     }
 
     SchemaSnapshot? SafeSnapshot(Session session, string? database)
@@ -977,17 +1070,9 @@ public sealed class ExecutionService : IAsyncDisposable
                 using var batch = enc.Flush();
                 await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
             }
+            // Row limit hit (§7): reading stops here; RunBatchAsync stops the statement or lets the driver read on, and says
+            // which (RowLimitMessage).
             await WriteFrame(FrameKind.EndOfResultSet, exec, ri, new[] { truncated ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
-            if (truncated)
-            {
-                // Row limit hit (§7): stop reading. Draining the rest is left to the driver on NextResult;
-                // if that takes long the user can cancel, which keeps the rows already shown.
-                Message(exec, new ServerMessage
-                {
-                    ExecutionId = exec.IdText, Severity = Severity.Info, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                    Message = $"Result set {resultIndex + 1}: row limit of {maxRows:N0} reached; remaining rows were not fetched.",
-                });
-            }
             return truncated;
         }
         catch
@@ -1362,6 +1447,9 @@ public sealed class ExecutionService : IAsyncDisposable
         exec.State = state;
         exec.Finished = true;
     }
+
+    /// <summary>A run that has not ended (queued, running, streaming): the idle memory trim waits for it (P4).</summary>
+    public bool AnyActive => _executions.Values.Any(e => !e.Finished);
 
     /// <summary>Milestone-1 synthetic result: hard-coded rows straight to the data plane (bench metrics 11–13).</summary>
     public QueryExecuteResult Synthetic(SyntheticParams p)

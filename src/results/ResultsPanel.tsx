@@ -7,6 +7,7 @@ import type { TabState } from "../store/tabs";
 import { useTabs } from "../store/tabs";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
+import { budgetText } from "./budget";
 import type { CopyFormat, ResultGridHandle, SelectionStats } from "./ResultGrid";
 import { formatStatNumber } from "./selectionStats";
 import { exportAllFormats, exportAllResultSets, exportFormats, exportResultSet } from "./export";
@@ -44,6 +45,9 @@ const ResultGrid = lazy(() => import("./ResultGrid").then((m) => ({ default: m.R
 
 const EMPTY = { subscribe: () => () => {}, getVersion: () => 0 };
 
+/** Where the grid was when the result budget released a background tab's rows (P3). */
+export const RESULT_CLEARED_TEXT = `These rows were cleared to save memory while the tab was in the background (open results passed ${budgetText()}). Run the query again (F5) to see them; the run's messages are still under Messages.`;
+
 export function useExecutionData(executionId?: string) {
   const data = executionId ? executionData.get(executionId) : undefined;
   const src = data ?? EMPTY;
@@ -72,6 +76,19 @@ export function chipOf(item: LedgerItem): ChipModel {
     key: item.key, n: "!", icon: "errorCircle", text: `Error${line ? ` · line ${line}` : ""}`, error: true,
     aria: `Error ${item.errorIndex + 1}${line ? `, line ${line}` : ""}: ${item.message.message.split("\n")[0].slice(0, 120)}`, title: item.message.message,
   };
+}
+
+/**
+ * A chart's spec setter for one set, built here and not in the panel's render: every closure a render makes shares that
+ * render's scope (V8 keeps one per call), so a setter memoized there kept alive the result set the render showed for as
+ * long as its deps held. A later run in the tab with the same set index kept the earlier run's rows, released or not
+ * (#13budget probe, 2026-12-01: a 1M-row result, 308 MB, after the budget had released it); the cache of other panes'
+ * setters kept the first render's for the panel's life.
+ */
+const specSetterFor = (tabId: string, index: number) => (spec: ChartSpec) => setChartSpec(tabId, index, spec);
+const NO_SPEC_SETTER = () => {};
+function useSpecSetter(tabId: string, index: number | undefined): (spec: ChartSpec) => void {
+  return useMemo(() => (index === undefined ? NO_SPEC_SETTER : specSetterFor(tabId, index)), [tabId, index]);
 }
 
 export function ResultsPanel({ tab }: { tab: TabState }) {
@@ -128,7 +145,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const comparing = !!compareRs && !!rs && !staging && !chartOn;
   // Stable, so the memoized chart view does not re-render for every arriving batch.
   const onViewCell = useCallback((row: number, col: number) => key && rs && setViewer({ key, row, col, order: rs.viewVersion }), [key, rs]);
-  const onSpecChange = useCallback((spec: ChartSpec) => shownIndex !== undefined && setChartSpec(tab.id, shownIndex, spec), [tab.id, shownIndex]);
+  const onSpecChange = useSpecSetter(tab.id, shownIndex);
 
   // Go to column (Ctrl+G, the tools button, the footer readout): one box for the selected set's grid in every layout.
   // The footer readout follows the grid's scroll through `visibleCols`, never through this component's state.
@@ -194,7 +211,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const specSetter = (i: number) => {
     const k = `${tab.id}:${i}`;
     let f = specSetters.current.get(k);
-    if (!f) specSetters.current.set(k, (f = (spec: ChartSpec) => setChartSpec(tab.id, i, spec)));
+    if (!f) specSetters.current.set(k, (f = specSetterFor(tab.id, i)));
     return f;
   };
 
@@ -218,6 +235,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   };
 
   if (!view) return <Empty text="Run a query (F5 or Ctrl+Enter) to see results here." />;
+  if (view.released && !data) return <Empty text={RESULT_CLEARED_TEXT} />;
 
   const selectPane = (pane: PaneModel) => pane.current && useTabs.getState().update(tab.id, { resultIndex: pane.rs.index, ledgerError: undefined });
   const pinToggle = (id: string, i: number) => {

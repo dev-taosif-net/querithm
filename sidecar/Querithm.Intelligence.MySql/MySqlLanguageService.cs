@@ -167,6 +167,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     public Classification Classify(string text) => ClassifyAll(text, _mode, 0, false);
 
+    public bool IsPlainQuery(string batchText, SchemaSnapshot? schema) => MySqlPlainQuery.Is(batchText, schema);
+
     /// <summary>How deep PREPARE / EXECUTE IMMEDIATE literals are read inside each other.</summary>
     internal const int MaxDynamicDepth = 32;
 

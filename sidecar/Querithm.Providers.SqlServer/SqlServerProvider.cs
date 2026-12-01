@@ -65,6 +65,7 @@ public sealed partial class SqlServerProvider : IDbProvider
         Name = "SQL Server", DefaultDatabase = null, DefaultSchema = "dbo", DefaultPort = 1433, DefaultAuth = AuthKind.Sql,
         AuthKinds = [AuthKind.Sql, AuthKind.Windows, AuthKind.Kerberos, AuthKind.EntraInteractive, AuthKind.EntraDeviceCode, AuthKind.EntraToken],
         Locations = [LocationKind.Server], NameMatch = StringComparer.OrdinalIgnoreCase,
+        ReadsRemainingRows = true, // TDS: leaving a result set reads its remaining rows (P2)
     };
 
     public string? ValidateProfile(Profile p)
@@ -653,4 +654,10 @@ public sealed partial class SqlServerProvider : IDbProvider
     }
 
     public void Cancel(DbCommand command) => command.Cancel(); // TDS Attention, out of band (§7 step 4)
+
+    /// <summary>
+    /// P2: SqlClient ends a statement its Attention stopped with a SqlException "A severe error occurred on the current
+    /// command … Operation cancelled by user." carrying error 0 of class 11 (measured on SqlClient, 2026-11-30).
+    /// </summary>
+    public bool IsCancelError(Exception error) => error is SqlException e && e.Errors.Cast<SqlError>().Any(x => x.Number == 0 && x.Class == 11);
 }

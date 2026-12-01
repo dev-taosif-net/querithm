@@ -80,7 +80,8 @@ function PanelHeader({ tab, width }: { tab: TabState; width: PanelWidth }) {
   const dock = useSettings((s) => s.panelDock);
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const errors = runErrors(view).length;
-  const sets = data?.resultSets.length ?? 0;
+  // A run whose rows the result budget released (P3) still had its result sets.
+  const sets = data?.resultSets.length ?? (view?.released ? view.resultSetCount : 0);
 
   const badge = (id: BottomTab): { text: string; tone?: "err" | "ok"; spoken: string } | undefined => {
     if (id === "results" && view) return { text: String(sets), spoken: `${sets} result set${sets === 1 ? "" : "s"}` };
@@ -206,7 +207,7 @@ function RunPicker({ tab, compact }: { tab: TabState; compact: boolean }) {
             const n = tab.executions.indexOf(id) + 1;
             const sets = executionData.get(id)?.resultSets.length ?? v?.resultSetCount ?? 0;
             const e = runErrors(v).length;
-            const parts = [`${sets} set${sets === 1 ? "" : "s"}`, e ? `${e} error${e === 1 ? "" : "s"}` : v?.state === "cancelled" ? "cancelled" : null, v?.elapsedMs != null ? fmtMs(v.elapsedMs) : null].filter(Boolean);
+            const parts = [`${sets} set${sets === 1 ? "" : "s"}`, v?.released && !executionData.has(id) ? "rows cleared" : null, e ? `${e} error${e === 1 ? "" : "s"}` : v?.state === "cancelled" ? "cancelled" : null, v?.elapsedMs != null ? fmtMs(v.elapsedMs) : null].filter(Boolean);
             return { label: `Run ${n}`, detail: parts.join(" · "), hint: v ? clock(v.startedAt) : undefined, checked: id === tab.activeExecutionId, run: () => showRun(tab.id, id) };
           })}
           onClose={() => setOpen(false)}

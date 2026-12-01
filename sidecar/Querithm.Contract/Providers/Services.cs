@@ -38,6 +38,26 @@ public interface IDialectService
     /// for it (parse, tokens, statement splits, USE / SET scans) is dropped now instead of waiting for its bound.
     /// </summary>
     void Forget(string docId);
+
+    /// <summary>
+    /// Performance stress 2026-11-30 P2: whether <paramref name="batchText"/> is exactly one statement that only reads, so
+    /// a result set the row limit cut short may be cancelled on the server instead of read to its end. Without that the
+    /// driver reads and drops every remaining row before the run can end (SqlClient, Npgsql and MySqlConnector all do: a
+    /// 1M-row table capped at 50,000 rows took 3.0 s / 5.4 s / 0.7 s instead of 0.4 s / 1.3 s / 0.05 s).
+    /// "Only reads" must hold for the whole statement: no <c>INTO</c>, no locking clause, nothing that runs other code
+    /// that could write (a user function on engines whose functions may, a view over one, a remote query). Engine tokens
+    /// or AST only, never regex (§15 rule 6). False — keep reading, the old and always-correct behavior — unless the
+    /// engine says so; engines whose driver stops at once when a reader is closed (Oracle, SQLite, DuckDB) need not answer.
+    /// SQL Server (its functions cannot write) and MySQL / MariaDB answer; PostgreSQL never does, by decision (2026-12-01):
+    /// hidden code no text shows (row-level security, inheritance and foreign partitions, domains, temporary views).
+    /// </summary>
+    /// <param name="batchText">One batch of the run.</param>
+    /// <param name="schema">
+    /// The cached schema of the run's database when it was read from the server at least once, else null — an
+    /// unread database is an empty snapshot, which proves nothing. An engine whose views or functions can write accepts
+    /// only relations it finds as tables there, and treats a null schema as not plain.
+    /// </param>
+    bool IsPlainQuery(string batchText, SchemaSnapshot? schema) => false;
 }
 
 /// <summary>

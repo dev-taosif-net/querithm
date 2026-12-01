@@ -1,5 +1,6 @@
 // The result memory budget across tabs (H1, H2): query tabs keep their last 3 runs and notebooks a run per cell, so many
-// tabs can hold many Arrow results at once. Past the budget, the oldest runs nobody is looking at are released.
+// tabs can hold many Arrow results at once. Past the budget, the oldest runs nobody is looking at are released: older
+// runs first, then (P3, performance stress 2026-11-30) the run a hidden tab shows, when that reaches the budget.
 
 /** Arrow bytes all open results may keep before older runs in other tabs are released. */
 export const RESULT_BUDGET_BYTES = 512 * 1024 * 1024;
@@ -11,7 +12,7 @@ export interface HeldRun {
   startedAt: number;
   /** Arrow bytes its result sets keep alive. */
   bytes: number;
-  /** False for runs that must stay: the active tab's, a running one, a tab's latest or shown run, pinned or compared. */
+  /** False for runs that must stay: the active or a visible tab's, a running one, pinned or compared, with unsaved edits. */
   releasable: boolean;
 }
 

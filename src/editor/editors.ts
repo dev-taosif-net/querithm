@@ -5,7 +5,7 @@ import { semanticWanted, setPaletteChangeHook } from "./themeState";
 import { setSemanticEnabled } from "./semanticTokens";
 import { clearSemanticTokens } from "./monacoInternals";
 import { useSettings } from "../store/settings";
-import { createOverflowHost } from "./overflowHost";
+import { createOverflowHost, pruneOverflowHost } from "./overflowHost";
 import { installTextDrop } from "./textDrop";
 import { languageOf } from "../engines";
 import type { Engine } from "../ipc/contract";
@@ -294,6 +294,8 @@ function createEntry(): EditorEntry {
   const overflow = createOverflowHost(document);
   setSemanticEnabled(semanticWanted());
   const editor = monaco.editor.create(host, { ...editorOptions(), overflowWidgetsDomNode: overflow });
+  // After the new view is in place: what the views before it left in the overflow host goes (pruneOverflowHost).
+  editor.onDidChangeModel(() => pruneOverflowHost(overflow));
   installTextDrop(editor, host);
   editorCreated.forEach((l) => l(editor));
   return { editor, host, overflow };

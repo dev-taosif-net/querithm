@@ -37,6 +37,8 @@ public sealed class Services : IAsyncDisposable
     public required Core.Monitoring.BlockingBannerService Banner { get; init; }
     /// <summary>Startup notices, webview error reports and the log tail (M17, M21, M22).</summary>
     public required SidecarDiagnostics Diagnostics { get; init; }
+    /// <summary>P4: memory back to the OS once the engine is quiet after work.</summary>
+    public required IdleMemoryTrim MemoryTrim { get; init; }
 
     public static Services Create(LocalStore store, IFrameSink frames, INotifier notifier, ILoggerFactory logs, ProviderRegistry providers, string? dataDir = null)
     {
@@ -100,11 +102,13 @@ public sealed class Services : IAsyncDisposable
             Monitors = monitors,
             Banner = banner,
             Diagnostics = diagnostics,
+            MemoryTrim = new IdleMemoryTrim(logs.CreateLogger("memory"), () => executions.AnyActive),
         };
     }
 
     public async ValueTask DisposeAsync()
     {
+        await MemoryTrim.DisposeAsync().ConfigureAwait(false);
         // Monitors first: their connections close before the pools and tunnels they were opened through (L9).
         await Monitors.DisposeAsync().ConfigureAwait(false);
         await Banner.DisposeAsync().ConfigureAwait(false);

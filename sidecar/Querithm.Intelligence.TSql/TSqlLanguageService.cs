@@ -14,13 +14,23 @@ public sealed class TSqlLanguageService : IDialectService
 
     public Redaction RedactSecrets(string text) => TSqlRedaction.Redact(text);
 
+    /// <summary>
+    /// SQL Server views and functions cannot write, so <paramref name="schema"/> is not needed. Parsed uncached: the check
+    /// runs once, at a row limit, and must not push an open document's tree out of the parses by text (two slots).
+    /// </summary>
+    public bool IsPlainQuery(string batchText, SchemaSnapshot? schema) =>
+        batchText.Length <= PlainQuery.MaxText && DeepStack.Run(() => PlainQuery.Is(TSqlParsing.ParseUncached(batchText)));
+
     public void Forget(string docId)
     {
         TSqlParsing.Forget(docId);
         Completion.DocModel.Forget(docId);
         ChunkedDiagnostics.Forget(docId);
         // The statement parses completion cached are shared by every document: they go with the last one.
-        Completion.StatementParser.Release(lastDocument: Completion.DocModel.CachedDocuments == 0);
+        var last = Completion.DocModel.CachedDocuments == 0;
+        Completion.StatementParser.Release(lastDocument: last);
+        // P4: and so do the parses by text alone, once no document holds a parse either.
+        if (last) TSqlParsing.ReleaseUnheld();
     }
 
     /// <summary>

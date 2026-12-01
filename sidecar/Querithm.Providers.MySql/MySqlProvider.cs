@@ -45,6 +45,7 @@ public sealed class MySqlProvider : IDbProvider
         AuthKinds = [AuthKind.Password], Locations = [LocationKind.Server],
         // lower_case_table_names is a server setting fixed at initialization: until it is read, names match exactly.
         NameMatch = StringComparer.Ordinal,
+        ReadsRemainingRows = true, // MySqlConnector reads the rest of the result packets (P2)
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -526,6 +527,9 @@ public sealed class MySqlProvider : IDbProvider
 
     /// <summary>MySqlConnector cancels with KILL QUERY on a side connection, then closes the connection after its CancellationTimeout.</summary>
     public void Cancel(DbCommand command) => command.Cancel();
+
+    /// <summary>P2: a statement KILL QUERY stopped ends with 1317 (ER_QUERY_INTERRUPTED).</summary>
+    public bool IsCancelError(Exception error) => error is MySqlException { ErrorCode: MySqlErrorCode.QueryInterrupted };
 
     sealed class Unsubscribe(Action undo) : IDisposable
     {

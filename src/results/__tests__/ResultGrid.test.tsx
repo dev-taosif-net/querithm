@@ -991,6 +991,22 @@ it("copies literal NULL as text and rejects oversized formatted copies before re
   expect(() => ref.current!.copySelection("markdown")).toThrow("50,000 cells");
 });
 
+// Stress 2026-12-01: a hidden tab unmounts its grid but keeps its panel, and the handle left in the panel's ref held the
+// whole result set through its closures: the result budget released five 1M-row results and freed none (2.26 GB).
+it("lets go of the panel's handle when it unmounts, but never clears the handle of a grid shown in its place", () => {
+  const ref = { current: null as ResultGridHandle | null };
+  const first = build();
+  const { rerender, unmount } = render(<ResultGrid key="a" rs={first} executionId="e1" handleRef={ref} />);
+  const firstHandle = ref.current;
+  expect(firstHandle).not.toBeNull();
+  // Another set or run: a new key mounts a new grid while the old one unmounts in the same commit.
+  rerender(<ResultGrid key="b" rs={build()} executionId="e2" handleRef={ref} />);
+  expect(ref.current).not.toBeNull();
+  expect(ref.current).not.toBe(firstHandle);
+  unmount();
+  expect(ref.current).toBeNull();
+});
+
 it.each(["mssql", "pg"] as const)("copies Unicode SQL literals for %s", (engine) => {
   const rs = new ArrowResultSet(0);
   rs.append(makeBatch([{ name: "value", type: new Utf8(), values: ["বাংলা"] }]));

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTabs } from "../../store/tabs";
+import { useExecutions } from "../../store/executions";
 import { executionData } from "../model";
 import { cleanCharts, setChartSpec, showResultAs, shownResultIndex } from "../resultViews";
 import { ordersSet, registerExecution } from "./fixtures";
@@ -24,6 +25,12 @@ describe("grid or chart per result set (Ctrl+1 / Ctrl+2)", () => {
     showResultAs("t1", "chart");
     expect(useTabs.getState().tabs.t1.charts).toBeUndefined();
     showResultAs("missing", "chart");
+  });
+  it("on a run whose rows the result budget released, opens Results, which says so (P3)", () => {
+    useExecutions.setState({ views: { e1: { id: "e1", released: true } as never } });
+    showResultAs("t1", "chart");
+    expect(useTabs.getState().tabs.t1).toMatchObject({ bottomTab: "results", bottomOpen: true });
+    expect(useTabs.getState().tabs.t1.charts).toBeUndefined();
   });
   it("cleans charts read back from the workspace file", () => {
     expect(cleanCharts(null)).toBeUndefined();

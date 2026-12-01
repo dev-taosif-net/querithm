@@ -10,3 +10,21 @@ export function createOverflowHost(doc: Pick<Document, "createElement" | "body">
   doc.body.appendChild(el);
   return el;
 }
+
+/**
+ * Monaco (0.52.2) builds a new view on every setModel, and disposing the old view removes that view's overflowing
+ * content-widget node from this host but not its overflowing overlay-widget node: every tab switch left one empty div
+ * under <body> for good (stress 2026-12-01: 18 elements per 10 tabs opened and closed, cycle after cycle). The live
+ * view's node is the last one appended; empty ones before it belong to views that are gone. Returns how many went.
+ */
+export function pruneOverflowHost(el: Pick<HTMLElement, "children">): number {
+  const overlays = [...el.children].filter((c) => c.classList.contains("overflowingOverlayWidgets"));
+  overlays.pop();
+  let removed = 0;
+  for (const c of overlays)
+    if (!c.childElementCount) {
+      c.remove();
+      removed++;
+    }
+  return removed;
+}

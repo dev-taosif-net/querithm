@@ -20,6 +20,14 @@ import { ordersSet, registerExecution, view } from "./fixtures";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
 
 const tab = (over = {}) => ({ id: "tab1", activeExecutionId: "e1", executions: ["e1"], ...over }) as never;
+/** Opens (or closes) the `<details>` whose summary shows `title`, as a click on its summary does. */
+const openSection = (title: string, open = true) => {
+  const d = screen.getByText(title).closest("details")!;
+  act(() => {
+    d.open = open;
+    d.dispatchEvent(new Event("toggle"));
+  });
+};
 const msg = (over: Record<string, unknown> = {}) => ({ executionId: "e1", severity: "info", message: "hello", batchIndex: 0, ts: 1_700_000_000_000, ...over }) as never;
 
 beforeEach(() => {
@@ -131,11 +139,83 @@ describe("MessagesPanel", () => {
     });
     render(<MessagesPanel tab={tab()} />);
     expect(screen.getByText("STATISTICS IO")).toBeTruthy();
+    expect(screen.getByText("STATISTICS TIME")).toBeTruthy();
+    openSection("STATISTICS IO");
+    openSection("STATISTICS TIME");
     expect(screen.getByText("Orders")).toBeTruthy();
     expect(screen.getByText("1,200")).toBeTruthy();
-    expect(screen.getByText("STATISTICS TIME")).toBeTruthy();
     expect(screen.getByText("parse & compile")).toBeTruthy();
     expect(screen.getByText("execution")).toBeTruthy();
+  });
+
+  // Performance stress 2026-11-30 P1: a 100,000-iteration loop sent 300,004 rows; a closed section built a <tr> for each.
+  it("a closed statistics section builds no rows; opening it shows them, closing it drops them again", () => {
+    const statistics = Array.from({ length: 1_000 }, (_, i) => ({ batchIndex: 0, kind: i % 2 ? "time" : "compile", cpuMs: 1, elapsedMs: 2 }));
+    useExecutions.setState({ views: { e1: view("e1", { statistics: statistics as never }) } });
+    render(<MessagesPanel tab={tab()} />);
+    expect(document.querySelectorAll("tbody tr")).toHaveLength(0);
+    openSection("STATISTICS TIME");
+    expect(document.querySelectorAll("tbody tr")).toHaveLength(1_000);
+    openSection("STATISTICS TIME", false);
+    expect(document.querySelectorAll("tbody tr")).toHaveLength(0);
+  });
+
+  it("the summary lines count every statistics row the run sent, and say how many rows were not kept", () => {
+    useExecutions.setState({
+      views: {
+        e1: view("e1", {
+          statistics: [
+            { batchIndex: 0, kind: "io", table: "Orders", logicalReads: 3 },
+            { batchIndex: 0, kind: "time", cpuMs: 2, elapsedMs: 5 },
+          ],
+          statisticsOmitted: 299_002,
+          statisticsTotals: { ioRows: 100_001, logicalReads: 300_003, timeRows: 200_003, cpuMs: 400_006 },
+        }),
+      },
+    });
+    render(<MessagesPanel tab={tab()} />);
+    expect(screen.getByText("STATISTICS IO").parentElement!.textContent).toBe("STATISTICS IO · 100,001 tables · 300,003 logical reads");
+    expect(screen.getByText("STATISTICS TIME").parentElement!.textContent).toBe("STATISTICS TIME · 200,003 phases · CPU 400,006 ms");
+    // Each section counts its own missing rows.
+    openSection("STATISTICS TIME");
+    expect(document.querySelector("[data-q-stats-omitted]")?.textContent).toBe("200,002 more rows were not kept (a run keeps its first 2 statistics rows); the totals above count every row.");
+    openSection("STATISTICS TIME", false);
+    openSection("STATISTICS IO");
+    expect(document.querySelector("[data-q-stats-omitted]")?.textContent).toBe("100,000 more rows were not kept (a run keeps its first 2 statistics rows); the totals above count every row.");
+  });
+
+  it("a section the engine kept every row of says nothing about missing rows", () => {
+    useExecutions.setState({
+      views: { e1: view("e1", { statistics: [{ batchIndex: 0, kind: "time", cpuMs: 1, elapsedMs: 1 }], statisticsTotals: { ioRows: 0, logicalReads: 0, timeRows: 1, cpuMs: 1 } }) },
+    });
+    render(<MessagesPanel tab={tab()} />);
+    openSection("STATISTICS TIME");
+    expect(document.querySelector("[data-q-stats-omitted]")).toBeNull();
+  });
+
+  it("a run whose rows the result budget released keeps its set markers and says the rows were cleared (P3)", () => {
+    useExecutions.setState({ views: { e1: view("e1", { state: "done", released: true, resultSetCount: 1, setAfter: { 0: 1 }, messages: [msg({ message: "printed" })] }) } });
+    render(<MessagesPanel tab={tab()} />);
+    expect(screen.getByText(/Result set 1 began/)).toBeTruthy();
+    expect(document.querySelector("[data-q-released]")?.textContent).toMatch(/cleared to save memory/);
+  });
+
+  it("Clear empties the statistics sections too, their totals included", () => {
+    useExecutions.setState({
+      views: {
+        e1: view("e1", {
+          messages: [msg({ message: "printed" })],
+          statistics: [{ batchIndex: 0, kind: "time", cpuMs: 2, elapsedMs: 5 }],
+          statisticsOmitted: 10,
+          statisticsTotals: { ioRows: 0, logicalReads: 0, timeRows: 11, cpuMs: 22 },
+        }),
+      },
+    });
+    render(<MessagesPanel tab={tab()} />);
+    expect(screen.getByText("STATISTICS TIME")).toBeTruthy();
+    fireEvent.click(screen.getByText("Clear"));
+    expect(screen.queryByText("STATISTICS TIME")).toBeNull();
+    expect(useExecutions.getState().views.e1.statisticsTotals).toBeNull();
   });
 
   it("PostgreSQL notices render as plain messages without statistics tables", () => {
