@@ -383,8 +383,10 @@ public sealed class OracleProvider : IDbProvider
         var isOracleCertError = ex is OracleException oe
             && (oe.Number is 29024 or 29003 or 29002 or 29106 || oe.Message.Contains("certificate", StringComparison.OrdinalIgnoreCase));
         if (m == null && !isOracleCertError) return null;
-        var oracleTls = ex is OracleException o ? OracleErrors.TlsFailure(o) : null;
-        var reason = m?.Reason ?? TlsCertReason.Other;
+        // The SSH tunnel's own check (OracleTunnelTls) already says exactly why, naming the server: keep its words.
+        var tunnel = ex as OracleTunnelTls.CertificateRefusedException;
+        var oracleTls = ex is OracleException o ? OracleErrors.TlsFailure(o) : tunnel?.Message;
+        var reason = tunnel is { Reason: not TlsCertReason.Other } ? tunnel.Reason : m?.Reason ?? TlsCertReason.Other;
         var endpoint = TlsCertificateClassifier.FormatEndpoint(profile.Host, profile.Port, 2484);
         var message = oracleTls ?? $"The TLS (TCPS) connection to Oracle at {endpoint} was refused because the server's certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(reason)}). Give the CA file of the server's certificate under Encryption, or check the host name.";
         return new TlsCertError

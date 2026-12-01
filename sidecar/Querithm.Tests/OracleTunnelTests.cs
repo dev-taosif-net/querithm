@@ -213,6 +213,11 @@ public sealed class OracleTunnelTests : IDisposable
         var ex = await Assert.ThrowsAsync<OracleTunnelTls.CertificateRefusedException>(() => _oracle.OpenAsync(routed, "pw", null, null, CancellationToken.None));
         Assert.Contains("not issued for db.example.test", ex.Message);
         Assert.Contains("not issued for db.example.test", Assert.Single(_oracle.TranslateException(ex)).Message);
+        // The session's certificate error (what Test and Connect show) keeps the name the check gave, not a generic line.
+        var certError = _oracle.ClassifyTlsCertificateError(ex, P() with { TlsMode = TlsMode.VerifyFull });
+        Assert.NotNull(certError);
+        Assert.Contains("not issued for db.example.test", certError.Message);
+        Assert.Equal(TlsCertReason.NameMismatch, certError.Reason);
     }
 
     [Fact]

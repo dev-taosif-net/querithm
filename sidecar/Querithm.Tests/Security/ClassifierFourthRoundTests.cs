@@ -86,6 +86,26 @@ public class ClassifierFourthRoundTests
         Assert.Contains(Bounded(() => My.Classify(sql)).Destructive, f => f.Rule == "unparsed");
     }
 
+    /// <summary>
+    /// Each reading of a literal read the text it holds again, so 32 nested literals were read 2^16 times: 7.2 s on a
+    /// developer machine, over 30 s on a macOS Intel CI runner (CI run 46626189900). Read once per text and reading, it
+    /// takes 45 ms there; 5 s leaves a slow runner room and still fails the exponential reading.
+    /// </summary>
+    [Fact]
+    public void Nested_literals_up_to_the_limit_are_each_read_once()
+    {
+        var sql = "SELECT 1";
+        for (var k = 0; k < MySqlLanguageService.MaxDynamicDepth; k++)
+        {
+            var q = k % 2 == 0 ? "'" : "\"";
+            sql = "EXECUTE IMMEDIATE " + q + sql.Replace(q, q + q) + q;
+        }
+        var task = Task.Run(() => My.Classify(sql));
+        Assert.True(task.Wait(TimeSpan.FromSeconds(5)), "32 nested literals were not read within 5 s");
+        Assert.Contains(task.Result.Destructive, f => f.Rule == "dynamicSql");
+        Assert.DoesNotContain(task.Result.Destructive, f => f.Rule == "unparsed");
+    }
+
     /// <summary>MariaDB's SET STATEMENT … FOR and ANALYZE, and EXPLAIN ANALYZE, run the statement they hold (C4).</summary>
     [Theory]
     [InlineData("SET STATEMENT max_statement_time = 10 FOR DROP TABLE users", "drop")]

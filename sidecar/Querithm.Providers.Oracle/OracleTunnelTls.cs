@@ -1,3 +1,4 @@
+using Querithm.Contract;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -17,7 +18,11 @@ namespace Querithm.Providers.Oracle;
 internal static class OracleTunnelTls
 {
     /// <summary>A TLS failure said in Querithm's terms; the driver is not involved yet.</summary>
-    internal sealed class CertificateRefusedException(string message, Exception? inner = null) : AuthenticationException(message, inner);
+    internal sealed class CertificateRefusedException(string message, Exception? inner = null, TlsCertReason reason = TlsCertReason.Other) : AuthenticationException(message, inner)
+    {
+        /// <summary>Why the certificate was refused, for the session's certificate error (Test / Connect).</summary>
+        public TlsCertReason Reason { get; } = reason;
+    }
 
     /// <summary>The checked certificate's subject (<see cref="X509Certificate.Subject"/>: the form the driver compares).</summary>
     public static async Task<string> ServerSubjectAsync(string forwardHost, int forwardPort, string serverName, string? caPath, int timeoutS, CancellationToken ct)
@@ -28,12 +33,13 @@ internal static class OracleTunnelTls
         using var tcp = new TcpClient();
         string? refusal = null;
         string? subject = null;
+        var reason = TlsCertReason.Other;
         try
         {
             await tcp.ConnectAsync(forwardHost, forwardPort, limit.Token).ConfigureAwait(false);
             await using var ssl = new SslStream(tcp.GetStream(), false, (_, cert, chain, errors) =>
             {
-                refusal = Check(cert, chain, errors, serverName, roots, out subject);
+                refusal = Check(cert, chain, errors, serverName, roots, out subject, out reason);
                 return refusal == null;
             });
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
@@ -48,7 +54,7 @@ internal static class OracleTunnelTls
         }
         catch (Exception ex) when (refusal != null && ex is AuthenticationException or IOException)
         {
-            throw new CertificateRefusedException(refusal, ex);
+            throw new CertificateRefusedException(refusal, ex, reason);
         }
         catch (Exception ex) when (ex is AuthenticationException or IOException or SocketException)
         {
@@ -64,9 +70,10 @@ internal static class OracleTunnelTls
     }
 
     /// <summary>Null when the certificate passes; else why not, naming the server.</summary>
-    internal static string? Check(X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors, string serverName, X509Certificate2Collection? roots, out string? subject)
+    internal static string? Check(X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors, string serverName, X509Certificate2Collection? roots, out string? subject, out TlsCertReason reason)
     {
         subject = null;
+        reason = TlsCertReason.Other;
         if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return $"{serverName} presented no certificate.";
         using var leaf = new X509Certificate2(certificate);
         bool trusted;
@@ -83,11 +90,17 @@ internal static class OracleTunnelTls
             trusted = custom.Build(leaf);
         }
         if (!trusted)
+        {
+            reason = TlsCertReason.UntrustedRoot;
             return "The TLS (TCPS) connection was refused because the server's certificate could not be verified: it is not signed by a CA this computer trusts. " +
                    "Give the CA file of the server's certificate in the profile.";
+        }
         if (!leaf.MatchesHostname(serverName))
+        {
+            reason = TlsCertReason.NameMismatch;
             return $"The TLS (TCPS) connection was refused because the server's certificate was not issued for {serverName} (it names {leaf.GetNameInfo(X509NameType.DnsName, false)}). " +
                    "Check the host name, or choose Verify CA to check the certificate chain only.";
+        }
         if (!OracleConnectionStrings.ValidCertDn(leaf.Subject))
             return "The server's certificate passed, but its subject holds characters Oracle's driver cannot be given to check it again. Choose Verify CA, or connect without the SSH tunnel.";
         subject = leaf.Subject;

@@ -165,7 +165,22 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// a statement before the SET can shift every uniform reading's quotes so that none sees what follows. Such a SET (and
     /// a change of the client character set) is therefore a finding of its own, <c>readingChanged</c>.
     /// </summary>
-    public Classification Classify(string text) => ClassifyAll(text, _mode, 0, false);
+    public Classification Classify(string text)
+    {
+        // One memo per top-level call (the reading is synchronous, so it stays on this thread).
+        var outer = t_dynamicMemo == null;
+        if (outer) t_dynamicMemo = [];
+        try { return ClassifyAll(text, _mode, 0, false); }
+        finally { if (outer) t_dynamicMemo = null; }
+    }
+
+    /// <summary>
+    /// Dynamic SQL already read in this <see cref="Classify"/> call, by (text, reading, depth, flag). Every reading of a
+    /// PREPARE / EXECUTE IMMEDIATE literal reads the text it holds, and most readings unescape it to the same text: without
+    /// the memo nested literals were read 2^(depth/2) times (512 reads of one text at depth 20; a 34-level literal took
+    /// 3–7 s here and over 30 s on a macOS Intel CI runner). With it each text is read once per reading.
+    /// </summary>
+    [ThreadStatic] static Dictionary<(string Text, MySqlLexMode Mode, int Depth, bool Flag), Classification>? t_dynamicMemo;
 
     public bool IsPlainQuery(string batchText, SchemaSnapshot? schema) => MySqlPlainQuery.Is(batchText, schema);
 
@@ -389,7 +404,13 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                     destructive.Add(Finding("unparsed", stmtText, code[0], $"Dynamic SQL is nested more than {MaxDynamicDepth} levels deep here; Querithm did not read further, so it could not be checked for destructive statements."));
                     return;
                 }
-                var inner = ClassifyAll(sql, mode with { CodeUpTo = int.MaxValue, MariaDb = false }, depth + 1, flagReadingChanges);
+                var innerMode = mode with { CodeUpTo = int.MaxValue, MariaDb = false };
+                var key = (sql, innerMode, depth + 1, flagReadingChanges);
+                if (t_dynamicMemo == null || !t_dynamicMemo.TryGetValue(key, out var inner))
+                {
+                    inner = ClassifyAll(sql, innerMode, depth + 1, flagReadingChanges);
+                    t_dynamicMemo?.TryAdd(key, inner);
+                }
                 ddl |= inner.HasDdl;
                 refusal ??= inner.Refusal;
                 // L6: a COMMIT or START TRANSACTION the prepared text runs steps outside an actual plan's transaction too.
