@@ -629,7 +629,10 @@ export function showTabMessages(tabId: string, sql: string, lineOffset: number, 
     id, tabId, sessionId: t.sessionId ?? "", state: "failed", startedAt: ts, elapsedMs: 0, resultSetCount: 0, truncated: false, statistics: [], plans: [], sql, lineOffset, notRun: true,
     messages: lines.map((l) => ({ executionId: id, severity: l.severity, message: l.message, batchIndex: 0, ts })),
   });
-  executionData.set(id, new ExecutionData(id));
+  // No stream will ever come: its data has ended (the result budget waits on data that has not, P3).
+  const data = new ExecutionData(id);
+  data.finishStream();
+  executionData.set(id, data);
   useTabs.getState().update(tabId, { ...keepRun(tabId, id, t), activeExecutionId: id, resultIndex: 0, bottomTab: "messages", bottomOpen: true });
 }
 
@@ -660,8 +663,10 @@ export const RESULT_RELEASED_NOTE = "Result cleared to save memory. Run the cell
 /**
  * The result memory budget (H1, H2): when the Arrow bytes of every open result pass `budget`, the oldest runs nobody is
  * looking at are released through `disposeExecution` (which closes them on the sidecar), and the user is told once.
- * Never released: the active tab's runs, a run still going, a tab's latest and shown run, a pinned or compared run.
- * A notebook's cells count too; a released cell keeps a text preview of its first rows. Returns how many were released.
+ * Older runs go first; only when that is not enough does the run a hidden tab shows (its latest, or the one picked)
+ * go too, keeping its view marked `released` (P3). Never released: anything of the active or a visible tab, a run still
+ * going, a pinned or compared run, a run with unsaved grid edits. A notebook's cells count too; a released cell keeps
+ * a text preview of its first rows. Returns how many were released.
  */
 export function enforceResultBudget(budget = RESULT_BUDGET_BYTES): number {
   let total = 0;
@@ -669,36 +674,89 @@ export function enforceResultBudget(budget = RESULT_BUDGET_BYTES): number {
   if (total <= budget) return 0;
   const s = useTabs.getState();
   const views = useExecutions.getState().views;
-  const runs: HeldRun[] = [];
+  const older: HeldRun[] = [];
+  const shown: HeldRun[] = [];
   const owner = new Map<string, TabState>();
+  // Shown runs go least recently used tab first (a tab left a moment ago outlives one nobody opened for hours).
+  const used = (id: string) => { const i = s.mru.indexOf(id); return i < 0 ? s.mru.length : i; };
   for (const t of Object.values(s.tabs)) {
     const ids = t.notebook ? (notebookHooks.heldRuns?.(t.id) ?? []) : t.executions;
-    const keep = new Set([t.notebook ? undefined : ids.at(-1), t.activeExecutionId, t.compare?.executionId, ...(t.pins ?? []).map((p) => p.executionId)]);
+    const hidden = t.id !== s.activeId && !workspaceHooks.isTabVisible?.(t.id);
+    const keep = new Set([t.compare?.executionId, ...(t.pins ?? []).map((p) => p.executionId)]);
+    // A query tab's latest and shown runs go only after every older run (performance stress 2026-11-30 P3: 30 tabs of one
+    // result each held 740–970 MB, six 1M-row tabs 2.25 GB, and the budget could release none of it).
+    const latest = new Set(t.notebook ? [t.activeExecutionId] : [ids.at(-1), t.activeExecutionId]);
     for (const id of ids) {
       const v = views[id];
       const d = executionData.get(id);
       if (!v || !d) continue;
       owner.set(id, t);
       // A run whose grid holds unsaved edits is never released: that would drop the user's changes without a word.
-      runs.push({ executionId: id, startedAt: v.startedAt, bytes: d.bytes, releasable: t.id !== s.activeId && !workspaceHooks.isTabVisible?.(t.id) && d.streamEnded && ended(v.state) && !keep.has(id) && !pendingIn([id]).length });
+      const free = hidden && d.streamEnded && ended(v.state) && !keep.has(id) && !pendingIn([id]).length;
+      if (!latest.has(id)) older.push({ executionId: id, startedAt: v.startedAt, bytes: d.bytes, releasable: free });
+      // A tab that pins sets or compares runs lays them out around its shown run: that run stays with them. A run that
+      // ended while its tab was hidden stays until the user has seen it (round-2 audit 2026-11-30).
+      else shown.push({ executionId: id, startedAt: -used(t.id), bytes: d.bytes, releasable: free && !!v.seen && !t.pins?.length && !t.compare });
     }
   }
-  const release = runsToRelease(runs, total, budget);
-  if (!release.length) return 0;
+  const release = runsToRelease(older, total, budget);
+  const left = total - older.filter((r) => release.includes(r.executionId)).reduce((n, r) => n + r.bytes, 0);
+  // Shown runs go only when that brings the total under the budget: when what must stay (the active tab's own result,
+  // a running one) is over it by itself, clearing every background tab would free little and lose them all. Never while
+  // a result still streams: its size so far says nothing of its end (a "No limit" run checked every 32 MB would clear
+  // the background tabs one by one on its way past the budget), nor before its final frames are in (query.done can come
+  // first; the linger timer ends it). Data must end for this to: a run the webview wrote itself has no stream and once
+  // kept it true for good, so nothing went (bench #13budget, 2026-12-01); data no run owns any more does not count.
+  const freeShown = shown.reduce((n, r) => n + (r.releasable ? r.bytes : 0), 0);
+  const streaming = [...executionData.entries()].some(([id, d]) => !d.streamEnded && !!views[id]);
+  const releaseShown = !streaming && left - freeShown <= budget ? runsToRelease(shown, left, budget) : [];
+  if (!release.length && !releaseShown.length) return 0;
+  const shownIds = new Set(releaseShown);
   const byTab = new Map<TabState, string[]>();
-  for (const id of release) byTab.set(owner.get(id)!, [...(byTab.get(owner.get(id)!) ?? []), id]);
+  for (const id of [...release, ...releaseShown]) byTab.set(owner.get(id)!, [...(byTab.get(owner.get(id)!) ?? []), id]);
   for (const [t, ids] of byTab) {
     if (t.notebook) {
       notebookHooks.release?.(t.id, ids, RESULT_RELEASED_NOTE);
       continue;
     }
-    for (const id of ids) disposeExecution(id);
+    // The run a hidden tab shows keeps its view (messages, statistics, summary): only its rows go, and the tab says so.
+    for (const id of ids) if (shownIds.has(id)) releaseResult(id);
+    else disposeExecution(id);
+    const gone = ids.filter((id) => !shownIds.has(id));
     const cur = tab(t.id);
-    if (cur) useTabs.getState().update(t.id, { executions: cur.executions.filter((x) => !ids.includes(x)) });
+    if (cur && gone.length) useTabs.getState().update(t.id, { executions: cur.executions.filter((x) => !gone.includes(x)) });
   }
-  const n = release.length;
-  toast("info", `To save memory, the results of ${n === 1 ? "1 older run" : `${n} older runs`} in other tabs were cleared (open results passed ${budgetText(budget)}). Run them again to see them.`);
+  const n = release.length + releaseShown.length;
+  toast("info", `To save memory, ${n === 1 ? "1 result" : `${n} results`} in other tabs ${n === 1 ? "was" : "were"} cleared (open results passed ${budgetText(budget)}). Run ${n === 1 ? "it" : "them"} again to see ${n === 1 ? "it" : "them"}.`);
   return n;
+}
+
+/**
+ * P3: the runs a tab shows count as seen once it is the active tab (the result budget releases only seen runs).
+ * Installed with the app (App.tsx); returns the unsubscribe.
+ */
+export function installResultSeen(): () => void {
+  return useTabs.subscribe((s, prev) => {
+    if (!s.activeId || s.activeId === prev.activeId) return;
+    const t = s.tabs[s.activeId];
+    if (!t) return;
+    const views = useExecutions.getState().views;
+    for (const id of new Set([t.activeExecutionId, t.executions.at(-1)]))
+      if (id && views[id] && ended(views[id].state) && !views[id].seen) useExecutions.getState().patch(id, { seen: true });
+  });
+}
+
+/**
+ * P3: lets go of a run's rows (in the webview and the sidecar) but keeps its view, marked `released`: the tab shows its
+ * messages and summary, and where the grid was, that the rows were cleared to save memory.
+ */
+function releaseResult(executionId: string) {
+  unwatchCancel(executionId);
+  dropStagings(executionId);
+  stopStream(executionId);
+  if (!isLocalView(executionId)) void rpc("query.close", { executionId }).catch(() => {});
+  executionData.delete(executionId);
+  useExecutions.getState().patch(executionId, { released: true });
 }
 
 /** Why an in-memory tab has no database any more: its session (and the database in it) is gone. */
@@ -981,10 +1039,13 @@ export function installExecutionListeners() {
         const effectiveResultSets = data?.streamEnded ? data.resultSets.length : e.resultSetCount;
         ex().patch(e.executionId, {
           state: e.state, elapsedMs: e.elapsedMs, serverElapsedMs: e.serverElapsedMs, serverCpuMs: e.serverCpuMs, affectedRows: e.affectedRows,
-          truncated: e.truncated, error: e.error, statistics: e.statistics ?? [], resultSetCount: effectiveResultSets,
+          truncated: e.truncated, error: e.error, statistics: e.statistics ?? [], statisticsOmitted: e.statisticsOmitted,
+          statisticsTotals: e.statisticsTotals, resultSetCount: effectiveResultSets,
         });
         if (!v) return;
         const t = tab(v.tabId);
+        // P3: a run that ends in front of the user has been seen; one that ends in a hidden tab waits until it is shown.
+        if (t && (useTabs.getState().activeId === t.id || workspaceHooks.isTabVisible?.(t.id))) ex().patch(e.executionId, { seen: true });
         const patch: Partial<TabState> = { busy: false };
         if (e.database && t && e.database !== t.database) patch.database = e.database;
         // The view stays where the user left it: a run without result sets shows its summary (errors, row counts,

@@ -24,6 +24,8 @@ export const heightOf = (e: Entry) => (e.kind === "set" ? 22 : (e.m.message.spli
 
 /** The run's result sets that have a recorded start, in result-set order (the order the log lists sets that began together). */
 export function setMarks(view: Pick<ExecutionView, "setAfter">, data: Pick<ExecutionData, "resultSets"> | undefined): SetMark[] {
+  // A run whose rows the result budget released (P3) keeps where its sets began.
+  if (!data) return Object.entries(view.setAfter ?? {}).map(([index, at]): SetMark => [at, Number(index)]).sort((a, b) => a[1] - b[1]);
   const out: SetMark[] = [];
   for (const rs of data?.resultSets ?? []) {
     const at = view.setAfter?.[rs.index];

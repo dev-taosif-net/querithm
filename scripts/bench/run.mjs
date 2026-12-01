@@ -89,6 +89,19 @@ const TARGETS = {
   "37frames": ["Results layout: scroll through 500 stacked result sets: frames longer than 32 ms", "frames", 0],
   "37mounted": ["Results layout: most grids mounted at once while scrolling 500 stacked result sets", "grids", 8],
   "37memory": ["Results layout: JS heap with 500 stacked result sets minus the same run in Tabs", "MB", 60],
+  // Performance stress 2026-11-30. P2: the row limit stops a plain query on the server instead of the driver reading
+  // the rest (SQL Server 3.0 s against 0.4 s by TOP before: +2.6 s; PostgreSQL reads on by decision, §16). P4: the engine
+  // gives back what editor work took once it is quiet (+126 MB before, 60 s after the same work).
+  // Defined 2026-11-30 as a time ratio; changed 2026-12-01 to extra time: MySQL's stop opens a side connection for KILL
+  // QUERY (a fixed ~150 ms), which against a 132 ms LIMIT baseline read 2.19× although nothing past the limit was read.
+  "11cap": ["Row limit: a 1M-row result capped at 50,000 rows, extra time over the same rows by TOP / LIMIT (the more of SQL Server and MySQL; each must report the stop; PostgreSQL reads on by design, §16)", "ms", 500],
+  // P3 (2026-12-01): the budget released hidden tabs' results but a grid's handle kept each one alive (2.26 GB for six
+  // 1M-row tabs, five "released"); measured where it is held, not by the budget's own count.
+  "13budget": ["Result budget: ArrayBuffer memory the webview holds after 4 more tabs each showed, then hid, a 1M × 40 synthetic result (512 MB budget)", "MB", 512],
+  "2b": ["Engine memory 25 s after editor work (15 rounds of diagnostics, folding and completion on the 12k-line proc, then lang.forget) minus the settled engine before it", "MB", 30],
+  // P1: the run's end draws its summary; frames are counted until 2 s after query.done, not just until it.
+  "36after": ["Message flood in a tab with STATISTICS TIME (100k-iteration loop): frames longer than 100 ms from the run's start to 2 s after its end", "frames", 0],
+  "36dom": ["Message flood in a tab with STATISTICS TIME (100k-iteration loop): DOM elements in its Messages view 2 s after the run ended", "elements", 5000],
   // Server-message floods (M13): one run's 100,000 PRINT (SQL Server) / RAISE NOTICE (PostgreSQL) messages, which the
   // sidecar coalesces into query.messages batches (the first 20,000 forwarded, then one "not shown" line).
   36: ["Message flood: 100k PRINT / RAISE NOTICE in one run → query.done (slower engine, median of 3, server time included)", "ms", 5000],
@@ -148,6 +161,19 @@ const TARGETS = {
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : NaN; };
 const p95 = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)] : NaN; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The web preview answers (a loaded machine took over the fixed 2.5 s once: every UI metric failed to connect). */
+async function previewUp(port, timeoutMs = 60_000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      if ((await fetch(`http://127.0.0.1:${port}/`)).ok) return;
+    } catch {
+      /* not listening yet */
+    }
+    if (Date.now() > end) throw new Error(`the web preview on port ${port} did not answer in ${timeoutMs / 1000} s`);
+    await sleep(250);
+  }
+}
 const results = {};
 const record = (id, value, extra = {}) => {
   results[id] = { metric: TARGETS[id][0], unit: TARGETS[id][1], target: TARGETS[id][2], value: Number.isFinite(value) ? Math.round(value * 100) / 100 : value, pass: value <= TARGETS[id][2], ...extra };
@@ -270,6 +296,100 @@ function windowsWorkingSetMb(pid) {
     workingSets.set(pid, s);
   }
   return s.mb;
+}
+
+/**
+ * #11cap and #2b (performance stress 2026-11-30 P2, P4) on a sidecar of their own, so the memory reading holds only
+ * this work. #11cap: the fixture's 1M-row table (40 columns) with the default 50,000-row limit against the same rows by
+ * TOP / LIMIT, median of RUNS each, per engine; the larger extra time (capped minus TOP / LIMIT) is the metric, and every
+ * capped run must report "stopped on the server" (SQL Server and MySQL: PostgreSQL is never stopped at the limit, by
+ * decision 2026-12-01, §16). #2b: memory (RSS; Windows:
+ * working set) 25 s after 15 rounds of diagnostics, folding and completion on the 12k-line proc and its lang.forget,
+ * minus the engine settled after #11cap (15 s quiet) — it gives memory back once quiet (IdleMemoryTrim, 2 quiet ticks
+ * of 5 s). A failure is a step error (the run fails, other metrics are still written).
+ */
+async function capAndIdleMetrics() {
+  console.log("row limit and idle memory");
+  const sc = await startSidecar();
+  const { call, until } = sc;
+  try {
+    // A schema read from the server, or the step fails: without one PostgreSQL and MySQL never prove a query plain, and
+    // #11cap would read as the old ratio instead of the real cause.
+    const fresh = async (profileId, database, sessionId) => {
+      const done = until((m, p) => m === "meta.updated" && p.profileId === profileId && (p.status === "fresh" || p.status === "error"), 120_000, "meta.updated");
+      await call("meta.refresh", { profileId, database, sessionId, full: true });
+      const ev = await done;
+      if (ev.status === "error") throw new Error(`metadata refresh of ${database} failed: ${ev.error ?? "no reason"}`);
+    };
+    const ms = await call("profile.save", { id: "", name: "Bench cap MSSQL", engine: "mssql", host: MSSQL.host, port: MSSQL.port, auth: "sql", username: MSSQL.user, environment: "dev", tlsMode: "mandatory", trustCert: true, databaseDefault: MSSQL.db });
+    const msS = (await call("session.open", { profileId: ms.id, database: MSSQL.db, secret: MSSQL.password })).sessionId;
+    await fresh(ms.id, MSSQL.db, msS);
+    // MySQL: no 1M-row fixture table; 2,000,000 generated rows (derived tables only), with a database of its own for the schema.
+    const myAdmin = await call("profile.save", { id: "", name: "Bench cap MySQL admin", engine: "mySql", host: MYSQL.host, port: MYSQL.port, auth: "password", username: MYSQL.user, environment: "dev", tlsMode: "require", databaseDefault: "mysql" });
+    const myAdminS = (await call("session.open", { profileId: myAdmin.id, database: "mysql", secret: MYSQL.password })).sessionId;
+    const created = await call("query.execute", { sessionId: myAdminS, sql: "CREATE DATABASE IF NOT EXISTS q_bench_cap", options: { noHistory: true } });
+    const createdDone = await until((m, p) => m === "query.done" && p.executionId === created.executionId, 60_000, "query.done", true);
+    if (createdDone.error) throw new Error(`#11cap MySQL database: ${createdDone.error.message}`);
+    const my = await call("profile.save", { id: "", name: "Bench cap MySQL", engine: "mySql", host: MYSQL.host, port: MYSQL.port, auth: "password", username: MYSQL.user, environment: "dev", tlsMode: "require", databaseDefault: "q_bench_cap" });
+    const myS = (await call("session.open", { profileId: my.id, database: "q_bench_cap", secret: MYSQL.password })).sessionId;
+    await fresh(my.id, "q_bench_cap", myS);
+    const digits = "(SELECT 0 d UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)";
+    const myRows = `SELECT a.d + b.d * 10 + c.d * 100 + e.d * 1000 + g.d * 10000 + k.d * 100000 + h.d * 1000000 AS id, REPEAT('x', 40) AS pad, CONCAT('name ', a.d) AS name, (b.d * 7) AS qty, 1.25 AS price FROM ${digits} a, ${digits} b, ${digits} c, ${digits} e, ${digits} g, ${digits} k, (SELECT 0 d UNION ALL SELECT 1) h`;
+
+    const runMs = async (sessionId, sql, mustStop = false) => {
+      const t0 = performance.now();
+      const ex = await call("query.execute", { sessionId, sql, options: { noHistory: true, maxRows: 50_000 } });
+      const done = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 300_000, "query.done", true);
+      const elapsed = performance.now() - t0;
+      void call("query.close", { executionId: ex.executionId }).catch(() => {});
+      if (done.error) throw new Error(`#11cap: ${done.error.message}`);
+      // A capped run that read on instead of stopping would still finish: the metric only counts a real stop.
+      if (mustStop)
+        await until((m, p) => {
+          const lines = m === "query.messages" ? p.messages : m === "query.message" ? [p] : [];
+          return lines.some((x) => x.executionId === ex.executionId && x.message.includes("stopped on the server"));
+        }, 5_000, "#11cap: the run did not report its stop", true);
+      return elapsed;
+    };
+    const engines = {};
+    for (const [name, sessionId, capped, limited] of [
+      ["mssql", msS, bigResultQuery("mssql"), bigResultQuery("mssql").replace("SELECT ", "SELECT TOP 50000 ")],
+      ["mysql", myS, myRows, myRows + " LIMIT 50000"],
+    ]) {
+      await runMs(sessionId, limited); // warm: the pool connection and the encoder's JIT
+      const c = [];
+      const l = [];
+      for (let i = 0; i < RUNS; i++) {
+        c.push(await runMs(sessionId, capped, true));
+        l.push(await runMs(sessionId, limited));
+      }
+      engines[name] = { cappedMs: Math.round(median(c)), limitedMs: Math.round(median(l)), extraMs: Math.round(median(c) - median(l)), ratio: Math.round((median(c) / median(l)) * 100) / 100 };
+    }
+    const [slower, worst] = Object.entries(engines).sort((a, b) => b[1].extraMs - a[1].extraMs)[0];
+    record("11cap", worst.extraMs, { engine: slower, engines });
+
+    // #2b: the baseline after #11cap's work and a quiet spell (one trim: up to 15 s after the last activity, plus margin),
+    // so only the editor work below is measured.
+    await sleep(22_000);
+    const baseMb = rssMb(sc.child.pid);
+
+    const text = bigProc("mssql");
+    const lines = text.split("\n");
+    for (let r = 0; r < 15; r++) {
+      lines[10 + r * 37] += " ";
+      const edited = lines.join("\n");
+      await call("lang.diagnostics", { docId: "bench-idle", text: edited, dialect: "tsql" });
+      await call("lang.folding", { docId: "bench-idle", text: edited, dialect: "tsql" });
+      for (let k = 1; k <= 3; k++) await call("lang.complete", { docId: "bench-idle", text: edited, offset: Math.floor((edited.length * k) / 4), dialect: "tsql", profileId: ms.id, database: MSSQL.db, sessionId: msS });
+    }
+    const peakMb = rssMb(sc.child.pid);
+    await call("lang.forget", { docId: "bench-idle" });
+    await sleep(25_000);
+    const afterMb = rssMb(sc.child.pid);
+    record("2b", afterMb - baseMb, { connectedMb: Math.round(baseMb), peakMb: Math.round(peakMb), afterMb: Math.round(afterMb) });
+  } finally {
+    sc.kill();
+  }
 }
 
 async function engineMetrics() {
@@ -1433,7 +1553,7 @@ async function uiMetrics() {
   }
   const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-ui-")) }, stdio: "ignore" });
   const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
-  await sleep(2500);
+  await previewUp(uiPort);
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--enable-precise-memory-info", "--js-flags=--expose-gc", "--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
   try {
     const page = await browser.newPage();
@@ -1488,8 +1608,13 @@ async function uiMetrics() {
       return window.__bench.frameDrops(15_000);
     });
     record(14, frames.filter((f) => f > 32).length, { frames: frames.length, worstMs: Math.max(...frames) });
-    const flood = await page.evaluate(() => window.__bench.messageFlood(100_000));
+    const flood = await page.evaluate(() => window.__bench.messageFlood(100_000, 2000));
     record("36frames", flood.longFrames, { ms: Math.round(flood.ms), state: flood.state, messages: flood.messages, frames: flood.frames, worstMs: Math.round(flood.worstFrameMs * 10) / 10 });
+    record("36after", flood.framesOver100, { frames: flood.framesAfter, worstMs: Math.round(flood.worstFrameAfterMs), statisticsRows: flood.statistics });
+    record("36dom", flood.elements, { statisticsRows: flood.statistics });
+    // Both pass vacuously if the run did not end, Messages was not shown or STATISTICS TIME sent nothing: say so instead.
+    if (flood.state !== "done" || flood.elements < 0 || flood.statistics < 100_000)
+      throw new Error(`#36after / #36dom measured nothing: state ${flood.state}, Messages elements ${flood.elements}, statistics rows ${flood.statistics}`);
     const mon = await page.evaluate(() => window.__bench.monitorApply(500, 60));
     record("28ui", p95(mon.steady), { sessions: mon.sessions, tickBytes: mon.tickBytes, samples: mon.steady.length });
     record("28first", mon.first, { firstSnapshotBytes: mon.firstBytes });
@@ -1518,6 +1643,24 @@ async function uiMetrics() {
     const erd = await page.evaluate(() => window.__bench.erd(5));
     record(18, median(erd.hop), { tables: erd.hopNodes, samples: erd.hop });
     record(19, median(erd.whole), { tables: erd.wholeNodes, fks: erd.wholeEdges, samples: erd.whole });
+    // #13budget, after everything timed (it allocates ~1.4 GB): ArrayBuffer backing stores after two collections, read
+    // through CDP, once four more tabs each showed and hid a 1M-row result. Over the 512 MB budget, the hidden results
+    // (these and the earlier metrics') must be released and actually freed: what the webview holds stays within it. Not
+    // "minus before": the earlier results go too. The tabs close afterwards.
+    const cdp = await page.createCDPSession();
+    const heldMb = async () => {
+      await cdp.send("HeapProfiler.collectGarbage");
+      await sleep(500);
+      await cdp.send("HeapProfiler.collectGarbage");
+      return (await cdp.send("Runtime.getHeapUsage")).backingStorageSize / 1048576;
+    };
+    const beforeMb = await heldMb();
+    const bud = await page.evaluate(() => window.__bench.resultBudget(4, 1_000_000));
+    const afterMb = await heldMb();
+    await page.evaluate((ids) => window.__bench.closeTabs(ids), bud.tabs);
+    record("13budget", afterMb, { beforeMb: Math.round(beforeMb), released: bud.released, gridsShown: bud.gridsShown });
+    // Passes vacuously if nothing went over the budget or no grid was shown (nothing to hold): say so instead.
+    if (bud.released < 3 || bud.gridsShown < 4) throw new Error(`#13budget measured nothing: ${bud.released} released, ${bud.gridsShown} grids shown`);
   } finally {
     await browser.close();
     preview.kill();
@@ -1542,7 +1685,7 @@ async function oracleUiMetrics() {
   }
   const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_DEV_ENGINES: "oracle", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-ora-ui-")) }, stdio: "ignore" });
   const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
-  await sleep(2500);
+  await previewUp(uiPort);
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
   try {
     const page = await browser.newPage();
@@ -1686,6 +1829,11 @@ if (only === "all" || only === "engine" || only === "duckdb") await duckdbMetric
 if (only === "all" || only === "engine" || only === "oracle") await oracleMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.
 const stepErrors = [];
+if (only === "engine" || only === "all") await capAndIdleMetrics().catch((e) => {
+  stepErrors.push("row limit / idle memory");
+  for (const k of ["11cap", "2b"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+  console.log(`  row limit / idle memory metrics failed: ${e.message}`);
+});
 if (only === "all" || only === "tier1") await tier1Metrics().catch((e) => {
   stepErrors.push("tier-1");
   results["4b"] = { metric: TARGETS["4b"][0], unit: TARGETS["4b"][1], target: TARGETS["4b"][2], value: null, error: String(e?.message ?? e), pass: false };

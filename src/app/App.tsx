@@ -20,7 +20,7 @@ import { Banner, Palette, Toasts } from "./Palette";
 import { TabSwitcher } from "./TabList";
 import { Announcer } from "./Announcer";
 import { installAnnouncements } from "./announcements";
-import { installExecutionListeners, newQueryTab } from "./actions";
+import { installExecutionListeners, installResultSeen, newQueryTab } from "./actions";
 import { installKeybindings } from "./commands";
 import { installMiddleClickPasteGuard } from "./middleClickPaste";
 import { installNavigation } from "./navigation";
@@ -115,6 +115,7 @@ async function boot() {
   installSnapshotListeners();
   installDiagListeners();
   installStateCleanup();
+  installResultSeen();
   installEngineStatus();
   void showStartupNotices();
   installKeybindings();

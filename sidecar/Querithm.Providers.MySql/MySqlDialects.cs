@@ -372,76 +372,144 @@ public sealed class MySqlImport : IImportDialect
 /// Stopwatch profile of that shape put 60 % of the time in the two conversions). Own: one transaction, all rows or none;
 /// Caller: inside the user's transaction (the service holds a savepoint); Batches: a transaction committed every
 /// <see cref="BulkTransaction.CommitEvery"/> rows.
+/// <para>
+/// Performance stress 2026-11-30: a full batch goes through one server-prepared statement of <see cref="MaxRows"/> rows of
+/// positional <c>?</c> placeholders, reused with new values (binary protocol); a shorter batch (the last one, one cut by
+/// <see cref="MaxChars"/> or by a commit) is a one-off positional statement. Before, every batch was a new statement of
+/// 10,000 named parameters, and MySqlConnector's handling of those names was most of the time. 100k × 10 rows of the
+/// #23 shape into MySQL 8.4 (fixture, i5-1335U, warm): named, new statement 6.1–7.4 s; positional, new statement 2.3–2.6 s;
+/// prepared and reused 1.75–2.1 s; the server alone (INSERT … SELECT) 1.0–1.4 s. Values stay parameters (§13). The next
+/// batch is read and converted while the server takes the one before it (one command on the connection at a time).
+/// </para>
 /// </summary>
 public sealed class MySqlInsertLoader(ITransactionControl transactions) : IBulkLoader
 {
     const int MaxRows = 1000;
     const int MaxChars = 4 << 20;
+    /// <summary>MySQL and MariaDB refuse a prepared statement with more placeholders (error 1390).</summary>
+    const int MaxPlaceholders = 65_535;
 
     public async Task LoadAsync(DbConnection connection, BulkTarget target, IBulkRows rows, ImportRunOptions options, BulkTransaction tx, int? commandTimeoutS, CancellationToken ct)
     {
         var n = target.Columns.Count;
         var types = target.Columns.Select(c => MySqlType.Parse(c.Type)).ToArray();
         var head = $"INSERT INTO {MySqlTokenizer.Quote(target.Schema)}.{MySqlTokenizer.Quote(target.Table)} ({string.Join(", ", target.Columns.Select(c => MySqlTokenizer.Quote(c.Name)))}) VALUES ";
+        var rowText = "(" + string.Join(", ", Enumerable.Repeat("?", n)) + ")";
+        string Statement(int count) => head + string.Join(", ", Enumerable.Repeat(rowText, count));
+        // Rows per batch: 1,000, fewer for a wide table so the prepared statement stays within the placeholder limit
+        // (sidecar audit 2026-11-30: 66 columns or more failed at prepare).
+        var batchRows = Math.Max(1, Math.Min(MaxRows, MaxPlaceholders / n));
         var own = tx.Mode != BulkTxMode.Caller;
         var batches = tx.Mode == BulkTxMode.Batches;
-        var values = new object[n];
+        // The next batch's converted values, row after row. A parameter keeps its own reference to its value, so this is
+        // filled again while the batch before it is on the server.
+        var values = new object[batchRows * n];
+        var row = new object[n];
         long sent = 0, sinceCommit = 0;
+        // The full batch's statement, prepared on its first use and reused (deallocated with the command).
+        DbCommand? full = null;
+        // The batch on the server while the next one is read and converted, and its one-off statement (if not `full`).
+        Task? inFlight = null;
+        DbCommand? oneOff = null;
+        var inFlightCount = 0;
+
+        // Waits for the batch on the server, then counts it (and commits, in batches mode): progress and commits only ever
+        // follow what the server took.
+        async Task SettleAsync()
+        {
+            if (inFlight == null) return;
+            try { await inFlight.ConfigureAwait(false); }
+            finally
+            {
+                inFlight = null;
+                if (oneOff != null) { await oneOff.DisposeAsync().ConfigureAwait(false); oneOff = null; }
+            }
+            sent += inFlightCount;
+            sinceCommit += inFlightCount;
+            inFlightCount = 0;
+            if (batches && sinceCommit >= tx.CommitEvery)
+            {
+                await tx.CommitAsync(() => transactions.CommitAsync(connection, ct)).ConfigureAwait(false);
+                rows.Loaded(sent, true);
+                sinceCommit = 0;
+                await transactions.BeginAsync(connection, ct).ConfigureAwait(false);
+            }
+            else rows.Loaded(sent, false);
+        }
+
         if (own) await transactions.BeginAsync(connection, ct).ConfigureAwait(false);
         try
         {
             while (true)
             {
-                var limit = batches ? (int)Math.Min(MaxRows, tx.CommitEvery - sinceCommit) : MaxRows;
-                await using var cmd = connection.CreateCommand();
-                cmd.CommandTimeout = commandTimeoutS ?? 0;
-                var sql = new StringBuilder(head);
-                int count = 0, chars = 0, p = 0;
+                // The batch in flight counts toward the commit: a batch that would cross it waits for that batch first.
+                var limit = batches ? (int)Math.Min(batchRows, tx.CommitEvery - sinceCommit - inFlightCount) : batchRows;
+                if (limit <= 0)
+                {
+                    await SettleAsync().ConfigureAwait(false);
+                    limit = (int)Math.Min(batchRows, tx.CommitEvery - sinceCommit);
+                }
+                int count = 0, chars = 0;
                 while (count < limit && chars < MaxChars && rows.Read())
                 {
-                    var row = rows.Current;
+                    var current = rows.Current;
                     string? bad = null;
                     var size = 0;
                     for (var i = 0; i < n && bad == null; i++)
                     {
-                        var text = i < row.Count ? row[i] : null;
+                        var text = i < current.Count ? current[i] : null;
                         size += text?.Length ?? 0;
-                        try { values[i] = text == null ? DBNull.Value : MySqlDataEdit.ToParameter(types[i], text); }
+                        try { row[i] = text == null ? DBNull.Value : MySqlDataEdit.ToParameter(types[i], text); }
                         catch (FormatException fe) { bad = $"{target.Columns[i].Name}: {fe.Message}"; }
                     }
                     if (bad != null) { rows.Reject(bad); continue; }
-                    sql.Append(count == 0 ? "(" : ", (");
-                    for (var i = 0; i < n; i++)
-                    {
-                        var name = "@p" + (p++).ToString(CultureInfo.InvariantCulture);
-                        cmd.Parameters.Add(new MySqlParameter(name, values[i]));
-                        sql.Append(i == 0 ? "" : ", ").Append(name);
-                    }
-                    sql.Append(')');
+                    Array.Copy(row, 0, values, count * n, n);
                     count++;
                     chars += size;
                 }
+                // The batch before this one has to be on the server before this one goes (one command per connection).
+                await SettleAsync().ConfigureAwait(false);
                 if (count == 0) break;
-                cmd.CommandText = sql.ToString();
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                sent += count;
-                sinceCommit += count;
-                if (batches && sinceCommit >= tx.CommitEvery)
+                if (count == batchRows)
                 {
-                    await tx.CommitAsync(() => transactions.CommitAsync(connection, ct)).ConfigureAwait(false);
-                    rows.Loaded(sent, true);
-                    sinceCommit = 0;
-                    await transactions.BeginAsync(connection, ct).ConfigureAwait(false);
+                    if (full == null)
+                    {
+                        full = connection.CreateCommand();
+                        full.CommandTimeout = commandTimeoutS ?? 0;
+                        full.CommandText = Statement(batchRows);
+                        for (var k = 0; k < batchRows * n; k++) full.Parameters.Add(new MySqlParameter { Value = values[k] });
+                        await full.PrepareAsync(ct).ConfigureAwait(false);
+                    }
+                    else
+                        for (var k = 0; k < batchRows * n; k++) full.Parameters[k].Value = values[k];
+                    inFlight = full.ExecuteNonQueryAsync(ct);
                 }
-                else rows.Loaded(sent, false);
+                else
+                {
+                    oneOff = connection.CreateCommand();
+                    oneOff.CommandTimeout = commandTimeoutS ?? 0;
+                    oneOff.CommandText = Statement(count);
+                    for (var k = 0; k < count * n; k++) oneOff.Parameters.Add(new MySqlParameter { Value = values[k] });
+                    inFlight = oneOff.ExecuteNonQueryAsync(ct);
+                }
+                inFlightCount = count;
             }
             if (own) await tx.CommitAsync(() => transactions.CommitAsync(connection, ct)).ConfigureAwait(false);
             rows.Loaded(sent, batches);
         }
         catch
         {
+            // A batch still on the server (the next one's rows failed to read) ends first: the connection takes one command
+            // at a time, and the rollback must come after it.
+            if (inFlight != null) try { await inFlight.ConfigureAwait(false); } catch { /* the rollback below undoes it */ }
+            if (oneOff != null) try { await oneOff.DisposeAsync().ConfigureAwait(false); } catch { /* the connection is gone */ }
             if (own) try { using var cleanup = Cleanup.Start(); await transactions.RollbackAsync(connection, cleanup.Token).ConfigureAwait(false); } catch { /* connection state is re-read afterwards */ }
             throw;
+        }
+        finally
+        {
+            // Deallocates the prepared statement on the server (COM_STMT_CLOSE); a broken connection has nothing left to free.
+            if (full != null) try { await full.DisposeAsync().ConfigureAwait(false); } catch { /* the connection is gone */ }
         }
     }
 }

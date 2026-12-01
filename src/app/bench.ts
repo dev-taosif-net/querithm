@@ -8,7 +8,7 @@ import { useTabs } from "../store/tabs";
 import { useUi } from "../store/ui";
 import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
-import { activateTab, changeConnection, newQueryTab, benchMarks, runQuery, workspaceHooks } from "./actions";
+import { activateTab, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, runQuery, workspaceHooks } from "./actions";
 import { shell } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
@@ -259,10 +259,11 @@ async function bigResult(rows = 1_000_000, columns = 40, scrollFrames = 240) {
       }
     },
     onEndResultSet: (ri, tr) => data.get(ri).finish(tr),
-    onEnd: () => data.notify(),
+    onEnd: () => data.finishStream(), // as a real run ends: the result budget waits on data that has not
   }).done;
   await done;
   const fullMs = performance.now() - t0;
+  useExecutions.getState().patch(exId, { state: "done", seen: true }); // as query.done ends a real run
   while (firstPainted <= 0) await raf();
   await sleep(300);
   const scroller = document.querySelector(".dvn-scroller") as HTMLElement | null;
@@ -281,14 +282,75 @@ async function bigResult(rows = 1_000_000, columns = 40, scrollFrames = 240) {
 }
 
 /**
+ * §14 metric 13budget (performance stress 2026-11-30 P3; a release that freed nothing found 2026-12-01): `tabs` new tabs,
+ * each showing its own `rows` × 40 synthetic result in the grid until the next tab hides it; each run then ends as
+ * query.done ends one (seen, then the result budget). Returns what the budget released and the tabs it opened: the
+ * harness reads the memory still held through CDP, then closes them.
+ */
+async function resultBudget(tabs = 4, rows = 1_000_000) {
+  const opened: string[] = [];
+  let released = 0;
+  let gridsShown = 0;
+  for (let i = 0; i < tabs; i++) {
+    const tabId = newQueryTab();
+    opened.push(tabId);
+    const r = await rpc("bench.synthetic", { rows, columns: 40 });
+    const exId = r.executionId!;
+    const data = new ExecutionData(exId);
+    executionData.set(exId, data);
+    useExecutions.getState().put({ id: exId, tabId, sessionId: "", state: "streaming", startedAt: Date.now(), resultSetCount: 1, truncated: false, messages: [], statistics: [], plans: [], sql: "-- synthetic", lineOffset: 1 });
+    useTabs.getState().update(tabId, { activeExecutionId: exId, executions: [...useTabs.getState().tabs[tabId].executions, exId], bottomOpen: true, bottomTab: "results" });
+    await streamExecution(exId, {
+      onSchema: (ri, s) => data.get(ri).setSchema(s),
+      onBatch: (ri, b) => {
+        data.get(ri).append(b);
+        data.notify();
+      },
+      onEndResultSet: (ri, tr) => data.get(ri).finish(tr),
+      onEnd: () => data.finishStream(),
+    }).done;
+    useExecutions.getState().patch(exId, { state: "done", seen: true });
+    // The grid shows the result (and gives the panel its handle) before the next tab hides it.
+    await raf();
+    await raf();
+    if (document.querySelector(".dvn-scroller")) gridsShown++;
+    released += enforceResultBudget();
+  }
+  return { released, gridsShown, tabs: opened };
+}
+
+/** #13budget's account when over target: every run still holding rows, with what the budget weighs, and orphaned data. */
+function resultHoldings() {
+  const s = useTabs.getState();
+  const views = useExecutions.getState().views;
+  const owned = new Set<string>();
+  const runs = Object.values(s.tabs).flatMap((t) =>
+    t.executions.map((id) => {
+      owned.add(id);
+      const d = executionData.get(id);
+      const v = views[id];
+      return { tab: t.id, active: t.id === s.activeId, shown: t.activeExecutionId === id, last: t.executions.at(-1) === id, id, mb: Math.round((d?.bytes ?? 0) / 1048576), state: v?.state, seen: !!v?.seen, released: !!v?.released, ended: d?.streamEnded ?? null, pins: t.pins?.length ?? 0, compare: !!t.compare };
+    }),
+  );
+  const orphans = [...executionData.entries()].filter(([id]) => !owned.has(id)).map(([id, d]) => ({ id, mb: Math.round(d.bytes / 1048576), view: !!views[id], ended: d.streamEnded }));
+  return { runs: runs.filter((r) => r.mb > 0), orphans: orphans.filter((o) => o.mb > 0) };
+}
+
+/**
+ * The chart's modules, imported from here rather than inside chartToggle: the first import of a chunk with CSS leaves
+ * Vite's preload <link> with load / error listeners it never removes, and through them the importing closure's whole
+ * scope stays alive — chartToggle's held its 1M-row result for the rest of the run (#13budget probe, 2026-12-01).
+ */
+const chartModules = () => Promise.all([import("../results/resultViews"), import("../charts/ChartView")]);
+
+/**
  * §14 metric 34 (Phase C1): a 1M-row synthetic result (40 columns) fully in a tab, then Grid → Chart as a line with two
  * series (CreatedAt5 × Qty1, Amount3): toggle → the computed chart painted, and every frame interval meanwhile (the
  * batches are forwarded to the worker in ≤ 8 ms slices; aggregation and down-sampling run in the worker). One warm-up
  * toggle loads the chart's code; `samples` measured toggles follow. The tab shows its grid again afterwards.
  */
 async function chartToggle(rows = 1_000_000, samples = 3) {
-  const { setResultChart } = await import("../results/resultViews");
-  const { chartTimings } = await import("../charts/ChartView");
+  const [{ setResultChart }, { chartTimings }] = await chartModules();
   const tabId = useTabs.getState().activeId ?? newQueryTab();
   const r = await rpc("bench.synthetic", { rows, columns: 40 });
   const exId = r.executionId!;
@@ -302,6 +364,7 @@ async function chartToggle(rows = 1_000_000, samples = 3) {
     onEnd: () => data.finishStream(),
   }).done;
   data.notify();
+  useExecutions.getState().patch(exId, { state: "done", seen: true }); // as query.done ends a real run
   const spec = { kind: "line" as const, x: "CreatedAt5", y: ["Qty1", "Amount3"], series: null, agg: "none" as const };
   useTabs.getState().update(tabId, {
     activeExecutionId: exId, executions: [...useTabs.getState().tabs[tabId].executions, exId], resultIndex: 0, bottomOpen: true, bottomTab: "results",
@@ -385,6 +448,7 @@ async function resultLayouts(sets = 500) {
     rs.finish(false);
     data.resultSets.push(rs);
   }
+  data.finishStream(); // a finished run, as the view says
   executionData.set(exId, data);
   const setAfter = Object.fromEntries(Array.from({ length: sets }, (_, i) => [i, 0]));
   useExecutions.getState().put({ id: exId, tabId, sessionId: "", state: "done", startedAt: Date.now(), resultSetCount: sets, truncated: false, messages: [], statistics: [], plans: [], sql: "-- synthetic", lineOffset: 1, setAfter });
@@ -446,7 +510,7 @@ async function frameDrops(durationMs = 10_000) {
  * Metric 36frames (M13): frame times in the fixture tab while one run sends `count` PRINT messages, with the Messages
  * view open, until the run ends. Before M13 each message was its own notification and a copy of the whole log.
  */
-async function messageFlood(count = 100_000) {
+async function messageFlood(count = 100_000, afterMs = 0) {
   // Its own fixture tab: the active one can be one of metric 14's 60 s queries (a tab added inactive may still be
   // activated by Dockview), and a busy tab runs nothing.
   if (!fixtureProfile) throw new Error("fixture profile not set up");
@@ -468,7 +532,20 @@ async function messageFlood(count = 100_000) {
     last = now;
   }
   const v = useExecutions.getState().views[execId];
-  return { ms: performance.now() - t0, state: v?.state, messages: v?.messages.length ?? 0, frames: frames.length, longFrames: frames.filter((f) => f > 32).length, worstFrameMs: frames.length ? Math.max(...frames) : 0 };
+  const during = { ms: performance.now() - t0, state: v?.state, messages: v?.messages.length ?? 0, frames: frames.length, longFrames: frames.filter((f) => f > 32).length, worstFrameMs: frames.length ? Math.max(...frames) : 0 };
+  if (afterMs <= 0) return during;
+  // P1 (performance stress 2026-11-30): the end draws the run's summary and statistics; the 6.4 s frame came after
+  // query.done, where the count above had stopped.
+  const end = performance.now() + afterMs;
+  while (performance.now() < end) {
+    const now = await raf();
+    frames.push(now - last);
+    last = now;
+  }
+  return {
+    ...during, framesAfter: frames.length, framesOver100: frames.filter((f) => f > 100).length, worstFrameAfterMs: Math.max(...frames),
+    statistics: (v?.statisticsTotals?.timeRows ?? 0) + (v?.statisticsTotals?.ioRows ?? 0), elements: document.querySelector("[data-q-messages]")?.closest("[data-q-messages-view]")?.querySelectorAll("*").length ?? -1,
+  };
 }
 
 let fixtureProfile: string | undefined;
@@ -837,6 +914,11 @@ export function installBench() {
     tabSwitch30,
     themeSwitch30,
     bigResult,
+    resultBudget,
+    resultHoldings,
+    closeTabs: async (ids: string[]) => {
+      for (const id of ids) await closeTab(id);
+    },
     chartToggle,
     resultLayouts,
     frameDrops,

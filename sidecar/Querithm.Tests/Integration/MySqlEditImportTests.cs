@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using MySqlConnector;
 using Querithm.Contract;
@@ -317,6 +318,10 @@ public sealed class MySqlEditImportTests
             Assert.Equal(3000L, done.RowsLoaded);
             Assert.Equal(3000L, Convert.ToInt64(await ScalarAsync(product, "SELECT COUNT(*) FROM i_items")));
             Assert.Equal(1500L, Convert.ToInt64(await ScalarAsync(product, "SELECT SUM(ok) FROM i_items")));
+            // Rows of the first, a reused (prepared) and the last batch keep their own values, column by column.
+            foreach (var i in new[] { 1, 1000, 1001, 2500, 3000 })
+                Assert.Equal($"item {i}|{i % 50}|{i}.25|2026-01-{1 + i % 28:00} 10:00:00|{(i % 2 == 0 ? 1 : 0)}",
+                    Convert.ToString(await ScalarAsync(product, $"SELECT CONCAT_WS('|', name, qty, price, DATE_FORMAT(born, '%Y-%m-%d %H:%i:%s'), ok) FROM i_items WHERE id = {i}"), CultureInfo.InvariantCulture));
 
             // A second load of the same keys fails on the primary key: one transaction, so not one row of it stays.
             var ins2 = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
@@ -340,6 +345,70 @@ public sealed class MySqlEditImportTests
             var partial = await WaitImportAsync(h, third.JobId!);
             Assert.Null(partial.Error);
             Assert.Equal((1L, 1L), (partial.RowsLoaded, partial.Rejected));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
+    }
+
+    /// <summary>
+    /// Sidecar audit 2026-11-30: a prepared statement takes at most 65,535 placeholders, so a 1,000-row batch of 66 columns
+    /// or more failed at prepare. A wide table now goes in smaller prepared batches (100 columns: 655 rows each).
+    /// </summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task A_table_of_100_columns_imports_in_batches_within_the_placeholder_limit(string product)
+    {
+        var cols = Enumerable.Range(1, 100).Select(c => $"c{c}").ToArray();
+        var (h, p, sid) = await OpenWithAsync(product, $"DROP TABLE IF EXISTS i_wide; CREATE TABLE i_wide ({string.Join(", ", cols.Select(c => $"{c} INT"))});");
+        await using var _ = h;
+        await RefreshAsync(h, p, sid, product, s => s.Objects.Any(o => o.Name == "i_wide"));
+        var dir = Directory.CreateTempSubdirectory("qmysql-import-").FullName;
+        try
+        {
+            var csv = Path.Combine(dir, "wide.csv");
+            var sb = new StringBuilder(string.Join(",", cols)).Append('\n');
+            for (var r = 1; r <= 2000; r++) sb.Append(string.Join(",", Enumerable.Range(1, 100).Select(c => (r * 1000 + c).ToString(CultureInfo.InvariantCulture)))).Append('\n');
+            await File.WriteAllTextAsync(csv, sb.ToString(), new UTF8Encoding(false));
+            var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
+            var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = Db(product), Table = "i_wide" });
+            var done = await WaitImportAsync(h, run.JobId!);
+            Assert.Null(done.Error);
+            Assert.Equal(2000L, done.RowsLoaded);
+            Assert.Equal(2000L, Convert.ToInt64(await ScalarAsync(product, "SELECT COUNT(*) FROM i_wide")));
+            // A row of the second prepared batch and the last one keep their own values.
+            Assert.Equal(700_100L, Convert.ToInt64(await ScalarAsync(product, "SELECT c100 FROM i_wide WHERE c1 = 700001")));
+            Assert.Equal(2_000_037L, Convert.ToInt64(await ScalarAsync(product, "SELECT c37 FROM i_wide WHERE c1 = 2000001")));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
+    }
+
+    /// <summary>
+    /// Performance stress 2026-11-30: the loader converts the next batch while the server takes the one before it, so a
+    /// cancel can find a batch in flight. It ends first, then the rollback: nothing stays and the tab runs again.
+    /// </summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task A_cancel_mid_import_with_a_batch_in_flight_leaves_nothing_and_the_tab_runs_again(string product)
+    {
+        var (h, p, sid) = await OpenWithAsync(product, "DROP TABLE IF EXISTS i_big; CREATE TABLE i_big (id INT PRIMARY KEY, a VARCHAR(40), b DECIMAL(12,2), c DATETIME(6));");
+        await using var _ = h;
+        await RefreshAsync(h, p, sid, product, s => s.Objects.Any(o => o.Name == "i_big"));
+        var dir = Directory.CreateTempSubdirectory("qmysql-import-").FullName;
+        try
+        {
+            var csv = Path.Combine(dir, "big.csv");
+            var sb = new StringBuilder("id,a,b,c\n");
+            for (var i = 1; i <= 300_000; i++) sb.Append(CultureInfo.InvariantCulture, $"{i},value number {i},{i}.5,2026-02-03 04:05:06.{i % 1000000:000000}\n");
+            await File.WriteAllTextAsync(csv, sb.ToString(), new UTF8Encoding(false));
+            var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
+            var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = Db(product), Table = "i_big" });
+            var deadline = DateTime.UtcNow.AddSeconds(60);
+            while (!h.Notifier.Of<ImportProgressEvent>().Any(e => e.JobId == run.JobId && e.RowsLoaded >= 5000) && DateTime.UtcNow < deadline) await Task.Delay(5);
+            Assert.True((await h.Rpc.ImportCancel(new ImportJobRef { JobId = run.JobId! })).Cancelled);
+            var done = await WaitImportAsync(h, run.JobId!);
+            Assert.True(done.Cancelled, done.Error);
+            Assert.Equal(0L, Convert.ToInt64(await ScalarAsync(product, "SELECT COUNT(*) FROM i_big")));
+            Assert.Equal(TxState.None, (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).TxState);
+            Assert.Null((await Run(h, sid, "SELECT 1 AS one")).Done.Error);
         }
         finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
     }

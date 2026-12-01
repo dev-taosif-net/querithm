@@ -113,6 +113,13 @@ describe("ResultsPanel: runs without result sets show their summary in place (th
     expect(screen.getByText(/Run a query/)).toBeTruthy();
   });
 
+  // Performance stress 2026-11-30 P3: the result budget released a hidden tab's shown run; the tab says so, not "no rows".
+  it("a run whose rows the result budget released says so where the grid was", () => {
+    useExecutions.setState({ views: { e1: view("e1", { state: "done", resultSetCount: 1, released: true }) } });
+    render(<ResultsPanel tab={tab()} />);
+    expect(screen.getByText(/These rows were cleared to save memory while the tab was in the background \(open results passed 512 MB\)\. Run the query again \(F5\)/)).toBeTruthy();
+  });
+
   it.each([
     ["queued", {}, /Queued/],
     ["running", {}, /Executing/],

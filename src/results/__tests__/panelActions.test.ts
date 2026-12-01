@@ -79,4 +79,13 @@ describe("compareNext", () => {
     compareNext("t");
     expect(h.toast).toHaveBeenCalledWith("info", "Run a query first.");
   });
+
+  // P3: a run whose rows the budget released cannot be shown, so it is never compared (that would pin the previous run).
+  it("a released shown run says to run again instead of comparing", () => {
+    executionData.delete("e2");
+    useExecutions.setState({ views: { e1: view("e1"), e2: view("e2", { released: true }) } });
+    compareNext("t");
+    expect(useTabs.getState().tabs.t.compare).toBeUndefined();
+    expect(h.toast).toHaveBeenCalledWith("info", "This run's rows were cleared to save memory: run the query again to compare.");
+  });
 });

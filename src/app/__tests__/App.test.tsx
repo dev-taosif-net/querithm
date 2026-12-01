@@ -41,7 +41,7 @@ vi.mock("../Workspace", () => ({ Workspace: () => <div>workspace</div> }));
 vi.mock("../Dialogs", () => ({ Dialogs: () => <div>dialogs</div> }));
 vi.mock("../Palette", () => ({ Banner: () => <div>banner</div>, Palette: () => <div>palette</div>, Toasts: () => <div>toasts</div> }));
 vi.mock("../TabList", () => ({ TabSwitcher: () => <div>switcher</div> }));
-vi.mock("../actions", () => ({ installExecutionListeners: () => h.calls.push("exec"), newQueryTab: () => h.calls.push("newQueryTab") }));
+vi.mock("../actions", () => ({ installExecutionListeners: () => h.calls.push("exec"), installResultSeen: () => () => {}, newQueryTab: () => h.calls.push("newQueryTab") }));
 vi.mock("../commands", () => ({ installKeybindings: () => h.calls.push("keys") }));
 vi.mock("../middleClickPaste", () => ({ installMiddleClickPasteGuard: () => h.calls.push("paste") }));
 vi.mock("../navigation", () => ({ installNavigation: () => h.calls.push("navigation") }));

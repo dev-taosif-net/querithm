@@ -95,6 +95,12 @@ describe("BottomPanel views", () => {
     expect(screen.getByRole("tab", { name: "Usages, 3 usages" })).toBeInTheDocument();
   });
 
+  it("a run whose rows the result budget released still counts its result sets (P3)", () => {
+    useExecutions.setState({ views: { e1: view("e1", { released: true, resultSetCount: 2 }) } });
+    show({ activeExecutionId: "e1", executions: ["e1"] });
+    expect(screen.getByRole("tab", { name: "Results, 2 result sets" })).toBeInTheDocument();
+  });
+
   it("a paused debugger shows on the Runtime tab", () => {
     useDiag.setState({ debugs: { d1: { state: "paused" } } } as never);
     show({ debugId: "d1" });
@@ -158,6 +164,15 @@ describe("Run picker", () => {
     expect(items[0]).toHaveAttribute("aria-checked", "true");
     await userEvent.setup().click(items[2]);
     expect(h.actions.showRun).toHaveBeenCalledWith("t1", "e1");
+  });
+
+  it("a run whose rows the result budget released says so in the run list (P3)", async () => {
+    runs();
+    executionData.delete("e1");
+    useExecutions.getState().patch("e1", { released: true, resultSetCount: 2 });
+    show({ executions: ["e1", "e2", "e3"], activeExecutionId: "e3" });
+    await userEvent.setup().click(screen.getByRole("button", { name: /^Shown run: Run 3 of 3/ }));
+    expect(screen.getAllByRole("menuitemcheckbox")[2]).toHaveTextContent("2 sets · rows cleared");
   });
 
   it("an older run is marked older and read-only", () => {

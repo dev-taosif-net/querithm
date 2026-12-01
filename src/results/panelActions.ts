@@ -52,6 +52,8 @@ export function compareNext(tabId: string) {
   const t = useTabs.getState().tabs[tabId];
   const id = t?.activeExecutionId;
   if (!t || !id) return toast("info", "Run a query first.");
+  // P3: the result budget released this run's rows while the tab was in the background; nothing of it can be shown.
+  if (!executionData.has(id) && useExecutions.getState().views[id]?.released) return toast("info", "This run's rows were cleared to save memory: run the query again to compare.");
   const sets = executionData.get(id)?.resultSets ?? [];
   const shown = t.resultIndex ?? 0;
   const other = sets.find((s) => s.index !== shown);

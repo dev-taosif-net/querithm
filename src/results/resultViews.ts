@@ -4,6 +4,7 @@ import type { ChartSpec } from "../charts/chartSpec";
 import { validateSpec } from "../charts/chartSpec";
 import { useTabs, type ResultChart, type TabState } from "../store/tabs";
 import { executionData } from "./model";
+import { useExecutions } from "../store/executions";
 
 export function setResultChart(tabId: string, resultIndex: number, patch: Partial<ResultChart>) {
   const t = useTabs.getState().tabs[tabId];
@@ -26,7 +27,12 @@ export function showResultAs(tabId: string, view: ResultChart["view"]) {
   const t = useTabs.getState().tabs[tabId];
   if (!t) return;
   const index = shownResultIndex(t);
-  if (index === undefined) return;
+  // A run whose rows the result budget released (P3): Results says so, instead of the key doing nothing.
+  if (index === undefined) {
+    const v = t.activeExecutionId ? useExecutions.getState().views[t.activeExecutionId] : undefined;
+    if (v?.released) useTabs.getState().update(tabId, { bottomTab: "results", bottomOpen: true });
+    return;
+  }
   setResultChart(tabId, index, { view });
   useTabs.getState().update(tabId, { bottomTab: "results", bottomOpen: true });
 }

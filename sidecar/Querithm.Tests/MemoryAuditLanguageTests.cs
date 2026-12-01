@@ -201,6 +201,46 @@ public class MemoryAuditLanguageTests
         Assert.False(TSqlParsing.IsCachedText(text));
     }
 
+    // Performance stress 2026-11-30 P4: after lang.forget of a 12,000-line tab the heap still held its two last folding
+    // trees (two 1 MB token arrays, the text twice, 1.3 million objects, ~60 MB) until other parses pushed them out.
+    [Fact]
+    public void Forgetting_a_large_document_drops_its_folding_tree_and_leaves_other_documents_trees()
+    {
+        var service = new TSqlLanguageService();
+        var (mine, other) = ("fold-forget-" + Unique(), "fold-keep-" + Unique());
+        var myText = LargeDocumentTests.BigProc() + $"\n/* {Unique()}\n*/\n";
+        var otherText = LargeDocumentTests.BigProc() + $"\n/* {Unique()}\n*/\n";
+        service.Folding(new FoldingParams { DocId = other, Text = otherText, Dialect = Dialect.Tsql });
+        service.Folding(new FoldingParams { DocId = mine, Text = myText, Dialect = Dialect.Tsql });
+        Assert.True(TSqlParsing.IsCachedText(myText));
+        Assert.True(TSqlParsing.IsCachedText(otherText));
+
+        service.Forget(mine);
+
+        Assert.False(TSqlParsing.IsCachedText(myText));
+        Assert.True(TSqlParsing.IsCachedText(otherText));
+        service.Forget(other);
+        Assert.False(TSqlParsing.IsCachedText(otherText));
+    }
+
+    [Fact]
+    public void Closing_the_last_tsql_document_drops_the_parses_by_text_alone_too()
+    {
+        DocModel.ClearCache();
+        TSqlParsing.ClearCache();
+        var service = new TSqlLanguageService();
+        // A run's classification parses by text alone: no document holds that tree.
+        var ran = $"SELECT 1 AS ran_{Unique()}";
+        TSqlParsing.Parse(ran);
+        var id = "last-" + Unique();
+        TSqlParsing.Parse($"SELECT 2 AS shown_{Unique()}", id);
+        Assert.True(TSqlParsing.IsCachedText(ran)); // kept while a document is open: a run right after reuses it
+
+        service.Forget(id);
+
+        Assert.False(TSqlParsing.IsCachedText(ran));
+    }
+
     [Fact]
     public void Folding_a_small_text_still_reuses_the_documents_parse()
     {

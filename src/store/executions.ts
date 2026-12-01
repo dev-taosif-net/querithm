@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { ErrorInfo, ExecState, PlanTree, ResultEditInfo, ServerMessage, StatementStats } from "../ipc/contract";
+import type { ErrorInfo, ExecState, PlanTree, ResultEditInfo, ServerMessage, StatementStats, StatisticsTotals } from "../ipc/contract";
 
 /** One execution as the UI sees it (§12 ExecutionView). Row data lives in results/model.ts, not here. */
 export interface ExecutionView {
@@ -16,7 +16,12 @@ export interface ExecutionView {
   truncated: boolean;
   error?: ErrorInfo | null;
   messages: ServerMessage[];
+  /** The first STATISTICS IO / TIME rows (the engine keeps at most 1,000 per run); `statisticsTotals` counts every row. */
   statistics: StatementStats[];
+  /** Rows past the engine's limit that were not sent (a loop sends a pair per statement). */
+  statisticsOmitted?: number;
+  /** Totals over every statistics row, the omitted ones too (null or absent: count `statistics` itself). */
+  statisticsTotals?: StatisticsTotals | null;
   plans: { batchIndex: number; plan: PlanTree; raw: string }[];
   /**
    * A compact fingerprint of the SQL the run executed (`sqlFingerprint`), not the text itself: `put` stores it, so three
@@ -34,6 +39,10 @@ export interface ExecutionView {
   setAfter?: Record<number, number>;
   /** Lines the webview wrote itself (a refused statement, a lost database): nothing ran, so there is no run summary. */
   notRun?: boolean;
+  /** The result memory budget released this run's rows while its tab was hidden (P3); messages and summary stay. */
+  released?: boolean;
+  /** The run ended in front of the user, or its tab was shown after it ended: the result budget may release it (P3). */
+  seen?: boolean;
 }
 
 /** Texts up to this length are their own fingerprint (trimmed); longer ones become their length and a 64-bit hash. */

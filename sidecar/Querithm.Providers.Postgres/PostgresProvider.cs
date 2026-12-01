@@ -182,6 +182,7 @@ public sealed class PostgresProvider : IDbProvider
     {
         Name = "PostgreSQL", DefaultDatabase = "postgres", DefaultSchema = "public", DefaultPort = 5432, DefaultAuth = AuthKind.Password,
         AuthKinds = [AuthKind.Password, AuthKind.Kerberos, AuthKind.EntraToken], Locations = [LocationKind.Server], NameMatch = StringComparer.Ordinal,
+        ReadsRemainingRows = true, // Npgsql consumes the rest of the result up to ReadyForQuery (P2)
     };
 
     public string? ValidateProfile(Profile p)

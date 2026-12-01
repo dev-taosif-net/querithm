@@ -238,6 +238,8 @@ export function ResultGrid({
   const [widths, setWidths] = useState(memory.widths);
   const [selection, setSelection] = useState(memory.selection);
   const initialScroll = useRef({ x: memory.x, y: memory.y });
+  /** The handle this grid last gave the panel (see the effect below the handle). */
+  const ownHandle = useRef<ResultGridHandle | null>(null);
   useEffect(() => { memory.widths = widths; memory.selection = selection; }, [memory, widths, selection]);
   const ref = useRef<DataEditorRef>(null);
   // The shown App Theme (mode and id): two dark themes differ, so the grid's colours are read again on either change.
@@ -667,7 +669,7 @@ export function ResultGrid({
     return rs.storageClass(row, col);
   };
 
-  if (handleRef) handleRef.current = {
+  const handle: ResultGridHandle = {
     copySelection(formatOrHeaders = false) {
       const mode: CopyFormat =
         typeof formatOrHeaders === "boolean"
@@ -740,6 +742,18 @@ export function ResultGrid({
     selectedRefs: () => selectedRows().map(refAt),
     revealRow,
   };
+  ownHandle.current = handle;
+  if (handleRef) handleRef.current = handle;
+  // The panel outlives the grid (a hidden tab unmounts only its grids, N-W1): a handle left in its ref keeps this result
+  // set alive through every closure above, so the result budget's release freed nothing (stress 2026-12-01: six 1M-row
+  // tabs, five released, renderer still 2.26 GB). Cleared only while it is still this grid's: a grid shown in its place
+  // (a new key) set its own during render, before this cleanup runs.
+  useEffect(() => {
+    if (handleRef) handleRef.current = ownHandle.current;
+    return () => {
+      if (handleRef && handleRef.current === ownHandle.current) handleRef.current = null;
+    };
+  }, [handleRef]);
 
   useEffect(() => {
     if (!onStatsChange) return;
