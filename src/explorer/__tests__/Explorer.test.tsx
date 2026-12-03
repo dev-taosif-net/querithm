@@ -42,6 +42,7 @@ import { useSettings } from "../../store/settings";
 import { snapKey, useSnapshots } from "../../store/snapshots";
 import { useTabs } from "../../store/tabs";
 import { useUi } from "../../store/ui";
+import { busySource, resetBusy, trackBusy } from "../../app/busy";
 
 const col = (name: string, over: object = {}) => ({ name, type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1, ...over });
 const obj = (id: number, schema: string, name: string, kind: ObjectKind, over: Partial<SnapObject> = {}): SnapObject => ({ id, schema, name, kind, ...over });
@@ -1438,3 +1439,40 @@ describe.each<Engine>(["mssql", "pg"])("Explorer groups (%s)", (engine) => {
 });
 
 const dbKeyOf = (id: string) => `db:${id}:AppDb`;
+
+describe.each<Engine>(["mssql", "pg"])("Explorer busy rows (%s, plans/2026-12-03-busy-feedback.md)", (engine) => {
+  const dflt = engine === "pg" ? "public" : "dbo";
+  afterEach(() => resetBusy());
+
+  it("an action started from an object, a database or a server says so on that row until it ends", async () => {
+    seed(engine);
+    render(<Explorer />);
+    click("Database AppDb");
+    click("Tables, 2");
+    const row = () => item(`table ${dflt}.Orders`);
+    expect(row().querySelector("[data-q-row-busy]")).toBeNull();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let p!: Promise<void>;
+    act(() => {
+      p = trackBusy("script", "Scripting CREATE Orders…", () => gate, { short: "Scripting…", source: busySource.object("p1", "AppDb", { schema: dflt, name: "Orders", kind: "table", id: 1 }) });
+    });
+    // Nothing for the first 180 ms: a quick action never narrows the row's name.
+    expect(row().querySelector("[data-q-row-busy]")).toBeNull();
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(row().querySelector("[data-q-row-busy]")?.textContent).toBe("Scripting…");
+    // Only that row: the other table of the same database says nothing.
+    expect(item("table sales.Weird Name]").querySelector("[data-q-row-busy]")).toBeNull();
+    await act(async () => {
+      release();
+      await p;
+    });
+    expect(row().querySelector("[data-q-row-busy]")).toBeNull();
+
+    act(() => void trackBusy("db", "Switching to AppDb…", () => new Promise(() => {}), { short: "Switching…", source: busySource.database("p1", "AppDb") }));
+    act(() => void trackBusy("srv", "Disconnecting…", () => new Promise(() => {}), { short: "Disconnecting…", source: busySource.server("p1") }));
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(item("Database AppDb").querySelector("[data-q-row-busy]")?.textContent).toBe("Switching…");
+    expect(item(/^DEV, Srv-p1/).querySelector("[data-q-row-busy]")?.textContent).toBe("Disconnecting…");
+  });
+});

@@ -10,6 +10,7 @@ import { useConnections } from "../store/connections";
 import { useUsages } from "../store/usages";
 import { toast, useUi } from "../store/ui";
 import { targetKindOf } from "./refactor";
+import { busySource, trackBusy } from "../app/busy";
 
 /** The text of every open tab on (profile, database): searched as it is now. */
 export function openTabsFor(profileId: string, database: string): OpenTabText[] {
@@ -23,14 +24,21 @@ export function openTabsFor(profileId: string, database: string): OpenTabText[] 
     });
 }
 
+let lookups = 0;
+
 async function symbolAtCursor(tabId: string) {
   const tab = useTabs.getState().tabs[tabId];
   const model = getModel(tabId);
   const pos = editorForTab(tabId)?.getPosition();
   if (!tab || !model || !pos) return null;
-  const sessionId = tab.profileId && tab.database ? await useConnections.getState().sessionFor(tab.profileId).catch(() => null) : null;
   const offset = model.getOffsetAt(pos);
-  const r = await rpc("refactor.symbolAt", { sessionId, database: tab.database ?? null, dialect: dialectOf(tab.profileId), text: model.getValue(), offset });
+  const text = model.getValue();
+  // The status bar and the tab say what is being looked up (a connect first can take seconds). Never joined with
+  // another lookup: each has its own cursor and text (F2 after Shift+F12 elsewhere looks up its own symbol).
+  const r = await trackBusy(`symbolAt\u001f${tabId}\u001f${++lookups}`, "Finding what is under the cursor…", async () => {
+    const sessionId = tab.profileId && tab.database ? await useConnections.getState().sessionFor(tab.profileId).catch(() => null) : null;
+    return rpc("refactor.symbolAt", { sessionId, database: tab.database ?? null, dialect: dialectOf(tab.profileId), text, offset });
+  }, { short: "Looking up…", source: busySource.tab(tabId) });
   return { tab, model, offset, ...r };
 }
 
@@ -125,14 +133,18 @@ export async function revealHit(hit: UsageHit, profileId?: string, database?: st
   };
   if (hit.tabId) return select(hit.tabId);
   if (!hit.object || !profileId || !database) return;
-  try {
-    const sessionId = await useConnections.getState().sessionFor(profileId);
-    const def = await rpc("meta.definition", { sessionId, object: { ...hit.object, profileId, database } });
-    const id = await openReadOnlyDefinition(profileId, database, hit.object, def.sql);
-    if (id) select(id);
-  } catch (e) {
-    toast("error", (e as Error).message);
-  }
+  const object = hit.object;
+  const name = object.schema ? `${object.schema}.${object.name}` : object.name;
+  await trackBusy(`revealHit\u001f${profileId}\u001f${database}\u001f${object.kind}\u001f${object.objectId ?? ""}\u001f${name}\u001f${hit.offset}`, `Opening ${name}…`, async () => {
+    try {
+      const sessionId = await useConnections.getState().sessionFor(profileId);
+      const def = await rpc("meta.definition", { sessionId, object: { ...object, profileId, database } });
+      const id = await openReadOnlyDefinition(profileId, database, object, def.sql);
+      if (id) select(id);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  }, { short: "Opening…" });
 }
 
 /** The rename's edits to open tabs, each tab as one undoable edit. */

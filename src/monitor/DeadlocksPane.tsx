@@ -2,6 +2,8 @@
 // Strictly read-only on the server. Exporting the original XML (.xdl) contains query text, so it asks first. The full
 // history read is kept in the monitor model (once per monitor, Refresh to read again); server text is shown escaped (S4).
 import { useEffect, useMemo, useState } from "react";
+import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
+import { BusyButtonContent } from "../app/LoadingStatus";
 import type { DeadlockEvent, DeadlockProcess } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { ask, toast } from "../store/ui";
@@ -60,11 +62,17 @@ export function DeadlocksPane({ model, profileId }: { model: MonitorModel; profi
 }
 
 function DeadlockDetail({ event, model, profileId }: { event: DeadlockEvent; model: MonitorModel; profileId: string }) {
+  const exportKey = busyKey("deadlockExport", model.monitorId, event.id);
+  const exporting = useBusyKey(exportKey);
   const exportXdl = async () => {
+    if (isBusy(exportKey)) return;
     const ok = await ask<boolean>((resolve) => ({ kind: "confirm", title: "Export the deadlock graph?", body: "The .xdl file contains the query text of every process in the deadlock (user data).", ok: "Export", resolve }));
     if (!ok) return;
+    if (isBusy(exportKey)) return;
     try {
-      const f = await rpc("monitor.deadlockXml", { monitorId: model.monitorId, eventId: event.id, confirmedText: true });
+      // The status bar says so while the engine writes the file, not while the save dialog is open.
+      const f = await trackBusy(exportKey, "Exporting the deadlock graph…",
+        () => rpc("monitor.deadlockXml", { monitorId: model.monitorId, eventId: event.id, confirmedText: true }), { short: "Exporting…" });
       const saved = await saveExport(f.path, f.fileName, { name: "Deadlock graph", extension: "xdl", mime: "application/xml" });
       if (saved) toast("success", `Saved ${saved}`);
     } catch (e) {
@@ -76,7 +84,9 @@ function DeadlockDetail({ event, model, profileId }: { event: DeadlockEvent; mod
       <div className="px-3 py-1.5 border-b border-line flex items-center gap-2 text-[11px]">
         <span className="text-muted">{event.source}{event.partial ? " · the report was cut off; what could be read is shown" : ""}</span>
         <span className="flex-1" />
-        <button className="q-btn" onClick={() => void exportXdl()}>Export .xdl…</button>
+        <button className="q-btn" aria-disabled={exporting || undefined} aria-busy={exporting || undefined} onClick={() => void exportXdl()}>
+          <BusyButtonContent busy={exporting} label="Export .xdl…" busyLabel="Exporting…" />
+        </button>
       </div>
       <div className="flex-1 min-h-0 overflow-auto">
         <DeadlockGraph event={event} />

@@ -1,6 +1,8 @@
 // History (B6): scrub to any retained tick and see sessions and blocking as they were; "Live" returns to now.
 // In memory only; export writes JSON (query text, login and host only when ticked — §13 user data).
 import { useEffect, useState } from "react";
+import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
+import { BusyButtonContent } from "../app/LoadingStatus";
 import type { HistoryResult, MonitorSnapshot } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { toast } from "../store/ui";
@@ -25,9 +27,13 @@ export function HistoryPane({ model }: { model: MonitorModel }) {
     rpc("monitor.history", { monitorId: model.monitorId, seq: hist.ticks[index].seq }).then((r) => setSnap(r.snapshot ?? null), () => setSnap(null));
   }, [index, hist, model.monitorId]);
   const ticks = hist?.ticks ?? [];
+  const exportKey = busyKey("monitorExport", model.monitorId);
+  const exporting = useBusyKey(exportKey);
   const exportJson = async () => {
+    if (isBusy(exportKey)) return;
     try {
-      const f = await rpc("monitor.export", { monitorId: model.monitorId, includeText });
+      // The status bar says so while the engine writes the file, not while the save dialog is open.
+      const f = await trackBusy(exportKey, "Exporting the monitor history…", () => rpc("monitor.export", { monitorId: model.monitorId, includeText }), { short: "Exporting…" });
       const saved = await saveExport(f.path, f.fileName, { name: "Monitor history", extension: "json", mime: "application/json" });
       if (saved) toast("success", `Saved ${saved}`);
     } catch (e) {
@@ -46,7 +52,9 @@ export function HistoryPane({ model }: { model: MonitorModel }) {
         <button className={`q-btn ${index == null ? "q-btn-primary" : ""}`} onClick={() => setIndex(null)}>Live</button>
         <span className="flex-1" />
         <label className="flex items-center gap-1"><input type="checkbox" checked={includeText} onChange={(e) => setIncludeText(e.target.checked)} /> include query text, logins and hosts</label>
-        <button className="q-btn" disabled={ticks.length === 0} onClick={() => void exportJson()}>Export…</button>
+        <button className="q-btn" disabled={ticks.length === 0} aria-disabled={exporting || undefined} aria-busy={exporting || undefined} onClick={() => void exportJson()}>
+          <BusyButtonContent busy={exporting} label="Export…" busyLabel="Exporting…" />
+        </button>
       </div>
       <div className="px-3 py-2 border-b border-line">
         <input type="range" className="w-full" min={0} max={Math.max(0, ticks.length - 1)} value={index ?? ticks.length - 1} disabled={ticks.length === 0}

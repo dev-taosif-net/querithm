@@ -251,7 +251,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     label,
     run: () => {
       void exportResultSet(s, f, exportName(s.index))
-        .then(() => s.truncated && toast("warn", `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.`))
+        .then((saved) => saved && s.truncated && toast("warn", `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.`))
         .catch((e) => toast("error", String(e)));
     },
   }));

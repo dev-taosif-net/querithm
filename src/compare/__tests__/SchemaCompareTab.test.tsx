@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { CompareItem, SchemaCompareResult } from "../../ipc/contract";
 import { useConnections } from "../../store/connections";
 import { useProfiles } from "../../store/profiles";
@@ -220,6 +220,29 @@ describe("SchemaCompareTab", () => {
       fireEvent.click(screen.getByText("Open in query tab"));
       expect(m.newQueryTab).toHaveBeenCalledWith({ profileId: "p", database: "Sales", text: "ALTER TABLE ...", title: "Migration.sql" });
       expect(m.toast).toHaveBeenCalledWith("info", expect.stringContaining("new tab on the target"));
+    });
+
+    it("while a new script is written the old one cannot be opened (regression: it opened the previous selection's script)", async () => {
+      setup();
+      await compare();
+      fireEvent.click(screen.getByText("Migration"));
+      await waitFor(() => expect(screen.getByText("2 statements")).toBeTruthy());
+      // The next script is slow: the data-loss toggle asks for it, and nothing has answered yet.
+      let answer!: (v: unknown) => void;
+      m.rpc.mockImplementation(async (method: string) => {
+        if (method === "schemaCompare.migrationSql") return new Promise((r) => (answer = r));
+        throw new Error("unexpected " + method);
+      });
+      fireEvent.click(screen.getByLabelText(/Include data-loss changes/));
+      await waitFor(() => expect(screen.getByText("Writing the script…")).toBeTruthy());
+      const open = screen.getByText("Open in query tab") as HTMLButtonElement;
+      expect(open.disabled).toBe(true);
+      fireEvent.click(open);
+      expect(m.newQueryTab).not.toHaveBeenCalled();
+      await act(async () => answer({ sql: "DROP TABLE x", statements: 1, warnings: [], skipped: [], transactional: true }));
+      await waitFor(() => expect((screen.getByText("Open in query tab") as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByText("Open in query tab"));
+      expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ text: "DROP TABLE x" }));
     });
 
     it("offers possible renames for checked tables, and includes the chosen ones; data-loss toggle re-requests", async () => {

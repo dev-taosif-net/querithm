@@ -5,7 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
   grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn() },
   chart: { props: null as Record<string, unknown> | null },
-  exportResultSet: vi.fn(async (..._a: unknown[]) => {}),
+  // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
+  exportResultSet: vi.fn(async (..._a: unknown[]) => true),
   actions: { runQuery: vi.fn(), setBottomTab: vi.fn(), showRun: vi.fn() },
   edit: { applyChanges: vi.fn(async (..._a: unknown[]) => true), reviewChanges: vi.fn(async (..._a: unknown[]) => true), scheduleTokens: vi.fn() },
   toast: vi.fn(),

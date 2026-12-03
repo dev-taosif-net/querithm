@@ -54,6 +54,8 @@ export async function startDebug(profileId: string, database: string, o: SnapObj
     getModel(tabId)?.setValue(src.source);
     wireGutter(tabId, debugId, o.id);
   } catch (e) {
+    // The tab was closed (or moved) while its session opened: the user moved on, nothing to say.
+    if ((e as Error)?.name === "SessionAbandoned") return;
     toast("error", `Debugger: ${(e as Error).message}`);
   }
 }

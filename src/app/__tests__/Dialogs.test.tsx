@@ -663,6 +663,26 @@ describe("execProc (both engines)", () => {
     expect(((h.a.newQueryTab.mock.calls[0] as any[])[0] as any).text).toBe("BEGIN\n  APP.P(A => 1);\nEND;\n/\n");
     expect((h.rpc.mock.calls.at(-1) as any[])[1].arguments).toContainEqual({ name: "C", value: { isNull: false, useDefault: false, text: "21" } });
   });
+  it("Oracle: Cancel while the call is being written opens no tab and runs nothing (regression: it still executed)", async () => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "or1", name: "Ora", engine: "oracle", environment: "dev", auth: "password", username: "app", host: "h" }] });
+    useSnapshots.setState({
+      entries: { "or1|FREEPDB1": { key: "or1|FREEPDB1", profileId: "or1", database: "FREEPDB1", status: "ready", index: { byId: new Map([[9, { id: 9, schema: "APP", name: "P", kind: "proc", params: [] }]]) } as any, version: 1 } as any },
+    });
+    h.sessionFor.mockResolvedValueOnce("s-or");
+    let answer!: (v: unknown) => void;
+    h.rpc.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    render(<Dialogs />);
+    show({ kind: "execProc", profileId: "or1", database: "FREEPDB1", objectId: 9 });
+    const user = userEvent.setup();
+    await user.click(screen.getByText("Execute"));
+    await waitFor(() => expect(h.rpc).toHaveBeenCalledWith("meta.script", expect.anything()));
+    // The Execute button says it is preparing and keeps focus (aria-disabled); a second press sends nothing.
+    expect(screen.getByText("Preparing…").closest("button")).toHaveAttribute("aria-busy", "true");
+    await user.click(screen.getByText("Cancel"));
+    await act(async () => answer({ sql: "BEGIN APP.P; END;" }));
+    expect(h.a.newQueryTab).not.toHaveBeenCalled();
+    expect(h.a.runQuery).not.toHaveBeenCalled();
+  });
   it("oracleArguments: defaults as useDefault, unticked NULL as NULL, outputs only with a value", () => {
     const ps = [
       { name: "A", type: "NUMBER", ordinal: 1, output: false, hasDefault: false },
@@ -798,7 +818,7 @@ describe("history", () => {
     await user.click(screen.getByText("SELECT 7 FROM dual"));
     expect(h.a.newQueryTab).toHaveBeenCalledWith({ profileId: "or1", database: "FREEPDB1", text: "SELECT 7 FROM dual", title: "history.sql" });
   });
-  it("searches full text when typing and shows 'Nothing found.' on failure", async () => {
+  it("searches full text when typing; a failed read says why, never 'Nothing found.' (regression: looked like lost history)", async () => {
     // the list call is debounced and cancelled by typing, so key the mock on the method rather than call order
     h.rpc.mockImplementation(async (m: string) => (m === "history.list" ? rows : []));
     render(<Dialogs />);
@@ -808,7 +828,8 @@ describe("history", () => {
     await waitFor(() => expect(screen.getByText("Nothing found.")).toBeInTheDocument(), { timeout: 2000 });
     h.rpc.mockRejectedValue(new Error("fts"));
     await userEvent.setup().type(screen.getByPlaceholderText("Search history…"), "x");
-    await waitFor(() => expect(screen.getByText("Nothing found.")).toBeInTheDocument(), { timeout: 2000 });
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Could not read the history: fts"), { timeout: 2000 });
+    expect(screen.queryByText("Nothing found.")).toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 // Import wizard: 1. pick and profile a file (whole file, preview from the data plane), 2. map it onto a new or
 // existing table (DDL and per-column verdicts from the sidecar), 3. load it with the native bulk path and a reject log.
-import { LoadingStatus, ProgressBar } from "../app/LoadingStatus";
+import { BusyButtonContent, LoadingStatus, ProgressBar } from "../app/LoadingStatus";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Engine, ImportColumnVerdict, ImportFormat, ImportInspectResult, ImportMapping, ImportProgressEvent, ImportReadOptions, ImportRunOptions, ImportTargetResult,
@@ -48,6 +48,8 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const [ins, setIns] = useState<ImportInspectResult | null>(null);
   const [progress, setProgress] = useState<ImportProgressEvent | null>(null);
   const [busy, setBusy] = useState(false);
+  // What `busy` waits on, so the button that started it says so (Regenerate, or Import starting: DDL and a session).
+  const [action, setAction] = useState<"check" | "run">("check");
   const [sessionId, setSessionId] = useState<string>();
   const [newTable, setNewTable] = useState(!d.table);
   // Where the sign-in owns a schema (Oracle, D4 S10) it is the default target; where the database is the schema (MySQL),
@@ -144,7 +146,9 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   };
 
   const check = async (m: ImportMapping[] | null = mapping) => {
-    if (!ins || !table.trim()) return;
+    // Not while the import starts: its DDL and run use what was checked, and this check's end would clear that busy.
+    if (!ins || !table.trim() || (busy && action === "run")) return;
+    setAction("check");
     setBusy(true);
     try {
       const sid = await ensureSession();
@@ -172,6 +176,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
 
   const run = async () => {
     if (!ins || !file || !target) return;
+    setAction("run");
     setBusy(true);
     setResult(null);
     try {
@@ -205,6 +210,8 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
         if (seen) onProgress(seen);
         return;
       }
+      // Both rounds came back blocked: nothing started, so the button is usable again (never stuck on "Starting import…").
+      setBusy(false);
     } catch (e) {
       const code = e instanceof RpcError ? e.appCode : undefined;
       toast("error", code === "fileToken" ? "The file can be imported once per pick. Pick it again to import it again." : (e as Error).message);
@@ -241,8 +248,10 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
           {step === "file" && <button className="q-btn q-btn-primary" disabled={!ins || busy || !table.trim()} onClick={() => void check()}>Next: target →</button>}
           {step === "target" && (
             <button className="q-btn q-btn-primary" disabled={busy || blocking.length > 0 || doubtBlocks}
+              aria-busy={(busy && action === "run") || undefined}
               title={blocking.length ? "Resolve the red verdicts first" : doubtBlocks ? "Check the table first: the last import into it may already have written these rows" : undefined} onClick={() => void run()}>
-              {newTable ? "Create table and import" : "Import"} {ins ? `${ins.rowCount.toLocaleString()} rows` : ""}
+              <BusyButtonContent busy={busy && action === "run"} busyLabel="Starting import…"
+                label={`${newTable ? "Create table and import" : "Import"}${ins ? ` ${ins.rowCount.toLocaleString()} rows` : ""}`} />
             </button>
           )}
           {step === "load" && !result && <button className="q-btn q-btn-danger" onClick={cancel}>Cancel import</button>}
@@ -377,7 +386,9 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                   ))}
                 </tbody>
               </table>
-              <button className="q-btn" onClick={() => void check()}>Regenerate CREATE TABLE</button>
+              <button className="q-btn" aria-disabled={busy || undefined} aria-busy={(busy && action === "check") || undefined} onClick={() => !busy && void check()}>
+                <BusyButtonContent busy={busy && action === "check"} label="Regenerate CREATE TABLE" busyLabel="Regenerating…" />
+              </button>
               <textarea className="q-input w-full h-40 q-mono text-[11px]" value={ddl} onChange={(e) => setDdl(e.target.value)} spellCheck={false} />
             </>
           ) : (
@@ -388,7 +399,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                   <tr key={m.fileColumn} className="border-t border-line/50">
                     <td className="q-mono">{m.fileColumn}</td>
                     <td>
-                      <select className="q-input h-[20px] py-0" value={m.targetColumn ?? ""} onChange={(e) => setMap(m.fileColumn, e.target.value || null)}>
+                      <select className="q-input h-[20px] py-0" value={m.targetColumn ?? ""} disabled={busy && action === "run"} onChange={(e) => setMap(m.fileColumn, e.target.value || null)}>
                         <option value="">(skip)</option>
                         {targetColumns.map((c) => <option key={c} value={c}>{c}</option>)}
                       </select>

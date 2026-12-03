@@ -7,9 +7,10 @@ import { activeTabState } from "../app/actions";
 import { lastBindingTarget } from "../app/lastBinding";
 import { openTool } from "../app/toolActions";
 import { saveBytes } from "../app/saveBytes";
+import { isBusy, trackBusy } from "../app/busy";
 import { ownSessionFor, sessionParam, tabScope, toolSession } from "../store/snapshots";
 import { toast } from "../store/ui";
-import type { CompareTabParams, SideState } from "./schemaCompare";
+import { exportModelKey, type CompareTabParams, type SideState } from "./schemaCompare";
 import type { DataCompareTabParams } from "./dataCompare";
 
 const asParams = (p: CompareTabParams) => p as unknown as Record<string, unknown>;
@@ -82,14 +83,22 @@ export async function sideParams(s: SideState): Promise<CompareSide> {
 }
 
 /** Saves a live side's schema as a .qschema.json file to compare against later (or to keep as a baseline). */
-export async function exportSchemaModel(s: SideState) {
+export async function exportSchemaModel(s: SideState): Promise<void> {
   if (s.kind !== "live" || !s.profileId || !s.database) return;
+  const live = s;
+  const key = exportModelKey(live);
+  // Reading a big schema takes seconds: the Save… button and the status bar say so (not while the save dialog is open:
+  // the work is done by then), and a second click meanwhile does nothing.
+  if (isBusy(key)) return;
   try {
-    const sessionId = await toolSession(s);
-    const file = await rpc("schemaCompare.exportModel", { sessionId, database: s.database, schema: s.schema ?? null });
+    const file = await trackBusy(key, `Reading the schema of ${live.database}…`, async () => {
+      const sessionId = await toolSession(live);
+      return rpc("schemaCompare.exportModel", { sessionId, database: live.database!, schema: live.schema ?? null });
+    }, { short: "Reading…" });
     const saved = await saveBytes(file.fileName, new TextEncoder().encode(file.json), { name: "Querithm schema", extension: "json", mime: "application/json" });
     if (saved) toast("success", `Saved ${saved}`);
   } catch (e) {
     toast("error", (e as Error).message);
   }
 }
+

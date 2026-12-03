@@ -32,6 +32,50 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, SQL Server index columns split on `,`, …).
   List and detail: [completion-audit-2026-11-25.md](AuditReport/completion-audit-2026-11-25.md) status table.
 
+## Busy feedback
+
+- **2026-12-03 · All engines · no Cancel for a slow Script as / Modify / Count rows.** They now show that they work
+  (`src/app/busy.ts`), but `meta.script`, `meta.definition` and `meta.rowCounts` take no cancellation, and
+  `src/ipc/client.ts` has no timeout, so a hung server leaves the status item counting. The same holds for a tab's
+  first `session.open` (driver or SSH connect timeout): Run stays "Connecting…" and F5 says the run is still starting.
+  Closing the tab frees the tab, but its status item keeps counting until the call ends. A `tx.commit` that never
+  answers keeps Commit / Rollback unavailable, and closing that tab waits 10 s, then keeps it open with the reason.
+  Next: a cancellable token on those RPCs (contract + every provider), a Cancel on the status item, and dropping a
+  closed tab's items; test with a fake that never answers.
+- **2026-12-03 · All engines · two quick database switches can end on the first one** (pre-existing). Each sends its
+  own `session.changeDatabase`, and the tab takes whichever answer comes last (`src/app/actions.ts` `changeDatabase`);
+  switching back to the original database before the first answer is ignored (the early return reads the old value).
+  Next: serialize switches per tab or drop a stale answer by sequence number; test with answers released out of order.
+  Plan: [2026-12-03-busy-feedback.md](plans/2026-12-03-busy-feedback.md) decision 4.
+- **2026-12-03 · All engines · busy feedback not checked in a browser.** §14 #41 (indicator ≤ 200 ms after the click)
+  is covered by Vitest and CSS only; `node scripts/bench/smoke-ui.mjs` and `pnpm bench` were not run (the SQL Server
+  fixture cannot start while `peopledesk-tests-mssql` holds port 14333) and the smoke has no Script as step. Next: add
+  "Script as ▸ CREATE shows Scripting… then one tab" to `smoke-ui.mjs`, run it and `pnpm bench` with the fixture up.
+- **2026-12-03 · UI · busy feedback leftovers.** (1) A run dropped because its tab moved to another server or database
+  while connecting ends with no message (`SessionAbandoned` is quiet by design). (2) Busy lookups scan the few running
+  entries (`useBusy` selectors in every visible Explorer row and tab header); not measured, and only start/end trigger
+  them. (3) The "the tab stays open" toast reads oddly when deleting a profile. (4) The test "closing a tab whose BEGIN
+  is still connecting" runs on real timers, so a regression shows as a timeout. Next: an info toast for (1); profile
+  (2) with 25,000 Explorer rows before indexing it (§14 #33 fixture).
+- **2026-12-03 · Pre-existing, found in the busy-feedback reviews.** (1) Two notebook cells that both hit `notFound`
+  can leak a reopened session (`actions.ts` `executeOnTab` clears `sessionId` unconditionally). Fix: clear only the
+  session that failed. (2) `startDebug.ts`: a declined reconnect still toasts "Debugger: Not connected." and keeps the
+  placeholder tab. (3) **Production safety:** data compare's "Open sync script" uses the sides as they are now, not
+  as compared: change the target (or Swap) after a compare and the old compare's INSERT/UPDATE/DELETE opens in a tab
+  on the new target (`src/compare/DataCompareTab.tsx` `writeSync` reads `target`). Fix: keep the compared target with
+  `start` and use it, or disable the button while the sides differ. (4) Import wizard: two mapping changes in a row
+  run two checks; the first to end clears busy, so Import can start while the second check is pending, and its late
+  answer puts the wizard back on the target step mid-import (`ImportWizardDialog.tsx` `check`). Fix: a request counter
+  so only the newest check applies, or disable the mapping selects while any check runs. Each needs a regression test
+  in its area's suite.
+- **2026-12-03 · Sidecar · gate run with a separate build folder.** `dotnet test sidecar` could not build in place (the
+  owner's dev bridge holds `Querithm.Host/bin`), so it ran with `--artifacts-path sidecar/qtest`. 13 failed under load
+  and 10 of them passed alone. The 3 `SidecarProcessTests` cannot run in that layout (they look for the host at its
+  usual path). No sidecar code changed. Next: run `pnpm test` with the dev bridge stopped.
+- **2026-12-03 · UI · two waits still show only a disabled button.** The grid's "Review SQL" (`ResultsPanel.tsx`
+  `setReviewing`: the wait includes the review dialog, so a status label would be wrong) and the group manager's
+  buttons (local store, fast). Next: a label for the review's first read only; test in `ResultsPanel.test.tsx`.
+
 ## Object Explorer
 
 - **2026-12-03 · All engines · Alt+←, Ctrl+Shift+← and Ctrl+Alt+← in the tree fold one row** (pre-existing, found in

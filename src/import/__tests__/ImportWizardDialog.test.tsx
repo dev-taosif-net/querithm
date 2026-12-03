@@ -273,7 +273,7 @@ describe("target step", () => {
     await toTarget(INS(), target, { table: "t" });
     expect(screen.getByText("widen")).toBeTruthy();
     expect(screen.getByText("req has no source")).toBeTruthy();
-    const importBtn = screen.getByText(/^Import 1,234 rows/) as HTMLButtonElement;
+    const importBtn = screen.getByText(/^Import 1,234 rows/).closest("button") as HTMLButtonElement;
     expect(importBtn.disabled).toBe(true);
     expect(importBtn.title).toBe("Resolve the red verdicts first");
     const fixBoxes = screen.getAllByText("run").map((e) => e.closest("label")!.querySelector("input") as HTMLInputElement);
@@ -393,7 +393,18 @@ describe("load step", () => {
     await toTarget();
     m.rpc.mockImplementation(async (method: string) => (method === "import.run" ? { blocked: { reason: "prodFirstRun" } } : undefined));
     fireEvent.click(screen.getByText("Create table and import 1,234 rows"));
-    await waitFor(() => expect((screen.getByText("Create table and import 1,234 rows") as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByText("Create table and import 1,234 rows").closest("button") as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it("blocked twice (confirmed, then refused again): the button is usable again, never stuck on Starting import… (regression)", async () => {
+    await started();
+    m.ask.mockResolvedValue(true);
+    m.rpc.mockImplementation(async (method: string) => (method === "import.run" ? { blocked: { reason: "prodFirstRun" } } : undefined));
+    fireEvent.click(screen.getByText("Create table and import 1,234 rows"));
+    await waitFor(() => expect(m.rpc.mock.calls.filter((c) => c[0] === "import.run")).toHaveLength(2));
+    await waitFor(() => expect(screen.getByText("Create table and import 1,234 rows").closest("button")!.getAttribute("aria-busy")).toBeNull());
+    expect((screen.getByText("Create table and import 1,234 rows").closest("button") as HTMLButtonElement).disabled).toBe(false);
+    m.ask.mockReset();
   });
 
   it("explains a reused file token and other run errors", async () => {
@@ -435,7 +446,7 @@ describe("load step", () => {
     // A new wizard on the same table (the file picked again): the import waits for the check.
     await toTarget();
     m.rpc.mockImplementation(async (method: string) => (method === "import.run" ? { jobId: "job2" } : undefined));
-    const button = screen.getByText("Create table and import 1,234 rows") as HTMLButtonElement;
+    const button = screen.getByText("Create table and import 1,234 rows").closest("button") as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(screen.getByRole("alert").textContent).toContain("may already have written its rows");
     expect(screen.getByRole("alert").textContent).toContain("1,234 rows from 2024 sales.v2.csv");
@@ -451,7 +462,7 @@ describe("load step", () => {
     cleanup();
     // That import succeeded: the table is no longer in doubt.
     await toTarget();
-    expect((screen.getByText("Create table and import 1,234 rows") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByText("Create table and import 1,234 rows").closest("button") as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

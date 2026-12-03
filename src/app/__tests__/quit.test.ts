@@ -51,7 +51,7 @@ import { useSettings } from "../../store/settings";
 import { useEngineStatus } from "../../store/engine";
 import { useUpdates } from "../../store/updates";
 import { CLOSE_REQUESTED, INSTALLING_BODY, installQuitGuard, onCloseRequested } from "../quit";
-import { CLOSE_CANCEL_WAIT_MS } from "../actions";
+import { CLOSE_CANCEL_WAIT_MS, txAction } from "../actions";
 
 function addTab(t: Partial<TabState> & { id: string }) {
   const { id, title, ...rest } = t;
@@ -206,6 +206,34 @@ describe("closing the window (H4)", () => {
       expect(h.closeAnswer).toHaveBeenLastCalledWith(true);
       expect(h.resolvePending).not.toHaveBeenCalled(); // Apply cannot run while the query holds the session
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("quitting while a COMMIT never answers asks once more and names the staged grid edits it discards (W1, W4)", async () => {
+    let answerCommit: ((v: unknown) => void) | undefined;
+    let commit: Promise<unknown> | undefined;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      addTab({ id: "a", sessionId: "s1", txState: "open", executions: ["e1"] });
+      h.pending.mockImplementation((ids) => (ids.includes("e1") ? [{ counts: { updates: 3, inserts: 0, deletes: 1 } }] : []));
+      h.rpc.mockImplementation((m: string) => (m === "tx.commit" ? new Promise((r) => (answerCommit = r)) : Promise.resolve(undefined)));
+      commit = txAction("a", "commit");
+      await vi.advanceTimersByTimeAsync(0);
+      const quit = onCloseRequested();
+      await vi.advanceTimersByTimeAsync(CLOSE_CANCEL_WAIT_MS + 10);
+      const d = await dialog("confirm");
+      expect(d.title).toBe("Quit anyway?");
+      expect(d.body).toContain("has not answered yet");
+      expect(d.body).toContain("(3 updated, 0 new and 1 deleted row(s)) are discarded");
+      answer(d, true);
+      await quit;
+      expect(h.closeAnswer).toHaveBeenLastCalledWith(true);
+      expect(h.rpc).not.toHaveBeenCalledWith("tx.rollback", expect.anything());
+    } finally {
+      // The late answer ends the action even when an assertion failed, so no later test on tab "a" meets it.
+      answerCommit?.({ txState: "none" });
+      await commit;
       vi.useRealTimers();
     }
   });

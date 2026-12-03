@@ -10,11 +10,13 @@ import { capabilityRefusal, useConnections } from "../store/connections";
 import { ownSessionFor, sessionParam, useToolSnapshot } from "../store/snapshots";
 import { toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
+import { BusyButtonContent, LoadingStatus, useShowAfter } from "../app/LoadingStatus";
+import { useBusyKey } from "../app/busy";
 import { initMonaco, monaco } from "../editor/monaco";
 import { languageFor } from "../editor/editors";
 import { knownEngine } from "../engines";
 import {
-  buildRows, CLASS_BADGE, CLASS_FILTERS, counts, defaultSelection, filterItems, itemName, renameKey, sideReady, sideTitle, swapSides, whitespaceOnly,
+  buildRows, CLASS_BADGE, exportModelKey, CLASS_FILTERS, counts, defaultSelection, filterItems, itemName, renameKey, sideReady, sideTitle, swapSides, whitespaceOnly,
   type ClassFilter, type CompareTabParams, type GroupBy, type SideState,
 } from "./schemaCompare";
 import { exportSchemaModel, pickSchemaFile, sideParams } from "./compareActions";
@@ -149,6 +151,7 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
   const profiles = useProfiles((s) => s.profiles);
   const live = side.kind === "live" ? side : null;
   const server = useConnections((s) => (live?.profileId ? s.servers[live.profileId] : undefined));
+  const saving = useBusyKey(exportModelKey(side));
   // A session-owned engine's side reads its tab session's view (Phase D0d); a server engine, the shared snapshot.
   const snap = useToolSnapshot(live ?? undefined).entry?.snapshot;
   const schemas = useMemo(() => (snap ? [...new Set(snap.objects.map((o) => o.schema))].sort() : []), [snap]);
@@ -187,8 +190,8 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
             <option value="">All schemas</option>
             {schemas.map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
-          <button className="q-btn h-[22px]" disabled={!sideReady(side)} title="Save this schema to a file, to compare against later"
-            onClick={() => void exportSchemaModel(side)}>Save…</button>
+          <button className="q-btn h-[22px]" disabled={!sideReady(side)} aria-disabled={saving || undefined} aria-busy={saving || undefined} title="Save this schema to a file, to compare against later"
+            onClick={() => void exportSchemaModel(side)}><BusyButtonContent busy={saving} label="Save…" busyLabel="Reading…" /></button>
         </>
       )}
     </div>
@@ -277,6 +280,10 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
       modified.dispose();
     };
   }, [language]);
+  // The previous object's diff stays until the new one arrives; meanwhile it is dimmed and says it is loading.
+  const [loading, setLoading] = useState(false);
+  // The row appears after 180 ms: a quick load never makes the editor shrink and grow back.
+  const showLoading = useShowAfter(loading);
   useEffect(() => {
     let live = true;
     setError(null);
@@ -286,11 +293,21 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
       m.original.setValue(left);
       m.modified.setValue(right);
     };
-    if (!item) set("", "");
-    else
+    if (!item) {
+      setLoading(false);
+      set("", "");
+    } else {
+      setLoading(true);
       rpc("schemaCompare.objectSql", { compareId, key: item.key })
         .then((r) => set(r.target ?? "-- not in the target\n", r.source ?? "-- not in the source\n"))
-        .catch((e) => live && setError((e as Error).message));
+        .catch((e) => {
+          if (!live) return;
+          // The previous object's SQL is not this object's: it goes, so the error is never shown beside the wrong diff.
+          set("", "");
+          setError((e as Error).message);
+        })
+        .finally(() => live && setLoading(false));
+    }
     return () => {
       live = false;
     };
@@ -304,7 +321,8 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
         </div>
       )}
       {error && <div className="px-3 py-1 text-err">{error}</div>}
-      <div ref={host} className="flex-1 min-h-0" />
+      {showLoading && <div className="px-3 py-1 border-b border-line"><LoadingStatus label={`Loading ${item?.name ?? "the object"}…`} /></div>}
+      <div ref={host} className={`flex-1 min-h-0 ${loading ? "opacity-50" : ""}`} aria-busy={loading || undefined} />
     </div>
   );
 }
@@ -329,9 +347,16 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
       ed.dispose();
     };
   }, [language]);
+  // While a new script is written for the changed selection the old one is stale: dimmed, and it cannot be opened.
+  const [updating, setUpdating] = useState(false);
+  const showUpdating = useShowAfter(updating);
   useEffect(() => {
-    if (result.migrationRefusal) return;
+    if (result.migrationRefusal) {
+      setUpdating(false);
+      return;
+    }
     let live = true;
+    setUpdating(true);
     rpc("schemaCompare.migrationSql", {
       compareId: result.compareId, keys: [...checked], includeDataLoss: dataLoss,
       renames: result.possibleRenames.filter((r) => checked.has(r.tableKey) && renames.has(renameKey(r))),
@@ -342,14 +367,21 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
         setError(null);
         editor.current?.setValue(m.sql);
       })
-      .catch((e) => live && setError((e as Error).message));
+      .catch((e) => {
+        if (!live) return;
+        // The previous selection's script is not this selection's: it goes, so it cannot be opened by mistake.
+        setMig(null);
+        editor.current?.setValue("");
+        setError((e as Error).message);
+      })
+      .finally(() => live && setUpdating(false));
     return () => {
       live = false;
     };
   }, [result, checked, renames, dataLoss]);
 
   const open = () => {
-    if (!mig || target.kind !== "live" || !target.profileId || !target.database) return;
+    if (!mig || updating || target.kind !== "live" || !target.profileId || !target.database) return;
     newQueryTab({ profileId: target.profileId, database: target.database, text: mig.sql, title: "Migration.sql" });
     toast("info", "The migration is in a new tab on the target. Review it, then run it.");
   };
@@ -363,8 +395,8 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
             <input type="checkbox" checked={dataLoss} onChange={(e) => setDataLoss(e.target.checked)} /> Include data-loss changes (drops, type changes)
           </label>
           <div className="flex-1" />
-          {mig && <span className="text-muted">{mig.statements} statements</span>}
-          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || mig.statements === 0} onClick={open}>Open in query tab</button>
+          {showUpdating ? <LoadingStatus label="Writing the script…" /> : mig && <span className="text-muted">{mig.statements} statements</span>}
+          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || updating || mig.statements === 0} onClick={open}>Open in query tab</button>
         </div>
         {!result.transactionalDdl && <div className="text-warn">This engine commits DDL as it goes: the script cannot roll back if a step fails.</div>}
         {offered.length > 0 && (
@@ -383,7 +415,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
         {mig && mig.warnings.length > 0 && <div className="text-warn" title={mig.warnings.join("\n")}>Review: {mig.warnings.length} — {mig.warnings[0]}{mig.warnings.length > 1 ? "…" : ""}</div>}
         {error && <div className="text-err">{error}</div>}
       </div>
-      <div ref={host} className="flex-1 min-h-0" />
+      <div ref={host} className={`flex-1 min-h-0 ${updating ? "opacity-50" : ""}`} aria-busy={updating || undefined} />
     </div>
   );
 }

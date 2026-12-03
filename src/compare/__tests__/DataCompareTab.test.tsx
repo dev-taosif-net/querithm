@@ -67,7 +67,7 @@ describe("DataCompareTab", () => {
   it("shows guidance until a comparison starts, and Compare needs both sides ready", () => {
     setup({ source: { mode: "table" }, target: { mode: "table" } });
     expect(screen.getByText(/Pick a table or write a query on each side/)).toBeTruthy();
-    expect((screen.getByText("Compare") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText("Compare").closest("button") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("starts a table-to-table compare with parsed key and options, retitles and rebinds the tab to the target", async () => {
@@ -155,7 +155,7 @@ describe("DataCompareTab", () => {
     expect(screen.getByRole("alert").textContent).toBe("key not unique");
     expect(screen.getByText(/showing the first 50,000 differences/)).toBeTruthy();
     expect(screen.getByText(/cancelled/)).toBeTruthy();
-    expect((screen.getByText("Open sync script") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText("Open sync script").closest("button") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("names the limit that stopped keeping differences", async () => {
@@ -252,6 +252,20 @@ describe("DataCompareTab", () => {
       expect(m.toast).toHaveBeenCalledWith("info", "3 statement(s) for 1,234 row(s) in a new tab on the target. Review it, then run it. skipped identity");
     });
 
+    it("while Compare again starts, Open sync script does nothing (regression: the old compare's script on the new target)", async () => {
+      await withGrid();
+      act(() => m.notify!(progress({ done: true })));
+      // The next start is slow: it has not answered yet.
+      let answerStart!: (v: unknown) => void;
+      m.rpc.mockImplementationOnce(() => new Promise((r) => (answerStart = r)));
+      fireEvent.click(screen.getByText("Compare again"));
+      await waitFor(() => expect(screen.getByText("Open sync script").closest("button")!.getAttribute("aria-disabled")).toBe("true"));
+      fireEvent.click(screen.getByText("Open sync script"));
+      await act(async () => {});
+      expect(m.rpc.mock.calls.some((c) => c[0] === "dataCompare.syncSql")).toBe(false);
+      await act(async () => answerStart({ ...START, compareId: "cmp2", executionId: "ex2" }));
+    });
+
     it("reports a sync script failure and disables it when no operation is chosen", async () => {
       await withGrid();
       act(() => m.notify!(progress({ done: true })));
@@ -260,7 +274,7 @@ describe("DataCompareTab", () => {
       await waitFor(() => expect(m.toast).toHaveBeenCalledWith("error", "no key"));
       fireEvent.click(screen.getByLabelText(/Insert source-only rows/));
       fireEvent.click(screen.getByLabelText(/Update different rows/));
-      expect((screen.getByText("Open sync script") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByText("Open sync script").closest("button") as HTMLButtonElement).disabled).toBe(true);
     });
   });
 
@@ -268,7 +282,7 @@ describe("DataCompareTab", () => {
     setup({ target: { mode: "query", profileId: "p", database: "Sales", query: "select 1" } });
     await start();
     act(() => m.notify!(progress({ done: true })));
-    const btn = screen.getByText("Open sync script") as HTMLButtonElement;
+    const btn = screen.getByText("Open sync script").closest("button") as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(btn.title).toContain("needs a table");
   });

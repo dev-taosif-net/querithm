@@ -1,6 +1,7 @@
 // ER diagram tab: neighbourhood, schema and current-query modes over the cached snapshot (no server roundtrip),
 // column-to-column FK edges, search highlight, Shift+Click selection → generated JOIN, and SVG/PNG export.
-import { LoadingStatus } from "../app/LoadingStatus";
+import { BusyButtonContent, LoadingStatus } from "../app/LoadingStatus";
+import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Background, Controls, MiniMap, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -162,7 +163,16 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
     newQueryTab({ profileId, database, text: r.sql, title: "Join.sql" });
   };
 
-  const loadRowCounts = async () => {
+  const rowsKey = busyKey("erdRows", tool.id);
+  const exportKey = (format: "svg" | "png") => busyKey("erdExport", tool.id, format);
+  const countingRows = useBusyKey(rowsKey);
+  const exportingSvg = useBusyKey(exportKey("svg"));
+  const exportingPng = useBusyKey(exportKey("png"));
+  // Counting every table's rows, and drawing a large diagram to PNG, take seconds: the buttons and the status bar say so.
+  const loadRowCounts = () => trackBusy(rowsKey, `Counting rows of ${graph.nodes.length} tables…`, countRows, { short: "Counting…" });
+
+
+  const countRows = async () => {
     try {
       const sessionId = await toolSession(tool);
       const counts = await rpc("meta.rowCounts", { sessionId, database, objectIds: graph.nodes.map((n) => n.id) });
@@ -172,11 +182,15 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
     }
   };
 
+  // Drawing a large diagram to PNG takes a second or more: the button and the status bar say so while it draws (not
+  // while the save dialog is open), and a second click meanwhile does nothing.
   const exportAs = async (format: "svg" | "png") => {
-    if (!positions) return;
+    if (!positions || isBusy(exportKey(format))) return;
     const svg = buildSvg(graph, positions, erdColors());
     try {
-      const bytes = format === "svg" ? new TextEncoder().encode(svg) : await svgToPng(svg);
+      const bytes = format === "svg"
+        ? new TextEncoder().encode(svg)
+        : await trackBusy(exportKey(format), "Exporting the diagram to PNG…", () => svgToPng(svg), { short: "Exporting…" });
       const name = `erd-${database}${mode === "neighbourhood" && params.rootId != null ? `-${graph.nodes.find((n) => n.id === params.rootId)?.name ?? ""}` : ""}.${format}`;
       const saved = await saveBytes(name, bytes, { name: format.toUpperCase(), extension: format, mime: format === "svg" ? "image/svg+xml" : "image/png" });
       if (saved) toast("success", `Saved ${saved}`);
@@ -236,9 +250,15 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
             <button className="q-btn h-[22px]" onClick={() => setSelected([])}>Clear selection ({selected.length})</button>
           )}
           <button className="q-btn h-[22px]" disabled={selected.length < 2} title="Shift+Click tables to select them" onClick={generateJoin}>Generate SELECT</button>
-          <button className="q-btn h-[22px]" onClick={() => void loadRowCounts()}>Load row counts</button>
-          <button className="q-btn h-[22px]" disabled={!positions} onClick={() => void exportAs("svg")}>SVG</button>
-          <button className="q-btn h-[22px]" disabled={!positions} onClick={() => void exportAs("png")}>PNG</button>
+          <button className="q-btn h-[22px]" aria-disabled={countingRows || undefined} aria-busy={countingRows || undefined} onClick={() => void loadRowCounts()}>
+            <BusyButtonContent busy={countingRows} label="Load row counts" busyLabel="Counting…" />
+          </button>
+          <button className="q-btn h-[22px]" disabled={!positions} aria-disabled={exportingSvg || undefined} aria-busy={exportingSvg || undefined} onClick={() => void exportAs("svg")}>
+            <BusyButtonContent busy={exportingSvg} label="SVG" busyLabel="SVG" />
+          </button>
+          <button className="q-btn h-[22px]" disabled={!positions} aria-disabled={exportingPng || undefined} aria-busy={exportingPng || undefined} onClick={() => void exportAs("png")}>
+            <BusyButtonContent busy={exportingPng} label="PNG" busyLabel="PNG" />
+          </button>
         </div>
       </div>
       <div className="flex-1 min-h-0 relative">

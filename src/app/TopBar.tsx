@@ -24,6 +24,8 @@ import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from ".
 import { useSettings } from "../store/settings";
 import { actualPlanWithRun, assertNever, engineTraits, ENGINE_LIST, ENGINES } from "../engines";
 import type { Engine } from "../ipc/contract";
+import { busySource, txBusyKey, TX_BUSY, useBusy, useBusyLabel, useSwitchingDatabase } from "./busy";
+import { BusyIconSwap, useShowAfter } from "./LoadingStatus";
 
 /** A transaction open this long is a lock risk: its group's border goes to full strength (never blinks). */
 export const LONG_TX_MS = 5 * 60_000;
@@ -200,6 +202,12 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
     return !!d && d.state !== "finished" && d.state !== "error";
   });
   const running = useRunning(tab);
+  // The tab's session is opening (first run, Tx, Explain): Run says so. A press goes to Run as F5 does: it waits on
+  // that session, or says the tab's run is still starting.
+  const connecting = useBusyLabel(tab ? busySource.session(tab.id) : undefined);
+  // The tab's database switch waiting on the server: the database button says so until the answer.
+  const switching = useSwitchingDatabase(tab?.id);
+  const showSwitching = useShowAfter(!!switching);
   const swappedAt = useRef(0);
   const was = useRef(running);
   useEffect(() => {
@@ -225,7 +233,9 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
 
   const runLabel = running
     ? "Cancel the running query"
-    : debugging
+    : connecting
+      ? `Run: ${connecting}`
+      : debugging
       ? "Continue debugging"
       : !tab
         ? "Run (open a query first)"
@@ -289,11 +299,13 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
               className="q-tb !h-[22px] !px-1 !min-w-[52px] flex-[1.6_1_0%] max-w-max justify-start font-semibold"
               onClick={() => useUi.getState().setPalette({ mode: "databases" })}
               title={tip(tab ? `Change database: ${database}${disconnected ? ". Disconnected: running asks before reconnecting" : ""}` : `New queries open in ${database}. Choose another database`, "palette.databases")}
-              aria-label={`Change database, now ${database}`}
+              aria-label={`Change database, now ${database}${switching ? `. ${switching}` : ""}`}
+              aria-busy={!!switching || undefined}
             >
               <span className="flex items-center gap-1.5 min-w-0">
                 {disconnected && <span aria-hidden className="w-2 h-2 rounded-full border border-fg shrink-0" />}
                 <span data-testid="strip-database" className="truncate text-[11px]">{database}</span>
+                {showSwitching && <Icon name="spinner" size={11} className="q-spin text-muted" />}
               </span>
             </button>
             {lost && (
@@ -327,6 +339,7 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
             // Continue (debugger) and Run +plan widen it instead of clipping.
             className={`q-tb !h-auto rounded-none !min-w-[77px] xl:!min-w-[83px] max-[1100px]:!min-w-[70px] font-semibold ${running ? "!gap-1 !px-1" : ""} ${tone}`}
             aria-disabled={!tab || undefined}
+            aria-busy={(!!connecting && !running) || undefined}
             aria-label={runLabel}
             aria-keyshortcuts={runKeys}
             title={`${runLabel} (${runKeys})`}
@@ -351,7 +364,7 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
               </>
             ) : (
               <>
-                <Icon name="play" size={12} />
+                <BusyIconSwap busy={!!connecting}><Icon name="play" size={12} /></BusyIconSwap>
                 Run
                 {plan ? (
                   <span className="px-1 py-px rounded-[3px] bg-accent/15 text-accent text-[10px] font-bold">+plan</span>
@@ -478,25 +491,33 @@ function fmtClock(ms: number) {
 function TxSlot({ tab }: { tab: TabState | undefined }) {
   const running = useRunning(tab);
   const offline = useConnections((s) => !!tab?.profileId && (!!s.disconnected[tab.profileId] || s.servers[tab.profileId]?.status === "error"));
-  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} />;
-  const off = !tab?.profileId || running || offline;
+  // Begin, Commit or Rollback waiting on the server: its button shows a spinner and a second click does nothing.
+  const pending = useTxPending(tab?.id);
+  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} />;
+  const off = !tab?.profileId || running || offline || !!pending;
   return (
     <button
       type="button"
       className="q-tb"
       aria-disabled={off || undefined}
+      aria-busy={!!pending || undefined}
       onClick={guarded(off, () => tab && void txAction(tab.id, "begin"))}
-      title={!tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : running ? "Wait for the running query" : offline ? "Reconnect first" : "Begin transaction: pins a connection to this tab"}
+      title={pending ?? (!tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : running ? "Wait for the running query" : offline ? "Reconnect first" : "Begin transaction: pins a connection to this tab")}
       aria-label="Begin transaction (Tx)"
     >
-      <Icon name="transaction" className="text-muted" />
+      <BusyIconSwap busy={!!pending} size={14}><Icon name="transaction" className="text-muted" /></BusyIconSwap>
       <span className="hidden min-[1440px]:inline">Tx</span>
     </button>
   );
 }
 
+/** The label of the tab's transaction action while it waits on the server ("Committing…"), else undefined. */
+function useTxPending(tabId: string | undefined) {
+  return useBusy((s) => (tabId ? s.entries.find((e) => e.key === txBusyKey(tabId))?.label : undefined));
+}
+
 /** Its own 1 Hz clock, so the rest of the bar never re-renders for it. */
-function TxGroup({ tab, running }: { tab: TabState; running: boolean }) {
+function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; pending?: string }) {
   const open = tab.txState === "open";
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -506,7 +527,8 @@ function TxGroup({ tab, running }: { tab: TabState; running: boolean }) {
   }, [open]);
   const age = now - (tab.txStartedAt ?? now);
   const long = open && age >= LONG_TX_MS;
-  const why = running ? "Wait for the running query" : undefined;
+  const why = pending ?? (running ? "Wait for the running query" : undefined);
+  const off = running || !!pending;
   return (
     <div role="group" aria-label={open ? "Open transaction" : "Transaction state unknown"} className={`flex items-stretch h-[28px] rounded-md border bg-warn/(--q-warn-row-alpha) ${long ? "border-warn" : "border-warn/45"}`}>
       <span
@@ -518,13 +540,13 @@ function TxGroup({ tab, running }: { tab: TabState; running: boolean }) {
         <span role="timer" className="q-mono tabular-nums">{open ? fmtClock(age) : "?"}</span>
       </span>
       <span aria-hidden className="w-px bg-warn/40" />
-      <button type="button" className="q-tb !h-auto rounded-none max-[1100px]:!px-1.5" aria-disabled={running || undefined} title={why ?? "Commit"} onClick={guarded(running, () => void txAction(tab.id, "commit"))}>
-        <Icon name="check" size={14} strokeWidth={2.25} className="text-ok" />
+      <button type="button" className="q-tb !h-auto rounded-none max-[1100px]:!px-1.5" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.commit || undefined} title={why ?? "Commit"} onClick={guarded(off, () => void txAction(tab.id, "commit"))}>
+        <BusyIconSwap busy={pending === TX_BUSY.commit} size={14}><Icon name="check" size={14} strokeWidth={2.25} className="text-ok" /></BusyIconSwap>
         Commit
       </button>
       <span aria-hidden className="w-px bg-warn/40" />
-      <button type="button" className="q-tb !h-auto rounded-l-none max-[1100px]:!px-1.5" aria-disabled={running || undefined} title={why ?? "Roll back"} onClick={guarded(running, () => void txAction(tab.id, "rollback"))}>
-        <Icon name="undo" size={14} strokeWidth={2.25} className="text-err" />
+      <button type="button" className="q-tb !h-auto rounded-l-none max-[1100px]:!px-1.5" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.rollback || undefined} title={why ?? "Roll back"} onClick={guarded(off, () => void txAction(tab.id, "rollback"))}>
+        <BusyIconSwap busy={pending === TX_BUSY.rollback} size={14}><Icon name="undo" size={14} strokeWidth={2.25} className="text-err" /></BusyIconSwap>
         Rollback
       </button>
     </div>

@@ -1653,6 +1653,21 @@ select {
 @keyframes q-busy-reveal {
   to { visibility: visible; }
 }
+/* Busy feedback (plans/2026-12-03-busy-feedback.md): shown 180 ms after an action starts, so a quick one never flashes.
+   `q-busy-conceal` hides what the indicator replaces at the same moment (the Run button's play icon). Neither moves
+   anything, so reduced motion keeps them. */
+.q-busy-delay {
+  visibility: hidden;
+  animation: q-busy-reveal 0s 180ms forwards;
+}
+.q-busy-conceal {
+  animation: q-busy-hide 0s 180ms forwards;
+}
+@keyframes q-busy-hide {
+  to { visibility: hidden; }
+}
+.q-busy-swap { display: inline-grid; place-items: center; }
+.q-busy-swap > * { grid-area: 1 / 1; }
 .q-progress-fill {
   transition: width 180ms ease-out;
 }

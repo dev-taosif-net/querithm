@@ -11,6 +11,7 @@ import { executionData } from "../results/model";
 import { fmtMs } from "../results/MessagesPanel";
 import { useEngineStatus } from "./engineStatus";
 import { useLastBinding } from "./lastBinding";
+import { BusyStatus } from "./BusyStatus";
 
 function useNow(active: boolean) {
   const [, set] = useState(0);
@@ -91,7 +92,8 @@ export function StatusBar() {
           <button type="button" className="q-btn h-[18px] px-1.5 text-[10.5px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
       </div>
-      <div className="flex items-center gap-4 text-muted whitespace-nowrap">
+      <div className="flex items-center gap-4 text-muted whitespace-nowrap min-w-0">
+        <BusyStatus />
         {view && (
           <>
             <span className="text-fg font-medium">

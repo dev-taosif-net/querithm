@@ -26,6 +26,8 @@ import { collapseAll } from "./collapseAll";
 import { pruneExpanded, takeNewlyConnected } from "./expansion";
 import { useLastBinding } from "../app/lastBinding";
 import { menuFor, sessionReason } from "./menus";
+import { busySource, useBusyShort } from "../app/busy";
+import { useShowAfter } from "../app/LoadingStatus";
 import { bindActiveTab, columnList, columnName, connectFromExplorer, copyText, dbLinkRef, insertName, insertText, linkedFourPartName, openObject, qualified, scriptLinkedSelect } from "./objectActions";
 import {
   ancestorsOf, buildTree, CATEGORIES, catKey, dbKey, headsOf, objKey, schemaKey, searchRows, searchScope, serverKey, sysKey,
@@ -1294,6 +1296,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
             </span>
           )}
           {r.status === "off" && <Icon name="ring" size={13} className="text-muted" />}
+          <RowBusy source={busySource.server(r.profileId)} compact={view.compact} />
         </>
       );
     }
@@ -1317,6 +1320,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
             </span>
           )}
           {r.state === "error" && <Icon name="alert" size={12} className="text-err" />}
+          <RowBusy source={busySource.database(r.profileId, r.db)} compact={view.compact} />
         </>
       );
     case "sysdbs":
@@ -1350,6 +1354,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
           <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg" title={r.server.note ? `${r.server.name} · ${r.server.note}` : r.server.name}>{r.server.name}</span>
           {r.loading && <Icon name="spinner" size={12} className="shrink-0 text-muted animate-spin motion-reduce:animate-none" />}
           {!r.loading && r.server.note && <span className="shrink-0 max-w-[45%] truncate text-[10.5px] text-muted">{r.server.note}</span>}
+          <RowBusy source={busySource.linkedServer(r.profileId, r.server.name)} compact={view.compact} />
         </>
       );
     case "linkedCatalog": {
@@ -1411,6 +1416,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
           </span>
           {r.obj.kind === "packageBody" && <span className="shrink-0 text-[10.5px] text-muted">body</span>}
           {r.obj.note && <span className={`shrink-0 max-w-[45%] truncate text-[10.5px] ${/\binvalid\b/.test(r.obj.note) ? "text-warn" : "text-muted"}`} title={r.obj.note}>{r.obj.note}</span>}
+          <RowBusy source={busySource.object(r.profileId, r.db, r.obj)} compact={view.compact} />
         </>
       );
     case "sub":
@@ -1449,6 +1455,23 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
         </>
       );
   }
+}
+
+/**
+ * A row's "working…" label (Scripting…, Opening…, Counting…) while an action started from it waits on the background
+ * service; it appears 180 ms after the action starts. Its own subscription, so the memoized row never re-renders for it.
+ */
+function RowBusy({ source, compact }: { source: string; compact: boolean }) {
+  const short = useBusyShort(source);
+  // Mounted only after 180 ms: a quick action never narrows the row's name for a moment.
+  const shown = useShowAfter(!!short);
+  if (!short || !shown) return null;
+  return (
+    <span className="shrink-0 flex items-center gap-1 text-accent text-[11px]" data-q-row-busy>
+      {!compact && short}
+      <Icon name="spinner" size={12} className="q-spin" />
+    </span>
+  );
 }
 
 const SUB_TEXT = { columns: "Columns", keys: "Keys", indexes: "Indexes", params: "Parameters", triggers: "Triggers", members: "Members" } as const;

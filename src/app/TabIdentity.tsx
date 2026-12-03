@@ -16,6 +16,7 @@ import { isDebugTitle, isUntitledTitle, middleCut, tabName, tabTitleText } from 
 import { isSingleLineLayout, type TabLayout } from "../store/settings";
 import { txAgeLong, txAgeShort } from "./txAge";
 import { useTxNow } from "./txClock";
+import { useShowAfter } from "./LoadingStatus";
 import { MENU_EVENT, RENAME_EVENT } from "./stripKeyboard";
 
 export type TabKind = "query" | ToolKind;
@@ -39,6 +40,8 @@ export interface TabFacts {
   /** Compare tabs: the side that is written to; `profile`/`database` are then the source. */
   target?: TabTarget;
   busy?: boolean;
+  /** An action waits on the server for this tab (its session opening, a commit): "Connecting…". */
+  working?: string;
   txOpen?: boolean;
   txStartedAt?: number;
   spid?: number;
@@ -95,6 +98,7 @@ export function spokenName(f: TabFacts): string {
     if (f.target?.database) parts.push(`to database ${f.target.database}`);
   } else if (f.kind === "query") parts.push("no connection");
   if (f.busy) parts.push("query running");
+  else if (f.working) parts.push(f.working.replace(/…$/, "").toLowerCase());
   if (f.txOpen) parts.push("open transaction");
   if (f.pinned) parts.push("pinned");
   return parts.join(", ");
@@ -122,6 +126,7 @@ export function tooltipText(f: TabFacts, now = Date.now()): string {
   if (f.txOpen) lines.push([`Transaction open${f.txStartedAt ? ` ${txAgeLong(now - f.txStartedAt)}` : ""}`, f.spid ? `SPID ${f.spid}` : ""].filter(Boolean).join(" · "));
   else if (f.spid) lines.push(`SPID ${f.spid}`);
   if (f.busy) lines.push("Query running");
+  else if (f.working) lines.push(f.working);
   if (f.pinned) lines.push("Pinned");
   return lines.join("\n");
 }
@@ -150,6 +155,8 @@ function Cut({ text, keep }: { text: string; keep: number }) {
  */
 export function TabLine1({ f, layout = "twoLine" }: { f: TabFacts; layout?: TabLayout }) {
   const n = tabName(displayTitle(f.kind, f.title));
+  // Mounted after 180 ms: a quick action never squeezes the name for a moment.
+  const working = useShowAfter(!f.busy && !!f.working);
   const txAfter = layout !== "twoLine";
   return (
     <span className="q-tab-l1">
@@ -158,6 +165,7 @@ export function TabLine1({ f, layout = "twoLine" }: { f: TabFacts; layout?: TabL
       {isDebugTitle(f.title) && <Icon name="bug" size={12} strokeWidth={1.9} className="q-tab-icon" />}
       {f.txOpen && !txAfter && <TxPill startedAt={f.txStartedAt} />}
       {f.busy && <Icon name="spinner" size={12} strokeWidth={2.6} className="q-spin" />}
+      {working && <Icon name="spinner" size={12} strokeWidth={2.6} className="q-spin" />}
       {f.readOnly && <Icon name="lock" size={11} strokeWidth={1.9} className="q-tab-icon" />}
       {n.verb && <span className="q-tab-verb" data-danger={n.danger || undefined}>{n.verb}</span>}
       <span className="q-tab-name" style={f.preview ? { fontStyle: "italic" } : undefined} data-q-tab-title>

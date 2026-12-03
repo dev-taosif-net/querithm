@@ -10,6 +10,8 @@ import { capabilityRefusal, useConnections } from "../store/connections";
 import { ownSessionFor, sessionParam, toolSession, useToolSnapshot } from "../store/snapshots";
 import { toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
+import { busyKey, busySource, isBusy, trackBusy, useBusy, useBusyKey } from "../app/busy";
+import { BusyButtonContent, LoadingStatus } from "../app/LoadingStatus";
 import { useExecutionStream } from "../results/useExecutionStream";
 import { useExecutions } from "../store/executions";
 import { count, dataSideReady, DIFF_FILTERS, diffTone, parseKey, sideToParams, type DataCompareTabParams, type DataSideState, type DiffFilter } from "./dataCompare";
@@ -88,10 +90,25 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
     rs.setFilter(DIFF_FILTERS.find((f) => f.id === filter)!.text, filter === "all" ? null : [0]);
   }, [rs, filter, rs?.complete]);
 
-  const run = async () => {
+  // Starting reads both sides' keys and opens two sessions (seconds): the previous results stay, dimmed, until the new
+  // compare starts; the button says "Starting…" and a second click waits on this start.
+  const startKey = busyKey("dataCompare", tool.id);
+  const syncKey = busyKey("dataSync", tool.id);
+  const startingAt = useBusy((s) => s.entries.find((e) => e.key === startKey)?.startedAt);
+  const starting = startingAt != null;
+  const syncing = useBusyKey(syncKey);
+  const run = () => trackBusy(startKey, "Starting the data compare…", startCompare, { short: "Starting…", source: busySource.tab(tool.id) });
+  // False once the tab is closed: a compare that starts after that is cancelled at once (no cleanup would see it).
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const startCompare = async () => {
     setError(null);
-    setProgress(null);
-    setStart(null);
     try {
       const [s, t] = await Promise.all([toolSession(source), toolSession(target)]);
       const r = await rpc("dataCompare.start", {
@@ -101,18 +118,31 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
           maxDiffRows: Math.max(1, Math.round(Number(maxDiffs) || 50_000)),
         },
       });
+      if (!mounted.current) {
+        void rpc("dataCompare.cancel", { compareId: r.compareId }).catch(() => {});
+        return;
+      }
+      setProgress(null);
       setStart(r);
       const label = (x: DataSideState) => (x.mode === "table" ? x.table : "query");
       useToolTabs.getState().update(tool.id, { title: `Data · ${label(source)} → ${label(target)}`, profileId: target.profileId, database: target.database });
     } catch (e) {
+      // The previous results go: they belong to sides the user may have changed, and their sync script must not open
+      // against the new target.
+      setProgress(null);
+      setStart(null);
       setError((e as Error).message);
     }
   };
 
   const cancel = () => start && void rpc("dataCompare.cancel", { compareId: start.compareId }).catch(() => {});
 
-  const openSync = async () => {
-    if (!start) return;
+  const openSync = () => trackBusy(syncKey, "Writing the sync script…", writeSync, { short: "Writing…" });
+
+  const writeSync = async () => {
+    // Not while a new compare starts: the shown results belong to the previous one, and its script must not open
+    // against the sides the user just chose.
+    if (!start || isBusy(startKey)) return;
     try {
       const r = await rpc("dataCompare.syncSql", { compareId: start.compareId, ...sync });
       newQueryTab({ profileId: target.profileId, database: target.database, text: r.sql, title: "Sync.sql" });
@@ -167,8 +197,8 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
           {running ? (
             <button className="q-btn h-[22px]" onClick={cancel}>Cancel</button>
           ) : (
-            <button className="q-btn q-btn-primary h-[22px]" disabled={!!refusal || !dataSideReady(source) || !dataSideReady(target)} title={refusal} onClick={() => void run()}>
-              {start ? "Compare again" : "Compare"}
+            <button className="q-btn q-btn-primary h-[22px]" disabled={!!refusal || !dataSideReady(source) || !dataSideReady(target)} aria-disabled={starting || undefined} aria-busy={starting || undefined} title={refusal} onClick={() => void run()}>
+              <BusyButtonContent busy={starting} label={start ? "Compare again" : "Compare"} busyLabel="Starting…" />
             </button>
           )}
         </div>
@@ -176,7 +206,9 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
       {refusal && <div className="px-3 py-1.5 text-warn border-b border-line bg-panel" role="note">{refusal}</div>}
       {error && <div className="px-3 py-1.5 text-err border-b border-line bg-panel" role="alert">{error}</div>}
       {interrupted && !error && <div className="px-3 py-1.5 text-err border-b border-line bg-panel" role="alert">{COMPARE_INTERRUPTED}</div>}
-      {!start ? (
+      {!start && starting ? (
+        <div className="flex-1 flex items-center justify-center p-4"><LoadingStatus label="Opening both sides and reading their keys…" startedAt={startingAt} /></div>
+      ) : !start ? (
         <div className="flex-1 flex items-center justify-center text-muted text-xs p-4 text-center">
           Pick a table or write a query on each side, then Compare. Rows are matched on the key (the primary key unless you name columns).
         </div>
@@ -205,7 +237,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
               Key {start.key.map((k) => k.source).join(", ")} · {start.columns.length} columns{start.notes.length ? ` · ${start.notes[0]}` : ""}
             </span>
           </div>
-          <div className="flex-1 min-h-0 relative">
+          <div className={`flex-1 min-h-0 relative ${starting ? "opacity-50" : ""}`} aria-busy={starting || undefined}>
             {rs ? (
               <Suspense fallback={null}><ResultGrid rs={rs} executionId={start.executionId} tone={tone} /></Suspense>
             ) : (
@@ -218,10 +250,11 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
             <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={sync.update} onChange={(e) => setSync({ ...sync, update: e.target.checked })} /> Update different rows</label>
             <label className={`flex items-center gap-1 cursor-pointer ${sync.delete ? "text-err" : ""}`}><input type="checkbox" checked={sync.delete} onChange={(e) => setSync({ ...sync, delete: e.target.checked })} /> Delete target-only rows</label>
             <div className="flex-1" />
-            <button className="q-btn q-btn-primary h-[22px]" disabled={!p?.done || !!p.error || target.mode !== "table" || !(sync.insert || sync.update || sync.delete)}
+            <button className="q-btn q-btn-primary h-[22px]" aria-disabled={starting || syncing || undefined} disabled={!p?.done || !!p.error || target.mode !== "table" || !(sync.insert || sync.update || sync.delete)}
+              aria-busy={syncing || undefined}
               title={target.mode !== "table" ? "The target is a query: a sync script needs a table" : `Script for ${name(target.profileId)} · ${target.database}`}
               onClick={() => void openSync()}>
-              Open sync script
+              <BusyButtonContent busy={syncing} label="Open sync script" busyLabel="Writing script…" />
             </button>
           </div>
         </>

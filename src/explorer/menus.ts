@@ -12,6 +12,8 @@ import { ownSessionFor, refreshServer, sessionParam, useSnapshots } from "../sto
 import { useUi } from "../store/ui";
 import { useTabs } from "../store/tabs";
 import { disconnectServer, newQueryTab, openDefinition, scriptObject } from "../app/actions";
+import { busyKey, busySource, trackBusy } from "../app/busy";
+import { objectLabel } from "../app/tabTitle";
 import { startDebug } from "../debug/startDebug";
 import { openErdForDatabase, openErdForTable } from "../erd/erdActions";
 import { openDataCompare, openSchemaCompare } from "../compare/compareActions";
@@ -174,16 +176,19 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   return out;
 }
 
-async function countRows(profileId: string, db: string, o: SnapObject) {
-  try {
-    const sid = await useConnections.getState().sessionFor(profileId);
-    const counts = await rpc("meta.rowCounts", { sessionId: sid, database: db, objectIds: [o.id] });
-    const count = counts[0];
-    if (count && count.rows != null) toast("info", `${o.schema}.${o.name}: ${count.rows.toLocaleString()} rows${count.estimated ? " (estimated)" : ""}`);
-    else toast("warn", `Could not count rows for ${o.schema}.${o.name}`);
-  } catch (e) {
-    toast("error", (e as Error).message);
-  }
+function countRows(profileId: string, db: string, o: SnapObject): Promise<void> {
+  const label = objectLabel(o.schema, o.name, useProfiles.getState().byId(profileId)?.engine);
+  return trackBusy(busyKey("countRows", profileId, db, o.id), `Counting rows in ${label}…`, async () => {
+    try {
+      const sid = await useConnections.getState().sessionFor(profileId);
+      const counts = await rpc("meta.rowCounts", { sessionId: sid, database: db, objectIds: [o.id] });
+      const count = counts[0];
+      if (count && count.rows != null) toast("info", `${o.schema}.${o.name}: ${count.rows.toLocaleString()} rows${count.estimated ? " (estimated)" : ""}`);
+      else toast("warn", `Could not count rows for ${o.schema}.${o.name}`);
+    } catch (e) {
+      toast("error", (e as Error).message);
+    }
+  }, { short: "Counting…", source: busySource.object(profileId, db, o) });
 }
 
 /** A group row (§6): rename and the rest in the group manager, move its connections elsewhere, or delete it. */

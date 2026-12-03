@@ -10,6 +10,7 @@ import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
 import type { Cell, GridStaging, RowRef } from "./staging";
 import { rpc } from "../ipc/client";
+import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
 import { toast, useUi } from "../store/ui";
 import { selectionStats, type SelectionStats } from "./selectionStats";
@@ -933,6 +934,18 @@ export function ResultGrid({
     [staging, onStaged],
   );
 
+  /** A cut value in full (MB-sized LOBs take a while): the status bar says it is loading; null when it is gone. */
+  // undefined when that cell is already loading: the open that started it shows the viewer (no second viewer).
+  const fetchCell = useCallback(
+    (row: number, ordinal: number, name: string) => {
+      const key = busyKey("cell", executionId, rs.index, row, ordinal);
+      if (isBusy(key)) return Promise.resolve(undefined);
+      return trackBusy(key, `Loading the full value of ${name}…`,
+        () => rpc("query.cell", { executionId, resultIndex: rs.index, row, col: ordinal }).catch(() => null), { short: "Loading…" });
+    },
+    [executionId, rs],
+  );
+
   const openCell = useCallback(
     async ([col, row]: Item) => {
       const c = rs.columns[col];
@@ -944,7 +957,8 @@ export function ResultGrid({
         if (editable && !truncated && !needsViewer(c, cell.value)) return; // the inline editor handles it
         let value = cell.isDefault ? "" : cell.value ?? "";
         if (truncated) {
-          const full = await rpc("query.cell", { executionId, resultIndex: rs.index, row: ref.row, col: c.ordinal }).catch(() => null);
+          const full = await fetchCell(ref.row, c.ordinal, c.name);
+          if (full === undefined) return;
           if (!full || full.unavailable || full.value == null || full.isBinary) {
             useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: `${value}\n\n— The full value is no longer available. Re-run the query to edit it.` });
             return;
@@ -972,14 +986,15 @@ export function ResultGrid({
       let value = rs.text(row, col);
       if (value == null) return;
       if (c.flagField != null && rs.isTruncated(row, col)) {
-        const full = await rpc("query.cell", { executionId, resultIndex: rs.index, row: rs.physicalRow(row), col: c.ordinal }).catch(() => null);
+        const full = await fetchCell(rs.physicalRow(row), c.ordinal, c.name);
+        if (full === undefined) return;
         if (full && !full.unavailable && full.value != null) value = full.isBinary ? `0x${base64ToHex(full.value)}` : full.value;
         else value += "\n\n— The full value is no longer available (the execution was closed). Re-run the query to fetch it.";
       }
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
       useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value, language: lang });
     },
-    [rs, executionId, staging, refAt, stage, onViewCell],
+    [rs, staging, refAt, stage, onViewCell, fetchCell],
   );
 
   const onCellEdited = useCallback(

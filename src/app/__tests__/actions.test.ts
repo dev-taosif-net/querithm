@@ -84,6 +84,7 @@ import { useClosedTabs } from "../../store/closedTabs";
 import * as A from "../actions";
 import { ENGINE_LIST } from "../../engines";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
+import { applyBusyKey, busySource, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
 
 const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "dev", auth: "windows", databaseDefault: "master" };
 const pg: any = { id: "pg1", name: "Pg", engine: "pg", environment: "dev", auth: "trust", databaseDefault: "postgres" };
@@ -101,6 +102,7 @@ const tabOf = (id: string) => useTabs.getState().tabs[id];
 
 function reset() {
   vi.clearAllMocks();
+  resetBusy();
   h.notify.clear();
   executionData.clear();
   h.models.clear();
@@ -1887,3 +1889,465 @@ describe("Oracle runs", () => {
   });
 });
 
+
+describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
+  /** A call the test answers later: rpc(method) waits until `release()`. */
+  function hold(method: string, answer: unknown) {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const calls: unknown[][] = [];
+    h.rpc.mockImplementation(async (m: string, p: unknown) => {
+      calls.push([m, p]);
+      if (m === method) {
+        await gate;
+        return typeof answer === "function" ? (answer as (p: unknown) => unknown)(p) : answer;
+      }
+      if (m === "session.open") return { sessionId: "s1", database: "db" };
+      if (m === "query.execute") return { executionId: "e1" };
+      return undefined;
+    });
+    return { release: () => release(), calls, count: (m: string) => calls.filter((c) => c[0] === m).length };
+  }
+  const entries = () => useBusy.getState().entries;
+  const tabCount = () => Object.keys(useTabs.getState().tabs).length;
+  const every: any[] = ENGINE_LIST.map((e) => ({ id: `p-${e}`, name: `On ${e}`, engine: e, environment: "dev", auth: "windows", databaseDefault: "db" }));
+  const connectAll = () =>
+    useConnections.setState({
+      servers: Object.fromEntries(every.map((p) => [p.id, { profileId: p.id, sessionId: `ex-${p.id}`, status: "connected", databases: [] }])),
+      order: every.map((p) => p.id),
+    });
+
+  it.each(ENGINE_LIST)("%s: Script as says it is scripting, on the object's row, and a second click opens no second tab", async (engine) => {
+    useProfiles.setState({ profiles: every, groups: [] });
+    connectAll();
+    const profileId = `p-${engine}`;
+    const obj: any = { schema: "sales", name: "Orders", kind: "table", objectId: 3 };
+    const q = hold("meta.script", { sql: "-- create" });
+    const before = tabCount();
+    const first = A.scriptObject(profileId, "db", obj, "create");
+    const second = A.scriptObject(profileId, "db", obj, "create");
+    await tick();
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0]).toMatchObject({ short: "Scripting…", sources: [busySource.object(profileId, "db", { ...obj, id: obj.objectId })] });
+    expect(entries()[0].label).toMatch(/^Scripting CREATE .*Orders…$/);
+    q.release();
+    await Promise.all([first, second]);
+    expect(q.count("meta.script")).toBe(1);
+    expect(tabCount()).toBe(before + 1);
+    expect(entries()).toEqual([]);
+  });
+
+  it.each(ENGINE_LIST)("%s: Modify says it is opening and opens one tab for a double-click", async (engine) => {
+    useProfiles.setState({ profiles: every, groups: [] });
+    connectAll();
+    const obj: any = { schema: "app", name: "p", kind: "proc", objectId: 9 };
+    const q = hold("meta.definition", { sql: "create proc p", definitionHash: "h" });
+    const before = tabCount();
+    const a = A.openDefinition(`p-${engine}`, "db", obj, true);
+    const b = A.openDefinition(`p-${engine}`, "db", obj, true);
+    await tick();
+    expect(entries()[0]).toMatchObject({ short: "Opening…" });
+    q.release();
+    await Promise.all([a, b]);
+    expect(q.count("meta.definition")).toBe(1);
+    expect(tabCount()).toBe(before + 1);
+    expect(entries()).toEqual([]);
+  });
+
+  it("a failed script clears the indicator and says why; nothing opens", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    h.rpc.mockRejectedValue(new Error("permission denied"));
+    const before = tabCount();
+    await A.scriptObject("ms1", "db", { schema: "dbo", name: "t", kind: "table", objectId: 1 }, "drop");
+    expect(toasts()).toContain("permission denied");
+    expect(tabCount()).toBe(before);
+    expect(entries()).toEqual([]);
+  });
+
+  it.each([["ms1"], ["pg1"]])("%s: a tab's first session says Connecting… on the tab and Run, and two callers share one open", async (pid) => {
+    // The Explorer is connected: the only session.open is the tab's own.
+    useConnections.setState({ servers: { [pid]: { profileId: pid, sessionId: "ex", status: "connected", databases: [] } }, order: [pid] });
+    const q = hold("session.open", { sessionId: "s1", database: "db" });
+    const id = A.newQueryTab({ profileId: pid });
+    const a = A.ensureSession(id);
+    const b = A.ensureSession(id);
+    await tick();
+    expect(entries()).toHaveLength(1);
+    expect(entries()[0]).toMatchObject({ short: "Connecting…", sources: [busySource.tab(id), busySource.session(id)] });
+    q.release();
+    expect(await a).toBe("s1");
+    expect(await b).toBe("s1");
+    expect(q.count("session.open")).toBe(1);
+    expect(entries()).toEqual([]);
+  });
+
+  it("a double F5 on a fresh tab runs the query once", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("session.open", { sessionId: "s1", database: "db" });
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const first = A.runQuery(id);
+    const second = A.runQuery(id);
+    await tick();
+    q.release();
+    await Promise.all([first, second]);
+    expect(q.count("session.open")).toBe(1);
+    expect(q.count("query.execute")).toBe(1);
+  });
+
+  it("a tab closed while its session opened: that session is closed, not left behind", async () => {
+    const q = hold("session.open", { sessionId: "orphan", database: "db" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const p = A.ensureSession(id);
+    await tick();
+    useTabs.setState((s) => ({ tabs: Object.fromEntries(Object.entries(s.tabs).filter(([k]) => k !== id)), order: s.order.filter((x) => x !== id) }));
+    q.release();
+    await expect(p).rejects.toThrow("tab closed");
+    expect(q.calls).toContainEqual(["session.close", { sessionId: "orphan", force: true }]);
+    expect(entries()).toEqual([]);
+  });
+
+  it("Commit clicked twice sends one COMMIT, and the Tx buttons can tell it is committing", async () => {
+    const q = hold("tx.commit", { txState: "none" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+    const a = A.txAction(id, "commit");
+    const b = A.txAction(id, "commit");
+    await tick();
+    expect(entries().find((e) => e.key === txBusyKey(id))?.label).toBe(TX_BUSY.commit);
+    q.release();
+    await Promise.all([a, b]);
+    expect(q.count("tx.commit")).toBe(1);
+    expect(entries()).toEqual([]);
+  });
+
+  it("changing a tab's database shows on the tab and on the database's row until the server answers", async () => {
+    const q = hold("session.changeDatabase", { database: "sales" });
+    const id = A.newQueryTab({ profileId: "ms1", database: "master" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const p = A.changeDatabase(id, "sales");
+    await tick();
+    expect(entries()[0]).toMatchObject({ label: "Switching to sales…", sources: [busySource.tab(id), busySource.database("ms1", "sales")] });
+    q.release();
+    await p;
+    expect(tabOf(id).database).toBe("sales");
+    expect(entries()).toEqual([]);
+  });
+
+  it("Compare with server: a failure is said, not lost (regression: no error handling)", async () => {
+    useConnections.setState({ servers: {}, order: [], disconnected: { ms1: true } });
+    const id = A.newQueryTab({
+      profileId: "ms1", database: "db", text: "alter proc p",
+      boundObject: { profileId: "ms1", database: "db", objectId: 7, schema: "dbo", name: "p", kind: "proc", definitionHash: "h1" },
+    });
+    await expect(A.compareWithServer(id)).resolves.toBeUndefined();
+    expect(toasts().join()).toMatch(/Disconnected from this server/);
+    expect(dialogOf("diff")).toBeUndefined();
+    expect(entries()).toEqual([]);
+  });
+
+  it("Apply procedure: a connect that fails is said (regression: it was an unhandled rejection), and nothing runs", async () => {
+    useConnections.setState({ servers: {}, order: [], disconnected: { ms1: true } });
+    const id = A.newQueryTab({
+      profileId: "ms1", database: "db", text: "alter proc p",
+      boundObject: { profileId: "ms1", database: "db", objectId: 7, schema: "dbo", name: "p", kind: "proc", definitionHash: "h1" },
+    });
+    await expect(A.applyProcedure(id)).resolves.toBeUndefined();
+    expect(toasts().join()).toMatch(/Disconnected from this server/);
+    expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(false);
+  });
+
+  it("PostgreSQL overloads are separate actions: Script as on f(int) and f(text) opens both (regression: joined by name)", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const q = hold("meta.script", { sql: "-- f" });
+    const before = tabCount();
+    const a = A.scriptObject("pg1", "db", { schema: "public", name: "f", kind: "func", objectId: 1 }, "create");
+    const b = A.scriptObject("pg1", "db", { schema: "public", name: "f", kind: "func", objectId: 2 }, "create");
+    await tick();
+    expect(entries()).toHaveLength(2);
+    q.release();
+    await Promise.all([a, b]);
+    expect(q.count("meta.script")).toBe(2);
+    expect(tabCount()).toBe(before + 2);
+  });
+
+  it("switching to A, then to B before A answers, ends on B (regression: B joined A and was dropped)", async () => {
+    const q = hold("session.changeDatabase", (p: any) => ({ database: p.database }));
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const a = A.changeDatabase(id, "a");
+    const b = A.changeDatabase(id, "b");
+    await tick();
+    q.release();
+    await Promise.all([a, b]);
+    expect(q.count("session.changeDatabase")).toBe(2);
+    expect(tabOf(id).database).toBe("b");
+  });
+
+  it("a tab moved to another server while its session opened: that session is closed and the next run opens its own", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] }, pg1: { profileId: "pg1", sessionId: "ex2", status: "connected", databases: [] } }, order: ["ms1", "pg1"] });
+    const q = hold("session.open", (p: any) => ({ sessionId: `s-${p.profileId}`, database: p.database }));
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const first = A.ensureSession(id);
+    await tick();
+    useTabs.getState().update(id, { profileId: "pg1", database: "postgres" });
+    const second = A.ensureSession(id);
+    q.release();
+    await expect(first).rejects.toBeInstanceOf(A.SessionAbandoned);
+    expect(await second).toBe("s-pg1");
+    expect(q.calls).toContainEqual(["session.close", { sessionId: "s-ms1", force: true }]);
+    expect(tabOf(id).sessionId).toBe("s-pg1");
+    expect(toasts()).toEqual([]);
+  });
+
+  it("a run whose tab closed while connecting ends quietly (no 'tab closed' toast)", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const q = hold("session.open", { sessionId: "s1", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const run = A.runQuery(id);
+    await tick();
+    useTabs.setState((s) => ({ tabs: Object.fromEntries(Object.entries(s.tabs).filter(([k]) => k !== id)), order: s.order.filter((x) => x !== id) }));
+    q.release();
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(q.count("query.execute")).toBe(0);
+  });
+
+  it("Commit while Rollback is still pending is refused with the reason, never silently dropped", async () => {
+    const q = hold("tx.rollback", { txState: "none" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+    const rb = A.txAction(id, "rollback");
+    await tick();
+    const commit = await A.txAction(id, "commit");
+    expect(commit).toMatch(/rolling back has not finished/);
+    expect(toasts().join()).toMatch(/rolling back has not finished/);
+    q.release();
+    await rb;
+    expect(q.count("tx.commit")).toBe(0);
+    // Once it ended, Commit is sent as usual.
+    h.rpc.mockResolvedValue({ txState: "none" });
+    await A.txAction(id, "commit");
+    expect(h.rpc).toHaveBeenCalledWith("tx.commit", { sessionId: "s1" });
+  });
+
+  it("a second Run while the first is still starting is refused with the reason (regression: dropped silently)", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("session.open", { sessionId: "s1", database: "master" });
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const first = A.runQuery(id);
+    await tick();
+    expect(await A.runQuery(id)).toBeUndefined();
+    expect(toasts().join()).toMatch(/still starting/);
+    q.release();
+    await first;
+    expect(q.count("query.execute")).toBe(1);
+  });
+
+  it("closing a tab while its COMMIT is pending waits for it, then asks with the state it left (regression: offered Rollback)", async () => {
+    const q = hold("tx.commit", { txState: "none" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+    const commit = A.txAction(id, "commit");
+    await tick();
+    const settle = A.settleTab(id);
+    await tick();
+    expect(dialogOf("txClose")).toBeUndefined();
+    q.release();
+    await commit;
+    expect(await settle).toBe(true);
+    // The COMMIT ended the transaction: nothing left to ask, and no ROLLBACK was sent.
+    expect(dialogOf("txClose")).toBeUndefined();
+    expect(q.count("tx.rollback")).toBe(0);
+  });
+
+  it("closing a tab whose COMMIT never answers keeps the tab, with the reason, after the wait", async () => {
+    vi.useFakeTimers();
+    try {
+      hold("tx.commit", { txState: "none" });
+      const id = A.newQueryTab({ profileId: "pg1" });
+      useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+      void A.txAction(id, "commit");
+      await vi.advanceTimersByTimeAsync(0);
+      const settle = A.settleTab(id);
+      await vi.advanceTimersByTimeAsync(A.CLOSE_CANCEL_WAIT_MS + 10);
+      expect(await settle).toBe(false);
+      expect(toasts().join()).toMatch(/COMMIT in .* has not answered yet/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("quitting while a COMMIT never answers asks once more instead of dead-ending (W1)", async () => {
+    vi.useFakeTimers();
+    try {
+      hold("tx.commit", { txState: "none" });
+      const id = A.newQueryTab({ profileId: "pg1" });
+      useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+      void A.txAction(id, "commit");
+      await vi.advanceTimersByTimeAsync(0);
+      const settle = A.settleTab(id, { quit: true });
+      await vi.advanceTimersByTimeAsync(A.CLOSE_CANCEL_WAIT_MS + 10);
+      const d = dialogOf("confirm");
+      expect(d).toMatchObject({ title: "Quit anyway?" });
+      expect(d.body).toMatch(/server decides whether the transaction was committed/);
+      d.resolve(true);
+      expect(await settle).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("quitting while a ROLLBACK never answers says the server rolls back (nothing can have committed)", async () => {
+    vi.useFakeTimers();
+    try {
+      hold("tx.rollback", { txState: "none" });
+      const id = A.newQueryTab({ profileId: "pg1" });
+      useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+      void A.txAction(id, "rollback");
+      await vi.advanceTimersByTimeAsync(0);
+      const settle = A.settleTab(id, { quit: true });
+      await vi.advanceTimersByTimeAsync(A.CLOSE_CANCEL_WAIT_MS + 10);
+      const d = dialogOf("confirm");
+      expect(d.body).toMatch(/server rolls back the transaction/);
+      expect(d.body).not.toMatch(/committed/);
+      d.resolve(false);
+      expect(await settle).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closing a tab while a BEGIN on its open session is pending waits, then asks Commit / Roll back", async () => {
+    const q = hold("tx.begin", { txState: "open", txStartedAt: 1, spid: 9 });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    void A.txAction(id, "begin");
+    await tick();
+    const settle = A.settleTab(id);
+    await tick();
+    expect(dialogOf("txClose")).toBeUndefined();
+    q.release();
+    await vi.waitFor(() => expect(dialogOf("txClose")).toBeTruthy());
+    dialogOf("txClose").resolve("cancel");
+    expect(await settle).toBe(false);
+  });
+
+  it("a run started while closing waits on a COMMIT is asked about, never closed under it", async () => {
+    const q = hold("tx.commit", { txState: "none" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    useTabs.getState().update(id, { sessionId: "s1", txState: "open" });
+    const commit = A.txAction(id, "commit");
+    await tick();
+    const settle = A.settleTab(id);
+    await tick();
+    useTabs.getState().update(id, { busy: true });
+    q.release();
+    await commit;
+    await vi.waitFor(() => expect(dialogOf("busyClose")).toBeTruthy());
+    dialogOf("busyClose").resolve(false);
+    expect(await settle).toBe(false);
+  });
+
+  it("closing a tab whose BEGIN is still connecting does not wait for it", async () => {
+    hold("session.open", { sessionId: "s1", database: "postgres" });
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    void A.txAction(id, "begin");
+    await tick();
+    expect(await A.settleTab(id)).toBe(true);
+    expect(toasts()).toEqual([]);
+  });
+
+  it("Disconnect while a tab's session opens: that session is closed and the server stays disconnected (regression: silent reconnect)", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"], disconnected: {} });
+    const q = hold("session.open", { sessionId: "late", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const run = A.runQuery(id);
+    await tick();
+    // The user disconnects the server while the tab is still connecting.
+    useConnections.setState({ servers: {}, order: [], disconnected: { pg1: true } });
+    q.release();
+    expect(await run).toBeUndefined();
+    expect(q.calls).toContainEqual(["session.close", { sessionId: "late", force: true }]);
+    expect(q.count("query.execute")).toBe(0);
+    expect(tabOf(id).sessionId).toBeUndefined();
+    expect(useConnections.getState().disconnected.pg1).toBe(true);
+    expect(toasts()).toEqual([]);
+  });
+
+  it("Compare with server pressed twice opens one diff (regression: two dialogs)", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("meta.definition", { sql: "create proc p", definitionHash: "h" });
+    const id = A.newQueryTab({
+      profileId: "ms1", database: "db", text: "alter proc p",
+      boundObject: { profileId: "ms1", database: "db", objectId: 7, schema: "dbo", name: "p", kind: "proc", definitionHash: "h1" },
+    });
+    void A.compareWithServer(id);
+    void A.compareWithServer(id);
+    await tick();
+    q.release();
+    await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+    expect(useUi.getState().dialogs.filter((d) => d.kind === "diff")).toHaveLength(1);
+    expect(q.count("meta.definition")).toBe(1);
+  });
+
+  it("a BEGIN that lands while the staged-edits prompt is open is asked about (regression: closed over an open transaction)", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    let openSession!: () => void;
+    const gate = new Promise<void>((r) => (openSession = r));
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "session.open") {
+        await gate;
+        return { sessionId: "s1", database: "postgres" };
+      }
+      if (m === "tx.begin") return { txState: "open", txStartedAt: 1, spid: 9 };
+      return undefined;
+    });
+    let answerEdits!: (ok: boolean) => void;
+    h.resolvePending.mockImplementationOnce(() => new Promise<boolean>((r) => (answerEdits = r)));
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const begin = A.txAction(id, "begin");
+    await tick();
+    const settle = A.settleTab(id);
+    await tick();
+    // The prompt is open; meanwhile the session opens and BEGIN lands.
+    openSession();
+    await begin;
+    expect(tabOf(id).txState).toBe("open");
+    answerEdits(true);
+    await vi.waitFor(() => expect(dialogOf("txClose")).toBeTruthy());
+    dialogOf("txClose").resolve("cancel");
+    expect(await settle).toBe(false);
+  });
+
+  it("Explain pressed while the tab's run is still starting is refused with the reason (one start per tab)", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("session.open", { sessionId: "s1", database: "master" });
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const run = A.runQuery(id);
+    await tick();
+    await A.showPlan(id, "estimated");
+    expect(toasts().join()).toMatch(/still starting/);
+    q.release();
+    await run;
+    expect(q.count("plan.get")).toBe(0);
+  });
+
+  it("Apply pressed twice while the server definition is read runs one ALTER", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("meta.definition", { sql: "x", definitionHash: "h1", objectId: 7 });
+    const id = A.newQueryTab({
+      profileId: "ms1", database: "db", text: "alter proc p",
+      boundObject: { profileId: "ms1", database: "db", objectId: 7, schema: "dbo", name: "p", kind: "proc", definitionHash: "h1" },
+    });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const a = A.applyProcedure(id);
+    const b = A.applyProcedure(id);
+    await tick();
+    expect(entries().find((e) => e.key === applyBusyKey(id))).toBeTruthy();
+    q.release();
+    await Promise.all([a, b]);
+    expect(q.count("query.execute")).toBe(1);
+    expect(toasts().join()).toMatch(/Apply is still running/);
+  });
+});

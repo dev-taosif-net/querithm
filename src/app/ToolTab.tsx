@@ -11,6 +11,7 @@ import { TabLine1, TabLine2, tooltipText, useTabSemantics, type TabFacts } from 
 import { toolFacts } from "./tabFacts";
 import { TabContextMenu } from "./TabMenu";
 import { closeTool } from "./toolActions";
+import { busySource, useBusyShort } from "./busy";
 
 const ErdTab = lazy(() => import("../erd/ErdTab").then((m) => ({ default: m.ErdTab })));
 const SchemaCompareTab = lazy(() => import("../compare/SchemaCompareTab").then((m) => ({ default: m.SchemaCompareTab })));
@@ -46,7 +47,9 @@ export function ToolTabHeader(props: IDockviewPanelHeaderProps<Params>) {
   const tabEl = useRef<HTMLElement | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const byId = (id: string | undefined) => (id ? profiles.find((p) => p.id === id) : undefined);
-  const facts: TabFacts | undefined = tool ? toolFacts(tool, byId, (id) => !!disconnected[id]) : undefined;
+  // A compare starting, or another action started from this tab: its spinner shows here as on a query tab.
+  const working = useBusyShort(busySource.tab(props.params.toolId));
+  const facts: TabFacts | undefined = tool ? { ...toolFacts(tool, byId, (id) => !!disconnected[id]), working } : undefined;
   useTabSemantics(root, tabEl, facts, setMenu);
   if (!tool || !facts) return null;
   return (

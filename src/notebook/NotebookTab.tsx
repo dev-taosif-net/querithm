@@ -2,6 +2,7 @@
 // the cells. One session per notebook, opened on the first run, like a query tab's; the top bar's connection and
 // database pickers, Run and Cancel act on it.
 import { useRef, useState } from "react";
+import { busyKey, busySource, trackBusy, useBusyKey } from "../app/busy";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { useSettings } from "../store/settings";
@@ -93,12 +94,21 @@ function Toolbar({ tabId, running, runningAt, saveOutputs }: { tabId: string; ru
 function ExportMenu({ tabId }: { tabId: string }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
+  // Charts are drawn to images before the save dialog opens (a second or more): the status bar says so.
+  const exportingMd = useBusyKey(busyKey("notebookExport", tabId, "md"));
+  const exportingHtml = useBusyKey(busyKey("notebookExport", tabId, "html"));
+  // The status bar names the export; the button says it is busy to assistive technology.
+  const exporting = exportingMd || exportingHtml;
   const run = (format: "md" | "html") => {
-    void import("./exportNotebook").then((m) => m.exportNotebook(tabId, format)).catch((e) => toast("error", `Could not export the notebook: ${e instanceof Error ? e.message : String(e)}`));
+    void trackBusy(busyKey("notebookExport", tabId, format), `Exporting the notebook to ${format === "md" ? "Markdown" : "HTML"}…`,
+      () => import("./exportNotebook").then((m) => m.exportNotebook(tabId, format)), { short: "Exporting…", source: busySource.tab(tabId) })
+      .catch((e) => toast("error", `Could not export the notebook: ${e instanceof Error ? e.message : String(e)}`));
   };
   return (
     <>
-      <button ref={trigger} className="q-btn h-[24px]" onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open}>Export ▾</button>
+      <button ref={trigger} className="q-btn h-[24px]" onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open} aria-busy={exporting || undefined}>
+        Export ▾
+      </button>
       {open && (
         <DropMenu
           anchor={trigger}

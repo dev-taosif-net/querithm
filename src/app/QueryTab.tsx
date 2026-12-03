@@ -10,6 +10,7 @@ import { useConnections } from "../store/connections";
 import { attachEditor, getModel, onModelContent } from "../editor/editors";
 import { detectUse } from "../editor/completion";
 import { applyProcedure, changeDatabase, closeTab, compareWithServer, keepPreview, toggleBottom, toggleMaximize } from "./actions";
+import { BusyButtonContent } from "./LoadingStatus";
 import { BottomPanel } from "./BottomPanel";
 import { useThemeKey } from "./tabStyle";
 import { Icon } from "./icons";
@@ -18,6 +19,7 @@ import { TabContextMenu } from "./TabMenu";
 import { folderSuffix, tabTitleText } from "./tabTitle";
 import { middleClickClose } from "./tabActions";
 import { TabVisibleContext } from "./tabVisibility";
+import { applyBusyKey, busySource, compareBusyKey, useBusyKey, useBusyShort } from "./busy";
 
 
 type Params = { tabId: string };
@@ -199,6 +201,8 @@ function ContextBar({ tab }: { tab: TabState }) {
     };
   }, [tab.id, profile?.engine]);
 
+  const comparing = useBusyKey(compareBusyKey(tab.id));
+  const applying = useBusyKey(applyBusyKey(tab.id));
   const b = tab.boundObject;
   const prod = profile?.environment === "prod";
   const showUse = useDb && tab.database && useDb.toLowerCase() !== tab.database.toLowerCase();
@@ -229,8 +233,12 @@ function ContextBar({ tab }: { tab: TabState }) {
       </div>
       {b && (
         <div className="flex items-center gap-2 shrink-0">
-          <button className="q-btn h-[22px]" onClick={() => void compareWithServer(tab.id)}>⇄ Compare with server</button>
-          <button className="q-btn q-btn-primary h-[22px]" onClick={() => void applyProcedure(tab.id)}>✓ Apply (Ctrl+Shift+S)</button>
+          <button className="q-btn h-[22px]" aria-disabled={comparing || undefined} aria-busy={comparing || undefined} onClick={() => void compareWithServer(tab.id)}>
+            <BusyButtonContent busy={comparing} label="⇄ Compare with server" busyLabel="Reading…" />
+          </button>
+          <button className="q-btn q-btn-primary h-[22px]" aria-disabled={applying || undefined} aria-busy={applying || undefined} onClick={() => void applyProcedure(tab.id)}>
+            <BusyButtonContent busy={applying} label="✓ Apply (Ctrl+Shift+S)" busyLabel="Checking…" />
+          </button>
         </div>
       )}
     </div>
@@ -261,6 +269,7 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
   const suffix = useTabs((s) => folderSuffix(s.tabs, tabId));
   const profile = useProfiles((s) => (v?.profileId ? s.profiles.find((p) => p.id === v.profileId) : undefined));
   const disconnected = useConnections((s) => !!v?.profileId && !!s.disconnected[v.profileId]);
+  const working = useBusyShort(busySource.tab(tabId));
   const layout = useSettings((s) => s.tabLayout);
   const single = isSingleLineLayout(layout);
   useThemeKey();
@@ -268,7 +277,7 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
   const [editing, setEditing] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const tabEl = useRef<HTMLElement | null>(null);
-  const facts: TabFacts | undefined = v && { kind: "query", ...v, profile, disconnected: !!profile && disconnected, suffix };
+  const facts: TabFacts | undefined = v && { kind: "query", ...v, profile, disconnected: !!profile && disconnected, suffix, working };
   // A move to another group (a split, a drag) puts this header in a new tab element without re-rendering it: the group
   // is part of the measuring key so the new element gets the header's min-width.
   const [groupId, setGroupId] = useState(() => props.api.group?.id ?? "");

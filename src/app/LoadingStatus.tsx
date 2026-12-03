@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./icons";
 
 /** Reserves its space immediately; short operations finish before the spinner appears. */
@@ -6,13 +6,44 @@ export function BusySpinner() {
   return <span className="q-busy-spinner" aria-hidden="true"><Icon name="spinner" size={13} className="q-spin" /></span>;
 }
 
-function Elapsed({ startedAt }: { startedAt: number }) {
+/**
+ * True once `active` has stayed on for `ms` (180 ms, as the spinners): a busy label or live region rendered only then
+ * takes no room and says nothing for a quick action (no layout shift, no screen-reader chatter).
+ */
+export function useShowAfter(active: boolean, ms = 180): boolean {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!active) {
+      setShown(false);
+      return;
+    }
+    const timer = setTimeout(() => setShown(true), ms);
+    return () => clearTimeout(timer);
+  }, [active, ms]);
+  return active && shown;
+}
+
+/** Whole seconds since `startedAt`, ticking once a second; with `from`, nothing until that many seconds have passed. */
+export function Elapsed({ startedAt, from = 0 }: { startedAt: number; from?: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  return <span aria-live="off" className="tabular-nums">{Math.max(0, Math.floor((now - startedAt) / 1000))} s</span>;
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  if (seconds < from) return null;
+  return <span aria-live="off" className="tabular-nums">{seconds} s</span>;
+}
+
+/** A spinner that takes the place of `children` (an icon) 180 ms after `busy` turns on; neither changes width. */
+export function BusyIconSwap({ busy, children, size = 12 }: { busy: boolean; children: ReactNode; size?: number }) {
+  if (!busy) return <>{children}</>;
+  return (
+    <span className="q-busy-swap" aria-hidden="true">
+      <span className="q-busy-conceal inline-flex">{children}</span>
+      <span className="q-busy-delay inline-flex"><Icon name="spinner" size={size} className="q-spin" /></span>
+    </span>
+  );
 }
 
 export function LoadingStatus({ label, startedAt }: { label: string; startedAt?: number }) {

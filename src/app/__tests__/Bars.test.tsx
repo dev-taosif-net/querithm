@@ -47,6 +47,7 @@ import { useExecutions } from "../../store/executions";
 import { useConnections } from "../../store/connections";
 import { useDiag } from "../../store/diag";
 import { executionData } from "../../results/model";
+import { busySource, resetBusy, trackBusy, txBusyKey, TX_BUSY } from "../busy";
 
 const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "dev", auth: "windows" };
 const pg: any = { id: "pg1", name: "Analytics", engine: "pg", environment: "prod", auth: "trust", color: "#ff0000" };
@@ -819,5 +820,61 @@ describe("Logo", () => {
     expect(container.querySelector("rect")).toBeNull();
     const ids = [...container.querySelectorAll("linearGradient")].map((g) => g.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("TopBar and status bar: busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
+  afterEach(() => resetBusy());
+  /** Starts an action that waits until the returned function is called. */
+  function pending(key: string, label: string, source?: string | string[], short?: string) {
+    let done!: () => void;
+    const gate = new Promise<void>((r) => (done = r));
+    let p!: Promise<void>;
+    act(() => {
+      p = trackBusy(key, label, () => gate, { source, short });
+    });
+    return async () => {
+      await act(async () => {
+        done();
+        await p;
+      });
+    };
+  }
+
+  it("while the tab's session opens, Run says Connecting…; a press goes to Run as F5 does; the status bar says where", async () => {
+    render(<><TopBar /><StatusBar /></>);
+    const end = pending("session t1", "Connecting to Sales…", [busySource.tab("t1"), busySource.session("t1")], "Connecting…");
+    const r = btn("Run: Connecting to Sales…");
+    expect(r).toHaveAttribute("aria-busy", "true");
+    // Run joins the opening session (Tx, Explain) or says the run is still starting: the same as F5.
+    fireEvent.click(r);
+    expect(h.cmd["query.run"]).toHaveBeenCalledTimes(1);
+    expect(h.a.cancelQuery).not.toHaveBeenCalled();
+    // The status bar names it 180 ms after it starts (a quick connect is never announced).
+    await waitFor(() => expect(screen.getAllByRole("status").some((s) => s.textContent === "Connecting to Sales…")).toBe(true));
+    await end();
+    expect(run()).toHaveAttribute("aria-label", expect.stringMatching(/^Run on /));
+    available(run());
+    expect(screen.queryAllByRole("status").some((s) => s.textContent === "Connecting to Sales…")).toBe(false);
+  });
+
+  it("Commit waiting on the server: both buttons are unavailable and Commit is the busy one", async () => {
+    setTab({ txState: "open", txStartedAt: Date.now() });
+    render(<TopBar />);
+    const end = pending(txBusyKey("t1"), TX_BUSY.commit, busySource.tab("t1"));
+    expect(btn("Commit")).toHaveAttribute("aria-busy", "true");
+    unavailable(btn("Commit"));
+    unavailable(btn("Rollback"));
+    expect(btn("Rollback")).not.toHaveAttribute("aria-busy");
+    fireEvent.click(btn("Commit"));
+    expect(h.a.txAction).not.toHaveBeenCalled();
+    await end();
+    available(btn("Commit"));
+  });
+
+  it("an action on another tab does not touch this tab's Run", () => {
+    render(<TopBar />);
+    pending("session t2", "Connecting to Other…", [busySource.tab("t2"), busySource.session("t2")]);
+    expect(run()).toHaveAttribute("aria-label", expect.stringMatching(/^Run on /));
   });
 });

@@ -1,7 +1,7 @@
 // User actions that span stores, the sidecar and the editor. UI components call these; they never call rpc for
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
-import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
+import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
 import { actualPlanWithRun, assertNever, dialectOf, engineTraits } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
@@ -30,6 +30,7 @@ import { resolvePendingEdits } from "../results/gridEdit";
 import { keptPins } from "../results/resultLayout";
 import { budgetText, RESULT_BUDGET_BYTES, runsToRelease, type HeldRun } from "../results/budget";
 import { notebookHooks } from "../notebook/hooks";
+import { applyBusyKey, busyKey, busySource, changeDatabaseBusyKey, compareBusyKey, isBusy, trackBusy, txBusyKey, TX_BUSY, whenDone } from "./busy";
 
 const KEEP_EXECUTIONS = 3;
 
@@ -205,9 +206,46 @@ export async function settleTab(id: string, o: { quit?: boolean } = {}): Promise
       if (st) useTabs.getState().update(id, { txState: st.txState, txStartedAt: st.txStartedAt ?? undefined, spid: st.spid ?? undefined });
     }
   }
+  // A COMMIT or ROLLBACK still waiting on the server decides what is left to ask: never offer Rollback while a COMMIT
+  // may be landing. (A pending BEGIN holds no work: the tab closes at once, and a session it opens later is closed.)
+  // Bounded: closing keeps the tab open with the reason; quitting asks once more (W1: quitting never dead-ends, and the
+  // server decides the transaction when the connection closes).
+  // A BEGIN on a tab that already has its session is waited for too: once it lands, the Commit / Roll back question
+  // below must be asked, never a plain close that leaves an open transaction behind on the server.
+  const ending = txPending.get(id)?.op;
+  const waits = mustWaitForTx(id);
+  if (waits && !(await whenDone(txBusyKey(id), CLOSE_CANCEL_WAIT_MS))) {
+    const t = tab(id);
+    if (!t) return true;
+    const word = ending === "rollback" ? "ROLLBACK" : ending === "begin" ? "BEGIN" : "COMMIT";
+    const title = tabTitleText(t.title);
+    if (o.quit) {
+      activateTab(id);
+      // W4: staged grid edits are named before they are lost, as when a query has not stopped.
+      const staged = pendingIn(t.executions);
+      const c = staged.reduce((a, s) => ({ u: a.u + s.counts.updates, i: a.i + s.counts.inserts, d: a.d + s.counts.deletes }), { u: 0, i: 0, d: 0 });
+      const edits = staged.length ? ` The grid edits staged in it (${c.u} updated, ${c.i} new and ${c.d} deleted row(s)) are discarded.` : "";
+      const outcome = ending === "commit"
+        ? "Quitting closes the connection: the server decides whether the transaction was committed. Check the data after the next start."
+        : "Quitting closes the connection, and the server rolls back the transaction.";
+      return ask<boolean>((resolve) => ({
+        kind: "confirm", title: "Quit anyway?", danger: true, ok: "Quit anyway",
+        body: `The ${word} in "${title}" has not answered yet. ${outcome}${edits}`,
+        resolve,
+      }));
+    }
+    toast("warn", `The ${word} in "${title}" has not answered yet; the tab stays open. Try again once it has.`);
+    return false;
+  }
+  // A run started on the tab during any wait above (the session state read, the transaction) is asked about like any
+  // running query: never closed under it.
+  if (tab(id)?.busy) return settleTab(id, o);
+  if (!(await resolvePendingEdits(id))) return false;
+  // The edits prompt is another wait: a run or a transaction action started meanwhile is settled first, and the tab
+  // is read only now, so a BEGIN that landed meanwhile is asked about (never a plain close over an open transaction).
+  if (tab(id)?.busy || mustWaitForTx(id)) return settleTab(id, o);
   const t = tab(id);
   if (!t) return true;
-  if (!(await resolvePendingEdits(id))) return false;
   // An unknown state is treated as open (M9): the connection may hold uncommitted work.
   if (t.sessionId && t.txState !== "none") {
     // W1: quitting with the engine gone (dead and restarting, or failed): its connections closed with it and the server
@@ -221,6 +259,12 @@ export async function settleTab(id: string, o: { quit?: boolean } = {}): Promise
     if (after && after !== "none") return o.quit ? confirmQuitAnyway(id, choice, failure) : false;
   }
   return true;
+}
+
+/** A COMMIT or ROLLBACK is pending on the tab, or a BEGIN on its open session: closing waits for its answer. */
+function mustWaitForTx(id: string): boolean {
+  const op = txPending.get(id)?.op;
+  return op === "commit" || op === "rollback" || (op === "begin" && !!tab(id)?.sessionId);
 }
 
 /** The text of "Quit anyway" after a COMMIT or ROLLBACK that did not end the transaction while quitting (W1). */
@@ -298,8 +342,17 @@ export function disposeExecution(executionId: string) {
 /** A tab's session is opened on first use and is bound to (profile, database) (§6). */
 /** The user chose not to reconnect a disconnected server: not an error worth a toast. */
 export class ReconnectDeclined extends Error {
+  constructor(message = "Not connected.") {
+    super(message);
+  }
+}
+
+/** A session that opened after its tab was closed or moved to another server or database: closed, and nothing to say. */
+export class SessionAbandoned extends ReconnectDeclined {
   constructor() {
-    super("Not connected.");
+    super("tab closed");
+    // Checked by name where a test may mock this module (the debugger's start).
+    this.name = "SessionAbandoned";
   }
 }
 
@@ -328,20 +381,35 @@ export async function disconnectServer(profileId: string) {
     }));
     if (!ok) return;
   }
-  await stopMonitorsFor(profileId);
-  for (const t of tabs) {
-    await rpc("session.close", { sessionId: t.sessionId!, force: true }).catch(() => {});
-    useTabs.getState().update(t.id, { sessionId: undefined, txState: "none", txStartedAt: undefined, spid: undefined });
-  }
-  await useConnections.getState().disconnect(profileId);
+  const name = useProfiles.getState().byId(profileId)?.name ?? "the server";
+  await trackBusy(busyKey("disconnect", profileId),`Disconnecting from ${name}…`, async () => {
+    await stopMonitorsFor(profileId);
+    for (const t of tabs) {
+      await rpc("session.close", { sessionId: t.sessionId!, force: true }).catch(() => {});
+      useTabs.getState().update(t.id, { sessionId: undefined, txState: "none", txStartedAt: undefined, spid: undefined });
+    }
+    await useConnections.getState().disconnect(profileId);
+  }, { short: "Disconnecting…", source: busySource.server(profileId) });
 }
 
+/**
+ * The tab's session, opened on first use. While it opens, the tab, the Run button and the status bar say "Connecting…",
+ * and a second caller (a double F5, two notebook cells) waits on the same open instead of opening another session.
+ */
 export async function ensureSession(tabId: string): Promise<string> {
   const t = tab(tabId);
-  if (!t) throw new Error("tab closed");
+  // The tab is gone (closed while a run reopened its session): callers end quietly, as for one closed while connecting.
+  if (!t) throw new SessionAbandoned();
   if (t.sessionId) return t.sessionId;
   const profile = profileOf(t);
   if (!profile) throw new Error("Choose a connection for this tab first (Ctrl+Shift+U).");
+  // Keyed by where it connects: after the tab moved to another server or database, a new open starts.
+  return trackBusy(["session", tabId, profile.id, t.database ?? ""].join("\u001f"), `Connecting to ${profile.name}…`, () => openTabSession(tabId, t, profile), {
+    short: "Connecting…", source: [busySource.tab(tabId), busySource.session(tabId)],
+  });
+}
+
+async function openTabSession(tabId: string, t: TabState, profile: Profile): Promise<string> {
   if (useConnections.getState().disconnected[profile.id]) {
     const ok = await ask<boolean>((resolve) => ({
       kind: "confirm", title: `Reconnect to “${profile.name}”?`,
@@ -363,6 +431,17 @@ export async function ensureSession(tabId: string): Promise<string> {
       throw new Error(`${e.message} ${REPICK_HINT}`);
     }
     throw e;
+  }
+  // The tab was closed, or moved to another server or database, while this session opened: it is not the tab's
+  // session (nothing would ever close it, or the next run would go to the old server), so close it. The caller's
+  // action ends quietly: the user moved on.
+  // Also when the user disconnected the server meanwhile: an explicit disconnect is never undone behind their back
+  // (the reconnect below would clear it, and the query would run on the server they just left).
+  const now = tab(tabId);
+  const disconnected = !!useConnections.getState().disconnected[profile.id] || isBusy(busyKey("disconnect", profile.id));
+  if (disconnected || !now || now.profileId !== profile.id || (now.database ?? null) !== (t.database ?? null) || (now.sessionId && now.sessionId !== opened.sessionId)) {
+    void rpc("session.close", { sessionId: opened.sessionId, force: true }).catch(() => {});
+    throw new SessionAbandoned();
   }
   useTabs.getState().update(tabId, { sessionId: opened.sessionId, database: opened.database ?? t.database, sessionError: undefined, memoryLost: undefined });
   if (!useConnections.getState().servers[profile.id]) void useConnections.getState().connect(profile.id);
@@ -405,14 +484,20 @@ export async function changeDatabase(tabId: string, database: string) {
   }
   const t0 = performance.now();
   if (t.sessionId) {
-    try {
-      const r = await rpc("session.changeDatabase", { sessionId: t.sessionId, database });
-      useTabs.getState().update(tabId, { database: r.database });
-      if (benchMarks.on) benchMarks.dbSwitch.push(performance.now() - t0);
-    } catch (e) {
-      toast("error", `Could not switch to ${database}: ${(e as Error).message}`);
-      return;
-    }
+    const sessionId = t.sessionId;
+    const sources = [busySource.tab(tabId), ...(t.profileId ? [busySource.database(t.profileId, database)] : [])];
+    const switched = await trackBusy(changeDatabaseBusyKey(tabId, database), `Switching to ${database}…`, async () => {
+      try {
+        const r = await rpc("session.changeDatabase", { sessionId, database });
+        useTabs.getState().update(tabId, { database: r.database });
+        if (benchMarks.on) benchMarks.dbSwitch.push(performance.now() - t0);
+        return true;
+      } catch (e) {
+        toast("error", `Could not switch to ${database}: ${(e as Error).message}`);
+        return false;
+      }
+    }, { short: "Switching…", source: sources });
+    if (!switched) return;
   } else {
     useTabs.getState().update(tabId, { database });
   }
@@ -482,15 +567,29 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
     toast("warn", "A query is already running in this tab.");
     return;
   }
-  autoTitle(tabId, profile.engine);
-  // Re-running replaces the results: staged grid edits are applied or discarded first, never dropped silently.
-  if (!(await resolvePendingEdits(tabId))) return;
-  const model = getModel(tabId);
-  const run = await executeOnTab(tabId, sql, lineOffset, o.options, () => model && monaco.editor.setModelMarkers(model, "execution", []));
-  if (!run) return;
-  startExecutionView(tabId, run.sessionId, run.executionId, sql, lineOffset, o.bottomTab ?? (run.options.actualPlan ? "plan" : "results"), run.notes);
-  return run.executionId;
+  // A run that is still starting (its session opening, a prompt open): no second run beside it. Said, never silent:
+  // the second press may have meant other text (another statement, a new selection).
+  if (startingRuns.has(tabId)) {
+    toast("info", "This tab's run is still starting. Run again once it has started or ended.");
+    return;
+  }
+  startingRuns.add(tabId);
+  try {
+    autoTitle(tabId, profile.engine);
+    // Re-running replaces the results: staged grid edits are applied or discarded first, never dropped silently.
+    if (!(await resolvePendingEdits(tabId))) return;
+    const model = getModel(tabId);
+    const run = await executeOnTab(tabId, sql, lineOffset, o.options, () => model && monaco.editor.setModelMarkers(model, "execution", []));
+    if (!run) return;
+    startExecutionView(tabId, run.sessionId, run.executionId, sql, lineOffset, o.bottomTab ?? (run.options.actualPlan ? "plan" : "results"), run.notes);
+    return run.executionId;
+  } finally {
+    startingRuns.delete(tabId);
+  }
 }
+
+/** Tabs whose run is between F5 and the execution the sidecar accepted. */
+const startingRuns = new Set<string>();
 
 /** An execution the sidecar accepted. */
 export interface Executed {
@@ -581,7 +680,15 @@ export async function executeOnTab(
         }
         // The session vanished (sidecar restart): reopen once.
         useTabs.getState().update(tabId, { sessionId: undefined });
-        sessionId = await ensureSession(tabId);
+        try {
+          sessionId = await ensureSession(tabId);
+        } catch (reopen) {
+          // Declined, or the tab closed or moved meanwhile: nothing runs, and only a real failure is said.
+          if (reopen instanceof ReconnectDeclined) return;
+          useTabs.getState().update(tabId, { sessionError: (reopen as Error).message });
+          toast("error", (reopen as Error).message);
+          return;
+        }
         continue;
       }
       const message = (e as Error).message;
@@ -1077,7 +1184,34 @@ export const COMMIT_ENGINE_STOPPED =
   "The Querithm engine stopped during COMMIT, so whether the transaction committed is unknown: the server may have rolled it back. Check the data before running the work again.";
 
 /** Begins, commits or rolls back the tab's transaction; a failure is toasted and returned (its message). */
-export async function txAction(tabId: string, op: "begin" | "commit" | "rollback"): Promise<string | undefined> {
+export function txAction(tabId: string, op: "begin" | "commit" | "rollback"): Promise<string | undefined> {
+  // One transaction action per tab at a time: a second Commit joins the first instead of sending another; another
+  // action (Commit from the palette while Rollback is pending) is refused with the reason, never silently dropped.
+  const pending = txPending.get(tabId)?.op;
+  if (pending && pending !== op) {
+    const message = `Wait: ${TX_BUSY[pending].replace(/…$/, "").toLowerCase()} has not finished yet. Try again when it has.`;
+    toast("warn", message);
+    return Promise.resolve(message);
+  }
+  const fresh = !isBusy(txBusyKey(tabId));
+  const p = trackBusy(txBusyKey(tabId), TX_BUSY[op], () => txActionNow(tabId, op), { source: busySource.tab(tabId) });
+  if (fresh) {
+    // Cleared after the busy entry is gone (that `finally` was registered first), so another action can never join
+    // this one's promise: in between it is refused, the safe side. Each run has its own token.
+    const mine = { op };
+    txPending.set(tabId, mine);
+    const clear = () => {
+      if (txPending.get(tabId) === mine) txPending.delete(tabId);
+    };
+    p.then(clear, clear);
+  }
+  return p;
+}
+
+/** The transaction action each tab is waiting on (one token per run). */
+const txPending = new Map<string, { op: "begin" | "commit" | "rollback" }>();
+
+async function txActionNow(tabId: string, op: "begin" | "commit" | "rollback"): Promise<string | undefined> {
   let sent = false;
   try {
     const sid = await ensureSession(tabId);
@@ -1086,6 +1220,7 @@ export async function txAction(tabId: string, op: "begin" | "commit" | "rollback
     useTabs.getState().update(tabId, { txState: st.txState, txStartedAt: st.txStartedAt ?? undefined, spid: st.spid ?? undefined });
     return undefined;
   } catch (e) {
+    if (e instanceof ReconnectDeclined) return e.message;
     // The sidecar words a stopped or lost COMMIT itself (txOutcomeUnknown, txNone); only its own loss is said here.
     const engineStopped = sent && op === "commit" && e instanceof RpcError && e.appCode === "sidecarDown";
     const message = engineStopped ? COMMIT_ENGINE_STOPPED : (e as Error).message;
@@ -1149,7 +1284,32 @@ export function keepPreview(tabId: string) {
   if (tab(tabId)?.preview) useTabs.getState().update(tabId, { preview: false });
 }
 
-export async function openDefinition(profileId: string, database: string, obj: ObjectRef, editable: boolean) {
+/** "sales.Orders" for the busy labels: the default schema is left out, as in tab titles. */
+function busyName(profileId: string, obj: Pick<ObjectRef, "schema" | "name">) {
+  return objectLabel(obj.schema, obj.name, useProfiles.getState().byId(profileId)?.engine);
+}
+
+/** The busy key of an action on one object (Script as, Modify): a second click joins the first instead of opening a second tab. */
+function objectKey(action: string, profileId: string, database: string, obj: ObjectRef, ...more: (string | boolean)[]) {
+  // The object id tells PostgreSQL overloads (f(int), f(text)) apart: each is its own action.
+  return [action, profileId, database, obj.schema ?? "", obj.name, obj.kind, obj.objectId ?? "", ...more.map(String)].join("\u001f");
+}
+
+/** The row an object action shows on: its catalog id as well as its name. */
+function objectSource(profileId: string, database: string, obj: ObjectRef) {
+  return busySource.object(profileId, database, { ...obj, id: obj.objectId });
+}
+
+export function openDefinition(profileId: string, database: string, obj: ObjectRef, editable: boolean): Promise<void> {
+  return trackBusy(
+    objectKey("definition", profileId, database, obj, editable),
+    `Opening ${busyName(profileId, obj)}…`,
+    () => openDefinitionNow(profileId, database, obj, editable),
+    { short: "Opening…", source: objectSource(profileId, database, obj) },
+  );
+}
+
+async function openDefinitionNow(profileId: string, database: string, obj: ObjectRef, editable: boolean) {
   try {
     const sessionId = await useConnections.getState().sessionFor(profileId);
     const def = await rpc("meta.definition", { sessionId, object: { ...obj, profileId, database } });
@@ -1183,7 +1343,17 @@ export function scriptTitle(obj: Pick<ObjectRef, "schema" | "name"> & { kind?: O
 }
 
 /** `withBody`: an Oracle package specification's script also carries its body (D4 S08); ignored for every other kind. */
-export async function scriptObject(profileId: string, database: string, obj: ObjectRef, kind: ScriptKind, run = false, withBody = false) {
+export function scriptObject(profileId: string, database: string, obj: ObjectRef, kind: ScriptKind, run = false, withBody = false): Promise<void> {
+  const verb = kind === "selectTop" ? "SELECT" : SCRIPT_VERB[kind] ?? kind;
+  return trackBusy(
+    objectKey("script", profileId, database, obj, kind, run, withBody),
+    run ? `Opening ${busyName(profileId, obj)}…` : `Scripting ${verb} ${busyName(profileId, obj)}…`,
+    () => scriptObjectNow(profileId, database, obj, kind, run, withBody),
+    { short: run ? "Opening…" : "Scripting…", source: objectSource(profileId, database, obj) },
+  );
+}
+
+async function scriptObjectNow(profileId: string, database: string, obj: ObjectRef, kind: ScriptKind, run: boolean, withBody: boolean) {
   try {
     const sessionId = await useConnections.getState().sessionFor(profileId);
     const r = await rpc("meta.script", { sessionId, object: { ...obj, profileId, database }, kind, withBody });
@@ -1205,16 +1375,43 @@ export async function applyProcedure(tabId: string) {
     toast("info", "This tab is not bound to a database object. Open one with Explorer → Modify.");
     return;
   }
-  const sessionId = await useConnections.getState().sessionFor(b.profileId);
-  let current;
-  try {
-    current = await rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, objectId: b.objectId, database: b.database, profileId: b.profileId } });
-  } catch (e) {
-    if (!(e instanceof RpcError && e.appCode === "noDefinition")) {
-      toast("error", (e as Error).message);
-      return;
-    }
+  // A second Apply while the first is still checking, asking or starting: never a second ALTER, and said, so an edit
+  // made meanwhile is not taken for applied.
+  if (applying.has(tabId)) {
+    toast("info", "Apply is still running for this tab. Apply again once it has finished, to apply later edits.");
+    return;
   }
+  applying.add(tabId);
+  try {
+    await applyBound(tabId, b);
+  } finally {
+    applying.delete(tabId);
+  }
+}
+
+const applying = new Set<string>();
+
+async function applyBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
+  let sessionId: string;
+  let current: { sql: string; definitionHash: string } | undefined;
+  try {
+    [sessionId, current] = await trackBusy(applyBusyKey(tabId), `Checking ${busyName(b.profileId, b)} on the server…`, async () => {
+      const sid = await useConnections.getState().sessionFor(b.profileId);
+      try {
+        const def = await rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId: b.objectId, database: b.database, profileId: b.profileId } });
+        return [sid, def] as const;
+      } catch (e) {
+        // A new object (created by this apply) has no definition on the server yet.
+        if (e instanceof RpcError && e.appCode === "noDefinition") return [sid, undefined] as const;
+        throw e;
+      }
+    }, { short: "Checking…", source: busySource.tab(tabId) });
+  } catch (e) {
+    toast("error", (e as Error).message);
+    return;
+  }
+  // The tab was closed while the server was read.
+  if (!getModel(tabId)) return;
   const local = getModel(tabId)!.getValue();
   if (current && current.definitionHash !== b.definitionHash) {
     const ok = await ask<boolean>((resolve) => ({
@@ -1266,9 +1463,19 @@ export async function applyProcedure(tabId: string) {
 export async function compareWithServer(tabId: string) {
   const t = tab(tabId);
   const b = t?.boundObject;
-  if (!t || !b) return;
-  const sessionId = await useConnections.getState().sessionFor(b.profileId);
-  const current = await rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, database: b.database, profileId: b.profileId } });
+  // Already reading for this tab: that read opens the one diff (a second would open a second dialog and toast twice).
+  if (!t || !b || isBusy(compareBusyKey(tabId))) return;
+  let current: { sql: string };
+  try {
+    current = await trackBusy(compareBusyKey(tabId), `Reading ${busyName(b.profileId, b)} from the server…`, async () => {
+      const sessionId = await useConnections.getState().sessionFor(b.profileId);
+      return rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, database: b.database, profileId: b.profileId } });
+    }, { short: "Reading…", source: busySource.tab(tabId) });
+  } catch (e) {
+    toast("error", (e as Error).message);
+    return;
+  }
+  if (!tab(tabId) || !getModel(tabId)) return;
   await ask<boolean>((resolve) => ({
     kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: current.sql, right: getModel(tabId)!.getValue(),
     leftTitle: "SERVER DEFINITION", rightTitle: "THIS TAB", language: getModel(tabId)!.getLanguageId(), resolve,
@@ -1316,6 +1523,21 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
     toast("warn", "A query is already running in this tab.");
     return;
   }
+  // One start at a time per tab, shared with Run: a second Explain (or Run) while this one starts is said, never a
+  // second plan request on the same session.
+  if (startingRuns.has(tabId)) {
+    toast("info", "This tab's run is still starting. Run again once it has started or ended.");
+    return;
+  }
+  startingRuns.add(tabId);
+  try {
+    await planNow(tabId, sql, lineOffset, mode);
+  } finally {
+    startingRuns.delete(tabId);
+  }
+}
+
+async function planNow(tabId: string, sql: string, lineOffset: number, mode: "estimated" | "actual") {
   let sessionId: string;
   try {
     sessionId = await ensureSession(tabId);
@@ -1353,7 +1575,13 @@ export async function formatTab(tabId: string) {
   if (editor) await editor.getAction("editor.action.formatDocument")?.run();
 }
 
-export async function toggleTrace(tabId: string) {
+export function toggleTrace(tabId: string): Promise<void> {
+  const t = tab(tabId);
+  if (!t) return Promise.resolve();
+  return trackBusy(`trace\u001f${tabId}`, t.traceId ? "Stopping trace…" : "Starting trace…", () => toggleTraceNow(tabId), { source: busySource.tab(tabId) });
+}
+
+async function toggleTraceNow(tabId: string) {
   const t = tab(tabId);
   if (!t) return;
   try {
@@ -1366,7 +1594,7 @@ export async function toggleTrace(tabId: string) {
       useTabs.getState().update(tabId, { traceId: r.traceId, bottomTab: "runtime", runtimeTool: "trace", bottomOpen: true });
     }
   } catch (e) {
-    toast("error", (e as Error).message);
+    if (!(e instanceof ReconnectDeclined)) toast("error", (e as Error).message);
   }
 }
 

@@ -8,6 +8,8 @@ import { isTauri } from "../ipc/transport";
 import { getAppInfo, platformName, type AppInfo } from "../app/appInfo";
 import { Logo } from "../app/Logo";
 import { Icon } from "../app/icons";
+import { trackBusy, useBusyKey } from "../app/busy";
+import { BusyIconSwap } from "../app/LoadingStatus";
 import { checkForUpdates, useUpdates } from "../store/updates";
 import { useUi } from "../store/ui";
 import { defOf } from "./registry";
@@ -113,12 +115,17 @@ export function AboutPage({ announce }: { announce: (t: string) => void }) {
     );
   };
   const logs = known ? logsDir(known) : undefined;
-  const copyText = (text: string, done: string) =>
-    navigator.clipboard.writeText(text).then(
-      () => announce(done),
-      () => announce("Couldn't copy. Select the text and press Ctrl+C."),
-    );
-  const copyDiagnostics = async () => copyText(await diagnosticsText(known), "Diagnostics copied.");
+  // Async, so a missing clipboard (it throws before any promise) is said like a refused one, never an unhandled error.
+  const copyText = async (text: string, done: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      announce(done);
+    } catch {
+      announce("Couldn't copy. Select the text and press Ctrl+C.");
+    }
+  };
+  const copying = useBusyKey("copyDiagnostics");
+  const copyDiagnostics = () => trackBusy("copyDiagnostics", "Reading the logs…", async () => copyText(await diagnosticsText(known), "Diagnostics copied."));
   const check = async () => {
     if (busy) return;
     await checkForUpdates(true);
@@ -188,8 +195,8 @@ export function AboutPage({ announce }: { announce: (t: string) => void }) {
             Version, system, engine state and the newest {DIAGNOSTIC_LINES} lines of Querithm's logs, with passwords and keys removed, for a
             bug report. Nothing is sent anywhere.
           </span>
-          <button type="button" className="q-btn" aria-describedby="about-diagnostics-help" onClick={() => void copyDiagnostics()}>
-            <Icon name="copy" size={12} />
+          <button type="button" className="q-btn" aria-describedby="about-diagnostics-help" aria-disabled={copying || undefined} aria-busy={copying || undefined} onClick={() => void copyDiagnostics()}>
+            <BusyIconSwap busy={copying}><Icon name="copy" size={12} /></BusyIconSwap>
             Copy diagnostics
           </button>
         </div>

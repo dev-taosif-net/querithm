@@ -13,6 +13,7 @@ import { activateTab, changeConnection, changeDatabase, newQueryTab, openDefinit
 import { editorForTab } from "../editor/editors";
 import { tabForNewConnection } from "../app/tabActions";
 import { objectLabel } from "../app/tabTitle";
+import { busySource, trackBusy } from "../app/busy";
 
 export type { Engine };
 
@@ -54,22 +55,17 @@ export function scriptLinkedOpenQuery(profileId: string, serverName: string, cat
   newQueryTab({ profileId, text: `SELECT *\nFROM OPENQUERY(${q(serverName)}, '${escaped}');\n`, title });
 }
 
-const testingLinked = new Set<string>();
-
-/** Runs sp_testlinkedserver and reports the result as a toast (deduplicated while in flight). */
-export async function testLinkedServer(profileId: string, serverName: string) {
-  const key = `${profileId}\u001f${serverName}`;
-  if (testingLinked.has(key)) return;
-  testingLinked.add(key);
-  try {
-    const res = await useLinkedServers.getState().testServer(profileId, serverName);
-    if (res.ok) toast("success", `Connected to linked server “${serverName}” (${res.elapsedMs.toFixed(0)} ms).`);
-    else toast("error", `Linked server “${serverName}” failed: ${res.error ?? "unknown error"}`);
-  } catch (e) {
-    toast("error", `Linked server “${serverName}” test failed: ${(e as Error).message}`);
-  } finally {
-    testingLinked.delete(key);
-  }
+/** Runs sp_testlinkedserver and reports the result as a toast (one test per server at a time; the row says "Testing…"). */
+export function testLinkedServer(profileId: string, serverName: string): Promise<void> {
+  return trackBusy(`testLinked\u001f${profileId}\u001f${serverName}`, `Testing linked server ${serverName}…`, async () => {
+    try {
+      const res = await useLinkedServers.getState().testServer(profileId, serverName);
+      if (res.ok) toast("success", `Connected to linked server “${serverName}” (${res.elapsedMs.toFixed(0)} ms).`);
+      else toast("error", `Linked server “${serverName}” failed: ${res.error ?? "unknown error"}`);
+    } catch (e) {
+      toast("error", `Linked server “${serverName}” test failed: ${(e as Error).message}`);
+    }
+  }, { short: "Testing…", source: busySource.linkedServer(profileId, serverName) });
 }
 
 /** A column name as SQL text: bracketed on SQL Server; elsewhere delimited only where needed (on PostgreSQL that
@@ -133,20 +129,24 @@ export function scriptDml(profileId: string, db: string, o: SnapObject, kind: "i
  * Modify a trigger: SQL Server opens the trigger itself (CREATE OR ALTER TRIGGER); PostgreSQL opens its trigger
  * function, found through the trigger's dependencies, since the body lives there.
  */
-export async function modifyTrigger(profileId: string, db: string, o: SnapObject) {
+export function modifyTrigger(profileId: string, db: string, o: SnapObject): Promise<void> {
   if (!engineTraits(useProfiles.getState().byId(profileId)?.engine).triggerFunctions) return openDefinition(profileId, db, ref(o), true);
-  try {
-    const sessionId = await useConnections.getState().sessionFor(profileId);
-    const deps = await rpc("meta.dependencies", { sessionId, object: { ...ref(o), profileId, database: db } });
-    const fn = deps.find((d) => d.direction === "uses" && d.object.kind === "func");
-    if (!fn) {
-      toast("error", `The function of trigger ${o.name} was not found (it may not be visible to this login).`);
-      return;
+  const engine = useProfiles.getState().byId(profileId)?.engine;
+  // The trigger's id: names repeat across tables, and each trigger has its own function.
+  return trackBusy(`triggerFunction\u001f${profileId}\u001f${db}\u001f${o.id}`, `Finding the function of ${objectLabel(o.schema, o.name, engine)}…`, async () => {
+    try {
+      const sessionId = await useConnections.getState().sessionFor(profileId);
+      const deps = await rpc("meta.dependencies", { sessionId, object: { ...ref(o), profileId, database: db } });
+      const fn = deps.find((d) => d.direction === "uses" && d.object.kind === "func");
+      if (!fn) {
+        toast("error", `The function of trigger ${o.name} was not found (it may not be visible to this login).`);
+        return;
+      }
+      await openDefinition(profileId, db, { schema: fn.object.schema, name: fn.object.name, kind: "func", objectId: fn.object.objectId }, true);
+    } catch (e) {
+      toast("error", (e as Error).message);
     }
-    await openDefinition(profileId, db, { schema: fn.object.schema, name: fn.object.name, kind: "func", objectId: fn.object.objectId }, true);
-  } catch (e) {
-    toast("error", (e as Error).message);
-  }
+  }, { short: "Opening…", source: busySource.object(profileId, db, o) });
 }
 
 /** The double-click / Enter action of an object: Select top 1000 for tables and views, CREATE script for external objects, else Modify. */

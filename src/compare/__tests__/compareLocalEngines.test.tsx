@@ -64,7 +64,7 @@ function dataTab(side: Record<string, unknown>) {
   useToolTabs.setState({ tools: { tool1: tool } });
   return render(<DataCompareTab tool={tool} />);
 }
-const compareButton = () => screen.getByText("Compare") as HTMLButtonElement;
+const compareButton = () => screen.getByText("Compare").closest("button") as HTMLButtonElement;
 const options = (label: string) => within(screen.getByLabelText(label)).getAllByRole("option").map((o) => (o as HTMLOptionElement).value);
 
 beforeEach(() => {

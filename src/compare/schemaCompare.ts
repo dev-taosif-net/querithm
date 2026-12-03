@@ -1,5 +1,6 @@
 // Schema compare: the pure parts of the tab — sides, filters, grouping, default selection.
 import type { CompareClass, CompareItem, CompareObjectKind, PossibleRename } from "../ipc/contract";
+import { busyKey } from "../app/busy";
 
 /**
  * A side as the tab holds it: a live database (optionally one schema), or a saved model file (shell token). A
@@ -8,6 +9,11 @@ import type { CompareClass, CompareItem, CompareObjectKind, PossibleRename } fro
 export type SideState =
   | { kind: "live"; profileId?: string; database?: string; schema?: string | null; sessionId?: string }
   | { kind: "file"; token: string; name: string };
+
+/** The busy key of saving one live side's schema. */
+export function exportModelKey(s: SideState): string {
+  return s.kind === "live" ? busyKey("exportModel", s.profileId, s.database, s.schema) : "exportModel";
+}
 
 export interface CompareTabParams {
   source?: SideState;

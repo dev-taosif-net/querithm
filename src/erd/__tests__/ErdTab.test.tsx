@@ -211,7 +211,7 @@ describe("ErdTab", () => {
 
   it("exports SVG and PNG through the save dialog", async () => {
     setup({ mode: "neighbourhood", rootId: 2 });
-    await waitFor(() => expect((screen.getByText("SVG") as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => expect((screen.getByText("SVG").closest("button") as HTMLButtonElement).disabled).toBe(false));
     m.saveBytes.mockResolvedValue("/tmp/erd.svg");
     fireEvent.click(screen.getByText("SVG"));
     await waitFor(() => expect(m.saveBytes).toHaveBeenCalled());

@@ -6,7 +6,7 @@ import { useTabs } from "../store/tabs";
 import { engineBadge, envLabel, sshAccount, useProfiles } from "../store/profiles";
 import { useSnapshots } from "../store/snapshots";
 import { Field, Modal } from "./Modal";
-import { LoadingSkeleton } from "./LoadingStatus";
+import { BusyButtonContent, LoadingSkeleton, LoadingStatus, useShowAfter } from "./LoadingStatus";
 import { lazyDialog } from "./LazyDialog";
 import { PresenceList } from "./Presence";
 import { PasswordInput } from "./SecretInput";
@@ -625,6 +625,22 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
   const oracle = dialectOf(engine) === "oracle";
   const [values, setValues] = useState<ExecValues>(() => Object.fromEntries(params.map((p) => [p.name, { v: "", isNull: p.hasDefault || (oracle && p.output) }])));
   const [error, setError] = useState<string | null>(null);
+  // Oracle's call is written by the sidecar (a second or more with a connect first): the pressed button says so, and
+  // neither button sends a second request meanwhile (no second tab, no second run).
+  const [pending, setPending] = useState<"run" | "script" | null>(null);
+  // False once the user closed the dialog (Cancel, Esc, ×; it may still be animating out): a call the sidecar writes
+  // after that opens nothing and runs nothing.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const dismiss = () => {
+    alive.current = false;
+    close();
+  };
   if (!obj) return <Modal title="Execute" onClose={close}><div className="text-muted">The object is not in the metadata cache yet.</div></Modal>;
   const traits = engineTraits(engine);
   if (!traits.procedures) return <Modal title="Execute" onClose={close}><div className="text-muted">{traits.shortLabel} has no stored procedures.</div></Modal>;
@@ -694,6 +710,8 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
   };
   const go = (run: boolean) => {
     if (oracle) {
+      if (pending) return;
+      setPending(run ? "run" : "script");
       // The sidecar types each value against the routine's own parameters; a value it refuses is said here, nothing opens.
       void (async () => {
         try {
@@ -703,9 +721,13 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
             sessionId, kind: "execute", withBody: false, arguments: oracleArguments(params, values),
             object: { profileId: d.profileId, database: d.database, schema: obj.schema, name: obj.name, kind: obj.kind, objectId: obj.id },
           });
+          // Cancelled while the call was written: the user changed their mind, so no tab opens and nothing runs.
+          if (!alive.current) return;
           open(r.sql, run);
         } catch (e) {
-          setError((e as Error).message);
+          if (alive.current) setError((e as Error).message);
+        } finally {
+          if (alive.current) setPending(null);
         }
       })();
       return;
@@ -719,7 +741,7 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
     <Modal
       title={`Execute ${obj.schema}.${obj.name}`}
       subtitle={<ServerChip profileId={d.profileId} database={d.database} />}
-      onClose={close}
+      onClose={dismiss}
       // An alert: without parameters it opens on Cancel, so Enter alone never runs the procedure (M19); Enter in a
       // parameter field still runs it.
       alert
@@ -727,9 +749,13 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
       width={600}
       footer={
         <>
-          <button className="q-btn" data-modal-cancel onClick={close}>Cancel</button>
-          <button className="q-btn" onClick={() => go(false)}>Script to new tab</button>
-          <button className="q-btn q-btn-primary" onClick={() => go(true)}>Execute</button>
+          <button className="q-btn" data-modal-cancel onClick={dismiss}>Cancel</button>
+          <button className="q-btn" aria-disabled={!!pending || undefined} aria-busy={pending === "script" || undefined} onClick={() => go(false)}>
+            <BusyButtonContent busy={pending === "script"} label="Script to new tab" busyLabel="Writing…" />
+          </button>
+          <button className="q-btn q-btn-primary" aria-disabled={!!pending || undefined} aria-busy={pending === "run" || undefined} onClick={() => go(true)}>
+            <BusyButtonContent busy={pending === "run"} label="Execute" busyLabel="Preparing…" />
+          </button>
         </>
       }
     >
@@ -811,7 +837,27 @@ function CellViewer({ d, close }: { d: Extract<Dialog, { kind: "cellViewer" }>; 
 
 function HistoryDialog({ close }: { close: () => void }) {
   const [text, setText] = useState("");
-  const [rows, setRows] = useState<HistoryEntry[]>([]);
+  // null until the first answer: "Nothing found." only once the search said so, never while it runs.
+  const [rows, setRows] = useState<HistoryEntry[] | null>(null);
+  const [searching, setSearching] = useState(true);
+  // Shown after 180 ms: typing never makes the list jump, and a quick search is not announced.
+  const showSearching = useShowAfter(searching);
+  const [savingKeep, setSavingKeep] = useState(false);
+  const [opening, setOpening] = useState<number | null>(null);
+  // Why the list could not be read (the engine down, a search FTS5 refuses): said, never shown as "Nothing found."
+  const [searchError, setSearchError] = useState<string | null>(null);
+  // False once the user closed the dialog (it may still be animating out): a statement read after that opens no tab.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  const dismiss = () => {
+    alive.current = false;
+    close();
+  };
   const profiles = useProfiles((s) => s.profiles);
   // L17: what the store keeps (validated in the sidecar); the list holds previews, an entry's whole text comes on open.
   const [retention, setRetention] = useState<HistoryRetention | null>(null);
@@ -826,34 +872,53 @@ function HistoryDialog({ close }: { close: () => void }) {
       .catch(() => {});
   }, []);
   const saveKeep = async () => {
+    if (savingKeep) return;
+    setSavingKeep(true);
     try {
       const r = await rpc("history.setRetention", { days: Number(keep.days), maxEntries: Number(keep.maxEntries) });
       setRetention(r);
       toast("info", `History keeps ${r.days.toLocaleString()} days, at most ${r.maxEntries.toLocaleString()} entries.`);
     } catch (e) {
       toast("error", (e as Error).message);
+    } finally {
+      setSavingKeep(false);
     }
   };
   const openEntry = async (h: HistoryEntry) => {
+    if (opening != null) return;
     let sql = h.sql;
     if (h.sqlTruncated) {
+      setOpening(h.id);
       try {
         sql = (await rpc("history.get", { id: h.id })).sql;
       } catch (e) {
-        toast("error", (e as Error).message);
+        if (alive.current) toast("error", (e as Error).message);
         return;
+      } finally {
+        if (alive.current) setOpening(null);
       }
     }
+    if (!alive.current) return;
     newQueryTab({ profileId: h.profileId ?? undefined, database: h.database ?? undefined, text: sql, title: "history.sql" });
     close();
   };
   const keepChanged = retention != null && (keep.days !== String(retention.days) || keep.maxEntries !== String(retention.maxEntries));
   useEffect(() => {
     let stale = false;
+    setSearching(true);
     const t = setTimeout(() => {
       (text.trim() ? rpc("history.search", { text, profileId: null, limit: 300 }) : rpc("history.list", { limit: 300, profileId: null, database: null, beforeId: null }))
-        .then((r) => !stale && setRows(r))
-        .catch(() => !stale && setRows([]));
+        .then((r) => {
+          if (stale) return;
+          setSearchError(null);
+          setRows(r);
+        })
+        .catch((e) => {
+          if (stale) return;
+          setSearchError((e as Error).message);
+          setRows([]);
+        })
+        .finally(() => !stale && setSearching(false));
     }, 150);
     return () => {
       stale = true;
@@ -864,7 +929,7 @@ function HistoryDialog({ close }: { close: () => void }) {
     <Modal
       title="Query history"
       subtitle="Full-text search over everything executed (FTS5)"
-      onClose={close}
+      onClose={dismiss}
       width={900}
       footer={
         <>
@@ -882,24 +947,29 @@ function HistoryDialog({ close }: { close: () => void }) {
                   onChange={(e) => setKeep({ ...keep, maxEntries: e.target.value })} />
                 entries
               </label>
-              <button className="q-btn h-[22px]" disabled={!keepChanged} onClick={() => void saveKeep()}>Save</button>
+              <button className="q-btn h-[22px]" disabled={!keepChanged} aria-disabled={savingKeep || undefined} aria-busy={savingKeep || undefined} onClick={() => void saveKeep()}>
+                <BusyButtonContent busy={savingKeep} label="Save" busyLabel="Saving…" />
+              </button>
             </div>
           )}
           <div className="flex-1" />
-          <button className="q-btn" onClick={close}>Close</button>
+          <button className="q-btn" onClick={dismiss}>Close</button>
         </>
       }
     >
       <input className="q-input w-full mb-2" autoFocus placeholder="Search history…" value={text} onChange={(e) => setText(e.target.value)} />
-      <div className="max-h-[55vh] overflow-y-auto space-y-1">
-        {rows.map((h) => {
+      <div className="max-h-[55vh] overflow-y-auto space-y-1" aria-busy={searching || undefined}>
+        {showSearching && <div className="py-1"><LoadingStatus label={text.trim() ? "Searching…" : "Loading history…"} /></div>}
+        {(rows ?? []).map((h) => {
           const p = profiles.find((x) => x.id === h.profileId);
           return (
             <button
               key={h.id}
               className="w-full text-left p-2 rounded border border-line hover:bg-raised"
+              aria-busy={opening === h.id || undefined}
               onClick={() => void openEntry(h)}
             >
+              {opening === h.id && <div aria-hidden className="text-[10.5px] text-muted mb-1">Opening the full statement…</div>}
               <div className="flex justify-between text-[10.5px] text-muted mb-1">
                 <span>
                   {p ? `[${engineBadge(p)}] ${envLabel[p.environment]} - ${p.name}` : "(deleted profile)"} · {h.database} · {new Date(h.executedAt).toLocaleString()}
@@ -913,7 +983,8 @@ function HistoryDialog({ close }: { close: () => void }) {
             </button>
           );
         })}
-        {!rows.length && <div className="text-muted p-4 text-center">Nothing found.</div>}
+        {searchError && !searching && <div role="alert" className="text-err p-4 text-center">Could not read the history: {searchError}</div>}
+        {rows?.length === 0 && !searching && !searchError && <div className="text-muted p-4 text-center">Nothing found.</div>}
       </div>
     </Modal>
   );

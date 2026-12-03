@@ -82,6 +82,23 @@ describe("exportResultSet", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it("two tabs with the same title export their own rows; the same set clicked twice builds once (busy feedback)", async () => {
+    // Regression: the busy key was the tab title, so tab B's export joined tab A's and saved A's rows.
+    const a = ordersSet();
+    const b = ordersSet();
+    await Promise.all([exportResultSet(a, "csv", "SELECT Orders-result1"), exportResultSet(b, "csv", "SELECT Orders-result1")]);
+    expect(workers).toHaveLength(2);
+    expect(saveBytes).toHaveBeenCalledTimes(2);
+    workers.length = 0;
+    saveBytes.mockClear();
+    await Promise.all([exportResultSet(a, "csv", "x"), exportResultSet(a, "csv", "x")]);
+    expect(workers).toHaveLength(1);
+    expect(saveBytes).toHaveBeenCalledTimes(1);
+    // Another format of the same set is another export.
+    await Promise.all([exportResultSet(a, "csv", "x"), exportResultSet(a, "json", "x")]);
+    expect(workers).toHaveLength(3);
+  });
+
   it("worker error replies and crashes reject, and the worker is still terminated", async () => {
     await expect(exportResultSet(ordersSet(), "xlsx", "boom")).rejects.toThrow("xlsx exploded");
     expect(workers[0].terminated).toBe(true);
