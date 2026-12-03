@@ -32,7 +32,24 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, SQL Server index columns split on `,`, …).
   List and detail: [completion-audit-2026-11-25.md](AuditReport/completion-audit-2026-11-25.md) status table.
 
+## Object Explorer
+
+- **2026-12-03 · All engines · Alt+←, Ctrl+Shift+← and Ctrl+Alt+← in the tree fold one row** (pre-existing, found in
+  the Collapse all review). `src/explorer/Explorer.tsx` `onTreeKey`: the plain ← branch does not check modifiers, so Alt+←
+  folds a row *and* the global Go back runs. Next: let only a bare ← fold a row; a case in
+  `src/explorer/__tests__/Explorer.test.tsx` ("Explorer keyboard").
+
 ## Verification not yet run
+
+- **2026-12-03 · Explorer Collapse all ([plan](plans/2026-12-03-explorer-collapse-all.md)).** Not run: the new
+  `scripts/bench/smoke-ui.mjs` step (click Collapse all, no row left open) and the full `pnpm bench`. The Docker fixture
+  was down and another project's container holds port 14333. `33collapse` was measured through `window.__bench.explorerTree`
+  with a scratch harness (median 16.6–16.7 ms over 3 runs, target ≤ 33 ms). Next: `node scripts/bench/smoke-ui.mjs out/`
+  and `pnpm bench -- --ui` with the fixture up; check that `33collapse` lands in `bench/results/`.
+- **2026-12-03 · `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` misses its local budget** on this
+  machine: random-offset p95 152.9 ms, budget 150 ms (alone, idle; 199.4 ms during a full run). The Collapse all change
+  touched no sidecar code. A warm full parse here was 1.2 s against about 0.4 s on the reference box. Next: run it on the
+  reference machine. If it still misses, profile `TSqlCompletion` at random offsets with `dotnet-trace`.
 
 - **2026-12-03 · Phase 1 completion work (uncommitted on `dev`).** Not run: `node scripts/bench/smoke-ui.mjs out/`,
   `pnpm bench`, `QUERITHM_IT=1` for SQL Server, MySQL / MariaDB and Oracle (only PostgreSQL's metadata-depth tests ran).

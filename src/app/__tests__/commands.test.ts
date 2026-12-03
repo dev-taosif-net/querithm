@@ -4,6 +4,7 @@ const panel = vi.hoisted(() => ({ stepOutput: vi.fn(), stepError: vi.fn(), compa
 import { commands, eventToShortcut, installKeybindings, keysFor } from "../commands";
 import { useSettings } from "../../store/settings";
 import { useUi } from "../../store/ui";
+import { useExplorer } from "../../explorer/explorerState";
 
 // isMac is read once at import, and Node's navigator.platform reports the host OS (e.g. "MacIntel" on macOS CI),
 // so pin a non-mac platform before commands.ts loads. commands.mac.test.ts covers the macOS mapping.
@@ -32,6 +33,8 @@ vi.mock("../../erd/erdActions", () => ({ openErdFromActiveTab: vi.fn() }));
 vi.mock("../../compare/compareActions", () => ({ openSchemaCompare: vi.fn(), openDataCompare: vi.fn() }));
 vi.mock("../../refactor/refactorActions", () => ({ findUsagesAtCursor: vi.fn(), renameAtCursor: vi.fn() }));
 vi.mock("../../explorer/explorerWindow", () => ({ explorerAction: vi.fn() }));
+const { explorer } = vi.hoisted(() => ({ explorer: { collapseAll: vi.fn() } }));
+vi.mock("../../explorer/collapseAll", () => explorer);
 vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined), onNotify: () => () => {} }));
 const { nav } = vi.hoisted(() => ({ nav: { goBack: vi.fn(), goForward: vi.fn() } }));
 vi.mock("../navigation", () => nav);
@@ -338,6 +341,7 @@ describe("commands: keyboard dispatch", () => {
     for (const k of [
       { key: "Enter", code: "Enter", ctrlKey: true }, { key: "Enter", code: "Enter", ctrlKey: true, altKey: true }, { key: "F5", code: "F5" },
       { key: "F2", code: "F2" }, { key: "F12", code: "F12", shiftKey: true }, { key: "c", code: "KeyC", ctrlKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true },
     ]) {
       const e = key({ ...k, target: inside("[data-q-explorer-tree]", "DIV") });
       handler(e);
@@ -350,6 +354,21 @@ describe("commands: keyboard dispatch", () => {
       expect(e.preventDefault).not.toHaveBeenCalled();
     }
     expect(actions.runQuery).not.toHaveBeenCalled();
+  });
+  it("Collapse all is a palette command with no default key (Ctrl+← is word-left in the editor; the tree owns it)", () => {
+    const c = cmd("view.explorer.collapseAll");
+    expect(c.title).toBe("Object explorer: collapse all");
+    expect(keysFor(c)).toEqual([]);
+    explorer.collapseAll.mockClear();
+    void c.run();
+    expect(explorer.collapseAll).toHaveBeenCalledTimes(1);
+    // Over search results it says why instead of folding a tree nobody sees.
+    useExplorer.setState({ query: "ord" });
+    useUi.setState({ toasts: [] });
+    void c.run();
+    expect(explorer.collapseAll).toHaveBeenCalledTimes(1);
+    expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["Clear the Object Explorer search first, then collapse all."]);
+    useExplorer.setState({ query: "" });
   });
   it("in a notebook, Shift+F5 and Shift+Enter are the notebook's (run all, run and move on); F5 still runs", () => {
     actions.runQuery.mockClear();

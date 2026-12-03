@@ -22,6 +22,7 @@ import { readableOnAll, useThemeKey } from "../app/tabStyle";
 import { findUsagesOf, renameOf } from "../refactor/refactorActions";
 import { explorerAction, explorerHooks, useExplorerWidth } from "./explorerWindow";
 import { useExplorer } from "./explorerState";
+import { collapseAll } from "./collapseAll";
 import { pruneExpanded, takeNewlyConnected } from "./expansion";
 import { useLastBinding } from "../app/lastBinding";
 import { menuFor, sessionReason } from "./menus";
@@ -159,15 +160,19 @@ export function Explorer() {
       for (const id of fresh) next.add(serverKey(id));
       return next;
     });
-    // A server the user just connected is never hidden inside a collapsed group (§6).
+    // A server the user just connected is never hidden inside a collapsed group or environment row (§6, §10).
     if (fresh.length) {
       const s = useSettings.getState();
       const groups = new Set(st.collapsedGroups);
+      const envs = new Set(st.collapsedEnvs);
       for (const id of fresh) {
         const p = useProfiles.getState().byId(id);
-        if (p) for (const k of headsOf(p, { showGroups: s.showGroups, groupByEnv: s.explorerGroupByEnv }).groups) groups.delete(k);
+        if (!p) continue;
+        const heads = headsOf(p, { showGroups: s.showGroups, groupByEnv: s.explorerGroupByEnv });
+        for (const k of heads.groups) groups.delete(k);
+        if (heads.env) envs.delete(heads.env);
       }
-      if (groups.size !== st.collapsedGroups.size) st.set({ collapsedGroups: groups });
+      if (groups.size !== st.collapsedGroups.size || envs.size !== st.collapsedEnvs.size) st.set({ collapsedGroups: groups, collapsedEnvs: envs });
     }
   }, [order, servers]);
 
@@ -489,6 +494,12 @@ export function Explorer() {
     if (e.key === "End") return go(rs.length - 1);
     if (e.key === "PageDown") return go(i + page);
     if (e.key === "PageUp") return go(i - page);
+    // Ctrl+← folds the whole tree (VS Code's list.collapseAll); over search results it would change nothing visible.
+    if (e.key === "ArrowLeft" && ctrl && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      if (!searchingRef.current) collapseAll();
+      return;
+    }
     if (selIndex < 0) return go(0);
     if (e.key === "ArrowRight") {
       e.preventDefault();
@@ -633,12 +644,16 @@ export function Explorer() {
   const noProfiles = !profilesList.length;
   const noServers = !noProfiles && !tree.shown.length && !searching;
   const engines = new Set(tree.shown.map((id) => profiles.get(id)?.engine));
+  // Open keys under a folded parent count too (← on a server keeps what was open below it). A parent row comes before
+  // its children, so the scan stops within the top-level rows.
+  const anyOpen = useMemo(() => ex.expanded.size > 0 || tree.rows.some((r) => r.expanded), [ex.expanded, tree.rows]);
+  const collapseWhy = searching ? "clear the search first" : !anyOpen ? "nothing is expanded" : undefined;
 
   return (
     <div className="h-full bg-panel border-r border-line flex flex-col" data-q-explorer data-focus-region="explorer">
       {/* 40 px, as tall as the tab strip: its bottom line continues the strip's across the window. */}
       <div role="toolbar" aria-label="Object Explorer" className="h-(--q-strip-h) pl-3 pr-1.5 border-b border-line flex items-center gap-0.5 shrink-0">
-        <span className="flex-1 min-w-0 truncate text-[11px] font-bold tracking-wider text-muted">{compact ? "EXPLORER" : "OBJECT EXPLORER"}</span>
+        <span className="flex-1 min-w-0 truncate text-[11px] font-bold tracking-wider text-muted">{width < 280 ? "EXPLORER" : "OBJECT EXPLORER"}</span>
         <button
           className="q-tb !h-6 !min-w-6 !px-0"
           aria-label={noProfiles ? "New connection…" : "Connect…"}
@@ -647,6 +662,18 @@ export function Explorer() {
         >
           <Icon name="plus" size={15} />
         </button>
+        {/* The only pointer path to Collapse all (owner: not in the ⋯ menu too), so it stays at every width. */}
+        {!noProfiles && (
+          <button
+            className="q-tb !h-6 !min-w-6 !px-0"
+            aria-label="Collapse all"
+            aria-disabled={collapseWhy ? true : undefined}
+            title={collapseWhy ? `Collapse all (${collapseWhy})` : "Collapse all (Ctrl+←)"}
+            onClick={() => !collapseWhy && collapseAll()}
+          >
+            <Icon name="collapseAll" size={15} />
+          </button>
+        )}
         <button ref={viewBtn} className="q-tb !h-6 !min-w-6 !px-0" aria-label="View options" aria-haspopup="menu" aria-expanded={popup === "view"} title="View options" onClick={() => setPopup((p) => (p === "view" ? null : "view"))}>
           <Icon name="more" size={15} />
         </button>
@@ -800,7 +827,6 @@ function viewItems(active: { profileId: string; db: string } | undefined, hoverO
     "sep",
     { label: "Manage groups…", run: () => useUi.getState().openDialog({ kind: "groups" }) },
     { label: "Reveal active database", run: reveal, unavailable: active ? undefined : "No active database" },
-    { label: "Collapse all", run: () => useExplorer.getState().setExpanded(() => new Set()) },
     "sep",
     { label: "Open on hover", detail: "when auto-hidden", checked: hoverOpen, run: () => s.set({ explorerHoverOpen: !hoverOpen }) },
   ];

@@ -81,6 +81,7 @@ const TARGETS = {
   "33patch": ["Explorer: metadata patch to another database while 20,000 rows are expanded → painted (median)", "ms", 33],
   "33search": ["Explorer: search keystroke over 25,000 objects (p95, warm)", "ms", 16],
   "33group": ["Explorer: group a 25,000-object database by schema → painted (median)", "ms", 50],
+  "33collapse": ["Explorer: Collapse all with a 20,000-table folder open → painted (median)", "ms", 33],
   // Result charts (Phase C1): a 1M-row result as a line chart with two series, aggregated in the chart worker.
   34: ["Chart 1M-row result, line with 2 series: Chart toggle → first paint (median)", "ms", 500],
   "34frames": ["Chart toggle on a 1M-row result: frames longer than 32 ms", "frames", 0],
@@ -1635,8 +1636,9 @@ async function uiMetrics() {
       record("33patch", median(ex.patch), { samples: ex.patch });
       record("33search", p95(ex.search), { coldMs: Math.round(ex.searchCold * 10) / 10, samples: ex.search });
       record("33group", median(ex.group), { samples: ex.group });
+      record("33collapse", median(ex.collapse), { samples: ex.collapse });
     } catch (e) {
-      for (const k of ["33expand", "33scroll", "33patch", "33search", "33group"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+      for (const k of ["33expand", "33scroll", "33patch", "33search", "33group", "33collapse"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
       console.log(`  #33 Explorer tree bench failed: ${e?.message ?? e}`);
     }
     // Last: the diagram builds allocate a lot, which would otherwise show up as GC pauses in the samples above.

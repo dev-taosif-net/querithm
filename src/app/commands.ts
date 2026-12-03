@@ -4,10 +4,12 @@ import { activeTabState, applyProcedure, cancelQuery, closeTab, duplicateTab, fo
 import { useTabs } from "../store/tabs";
 import { ownSessionFor, sessionParam, tabScope } from "../store/snapshots";
 import { lastBindingTarget } from "./lastBinding";
-import { useUi } from "../store/ui";
+import { toast, useUi } from "../store/ui";
 import { useSettings } from "../store/settings";
 import { useDiag } from "../store/diag";
 import { explorerAction } from "../explorer/explorerWindow";
+import { collapseAll } from "../explorer/collapseAll";
+import { useExplorer } from "../explorer/explorerState";
 import { stepDebug, stopDebug } from "../debug/DebugPanel";
 import { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, pickColumns } from "../editor/editorActions";
 import { openFile, saveAs, saveFile } from "./persistence";
@@ -188,6 +190,12 @@ export const commands: Command[] = [
   { id: "view.explorer.focus", title: "Object explorer: show and search", keys: ["F8"], category: "View", run: () => explorerAction("show") },
   { id: "view.explorer.autoHide", title: "Object explorer: toggle auto hide", category: "View", run: () => explorerAction("togglePin") },
   { id: "view.explorer.pinned", title: "Object explorer: dock (always show)", category: "View", run: () => explorerAction({ mode: "pinned" }) },
+  // No default key: Ctrl+← is word-left in the editor; in the focused tree it is EXPLORER_TREE_KEYS' own.
+  {
+    id: "view.explorer.collapseAll", title: "Object explorer: collapse all", category: "View",
+    // As the header button: over search results it would fold a tree nobody sees.
+    run: () => (useExplorer.getState().query.trim() ? toast("info", "Clear the Object Explorer search first, then collapse all.") : collapseAll()),
+  },
   // Interface scale (L26). Ctrl+0 in an editable grid stays "set NULL" (GRID_KEYS); Ctrl+Shift+= is Ctrl++ on US layouts.
   { id: "view.zoomIn", title: "Interface scale: larger", keys: ["Ctrl+=", "Ctrl+Shift+="], category: "View", run: () => stepUiScale(1) },
   { id: "view.zoomOut", title: "Interface scale: smaller", keys: ["Ctrl+-"], category: "View", run: () => stepUiScale(-1) },
@@ -208,11 +216,11 @@ export function keysFor(c: Command): string[] {
 /** Shortcuts an editable grid handles itself. */
 export const GRID_KEYS = new Set(["Ctrl+S", "Ctrl+0", "Ctrl+D", "Ctrl+Z", "Ctrl+Y", "Ctrl+Shift+Z", "Alt+Insert", "Ctrl+Delete"]);
 
-/** Shortcuts the Object Explorer's tree handles itself while it has focus (§12): Ctrl+Enter inserts the name instead of
- *  running the query, F5 refreshes, F2 renames, Shift+F12 finds usages, Ctrl+C copies the name. */
 /** Keys a focused strip tab handles itself (D22): F2 renames the tab there, not the symbol at the editor's cursor. */
 export const STRIP_TAB_KEYS = new Set(["F2", "Shift+F10", "Delete", "Escape", "Enter", "Space"]);
-export const EXPLORER_TREE_KEYS = new Set(["Ctrl+Enter", "Ctrl+Alt+Enter", "F5", "F2", "Shift+F12", "Ctrl+C"]);
+/** Shortcuts the Object Explorer's tree handles itself while it has focus (§12): Ctrl+Enter inserts the name instead of
+ *  running the query, F5 refreshes, F2 renames, Shift+F12 finds usages, Ctrl+C copies the name, Ctrl+← collapses all. */
+export const EXPLORER_TREE_KEYS = new Set(["Ctrl+Enter", "Ctrl+Alt+Enter", "F5", "F2", "Shift+F12", "Ctrl+C", "Ctrl+Left"]);
 /** In the Explorer's search box only the insert keys are its own; F5 and the rest keep their app meaning there. */
 export const EXPLORER_SEARCH_KEYS = new Set(["Ctrl+Enter", "Ctrl+Alt+Enter"]);
 /** Keys a notebook handles itself while focus is in it (Phase C3): run all (Shift+F5 stops the debugger elsewhere) and

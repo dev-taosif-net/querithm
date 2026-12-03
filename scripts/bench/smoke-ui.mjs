@@ -681,6 +681,28 @@ try {
     await page.keyboard.press("Backspace");
     await page.focus('[data-q-explorer] input');
     await page.keyboard.press("Escape");
+    // Collapse all (plan 2026-12-03): the header button folds every row in one click; then the run reopens the path
+    // it opened above, so the steps after see the same tree.
+    {
+      const openRows = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"][aria-expanded="true"]')].length);
+      if ((await openRows()) === 0) errors.push("explorer: nothing was open before Collapse all");
+      const clicked = await page.evaluate(() => {
+        const b = document.querySelector('[data-q-explorer] [role="toolbar"] button[aria-label="Collapse all"]');
+        b?.click();
+        return !!b;
+      });
+      if (!clicked) errors.push("explorer: no Collapse all button in the header");
+      await sleep(300);
+      const left = await openRows();
+      if (left) errors.push(`explorer: ${left} row(s) still open after Collapse all`);
+      await shot("02b2-explorer-collapsed");
+      if (!(await clickRow("DEV, Bench fixture,"))) errors.push("explorer: the fixture's server row is missing after Collapse all");
+      await sleep(200);
+      await clickRow("Database SalesDB");
+      await sleep(200);
+      await clickRow("Tables,");
+      await sleep(300);
+    }
     for (const [w, name] of [[200, "02c-explorer-200"], [600, "02d-explorer-600"]]) {
       await page.evaluate((px) => window.__bench.explorerWidth(px), w);
       await sleep(400);

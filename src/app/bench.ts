@@ -757,6 +757,7 @@ async function deadlockRender(events = 200) {
  */
 async function explorerTree(runs = 5) {
   const { useExplorer } = await import("../explorer/explorerState");
+  const { collapseAll } = await import("../explorer/collapseAll");
   const { treeStats } = await import("../explorer/Explorer");
   const { catKey, dbKey, searchRows } = await import("../explorer/tree");
   const { useSettings } = await import("../store/settings");
@@ -845,7 +846,24 @@ async function explorerTree(runs = 5) {
       await raf();
       await raf();
     }
-    return { expand, scroll, renderFrames, renders, steps, patch, search, searchCold, group, objects: objects.length };
+    // Collapse all with the 20,000-table folder open; the user's own expansion and folded rows come back afterwards.
+    const collapse: number[] = [];
+    const { expanded: e0, collapsedEnvs, collapsedGroups, selected } = useExplorer.getState();
+    const folded = { expanded: e0, collapsedEnvs, collapsedGroups, selected };
+    try {
+      for (let i = 0; i < runs; i++) {
+        useExplorer.setState(folded);
+        await raf();
+        await raf();
+        const t0 = performance.now();
+        collapseAll();
+        await raf();
+        collapse.push(performance.now() - t0);
+      }
+    } finally {
+      useExplorer.setState(folded);
+    }
+    return { expand, scroll, renderFrames, renders, steps, patch, search, searchCold, group, collapse, objects: objects.length };
   } finally {
     useExplorer.getState().setExpanded((prev) => new Set([...prev].filter((k) => !k.includes(PID))));
     useSnapshots.setState((s) => {

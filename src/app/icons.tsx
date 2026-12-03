@@ -74,6 +74,8 @@ const paths = {
       <circle cx="19" cy="12" r="1.5" />
     </>
   ),
+  /** Collapse all (VS Code's mark): a box with a minus in front of the box behind it. */
+  collapseAll: <path d="M8 8V5.5A1.5 1.5 0 0 1 9.5 4h9A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H16M5.5 8h9A1.5 1.5 0 0 1 16 9.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 18.5v-9A1.5 1.5 0 0 1 5.5 8zM7.5 14h5" />,
   pin: <path d="M9 3h6M10 3v6.5L7 13h10l-3-3.5V3M12 13v8" />,
   close: <path d="M6 6l12 12M18 6L6 18" />,
   filter: <path d="M4 5h16l-6 7.5V18l-4 2v-7.5z" />,

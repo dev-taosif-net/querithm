@@ -118,7 +118,7 @@ beforeEach(() => {
   useTabs.setState({ activeId: undefined, tabs: {}, order: [] } as never);
   useSettings.setState({ explorerGroupByEnv: false, explorerSchemaGroups: [], explorerVisible: true, explorerAutoHide: false, explorerShowAll: false, groupOrder: [], profileOrder: [], showGroups: true, explorerHoverOpen: true });
   useUi.setState({ dialogs: [], toasts: [], explorerWidth: 280 });
-  useExplorer.setState({ expanded: new Set(), collapsedEnvs: new Set(), details: {}, kind: "all", folderFilters: {}, query: "", uncapped: new Set(), selected: undefined });
+  useExplorer.setState({ expanded: new Set(), collapsedEnvs: new Set(), collapsedGroups: new Set(), details: {}, kind: "all", folderFilters: {}, query: "", uncapped: new Set(), selected: undefined });
   Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn(async () => {}) }, configurable: true });
 });
 afterEach(() => {
@@ -176,7 +176,7 @@ describe("Explorer: first run and empty states", () => {
     expect(explorerHooks.focusSearch).toBeUndefined();
   });
 
-  it("the View ⋯ menu toggles grouping, all saved profiles and hover-open, and collapses everything", () => {
+  it("the View ⋯ menu toggles grouping, all saved profiles and hover-open; Collapse all is the header's, not the menu's", () => {
     seed("mssql");
     render(<Explorer />);
     fireEvent.click(screen.getByRole("button", { name: "View options" }));
@@ -188,8 +188,162 @@ describe("Explorer: first run and empty states", () => {
     fireEvent.click(within(screen.getByRole("menu", { name: "View options" })).getByRole("menuitemcheckbox", { name: "Show all saved profiles" }));
     expect(useSettings.getState().explorerShowAll).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "View options" }));
-    fireEvent.click(within(screen.getByRole("menu", { name: "View options" })).getByRole("menuitem", { name: "Collapse all" }));
+    expect(within(screen.getByRole("menu", { name: "View options" })).queryByRole("menuitem", { name: /^Collapse all/ })).toBeNull();
+  });
+});
+
+// Collapse all (plan 2026-12-03): the header button, Ctrl+← in the tree, on every engine's tree shape.
+describe.each<Engine>(["mssql", "pg", "mySql", "oracle", "sqlite", "duckDb"])("Explorer collapse all (%s)", (engine) => {
+  const server = /^DEV, Srv-p1,/;
+  const openDeep = async () => {
+    click(/^Database AppDb/);
+    click("Tables, 2");
+    click(/^table \w+\.Orders$/);
+    await act(async () => void click("Keys"));
+  };
+
+  it("the header button folds every level and the selection moves to the server row", async () => {
+    seed(engine);
+    render(<Explorer />);
+    await openDeep();
+    click(/^table \w+\.Orders$/); // select a deep row (a click on an open object only selects it)
+    expect(names().length).toBeGreaterThan(5);
+    const btn = header().getByRole("button", { name: "Collapse all" });
+    expect(btn.getAttribute("aria-disabled")).toBeNull();
+    expect(btn.getAttribute("title")).toBe("Collapse all (Ctrl+←)");
+    fireEvent.click(btn);
+    expect(names()).toHaveLength(1);
+    expect(item(server).getAttribute("aria-expanded")).toBe("false");
+    expect(item(server).getAttribute("aria-selected")).toBe("true");
     expect(ex().expanded.size).toBe(0);
+    // Reopening reads nothing again: the catalog and details stay cached.
+    const reads = m.rpc.mock.calls.length;
+    click(server);
+    expect(item(/^Database AppDb/)).toBeTruthy();
+    expect(m.rpc.mock.calls.length).toBe(reads);
+    expect(header().getByRole("button", { name: "Collapse all" }).getAttribute("aria-disabled")).toBeNull();
+  });
+
+  it("Ctrl+← in the tree folds everything and keeps focus in the tree; plain ← still folds one row", async () => {
+    seed(engine);
+    render(<Explorer />);
+    await openDeep();
+    click("Keys");
+    key("ArrowLeft");
+    expect(item("Keys").getAttribute("aria-expanded")).toBe("false");
+    expect(item(/^table \w+\.Orders$/).getAttribute("aria-expanded")).toBe("true");
+    tree().focus();
+    key("ArrowLeft", { ctrlKey: true });
+    expect(names()).toHaveLength(1);
+    expect(document.activeElement).toBe(tree());
+    expect(header().getByRole("button", { name: "Collapse all" }).getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("Ctrl+Shift+← and Ctrl+Alt+← are not Collapse all", async () => {
+    seed(engine);
+    render(<Explorer />);
+    await openDeep();
+    const open = names().length;
+    key("ArrowLeft", { ctrlKey: true, shiftKey: true });
+    key("ArrowLeft", { ctrlKey: true, altKey: true });
+    expect(ex().expanded.size).toBeGreaterThan(1);
+    expect(names().length).toBeGreaterThanOrEqual(open - 6); // at most the Keys row folded, never the whole tree
+    expect(maybe(/^Database AppDb/)).toBeTruthy();
+  });
+});
+
+describe("Explorer collapse all: states", () => {
+  it("stays available when the open rows sit under a folded server (← keeps them), and clears them", () => {
+    seed("mssql");
+    render(<Explorer />);
+    click(/^Database AppDb/);
+    click("Tables, 2");
+    click(/^DEV, Srv-p1,/); // select the server row
+    key("ArrowLeft");
+    expect(names()).toHaveLength(1);
+    const btn = header().getByRole("button", { name: "Collapse all" });
+    expect(btn.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(btn);
+    expect(ex().expanded.size).toBe(0);
+    click(/^DEV, Srv-p1,/);
+    key("ArrowRight");
+    expect(item(/^Database AppDb/).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("a server the user connects after Collapse all is not hidden in a folded environment row", () => {
+    seed("mssql", { id: "a" });
+    useSettings.setState({ explorerGroupByEnv: true });
+    render(<Explorer />);
+    fireEvent.click(header().getByRole("button", { name: "Collapse all" }));
+    expect(names()).toEqual(["Dev, 1 server"]);
+    act(() => seed("pg", { id: "b", env: "staging" }));
+    expect(item(/^STAGE, Srv-b,/).getAttribute("aria-expanded")).toBe("true");
+    expect(maybe(/^DEV, Srv-a,/)).toBeNull(); // the folded Dev row stays folded
+  });
+
+  it("is unavailable, with the reason, when nothing is expanded; a click then changes nothing", () => {
+    seed("mssql", { conn: { quiet: true } });
+    render(<Explorer />);
+    const btn = header().getByRole("button", { name: "Collapse all" });
+    expect(btn.getAttribute("aria-disabled")).toBe("true");
+    expect(btn.getAttribute("title")).toBe("Collapse all (nothing is expanded)");
+    const writes = vi.fn();
+    const off = useExplorer.subscribe(writes);
+    fireEvent.click(btn);
+    off();
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("is unavailable while search results show (they ignore the tree's expansion); Ctrl+← there folds nothing", () => {
+    seed("mssql");
+    useTabs.setState({ activeId: "t1", tabs: { t1: { id: "t1", title: "q", profileId: "p1", database: "AppDb", sessionId: "s1" } }, order: ["t1"] } as never);
+    render(<Explorer />);
+    click(/^Database AppDb/);
+    fireEvent.change(searchBox(), { target: { value: "Ord" } });
+    const btn = header().getByRole("button", { name: "Collapse all" });
+    expect(btn.getAttribute("title")).toBe("Collapse all (clear the search first)");
+    fireEvent.click(btn);
+    key("ArrowLeft", { ctrlKey: true });
+    expect(ex().expanded.size).toBeGreaterThan(0);
+  });
+
+  it("is not offered before the first connection exists", () => {
+    render(<Explorer />);
+    expect(header().queryByRole("button", { name: "Collapse all" })).toBeNull();
+  });
+
+  it("stays in the header at the narrowest dock (its only pointer path); the full title needs 280 px", () => {
+    seed("mssql");
+    useUi.setState({ explorerWidth: 200 });
+    const { unmount } = render(<Explorer />);
+    expect(screen.getByText("EXPLORER")).toBeTruthy();
+    fireEvent.click(header().getByRole("button", { name: "Collapse all" }));
+    expect(ex().expanded.size).toBe(0);
+    unmount();
+    useUi.setState({ explorerWidth: 270 });
+    const r2 = render(<Explorer />);
+    expect(header().getByRole("button", { name: "Collapse all" })).toBeTruthy();
+    expect(screen.getByText("EXPLORER")).toBeTruthy();
+    r2.unmount();
+    useUi.setState({ explorerWidth: 280 });
+    render(<Explorer />);
+    expect(screen.getByText("OBJECT EXPLORER")).toBeTruthy();
+  });
+
+  it("folds group rows and environment rows too, so the tree shows only its top level", () => {
+    seed("mssql", { id: "a", env: "prod" });
+    seed("pg", { id: "b" });
+    useProfiles.setState({ profiles: useProfiles.getState().profiles.map((p) => (p.id === "a" ? { ...p, groupName: "Payments" } : p)) });
+    useSettings.setState({ showGroups: true, explorerGroupByEnv: true });
+    render(<Explorer />);
+    expect(names().some((n) => n?.includes("Srv-a"))).toBe(true);
+    expect(names().some((n) => n?.includes("Srv-b"))).toBe(true);
+    fireEvent.click(header().getByRole("button", { name: "Collapse all" }));
+    expect(names()).toEqual(["Group Payments, 1 server, 1 Production", "Dev, 1 server"]);
+    for (const n of names()) expect(item(n!).getAttribute("aria-expanded")).toBe("false");
+    // Opening the group shows its environment row still folded.
+    click(/^Group Payments/);
+    expect(names()).toEqual(["Group Payments, 1 server, 1 Production", "Prod, 1 server", "Dev, 1 server"]);
   });
 });
 
