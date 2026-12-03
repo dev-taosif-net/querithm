@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Querithm.Contract\Querithm.Contract.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Completion audit Phase 1 item 6: each engine's system objects and built-in functions, generated from the §14 fixture
+         (SystemCatalogGenerator, QUERITHM_GEN_CATALOGS=1) and read on first use. -->
+    <EmbeddedResource Include="Data\*.json" LogicalName="Querithm.Catalog.%(Filename).json" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Querithm.Tests" />
+  </ItemGroup>
+</Project>

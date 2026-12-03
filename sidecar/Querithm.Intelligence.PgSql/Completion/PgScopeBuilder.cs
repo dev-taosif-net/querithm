@@ -213,8 +213,9 @@ static class PgScopeBuilder
             // STRAIGHT_JOIN: MySQL's JOIN that keeps the table order (a reserved word there, never a name in practice elsewhere).
             var intro = (t.Is("FROM") && !IsDistinctFrom(s, i)) || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || update
                         || (t.Is("INTO") && IsTargetInto(s, i, out insert))
-                        // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source.
-                        || (t.Is("USING") && !(i + 1 < s.Count && (s[i + 1].IsP("(") || EndsItem(s, i + 1))))
+                        // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source —
+                        // MERGE … USING (SELECT …) s too, a derived table (completion audit M10).
+                        || (t.Is("USING") && !(i + 1 < s.Count && ((s[i + 1].IsP("(") && !QueryAt(s, i + 2)) || EndsItem(s, i + 1))))
                         || (t.Is("TABLE") && i == 0)
                         || apply;
             if (!intro) continue;
@@ -255,6 +256,9 @@ static class PgScopeBuilder
             else return;
         }
     }
+
+    /// <summary>A query starts at <paramref name="k"/> (SELECT / WITH / VALUES / TABLE).</summary>
+    static bool QueryAt(List<Tok> s, int k) => k < s.Count && (s[k].Is("SELECT") || s[k].Is("WITH") || s[k].Is("VALUES") || s[k].Is("TABLE"));
 
     /// <summary>Items between <paramref name="from"/> and <paramref name="to"/> split at their own level's commas.</summary>
     internal static List<List<Tok>> Split(List<Tok> s, int from, int to)

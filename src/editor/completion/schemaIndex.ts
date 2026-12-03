@@ -28,7 +28,12 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
   // Where the database is the schema (MySQL), the snapshot's own database is what unqualified names resolve to; where the
   // user is the schema (Oracle), the signed-in user's.
   const traits = DIALECTS[knownDialect(dialect)];
-  const defaultSchema = traits.defaultSchema ?? (traits.loginSchema && loginSchema ? loginSchema : null) ?? snapshot?.database ?? "";
+  // M6: where the server resolves by a login's default schema (SQL Server) or search path (PostgreSQL), what the last
+  // refresh read; the engine's default otherwise.
+  const d = knownDialect(dialect);
+  const serverPath = d === "tsql" || d === "pg" ? (snapshot?.searchPath ?? []).filter((s): s is string => typeof s === "string" && s !== "") : [];
+  const defaultSchema = serverPath[0] ?? traits.defaultSchema ?? (traits.loginSchema && loginSchema ? loginSchema : null) ?? snapshot?.database ?? "";
+  const searchPath = d === "pg" ? serverPath.slice(1) : d === "tsql" && !eq(defaultSchema, "dbo") ? ["dbo"] : [];
   const dbs: string[] = [];
   const seen = new Set<string>();
   for (const d of databases ?? []) {
@@ -48,6 +53,7 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
     fks: snapshot?.fks ?? [],
     databases: dbs,
     defaultSchema,
+    searchPath,
   };
 }
 
@@ -67,13 +73,34 @@ export function findObject(
   }
   const list = idx.byName.get(n);
   if (!list) return undefined;
+  // The default schema, then the rest of the search path in order (M6), then any schema.
   let best: SnapObject | undefined;
+  let bestRank = Infinity;
   for (const o of list) {
     if (!kinds.has(o.kind)) continue;
-    if (eq(o.schema, idx.defaultSchema)) return o;
-    best ??= o;
+    const rank = schemaRank(idx, o.schema);
+    if (rank === 0) return o;
+    if (best === undefined || rank < bestRank) { best = o; bestRank = rank; }
   }
   return best;
+}
+
+/** 0 for the default schema, 1… for the rest of the search path in order, Infinity for any other. */
+function schemaRank(idx: SchemaIndex, schema: string): number {
+  if (eq(schema, idx.defaultSchema)) return 0;
+  const i = idx.searchPath?.findIndex((s) => eq(s, schema)) ?? -1;
+  return i >= 0 ? i + 1 : Infinity;
+}
+
+/**
+ * Whether `o` is reached by its bare name (M6): it is in the default schema, or in a later search-path schema with no
+ * object of that name in an earlier one (a SQL Server login with its own default schema still reaches dbo that way).
+ */
+export function reachedUnqualified(idx: SchemaIndex, o: SnapObject): boolean {
+  const rank = schemaRank(idx, o.schema);
+  if (rank === 0) return true;
+  if (rank === Infinity) return false;
+  return !(idx.byName.get(o.name.toLowerCase()) ?? []).some((x) => x !== o && eq(x.name, o.name) && schemaRank(idx, x.schema) < rank);
 }
 
 /** Resolve a table reference from the scanner to a snapshot object (real tables/views/TVFs only). */
@@ -86,7 +113,16 @@ export function resolveTable(idx: SchemaIndex | null, t: TableInScope): SnapObje
     const name = foldIdentifier(t.name, !!t.quoted, idx.dialect);
     const schema = t.schema ? foldIdentifier(t.schema, !!t.schemaQuoted, idx.dialect) : undefined;
     const hits = (idx.byName.get(t.name.toLowerCase()) ?? []).filter((o) => RELATION_KINDS.has(o.kind) && o.name === name && (schema === undefined || o.schema === schema));
-    if (hits.length) return hits.find((o) => schema !== undefined || eq(o.schema, idx.defaultSchema)) ?? hits[0];
+    if (hits.length) {
+      if (schema !== undefined || hits.length === 1) return hits[0];
+      // An unqualified name: the first schema of the search path that has it (M6), any schema otherwise.
+      let best = hits[0], bestRank = schemaRank(idx, best.schema);
+      for (let i = 1; i < hits.length && bestRank > 0; i++) {
+        const r = schemaRank(idx, hits[i].schema);
+        if (r < bestRank) { best = hits[i]; bestRank = r; }
+      }
+      return best;
+    }
     if (t.quoted || t.schemaQuoted) return undefined;
   }
   return findObject(idx, t.name, t.schema);

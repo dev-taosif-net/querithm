@@ -300,6 +300,7 @@ public sealed class MetadataService
         var snap = cached with
         {
             Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion, Error = Scrubbed(row?.Error), Notes = row?.Notes,
+            SearchPath = row?.SearchPath ?? cached.SearchPath,
         };
         var stale = snap.Status == SnapshotStatus.Empty
                     || !_refreshedThisLaunch.ContainsKey(Key(p.ProfileId, p.Database))
@@ -580,6 +581,16 @@ public sealed class MetadataService
             var details = wanted.Count == 0 ? new MetadataBundle([], [], [], []) : await provider.Metadata.GetDetailsAsync(db, wanted, ct).ConfigureAwait(false);
             // What the login could not read (Phase D4, Oracle): kept with the snapshot and shown, instead of failing the refresh.
             var notes = provider.Metadata.Notes(db).ToArray();
+            // M6: where unqualified names resolve for this login. Only for the shared snapshot (a session's own view has
+            // the same login); a failure keeps the engine's default instead of failing the refresh.
+            string[]? searchPath = null;
+            try { searchPath = await provider.Metadata.SearchPathAsync(db, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The last one read stays: one failed read must not move every unqualified name back to dbo / public.
+                searchPath = mainStore.GetSnapshotRow(p.ProfileId, mainDb)?.SearchPath;
+                _log.LogInformation("Metadata refresh {Profile}/{Db}: the search path could not be read: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
+            }
             var version = provider.ServerVersion(db);
             if (lease != null) { await lease.DisposeAsync().ConfigureAwait(false); lease = null; }
             if (dedicated != null) { await dedicated.DisposeAsync().ConfigureAwait(false); dedicated = null; }
@@ -592,7 +603,7 @@ public sealed class MetadataService
             {
                 // The profile's connection was re-pointed while this read the old one: nothing it read is kept.
                 if (!inMemory && GenerationOf(p.ProfileId) != generation) { Superseded(p); return; }
-                mainStore.ApplyRefresh(p.ProfileId, mainDb, p.Full, mainChanged, mainRemoved, Only(details, mainChanged), version, notes);
+                mainStore.ApplyRefresh(p.ProfileId, mainDb, p.Full, mainChanged, mainRemoved, Only(details, mainChanged), version, notes, searchPath);
                 // A tab of this file deferred its refresh while this one ran (DDL inside its transaction): the snapshot stays
                 // Stale until that refresh runs, instead of this one calling it Fresh.
                 // A pooled tab's transaction holds DDL of this database (H11): the same, until its COMMIT or ROLLBACK reads it.
@@ -618,12 +629,15 @@ public sealed class MetadataService
                 ProfileId = p.ProfileId, Database = p.Database, Status = status, Changed = mainChanged.Count + mainRemoved.Count,
                 ChangedIds = p.Full ? null : mainChanged.Select(c => c.Id).ToArray(), RemovedIds = p.Full ? null : mainRemoved.ToArray(), Full = p.Full,
                 ElapsedMs = sw.Elapsed.TotalMilliseconds, SessionId = inMemory ? session!.Id : null, Notes = notes.Length > 0 ? notes : null,
+                SearchPath = MetadataStore.BoundSearchPath(searchPath),
             });
             if (localChanged.Count + localRemoved.Count > 0)
                 _notifier.Notify("meta.updated", new MetaUpdatedEvent
                 {
                     ProfileId = p.ProfileId, Database = p.Database, Status = SnapshotStatus.Fresh, Changed = localChanged.Count + localRemoved.Count,
                     ChangedIds = localChanged.Select(c => c.Id).ToArray(), RemovedIds = localRemoved.ToArray(), ElapsedMs = sw.Elapsed.TotalMilliseconds, SessionId = session!.Id,
+                    // The session's view resolves names on the same login's path (review-fix 2026-12-03: it was cleared).
+                    SearchPath = MetadataStore.BoundSearchPath(searchPath),
                 });
             _log.LogInformation("Metadata refresh {Profile}/{Db}: {Changed} changed, {Removed} removed in {Ms} ms", p.ProfileId, p.Database, mainChanged.Count, mainRemoved.Count, (int)sw.ElapsedMilliseconds);
         }
@@ -713,7 +727,8 @@ public sealed class MetadataService
         var ids = objects.Select(o => o.Id).ToHashSet();
         return new MetadataBundle(b.Columns.Where(c => ids.Contains(c.ObjectId)).ToList(), b.Params.Where(x => ids.Contains(x.ObjectId)).ToList(),
             b.Indexes.Where(i => ids.Contains(i.ObjectId)).ToList(), b.Fks.Where(f => ids.Contains(f.Parent)).ToList(),
-            b.Members?.Where(m => ids.Contains(m.ObjectId)).ToList(), b.Notes?.Where(n => ids.Contains(n.ObjectId)).ToList());
+            b.Members?.Where(m => ids.Contains(m.ObjectId)).ToList(), b.Notes?.Where(n => ids.Contains(n.ObjectId)).ToList(),
+            b.Comments?.Where(n => ids.Contains(n.ObjectId)).ToList());
     }
 
     // ---- scoped reads for meta.objects / meta.objectDetails / meta.search (Phase D0d) ----

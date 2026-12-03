@@ -176,7 +176,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 13;
+    public const int Version = 14;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -305,6 +305,21 @@ public sealed class LocalStore
             // and that refresh reads every object again (review 2026-11-26: keys the old key had lost stayed lost there).
             if (HasTable(c, tx, "schema_snapshot") && HasTable(c, tx, "obj"))
                 c.Cmd("UPDATE obj SET modify_date = NULL WHERE EXISTS (SELECT 1 FROM schema_snapshot s WHERE s.profile_id = obj.profile_id AND s.database = obj.database AND s.status = 'error');", tx).ExecuteNonQuery();
+        }),
+        // Completion audit Phase 1 item 7: descriptions of objects and columns, and a parameter's default as written; M6: the
+        // login's search path with the snapshot.
+        // Additive and downgrade-safe (§8): an older build never names the new columns. The cached objects were read
+        // without their descriptions, and an engine whose change marker does not cover one (SQL Server's extended
+        // properties) would never read them again: every marker is cleared, so the next refresh — incremental, the
+        // snapshot keeps showing meanwhile — reads every object's details once more.
+        (14, (_, c, tx) =>
+        {
+            if (HasTable(c, tx, "obj") && !HasColumn(c, tx, "obj", "comment")) c.Cmd("ALTER TABLE obj ADD COLUMN comment TEXT;", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "col") && !HasColumn(c, tx, "col", "comment")) c.Cmd("ALTER TABLE col ADD COLUMN comment TEXT;", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "param") && !HasColumn(c, tx, "param", "default_expr")) c.Cmd("ALTER TABLE param ADD COLUMN default_expr TEXT;", tx).ExecuteNonQuery();
+            // M6: the login's default schema / search path, read with every refresh.
+            if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "search_path")) c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN search_path TEXT;", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "obj")) c.Cmd("UPDATE obj SET modify_date = NULL;", tx).ExecuteNonQuery();
         }),
     ];
 

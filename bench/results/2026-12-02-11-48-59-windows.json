@@ -1,0 +1,38 @@
+{
+  "date": "2026-12-02T11:48:59.370Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "4b": {
+      "metric": "Tier-1 completion on a 5,000-table schema (21 columns, 3,000 FKs): FROM | / FROM Tab| / JOIN |, slowest engine and statement (p95, node)",
+      "unit": "ms",
+      "target": 5,
+      "value": 4.08,
+      "pass": true,
+      "slowest": "duckDb|SELECT * FROM ",
+      "p95": {
+        "tsql|SELECT * FROM ": 2.64,
+        "tsql|SELECT * FROM Tab": 2.18,
+        "tsql|SELECT * FROM Table0001 a JOIN ": 2.29,
+        "pg|SELECT * FROM ": 2.35,
+        "pg|SELECT * FROM Tab": 3.39,
+        "pg|SELECT * FROM Table0001 a JOIN ": 2.9,
+        "mySql|SELECT * FROM ": 2.24,
+        "mySql|SELECT * FROM Tab": 2.53,
+        "mySql|SELECT * FROM Table0001 a JOIN ": 2.41,
+        "sqlite|SELECT * FROM ": 2.33,
+        "sqlite|SELECT * FROM Tab": 3.42,
+        "sqlite|SELECT * FROM Table0001 a JOIN ": 3.21,
+        "duckDb|SELECT * FROM ": 4.08,
+        "duckDb|SELECT * FROM Tab": 2.68,
+        "duckDb|SELECT * FROM Table0001 a JOIN ": 2.86,
+        "oracle|SELECT * FROM ": 2.68,
+        "oracle|SELECT * FROM Tab": 2.83,
+        "oracle|SELECT * FROM Table0001 a JOIN ": 2.54
+      },
+      "samplesPerCase": 200
+    }
+  }
+}

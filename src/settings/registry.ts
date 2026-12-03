@@ -34,7 +34,8 @@ export type Control =
   | { kind: "number"; min: number; max: number; unit: string; width?: number }
   | { kind: "rowLimit" }
   | { kind: "explorerMode" }
-  | { kind: "syntaxTheme" };
+  | { kind: "syntaxTheme" }
+  | { kind: "text"; placeholder: string; maxLength: number; width?: number };
 
 export interface SettingDef {
   /** A Settings key, or a custom id whose value lives in `keys`. */
@@ -141,6 +142,12 @@ export const settingDefs: SettingDef[] = [
     id: "autoAlias", keys: ["autoAlias"], page: "editor", group: "IntelliSense", label: "Add an alias when completing a table",
     description: "Completing a table after FROM or JOIN adds a short alias, as in Orders ord.",
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "alias", "completion"],
+  },
+  {
+    id: "aliasMask", keys: ["aliasMask"], page: "editor", group: "IntelliSense", label: "Alias pattern",
+    description: "Leave empty for the automatic alias. {initials} is the first letter of each word, {name} the whole name, {first:3} its first letters, {auto} the automatic alias; other text stays as typed, as in t_{initials}. A pattern that does not give a valid name falls back to the automatic alias.",
+    control: { kind: "text", placeholder: "automatic", maxLength: 40, width: 160 }, keywords: ["alias", "mask", "pattern", "template", "completion"],
+    disabledWhy: (s) => (s.autoAlias ? null : "Off while Add an alias when completing a table is off."),
   },
   {
     id: "commentInlineBlock", keys: ["commentInlineBlock"], page: "editor", group: "Commenting", label: "Block-comment inline selections",

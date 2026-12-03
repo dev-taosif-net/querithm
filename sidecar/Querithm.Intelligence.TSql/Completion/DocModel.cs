@@ -28,6 +28,8 @@ sealed class Segment
     public bool Terminated;
     /// <summary>SELECT ... INTO #temp at the statement's top level.</summary>
     public bool IntoTemp;
+    /// <summary>INTO followed by a name that is no temp table (SELECT … INTO dbo.t; also INSERT INTO, which the parse tells apart).</summary>
+    public bool IntoTable;
     /// <summary>Header only: true once the body's AS was seen.</summary>
     public bool HeaderClosed;
     public int StartOffset;
@@ -134,6 +136,25 @@ sealed class DocModel
     }
 
     public string TokText(int i) => Text.Substring(Toks[i].Start, Toks[i].Length);
+
+    /// <summary>
+    /// Completion audit M6: the database the last <c>USE db</c> that ends before <paramref name="offset"/> chose (it holds
+    /// across GO batches, as on the server), or null. A USE inside parentheses (<c>OPTION (USE PLAN …)</c>, <c>USE HINT</c>)
+    /// starts no segment and is never one. One pass over the segments, which the model already holds.
+    /// </summary>
+    public string? UseDatabaseAt(int offset)
+    {
+        string? database = null;
+        foreach (var s in Segs)
+        {
+            if (s.StartOffset >= offset) break;
+            if (s.Kw != "USE" || s.Kind != SegKind.Statement || s.EndOffset > offset) continue;
+            var last = s.Last;
+            if (IsP(last, ';')) last--;
+            if (last == s.First + 1 && Toks[last].IsName()) database = SqlLexer.Ident(Text, Toks[last]);
+        }
+        return database;
+    }
     public string? Kw(int i) => i >= 0 && i < Toks.Count ? Toks[i].Kw : null;
     public bool IsP(int i, char c) => i >= 0 && i < Toks.Count && Toks[i].IsPunct(Text, c);
 
@@ -214,7 +235,14 @@ sealed class DocModel
                 if (kw == null) continue;
                 if (kw == "CASE") { caseDepth++; continue; }
                 if (kw is "VALUES" or "DEFAULT" && depth == 0) seenSource = true;
-                if (kw == "INTO" && depth == 0 && i + 1 < b.EndTok && T[i + 1].IsName() && m.Text[T[i + 1].Start + (T[i + 1].Kind == TK.Quoted ? 1 : 0)] == '#') cur.IntoTemp = true;
+                if (kw == "INTO" && depth == 0 && i + 1 < b.EndTok && T[i + 1].IsName())
+                {
+                    // An unclosed `[` / `"` at the end of the text is a one-character Quoted token: nothing after it.
+                    var next = T[i + 1];
+                    var at = next.Start + (next.Kind == TK.Quoted ? 1 : 0);
+                    if (at < next.End && m.Text[at] == '#') cur.IntoTemp = true;
+                    else cur.IntoTable = true;
+                }
                 if (kw == "END" && caseDepth > 0) { caseDepth--; continue; }
                 if (cur.Kind == SegKind.Header && !cur.HeaderClosed)
                 {

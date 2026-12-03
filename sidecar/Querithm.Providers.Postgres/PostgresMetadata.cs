@@ -50,11 +50,12 @@ public sealed class PostgresMetadata : IMetadataProvider
             UNION ALL
             SELECT p.oid::bigint, n.nspname, p.proname,
                    CASE WHEN p.prokind = 'p' THEN 'P' WHEN p.proretset THEN 'T' ELSE 'F' END,
-                   p.xmin::text::bigint, pg_get_function_result(p.oid), NULL::bigint,
-                   NULL::text, NULL::text[]
+                   (p.xmin::text::bigint << 32) | COALESCE({Description("p.oid", "pg_proc")}, 0), pg_get_function_result(p.oid), NULL::bigint,
+                   'extension · ' || x.extname, NULL::text[]
             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e'
-            WHERE p.prokind IN ('f','p') AND {SystemSchemas} AND d.objid IS NULL
+            LEFT JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+            LEFT JOIN pg_extension x ON x.oid = d.refobjid
+            WHERE p.prokind IN ('f','p') AND {SystemSchemas}
             UNION ALL
             SELECT t.oid::bigint, n.nspname, t.tgname, 'G',
                    (t.xmin::text::bigint << 32) | f.xmin::text::bigint, NULL::text, t.tgrelid::bigint,
@@ -62,6 +63,17 @@ public sealed class PostgresMetadata : IMetadataProvider
             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_proc f ON f.oid = t.tgfoid
             WHERE NOT t.tgisinternal AND {NotPartitionClone} AND c.relkind IN ('r','p','v','m','f') AND {SystemSchemas}
+            UNION ALL
+            SELECT CASE WHEN t.typtype = 'c' THEN t.typrelid ELSE t.oid END::bigint, n.nspname, t.typname, 'Y' || t.typtype::text,
+                   hashtextextended(concat_ws('|', t.xmin::text, COALESCE({Description("t.oid", "pg_type")}::text, ''),
+                     COALESCE((SELECT string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid), ''),
+                     COALESCE((SELECT string_agg(k.oid::text || ':' || k.xmin::text, ',' ORDER BY k.oid) FROM pg_constraint k WHERE k.contypid = t.oid), ''),
+                     CASE WHEN t.typtype = 'c' THEN {RelationMarker} END), 0),
+                   CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END, NULL::bigint,
+                   CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'composite type' END, NULL::text[]
+            FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+            LEFT JOIN pg_class c ON c.oid = t.typrelid AND t.typtype = 'c'
+            WHERE t.typtype IN ('e','d','c') AND (t.typtype <> 'c' OR c.relkind = 'c') AND {SystemSchemas}
             UNION ALL
             SELECT s.oid::bigint, ''::text, s.srvname, 'FS',
                    hashtextextended(concat_ws('|', s.xmin::text, w.fdwname, COALESCE(s.srvtype, ''), COALESCE(s.srvversion, ''), COALESCE(array_to_string(s.srvoptions, ','), '')), 0),
@@ -77,7 +89,8 @@ public sealed class PostgresMetadata : IMetadataProvider
             var kind = code switch
             {
                 "r" or "p" or "f" => ObjectKind.Table, "v" or "m" => ObjectKind.View, "S" => ObjectKind.Sequence,
-                "P" => ObjectKind.Proc, "T" => ObjectKind.Tvf, "G" => ObjectKind.Trigger, "FS" => ObjectKind.ForeignServer, _ => ObjectKind.Func,
+                "P" => ObjectKind.Proc, "T" => ObjectKind.Tvf, "G" => ObjectKind.Trigger, "FS" => ObjectKind.ForeignServer,
+                "Ye" or "Yd" or "Yc" => ObjectKind.Type, _ => ObjectKind.Func,
             };
             var note = code == "FS"
                 ? FormatForeignServerNote(r.IsDBNull(7) ? "" : r.GetString(7), r.IsDBNull(8) ? null : r.GetFieldValue<string[]>(8))
@@ -133,6 +146,13 @@ public sealed class PostgresMetadata : IMetadataProvider
         return target == null ? fdwName : $"{fdwName} · {target}";
     }
 
+    /// <summary>
+    /// Phase 1 item 7: the xmin of an object's own description (COMMENT ON), as a bigint or NULL; read through
+    /// pg_description_o_c_o_index. COMMENT ON changes no other catalog row, so markers include it.
+    /// </summary>
+    static string Description(string oid, string catalog) =>
+        $"(SELECT ds.xmin::text::bigint FROM pg_description ds WHERE ds.objoid = {oid} AND ds.classoid = '{catalog}'::regclass AND ds.objsubid = 0)";
+
     /// <summary>What a relation's marker hashes (see <see cref="GetStampsAsync"/>); expects pg_class as c.</summary>
     const string RelationMarker = """
         concat_ws('|', COALESCE(c.xmin::text, ''),
@@ -140,8 +160,86 @@ public sealed class PostgresMetadata : IMetadataProvider
             COALESCE((SELECT string_agg(i.indexrelid::text || ':' || i.xmin::text || ':' || ic.xmin::text, ',' ORDER BY i.indexrelid)
                       FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = c.oid), ''),
             COALESCE((SELECT string_agg(k.oid::text || ':' || k.xmin::text, ',' ORDER BY k.oid) FROM pg_constraint k WHERE k.conrelid = c.oid), ''),
-            COALESCE((SELECT string_agg(d.oid::text || ':' || d.xmin::text, ',' ORDER BY d.oid) FROM pg_attrdef d WHERE d.adrelid = c.oid), ''))
+            COALESCE((SELECT string_agg(d.oid::text || ':' || d.xmin::text, ',' ORDER BY d.oid) FROM pg_attrdef d WHERE d.adrelid = c.oid), ''),
+            COALESCE((SELECT string_agg(ds.objsubid::text || ':' || ds.xmin::text, ',' ORDER BY ds.objsubid) FROM pg_description ds
+                      WHERE ds.objoid = c.oid AND ds.classoid = 'pg_class'::regclass), ''))
         """;
+
+    /// <summary>
+    /// Completion audit M6: the login's search path — a role's <c>ALTER ROLE … SET search_path</c> or the database's default,
+    /// not always "public" — as the schemas that exist and it may use, in order, "$user" resolved. Read from the setting's
+    /// reset value, not the session's: the refresh may borrow a pooled connection on which a tab ran <c>SET search_path</c>,
+    /// and that is the tab's, not the profile's (review 2026-12-02). Done in SQL on the server's own value.
+    /// </summary>
+    public async Task<string[]?> SearchPathAsync(DbConnection c, CancellationToken ct)
+    {
+        string? setting, user;
+        await using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT (SELECT reset_val FROM pg_settings WHERE name = 'search_path'), session_user::text";
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) return null;
+            setting = r.IsDBNull(0) ? null : r.GetString(0);
+            user = r.IsDBNull(1) ? null : r.GetString(1);
+        }
+        var names = SearchPathNames(setting ?? "", user ?? "");
+        if (names.Count == 0) return null;
+        // The ones that exist and the session's user may use, in the setting's order.
+        await using (var cmd = (NpgsqlCommand)c.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT ARRAY(SELECT u.s FROM unnest(@names::text[]) WITH ORDINALITY u(s, o)
+                  WHERE EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = u.s AND has_schema_privilege(session_user, n.oid, 'USAGE'))
+                  ORDER BY u.o)::text[]
+                """;
+            cmd.Parameters.AddWithValue("names", names.ToArray());
+            return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string[] { Length: > 0 } path ? path : null;
+        }
+    }
+
+    /// <summary>
+    /// A <c>search_path</c> setting's schema names as PostgreSQL reads them (SplitIdentifierString): split at commas
+    /// outside double quotes; a quoted name kept exactly, <c>""</c> as one quote; an unquoted one trimmed and lower-cased;
+    /// <c>$user</c> as <paramref name="sessionUser"/>. A setting, not SQL: the list format has no other syntax.
+    /// </summary>
+    internal static List<string> SearchPathNames(string setting, string sessionUser)
+    {
+        var names = new List<string>();
+        var i = 0;
+        while (i <= setting.Length)
+        {
+            while (i < setting.Length && char.IsWhiteSpace(setting[i])) i++;
+            string name;
+            if (i < setting.Length && setting[i] == '"')
+            {
+                var sb = new System.Text.StringBuilder();
+                i++;
+                while (i < setting.Length)
+                {
+                    if (setting[i] == '"')
+                    {
+                        if (i + 1 < setting.Length && setting[i + 1] == '"') { sb.Append('"'); i += 2; continue; }
+                        i++;
+                        break;
+                    }
+                    sb.Append(setting[i++]);
+                }
+                name = sb.ToString();
+                while (i < setting.Length && setting[i] != ',') i++;
+            }
+            else
+            {
+                var start = i;
+                while (i < setting.Length && setting[i] != ',') i++;
+                // ASCII only, as the server's downcase_identifier on a multibyte encoding: `Ärger` stays `Ärger`.
+                name = new string(setting[start..i].Trim().Select(ch => ch is >= 'A' and <= 'Z' ? (char)(ch + 32) : ch).ToArray());
+            }
+            if (name == "$user") name = sessionUser; // "$user" quoted or not, as the server reads it
+            if (name.Length > 0) names.Add(name);
+            i++; // past the comma
+        }
+        return names;
+    }
 
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
@@ -149,6 +247,9 @@ public sealed class PostgresMetadata : IMetadataProvider
         var parms = new List<ParamRow>();
         var indexes = new List<IndexRow>();
         var fks = new List<FkRow>();
+        var comments = new List<ObjectNote>();
+        var columnComments = new Dictionary<(long, int), string>();
+        var members = new List<MemberRow>();
         foreach (var chunk in objectIds.Chunk(500))
         {
             var ids = chunk.ToArray();
@@ -232,8 +333,49 @@ public sealed class PostgresMetadata : IMetadataProvider
                         pc.Zip(rc, (a, b) => new FkColumnPair { Parent = a, Referenced = b }).ToArray()));
                 }
             }
+            await using (var cmd = (NpgsqlCommand)c.CreateCommand())
+            {
+                // Phase 1 item 7: descriptions (COMMENT ON) of relations and their columns (objsubid = attnum), routines
+                // and types. A composite type's id is its pg_class row: its own comment (on the pg_type row) is read through
+                // typrelid (review 2026-12-03), never a table's row type.
+                cmd.CommandText = """
+                    SELECT ds.objoid::bigint, ds.objsubid, ds.description, ds.classoid = 'pg_class'::regclass
+                    FROM pg_description ds
+                    WHERE ds.objoid = ANY(@ids::oid[]) AND ds.classoid IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+                    UNION ALL
+                    SELECT t.typrelid::bigint, 0, ds.description, false
+                    FROM pg_type t JOIN pg_class cl ON cl.oid = t.typrelid AND cl.relkind = 'c'
+                    JOIN pg_description ds ON ds.objoid = t.oid AND ds.classoid = 'pg_type'::regclass AND ds.objsubid = 0
+                    WHERE t.typrelid = ANY(@ids::oid[])
+                    """;
+                cmd.Parameters.AddWithValue("ids", ids);
+                await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    if (r.IsDBNull(2)) continue;
+                    var sub = r.GetInt32(1);
+                    if (sub == 0) comments.Add(new ObjectNote(r.GetInt64(0), r.GetString(2)));
+                    else if (r.GetBoolean(3)) columnComments[(r.GetInt64(0), sub)] = r.GetString(2);
+                }
+            }
+            await using (var cmd = (NpgsqlCommand)c.CreateCommand())
+            {
+                // Phase 1 item 7: an enum's labels in their order, shown with the type (display only, like Oracle's members).
+                cmd.CommandText = """
+                    SELECT e.enumtypid::bigint, row_number() OVER (PARTITION BY e.enumtypid ORDER BY e.enumsortorder)::int, e.enumlabel
+                    FROM pg_enum e WHERE e.enumtypid = ANY(@ids::oid[])
+                    ORDER BY 1, 2
+                    """;
+                cmd.Parameters.AddWithValue("ids", ids);
+                await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                    members.Add(new MemberRow(r.GetInt64(0), r.GetInt32(1), r.GetString(2)));
+            }
         }
-        return new MetadataBundle(columns, parms, indexes, fks);
+        if (columnComments.Count > 0)
+            for (var i = 0; i < columns.Count; i++)
+                if (columnComments.TryGetValue((columns[i].ObjectId, columns[i].Ordinal), out var cc)) columns[i] = columns[i] with { Comment = cc };
+        return new MetadataBundle(columns, parms, indexes, fks, Members: members, Comments: comments);
     }
 
     internal static string QuoteIdent(string s) => s.All(ch => char.IsLower(ch) || char.IsDigit(ch) || ch == '_') && s.Length > 0 && !char.IsDigit(s[0])

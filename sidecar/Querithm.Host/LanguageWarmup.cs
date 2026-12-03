@@ -36,6 +36,8 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
             using var warmup = new CancellationTokenSource(LanguageService.Tier2Deadline);
             try
             {
+                // Phase 1 item 6: the engine's bundled catalog (Oracle's: about 130 ms to read), so a first completion does not pay it.
+                Querithm.Intelligence.Catalog.SystemCatalog.For(CatalogKey(provider.Engine));
                 provider.Language.Classify(Sql);
                 provider.Language.Complete(new CompleteParams { DocId = DocId, Text = Sql, Offset = 40 }, schema, warmup.Token);
             }
@@ -48,4 +50,11 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
         });
         return gate.Task;
     }
+
+    /// <summary>The bundled catalog's name for an engine (Data/&lt;name&gt;.json).</summary>
+    internal static string CatalogKey(Engine engine) => engine switch
+    {
+        Engine.Mssql => "mssql", Engine.Pg => "pg", Engine.MySql => "mysql", Engine.Oracle => "oracle", Engine.Sqlite => "sqlite", Engine.DuckDb => "duckdb",
+        _ => engine.ToString().ToLowerInvariant(),
+    };
 }

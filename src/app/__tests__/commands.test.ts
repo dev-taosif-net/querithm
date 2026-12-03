@@ -25,7 +25,7 @@ vi.mock("../persistence", () => ({ openFile: vi.fn(), saveAs: vi.fn(), saveFile:
 vi.mock("../tabActions", () => tabActions);
 vi.mock("../../debug/DebugPanel", () => ({ stepDebug: vi.fn(), stopDebug: vi.fn() }));
 const { editorActions } = vi.hoisted(() => ({
-  editorActions: { goToDefinition: vi.fn(), insertPrintForVariable: vi.fn(), expandWildcardAtCursor: vi.fn(), commentLines: vi.fn(), duplicateLine: vi.fn() },
+  editorActions: { goToDefinition: vi.fn(), insertPrintForVariable: vi.fn(), expandWildcardAtCursor: vi.fn(), expandAllWildcardsInScript: vi.fn(), pickColumns: vi.fn(), commentLines: vi.fn(), duplicateLine: vi.fn() },
 }));
 vi.mock("../../editor/editorActions", () => editorActions);
 vi.mock("../../erd/erdActions", () => ({ openErdFromActiveTab: vi.fn() }));

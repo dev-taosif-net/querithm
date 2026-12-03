@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { PickerChoices } from "../editor/columnPicker";
 import type { GridConflictRow, GuardBlock, SshHostKey, TlsCertError, Dialect, Engine, RefactorTarget, Snippet, TextSpan } from "../ipc/contract";
 import type { GridStaging } from "../results/staging";
 import type { PageId as SettingsPage } from "../settings/registry";
@@ -70,6 +71,8 @@ export type Dialog =
   /** Bulk move: put these profiles in a group (or a new one). */
   | { kind: "moveToGroup"; profileIds: string[] }
   | { kind: "snippetEdit"; snippet: Snippet }
+  /** Completion audit Phase 1 item 8: the column picker; resolves with the picked columns' inserts in order, or null. */
+  | { kind: "columnPicker"; choices: PickerChoices; resolve: (picked: string[] | null) => void }
   | {
       kind: "rename"; profileId?: string; database?: string; target?: RefactorTarget; fromTabId?: string;
       /** A local symbol of one tab: renamed in the editor only. */

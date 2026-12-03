@@ -118,6 +118,11 @@ public sealed class TestHost : IAsyncDisposable
 
     /// <summary>The SQL Server fixture's host (default localhost); set QUERITHM_IT_MSSQL_HOST=127.0.0.1 where localhost does not reach Docker's IPv4-only port.</summary>
     public static string MssqlHost => Environment.GetEnvironmentVariable("QUERITHM_IT_MSSQL_HOST") is { Length: > 0 } h ? h : "localhost";
+    /// <summary>
+    /// The SQL Server fixture's port for TestHost sessions (default 14333, the compose file's); QUERITHM_IT_MSSQL_PORT points
+    /// them at another server when 14333 is taken on the machine. Tests that dial 14333 themselves still need the fixture.
+    /// </summary>
+    public static int MssqlPort => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_IT_MSSQL_PORT"), out var port) ? port : 14333;
     /// <summary>The PostgreSQL fixture host (default localhost); 127.0.0.1 avoids a slow localhost connect on some Windows/Docker setups (ARCHITECTURE §16).</summary>
     public static string PgHost => Environment.GetEnvironmentVariable("QUERITHM_IT_PG_HOST") is { Length: > 0 } h ? h : "localhost";
 
@@ -125,7 +130,7 @@ public sealed class TestHost : IAsyncDisposable
     {
         var p = await Rpc.ProfileSave(new Profile
         {
-            Id = "", Name = "Fixture MSSQL", Engine = Engine.Mssql, Host = MssqlHost, Port = 14333, Auth = AuthKind.Sql, Username = "sa",
+            Id = "", Name = "Fixture MSSQL", Engine = Engine.Mssql, Host = MssqlHost, Port = MssqlPort, Auth = AuthKind.Sql, Username = "sa",
             Environment = env, TlsMode = TlsMode.Mandatory, TrustCert = true, DatabaseDefault = database,
         });
         var s = await Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = MssqlPassword, Database = database });

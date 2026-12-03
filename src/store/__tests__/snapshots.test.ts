@@ -256,6 +256,24 @@ describe("snapshots: meta.updated", () => {
     await emit(event({ changed: 1, changedIds: [1] }));
     expect(s().get("p1", "Sales")?.snapshot?.notes).toBeNull();
   });
+  it("the login's search path comes with every update, and the index follows it (review 2026-12-03)", async () => {
+    expect(s().get("p1", "Sales")?.index?.defaultSchema).toBe("dbo");
+    await emit(event({ changed: 0, changedIds: [], searchPath: ["audit"] }));
+    expect(s().get("p1", "Sales")?.snapshot?.searchPath).toEqual(["audit"]);
+    expect(s().get("p1", "Sales")?.index?.defaultSchema).toBe("audit");
+    rpc.mockResolvedValueOnce([obj(1, "dbo", "Orders")]).mockResolvedValueOnce([]);
+    await emit(event({ changed: 1, changedIds: [1], searchPath: null }));
+    expect(s().get("p1", "Sales")?.snapshot?.searchPath).toBeNull();
+    expect(s().get("p1", "Sales")?.index?.defaultSchema).toBe("dbo");
+  });
+  it("a session view's own update without a search path keeps the one the view has (review-fix round 1)", async () => {
+    const key = snapKey("p1", "Sales", "s1");
+    useSnapshots.setState({ entries: { ...s().entries, [key]: { ...s().entries[snapKey("p1", "Sales")], key, sessionId: "s1", snapshot: { ...s().entries[snapKey("p1", "Sales")].snapshot!, searchPath: ["audit"] } } } });
+    rpc.mockResolvedValueOnce([obj(9, "audit", "Tmp")]).mockResolvedValueOnce([]);
+    await emit(event({ sessionId: "s1", changed: 1, changedIds: [9] }));
+    expect(s().entries[key]?.snapshot?.searchPath).toEqual(["audit"]);
+    expect(s().entries[key]?.index?.defaultSchema).toBe("audit");
+  });
   it("a patch that lands after forget (disconnect) does not re-create the entry", async () => {
     const d = deferred<SnapObject[]>();
     rpc.mockReturnValueOnce(d.promise);

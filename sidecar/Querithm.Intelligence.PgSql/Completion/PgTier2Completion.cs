@@ -79,12 +79,20 @@ public static class PgTier2Completion
         var schema = SchemaOf(source, p.ProfileId, p.Database);
         var r = new PgResolver(schema, doc, ctx.WordStart, ct);
         var scope = PgScopeBuilder.Build(ctx.Statement);
-        var vars = ctx.InBody ? PlpgsqlBlockScanner.Scan(ctx.Header, ctx.Code, ctx.WordStart, r) : [];
+        // A routine's names: PL/pgSQL's dollar-quoted bodies, a MySQL stored program, an Oracle PL/SQL unit (audit M12).
+        var vars = ctx.InBody ? PlpgsqlBlockScanner.Scan(ctx.Header, ctx.Code, ctx.WordStart, r)
+            : ctx.Routine.Count > 0 ? RoutineScope.Variables(ctx.Routine, ctx.WordStart, r)
+            : ctx.Unit.Count > 0 ? RoutineScope.Variables(ctx.Unit, ctx.WordStart, r) : [];
         var items = new Items();
         var b = ctx.Before;
         var prev = b.Count > 0 ? b[^1] : default;
 
-        // q.| / s.t.|
+        // q.| / s.t.| — and Oracle's :NEW.| / :OLD.| in a trigger body (a bind token).
+        if (b.Count >= 2 && prev.IsP(".") && b[^2] is { Kind: PgTokenKind.Param } bind && bind.Text.Length > 1 && bind.Text[0] == ':')
+        {
+            Qualified([PgCompletionRules.Current.Fold(bind.Text[1..])], ctx, scope, vars, r, items);
+            return items.ToArray();
+        }
         if (b.Count >= 2 && prev.IsP(".") && b[^2].IsIdent)
         {
             var chain = new List<string> { b[^2].Name };
@@ -103,6 +111,11 @@ public static class PgTier2Completion
         var open = -1;
         for (var k = b.Count - 1; k >= 0; k--) if (b[k].IsP("(") && match[k] == b.Count) { open = k; break; }
         var argStart = open >= 0 && (prev.IsP("(") || prev.IsP(","));
+        if (open >= 1 && argStart && ListColumns(b, open, scope, r) is { } columnList)
+        {
+            foreach (var c in columnList.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{columnList.Label}.{c.Name}");
+            return items.ToArray();
+        }
         if (open >= 1 && argStart && InsertTarget(b, open) is { } target)
         {
             var listed = new HashSet<string>(b.Skip(open + 1).Where(t => t.IsIdent).Select(t => t.Name), PgCompletionRules.Current.Names);
@@ -114,9 +127,13 @@ public static class PgTier2Completion
         {
             var named = new HashSet<string>(Enumerable.Range(open + 1, Math.Max(0, b.Count - open - 2)).Where(k => b[k].IsIdent && b[k + 1].IsP("=>")).Select(k => b[k].Name), PgCompletionRules.Current.Names);
             foreach (var o in routines)
+            {
+                // A built-in's parameter names are display text ("STR1 VARCHAR2", "[len]"), no names to pass by (review 2026-12-03).
+                if (o.Schema.Length == 0) continue;
                 foreach (var prm in o.Params ?? [])
                     if (prm.Name.Length > 0 && (o.Kind == ObjectKind.Proc || !prm.Output) && !named.Contains(prm.Name))
                         items.Add($"{prm.Name} =>", CompletionKind.Parameter, prm.Type + (prm.HasDefault ? " (optional)" : ""), "0", $"{PgIdent.Quote(prm.Name)} => ", $"{o.Schema}.{o.Name}");
+            }
         }
         if (ObjectPosition(b))
         {
@@ -142,9 +159,17 @@ public static class PgTier2Completion
                 foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}");
                 return;
             }
-            if (vars.LastOrDefault(v => v.Name == q) is { Fields: { } fields } rec)
+            if (vars.LastOrDefault(v => names.Equals(v.Name, q)) is { Fields: { } fields } rec) // MySQL / MariaDB names ignore case
             {
                 foreach (var c in fields()) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{rec.Name}.{c.Name}");
+                return;
+            }
+            // NEW.| / OLD.| in a trigger (SQLite, MySQL / MariaDB, Oracle; audit M12), excluded.| in ON CONFLICT … DO UPDATE
+            // (PostgreSQL, SQLite, DuckDB; audit M11), MySQL's row alias (INSERT … VALUES (…) AS new ON DUPLICATE KEY UPDATE
+            // x = new.|): the rows of the table the statement writes.
+            if (RowOf(q, ctx, scope, r) is { } row)
+            {
+                foreach (var c in row.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{row.Label}.{c.Name}");
                 return;
             }
             if (r.Relation(null, q, scope, ctx.WordStart) is { } cols)
@@ -152,9 +177,14 @@ public static class PgTier2Completion
                 foreach (var c in cols) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{q}.{c.Name}");
                 return;
             }
+            // A table INSERT / UPDATE / DELETE / MERGE writes is never a system view (INSERT INTO information_schema.|),
+            // as T-SQL leaves them out (review 2026-12-03).
+            var dml = WriteTarget(ctx.Before, ctx.Before.Count - 2 * chain.Count - 1);
             if (r.Schema is { } s && s.Schemas.Contains(q))
-                foreach (var o in s.Snapshot.Objects.Where(o => names.Equals(o.Schema, q) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer)))
-                    items.Add(o.Name, Kind(o), o.ReturnType ?? KindText(o), s.IsRowset(o) ? "1" : "3", PgIdent.Quote(o.Name));
+                foreach (var o in s.Snapshot.Objects.Concat(dml ? [] : PgCompletionRules.Current.SystemRelations)
+                             .Where(o => names.Equals(o.Schema, q) && !(dml && PgSchema.IsSystem(o)) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer)))
+                    items.Add(o.Name, Kind(o), o.ReturnType ?? (PgSchema.IsSystem(o) ? "system " + KindText(o) : KindText(o)), s.IsRowset(o) || o.Kind == ObjectKind.Tvf ? "1" : "3",
+                        PgIdent.Quote(o.Name) + (PgSchema.IsSystem(o) && o.Kind == ObjectKind.Tvf ? "()" : ""));
             return;
         }
         if (chain.Count == 2)
@@ -200,16 +230,34 @@ public static class PgTier2Completion
     {
         foreach (var cte in scope.Ctes.Where(c => c.ScopeStart <= ctx.WordStart && ctx.WordStart <= c.ScopeEnd && c.Offset < ctx.WordStart))
             items.Add(cte.Name, CompletionKind.Cte, "CTE", "0", PgIdent.Quote(cte.Name));
-        foreach (var t in r.Temps) items.Add(t.Name, CompletionKind.TempTable, "temp table", "1", PgIdent.Quote(t.Name));
+        // The tables the script created before the cursor (completion audit M6), ahead of the snapshot's.
+        foreach (var t in r.ScriptRelations)
+        {
+            var bare = t.Temporary || t.Schema == null || PgCompletionRules.Current.Unqualified(t.Schema);
+            items.Add(bare ? t.Name : $"{t.Schema}.{t.Name}", t.Temporary ? CompletionKind.TempTable : CompletionKind.Table, t.Temporary ? "temp table" : "table (created in the script)", "1",
+                bare ? PgIdent.Quote(t.Name) : $"{PgIdent.Quote(t.Schema!)}.{PgIdent.Quote(t.Name)}");
+        }
         if (schema == null) return;
         var rules = PgCompletionRules.Current;
+        var dml = WriteTarget(ctx.Before, ctx.Before.Count - 1);
         foreach (var o in schema.Snapshot.Objects.Where(o => schema.IsRowset(o) || o.Kind == ObjectKind.Tvf))
         {
+            if (dml && (o.Kind == ObjectKind.Tvf || PgSchema.IsSystem(o))) continue; // never a written table
+            if (r.Defined(o.Schema, o.Name) is { Change: TableChange.Drop }) continue; // the script dropped it above the cursor
             var bare = rules.Unqualified(o.Schema);
             var label = bare ? o.Name : $"{o.Schema}.{o.Name}";
             var insert = bare ? PgIdent.Quote(o.Name) : $"{PgIdent.Quote(o.Schema)}.{PgIdent.Quote(o.Name)}";
             items.Add(label, Kind(o), KindText(o), rules.Names.Equals(o.Schema, rules.DefaultSchema) ? "2" : "3", insert);
         }
+        // System relations reached unqualified (pg_catalog, Oracle V$ / ALL_ / USER_): once two letters are typed, and only
+        // those the typed letters start — hundreds of them would bury the user's own tables (item 6).
+        if (ctx.Prefix.Length >= 2 && !dml)
+            foreach (var o in rules.SystemRelations)
+            {
+                if (!(rules.UnqualifiedSystemSchemas.Contains(o.Schema) || rules.Unqualified(o.Schema)) || !o.Name.StartsWith(ctx.Prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (schema.ByName.TryGetValue(o.Name, out var same) && same.Any(x => !PgSchema.IsSystem(x) && schema.IsRowset(x))) continue;
+                items.Add(o.Name, Kind(o), "system " + KindText(o), "5", PgIdent.Quote(o.Name) + (o.Kind == ObjectKind.Tvf ? "()" : ""));
+            }
         foreach (var s in schema.Schemas.Where(s => !rules.Unqualified(s)).Order()) items.Add(s, CompletionKind.Schema, "schema", "4", PgIdent.Quote(s));
     }
 
@@ -425,8 +473,150 @@ public static class PgTier2Completion
         return false;
     }
 
+    /// <summary>
+    /// The name after <c>b[k]</c> is a table the statement writes: INSERT / MERGE INTO |, UPDATE [modifiers] |, DELETE FROM |.
+    /// </summary>
+    static bool WriteTarget(List<Tok> b, int k)
+    {
+        if (k < 0 || k >= b.Count) return false;
+        var t = b[k];
+        if (t.Is("INTO")) return PgScopeBuilder.IsTargetInto(b, k, out _);
+        if (t.Is("UPDATE")) return StatementUpdate(b, k);
+        if (t.Is("FROM")) return k > 0 && b[k - 1].Is("DELETE");
+        return t.Kind == PgTokenKind.Word && PgScopeBuilder.VerbBefore(b, k) is var verb && verb >= 0 && verb < k && b[verb].Is("UPDATE") && StatementUpdate(b, verb);
+    }
+
     /// <summary>UPDATE at <paramref name="k"/> starts an UPDATE statement, not FOR UPDATE / ON DUPLICATE KEY UPDATE / DO UPDATE / THEN UPDATE.</summary>
     static bool StatementUpdate(List<Tok> b, int k) => k == 0 || !(b[k - 1].Is("FOR") || b[k - 1].Is("KEY") || b[k - 1].Is("DO") || b[k - 1].Is("THEN"));
+
+    // ---------------------------------------------------------------------------------------------- Phase 1 slots
+
+    /// <summary>The trigger header of the routine around the cursor: the whole routine statement, the PL/SQL unit, or the statement itself.</summary>
+    static List<Tok> TriggerHeader(PgCompletionContext ctx) => ctx.Routine.Count > 0 ? ctx.Routine : ctx.Unit.Count > 0 ? ctx.Unit : ctx.Statement;
+
+    /// <summary>
+    /// The row a qualifier stands for that is no source: a trigger's NEW / OLD row (or the names REFERENCING gives them),
+    /// excluded in an upsert, MySQL's INSERT row alias. Null for any other qualifier.
+    /// </summary>
+    static (string Label, List<Col> Columns)? RowOf(string q, PgCompletionContext ctx, Scope scope, PgResolver r)
+    {
+        if (RoutineScope.Trigger(TriggerHeader(ctx)) is { } trigger
+            && (string.Equals(q, trigger.New, StringComparison.OrdinalIgnoreCase) || string.Equals(q, trigger.Old, StringComparison.OrdinalIgnoreCase)))
+            return r.Relation(trigger.Schema, trigger.Table, null, ctx.WordStart) is { } cols ? (trigger.Table, cols) : null;
+        var target = scope.Sources.FirstOrDefault(x => x.InsertTarget);
+        if (target == null) return null;
+        var s = ctx.Statement;
+        if (string.Equals(q, "excluded", StringComparison.OrdinalIgnoreCase) && s.Any(t => t.Is("CONFLICT")))
+            return (target.Label, r.Columns(target, scope));
+        if (RowAlias(s) is { } alias && PgCompletionRules.Current.Names.Equals(alias.Name, q))
+        {
+            var cols = r.Columns(target, scope);
+            // AS new (a, b): the names the row's columns go by, in the insert column list's order.
+            if (alias.Columns is { Count: > 0 } renamed)
+            {
+                var listed = InsertColumnList(s, target);
+                return (alias.Name, renamed.Select((n, i) => new Col(n, listed != null && i < listed.Count ? cols.FirstOrDefault(c => PgCompletionRules.Current.Names.Equals(c.Name, listed[i]))?.Type : null)).ToList());
+            }
+            return (alias.Name, cols);
+        }
+        return null;
+    }
+
+    /// <summary>INSERT … VALUES (…)[, (…)] AS alias [(a, b)] (MySQL 8.0.19+): the alias and its column names.</summary>
+    static (string Name, List<string>? Columns)? RowAlias(List<Tok> s)
+    {
+        var match = PgScopeBuilder.Matches(s);
+        // The VALUES keyword at the top level: a column named value in INSERT INTO kv (k, value) is none (review 2026-12-03).
+        var v = -1;
+        for (int i = 0, depth = 0; i < s.Count && v < 0; i++)
+        {
+            if (s[i].IsP("(")) depth++;
+            else if (s[i].IsP(")")) depth = Math.Max(0, depth - 1);
+            else if (depth == 0 && (s[i].Is("VALUES") || s[i].Is("VALUE"))) v = i;
+        }
+        if (v < 0) return null;
+        var k = v + 1;
+        while (k < s.Count && s[k].IsP("(") && match[k] < s.Count)
+        {
+            k = match[k] + 1;
+            if (k < s.Count && s[k].IsP(",")) k++;
+        }
+        if (k + 1 >= s.Count || !s[k].Is("AS") || !s[k + 1].IsIdent) return null;
+        List<string>? cols = null;
+        if (k + 2 < s.Count && s[k + 2].IsP("(")) cols = PgScopeBuilder.Split(s, k + 3, match[k + 2]).Where(x => x.Count > 0 && x[0].IsIdent).Select(x => x[0].Name).ToList();
+        return (s[k + 1].Name, cols);
+    }
+
+    /// <summary>The names of INSERT INTO t (a, b)'s column list; null without one.</summary>
+    static List<string>? InsertColumnList(List<Tok> s, Source target)
+    {
+        var at = s.FindIndex(t => t.Offset == target.Offset);
+        if (at < 0) return null;
+        var k = at + 1;
+        if (k + 1 < s.Count && s[k].Is("AS") && s[k + 1].IsIdent) k += 2;
+        if (k >= s.Count || !s[k].IsP("(")) return null;
+        return PgScopeBuilder.Split(s, k + 1, PgScopeBuilder.Matches(s)[k]).Where(x => x.Count > 0 && x[0].IsIdent).Select(x => x[0].Name).ToList();
+    }
+
+    /// <summary>
+    /// A parenthesized list that names columns of one table, at <paramref name="open"/>: <c>JOIN t USING (|</c> (the columns
+    /// both sides have), <c>ON CONFLICT (|</c> (the insert target's), <c>MERGE … THEN INSERT (|</c> (the merge target's),
+    /// MySQL's <c>ON DUPLICATE KEY UPDATE a = VALUES(|</c> (the insert target's). Columns already listed are left out.
+    /// </summary>
+    static (string Label, List<Col> Columns)? ListColumns(List<Tok> b, int open, Scope scope, PgResolver r)
+    {
+        var before = b[open - 1];
+        var names = PgCompletionRules.Current.Names;
+        var listed = new HashSet<string>(b.Skip(open + 1).Where(t => t.IsIdent).Select(t => t.Name), names);
+        List<Col> Unlisted(List<Col> cols) => cols.Where(c => !listed.Contains(c.Name)).ToList();
+        // JOIN t USING (: a join's column list — not MERGE … USING (query) nor DELETE … USING (query), whose parenthesis
+        // holds a derived table (review 2026-12-02).
+        if (before.Is("USING") && open >= 2 && JoinUsing(b, open - 1))
+        {
+            // The FROM item before USING, and the items before it at its level.
+            // Visible at USING: a derived table's own FROM items (JOIN (SELECT … FROM customers) c USING (|) are not (review 2026-12-03).
+            var right = scope.VisibleAt(before.Offset).Where(x => x.Offset < before.Offset && x.Kind != SourceKind.Function && !x.InsertTarget).OrderBy(x => x.Offset).LastOrDefault();
+            if (right == null) return null;
+            var left = scope.Sources.Where(x => x.Offset < right.Offset && x.ScopeStart == right.ScopeStart && x.ScopeEnd == right.ScopeEnd && !x.InsertTarget).ToList();
+            var rightCols = r.Columns(right, scope);
+            var leftNames = left.SelectMany(x => r.Columns(x, scope)).Select(c => c.Name).ToHashSet(names);
+            var shared = left.Count == 0 ? rightCols : rightCols.Where(c => leftNames.Contains(c.Name)).ToList();
+            return (right.Label, Unlisted(shared));
+        }
+        if (before.Is("CONFLICT") && scope.Sources.FirstOrDefault(x => x.InsertTarget) is { } inserted)
+            return (inserted.Label, Unlisted(r.Columns(inserted, scope)));
+        if (before.Is("INSERT") && open >= 2 && b[open - 2].Is("THEN") && MergeTarget(b, scope) is { } merged)
+            return (merged.Label, Unlisted(r.Columns(merged, scope)));
+        // VALUES(col) as a function inside ON DUPLICATE KEY UPDATE (not a VALUES clause): one column of the insert target.
+        if (before.Is("VALUES") && open >= 2 && (b[open - 2].Kind == PgTokenKind.Operator || b[open - 2].IsP(",") || b[open - 2].IsP("("))
+            && InSetList(b.GetRange(0, open - 1)) && scope.Sources.FirstOrDefault(x => x.InsertTarget) is { } values)
+            return (values.Label, r.Columns(values, scope));
+        return null;
+    }
+
+    /// <summary>USING at <paramref name="at"/> belongs to a JOIN: the nearest clause word before it at its level is JOIN.</summary>
+    static bool JoinUsing(List<Tok> b, int at)
+    {
+        var depth = 0;
+        for (var k = at - 1; k >= 0; k--)
+        {
+            if (b[k].IsP(")")) { depth++; continue; }
+            if (b[k].IsP("(")) { if (depth-- == 0) return false; continue; }
+            if (depth > 0 || b[k].Kind != PgTokenKind.Word) continue;
+            if (b[k].Is("JOIN") || b[k].Is("STRAIGHT_JOIN")) return true;
+            if (b[k].Is("MERGE") || b[k].Is("DELETE") || b[k].Is("FROM") || b[k].Is("INTO") || b[k].Is("USING") || b[k].Is("WHERE") || b[k].Is("ON") || b[k].Is("SET")) return false;
+        }
+        return false;
+    }
+
+    /// <summary>MERGE INTO t: the target source.</summary>
+    static Source? MergeTarget(List<Tok> b, Scope scope)
+    {
+        var merge = b.FindIndex(t => t.Is("MERGE"));
+        if (merge < 0 || merge + 2 >= b.Count || !b[merge + 1].Is("INTO") || !b[merge + 2].IsIdent) return null;
+        var chain = PgScopeBuilder.Chain(b, merge + 2);
+        return scope.Sources.FirstOrDefault(x => x.Kind == SourceKind.Relation && x.Offset == b[chain[^1]].Offset);
+    }
 
     // ---------------------------------------------------------------------------------------------- signature help
 
@@ -444,7 +634,9 @@ public static class PgTier2Completion
         for (var open = b.Count - 1; open >= 1; open--)
         {
             if (!b[open].IsP("(") || match[open] != b.Count) continue;
-            var routines = Call(b, open, schema);
+            // A system table function whose parameters the catalog does not list (SQLite's pragma_*) has no signature to
+            // show: "pragma_table_info()" would claim it takes none (review 2026-12-03).
+            var routines = Call(b, open, schema).Where(o => !(PgSchema.IsSystem(o) && o.Params == null)).ToList();
             if (routines.Count == 0) continue;
             var args = PgScopeBuilder.Split(b, open + 1, b.Count);
             var current = args[^1];

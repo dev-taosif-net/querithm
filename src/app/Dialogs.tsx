@@ -34,6 +34,7 @@ const SnippetEditor = lazyDialog(async () => { const m = await import("../snippe
 const SettingsDialog = lazyDialog(async () => { const m = await import("../settings/SettingsDialog"); return { default: m.SettingsDialog }; });
 const GroupManagerDialog = lazyDialog(async () => { const m = await import("../connections/GroupManager"); return { default: m.GroupManagerDialog }; });
 const MoveToGroupDialog = lazyDialog(async () => { const m = await import("../connections/MoveToGroup"); return { default: m.MoveToGroupDialog }; });
+const ColumnPicker = lazyDialog(async () => { const m = await import("../editor/ColumnPickerDialog"); return { default: m.ColumnPickerDialog }; });
 
 export function Dialogs() {
   const dialogs = useUi((s) => s.dialogs);
@@ -151,6 +152,8 @@ function DialogView({ d }: { d: Dialog }) {
       return (
         <RenameDialog loadingTitle="Rename" onLoadClose={close} d={d} />
       );
+    case "columnPicker":
+      return <ColumnPicker loadingTitle="Pick columns" onLoadClose={() => d.resolve(null)} choices={d.choices} resolve={d.resolve} />;
     case "snippets":
       return (
         <SnippetsPanel loadingTitle="Snippets" onLoadClose={close} close={close} />

@@ -69,10 +69,13 @@ static class PlpgsqlBlockScanner
             }
             else if (h[i + 1].Is("TRIGGER"))
             {
-                // NEW / OLD are rows of whichever table the trigger is on: no fields can be listed.
+                // NEW / OLD are rows of the table the trigger is on: the script's CREATE TRIGGER … EXECUTE FUNCTION this(…)
+                // names it (completion audit M12); without one no fields can be listed.
+                var table = RoutineScope.TriggerRunning(r.Doc, h[chain[^1]].Name);
+                Func<List<Col>>? fields = table is { } t0 ? () => r.Relation(t0.Schema, t0.Table, null, h[i].Offset) ?? [] : null;
                 foreach (var (n, t) in new[] { ("new", "record"), ("old", "record"), ("tg_op", "text"), ("tg_name", "name"), ("tg_when", "text"), ("tg_level", "text"),
                                                 ("tg_table_name", "name"), ("tg_table_schema", "name"), ("tg_relid", "oid"), ("tg_nargs", "integer"), ("tg_argv", "text[]") })
-                    vars.Add(new Var(n, t, CompletionKind.Variable, h[i].Offset, "trigger variable"));
+                    vars.Add(new Var(n, t, CompletionKind.Variable, h[i].Offset, "trigger variable") { Fields = n is "new" or "old" ? fields : null });
             }
             break;
         }
@@ -90,7 +93,7 @@ static class PlpgsqlBlockScanner
                 if (q < b.Count && b[q].Is("REVERSE")) q++;
                 var loop = q;
                 for (var depth = 0; loop < b.Count && !(depth == 0 && b[loop].Is("LOOP")); loop++)
-                    depth += b[loop].IsP("(") ? 1 : b[loop].IsP(")") ? -1 : 0;
+                    depth = Math.Max(0, depth + (b[loop].IsP("(") ? 1 : b[loop].IsP(")") ? -1 : 0));
                 var query = b.GetRange(q, loop - q);
                 if (query.Count > 0 && (query[0].Is("SELECT") || query[0].Is("WITH") || query[0].Is("VALUES") || query[0].Is("TABLE")))
                     vars.Add(new Var(name.Name, "record", CompletionKind.Variable, name.Offset, "loop record") { Fields = () => r.Projection(query) });
@@ -107,7 +110,7 @@ static class PlpgsqlBlockScanner
                 var at = b[i + 1].Is("STRICT") ? i + 2 : i + 1;
                 if (at >= b.Count || !b[at].IsIdent) continue;
                 var target = b[at].Name;
-                var known = vars.FindLastIndex(v => v.Name == target);
+                var known = vars.FindLastIndex(v => PgCompletionRules.Current.Names.Equals(v.Name, target));
                 if (known < 0 || vars[known].Type is not "record") continue;
                 var stmt = PgCompletionContext.BodyStatement(b, b[i].Offset);
                 if (!stmt.Any(t => t.Is("SELECT"))) continue;
@@ -123,14 +126,14 @@ static class PlpgsqlBlockScanner
         {
             var end = j;
             for (var depth = 0; end < b.Count && !(depth == 0 && (b[end].IsP(";") || b[end].Is("BEGIN"))); end++)
-                depth += b[end].IsP("(") ? 1 : b[end].IsP(")") ? -1 : 0;
+                depth = Math.Max(0, depth + (b[end].IsP("(") ? 1 : b[end].IsP(")") ? -1 : 0));
             if (b[j].Offset < cursor && b[j].IsIdent && end - j >= 2) vars.Add(Declaration(b, j, end, r));
             j = end < b.Count && b[end].IsP(";") ? end + 1 : end;
         }
         return j;
     }
 
-    static Var Declaration(List<Tok> b, int j, int end, PgResolver r)
+    internal static Var Declaration(List<Tok> b, int j, int end, PgResolver r)
     {
         var name = b[j];
         var k = j + 1;
@@ -152,7 +155,7 @@ static class PlpgsqlBlockScanner
             if (b[pct + 1].Is("ROWTYPE") && parts.Count is 1 or 2)
                 return v with { Type = $"{string.Join(".", parts)}%ROWTYPE", Fields = () => r.Relation(parts.Count == 2 ? parts[0] : null, parts[^1], null, name.Offset) ?? [] };
             if (b[pct + 1].Is("TYPE") && parts.Count >= 2)
-                return v with { Type = r.Relation(parts.Count == 3 ? parts[0] : null, parts[^2], null, name.Offset)?.FirstOrDefault(c => c.Name == parts[^1])?.Type ?? type };
+                return v with { Type = r.Relation(parts.Count == 3 ? parts[0] : null, parts[^2], null, name.Offset)?.FirstOrDefault(c => PgCompletionRules.Current.Names.Equals(c.Name, parts[^1]))?.Type ?? type };
         }
         if (typeEnd - k is 1 or 3 && b[k].IsIdent)
         {

@@ -19,7 +19,8 @@ namespace Querithm.Providers.DuckDb;
 /// </summary>
 public sealed class DuckDbMetadata : IMetadataProvider
 {
-    internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows);
+    /// <param name="Comment">Phase 1 item 7: the object's description (COMMENT ON); for a table, its columns' descriptions follow in <see cref="ColumnComments"/>.</param>
+    internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows, string? Comment = null, string? ColumnComments = null);
 
     /// <summary>The database (catalog) each connection opened on, read once at open: <c>USE</c> never changes what a snapshot lists.</summary>
     static readonly ConditionalWeakTable<DbConnection, string> Databases = new();
@@ -30,21 +31,32 @@ public sealed class DuckDbMetadata : IMetadataProvider
 
     const string Filter = "database_name IN ($db, 'temp') AND NOT internal";
 
+    // Phase 1 item 7: COMMENT ON changes no object's sql, so the description (and a relation's column descriptions, as
+    // one text) is read here with the rest and hashed into the marker.
     static readonly string SchemaQuery = $"""
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'table', table_name, NULL, sql, NULL, estimated_size FROM duckdb_tables() WHERE {Filter}
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'table', table_name, NULL, sql, NULL, estimated_size, comment, cc.text
+          FROM duckdb_tables() LEFT JOIN ({CommentedColumns}) cc ON cc.db_ = database_name AND cc.schema_ = schema_name AND cc.table_ = table_name WHERE {Filter}
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'view', view_name, NULL, sql, NULL, NULL FROM duckdb_views() WHERE {Filter}
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'view', view_name, NULL, sql, NULL, NULL, comment, cc.text
+          FROM duckdb_views() LEFT JOIN ({CommentedColumns}) cc ON cc.db_ = database_name AND cc.schema_ = schema_name AND cc.table_ = view_name WHERE {Filter}
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'index', index_name, table_name, sql, NULL, NULL FROM duckdb_indexes() WHERE database_name IN ($db, 'temp')
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'index', index_name, table_name, sql, NULL, NULL, NULL, NULL FROM duckdb_indexes() WHERE database_name IN ($db, 'temp')
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'sequence', sequence_name, NULL, sql, NULL, NULL FROM duckdb_sequences() WHERE database_name IN ($db, 'temp')
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'sequence', sequence_name, NULL, sql, NULL, NULL, comment, NULL FROM duckdb_sequences() WHERE database_name IN ($db, 'temp')
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, function_type, function_name, NULL, macro_definition, array_to_string(parameters, ', '), NULL
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, function_type, function_name, NULL, macro_definition, array_to_string(parameters, ', '), NULL, comment, NULL
           FROM duckdb_functions() WHERE {Filter} AND function_type IN ('macro', 'table_macro')
         UNION ALL
         SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'type', type_name, NULL,
-               type_oid::VARCHAR || ':' || logical_type || ':' || coalesce(to_json(labels)::VARCHAR, ''), NULL, NULL
+               type_oid::VARCHAR || ':' || logical_type || ':' || coalesce(to_json(labels)::VARCHAR, ''), NULL, NULL, comment, NULL
           FROM duckdb_types() WHERE {Filter}
+        """;
+
+    /// <summary>Each relation's column descriptions as one text (name and description per column, in column order), grouped once.</summary>
+    const string CommentedColumns = """
+        SELECT database_name AS db_, schema_name AS schema_, table_name AS table_,
+               string_agg(column_name || '=' || comment, chr(10) ORDER BY column_index) AS text
+          FROM duckdb_columns() WHERE comment IS NOT NULL AND database_name IN ($db, 'temp') AND NOT internal GROUP BY ALL
         """;
 
     internal static async Task<List<Entry>> ReadSchemaAsync(DbConnection c, CancellationToken ct)
@@ -56,7 +68,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var list = new List<Entry>();
         while (await r.ReadAsync(ct).ConfigureAwait(false))
             list.Add(new Entry(r.GetString(0), r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4),
-                r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetInt64(6)));
+                r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetInt64(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8)));
         return list;
     }
 
@@ -117,7 +129,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
                 ObjectKind.Sequence => SequenceMarker(e.Sql),
                 _ => string.Join("\n", g.Select(x => $"{x.Params}|{x.Sql}").Order(StringComparer.Ordinal)),
             };
-            stamps.Add(new ObjectStamp(IdOf(e.Schema, e.Type, e.Name), e.Schema, e.Name, kind, Hash(marker), null, null, SessionLocal: e.Schema == "temp"));
+            stamps.Add(new ObjectStamp(IdOf(e.Schema, e.Type, e.Name), e.Schema, e.Name, kind, Hash(marker, e.Comment, e.ColumnComments), null, null, SessionLocal: e.Schema == "temp"));
         }
         return stamps;
     }
@@ -131,7 +143,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
         {
             cmd.CommandText = $"""
                 SELECT CASE WHEN c.database_name = 'temp' THEN 'temp' ELSE c.schema_name END, c.table_name, v.view_name IS NOT NULL, c.column_index, c.column_name,
-                       c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_nullable, c.column_default
+                       c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_nullable, c.column_default, c.comment
                   FROM duckdb_columns() c
                   LEFT JOIN duckdb_views() v ON v.database_name = c.database_name AND v.schema_name = c.schema_name AND v.view_name = c.table_name
                  WHERE c.database_name IN ($db, 'temp') AND NOT c.internal
@@ -148,7 +160,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
                 var isDecimal = type.StartsWith("DECIMAL", StringComparison.OrdinalIgnoreCase);
                 columns.Add(new ColumnRow(id, r.GetInt32(3), r.GetString(4), type, r.IsDBNull(6) ? null : r.GetInt32(6),
                     isDecimal && !r.IsDBNull(7) ? r.GetInt32(7) : null, isDecimal && !r.IsDBNull(8) ? r.GetInt32(8) : null,
-                    Nullable: r.GetBoolean(9), Identity: false, Computed: false, Default: r.IsDBNull(10) ? null : r.GetString(10)));
+                    Nullable: r.GetBoolean(9), Identity: false, Computed: false, Default: r.IsDBNull(10) ? null : r.GetString(10),
+                    Comment: r.IsDBNull(11) ? null : r.GetString(11)));
             }
         }
 
@@ -206,14 +219,23 @@ public sealed class DuckDbMetadata : IMetadataProvider
         }
 
         var parameters = new List<ParamRow>();
-        foreach (var e in (await ReadSchemaAsync(connection, ct).ConfigureAwait(false)).Where(e => e.Type is "macro" or "table_macro"))
+        var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
+        var comments = new List<ObjectNote>();
+        var commented = new HashSet<long>();
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrWhiteSpace(e.Comment) || KindOf(e.Type) == null) continue;
+            var id = IdOf(e.Schema, e.Type, e.Name);
+            if (wanted.Contains(id) && commented.Add(id)) comments.Add(new ObjectNote(id, e.Comment));
+        }
+        foreach (var e in entries.Where(e => e.Type is "macro" or "table_macro"))
         {
             var id = IdOf(e.Schema, e.Type, e.Name);
             if (!wanted.Contains(id) || parameters.Any(p => p.ObjectId == id)) continue;
             var names = (e.Params ?? "").Split(", ", StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i < names.Length; i++) parameters.Add(new ParamRow(id, i + 1, names[i], "", null, false, false));
         }
-        return new MetadataBundle(columns, parameters, indexes, fks);
+        return new MetadataBundle(columns, parameters, indexes, fks, Comments: comments);
     }
 
     static string[] Strings(object v) => v is System.Collections.IEnumerable e and not string ? e.Cast<object?>().Select(x => Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture) ?? "").ToArray() : [];

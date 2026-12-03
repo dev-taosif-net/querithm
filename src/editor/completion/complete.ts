@@ -2,8 +2,8 @@
 import type { CompletionKind, Dialect, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { lastStartingBefore, neverAlias, scan } from "./scanner";
-import { findObject, fkLookup, fkReference, isDefaultSchema, resolveTable, synonymTarget } from "./schemaIndex";
-import { columnLines, columnsTable, mdCode, mdText, objectHeader } from "../hoverMarkdown";
+import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, resolveTable, synonymTarget } from "./schemaIndex";
+import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
 import { firstEndingAfter, getStream, type Token } from "./lexer";
@@ -12,6 +12,9 @@ import {
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
 import { DIALECTS, foldIdentifier, knownDialect } from "../../engines";
+import type { Special } from "./breadth";
+import type { Word } from "./wordLists";
+import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
 
 const MAX_ITEMS = 500;
 
@@ -44,6 +47,8 @@ interface Cand {
   detail?: string;
   insertText?: string;
   isSnippet?: boolean;
+  /** Tier1Item.action. */
+  action?: "pickColumns";
   filterText?: string;
   documentation?: string;
   /**
@@ -107,6 +112,8 @@ const QUOTE_MEMO: Partial<Record<Dialect, Map<string, boolean>>> = {};
 
 /** A column; `fromSource`: named in the statement text (a CTE or derived table), `quoted` there (TableInScope.quotedColumns). */
 interface ColInfo { name: string; col?: SnapColumn; fromSource?: boolean; quoted?: boolean }
+
+const SEQUENCE_KINDS = new Set<ObjectKind>(["sequence"]);
 
 const KIND_SETS = {
   from: new Set<ObjectKind>(["table", "view", "tvf", "synonym"]),
@@ -199,9 +206,10 @@ export function complete(req: CompletionRequest): CompletionResult {
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
-    items = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts).build();
+    items = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase).build();
   } catch {
     items = [];
+    delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
   return { context: ctx, items };
 }
@@ -312,6 +320,18 @@ export function columnDetail(c: SnapColumn, references?: string): string {
   if (c.identity) d += " IDENTITY";
   if (c.computed) d += " COMPUTED";
   return d;
+}
+
+/**
+ * Completion audit Phase 1 item 8: a column's type, nullability and default as an end-of-line SQL comment for the expanded
+ * INSERT / UPDATE forms (`-- int NOT NULL DEFAULT 0`). One line, and nothing that would close or escape the snippet.
+ */
+export function columnComment(c: SnapColumn): string {
+  const parts = [c.type || "", c.nullable ? "NULL" : "NOT NULL"];
+  if (c.pk) parts.push("PK");
+  if (c.default) parts.push(`DEFAULT ${c.default}`);
+  const text = parts.filter(Boolean).join(" ").replace(/[\r\n\u0085\u2028\u2029]+/g, " ");
+  return `-- ${text.length > 80 ? `${text.slice(0, 79)}…` : text}`;
 }
 
 /** `schema.table.column` (or `schema.table`, no referenced column known) → `table`, short enough for the list. */
@@ -456,6 +476,8 @@ class Builder {
     private readonly usage?: Map<string, number>,
     autoAlias = false,
     private readonly rowCounts?: Map<number, RowInfo>,
+    private readonly aliasMask = "",
+    private readonly otherDatabase?: (database: string) => SchemaIndex | null | undefined,
   ) {
     const { text, base } = region;
     this.openQuote = openQuoteAt(text, ctx.prefixStart - base, dialect);
@@ -525,6 +547,14 @@ class Builder {
 
   build(): Tier1Item[] {
     const { clause, slot, qualifier } = this.ctx;
+    // An object slot after a qualifier that is no schema (`COMMENT ON COLUMN orders.|`, `DROP TABLE app.dbo.|`) is the
+    // general model's: a table's columns, a database's schemas (review 2026-12-02). The slot is dropped, so tier 2 is asked.
+    // Never inside a string (`nextval('orders.|')`): there the qualifier only names a schema, so nothing is listed.
+    if (this.ctx.special?.kind === "objects" && qualifier !== undefined && !this.ctx.specialInText && this.schemaNamed(qualifier) === undefined) delete this.ctx.special;
+    if (this.ctx.special) {
+      this.special(this.ctx.special);
+      return this.finalize(this.ctx.special.kind === "objects");
+    }
     if (slot === "alias" || slot === "name") return [];
     let objectContext = OBJECT_CLAUSES.has(clause) && slot !== "afterReference";
     if (qualifier !== undefined) {
@@ -560,6 +590,127 @@ class Builder {
       }
     }
     return this.finalize(objectContext);
+  }
+
+  // ---- context breadth (breadth.ts; completion audit Phase 1 item 5) ----
+
+  private special(sp: Special): void {
+    const idx = this.idx;
+    switch (sp.kind) {
+      case "objects": {
+        const schema = this.ctx.qualifier !== undefined ? this.schemaNamed(this.ctx.qualifier) : undefined;
+        if (this.ctx.qualifier !== undefined && schema === undefined) break; // a qualifier that names no schema: nothing
+        const kinds = new Set(sp.kinds);
+        if (idx) {
+          for (const o of idx.objects) {
+            if (!kinds.has(o.kind)) continue;
+            if (schema !== undefined && !eq(o.schema, schema)) continue;
+            const m = this.objectMatch(o, schema !== undefined);
+            if (m === MATCH_NONE) continue;
+            this.cands.push(this.objectCand(o, schema !== undefined, 1, m));
+          }
+          if (schema === undefined) for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5, insertText: this.q(s) });
+        }
+        if (sp.words && schema === undefined) this.words(sp.words, 6);
+        break;
+      }
+      case "schemas":
+        for (const s of idx?.schemas ?? []) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 1, insertText: this.q(s) });
+        break;
+      case "databases": this.databases(); break;
+      case "columns": {
+        const before = this.cands.length;
+        this.columnCands({ ...sp.table, isCte: false, isDerived: false }, 1);
+        this.dropListed(before, sp.listed);
+        if (sp.words) this.words(sp.words, 2);
+        break;
+      }
+      case "definedColumns": {
+        const listed = new Set(sp.listed.map((n) => n.toLowerCase()));
+        for (const name of sp.names) {
+          if (listed.has(name.toLowerCase())) continue;
+          this.cands.push({ label: name, kind: "column", detail: "column (defined above)", group: 1, insertText: this.src(name) });
+        }
+        break;
+      }
+      case "constraints": {
+        const o = idx ? resolveTable(idx, { ...sp.table, isCte: false, isDerived: false }) : undefined;
+        if (!o || !idx) break;
+        const seen = new Set<string>();
+        for (const fk of idx.fks) {
+          if (fk.parent !== o.id || !fk.name || seen.has(fk.name.toLowerCase())) continue;
+          seen.add(fk.name.toLowerCase());
+          const ref = idx.byId.get(fk.referenced);
+          this.cands.push({ label: fk.name, kind: "constraint", detail: ref ? `foreign key → ${ref.name}` : "foreign key", group: 1, insertText: this.q(fk.name) });
+        }
+        break;
+      }
+      case "indexes": {
+        // Phase 1 item 7: the snapshot's indexes — the named table's when the slot has one (`USE INDEX (`, `ALTER TABLE t
+        // DROP INDEX`), else every table's (`DROP INDEX`, `ALTER INDEX`), in the typed schema when there is a qualifier.
+        const words = new Set((sp.words ?? []).map((w) => w.label.toLowerCase()));
+        if (idx) {
+          const table = sp.table ? resolveTable(idx, { ...sp.table, isCte: false, isDerived: false }) : undefined;
+          if (!sp.table || table) {
+            const schema = !sp.table && this.ctx.qualifier !== undefined ? this.schemaNamed(this.ctx.qualifier) : undefined;
+            if (sp.table || this.ctx.qualifier === undefined || schema !== undefined) {
+              const seen = new Set<string>();
+              for (const o of table ? [table] : idx.objects) {
+                if (!o.indexes?.length || (schema !== undefined && !eq(o.schema, schema))) continue;
+                for (const ix of o.indexes) {
+                  const key = ix.name.toLowerCase();
+                  if (!ix.name || seen.has(key) || words.has(key)) continue;
+                  seen.add(key);
+                  const cols = ix.columns.join(", ");
+                  this.cands.push({
+                    label: ix.name, kind: "index", group: 1, insertText: this.q(ix.name),
+                    detail: `${ix.isPrimary ? "primary key" : ix.isUnique ? "unique index" : "index"} on ${o.name}${cols ? ` (${cols})` : ""}`,
+                  });
+                }
+              }
+            }
+          }
+        }
+        if (sp.words && this.ctx.qualifier === undefined) this.words(sp.words, 2);
+        break;
+      }
+      case "types": this.types(); break;
+      case "words":
+        this.words(sp.words, 1);
+        if (sp.variables) this.variables(2);
+        break;
+      case "none": break;
+    }
+    // `DROP TABLE t` then a new line: the next statement may start (never inside a string or comment).
+    if (sp.kind === "none" && this.nextStatement && !this.ctx.specialInText) {
+      this.statementTemplates();
+      this.keywords(statementStartKeywords(this.dialect), 9);
+    }
+  }
+
+  /** Fixed words of a slot (hints, options, date parts, …): inserted as listed, a snippet where they take arguments. */
+  private words(list: Word[], group: number): void {
+    for (const w of list) {
+      const c: Cand = { label: w.label, kind: "keyword", group, match: [w.label], usageKeys: [w.label.toLowerCase()] };
+      if (w.detail) c.detail = w.detail;
+      if (w.insert !== undefined) { c.insertText = w.insert; if (w.snippet) c.isSnippet = true; }
+      // A setting's own case (`search_path`, `TimeZone`) is kept; an upper-case word follows the keyword-case setting.
+      else if (w.label !== w.label.toUpperCase()) c.insertText = w.label;
+      this.cands.push(c);
+    }
+  }
+
+  /** Removes the column candidates added since `from` that `listed` already names. */
+  private dropListed(from: number, listed: string[]): void {
+    if (!listed.length) return;
+    const names = new Set(listed.map((n) => n.toLowerCase()));
+    for (let i = this.cands.length - 1; i >= from; i--) if (this.cands[i].kind === "column" && names.has(this.cands[i].label.toLowerCase())) this.cands.splice(i, 1);
+  }
+
+  /** The snapshot's schema a typed qualifier names, as stored; undefined when none. */
+  private schemaNamed(q: string): string | undefined {
+    if (q.includes(".")) return undefined;
+    return this.idx?.schemas.find((s) => eq(s, q));
   }
 
   // ---- naming ----
@@ -623,7 +774,7 @@ class Builder {
 
   /** Referred to without a schema: the default schema's objects, and Oracle's public synonyms (PUBLIC.x is invalid). */
   private unqualified(o: SnapObject): boolean {
-    return this.isDefault(o.schema) || (this.dialect === "oracle" && o.kind === "synonym" && o.schema.toUpperCase() === "PUBLIC");
+    return (this.idx ? reachedUnqualified(this.idx, o) : this.isDefault(o.schema)) || (this.dialect === "oracle" && o.kind === "synonym" && o.schema.toUpperCase() === "PUBLIC");
   }
 
   private labelFor(o: SnapObject): string {
@@ -646,6 +797,8 @@ class Builder {
       case "view": return "view";
       case "proc": return "proc";
       case "type": return "type";
+      case "sequence": return "sequence";
+      case "package": case "packageBody": return "package";
       default: return "func";
     }
   }
@@ -707,7 +860,8 @@ class Builder {
     if (insertText !== c.label) c.insertText = insertText;
     c.detail = this.objectDetail(o, !unqualified);
     const cols = o.columns;
-    if (cols?.length) c.doc = () => [objectHeader(o), ...columnsTable(cols, 15)].join("\n\n");
+    // Phase 1 item 7: the description, an enum's values, a domain's base type and a table's indexes join the columns.
+    if (cols?.length || o.comment || o.kind === "type") c.doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(cols ?? [], 15)].join("\n\n");
   }
 
   /** Tables, views, TVFs, CTEs, synonyms (+ schemas) for FROM/JOIN/UPDATE/INSERT INTO/DELETE. */
@@ -910,7 +1064,7 @@ class Builder {
       if (seen.has(key)) return;
       seen.add(key);
       // A generated alias is a new unquoted name (suggestAlias never returns a keyword): never delimited.
-      const alias = suggestAlias(other.name, takenAliases);
+      const alias = suggestAlias(other.name, takenAliases, this.aliasMask);
       const target = this.isDefault(other.schema) ? this.q(other.name) : `${this.q(other.schema)}.${this.q(other.name)}`;
       const cond = pairs.map((p) => `${tq}.${this.q(p.mine)} = ${alias}.${this.q(p.theirs)}`).join(" AND ");
       const ph = `\${1:${escSnippet(alias)}}`;
@@ -1003,6 +1157,7 @@ class Builder {
     if (clause === "set" && this.ctx.setTarget) {
       for (const t of tables) this.columnCands(t, 1, false);
       if (this.dialect === "tsql") this.variables(4);
+      this.updateExpansion();
       return;
     }
     const multi = tables.length > 1;
@@ -1057,6 +1212,9 @@ class Builder {
       }
     }
     if (clause === "select") for (const t of tables) this.allColumnsCand(t, qualify(t));
+    // A one-table SET list the scanner keeps every source of (MySQL / MariaDB, whose UPDATE may join tables).
+    if (clause === "set" && tables.length === 1) this.updateExpansion();
+    if ((clause === "select" || clause === "groupBy" || clause === "orderBy") && tables.some((t) => !t.isCte && !t.isDerived)) this.pickerCand();
     for (const t of tables) {
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
@@ -1067,7 +1225,56 @@ class Builder {
     }
     this.variables(4);
     this.scalarFunctions(5);
+    this.expressionSnippets(clause);
     this.keywords(clauseKeywords(clause, this.dialect), 8);
+  }
+
+  /** Item 8: "Pick columns…", which opens the column picker (editorActions pickColumnsIn) instead of inserting text. */
+  private pickerCand(): void {
+    if (!this.idx) return;
+    this.cands.push({
+      label: "Pick columns…", kind: "snippet", detail: "choose columns with their types", group: 6, order: 9, insertText: "",
+      action: "pickColumns", match: ["Pick columns…", "pick", "columns"],
+    });
+  }
+
+  /**
+   * Item 8: `UPDATE t SET |` → every column that can be set (not an identity, computed or key column), one a line as
+   * `col = ${n:col}` with its type, nullability and default as a comment.
+   */
+  private updateExpansion(): void {
+    const target = this.dmlTarget();
+    if (!target || this.ctx.prefix) return;
+    const { cols } = this.columnsOf(target);
+    // Catalog columns only (a CTE's or derived table's carry no type): the ones that can be set.
+    const settable = cols.filter((c): c is ColInfo & { col: SnapColumn } => !!c.col && !c.col.identity && !c.col.computed && !c.col.pk);
+    if (settable.length < 2) return;
+    const last = settable.length - 1;
+    const text = settable.map((c, i) => {
+      const name = escSnippet(this.colText(c));
+      return `${i ? "\t" : ""}${name} = \${${i + 1}:${escSnippet(c.name)}}${i < last ? "," : ""}\t${escSnippet(columnComment(c.col))}`;
+    }).join("\n") + "\n$0"; // the cursor ends below the comments: a WHERE typed there is code, never comment text
+    this.cands.push({
+      label: "(all columns) = …", kind: "snippet", detail: `${settable.length} columns, one a line, typed`, group: 2, isSnippet: true,
+      insertText: text, match: ["(all columns) = …", "all"],
+    });
+  }
+
+  /**
+   * Item 8: CASE and OVER (…) as snippets, offered while the prefix starts their word (like the statement templates:
+   * never ranked above a column the user is typing).
+   */
+  private expressionSnippets(clause: string): void {
+    const prefix = this.ctx.prefix.toUpperCase();
+    if (!prefix) return;
+    const add = (label: string, insertText: string, word: string, detail: string) => {
+      if (!word.startsWith(prefix)) return;
+      this.cands.push({ label, kind: "snippet", detail, insertText, isSnippet: true, filterText: word, group: 7, match: [word, label] });
+    };
+    add("CASE WHEN … THEN … ELSE … END", "CASE\n\tWHEN ${1:condition} THEN ${2:result}\n\tELSE ${3:other}\nEND$0", "CASE", "searched CASE");
+    add("CASE … WHEN … THEN … END", "CASE ${1:expression}\n\tWHEN ${2:value} THEN ${3:result}\n\tELSE ${4:other}\nEND$0", "CASE", "simple CASE");
+    if (clause === "select" || clause === "orderBy")
+      add("OVER (PARTITION BY … ORDER BY …)", "OVER (PARTITION BY ${1:column} ORDER BY ${2:column})$0", "OVER", "window");
   }
 
   /**
@@ -1205,6 +1412,7 @@ class Builder {
     }
     if (rest.length > 1) {
       this.cands.push({ label: "(all columns)", kind: "snippet", detail: `${rest.length} columns`, group: 2, insertText: rest.join(", "), filterText: rest[0], match: [rest[0], "(all columns)"] });
+      this.pickerCand();
     }
   }
 
@@ -1222,6 +1430,17 @@ class Builder {
           const cols = names.map((n) => escSnippet(this.q(n))).join(", ");
           this.cands.push({ label: "(columns) VALUES (…)", kind: "snippet", detail: `column list + values for ${obj.name}`, group: 0, order: 1, insertText: `(${cols}) VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES", "("] });
         }
+        // Item 8: one column a line, each with its type, nullability and default as a comment.
+        const byName = new Map((obj.columns ?? []).map((c) => [c.name.toLowerCase(), c]));
+        const note = (n: string) => { const c = byName.get(n.toLowerCase()); return c ? `\t${escSnippet(columnComment(c))}` : ""; };
+        const last = names.length - 1;
+        const valueLines = names.map((n, i) => `\t\${${i + 1}:${escSnippet(n)}}${i < last ? "," : ""}${note(n)}`).join("\n");
+        const columnLines = names.map((n, i) => `\t${escSnippet(this.q(n))}${i < last ? "," : ""}${note(n)}`).join("\n");
+        this.cands.push({
+          label: explicit ? "VALUES (…) with column types" : "(columns) VALUES (…) with column types", kind: "snippet",
+          detail: `one ${explicit ? "value" : "column"} a line, typed`, group: 0, order: 2, isSnippet: true, filterText: "VALUES", match: ["VALUES", "("],
+          insertText: explicit ? `VALUES (\n${valueLines}\n)` : `(\n${columnLines}\n) VALUES (\n${valueLines}\n)`,
+        });
       }
     }
     this.keywords(valuesKeywords(this.dialect), 8);
@@ -1263,11 +1482,20 @@ class Builder {
       }
     }
     if (!idx) return;
+    // Oracle `seq.|`: a sequence's NEXTVAL / CURRVAL (completion audit Phase 1 item 5).
+    if (this.dialect === "oracle" && !isTableCtx) {
+      const name = parts[parts.length - 1];
+      const sch = parts.length >= 2 ? parts[parts.length - 2] : undefined;
+      if (parts.length <= 2 && findObject(idx, name, sch, SEQUENCE_KINDS)) {
+        this.words(ORACLE_SEQUENCE_COLUMNS, 1);
+        return;
+      }
+    }
     // 3. schema / 4. database / database.schema
     let schema: string | undefined;
     if (parts.length === 1 && idx.schemas.some((s) => eq(s, parts[0]))) schema = idx.schemas.find((s) => eq(s, parts[0]));
     else if (parts.length === 2 && eq(parts[0], idx.database)) schema = parts[1] === "" ? idx.defaultSchema : parts[1];
-    else if (parts.length === 2 && parts[1] === "" && idx.databases.some((d) => eq(d, parts[0]))) return;
+    else if (parts.length === 2 && parts[1] === "" && idx.databases.some((d) => eq(d, parts[0])) && !this.otherDatabase) return;
     if (schema !== undefined) {
       if (isTableCtx) this.tableObjects(schema);
       else if (clause === "exec") this.procs(schema);
@@ -1289,6 +1517,8 @@ class Builder {
       if (this.dialect === "duckDb" && isTableCtx) this.tableObjects(idx.defaultSchema);
       return;
     }
+    // Another database on the server (item 4): its own snapshot, when the caller has it loaded.
+    if (this.crossDatabase(parts, isTableCtx)) return;
     if (parts.length === 1 && idx.databases.some((d) => eq(d, parts[0]))) return; // other database: not in this snapshot
     if (!isTableCtx && clause !== "exec") {
       // 5. a table referenced by name without being in scope (e.g. SELECT dbo.Orders.| before FROM)
@@ -1297,6 +1527,32 @@ class Builder {
       const o = findObject(idx, name, sch);
       if (o) this.columnCands({ name: o.name, schema: o.schema, isCte: false, isDerived: false }, 1);
     }
+  }
+
+  /**
+   * Item 4: `OtherDb.|` → its schemas, `OtherDb.schema.|` / `OtherDb..|` → its objects (T-SQL); MySQL / MariaDB
+   * `otherdb.|` → its tables (the database is the schema). True when the qualifier named another database, also while its
+   * snapshot is still loading (then nothing is listed: this database's objects would be wrong there).
+   */
+  private crossDatabase(parts: string[], isTableCtx: boolean): boolean {
+    const idx = this.idx;
+    if (!idx || !this.otherDatabase || (this.dialect !== "tsql" && this.dialect !== "mySql")) return false;
+    const db = idx.databases.find((d) => eq(d, parts[0]));
+    if (!db || eq(db, idx.database) || parts.length > (this.dialect === "tsql" ? 2 : 1)) return false;
+    const other = this.otherDatabase(db);
+    if (!other) return true;
+    const kinds = isTableCtx ? KIND_SETS.from : this.ctx.clause === "exec" ? KIND_SETS.procs : new Set<ObjectKind>([...KIND_SETS.from, "func"]);
+    const list = (schema: string) => {
+      for (const o of other.objects) {
+        if (!kinds.has(o.kind) || !eq(o.schema, schema)) continue;
+        const m = this.objectMatch(o, true);
+        if (m !== MATCH_NONE) this.cands.push(this.objectCand(o, true, 1, m));
+      }
+    };
+    if (this.dialect === "mySql") list(other.defaultSchema);
+    else if (parts.length === 1) for (const s of other.schemas) this.cands.push({ label: s, kind: "schema", detail: `schema · ${db}`, group: 1, insertText: this.q(s) });
+    else list(parts[1] === "" ? other.defaultSchema : parts[1]);
+    return true;
   }
 
   // ---- ranking ----
@@ -1367,8 +1623,9 @@ class Builder {
     if (c.detail !== undefined) item.detail = c.detail;
     if (c.insertText !== undefined) item.insertText = c.insertText;
     if (c.isSnippet) item.isSnippet = true;
+    if (c.action) item.action = c.action;
     if (c.aliasFor !== undefined && this.aliasTaken) {
-      const alias = suggestAlias(c.aliasFor, this.aliasTaken);
+      const alias = suggestAlias(c.aliasFor, this.aliasTaken, this.aliasMask);
       item.insertText = `${c.insertText ?? c.label} ${alias}`;
       item.alias = alias;
     } else if (c.alias !== undefined) item.alias = c.alias;

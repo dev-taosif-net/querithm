@@ -1,19 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { FakeEditor, FakeModel } from "./fakeMonaco";
+import { FakeEditor, FakeModel, FakeRange } from "./fakeMonaco";
 import { IDX, PG_IDX } from "../completion/__tests__/fixture";
 import { useTabs } from "../../store/tabs";
 
-const state = vi.hoisted(() => ({ editor: undefined as unknown, focused: undefined as unknown, model: undefined as unknown, ctx: null as unknown }));
+const state = vi.hoisted(() => ({ editor: undefined as unknown, focused: undefined as unknown, model: undefined as unknown, ctx: null as unknown, used: undefined as { database: string; schema: unknown } | undefined }));
 const toast = vi.hoisted(() => vi.fn());
+const ask = vi.hoisted(() => vi.fn());
 const openDefinition = vi.hoisted(() => vi.fn());
 const scriptObject = vi.hoisted(() => vi.fn());
 
 vi.mock("../editors", () => ({ editorForTab: () => state.editor, focusedEditor: () => state.focused, getModel: () => state.model }));
-vi.mock("../providers", () => ({ docContext: () => state.ctx }));
+vi.mock("../providers", () => ({
+  docContext: () => state.ctx,
+  useSchemaAt: () => state.used,
+  schemaAtOffset: (ctx: { schema: unknown }) => (state.used ? state.used.schema : ctx.schema),
+}));
 vi.mock("../../app/actions", () => ({ openDefinition, scriptObject }));
-vi.mock("../../store/ui", () => ({ toast }));
+vi.mock("../../store/ui", () => ({ toast, ask }));
 
-const { commentLines, duplicateLine, goToDefinition, insertPrintForVariable } = await import("../editorActions");
+const { commentLines, duplicateLine, goToDefinition, insertPrintForVariable, pickColumnsIn } = await import("../editorActions");
 
 function setup(text: string, cursor: number, lang: "tsql" | "pgsql", ctx: unknown) {
   const model = new FakeModel(text, lang, { toString: () => "u" });
@@ -25,7 +30,31 @@ function setup(text: string, cursor: number, lang: "tsql" | "pgsql", ctx: unknow
 
 beforeEach(() => {
   vi.clearAllMocks();
-  state.editor = state.focused = state.model = undefined; state.ctx = null;
+  state.editor = state.focused = state.model = undefined; state.ctx = null; state.used = undefined;
+});
+
+describe("after a USE above the cursor (review 2026-12-03 H5)", () => {
+  it("go to definition opens the object in the database the USE chose", async () => {
+    const text = "USE Archive;\nexec dbo.usp_GetOrderDetails 1";
+    setup(text, text.indexOf("usp_") + 2, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema: null });
+    state.used = { database: "Archive", schema: IDX };
+    await goToDefinition("t");
+    expect(openDefinition).toHaveBeenCalledWith("p1", "Archive", expect.objectContaining({ name: "usp_GetOrderDetails" }), false);
+  });
+
+  it("the column picker reads that database's tables, and replaces a selected *", async () => {
+    const text = "USE Archive;\nSELECT * FROM dbo.Orders";
+    const { model, ed } = setup(text, text.indexOf("*") + 1, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema: null });
+    state.used = { database: "Archive", schema: IDX };
+    Object.assign(model, { getWordUntilPosition: () => ({ word: "", startColumn: ed.position!.column, endColumn: ed.position!.column }) });
+    Object.assign(ed, { focus: () => {} });
+    ed.model = model;
+    ed.selection = new FakeRange(2, 8, 2, 9);
+    ask.mockResolvedValueOnce(["OrderId"]);
+    await pickColumnsIn(ed as never);
+    expect(ask).toHaveBeenCalled();
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 2, startColumn: 8, endLineNumber: 2, endColumn: 9 }, text: "OrderId" });
+  });
 });
 
 describe("goToDefinition", () => {

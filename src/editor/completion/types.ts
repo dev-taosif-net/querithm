@@ -1,5 +1,6 @@
 // Tier-1 completion contract (§9). Synchronous, in the webview, from the cached SchemaSnapshot. Never throws.
 import type { CompletionKind, Dialect, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
+import type { Special } from "./breadth";
 
 export type Clause =
   | "select" | "from" | "join" | "on" | "where" | "groupBy" | "having" | "orderBy" | "exec" | "execArgs"
@@ -83,6 +84,14 @@ export interface CursorContext {
   selectAliases?: { name: string; quoted: boolean }[];
   /** Non-aggregated columns extracted from SELECT projection for GROUP BY. */
   nonAggregatedColumns?: string[];
+  /**
+   * A slot of context breadth (breadth.ts; completion audit Phase 1 item 5): DDL / DCL / session statements, hints, date
+   * parts, collations, CONVERT styles, sequences. When set, it alone says what the list holds, and the sidecar's tier 2
+   * is not asked (it reads none of these slots).
+   */
+  special?: Special;
+  /** The special slot is inside a string literal or a comment (`nextval('|`, `SELECT /*+ |`). */
+  specialInText?: boolean;
 }
 
 /** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
@@ -101,8 +110,13 @@ export interface SchemaIndex {
   fks: SnapFk[];
   /** Other databases on the same server (for USE and db.schema.object qualifiers). */
   databases: string[];
-  /** 'dbo' for T-SQL, 'public' for pg. */
+  /** 'dbo' for T-SQL, 'public' for pg — or the login's own (SchemaSnapshot.searchPath, completion audit M6). */
   defaultSchema: string;
+  /**
+   * Schemas after `defaultSchema` that an unqualified name still reaches, in order (M6): the rest of a PostgreSQL search
+   * path, dbo after a SQL Server login's own default schema. Empty elsewhere.
+   */
+  searchPath?: string[];
 }
 
 export interface Tier1Item {
@@ -125,6 +139,8 @@ export interface Tier1Item {
   /** Text inserted; defaults to label. Snippet syntax when isSnippet. */
   insertText?: string;
   isSnippet?: boolean;
+  /** Completion audit Phase 1 item 8: an editor action run instead of inserting text ("Pick columns…"). */
+  action?: "pickColumns";
   /** Alias appended to insertText for a FROM/JOIN reference (auto-alias). */
   alias?: string;
   /** What accepting it counts as for usage ranking (lower case): a JOIN item counts for the table it joins. */
@@ -147,6 +163,13 @@ export interface CompletionRequest {
   usage?: Map<string, number>;
   /** Append a generated alias to tables accepted in FROM/JOIN (default true). */
   autoAlias?: boolean;
+  /** Completion audit Phase 1 item 8: the user's alias pattern (alias.ts fromMask); empty or absent: the automatic alias. */
+  aliasMask?: string;
+  /**
+   * Completion audit Phase 1 item 4: another database's index on the same server, for `OtherDb.dbo.|` (T-SQL) and
+   * `otherdb.|` (MySQL / MariaDB) — loaded on first use by the caller; null / undefined while it is not.
+   */
+  otherDatabase?: (database: string) => SchemaIndex | null | undefined;
   /** Row counts by object id, once loaded (table items show them; "rows n/a" where the engine has none). */
   rowCounts?: Map<number, RowInfo>;
 }

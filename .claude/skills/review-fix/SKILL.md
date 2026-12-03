@@ -35,3 +35,4 @@ Checklist:
 
 ## 5. Report
 In the final reply: rounds run, issues found and fixed (one line each), issues left open and why (pre-existing, out of scope, round cap), which test suites ran and their results, and anything not checked.
+Every issue left open and every check not run also gets an entry in `docs/OPEN-ITEMS.md` (CLAUDE.md §8) before you stop.

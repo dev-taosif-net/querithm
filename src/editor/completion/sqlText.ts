@@ -2,7 +2,7 @@
 // hover / go-to-definition). Built on the tier-1 tokenizer (§15 rule 6: never regex over raw query text).
 import type { Dialect, SnapObject } from "../../ipc/contract";
 import type { SchemaIndex } from "./types";
-import { getStream, type Token } from "./lexer";
+import { getStream, type Token, type TokenStream } from "./lexer";
 import { CONTINUATION_PREV, statementKeywords } from "./keywords";
 import {
   collectVariables, isNameTok, isOp, isPunct, lastStartingBefore, locateStatement, scan, W,
@@ -60,15 +60,85 @@ export function detectUse(text: string, dialect: Dialect): string | undefined {
       if (isPunct(t, "(")) depth++;
       else if (isPunct(t, ")")) depth = Math.max(0, depth - 1);
       else if (t.kind === "go" || isPunct(t, ";")) depth = 0;
-      else if (depth === 0 && W(t) === "USE") {
-        const n = T[i + 1];
-        if (n && (isNameTok(n) || n.kind === "keyword") && W(n) !== "PLAN" && W(n) !== "HINT") found = n.value;
-      }
+      else if (depth === 0 && isUseStatement(T, i)) found = T[i + 1].value;
     }
     return found;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Completion audit M6: the database the last `USE db` that ends before `offset` chose (T-SQL), or undefined. "Ends": the
+ * name is followed by something before the cursor, or by a line break — `USE Sal|` is still being typed, and its own
+ * slot lists the databases of the current one.
+ */
+export function useBefore(text: string, offset: number, dialect: Dialect): string | undefined {
+  const d = norm(dialect);
+  if (!DIALECTS[d].useStatement || typeof text !== "string") return undefined;
+  try {
+    const stream = getStream(text, d);
+    const T = stream.code;
+    let found: string | undefined;
+    for (const u of useStatements(stream)) {
+      const n = T[u + 1];
+      if (n.start >= offset) break;
+      if (n.end >= offset) continue;
+      const next = T[u + 2];
+      let ended = !!next && next.start < offset;
+      for (let p = n.end; !ended && p < offset; p++) ended = text.charCodeAt(p) === 10 || text.charCodeAt(p) === 13;
+      if (ended) found = n.value;
+    }
+    return found;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Each text version's `USE name` statements (the USE token's index), found once: completion asks on every keystroke.
+ * Keyed on the stream, never its `code` array: the next version of a long script splices that array in place
+ * (lexer.ts spliceShift), which would leave the cached indexes pointing at other tokens.
+ */
+const USE_CACHE = new WeakMap<TokenStream, number[]>();
+
+/**
+ * The USE tokens of `T` that start a `USE name` statement: at parenthesis depth 0, never a query hint (T-SQL `OPTION
+ * (USE PLAN …)` / `USE HINT`, MySQL `FROM t USE INDEX (…)` / `USE KEY`).
+ */
+function useStatements(stream: TokenStream): number[] {
+  const hit = USE_CACHE.get(stream);
+  if (hit) return hit;
+  const T = stream.code;
+  const out: number[] = [];
+  let depth = 0;
+  for (let i = 0; i < T.length; i++) {
+    const t = T[i];
+    if (isPunct(t, "(")) depth++;
+    else if (isPunct(t, ")")) depth = Math.max(0, depth - 1);
+    else if (t.kind === "go" || isPunct(t, ";")) depth = 0;
+    else if (depth === 0 && isUseStatement(T, i)) out.push(i);
+  }
+  USE_CACHE.set(stream, out);
+  return out;
+}
+
+/**
+ * Words after USE that never name a database: query hints (T-SQL `OPTION (USE PLAN …)` / `USE HINT`, MySQL `FROM t USE
+ * INDEX (…)` / `USE KEY`) and the clause words that follow a column or alias spelled `use` (`SELECT t.use FROM t`,
+ * half-typed `SELECT use AS u`).
+ */
+const NOT_A_DATABASE = new Set([
+  "PLAN", "HINT", "INDEX", "KEY", "FROM", "WHERE", "AS", "SET", "AND", "OR", "ON", "JOIN", "INTO", "VALUES", "GROUP",
+  "ORDER", "HAVING", "UNION", "EXCEPT", "INTERSECT", "LIMIT", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "IS",
+  "IN", "NOT", "LIKE", "BETWEEN", "ASC", "DESC", "SELECT", "FOR",
+]);
+
+/** `T[i]` is the USE of a `USE name` statement: not a qualified name's part (`t.use`), followed by a database name. */
+function isUseStatement(T: Token[], i: number): boolean {
+  if (W(T[i]) !== "USE" || (i > 0 && isPunct(T[i - 1], "."))) return false;
+  const n = T[i + 1];
+  return !!n && (isNameTok(n) || n.kind === "keyword") && !NOT_A_DATABASE.has(W(n));
 }
 
 /**

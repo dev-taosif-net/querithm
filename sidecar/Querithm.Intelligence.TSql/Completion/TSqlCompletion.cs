@@ -33,7 +33,8 @@ public static class TSqlCompletion
         var offset = Math.Clamp(p.Offset, 0, p.Text.Length);
         if (doc.InOpaque(offset)) return [];
         var cur = CursorInfo.Compute(doc, offset);
-        var scope = new SchemaScope(schemaSource, p.ProfileId, p.Database);
+        // M6: a USE above the cursor switches the database names resolve in (its snapshot, when one was read).
+        var scope = SchemaScope.For(schemaSource, p.ProfileId, doc.UseDatabaseAt(offset), p.Database);
         var env = Declarations.Build(doc, cur.Batch, cur.StmtStart, scope, ct);
         var resolver = new Resolver(env);
         var ast = StatementAnalysis.Parse(doc, cur, ct);
@@ -238,7 +239,8 @@ public static class TSqlCompletion
             {
                 var pname = x.Name.StartsWith('@') ? x.Name : "@" + x.Name;
                 var dp = docMod?.Params.FirstOrDefault(d => string.Equals(d.Name, pname, StringComparison.OrdinalIgnoreCase));
-                return new ModuleParam(pname, x.Type, x.Output, x.HasDefault || (dp?.HasDefault ?? false), dp?.Default);
+                // The script's own CREATE PROC first, then the default the refresh read from the module (review 2026-12-03).
+                return new ModuleParam(pname, x.Type, x.Output, x.HasDefault || (dp?.HasDefault ?? false), dp is { HasDefault: true } ? dp.Default : x.HasDefault ? x.Default : null);
             }).ToList();
             return ($"{obj.Schema}.{obj.Name}", ps);
         }
@@ -618,12 +620,19 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         if (cteList.Count == 0) foreach (var n in TokenCteNames()) Add(Quote(n), CompletionKind.Cte, "CTE", "0");
         foreach (var t in env.Tables.Values)
             Add(t.Name, CompletionKind.TempTable, (t.IsVariable ? "table variable (" : "temp table (") + Preview(t.Columns) + ")", "1");
+        // The tables the script created above the cursor (completion audit M6).
+        foreach (var (key, t) in env.ScriptTables)
+            if (t != null)
+                Add(Env.SchemaOfKey(key) is not { } ks || string.Equals(ks, env.DefaultSchema, StringComparison.OrdinalIgnoreCase) ? Quote(t.Name) : $"{Quote(ks)}.{Quote(t.Name)}",
+                    // No column preview: it would parse every CREATE TABLE of the script on each request (review 2026-12-02).
+                    CompletionKind.Table, "table created in the script", "1");
         if (Schema.Current is { } idx)
         {
             foreach (var o in idx.Snapshot.Objects)
             {
                 if (!SchemaIndex.IsRowset(o) || (dml && o.Kind == ObjectKind.Tvf)) continue;
-                var label = string.Equals(o.Schema, "dbo", StringComparison.OrdinalIgnoreCase) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
+                if (env.ScriptTables.TryGetValue(env.CreateKey(o.Schema, o.Name), out var dropped) && dropped == null) continue; // dropped by the script
+                var label = idx.ReachedUnqualified(o) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
                 AddObject(o, label);
             }
             foreach (var s in idx.Schemas) Add(Quote(s), CompletionKind.Schema, "schema", "5");
@@ -653,19 +662,32 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         var dml = DmlTarget();
         if (q.Count == 1)
         {
+            // The script's own tables in that schema (CREATE TABLE sales.AuditLog …; FROM sales.|), even in a schema the
+            // snapshot does not know yet (review 2026-12-03).
+            var scripted = false;
+            foreach (var (key, t) in env.ScriptTables)
+                if (t != null && string.Equals(Env.SchemaOfKey(key), q[0], StringComparison.OrdinalIgnoreCase)) { Add(Quote(t.Name), CompletionKind.Table, "table created in the script", "1"); scripted = true; }
             if (Schema.Current is { } idx && idx.HasSchema(q[0]))
             {
                 foreach (var o in idx.Snapshot.Objects)
-                    if (SchemaIndex.IsRowset(o) && !(dml && o.Kind == ObjectKind.Tvf) && string.Equals(o.Schema, q[0], StringComparison.OrdinalIgnoreCase)) AddObject(o, Quote(o.Name));
+                    if (SchemaIndex.IsRowset(o) && !(dml && o.Kind == ObjectKind.Tvf) && string.Equals(o.Schema, q[0], StringComparison.OrdinalIgnoreCase)
+                        && !(env.ScriptTables.TryGetValue(env.CreateKey(o.Schema, o.Name), out var dropped) && dropped == null)) AddObject(o, Quote(o.Name));
+                // Item 6: sys.* / INFORMATION_SCHEMA.* views and table functions, read-only (never a DML target).
+                if (!dml)
+                    foreach (var o in SchemaIndex.SystemObjects)
+                        if (string.Equals(o.Schema, q[0], StringComparison.OrdinalIgnoreCase)) AddObject(o, Quote(o.Name));
                 return;
             }
+            if (scripted) return;
             if (Schema.IsDatabase(q[0]) && Schema.ForDatabase(q[0]) is { } other)
                 foreach (var s in other.Schemas) Add(Quote(s), CompletionKind.Schema, "schema in " + q[0], "1");
             return;
         }
+        // Srv.Db.schema.| names a linked server's object: never this server's catalog (completion audit, T-SQL low item).
+        if (q.Count >= 3) return;
         var dbIdx = Schema.ForDatabase(q[^2]);
         if (dbIdx == null) return;
-        var schema = q[^1].Length == 0 ? "dbo" : q[^1];
+        var schema = q[^1].Length == 0 ? dbIdx.DefaultSchema : q[^1]; // Db..t: the login's default schema there
         foreach (var o in dbIdx.Snapshot.Objects)
             if (SchemaIndex.IsRowset(o) && string.Equals(o.Schema, schema, StringComparison.OrdinalIgnoreCase)) AddObject(o, Quote(o.Name));
     }
@@ -704,7 +726,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         {
             if (o.Kind != ObjectKind.Proc) continue;
             if (q.Count > 0 && !string.Equals(o.Schema, q[^1], StringComparison.OrdinalIgnoreCase)) continue;
-            var label = q.Count > 0 || string.Equals(o.Schema, "dbo", StringComparison.OrdinalIgnoreCase) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
+            var label = q.Count > 0 || idx.ReachedUnqualified(o) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
             var ps = (o.Params ?? []).Where(x => x.Ordinal > 0).OrderBy(x => x.Ordinal).Select(x => $"{x.Name} {x.Type}" + (x.Output ? " OUTPUT" : ""));
             Add(label, CompletionKind.Proc, $"{o.Schema} · procedure", "1", doc: "(" + string.Join(", ", ps) + ")");
         }
@@ -763,7 +785,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         if (Schema.Current is { } idx)
             foreach (var o in idx.Snapshot.Objects)
                 if (o.Kind == ObjectKind.Type)
-                    Add(string.Equals(o.Schema, "dbo", StringComparison.OrdinalIgnoreCase) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}", CompletionKind.Type, o.Schema + " · user type", "3");
+                    Add(idx.ReachedUnqualified(o) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}", CompletionKind.Type, o.Schema + " · user type", "3");
     }
 
     void Cursors()

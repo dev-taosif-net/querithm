@@ -336,6 +336,22 @@ describe("Settings: search", () => {
     await user.keyboard("{Escape}");
     expect(close).toHaveBeenCalledTimes(1);
   });
+
+  it("Escape in a text field with an unsaved edit puts the saved value back and never saves it; the next Escape closes (review 2026-12-03)", async () => {
+    open({ page: "editor" });
+    await raf();
+    const user = userEvent.setup();
+    const box = screen.getByRole("textbox", { name: /Alias pattern/ });
+    await user.click(box);
+    await user.type(box, "t_{{initials}");
+    await user.keyboard("{Escape}");
+    expect(box).toHaveValue("");
+    expect(close).not.toHaveBeenCalled();
+    expect(useSettings.getState().aliasMask).toBe("");
+    await user.keyboard("{Escape}");
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(useSettings.getState().aliasMask).toBe("");
+  });
 });
 
 describe("Settings: keyboard shortcuts", () => {

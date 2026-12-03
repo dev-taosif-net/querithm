@@ -39,6 +39,12 @@ public class Tier2CorpusTests
             T(4, main, "products", "product_id", "title", "price"),
         };
         if (engine != "sqlite") objects.Add(T(5, sales, "regions", "region_id", "region_name"));
+        if (engine == "tsql")
+        {
+            // M5: a synonym of orders, and a user table type (its columns are the type's).
+            objects.Add(new SnapObject { Id = 6, Schema = main, Name = "syn_orders", Kind = ObjectKind.Synonym, TargetObjectId = 1 });
+            objects.Add(new SnapObject { Id = 7, Schema = main, Name = "order_list", Kind = ObjectKind.Type, Columns = [C("line_id"), C("amount", "money")] });
+        }
         return new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Objects = [.. objects],
@@ -195,10 +201,160 @@ public class Tier2CorpusTests
         }
     }
 
+    /// <summary>
+    /// Phase 1 of the completion audit (items 1–4): dialect grammar (M14), DML slots (M10, M11, JOIN USING), routine
+    /// bodies (M12, M5) and objects the script itself creates or alters (M6). Labels are written as PostgreSQL spells them
+    /// and upper-cased for Oracle.
+    /// </summary>
+    static IEnumerable<Case> Phase1(string engine)
+    {
+        var pgFamily = engine != "tsql";
+        // Script awareness (M6): a table the script created, or a column it added, before the cursor.
+        yield return new("table created earlier in the script", "CREATE TABLE audit_log (log_id int, message varchar(100));\nSELECT a.| FROM audit_log a", ["log_id", "message"], ["status"]);
+        yield return new("table created earlier is a source", "CREATE TABLE audit_log (log_id int);\nSELECT * FROM |", ["audit_log", "orders"], []);
+        yield return new("table created later is not offered", "SELECT a.| FROM audit_log a;\nCREATE TABLE audit_log (log_id int);", [], ["log_id"]);
+        yield return engine switch
+        {
+            "oracle" => new("column added earlier in the script", "ALTER TABLE orders ADD (note VARCHAR2(10));\nSELECT o.| FROM orders o", ["note", "status"], []),
+            "tsql" => new("column added earlier in the script", "ALTER TABLE orders ADD note varchar(10);\nSELECT o.| FROM orders o", ["note", "status"], []),
+            _ => new("column added earlier in the script", "ALTER TABLE orders ADD COLUMN note varchar(10);\nSELECT o.| FROM orders o", ["note", "status"], []),
+        };
+        yield return engine == "tsql"
+            ? new("table made by select into", "SELECT id, status INTO recent FROM orders;\nSELECT r.| FROM recent r", ["id", "status"], ["total"])
+            : new("table made by create table as", "CREATE TABLE recent AS SELECT id, status FROM orders;\nSELECT r.| FROM recent r", ["id", "status"], ["total"]);
+        yield return new("columns of a dropped and recreated table", "CREATE TABLE audit_log (old_col int);\nDROP TABLE audit_log;\nCREATE TABLE audit_log (new_col int);\nSELECT a.| FROM audit_log a", ["new_col"], ["old_col"]);
+
+        // DML slots (M10, M11, JOIN USING).
+        if (pgFamily)
+            yield return new("join using offers the shared columns", "SELECT * FROM orders o JOIN customers c USING (|", ["customer_id"], ["o.customer_id", "status", "full_name"]);
+        if (engine is "pg" or "oracle" or "duckdb" or "tsql")
+        {
+            var on = engine == "oracle" ? "ON (s.cid = o.customer_id)" : "ON s.cid = o.customer_id";
+            yield return new("merge using a subquery source (M10)", $"MERGE INTO orders o USING (SELECT customer_id AS cid, full_name FROM customers) s {on} WHEN MATCHED THEN UPDATE SET status = s.|", ["cid", "full_name"], ["email"]);
+            var on2 = engine == "oracle" ? "ON (c.customer_id = o.customer_id)" : "ON c.customer_id = o.customer_id";
+            yield return new("merge insert column list", $"MERGE INTO orders o USING customers c {on2} WHEN NOT MATCHED THEN INSERT (|", ["id", "status"], ["full_name"]);
+            yield return new("merge insert values see the source", $"MERGE INTO orders o USING customers c {on2} WHEN NOT MATCHED THEN INSERT (id, status) VALUES (c.|", ["customer_id", "full_name"], ["status"]);
+        }
+        if (engine is "pg" or "sqlite" or "duckdb")
+        {
+            yield return new("excluded row (M11)", "INSERT INTO orders (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET status = excluded.|", ["status", "total"], ["full_name"]);
+            yield return new("on conflict target columns", "INSERT INTO orders (id) VALUES (1) ON CONFLICT (|", ["id", "status"], ["full_name"]);
+        }
+        if (engine is "sqlite" or "duckdb")
+        {
+            yield return new("insert or ignore column list (M14)", "INSERT OR IGNORE INTO orders (|", ["id", "status"], ["full_name"]);
+            yield return new("insert or replace column list (M14)", "INSERT OR REPLACE INTO orders (|", ["id", "status"], ["full_name"]);
+        }
+        if (engine == "mysql")
+        {
+            yield return new("insert ignore column list (M14)", "INSERT IGNORE INTO orders (|", ["id", "status"], ["full_name"]);
+            yield return new("insert low priority column list (M14)", "INSERT LOW_PRIORITY INTO orders (|", ["id", "status"], ["full_name"]);
+            yield return new("replace column list", "REPLACE INTO orders (|", ["id", "status"], ["full_name"]);
+            yield return new("values() in on duplicate key (M11)", "INSERT INTO orders (id) VALUES (1) ON DUPLICATE KEY UPDATE total = VALUES(|", ["total", "status"], ["full_name"]);
+            yield return new("row alias in on duplicate key (M11)", "INSERT INTO orders (id, total) VALUES (1, 2) AS new ON DUPLICATE KEY UPDATE total = new.|", ["total", "id"], ["full_name"]);
+            yield return new("straight join keeps both sources", "SELECT | FROM orders o STRAIGHT_JOIN customers c ON c.customer_id = o.customer_id", ["o.status", "c.full_name"], ["STRAIGHT_JOIN.status"]);
+        }
+
+        // Routine bodies (M12, M5).
+        switch (engine)
+        {
+            case "sqlite":
+                yield return new("trigger new row (M12)", "CREATE TRIGGER tr AFTER UPDATE ON orders BEGIN UPDATE customers SET email = NEW.| WHERE customer_id = NEW.customer_id; END;", ["status", "total"], ["full_name"]);
+                yield return new("trigger old row (M12)", "CREATE TRIGGER tr AFTER DELETE ON orders BEGIN INSERT INTO order_lines (order_id) VALUES (OLD.|); END;", ["id", "status"], ["full_name"]);
+                break;
+            case "mysql":
+                yield return new("trigger new row (M12)", "CREATE TRIGGER tr BEFORE INSERT ON orders FOR EACH ROW SET NEW.| = 0", ["status", "total"], ["full_name"]);
+                yield return new("procedure parameters and variables (M12)", "DELIMITER $$\nCREATE PROCEDURE p(IN p_id INT)\nBEGIN\n  DECLARE v_total INT;\n  SELECT * FROM orders WHERE id = |;\nEND$$\nDELIMITER ;", ["p_id", "v_total"], []);
+                break;
+            case "oracle":
+                yield return new("trigger new row (M12)", "CREATE OR REPLACE TRIGGER tr BEFORE UPDATE ON orders FOR EACH ROW\nBEGIN\n  :NEW.| := 0;\nEND;", ["STATUS", "TOTAL"], ["FULL_NAME"]);
+                yield return new("procedure parameters and variables (M12)", "CREATE OR REPLACE PROCEDURE p(p_id NUMBER) IS\n  v_total NUMBER;\nBEGIN\n  SELECT total INTO v_total FROM orders WHERE id = |;\nEND;", ["P_ID", "V_TOTAL"], []);
+                yield return new("block variables (M12)", "DECLARE\n  v_count NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO v_count FROM orders WHERE total > |;\nEND;", ["V_COUNT"], []);
+                break;
+            case "pg":
+                yield return new("trigger function new row (M12)", "CREATE FUNCTION trg() RETURNS trigger AS $$ BEGIN NEW.| := 0; RETURN NEW; END $$ LANGUAGE plpgsql;\nCREATE TRIGGER t BEFORE INSERT ON orders FOR EACH ROW EXECUTE FUNCTION trg();", ["status", "total"], ["full_name"]);
+                yield return new("search_path switches the default schema", "SET search_path = sales;\nSELECT * FROM |", ["regions"], []);
+                break;
+            case "tsql":
+                yield return new("trigger inserted rows (M12)", "CREATE TRIGGER tr ON orders AFTER INSERT AS SELECT i.| FROM inserted i", ["status", "total"], ["full_name"]);
+                yield return new("synonym columns (M5)", "SELECT s.| FROM syn_orders s", ["status", "total"], ["full_name"]);
+                yield return new("table type variable columns (M5)", "DECLARE @t order_list;\nSELECT t.| FROM @t t", ["line_id", "amount"], ["status"]);
+                yield return new("table-valued parameter columns (M5)", "CREATE PROCEDURE p @rows order_list READONLY AS SELECT r.| FROM @rows r", ["line_id", "amount"], ["status"]);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Phase 1 exit: the corpus grown to at least 100 cases per engine — subqueries, CTEs, derived tables, set operations,
+    /// DML, window clauses, statement boundaries and (item 6) each engine's system relations.
+    /// </summary>
+    static IEnumerable<Case> Breadth(string engine)
+    {
+        var withSchemas = engine != "sqlite";
+        yield return new("b: in-subquery inner alias", "SELECT * FROM orders o WHERE o.customer_id IN (SELECT c.| FROM customers c)", ["customer_id", "full_name"], ["status"]);
+        yield return new("b: exists outer alias", "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM order_lines l WHERE l.order_id = o.|)", ["id", "status"], ["qty"]);
+        yield return new("b: exists inner alias", "SELECT * FROM orders o WHERE EXISTS (SELECT 1 FROM order_lines l WHERE l.|)", ["qty", "order_id"], ["full_name"]);
+        yield return new("b: derived table alias", "SELECT d.| FROM (SELECT id, total FROM orders) d", ["id", "total"], ["status"]);
+        yield return new("b: derived table in join", "SELECT d.| FROM customers c JOIN (SELECT customer_id, total FROM orders) d ON d.customer_id = c.customer_id", ["total"], ["full_name"]);
+        yield return new("b: derived table inner query", "SELECT * FROM (SELECT c.| FROM customers c) d", ["full_name"], ["status"]);
+        yield return new("b: cte columns", "WITH big AS (SELECT id, total FROM orders WHERE total > 10) SELECT b.| FROM big b", ["id", "total"], ["status"]);
+        yield return new("b: second of two ctes", "WITH a AS (SELECT customer_id FROM customers), b AS (SELECT id FROM orders) SELECT b.| FROM a, b", ["id"], ["customer_id"]);
+        yield return new("b: cte listed in from", "WITH big AS (SELECT id FROM orders) SELECT * FROM |", ["big", "orders"], ["status"]);
+        yield return new("b: inside a cte body", "WITH x AS (SELECT o.| FROM orders o) SELECT * FROM x", ["status", "total"], ["full_name"]);
+        yield return new("b: union second branch", "SELECT status FROM orders UNION ALL SELECT c.| FROM customers c", ["full_name"], ["status"]);
+        yield return new("b: having aggregate argument", "SELECT o.status FROM orders o GROUP BY o.status HAVING max(o.|) > 1", ["total"], ["full_name"]);
+        yield return new("b: case when condition", "SELECT CASE WHEN o.| > 10 THEN 1 END FROM orders o", ["total"], ["full_name"]);
+        yield return new("b: case in where", "SELECT * FROM orders o WHERE CASE WHEN o.| = 'x' THEN 1 ELSE 0 END = 1", ["status"], ["full_name"]);
+        yield return new("b: function argument", "SELECT upper(c.|) FROM customers c", ["full_name", "email"], ["status"]);
+        yield return new("b: nested function argument", "SELECT coalesce(upper(c.|), 'x') FROM customers c", ["email"], ["status"]);
+        yield return new("b: count distinct argument", "SELECT count(DISTINCT o.|) FROM orders o", ["customer_id"], ["full_name"]);
+        yield return new("b: order by after group by", "SELECT o.status FROM orders o GROUP BY o.status ORDER BY o.|", ["status"], ["full_name"]);
+        yield return new("b: group by across a join", "SELECT c.full_name, count(*) FROM orders o JOIN customers c ON c.customer_id = o.customer_id GROUP BY c.|", ["full_name"], ["status"]);
+        yield return new("b: update where", "UPDATE orders SET status = 'x' WHERE |", ["status", "total"], ["full_name"]);
+        yield return new("b: update set", "UPDATE orders SET |", ["status", "total"], ["full_name"]);
+        yield return new("b: delete where", "DELETE FROM orders WHERE |", ["status", "total"], ["full_name"]);
+        yield return new("b: delete where table qualifier", "DELETE FROM orders WHERE orders.|", ["status"], ["full_name"]);
+        yield return new("b: insert select source", "INSERT INTO order_lines (order_id) SELECT o.| FROM orders o", ["id", "status"], ["qty"]);
+        yield return new("b: insert column list", "INSERT INTO customers (|", ["full_name", "email"], ["status"]);
+        yield return new("b: table name as qualifier", "SELECT orders.| FROM orders", ["status", "total"], ["full_name"]);
+        if (withSchemas)
+        {
+            yield return new("b: schema-qualified table alias", "SELECT r.| FROM sales.regions r", ["region_name"], ["status"]);
+            yield return new("b: schema qualifier lists its tables", "SELECT * FROM sales.|", ["regions"], ["orders"]);
+        }
+        yield return new("b: join condition left side", "SELECT * FROM orders o JOIN customers c ON o.| = c.customer_id", ["customer_id"], ["full_name"]);
+        yield return new("b: right join", "SELECT c.| FROM orders o RIGHT JOIN customers c ON c.customer_id = o.customer_id", ["full_name"], ["status"]);
+        yield return new("b: cross join", "SELECT p.| FROM orders o CROSS JOIN products p", ["title", "price"], ["status"]);
+        yield return new("b: correlated subquery in select list", "SELECT (SELECT max(l.qty) FROM order_lines l WHERE l.order_id = o.|) FROM orders o", ["id"], ["qty"]);
+        yield return new("b: after IN list", "SELECT * FROM orders o WHERE o.status IN ('a', 'b') AND o.|", ["total"], ["full_name"]);
+        yield return new("b: after BETWEEN", "SELECT * FROM orders o WHERE o.total BETWEEN 1 AND 10 AND o.|", ["order_date"], ["full_name"]);
+        yield return new("b: after IS NULL", "SELECT * FROM customers c WHERE c.email IS NULL OR c.|", ["full_name"], ["status"]);
+        yield return new("b: after LIKE", "SELECT * FROM customers c WHERE c.full_name LIKE 'a%' AND c.|", ["email"], ["status"]);
+        yield return new("b: window partition", "SELECT row_number() OVER (PARTITION BY o.| ORDER BY o.total) FROM orders o", ["status"], ["full_name"]);
+        yield return new("b: window order", "SELECT rank() OVER (ORDER BY o.|) FROM orders o", ["total"], ["full_name"]);
+        yield return new("b: inside parentheses after OR", "SELECT * FROM orders o WHERE (o.status = 'a' OR o.|)", ["total"], ["full_name"]);
+        yield return new("b: third table to join", "SELECT * FROM orders o JOIN customers c ON c.customer_id = o.customer_id JOIN |", ["products", "order_lines"], ["status"]);
+        yield return new("b: comma join where second alias", "SELECT * FROM orders o, order_lines l WHERE l.order_id = o.id AND l.|", ["qty"], ["full_name"]);
+        yield return new("b: second statement sees its own tables", "SELECT * FROM customers;\nSELECT o.| FROM orders o", ["status"], ["full_name"]);
+        yield return new("b: an earlier statement's alias does not leak", "SELECT c.full_name FROM customers c;\nSELECT c.| FROM orders o", [], ["full_name", "status"]);
+        // Item 6: each engine's system relations, with their columns.
+        var (sql, column) = engine switch
+        {
+            "tsql" => ("SELECT o.| FROM sys.objects o", "object_id"),
+            "pg" => ("SELECT t.| FROM information_schema.tables t", "table_name"),
+            "mysql" => ("SELECT t.| FROM information_schema.TABLES t", "TABLE_NAME"),
+            "oracle" => ("SELECT s.| FROM v$session s", "SID"),
+            "sqlite" => ("SELECT p.| FROM pragma_table_info('orders') p", "cid"),
+            _ => ("SELECT t.| FROM duckdb_tables() t", "table_name"),
+        };
+        yield return new("b: system relation columns (item 6)", sql, [column], ["full_name"]);
+    }
+
     static string Up(string engine, string label) => engine == "oracle" ? label.ToUpperInvariant() : label;
 
     static IEnumerable<Case> CasesOf(string engine) =>
-        Common(engine).Select(c => c with { Must = [.. c.Must.Select(m => Up(engine, m))], MustNot = [.. c.MustNot.Select(m => Up(engine, m))] }).Concat(Own(engine));
+        Common(engine).Concat(Phase1(engine)).Concat(Breadth(engine)).Select(c => c with { Must = [.. c.Must.Select(m => Up(engine, m))], MustNot = [.. c.MustNot.Select(m => Up(engine, m))] }).Concat(Own(engine));
+
 
     public static TheoryData<string, string> Cases()
     {
@@ -239,9 +395,10 @@ public class Tier2CorpusTests
     }
 
     [Fact]
-    public void Every_engine_has_at_least_40_cases()
+    public void Every_engine_has_at_least_100_cases()
     {
-        foreach (var e in AllEngines) Assert.True(CasesOf(e).Count() >= 40, $"{e}: {CasesOf(e).Count()} cases");
+        // Phase 1 exit (completion audit §3): at least 100 cases per engine.
+        foreach (var e in AllEngines) Assert.True(CasesOf(e).Count() >= 100, $"{e}: {CasesOf(e).Count()} cases");
         Assert.All(AllEngines, e => Assert.Equal(CasesOf(e).Count(), CasesOf(e).Select(c => c.Id).Distinct().Count()));
         _ = PgFamily;
     }

@@ -94,8 +94,9 @@ export function Modal({
       if (!isTopModal(token)) return;
       const { onClose, onEnter, onEscape, alert } = handlers.current;
       const target = e.target as HTMLElement;
-      // An open popup inside the dialog (aria-expanded) closes itself first.
-      if (e.key === "Escape" && !target.closest?.('[aria-expanded="true"]')) {
+      // An open popup inside the dialog (aria-expanded) closes itself first, and a control that owns Escape now
+      // (data-own-escape: a text field with an unsaved edit puts its saved value back) handles it in its own listener.
+      if (e.key === "Escape" && !target.closest?.('[aria-expanded="true"], [data-own-escape]')) {
         e.preventDefault();
         e.stopPropagation();
         if (!onEscape?.()) onClose();

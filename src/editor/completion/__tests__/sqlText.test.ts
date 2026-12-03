@@ -9,6 +9,22 @@ const bounds = (sql: string, dialect: "tsql" | "pg" = "tsql") => {
 };
 
 describe("statementBoundsAt", () => {
+  it("T-SQL: a DROP INDEX on the line after an ALTER without ';' is a statement of its own (review 2026-12-02)", () => {
+    expect(bounds("ALTER TABLE t ADD c int\nDROP INDEX ix ON t|")).toBe("DROP INDEX ix ON t");
+    expect(bounds("ALTER INDEX ix ON t REBUILD\nDROP INDEX ix2 ON t|")).toBe("DROP INDEX ix2 ON t");
+  });
+
+  it("MySQL / SQLite / DuckDB: ALTER TABLE t DROP INDEX is an action only right after the table (review 2026-12-02)", () => {
+    for (const d of ["mySql", "sqlite", "duckDb"] as const) {
+      const b = (sql: string) => { const { text, offset } = at(sql); const r = statementBoundsAt(text, offset, d); return text.slice(r.start, r.end); };
+      expect(b("ALTER TABLE t ADD c int\nDROP INDEX ix|"), d).toBe("DROP INDEX ix");
+      // RENAME starts a statement in MySQL only (SQLite / DuckDB have no RENAME statement).
+      if (d === "mySql") expect(b("ALTER TABLE t ADD c int\nRENAME TO x|"), d).toBe("RENAME TO x");
+      expect(b("ALTER TABLE t\nDROP INDEX ix|"), d).toBe("ALTER TABLE t\nDROP INDEX ix");
+      expect(b("ALTER TABLE t ADD c int, DROP INDEX ix|"), d).toBe("ALTER TABLE t ADD c int, DROP INDEX ix");
+    }
+  });
+
   it("semicolon-separated", () => {
     expect(bounds("SELECT 1; SELECT * FROM dbo.Or|ders; SELECT 3;")).toBe("SELECT * FROM dbo.Orders");
   });

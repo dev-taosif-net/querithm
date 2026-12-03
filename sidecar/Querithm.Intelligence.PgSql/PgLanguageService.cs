@@ -536,7 +536,125 @@ public sealed class PgLanguageService : IDialectService
     }
 
     /// <summary>Tier 2; an empty answer leaves the webview's tier 1 as the fallback (§9).</summary>
-    public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) => PgTier2Completion.Complete(p, schema, ct);
+    public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var cancel = Tier2Cancellation.Use(ct);
+        using var _ = PgCompletionRules.Use(RulesAt(p.DocId, p.Text, p.Offset, ServerPath(schema, p.ProfileId, p.Database)));
+        return PgTier2Completion.Complete(p, schema, ct);
+    }
 
-    public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => PgTier2Completion.Signature(p, schema, ct);
+    /// <summary>The login's search path the last refresh read (<see cref="SchemaSnapshot.SearchPath"/>, M6), or null.</summary>
+    static IReadOnlyList<string>? ServerPath(ISchemaSource schema, string? profileId, string? database)
+    {
+        try { return schema.Get(profileId, database)?.SearchPath; }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+    }
+
+    /// <summary>
+    /// The rules for the search path the last <c>SET [SESSION | LOCAL] search_path {= | TO} a [, b …]</c> (or <c>SET SCHEMA
+    /// 'a'</c>) before the cursor sets: its first schema is where unqualified names resolve and are written without a
+    /// qualifier (completion audit M6). Found once per text on the document completion reads next. Without one, the
+    /// login's own search path (<paramref name="serverPath"/>: a role's <c>ALTER ROLE … SET search_path</c>), else public.
+    /// </summary>
+    static PgCompletionRules RulesAt(string? docId, string? text, int offset, IReadOnlyList<string>? serverPath = null)
+    {
+        var fallback = serverPath is [{ Length: > 0 } first, ..] ? PgCompletionRules.PostgresFor(first, serverPath.Skip(1).Where(s => s.Length > 0).ToList()) : PgCompletionRules.Postgres;
+        if (string.IsNullOrEmpty(text)) return fallback;
+        offset = Math.Clamp(offset, 0, text.Length);
+        List<string>? path = null;
+        foreach (var (end, schemas) in DocumentStatements.Scan(PgCompletionRules.Postgres, text, docId, "pg-search-path", (sts, _) => SearchPaths(sts)))
+        {
+            if (end > offset) break;
+            path = schemas;
+        }
+        return path is { Count: > 0 } ? PgCompletionRules.PostgresFor(path[0], path.Skip(1).ToList()) : fallback;
+    }
+
+    /// <summary>Each SET search_path / SET SCHEMA of the document: where it ends and its schemas, "$user" left out.</summary>
+    static List<(int End, List<string> Schemas)> SearchPaths(IReadOnlyList<List<PgToken>> statements)
+    {
+        var list = new List<(int, List<string>)>();
+        for (var k = 0; k < statements.Count; k++)
+        {
+            Tier2Cancellation.Check(k);
+            var lead = statements[k].FirstOrDefault(t => !t.IsTrivia);
+            if (!lead.Is("SET") && !lead.Is("RESET")) continue;
+            var code = statements[k].Where(t => !t.IsTrivia && t.Text != ";").ToList();
+            // RESET search_path / RESET ALL: back to the default path (an empty entry).
+            if (lead.Is("RESET"))
+            {
+                if (code.Count >= 2 && (code[1].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase) || code[1].Is("ALL")))
+                    list.Add((code[^1].Offset + code[^1].Length, []));
+                continue;
+            }
+            var i = 1;
+            if (i < code.Count && (code[i].Is("SESSION") || code[i].Is("LOCAL"))) i++;
+            if (i >= code.Count) continue;
+            var schemaOnly = code[i].Is("SCHEMA");
+            if (!schemaOnly && !code[i].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase)) continue;
+            i++;
+            if (!schemaOnly && i < code.Count && (code[i].Is("TO") || code[i].Text == "=")) i++;
+            var schemas = new List<string>();
+            for (; i < code.Count; i++)
+            {
+                var t = code[i];
+                if (t.Text == ",") continue;
+                // SET search_path TO DEFAULT: back to the default path (the empty entry added below).
+                if (t.Is("DEFAULT")) { schemas.Clear(); break; }
+                // Each entry as the server reads it (review 2026-12-03): a word folds to lower case, a quoted name keeps its
+                // case and its commas (an unclosed one too), and a string ('Sales, "Hr"') holds entries of either kind.
+                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, t.Text.ToLowerInvariant());
+                else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, PgIdent.UnquoteDoubleQuoted(t.Text));
+                else if (t.Kind == PgTokenKind.String && t.Text.Length >= 2 && t.Text[0] == '\'' && t.Text[^1] == '\'')
+                    foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"))) AddSchema(schemas, part);
+                else break;
+            }
+            // Only "$user" (or nothing yet): the default path again, not the one an earlier SET chose.
+            list.Add((code[^1].Offset + code[^1].Length, schemas));
+        }
+        return list;
+    }
+
+    static void AddSchema(List<string> schemas, string name)
+    {
+        if (name.Length > 0 && name != "$user") schemas.Add(name);
+    }
+
+    /// <summary>The entries of a search path written as one string: comma separated, "quoted" ones as written, the rest lower case.</summary>
+    static IEnumerable<string> PathEntries(string s)
+    {
+        var i = 0;
+        while (i < s.Length)
+        {
+            while (i < s.Length && (char.IsWhiteSpace(s[i]) || s[i] == ',')) i++;
+            if (i >= s.Length) yield break;
+            var sb = new System.Text.StringBuilder();
+            if (s[i] == '"')
+            {
+                for (i++; i < s.Length; i++)
+                {
+                    if (s[i] != '"') { sb.Append(s[i]); continue; }
+                    if (i + 1 < s.Length && s[i + 1] == '"') { sb.Append('"'); i++; continue; }
+                    i++;
+                    break;
+                }
+                while (i < s.Length && s[i] != ',') i++;
+                yield return sb.ToString();
+            }
+            else
+            {
+                while (i < s.Length && s[i] != ',') sb.Append(s[i++]);
+                yield return sb.ToString().Trim().ToLowerInvariant();
+            }
+        }
+    }
+
+    public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var cancel = Tier2Cancellation.Use(ct);
+        using var _ = PgCompletionRules.Use(RulesAt(p.DocId, p.Text, p.Offset, ServerPath(schema, p.ProfileId, p.Database)));
+        return PgTier2Completion.Signature(p, schema, ct);
+    }
 }

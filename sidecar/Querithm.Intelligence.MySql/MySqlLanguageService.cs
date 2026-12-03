@@ -872,7 +872,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // A request already superseded does no work; the USE scan below stops on the token too.
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode) ?? p.Database;
+        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode, p.Database) ?? p.Database;
         using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(_mode, database ?? ""));
         return PgTier2Completion.Complete(p with { Database = database }, schema, ct);
     }
@@ -881,7 +881,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     {
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode) ?? p.Database;
+        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode, p.Database) ?? p.Database;
         using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(_mode, database ?? ""));
         return PgTier2Completion.Signature(p with { Database = database }, schema, ct);
     }

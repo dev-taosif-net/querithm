@@ -7,8 +7,10 @@ namespace Querithm.Intelligence.PgSql.Completion;
 sealed class PgCompletionContext
 {
     public required PgDocument Doc { get; init; }
-    /// <summary>The code tokens of the region the cursor is in.</summary>
-    public required List<Tok> Code { get; init; }
+    /// <summary>The code tokens of the region the cursor is in (only a body's are read: the whole script's are never needed).</summary>
+    public List<Tok> Code => _code ??= Doc.CodeOf(_region);
+    List<Tok>? _code;
+    List<PgToken> _region = [];
     public bool InBody { get; init; }
     /// <summary>In a body: the tokens of the CREATE FUNCTION / PROCEDURE / DO statement that holds it.</summary>
     public List<Tok> Header { get; init; } = [];
@@ -16,6 +18,17 @@ sealed class PgCompletionContext
     public required List<Tok> Statement { get; init; }
     /// <summary>The statement's tokens before the word being typed.</summary>
     public required List<Tok> Before { get; init; }
+    /// <summary>
+    /// A routine written as one statement (MySQL / MariaDB stored programs, SQLite triggers: no dollar-quoted body) whose
+    /// BEGIN … END holds the cursor: the whole routine, while <see cref="Statement"/> is the statement inside it (completion
+    /// audit M12). Empty elsewhere.
+    /// </summary>
+    public List<Tok> Routine { get; init; } = [];
+    /// <summary>
+    /// Where a dialect cuts a unit into statements (Oracle's PL/SQL units, <see cref="PgCompletionRules.StartsUnit"/>): the
+    /// unit's code from its first statement through the one at the cursor. Empty when the statement is a unit of its own.
+    /// </summary>
+    public List<Tok> Unit { get; init; } = [];
     public required int WordStart { get; init; }
     public string Prefix { get; init; } = "";
 
@@ -44,17 +57,30 @@ sealed class PgCompletionContext
             if (t.Kind is PgTokenKind.String or PgTokenKind.Comment) return null;
             break;
         }
-        var code = doc.CodeOf(raw);
-        var word = code.FindLastIndex(t => t.Offset < offset && offset <= t.End && (t.Kind == PgTokenKind.Word || t.Kind == PgTokenKind.QuotedIdent));
-        var wordStart = word >= 0 ? code[word].Offset : offset;
-        var prefix = word >= 0 ? doc.Text[code[word].Offset..offset].Trim('"') : "";
-        var statement = dollar == null ? OuterStatement(doc, wordStart) : BodyStatement(code, wordStart);
+        // The word being typed: the token starting before the cursor and reaching it (tokens never overlap). Converting the
+        // whole script's tokens to find it cost a 1 MB script about 8 % of each request (§14 #5f).
+        var at = Containing(raw, offset);
+        var word = at >= 0 && offset <= raw[at].Offset + raw[at].Length && raw[at].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent ? raw[at] : (PgToken?)null;
+        var wordStart = word?.Offset ?? offset;
+        var prefix = word is { } w ? doc.Text[w.Offset..offset].Trim('"') : "";
+        var index = -1;
+        var statement = dollar == null ? OuterStatement(doc, wordStart, out index) : BodyStatement(doc.CodeOf(raw), wordStart);
         var header = dollar is { } d && outerRaw != null
-            ? (ReferenceEquals(outerRaw, doc.Raw) ? OuterStatement(doc, d.Offset) : BodyStatement(doc.CodeOf(outerRaw), d.Offset)).Where(x => x.Offset != d.Offset).ToList()
+            ? (ReferenceEquals(outerRaw, doc.Raw) ? OuterStatement(doc, d.Offset, out _) : BodyStatement(doc.CodeOf(outerRaw), d.Offset)).Where(x => x.Offset != d.Offset).ToList()
             : [];
+        List<Tok> routine = [];
+        if (dollar == null && !PgCompletionRules.Current.DollarBodiesAreCode && IsRoutine(statement) && statement.Any(t => t.Is("BEGIN") && t.End <= wordStart))
+        {
+            // The routine with its ';' (OuterStatement drops them): they end its DECLAREs and the statements inside it
+            // (review 2026-12-02: without them DECLARE a INT; DECLARE b INT read as one entry, and BodyStatement merged
+            // the statements before the cursor into the one at it).
+            routine = index >= 0 ? PgDocument.Code(doc.Statements[index]) : statement;
+            statement = BodyStatement(routine, wordStart);
+        }
         return new PgCompletionContext
         {
-            Doc = doc, Code = code, InBody = dollar != null, Header = header, Statement = statement,
+            Doc = doc, _region = raw, InBody = dollar != null, Header = header, Statement = statement, Routine = routine,
+            Unit = dollar == null && index >= 0 ? UnitOf(doc, index) : [],
             Before = statement.Where(x => x.End <= wordStart && x.Offset < wordStart).ToList(), WordStart = wordStart, Prefix = prefix,
         };
     }
@@ -81,14 +107,42 @@ sealed class PgCompletionContext
         return found;
     }
 
-    static List<Tok> OuterStatement(PgDocument doc, int offset)
+    /// <summary>CREATE [OR REPLACE] [DEFINER = …] PROCEDURE | FUNCTION | TRIGGER | EVENT …: a routine written as one statement.</summary>
+    internal static bool IsRoutine(List<Tok> s)
+    {
+        if (s.Count < 3 || !s[0].Is("CREATE")) return false;
+        for (var i = 1; i < Math.Min(s.Count, 16); i++)
+        {
+            if (s[i].Is("PROCEDURE") || s[i].Is("FUNCTION") || s[i].Is("TRIGGER") || s[i].Is("EVENT")) return true;
+            if (s[i].IsP("(") || s[i].Is("TABLE") || s[i].Is("VIEW") || s[i].Is("INDEX")) return false;
+        }
+        return false;
+    }
+
+    /// <summary>The code of the unit statement <paramref name="index"/> belongs to, from its first statement through it.</summary>
+    static List<Tok> UnitOf(PgDocument doc, int index)
+    {
+        var first = index;
+        while (first > 0 && !doc.StartsUnit(first)) first--;
+        if (first == index) return [];
+        var list = new List<Tok>();
+        // Without the zero-length ';' a dialect adds where it cut the unit (Oracle, after each block word): the unit reads
+        // as it was written.
+        for (var k = first; k <= index; k++) list.AddRange(PgDocument.Code(doc.Statements[k]).Where(t => t.Length > 0));
+        return list;
+    }
+
+    static List<Tok> OuterStatement(PgDocument doc, int offset, out int index)
     {
         List<PgToken>? pick = null;
+        index = -1;
+        var k = -1;
         foreach (var s in doc.Statements)
         {
+            k++;
             var first = s.FirstOrDefault(t => !t.IsTrivia);
             if (first.Text == null) continue;
-            if (pick == null || first.Offset < offset) pick = s;
+            if (pick == null || first.Offset < offset) { pick = s; index = k; }
             else break;
         }
         var code = PgDocument.Code(pick ?? []);

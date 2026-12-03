@@ -192,6 +192,30 @@ function expandWildcardAtOffsetInRegion(
 }
 
 
+/**
+ * Completion audit Phase 1 item 8: every `*` / `alias.*` of the script that expands (a select list's wildcard whose
+ * tables the snapshot knows), in text order and never overlapping — what "Expand every '*'" replaces in one edit.
+ * Multiplication and `COUNT(*)` never expand: the same rules as at the cursor decide. `schema` is one index, or the
+ * index for each `*`'s offset (a T-SQL / MySQL script that USEs another database part-way reads each statement against
+ * the database in effect there).
+ */
+export function expandAllWildcards(text: string, dialect: Dialect, schema: SchemaIndex | null | ((offset: number) => SchemaIndex | null)): WildcardExpansion[] {
+  if (!schema) return [];
+  const at = typeof schema === "function" ? schema : () => schema;
+  const out: WildcardExpansion[] = [];
+  let end = -1;
+  for (const t of getStream(text, dialect).code) {
+    if (t.value !== "*" || t.start < end) continue;
+    const s = at(t.start);
+    if (!s) continue;
+    const exp = expandWildcardAtOffset(text, t.start, dialect, s);
+    if (!exp || exp.start < end || exp.start > t.start || exp.end < t.end) continue;
+    out.push(exp);
+    end = exp.end;
+  }
+  return out;
+}
+
 export function expandWildcardAtOffset(text: string, offset: number, dialect: Dialect, schema: SchemaIndex | null): WildcardExpansion | null {
   const region = sqlRegionAtOffset(text, offset, dialect);
   const result = expandWildcardAtOffsetInRegion(region.text, region.offset, dialect, schema);

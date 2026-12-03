@@ -48,6 +48,8 @@ export interface Settings {
   formatOnSave: boolean;
   /** Append a generated alias (`Orders ord`) to tables accepted in FROM/JOIN. */
   autoAlias: boolean;
+  /** Completion audit Phase 1 item 8: the alias pattern (`t_{initials}`); empty: the automatic alias. */
+  aliasMask: string;
   /** Ask the sidecar for tier-2 (AST) completions. */
   tier2: boolean;
   autosave: boolean;
@@ -172,6 +174,7 @@ export const defaultSettings: Settings = {
   newlineBeforeJoin: true,
   formatOnSave: false,
   autoAlias: true,
+  aliasMask: "",
   tier2: true,
   autosave: true,
   keybindings: {},
@@ -242,6 +245,8 @@ function clean<K extends keyof Settings>(key: K, v: unknown): Settings[K] | unde
     }
     return out as Settings[K];
   }
+  // At most 40 characters (alias.ts ALIAS_MASK_MAX; not imported here: the store loads at start, the keyword lists later).
+  if (key === "aliasMask") return (typeof v === "string" ? v.replace(/[\r\n\t]/g, "").slice(0, 40) : undefined) as Settings[K] | undefined;
   if (key === "recentProfiles") return (Array.isArray(v) && v.every((x) => typeof x === "string") ? [...new Set(v)].slice(0, RECENT_PROFILES_MAX) : undefined) as Settings[K] | undefined;
   if (Array.isArray(d)) return (Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined) as Settings[K] | undefined;
   return (typeof v === typeof d ? v : undefined) as Settings[K] | undefined;

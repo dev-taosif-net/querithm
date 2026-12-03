@@ -72,11 +72,13 @@ public interface IDialectService
 public sealed record ObjectStamp(long Id, string Schema, string Name, ObjectKind Kind, long Marker, string? ReturnType, long? ParentObjectId = null, bool SessionLocal = false,
     string? NoRollbackEngine = null, string? Note = null, long? SpecObjectId = null, long? TargetObjectId = null, string? RowAddress = null);
 
+/// <param name="Comment">Phase 1 item 7: the column's description (<see cref="SnapColumn.Comment"/>).</param>
 public sealed record ColumnRow(
     long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, int? Precision, int? Scale,
-    bool Nullable, bool Identity, bool Computed, string? Default);
+    bool Nullable, bool Identity, bool Computed, string? Default, string? Comment = null);
 
-public sealed record ParamRow(long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, bool Output, bool HasDefault);
+/// <param name="Default">Phase 1 item 7: the default as written, when the engine says it (<see cref="SnapParam.Default"/>).</param>
+public sealed record ParamRow(long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, bool Output, bool HasDefault, string? Default = null);
 
 /// <summary>One index; <paramref name="NotAKey"/>: partial / filtered, an expression key part, disabled or invalid — never a grid row key.</summary>
 public sealed record IndexRow(long ObjectId, string Name, bool Unique, bool Primary, string[] Columns, bool NotAKey = false);
@@ -93,9 +95,13 @@ public sealed record MetadataBundle(
     IReadOnlyList<IndexRow> Indexes,
     IReadOnlyList<FkRow> Fks,
     IReadOnlyList<MemberRow>? Members = null,
-    IReadOnlyList<ObjectNote>? Notes = null);
+    IReadOnlyList<ObjectNote>? Notes = null,
+    IReadOnlyList<ObjectNote>? Comments = null);
 
-/// <summary>A note on one object from its detail read (<see cref="MetadataBundle.Notes"/>).</summary>
+/// <summary>
+/// A note on one object from its detail read (<see cref="MetadataBundle.Notes"/>), or its description
+/// (<see cref="MetadataBundle.Comments"/>, Phase 1 item 7: <see cref="SnapObject.Comment"/>).
+/// </summary>
 public sealed record ObjectNote(long ObjectId, string Note);
 
 /// <summary>Phase D4 (Oracle): one subprogram of a package specification as declared, display text only (<see cref="SnapObject.Members"/>).</summary>
@@ -122,6 +128,12 @@ public interface IMetadataProvider
     /// refresh. Empty for an engine whose catalog is read whole or not at all.
     /// </summary>
     IReadOnlyList<string> Notes(DbConnection connection) => [];
+
+    /// <summary>
+    /// Completion audit M6: the schemas an unqualified name resolves to on this connection, in order
+    /// (<see cref="SchemaSnapshot.SearchPath"/>), or null where the engine has no per-login setting. Read with every refresh.
+    /// </summary>
+    Task<string[]?> SearchPathAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<string[]?>(null);
 }
 
 /// <summary>

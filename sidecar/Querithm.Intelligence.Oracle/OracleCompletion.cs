@@ -141,6 +141,16 @@ public static class OracleCompletion
         return StatementsOf(Split(text), tokens);
     }
 
+    /// <summary>
+    /// The statement lists that start a top-level statement or PL/SQL unit: the splitter starts afresh there, and a changed
+    /// document is read again from one (§14 #5f). A unit's other lists are its body's statements.
+    /// </summary>
+    static readonly ConditionalWeakTable<List<PgToken>, object> UnitStarts = new();
+
+    static readonly object UnitStart = new();
+
+    static bool StartsUnit(List<PgToken> statement) => UnitStarts.TryGetValue(statement, out _);
+
     static List<List<PgToken>> StatementsOf(List<OracleStatement> split, List<PgToken> tokens)
     {
         var result = new List<List<PgToken>>();
@@ -150,9 +160,12 @@ public static class OracleCompletion
             var own = Tier2Cancellation.Map(st.Tokens, ToPg);
             if (st.Kind == OracleStatementKind.PlSql)
             {
+                var first = result.Count;
                 BodyStatements(own, result);
+                if (result.Count > first) UnitStarts.AddOrUpdate(result[first], UnitStart);
                 continue;
             }
+            UnitStarts.AddOrUpdate(own, UnitStart);
             // The ';' or '/' that ended it is outside the statement's tokens.
             var next = First(tokens, st.End);
             while (next < tokens.Count && tokens[next].IsTrivia) next++;
@@ -271,12 +284,18 @@ public static class OracleCompletion
     /// <summary>Rules with <paramref name="schema"/> as the current schema (one instance each: it caches its snapshot index).</summary>
     public static PgCompletionRules RulesFor(string schema) => Cache.Get(schema);
 
+    static readonly IReadOnlyList<SnapObject> CatalogRoutines = Querithm.Intelligence.Catalog.CatalogList.Routines("oracle");
+    static readonly IReadOnlyList<SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("oracle");
+    static readonly IReadOnlySet<string> PublicOnly = new HashSet<string>(StringComparer.Ordinal) { Public };
+
     static PgCompletionRules Create(string s) => new()
     {
         Id = $"oracle:{s}", DocumentKey = "oracle", ReleaseThread = static () => _last = null, Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = w => w.ToUpperInvariant(), DefaultSchema = s,
         SearchPath = [Public], IsReserved = OracleKeywords.IsReserved, IsPlain = OracleIdentifiers.CanBeBare, DollarBodiesAreCode = false,
-        Tokenize = Tokenize, Statements = Statements, Unquote = Unquote, Delimit = d => "\"" + d + "\"", NamedArguments = true,
+        Tokenize = Tokenize, Statements = Statements, StartsUnit = StartsUnit, PartitionClauses = true, TempTablesApart = false, Unquote = Unquote, Delimit = d => "\"" + d + "\"", NamedArguments = true,
         StringOpen = Unterminated, MemberRoutines = Members, RoutineLabel = Label, EndsFromItem = EndsFromItem, SetOperators = SetOperators,
+        // Phase 1 item 6: SYS.STANDARD's SQL functions (signature help) and the V$ / ALL_ / USER_ views (public synonyms).
+        BuiltinRoutines = CatalogRoutines, SystemRelations = CatalogRelations, UnqualifiedSystemSchemas = PublicOnly,
         // The types CAST(x AS …) takes.
         BuiltinTypes =
         [
@@ -288,29 +307,47 @@ public static class OracleCompletion
 
     /// <summary>
     /// The schema completion resolves unqualified names in at <paramref name="offset"/>: the last <c>ALTER SESSION SET
-    /// CURRENT_SCHEMA</c> before it (found once per text, <see cref="DocumentScan{T}"/>), else <paramref name="login"/>.
+    /// CURRENT_SCHEMA</c> before it, else <paramref name="login"/>. Found once per text on the document completion reads
+    /// next (<see cref="DocumentStatements"/>: one lexing for both, read in part as it changes, §14 #5f).
     /// </summary>
     public static string SchemaAt(string? docId, string text, int offset, string? login)
     {
         string? schema = null;
-        foreach (var (start, s) in DocumentScan<List<(int Start, string Schema)>>.Get($"oracle|{docId}", text, Switches, static () => _last = null))
+        try
         {
-            if (start >= offset) break;
-            schema = s;
+            foreach (var (start, s) in DocumentStatements.Scan(RulesFor(login ?? ""), text, docId, "oracle-schemas", Switches))
+            {
+                if (start >= offset) break;
+                schema = s;
+            }
+        }
+        catch
+        {
+            // Cancelled (or failed) before Use(…) took the request: nothing will release this thread's document (review 2026-12-03).
+            if (_schema == null) _last = null;
+            throw;
         }
         return schema ?? login ?? "";
     }
 
-    static List<(int Start, string Schema)> Switches(string text)
+    /// <summary>Each top-level <c>ALTER SESSION SET CURRENT_SCHEMA = x</c>: where it starts and the schema, in dictionary spelling.</summary>
+    static List<(int Start, string Schema)> Switches(IReadOnlyList<List<PgToken>> statements, Func<int, bool> startsUnit)
     {
         var list = new List<(int, string)>();
-        foreach (var st in Split(text)) // lexed once with the tokens completion reads next (M13)
+        for (var k = 0; k < statements.Count; k++)
         {
-            if (st.Kind != OracleStatementKind.Sql) continue;
-            var c = st.Code.Take(6).ToList();
-            if (c.Count >= 6 && c[0].Is("ALTER") && c[1].Is("SESSION") && c[2].Is("SET") && c[3].Is("CURRENT_SCHEMA") && c[4].IsP("=")
-                && c[5].Kind is OracleTokenKind.Word or OracleTokenKind.QuotedIdent)
-                list.Add((st.Start, OracleIdentifiers.Identity(c[5])));
+            Tier2Cancellation.Check(k);
+            if (!startsUnit(k)) continue; // a PL/SQL body's statement: no session switch
+            var c = new List<PgToken>(6);
+            foreach (var t in statements[k])
+            {
+                if (t.IsTrivia) continue;
+                c.Add(t);
+                if (c.Count == 6) break;
+            }
+            if (c.Count >= 6 && c[0].Is("ALTER") && c[1].Is("SESSION") && c[2].Is("SET") && c[3].Is("CURRENT_SCHEMA")
+                && c[4].Kind is PgTokenKind.Operator or PgTokenKind.Punct && c[4].Text == "=" && c[5].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent)
+                list.Add((c[0].Offset, c[5].Kind == PgTokenKind.QuotedIdent ? Unquote(c[5].Text) : c[5].Text.ToUpperInvariant()));
         }
         return list;
     }

@@ -8,6 +8,14 @@ public enum CompletionKind
     Synonym,
     /// <summary>A table-valued (set-returning) function used as a row source.</summary>
     TableFunction,
+    /// <summary>A sequence (NEXT VALUE FOR, nextval, DROP SEQUENCE).</summary>
+    Sequence,
+    /// <summary>An index of a table (DROP INDEX, index hints).</summary>
+    Index,
+    /// <summary>A named constraint of a table (DROP CONSTRAINT).</summary>
+    Constraint,
+    /// <summary>An Oracle package (DROP / ALTER PACKAGE).</summary>
+    Package,
 }
 
 public sealed record CompleteParams

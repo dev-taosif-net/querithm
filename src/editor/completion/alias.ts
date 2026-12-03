@@ -33,16 +33,39 @@ export function isAliasKeyword(alias: string): boolean {
  * Short alias for `name`, unique (case-insensitive) among `taken` and never a keyword:
  * snake_case initials, else the capitals of a mixed-case name, else the first 3 letters; numbered on collision.
  */
-export function suggestAlias(name: string, taken: Iterable<string> = []): string {
+export function suggestAlias(name: string, taken: Iterable<string> = [], mask = ""): string {
   const used = new Set<string>();
   for (const t of taken) used.add(t.toLowerCase());
-  const base = notKeyword(name.replace(/[^\p{L}\p{N}_]/gu, ""));
-  if (!used.has(base)) return base;
+  const clean = name.replace(/[^\p{L}\p{N}_]/gu, "");
+  const pattern = mask.trim();
+  const base = (pattern ? fromMask(pattern, clean) : undefined) ?? notKeyword(clean);
+  if (!used.has(base.toLowerCase())) return base;
   for (let n = 2; n <= 99; n++) {
     const c = `${base}${n}`;
-    if (!used.has(c) && !isAliasKeyword(c)) return c;
+    if (!used.has(c.toLowerCase()) && !isAliasKeyword(c)) return c;
   }
   return base;
+}
+
+/** The longest alias pattern kept (the Settings field and the store bound it the same). */
+export const ALIAS_MASK_MAX = 40;
+
+/**
+ * Completion audit Phase 1 item 8: an alias from the user's pattern (Settings → Alias pattern). `{auto}` the automatic
+ * alias, `{initials}` the first letter of each word (snake_case or MixedCase), `{name}` the whole name, `{first:N}` its
+ * first N letters (1–20); other characters are kept as typed: `t_{initials}`. Undefined — the automatic alias is used —
+ * when the result is not a plain identifier (a letter, then letters, digits and _) or is a keyword.
+ */
+export function fromMask(mask: string, clean: string): string | undefined {
+  const words = clean.split("_").filter(Boolean).flatMap((w) => w.match(/\p{Lu}?[\p{Ll}\p{N}]+|\p{Lu}+(?!\p{Ll})/gu) ?? [w]);
+  const out = mask.slice(0, ALIAS_MASK_MAX).replace(/\{(auto|initials|name|first:(\d{1,2}))\}/g, (_m, tok: string, n?: string) => {
+    if (tok === "auto") return notKeyword(clean);
+    if (tok === "initials") return words.map((w) => w[0]).join("").toLowerCase();
+    if (tok === "name") return clean.toLowerCase();
+    const count = Math.min(20, Math.max(1, Number(n)));
+    return clean.replace(/_/g, "").slice(0, count).toLowerCase();
+  });
+  return /^\p{L}[\p{L}\p{N}_]{0,63}$/u.test(out) && !isAliasKeyword(out) ? out : undefined;
 }
 
 function mainReading(clean: string): string {

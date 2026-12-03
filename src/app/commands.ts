@@ -9,7 +9,7 @@ import { useSettings } from "../store/settings";
 import { useDiag } from "../store/diag";
 import { explorerAction } from "../explorer/explorerWindow";
 import { stepDebug, stopDebug } from "../debug/DebugPanel";
-import { commentLines, duplicateLine, expandWildcardAtCursor, goToDefinition, insertPrintForVariable } from "../editor/editorActions";
+import { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, pickColumns } from "../editor/editorActions";
 import { openFile, saveAs, saveFile } from "./persistence";
 import { activePanelId, closeTabs, gotoTab, moveTabBy, nextTab, reopenClosed, switchTab, togglePin } from "./tabActions";
 import { useToolTabs } from "../store/toolTabs";
@@ -101,6 +101,8 @@ export const commands: Command[] = [
   { id: "editor.rename", title: "Rename (previewed; local names in the editor)", keys: ["F2"], category: "Editor", run: withTab(renameAtCursor) },
   { id: "editor.insertPrint", title: "Insert PRINT/SELECT for @variable at cursor", category: "Editor", run: withTab(insertPrintForVariable) },
   { id: "editor.expandWildcard", title: "Expand '*' to column list", category: "Editor", run: withTab(expandWildcardAtCursor) },
+  { id: "editor.expandAllWildcards", title: "Expand every '*' in the script", category: "Editor", run: withTab(expandAllWildcardsInScript) },
+  { id: "editor.pickColumns", title: "Pick columns…", category: "Editor", run: withTab(pickColumns) },
   { id: "tab.new", title: "New query tab on the same connection", keys: ["Ctrl+N"], category: "Tabs", run: () => void newQueryTab() },
   {
     id: "tab.close", title: "Close tab", keys: ["Ctrl+W"], category: "Tabs",

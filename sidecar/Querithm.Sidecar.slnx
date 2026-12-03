@@ -3,6 +3,7 @@
   <Project Path="Querithm.ContractGen/Querithm.ContractGen.csproj" />
   <Project Path="Querithm.Core/Querithm.Core.csproj" />
   <Project Path="Querithm.Host/Querithm.Host.csproj" />
+  <Project Path="Querithm.Intelligence.Catalog/Querithm.Intelligence.Catalog.csproj" />
   <Project Path="Querithm.Intelligence.DuckDb/Querithm.Intelligence.DuckDb.csproj" />
   <Project Path="Querithm.Intelligence.MySql/Querithm.Intelligence.MySql.csproj" />
   <Project Path="Querithm.Intelligence.Oracle/Querithm.Intelligence.Oracle.csproj" />

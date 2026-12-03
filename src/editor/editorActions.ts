@@ -1,12 +1,14 @@
 // Editor commands that need the schema: go to definition (F12), and the Trace helper that inserts a PRINT for a
 // variable (§11: variable values are not available in Trace; this is the supported way to inspect state).
 import { editorForTab, focusedEditor, getModel } from "./editors";
+import type { monaco } from "./monaco";
 import { identifierAt, resolveObjectAt } from "./completion";
-import { docContext } from "./providers";
+import { docContext, schemaAtOffset, useSchemaAt } from "./providers";
 import { openDefinition } from "../app/actions";
 import { useTabs } from "../store/tabs";
-import { toast } from "../store/ui";
-import { expandWildcardAtOffset } from "./expandWildcard";
+import { ask, toast } from "../store/ui";
+import { columnChoices } from "./columnPicker";
+import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { runCommentInEditor } from "./commentMenu";
 import type { CommentMode } from "./smartComment";
 import type { Dialect } from "../ipc/contract";
@@ -33,15 +35,20 @@ export async function goToDefinition(tabId: string) {
   if (!ed || !model || !pos) return;
   const ctx = docContext(model);
   if (!ctx?.profileId || !ctx.database) return toast("info", "Connect this tab to a database first.");
-  const r = resolveObjectAt(model.getValue(), model.getOffsetAt(pos), ctx.dialect, ctx.schema);
+  const text = model.getValue();
+  const offset = model.getOffsetAt(pos);
+  // A USE above the name (M6): the object is that database's (review 2026-12-03).
+  const used = useSchemaAt(ctx, text, offset);
+  const database = used ? used.database : ctx.database;
+  const r = resolveObjectAt(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
   const obj = r?.object ?? r?.column?.table;
   if (!obj) return toast("info", "No database object under the cursor.");
   if (obj.kind === "table") {
     // Tables have no module definition: script them instead.
     const { scriptObject } = await import("../app/actions");
-    return scriptObject(ctx.profileId, ctx.database, { schema: obj.schema, name: obj.name, kind: obj.kind, objectId: obj.id }, "create");
+    return scriptObject(ctx.profileId, database, { schema: obj.schema, name: obj.name, kind: obj.kind, objectId: obj.id }, "create");
   }
-  return openDefinition(ctx.profileId, ctx.database, { schema: obj.schema, name: obj.name, kind: obj.kind, objectId: obj.id }, false);
+  return openDefinition(ctx.profileId, database, { schema: obj.schema, name: obj.name, kind: obj.kind, objectId: obj.id }, false);
 }
 
 export function insertPrintForVariable(tabId: string) {
@@ -78,6 +85,61 @@ export function duplicateLine(tabId?: string) {
   ed.trigger("querithm", "editor.action.copyLinesDownAction", null);
 }
 
+/**
+ * Completion audit Phase 1 item 8: the column picker at the cursor of `ed` (the focused editor: a notebook cell's too).
+ * The picked columns replace the word being typed, joined with ", ", as one undoable edit.
+ */
+export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined) {
+  const model = ed?.getModel();
+  const pos = ed?.getPosition();
+  if (!ed || !model || !pos) return;
+  const ctx = docContext(model);
+  if (!ctx) return;
+  const text = model.getValue();
+  const at = model.getOffsetAt(pos);
+  const choices = columnChoices(text, at, ctx.dialect, schemaAtOffset(ctx, text, at));
+  if (!choices) return toast("info", "No table at the cursor whose columns are known: pick columns inside a statement with a FROM, or an INSERT's column list.");
+  const version = model.getVersionId();
+  // Where the picked columns go, decided now: the caret or selection may move while the picker is open.
+  const sel = ed.getSelection();
+  const word = model.getWordUntilPosition(pos);
+  const range = sel && !sel.isEmpty()
+    ? { startLineNumber: sel.startLineNumber, startColumn: sel.startColumn, endLineNumber: sel.endLineNumber, endColumn: sel.endColumn }
+    : { startLineNumber: pos.lineNumber, startColumn: word.startColumn, endLineNumber: pos.lineNumber, endColumn: pos.column };
+  const picked = await ask<string[] | null>((resolve) => ({ kind: "columnPicker", choices, resolve }));
+  if (!picked?.length || model.isDisposed()) return;
+  if (ed.getModel() !== model) return toast("info", "Another script is shown now: the picked columns were not inserted.");
+  if (model.getVersionId() !== version) return toast("info", "The script changed while the picker was open: nothing was inserted.");
+  ed.focus();
+  ed.pushUndoStop();
+  ed.executeEdits("pickColumns", [{ range, text: picked.join(", ") }]);
+  ed.pushUndoStop();
+}
+
+export function pickColumns(tabId: string) {
+  void pickColumnsIn(focusedEditor() ?? editorForTab(tabId));
+}
+
+/** Item 8: every `*` of the script that expands, in one undoable edit. */
+export function expandAllWildcardsInScript(tabId: string) {
+  const ed = editorForTab(tabId);
+  const model = getModel(tabId);
+  if (!ed || !model) return;
+  const ctx = docContext(model);
+  if (!ctx) return;
+  const text = model.getValue();
+  const all = expandAllWildcards(text, ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
+  if (!all.length) return toast("info", "No wildcard '*' in this script expands (its tables are not in the loaded schema).");
+  ed.pushUndoStop();
+  ed.executeEdits("expandAllWildcards", all.map((exp) => {
+    const start = model.getPositionAt(exp.start);
+    const end = model.getPositionAt(exp.end);
+    return { range: { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column }, text: exp.text };
+  }));
+  ed.pushUndoStop();
+  toast("info", `Expanded ${all.length} wildcard${all.length === 1 ? "" : "s"}.`);
+}
+
 export function expandWildcardAtCursor(tabId: string) {
   const ed = editorForTab(tabId);
   const model = getModel(tabId);
@@ -85,7 +147,9 @@ export function expandWildcardAtCursor(tabId: string) {
   if (!ed || !model || !pos) return;
   const ctx = docContext(model);
   if (!ctx) return;
-  const exp = expandWildcardAtOffset(model.getValue(), model.getOffsetAt(pos), ctx.dialect, ctx.schema);
+  const text = model.getValue();
+  const at = model.getOffsetAt(pos);
+  const exp = expandWildcardAtOffset(text, at, ctx.dialect, schemaAtOffset(ctx, text, at));
   if (!exp) return toast("info", "No wildcard '*' to expand at cursor.");
   const start = model.getPositionAt(exp.start);
   const end = model.getPositionAt(exp.end);

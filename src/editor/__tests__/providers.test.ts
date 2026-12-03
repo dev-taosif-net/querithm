@@ -491,6 +491,44 @@ describe("completion provider", () => {
     expect(text.slice(0, range.startColumn - 1) + item.insertText + text.slice(range.endColumn - 1)).toBe(text.slice(0, -3) + "v_xyz");
   });
 
+  it("context-breadth slots are tier 1's alone: no tier-2 request, no library snippets (completion audit Phase 1 item 5)", async () => {
+    vi.useFakeTimers();
+    rpc.mockResolvedValue([{ label: "ABS", kind: "func", isSnippet: false }]);
+    for (const [lang, dialect, text, want] of [
+      ["tsql", "tsql", "SELECT DATEADD(", "month"],
+      ["tsql", "tsql", "SELECT * FROM dbo.Orders WITH (", "NOLOCK"],
+      ["tsql", "tsql", "SET ", "NOCOUNT"],
+      ["pgsql", "pg", "SELECT date_trunc('mo", "month"],
+    ] as const) {
+      const m = doc(dialect, text);
+      const out = completion(lang).provideCompletionItems(m, pos(m, text.length));
+      const labels = out.suggestions.map((s: any) => (typeof s.label === "string" ? s.label : s.label.label));
+      expect(labels, text).toContain(want);
+      expect(out.suggestions.filter((s: any) => s.kind === fake.monaco.languages.CompletionItemKind.Snippet).map((s: any) => s.label), text).toEqual([]);
+      expect(labels, text).not.toContain("ABS");
+      await vi.advanceTimersByTimeAsync(130);
+    }
+    expect(rpc).not.toHaveBeenCalledWith("lang.complete", expect.anything());
+    // After a statement that may be complete, a new line is the next statement's: the sidecar is asked (review round 2).
+    const pr = doc("tsql", "CREATE PROCEDURE p AS\nBEGIN\n  SET NOCOUNT ON\n  SEL");
+    completion("tsql").provideCompletionItems(pr, pos(pr, pr.getValue().length));
+    await vi.advanceTimersByTimeAsync(130);
+    expect(rpc).toHaveBeenCalledWith("lang.complete", expect.anything());
+    rpc.mockClear();
+    // `TRUNCATE TABLE |` is an object position the sidecar reads too: it adds the script's temp tables (review round 2).
+    const tr = doc("tsql", "TRUNCATE TABLE ");
+    completion("tsql").provideCompletionItems(tr, pos(tr, 15));
+    await vi.advanceTimersByTimeAsync(130);
+    expect(rpc).toHaveBeenCalledWith("lang.complete", expect.anything());
+    // Inside the string the replaced word is the typed part only: `'mo` → `'month`.
+    const text = "SELECT date_trunc('mo";
+    const m = doc("pg", text);
+    const item = completion("pgsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => (s.label.label ?? s.label) === "month");
+    const range = item.range.replace ?? item.range;
+    expect(text.slice(0, range.startColumn - 1) + item.insertText + text.slice(range.endColumn - 1)).toBe("SELECT date_trunc('month");
+    fake.created.length = 0;
+  });
+
   it("PostgreSQL: inside a quoted string or a comment the sidecar is never asked and no popup is forced open", async () => {
     vi.useFakeTimers();
     const editor = new FakeEditor(null, {});
@@ -1785,5 +1823,41 @@ describe("completion provider: code audit 2026-11-26", () => {
     const bodyValue = vi.spyOn(b, "getValue");
     completion("pgsql").provideCompletionItems(b, pos(b, pg.length));
     expect(bodyValue).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useSchemaAt (completion audit M6, review 2026-12-02)", () => {
+  const ctx = (schema = IDX) => ({ tabId: "t1", dialect: "tsql" as const, profileId: "p1", database: "SalesDB", schema });
+  const at = (sql: string, c = ctx()) => P.useSchemaAt(c, sql, sql.length);
+
+  beforeEach(() => useSnapshots.setState({ entries: {} }));
+
+  it("switches nothing without a USE of another database", () => {
+    expect(at("SELECT ")).toBeUndefined();
+    expect(at("USE salesdb;\nSELECT ")).toBeUndefined();
+  });
+
+  it("gives a database not loaded yet no objects but keeps the server's databases, and asks for it", () => {
+    const ensure = vi.spyOn(useSnapshots.getState(), "ensure").mockImplementation(() => {});
+    const r = at("USE archive;\nSELECT ")!;
+    expect(r.database).toBe("Archive"); // as the server's list spells it
+    expect(r.schema!.objects).toEqual([]);
+    expect(r.schema!.databases).toEqual(IDX.databases);
+    expect(ensure).toHaveBeenCalledWith("p1", "Archive");
+    ensure.mockRestore();
+  });
+
+  it("uses that database's index once loaded, also when it holds no objects", () => {
+    const archive = buildSchemaIndex({ profileId: "p1", database: "Archive", status: "fresh", objects: [], fks: [] }, "tsql", IDX.databases);
+    useSnapshots.setState({ entries: { [snapKey("p1", "Archive")]: { key: snapKey("p1", "Archive"), profileId: "p1", database: "Archive", status: "fresh", index: archive, version: 1 } } });
+    expect(at("USE Archive\nSELECT ")!.schema).toBe(archive);
+  });
+
+  it("an unknown name lists no objects, and with no server list nothing is switched", () => {
+    const r = at("USE Nowhere;\nSELECT ")!;
+    expect(r.schema!.objects).toEqual([]);
+    expect(r.schema!.databases).toEqual(IDX.databases);
+    const noList = buildSchemaIndex({ profileId: "p1", database: "SalesDB", status: "fresh", objects: [], fks: [] }, "tsql", []);
+    expect(at("USE Archive;\nSELECT ", ctx(noList))).toBeUndefined();
   });
 });

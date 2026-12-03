@@ -1,7 +1,7 @@
 // Markdown for the editor's hover (L10): object, column, type and default names come from the server (or a schema file),
 // so none of them may add markup — a link, an image, emphasis, a table cell or a code fence of their own. Monaco renders
 // hover markdown untrusted (no command links, no HTML); these helpers keep the names themselves inert as well.
-import type { SnapColumn, SnapObject } from "../ipc/contract";
+import type { IndexInfo, SnapColumn, SnapObject, SnapParam } from "../ipc/contract";
 
 /** One line: line breaks (CR, LF, NEL, U+2028/2029) become spaces, so a name cannot start a block of its own. */
 export function oneLine(s: string): string {
@@ -39,11 +39,48 @@ export function mdFence(lang: string, content: string): string {
 
 // ---- object and column summaries: the hover and the completion details pane show the same text ----
 
-/** `schema.name` · *kind · N columns* */
-export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns">): string {
+/** `schema.name` · *kind · note · N columns* (the note: enum, domain, extension · pg_trgm, materialized view …). */
+export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns" | "note">): string {
   const n = o.columns?.length ?? 0;
   const count = n ? ` · ${n} ${n === 1 ? "column" : "columns"}` : "";
-  return `**${mdText(`${o.schema}.${o.name}`)}** · *${mdText(o.kind)}${count}*`;
+  const note = o.note ? ` · ${mdText(o.note)}` : "";
+  return `**${mdText(`${o.schema}.${o.name}`)}** · *${mdText(o.kind)}${note}${count}*`;
+}
+
+/**
+ * A description (Phase 1 item 7) as one italic paragraph: the server's free text, so it is escaped like a name and kept
+ * on one line; it starts with `*`, so a description that begins with `#`, `-` or `1.` cannot become a heading or a list.
+ */
+export function commentLine(comment: string | null | undefined): string[] {
+  const text = comment?.trim();
+  return text ? [`*${mdText(text)}*`] : [];
+}
+
+/** What else the snapshot knows about an object: an enum's values, a domain's base type, a table's indexes (Phase 1 item 7). */
+export function objectExtras(o: Pick<SnapObject, "kind" | "note" | "members" | "returnType" | "indexes">): string[] {
+  const lines: string[] = [];
+  if (o.kind === "type" && o.note === "enum" && o.members?.length) {
+    const shown = o.members.slice(0, 30).map((m) => mdCode(`'${m}'`)).join(", ");
+    lines.push(`values ${shown}${o.members.length > 30 ? ` *…and ${o.members.length - 30} more*` : ""}`);
+  }
+  if (o.kind === "type" && o.note === "domain" && o.returnType) lines.push(`over ${mdCode(o.returnType)}`);
+  if (o.indexes?.length) lines.push(indexesLine(o.indexes));
+  return lines;
+}
+
+/** indexes: primary key `pk_orders` (order_id) · unique `ix_code` (code) · `ix_status` (status) — the first ten. */
+export function indexesLine(indexes: readonly IndexInfo[], max = 10): string {
+  const shown = indexes.slice(0, max).map((i) => {
+    const what = i.isPrimary ? "primary key " : i.isUnique ? "unique " : "";
+    return `${what}${mdCode(i.name)} (${mdText(i.columns.join(", "))})`;
+  });
+  return `indexes: ${shown.join(" · ")}${indexes.length > max ? ` *…and ${indexes.length - max} more*` : ""}`;
+}
+
+/** One parameter as a line of the signature block: `@top int = 10 OUTPUT` (the default as written when known). */
+export function paramText(p: Pick<SnapParam, "name" | "type" | "output" | "hasDefault" | "default">): string {
+  const def = p.hasDefault ? ` = ${p.default ? oneLine(p.default) : "default"}` : "";
+  return `${oneLine(p.name)} ${oneLine(p.type)}${def}${p.output ? " OUTPUT" : ""}`;
 }
 
 /**
@@ -53,12 +90,17 @@ export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "c
  */
 export function columnsTable(columns: readonly SnapColumn[], max = 25): string[] {
   if (!columns.length) return [];
+  // A Description column only when one of the shown columns has a description (Phase 1 item 7), each cut to one short line.
+  const described = columns.slice(0, max).some((c) => c.comment?.trim());
   const shown = columns.slice(0, max).map((c) => {
     const name = c.pk ? `**🔑 ${mdCell(c.name)}**` : mdCell(c.name);
     const flags = [c.nullable ? "*null*" : "not null", c.identity ? "identity" : "", c.computed ? "computed" : ""].filter(Boolean).join(" · ");
-    return `| ${name} | ${mdCell(c.type, true)} | ${flags} |`;
+    const text = c.comment?.trim() ?? "";
+    const desc = described ? ` ${mdCell(text.length > 80 ? `${text.slice(0, 79)}…` : text)} |` : "";
+    return `| ${name} | ${mdCell(c.type, true)} | ${flags} |${desc}`;
   });
-  const out = [`| Column | Type | Nullability |\n|:---|:---|:---|\n${shown.join("\n")}`];
+  const head = described ? "| Column | Type | Nullability | Description |\n|:---|:---|:---|:---|" : "| Column | Type | Nullability |\n|:---|:---|:---|";
+  const out = [`${head}\n${shown.join("\n")}`];
   if (columns.length > max) out.push(`*…and ${columns.length - max} more columns*`);
   return out;
 }
@@ -71,5 +113,6 @@ export function columnLines(qualified: string, c: SnapColumn, references?: strin
   ];
   if (references) lines.push(`references ${mdCode(references)}`);
   if (c.default) lines.push(`default ${mdCode(c.default)}`);
+  lines.push(...commentLine(c.comment));
   return lines;
 }

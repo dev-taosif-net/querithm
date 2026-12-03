@@ -37,7 +37,7 @@ public sealed class OracleMetadata : IMetadataProvider
     internal static bool IsDenied(Exception ex) => ex is OracleException { Number: 942 or 1031 };
 
     /// <summary>The optional dictionary views and what is lost without each. ALL_OBJECTS and ALL_USERS are the catalog itself: without them the refresh fails.</summary>
-    internal enum Piece { Tables, ExternalTables, MViews, Views, Columns, Indexes, IndexColumns, Constraints, ConstraintColumns, Triggers, Source, Sequences, Synonyms, Arguments, Procedures, DbLinks }
+    internal enum Piece { Tables, ExternalTables, MViews, Views, Columns, Indexes, IndexColumns, Constraints, ConstraintColumns, Triggers, Source, Sequences, Synonyms, Arguments, Procedures, DbLinks, Comments, ColumnComments, MViewComments }
 
     internal static readonly IReadOnlyDictionary<Piece, (string View, string Effect)> Pieces = new Dictionary<Piece, (string, string)>
     {
@@ -57,6 +57,9 @@ public sealed class OracleMetadata : IMetadataProvider
         [Piece.Arguments] = ("ALL_ARGUMENTS", "Parameters and return types are not shown"),
         [Piece.Procedures] = ("ALL_PROCEDURES", "Package members are not shown"),
         [Piece.DbLinks] = ("ALL_DB_LINKS", "Database links are not listed"),
+        [Piece.Comments] = ("ALL_TAB_COMMENTS", "Descriptions of tables and views are not shown"),
+        [Piece.ColumnComments] = ("ALL_COL_COMMENTS", "Descriptions of columns are not shown"),
+        [Piece.MViewComments] = ("ALL_MVIEW_COMMENTS", "Descriptions of materialized views are not shown"),
     };
 
     /// <summary>At most this many notes per refresh, each bounded: they are shown, stored and sent as they are.</summary>
@@ -168,6 +171,14 @@ public sealed class OracleMetadata : IMetadataProvider
             """);
         Join(Piece.Sequences, $"LEFT JOIN {V("ALL_SEQUENCES")} q ON o.object_type = 'SEQUENCE' AND q.sequence_owner = o.owner AND q.sequence_name = o.object_name");
         Join(Piece.Synonyms, "LEFT JOIN y ON o.object_type = 'SYNONYM' AND y.owner = o.owner AND y.synonym_name = o.object_name");
+        // Phase 1 item 7: descriptions (COMMENT ON moves no other column the marker reads).
+        Join(Piece.Comments, $"LEFT JOIN {V("ALL_TAB_COMMENTS")} tcm ON o.object_type IN ('TABLE', 'VIEW') AND tcm.owner = o.owner AND tcm.table_name = o.object_name");
+        Join(Piece.MViewComments, $"LEFT JOIN {V("ALL_MVIEW_COMMENTS")} mcm ON o.object_type = 'MATERIALIZED VIEW' AND mcm.owner = o.owner AND mcm.mview_name = o.object_name");
+        Join(Piece.ColumnComments, $"""
+            LEFT JOIN (SELECT owner, table_name, SUM({H(J("column_name", H("comments")))}) AS h
+                FROM {V("ALL_COL_COMMENTS")} WHERE owner {InS} AND comments IS NOT NULL GROUP BY owner, table_name) ccm
+              ON o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND ccm.owner = o.owner AND ccm.table_name = o.object_name
+            """);
         Join(Piece.Arguments, $"""
             LEFT JOIN {V("ALL_ARGUMENTS")} a ON o.object_type = 'FUNCTION' AND a.object_id = o.object_id AND {OwnArguments("a", "o")} AND a.package_name IS NULL AND a.position = 0 AND a.data_level = 0
             """);
@@ -185,7 +196,8 @@ public sealed class OracleMetadata : IMetadataProvider
             Or(Piece.Sequences, "q.min_value"), Or(Piece.Sequences, "q.max_value"), Or(Piece.Sequences, "q.increment_by"),
             Or(Piece.Sequences, "q.cycle_flag"), Or(Piece.Sequences, "q.order_flag"), Or(Piece.Sequences, "q.cache_size"),
             Or(Piece.Synonyms, "y.table_owner"), Or(Piece.Synonyms, "y.table_name"), Or(Piece.Synonyms, "y.db_link"),
-            Or(Piece.Tables, "t.iot_type"), Or(Piece.Tables, "t.row_movement"), weak));
+            Or(Piece.Tables, "t.iot_type"), Or(Piece.Tables, "t.row_movement"),
+            Or(Piece.Comments, H("tcm.comments")), Or(Piece.MViewComments, H("mcm.comments")), Or(Piece.ColumnComments, "ccm.h"), weak));
 
         var synonyms = Has(Piece.Synonyms)
             ? $"""
@@ -515,6 +527,8 @@ public sealed class OracleMetadata : IMetadataProvider
         var indexes = new List<IndexColumnRow>();
         var fks = new List<FkColumnRow>();
         var members = new List<MemberArg>();
+        var comments = new List<ObjectNote>();
+        var columnComments = new Dictionary<(long, string), string>();
         foreach (var chunk in objectIds.Distinct().Chunk(500))
         {
             var (ids, bind) = IdBinds(chunk);
@@ -577,8 +591,27 @@ public sealed class OracleMetadata : IMetadataProvider
                 ORDER BY o.object_id, p.subprogram_id, a.position
                 """, bind, Piece.Procedures, "ALL_PROCEDURES or ALL_ARGUMENTS", r => members.Add(new MemberArg(Long(r, 0), (int)Long(r, 1), r.GetString(2), IntOrNull(r, 3),
                     Str(r, 4), Str(r, 5), Str(r, 6), Str(r, 7), Str(r, 8))), ct).ConfigureAwait(false);
+            // Phase 1 item 7: descriptions of tables, views, materialized views and their columns.
+            await ReadAsync(connection, $"""
+                SELECT {NoFeedback} o.object_id, c.comments
+                FROM {_view("ALL_OBJECTS")} o JOIN {_view("ALL_TAB_COMMENTS")} c ON c.owner = o.owner AND c.table_name = o.object_name
+                WHERE o.object_id IN ({ids}) AND o.object_type IN ('TABLE', 'VIEW') AND c.comments IS NOT NULL
+                """, bind, Piece.Comments, "ALL_TAB_COMMENTS", r => comments.Add(new ObjectNote(Long(r, 0), r.GetString(1))), ct).ConfigureAwait(false);
+            await ReadAsync(connection, $"""
+                SELECT {NoFeedback} o.object_id, c.comments
+                FROM {_view("ALL_OBJECTS")} o JOIN {_view("ALL_MVIEW_COMMENTS")} c ON c.owner = o.owner AND c.mview_name = o.object_name
+                WHERE o.object_id IN ({ids}) AND o.object_type = 'MATERIALIZED VIEW' AND c.comments IS NOT NULL
+                """, bind, Piece.MViewComments, "ALL_MVIEW_COMMENTS", r => comments.Add(new ObjectNote(Long(r, 0), r.GetString(1))), ct).ConfigureAwait(false);
+            await ReadAsync(connection, $"""
+                SELECT {NoFeedback} o.object_id, c.column_name, c.comments
+                FROM {_view("ALL_OBJECTS")} o JOIN {_view("ALL_COL_COMMENTS")} c ON c.owner = o.owner AND c.table_name = o.object_name
+                WHERE o.object_id IN ({ids}) AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') AND c.comments IS NOT NULL
+                """, bind, Piece.ColumnComments, "ALL_COL_COMMENTS", r => columnComments[(Long(r, 0), r.GetString(1))] = r.GetString(2), ct).ConfigureAwait(false);
         }
-        return new MetadataBundle(columns, parms, AssembleIndexes(keys, indexes), AssembleFks(fks), AssembleMembers(members));
+        if (columnComments.Count > 0)
+            for (var i = 0; i < columns.Count; i++)
+                if (columnComments.TryGetValue((columns[i].ObjectId, columns[i].Name), out var cc)) columns[i] = columns[i] with { Comment = cc };
+        return new MetadataBundle(columns, parms, AssembleIndexes(keys, indexes), AssembleFks(fks), AssembleMembers(members), Comments: comments);
     }
 
     /// <summary>One row of the members read: a subprogram and one of its arguments (none: a subprogram without arguments).</summary>

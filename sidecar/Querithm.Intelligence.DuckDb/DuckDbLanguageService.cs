@@ -381,6 +381,12 @@ public sealed class DuckDbLanguageService : IDialectService
     /// <summary>Tier-2 rules with <paramref name="schema"/> as the default (one instance per schema: each caches its snapshot index).</summary>
     internal static PgCompletionRules RulesFor(string schema) => RulesBySchema.Get(schema);
 
+    static readonly IReadOnlyList<SnapObject> CatalogRoutines = Querithm.Intelligence.Catalog.CatalogList.Routines("duckdb");
+    static readonly IReadOnlyList<SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("duckdb");
+    // DuckDB's search path always ends in pg_catalog (review 2026-12-03): pg_class, pg_namespace … resolve unqualified.
+    static readonly IReadOnlySet<string> MainOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "main", "pg_catalog" };
+
+
     static PgCompletionRules CreateRules(string s) => new()
     {
         Id = "duckdb:" + s.ToLowerInvariant(), DocumentKey = "duckdb", Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = s,
@@ -388,6 +394,8 @@ public sealed class DuckDbLanguageService : IDialectService
         // FROM t, (SELECT t.x) s and JOIN (SELECT t.x …) d both run: DuckDB's derived tables see the items before them.
         // INSERT OR REPLACE / OR IGNORE INTO t: the conflict clause stands before INTO.
         ImplicitLateral = true, OrConflictClause = true, EndsFromItem = EndsFromItem,
+        // Phase 1 item 6: the built-in functions (signature help), duckdb_*() and the information_schema / pg_catalog views.
+        BuiltinRoutines = CatalogRoutines, SystemRelations = CatalogRelations, UnqualifiedSystemSchemas = MainOnly,
         BuiltinTypes =
         [
             "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "HUGEINT", "UINTEGER", "UBIGINT", "DECIMAL", "DOUBLE", "FLOAT", "BOOLEAN", "VARCHAR", "BLOB",
@@ -406,12 +414,17 @@ public sealed class DuckDbLanguageService : IDialectService
         return schema;
     }
 
-    /// <summary>Each USE / SET schema statement of the text: where it ends and the schema unqualified names resolve to after it.</summary>
-    static List<(int End, string Schema)> SchemaSwitches(string text, string? database)
+    /// <summary>Each USE / SET schema statement of the document: where it ends and the schema unqualified names resolve to after it.</summary>
+    static List<(int End, string Schema)> SchemaSwitches(IReadOnlyList<List<PgToken>> statements, string? database)
     {
         var switches = new List<(int End, string Schema)>();
-        foreach (var st in DuckDbTokenizer.Split(DuckDbTokenizer.Tokenize(text)))
+        for (var k = 0; k < statements.Count; k++)
         {
+            Tier2Cancellation.Check(k);
+            var st = statements[k];
+            // Only a USE or SET statement is looked at closer (most of a long script is neither).
+            var lead = st.FirstOrDefault(t => !t.IsTrivia);
+            if (!(lead.Is("USE") || lead.Is("SET"))) continue;
             var code = st.Where(t => !t.IsTrivia && t.Text != ";").ToList();
             if (code.Count < 2) continue;
             string? schema = null;
@@ -446,12 +459,13 @@ public sealed class DuckDbLanguageService : IDialectService
     /// The schema unqualified names resolve to at <paramref name="offset"/>: the last <c>USE [catalog.]schema</c> or
     /// <c>SET schema / search_path = 'x'</c> before it, else main. A bare USE of a catalog (the session's database,
     /// memory, temp, system) leaves the schema at main.
-    /// The text's switches are found once per document (<see cref="DocumentScan{T}"/>).
+    /// The text's switches are found once per document text (<see cref="DocumentStatements"/>).
     /// </summary>
     static string SchemaFor(string? docId, string? text, int offset, string? database)
     {
         text ??= "";
-        var switches = DocumentScan<List<(int End, string Schema)>>.Get($"duckdb|{database}|{docId}", text, t => SchemaSwitches(t, database));
+        // Read from the document completion reads next (one tokenization for both, read in part as it changes: §14 #5f).
+        var switches = DocumentStatements.Scan(RulesFor("main"), text, docId, "duckdb-schemas|" + database, (sts, _) => SchemaSwitches(sts, database));
         return SchemaAt(switches, Math.Clamp(offset, 0, text.Length));
     }
 

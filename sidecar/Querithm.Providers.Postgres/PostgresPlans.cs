@@ -153,6 +153,7 @@ public sealed class PostgresScripter : IObjectScripter
         var major = (c as NpgsqlConnection)?.PostgreSqlVersion.Major;
         if (o.Kind == ObjectKind.Trigger) return await ScriptTriggerAsync(c, o, kind, major, ct).ConfigureAwait(false);
         if (o.Kind == ObjectKind.ForeignServer) return await ScriptForeignServerAsync(c, o, kind, ct).ConfigureAwait(false);
+        if (o.Kind == ObjectKind.Type && kind is not (ScriptKind.SelectTop or ScriptKind.Execute)) return await ScriptTypeAsync(c, o, kind, ct).ConfigureAwait(false);
         if (kind is ScriptKind.Enable or ScriptKind.Disable) throw new InvalidOperationException("Only triggers can be scripted as ENABLE / DISABLE.");
         switch (kind)
         {
@@ -197,6 +198,80 @@ public sealed class PostgresScripter : IObjectScripter
     {
         var quoted = "'" + text.Replace("'", "''") + "'";
         return text.Contains('\\') ? "E" + quoted.Replace("\\", "\\\\") : quoted;
+    }
+
+    /// <summary>
+    /// Phase 1 item 7 lists enums, domains and composite types (review 2026-12-03: scripting one threw "No definition"):
+    /// CREATE TYPE … AS ENUM / CREATE DOMAIN … / CREATE TYPE … AS (…), DROP with the matching word. Other kinds (range,
+    /// base) and ALTER are refused with the reason.
+    /// </summary>
+    static async Task<string> ScriptTypeAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)
+    {
+        var name = PostgresMetadata.Qualified(o);
+        if (kind is ScriptKind.Enable or ScriptKind.Disable) throw new InvalidOperationException("Only triggers can be scripted as ENABLE / DISABLE.");
+        if (kind == ScriptKind.Alter) throw new NotSupportedException("PostgreSQL has no CREATE OR REPLACE TYPE; use ALTER TYPE / ALTER DOMAIN, or script DROP and CREATE.");
+        string typtype; string? baseType = null, def = null; var notNull = false; long typeOid, relOid;
+        await using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT t.typtype::text, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault, t.oid::bigint, t.typrelid::bigint
+                FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = @s AND t.typname = @n
+                """;
+            Param(cmd, "s", o.Schema); Param(cmd, "n", o.Name);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) throw new InvalidOperationException($"The type {name} was not found; refresh the schema.");
+            typtype = r.GetString(0);
+            if (!r.IsDBNull(1)) baseType = r.GetString(1);
+            notNull = r.GetBoolean(2);
+            if (!r.IsDBNull(3)) def = r.GetString(3);
+            typeOid = r.GetInt64(4);
+            relOid = r.GetInt64(5);
+        }
+        var domain = typtype == "d";
+        if (kind == ScriptKind.Drop) return $"DROP {(domain ? "DOMAIN" : "TYPE")} IF EXISTS {name};\n";
+        var lines = new List<string>();
+        string create;
+        switch (typtype)
+        {
+            case "e":
+                await using (var cmd = c.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT enumlabel FROM pg_enum WHERE enumtypid = @o::oid ORDER BY enumsortorder";
+                    Param(cmd, "o", typeOid);
+                    await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await r.ReadAsync(ct).ConfigureAwait(false)) lines.Add("    " + SqlLiteral(r.GetString(0)));
+                }
+                create = $"CREATE TYPE {name} AS ENUM (\n{string.Join(",\n", lines)}\n);";
+                break;
+            case "d":
+                await using (var cmd = c.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = @o::oid AND contype <> 'n' ORDER BY conname";
+                    Param(cmd, "o", typeOid);
+                    await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await r.ReadAsync(ct).ConfigureAwait(false)) lines.Add($"    CONSTRAINT {PostgresMetadata.QuoteIdent(r.GetString(0))} {r.GetString(1)}");
+                }
+                create = $"CREATE DOMAIN {name} AS {baseType}{(def != null ? " DEFAULT " + def : "")}{(notNull ? " NOT NULL" : "")}{(lines.Count > 0 ? "\n" + string.Join("\n", lines) : "")};";
+                break;
+            case "c":
+                await using (var cmd = c.CreateCommand())
+                {
+                    cmd.CommandText = "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = @r::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+                    Param(cmd, "r", relOid);
+                    await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                    while (await r.ReadAsync(ct).ConfigureAwait(false)) lines.Add($"    {PostgresMetadata.QuoteIdent(r.GetString(0))} {r.GetString(1)}");
+                }
+                create = $"CREATE TYPE {name} AS (\n{string.Join(",\n", lines)}\n);";
+                break;
+            default:
+                throw new NotSupportedException($"Scripting {name} is not supported: only enum, domain and composite types can be scripted here.");
+        }
+        return kind == ScriptKind.DropCreate ? $"DROP {(domain ? "DOMAIN" : "TYPE")} IF EXISTS {name};\n{create}\n" : create + "\n";
+
+        static void Param(DbCommand cmd, string n, object v)
+        {
+            var p = cmd.CreateParameter(); p.ParameterName = n; p.Value = v; cmd.Parameters.Add(p);
+        }
     }
 
     static async Task<string> ScriptForeignServerAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)

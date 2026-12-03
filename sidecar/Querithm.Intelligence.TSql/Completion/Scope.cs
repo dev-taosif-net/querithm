@@ -70,6 +70,64 @@ sealed class Env(SchemaScope schema)
     public Dictionary<string, VarDecl> Vars { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, TableDecl> Tables { get; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> Cursors { get; } = [];
+    /// <summary>
+    /// Tables the script creates (CREATE TABLE, SELECT … INTO) above the cursor, by <see cref="ScriptKey"/>; null once the
+    /// script dropped one (a snapshot table too). Completion audit M6: before, only temp tables counted.
+    /// </summary>
+    public Dictionary<string, TableDecl?> ScriptTables { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The columns ALTER TABLE … ADD / DROP COLUMN changed above the cursor, by <see cref="ScriptKey"/>, in order.</summary>
+    public Dictionary<string, List<Func<List<(bool Add, Col Col)>>>> Altered { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The login's default schema in the current database (M6), dbo when the refresh read none.</summary>
+    public string DefaultSchema => Schema.Current?.DefaultSchema ?? "dbo";
+
+    /// <summary>schema.name of a table the script creates: no schema is the login's default schema (#temp tables keep their name).</summary>
+    public string CreateKey(string? schema, string name) => name.StartsWith('#') ? name : $"{schema ?? DefaultSchema}.{name}";
+
+    /// <summary>
+    /// schema.name a reference, ALTER or DROP of <paramref name="name"/> reaches, as the server resolves it: with no schema,
+    /// the login's default schema, then dbo — each the script's table (unless the script dropped it) or the snapshot's.
+    /// Neither: the default schema (review 2026-12-03: dbo was assumed, so a login defaulting elsewhere dropped the wrong table).
+    /// </summary>
+    public string ScriptKey(string? schema, string name)
+    {
+        if (schema != null || name.StartsWith('#')) return CreateKey(schema, name);
+        var def = DefaultSchema;
+        string? dropped = null;
+        foreach (var s in string.Equals(def, "dbo", StringComparison.OrdinalIgnoreCase) ? [def] : new[] { def, "dbo" })
+        {
+            var key = $"{s}.{name}";
+            if (ScriptTables.TryGetValue(key, out var t))
+            {
+                if (t != null) return key;
+                dropped ??= key; // dropped above: the name reaches the next schema, else this dropped table
+                continue;
+            }
+            if (Schema.Current?.Find(s, name, SchemaIndex.IsRowset) != null) return key;
+        }
+        return dropped ?? $"{def}.{name}";
+    }
+
+    /// <summary>The schema of a <see cref="ScriptKey"/> (null for a #temp table).</summary>
+    public static string? SchemaOfKey(string key) => key.IndexOf('.') is var dot and > 0 ? key[..dot] : null;
+
+    /// <summary><paramref name="cols"/> with the script's ALTER TABLE changes to <paramref name="key"/> applied.</summary>
+    public IReadOnlyList<Col> WithChanges(string key, IReadOnlyList<Col> cols)
+    {
+        if (!Altered.TryGetValue(key, out var changes)) return cols;
+        var list = cols.ToList();
+        foreach (var change in changes)
+        {
+            List<(bool Add, Col Col)> read;
+            try { read = change(); } catch { continue; } // a change that cannot be read is left out; completion never throws
+            foreach (var (add, col) in read)
+            {
+                list.RemoveAll(c => string.Equals(c.Name, col.Name, StringComparison.OrdinalIgnoreCase));
+                if (add) list.Add(col);
+            }
+        }
+        return list;
+    }
     public ModuleInfo? Module { get; set; }
     /// <summary>Every module header in the document, by lower-case name (for EXEC parameter defaults).</summary>
     public List<ModuleInfo> DocModules { get; } = [];
@@ -202,7 +260,7 @@ sealed class Resolver(Env env)
             if (name.StartsWith('#'))
             {
                 env.Tables.TryGetValue(name, out var t);
-                return new Source(exposed, SourceKind.TempTable, "temp table " + name, () => t?.Columns ?? []) { HasAlias = hasAlias };
+                return new Source(exposed, SourceKind.TempTable, "temp table " + name, () => env.WithChanges(name, t?.Columns ?? [])) { HasAlias = hasAlias };
             }
             if (name.StartsWith('@'))
             {
@@ -220,11 +278,22 @@ sealed class Resolver(Env env)
                 return new Source(exposed, SourceKind.Pseudo, name.ToLowerInvariant() + " (" + t.Display + ")", () => t.Columns) { HasAlias = hasAlias };
             }
         }
-        var obj = env.Schema.Find(db, schema, name, SchemaIndex.IsRowset);
+        // A table the script created (or dropped) above the cursor comes before the snapshot (completion audit M6).
+        var key = env.ScriptKey(schema, name);
+        if (db == null && env.ScriptTables.TryGetValue(key, out var created))
+        {
+            if (created == null) return new Source(exposed, SourceKind.Unknown, Qualified(db, schema, name), () => []) { HasAlias = hasAlias };
+            return new Source(exposed, SourceKind.Table, "table created in the script " + name, () => env.WithChanges(key, created.Columns)) { HasAlias = hasAlias };
+        }
+        // A bare name whose default-schema table the script dropped reaches dbo's, never the dropped one the snapshot still has.
+        var lookup = schema ?? (db == null && env.ScriptTables.TryGetValue(env.CreateKey(null, name), out var gone) && gone == null ? Env.SchemaOfKey(key) : null);
+        var obj = env.Schema.Find(db, lookup, name, SchemaIndex.IsRowset);
         if (obj == null)
             return new Source(exposed, SourceKind.Unknown, Qualified(db, schema, name), () => []) { HasAlias = hasAlias };
         var kind = obj.Kind switch { ObjectKind.View => SourceKind.View, ObjectKind.Tvf => SourceKind.Tvf, ObjectKind.Synonym => SourceKind.Synonym, _ => SourceKind.Table };
-        return new Source(exposed, kind, (db != null ? db + "." : "") + obj.Schema + "." + obj.Name, () => SnapCols(obj)) { HasAlias = hasAlias };
+        // A synonym's columns are its target's (completion audit M5).
+        var resolved = obj.Kind == ObjectKind.Synonym ? env.Schema.ForDatabase(db)?.Resolve(obj) ?? obj : obj;
+        return new Source(exposed, kind, (db != null ? db + "." : "") + obj.Schema + "." + obj.Name, () => db == null ? env.WithChanges(env.CreateKey(obj.Schema, obj.Name), SnapCols(resolved)) : SnapCols(resolved)) { HasAlias = hasAlias };
     }
 
     static string Qualified(string? db, string? schema, string name) =>

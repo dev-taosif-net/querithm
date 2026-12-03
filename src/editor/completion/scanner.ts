@@ -4,6 +4,7 @@
 import type { Dialect } from "../../ipc/contract";
 import type { Clause, CursorContext, SchemaIndex, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
+import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
 import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
   functionVerbs, reservedWords, statementKeywords,
@@ -105,6 +106,8 @@ const PROC_WORDS = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]);
 const BEGIN_TX = new Set(["TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION", "WORK", "ISOLATION", "ATOMIC"]);
 const END_SUFFIX = new Set(["TRY", "CATCH", "IF", "LOOP", "CASE", "CONVERSATION"]);
 const DROP_CONT = new Set(["COLUMN", "CONSTRAINT", "DEFAULT", "NOT", "IDENTITY", "EXPRESSION", "PERIOD"]);
+/** ALTER TABLE t DROP … actions that name no statement (MySQL / Oracle): `DROP FOREIGN KEY`, `DROP INDEX ix`, `DROP PRIMARY KEY`. */
+const ALTER_DROP_CONT = new Set(["FOREIGN", "PRIMARY", "INDEX", "KEY", "PARTITION", "CHECK", "UNUSED", "UNIQUE"]);
 const FK_ACTION = new Set(["CASCADE", "SET", "NO", "RESTRICT", "ROWS"]);
 const FUNC_KEYWORDS = new Set([
   "EXTRACT", "SUBSTRING", "TRIM", "POSITION", "OVERLAY", "CAST", "TRY_CAST", "CONVERT", "TRY_CONVERT", "COALESCE",
@@ -133,6 +136,12 @@ export class Splitter {
   private fromFirst = false;
   private header = false;
   private ddl = false;
+  /** The statement is ALTER TABLE (its DROP / RENAME actions name no statement). */
+  private alterTable = false;
+  /** The index of the ALTER TABLE target's last token: an action follows it or a ',' (-1 when unknown). */
+  private alterTarget = -1;
+  /** The dialect is T-SQL itself (`tsql` above means T-SQL's splitting rules, which every non-PostgreSQL dialect uses). */
+  private readonly sqlServer: boolean;
   private merge = false;
   private forceAfter = -1;
 
@@ -145,6 +154,7 @@ export class Splitter {
   /** `text`: what the tokens index, to tell a verb that starts a new line (NEWLINE_VERBS); without it none does. */
   constructor(private readonly T: Token[], dialect: Dialect, private readonly text = "") {
     this.tsql = !PG_RULES[dialect];
+    this.sqlServer = dialect === "tsql";
     this.stmt = statementKeywords(dialect);
     this.fnVerbs = functionVerbs(dialect);
     this.insertSet = dialect === "mySql";
@@ -157,7 +167,8 @@ export class Splitter {
     this.depth = 0;
     this.caseDepth = 0;
     this.insertPending = this.updateSetPending = this.withPending = this.explainPending = this.fromFirst = false;
-    this.header = this.ddl = this.merge = false;
+    this.header = this.ddl = this.merge = this.alterTable = false;
+    this.alterTarget = -1;
     this.forceAfter = -1;
   }
 
@@ -185,6 +196,15 @@ export class Splitter {
         const obj = W(T[j]);
         if (this.tsql && PROC_WORDS.has(obj)) this.header = true;
         else if (u === "ALTER" || !this.tsql) this.ddl = true;
+        if (u === "ALTER" && obj === "TABLE") {
+          this.alterTable = true;
+          // ALTER TABLE [IF EXISTS] [ONLY] [schema.]name
+          let t = j + 1;
+          if (W(T[t]) === "IF" && W(T[t + 1]) === "EXISTS") t += 2;
+          if (W(T[t]) === "ONLY") t++;
+          while (isNameTok(T[t]) && isPunct(T[t + 1], ".") && isNameTok(T[t + 2])) t += 2;
+          this.alterTarget = isNameTok(T[t]) ? t : -1;
+        }
         break;
       }
       case "BEGIN": {
@@ -303,13 +323,22 @@ export class Splitter {
         if (this.insertSet && this.insertPending && (this.kind === "INSERT" || this.kind === "REPLACE")) return false;
         return !this.updateSetPending && !this.ddl && pu !== "DELETE" && pu !== "UPDATE";
       case "ALTER": return !(this.ddl && nu === "COLUMN");
-      case "DROP": return !(this.ddl && DROP_CONT.has(nu)) && pu !== "COMMIT";
+      // MySQL / PostgreSQL ALTER TABLE t DROP FOREIGN KEY | INDEX | PRIMARY KEY …: an action. Not T-SQL, whose `DROP INDEX`
+      // on the next line after an ALTER without ';' is a statement of its own (review 2026-12-02).
+      // Only right after the target (a ',' before it is no boundary already): a DROP INDEX on the line after a finished
+      // ALTER TABLE is a statement of its own (review 2026-12-02).
+      case "DROP": return !(this.ddl && (DROP_CONT.has(nu) || (this.alterTable && !this.sqlServer && i - 1 === this.alterTarget && ALTER_DROP_CONT.has(nu)))) && pu !== "COMMIT";
+      // ALTER TABLE t RENAME COLUMN | TO | CONSTRAINT | INDEX (MySQL, PostgreSQL): an action, not RENAME TABLE / USER.
+      case "RENAME": return !(this.alterTable && i - 1 === this.alterTarget && ["COLUMN", "TO", "CONSTRAINT", "INDEX", "KEY", "AS"].includes(nu));
       case "IF": return !OBJECT_KIND_WORDS.has(pu);
       case "FETCH": {
         const n2 = W(T[i + 2]);
         return !((nu === "FIRST" || nu === "NEXT") && n2 !== "FROM" && n2 !== "IN");
       }
       case "COMMIT": case "ROLLBACK": return pu !== "ON";
+      // MySQL `FROM t USE INDEX (…)` / `USE KEY (…)`: an index hint, not USE db (Phase 1 item 7: the hint's index names
+      // need the table before it).
+      case "USE": return nu !== "INDEX" && nu !== "KEY";
       default: return true;
     }
   }
@@ -1702,12 +1731,22 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
       const be = cur.open ? cur.end : cur.end - cur.tag;
       if ((pu === "AS" || pu === "DO") && offset >= bs && offset <= be) return scanBody(text, T, idx, bs, be, offset, depth, dialect);
     }
+    // `nextval('|` / `date_trunc('|` (PostgreSQL, DuckDB): a name inside the string (completion audit Phase 1 item 5).
+    if (!cur.tag && text[cur.start] === "'" && offset > cur.start) {
+      const sp = stringSlot(T, idx, dialect);
+      if (sp) return inTextSlot(text, T, idx, cur.start + 1, offset, dialect, sp, true);
+    }
     return inStringContext(text, T, idx, offset, dialect);
   }
   const ci = lastStartingBefore(stream.comments, offset);
   if (ci >= 0) {
     const c = stream.comments[ci];
-    if (offset < c.end || (offset === c.end && (c.line || c.open))) return inStringContext(text, T, idx, offset, dialect);
+    if (offset < c.end || (offset === c.end && (c.line || c.open))) {
+      // `SELECT /*+ |` (Oracle, MySQL): the optimizer hints.
+      const sp = hintSlot(text.slice(c.start, offset), idx >= 0 && T[idx].end <= c.start ? T[idx] : undefined, dialect);
+      if (sp) return inTextSlot(text, T, idx, c.start + 3, offset, dialect, sp, false);
+      return inStringContext(text, T, idx, offset, dialect);
+    }
   }
 
   // The word being typed
@@ -1731,6 +1770,8 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
 
   // Qualifier: name chain glued to the prefix (or cursor) by '.'
   let qualifier: string | undefined;
+  /** The token before the qualifier chain (k when there is none). */
+  let beforeQualifier = k;
   {
     const anchor = pi >= 0 ? T[pi].start : offset;
     let j = k;
@@ -1748,7 +1789,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
         if (isPunct(t, ".") && t.end === T[j + 1].start) { parts.unshift(""); j--; continue; }
         break;
       }
-      if (parts.length && parts.some((p) => p !== "")) qualifier = parts.join(".");
+      if (parts.length && parts.some((p) => p !== "")) { qualifier = parts.join("."); beforeQualifier = j; }
     }
   }
 
@@ -1780,6 +1821,21 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
   }
   if (k < loc.start || loc.afterCursor) return ctx;
 
+  // Context breadth: DDL / DCL / session statements, hints, date parts, collations, styles, sequences. After a qualifier
+  // only an object or index list applies (`DROP VIEW sales.|`: that schema's views; `DROP INDEX sales.|`: its indexes).
+  if (beforeQualifier >= loc.start) {
+    const sp = breadthAt(T, loc.start, beforeQualifier, dialect, prefix, text, pi >= 0 ? T[pi].start : offset);
+    if (sp && (qualifier === undefined || sp.kind === "objects" || sp.kind === "indexes")) {
+      // A T-SQL #temp table or table variable's columns come from the batch (no snapshot entry).
+      if (sp.kind === "columns" && dialect === "tsql" && (sp.table.name.startsWith("#") || sp.table.name.startsWith("@"))) {
+        const t: TableInScope = { name: sp.table.name, isCte: false, isDerived: false };
+        attachTempColumns([t], text, T, k, dialect, stream.marks);
+        if (t.columns?.length) sp.table = { ...sp.table, columns: t.columns };
+      }
+      ctx.special = sp;
+    }
+  }
+
   const { frame, parent } = an.walk(k);
   let clause: Clause = frame.clause;
   let slot: CursorContext["slot"];
@@ -1797,7 +1853,11 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
     clause = "declare";
   } else if (frame.fn === "colDefs") {
     const p2 = T[k - 1];
-    if (isNameTok(prev) && k - 1 >= frame.open && (isPunct(p2, "(") || isPunct(p2, ","))) clause = "declare";
+    if (isNameTok(prev) && k - 1 >= frame.open && (isPunct(p2, "(") || isPunct(p2, ","))) {
+      clause = "declare";
+      // A column's type: tier 1's types alone (tier 2 offered functions there, completion audit low item).
+      ctx.special ??= { kind: "types" };
+    }
     else if (isPunct(prev, "(") || isPunct(prev, ",")) { clause = "unknown"; slot = "name"; }
     else clause = "unknown";
   } else if (isHeader && frame.fn !== "call" && frame.fn !== "sub" && clause === "unknown") {
@@ -2010,6 +2070,32 @@ function inStringContext(text: string, T: Token[], idx: number, offset: number, 
     ctx.statementStart = b.start;
     ctx.statementEnd = Math.max(b.end, offset);
   } catch { /* keep defaults */ }
+  return ctx;
+}
+
+const TEXT_WORD = /[\p{L}\p{N}_$#]/u;
+
+/**
+ * A context-breadth slot inside a string or comment (`nextval('sales.|`, `/*+ FU|`): the word before the cursor (from
+ * `from`, the text's first character after its opening quote or `/*+`) is the prefix; a name before a '.' in it, the
+ * qualifier. Characters of one string or comment, never SQL tokens.
+ */
+function inTextSlot(text: string, T: Token[], idx: number, from: number, offset: number, dialect: Dialect, special: Special, inString: boolean): CursorContext {
+  const ctx = inStringContext(text, T, idx, offset, dialect);
+  let start = offset;
+  while (start > from && TEXT_WORD.test(text[start - 1])) start--;
+  if (inString && start > from && text[start - 1] === ".") {
+    let q = start - 1;
+    while (q > from && TEXT_WORD.test(text[q - 1])) q--;
+    if (q < start - 1 && q === from) ctx.qualifier = text.slice(q, start - 1);
+  }
+  // Anything else between the opening and the word (a space, an operator) in a string: not a name being typed.
+  if (inString && ctx.qualifier === undefined && start !== from) return ctx;
+  ctx.inStringOrComment = false;
+  ctx.prefix = text.slice(start, offset);
+  ctx.prefixStart = start;
+  ctx.special = special;
+  ctx.specialInText = true;
   return ctx;
 }
 

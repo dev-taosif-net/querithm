@@ -215,6 +215,38 @@ public sealed class OracleMetadataIntegrationTests
         await DropAsync(c, "TABLE", "Q_S05_MARK");
     }
 
+    /// <summary>Completion audit Phase 1 item 7: descriptions of a table, a view and their columns; COMMENT ON moves the marker.</summary>
+    [IntegrationFact]
+    public async Task Descriptions_are_read_and_COMMENT_ON_moves_the_marker()
+    {
+        await using var c = await OpenAsync();
+        await DropAsync(c, "VIEW", "Q_P1_DESC_V");
+        await DropAsync(c, "TABLE", "Q_P1_DESC");
+        await ExecAsync(c, "CREATE TABLE q_p1_desc (id NUMBER PRIMARY KEY, amount NUMBER(12,2))");
+        await ExecAsync(c, "CREATE VIEW q_p1_desc_v AS SELECT id FROM q_p1_desc");
+        var meta = new OracleMetadata();
+        async Task<ObjectStamp> StampAsync(string name) => One(await meta.GetStampsAsync(c, Timeout()), AppSchema, name);
+
+        var start = (await StampAsync("Q_P1_DESC")).Marker;
+        await ExecAsync(c, "COMMENT ON TABLE q_p1_desc IS 'One row per order'");
+        var commented = (await StampAsync("Q_P1_DESC")).Marker;
+        Assert.NotEqual(start, commented);
+        await ExecAsync(c, "COMMENT ON COLUMN q_p1_desc.amount IS 'Gross'");
+        Assert.NotEqual(commented, (await StampAsync("Q_P1_DESC")).Marker);
+        await ExecAsync(c, "COMMENT ON TABLE q_p1_desc_v IS 'Ids only'");
+
+        var table = await StampAsync("Q_P1_DESC");
+        var view = await StampAsync("Q_P1_DESC_V");
+        var details = await meta.GetDetailsAsync(c, [table.Id, view.Id], Timeout());
+        Assert.Equal("One row per order", Assert.Single(details.Comments!, x => x.ObjectId == table.Id).Note);
+        Assert.Equal("Ids only", Assert.Single(details.Comments!, x => x.ObjectId == view.Id).Note);
+        Assert.Equal("Gross", details.Columns.Single(x => x.ObjectId == table.Id && x.Name == "AMOUNT").Comment);
+        Assert.Null(details.Columns.Single(x => x.ObjectId == table.Id && x.Name == "ID").Comment);
+        Assert.Empty(meta.Notes(c));
+        await DropAsync(c, "VIEW", "Q_P1_DESC_V");
+        await DropAsync(c, "TABLE", "Q_P1_DESC");
+    }
+
     [IntegrationFact]
     public async Task A_PLSQL_marker_moves_with_its_source_and_its_trigger_enable_state()
     {

@@ -369,7 +369,8 @@ public static class ResultSources
     /// </summary>
     static SnapObject? Find(SchemaIndex index, string? schema, string name, out bool ambiguous)
     {
-        static bool Rowset(SnapObject o) => o.Kind is ObjectKind.Table or ObjectKind.View;
+        // Never a bundled system view (completion audit Phase 1 item 6): it is in the index for completion, not editable.
+        static bool Rowset(SnapObject o) => o.Kind is ObjectKind.Table or ObjectKind.View && !SchemaIndex.IsSystem(o);
         ambiguous = false;
         if (schema != null) return index.Find(schema, name, Rowset);
         var any = index.Find(null, name, Rowset);

@@ -5,7 +5,7 @@ using Querithm.Contract.Providers;
 
 namespace Querithm.Core.Store;
 
-public sealed record SnapshotRow(SnapshotStatus Status, long? RefreshedAt, string? ServerVersion, string? Error, string[]? Notes = null);
+public sealed record SnapshotRow(SnapshotStatus Status, long? RefreshedAt, string? ServerVersion, string? Error, string[]? Notes = null, string[]? SearchPath = null);
 
 /// <summary>obj/col/param/fk/idx tables (§8). Autocomplete and the explorer read only from here.</summary>
 public sealed class MetadataStore(LocalStore store)
@@ -13,10 +13,10 @@ public sealed class MetadataStore(LocalStore store)
     public SnapshotRow? GetSnapshotRow(string profileId, string database)
     {
         using var c = store.Open();
-        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
+        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes, search_path FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
             ("$p", profileId), ("$d", database));
         using var r = cmd.ExecuteReader();
-        return r.Read() ? new SnapshotRow(EnumText.Parse(r.Str(0), SnapshotStatus.Empty), r.Long(1), r.Str(2), r.Str(3), NotesOf(r.Str(4))) : null;
+        return r.Read() ? new SnapshotRow(EnumText.Parse(r.Str(0), SnapshotStatus.Empty), r.Long(1), r.Str(2), r.Str(3), NotesOf(r.Str(4)), NotesOf(r.Str(5))) : null;
     }
 
     public void SetStatus(string profileId, string database, SnapshotStatus status, string? error = null, string? serverVersion = null, long? refreshedAt = null)
@@ -49,6 +49,14 @@ public sealed class MetadataStore(LocalStore store)
         catch (JsonException) { return null; } // a damaged cell loses its notes, never the snapshot
     }
 
+    /// <summary>An index's columns; a damaged or empty cell is none, never a failed snapshot (review 2026-12-03).</summary>
+    static string[] ColumnsOf(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return [];
+        try { return JsonSerializer.Deserialize(json, StoreJsonContext.Default.StringArray) ?? []; }
+        catch (JsonException) { return []; }
+    }
+
     /// <summary>Current change markers (modify_date ticks / xmin) per object id.</summary>
     public Dictionary<long, long> GetMarkers(string profileId, string database)
     {
@@ -64,7 +72,7 @@ public sealed class MetadataStore(LocalStore store)
     /// <summary>Writes one refresh in one transaction (§8 step 4).</summary>
     /// <param name="notes">What the provider could not read this time (<see cref="IMetadataProvider.Notes"/>); replaces the last refresh's.</param>
     public void ApplyRefresh(string profileId, string database, bool full, IReadOnlyList<ObjectStamp> changed, IReadOnlyCollection<long> removed,
-        MetadataBundle details, string serverVersion, IReadOnlyList<string>? notes = null)
+        MetadataBundle details, string serverVersion, IReadOnlyList<string>? notes = null, IReadOnlyList<string>? searchPath = null)
     {
         using var c = store.Open();
         using var tx = c.BeginTransaction();
@@ -91,15 +99,17 @@ public sealed class MetadataStore(LocalStore store)
         }
 
         var detailNotes = (details.Notes ?? []).GroupBy(x => x.ObjectId).ToDictionary(g => g.Key, g => string.Join("; ", g.Select(x => x.Note)));
+        var comments = (details.Comments ?? []).Where(x => !string.IsNullOrWhiteSpace(x.Note)).GroupBy(x => x.ObjectId).ToDictionary(g => g.Key, g => Bounded(g.First().Note)!);
         var members = (details.Members ?? []).GroupBy(x => x.ObjectId)
             .ToDictionary(g => g.Key, g => JsonSerializer.Serialize(g.OrderBy(x => x.Ordinal).Select(x => x.Text).ToArray(), StoreJsonContext.Default.StringArray));
-        using (var cmd = c.Cmd("INSERT OR REPLACE INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date, return_type, parent_object_id, no_rollback_engine, note, spec_object_id, members, target_object_id, row_address) VALUES ($p,$d,$id,$s,$n,$k,$m,$rt,$par,$nr,$note,$spec,$mem,$tgt,$ra)", tx))
+        using (var cmd = c.Cmd("INSERT OR REPLACE INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date, return_type, parent_object_id, no_rollback_engine, note, spec_object_id, members, target_object_id, row_address, comment) VALUES ($p,$d,$id,$s,$n,$k,$m,$rt,$par,$nr,$note,$spec,$mem,$tgt,$ra,$cm)", tx))
         {
             var pId = Param(cmd, "$p", profileId); var pDb = Param(cmd, "$d", database);
             var id = Param(cmd, "$id"); var s = Param(cmd, "$s"); var n = Param(cmd, "$n"); var k = Param(cmd, "$k"); var m = Param(cmd, "$m"); var rt = Param(cmd, "$rt"); var par = Param(cmd, "$par"); var nr = Param(cmd, "$nr"); var note = Param(cmd, "$note");
-            var spec = Param(cmd, "$spec"); var mem = Param(cmd, "$mem"); var tgt = Param(cmd, "$tgt"); var ra = Param(cmd, "$ra");
+            var spec = Param(cmd, "$spec"); var mem = Param(cmd, "$mem"); var tgt = Param(cmd, "$tgt"); var ra = Param(cmd, "$ra"); var cm = Param(cmd, "$cm");
             foreach (var o in changed)
             {
+                cm.Value = comments.TryGetValue(o.Id, out var comment) ? comment : DBNull.Value;
                 ra.Value = (object?)o.RowAddress ?? DBNull.Value;
                 spec.Value = (object?)o.SpecObjectId ?? DBNull.Value;
                 tgt.Value = (object?)o.TargetObjectId ?? DBNull.Value;
@@ -112,27 +122,31 @@ public sealed class MetadataStore(LocalStore store)
             }
         }
         using (var cmd = c.Cmd("""
-            INSERT OR REPLACE INTO col (profile_id, database, object_id, ordinal, name, type_name, max_len, precision, scale, nullable, is_identity, is_computed, default_expr)
-            VALUES ($p,$d,$o,$ord,$n,$t,$ml,$pr,$sc,$nu,$id,$cp,$def)
+            INSERT OR REPLACE INTO col (profile_id, database, object_id, ordinal, name, type_name, max_len, precision, scale, nullable, is_identity, is_computed, default_expr, comment)
+            VALUES ($p,$d,$o,$ord,$n,$t,$ml,$pr,$sc,$nu,$id,$cp,$def,$cm)
             """, tx))
         {
             Param(cmd, "$p", profileId); Param(cmd, "$d", database);
             var o = Param(cmd, "$o"); var ord = Param(cmd, "$ord"); var n = Param(cmd, "$n"); var t = Param(cmd, "$t"); var ml = Param(cmd, "$ml");
             var pr = Param(cmd, "$pr"); var sc = Param(cmd, "$sc"); var nu = Param(cmd, "$nu"); var idn = Param(cmd, "$id"); var cp = Param(cmd, "$cp"); var def = Param(cmd, "$def");
+            var cm = Param(cmd, "$cm");
             foreach (var col in details.Columns)
             {
+                cm.Value = (object?)Bounded(col.Comment) ?? DBNull.Value;
                 o.Value = col.ObjectId; ord.Value = col.Ordinal; n.Value = col.Name; t.Value = col.TypeName; ml.Value = Db(col.MaxLen);
                 pr.Value = Db(col.Precision); sc.Value = Db(col.Scale); nu.Value = col.Nullable ? 1 : 0; idn.Value = col.Identity ? 1 : 0;
                 cp.Value = col.Computed ? 1 : 0; def.Value = (object?)col.Default ?? DBNull.Value;
                 cmd.ExecuteNonQuery();
             }
         }
-        using (var cmd = c.Cmd("INSERT OR REPLACE INTO param (profile_id, database, object_id, ordinal, name, type_name, max_len, is_output, has_default) VALUES ($p,$d,$o,$ord,$n,$t,$ml,$out,$def)", tx))
+        using (var cmd = c.Cmd("INSERT OR REPLACE INTO param (profile_id, database, object_id, ordinal, name, type_name, max_len, is_output, has_default, default_expr) VALUES ($p,$d,$o,$ord,$n,$t,$ml,$out,$def,$dx)", tx))
         {
             Param(cmd, "$p", profileId); Param(cmd, "$d", database);
             var o = Param(cmd, "$o"); var ord = Param(cmd, "$ord"); var n = Param(cmd, "$n"); var t = Param(cmd, "$t"); var ml = Param(cmd, "$ml"); var outp = Param(cmd, "$out"); var def = Param(cmd, "$def");
+            var dx = Param(cmd, "$dx");
             foreach (var p in details.Params)
             {
+                dx.Value = (object?)Bounded(p.Default) ?? DBNull.Value;
                 o.Value = p.ObjectId; ord.Value = p.Ordinal; n.Value = p.Name; t.Value = p.TypeName; ml.Value = Db(p.MaxLen); outp.Value = p.Output ? 1 : 0; def.Value = p.HasDefault ? 1 : 0;
                 cmd.ExecuteNonQuery();
             }
@@ -158,14 +172,43 @@ public sealed class MetadataStore(LocalStore store)
             }
         }
         c.Cmd("""
-            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes) VALUES ($p,$d,$t,$v,'fresh',NULL,$n)
-            ON CONFLICT(profile_id, database) DO UPDATE SET refreshed_at=$t, server_version=$v, status='fresh', error=NULL, notes=$n
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes, search_path) VALUES ($p,$d,$t,$v,'fresh',NULL,$n,$sp)
+            ON CONFLICT(profile_id, database) DO UPDATE SET refreshed_at=$t, server_version=$v, status='fresh', error=NULL, notes=$n, search_path=$sp
             """, tx, ("$p", profileId), ("$d", database), ("$t", Time.NowMs()), ("$v", serverVersion),
-            ("$n", notes is { Count: > 0 } ? JsonSerializer.Serialize(notes.ToArray(), StoreJsonContext.Default.StringArray) : null)).ExecuteNonQuery();
+            ("$n", notes is { Count: > 0 } ? JsonSerializer.Serialize(notes.ToArray(), StoreJsonContext.Default.StringArray) : null),
+            ("$sp", SearchPathJson(searchPath))).ExecuteNonQuery();
         tx.Commit();
     }
 
     static object Db(int? v) => v.HasValue ? v.Value : DBNull.Value;
+
+    /// <summary>At most 16 schema names of at most 128 characters each: the server's answer is untrusted (§13 rule 7).</summary>
+    static string? SearchPathJson(IReadOnlyList<string>? path) =>
+        BoundSearchPath(path) is { } kept ? JsonSerializer.Serialize(kept, StoreJsonContext.Default.StringArray) : null;
+
+    /// <summary>The search path as stored (and sent with meta.updated): bounded as <see cref="SearchPathJson"/> says; null when empty.</summary>
+    internal static string[]? BoundSearchPath(IReadOnlyList<string>? path)
+    {
+        var kept = path?.Where(s => !string.IsNullOrEmpty(s) && s.Length <= 128).Take(16).ToArray();
+        return kept is { Length: > 0 } ? kept : null;
+    }
+
+    /// <summary>
+    /// The longest description or parameter default kept (Phase 1 item 7). Descriptions are free text the server returns
+    /// (untrusted, §13 rule 7) and every one crosses IPC with the snapshot: a long one is cut and ends with "…".
+    /// </summary>
+    public const int MaxCommentLength = 1000;
+
+    /// <summary>The text trimmed and cut to <see cref="MaxCommentLength"/>, or null when there is none.</summary>
+    internal static string? Bounded(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        text = text.Trim();
+        if (text.Length <= MaxCommentLength) return text;
+        var cut = MaxCommentLength - 1;
+        if (char.IsHighSurrogate(text[cut - 1])) cut--; // never half a surrogate pair
+        return text[..cut] + "…";
+    }
 
     static SqliteParameter Param(SqliteCommand cmd, string name, object? value = null)
     {
@@ -186,14 +229,24 @@ public sealed class MetadataStore(LocalStore store)
         var filter = onlyIds == null ? "" : " AND object_id IN (SELECT value FROM json_each($ids))";
         (string, object?)[] key = onlyIds == null ? [("$p", profileId), ("$d", database)] : [("$p", profileId), ("$d", database), ("$ids", IdsJson(onlyIds))];
 
+        // Phase 1 item 7: every index rides with its table (completion's index-name slots, the hover); the primary key's
+        // columns mark the key columns as before.
         var pkCols = new Dictionary<long, HashSet<string>>();
-        using (var cmd = c.Cmd($"SELECT object_id, columns_json FROM idx WHERE profile_id=$p AND database=$d AND is_primary=1{filter}", null, key))
+        var indexesOf = new Dictionary<long, List<IndexInfo>>();
+        using (var cmd = c.Cmd($"SELECT object_id, name, is_unique, is_primary, columns_json, not_key FROM idx WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, is_primary DESC, name", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
-                pkCols[r.GetInt64(0)] = new HashSet<string>(JsonSerializer.Deserialize(r.GetString(1), StoreJsonContext.Default.StringArray) ?? [], StringComparer.OrdinalIgnoreCase);
+            {
+                var oid = r.GetInt64(0);
+                var cols = ColumnsOf(r.Str(4));
+                var primary = r.Bool(3);
+                if (primary) pkCols[oid] = new HashSet<string>(cols, StringComparer.OrdinalIgnoreCase);
+                if (!indexesOf.TryGetValue(oid, out var list)) indexesOf[oid] = list = [];
+                list.Add(new IndexInfo { Name = r.Str(1) ?? "", IsUnique = r.Bool(2), IsPrimary = primary, Columns = cols, NotAKey = r.Bool(5) });
+            }
 
         var columns = new Dictionary<long, List<SnapColumn>>();
-        using (var cmd = c.Cmd($"SELECT object_id, name, type_name, nullable, is_identity, is_computed, default_expr, ordinal FROM col WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
+        using (var cmd = c.Cmd($"SELECT object_id, name, type_name, nullable, is_identity, is_computed, default_expr, ordinal, comment FROM col WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
@@ -203,22 +256,22 @@ public sealed class MetadataStore(LocalStore store)
                 list.Add(new SnapColumn
                 {
                     Name = name, Type = r.Str(2) ?? "", Nullable = r.Bool(3), Identity = r.Bool(4), Computed = r.Bool(5), Default = r.Str(6),
-                    Pk = pkCols.TryGetValue(oid, out var pks) && pks.Contains(name), Ordinal = r.GetInt32(7),
+                    Pk = pkCols.TryGetValue(oid, out var pks) && pks.Contains(name), Ordinal = r.GetInt32(7), Comment = r.Str(8),
                 });
             }
 
         var parms = new Dictionary<long, List<SnapParam>>();
-        using (var cmd = c.Cmd($"SELECT object_id, ordinal, name, type_name, is_output, has_default FROM param WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
+        using (var cmd = c.Cmd($"SELECT object_id, ordinal, name, type_name, is_output, has_default, default_expr FROM param WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
                 var oid = r.GetInt64(0);
                 if (!parms.TryGetValue(oid, out var list)) parms[oid] = list = [];
-                list.Add(new SnapParam { Ordinal = r.GetInt32(1), Name = r.Str(2) ?? "", Type = r.Str(3) ?? "", Output = r.Bool(4), HasDefault = r.Bool(5) });
+                list.Add(new SnapParam { Ordinal = r.GetInt32(1), Name = r.Str(2) ?? "", Type = r.Str(3) ?? "", Output = r.Bool(4), HasDefault = r.Bool(5), Default = r.Str(6) });
             }
 
         var objects = new List<SnapObject>();
-        using (var cmd = c.Cmd($"SELECT object_id, schema_name, name, kind, return_type, modify_date, parent_object_id, no_rollback_engine, note, spec_object_id, members, target_object_id, row_address FROM obj WHERE profile_id=$p AND database=$d{filter} ORDER BY schema_name, name", null, key))
+        using (var cmd = c.Cmd($"SELECT object_id, schema_name, name, kind, return_type, modify_date, parent_object_id, no_rollback_engine, note, spec_object_id, members, target_object_id, row_address, comment FROM obj WHERE profile_id=$p AND database=$d{filter} ORDER BY schema_name, name", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
@@ -232,6 +285,8 @@ public sealed class MetadataStore(LocalStore store)
                     NoRollbackEngine = r.Str(7), Note = r.Str(8), SpecObjectId = r.Long(9), Members = NotesOf(r.Str(10)), TargetObjectId = r.Long(11), RowAddress = r.Str(12),
                     Columns = columns.TryGetValue(oid, out var cl) ? cl.ToArray() : null,
                     Params = parms.TryGetValue(oid, out var pl) ? pl.ToArray() : null,
+                    Comment = r.Str(13),
+                    Indexes = indexesOf.TryGetValue(oid, out var il) ? il.ToArray() : null,
                 });
             }
 
@@ -252,6 +307,7 @@ public sealed class MetadataStore(LocalStore store)
             ServerVersion = row?.ServerVersion,
             Error = row?.Error,
             Notes = row?.Notes,
+            SearchPath = row?.SearchPath,
             Objects = objects.ToArray(),
             Fks = fks.ToArray(),
         };
@@ -279,8 +335,15 @@ public sealed class MetadataStore(LocalStore store)
     static SnapFk ReadFk(SqliteDataReader r) => new()
     {
         Name = r.GetString(0), Parent = r.GetInt64(1), Referenced = r.GetInt64(2),
-        Columns = JsonSerializer.Deserialize(r.GetString(3), Json.Context.FkColumnPairArray) ?? [],
+        Columns = FkColumnsOf(r.Str(3)),
     };
+
+    static FkColumnPair[] FkColumnsOf(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return [];
+        try { return JsonSerializer.Deserialize(json, Json.Context.FkColumnPairArray) ?? []; }
+        catch (JsonException) { return []; }
+    }
 
     public ObjectDetails Details(string profileId, string database, long objectId)
     {
@@ -288,11 +351,8 @@ public sealed class MetadataStore(LocalStore store)
         var obj = snap.Objects.FirstOrDefault();
         using var c = store.Open();
         (string, object?)[] key = [("$p", profileId), ("$d", database), ("$o", objectId)];
-        var indexes = new List<IndexInfo>();
-        using (var cmd = c.Cmd("SELECT name, is_unique, is_primary, columns_json, not_key FROM idx WHERE profile_id=$p AND database=$d AND object_id=$o ORDER BY is_primary DESC, name", null, key))
-        using (var r = cmd.ExecuteReader())
-            while (r.Read())
-                indexes.Add(new IndexInfo { Name = r.GetString(0), IsUnique = r.Bool(1), IsPrimary = r.Bool(2), Columns = JsonSerializer.Deserialize(r.GetString(3), StoreJsonContext.Default.StringArray) ?? [], NotAKey = r.Bool(4) });
+        // Load read the object's indexes already, in the same order (review 2026-12-03: a second query read them again).
+        var indexes = obj?.Indexes ?? [];
         var fks = new List<SnapFk>();
         var refBy = new List<SnapFk>();
         using (var cmd = c.Cmd("SELECT name, parent_object_id, referenced_object_id, columns_json FROM fk WHERE profile_id=$p AND database=$d AND (parent_object_id=$o OR referenced_object_id=$o)", null, key))

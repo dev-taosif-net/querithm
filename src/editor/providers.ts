@@ -1,7 +1,7 @@
 // Monaco providers (§9 Monaco wiring). Tier 1 answers synchronously; tier 2 (sidecar AST) refines in place.
 import type { CompletionItem, CompletionKind, Dialect } from "../ipc/contract";
 import { rpc } from "../ipc/client";
-import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt } from "./completion";
+import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
 import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
@@ -9,23 +9,23 @@ import { getStream, retainTokenStreams, tokenize, type Token } from "./completio
 import { prefixHash, tailHash } from "./prefixHash";
 import { MATCH_NONE, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
-import { expandWildcardAtOffset } from "./expandWildcard";
+import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
 import { suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
-import { modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
+import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
-import { ensureTabSnapshot, loginSchemaOf, tabScope, tabSnapshot, useSnapshots, willRetry } from "../store/snapshots";
+import { ensureTabSnapshot, loginSchemaOf, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry } from "../store/snapshots";
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
-import { columnLines, columnsTable, mdCode, mdFence, objectHeader, oneLine } from "./hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText } from "./hoverMarkdown";
 import { fkReference } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
@@ -83,6 +83,10 @@ const kindMap: Record<CompletionKind, monaco.languages.CompletionItemKind> = {
   cursor: monaco.languages.CompletionItemKind.Event,
   synonym: monaco.languages.CompletionItemKind.EnumMember,
   tableFunction: monaco.languages.CompletionItemKind.Constructor,
+  sequence: monaco.languages.CompletionItemKind.Unit,
+  index: monaco.languages.CompletionItemKind.Enum,
+  constraint: monaco.languages.CompletionItemKind.Constant,
+  package: monaco.languages.CompletionItemKind.Module,
 };
 
 /**
@@ -357,7 +361,9 @@ function toMonacoItem(item: Tier1Item | CompletionItem, range: monaco.IRange | m
     sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
     filterText: "filterText" in item ? (item.filterText ?? undefined) : undefined,
     range,
-    command: { id: "querithm.noteUsage", title: "", arguments: ["usageKey" in item && item.usageKey ? item.usageKey : item.label, ...(usageScope ?? [])] },
+    command: "action" in item && item.action === "pickColumns"
+      ? { id: "querithm.pickColumns", title: "Pick columns…" }
+      : { id: "querithm.noteUsage", title: "", arguments: ["usageKey" in item && item.usageKey ? item.usageKey : item.label, ...(usageScope ?? [])] },
   };
 }
 
@@ -372,10 +378,12 @@ const SPACE_TRIGGER_CLAUSES = new Set(["from", "join", "update", "insertInto", "
  * Anywhere else (`FROM t o |`, `WHERE a = 1 AND |`, `SELECT a, |`) Enter must start a new line, not accept the first
  * keyword or column; Ctrl+Space and typing a letter still open the list there.
  */
-function wantsList(trigger: monaco.languages.CompletionContext | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string }): boolean {
+function wantsList(trigger: monaco.languages.CompletionContext | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string } }): boolean {
   if (!trigger || trigger.triggerKind !== monaco.languages.CompletionTriggerKind.TriggerCharacter) return true;
   if (trigger.triggerCharacter !== " " && trigger.triggerCharacter !== ",") return true;
   if (ctx.prefix || ctx.qualifier !== undefined) return true;
+  // A context-breadth slot (`DROP VIEW |`, `COLLATE |`, `SET |`) has its own list; "none" is a new name.
+  if (ctx.special) return ctx.special.kind !== "none";
   return trigger.triggerCharacter === " " && SPACE_TRIGGER_CLAUSES.has(ctx.clause) && ctx.slot === undefined;
 }
 
@@ -430,6 +438,47 @@ export function closesOwnName(text: string, offset: number, t: Token, dialect: D
   return true;
 }
 
+/**
+ * Completion audit Phase 1 item 4: another database's index for a qualifier (`OtherDb.dbo.|`), loaded on first use; null
+ * while it loads or when the load found nothing.
+ */
+function otherDatabaseOf(profileId: string): (database: string) => SchemaIndex | null {
+  return (database) => {
+    const store = useSnapshots.getState();
+    // Every request: ensure() is a no-op while it is loaded or loading, and retries a failed load with its own backoff.
+    store.ensure(profileId, database);
+    const entry = store.entries[snapKey(profileId, database)];
+    return entry?.index?.objects.length ? entry.index : null;
+  };
+}
+
+/**
+ * Completion audit M6: a T-SQL or MySQL / MariaDB `USE db` above the cursor that names another database than the tab's. Names then resolve
+ * in that database: its cached snapshot, loaded on first use (none meanwhile — the tab's own objects would be wrong
+ * there, and tier 2 answers from the sidecar's cache). A name the server's database list does not hold has no snapshot.
+ * Undefined when nothing is switched.
+ */
+export function useSchemaAt(ctx: DocContext, text: string, offset: number): { database: string; schema: SchemaIndex | null } | undefined {
+  if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !ctx.database || ctx.sessionId) return undefined;
+  const named = useBefore(text, offset, ctx.dialect);
+  if (!named || named.toLowerCase() === ctx.database.toLowerCase()) return undefined;
+  const known = ctx.schema?.databases ?? [];
+  const database = known.find((d) => d.toLowerCase() === named.toLowerCase());
+  // No objects of its own meanwhile, but the server's database list stays (USE |, Other.dbo.|: review 2026-12-02).
+  const empty = (db: string): SchemaIndex | null => (ctx.schema ? { ...ctx.schema, database: db, objects: [], byName: new Map(), byQualified: new Map(), byId: new Map(), schemas: [], fks: [] } : null);
+  if (!database) return known.length ? { database: named, schema: empty(named) } : undefined;
+  const store = useSnapshots.getState();
+  store.ensure(ctx.profileId, database); // a no-op while loaded or loading; retries a failed load (its own backoff)
+  const entry = store.entries[snapKey(ctx.profileId, database)];
+  return { database, schema: entry?.index ?? empty(database) };
+}
+
+/** The schema a name at `offset` is read against: the database a USE above it chose (M6), the tab's otherwise. */
+export function schemaAtOffset(ctx: DocContext, text: string, offset: number): SchemaIndex | null {
+  const used = useSchemaAt(ctx, text, offset);
+  return used ? used.schema : ctx.schema;
+}
+
 function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Position, trigger?: monaco.languages.CompletionContext): monaco.languages.CompletionList {
   navigated.delete(model); // Monaco asks again: the list it shows next is focused anew anyway
   const ctx = docContext(model);
@@ -443,8 +492,11 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   const text = model.getValue();
   const usage = usageScores(ctx.profileId, ctx.database);
   const scope: [string, string] | undefined = ctx.profileId && ctx.database ? [ctx.profileId, ctx.database] : undefined;
-  const rowCounts = rowCountsFor(ctx.schema, ctx.snapVersion, ctx.profileId, ctx.database, ctx.sessionId);
-  const result = complete({ text, offset, dialect: ctx.dialect, schema: ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, rowCounts });
+  const used = useSchemaAt(ctx, text, offset);
+  const itemSchema = used ? used.schema : ctx.schema;
+  const rowCounts = used ? undefined : rowCountsFor(ctx.schema, ctx.snapVersion, ctx.profileId, ctx.database, ctx.sessionId);
+  const result = complete({ text, offset, dialect: ctx.dialect, schema: used ? used.schema : ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, aliasMask: useSettings.getState().aliasMask, rowCounts,
+    ...(ctx.profileId && !ctx.sessionId ? { otherDatabase: otherDatabaseOf(ctx.profileId) } : {}) });
   lastTier1Ms = performance.now() - t0;
   pushStat(completionStats.tier1, lastTier1Ms);
   if (result.context.inStringOrComment) {
@@ -494,7 +546,11 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   }
   // The sidecar sends at most TIER2_CAP items, those matching the word (CompletionFilter): a word no cached answer covers
   // asks again, and the newest answer at this place is shown meanwhile (lookupTier2).
-  const { exact, stale } = lookupTier2(baseKey, typed.toLowerCase());
+  // A context-breadth slot is tier 1's alone: tier 2 reads none of them and would add expression items (functions,
+  // columns) where only a date part, a hint or an object of one kind fits (completion audit Phase 1 item 5).
+  const sp = result.context.special;
+  const special = sp !== undefined && !(sp.kind === "objects" && sp.tier2);
+  const { exact, stale } = special ? { exact: undefined, stale: undefined } : lookupTier2(baseKey, typed.toLowerCase());
   const t2 = exact ?? stale;
   if (t2) {
     // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
@@ -508,7 +564,8 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
       if (open) next.filterText = open + (next.filterText ?? i.label);
       // An object only tier 2 lists (past tier 1's 500, or a context tier 1 does not read) looks like tier 1's rows.
       // Not after a typed qualifier: tier 2's bare name there belongs to that schema, not to the default one.
-      const o = !prev && ctx.schema && result.context.qualifier === undefined ? objectForItem(ctx.schema, i.kind, i.label) : undefined;
+      // After a USE, tier 2's items are the other database's: described from its schema, never the tab's (review 2026-12-03).
+      const o = !prev && itemSchema && result.context.qualifier === undefined ? objectForItem(itemSchema, i.kind, i.label) : undefined;
       if (o) {
         const description = objectDescription(o, rowCounts);
         next.label = { label: o.name, description };
@@ -534,11 +591,12 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
       merged.set(k, out);
     }
   }
-  if (!exact) scheduleTier2(model, ctx, text, offset, baseKey, new Set(merged.keys()), startOffset);
+  if (!exact && !special) scheduleTier2(model, ctx, text, offset, baseKey, new Set(merged.keys()), startOffset);
   // Library snippets only where a statement or an expression may start: never where a new name is typed (an alias
-  // after AS, a column definition) or inside an opened quote, whose name they would replace (completion audit, low).
+  // after AS, a column definition), in a context-breadth slot, or inside an opened quote, whose name they would replace
+  // (completion audit, low).
   const nameSlot = result.context.slot === "alias" || result.context.slot === "name";
-  const snippets = nameSlot || open ? [] : snippetSuggestions(ctx.dialect, text, result.context.prefixStart, offset, insert);
+  const snippets = nameSlot || open || sp !== undefined ? [] : snippetSuggestions(ctx.dialect, text, result.context.prefixStart, offset, insert);
   for (const item of snippets) merged.set(`snippet:${item.filterText}`, item);
   const status = schemaStatusItem(ctx, result.context, text.slice(startOffset, offset), insert);
   if (status) merged.set("status:", status);
@@ -667,26 +725,24 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
   const ctx = docContext(model);
   if (!ctx) return null;
   const offset = model.getOffsetAt(position);
-  const r = resolveObjectAt(model.getValue(), offset, ctx.dialect, ctx.schema);
+  const text = model.getValue();
+  const used = useSchemaAt(ctx, text, offset); // M6: a USE above the hovered name
+  const schema = used ? used.schema : ctx.schema;
+  const r = resolveObjectAt(text, offset, ctx.dialect, schema);
   if (!r) return null;
   const lines: string[] = [];
   if (r.column) {
     const col = r.column.table.columns?.find((c) => c.name.toLowerCase() === r.column!.name.toLowerCase());
     if (!col) return null;
     const t = r.column.table;
-    lines.push(...columnLines(`${t.schema}.${t.name}.${col.name}`, col, fkReference(ctx.schema, t.id, col.name)));
+    lines.push(...columnLines(`${t.schema}.${t.name}.${col.name}`, col, fkReference(schema, t.id, col.name)));
   } else if (r.object) {
     const o = r.object;
-    lines.push(objectHeader(o));
+    lines.push(objectHeader(o), ...commentLine(o.comment));
     if (o.params?.length) {
-      lines.push(
-        mdFence(
-          "sql",
-          o.params.map((p) => `${oneLine(p.name)} ${oneLine(p.type)}${p.output ? " OUTPUT" : ""}${p.hasDefault ? " = default" : ""}`).join(",\n") +
-            (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : ""),
-        ),
-      );
-    } else if (o.returnType) lines.push(`returns ${mdCode(o.returnType)}`);
+      lines.push(mdFence("sql", o.params.map(paramText).join(",\n") + (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : "")));
+    } else if (o.returnType && o.kind !== "type") lines.push(`returns ${mdCode(o.returnType)}`);
+    lines.push(...objectExtras(o));
     if (o.columns?.length) lines.push(...columnsTable(o.columns));
   } else if (r.variable) {
     return null;
@@ -788,6 +844,13 @@ export function installProviders() {
   if (installed) return;
   installed = true;
   monaco.editor.registerCommand("querithm.noteUsage", (_accessor, item: string, profileId?: string, database?: string) => noteUsage(item, profileId, database));
+  // Completion audit Phase 1 item 8: "Pick columns…" in the completion list opens the picker on the editor it was accepted in.
+  monaco.editor.registerCommand("querithm.pickColumns", () => {
+    const ed = focusedEditor(); // now: focus may move while the chunk loads
+    void import("./editorActions").then((m) => m.pickColumnsIn(ed)).catch((e: unknown) => {
+      void import("../store/ui").then(({ toast }) => toast("error", `Pick columns failed: ${e instanceof Error ? e.message : String(e)}`));
+    });
+  });
   // Uses still waiting for their batch are written before the window goes.
   if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage());
   // A schema that arrives (or fails) while the list is open replaces the "Loading schema…" row with the real names;
@@ -889,32 +952,36 @@ export function installProviders() {
         if (!ctx) return { actions: [], dispose() {} };
         const text = model.getValue();
         const offset = model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
-        const exp = expandWildcardAtOffset(text, offset, ctx.dialect, ctx.schema);
+        const exp = expandWildcardAtOffset(text, offset, ctx.dialect, schemaAtOffset(ctx, text, offset));
         if (!exp) return { actions: [], dispose() {} };
         const start = model.getPositionAt(exp.start);
         const end = model.getPositionAt(exp.end);
         const editRange = new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column);
-        return {
-          actions: [
-            {
-              title: "Expand '*' to column list",
-              kind: "refactor.rewrite",
-              edit: {
-                edits: [
-                  {
-                    resource: model.uri,
-                    textEdit: {
-                      range: editRange,
-                      text: exp.text,
-                    },
-                    versionId: model.getVersionId(),
-                  },
-                ],
-              },
+        const versionId = model.getVersionId();
+        const actions: monaco.languages.CodeAction[] = [
+          {
+            title: "Expand '*' to column list",
+            kind: "refactor.rewrite",
+            edit: { edits: [{ resource: model.uri, textEdit: { range: editRange, text: exp.text }, versionId }] },
+          },
+        ];
+        // Completion audit Phase 1 item 8: every `*` of the script, in one edit — offered only on a `*` that expands, so
+        // the whole script is read only then, never on every cursor move.
+        const all = expandAllWildcards(text, ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
+        if (all.length > 1) {
+          actions.push({
+            title: `Expand every '*' in the script (${all.length})`,
+            kind: "refactor.rewrite",
+            edit: {
+              edits: all.map((x) => {
+                const s = model.getPositionAt(x.start);
+                const e = model.getPositionAt(x.end);
+                return { resource: model.uri, textEdit: { range: new monaco.Range(s.lineNumber, s.column, e.lineNumber, e.column), text: x.text }, versionId };
+              }),
             },
-          ],
-          dispose() {},
-        };
+          });
+        }
+        return { actions, dispose() {} };
       },
     });
     monaco.languages.registerSignatureHelpProvider(lang, {
@@ -928,7 +995,8 @@ export function installProviders() {
         const offset = model.getOffsetAt(position);
         const text = model.getValue();
 
-        const t1 = tier1SignatureHelp(text, offset, ctx.dialect, ctx.schema);
+        const used = useSchemaAt(ctx, text, offset); // M6: a USE above the cursor
+        const t1 = tier1SignatureHelp(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
 
         if (t1) {
           return {

@@ -8,7 +8,7 @@ export { buildSchemaIndex, findObject, resolveTable } from "./schemaIndex";
 export { complete } from "./complete";
 export { matchRank, humpMatch, sortText } from "./rank";
 export {
-  statementBoundsAt, detectUse, undeclaredParameters, unsetUserVariables, identifierAt, resolveObjectAt,
+  statementBoundsAt, detectUse, useBefore, undeclaredParameters, unsetUserVariables, identifierAt, resolveObjectAt,
 } from "./sqlText";
 export type { IdentifierAt, ResolvedAt } from "./sqlText";
 export { keywordCaseEdit, applyKeywordCase } from "./keywordCase";

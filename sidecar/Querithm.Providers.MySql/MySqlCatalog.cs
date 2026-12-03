@@ -31,7 +31,7 @@ public sealed class MySqlMetadata : IMetadataProvider
 
     const string StampQuery = """
         SELECT t.TABLE_NAME, t.TABLE_TYPE, SHA2(CONCAT_WS('#',
-          (SELECT GROUP_CONCAT(CONCAT_WS('|', c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, IFNULL(c.COLUMN_DEFAULT, '~'), c.EXTRA, IFNULL(c.GENERATION_EXPRESSION, ''))
+          (SELECT GROUP_CONCAT(CONCAT_WS('|', c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE, IFNULL(c.COLUMN_DEFAULT, '~'), c.EXTRA, IFNULL(c.GENERATION_EXPRESSION, ''), c.COLUMN_COMMENT)
              ORDER BY c.ORDINAL_POSITION SEPARATOR '\n') FROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME),
           (SELECT GROUP_CONCAT(CONCAT_WS('|', s.INDEX_NAME, s.NON_UNIQUE, s.SEQ_IN_INDEX, IFNULL(s.COLUMN_NAME, '~')) ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX SEPARATOR '\n')
              FROM information_schema.STATISTICS s WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME),
@@ -40,7 +40,7 @@ public sealed class MySqlMetadata : IMetadataProvider
              WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME AND k.REFERENCED_TABLE_NAME IS NOT NULL),
           (SELECT GROUP_CONCAT(tr.TRIGGER_NAME ORDER BY tr.TRIGGER_NAME) FROM information_schema.TRIGGERS tr WHERE tr.EVENT_OBJECT_SCHEMA = t.TABLE_SCHEMA AND tr.EVENT_OBJECT_TABLE = t.TABLE_NAME),
           (SELECT v.VIEW_DEFINITION FROM information_schema.VIEWS v WHERE v.TABLE_SCHEMA = t.TABLE_SCHEMA AND v.TABLE_NAME = t.TABLE_NAME),
-          IFNULL(t.ENGINE, '')), 256) AS marker, NULL AS parent, NULL AS rtype,
+          IFNULL(t.ENGINE, ''), CASE WHEN t.TABLE_TYPE <> 'VIEW' THEN IFNULL(t.TABLE_COMMENT, '') END), 256) AS marker, NULL AS parent, NULL AS rtype,
           CASE WHEN t.ENGINE IS NOT NULL AND t.TABLE_TYPE <> 'VIEW'
                 AND IFNULL((SELECT e.TRANSACTIONS FROM information_schema.ENGINES e WHERE e.ENGINE = t.ENGINE), 'NO') <> 'YES'
                THEN t.ENGINE END AS no_rollback,
@@ -48,7 +48,7 @@ public sealed class MySqlMetadata : IMetadataProvider
                THEN UPPER(t.ENGINE) END AS ext_engine
         FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE()
         UNION ALL
-        SELECT r.ROUTINE_NAME, r.ROUTINE_TYPE, SHA2(CONCAT_WS('#', IFNULL(r.ROUTINE_DEFINITION, ''), IFNULL(r.DTD_IDENTIFIER, ''), r.SQL_MODE,
+        SELECT r.ROUTINE_NAME, r.ROUTINE_TYPE, SHA2(CONCAT_WS('#', IFNULL(r.ROUTINE_DEFINITION, ''), IFNULL(r.DTD_IDENTIFIER, ''), r.SQL_MODE, IFNULL(r.ROUTINE_COMMENT, ''),
           (SELECT GROUP_CONCAT(CONCAT_WS('|', p.PARAMETER_MODE, p.PARAMETER_NAME, p.DTD_IDENTIFIER) ORDER BY p.ORDINAL_POSITION SEPARATOR '\n')
              FROM information_schema.PARAMETERS p WHERE p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME AND p.ORDINAL_POSITION > 0)), 256),
           NULL, r.DTD_IDENTIFIER, NULL, NULL
@@ -106,7 +106,7 @@ public sealed class MySqlMetadata : IMetadataProvider
         {
             cmd.CommandText = """
                 SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
-                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, '')
+                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT
                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION
                 """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -119,7 +119,8 @@ public sealed class MySqlMetadata : IMetadataProvider
                     r.IsDBNull(4) ? null : (int)Math.Min(int.MaxValue, Convert.ToInt64(r.GetValue(4), CultureInfo.InvariantCulture)),
                     r.IsDBNull(5) ? null : Convert.ToInt32(r.GetValue(5), CultureInfo.InvariantCulture), r.IsDBNull(6) ? null : Convert.ToInt32(r.GetValue(6), CultureInfo.InvariantCulture),
                     Nullable: r.GetString(7) == "YES", Identity: extra.Contains("auto_increment", StringComparison.OrdinalIgnoreCase),
-                    Computed: r.GetString(10).Length > 0, Default: r.IsDBNull(9) ? null : r.GetString(9)));
+                    Computed: r.GetString(10).Length > 0, Default: r.IsDBNull(9) ? null : r.GetString(9),
+                    Comment: r.IsDBNull(11) || r.GetString(11).Length == 0 ? null : r.GetString(11)));
             }
         }
         var indexes = new List<IndexRow>();
@@ -176,7 +177,25 @@ public sealed class MySqlMetadata : IMetadataProvider
                     Output: !r.IsDBNull(5) && r.GetString(5) is "OUT" or "INOUT", HasDefault: false));
             }
         }
-        return new MetadataBundle(columns, parms, indexes, fks);
+        // Phase 1 item 7: descriptions of tables (a view's TABLE_COMMENT is the word VIEW, not a description) and routines.
+        var comments = new List<ObjectNote>();
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT TABLE_NAME, 'rel', TABLE_COMMENT FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''
+                UNION ALL
+                SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT FROM information_schema.ROUTINES
+                 WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_COMMENT IS NOT NULL AND ROUTINE_COMMENT <> ''
+                """;
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var id = IdOf(schema, r.GetString(1), r.GetString(0));
+                if (wanted.Contains(id)) comments.Add(new ObjectNote(id, r.GetString(2)));
+            }
+        }
+        return new MetadataBundle(columns, parms, indexes, fks, Comments: comments);
     }
 
     static string ShowCreateKind(ObjectKind k) => k switch

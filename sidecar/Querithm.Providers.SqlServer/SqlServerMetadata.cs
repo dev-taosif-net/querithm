@@ -10,17 +10,94 @@ namespace Querithm.Providers.SqlServer;
 /// <summary>Catalog-view metadata for SQL Server (§8 Metadata queries).</summary>
 public sealed class SqlServerMetadata : IMetadataProvider
 {
-    public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection c, CancellationToken ct)
+    /// <summary>
+    /// How long a catalog read waits for a lock (completion audit 2026-11-25, M25). Another session's open transaction with
+    /// DDL holds schema locks on what it changed; without a limit the read waited until the refresh's 5-minute budget ran
+    /// out, and the snapshot stayed "refreshing" all that time. With it the read fails in seconds with a clear reason, and
+    /// the client's retry (5 s doubling to 60 s) reads it again once the transaction ends.
+    /// </summary>
+    internal const int CatalogLockTimeoutMs = 10_000;
+
+    /// <summary>What the snapshot shows when a catalog read hit <see cref="CatalogLockTimeoutMs"/>.</summary>
+    internal const string CatalogLockedMessage =
+        "The schema could not be read: another session holds a lock on it (a transaction with uncommitted schema changes). It is read again when the lock is released.";
+
+    /// <summary>
+    /// Runs <paramref name="read"/> under <see cref="CatalogLockTimeoutMs"/>, then puts the connection's lock timeout back
+    /// (-1: wait for ever, the server default) — the connection goes back to the pool, and a user's query on it must not
+    /// inherit a metadata limit. When the reset itself fails, the connection is closed, so the pool discards it.
+    /// </summary>
+    static async Task<T> UnderLockTimeoutAsync<T>(DbConnection c, Func<Task<T>> read, CancellationToken ct)
+    {
+        try
+        {
+            // Inside the try: a SET the server applied before a cancel or its timeout landed is still reset below.
+            await SetLockTimeoutAsync(c, CatalogLockTimeoutMs, ct).ConfigureAwait(false);
+            return await ThrowingErrorsAsync(c, read).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsLockTimeout(e)) { throw new InvalidOperationException(CatalogLockedMessage, e); }
+        finally
+        {
+            try
+            {
+                // Its own short limit: the read's token may be the one that was cancelled.
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await SetLockTimeoutAsync(c, -1, limit.Token).ConfigureAwait(false);
+            }
+            catch (Exception) when (c.State != System.Data.ConnectionState.Closed)
+            {
+                try { await c.CloseAsync().ConfigureAwait(false); } catch { /* already broken: the pool discards it either way */ }
+            }
+            catch { /* closed already */ }
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="read"/> with the server's errors thrown. Every pool connection reports user errors (severity up
+    /// to 16) as info messages, which query tabs show in Messages; a catalog read that way ended its reader early and
+    /// returned what it had — no rows at all for a lock timeout (1222) or a missing permission — so a full refresh stored an
+    /// empty snapshot and an incremental one dropped every object (found by the M25 integration test, Phase 1 item 7).
+    /// The connection's setting is put back afterwards: it goes back to the pool.
+    /// </summary>
+    internal static async Task<T> ThrowingErrorsAsync<T>(DbConnection c, Func<Task<T>> read)
+    {
+        var sql = c as Microsoft.Data.SqlClient.SqlConnection;
+        var asMessages = sql?.FireInfoMessageEventOnUserErrors ?? false;
+        if (sql != null) sql.FireInfoMessageEventOnUserErrors = false;
+        try { return await read().ConfigureAwait(false); }
+        finally { if (sql != null) sql.FireInfoMessageEventOnUserErrors = asMessages; }
+    }
+
+    static async Task SetLockTimeoutAsync(DbConnection c, int ms, CancellationToken ct)
+    {
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SET LOCK_TIMEOUT " + ms.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        cmd.CommandTimeout = 5;
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Error 1222: "Lock request time out period exceeded."</summary>
+    internal static bool IsLockTimeout(Exception e) => e is Microsoft.Data.SqlClient.SqlException { Number: 1222 };
+
+    public Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection c, CancellationToken ct) => UnderLockTimeoutAsync(c, () => ReadStampsAsync(c, ct), ct);
+
+    async Task<IReadOnlyList<ObjectStamp>> ReadStampsAsync(DbConnection c, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
         // DML triggers (TR, CLR TA) are schema-scoped objects with a parent table or view; database DDL triggers are not
         // in sys.objects and stay out of the snapshot.
-        cmd.CommandText = """
-            SELECT o.object_id, s.name, o.name, RTRIM(o.type), DATEDIFF_BIG(MILLISECOND, '19700101', o.modify_date), rt.name, NULLIF(o.parent_object_id, 0)
+        // Phase 1 item 7: a description (MS_Description on the object or one of its columns) is an extended property,
+        // which moves no modify_date: its checksum is mixed into the marker's high bits, so adding or changing one reads
+        // the object again.
+        cmd.CommandText = $"""
+            SELECT o.object_id, s.name, o.name, RTRIM(o.type),
+                   DATEDIFF_BIG(MILLISECOND, '19700101', o.modify_date) ^ (CAST(ISNULL(ep.cs, 0) AS bigint) * CAST(4294967296 AS bigint)),
+                   rt.name, NULLIF(o.parent_object_id, 0)
             FROM sys.objects o
             JOIN sys.schemas s ON s.schema_id = o.schema_id
             LEFT JOIN sys.parameters rp ON rp.object_id = o.object_id AND rp.parameter_id = 0 AND o.type IN ('FN','FS')
             LEFT JOIN sys.types rt ON rt.user_type_id = rp.user_type_id
+            LEFT JOIN ({DescriptionChecksums}) ep ON ep.major_id = o.object_id
             WHERE o.is_ms_shipped = 0 AND o.type IN ('U','V','P','PC','X','FN','FS','IF','TF','FT','SO','SN','TR','TA')
             UNION ALL
             SELECT tt.type_table_object_id, s.name, tt.name, 'TT', DATEDIFF_BIG(MILLISECOND, '19700101', o.modify_date), NULL, NULL
@@ -43,14 +120,42 @@ public sealed class SqlServerMetadata : IMetadataProvider
         return list;
     }
 
-    public async Task<MetadataBundle> GetDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
+    /// <summary>
+    /// Completion audit M6: the login's default schema in this database (<c>SCHEMA_NAME()</c>); the server then tries dbo.
+    /// Null for a login without one (a Windows group login before SQL Server 2012 can have none).
+    /// </summary>
+    public Task<string[]?> SearchPathAsync(DbConnection c, CancellationToken ct) => ThrowingErrorsAsync(c, async () =>
+    {
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT SCHEMA_NAME()";
+        cmd.CommandTimeout = 10;
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string s && s.Length > 0 ? new[] { s } : null;
+    });
+
+    /// <summary>The extended property SQL Server Management Studio and most tools keep a description in.</summary>
+    internal const string DescriptionProperty = "MS_Description";
+
+    /// <summary>One checksum per object over its own and its columns' descriptions (class 1: an object or a column).</summary>
+    const string DescriptionChecksums = $"""
+        SELECT major_id, CHECKSUM_AGG(CHECKSUM(minor_id, CAST(value AS nvarchar(4000)))) AS cs
+        FROM sys.extended_properties WHERE class = 1 AND name = N'{DescriptionProperty}' GROUP BY major_id
+        """;
+
+    public Task<MetadataBundle> GetDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) =>
+        UnderLockTimeoutAsync(c, () => ReadDetailsAsync(c, objectIds, ct), ct);
+
+    async Task<MetadataBundle> ReadDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var columns = new List<ColumnRow>();
         var parms = new List<ParamRow>();
         var indexes = new List<IndexRow>();
         var fks = new List<FkRow>();
+        var comments = new List<ObjectNote>();
+        var columnComments = new Dictionary<(long, int), string>();
+        var defaults = new Dictionary<long, IReadOnlyDictionary<string, string>>();
         foreach (var chunk in objectIds.Chunk(500))
         {
+            var paramsBefore = parms.Count;
             // Object ids are integers from the catalog, so the IN list is built from numbers only — culture-invariant, as
             // below: the current culture's negative sign can be U+2212 (G#10).
             var ids = string.Join(",", chunk.Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
@@ -128,8 +233,44 @@ public sealed class SqlServerMetadata : IMetadataProvider
                 }
                 fks.AddRange(byObject.Values.Select(v => new FkRow(v.Name, v.P, v.R, v.Cols.ToArray())));
             }
+            await using (var cmd = c.CreateCommand())
+            {
+                // Phase 1 item 7: descriptions. minor_id 0 is the object, else a column id. sql_variant: anything not text is
+                // shown as its text, a value longer than the store keeps is cut there.
+                cmd.CommandText = $"""
+                    SELECT ep.major_id, ep.minor_id, CAST(ep.value AS nvarchar(4000))
+                    FROM sys.extended_properties ep
+                    WHERE ep.class = 1 AND ep.name = N'{DescriptionProperty}' AND ep.major_id IN ({ids})
+                    """;
+                await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    if (r.IsDBNull(2)) continue;
+                    if (r.GetInt32(1) == 0) comments.Add(new ObjectNote(r.GetInt32(0), r.GetString(2)));
+                    else columnComments[(r.GetInt32(0), r.GetInt32(1))] = r.GetString(2);
+                }
+            }
+            // Phase 1 item 7: parameter defaults, read from the header of each module that has parameters (the catalog
+            // keeps none for T-SQL). NULL for an encrypted module: its defaults stay unknown.
+            var withParams = parms.Skip(paramsBefore).Select(p => p.ObjectId).Distinct().ToArray();
+            if (withParams.Length > 0)
+            {
+                await using var cmd = c.CreateCommand();
+                // At most what ModuleParameterDefaults reads: a large module's body never crosses the wire for its header.
+                cmd.CommandText = $"SELECT m.object_id, LEFT(m.definition, {ModuleParameterDefaults.MaxHeaderChars}) FROM sys.sql_modules m WHERE m.object_id IN ({string.Join(",", withParams.Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)))})";
+                await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                while (await r.ReadAsync(ct).ConfigureAwait(false))
+                    if (!r.IsDBNull(1) && ModuleParameterDefaults.Read(r.GetString(1)) is { Count: > 0 } d) defaults[r.GetInt32(0)] = d;
+            }
         }
-        return new MetadataBundle(columns, parms, indexes, fks);
+        if (columnComments.Count > 0)
+            for (var i = 0; i < columns.Count; i++)
+                if (columnComments.TryGetValue((columns[i].ObjectId, columns[i].Ordinal), out var cc)) columns[i] = columns[i] with { Comment = cc };
+        if (defaults.Count > 0)
+            for (var i = 0; i < parms.Count; i++)
+                if (defaults.TryGetValue(parms[i].ObjectId, out var d) && d.TryGetValue(parms[i].Name, out var def))
+                    parms[i] = parms[i] with { HasDefault = true, Default = def };
+        return new MetadataBundle(columns, parms, indexes, fks, Comments: comments);
     }
 
     public static string TypeDisplay(string type, int maxLen, int precision, int scale)
@@ -149,7 +290,9 @@ public sealed class SqlServerMetadata : IMetadataProvider
     static string ObjectNameSql(ObjectRef o) => $"{Quote(o.Schema)}.{Quote(o.Name)}";
     static string Quote(string s) => "[" + s.Replace("]", "]]") + "]";
 
-    public async Task<string?> GetDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
+    public Task<string?> GetDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct) => ThrowingErrorsAsync(c, () => ReadDefinitionAsync(c, obj, ct));
+
+    async Task<string?> ReadDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT OBJECT_DEFINITION(COALESCE(@id, OBJECT_ID(@name)))";
@@ -159,7 +302,10 @@ public sealed class SqlServerMetadata : IMetadataProvider
         return v is string s ? s : null;
     }
 
-    public async Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
+    public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) =>
+        ThrowingErrorsAsync(c, () => ReadDefinitionsAsync(c, objectIds, ct));
+
+    async Task<IReadOnlyList<(long Id, string? Definition)>> ReadDefinitionsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var list = new List<(long, string?)>();
         foreach (var chunk in objectIds.Chunk(500))
@@ -181,7 +327,9 @@ public sealed class SqlServerMetadata : IMetadataProvider
         return p;
     }
 
-    public async Task<Dependency[]> GetDependenciesAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
+    public Task<Dependency[]> GetDependenciesAsync(DbConnection c, ObjectRef obj, CancellationToken ct) => ThrowingErrorsAsync(c, () => ReadDependenciesAsync(c, obj, ct));
+
+    async Task<Dependency[]> ReadDependenciesAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
         cmd.CommandText = """
@@ -245,7 +393,10 @@ public sealed class SqlServerMetadata : IMetadataProvider
     }
 
     /// <summary>sys.dm_db_partition_stats (committed counts; needs VIEW DATABASE STATE), else the approximate sys.partitions.</summary>
-    public async Task<RowCount[]> GetRowCountsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
+    /// <remarks>Errors thrown (<see cref="ThrowingErrorsAsync"/>): without VIEW DATABASE STATE the first read must fail to fall back.</remarks>
+    public Task<RowCount[]> GetRowCountsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => ThrowingErrorsAsync(c, () => ReadRowCountsAsync(c, objectIds, ct));
+
+    async Task<RowCount[]> ReadRowCountsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var list = new List<RowCount>();
         var exact = true;

@@ -30,6 +30,11 @@ public sealed record SnapColumn
     public string? Default { get; init; }
     /// <summary>Server column number (column_id / attnum); maps result columns back to their table column.</summary>
     public int Ordinal { get; init; }
+    /// <summary>
+    /// Phase 1 item 7: the column's description (SQL Server MS_Description, PostgreSQL / Oracle / DuckDB COMMENT, MySQL
+    /// COLUMN_COMMENT), at most <c>MetadataStore.MaxCommentLength</c> characters; null when it has none (always on SQLite).
+    /// </summary>
+    public string? Comment { get; init; }
 }
 
 public sealed record SnapParam
@@ -39,6 +44,11 @@ public sealed record SnapParam
     public int Ordinal { get; init; }
     public bool Output { get; init; }
     public bool HasDefault { get; init; }
+    /// <summary>
+    /// Phase 1 item 7: the default as written (SQL Server, read with ScriptDom from the module's definition: the catalog
+    /// has no default for a T-SQL parameter), at most <c>MetadataStore.MaxCommentLength</c> characters; null when unknown.
+    /// </summary>
+    public string? Default { get; init; }
 }
 
 public sealed record FkColumnPair
@@ -101,6 +111,16 @@ public sealed record SnapObject
     /// routines through it. Null for every other kind and engine.
     /// </summary>
     public long? TargetObjectId { get; init; }
+    /// <summary>
+    /// Phase 1 item 7: the object's description (SQL Server MS_Description, PostgreSQL / Oracle / DuckDB COMMENT, MySQL
+    /// TABLE_COMMENT / ROUTINE_COMMENT), at most <c>MetadataStore.MaxCommentLength</c> characters; null when it has none.
+    /// </summary>
+    public string? Comment { get; init; }
+    /// <summary>
+    /// Phase 1 item 7: a table's indexes and keys (primary key first), for index-name slots in completion and the hover.
+    /// Null for other kinds and for a table without any.
+    /// </summary>
+    public IndexInfo[]? Indexes { get; init; }
 }
 
 public sealed record SchemaSnapshot
@@ -120,6 +140,13 @@ public sealed record SchemaSnapshot
     /// snapshot is fresh but those objects are missing from it. Null when nothing was left out.
     /// </summary>
     public string[]? Notes { get; init; }
+    /// <summary>
+    /// Completion audit M6: the schemas an unqualified name resolves to for this profile's login, in order, as the last
+    /// refresh read them — SQL Server: the user's default schema (dbo comes after it on the server); PostgreSQL: the
+    /// session's effective search path (<c>current_schemas(false)</c>). Null where the engine has no such setting or it
+    /// was not read; completion then uses the engine's default (dbo, public).
+    /// </summary>
+    public string[]? SearchPath { get; init; }
 }
 
 public sealed record ObjectsParams
@@ -180,6 +207,11 @@ public sealed record MetaUpdatedEvent
     public string? SessionId { get; init; }
     /// <summary>Phase D4: <see cref="SchemaSnapshot.Notes"/> after a fresh refresh (null: nothing was left out).</summary>
     public string[]? Notes { get; init; }
+    /// <summary>
+    /// Completion audit M6: <see cref="SchemaSnapshot.SearchPath"/> after a refresh (null: none read). A refresh that changed
+    /// no object can still change it (ALTER ROLE … SET search_path), so the webview applies it on every update.
+    /// </summary>
+    public string[]? SearchPath { get; init; }
 }
 
 public sealed record ObjectRef

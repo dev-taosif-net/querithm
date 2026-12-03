@@ -71,6 +71,13 @@ Release notes (`docs/release-notes/vX.Y.Z.md`, published as the GitHub release t
 
 Create every new project audit report in [`docs/AuditReport/`](docs/AuditReport/).
 
+## 8. Open Items: Write Them Down
+Nothing left for later lives only in chat, a commit message, a code comment or Claude's memory. [`docs/OPEN-ITEMS.md`](docs/OPEN-ITEMS.md) is the one list of open work.
+- **Record before calling done:** every item a task leaves open gets an entry there in the same change. That covers a deferred or partial fix, a finding judged real but not fixed (pre-existing, out of scope, review round cap), a reverted attempt, an unmeasured performance concern, a test suite or gate step skipped, and a flaky test left unexplained.
+- **One entry per item:** the date, the area/engine, what is open and why, where it is (`file:line` or a doc link), and the next step with how to verify it. Long detail goes in an audit report or plan; the entry links to it.
+- **Read it first:** check `docs/OPEN-ITEMS.md` before starting work in an area. When an item is finished, remove its entry in the same change that finishes it.
+- **Say it:** the task's final summary names the entries it added or removed.
+
 ## Useful Commands
 - Test all: `pnpm test`
 - Integration tests (Docker): `QUERITHM_IT=1 dotnet test sidecar`

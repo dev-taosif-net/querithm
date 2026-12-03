@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS schema_snapshot (
   status TEXT,                                                            -- 'fresh' | 'stale' | 'refreshing' | 'error'
   error TEXT,
   notes TEXT,                                                             -- JSON array: what the last refresh could not read (v7)
+  search_path TEXT,                                                       -- JSON array: where unqualified names resolve for the login (v14)
   PRIMARY KEY (profile_id, database)
 );
 
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS obj (
   members TEXT,                                                           -- Oracle: a package specification's subprograms, JSON array of display text (v8)
   target_object_id INTEGER,                                               -- Oracle: the listed object a synonym names (v9)
   row_address TEXT,                                                       -- Oracle: whether a table's ROWID stays put: heap | iot | moves (v10)
+  comment TEXT,                                                           -- the object's description, bounded (v14)
   PRIMARY KEY (profile_id, database, object_id)
 );
 CREATE INDEX IF NOT EXISTS obj_name ON obj (profile_id, database, name COLLATE NOCASE);
@@ -44,12 +46,14 @@ CREATE TABLE IF NOT EXISTS col (
   profile_id TEXT, database TEXT, object_id INTEGER, ordinal INTEGER,
   name TEXT, type_name TEXT, max_len INTEGER, precision INTEGER, scale INTEGER,
   nullable INTEGER, is_identity INTEGER, is_computed INTEGER, default_expr TEXT,
+  comment TEXT,                                                           -- the column's description, bounded (v14)
   PRIMARY KEY (profile_id, database, object_id, ordinal)
 );
 
 CREATE TABLE IF NOT EXISTS param (
   profile_id TEXT, database TEXT, object_id INTEGER, ordinal INTEGER,
   name TEXT, type_name TEXT, max_len INTEGER, is_output INTEGER, has_default INTEGER,
+  default_expr TEXT,                                                      -- the default as written, when known (v14)
   PRIMARY KEY (profile_id, database, object_id, ordinal)
 );
 

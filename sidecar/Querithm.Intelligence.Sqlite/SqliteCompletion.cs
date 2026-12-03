@@ -199,6 +199,8 @@ public static class SqliteCompletion
         IsReserved = Keywords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(SqliteTokenizer.Tokenize(s), ToPg), Statements = (_, tokens) => Statements(tokens),
         Unquote = Unquote, Delimit = SqliteTokenizer.Quote, NamedArguments = false, BuiltinRoutines = Builtins,
+        // Phase 1 item 6: sqlite_schema and the pragma table-valued functions, reached without a schema.
+        SystemRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("sqlite"), UnqualifiedSystemSchemas = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "main", "temp" },
         // INSERT OR REPLACE INTO t / UPDATE OR IGNORE t: the conflict clause stands before the target.
         OrConflictClause = true,
         // FROM t INDEXED BY ix: INDEXED is no fallback name in SQLite's grammar, so never the alias (audit H10).

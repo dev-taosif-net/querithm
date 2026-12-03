@@ -3,6 +3,9 @@ import type { Dialect } from "../ipc/contract";
 import type { SchemaIndex } from "./completion/types";
 import { getStream } from "./completion/lexer";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
+import { findObject } from "./completion/schemaIndex";
+import { columnDetail } from "./completion/complete";
+import type { Token } from "./completion/lexer";
 import { DIALECTS, foldIdentifier } from "../engines";
 
 export interface Tier1SignatureResult {
@@ -54,6 +57,9 @@ function tier1SignatureHelpInRegion(
 
   let targetName: string | undefined;
   let targetSchema: string | undefined;
+
+  // Completion audit Phase 1 item 8: inside an INSERT's VALUES (…) row, the column the value at the cursor goes to.
+  if (openParenIdx > 0 && valuesRowAt(T, openParenIdx)) return valuesHint(text, offset, dialect, schema, commaCount);
 
   if (openParenIdx > 0) {
     const prev = T[openParenIdx - 1];
@@ -155,6 +161,49 @@ function tier1SignatureHelpInRegion(
   };
 }
 
+
+/** The `(` at `open` starts a VALUES row: `VALUES (`, or `, (` after a row that does. */
+function valuesRowAt(T: Token[], open: number): boolean {
+  for (let i = open, guard = 0; guard < 10_000; guard++) {
+    const prev = T[i - 1];
+    if (!prev) return false;
+    if (W(prev) === "VALUES") return true;
+    if (!(prev.kind === "punct" && prev.value === ",") || !(T[i - 2]?.kind === "punct" && T[i - 2].value === ")")) return false;
+    // Back over the previous row to its "(".
+    let depth = 0, j = i - 2;
+    for (; j >= 0; j--) {
+      if (T[j].kind === "punct" && T[j].value === ")") depth++;
+      else if (T[j].kind === "punct" && T[j].value === "(" && --depth === 0) break;
+    }
+    if (j < 0) return false;
+    i = j;
+  }
+  return false;
+}
+
+/**
+ * `INSERT INTO t (a, b, c) VALUES (1, |` → a signature whose parameters are the target's columns (the written column list,
+ * else every column but identity and computed ones), the current one active — Monaco shows it in bold.
+ */
+function valuesHint(text: string, offset: number, dialect: Dialect, schema: SchemaIndex, active: number): Tier1SignatureResult | null {
+  const ctx = scan(text, offset, dialect);
+  const target = ctx.insertTarget;
+  if (!target) return null;
+  const obj = findObject(schema, target.name, target.schema);
+  const listed = ctx.insertColumnList?.length ? ctx.insertColumnList : undefined;
+  const cols = listed
+    ? listed.map((n) => obj?.columns?.find((c) => c.name.toLowerCase() === n.toLowerCase()) ?? { name: n, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: 0 })
+    : (obj?.columns ?? []).filter((c) => !c.identity && !c.computed);
+  if (!cols.length) return null;
+  const parameters = cols.map((c) => ({ label: c.type ? `${c.name} ${c.type}` : c.name, ...(c.type ? { documentation: columnDetail(c) } : {}) }));
+  return {
+    label: `${obj ? `${obj.schema}.${obj.name}` : target.name} (${parameters.map((p) => p.label).join(", ")})`,
+    documentation: "INSERT … VALUES: the column of the value at the cursor",
+    parameters,
+    // Past the last column: none is bold (too many values).
+    activeParameter: Math.max(0, active),
+  };
+}
 
 export function tier1SignatureHelp(text: string, offset: number, dialect: Dialect, schema: SchemaIndex | null): Tier1SignatureResult | null {
   const region = sqlRegionAtOffset(text, offset, dialect);

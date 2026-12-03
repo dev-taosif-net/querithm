@@ -42,6 +42,16 @@ public sealed class PgCompletionRules
     public IReadOnlyList<SnapObject> BuiltinRoutines { get; init; } = [];
 
     /// <summary>
+    /// Completion audit Phase 1 item 6: the engine's system relations from its bundled catalog (information_schema,
+    /// pg_catalog, V$ …, <c>SystemCatalog.Relations</c>): resolved like the snapshot's, listed after their schema's
+    /// qualifier, and in an unqualified list only once two letters of their name are typed. Read on first use.
+    /// </summary>
+    public IReadOnlyList<SnapObject> SystemRelations { get; init; } = [];
+
+    /// <summary>System schemas an unqualified name reaches (PostgreSQL pg_catalog, Oracle's public synonyms).</summary>
+    public IReadOnlySet<string> UnqualifiedSystemSchemas { get; init; } = new HashSet<string>();
+
+    /// <summary>
     /// <c>UPDATE a JOIN b … SET a.x = …, b.y = …</c> sets columns of several tables (MySQL / MariaDB), so a multi-table
     /// UPDATE's SET list offers every table's columns, qualified. Elsewhere a SET target is a column of the one target.
     /// </summary>
@@ -59,6 +69,21 @@ public sealed class PgCompletionRules
     /// IGNORE</c>. Empty elsewhere: a PostgreSQL table may be called <c>ignore</c>.
     /// </summary>
     public IReadOnlySet<string> DmlModifiers { get; init; } = EmptyWords;
+
+    /// <summary>
+    /// CREATE / ALTER TABLE take index elements in the column list (MySQL / MariaDB: <c>KEY ix (a)</c>, <c>INDEX</c>,
+    /// <c>FULLTEXT</c>, <c>SPATIAL</c>). Elsewhere those words name ordinary columns.
+    /// </summary>
+    public bool InlineIndexes { get; init; }
+
+    /// <summary>ALTER TABLE … ADD / DROP PARTITION (MySQL / MariaDB, Oracle): a partition clause, never a column.</summary>
+    public bool PartitionClauses { get; init; }
+
+    /// <summary>
+    /// A temporary table lives in a schema of its own (PostgreSQL pg_temp, SQLite temp, DuckDB temp), so a qualified name
+    /// never reaches it. False where it is created in the current schema or database (MySQL / MariaDB, Oracle).
+    /// </summary>
+    public bool TempTablesApart { get; init; } = true;
 
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
@@ -125,13 +150,48 @@ public sealed class PgCompletionRules
     /// </summary>
     public Action? ReleaseThread { get; init; }
 
+    /// <summary>
+    /// Whether a statement of <see cref="Statements"/> starts where the dialect's tokenizer and splitter can begin afresh
+    /// (§14 #5f: a changed document is read again only from such a statement before the change). Null: every statement
+    /// does. Oracle: a PL/SQL unit is cut into its body's statements, and only the unit's first one does.
+    /// </summary>
+    public Func<List<PgToken>, bool>? StartsUnit { get; init; }
+
+    /// <summary>
+    /// Whether a document's tokens hold something that carries tokenizer or splitter state from one statement into the
+    /// next (MySQL: a DELIMITER line, an executable comment), so it is never read again in part — always whole.
+    /// </summary>
+    public Func<List<PgToken>, bool>? CarriesState { get; init; }
+
     internal readonly ConditionalWeakTable<SchemaSnapshot, PgSchema> Schemas = new();
 
     public string Quote(string name) => IsPlain(name) ? name : Delimit(name);
 
-    public static readonly PgCompletionRules Postgres = new()
+    static readonly IReadOnlyList<SnapObject> PgCatalogRoutines = Querithm.Intelligence.Catalog.CatalogList.Routines("pg");
+    static readonly IReadOnlyList<SnapObject> PgCatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("pg");
+    static readonly IReadOnlySet<string> PgUnqualified = new HashSet<string>(StringComparer.Ordinal) { "pg_catalog" };
+
+    public static readonly PgCompletionRules Postgres = CreatePostgres("pg", "public", []);
+
+    /// <summary>
+    /// One instance per search path a script sets (<c>SET search_path = sales, public</c>; completion audit M6), bounded
+    /// like the other dialects' (audit M13): the schema is read while it is typed.
+    /// </summary>
+    static readonly RulesCache<string> PostgresBySearchPath = new(path =>
     {
-        Id = "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = "public",
+        var parts = path.Split('\u0001');
+        return CreatePostgres("pg:" + path, parts[0], parts[1..]);
+    }, StringComparer.Ordinal);
+
+    /// <summary>PostgreSQL's rules with <paramref name="schema"/> first on the search path, then <paramref name="rest"/>.</summary>
+    public static PgCompletionRules PostgresFor(string schema, IReadOnlyList<string> rest) =>
+        rest.Count == 0 && schema == "public" ? Postgres : PostgresBySearchPath.Get(string.Join('\u0001', [schema, .. rest]));
+
+    static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest) => new()
+    {
+        Id = id, DocumentKey = "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = schema, SearchPath = rest,
+        // Phase 1 item 6: pg_catalog's functions (signature help) and pg_catalog / information_schema relations.
+        BuiltinRoutines = PgCatalogRoutines, SystemRelations = PgCatalogRelations, UnqualifiedSystemSchemas = PgUnqualified,
         IsReserved = w => PgSplitter.Reserved.Contains(w),
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),

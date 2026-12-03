@@ -7,9 +7,10 @@ import { buildSchemaIndex } from "../schemaIndex";
 import { complete } from "../complete";
 import type { SchemaIndex, Tier1Item } from "../types";
 import { CORPUS_ENGINES, SHARED, SPECIFIC, type CorpusCase, type CorpusEngine } from "./fixtures/corpus";
+import { BREADTH, BREADTH_SHARED } from "./fixtures/breadthCorpus";
 
 const DEFAULT_SCHEMA: Record<CorpusEngine, string> = { tsql: "dbo", pg: "public", mySql: "shop", sqlite: "main", duckDb: "main", oracle: "APP" };
-const KINDS = new Set(["keyword", "table", "view", "column", "proc", "func", "variable", "parameter", "schema", "database", "alias", "cte", "snippet", "type", "tempTable", "cursor", "synonym", "tableFunction"]);
+const KINDS = new Set(["sequence", "index", "constraint", "trigger", "package", "keyword", "table", "view", "column", "proc", "func", "variable", "parameter", "schema", "database", "alias", "cte", "snippet", "type", "tempTable", "cursor", "synonym", "tableFunction"]);
 
 function indexFor(d: CorpusEngine): SchemaIndex {
   const N = (s: string) => (d === "oracle" ? s.toUpperCase() : s);
@@ -19,15 +20,22 @@ function indexFor(d: CorpusEngine): SchemaIndex {
   const s = DEFAULT_SCHEMA[d];
   const sales = d === "oracle" ? "SALES" : "sales";
   const objects: SnapObject[] = [
-    { id: 1, schema: s, name: N("orders"), kind: "table", columns: cols(["order_id", "customer_id", "total", "status"]) },
+    {
+      id: 1, schema: s, name: N("orders"), kind: "table", columns: cols(["order_id", "customer_id", "total", "status"]),
+      indexes: [
+        { name: N("pk_orders"), isUnique: true, isPrimary: true, columns: [N("order_id")] },
+        { name: N("ix_orders_status"), isUnique: false, isPrimary: false, columns: [N("status")] },
+      ],
+    },
     { id: 2, schema: s, name: N("customers"), kind: "table", columns: cols(["customer_id", "full_name", "email"]) },
     { id: 3, schema: s, name: N("order_items"), kind: "table", columns: cols(["order_id", "product_id", "qty"], false) },
     { id: 4, schema: s, name: N("v_sales"), kind: "view", columns: cols(["day", "amount"], false) },
-    { id: 5, schema: sales, name: N("products"), kind: "table", columns: cols(["product_id", "name", "price"]) },
+    { id: 5, schema: sales, name: N("products"), kind: "table", columns: cols(["product_id", "name", "price"]), indexes: [{ name: N("ix_products_name"), isUnique: true, isPrimary: false, columns: [N("name")] }] },
     // Columns named like statement verbs of some dialect (completion audit H6).
     { id: 6, schema: s, name: N("posts"), kind: "table", columns: cols(["id", "comment", "open", "title"]) },
     { id: 7, schema: s, name: N("refresh_totals"), kind: "proc", params: [prm("p_from", 1), prm("p_to", 2)] },
     { id: 8, schema: s, name: N("order_total"), kind: "func", returnType: "int", params: [prm("p_order_id", 1)] },
+    { id: 9, schema: s, name: N("order_seq"), kind: "sequence" },
   ];
   const snap: SchemaSnapshot = {
     profileId: "p", database: d === "mySql" ? "shop" : "app", status: "fresh", objects,
@@ -98,7 +106,7 @@ function check(c: CorpusCase, d: CorpusEngine) {
 }
 
 describe.each(CORPUS_ENGINES)("completion corpus: %s", (d) => {
-  const cases = [...SHARED.filter((c) => !c.except?.includes(d)), ...SPECIFIC[d]];
+  const cases = [...SHARED.filter((c) => !c.except?.includes(d)), ...SPECIFIC[d], ...BREADTH_SHARED.filter((c) => !c.except?.includes(d)), ...BREADTH[d]];
   it("has at least 40 cases", () => expect(cases.length).toBeGreaterThanOrEqual(40));
   it.each(cases.map((c) => [c.sql, c] as const))("%s", (_sql, c) => check(c, d));
 });

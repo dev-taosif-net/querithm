@@ -60,6 +60,8 @@ public static class MySqlCompletion
     /// <summary>Rules with <paramref name="database"/> as the default schema (one instance each: it caches its snapshot index).</summary>
     public static PgCompletionRules RulesFor(MySqlLexMode mode, string database) => Cache.Get((mode, database));
 
+    static readonly IReadOnlyList<Contract.SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("mysql");
+
     static PgCompletionRules Create((MySqlLexMode, string) k) => new()
     {
         Id = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}:{k.Item2}",
@@ -68,19 +70,38 @@ public static class MySqlCompletion
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
+        // Phase 1 item 6: built-in functions (signature help) and information_schema / performance_schema / sys relations.
+        BuiltinRoutines = MySqlBuiltins.All, SystemRelations = CatalogRelations,
         // A reserved word after a FROM item starts a clause, never the alias: USE / FORCE / IGNORE INDEX, PARTITION (p0),
         // LOCK IN SHARE MODE (audit H10).
         EndsFromItem = static (word, _) => MySqlKeywords.IsReserved(word),
         // The types CAST(x AS …) and CONVERT(x, …) take.
         BuiltinTypes = ["BINARY", "CHAR", "DATE", "DATETIME", "DECIMAL", "DOUBLE", "FLOAT", "JSON", "NCHAR", "REAL", "SIGNED", "TIME", "UNSIGNED", "YEAR"],
+        CarriesState = CarriesState, InlineIndexes = true, PartitionClauses = true, TempTablesApart = false,
     };
+
+    /// <summary>
+    /// A DELIMITER line changes where every later statement ends, and an executable comment (<c>/*!50000 … */</c>) may span
+    /// a ';': a document with either is never read in part (§14 #5f), since a statement start does not reset them.
+    /// </summary>
+    static bool CarriesState(List<PgToken> raw)
+    {
+        foreach (var t in raw)
+            if (t.Is("DELIMITER") || t.Kind == PgTokenKind.Comment && (t.Text.StartsWith("/*!", StringComparison.Ordinal) || t.Text.StartsWith("/*M!", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        return false;
+    }
 
     /// <summary>
     /// The database the last <c>USE db</c> that ends before <paramref name="offset"/> chose, or null; the document's USE
     /// statements are found once per text (<see cref="DocumentScan{T}"/>).
     /// </summary>
-    public static string? DatabaseAt(string? docId, string text, int offset, MySqlLexMode mode) =>
-        DatabaseAt(DocumentScan<List<(int End, string Database)>>.Get($"mysql|{mode}|{docId}", text, t => UseSwitches(t, mode)), offset);
+    /// <remarks>
+    /// Read from the document completion reads next, with <paramref name="sessionDatabase"/>'s rules (one tokenization for
+    /// both, read in part as it changes: §14 #5f); this scan used to lex and split the whole text again on every keystroke.
+    /// </remarks>
+    public static string? DatabaseAt(string? docId, string text, int offset, MySqlLexMode mode, string? sessionDatabase = null) =>
+        DatabaseAt(DocumentStatements.Scan(RulesFor(mode, sessionDatabase ?? ""), text, docId, "mysql-use", (sts, _) => UseSwitches(sts)), offset);
 
     static string? DatabaseAt(List<(int End, string Database)> switches, int offset)
     {
@@ -93,15 +114,21 @@ public static class MySqlCompletion
         return database;
     }
 
-    /// <summary>Each <c>USE db</c> of the text: where it ends and the database it chose.</summary>
-    static List<(int End, string Database)> UseSwitches(string text, MySqlLexMode mode)
+    /// <summary>Each <c>USE db</c> of the document: where it ends (its delimiter excluded) and the database it chose.</summary>
+    static List<(int End, string Database)> UseSwitches(IReadOnlyList<List<PgToken>> statements)
     {
         var switches = new List<(int End, string Database)>();
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        for (var k = 0; k < statements.Count; k++)
         {
-            var code = st.Tokens.Where(t => !t.IsTrivia).ToList();
-            if (code.Count == 2 && code[0].Is("USE") && code[1].Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent)
-                switches.Add((st.End, MySqlTokenizer.Unquote(code[1])));
+            Tier2Cancellation.Check(k);
+            var st = statements[k];
+            var first = st.FindIndex(t => !t.IsTrivia);
+            if (first < 0 || !st[first].Is("USE")) continue;
+            // The ';' Statements adds where the delimiter stood is not part of the statement.
+            var code = st.Where(t => !t.IsTrivia).ToList();
+            if (code.Count > 0 && code[^1] is { Kind: PgTokenKind.Punct, Text: ";" } && code[^1].Line == 0) code.RemoveAt(code.Count - 1);
+            if (code.Count == 2 && code[1].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent)
+                switches.Add((code[1].Offset + code[1].Length, code[1].Kind == PgTokenKind.QuotedIdent ? Unquote(code[1].Text) : code[1].Text));
         }
         return switches;
     }

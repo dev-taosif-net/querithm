@@ -48,7 +48,42 @@ function defaultText(def: SettingDef): string {
       return appThemeById(defaultSettings.darkTheme)?.name ?? "Querithm Dark";
     case "syntaxTheme":
       return v === "default" ? "Default" : syntaxThemeById(v as string).label;
+    case "text":
+      return v ? String(v) : def.control.placeholder;
   }
+}
+
+/** A short text setting, committed on Enter or when it loses focus; Escape puts the saved value back. */
+function TextField({ id, value, placeholder, maxLength, width, describedBy, disabledWhy, onCommit }: {
+  id: string; value: string; placeholder: string; maxLength: number; width?: number; describedBy: string; disabledWhy: string | null; onCommit: (v: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const commit = () => { if (draft !== value) onCommit(draft); };
+  return (
+    <input
+      id={id}
+      type="text"
+      className="q-input h-7 px-2 text-[12px] font-mono disabled:opacity-45"
+      style={{ width: width ?? 160 }}
+      value={draft}
+      placeholder={placeholder}
+      maxLength={maxLength}
+      spellCheck={false}
+      disabled={!!disabledWhy}
+      title={disabledWhy ?? undefined}
+      aria-describedby={describedBy}
+      // While the draft differs, Escape is this field's (the dialog's capture listener leaves it): the first Escape puts
+      // the saved value back, so the blur when the dialog then closes commits nothing (review 2026-12-03).
+      data-own-escape={draft !== value ? "" : undefined}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") commit();
+        else if (e.key === "Escape" && draft !== value) { e.stopPropagation(); setDraft(value); }
+      }}
+    />
+  );
 }
 
 export function resetRow(def: SettingDef) {
@@ -117,6 +152,12 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
     case "number":
       control = <NumberField id={id} value={st.value as number} min={c.min} max={c.max} unit={c.unit} width={c.width} describedBy={describedBy} onCommit={(n) => set({ [key]: n })} />;
       break;
+    case "text":
+      control = (
+        <TextField id={id} value={String(st.value ?? "")} placeholder={c.placeholder} maxLength={c.maxLength} width={c.width} describedBy={describedBy} disabledWhy={st.why}
+          onCommit={(v) => set({ [key]: v } as Partial<Settings>)} />
+      );
+      break;
     case "rowLimit":
       control = <RowLimit id={id} describedBy={describedBy} />;
       break;
@@ -142,7 +183,7 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
       );
       break;
   }
-  const labelled = c.kind === "switch" || c.kind === "number";
+  const labelled = c.kind === "switch" || c.kind === "number" || c.kind === "text";
   // The theme cards need the row's width: they sit under the label instead of beside it.
   const wide = c.kind === "syntaxTheme" || c.kind === "appTheme";
   const reset = () => {

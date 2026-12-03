@@ -10,8 +10,8 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
 {
     public PgSchema? Schema => schema;
     public PgDocument Doc => doc;
-    readonly Dictionary<TempTable, List<Col>> _temps = [];
-    readonly Dictionary<(TempTable, int), List<Col>> _tempsCut = [];
+    readonly Dictionary<ScriptTable, List<Col>> _temps = [];
+    readonly Dictionary<(ScriptTable, int), List<Col>> _tempsCut = [];
     readonly HashSet<object> _resolving = [];
     int _depth;
 
@@ -60,11 +60,76 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         _resolving.Remove(key);
     }
 
-    /// <summary>The temp table the script created last before the cursor under this name.</summary>
-    public TempTable? Temp(string name) => doc.TempTables.LastOrDefault(t => doc.Rules.Names.Equals(t.Name, name) && t.Offset < cursor);
+    /// <summary>
+    /// A change of the script to the table <paramref name="schemaName"/>.<paramref name="name"/>: an unqualified name
+    /// reaches a table created without a schema, in the default one, or a temporary one (pg_temp is on every search path).
+    /// Fourth round (M9): names compare by the dialect's rules (DuckDB, MySQL and SQLite: case-insensitively).
+    /// </summary>
+    bool Names(ScriptTable t, string? schemaName, string name)
+    {
+        var names = doc.Rules.Names;
+        if (!names.Equals(t.Name, name) || !Applies(t)) return false;
+        if (schemaName == null) return t.Schema == null || t.Temporary || PgCompletionRules.Current.Unqualified(t.Schema);
+        // Qualified: a temp table never stands for sales.t (review 2026-12-02); pg_temp.t reaches here unqualified.
+        return t.Schema != null ? names.Equals(t.Schema, schemaName)
+            : (!t.Temporary || !PgCompletionRules.Current.TempTablesApart) && names.Equals(schemaName, PgCompletionRules.Current.DefaultSchema);
+    }
 
-    // Fourth round (M9): names compare by the dialect's rules (DuckDB, MySQL and SQLite: case-insensitively), not ordinally.
-    public IEnumerable<TempTable> Temps => doc.TempTables.Where(t => t.Offset < cursor).GroupBy(t => t.Name, doc.Rules.Names).Select(g => g.Last());
+    /// <summary>
+    /// A change written in a routine body happens when the routine runs, not where it is written: it counts only for a
+    /// cursor inside that body (review 2026-12-02: a function's DROP TABLE hid the table from the rest of the script). A
+    /// temporary table a body creates still counts everywhere, as it did before.
+    /// </summary>
+    bool Applies(ScriptTable t) =>
+        t.Body.Start < 0 || (t.Change == TableChange.Create && t.Temporary) || (t.Body.Start < cursor && cursor <= t.Body.End);
+
+    /// <summary>
+    /// The script's last CREATE TEMP TABLE of this name before the cursor, or the unqualified DROP TABLE after it (which
+    /// drops the temp table first); a permanent table of the same name created or dropped meanwhile does not count
+    /// (review 2026-12-02: CREATE TEMP TABLE t; CREATE TABLE t; then pg_temp.t found nothing).
+    /// </summary>
+    ScriptTable? TempDefined(string name) =>
+        doc.ScriptTablesNamed(name).LastOrDefault(t => t.Offset < cursor && Applies(t) && doc.Rules.Names.Equals(t.Name, name)
+            && (t.Change == TableChange.Create && t.Temporary || t.Change == TableChange.Drop && t.Schema == null));
+
+    /// <summary>The script's last CREATE TABLE or DROP TABLE of this table before the cursor; null when it has neither.</summary>
+    public ScriptTable? Defined(string? schemaName, string name) =>
+        doc.ScriptTablesNamed(name).LastOrDefault(t => t.Change is TableChange.Create or TableChange.Drop && t.Offset < cursor && Names(t, schemaName, name));
+
+    /// <summary>The tables the script has created before the cursor and not dropped since (completion audit M6).</summary>
+    public IEnumerable<ScriptTable> ScriptRelations => doc.ScriptTables
+        .Where(t => t.Change is TableChange.Create or TableChange.Drop && t.Offset < cursor && Applies(t))
+        // The default schema spelled out is the bare name: CREATE TABLE public.t …; DROP TABLE t drops it (review 2026-12-03).
+        .GroupBy(t => (t.Schema != null && doc.Rules.Names.Equals(t.Schema, doc.Rules.DefaultSchema) ? null : t.Schema, t.Name), new SchemaNameComparer(doc.Rules.Names))
+        .Select(g => g.Last()).Where(t => t.Change == TableChange.Create);
+
+    sealed class SchemaNameComparer(StringComparer names) : IEqualityComparer<(string? Schema, string Name)>
+    {
+        public bool Equals((string? Schema, string Name) a, (string? Schema, string Name) b) =>
+            names.Equals(a.Name, b.Name) && (a.Schema == null ? b.Schema == null : b.Schema != null && names.Equals(a.Schema, b.Schema));
+        public int GetHashCode((string? Schema, string Name) k) => names.GetHashCode(k.Name);
+    }
+
+    /// <summary>The columns the script's ALTER TABLE statements after <paramref name="since"/> (and before the cursor) add and drop.</summary>
+    List<Col> Altered(string? schemaName, string name, int since, List<Col> cols)
+    {
+        foreach (var t in doc.ScriptTablesNamed(name))
+        {
+            if (t.Offset <= since || t.Offset >= cursor || t.Change is not (TableChange.AddColumns or TableChange.DropColumns) || !Names(t, schemaName, name)) continue;
+            if (t.Change == TableChange.AddColumns)
+            {
+                var added = t.Columns.Select(ColumnDefinition).OfType<Col>().ToList();
+                if (added.Count == 0) continue;
+                cols = [.. cols.Where(c => !added.Any(a => doc.Rules.Names.Equals(a.Name, c.Name))), .. added];
+            }
+            else
+            {
+                var gone = t.Columns.Where(c => c.Count > 0 && c[0].IsIdent).Select(c => c[0].Name).ToHashSet(doc.Rules.Names);
+                cols = cols.Where(c => !gone.Contains(c.Name)).ToList();
+            }
+        }
+        return cols;
+    }
 
     /// <summary>
     /// Guards recursion (a recursive CTE reading itself, a temp table AS SELECT from itself). Every nested resolution
@@ -97,21 +162,40 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         if (routines.FirstOrDefault(o => o.Columns is { Length: > 0 }) is { } tvf) return tvf.Columns!.Select(c => new Col(c.Name, c.Type)).ToList();
         // A scalar function in FROM yields one column named after the alias (or the function).
         var scalar = routines.FirstOrDefault();
-        return scalar == null ? [] : [new Col(src.Alias ?? src.Name, scalar.ReturnType)];
+        return scalar == null ? [] : [new Col(src.Alias ?? src.Name, TypeOf(scalar))];
     }
 
-    /// <summary>A name in FROM: a CTE in scope, a temp table of the script, then the snapshot.</summary>
+    /// <summary>
+    /// A name in FROM: a CTE in scope, a table the script created (or dropped) before the cursor, then the snapshot — with
+    /// the columns the script's ALTER TABLE statements added or dropped since (completion audit M6).
+    /// </summary>
     public List<Col>? Relation(string? schemaName, string name, Scope? scope, int at)
     {
         if (schemaName == null && scope?.CteAt(name, at) is { } cte) return CteColumns(cte, scope);
-        if (schemaName is null or "pg_temp" && Temp(name) is { } temp) return TempColumns(temp);
-        if (schema?.Find(schemaName, name, schema.IsRowset) is { } o && schema.Resolve(o) is { Columns: { } cols }) return cols.Select(c => new Col(c.Name, c.Type)).ToList();
-        return null;
+        // pg_temp.t: only a temp table the script created, never the snapshot or a permanent table.
+        if (schemaName != null && string.Equals(schemaName, "pg_temp", StringComparison.OrdinalIgnoreCase))
+            return TempDefined(name) is { Change: TableChange.Create } temp ? Altered(null, name, temp.Offset, TempColumns(temp)) : null;
+        var defined = Defined(schemaName, name);
+        if (defined is { Change: TableChange.Drop }) return null;
+        var snap = schema?.Find(schemaName, name, schema.IsRowset) is { } o && schema.Resolve(o) is { Columns: { } cols }
+            ? cols.Select(c => new Col(c.Name, c.Type)).ToList() : null;
+        if (defined != null)
+        {
+            // A definition this reader cannot follow (PARTITION OF, OF type, …) reads as no columns: the snapshot's, if any,
+            // are nearer the truth than none (review 2026-12-02).
+            var created = TempColumns(defined);
+            return Altered(schemaName, name, defined.Offset, created.Count == 0 && snap != null ? snap : created);
+        }
+        return snap == null ? null : Altered(schemaName, name, -1, snap);
     }
 
-    public bool IsRelation(string? schemaName, string name, Scope? scope, int at) =>
-        (schemaName == null && scope?.CteAt(name, at) != null) || (schemaName is null or "pg_temp" && Temp(name) != null) ||
-        schema?.Find(schemaName, name, schema.IsRowset) != null;
+    public bool IsRelation(string? schemaName, string name, Scope? scope, int at)
+    {
+        if (schemaName == null && scope?.CteAt(name, at) != null) return true;
+        if (schemaName != null && string.Equals(schemaName, "pg_temp", StringComparison.OrdinalIgnoreCase))
+            return TempDefined(name) is { Change: TableChange.Create };
+        return Defined(schemaName, name) is { } d ? d.Change == TableChange.Create : schema?.Find(schemaName, name, schema.IsRowset) != null;
+    }
 
     /// <summary>A CTE's columns; its body also sees the CTEs of <paramref name="scope"/> (a later CTE reading an earlier one).</summary>
     public List<Col> CteColumns(Cte cte, Scope? scope = null) => GuardedMemo(cte, scope, () =>
@@ -122,7 +206,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         return cols;
     });
 
-    public List<Col> TempColumns(TempTable t)
+    public List<Col> TempColumns(ScriptTable t)
     {
         ct.ThrowIfCancellationRequested();
         if (_temps.TryGetValue(t, out var cached)) return cached;
@@ -144,38 +228,66 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         return cols;
     }
 
-    List<Col> TempDefinition(TempTable t)
+    List<Col> TempDefinition(ScriptTable t)
     {
+        var d = t.Definition;
+        if (d.Count == 0) return [];
+        // CREATE TABLE t LIKE other (MySQL / MariaDB).
+        if (d[0].Is("LIKE") && d.Count >= 2) return LikeColumns(d, 1, t.Offset);
+        if (d[0].IsP("("))
         {
-            var d = t.Definition;
-            if (d.Count == 0) return new List<Col>();
-            if (d[0].IsP("("))
+            var match = PgScopeBuilder.Matches(d);
+            var list = new List<Col>();
+            foreach (var item in PgScopeBuilder.Split(d, 1, match[0]))
             {
-                var match = PgScopeBuilder.Matches(d);
-                var list = new List<Col>();
-                foreach (var item in PgScopeBuilder.Split(d, 1, match[0]))
-                {
-                    if (item.Count == 0 || !item[0].IsIdent) continue;
-                    if (item[0].Is("LIKE") && item.Count >= 2)
-                    {
-                        var chain = PgScopeBuilder.Chain(item, 1);
-                        list.AddRange(Relation(chain.Count >= 2 ? item[chain[^2]].Name : null, item[chain[^1]].Name, null, t.Offset) ?? []);
-                        continue;
-                    }
-                    if (item[0].Kind == PgTokenKind.Word && ConstraintWords.Contains(item[0].Text)) continue;
-                    var end = 1;
-                    while (end < item.Count && !(item[end].Kind == PgTokenKind.Word && TypeEnd.Contains(item[end].Text))) end++;
-                    list.Add(new Col(item[0].Name, PgScopeBuilder.Join(item, 1, end)));
-                }
-                return list;
+                if (item.Count == 0 || !item[0].IsIdent) continue;
+                // CREATE TABLE t (LIKE other) (PostgreSQL, DuckDB).
+                if (item[0].Is("LIKE") && item.Count >= 2) { list.AddRange(LikeColumns(item, 1, t.Offset)); continue; }
+                if (ColumnDefinition(item) is { } c) list.Add(c);
             }
-            var asAt = d.FindIndex(x => x.Is("AS"));
-            return asAt >= 0 ? Projection(d.GetRange(asAt + 1, d.Count - asAt - 1)) : [];
+            // CREATE TABLE t (a, b) AS SELECT …: the list names the query's columns.
+            if (match[0] + 1 < d.Count && AsQuery(d, match[0] + 1) is { Count: > 0 } named && list.All(c => c.Type == null))
+            {
+                var cols = Projection(named);
+                return list.Select((c, i) => new Col(c.Name, i < cols.Count ? cols[i].Type : null)).ToList();
+            }
+            return list;
         }
+        return Projection(AsQuery(d, 0));
     }
 
-    static readonly HashSet<string> ConstraintWords = new(["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE"], StringComparer.OrdinalIgnoreCase);
-    static readonly HashSet<string> TypeEnd = new(["NOT", "NULL", "DEFAULT", "PRIMARY", "REFERENCES", "CHECK", "UNIQUE", "CONSTRAINT", "GENERATED", "COLLATE"], StringComparer.OrdinalIgnoreCase);
+    /// <summary>The query after AS (or MySQL's bare SELECT) of a CREATE TABLE definition, from <paramref name="from"/>.</summary>
+    static List<Tok> AsQuery(List<Tok> d, int from)
+    {
+        var depth = 0;
+        for (var i = from; i < d.Count; i++)
+        {
+            if (d[i].IsP("(")) depth++;
+            else if (d[i].IsP(")")) depth--;
+            else if (depth == 0 && d[i].Is("AS")) return d.GetRange(i + 1, d.Count - i - 1);
+            else if (depth == 0 && (d[i].Is("SELECT") || d[i].Is("WITH") || d[i].Is("VALUES"))) return d.GetRange(i, d.Count - i);
+        }
+        return [];
+    }
+
+    List<Col> LikeColumns(List<Tok> item, int at, int offset)
+    {
+        if (at >= item.Count || !item[at].IsIdent) return [];
+        var chain = PgScopeBuilder.Chain(item, at);
+        return Relation(chain.Count >= 2 ? item[chain[^2]].Name : null, item[chain[^1]].Name, null, offset) ?? [];
+    }
+
+    /// <summary>A column definition (<c>name type [constraints]</c>); null for a table constraint.</summary>
+    static Col? ColumnDefinition(List<Tok> item)
+    {
+        if (item.Count == 0 || !item[0].IsIdent || PgDocument.StartsConstraint(item, alter: false)) return null;
+        var end = 1;
+        while (end < item.Count && !(item[end].Kind == PgTokenKind.Word && TypeEnd.Contains(item[end].Text))) end++;
+        return new Col(item[0].Name, PgScopeBuilder.Join(item, 1, end));
+    }
+
+    static readonly HashSet<string> TypeEnd = new(["NOT", "NULL", "DEFAULT", "PRIMARY", "REFERENCES", "CHECK", "UNIQUE", "CONSTRAINT", "GENERATED", "COLLATE",
+        "AUTO_INCREMENT", "AUTOINCREMENT", "COMMENT", "AFTER", "FIRST", "IDENTITY", "AS"], StringComparer.OrdinalIgnoreCase);
 
     static readonly HashSet<string> ListEnd = new(["FROM", "INTO", "WHERE", "GROUP", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT", "HAVING", "WINDOW", "OFFSET", "FETCH", "FOR", "RETURNING", "ON", "LOOP"], StringComparer.OrdinalIgnoreCase);
 
@@ -334,9 +446,16 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         _ => null,
     };
 
+    /// <summary>
+    /// A routine's result type. A built-in's (schema "", PgCompletionRules.BuiltinRoutines) ReturnType is signature help's
+    /// description text ("returns ANY[] — Returns a list…"), never a type (review 2026-12-03).
+    /// </summary>
+    static string? TypeOf(SnapObject o) => o.Schema.Length == 0 ? null : o.ReturnType;
+
     string? FunctionType(string? schemaName, string name, List<List<Tok>> args, Scope scope, int level)
     {
-        switch (name)
+        // Lower case: Oracle folds names to upper case, and MySQL / SQLite / DuckDB keep them as typed.
+        switch (name.ToLowerInvariant())
         {
             case "count" or "row_number" or "rank" or "dense_rank" or "ntile": return "bigint";
             case "sum" or "avg": return "numeric";
@@ -349,7 +468,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             case "coalesce" or "max" or "min" or "nullif" or "greatest" or "least" or "abs" or "round":
                 return args.Count > 0 ? Expr(args[0], scope, level + 1).Type : null;
         }
-        return schema?.Routines(schemaName, name).FirstOrDefault(o => o.ReturnType != null)?.ReturnType;
+        return schema?.Routines(schemaName, name).Select(TypeOf).FirstOrDefault(t => t != null);
     }
 
     /// <summary>col / q.col / s.t.col against the sources visible at <paramref name="at"/>.</summary>

@@ -25,7 +25,7 @@ public static class TSqlSignature
         var doc = DocModel.Get(p.Text, p.DocId);
         var offset = Math.Clamp(p.Offset, 0, p.Text.Length);
         if (doc.InOpaque(offset)) return null;
-        var scope = new SchemaScope(schemaSource, p.ProfileId, p.Database);
+        var scope = SchemaScope.For(schemaSource, p.ProfileId, doc.UseDatabaseAt(offset), p.Database); // M6: a USE above the cursor
         var cur = CursorInfo.Compute(doc, offset);
         var prev = doc.LastTokBefore(offset);
         var batch = cur.Batch;
@@ -92,7 +92,7 @@ public static class TSqlSignature
         var obj = scope.Find(db, schema, name, o => o.Kind is ObjectKind.Func or ObjectKind.Tvf);
         if (obj == null) return null;
         var plist = (obj.Params ?? []).Where(x => x.Ordinal > 0).OrderBy(x => x.Ordinal)
-            .Select(x => new ModuleParam(x.Name.StartsWith('@') ? x.Name : "@" + x.Name, x.Type, x.Output, x.HasDefault, null)).ToList();
+            .Select(x => new ModuleParam(x.Name.StartsWith('@') ? x.Name : "@" + x.Name, x.Type, x.Output, x.HasDefault, x.HasDefault ? x.Default : null)).ToList();
         var labels = plist.Select(TSqlCompletion.ParamLabel).ToArray();
         var ret = obj.ReturnType ?? (obj.Kind == ObjectKind.Tvf ? "TABLE" : null);
         return new SignatureHelp

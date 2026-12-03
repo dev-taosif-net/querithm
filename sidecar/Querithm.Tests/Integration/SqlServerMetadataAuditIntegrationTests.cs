@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Core.Store;
 
 namespace Querithm.Tests.Integration;
 
@@ -74,5 +75,97 @@ public class SqlServerMetadataAuditIntegrationTests
             await h.Services.Metadata.WaitAsync(p.Id, Db);
         }
         Assert.Equal(SnapshotStatus.Fresh, h.Services.Metadata.Store.GetSnapshotRow(p.Id, Db)!.Status);
+    }
+
+    /// <summary>
+    /// Completion audit M25: a catalog read behind another session's open DDL transaction waited the refresh's whole
+    /// 5-minute budget. It now fails within the lock timeout with a reason, and reads normally once the lock is gone.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_catalog_locked_by_an_open_ddl_transaction_fails_fast_with_a_reason()
+    {
+        await using var h = new TestHost();
+        await h.EnsureDatabaseAsync(Engine.Mssql, Db);
+        var (p, sid) = await h.OpenMssqlAsync(Db);
+        await Ok(h, sid, "IF OBJECT_ID('dbo.q_m25_locked') IS NOT NULL DROP TABLE dbo.q_m25_locked");
+        await RefreshAsync(h, p);
+
+        // Another program's transaction, on its own connection: DDL run through the app inside its own transaction is
+        // read when that transaction ends instead (H11), so it never reaches the lock.
+        await using var other = new Microsoft.Data.SqlClient.SqlConnection(
+            $"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database={Db};User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false");
+        await other.OpenAsync();
+        await using (var tx = await other.BeginTransactionAsync())
+        {
+            await using (var cmd = other.CreateCommand())
+            {
+                cmd.Transaction = (Microsoft.Data.SqlClient.SqlTransaction)tx;
+                cmd.CommandText = "CREATE TABLE dbo.q_m25_locked (id int)";
+                await cmd.ExecuteNonQueryAsync();
+            }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            // Polled, not awaited: a refresh queued behind one already running is not the task WaitAsync hands back.
+            h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = Db, Full = true });
+            SnapshotRow row;
+            while ((row = h.Services.Metadata.Store.GetSnapshotRow(p.Id, Db)!).Status != SnapshotStatus.Error && sw.Elapsed < TimeSpan.FromSeconds(60))
+                await Task.Delay(100);
+            Assert.True(row.Status == SnapshotStatus.Error, $"{row.Status} after {sw.Elapsed}; locked table listed: {h.Services.Metadata.Store.Load(p.Id, Db).Objects.Any(o => o.Name == "q_m25_locked")}; "
+                + string.Join(" | ", h.Notifier.Of<MetaUpdatedEvent>().Select(e => $"{e.Status} {e.Changed} {e.Full} {e.ElapsedMs:F0}")));
+            Assert.Contains("another session holds a lock", row.Error);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(60), $"the read waited {sw.Elapsed}");
+            await tx.RollbackAsync();
+        }
+
+        await RefreshAsync(h, p);
+        Assert.Equal(SnapshotStatus.Fresh, h.Services.Metadata.Store.GetSnapshotRow(p.Id, Db)!.Status);
+    }
+
+    /// <summary>
+    /// Completion audit Phase 1 item 7: MS_Description on a table, a column and a procedure reaches the snapshot, a changed
+    /// one is read by an incremental refresh (an extended property moves no modify_date), indexes ride with the table, and
+    /// a procedure's parameter defaults are read from its header.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Descriptions_indexes_and_parameter_defaults_reach_the_snapshot()
+    {
+        await using var h = new TestHost();
+        await h.EnsureDatabaseAsync(Engine.Mssql, Db);
+        var (p, sid) = await h.OpenMssqlAsync(Db);
+        await Ok(h, sid, """
+            IF OBJECT_ID('dbo.q_p1_get') IS NOT NULL DROP PROCEDURE dbo.q_p1_get;
+            IF OBJECT_ID('dbo.q_p1_orders') IS NOT NULL DROP TABLE dbo.q_p1_orders;
+            CREATE TABLE dbo.q_p1_orders (id int CONSTRAINT q_p1_orders_pk PRIMARY KEY, code nvarchar(10) NOT NULL, amount decimal(12,2));
+            CREATE UNIQUE INDEX q_p1_orders_code ON dbo.q_p1_orders (code);
+            EXEC sys.sp_addextendedproperty N'MS_Description', N'One row per order', N'SCHEMA', N'dbo', N'TABLE', N'q_p1_orders';
+            EXEC sys.sp_addextendedproperty N'MS_Description', N'Gross', N'SCHEMA', N'dbo', N'TABLE', N'q_p1_orders', N'COLUMN', N'amount';
+            """);
+        await Ok(h, sid, """
+            CREATE PROCEDURE dbo.q_p1_get @id int, @top int = 10, @name nvarchar(20) = N'a,b' /* comma inside */, @out int = NULL OUTPUT
+            AS SELECT @id, @top, @name;
+            """);
+        await Ok(h, sid, "EXEC sys.sp_addextendedproperty N'MS_Description', N'Reads orders', N'SCHEMA', N'dbo', N'PROCEDURE', N'q_p1_get'");
+        await RefreshAsync(h, p);
+        var snap = h.Services.Metadata.Store.Load(p.Id, Db);
+        Assert.True(snap.Error == null && snap.Objects.Any(o => o.Name == "q_p1_orders"),
+            $"{snap.Status} {snap.Error} [{string.Join(", ", snap.Objects.Select(o => o.Name).Take(20))}]");
+        var orders = snap.Objects.Single(o => o.Name == "q_p1_orders");
+        Assert.Equal(["dbo"], snap.SearchPath); // M6: sa's default schema
+        Assert.Equal("One row per order", orders.Comment);
+        Assert.Equal("Gross", orders.Columns!.Single(c => c.Name == "amount").Comment);
+        Assert.Null(orders.Columns!.Single(c => c.Name == "code").Comment);
+        Assert.Equal("q_p1_orders_pk", orders.Indexes![0].Name);
+        Assert.Contains(orders.Indexes, i => i.Name == "q_p1_orders_code" && i.IsUnique && i.Columns.SequenceEqual(["code"]));
+        var proc = snap.Objects.Single(o => o.Name == "q_p1_get");
+        Assert.Equal("Reads orders", proc.Comment);
+        Assert.Equal(
+            [("@id", false, null), ("@top", true, "10"), ("@name", true, "N'a,b'"), ("@out", true, "NULL")],
+            proc.Params!.Select(x => (x.Name, x.HasDefault, x.Default)).ToArray());
+
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = Db, Full = false });
+        await Ok(h, sid, "EXEC sys.sp_updateextendedproperty N'MS_Description', N'Changed', N'SCHEMA', N'dbo', N'TABLE', N'q_p1_orders'");
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = Db, Full = false });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, Db);
+        Assert.Equal("Changed", h.Services.Metadata.Store.Load(p.Id, Db).Objects.Single(o => o.Name == "q_p1_orders").Comment);
     }
 }

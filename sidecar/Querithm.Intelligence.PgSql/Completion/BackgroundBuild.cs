@@ -98,6 +98,15 @@ static class BackgroundBuild
         try { b.Cts.Cancel(); } catch (ObjectDisposedException) { /* it ended meanwhile */ }
     }
 
+    /// <summary>
+    /// Ends the read running for <paramref name="key"/>, if any: a newer text was read another way (PgDocument.Incremental),
+    /// and the older read finishing later must not replace it in the cache (review 2026-12-03).
+    /// </summary>
+    internal static void Supersede(string key)
+    {
+        if (Running.TryRemove(key, out var b)) Cancel(b);
+    }
+
     /// <summary>M12, lang.forget: ends every read for the document (keys end in "|docId").</summary>
     internal static void Forget(string docId)
     {

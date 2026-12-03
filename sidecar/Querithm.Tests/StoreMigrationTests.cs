@@ -491,7 +491,8 @@ public class StoreMigrationTests : IDisposable
         Assert.Equal("error", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'down'"));
         // … and its markers are cleared, so its next (incremental) refresh reads every object again (round-3 review).
         Assert.Equal(DBNull.Value, Scalar(path, "SELECT modify_date FROM obj WHERE database = 'down'") ?? DBNull.Value);
-        Assert.Equal(888L, Scalar(path, "SELECT modify_date FROM obj WHERE database = 'db'"));
+        // v14 then clears every marker (descriptions and parameter defaults are read once for every object).
+        Assert.Equal(DBNull.Value, Scalar(path, "SELECT modify_date FROM obj WHERE database = 'db'") ?? DBNull.Value);
 
         // The same name on two tables (two schemas on SQL Server / Oracle, two tables on PostgreSQL): both kept.
         var meta = new MetadataStore(store);
@@ -518,6 +519,76 @@ public class StoreMigrationTests : IDisposable
             """); // builds up to 0.1.6 reset user_version to 1 on every open
         _ = new LocalStore(path);
         Assert.Equal(1L, Scalar(path, "SELECT count(*) FROM fk"));
+    }
+
+    /// <summary>
+    /// Completion audit Phase 1 item 7: a v13 file gains the description and parameter-default columns, keeps its rows and
+    /// snapshot statuses, and has every marker cleared, so the next (incremental) refresh reads every object's details.
+    /// </summary>
+    [Fact]
+    public void A_v13_file_gains_the_description_columns_keeps_its_rows_and_reads_every_object_again()
+    {
+        var path = Path.Combine(_dir, $"v13d-{Guid.NewGuid():N}.db");
+        _ = new LocalStore(path);
+        SqliteConnection.ClearAllPools();
+        Exec(path, """
+            DROP TABLE col; DROP TABLE param;
+            CREATE TABLE col (profile_id TEXT, database TEXT, object_id INTEGER, ordinal INTEGER, name TEXT, type_name TEXT, max_len INTEGER, precision INTEGER, scale INTEGER,
+              nullable INTEGER, is_identity INTEGER, is_computed INTEGER, default_expr TEXT, PRIMARY KEY (profile_id, database, object_id, ordinal));
+            CREATE TABLE param (profile_id TEXT, database TEXT, object_id INTEGER, ordinal INTEGER, name TEXT, type_name TEXT, max_len INTEGER, is_output INTEGER, has_default INTEGER,
+              PRIMARY KEY (profile_id, database, object_id, ordinal));
+            ALTER TABLE obj DROP COLUMN comment;
+            ALTER TABLE schema_snapshot DROP COLUMN search_path;
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error) VALUES ('p', 'db', 1000, '16', 'fresh', NULL);
+            INSERT INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date) VALUES ('p', 'db', 10, 'dbo', 'Orders', 'table', 888);
+            INSERT INTO col VALUES ('p', 'db', 10, 1, 'Id', 'int', NULL, NULL, NULL, 0, 0, 0, NULL);
+            INSERT INTO param VALUES ('p', 'db', 11, 1, '@top', 'int', NULL, 0, 0);
+            PRAGMA user_version = 13;
+            """);
+        Assert.False(HasColumn(path, "obj", "comment"));
+        Assert.False(HasColumn(path, "schema_snapshot", "search_path"));
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.True(HasColumn(path, "obj", "comment") && HasColumn(path, "col", "comment") && HasColumn(path, "param", "default_expr"));
+        Assert.True(HasColumn(path, "schema_snapshot", "search_path")); // review 2026-12-03: the upgrade adds it
+        Assert.Null(new MetadataStore(store).GetSnapshotRow("p", "db")!.SearchPath);
+        Assert.Equal("fresh", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'db'"));
+        Assert.Equal(DBNull.Value, Scalar(path, "SELECT modify_date FROM obj WHERE object_id = 10") ?? DBNull.Value);
+        var snap = new MetadataStore(store).Load("p", "db");
+        var orders = Assert.Single(snap.Objects);
+        Assert.Equal(("Orders", "Id"), (orders.Name, orders.Columns!.Single().Name));
+        Assert.Null(orders.Comment);
+        // The marker map reads a cleared marker as one no server gives, so every object counts as changed.
+        Assert.Equal(long.MinValue, new MetadataStore(store).GetMarkers("p", "db")[10]);
+    }
+
+    /// <summary>Phase 1 item 7: descriptions, defaults and indexes round-trip through the store; a long description is cut.</summary>
+    [Fact]
+    public void Descriptions_defaults_and_indexes_round_trip_and_a_long_description_is_cut()
+    {
+        var store = new LocalStore(Path.Combine(_dir, $"d-{Guid.NewGuid():N}.db"));
+        var meta = new MetadataStore(store);
+        ObjectStamp T(long id, string name, ObjectKind kind) => new(id, "dbo", name, kind, 1, null, null);
+        var longText = new string('x', 1500);
+        meta.ApplyRefresh("p", "db", true, [T(10, "Orders", ObjectKind.Table), T(11, "GetOrders", ObjectKind.Proc)], [], new MetadataBundle(
+            [new ColumnRow(10, 1, "Id", "int", null, null, null, false, false, false, null), new ColumnRow(10, 2, "Amount", "decimal(12,2)", null, 12, 2, true, false, false, null, Comment: "  Gross  ")],
+            [new ParamRow(11, 1, "@top", "int", null, false, true, Default: "10"), new ParamRow(11, 2, "@id", "int", null, false, false)],
+            [new IndexRow(10, "IX_Orders_Amount", false, false, ["Amount"]), new IndexRow(10, "PK_Orders", true, true, ["Id"])],
+            [], Comments: [new ObjectNote(10, longText), new ObjectNote(11, "   ")]), "16");
+        var snap = meta.Load("p", "db");
+        var orders = snap.Objects.Single(o => o.Id == 10);
+        Assert.Equal(MetadataStore.MaxCommentLength, orders.Comment!.Length);
+        Assert.EndsWith("…", orders.Comment);
+        Assert.Equal("Gross", orders.Columns!.Single(c => c.Name == "Amount").Comment);
+        Assert.Null(orders.Columns!.Single(c => c.Name == "Id").Comment);
+        Assert.True(orders.Columns!.Single(c => c.Name == "Id").Pk);
+        Assert.Equal(["PK_Orders", "IX_Orders_Amount"], orders.Indexes!.Select(i => i.Name));
+        var proc = snap.Objects.Single(o => o.Id == 11);
+        Assert.Null(proc.Comment); // blank
+        Assert.Null(proc.Indexes);
+        Assert.Equal([("@top", true, "10"), ("@id", false, null)], proc.Params!.Select(x => (x.Name, x.HasDefault, x.Default)));
+        // meta.objects (a subset) carries the same.
+        Assert.Equal("Gross", meta.Load("p", "db", [10]).Objects.Single().Columns!.Single(c => c.Name == "Amount").Comment);
     }
 }
 

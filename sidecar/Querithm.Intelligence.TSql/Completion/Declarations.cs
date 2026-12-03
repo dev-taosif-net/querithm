@@ -1,4 +1,5 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using Querithm.Contract;
 
 namespace Querithm.Intelligence.TSql.Completion;
 
@@ -14,6 +15,10 @@ static class Declarations
     {
         var env = new Env(schema);
         var resolver = new Resolver(env);
+        // Batches that are a module (CREATE PROCEDURE … AS …): their statements run when the module runs, so a table they
+        // create, alter or drop counts only inside that module (review 2026-12-02: a procedure's DROP TABLE hid the table
+        // from the rest of the script). Temp tables keep counting from anywhere, as before.
+        var modules = new HashSet<int>();
         for (var s = 0; s < doc.Segs.Count; s++)
         {
             var seg = doc.Segs[s];
@@ -24,10 +29,16 @@ static class Declarations
             {
                 if (seg.Kind == SegKind.Header)
                 {
+                    modules.Add(seg.Batch);
                     if (sameBatch && ParseModule(doc, seg) is { } mod)
                     {
                         env.Module = mod.Info;
-                        foreach (var p in mod.Info.Params) env.Vars[p.Name] = new VarDecl(p.Name, p.Type, true, p.Output, p.HasDefault);
+                        foreach (var p in mod.Info.Params)
+                        {
+                            env.Vars[p.Name] = new VarDecl(p.Name, p.Type, true, p.Output, p.HasDefault);
+                            // A table-valued parameter (@rows dbo.OrderList READONLY): its type's columns (completion audit M5).
+                            if (TableType(env, p.Type) is { } tt) env.Tables[p.Name] = new TableDecl(p.Name, true, () => Resolver.SnapCols(tt));
+                        }
                         if (mod.ReturnTable is { } rt) env.Tables[rt.Name] = rt;
                     }
                     continue;
@@ -36,6 +47,11 @@ static class Declarations
                 if (seg.Kw == "DECLARE") { if (sameBatch) AddDeclare(doc, seg, env); }
                 else if (seg.Kw == "CREATE" && doc.Kw(seg.First + 1) == "TABLE" && seg.First + 2 <= seg.Last && doc.Text[doc.Toks[seg.First + 2].Start] == '#') AddCreateTemp(doc, seg, env);
                 else if (seg.IntoTemp && seg.Kw is "SELECT" or "WITH") AddSelectInto(doc, seg, env, resolver);
+                else if (modules.Contains(seg.Batch) && !sameBatch) continue;
+                else if (seg.Kw == "CREATE" && doc.Kw(seg.First + 1) == "TABLE") AddCreateTable(doc, seg, env);
+                else if (seg.IntoTable && seg.Kw is "SELECT" or "WITH") AddSelectIntoTable(doc, seg, env, resolver);
+                else if (seg.Kw == "ALTER" && doc.Kw(seg.First + 1) == "TABLE") AddAlterTable(doc, seg, env);
+                else if (seg.Kw == "DROP" && doc.Kw(seg.First + 1) == "TABLE") AddDropTable(doc, seg, env);
             }
             catch
             {
@@ -177,7 +193,12 @@ static class Declarations
             {
                 case DeclareVariableStatement d:
                     foreach (var el in d.Declarations)
-                        env.Vars[el.VariableName.Value] = new VarDecl(el.VariableName.Value, TypeNames.Of(el.DataType) ?? "cursor", false);
+                    {
+                        var type = TypeNames.Of(el.DataType);
+                        env.Vars[el.VariableName.Value] = new VarDecl(el.VariableName.Value, type ?? "cursor", false);
+                        // DECLARE @t dbo.OrderList: a variable of a user table type has its columns (completion audit M5).
+                        if (TableType(env, type) is { } tt) env.Tables[el.VariableName.Value] = new TableDecl(el.VariableName.Value, true, () => Resolver.SnapCols(tt));
+                    }
                     return;
                 case DeclareTableVariableStatement tv:
                 {
@@ -286,6 +307,115 @@ static class Declarations
         }
         var open = seg.First + 3;
         if (open <= seg.Last && doc.IsP(open, '(')) env.Tables[name] = new TableDecl(name, false, () => TokenColumnDefs(doc, open, seg.Last));
+    }
+
+    /// <summary>A user table type the type text names (<c>dbo.OrderList READONLY</c>, <c>[OrderList]</c>); null for any other type.</summary>
+    static SnapObject? TableType(Env env, string? type)
+    {
+        if (string.IsNullOrWhiteSpace(type)) return null;
+        var text = type.Trim();
+        if (text.EndsWith(" READONLY", StringComparison.OrdinalIgnoreCase)) text = text[..^9].TrimEnd();
+        if (text.Contains('(')) return null; // varchar(10), decimal(9, 2): a scalar type
+        var parts = text.Split('.').Select(p => p.Trim().Trim('[', ']')).ToArray();
+        if (parts.Length is 0 or > 2 || parts[^1].Length == 0) return null;
+        return env.Schema.Find(null, parts.Length == 2 ? parts[0] : null, parts[^1], o => o.Kind == ObjectKind.Type && o.Columns is { Length: > 0 });
+    }
+
+    /// <summary>
+    /// [schema.]name at token <paramref name="i"/> (brackets and quotes removed); null for a three-part name (another
+    /// database) or no name. Read from tokens, never parsed: the script's DDL above the cursor is read on every keystroke,
+    /// and parsing each statement with ScriptDom went past the parse cache in a schema script (review 2026-12-02).
+    /// </summary>
+    static (string? Schema, string Name, int After)? TableNameAt(DocModel doc, int i, int last)
+    {
+        var t = doc.Toks;
+        if (i > last || !t[i].IsName()) return null;
+        var parts = new List<string> { SqlLexer.Ident(doc.Text, t[i]) };
+        var k = i + 1;
+        while (k + 1 <= last && doc.IsP(k, '.') && t[k + 1].IsName()) { parts.Add(SqlLexer.Ident(doc.Text, t[k + 1])); k += 2; }
+        if (parts.Count > 2) return null;
+        return (parts.Count == 2 ? parts[0] : null, parts[^1], k);
+    }
+
+    /// <summary>
+    /// CREATE TABLE [schema.]name (…) (completion audit M6); a quoted temp name (<c>[#t]</c>) is a temp table. Its columns are
+    /// parsed when a completion first reads them.
+    /// </summary>
+    static void AddCreateTable(DocModel doc, Segment seg, Env env)
+    {
+        if (TableNameAt(doc, seg.First + 2, seg.Last) is not { } n) return;
+        var open = n.After;
+        IReadOnlyList<Col> Load()
+        {
+            var parsed = StatementParser.Parse(SegText(doc, seg));
+            if (parsed.Ok && parsed.First is CreateTableStatement ct) return Columns(ct.Definition);
+            return open <= seg.Last && doc.IsP(open, '(') ? TokenColumnDefs(doc, open, seg.Last) : [];
+        }
+        if (n.Name.StartsWith('#')) { env.Tables[n.Name] = new TableDecl(n.Name, false, Load); return; }
+        var key = env.CreateKey(n.Schema, n.Name);
+        env.ScriptTables[key] = new TableDecl(n.Name, false, Load);
+        env.Altered.Remove(key);
+    }
+
+    static readonly HashSet<string> NotSelectInto = new(["INSERT", "UPDATE", "DELETE", "MERGE"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>SELECT … INTO [schema.]table: a new table with the select list's columns (completion audit M6).</summary>
+    static void AddSelectIntoTable(DocModel doc, Segment seg, Env env, Resolver resolver)
+    {
+        // The INTO at the top level of a SELECT (WITH … INSERT INTO is no SELECT INTO).
+        var depth = 0;
+        for (var k = seg.First; k <= seg.Last; k++)
+        {
+            if (doc.IsP(k, '(')) { depth++; continue; }
+            if (doc.IsP(k, ')')) { depth--; continue; }
+            if (depth != 0) continue;
+            if (doc.Kw(k) is { } kw && NotSelectInto.Contains(kw)) return;
+            if (doc.Kw(k) != "INTO") continue;
+            if (TableNameAt(doc, k + 1, seg.Last) is not { } n || n.Name.StartsWith('#')) return;
+            var key = env.CreateKey(n.Schema, n.Name);
+            env.ScriptTables[key] = new TableDecl(n.Name, false, () =>
+            {
+                var parsed = StatementParser.Parse(SegText(doc, seg));
+                return parsed.Ok && parsed.First is SelectStatement { Into: not null } sel ? resolver.Projection(sel.QueryExpression, CteScope.Of(sel)) : [];
+            });
+            env.Altered.Remove(key);
+            return;
+        }
+    }
+
+    /// <summary>ALTER TABLE t ADD c type, … / DROP COLUMN c, …: the columns the script changes, parsed when first read (completion audit M6).</summary>
+    static void AddAlterTable(DocModel doc, Segment seg, Env env)
+    {
+        if (TableNameAt(doc, seg.First + 2, seg.Last) is not { } n) return;
+        var key = env.ScriptKey(n.Schema, n.Name);
+        if (!env.Altered.TryGetValue(key, out var changes)) env.Altered[key] = changes = [];
+        changes.Add(() =>
+        {
+            var parsed = StatementParser.Parse(SegText(doc, seg));
+            return parsed.Ok ? parsed.First switch
+            {
+                AlterTableAddTableElementStatement add => Columns(add.Definition).Select(c => (true, c)).ToList(),
+                AlterTableDropTableElementStatement drop => drop.AlterTableDropTableElements
+                    .Where(e => e.TableElementType == TableElementType.Column && e.Name != null).Select(e => (false, new Col(e.Name.Value, null))).ToList(),
+                _ => [],
+            } : [];
+        });
+    }
+
+    /// <summary>DROP TABLE [IF EXISTS] a, b: gone for the rest of the script (a temp table too) until created again.</summary>
+    static void AddDropTable(DocModel doc, Segment seg, Env env)
+    {
+        var k = seg.First + 2;
+        if (doc.Kw(k) == "IF" && doc.Kw(k + 1) == "EXISTS") k += 2;
+        while (TableNameAt(doc, k, seg.Last) is { } n)
+        {
+            var key = env.ScriptKey(n.Schema, n.Name);
+            env.Altered.Remove(key);
+            if (n.Name.StartsWith('#')) env.Tables.Remove(n.Name);
+            else env.ScriptTables[key] = null;
+            if (!doc.IsP(n.After, ',')) break;
+            k = n.After + 1;
+        }
     }
 
     static void AddSelectInto(DocModel doc, Segment seg, Env env, Resolver resolver)

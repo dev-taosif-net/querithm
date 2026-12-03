@@ -502,8 +502,18 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
     // A load in flight read the catalog before this refresh ended: its status is older than this one (H9), dropped.
     nextSeq(k);
     checkedAt.set(k, Date.now());
-    // Nothing changed, but what the refresh could not read may have (D4 S05): the notes come with the event.
-    useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: { ...succeeded(s.entries[k]), status, snapshot: s.entries[k].snapshot && { ...s.entries[k].snapshot!, notes: e.notes ?? null }, version: s.entries[k].version + 1 } } } : s));
+    // Nothing changed, but what the refresh could not read may have (D4 S05): the notes come with the event. So may the
+    // login's search path (ALTER ROLE … SET search_path, a store upgraded without one): the index follows it (review 2026-12-03).
+    useSnapshots.setState((s) => {
+      const cur = s.entries[k];
+      if (!cur) return s;
+      const searchPath = pathOf(e, cur.snapshot?.searchPath);
+      const snapshot = cur.snapshot && { ...cur.snapshot, notes: e.notes ?? null, searchPath };
+      const index = snapshot && !samePath(cur.snapshot?.searchPath, searchPath)
+        ? buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId))
+        : cur.index;
+      return { entries: { ...s.entries, [k]: { ...succeeded(cur), status, snapshot, index, version: cur.version + 1 } } };
+    });
     return;
   }
   const ids = e.changedIds;
@@ -537,9 +547,20 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   // An FK belongs to the table it is declared on: a changed or removed table's FKs are replaced, and one that points at a
   // removed table goes too.
   const fks = base.fks.filter((f) => !drop.has(f.parent) && !removed.has(f.referenced)).concat(changedFks);
-  const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: e.notes ?? null };
+  const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: e.notes ?? null, searchPath: pathOf(e, base.searchPath) };
   const idx = buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
   useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: { ...succeeded(s.entries[k]), snapshot, index: idx, status, version: s.entries[k].version + 1 } } } : s));
+}
+
+/** The path an update leaves: the event's; a session view's own event without one keeps the path it had. */
+function pathOf(e: MetaUpdatedEvent, had: string[] | null | undefined): string[] | null {
+  if (e.searchPath != null) return e.searchPath;
+  return e.sessionId ? had ?? null : null;
+}
+
+function samePath(a: string[] | null | undefined, b: string[] | null | undefined): boolean {
+  const x = a ?? [], y = b ?? [];
+  return x.length === y.length && x.every((s, i) => s === y[i]);
 }
 
 /**
