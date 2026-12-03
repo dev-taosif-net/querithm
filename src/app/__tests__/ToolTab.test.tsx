@@ -82,11 +82,12 @@ describe("ToolTabHeader", () => {
     expect(container.querySelector(".dv-tab")!.getAttribute("aria-label")).toBe(`${shown}, ${spoken}`);
     expect((container.querySelector(".q-tab") as HTMLElement).title).toBe(title);
   });
-  it("line 2 is the database in its environment's colour and the server; only Prod gets the band", () => {
+  it("line 2 is the database in its environment's colour and the server; no band, Prod included (owner revision 5)", () => {
     setTool(tool("erd", { profileId: "ms1", database: "Billing" }));
     const a = header();
     expect(a.container.querySelector("[data-q-tab-subtitle]")!.textContent).toBe("Billing· Sales");
-    expect((a.container.querySelector(".q-tab-band") as HTMLElement).style.background).not.toBe("");
+    expect((a.container.querySelector(".q-tab-db") as HTMLElement).style.color).not.toBe("");
+    expect(a.container.querySelector(".q-tab-band")).toBeNull();
     expect(a.container.querySelector(".dv-tab")!.getAttribute("aria-label")).toContain("Production, Sales, database Billing");
     a.unmount();
     setTool(tool("erd", { profileId: "pg1", database: "warehouse" }));
@@ -99,11 +100,11 @@ describe("ToolTabHeader", () => {
     const c = header();
     expect(c.container.querySelector("[data-q-tab-subtitle]")!.textContent).toBe("");
   });
-  it("a compare tab reads source → target; the band follows the target (Stage → Prod)", () => {
+  it("a compare tab reads source → target, each in its environment's colour (Stage → Prod)", () => {
     setTool(tool("schemaCompare", { params: { source: { kind: "live", profileId: "pg1", database: "orders" }, target: { kind: "live", profileId: "ms1", database: "Billing" } } }));
     const { container } = header();
     expect(container.querySelector("[data-q-tab-subtitle]")!.textContent).toBe("orders→Billing");
-    expect(container.querySelector(".q-tab-band")).not.toBeNull();
+    expect(container.querySelector(".q-tab-band")).toBeNull();
     expect(container.querySelector(".dv-tab")!.getAttribute("aria-label")).toBe("Schema compare, schema compare, Development to Production, Analytics, database orders, to database Billing");
   });
   it("one-line layout: the database (or source → target) closes line 1, with no server; guard writes PRD on the target", () => {

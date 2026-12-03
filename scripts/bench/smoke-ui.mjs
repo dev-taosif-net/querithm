@@ -930,6 +930,54 @@ try {
   await page.waitForFunction(() => document.querySelectorAll(".react-flow__node").length >= 2, { timeout: 15_000 }).catch(() => errors.push("ER diagram did not render"));
   await sleep(800);
   await shot("03c-erd");
+  // Tab strip (owner revision 4): with the query tab and the diagram side by side, the shown tab takes the editor's
+  // surface with --q-tab-edge side edges, and the other tab's name is dimmer. Checked in both themes.
+  for (const theme of ["dark", "light"]) {
+    const strip = await page.evaluate((t) => {
+      const was = document.documentElement.dataset.theme || "dark";
+      document.documentElement.dataset.theme = t;
+      try {
+        const tok = (v) => {
+          const probe = document.createElement("i");
+          probe.style.color = `var(${v})`;
+          document.body.append(probe);
+          const c = getComputedStyle(probe).color;
+          probe.remove();
+          return c;
+        };
+        const tabs = [...document.querySelectorAll(".dv-active-group .dv-tab")];
+        const shown = tabs.find((x) => x.classList.contains("dv-active-tab"));
+        const other = tabs.find((x) => !x.classList.contains("dv-active-tab"));
+        const nameEl = (x) => x?.querySelector(".q-tab-name");
+        const header = shown?.querySelector(".q-tab");
+        if (!shown || !other || !header || !nameEl(shown) || !nameEl(other)) return { tabs: tabs.length, missing: true };
+        const edges = getComputedStyle(header, "::before");
+        return {
+          tabs: tabs.length,
+          shownBg: getComputedStyle(shown).backgroundColor,
+          bg: tok("--q-bg"),
+          edgeL: edges.borderLeftColor,
+          edgeR: edges.borderRightColor,
+          edgeLine: `${edges.borderLeftStyle} ${edges.borderLeftWidth}`,
+          edge: tok("--q-tab-edge"),
+          fg: tok("--q-fg"),
+          shownName: getComputedStyle(nameEl(shown)).color,
+          otherName: getComputedStyle(nameEl(other)).color,
+        };
+      } finally {
+        document.documentElement.dataset.theme = was;
+      }
+    }, theme);
+    if (strip.tabs < 2 || strip.missing) errors.push(`tab strip (${theme}): expected the query tab and the ER diagram side by side with their headers, found ${strip.tabs} tab(s)${strip.missing ? " (a header or name is missing)" : ""}`);
+    else {
+      if (strip.shownBg !== strip.bg) errors.push(`tab strip (${theme}): the shown tab is ${strip.shownBg}, not the editor's surface ${strip.bg}`);
+      // A missing --q-tab-edge would make the probe and the border both fall back to the text colour and still match.
+      if (strip.edge === strip.fg) errors.push(`tab strip (${theme}): --q-tab-edge resolves to the text colour ${strip.fg}; is the token defined?`);
+      if (strip.edgeL !== strip.edge || strip.edgeR !== strip.edge || strip.edgeLine !== "solid 1px") errors.push(`tab strip (${theme}): the shown tab's edges are ${strip.edgeL} / ${strip.edgeR} (${strip.edgeLine}), expected solid 1px ${strip.edge}`);
+      if (strip.shownName === strip.otherName) errors.push(`tab strip (${theme}): the shown and the other tab's names are the same colour (${strip.shownName})`);
+    }
+  }
+  await sleep(200);
   await page.evaluate(() => [...document.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "schema"))?.dispatchEvent(new Event("change")));
   await page.keyboard.down("Control"); await page.keyboard.press("W"); await page.keyboard.up("Control");
   await sleep(400);

@@ -34,7 +34,7 @@ const twColors: Record<string, string> = Object.fromEntries([...block("@theme").
 const SURFACES = ["--q-bg", "--q-panel", "--q-panel-2", "--q-raised"];
 
 const NAMED: Record<string, Rgba> = { white: [255, 255, 255, 1], black: [0, 0, 0, 1], transparent: [0, 0, 0, 0] };
-/** Variables a component sets to the surface it sits on (`.q-tab`: --q-panel, --q-hover or --q-row-sel). A fill drawn
+/** Variables a component sets to the surface it sits on (`.q-tab`: --q-panel, --q-hover or --q-tab-active). A fill drawn
  *  in one is that surface, so it is read as transparent: on every surface. */
 const SURFACE_VARS = new Set(["--q-row-bg"]);
 
@@ -187,6 +187,38 @@ describe("button contrast (tokens.css)", () => {
       if (w.value < MIN) failures.push(`${t} on ${w.on}: ${w.value.toFixed(2)}`);
     }
     expect(failures, theme).toEqual([]);
+  });
+});
+
+// ---- Editor tab strip (owner revision 4 of D1/D2/D27, docs/plans/2026-12-03-tab-distinction.md §3.3): tabs side
+// by side must be told apart in every App Theme. Fills alone cannot do it (every theme's surfaces are within 1.4:1 of
+// each other), so edges and text carry the difference.
+describe("editor tab strip (tokens.css)", () => {
+  it.each(Object.entries(themes))("%s: the shown tab, the separators and the names stay apart", (theme, vars) => {
+    const c = (v: string) => color(`var(${v})`, vars);
+    const failures: string[] = [];
+    const need = (what: string, value: number, min: number) => value < min && failures.push(`${what}: ${value.toFixed(2)} < ${min}`);
+    // T1: the shown tab's side edges on the strip, beside a hovered neighbour and on the tab itself.
+    need("edge on --q-panel", ratio(c("--q-tab-edge"), c("--q-panel")), 3);
+    need("edge on --q-hover (a hovered neighbour)", ratio(c("--q-tab-edge"), c("--q-hover")), 3);
+    need("edge on --q-tab-active", ratio(c("--q-tab-edge"), c("--q-tab-active")), 3);
+    // T2: separators between other tabs (deliberately below 3:1: they are not the state mark).
+    need("separator on --q-panel", ratio(c("--q-tab-sep"), c("--q-panel")), 2.25);
+    // T3: inactive names readable at rest and on hover, and clearly dimmer than the shown tab's name.
+    need("inactive name on --q-panel", ratio(c("--q-muted"), c("--q-panel")), MIN);
+    need("inactive name on --q-hover", ratio(c("--q-muted"), c("--q-hover")), MIN);
+    need("--q-fg vs inactive name", ratio(c("--q-fg"), c("--q-muted")), 1.75);
+    // T4: the focused group's bar on the shown tab, and an unfocused split group's (--q-line-strong).
+    need("accent bar on --q-tab-active", ratio(c("--q-accent"), c("--q-tab-active")), 3);
+    need("unfocused group's bar on --q-tab-active", ratio(c("--q-line-strong"), c("--q-tab-active")), 3);
+    // T5: status text on the shown tab (D1's original reason for leaving --q-active).
+    for (const t of ["--q-fg", "--q-err", "--q-warn", "--q-accent"]) need(`${t} on --q-tab-active`, ratio(c(t), c("--q-tab-active")), MIN);
+    expect(failures, theme).toEqual([]);
+  });
+
+  it.each(Object.entries(themes))("%s: the tab surfaces are plain hex colours, so a connection's text can be fitted on them", (theme, vars) => {
+    for (const v of ["--q-panel", "--q-hover", "--q-bg"]) expect(vars[v], `${theme} ${v}`).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(vars["--q-tab-active"], theme).toBe("var(--q-bg)");
   });
 });
 

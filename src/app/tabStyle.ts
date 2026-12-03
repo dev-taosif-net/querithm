@@ -3,8 +3,13 @@
 // that (D26).
 import { useSyncExternalStore } from "react";
 
-/** Surfaces a tab sits on (rest, hover, active): its text colours are fitted on all three (D4). */
-export const TAB_SURFACES = ["var(--q-panel)", "var(--q-hover)", "var(--q-row-sel)"] as const;
+/**
+ * Surfaces a tab sits on (rest, hover, shown): its text colours are fitted on all three (D4). The shown tab is
+ * `--q-tab-active`, which is `--q-bg` (owner revision 4); it is named here directly so the fitting reads the hex each
+ * theme sets in every environment (jsdom does not substitute one variable inside another). contrast.test.ts pins
+ * `--q-tab-active: var(--q-bg)`, so the two cannot drift apart.
+ */
+export const TAB_SURFACES = ["var(--q-panel)", "var(--q-hover)", "var(--q-bg)"] as const;
 /** Surfaces of the Ctrl+P and Ctrl+Tab rows (the list, and the highlighted row over it). */
 export const OVERLAY_SURFACES = ["var(--q-raised)", "var(--q-hover)", "var(--q-overlay-sel)"] as const;
 
@@ -223,9 +228,4 @@ export function fillForWhite(color: string): string {
 /** The text colour of a connection on a tab or in a tab list: its environment colour fitted to 4.5:1 there. */
 export function connectionText(color: string, surfaces: readonly string[] = TAB_SURFACES): string {
   return readableOnAll(color, surfaces) ?? color;
-}
-
-/** The Prod band on a tab (D3): non-text, so 3:1 on every tab surface; the raw colour when it already passes. */
-export function bandColor(color: string): string {
-  return readableOnAll(color, TAB_SURFACES, 3) ?? color;
 }

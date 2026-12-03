@@ -365,10 +365,11 @@ describe("QueryTabHeader", () => {
     expect(sub.textContent).not.toMatch(/PROD|DEV|Prod|Dev/);
     expect((sub.querySelector(".q-tab-db") as HTMLElement).style.color).not.toBe("");
     expect((sub.querySelector(".q-tab-server") as HTMLElement).style.color).toBe("");
-    // The environment is still said: in the accessible name and the tooltip; Prod also keeps its band.
+    // The environment is still said: in the accessible name and the tooltip. No tab has a band, Prod included (owner
+    // revision 5: the database is already in Prod's colour).
     expect(container.querySelector(".dv-tab")!.getAttribute("aria-label")).toBe(`one, ${env}, ${server}, database Sales`);
     expect(q(container).title).toContain(`${prod ? "PROD" : "DEV"} ${server} › Sales`);
-    expect(!!container.querySelector(".q-tab-band")).toBe(prod);
+    expect(container.querySelector(".q-tab-band")).toBeNull();
   });
 
   it.each([
@@ -425,6 +426,42 @@ describe("QueryTabHeader", () => {
       // Modified: measured again, so the slot's spacer (and the dot in it) never covers the database.
       act(() => useTabs.getState().update("t1", { dirty: true }));
       expect(tab.style.getPropertyValue("min-width")).toBe("196px");
+    } finally {
+      spy.mockRestore();
+      width.mockRestore();
+      style.remove();
+    }
+  });
+
+  it("one line: a pinned tab renamed to a longer name is measured again, so its pin never covers the database", async () => {
+    useSettings.setState({ tabLayout: "singleLine" });
+    setTab({ title: "q.sql", profileId: "pg1", database: "PeopleDeskMatador", pinned: true });
+    const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 16, height: 16, x: left, y: 0, toJSON() {} }) as DOMRect;
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches("[data-q-tab-db-full]")) return rect(40, 150);
+      if (this.matches(".q-tab-top")) return rect(18, 130);
+      if (this.matches(".dv-tab")) return rect(10, 130);
+      return rect(0, 0);
+    });
+    // The line's content: name, dot, database and the pin's 26 px slot; the longer name adds 100 px.
+    const width = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      if (!this.matches(".q-tab-top")) return 0;
+      return this.querySelector("[data-q-tab-title]")?.textContent === "q" ? 160 : 260;
+    });
+    const style = document.createElement("style");
+    style.textContent = ".dv-tab { min-width: 120px; }";
+    document.head.appendChild(style);
+    try {
+      const { container } = header(fakeApi().api);
+      const tab = container.querySelector(".dv-tab") as HTMLElement;
+      expect(tab.style.getPropertyValue("min-width")).toBe("168px"); // 18 + 160 − 10
+      fireEvent.doubleClick(screen.getByText("q"));
+      const user = userEvent.setup();
+      await user.clear(screen.getByLabelText("Tab name"));
+      await user.type(screen.getByLabelText("Tab name"), "sprEmployeeLeaveBalance.sql{Enter}");
+      // Regression (owner, 2026-12-03): the rename unmounted and remounted line 1 and the database, and nothing
+      // measured the new ones, so the pin was drawn over the end of the database again.
+      expect(tab.style.getPropertyValue("min-width")).toBe("268px"); // 18 + 260 − 10
     } finally {
       spy.mockRestore();
       width.mockRestore();

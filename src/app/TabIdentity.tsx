@@ -1,7 +1,8 @@
 // What an editor tab is, where it runs and what it is doing, drawn the same on the strip, in Ctrl+P and in Ctrl+Tab
 // (D18). Line 1: kind or bug icon · TX pill · spinner · lock · VERB · name · folder · Preview. Line 2: engine mark ·
 // database · server. The database is drawn in its environment's colour and the environment is not written there
-// (owner revision 2): the colour, the Prod band, the tooltip, the top bar and the spoken name say it.
+// (owner revision 2): the colour, the tooltip, the top bar and the spoken name say it (the Prod band went in owner
+// revision 5; the Guard rail layout writes PRD / STG).
 import { useEffect, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
 import { escapeForDisplay } from "../monitor/format";
 import type { EnvironmentKind, Profile } from "../ipc/contract";

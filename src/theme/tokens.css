@@ -226,6 +226,14 @@ html {
   --q-stop-tint: 10%;
   --q-stop-tint-hover: 15%;
   --q-stop-tint-pressed: 15%;
+  /* Editor tabs (owner revision 4, 2026-12-03): the active tab lifts to the editor's surface with 1 px side edges
+     (3:1 on the strip and on itself in every App Theme); separators between other tabs reach 2.25:1. Derived, so every
+     App Theme inherits them. */
+  --q-tab-active: var(--q-bg);
+  /* A step past --q-line-strong toward the text colour: plain --q-line-strong is 2.80–2.90:1 beside a hovered
+     neighbour (--q-hover) in seven App Themes. */
+  --q-tab-edge: color-mix(in srgb, var(--q-line-strong) 85%, var(--q-fg));
+  --q-tab-sep: color-mix(in srgb, var(--q-line-strong) 65%, var(--q-line));
 }
 
 html,
@@ -795,11 +803,12 @@ select {
   --dv-scrollbar-background-color: var(--q-line-strong);
   --dv-group-view-background-color: var(--q-bg);
   --dv-tabs-and-actions-container-background-color: var(--q-panel);
-  /* Tabs (D1): the active tab of the focused group is the Explorer's selection (--q-row-sel and a 2 px accent bar);
-     every other tab is transparent on --q-panel. The bars are drawn by the tab header (.q-tab::after). */
-  --dv-activegroup-visiblepanel-tab-background-color: var(--q-row-sel);
+  /* Tabs (owner revision 4 of D1/D2): the shown tab of every group lifts to the editor's surface (--q-tab-active) with
+     1 px side edges; the focused group's has a 2 px accent bar, an unfocused group's a --q-line-strong one. Every other
+     tab is transparent on --q-panel. Edges and bars are drawn by the tab header (.q-tab::before / ::after). */
+  --dv-activegroup-visiblepanel-tab-background-color: var(--q-tab-active);
   --dv-activegroup-hiddenpanel-tab-background-color: transparent;
-  --dv-inactivegroup-visiblepanel-tab-background-color: transparent;
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--q-tab-active);
   --dv-inactivegroup-hiddenpanel-tab-background-color: transparent;
   --dv-tab-divider-color: transparent;
   --dv-activegroup-visiblepanel-tab-color: var(--q-fg);
@@ -814,7 +823,7 @@ select {
 .dockview-theme-querithm .dv-tabs-and-actions-container {
   border-bottom: 1px solid var(--q-line);
 }
-/* Editor tabs (§12, strip redesign D1–D27, owner revisions 1–3). Every state is painted from Dockview's classes, so
+/* Editor tabs (§12, strip redesign D1–D27, owner revisions 1–4). Every state is painted from Dockview's classes, so
    switching tabs re-renders no tab header (D26). !important: this file ends up in a cascade layer, and Dockview's
    unlayered rules win otherwise. */
 .dockview-theme-querithm .dv-tab {
@@ -837,8 +846,7 @@ select {
   min-width: 128px !important;
   max-width: 128px !important;
 }
-.dockview-theme-querithm .dv-groupview .dv-tabs-container > .dv-tab:not(.dv-active-tab):hover,
-.dockview-theme-querithm .dv-groupview.dv-inactive-group .dv-tabs-container > .dv-tab.dv-active-tab:hover {
+.dockview-theme-querithm .dv-groupview .dv-tabs-container > .dv-tab:not(.dv-active-tab):hover {
   background-color: var(--q-hover) !important;
 }
 /* Pinned tabs stay at the left while the strip scrolls, up to 40 % of it (D13); offsets and the edge are set by the
@@ -847,8 +855,7 @@ select {
   position: sticky !important;
   z-index: 3;
 }
-.dockview-theme-querithm .dv-groupview .dv-tabs-container > .dv-tab[data-q-sticky]:not(.dv-active-tab),
-.dockview-theme-querithm .dv-groupview.dv-inactive-group .dv-tabs-container > .dv-tab.dv-active-tab[data-q-sticky] {
+.dockview-theme-querithm .dv-groupview .dv-tabs-container > .dv-tab[data-q-sticky]:not(.dv-active-tab) {
   background-color: var(--q-panel) !important;
 }
 .dockview-theme-querithm .dv-groupview .dv-tabs-container > .dv-tab[data-q-sticky]:not(.dv-active-tab):hover {
@@ -962,18 +969,25 @@ select {
 .dv-tab:hover .q-tab {
   --q-row-bg: var(--q-hover);
 }
-.dv-active-group .dv-tab.dv-active-tab .q-tab {
-  --q-row-bg: var(--q-row-sel);
+/* After the hover rule (same specificity): the shown tab keeps its surface under the pointer, in any group. */
+.dv-tab.dv-active-tab .q-tab {
+  --q-row-bg: var(--q-tab-active);
 }
-/* Top band: Prod only, 2 px, at least 3:1 on every tab surface (D3); the colour comes from the connection. */
-.q-tab-band {
+/* The shown tab's 1 px side edges (owner revision 4): an absolute pseudo-element on every tab, transparent except on
+   the shown one, so a switch only repaints a colour (no box is made or removed, and no width changes). */
+.q-tab::before {
+  content: "";
   position: absolute;
-  inset: 0 0 auto 0;
-  height: 2px;
+  inset: 0;
+  border-left: 1px solid transparent;
+  border-right: 1px solid transparent;
   pointer-events: none;
 }
-/* Bottom bar: accent under the active tab of the focused group (5.68 / 5.22:1), --q-line-strong under the tab shown
-   in an unfocused split group (D2). */
+.dv-tab.dv-active-tab .q-tab::before {
+  border-color: var(--q-tab-edge);
+}
+/* Bottom bar: accent under the shown tab of the focused group, --q-line-strong under the tab shown in an unfocused
+   split group (D2); both at least 3:1 on --q-tab-active in every App Theme (contrast.test.ts "editor tab strip"). */
 .q-tab::after {
   content: "";
   position: absolute;
@@ -987,20 +1001,23 @@ select {
 .dv-inactive-group .dv-tab.dv-active-tab .q-tab::after {
   background: var(--q-line-strong);
 }
-/* One 1 px × 18 px separator per tab, hidden beside the active and the hovered tab (D27). */
+/* One 1 px × 18 px separator per tab, on its left edge, hidden on the first tab and beside the shown and the hovered
+   tab (D27, owner revision 4). A border, not a 1 px fill: it snaps to whole device pixels at every UI scale. Plain `+`
+   selectors: a switch restyles at most two tabs. */
 .q-tab-sep {
   position: absolute;
-  right: 0;
+  left: 0;
   top: calc(50% - 9px); /* centred at either strip height */
-  width: 1px;
+  width: 0;
   height: 18px;
-  background: var(--q-line);
+  border-left: 1px solid var(--q-tab-sep);
   pointer-events: none;
 }
+.dv-tab:first-child .q-tab-sep,
 .dv-tab:hover .q-tab-sep,
-.dv-active-group .dv-tab.dv-active-tab .q-tab-sep,
-.dv-tab:has(+ .dv-tab:hover) .q-tab-sep,
-.dv-active-group .dv-tab:has(+ .dv-tab.dv-active-tab) .q-tab-sep {
+.dv-tab:hover + .dv-tab .q-tab-sep,
+.dv-tab.dv-active-tab .q-tab-sep,
+.dv-tab.dv-active-tab + .dv-tab .q-tab-sep {
   visibility: hidden;
 }
 .q-tab-main {
@@ -1029,10 +1046,12 @@ select {
   flex: none;
   color: var(--q-muted);
 }
+/* Inactive names in --q-muted (owner revision 4): 4.5:1 on the strip and on hover, and clearly dimmer than the shown
+   tab's --q-fg (1.75:1 apart in every App Theme). Colour only, never weight: a bolder name would widen the tab. */
 .q-tab-name {
   display: flex;
   min-width: 0;
-  color: var(--q-muted-hl);
+  color: var(--q-muted);
 }
 .dv-tab:hover .q-tab .q-tab-name,
 .dv-tab.dv-active-tab .q-tab .q-tab-name,
@@ -1153,10 +1172,13 @@ select {
   align-items: center;
   min-width: 0;
 }
-/* A width, not a flex-basis: a tab's width comes from its content, and the content size counts `width` only. */
+/* A width, not a flex-basis: a tab's width comes from its content, and the content size counts `width` only. A 1 px
+   height: a box with no area is left out of its line's scrollWidth, so in the one-line layouts useFullDatabase did not
+   count the slot and the pin (or the modified dot) was drawn over the end of the database name. */
 .q-tab-top::after {
   content: "";
   width: 26px;
+  height: 1px;
   flex-shrink: 0;
   min-width: 26px;
 }
@@ -1317,6 +1339,29 @@ select {
 }
 .dv-tab.dv-active-tab .q-tab .q-tab-dot {
   background: var(--q-fg);
+}
+/* Forced colours (Windows high contrast) drop fills and pseudo-element backgrounds, which left the shown tab with no
+   mark at all: its bar and edges are drawn in system colours instead. */
+@media (forced-colors: active) {
+  .dv-active-group .dv-tab.dv-active-tab .q-tab::after {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .dv-inactive-group .dv-tab.dv-active-tab .q-tab::after {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  /* Kept out of forced colours so the other tabs' transparent edges stay transparent. */
+  .q-tab::before {
+    forced-color-adjust: none;
+  }
+  .dv-tab.dv-active-tab .q-tab::before {
+    border-color: Highlight;
+  }
+  .q-tab-sep {
+    forced-color-adjust: none;
+    border-color: GrayText;
+  }
 }
 
 /* React Flow (ER diagram, plan view): zoom controls and minimap on the same tokens; its light defaults are a white box

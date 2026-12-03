@@ -39,7 +39,55 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   folds a row *and* the global Go back runs. Next: let only a bare ← fold a row; a case in
   `src/explorer/__tests__/Explorer.test.tsx` ("Explorer keyboard").
 
+## Editor tab strip
+
+- **2026-12-03 · All engines · auto-title still leaves `QueryNN` (tab distinction, Slice B not built).** The owner
+  chose option A (Slice A, the strip's look) only. `statementTitle` still gives up on semicolon-less T-SQL
+  (`DECLARE … EXEC dbo.spr…`), on `SELECT 1; UPDATE …`, and Explain names no tab. Plan §4:
+  [2026-12-03-tab-distinction.md](plans/2026-12-03-tab-distinction.md). Next: per-engine failing cases in
+  `statementTitle.test.ts`, then the Splitter loop.
+- **2026-12-03 · All engines · tab strip option A, review nits left after the 3-round cap.**
+  - (a) The error fallback `button.q-tab` (`src/app/ErrorBoundary.tsx:92`) is only as wide as its text, so the shown tab's `::before` edges and `::after` bar stop short of the tab. Fix: `width: 100%`.
+  - (b) The forced-colors block (`src/theme/tokens.css`) gives an unfocused split group's shown tab `Highlight` edges too; only its bar is `CanvasText`.
+  - (d) The `tabStyle.test.ts` "state rules" guard misses the `border` / `border-left` shorthands.
+  - (e) The smoke step after `03c-erd` passes even without `content` on `::before`, does not check that the other tab is `--q-muted`, and takes no light-theme screenshot.
+  - (f) There is no separator after the last tab (separators are on left edges now).
+  - (g) Pre-existing: pinned-tab sticky offsets (`src/app/hiddenTabs.ts` ~76–83, 118–120) are measured again only on
+    resize or child/text changes, not when `useFullDatabase` changes a tab's inline min-width. A later width change
+    leaves the next pin's `left` stale, so while the strip scrolls it can cover the previous pin. Pinned one-line tabs
+    are wider now (the pin fix), so this path runs more often.
+  - (h) The pin / modified-dot overlap fix (`.q-tab-top::after` `height: 1px`) is guarded only by a CSS-text test and a
+    jsdom measurement test. Add a smoke-ui step: one-line layout, a pinned and a modified tab with a long database;
+    assert the `.q-tab-slot` rect does not overlap `[data-q-tab-db-full]`.
+  - (i) Prod is now told apart on the strip by the database colour alone. No test checks that Prod's and Dev's fitted
+    colours differ on the tab surfaces.
+
+  - (j) Pre-existing: a rename that ends by blur because the user clicked another tab calls `tabEl.current?.focus()`
+    (`src/app/QueryTab.tsx` `finishRename`), which may pull keyboard focus back to the renamed tab. A rename that ends
+    while the header is hidden (`useFullDatabase` returns at `!r.width`) flashes without its min-width until its
+    ResizeObserver fires.
+  - (k) The rename re-measure test covers Enter only and has no ResizeObserver stub, so the Escape path and the
+    detached-element observer are untested.
+
+  Next: fix (a), (b), (d), (e), (g)–(k) with a test each; confirm (f) with the owner.
+- **2026-12-03 · SQLite, DuckDB · every file-engine tab shows `main` as its database**, so tabs on two different files
+  read the same (`src/app/TabIdentity.tsx` `place`, ~line 201). Next: show the profile name when the database is the
+  engine's default catalog; a case in `src/app/__tests__/QueryTab.test.tsx`.
+
 ## Verification not yet run
+
+- **2026-12-03 · Tab strip option A ([plan](plans/2026-12-03-tab-distinction.md) §3).** Not run: the new
+  `scripts/bench/smoke-ui.mjs` tab-strip check (after `03c-erd`) and `pnpm bench -- --ui`. The Docker fixture was down and
+  another project's container holds port 14333. A scratch harness drove `__bench.tabSwitch30` / `themeSwitch30` without
+  a connection, before vs after, under heavy machine load. 7b p95 (median of runs): 86.3 → 31.1 ms and 175.6 → 133 ms.
+  39switch: 62 → 82.6 ms and 145.8 → 158 ms. Before and after overlap, and every reading is above target, so the result
+  is inconclusive. No Performance-panel profile of a switch yet. Next: `node scripts/bench/smoke-ui.mjs out/` and 3×
+  `pnpm bench -- --ui` on a quiet machine with the fixture up (7b, 39switch, 7, 1 against `2026-12-01-04-22-59-windows.json`).
+  Also profile one switch to confirm style and paint only, no layout.
+- **2026-12-03 · Vitest full run under load:** 15 tests in 8 files timed out in one full `vitest run` (353 s), and 1
+  (`ProfileEditor.oracle.test.tsx` SSH case, 5 s timeout) in a second run. `src/connections/__tests__/` passes alone
+  (1035/1035). The first run's other failing files were not listed (its output was cut to the last lines). Next:
+  re-run the full suite on an idle machine and name any test that still fails.
 
 - **2026-12-03 · Explorer Collapse all ([plan](plans/2026-12-03-explorer-collapse-all.md)).** Not run: the new
   `scripts/bench/smoke-ui.mjs` step (click Collapse all, no row left open) and the full `pnpm bench`. The Docker fixture

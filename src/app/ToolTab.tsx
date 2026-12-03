@@ -2,10 +2,10 @@
 import { lazy, Suspense, useRef, useState } from "react";
 import type { IDockviewPanelHeaderProps, IDockviewPanelProps } from "dockview";
 import { useToolTabs } from "../store/toolTabs";
-import { envColor, useProfiles } from "../store/profiles";
+import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
 import { isSingleLineLayout, useSettings } from "../store/settings";
-import { bandColor, useThemeKey } from "./tabStyle";
+import { useThemeKey } from "./tabStyle";
 import { Icon } from "./icons";
 import { TabLine1, TabLine2, tooltipText, useTabSemantics, type TabFacts } from "./TabIdentity";
 import { toolFacts } from "./tabFacts";
@@ -49,9 +49,6 @@ export function ToolTabHeader(props: IDockviewPanelHeaderProps<Params>) {
   const facts: TabFacts | undefined = tool ? toolFacts(tool, byId, (id) => !!disconnected[id]) : undefined;
   useTabSemantics(root, tabEl, facts, setMenu);
   if (!tool || !facts) return null;
-  // The band follows where the tool writes or watches: a compare into Prod is a Prod tab.
-  const bandProfile = facts.target?.profile ?? facts.profile;
-  const band = bandProfile?.environment === "prod" ? bandColor(envColor(bandProfile)) : undefined;
   return (
     <div
       ref={root}
@@ -71,7 +68,6 @@ export function ToolTabHeader(props: IDockviewPanelHeaderProps<Params>) {
         }
       }}
     >
-      {band && <span className="q-tab-band" style={{ background: band }} aria-hidden />}
       <span className="q-tab-sep" aria-hidden />
       <span className="q-tab-main">
         <span className="q-tab-top">

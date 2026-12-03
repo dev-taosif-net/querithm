@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { IDockviewPanelHeaderProps, IDockviewPanelProps } from "dockview";
 import { useTabs, type TabState } from "../store/tabs";
-import { envColor, useProfiles } from "../store/profiles";
+import { useProfiles } from "../store/profiles";
 import { isSingleLineLayout, useSettings } from "../store/settings";
 import { DIALECTS, dialectOf } from "../engines";
 import { useConnections } from "../store/connections";
@@ -11,7 +11,7 @@ import { attachEditor, getModel, onModelContent } from "../editor/editors";
 import { detectUse } from "../editor/completion";
 import { applyProcedure, changeDatabase, closeTab, compareWithServer, keepPreview, toggleBottom, toggleMaximize } from "./actions";
 import { BottomPanel } from "./BottomPanel";
-import { bandColor, useThemeKey } from "./tabStyle";
+import { useThemeKey } from "./tabStyle";
 import { Icon } from "./icons";
 import { TabLine1, TabLine2, tooltipText, useFullDatabase, useTabSemantics, type TabFacts } from "./TabIdentity";
 import { TabContextMenu } from "./TabMenu";
@@ -250,7 +250,7 @@ function headerFields(t: TabState | undefined) {
 export const headerRenders = { count: 0 };
 
 /**
- * Tab header (§12, strip redesign): two lines from TabIdentity, a Prod-only band, and the close slot. Active, hover and
+ * Tab header (§12, strip redesign): two lines from TabIdentity and the close slot (no Prod band, owner revision 5). Active, hover and
  * split states are CSS on Dockview's classes, so activation re-renders nothing here. The accessible name goes on
  * Dockview's tab element, which is what takes focus.
  */
@@ -276,16 +276,19 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
     const d = props.api.onDidGroupChange?.(() => setGroupId(props.api.group?.id ?? ""));
     return () => d?.dispose();
   }, [props.api]);
+  // A rename swaps line 1 (and, on one line, the database) for the field and back: new elements, so the tab is measured
+  // again when it ends (committed or not), or a longer name would run under the pin or the dot.
+  const [renames, setRenames] = useState(0);
   useTabSemantics(root, tabEl, facts, setMenu, () => setEditing(true));
-  useFullDatabase(root, tabEl, `${profile?.id ?? ""}|${facts?.database ?? ""}|${facts?.disconnected ?? false}|${layout}|${!!v?.dirty}|${!!v?.pinned}|${groupId}`);
+  useFullDatabase(root, tabEl, `${profile?.id ?? ""}|${facts?.database ?? ""}|${facts?.disconnected ?? false}|${layout}|${!!v?.dirty}|${!!v?.pinned}|${groupId}|${renames}`);
   if (!v || !facts) return null;
   const finishRename = (value: string | null) => {
     setEditing(false);
+    setRenames((n) => n + 1);
     if (value != null && useTabs.getState().rename(tabId, value)) props.api.setTitle(useTabs.getState().tabs[tabId].title);
     // Focus goes back to the tab (D22), whichever way the rename started.
     tabEl.current?.focus();
   };
-  const band = profile?.environment === "prod" ? bandColor(envColor(profile)) : undefined;
   return (
     <div
       ref={root}
@@ -310,7 +313,6 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
         }
       }}
     >
-      {band && <span className="q-tab-band" style={{ background: band }} aria-hidden />}
       <span className="q-tab-sep" aria-hidden />
       {/* Double-click renames; on a preview tab it keeps the tab instead (D25), as editors do. */}
       <span className="q-tab-main" onDoubleClick={(e) => { e.stopPropagation(); if (v.preview) keepPreview(tabId); else setEditing(true); }}>

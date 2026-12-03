@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import {
-  TAB_SURFACES, bandColor, clearColorCache, connectionText, contrastRatio, fillForWhite, readableOn, readableOnAll, readableOnSurface, readableOnTint, themeObserverCount, toOklch,
+  TAB_SURFACES, clearColorCache, connectionText, contrastRatio, fillForWhite, readableOn, readableOnAll, readableOnSurface, readableOnTint, themeObserverCount, toOklch,
   useThemeKey,
 } from "../tabStyle";
 
@@ -17,18 +17,71 @@ const themes = [...css.matchAll(/--q-bg:/g)].slice(0, 2).map((m) => {
   const block = css.slice(m.index, m.index + 4000);
   const get = (name: string) => block.match(new RegExp(`${name}:\\s*(#[0-9a-f]{6})`, "i"))![1];
   return {
-    panel: get("--q-panel"), hover: get("--q-hover"), rowSel: get("--q-row-sel"), accent: get("--q-accent"), lineStrong: get("--q-line-strong"),
+    bg: get("--q-bg"), panel: get("--q-panel"), hover: get("--q-hover"), rowSel: get("--q-row-sel"), line: get("--q-line"), accent: get("--q-accent"), lineStrong: get("--q-line-strong"),
     warnSolid: get("--q-warn-solid"), warnSolidFg: get("--q-warn-solid-fg"), raised: get("--q-raised"), overlaySel: get("--q-overlay-sel"),
     envs: ["local", "dev", "test", "staging", "prod"].map((e) => get(`--q-env-${e}`)),
   };
 });
 
-describe("tab surfaces (strip redesign D1–D3)", () => {
-  it("the active tab is the Explorer's selection; every other tab is transparent on the panel", () => {
-    expect(css).toContain("--dv-activegroup-visiblepanel-tab-background-color: var(--q-row-sel);");
-    for (const v of ["activegroup-hiddenpanel", "inactivegroup-visiblepanel", "inactivegroup-hiddenpanel"]) {
+describe("tab surfaces (strip redesign D1–D3, owner revision 4)", () => {
+  it("the shown tab of every group lifts to the editor's surface; every other tab is transparent on the panel", () => {
+    expect(css).toMatch(/html \{[^}]*--q-tab-active: var\(--q-bg\);/);
+    expect(css).toMatch(/html \{[^}]*--q-tab-edge: color-mix\(in srgb, var\(--q-line-strong\) 85%, var\(--q-fg\)\);/);
+    for (const v of ["activegroup-visiblepanel", "inactivegroup-visiblepanel"]) {
+      expect(css).toContain(`--dv-${v}-tab-background-color: var(--q-tab-active);`);
+    }
+    for (const v of ["activegroup-hiddenpanel", "inactivegroup-hiddenpanel"]) {
       expect(css).toContain(`--dv-${v}-tab-background-color: transparent;`);
     }
+    // The fitted text colours use the same surface (TAB_SURFACES names --q-bg directly).
+    expect(TAB_SURFACES[2]).toBe("var(--q-bg)");
+    // Under the pointer the shown tab keeps its surface, in a split group too.
+    expect(css).not.toContain(".dv-inactive-group .dv-tabs-container > .dv-tab.dv-active-tab:hover");
+    expect(rule(".dv-tab.dv-active-tab .q-tab")).toContain("--q-row-bg: var(--q-tab-active);");
+  });
+
+  it("the shown tab's side edges are an absolute pseudo-element, and state rules set no padding, margin, font size or width (D26)", () => {
+    // On every tab, transparent: a switch only changes its colour (no pseudo-element is made or removed).
+    const base = rule("\n.q-tab::before");
+    expect(base).toContain("position: absolute;");
+    expect(base).toContain("inset: 0;");
+    expect(base).toMatch(/border-left: 1px solid transparent;\s*border-right: 1px solid transparent;/);
+    expect(rule(".dv-tab.dv-active-tab .q-tab::before")).toMatch(/\{\s*border-color: var\(--q-tab-edge\);\s*$/);
+    // The shown tab keeps its surface under the pointer only because its rule follows the hover rule (same specificity).
+    expect(css.indexOf(".dv-tab.dv-active-tab .q-tab {")).toBeGreaterThan(css.indexOf(".dv-tab:hover .q-tab {"));
+    // Every rule whose selector depends on the active, hovered or focused state may only paint: a size change there
+    // would make useFullDatabase measure again on every switch.
+    const sizing = /(?:^|[;{\s])(?:padding|margin|border-width|font-weight|font-size|letter-spacing|width|min-width|max-width)\s*:/;
+    const stateRules = [...css.matchAll(/([^{}]*\.dv-tab[^{}]*(?:\.dv-active-tab|:hover|:focus-visible)[^{}]*)\{([^}]*)\}/g)]
+      .filter((m) => /\.q-tab/.test(m[1]) && !/\.q-tab-(?:x|slot|top)|\[data-q-sticky\]|:has\(/.test(m[1]));
+    expect(stateRules.length).toBeGreaterThan(5);
+    for (const [, sel, body] of stateRules) expect(body, sel.trim()).not.toMatch(sizing);
+  });
+
+  it("separators sit on each tab's left edge as a border and hide with plain sibling selectors", () => {
+    const sep = rule(".q-tab-sep");
+    expect(sep).toContain("left: 0;");
+    expect(sep).toContain("width: 0;");
+    expect(sep).toContain("border-left: 1px solid var(--q-tab-sep);");
+    for (const s of [".dv-tab:first-child .q-tab-sep", ".dv-tab:hover + .dv-tab .q-tab-sep", ".dv-tab.dv-active-tab + .dv-tab .q-tab-sep"]) expect(css).toContain(s);
+    // No :has() over tab siblings: `:has(~ …)` would restyle every earlier tab on a switch.
+    expect(css).not.toMatch(/\.dv-tab:has\(\s*[+~]/);
+  });
+
+  it("inactive names are --q-muted; the shown and hovered names --q-fg", () => {
+    // The strip's own rule (`.q-list-identity .q-tab-name` is the Ctrl+P rows').
+    expect(css).toMatch(/\n\.q-tab-name \{\s*display: flex;\s*min-width: 0;\s*color: var\(--q-muted\);/);
+    expect(css).toMatch(/\.dv-tab:hover \.q-tab \.q-tab-name,\s*\.dv-tab\.dv-active-tab \.q-tab \.q-tab-name,\s*\.dv-tab:focus-visible \.q-tab \.q-tab-name \{\s*color: var\(--q-fg\);/);
+  });
+
+  it("forced colours draw the shown tab's bar and edges and the separators in system colours", () => {
+    const at = css.lastIndexOf("@media (forced-colors: active)");
+    const block = css.slice(at, css.indexOf("\n}\n", at));
+    expect(block).toMatch(/\.dv-active-group \.dv-tab\.dv-active-tab \.q-tab::after \{\s*forced-color-adjust: none;\s*background: Highlight;/);
+    expect(block).toMatch(/\.dv-inactive-group \.dv-tab\.dv-active-tab \.q-tab::after \{\s*forced-color-adjust: none;\s*background: CanvasText;/);
+    expect(block).toMatch(/\.q-tab::before \{\s*forced-color-adjust: none;/);
+    expect(block).toMatch(/\.dv-tab\.dv-active-tab \.q-tab::before \{\s*border-color: Highlight;/);
+    expect(block).toMatch(/\.q-tab-sep \{\s*forced-color-adjust: none;\s*border-color: GrayText;/);
   });
 
   it("the strip's scroll thumb uses the variable Dockview reads, in --q-line-strong", () => {
@@ -46,20 +99,24 @@ describe("tab surfaces (strip redesign D1–D3)", () => {
     expect(spacer).toContain("min-width: 26px;");
     expect(spacer).toContain("flex-shrink: 0;");
     expect(spacer).not.toMatch(/flex(-basis)?:/);
+    // Regression (owner, 2026-12-03): with no height the spacer had no area, Chrome left it out of the line's
+    // scrollWidth, useFullDatabase sized a pinned one-line tab without it, and the pin covered the database name.
+    expect(spacer).toMatch(/(?:^|[\s;{])height: 1px;/);
     // Drawn over a name, the × hides it behind the tab's own surface.
     expect(rule(".q-tab-x")).toContain("background: var(--q-row-bg);");
   });
 
-  it.each([0, 1])("theme %i: the active bar reaches 3:1 on the active tab, the split bar 3:1 on the panel", (i) => {
+  it.each([0, 1])("theme %i: the active bar reaches 3:1 on the shown tab, the split bar and the side edges 3:1 on the panel and the shown tab", (i) => {
     const t = themes[i];
-    expect(contrastRatio(rgb(t.accent), rgb(t.rowSel))).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(rgb(t.accent), rgb(t.bg))).toBeGreaterThanOrEqual(3);
     expect(contrastRatio(rgb(t.lineStrong), rgb(t.panel))).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(rgb(t.lineStrong), rgb(t.bg))).toBeGreaterThanOrEqual(3);
   });
 
   it.each([0, 1])("theme %i: the TX pill's text reaches 4.5:1 on it, and the pill 3:1 on every tab surface", (i) => {
     const t = themes[i];
     expect(contrastRatio(rgb(t.warnSolidFg), rgb(t.warnSolid))).toBeGreaterThanOrEqual(4.5);
-    for (const s of [t.panel, t.hover, t.rowSel]) expect(contrastRatio(rgb(t.warnSolid), rgb(s))).toBeGreaterThanOrEqual(3);
+    for (const s of [t.panel, t.hover, t.bg]) expect(contrastRatio(rgb(t.warnSolid), rgb(s))).toBeGreaterThanOrEqual(3);
   });
 
   it.each([0, 1])("theme %i, guard layout: PRD's text reaches 4.5:1 on its chip; STG's and DROP's outline text 4.5:1 on every tab surface", (i) => {
@@ -67,7 +124,7 @@ describe("tab surfaces (strip redesign D1–D3)", () => {
     const get = (name: string) => block.match(new RegExp(`${name}:\\s*(#[0-9a-f]{6})`, "i"))![1];
     const t = themes[i];
     expect(contrastRatio(rgb(get("--q-accent-fg")), rgb(get("--q-err-solid")))).toBeGreaterThanOrEqual(4.5);
-    for (const s of [t.panel, t.hover, t.rowSel]) {
+    for (const s of [t.panel, t.hover, t.bg]) {
       expect(contrastRatio(rgb(get("--q-warn")), rgb(s))).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(rgb(get("--q-err")), rgb(s))).toBeGreaterThanOrEqual(4.5);
     }
@@ -113,12 +170,17 @@ const hueShift = (a: string, b: string) => {
   return Math.min(d, 360 - d);
 };
 
-describe("connection text and the Prod band on a tab", () => {
+describe("connection text on a tab", () => {
+  it("no tab draws a Prod band (owner revision 5)", () => {
+    expect(css).not.toContain(".q-tab-band");
+    for (const f of ["src/app/QueryTab.tsx", "src/app/ToolTab.tsx"]) expect(readFileSync(join(process.cwd(), f), "utf8"), f).not.toContain("q-tab-band");
+  });
+
   it("reads both themes from the tokens", () => expect(themes).toHaveLength(2));
 
   it("the database text reaches 4.5:1 on every tab surface for every environment and custom colours, keeping the hue", () => {
     for (const t of themes) {
-      const surfaces = [t.panel, t.hover, t.rowSel];
+      const surfaces = [t.panel, t.hover, t.bg];
       for (const env of [...t.envs, "#ff00ff", "#0ea5e9", "#facc15"]) {
         const out = readableOnAll(env, surfaces)!;
         for (const bg of surfaces) expect(contrastRatio(rgb(out), rgb(bg)), `${env} on ${bg}`).toBeGreaterThanOrEqual(4.5);
@@ -159,31 +221,30 @@ describe("connection text and the Prod band on a tab", () => {
     const vars = (t: (typeof themes)[number]) => {
       root.setProperty("--q-panel", t.panel);
       root.setProperty("--q-hover", t.hover);
-      root.setProperty("--q-row-sel", t.rowSel);
+      root.setProperty("--q-bg", t.bg);
       root.setProperty("--q-env-prod", t.envs[4]);
       root.setProperty("--q-env-dev", t.envs[1]);
       clearColorCache();
     };
     afterEach(() => {
-      for (const v of ["--q-panel", "--q-hover", "--q-row-sel", "--q-env-prod", "--q-env-dev", "--q-muted"]) root.removeProperty(v);
+      for (const v of ["--q-panel", "--q-hover", "--q-bg", "--q-env-prod", "--q-env-dev", "--q-muted"]) root.removeProperty(v);
       clearColorCache();
     });
 
-    it.each([0, 1])("theme %i: the Prod band reaches 3:1 on every tab surface; the raw colour is kept when it passes", (i) => {
+    it.each([0, 1])("theme %i: Prod's database text is fitted to 4.5:1 on every tab surface (it carries Prod on the strip; owner revision 5)", (i) => {
       const t = themes[i];
       vars(t);
-      const band = bandColor("var(--q-env-prod)");
-      for (const s of [t.panel, t.hover, t.rowSel]) expect(contrastRatio(rgb(band), rgb(s))).toBeGreaterThanOrEqual(3);
-      expect(band).toBe(t.envs[4]);
+      const prod = connectionText("var(--q-env-prod)");
+      for (const s of [t.panel, t.hover, t.bg]) expect(contrastRatio(rgb(prod), rgb(s))).toBeGreaterThanOrEqual(4.5);
     });
 
     it.each([0, 1])("theme %i: connectionText fits a theme variable on the tab's three surfaces", (i) => {
       const t = themes[i];
       vars(t);
       const dev = connectionText("var(--q-env-dev)");
-      for (const s of [t.panel, t.hover, t.rowSel]) expect(contrastRatio(rgb(dev), rgb(s))).toBeGreaterThanOrEqual(4.5);
+      for (const s of [t.panel, t.hover, t.bg]) expect(contrastRatio(rgb(dev), rgb(s))).toBeGreaterThanOrEqual(4.5);
       expect(connectionText("var(--q-env-nope)")).toBe("var(--q-env-nope)");
-      expect(TAB_SURFACES).toEqual(["var(--q-panel)", "var(--q-hover)", "var(--q-row-sel)"]);
+      expect(TAB_SURFACES).toEqual(["var(--q-panel)", "var(--q-hover)", "var(--q-bg)"]);
     });
 
     it("reads each CSS variable once per theme, not on every call (D26)", () => {
@@ -203,7 +264,7 @@ describe("connection text and the Prod band on a tab", () => {
       root.setProperty("--q-env-dev", themes[1].envs[1]);
       root.setProperty("--q-panel", themes[1].panel);
       root.setProperty("--q-hover", themes[1].hover);
-      root.setProperty("--q-row-sel", themes[1].rowSel);
+      root.setProperty("--q-bg", themes[1].bg);
       expect(connectionText("var(--q-env-dev)")).toBe(dark); // cached until the theme changes
       document.documentElement.dataset.theme = "light";
       await new Promise((r) => setTimeout(r, 0));
