@@ -59,6 +59,11 @@ public interface IDbProvider
     IImportDialect Import { get; }
     /// <summary>Schema compare and migration scripts; null where the engine has none yet (degrades with a reason).</summary>
     ISchemaCompareDialect? SchemaCompare { get; }
+    /// <summary>
+    /// Completion Phase 2 slice 1b: the DDL a rename script needs. Every schema-compare dialect has it; an engine without
+    /// schema compare (SQLite, DuckDB) gives a dialect of just these statements.
+    /// </summary>
+    IRenameScripts? RenameScripts => SchemaCompare;
     /// <summary>Data compare; null where the engine has none yet (degrades with a reason).</summary>
     IDataCompareDialect? DataCompare { get; }
     /// <summary>Find usages and rename; null where the engine has no reference finder yet.</summary>

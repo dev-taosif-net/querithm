@@ -14,6 +14,8 @@ sealed class Source
     public string? Schema { get; init; }
     public required string Name { get; init; }
     public string? Alias { get; set; }
+    /// <summary>The alias token's offset (-1 without an alias).</summary>
+    public int AliasOffset { get; set; } = -1;
     public int Offset { get; init; }
     public int ScopeStart { get; init; }
     public int ScopeEnd { get; init; }
@@ -28,10 +30,15 @@ sealed class Source
     /// <summary>A derived table's closing parenthesis (int.MaxValue while it is still open).</summary>
     public int QueryEnd { get; init; } = int.MaxValue;
     public string Label => Alias ?? Name;
+    /// <summary>The source's index in <see cref="Scope.Sources"/>.</summary>
+    public int Id { get; set; }
 }
 
-/// <summary>WITH name [(columns)] AS (body), visible in the SELECT level of its WITH.</summary>
-sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd);
+/// <summary>
+/// WITH name [(columns)] AS (body), visible in the SELECT level of its WITH. <paramref name="BodyEnd"/> is the offset of
+/// the body's closing parenthesis (int.MaxValue while it is open); <paramref name="Recursive"/>: WITH RECURSIVE.
+/// </summary>
+sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd, int BodyEnd = int.MaxValue, bool Recursive = false);
 
 sealed class Scope
 {
@@ -46,21 +53,34 @@ sealed class Scope
     /// (SELECT 1 FROM (SELECT … WHERE o.cid = c.|) d)` every engine accepts `c` (checked on each), and the first M1 fix had
     /// hidden it too. DuckDB derived tables see their siblings as well (<see cref="PgCompletionRules.ImplicitLateral"/>).
     /// </summary>
-    public List<Source> VisibleAt(int offset)
+    public List<Source> VisibleAt(int offset) => VisibleAt(offset, PgCompletionRules.Current.ImplicitLateral);
+
+    /// <inheritdoc cref="VisibleAt(int)"/>
+    public List<Source> VisibleAt(int offset, bool implicitLateral)
     {
-        var visible = Sources.Where(s => s.ScopeStart <= offset && offset <= s.ScopeEnd).OrderBy(s => (long)s.ScopeEnd - s.ScopeStart).ToList();
         // A derived table never sees itself (its alias inside its own query, lateral or not); without LATERAL it does not
         // see its FROM level either — a level's items share its span.
-        HashSet<Source>? around = null;
-        HashSet<(int, int)>? sealedLevels = null;
-        var implicitLateral = PgCompletionRules.Current.ImplicitLateral;
+        List<Source>? around = null;
+        List<(int, int)>? sealedLevels = null;
         foreach (var s in Sources)
             if (s.Kind == SourceKind.Derived && s.Offset < offset && offset <= s.QueryEnd)
             {
                 (around ??= []).Add(s);
                 if (!s.Lateral && !implicitLateral) (sealedLevels ??= []).Add((s.ScopeStart, s.ScopeEnd));
             }
-        return around == null ? visible : visible.Where(s => !around.Contains(s) && !(sealedLevels?.Contains((s.ScopeStart, s.ScopeEnd)) ?? false)).ToList();
+        // Innermost level first: a stable insertion sort by span size (the visible items are few; LINQ's OrderBy and the
+        // second filter pass were most of a reference search's lookups — Phase 2 slice 1a).
+        var visible = new List<Source>();
+        foreach (var s in Sources)
+        {
+            if (s.ScopeStart > offset || offset > s.ScopeEnd) continue;
+            if (around != null && (around.Contains(s) || (sealedLevels != null && sealedLevels.Contains((s.ScopeStart, s.ScopeEnd))))) continue;
+            var size = (long)s.ScopeEnd - s.ScopeStart;
+            var at = visible.Count;
+            while (at > 0 && (long)visible[at - 1].ScopeEnd - visible[at - 1].ScopeStart > size) at--;
+            visible.Insert(at, s);
+        }
+        return visible;
     }
 
     public Cte? CteAt(string name, int offset) =>
@@ -203,10 +223,17 @@ static class PgScopeBuilder
             var t = s[i];
             if (t.IsP("(")) { if (!grouping.Contains(i)) stack.Push(i); continue; }
             if (t.IsP(")")) { if (stack.Count > 0 && match[stack.Peek()] == i) stack.Pop(); continue; }
+            // Only WITH / FROM / JOIN / INTO (4), USING / TABLE / APPLY (5), UPDATE (6) and STRAIGHT_JOIN (13) start
+            // anything below: skip every other token before the case-insensitive compares (about 15 per token cost 16 µs
+            // on a 101-token view, more than the rest of a reference search — Phase 2 slice 1a, measured in xUnit).
+            if (t.Kind != PgTokenKind.Word || t.Text.Length is not (4 or 5 or 6 or 13)) continue;
             if (t.Is("WITH")) { Ctes(s, i, match, Span(), ctes); continue; }
             var prev = i > 0 ? s[i - 1] : default;
             var insert = false;
-            var update = t.Is("UPDATE") && !(i > 0 && (prev.Is("FOR") || prev.Is("KEY") || prev.Is("DO") || prev.Is("BEFORE") || prev.Is("AFTER") || prev.Is("OR") || prev.Is("THEN") || prev.Is("INSTEAD")));
+            // THEN UPDATE SET is MERGE's WHEN MATCHED action; THEN UPDATE t is a procedural IF … THEN UPDATE t SET …, whose
+            // table both completion and Rename need (review 2026-12-06: the finders' own UPDATE check had covered it).
+            var update = t.Is("UPDATE") && !(i > 0 && (prev.Is("FOR") || prev.Is("KEY") || prev.Is("DO") || prev.Is("BEFORE") || prev.Is("AFTER") || prev.Is("OR") || prev.Is("INSTEAD")
+                                                         || (prev.Is("THEN") && (i + 1 >= s.Count || s[i + 1].Is("SET")))));
             // Oracle's CROSS / OUTER APPLY (…) d: a derived table (or function) that sees the items before it, like LATERAL
             // (code audit 2026-11-25, L9). No other engine of the family has APPLY.
             var apply = t.Is("APPLY") && (prev.Is("CROSS") || prev.Is("OUTER"));
@@ -232,7 +259,8 @@ static class PgScopeBuilder
     static void Ctes(List<Tok> s, int with, int[] match, (int Start, int End) span, List<Cte> ctes)
     {
         var i = with + 1;
-        if (i < s.Count && s[i].Is("RECURSIVE")) i++;
+        var recursive = i < s.Count && s[i].Is("RECURSIVE");
+        if (recursive) i++;
         while (i < s.Count && s[i].IsIdent)
         {
             var name = s[i];
@@ -250,7 +278,7 @@ static class PgScopeBuilder
             if (j < s.Count && s[j].Is("MATERIALIZED")) j++;
             if (j >= s.Count || !s[j].IsP("(")) return;
             var end = Math.Min(match[j], s.Count);
-            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End));
+            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End, end < s.Count ? s[end].Offset : int.MaxValue, recursive));
             i = end + 1;
             if (i < s.Count && s[i].IsP(",")) i++;
             else return;
@@ -338,6 +366,7 @@ static class PgScopeBuilder
         if (after < s.Count && s[after].IsIdent && !EndsItem(s, after))
         {
             src.Alias = s[after].Name;
+            src.AliasOffset = s[after].Offset;
             after++;
             if (!src.InsertTarget && after < s.Count && s[after].IsP("("))
             {
@@ -348,6 +377,7 @@ static class PgScopeBuilder
                 after = close + 1;
             }
         }
+        src.Id = sources.Count;
         sources.Add(src);
         return Math.Min(after, s.Count);
     }

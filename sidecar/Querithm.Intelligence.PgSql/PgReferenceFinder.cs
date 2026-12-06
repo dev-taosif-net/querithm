@@ -1,5 +1,7 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql.Completion;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Intelligence.PgSql;
 
@@ -21,14 +23,27 @@ public sealed class PgReferenceFinder : IReferenceFinder
     /// <summary>Non-trivia tokens with absolute offsets; the dollar-quoted body after AS or DO is tokenized in place.</summary>
     static List<Tok> Flatten(string text)
     {
-        var outer = PgTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
-        var plpgsql = outer.Select((t, i) => (t, i)).Any(x => x.t.Is("LANGUAGE") && x.i + 1 < outer.Count && outer[x.i + 1].Text.Trim('\'').Equals("plpgsql", StringComparison.OrdinalIgnoreCase))
-                      || (outer.Count > 0 && outer[0].Is("DO"));
-        var list = new List<Tok>(outer.Count);
-        for (var i = 0; i < outer.Count; i++)
+        // Straight from the tokenizer's list: a filtered copy of the code tokens and a LINQ pass over it were a fifth of a
+        // search (Phase 2 slice 1a, dotnet-trace on 550 views), paid back to keep the scoped search as cheap as the flat one.
+        var raw = PgTokenizer.Tokenize(text);
+        var code = 0;
+        var plpgsql = false;
+        var language = false;
+        foreach (var t in raw)
         {
-            var t = outer[i];
-            if (t.Kind == PgTokenKind.DollarString && i > 0 && (outer[i - 1].Is("AS") || outer[i - 1].Is("DO")))
+            if (t.IsTrivia) continue;
+            if ((code == 0 && t.Is("DO")) || (language && t.Text.Trim('\'').Equals("plpgsql", StringComparison.OrdinalIgnoreCase))) plpgsql = true;
+            language = t.Is("LANGUAGE");
+            code++;
+        }
+        var list = new List<Tok>(code);
+        PgToken prev = default;
+        foreach (var t in raw)
+        {
+            if (t.IsTrivia) continue;
+            var after = prev;
+            prev = t;
+            if (t.Kind == PgTokenKind.DollarString && (after.Is("AS") || after.Is("DO")))
             {
                 var close = t.Text.IndexOf('$', 1);
                 if (close > 0 && t.Text.Length >= 2 * (close + 1))
@@ -66,17 +81,6 @@ public sealed class PgReferenceFinder : IReferenceFinder
         return list;
     }
 
-    static readonly HashSet<string> NotAlias = new([
-        "where", "join", "inner", "left", "right", "full", "cross", "on", "using", "group", "order", "having", "limit", "offset", "union", "except",
-        "intersect", "set", "values", "returning", "window", "for", "natural", "lateral", "and", "or", "select", "from", "as", "with", "do", "into",
-        "default", "overriding", "fetch", "then", "else", "end", "when", "loop", "is", "not", "null", "like", "in", "between", "outer", "tablesample",
-    ], StringComparer.Ordinal);
-
-    static readonly HashSet<string> EndsFrom = new(["where", "group", "order", "having", "limit", "offset", "union", "except", "intersect", "returning", "window", "for", "into", "set", "values", "on", "using", "loop", "then"], StringComparer.Ordinal);
-
-    /// <summary>A table reference; an INSERT target only owns its column list, not the columns of the SELECT feeding it.</summary>
-    sealed record TableRef(string? Schema, string Name, int NameIndex, string? Alias, int AliasIndex, bool InsertTarget = false);
-
     /// <summary>A dotted name starting at <paramref name="i"/>: the identifier token indices.</summary>
     static List<int> Chain(List<Tok> toks, int i, int end)
     {
@@ -85,44 +89,31 @@ public sealed class PgReferenceFinder : IReferenceFinder
         return parts;
     }
 
-    /// <summary>The table references of a statement and the token positions that are table names.</summary>
-    static List<TableRef> Tables(List<Tok> toks, int start, int end, HashSet<int> tablePositions)
+    static readonly Func<Tok, PgToken> ToPg = static t => new PgToken(t.Kind, t.Offset, t.Length, 0, t.Text);
+
+    /// <summary>
+    /// The statement's FROM items, targets and CTEs by query level (completion audit Phase 2, slice 1a), plus the tables DDL
+    /// names after TABLE (ALTER / DROP / TRUNCATE / LOCK TABLE t), which are no FROM items.
+    /// </summary>
+    static StatementScope ScopeOf(List<Tok> toks, int start, int end)
     {
-        var list = new List<TableRef>();
-        var inFrom = false;
-        var depthAtFrom = 0;
-        var depth = 0;
-        for (var i = start; i < end; i++)
+        var scope = StatementScope.Read(toks, ToPg, start, end, PgCompletionRules.Postgres, i => toks[i].Name, StringComparer.Ordinal, StringComparer.Ordinal);
+        for (var i = start; i + 1 < end; i++)
         {
-            var t = toks[i];
-            if (t.Text == "(") { depth++; continue; }
-            if (t.Text == ")") { depth--; if (inFrom && depth < depthAtFrom) inFrom = false; continue; }
-            if (t.Kind == PgTokenKind.Word && EndsFrom.Contains(t.Text.ToLowerInvariant()) && depth <= depthAtFrom) inFrom = false;
-            var introduces = t.Is("FROM") || t.Is("JOIN") || t.Is("UPDATE") || (t.Is("INTO") && i > start && toks[i - 1].Is("INSERT")) ||
-                             (t.Is("TABLE") && i + 1 < end) || (t.Text == "," && inFrom && depth == depthAtFrom);
-            if (!introduces) continue;
-            if (t.Is("FROM") || t.Is("JOIN")) { inFrom = true; depthAtFrom = depth; }
+            if (!toks[i].Is("TABLE")) continue;
             var j = i + 1;
-            while (j < end && (toks[j].Is("ONLY") || toks[j].Is("LATERAL"))) j++;
-            if (t.Is("TABLE")) while (j < end && (toks[j].Is("IF") || toks[j].Is("EXISTS"))) j++;
-            if (j >= end || !toks[j].IsIdent || (toks[j].Kind == PgTokenKind.Word && NotAlias.Contains(toks[j].Text.ToLowerInvariant()))) continue;
-            var chain = Chain(toks, j, end);
-            var after = chain[^1] + 1;
-            if (after < end && toks[after].Text == "(" && (t.Is("FROM") || t.Is("JOIN") || t.Text == ",")) continue; // a set-returning function, not a table
-            string? alias = null;
-            var aliasAt = -1;
-            if (after < end && toks[after].Is("AS") && after + 1 < end && toks[after + 1].IsIdent) { alias = toks[after + 1].Name; aliasAt = after + 1; }
-            else if (after < end && toks[after].IsIdent && !(toks[after].Kind == PgTokenKind.Word && NotAlias.Contains(toks[after].Text.ToLowerInvariant())))
-            { alias = toks[after].Name; aliasAt = after; }
-            var name = toks[chain[^1]].Name;
-            var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
-            var insert = t.Is("INTO");
-            if (insert) { alias = null; aliasAt = -1; }
-            list.Add(new TableRef(schema, name, chain[^1], alias, aliasAt, insert));
-            foreach (var c in chain) tablePositions.Add(c);
+            while (j < end && (toks[j].Is("IF") || toks[j].Is("NOT") || toks[j].Is("EXISTS") || toks[j].Is("ONLY"))) j++;
+            if (j < end && toks[j].IsIdent && !(toks[j].Kind == PgTokenKind.Word && PgScopeBuilder.NotAlias.Contains(toks[j].Text))) scope.AddTarget(Chain(toks, j, end)[^1]);
         }
-        return list;
+        return scope;
     }
+
+    /// <summary>Whether an item may have <paramref name="column"/>: a table by the snapshot (null when it is not there), a derived table, CTE or function by the column names it declares or selects.</summary>
+    Func<ScopeItem, bool?> Has(string column, RefContext ctx, StatementScope scope, bool unknownIs = true) => item => item.Kind switch
+    {
+        ScopeItemKind.Table => ctx.Columns(Resolve(item.Schema, item.Name!, ctx), item.Name!)?.Contains(column) ?? (unknownIs ? null : false),
+        _ => scope.Projects(item, column, StringComparer.Ordinal) ?? (unknownIs ? null : false),
+    };
 
     string Resolve(string? schema, string name, RefContext ctx)
     {
@@ -142,7 +133,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var dynamic = false;
         void Hit(Tok t, RefConfidence c, string? reason = null, bool definition = false) =>
             hits.TryAdd(t.Offset, new RefHit(t.Offset, t.Length, c, reason, definition));
-        bool IsTable(TableRef r) => Resolve(r.Schema, r.Name, ctx) == target.Schema && r.Name == target.Name;
+        bool IsTable(ScopeItem r) => r.Kind == ScopeItemKind.Table && r.Name == target.Name && Resolve(r.Schema, r.Name, ctx) == target.Schema;
 
         foreach (var (start, end) in Statements(toks))
         {
@@ -151,8 +142,9 @@ public sealed class PgReferenceFinder : IReferenceFinder
                 FindInTrigger(toks, trigger, target, ctx, Hit);
                 continue;
             }
-            var tablePos = new HashSet<int>();
-            var tables = Tables(toks, start, end, tablePos);
+            // Read only for a statement that names the target (most do not: a search reads every cached module).
+            StatementScope? scope = null;
+            StatementScope Scope() => scope ??= ScopeOf(toks, start, end);
             var objectWord = start + 2 < end && toks[start].Is("CREATE") ? Header(toks, start, end) : -1;
             for (var i = start; i < end; i++)
             {
@@ -167,8 +159,10 @@ public sealed class PgReferenceFinder : IReferenceFinder
                 switch (target.Kind)
                 {
                     case RefKind.Table or RefKind.View:
-                        if (tablePos.Contains(chain[^1]) || chain[^1] == objectWord)
+                        if (last.Name != target.Name && !(chain.Count >= 2 && toks[chain[^2]].Name == target.Name)) break;
+                        if (Scope().IsSourceName(chain[^1]) || chain[^1] == objectWord)
                         {
+                            if (Scope().ItemAt(chain[^1]) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
                             var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
                             if (last.Name == target.Name && Resolve(schema, last.Name, ctx) == target.Schema)
                                 Hit(last, schema == null && ctx.SchemasOf(target.Name).Count > 1 ? RefConfidence.Possible : RefConfidence.Exact,
@@ -179,7 +173,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
                             // A table name used as a column qualifier: t.col / schema.t.col.
                             var tq = toks[chain[^2]];
                             if (tq.Name != target.Name) break;
-                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : tables.Any(r => r.Alias == null && IsTable(r)))
+                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : Scope().Qualifier(chain[^2]) is { AliasIndex: < 0 } q && IsTable(q))
                                 Hit(tq, RefConfidence.Exact);
                         }
                         break;
@@ -194,27 +188,23 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         if (cast && last.Name == target.Name && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
                     case RefKind.Column:
-                        if (last.Name != target.Column || call || tablePos.Contains(chain[^1]) || cast) break;
+                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || cast) break;
                         if (chain.Count == 1)
                         {
                             // An output alias (… AS name) or a declared name is not a reference.
                             if (i > start && toks[i - 1].Is("AS")) break;
-                            if (InsertColumns(toks, start, i, tables) is { } insertTable)
+                            if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
                                 if (IsTable(insertTable)) Hit(last, RefConfidence.Exact);
                                 break;
                             }
-                            var owners = tables.Where(r => !r.InsertTarget && (ctx.Columns(Resolve(r.Schema, r.Name, ctx), r.Name)?.Contains(target.Column!) ?? true)).ToList();
-                            if (!owners.Any(IsTable)) break;
+                            if (Scope().Unqualified(i, target.Column!, IsTable, Has(target.Column!, ctx, Scope())) is not var (confidence, reason)) break;
                             if (t.Plpgsql && t.Body) Hit(last, RefConfidence.Possible, "PL/pgSQL: an unqualified name may also be a variable");
-                            else if (owners.Count == 1) Hit(last, RefConfidence.Exact);
-                            else Hit(last, RefConfidence.Possible, $"{owners.Count} tables in scope may have a column {target.Column}");
+                            else Hit(last, confidence, reason);
                         }
                         else if (chain.Count == 2)
                         {
-                            var q = toks[chain[0]].Name;
-                            var owner = tables.FirstOrDefault(r => r.Alias == q) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-                            if (owner != null && IsTable(owner)) Hit(last, RefConfidence.Exact);
+                            if (Scope().Qualified(chain[0], IsTable).Hit is var (confidence, reason)) Hit(last, confidence, reason);
                         }
                         else if (toks[chain[^2]].Name == target.Name && toks[chain[^3]].Name == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
@@ -321,29 +311,6 @@ public sealed class PgReferenceFinder : IReferenceFinder
         return chain[^1];
     }
 
-    /// <summary>Inside INSERT INTO t (a, b, …): the table whose column list holds token <paramref name="i"/>.</summary>
-    static TableRef? InsertColumns(List<Tok> toks, int start, int i, List<TableRef> tables)
-    {
-        var depth = 0;
-        for (var j = i - 1; j >= start; j--)
-        {
-            if (toks[j].Text == ")") depth++;
-            else if (toks[j].Text == "(")
-            {
-                if (depth > 0) { depth--; continue; }
-                var name = j - 1;
-                if (name >= start + 2 && toks[name].IsIdent)
-                {
-                    var c = name;
-                    while (c - 2 >= start && toks[c - 1].Text == "." && toks[c - 2].IsIdent) c -= 2;
-                    if (c - 2 >= start && toks[c - 1].Is("INTO") && toks[c - 2].Is("INSERT")) return tables.FirstOrDefault(r => r.NameIndex == name);
-                }
-                return null;
-            }
-        }
-        return null;
-    }
-
     /// <summary>nextval('s.seq') / currval / setval: the sequence named inside the literal.</summary>
     RefHit? Sequence(List<Tok> toks, int i, RefTarget target, RefContext ctx)
     {
@@ -366,8 +333,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var at = toks.FindIndex(t => t.IsIdent && t.Offset <= offset && offset <= t.Offset + t.Length);
         if (at < 0) return null;
         var (start, end) = Statements(toks).First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
+        var scope = ScopeOf(toks, start, end);
         var first = at;
         while (first - 2 >= start && toks[first - 1].Text == "." && toks[first - 2].IsIdent) first -= 2;
         var chain = Chain(toks, first, end);
@@ -381,33 +347,29 @@ public sealed class PgReferenceFinder : IReferenceFinder
                 : Enumerable.Range(start, header - start).Any(k => toks[k].Is("FUNCTION")) ? RefKind.Function : RefKind.Table;
             return new RefTarget(kind, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         }
-        if (tablePos.Contains(chain[^1]))
-            return pos == chain.Count - 1 ? new RefTarget(RefKind.Table, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name) : null;
+        if (scope.IsSourceName(chain[^1]))
+            return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference
+                ? new RefTarget(RefKind.Table, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name) : null;
         if (call && pos == chain.Count - 1)
             return new RefTarget(RefKind.Function, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (pos == chain.Count - 1)
         {
-            // A column: through its qualifier, or the only table in scope that has it.
-            TableRef? owner = null;
+            // A column: through its qualifier, or the only table of the innermost query level that has it.
+            if (chain.Count >= 3) return new RefTarget(RefKind.Column, Resolve(toks[chain[^3]].Name, toks[chain[^2]].Name, ctx), toks[chain[^2]].Name, toks[at].Name);
+            ScopeItem? owner;
             if (chain.Count == 1)
             {
-                var owners = tables.Where(r => ctx.Columns(Resolve(r.Schema, r.Name, ctx), r.Name)?.Contains(toks[at].Name) ?? false).ToList();
-                owner = owners.Count == 1 ? owners[0] : null;
+                var owners = scope.Owners(at, Has(toks[at].Name, ctx, scope, unknownIs: false));
+                owner = scope.InsertColumnListAt(at) ?? (owners.Count == 1 ? owners[0] : null); // INSERT INTO t (|col): the target's
             }
-            else if (chain.Count == 2)
-            {
-                var q = toks[chain[0]].Name;
-                owner = tables.FirstOrDefault(r => r.Alias == q) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            }
-            else owner = new TableRef(toks[chain[^3]].Name, toks[chain[^2]].Name, -1, null, -1);
-            return owner == null ? null : new RefTarget(RefKind.Column, Resolve(owner.Schema, owner.Name, ctx), owner.Name, toks[at].Name);
+            else owner = scope.Qualifier(chain[0]);
+            return owner is { Kind: ScopeItemKind.Table, Name: { } name } ? new RefTarget(RefKind.Column, Resolve(owner.Schema, name, ctx), name, toks[at].Name) : null;
         }
         if (pos == chain.Count - 2 && chain.Count >= 2)
         {
             var q = toks[at].Name;
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, toks[chain[^3]].Name, q);
-            var owner = tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            return owner == null ? null : new RefTarget(RefKind.Table, Resolve(owner.Schema, owner.Name, ctx), owner.Name);
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
         }
         return null;
     }
@@ -422,21 +384,11 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var name = toks[at].Name;
         var statements = Statements(toks);
         var (start, end) = statements.First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
         List<(int, int)> Spans(IEnumerable<int> idx) => idx.Distinct().OrderBy(i => i).Select(i => (toks[i].Offset, toks[i].Length)).ToList();
 
-        // Alias: its definition and its uses as a qualifier in the statement.
-        var alias = tables.FirstOrDefault(r => r.Alias == name);
-        if (alias != null && (alias.AliasIndex == at || (at + 1 < end && toks[at + 1].Text == ".")))
-            return Spans(new[] { alias.AliasIndex }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && toks[i].Name == name && i + 1 < end && toks[i + 1].Text == "." && (i == start || toks[i - 1].Text != "."))));
-
-        // CTE: WITH name AS ( / , name AS (, and its uses as a table in the statement.
-        var ctes = Enumerable.Range(start, end - start)
-            .Where(i => toks[i].IsIdent && i + 2 < end && toks[i + 1].Is("AS") && toks[i + 2].Text == "(" && i > start && (toks[i - 1].Is("WITH") || toks[i - 1].Is("RECURSIVE") || toks[i - 1].Text == ","))
-            .ToList();
-        if (ctes.FirstOrDefault(i => toks[i].Name == name) is var def and > 0 && toks[def].Name == name && (def == at || tablePos.Contains(at) || (at + 1 < end && toks[at + 1].Text == ".")))
-            return Spans(new[] { def }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && toks[i].Name == name && (tablePos.Contains(i) || (i + 1 < end && toks[i + 1].Text == "." && (i == start || toks[i - 1].Text != "."))))));
+        // An alias or a CTE: its definition and the uses that resolve to it, by query level (an inner alias with the same
+        // name is another one).
+        if (ScopeOf(toks, start, end).LocalOccurrences(at) is { } local) return Spans(local);
 
         // PL/pgSQL variable or a parameter: declared in DECLARE … BEGIN or the header's argument list; every bare use in the text.
         if (toks[at].Body || IsParameter(toks, name))

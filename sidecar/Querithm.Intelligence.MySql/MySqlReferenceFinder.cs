@@ -1,5 +1,8 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql;
+using Querithm.Intelligence.PgSql.Completion;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Intelligence.MySql;
 
@@ -26,12 +29,25 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
     /// <summary>Non-trivia tokens; those after the first BEGIN of a CREATE PROCEDURE / FUNCTION / TRIGGER are a stored-program body.</summary>
     static List<Tok> Flatten(string text)
     {
-        var raw = MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
-        var program = raw.Count > 1 && raw[0].Is("CREATE") && raw.Take(12).Any(t => t.Is("PROCEDURE") || t.Is("FUNCTION") || t.Is("TRIGGER"));
-        var body = false;
-        var list = new List<Tok>(raw.Count);
+        // Straight from the tokenizer's list, without a filtered copy and LINQ over it (Phase 2 slice 1a: paid back to keep
+        // the scoped search as cheap as the flat one, measured on 550 views).
+        var raw = MySqlTokenizer.Tokenize(text);
+        var code = 0;
+        var create = false;
+        var routine = false;
         foreach (var t in raw)
         {
+            if (t.IsTrivia) continue;
+            if (code == 0) create = t.Is("CREATE");
+            if (code < 12 && (t.Is("PROCEDURE") || t.Is("FUNCTION") || t.Is("TRIGGER"))) routine = true;
+            code++;
+        }
+        var program = code > 1 && create && routine;
+        var body = false;
+        var list = new List<Tok>(code);
+        foreach (var t in raw)
+        {
+            if (t.IsTrivia) continue;
             if (program && !body && (t.Is("BEGIN") || t.Is("RETURN"))) body = true;
             list.Add(new Tok(t.Kind, t.Offset, t.Length, t.Text, body));
         }
@@ -64,11 +80,6 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         "do", "default", "returning", "duplicate", "low_priority", "high_priority", "delayed", "quick",
     ], StringComparer.OrdinalIgnoreCase);
 
-    static readonly HashSet<string> EndsFrom = new(["where", "group", "order", "having", "limit", "union", "except", "intersect", "window", "for", "into", "set", "values", "on", "using", "lock", "returning"],
-        StringComparer.OrdinalIgnoreCase);
-
-    sealed record TableRef(string? Schema, string Name, int NameIndex, string? Alias, int AliasIndex, bool InsertTarget = false);
-
     static List<int> Chain(List<Tok> toks, int i, int end)
     {
         var parts = new List<int> { i };
@@ -76,59 +87,73 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         return parts;
     }
 
-    static List<TableRef> Tables(List<Tok> toks, int start, int end, HashSet<int> tablePositions)
+    static readonly Func<Tok, PgToken> ToPg = static t => MySqlCompletion.ToPg(new MySqlToken(t.Kind, t.Offset, t.Length, 0, t.Text));
+
+    /// <summary>The completion engine's MySQL facts (DML modifiers, multi-table UPDATE, clause words); its database is not read here.</summary>
+    static readonly PgCompletionRules Rules = MySqlCompletion.RulesFor(MySqlLexMode.Default, "");
+
+    /// <summary>
+    /// The statement's FROM items, targets and CTEs by query level (completion audit Phase 2, slice 1a), plus the targets
+    /// that are no FROM items: <c>INSERT t</c> / <c>REPLACE t</c> without INTO, and DDL's <c>TABLE t</c>. Aliases compare
+    /// case-insensitively, table names exactly, as the server does.
+    /// </summary>
+    static StatementScope ScopeOf(List<Tok> toks, int start, int end)
     {
-        var list = new List<TableRef>();
-        var inFrom = false;
-        var depthAtFrom = 0;
-        var depth = 0;
-        for (var i = start; i < end; i++)
+        var scope = StatementScope.Read(toks, ToPg, start, end, Rules, i => toks[i].Name, Cols, StringComparer.Ordinal);
+        for (var i = start; i + 1 < end; i++)
         {
             var t = toks[i];
-            if (t.Text == "(") { depth++; continue; }
-            if (t.Text == ")") { depth--; if (inFrom && depth < depthAtFrom) inFrom = false; continue; }
-            if (t.Kind == MySqlTokenKind.Word && EndsFrom.Contains(t.Text) && depth <= depthAtFrom) inFrom = false;
-            var insert = t.Is("INSERT") || t.Is("REPLACE");
-            var introduces = t.Is("FROM") || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || t.Is("UPDATE") || (t.Is("INTO") && i > start && (toks[i - 1].Is("INSERT") || toks[i - 1].Is("REPLACE") || toks[i - 1].Is("IGNORE")))
-                             || (insert && i + 1 < end && !toks[i + 1].Is("INTO") && i == start) || (t.Is("TABLE") && i + 1 < end) || (t.Text == "," && inFrom && depth == depthAtFrom);
-            if (!introduces) continue;
-            if (t.Is("FROM") || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || t.Is("UPDATE")) { inFrom = true; depthAtFrom = depth; }
+            var insert = (t.Is("INSERT") || t.Is("REPLACE")) && i == start;
+            if (!insert && !t.Is("TABLE")) continue;
             var j = i + 1;
-            while (j < end && (toks[j].Is("LATERAL") || toks[j].Is("LOW_PRIORITY") || toks[j].Is("IGNORE") || toks[j].Is("DELAYED") || toks[j].Is("HIGH_PRIORITY"))) j++;
+            while (j < end && (toks[j].Is("LOW_PRIORITY") || toks[j].Is("IGNORE") || toks[j].Is("DELAYED") || toks[j].Is("HIGH_PRIORITY"))) j++;
             if (t.Is("TABLE")) while (j < end && (toks[j].Is("IF") || toks[j].Is("EXISTS") || toks[j].Is("NOT"))) j++;
             if (j >= end || !toks[j].IsIdent || (toks[j].Kind == MySqlTokenKind.Word && NotAlias.Contains(toks[j].Text))) continue;
-            var chain = Chain(toks, j, end);
-            var after = chain[^1] + 1;
-            if (after < end && toks[after].Text == "(" && (t.Is("FROM") || t.Is("JOIN") || t.Text == ",")) continue; // a table function, not a table
-            string? alias = null;
-            var aliasAt = -1;
-            if (after < end && toks[after].Is("AS") && after + 1 < end && toks[after + 1].IsIdent) { alias = toks[after + 1].Name; aliasAt = after + 1; }
-            else if (after < end && toks[after].IsIdent && !(toks[after].Kind == MySqlTokenKind.Word && NotAlias.Contains(toks[after].Text))) { alias = toks[after].Name; aliasAt = after; }
-            var isInsert = t.Is("INTO") || insert;
-            if (isInsert) { alias = null; aliasAt = -1; }
-            list.Add(new TableRef(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[chain[^1]].Name, chain[^1], alias, aliasAt, isInsert));
-            foreach (var c in chain) tablePositions.Add(c);
+            scope.AddTarget(Chain(toks, j, end)[^1], insertTarget: insert);
         }
-        return list;
+        return scope;
     }
+
+    /// <summary>Whether an item may have <paramref name="column"/>: a table by the snapshot (null when it is not there), a derived table, CTE or function by the column names it declares or selects.</summary>
+    static Func<ScopeItem, bool?> Has(string column, RefContext ctx, StatementScope scope, bool unknownIs = true) => item => item.Kind switch
+    {
+        ScopeItemKind.Table => ctx.Columns(Resolve(item.Schema, ctx), item.Name!)?.Contains(column, Cols) ?? (unknownIs ? null : false),
+        _ => scope.Projects(item, column, Cols) ?? (unknownIs ? null : false),
+    };
 
     static string Resolve(string? schema, RefContext ctx) => schema ?? ctx.DefaultSchema;
 
     // ---------------------------------------------------------------------------------------------- find
+
+    /// <summary>
+    /// PREPARE … FROM within its first four tokens: the text builds dynamic SQL. A loop: the LINQ form (an iterator and a
+    /// tuple per token) was 13 % of Find on 550 views (dotnet-trace, review 2026-12-06).
+    /// </summary>
+    static bool PreparesFrom(List<Tok> toks)
+    {
+        for (var i = 0; i + 2 < toks.Count; i++)
+        {
+            if (!toks[i].Is("PREPARE")) continue;
+            for (var k = i; k < Math.Min(i + 4, toks.Count); k++)
+                if (toks[k].Is("FROM")) return true;
+        }
+        return false;
+    }
 
     public RefScan Find(string text, RefTarget target, RefContext ctx)
     {
         var toks = Flatten(text);
         var hits = new Dictionary<int, RefHit>();
         void Hit(Tok t, RefConfidence c, string? reason = null, bool definition = false) => hits.TryAdd(t.Offset, new RefHit(t.Offset, t.Length, c, reason, definition));
-        bool IsTable(TableRef r) => Resolve(r.Schema, ctx) == target.Schema && r.Name == target.Name;
-        var dynamic = toks.Select((t, i) => (t, i)).Any(x => x.t.Is("PREPARE") && x.i + 2 < toks.Count && toks.Skip(x.i).Take(4).Any(y => y.Is("FROM")));
+        bool IsTable(ScopeItem r) => r.Kind == ScopeItemKind.Table && r.Name == target.Name && Resolve(r.Schema, ctx) == target.Schema;
+        var dynamic = PreparesFrom(toks);
 
         if (Trigger(toks) is { } trig) FindInTrigger(toks, trig, target, ctx, Hit);
         foreach (var (start, end) in Statements(toks))
         {
-            var tablePos = new HashSet<int>();
-            var tables = Tables(toks, start, end, tablePos);
+            // Read only for a statement that names the target (most do not: a search reads every cached module).
+            StatementScope? scope = null;
+            StatementScope Scope() => scope ??= ScopeOf(toks, start, end);
             var objectWord = toks[start].Is("CREATE") ? Header(toks, start, end) : -1;
             for (var i = start; i < end; i++)
             {
@@ -140,8 +165,10 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
                 switch (target.Kind)
                 {
                     case RefKind.Table or RefKind.View:
-                        if (tablePos.Contains(chain[^1]) || chain[^1] == objectWord)
+                        if (last.Name != target.Name && !(chain.Count >= 2 && toks[chain[^2]].Name == target.Name)) break;
+                        if (Scope().IsSourceName(chain[^1]) || chain[^1] == objectWord)
                         {
+                            if (Scope().ItemAt(chain[^1]) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
                             var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
                             if (last.Name == target.Name && Resolve(schema, ctx) == target.Schema) Hit(last, RefConfidence.Exact, null, chain[^1] == objectWord);
                         }
@@ -150,7 +177,7 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
                             // A table name used as a column qualifier: t.col / db.t.col.
                             var tq = toks[chain[^2]];
                             if (tq.Name != target.Name) break;
-                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : tables.Any(r => r.Alias == null && IsTable(r))) Hit(tq, RefConfidence.Exact);
+                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : Scope().Qualifier(chain[^2]) is { AliasIndex: < 0 } q && IsTable(q)) Hit(tq, RefConfidence.Exact);
                         }
                         break;
                     case RefKind.Function or RefKind.Procedure:
@@ -161,29 +188,24 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
                         }
                         break;
                     case RefKind.Column:
-                        if (!Cols.Equals(last.Name, target.Column) || call || tablePos.Contains(chain[^1])) break;
+                        if (!Cols.Equals(last.Name, target.Column) || call || Scope().IsSourceName(chain[^1])) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && toks[i - 1].Is("AS")) break; // an output alias
-                            if (InsertColumns(toks, start, i, tables) is { } insertTable)
+                            if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
                                 if (IsTable(insertTable)) Hit(last, RefConfidence.Exact);
                                 break;
                             }
-                            var owners = tables.Where(r => !r.InsertTarget && (ctx.Columns(Resolve(r.Schema, ctx), r.Name)?.Contains(target.Column!, Cols) ?? true)).ToList();
-                            // UPDATE t SET col = … : the column belongs to the updated table.
-                            if (owners.Count == 0 && tables.Count == 1 && tables[0].InsertTarget == false) owners = tables;
-                            if (!owners.Any(IsTable)) break;
+                            // lonelyTarget: UPDATE t SET col = … belongs to the updated table even when the snapshot lacks the column.
+                            if (Scope().Unqualified(i, target.Column!, IsTable, Has(target.Column!, ctx, Scope()), lonelyTarget: true) is not var (confidence, reason)) break;
                             if (t.Body) Hit(last, RefConfidence.Possible, "stored program: an unqualified name may also be a local variable or parameter");
-                            else if (owners.Count == 1) Hit(last, RefConfidence.Exact);
-                            else Hit(last, RefConfidence.Possible, $"{owners.Count} tables in scope may have a column {target.Column}");
+                            else Hit(last, confidence, reason);
                         }
                         else if (chain.Count == 2)
                         {
-                            var q = toks[chain[0]].Name;
                             if (toks[chain[0]].Is("NEW") || toks[chain[0]].Is("OLD")) break; // the trigger's own rows (FindInTrigger)
-                            var owner = tables.FirstOrDefault(r => r.Alias != null && Cols.Equals(r.Alias, q)) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-                            if (owner != null && IsTable(owner)) Hit(last, RefConfidence.Exact);
+                            if (Scope().Qualified(chain[0], IsTable).Hit is var (confidence, reason)) Hit(last, confidence, reason);
                         }
                         else if (toks[chain[^2]].Name == target.Name && toks[chain[^3]].Name == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
@@ -230,23 +252,6 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         return -1;
     }
 
-    static TableRef? InsertColumns(List<Tok> toks, int start, int i, List<TableRef> tables)
-    {
-        var depth = 0;
-        for (var j = i - 1; j >= start; j--)
-        {
-            if (toks[j].Text == ")") depth++;
-            else if (toks[j].Text == "(")
-            {
-                if (depth > 0) { depth--; continue; }
-                var name = j - 1;
-                if (name >= start + 1 && toks[name].IsIdent) return tables.FirstOrDefault(r => r.NameIndex == name && r.InsertTarget);
-                return null;
-            }
-        }
-        return null;
-    }
-
     // ---------------------------------------------------------------------------------------------- target at cursor
 
     public RefTarget? TargetAt(string text, int offset, RefContext ctx)
@@ -255,8 +260,7 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         var at = toks.FindIndex(t => t.IsIdent && t.Offset <= offset && offset <= t.Offset + t.Length);
         if (at < 0) return null;
         var (start, end) = Statements(toks).First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
+        var scope = ScopeOf(toks, start, end);
         var first = at;
         while (first - 2 >= start && toks[first - 1].Text == "." && toks[first - 2].IsIdent) first -= 2;
         var chain = Chain(toks, first, end);
@@ -270,34 +274,35 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
             var kind = words.Any(w => w.Is("VIEW")) ? RefKind.View : words.Any(w => w.Is("PROCEDURE")) ? RefKind.Procedure : words.Any(w => w.Is("FUNCTION")) ? RefKind.Function : RefKind.Table;
             return new RefTarget(kind, Schema(), toks[at].Name);
         }
-        if (tablePos.Contains(chain[^1])) return pos == chain.Count - 1 ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
+        if (scope.IsSourceName(chain[^1]))
+            return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
         if (call && pos == chain.Count - 1)
             return new RefTarget(start + 1 < end && toks[start].Is("CALL") && at <= start + 3 ? RefKind.Procedure : RefKind.Function, Schema(), toks[at].Name);
         if (pos == chain.Count - 1)
         {
-            TableRef? owner = null;
-            if (chain.Count == 1)
+            string? schema, table;
+            if (chain.Count >= 3) (schema, table) = (toks[chain[^3]].Name, toks[chain[^2]].Name);
+            else
             {
-                var owners = tables.Where(r => ctx.Columns(Resolve(r.Schema, ctx), r.Name)?.Contains(toks[at].Name, Cols) ?? false).ToList();
-                owner = owners.Count == 1 ? owners[0] : null;
+                ScopeItem? owner;
+                if (chain.Count == 1)
+                {
+                    var owners = scope.Owners(at, Has(toks[at].Name, ctx, scope, unknownIs: false));
+                    owner = scope.InsertColumnListAt(at) ?? (owners.Count == 1 ? owners[0] : null); // INSERT INTO t (|col): the target's
+                }
+                else owner = scope.Qualifier(chain[0]);
+                if (owner is not { Kind: ScopeItemKind.Table, Name: { } name }) return null;
+                (schema, table) = (owner.Schema, name);
             }
-            else if (chain.Count == 2)
-            {
-                var q = toks[chain[0]].Name;
-                owner = tables.FirstOrDefault(r => r.Alias != null && Cols.Equals(r.Alias, q)) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            }
-            else owner = new TableRef(toks[chain[^3]].Name, toks[chain[^2]].Name, -1, null, -1);
-            if (owner == null) return null;
-            var cols = ctx.Columns(Resolve(owner.Schema, ctx), owner.Name);
+            var cols = ctx.Columns(Resolve(schema, ctx), table);
             var column = cols?.FirstOrDefault(c => Cols.Equals(c, toks[at].Name)) ?? toks[at].Name; // the declared spelling
-            return new RefTarget(RefKind.Column, Resolve(owner.Schema, ctx), owner.Name, column);
+            return new RefTarget(RefKind.Column, Resolve(schema, ctx), table, column);
         }
         if (pos == chain.Count - 2 && chain.Count >= 2)
         {
             var q = toks[at].Name;
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, toks[chain[^3]].Name, q);
-            var owner = tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            return owner == null ? null : new RefTarget(RefKind.Table, Resolve(owner.Schema, ctx), owner.Name);
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner ? new RefTarget(RefKind.Table, Resolve(owner.Schema, ctx), name) : null;
         }
         return null;
     }
@@ -311,20 +316,11 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         if (at < 0) return null;
         var name = toks[at].Name;
         var (start, end) = Statements(toks).First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
         List<(int, int)> Spans(IEnumerable<int> idx) => idx.Distinct().OrderBy(i => i).Select(i => (toks[i].Offset, toks[i].Length)).ToList();
         bool Same(string a) => Cols.Equals(a, name); // aliases and variables are case-insensitive
 
-        var alias = tables.FirstOrDefault(r => r.Alias != null && Same(r.Alias));
-        if (alias != null && (alias.AliasIndex == at || (at + 1 < end && toks[at + 1].Text == ".")))
-            return Spans(new[] { alias.AliasIndex }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && Same(toks[i].Name) && i + 1 < end && toks[i + 1].Text == "." && (i == start || toks[i - 1].Text != "."))));
-
-        var ctes = Enumerable.Range(start, end - start)
-            .Where(i => toks[i].IsIdent && i + 2 < end && toks[i + 1].Is("AS") && toks[i + 2].Text == "(" && i > start && (toks[i - 1].Is("WITH") || toks[i - 1].Is("RECURSIVE") || toks[i - 1].Text == ","))
-            .ToList();
-        if (ctes.FirstOrDefault(i => toks[i].Name == name) is var def and > 0 && toks[def].Name == name && (def == at || tablePos.Contains(at) || (at + 1 < end && toks[at + 1].Text == ".")))
-            return Spans(new[] { def }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && toks[i].Name == name && (tablePos.Contains(i) || (i + 1 < end && toks[i + 1].Text == "." && (i == start || toks[i - 1].Text != "."))))));
+        // An alias or a CTE: its definition and the uses that resolve to it, by query level.
+        if (ScopeOf(toks, start, end).LocalOccurrences(at) is { } local) return Spans(local);
 
         // A stored program's DECLAREd variable or its parameter: every bare use in the text.
         if (toks[at].Body || IsParameter(toks, name))

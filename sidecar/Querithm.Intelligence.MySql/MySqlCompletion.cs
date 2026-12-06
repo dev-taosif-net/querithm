@@ -24,7 +24,7 @@ public static class MySqlCompletion
         return inner.Replace(new string(q, 2), q.ToString());
     }
 
-    static PgToken ToPg(MySqlToken t) => new(t.Kind switch
+    internal static PgToken ToPg(MySqlToken t) => new(t.Kind switch
     {
         MySqlTokenKind.Word => PgTokenKind.Word, MySqlTokenKind.QuotedIdent => PgTokenKind.QuotedIdent, MySqlTokenKind.String => PgTokenKind.String,
         MySqlTokenKind.Number => PgTokenKind.Number, MySqlTokenKind.Operator => PgTokenKind.Operator, MySqlTokenKind.Punct => PgTokenKind.Punct,

@@ -116,6 +116,8 @@ const TARGETS = {
   "5.sqlite": ["SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   "20.sqlite": ["SQLite: grid edits, DML preview for 100 staged cells", "ms", 15],
   "23.sqlite": ["SQLite: import 100k × 10 CSV into a new table (median of 3)", "ms", 2000],
+  // Completion Phase 2 slice 1b: find usages on the 600-table fixture (150 views, 200 triggers), as #24.oracle.
+  "24.sqlite": ["SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)", "ms", 120],
   // Phase D2: MySQL 8.4 (the fixture's mysql84, TLS required), hidden behind the dev setting like SQLite.
   // Phase D4: Oracle (hidden engine), the fixture's Oracle Free.
   "11b.oracle": ["Oracle: execute → first batch on a cold pool connection (TCP, login, product + identity read, SELECT 1 FROM dual, median)", "ms", 300],
@@ -157,6 +159,7 @@ const TARGETS = {
   "23.duckdb": ["DuckDB: import 100k × 10 CSV into a new table (appender, median of 3)", "ms", 2000],
   "5.duckdb": ["DuckDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   "20.duckdb": ["DuckDB: grid edits, DML preview for 100 staged cells", "ms", 15],
+  "24.duckdb": ["DuckDB: find usages of a column a view reads + 5 open tabs (definitions cached)", "ms", 120],
 };
 
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : NaN; };
@@ -816,6 +819,27 @@ async function previewPatchMetric({ call, until }, run, sessionId, { engine, set
 }
 
 /**
+ * #24 on a file engine (completion Phase 2 slice 1b): find usages of id in t2 … t8 (each read by view v<n>, and on SQLite
+ * by trigger tr<n>) plus 5 open tabs, the definitions cached by a first search; the median of the seven searches.
+ */
+async function fileEngineFindUsages(call, sessionId, database, engine) {
+  const tab = Array.from({ length: 200 }, (_, i) => `SELECT o.*, ${i} AS n FROM t${(i % 8) + 1} o WHERE o.id > ${i};`).join("\n");
+  const tabs = Array.from({ length: 5 }, (_, i) => ({ tabId: `bench${i}`, title: `Bench${i}.sql`, text: tab }));
+  const args = (n) => ({ sessionId, database, target: { kind: "column", schema: "main", name: `t${n}`, column: "id" }, tabs });
+  await call("refactor.findUsages", args(1)); // fills the definition cache
+  const cold = [];
+  let last;
+  for (let i = 2; i <= 8; i++) {
+    const t0 = performance.now();
+    last = await call("refactor.findUsages", args(i));
+    cold.push(performance.now() - t0);
+  }
+  if (!last.hits.some((h) => h.object?.name === "v8")) throw new Error(`#24.${engine}: the view reading t8.id was not found`);
+  return { ms: median(cold), objectsScanned: last.objectsScanned, hits: last.hits.length, samples: cold.map((x) => Math.round(x * 10) / 10) };
+}
+
+
+/**
  * #5 per engine: tier-2 completion in a 10,000-line script of joins over the 600-table fixture — `lang.complete` roundtrip
  * after `a.` at 60 places spread over the script (first 5 dropped), against the session's snapshot.
  */
@@ -923,6 +947,8 @@ async function sqliteMetrics() {
 
     const t2 = await tier2Metric(sc, { dialect: "sqlite", profileId: profile.id, database: "main", sessionId });
     record("5.sqlite", t2.p95, t2);
+    const fu = await fileEngineFindUsages(call, sessionId, "main", "sqlite");
+    record("24.sqlite", fu.ms, { objectsScanned: fu.objectsScanned, hits: fu.hits, samples: fu.samples });
     const refresh = async () => {
       const done = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status !== "refreshing", 60_000, "sqlite #20 refresh");
       await call("meta.refresh", { profileId: profile.id, database: "main", sessionId });
@@ -1036,6 +1062,8 @@ async function duckdbMetrics() {
 
     const t2 = await tier2Metric(sc, { dialect: "duckDb", profileId: profile.id, database: "fixture", sessionId });
     record("5.duckdb", t2.p95, t2);
+    const fu = await fileEngineFindUsages(call, sessionId, "fixture", "duckdb");
+    record("24.duckdb", fu.ms, { objectsScanned: fu.objectsScanned, hits: fu.hits, samples: fu.samples });
     const refresh = async () => {
       const done = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status !== "refreshing", 60_000, "duckdb #20 refresh");
       await call("meta.refresh", { profileId: profile.id, database: "fixture", sessionId });

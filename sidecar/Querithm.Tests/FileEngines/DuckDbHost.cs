@@ -81,6 +81,8 @@ public sealed class DuckDbHost : IAsyncDisposable
         return (done, batches, r.ExecutionId!);
     }
 
+    public string[] Messages(string executionId) => Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == executionId).Select(m => m.Message).ToArray();
+
     public async ValueTask DisposeAsync()
     {
         await Services.DisposeAsync();

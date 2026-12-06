@@ -287,11 +287,12 @@ public class SqliteIntegrationTests
         var path = h.NewDatabase(setup: "CREATE TABLE t (id INTEGER PRIMARY KEY, v);");
         var (_, sid) = await h.OpenFileAsync(path);
         var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid });
-        foreach (var (name, info) in new[] { ("schema compare", caps.SchemaCompare), ("data compare", caps.DataCompare), ("references", caps.References), ("monitor", caps.Monitor) })
+        foreach (var (name, info) in new[] { ("schema compare", caps.SchemaCompare), ("data compare", caps.DataCompare), ("monitor", caps.Monitor) })
         {
             Assert.False(info.Available, name);
             Assert.Contains("SQLite", info.Reason);
         }
+        Assert.True(caps.References.Available); // completion Phase 2 slice 1b: Find usages and Rename
         // The UI hides these, but the sidecar is what refuses: a crafted call gets the same reason.
         var side = new DataCompareSide { SessionId = sid, Table = "t" };
         var dc = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.DataCompareStart(new DataCompareParams { Source = side, Target = side }));

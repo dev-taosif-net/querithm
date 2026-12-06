@@ -1,0 +1,233 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.DuckDb;
+using Querithm.Intelligence.Sqlite;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Completion Phase 2 slice 1b: Find usages and Rename on SQLite and DuckDB, the parts that are theirs alone (the shared
+/// query-level cases run in <see cref="ScopedReferenceTests"/>): SQLite triggers, quoting and case, DuckDB macros and
+/// sequences, and which definitions the engine updates by itself.
+/// </summary>
+public class FileEngineReferenceTests
+{
+    static RefContext Ctx(string schema = "main") => new()
+    {
+        DefaultSchema = schema,
+        Columns = (s, t) => (s.ToLowerInvariant(), t.ToLowerInvariant()) switch
+        {
+            ("main", "orders") => ["id", "customer_id", "order_date"],
+            ("main", "customers") => ["id", "name"],
+            _ => null,
+        },
+        SchemasOf = n => n.ToLowerInvariant() is "orders" or "customers" or "seq" or "m" or "v" ? ["main"] : [],
+    };
+
+    static readonly IReferenceFinder Sqlite = SqliteCompletion.References;
+    static readonly IReferenceFinder DuckDb = DuckDbLanguageService.References;
+
+    static RefTarget Column(string table, string column) => new(RefKind.Column, "main", table, column);
+    static RefTarget Table(string table) => new(RefKind.Table, "main", table);
+
+    static List<(int Offset, RefConfidence Confidence)> Hits(IReferenceFinder f, string sql, RefTarget target) =>
+        f.Find(sql, target, Ctx()).Hits.Select(h => (h.Offset, h.Confidence)).ToList();
+
+    static int At(string sql, string part, int nth = 0, int add = 0)
+    {
+        var at = -1;
+        for (var k = 0; k <= nth; k++) at = sql.IndexOf(part, at + 1, StringComparison.Ordinal);
+        Assert.True(at >= 0, $"'{part}' #{nth} not in the text");
+        return at + add;
+    }
+
+    const string Trigger =
+        "CREATE TRIGGER tr AFTER UPDATE OF order_date ON orders WHEN NEW.order_date IS NOT NULL BEGIN " +
+        "UPDATE customers SET name = 'x' WHERE id = NEW.customer_id; INSERT INTO orders (id) VALUES (OLD.id); END";
+
+    [Fact]
+    public void A_sqlite_trigger_references_its_table_the_update_of_list_and_new_and_old()
+    {
+        Assert.Equal([(At(Trigger, "ON orders", 0, 3), RefConfidence.Exact), (At(Trigger, "INTO orders", 0, 5), RefConfidence.Exact)],
+            Hits(Sqlite, Trigger, Table("orders")));
+        Assert.Equal([(At(Trigger, "UPDATE customers", 0, 7), RefConfidence.Exact)], Hits(Sqlite, Trigger, Table("customers")));
+        Assert.Equal([(At(Trigger, "OF order_date", 0, 3), RefConfidence.Exact), (At(Trigger, "NEW.order_date", 0, 4), RefConfidence.Exact)],
+            Hits(Sqlite, Trigger, Column("orders", "order_date")));
+        Assert.Equal([(At(Trigger, "NEW.customer_id", 0, 4), RefConfidence.Exact)], Hits(Sqlite, Trigger, Column("orders", "customer_id")));
+        // orders.id: the INSERT's column list and OLD.id; the UPDATE's bare id is customers'.
+        Assert.Equal([(At(Trigger, "(id)", 0, 1), RefConfidence.Exact), (At(Trigger, "OLD.id", 0, 4), RefConfidence.Exact)],
+            Hits(Sqlite, Trigger, Column("orders", "id")));
+        Assert.Equal([(At(Trigger, "WHERE id", 0, 6), RefConfidence.Exact)], Hits(Sqlite, Trigger, Column("customers", "id")));
+    }
+
+    [Fact]
+    public void A_sqlite_trigger_header_and_new_old_resolve_under_the_cursor()
+    {
+        Assert.Equal(Table("orders"), Sqlite.TargetAt(Trigger, At(Trigger, "ON orders", 0, 4), Ctx()));
+        Assert.Equal(Column("orders", "order_date"), Sqlite.TargetAt(Trigger, At(Trigger, "OF order_date", 0, 4), Ctx()));
+        Assert.Equal(Column("orders", "customer_id"), Sqlite.TargetAt(Trigger, At(Trigger, "NEW.customer_id", 0, 5), Ctx()));
+        Assert.Equal(Column("customers", "name"), Sqlite.TargetAt(Trigger, At(Trigger, "SET name", 0, 5), Ctx()));
+        Assert.Null(Sqlite.TargetAt(Trigger, At(Trigger, "tr ", 0, 1), Ctx())); // the trigger's own name
+    }
+
+    [Theory]
+    [InlineData("BEGIN")]
+    [InlineData("END")]
+    public void A_trigger_begin_or_end_under_the_cursor_is_no_symbol(string word)
+    {
+        // Review 1b round 1: these tokens are in no unit; F2 there threw on an empty scope.
+        var at = At(Trigger, word, 0, 1);
+        Assert.Null(Sqlite.TargetAt(Trigger, at, Ctx()));
+        Assert.Null(Sqlite.LocalOccurrences(Trigger, at));
+    }
+
+    [Fact]
+    public void A_duckdb_table_macro_named_like_a_table_is_no_reference_to_it()
+    {
+        // Review 1b round 1: macros and tables are separate namespaces; the macro's header is no hit for table orders.
+        const string sql = "CREATE MACRO orders() AS TABLE SELECT 1 AS x";
+        Assert.Empty(Hits(DuckDb, sql, Table("orders")));
+        Assert.Equal(new RefTarget(RefKind.Function, "main", "orders"), DuckDb.TargetAt(sql, At(sql, "orders"), Ctx()));
+    }
+
+    [Fact]
+    public void A_statement_after_a_trigger_is_no_longer_in_it()
+    {
+        // NEW.id after the trigger's END is no trigger row: no hit for orders.id (NEW is no alias there).
+        var sql = Trigger + "; SELECT n.id FROM customers n";
+        Assert.DoesNotContain(Hits(Sqlite, sql, Column("orders", "id")), h => h.Offset > Trigger.Length);
+        Assert.Equal([(At(sql, "n.id", 0, 2), RefConfidence.Exact)], Hits(Sqlite, sql, Column("customers", "id")).Where(h => h.Offset > Trigger.Length));
+    }
+
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public void Names_match_whatever_their_case_and_quotes(string engine)
+    {
+        var f = engine == "sqlite" ? Sqlite : DuckDb;
+        const string sql = "SELECT ORDERS.\"ID\", o.Order_Date FROM \"Orders\" o, orders WHERE \"orders\".id > 0";
+        var hits = Hits(f, sql, Column("orders", "id"));
+        Assert.Equal([At(sql, "\"ID\""), At(sql, ".id", 0, 1)], hits.Select(h => h.Offset));
+        Assert.Contains((At(sql, "Order_Date"), RefConfidence.Exact), Hits(f, sql, Column("orders", "order_date")));
+        Assert.Equal(3, Hits(f, sql, Table("orders")).Count(h => h.Offset < At(sql, "WHERE")));
+    }
+
+    [Fact]
+    public void Sqlite_brackets_and_backticks_quote_names_and_a_rename_keeps_a_name_quoted()
+    {
+        const string sql = "SELECT [order_date], `id` FROM [orders]";
+        Assert.Equal([At(sql, "[order_date]")], Hits(Sqlite, sql, Column("orders", "order_date")).Select(h => h.Offset));
+        Assert.Equal([At(sql, "`id`")], Hits(Sqlite, sql, Column("orders", "id")).Select(h => h.Offset));
+        Assert.Equal([At(sql, "[orders]")], Hits(Sqlite, sql, Table("orders")).Select(h => h.Offset));
+        Assert.Equal("\"placed_on\"", Sqlite.Rename("[order_date]", "placed_on"));
+        Assert.Equal("placed_on", Sqlite.Rename("order_date", "placed_on"));
+        Assert.Equal("\"order\"", Sqlite.Rename("order_date", "order")); // a keyword
+        Assert.Equal("\"two words\"", Sqlite.Rename("x", "two words"));
+        Assert.Equal("\"a\"\"b\"", DuckDb.Rename("x", "a\"b"));
+        Assert.Equal("\"select\"", DuckDb.Rename("x", "select"));
+    }
+
+    [Fact]
+    public void Sqlite_follows_a_rename_in_views_and_triggers_and_duckdb_does_not()
+    {
+        Assert.True(Sqlite.ServerTracked("CREATE VIEW v AS SELECT 1", ObjectKind.View));
+        Assert.True(Sqlite.ServerTracked(Trigger, ObjectKind.Trigger));
+        Assert.False(DuckDb.ServerTracked("CREATE VIEW v AS SELECT 1", ObjectKind.View));
+        Assert.False(DuckDb.ServerTracked("CREATE MACRO m(x) AS x", ObjectKind.Func));
+    }
+
+    const string Macro = "CREATE MACRO m(id, d := 1) AS (SELECT max(order_date) FROM orders WHERE orders.id = id AND customer_id > d)";
+
+    [Fact]
+    public void A_duckdb_macro_parameter_named_like_a_column_is_only_possible()
+    {
+        var hits = Hits(DuckDb, Macro, Column("orders", "id"));
+        Assert.Equal([(At(Macro, "orders.id", 0, 7), RefConfidence.Exact), (At(Macro, "= id", 0, 2), RefConfidence.Possible)], hits);
+        Assert.Equal("macro: an unqualified name may also be one of its parameters",
+            DuckDb.Find(Macro, Column("orders", "id"), Ctx()).Hits.Single(h => h.Confidence == RefConfidence.Possible).Reason);
+        Assert.Equal([(At(Macro, "customer_id"), RefConfidence.Exact)], Hits(DuckDb, Macro, Column("orders", "customer_id")));
+        // The parameter highlights with its uses; it is no column under the cursor.
+        Assert.Equal([(At(Macro, "id,"), 2), (At(Macro, "= id", 0, 2), 2)], DuckDb.LocalOccurrences(Macro, At(Macro, "= id", 0, 2))!);
+        Assert.Null(DuckDb.TargetAt(Macro, At(Macro, "= id", 0, 3), Ctx()));
+    }
+
+    [Fact]
+    public void A_duckdb_macro_is_found_by_its_header_and_its_calls()
+    {
+        var sql = Macro + "; SELECT m(1), main.m(2), x.m FROM orders x";
+        var scan = DuckDb.Find(sql, new RefTarget(RefKind.Function, "main", "m"), Ctx());
+        Assert.Equal([At(sql, "m("), At(sql, "SELECT m(", 0, 7), At(sql, "main.m(", 0, 5)], scan.Hits.Select(h => h.Offset));
+        Assert.True(scan.Hits[0].Definition);
+        Assert.Equal(new RefTarget(RefKind.Function, "main", "m"), DuckDb.TargetAt(sql, At(sql, "m("), Ctx()));
+    }
+
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public void A_references_list_belongs_to_the_referenced_table_alone(string engine)
+    {
+        // Review 1b round 4: the table after REFERENCES owns only its own column list; the created table keeps its columns.
+        var f = engine == "sqlite" ? Sqlite : DuckDb;
+        const string sql = "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT REFERENCES customers(id))";
+        Assert.Equal([(At(sql, "id"), RefConfidence.Exact)], Hits(f, sql, Column("orders", "id")));
+        Assert.Equal([(At(sql, "(id)", 0, 1), RefConfidence.Exact)], Hits(f, sql, Column("customers", "id")));
+        Assert.Equal(Column("customers", "id"), f.TargetAt(sql, At(sql, "(id)", 0, 1), Ctx()));
+        // A key that references its own table.
+        const string self = "CREATE TABLE orders (id INTEGER, customer_id INT REFERENCES orders(id))";
+        Assert.Equal([(At(self, "id"), RefConfidence.Exact), (At(self, "(id)", 0, 1), RefConfidence.Exact)], Hits(f, self, Column("orders", "id")));
+    }
+
+    [Fact]
+    public void A_table_named_like_a_macro_is_no_call_of_it()
+    {
+        // Review 1b round 2: CREATE TABLE t (…), INSERT INTO t (a) and CREATE VIEW t(a) are no calls of macro t; a table
+        // macro read in FROM is.
+        const string sql = "CREATE TABLE t (a INTEGER); INSERT INTO t (a) VALUES (1); CREATE VIEW t(a) AS SELECT 1; SELECT * FROM t(1); SELECT t(2)";
+        var hits = DuckDb.Find(sql, new RefTarget(RefKind.Function, "main", "t"), Ctx()).Hits;
+        Assert.Equal([At(sql, "t(1)"), At(sql, "t(2)")], hits.Select(h => h.Offset));
+        Assert.All(hits, h => Assert.False(h.Definition));
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE c (x INTEGER REFERENCES orders(id))", "orders(id)")]
+    [InlineData("CREATE UNIQUE INDEX ix ON orders(customer_id)", "orders(customer_id)")]
+    [InlineData("CREATE INDEX ix ON main.orders (order_date)", "orders (order_date)")]
+    public void References_and_index_targets_name_the_table_and_are_no_macro_call(string sql, string part)
+    {
+        // Review 1b round 3: the table after REFERENCES and after CREATE INDEX … ON.
+        foreach (var f in new[] { Sqlite, DuckDb })
+        {
+            Assert.Contains((At(sql, part), RefConfidence.Exact), Hits(f, sql, Table("orders")));
+            Assert.Empty(f.Find(sql, new RefTarget(RefKind.Function, "main", "orders"), Ctx()).Hits);
+        }
+    }
+
+    [Fact]
+    public void A_duckdb_sequence_is_found_inside_nextval()
+    {
+        const string sql = "CREATE TABLE t (id INTEGER DEFAULT nextval('seq'), k INTEGER DEFAULT nextval('main.seq')); SELECT 'seq'";
+        var hits = DuckDb.Find(sql, new RefTarget(RefKind.Sequence, "main", "seq"), Ctx()).Hits;
+        Assert.Equal([(At(sql, "'seq'", 0, 1), 3), (At(sql, "main.seq", 0, 5), 3)], hits.Select(h => (h.Offset, h.Length)));
+    }
+
+    [Fact]
+    public void Duckdb_view_ddl_names_its_view()
+    {
+        const string sql = "ALTER VIEW v RENAME TO w; DROP VIEW IF EXISTS main.v; CREATE OR REPLACE VIEW v AS SELECT 1";
+        var hits = DuckDb.Find(sql, new RefTarget(RefKind.View, "main", "v"), Ctx()).Hits;
+        Assert.Equal([At(sql, "v RENAME"), At(sql, "main.v", 0, 5), At(sql, "VIEW v AS", 0, 5)], hits.Select(h => h.Offset));
+        Assert.True(hits[2].Definition);
+        Assert.Equal(new RefTarget(RefKind.View, "main", "v"), DuckDb.TargetAt(sql, At(sql, "VIEW v AS", 0, 5), Ctx()));
+    }
+
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public void Strings_and_comments_are_never_references(string engine)
+    {
+        var f = engine == "sqlite" ? Sqlite : DuckDb;
+        const string sql = "SELECT 'orders', /* orders */ id -- orders\nFROM customers";
+        Assert.Empty(Hits(f, sql, Table("orders")));
+        Assert.Empty(Hits(f, sql, Column("orders", "id")));
+    }
+}

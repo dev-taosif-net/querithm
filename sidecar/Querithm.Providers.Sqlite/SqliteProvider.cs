@@ -32,7 +32,9 @@ public sealed class SqliteProvider : IDbProvider
     public IImportDialect Import { get; } = new SqliteImport();
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
-    public IReferenceFinder? References => null;
+    public IReferenceFinder? References => SqliteCompletion.References;
+    /// <summary>Completion Phase 2 slice 1b: no schema compare, but the DDL a rename script needs.</summary>
+    public IRenameScripts? RenameScripts { get; } = new SqliteRenameScripts();
     public IActivityProvider? Activity => null;
     public ITransactionControl Transactions { get; } = new SqliteTransactions();
 
@@ -54,7 +56,7 @@ public sealed class SqliteProvider : IDbProvider
         Feature.Import => null,
         Feature.SchemaCompare or Feature.SchemaCompareApply => "Schema compare is not available for SQLite yet.",
         Feature.DataCompare or Feature.DataCompareApply => "Data compare is not available for SQLite yet.",
-        Feature.References => "Find usages and rename are not available for SQLite yet.",
+        Feature.References => null,
         Feature.Monitor => "A SQLite database is a file on this computer: there is no server activity to monitor.",
         _ => "Not available for SQLite.",
     };

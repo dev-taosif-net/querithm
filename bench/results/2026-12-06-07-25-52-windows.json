@@ -1,0 +1,134 @@
+{
+  "date": "2026-12-06T07:25:52.844Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.sqlite": {
+      "metric": "SQLite: execute → first batch on a new tab's own connection (open + hardening + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 5.27,
+      "pass": true,
+      "samples": [
+        376.5,
+        4.9,
+        6.1,
+        5.1,
+        5,
+        4.9,
+        38.6,
+        4.3,
+        5.3,
+        6.2,
+        9,
+        5.5,
+        4.9,
+        16.7,
+        3.8
+      ]
+    },
+    "9.sqlite": {
+      "metric": "SQLite: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 46.71,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        192.97399999999834,
+        46.71340000000055,
+        50.52560000000085,
+        43.290899999999965,
+        45.48370000000068
+      ]
+    },
+    "10.sqlite": {
+      "metric": "SQLite: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 19.92,
+      "pass": true,
+      "samples": [
+        44.58599999999933,
+        24.95349999999962,
+        17.98830000000089,
+        19.918799999999464,
+        8.161499999998341
+      ]
+    },
+    "15.sqlite": {
+      "metric": "SQLite: cancel latency (sqlite3_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 1.08,
+      "pass": true,
+      "samples": [
+        4.957399999999325,
+        2.04320000000007,
+        1.0771000000022468,
+        0.8897999999971944,
+        1.0203999999976077
+      ]
+    },
+    "5.sqlite": {
+      "metric": "SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 15.01,
+      "pass": true,
+      "p95": 15.012000000002445,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.sqlite": {
+      "metric": "SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 13.51,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        21.8,
+        29.7,
+        12.4,
+        13.5,
+        27.1,
+        9.6,
+        12.3
+      ]
+    },
+    "20.sqlite": {
+      "metric": "SQLite: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 2.12,
+      "pass": true,
+      "samples": [
+        15.616699999998673,
+        2.5456000000012864,
+        19.154099999999744,
+        1.9451000000008207,
+        2.1244000000006054,
+        3.3796000000002095,
+        1.628499999998894
+      ]
+    },
+    "23.sqlite": {
+      "metric": "SQLite: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 653.73,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        654,
+        675,
+        410
+      ]
+    }
+  }
+}

@@ -85,6 +85,12 @@ public sealed class PgCompletionRules
     /// </summary>
     public bool TempTablesApart { get; init; } = true;
 
+    /// <summary>
+    /// A CTE's own name inside its body is the CTE without <c>WITH RECURSIVE</c> (Oracle's recursive subquery factoring;
+    /// SQLite, where RECURSIVE is optional). Elsewhere (PostgreSQL, MySQL / MariaDB, DuckDB) it names the table there.
+    /// </summary>
+    public bool CteSelfReference { get; init; }
+
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
 

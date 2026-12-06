@@ -381,6 +381,16 @@ public sealed class DuckDbLanguageService : IDialectService
     /// <summary>Tier-2 rules with <paramref name="schema"/> as the default (one instance per schema: each caches its snapshot index).</summary>
     internal static PgCompletionRules RulesFor(string schema) => RulesBySchema.Get(schema);
 
+    /// <summary>
+    /// Find usages and Rename (completion Phase 2 slice 1b). DuckDB stores views and macros as text and follows no rename
+    /// (measured on 1.5.6), so nothing is updated by the server. Built on first use: the rules read static catalogs
+    /// declared further down.
+    /// </summary>
+    public static Querithm.Contract.Providers.IReferenceFinder References => LazyReferences.Value;
+
+    static readonly Lazy<Querithm.Contract.Providers.IReferenceFinder> LazyReferences =
+        new(() => new Querithm.Intelligence.PgSql.Structure.FileEngineReferenceFinder(RulesFor("main"), static (_, _) => false));
+
     static readonly IReadOnlyList<SnapObject> CatalogRoutines = Querithm.Intelligence.Catalog.CatalogList.Routines("duckdb");
     static readonly IReadOnlyList<SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("duckdb");
     // DuckDB's search path always ends in pg_catalog (review 2026-12-03): pg_class, pg_namespace … resolve unqualified.

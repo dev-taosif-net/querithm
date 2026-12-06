@@ -203,8 +203,17 @@ public static class SqliteCompletion
         SystemRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("sqlite"), UnqualifiedSystemSchemas = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "main", "temp" },
         // INSERT OR REPLACE INTO t / UPDATE OR IGNORE t: the conflict clause stands before the target.
         OrConflictClause = true,
+        // WITH t(n) AS (… FROM t): recursive without the RECURSIVE keyword.
+        CteSelfReference = true,
         // FROM t INDEXED BY ix: INDEXED is no fallback name in SQLite's grammar, so never the alias (audit H10).
         EndsFromItem = static (word, _) => word.Equals("INDEXED", StringComparison.OrdinalIgnoreCase),
         BuiltinTypes = ["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "ANY"],
     };
+
+    /// <summary>
+    /// Find usages and Rename (completion Phase 2 slice 1b), after <see cref="Rules"/> (static fields start in text order). ALTER TABLE … RENAME rewrites views and triggers itself
+    /// (SQLite 3.26+, legacy_alter_table off: measured on the bundled 3.53), so those follow a rename.
+    /// </summary>
+    public static readonly Querithm.Contract.Providers.IReferenceFinder References =
+        new Querithm.Intelligence.PgSql.Structure.FileEngineReferenceFinder(Rules, static (_, kind) => kind is ObjectKind.View or ObjectKind.Trigger);
 }

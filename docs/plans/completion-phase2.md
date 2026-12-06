@@ -1,0 +1,141 @@
+# Completion Phase 2 — beyond parity
+
+Source: [completion audit, §3 Phase 2](../AuditReport/completion-audit-2026-11-25.md#phase-2--beyond-parity).
+Phase 0 and Phase 1 are done (commit `ddc5472`). The Phase 1 follow-ups still open are listed in
+[OPEN-ITEMS.md](../OPEN-ITEMS.md#completion-and-metadata).
+
+Every slice follows CLAUDE.md §5: contract → sidecar + xUnit → UI + Vitest, a case for each active engine, the gate
+before done, `/review-fix`, and open items written down.
+
+## Order
+
+| Slice | What | Status |
+|---|---|---|
+| 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench #24 / 24.mysql / 24.oracle not run: Docker down, [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)) |
+| 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
+| 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
+| 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
+| 0 | Completion benchmark (audit §4): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Planned, before item 2 |
+| 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Planned |
+| 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
+| 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
+| 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
+| 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
+| 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
+
+The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
+anything.
+
+## Slice 1a — shared scope, scoped references
+
+**Why first.** Find usages and Rename read every statement as one flat list of tables, so a name in a subquery resolves
+against the whole statement. A probe on 2026-12-06 showed, on PostgreSQL, MySQL and Oracle alike:
+
+| Text | Asked for | Was |
+|---|---|---|
+| `SELECT a.id FROM orders a WHERE EXISTS (SELECT 1 FROM customers a WHERE a.id = 1)` | `orders.id` | the inner `a.id` (customers') was an exact hit: Rename would change the wrong column |
+| same | `customers.id` | no hit at all |
+| `WITH orders AS (SELECT id FROM customers) SELECT id FROM orders` | table `orders` | the CTE reference was an exact hit: Rename would change the CTE |
+| `SELECT id FROM orders WHERE customer_id IN (SELECT id FROM customers)` | `orders.id` | the outer `id` only possible, the inner `id` (customers') possible too |
+
+**Design.**
+
+- `StatementScope.Read(tokens, rules, nameOf, …)` runs `PgScopeBuilder` (the completion engine's reader, already
+  dialect-aware through `PgCompletionRules`) on one statement and returns its FROM items as token positions: tables,
+  derived tables, functions and CTE references, with aliases and query levels. Names stay the finder's own (`nameOf`),
+  so each engine keeps its identity rules.
+- A CTE is visible after its definition, and inside its own body only under `WITH RECURSIVE` — or always where the
+  dialect needs no keyword for recursion (Oracle, SQLite: `PgCompletionRules.CteSelfReference`).
+- Qualifiers resolve innermost level first (an inner alias hides an outer one); an unqualified column belongs to the
+  innermost level that has a source which may hold it.
+- A derived table or CTE between the name and the table makes the hit possible, never exact ("through derived table d").
+- Statement-level targets the FROM reader does not cover stay in each finder (DDL `TABLE t`, `REFERENCES`, Oracle
+  `DELETE t`, `INSERT ALL … INTO`, `CREATE INDEX … ON`, MySQL `INSERT t`).
+
+**Tests.** The probe's cases per engine (fail before), and the existing reference-finder suites unchanged. Bench #24,
+24.mysql and 24.oracle (find usages).
+
+**Result (2026-12-06).** `ScopedReferenceTests` (31 cases over the three engines; 21 failed before the change) and the
+existing reference / refactor / completion suites pass. Cost, measured because the scope is built per statement that
+names the target: a harness that ran the old and the new finders interleaved in one process pinned to one core
+(i5-1335U, compiler server stopped, minimum of the rounds), on about 550 cached modules that all name the target (the
+#24 worst case): PostgreSQL at or below the old finder (7.2 → 6.2 ms, 13.4 → 12.3 ms in two shapes), MySQL +5–8 %,
+Oracle +4–9 %. What brought the first cut (PostgreSQL 34 → 66 ms) down, each step profiled with `dotnet-trace`: the scope
+is built only for statements that name the target, `PgScopeBuilder.Build` skips words that cannot be a clause keyword
+by length, positions are found by binary search, items by an array indexed by source id, names are cached per
+statement, and the finders no longer copy the whole document's tokens. Medians on this machine varied ±25 % between
+rounds, so the §14 bench on the fixture (#24, 24.mysql, 24.oracle) is the number to trust once Docker is up.
+
+**Review round 1 (2026-12-06)** found three regressions, fixed with a case each on every engine: `IF … THEN UPDATE t`
+was no target (the reader skipped every `THEN UPDATE`, meant for MERGE's `THEN UPDATE SET`); an inner level of only
+unknown items (a table the snapshot lacks) hid the outer target; a derived table, CTE or function at the same level
+turned an exact hit into a possible one (now read by its select list). Also fixed: an outer alias beat an inner
+unaliased table of the same name. The cost numbers above predate these fixes; the select-list read runs only for a
+derived table or CTE beside the target and is cached per statement. Findings left open: [OPEN-ITEMS.md](../OPEN-ITEMS.md).
+
+**Review round 2 (2026-12-06)** measured a quadratic cost on one statement of 4000 `UNION ALL` branches (each lookup
+scanned every source of the statement): Find 8× and the alias highlight 13× HEAD. `StatementScope` now walks a tree of
+query levels and reads only the levels around a name (falling back to the scan if two levels overlap without
+nesting); a test checks the tree against the scan on ten statement shapes. Same harness, Release, minimum of six runs,
+this laptop, noisy (the same case varied 2× between runs): HEAD Find 25–45 ms and highlight 20–30 ms; now Find 30–67 ms
+and highlight 24–51 ms at 4000 branches, about doubling from 2000 to 8000 (linear). Also fixed: a CTE whose first set
+operand is in parentheses was read by its second operand's select list (a wrong exact hit), a data-modifying CTE is
+read as unknown, and the lone-table fallback no longer takes a derived table.
+
+**Cost after the review fixes (2026-12-06).** Re-measured on the 550 views, the review fixes had brought MySQL and
+Oracle to about +30 % over HEAD. A `dotnet-trace` CPU profile of the MySQL case showed the scope build (38 % of
+Find, much of it GC from allocations), the level tree's LINQ sort (6 %) and a LINQ `PREPARE … FROM` check that
+predates the change (13 %). Fixes: that check is a loop, the tree is built only above 32 sources, dictionaries are
+pre-sized, `TablesThrough` is cached per item and `InsertColumnListAt` returns at once without an INSERT target
+(the last two from review round 3). Measured with HEAD's and the new finders loaded side by side in one process
+(two `AssemblyLoadContext`s, runs alternating, one core, Release). The laptop switched between a steady mode (about
+10 ms per pass) and a slow one (about 110 ms) where ratios swung ±20 %; the steady-mode results, 200–570 runs each:
+PostgreSQL 0.78–0.83 × HEAD, MySQL 0.85–0.90 ×, Oracle 1.04–1.08 × (minimum; 0.94 × by median). One statement of
+4000 `UNION ALL` branches: 0.02–0.05 × HEAD (HEAD 1.8–3.9 s, now 36–101 ms); 2000 branches over derived tables:
+0.13–0.20 × (minimum).
+
+## Slice 1b — Find usages and Rename on SQLite and DuckDB
+
+**Before.** Both engines refused Find usages and Rename ("not available for SQLite / DuckDB yet"): no reference
+finder, and no schema compare to build the rename script from.
+
+**Measured first** (bundled SQLite 3.53 and DuckDB 1.5.6, a scratch probe):
+
+| | SQLite | DuckDB |
+|---|---|---|
+| `ALTER TABLE t RENAME TO n` / `RENAME COLUMN` | rewrites views, triggers and foreign keys that name it | rewrites nothing: views and macros break ("Table with name t does not exist") |
+| Rename a view | refused ("view … may not be altered") | `ALTER VIEW v RENAME TO w` |
+| Refused when | another view would break (the whole schema is checked) | the table has an index, a foreign key references it, or the column is in a foreign key ("Dependency Error") |
+| A view's bare names | its own schema | its own schema first |
+| DDL in a transaction | yes | yes |
+| `ALTER TABLE <view> RENAME COLUMN` | refused ("cannot rename columns of view") | refused ("Can only modify view with ALTER VIEW"; no ALTER VIEW … RENAME COLUMN) |
+| A table rename that changes only case | refused ("already another table … with this name") | accepted |
+| A macro in `duckdb_functions()` | — | one row per overload; parameter types kept, defaults not (`m(a, b := 5)` reads as `m(a, b)`) |
+
+**Design.**
+
+- `FileEngineReferenceFinder` (`Querithm.Intelligence.PgSql/Structure`) serves both: the engine's own tokenizer and
+  rules, `StatementScope` for the query levels, every name compared case-insensitively, quoted or not. SQLite
+  triggers: the ON table, `UPDATE OF` columns, and `NEW.col` / `OLD.col` in WHEN and the body (whose statements end at
+  their own `;` until END). DuckDB: macros (header and calls), a column named like a macro parameter inside the macro
+  is possible, `nextval('seq')`, `ALTER / DROP VIEW v`.
+- `IRenameScripts` (contract): the eight members a rename script needs, extended by `ISchemaCompareDialect`;
+  `IDbProvider.RenameScripts` defaults to `SchemaCompare`. `SqliteRenameScripts` and `DuckDbRenameScripts` implement
+  it (§16).
+- `RefactorService` rules: SQLite views and triggers are server-updated (the script is the ALTER alone) and a view
+  rename is refused with the reason; DuckDB views are created again with `CREATE OR REPLACE` in the order their own
+  text gives (`CreateOrderFromText`); a macro that names the old name is left out of the script and the preview names
+  it, because the catalog gives no parameter defaults back (review round 1), and when a recreated view calls such a
+  macro (DuckDB checks it as the view is created again) the rename is refused with the reason, since rebuilding the
+  macro could drop defaults or overloads (review rounds 2–3); the preview lists the foreign keys and
+  the indexes that block the rename, and a macro rename is refused. Both engines refuse a rename of a view's column,
+  and SQLite a table rename that changes only case, before any script. A kind an engine cannot rename (also MySQL routines, before a
+  generic error) is `refactorUnsupported` with the engine's reason, and the Explorer shows that reason on Rename….
+- A view created again from its rewritten text (MySQL, Oracle, DuckDB) names an unaliased column by its new name: the
+  preview now says so for a column rename (SQLite: the same for the views it rewrites itself).
+
+**Tests.** `ScopedReferenceTests` runs every query-level case on SQLite and DuckDB too (98 cases, all passed on the
+first run); `FileEngineReferenceTests` (22 cases after review round 4: triggers, a trigger's BEGIN / END under the cursor, quoting and case, macros, sequences, server tracking);
+`FileEngines/FileEngineRefactorTests` (15 cases after review round 4, real files over RPC: find usages in views / triggers / macros / tabs, each
+rename script runs and what read the old name works after it, the refusals, a failed DuckDB script changes nothing);
+`menus.test.ts` (Rename… availability per engine and kind). Bench: #24.sqlite and #24.duckdb (new).

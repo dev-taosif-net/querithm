@@ -177,17 +177,41 @@ public enum MigrationPhase
 
 public sealed record MigrationStep(MigrationPhase Phase, string Sql, string Comment);
 
+/// <summary>
+/// The statements a rename script is made of (refactor.previewRename): the rename itself, the modules that are rewritten,
+/// and the wrapper. Part of every <see cref="ISchemaCompareDialect"/>; on its own where an engine has no schema compare.
+/// </summary>
+public interface IRenameScripts
+{
+    /// <summary>DDL is transactional (both engines today; MySQL commits implicitly).</summary>
+    bool TransactionalDdl { get; }
+
+    /// <summary>Module text without whitespace, comments and the CREATE / CREATE OR ALTER / OR REPLACE / ALTER header.</summary>
+    string NormalizeBody(string definition);
+
+    string RenameColumn(ModelTable t, string from, string to);
+
+    /// <summary>CREATE OR ALTER / CREATE OR REPLACE where the target version supports it, else CREATE (after a drop).</summary>
+    string CreateModule(ModelModule m, int targetMajor);
+    /// <summary>The module must be dropped before <see cref="CreateModule"/> (no OR REPLACE for it, or the change needs it).</summary>
+    bool NeedsDropBeforeCreate(ModelModule? existing, ModelModule wanted, int targetMajor);
+    string DropModule(ModelModule m);
+
+    /// <summary>Renames a table, view, routine, type or sequence; <see cref="NotSupportedException"/> with the reason where the engine cannot.</summary>
+    string RenameObject(RefKind kind, string schema, string name, string newName);
+
+    /// <summary>The finished script: one transaction with the engine's guards; BeforeTransaction steps ahead of it.</summary>
+    string Wrap(IReadOnlyList<MigrationStep> steps, string header);
+}
+
 /// <summary>A provider's schema-compare support. Null on <see cref="IDbProvider.SchemaCompare"/> degrades with a reason.</summary>
-public interface ISchemaCompareDialect
+public interface ISchemaCompareDialect : IRenameScripts
 {
     /// <summary>Whole-database model (all user schemas); Core filters to one schema when asked.</summary>
     Task<SchemaModel> ReadModelAsync(DbConnection connection, CancellationToken ct);
 
     /// <summary>How the engine compares unquoted names (SQL Server: case-insensitive; PostgreSQL: exact).</summary>
     StringComparer Names { get; }
-
-    /// <summary>DDL is transactional (both engines today; MySQL commits implicitly).</summary>
-    bool TransactionalDdl { get; }
 
     /// <summary>
     /// Phase D2: a database is one schema (MySQL / MariaDB), so two models of different databases compare object by object
@@ -197,9 +221,6 @@ public interface ISchemaCompareDialect
 
     /// <summary>Token text without whitespace or comments, keywords and plain names case-folded, redundant outer parentheses removed: ((0)) = (0).</summary>
     string NormalizeExpression(string expression);
-
-    /// <summary>Module text without whitespace, comments and the CREATE / CREATE OR ALTER / OR REPLACE / ALTER header.</summary>
-    string NormalizeBody(string definition);
 
     /// <summary>
     /// The exact text after the CREATE / CREATE OR ALTER / OR REPLACE / ALTER header: SQL Server stores the header as it
@@ -229,7 +250,6 @@ public interface ISchemaCompareDialect
     string DropTable(ModelTable t);
     string AddColumn(ModelTable t, ModelColumn c);
     string DropColumn(ModelTable t, ModelColumn c);
-    string RenameColumn(ModelTable t, string from, string to);
     /// <summary>Type, NULL-ability and collation; defaults are handled separately. Empty when nothing of that changed.</summary>
     string[] AlterColumn(ModelTable t, ModelColumn from, ModelColumn to);
     /// <summary>Why the change from → to cannot be scripted as ALTER COLUMN (identity on SQL Server), or null.</summary>
@@ -251,11 +271,6 @@ public interface ISchemaCompareDialect
     string DropIndex(ModelTable t, ModelIndex i);
     string AddFk(ModelTable t, ModelFk f);
 
-    /// <summary>CREATE OR ALTER / CREATE OR REPLACE where the target version supports it, else CREATE (after a drop).</summary>
-    string CreateModule(ModelModule m, int targetMajor);
-    /// <summary>The module must be dropped before <see cref="CreateModule"/> (no OR REPLACE for it, or the change needs it).</summary>
-    bool NeedsDropBeforeCreate(ModelModule? existing, ModelModule wanted, int targetMajor);
-    string DropModule(ModelModule m);
     /// <summary>
     /// The dependent stops its dependencies from being dropped or their columns from being altered (SQL Server:
     /// schema-bound modules; PostgreSQL: anything the server records a dependency for).
@@ -264,12 +279,6 @@ public interface ISchemaCompareDialect
     /// <summary>Re-binds a non-schema-bound module after the tables it reads changed (SQL Server sp_refreshsqlmodule), or null.</summary>
     string? RefreshModule(ModelModule m);
 
-    /// <summary>Renames a table, view, routine, type or sequence.</summary>
-    string RenameObject(RefKind kind, string schema, string name, string newName);
-
     /// <summary>Renames identifier <paramref name="from"/> wherever it appears in an expression (a computed column, check or filter of one table), on tokens.</summary>
     string RenameIdentifier(string expression, string from, string to);
-
-    /// <summary>The finished script: one transaction with the engine's guards; BeforeTransaction steps ahead of it.</summary>
-    string Wrap(IReadOnlyList<MigrationStep> steps, string header);
 }

@@ -1,0 +1,221 @@
+{
+  "date": "2026-12-06T06:48:15.186Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11b.oracle": {
+      "metric": "Oracle: execute → first batch on a cold pool connection (TCP, login, product + identity read, SELECT 1 FROM dual, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 64.24,
+      "pass": true,
+      "samples": [
+        931.6,
+        90.8,
+        78.4,
+        56.8,
+        70,
+        66.6,
+        56.5,
+        61.1,
+        56.4,
+        66.1,
+        64.2,
+        55,
+        56.3,
+        56.2,
+        91.6
+      ]
+    },
+    "15.oracle": {
+      "metric": "Oracle: cancel latency (OracleCommand.Cancel of a running SELECT)",
+      "unit": "ms",
+      "target": 500,
+      "value": 9.7,
+      "pass": true,
+      "samples": [
+        12.2,
+        11.6,
+        8.5,
+        9.7,
+        9.3
+      ],
+      "plsqlLoopMedianMs": 9.1,
+      "plsqlLoopSamples": [
+        19,
+        8.4,
+        17.9,
+        9.1,
+        7.6
+      ],
+      "dbmsSessionSleepMedianMs": 2806.5,
+      "dbmsSessionSleepSamples": [
+        5803.4,
+        2796,
+        2806.5,
+        2799.8,
+        2808.6
+      ]
+    },
+    "8.oracle": {
+      "metric": "Oracle: database switch on an existing connection",
+      "unit": "ms",
+      "target": 20,
+      "value": null,
+      "pass": true,
+      "notApplicable": "one service per connection; no database switching (§6)"
+    },
+    "9.oracle": {
+      "metric": "Oracle: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 11.22,
+      "pass": true,
+      "objects": 1042,
+      "samples": [
+        82.2896000000037,
+        11.223300000012387,
+        10.898199999995995,
+        10.243600000001607,
+        11.217099999994389
+      ],
+      "statuses": [
+        "fresh",
+        "fresh",
+        "fresh",
+        "fresh",
+        "fresh"
+      ]
+    },
+    "10.oracle": {
+      "metric": "Oracle: incremental refresh with 10 changed objects (least-privileged user, ALL_* views)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 2968.25,
+      "pass": false,
+      "samples": [
+        4214,
+        2584,
+        2968,
+        2474,
+        5429
+      ]
+    },
+    "5.oracle": {
+      "metric": "Oracle: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 51,
+      "pass": true,
+      "p95": 51.000800000008894,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "27.oracle": {
+      "metric": "Oracle: tier-2 completion latency in a 10k-line PL/SQL package body (cursor queries, SELECT INTO, UPDATE; p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 69.67,
+      "pass": true,
+      "lines": 10003,
+      "samples": 60,
+      "itemsPerCall": 15
+    },
+    "20.oracle": {
+      "metric": "Oracle: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 6.43,
+      "pass": true,
+      "samples": [
+        74.78289999999106,
+        7.846500000014203,
+        6.433299999975134,
+        6.344899999996414,
+        6.846699999994598,
+        5.925900000002002,
+        16.546699999977136
+      ]
+    },
+    "23.oracle": {
+      "metric": "Oracle: import 100k × 10 CSV into a new table (array binding, median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 3255.6,
+      "pass": false,
+      "rows": 100000,
+      "samples": [
+        3637,
+        3256,
+        3050
+      ]
+    },
+    "21.oracle": {
+      "metric": "Oracle: schema compare of the app user's schema with itself (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 2261.33,
+      "pass": false,
+      "objects": 1019,
+      "samples": [
+        4795,
+        1754,
+        2261
+      ]
+    },
+    "22.oracle": {
+      "metric": "Oracle: data compare 100k × 10 against a copy with 1,000 changed rows",
+      "unit": "ms",
+      "target": 1500,
+      "value": 2144.06,
+      "pass": false,
+      "differences": 1000,
+      "memoryDeltaMb": 8,
+      "memoryGatePass": true,
+      "samples": [
+        3054,
+        2144,
+        2064
+      ]
+    },
+    "24.oracle": {
+      "metric": "Oracle: find usages of a column a view reads + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 47.55,
+      "pass": true,
+      "objectsScanned": 1,
+      "hits": 127,
+      "samples": [
+        35.1,
+        81,
+        44.6,
+        36.2,
+        47.6,
+        51.1,
+        77.6
+      ]
+    },
+    "4.oracle": {
+      "metric": "Oracle: tier-1 completion latency in a 12k-line PL/SQL package body (p95)",
+      "unit": "ms",
+      "target": 5,
+      "value": 0.3,
+      "pass": true,
+      "samples": 300,
+      "schemaObjects": 86
+    },
+    "3.oracle": {
+      "metric": "Oracle: typing latency in a 12k-line PL/SQL package body (p95)",
+      "unit": "ms",
+      "target": 16,
+      "value": 4.1,
+      "pass": true,
+      "samples": 200,
+      "toPaintP95IncludingVsync": 17.5
+    }
+  }
+}

@@ -1,5 +1,8 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql;
+using Querithm.Intelligence.PgSql.Completion;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Intelligence.Oracle;
 
@@ -89,11 +92,6 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         "EXCLUSIVE", "MODE", "ROW", "COLUMN", "ENABLE", "DISABLE", "COMPILE",
     ], StringComparer.Ordinal);
 
-    static readonly HashSet<string> EndsFrom = new(["WHERE", "GROUP", "ORDER", "HAVING", "UNION", "MINUS", "EXCEPT", "INTERSECT", "FOR", "INTO", "SET",
-        "VALUES", "ON", "USING", "RETURNING", "RETURN", "CONNECT", "START", "MODEL", "FETCH", "OFFSET", "LOG", "WINDOW", "LOOP", "THEN"], StringComparer.Ordinal);
-
-    sealed record TableRef(string? Schema, string Name, int NameIndex, string? Alias, int AliasIndex, bool InsertTarget = false);
-
     static List<int> Chain(List<Tok> toks, int i, int end)
     {
         var parts = new List<int> { i };
@@ -103,50 +101,54 @@ public sealed class OracleReferenceFinder : IReferenceFinder
 
     static bool Remote(List<Tok> toks, int last, int end) => last + 1 < end && toks[last + 1].Kind == OracleTokenKind.DbLink;
 
-    /// <summary>The table references of one statement (with aliases); every name token that is one goes into <paramref name="tablePositions"/>.</summary>
-    static List<TableRef> Tables(List<Tok> toks, int start, int end, HashSet<int> tablePositions)
+    static readonly Func<Tok, PgToken> ToPg = static t => OracleCompletion.ToPg(new OracleToken(t.Kind, t.Offset, t.Length, 0, t.Text));
+
+    /// <summary>The completion engine's Oracle facts (MINUS, clause words that end a FROM item); its schema is not read here.</summary>
+    static readonly PgCompletionRules Rules = OracleCompletion.RulesFor("");
+
+    /// <summary>
+    /// The statement's FROM items, targets and CTEs by query level (completion audit Phase 2, slice 1a), plus the targets
+    /// that are no FROM items: <c>INSERT ALL / FIRST … INTO t</c>, <c>DELETE t</c> without FROM, the table of ALTER / DROP
+    /// / TRUNCATE / LOCK / ANALYZE / FLASHBACK TABLE and COMMENT ON TABLE, <c>REFERENCES t</c> and <c>CREATE INDEX … ON t</c>.
+    /// </summary>
+    static StatementScope ScopeOf(List<Tok> toks, int start, int end)
     {
-        var list = new List<TableRef>();
-        var inFrom = false;
-        var depthAtFrom = 0;
-        var depth = 0;
+        var scope = StatementScope.Read(toks, ToPg, start, end, Rules, i => toks[i].Name, StringComparer.Ordinal, StringComparer.Ordinal);
         var createIndex = toks[start].Is("CREATE") && Enumerable.Range(start, Math.Min(4, end - start)).Any(k => toks[k].Is("INDEX"));
+        var depth = 0;
         for (var i = start; i < end; i++)
         {
             var t = toks[i];
             if (t.IsP("(")) { depth++; continue; }
-            if (t.IsP(")")) { depth--; if (inFrom && depth < depthAtFrom) inFrom = false; continue; }
-            if (t.Kind == OracleTokenKind.Word && EndsFrom.Contains(t.Name) && depth <= depthAtFrom) inFrom = false;
+            if (t.IsP(")")) { depth--; continue; }
             var prev = i > start ? toks[i - 1] : default;
-            var introduces =
-                t.Is("FROM") || t.Is("JOIN") || t.Is("UPDATE") && !(prev.Is("FOR") || prev.Is("OF") || prev.Is("BEFORE") || prev.Is("AFTER") || prev.Is("OR") || prev.Is("INSTEAD"))
-                || t.Is("INTO") && (prev.Is("INSERT") || prev.Is("MERGE") || prev.Is("ALL") || prev.Is("FIRST") || prev.Kind == OracleTokenKind.Punct && prev.Text == ")" && InsertAll(toks, start, i))
-                || t.Is("USING") && Enumerable.Range(start, i - start).Any(k => toks[k].Is("MERGE"))
+            var insert = t.Is("INTO") && (prev.Is("ALL") || prev.Is("FIRST") || prev.Kind == OracleTokenKind.Punct && prev.Text == ")" && InsertAll(toks, start, i));
+            var introduces = insert
                 || t.Is("DELETE") && !(prev.Is("ON") || prev.Is("OR") || prev.Is("BEFORE") || prev.Is("AFTER")) && i + 1 < end && !toks[i + 1].Is("FROM") && toks[i + 1].IsIdent && !toks[i + 1].Is("WHERE")
                 || t.Is("TABLE") && i + 1 < end && toks[i + 1].IsIdent && (prev.Is("ALTER") || prev.Is("DROP") || prev.Is("TRUNCATE") || prev.Is("LOCK") || prev.Is("ANALYZE") || prev.Is("FLASHBACK") || prev.Is("ON") && toks[start].Is("COMMENT"))
                 || t.Is("REFERENCES")
-                || t.Is("ON") && createIndex && depth == 0
-                || t.IsP(",") && inFrom && depth == depthAtFrom;
+                || t.Is("ON") && createIndex && depth == 0;
             if (!introduces) continue;
-            if (t.Is("FROM") || t.Is("JOIN") || t.Is("UPDATE") || t.Is("USING")) { inFrom = true; depthAtFrom = depth; }
             var j = i + 1;
-            while (j < end && (toks[j].Is("ONLY") || toks[j].Is("LATERAL"))) j++;
-            if (j < end && toks[j].IsP("(")) continue; // a subquery or a table collection expression
             if (j >= end || !toks[j].IsIdent || (toks[j].Kind == OracleTokenKind.Word && NotAlias.Contains(toks[j].Name))) continue;
             var chain = Chain(toks, j, end);
             if (Remote(toks, chain[^1], end)) continue;
             var after = chain[^1] + 1;
-            if (after < end && toks[after].IsP("(") && !t.Is("REFERENCES") && !t.Is("INTO") && !t.Is("ON")) continue; // a table function call
-            string? alias = null;
             var aliasAt = -1;
-            if (after < end && toks[after].Is("AS") && after + 1 < end && toks[after + 1].IsIdent) { alias = toks[after + 1].Name; aliasAt = after + 1; }
-            else if (after < end && toks[after].IsIdent && !(toks[after].Kind == OracleTokenKind.Word && NotAlias.Contains(toks[after].Name))) { alias = toks[after].Name; aliasAt = after; }
-            var insert = t.Is("INTO") && !toks[start].Is("MERGE") && !Enumerable.Range(start, i - start).Any(k => toks[k].Is("SELECT") || toks[k].Is("RETURNING") || toks[k].Is("FETCH"));
-            list.Add(new TableRef(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[chain[^1]].Name, chain[^1], alias, aliasAt, insert));
-            foreach (var c in chain) tablePositions.Add(c);
+            if (after < end && toks[after].Is("AS") && after + 1 < end && toks[after + 1].IsIdent) aliasAt = after + 1;
+            else if (after < end && toks[after].IsIdent && !(toks[after].Kind == OracleTokenKind.Word && NotAlias.Contains(toks[after].Name))) aliasAt = after;
+            scope.AddTarget(chain[^1], insert, aliasAt);
         }
-        return list;
+        return scope;
     }
+
+    /// <summary>Whether an item may have <paramref name="column"/>: a table by the snapshot (null when it is not there; never a remote table), a derived table, CTE or function by the column names it declares or selects.</summary>
+    static Func<ScopeItem, bool?> Has(List<Tok> toks, string column, RefContext ctx, StatementScope scope, bool unknownIs = true) => item => item.Kind switch
+    {
+        ScopeItemKind.Table when Remote(toks, item.NameIndex, toks.Count) => false,
+        ScopeItemKind.Table => ctx.Columns(Resolve(item.Schema, ctx), item.Name!)?.Contains(column, StringComparer.Ordinal) ?? (unknownIs ? null : false),
+        _ => scope.Projects(item, column, StringComparer.Ordinal) ?? (unknownIs ? null : false),
+    };
 
     static bool InsertAll(List<Tok> toks, int start, int i) => Enumerable.Range(start, i - start).Any(k => toks[k].Is("INSERT"));
 
@@ -175,7 +177,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         var hits = new Dictionary<int, RefHit>();
         void Hit(Tok t, RefConfidence c, string? reason = null, bool definition = false) => hits.TryAdd(t.Offset, new RefHit(t.Offset, t.Length, c, reason, definition));
         bool IsTarget(string? schema, string name) => name == target.Name && Resolve(schema, ctx) == target.Schema;
-        bool IsTable(TableRef r) => IsTarget(r.Schema, r.Name);
+        bool IsTable(ScopeItem r) => r.Kind == ScopeItemKind.Table && !Remote(toks, r.NameIndex, toks.Count) && IsTarget(r.Schema, r.Name!);
         var dynamic = Dynamic(toks);
 
         if (Trigger(toks) is { } trig) FindInTrigger(toks, trig, target, ctx, Hit);
@@ -183,8 +185,9 @@ public sealed class OracleReferenceFinder : IReferenceFinder
 
         foreach (var (start, end) in Statements(toks))
         {
-            var tablePos = new HashSet<int>();
-            var tables = Tables(toks, start, end, tablePos);
+            // Read only for a statement that names the target (most do not: a search reads every cached module).
+            StatementScope? scope = null;
+            StatementScope Scope() => scope ??= ScopeOf(toks, start, end);
             var into = IntoTargets(toks, start, end);
             var skipFrom = -1;
             var skipTo = -1;
@@ -225,8 +228,10 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                 {
                     case RefKind.Table or RefKind.View:
                         if (remote) break;
-                        if (tablePos.Contains(chain[^1]))
+                        if (last.Name != target.Name && !(chain.Count >= 2 && toks[chain[^2]].Name == target.Name)) break;
+                        if (Scope().IsSourceName(chain[^1]))
                         {
+                            if (Scope().ItemAt(chain[^1]) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
                             if (IsTarget(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name)) Hit(last, RefConfidence.Exact);
                         }
                         else if (pct.Is("ROWTYPE") && IsTarget(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name)) Hit(last, RefConfidence.Exact);
@@ -235,7 +240,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                             // A table name used as a column qualifier (t.col, s.t.col) or in t.col%TYPE.
                             var tq = toks[chain[^2]];
                             if (tq.Name != target.Name) break;
-                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : pct.Is("TYPE") ? target.Schema == ctx.DefaultSchema : tables.Any(r => r.Alias == null && IsTable(r)))
+                            if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : pct.Is("TYPE") ? target.Schema == ctx.DefaultSchema : Scope().Qualifier(chain[^2]) is { AliasIndex: < 0 } q && IsTable(q))
                                 Hit(tq, RefConfidence.Exact);
                         }
                         break;
@@ -248,7 +253,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                         break;
                     case RefKind.Function or RefKind.Procedure:
                     {
-                        if (remote || tablePos.Contains(chain[^1]) || last.Name != target.Name || chain.Count > 2) break;
+                        if (remote || last.Name != target.Name || chain.Count > 2 || Scope().IsSourceName(chain[^1])) break;
                         var statementCall = StatementStart(toks, chain[0], start) && !(nextAt < end && toks[nextAt].IsP(":="));
                         var bare = target.Kind == RefKind.Function && IsExpression(toks, chain[0], start);
                         if (!call && !statementCall && !bare) break;
@@ -259,7 +264,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                     }
                     case RefKind.Type:
                     {
-                        if (tablePos.Contains(chain[^1]) || last.Name != target.Name || chain.Count > 2) break;
+                        if (last.Name != target.Name || chain.Count > 2 || Scope().IsSourceName(chain[^1])) break;
                         if (chain.Count == 2 && toks[chain[0]].Name != target.Schema) break;
                         if (chain.Count == 2) Hit(last, RefConfidence.Exact);
                         else if (target.Schema == ctx.DefaultSchema) Hit(last, RefConfidence.Possible, "a bare name: the type, or a variable or column with the same name");
@@ -267,27 +272,25 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                     }
                     case RefKind.Column:
                     {
-                        if (last.Name != target.Column || call || tablePos.Contains(chain[^1]) || remote) break;
+                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || remote) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && toks[i - 1].Is("AS")) break; // an output alias
                             if (into.Contains(i)) break; // SELECT … INTO variable
-                            if (InsertColumns(toks, start, i, tables) is { } insertTable)
+                            if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
                                 if (IsTable(insertTable)) Hit(last, RefConfidence.Exact);
                                 break;
                             }
-                            var owners = tables.Where(r => !r.InsertTarget && (ctx.Columns(Resolve(r.Schema, ctx), r.Name)?.Contains(target.Column!, StringComparer.Ordinal) ?? true)).ToList();
-                            if (owners.Count == 0 && tables.Count == 1) owners = tables; // UPDATE t SET col = …
-                            if (!owners.Any(IsTable)) break;
-                            if (owners.Count == 1) Hit(last, RefConfidence.Exact);
-                            else Hit(last, RefConfidence.Possible, $"{owners.Count} tables in scope may have a column {target.Column}");
+                            // lonelyTarget: UPDATE t SET col = … belongs to the updated table even when the snapshot lacks the column.
+                            if (Scope().Unqualified(i, target.Column!, IsTable, Has(toks, target.Column!, ctx, Scope()), lonelyTarget: true) is var (confidence, reason))
+                                Hit(last, confidence, reason);
                         }
                         else if (chain.Count == 2)
                         {
                             var q = toks[chain[0]].Name;
-                            var owner = tables.FirstOrDefault(r => r.Alias == q) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-                            if (owner != null) { if (IsTable(owner)) Hit(last, RefConfidence.Exact); }
+                            var (found, hit) = Scope().Qualified(chain[0], IsTable);
+                            if (found) { if (hit is var (confidence, reason)) Hit(last, confidence, reason); }
                             else if (pct.Is("TYPE") && IsTarget(null, q)) Hit(last, RefConfidence.Exact);
                             else if (cursorRecords.Contains(q)) Hit(last, RefConfidence.Possible, $"a field of the cursor record {q}: its query reads {target.Schema}.{target.Name} (an alias in the query would rename the field)");
                         }
@@ -349,9 +352,8 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                 if (toks[end].IsP("(")) depth++;
                 else if (toks[end].IsP(")") && --depth == 0) break;
             }
-            var pos = new HashSet<int>();
-            var tables = Tables(toks, i + 4, Math.Min(end, toks.Count), pos);
-            if (tables.Any(r => r.Name == target.Name && Resolve(r.Schema, ctx) == target.Schema)) set.Add(toks[i + 1].Name);
+            var query = StatementScope.Read(toks, ToPg, i + 4, Math.Min(end, toks.Count), Rules, k => toks[k].Name, StringComparer.Ordinal, StringComparer.Ordinal);
+            if (query.Items.Any(r => r.Kind == ScopeItemKind.Table && r.Name == target.Name && Resolve(r.Schema, ctx) == target.Schema)) set.Add(toks[i + 1].Name);
         }
         return set;
     }
@@ -418,23 +420,6 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         }
     }
 
-    static TableRef? InsertColumns(List<Tok> toks, int start, int i, List<TableRef> tables)
-    {
-        var depth = 0;
-        for (var j = i - 1; j >= start; j--)
-        {
-            if (toks[j].IsP(")")) depth++;
-            else if (toks[j].IsP("("))
-            {
-                if (depth > 0) { depth--; continue; }
-                var name = j - 1;
-                if (name >= start && toks[name].IsIdent) return tables.FirstOrDefault(r => r.NameIndex == name && r.InsertTarget) ?? tables.FirstOrDefault(r => r.AliasIndex == name && r.InsertTarget);
-                return null;
-            }
-        }
-        return null;
-    }
-
     // ---------------------------------------------------------------------------------------------- target at cursor
 
     public RefTarget? TargetAt(string text, int offset, RefContext ctx)
@@ -443,8 +428,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         var at = toks.FindIndex(t => t.IsIdent && t.Offset <= offset && offset <= t.Offset + t.Length);
         if (at < 0) return null;
         var (start, end) = Statements(toks).First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
+        var scope = ScopeOf(toks, start, end);
         var first = at;
         while (first - 2 >= start && toks[first - 1].IsP(".") && toks[first - 2].IsIdent) first -= 2;
         var chain = Chain(toks, first, end);
@@ -462,7 +446,8 @@ public sealed class OracleReferenceFinder : IReferenceFinder
             };
             return k is { } rk ? new RefTarget(rk, Schema(), toks[at].Name) : null;
         }
-        if (tablePos.Contains(chain[^1])) return pos == chain.Count - 1 ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
+        if (scope.IsSourceName(chain[^1]))
+            return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
         if (chain.Count >= 2 && (toks[chain[^1]].Is("NEXTVAL") || toks[chain[^1]].Is("CURRVAL")) && pos == chain.Count - 2)
             return new RefTarget(RefKind.Sequence, Resolve(chain.Count >= 3 ? toks[chain[^3]].Name : null, ctx), toks[at].Name);
         if (call && pos == chain.Count - 1 && chain.Count <= 2 && (chain.Count == 1 || ctx.SchemasOf(toks[at].Name).Contains(toks[chain[0]].Name, StringComparer.Ordinal)))
@@ -473,27 +458,22 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         }
         if (pos == chain.Count - 1)
         {
-            TableRef? owner = null;
+            if (chain.Count >= 3) return new RefTarget(RefKind.Column, Resolve(toks[chain[^3]].Name, ctx), toks[chain[^2]].Name, toks[at].Name);
+            ScopeItem? owner;
             if (chain.Count == 1)
             {
-                var owners = tables.Where(r => ctx.Columns(Resolve(r.Schema, ctx), r.Name)?.Contains(toks[at].Name, StringComparer.Ordinal) ?? false).ToList();
-                owner = owners.Count == 1 ? owners[0] : null;
+                var owners = scope.Owners(at, Has(toks, toks[at].Name, ctx, scope, unknownIs: false));
+                owner = scope.InsertColumnListAt(at) ?? (owners.Count == 1 ? owners[0] : null); // INSERT INTO t (|col): the target's
             }
-            else if (chain.Count == 2)
-            {
-                var q = toks[chain[0]].Name;
-                owner = tables.FirstOrDefault(r => r.Alias == q) ?? tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            }
-            else owner = new TableRef(toks[chain[^3]].Name, toks[chain[^2]].Name, -1, null, -1);
-            if (owner == null) return null;
-            return new RefTarget(RefKind.Column, Resolve(owner.Schema, ctx), owner.Name, toks[at].Name);
+            else owner = scope.Qualifier(chain[0]);
+            return owner is { Kind: ScopeItemKind.Table, Name: { } name } && !Remote(toks, owner.NameIndex, toks.Count)
+                ? new RefTarget(RefKind.Column, Resolve(owner.Schema, ctx), name, toks[at].Name) : null;
         }
         if (pos == chain.Count - 2 && chain.Count >= 2)
         {
             var q = toks[at].Name;
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, toks[chain[^3]].Name, q);
-            var owner = tables.FirstOrDefault(r => r.Alias == null && r.Name == q);
-            return owner == null ? null : new RefTarget(RefKind.Table, Resolve(owner.Schema, ctx), owner.Name);
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner ? new RefTarget(RefKind.Table, Resolve(owner.Schema, ctx), name) : null;
         }
         return null;
     }
@@ -507,19 +487,10 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         if (at < 0) return null;
         var name = toks[at].Name;
         var (start, end) = Statements(toks).First(s => s.Start <= at && at < s.End);
-        var tablePos = new HashSet<int>();
-        var tables = Tables(toks, start, end, tablePos);
         List<(int, int)> Spans(IEnumerable<int> idx) => idx.Distinct().OrderBy(i => i).Select(i => (toks[i].Offset, toks[i].Length)).ToList();
 
-        var alias = tables.FirstOrDefault(r => r.Alias == name);
-        if (alias != null && (alias.AliasIndex == at || (at + 1 < end && toks[at + 1].IsP("."))))
-            return Spans(new[] { alias.AliasIndex }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && toks[i].Name == name && i + 1 < end && toks[i + 1].IsP(".") && (i == start || !toks[i - 1].IsP(".")))));
-
-        var ctes = Enumerable.Range(start, end - start)
-            .Where(i => toks[i].IsIdent && i + 2 < end && toks[i + 1].Is("AS") && toks[i + 2].IsP("(") && i > start && (toks[i - 1].Is("WITH") || toks[i - 1].IsP(",")))
-            .ToList();
-        if (ctes.FirstOrDefault(i => toks[i].Name == name) is var def and > 0 && toks[def].Name == name && (def == at || tablePos.Contains(at) || (at + 1 < end && toks[at + 1].IsP("."))))
-            return Spans(new[] { def }.Concat(Enumerable.Range(start, end - start).Where(i => toks[i].IsIdent && toks[i].Name == name && (tablePos.Contains(i) || (i + 1 < end && toks[i + 1].IsP(".") && (i == start || !toks[i - 1].IsP(".")))))));
+        // An alias or a CTE: its definition and the uses that resolve to it, by query level.
+        if (ScopeOf(toks, start, end).LocalOccurrences(at) is { } local) return Spans(local);
 
         // A PL/SQL unit's parameter or declared variable: every bare use in its unit.
         var unit = toks[at].Unit;

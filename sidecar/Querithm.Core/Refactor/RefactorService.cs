@@ -39,9 +39,33 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// its rewritten definition and the old one dropped after it (the dialect refuses <c>RenameObject</c> for them).
     /// </param>
     /// <param name="OneNamespace">Phase D4 S11 (Oracle): tables, views, sequences, synonyms, routines, packages and types of a schema share one name space.</param>
+    /// <param name="CreateOrderFromText">
+    /// Phase 2 slice 1b (DuckDB): a view is bound when it is created, so rewritten modules are created in the order their
+    /// own text gives (what one reads goes first), as for <paramref name="RenameRecreates"/>.
+    /// </param>
+    /// <param name="ForeignKeysBlockRename">
+    /// Phase 2 slice 1b (DuckDB 1.5.6, measured): a table a foreign key references cannot be renamed, nor a column in a
+    /// foreign key ("Dependency Error" / "involved in the foreign key constraint"); an index blocks both too.
+    /// </param>
+    /// <param name="ViewsRenameOutputColumn">
+    /// Phase 2 slice 1b (SQLite 3.53, measured): RENAME COLUMN rewrites a view's select list, so the view's output column
+    /// takes the new name as well.
+    /// </param>
+    /// <param name="TableColumnsOnly">
+    /// Review of slice 1b (SQLite, DuckDB): RENAME COLUMN takes a table only; a view's columns come from its definition, so
+    /// a rename of one is refused up front instead of a script that always fails.
+    /// </param>
+    /// <param name="RoutinesLeftAsTheyAre">
+    /// Review of slice 1b (DuckDB 1.5.6, measured): duckdb_functions() gives a macro's parameters without their defaults
+    /// (<c>m(a, b := 5)</c> reads as <c>m(a, b)</c>), so a macro rebuilt from the catalog loses them; the script leaves
+    /// macros out and the preview names them, with their rewritten text, for the user to create again.
+    /// </param>
+    /// <param name="CaseOnlyRename">False where the engine refuses a new name that differs from the old one in case only (SQLite 3.53, measured).</param>
     sealed record RenameRules(
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
-        bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false);
+        bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
+        bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
+        bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true);
 
     static RenameRules RulesFor(Engine e) => e switch
     {
@@ -59,6 +83,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // only becomes invalid on a rename; ALTER TABLE … RENAME [COLUMN] exists, views and routines are recreated.
         Engine.Oracle => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: false, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: false, RelationsShareNamespace: true, RenameRecreates: true, OneNamespace: true),
+        // SQLite (slice 1b): a view or trigger reads its own schema's objects; ALTER TABLE … RENAME [COLUMN] rewrites every
+        // view, trigger and foreign key that names the table or column (the finder reports them as server-updated).
+        Engine.Sqlite => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
+            RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true, ViewsRenameOutputColumn: true, TableColumnsOnly: true, CaseOnlyRename: false),
+        // DuckDB (slice 1b): a view's bare names resolve in its own schema first; views and macros are stored as text and
+        // break on a rename, so they are created again (CREATE OR REPLACE) in dependency order; macros overload.
+        Engine.DuckDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
+            RoutineOverloads: true, RelationsShareNamespace: true, CreateOrderFromText: true, ForeignKeysBlockRename: true, TableColumnsOnly: true, RoutinesLeftAsTheyAre: true),
         _ => throw new QuerithmException("refactorUnsupported", $"Rename is not available for {ProfileRules.EngineName(e)} yet."),
     };
 
@@ -319,6 +351,30 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         return taken == null ? null : $"{t.Schema}.{taken.Name} already exists ({taken.Kind.ToString().ToLowerInvariant()}): pick another name.";
     }
 
+    /// <summary>
+    /// DuckDB (slice 1b): the foreign keys of the snapshot that make the engine refuse the rename (a table one references,
+    /// a column in one), and its indexes, as review lines: the script then stops and changes nothing.
+    /// </summary>
+    static void ForeignKeyBlocks(ScanResult r, RefactorTarget t, List<string> warnings)
+    {
+        var table = r.Snapshot.Objects.FirstOrDefault(o => o.Kind == ObjectKind.Table && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name));
+        if (table == null) return;
+        string Label(long id) => r.Snapshot.Objects.FirstOrDefault(o => o.Id == id) is { } o ? $"{o.Schema}.{o.Name}" : "another table";
+        foreach (var fk in r.Snapshot.Fks)
+        {
+            if (t.Kind == RefactorKind.Table && fk.Referenced == table.Id && fk.Parent != table.Id)
+                warnings.Add($"The foreign key {fk.Name} of {Label(fk.Parent)} references {t.Schema}.{t.Name}: DuckDB refuses to rename a table a foreign key references, so the script will stop.");
+            if (t.Kind == RefactorKind.Column && ((fk.Parent == table.Id && fk.Columns.Any(c => r.Names.Equals(c.Parent, t.Column)))
+                                                  || (fk.Referenced == table.Id && fk.Columns.Any(c => r.Names.Equals(c.Referenced, t.Column)))))
+                warnings.Add($"{t.Column} is in the foreign key {fk.Name}: DuckDB refuses to rename a column of a foreign key, so the script will stop.");
+        }
+        // The snapshot lists CREATE INDEX indexes and UNIQUE constraints alike (non-primary); only the first block the rename.
+        if (table.Columns == null)
+            warnings.Add($"DuckDB also refuses the rename while {t.Schema}.{t.Name} has an index (CREATE INDEX): drop it first and create it again after.");
+        else if ((table.Indexes ?? []).Where(i => !i.IsPrimary).Select(i => i.Name).ToList() is { Count: > 0 } indexes)
+            warnings.Add($"{t.Schema}.{t.Name} has {string.Join(", ", indexes)}: DuckDB refuses the rename while the table has an index made with CREATE INDEX (a UNIQUE constraint does not block it), so drop such an index first and create it again after.");
+    }
+
     /// <summary>Rewritten modules in drop order (dependents first) and create order (dependencies first), from the catalog's references.</summary>
     static (List<(SnapObject Obj, string After, bool SchemaBound)> Drop, List<(SnapObject Obj, string After, bool SchemaBound)> Create) Ordered(
         ScanResult r, List<(SnapObject Obj, string After, bool SchemaBound)> rewritten, SchemaModel model, List<string> warnings)
@@ -392,8 +448,13 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if (r.Names.Equals(oldName, newName) && oldName == newName) throw QuerithmException.Invalid("The new name is the same as the old one.");
         var engine = r.Session.Provider.Engine;
         var rules = RulesFor(engine);
+        if (rules.TableColumnsOnly && t.Kind == RefactorKind.Column
+            && r.Snapshot.Objects.Any(o => o.Kind == ObjectKind.View && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
+            throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.");
+        if (!rules.CaseOnlyRename && t.Kind == RefactorKind.Table && r.Names.Equals(oldName, newName))
+            throw new QuerithmException("refactorConflict", $"{ProfileRules.EngineName(engine)} compares names without case, so it refuses a new name that differs only in case: rename to another name and back.");
         if (Conflict(r, t, oldName, newName, engine) is { } clash) throw new QuerithmException("refactorConflict", clash);
-        var d = r.Session.Provider.SchemaCompare ?? throw new QuerithmException("refactorUnsupported", $"Rename scripts are not available for {engine} yet.");
+        var d = r.Session.Provider.RenameScripts ?? throw new QuerithmException("refactorUnsupported", $"Rename scripts are not available for {engine} yet.");
         var include = new HashSet<string>(p.Include ?? [], StringComparer.Ordinal);
         var exclude = new HashSet<string>(p.Exclude ?? [], StringComparer.Ordinal);
         var warnings = new List<string>();
@@ -415,6 +476,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var isSelf = (SnapObject o) => t.Kind != RefactorKind.Column && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name);
         var previews = new List<RenameObjectPreview>();
         var rewritten = new List<(SnapObject Obj, string After, bool SchemaBound)>();
+        var leftAlone = new List<(SnapObject Obj, string After, bool SchemaBound)>();
         foreach (var g in r.Found.Where(f => f.Object != null).GroupBy(f => f.Object!.Id))
         {
             var o = g.First().Object!;
@@ -428,9 +490,23 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             {
                 Key = $"o:{o.Id}", Object = Ref(r, o), Before = before, After = after, Hits = g.Select(f => Hit(r, f)).ToArray(), ServerUpdated = byServer,
             });
-            if (mine.Count > 0 && !byServer) rewritten.Add((o, after, rules.SchemaBinding && d.NormalizeBody(before).Split(' ').Contains("SCHEMABINDING")));
+            if (mine.Count > 0 && !byServer && rules.RoutinesLeftAsTheyAre && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc)
+                leftAlone.Add((o, after, false));
+            else if (mine.Count > 0 && !byServer) rewritten.Add((o, after, rules.SchemaBinding && d.NormalizeBody(before).Split(' ').Contains("SCHEMABINDING")));
             if (rules.SchemaBinding && mine.Count < g.Count(f => f.Hit.Confidence == RefConfidence.Exact) && d.NormalizeBody(before).Split(' ').Contains("SCHEMABINDING"))
                 warnings.Add($"{o.Schema}.{o.Name} is schema-bound and still references the old name: the rename will fail until it is changed too.");
+        }
+
+        // DuckDB binds a view when it is created, macros it calls included: a recreated view (or macro) that calls a
+        // left-out macro would fail, and a macro cannot be recreated faithfully (the catalog gives one overload's text,
+        // no parameter defaults). Review of slice 1b, rounds 2–3: refuse with the reason before any script.
+        foreach (var m in leftAlone)
+        {
+            var caller = rewritten.FirstOrDefault(x => RefText.ContainsWord(r.Definitions[x.Obj.Id], m.Obj.Name)
+                && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names)).Hits.Any(h => !h.Definition));
+            if (caller.Obj != null)
+                throw new QuerithmException("refactorUnsupported",
+                    $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults or other overloads (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
         }
 
         // The script: blockers out, the rename, blockers back with the new name, then every rewritten module.
@@ -441,37 +517,40 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // SQL Server: the catalog model gives what blocks a column rename and the references between schema-bound
         // modules (dropped dependents first, recreated dependencies first). PostgreSQL follows renames itself.
         var ordered = rules.SchemaBinding && rewritten.Count > 1 && rewritten.Any(x => x.SchemaBound);
-        var model = rules.ColumnRenameNeedsModel && (t.Kind == RefactorKind.Column || ordered)
-            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, c => d.ReadModelAsync(c, ct), ct).ConfigureAwait(false)
+        // The catalog model and the DDL around a column rename come from schema compare (SQL Server only, ColumnRenameNeedsModel).
+        var sc = rules.ColumnRenameNeedsModel ? r.Session.Provider.SchemaCompare : null;
+        var model = sc != null && (t.Kind == RefactorKind.Column || ordered)
+            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, c => sc.ReadModelAsync(c, ct), ct).ConfigureAwait(false)
             : null;
         var (dropOrder, createOrder) = ordered ? Ordered(r, rewritten, model!, warnings) : (rewritten, rewritten);
-        if (rules.RenameRecreates && rewritten.Count > 1)
+        if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)
             createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names), warnings);
+        if (rules.ForeignKeysBlockRename && t.Kind is RefactorKind.Table or RefactorKind.Column) ForeignKeyBlocks(r, t, warnings);
         foreach (var (o, _, sb) in dropOrder.Where(x => x.SchemaBound))
             Step(MigrationPhase.DropModules, d.DropModule(new ModelModule { Schema = o.Schema, Name = o.Name, Kind = ModuleKindOf(o.Kind) }), $"drop schema-bound {o.Schema}.{o.Name} (recreated below)");
         if (t.Kind == RefactorKind.Column)
         {
-            if (model != null)
+            if (model != null && sc != null)
             {
                 // SQL Server refuses to rename a column that computed columns, checks or filtered indexes use.
                 var mt = model.Tables.FirstOrDefault(x => r.Names.Equals(x.Schema, t.Schema) && r.Names.Equals(x.Name, t.Name));
                 if (mt != null)
                 {
                     table = mt;
-                    string Ren(string e) => d.RenameIdentifier(e, t.Column!, newName);
+                    string Ren(string e) => sc.RenameIdentifier(e, t.Column!, newName);
                     bool Uses(string e) => Ren(e) != e;
                     var computed = mt.Columns.Where(c => c.Computed != null && Uses(c.Computed)).ToList();
                     var computedNames = computed.Select(c => c.Name).ToHashSet(r.Names);
                     var checks = mt.Checks.Where(c => Uses(c.Expression)).ToList();
                     var indexes = mt.Indexes.Where(i => (i.Filter != null && Uses(i.Filter)) || i.Columns.Concat(i.Include ?? []).Any(computedNames.Contains)).ToList();
-                    foreach (var i in indexes) Step(MigrationPhase.Tables, d.DropIndex(mt, i), $"drop index {i.Name} (it uses {t.Column})");
-                    foreach (var c in checks) Step(MigrationPhase.Tables, d.DropConstraint(mt, c.Name), $"drop check {c.Name} (it uses {t.Column})");
-                    foreach (var c in computed) Step(MigrationPhase.Tables, d.DropColumn(mt, c), $"drop computed column {c.Name} (it uses {t.Column})");
+                    foreach (var i in indexes) Step(MigrationPhase.Tables, sc.DropIndex(mt, i), $"drop index {i.Name} (it uses {t.Column})");
+                    foreach (var c in checks) Step(MigrationPhase.Tables, sc.DropConstraint(mt, c.Name), $"drop check {c.Name} (it uses {t.Column})");
+                    foreach (var c in computed) Step(MigrationPhase.Tables, sc.DropColumn(mt, c), $"drop computed column {c.Name} (it uses {t.Column})");
                     Step(MigrationPhase.Tables, d.RenameColumn(mt, t.Column!, newName), $"rename column {t.Schema}.{t.Name}.{t.Column} to {newName}");
-                    foreach (var c in computed) Step(MigrationPhase.Tables, d.AddColumn(mt, c with { Computed = Ren(c.Computed!) }), $"re-add computed column {c.Name}");
-                    foreach (var c in checks) Step(MigrationPhase.Keys, d.AddCheck(mt, c with { Expression = Ren(c.Expression) }), $"re-add check {c.Name}");
+                    foreach (var c in computed) Step(MigrationPhase.Tables, sc.AddColumn(mt, c with { Computed = Ren(c.Computed!) }), $"re-add computed column {c.Name}");
+                    foreach (var c in checks) Step(MigrationPhase.Keys, sc.AddCheck(mt, c with { Expression = Ren(c.Expression) }), $"re-add check {c.Name}");
                     foreach (var i in indexes)
-                        Step(MigrationPhase.Keys, d.CreateIndex(mt, i with
+                        Step(MigrationPhase.Keys, sc.CreateIndex(mt, i with
                         {
                             Filter = i.Filter == null ? null : Ren(i.Filter),
                             Columns = i.Columns.Select(c => r.Names.Equals(c, t.Column) ? newName : c).ToArray(),
@@ -486,7 +565,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         else
         {
             if (rules.RoutineOverloads && t.Kind is RefactorKind.Function or RefactorKind.Procedure &&
-                r.Snapshot.Objects.Count(o => r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) > 1)
+                r.Snapshot.Objects.Count(o => o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) > 1)
                 throw new QuerithmException("refactorOverloaded", $"{t.Schema}.{t.Name} is overloaded: rename the overload you mean with ALTER FUNCTION … RENAME by hand.");
             if (rules.RenameRecreates && t.Kind is RefactorKind.View or RefactorKind.Function or RefactorKind.Procedure)
             {
@@ -499,7 +578,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                 createOrder = [first, .. createOrder.Where(x => !isSelf(x.Obj))];
                 warnings.Add($"{t.Schema}.{t.Name} is created as {t.Schema}.{newName} and the old one dropped: grants on it are not carried over, grant them again on the new name.");
             }
-            else Step(MigrationPhase.Tables, d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName), $"rename {t.Kind.ToString().ToLowerInvariant()} {t.Schema}.{t.Name} to {newName}");
+            else
+            {
+                // An engine that cannot rename this kind says why (SQLite views, MySQL routines, DuckDB macros).
+                string sql;
+                try { sql = d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName); }
+                catch (NotSupportedException ex) { throw new QuerithmException("refactorUnsupported", ex.Message); }
+                Step(MigrationPhase.Tables, sql, $"rename {t.Kind.ToString().ToLowerInvariant()} {t.Schema}.{t.Name} to {newName}");
+            }
             // Synonyms point to the object by name: after the rename they point to nothing.
             var target = r.Snapshot.Objects.FirstOrDefault(o => isSelf(o) && KindOf(o.Kind) == t.Kind);
             if (target != null)
@@ -521,11 +607,22 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             var old = r.Snapshot.Objects.First(o => isSelf(o) && KindOf(o.Kind) == t.Kind);
             Step(MigrationPhase.Modules, d.DropModule(new ModelModule { Schema = old.Schema, Name = old.Name, Kind = ModuleKindOf(old.Kind) }), $"drop the old {old.Schema}.{old.Name}");
         }
+        if (leftAlone.Count > 0)
+        {
+            var one = leftAlone.Count == 1;
+            warnings.Add($"{string.Join(", ", leftAlone.Select(x => $"{x.Obj.Schema}.{x.Obj.Name}"))} {(one ? "reads" : "read")} the old name but {(one ? "is" : "are")} left out of the script: DuckDB does not give back a macro's parameter defaults, so creating {(one ? "it" : "them")} again from the catalog could drop them. After the rename {(one ? "it fails" : "each fails")} until you create it again; {(one ? "its" : "their")} rewritten text is in the preview.");
+        }
         var tracked = previews.Where(x => x.ServerUpdated).Select(x => $"{x.Object.Schema}.{x.Object.Name}").ToList();
         // A PostgreSQL view follows the column but keeps its own output column name, so its readers keep working.
         var views = previews.Where(x => x.ServerUpdated && x.Object.Kind == ObjectKind.View).Select(x => $"{x.Object.Schema}.{x.Object.Name}").ToList();
         if (t.Kind == RefactorKind.Column && views.Count > 0)
-            warnings.Add($"{string.Join(", ", views)} follow(s) the rename but keep(s) the output column name {t.Column}; rename that by hand if you want it too.");
+            warnings.Add(rules.ViewsRenameOutputColumn
+                ? $"{string.Join(", ", views)} follow(s) the rename, and the output column {t.Column} of each becomes {newName} too: whatever reads {t.Column} from them must change (the engine refuses the rename if another view does)."
+                : $"{string.Join(", ", views)} follow(s) the rename but keep(s) the output column name {t.Column}; rename that by hand if you want it too.");
+        // A view rewritten from its text (SQL Server, MySQL, Oracle, DuckDB) names an unaliased column by the column itself: the new name.
+        var recreatedViews = rewritten.Where(x => x.Obj.Kind == ObjectKind.View).Select(x => $"{x.Obj.Schema}.{x.Obj.Name}").ToList();
+        if (t.Kind == RefactorKind.Column && recreatedViews.Count > 0)
+            warnings.Add($"{string.Join(", ", recreatedViews)} {(recreatedViews.Count == 1 ? "is" : "are")} created again from the rewritten text: where one selects {t.Column} without an alias, its output column becomes {newName}, so whatever reads {t.Column} from it must change too (give it AS {t.Column} to keep the name).");
         var header = string.Join("\n",
             "-- Querithm rename",
             $"-- {CommentText.Safe($"{t.Schema}.{t.Name}{(t.Column != null ? "." + t.Column : "")} → {newName} in {r.Session.Profile.Name} · {r.Database}")}",

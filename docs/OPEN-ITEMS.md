@@ -31,6 +31,73 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   across kinds, usage-score decay, text-keyed caches, DuckDB `* EXCLUDE / REPLACE` and `COLUMNS()`, SQLite `json_each`,
   PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, SQL Server index columns split on `,`, …).
   List and detail: [completion-audit-2026-11-25.md](AuditReport/completion-audit-2026-11-25.md) status table.
+- **2026-12-06 · PostgreSQL · Phase 2 slice 1a (scoped Find usages / Rename): §14 #24 not benched on the fixture.**
+  24.mysql (9.8 ms) and 24.oracle (16.6–47.6 ms; HEAD 22.4–36.3 ms in alternating runs, so no change) passed on
+  2026-12-06, but #24 runs in the SQL Server + PostgreSQL engine pass, whose SQL Server fixture port 14333 was held by
+  another project's container (`scripts/bench/run.mjs` fixes the port). An in-process A/B on 550 views measured
+  PostgreSQL at 0.78–0.83 × HEAD's time ([completion-phase2.md](plans/completion-phase2.md#slice-1a--shared-scope-scoped-references)).
+  Next: `pnpm bench -- --engine` with port 14333 free; #24 must stay within 20 % of its last `bench/results/` run.
+- **2026-12-06 · PostgreSQL, MySQL / MariaDB, Oracle · scoped find usages: misses the slice 1a review left open.**
+  Pre-existing (the old finders did the same) unless noted: `EXTRACT(YEAR FROM col)` / `TRIM(… FROM col)` read as a
+  FROM item, so `col` gets no hit (`PgScopeBuilder.Build`, completion too); Oracle hints before a target
+  (`INSERT /*+ APPEND */ INTO t`); MySQL `ON DUPLICATE KEY UPDATE col` and PG `ON CONFLICT … DO UPDATE SET col` not
+  tied to the INSERT target; MySQL `DELETE a FROM t a` misses the bare `a`; PG `REFERENCES u (id)` in CREATE TABLE
+  gives `id` to the created table; `WITH RECURSIVE a AS (… b …), b AS (…)` reads the forward `b` as a table; a column
+alias list after an alias (`JOIN c x(order_date)`) is reported as a possible reference; `a IS DISTINCT FROM b` in a
+derived table's select list ends the list early (`StatementScope.SelectListHas`, harmless so far). Review round 3,
+  also pre-existing: MySQL string aliases (`AS 'n'`, `AS "n"`, `x 'n'`) are not read as a derived table's column
+  name, so an outer table that has `n` takes an exact hit (`StatementScope.ItemName`); a CTE column list
+  (`WITH w (name) AS …`) is sent to the column resolver as a reference, an exact hit when one table in scope has the
+  name; a set-operator word used as a column name (`x.union`) is a level boundary in `PgScopeBuilder`. New but
+  only with a stale snapshot: a CTE body sees the main query's FROM items (`StatementScope`, top-level sources span
+  the whole statement), so a name the body's tables lack falls to the outer table as possible. Where:
+  `sidecar/Querithm.Intelligence.PgSql/Structure/StatementScope.cs`, the three `*ReferenceFinder.cs`. Next: a
+  `ScopedReferenceTests` case per shape on each engine, then the fix in the shared scope.
+- **2026-12-06 · PostgreSQL, MySQL / MariaDB, Oracle · scoped find usages: two quadratic paths left (both faster
+  than HEAD).** Review round 4 measured, Debug, one run each: `StatementScope.InsertColumnListAt` still walks back to
+  the statement's start for every bare name when the statement has an INSERT target (`INSERT INTO orders (id) SELECT
+  … UNION ALL …` × 4000: Find 2.7–3.6 s; HEAD 5.6–15.2 s); `TablesThrough` scans every item once per derived table or
+  CTE reference (`SELECT id FROM (SELECT id FROM orders) d …` × 4000: 0.6–1.8 s; HEAD 12–30 s). Next: keep each INSERT
+  target's column-list span and test membership; index item positions once and binary-search each inner range; check
+  with the A/B harness described in [completion-phase2.md](plans/completion-phase2.md#slice-1a--shared-scope-scoped-references).
+  Also two nits there: the `UsesLevelTree` / `Levels()` comments still say null means only "overlapping levels" (it
+  also means 32 sources or fewer), and `VisibleAt` reads the offset before the small-statement fallback.
+- **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c, 1d, the completion benchmark and
+  items 2–7 are open: [completion-phase2.md](plans/completion-phase2.md#order).
+- **2026-12-06 · MySQL / MariaDB, Oracle, DuckDB · a column rename renames a view's output column.** A view the rename
+  script creates again from its rewritten text names an unaliased `col` by the new name, so a view or query that reads
+  `col` from it breaks (pre-existing on MySQL and Oracle; slice 1b only warns, for every engine). Where:
+  `sidecar/Querithm.Core/Refactor/RefactorService.cs` `PreviewRenameAsync` (`recreatedViews`). Next: the finder marks
+  a hit that is a whole select-list item of a view without an alias, and the rewrite writes `new AS old` there; a
+  `FileEngineRefactorTests` case where a second view reads the renamed column, then the MySQL and Oracle ones.
+- **2026-12-06 · DuckDB · a rename leaves the macros that name the old name broken.** `duckdb_functions()` gives a
+  macro's parameters without their defaults (measured on 1.5.6: `m(a, b := 5)` reads as `m(a, b)`), so the script
+  cannot create a macro again without risking that loss; it leaves macros out and the preview names them with their
+  rewritten text, and it refuses the whole rename when a view it recreates calls such a macro (DuckDB checks the
+  macro as the view is created again). The same metadata makes Script as for a macro drop defaults, parameter types (`parameter_types` is
+  read but not written) and every overload but the first (`DuckDbMetadata.MacroSql`, `GetDefinitionsAsync`'s
+  `DistinctBy`). Next: check a newer DuckDB for a column with the defaults or the CREATE text; then write every
+  overload with its types and defaults, and recreate macros in `RefactorService` (`RoutinesLeftAsTheyAre` off) with a
+  `FileEngineRefactorTests` case of an overloaded macro with a default.
+- **2026-12-06 · DuckDB · rename preview: two review nits left (slice 1b round 2).** A macro left out of the script
+  still shows in the rename dialog like a rewritten object, with hit checkboxes that change nothing
+  (`src/refactor/RenameDialog.tsx`; needs a "not in the script" flag on `RenameObjectPreview`, then
+  `pnpm gen:contract`). The index line in the preview names UNIQUE constraints too, which do not block the rename
+  (`RefactorService.ForeignKeyBlocks`; `DuckDbMetadata` puts constraint indexes and `duckdb_indexes()` rows in one
+  list). Next: carry the source on the index row and name only CREATE INDEX ones; a `FileEngineRefactorTests` case
+  with `UNIQUE (x)` and no index line; the dialog flag with a Vitest case.
+- **2026-12-06 · SQLite, DuckDB · find usages: two review nits left (slice 1b round 5).** A CREATE TABLE with a
+  REFERENCES now makes every bare name walk back to the table's opening parenthesis
+  (`StatementScope.InsertColumnListAt`, as for an INSERT target): quadratic in the column list, not measured, only
+  thousands of columns would show it. SQLite reads the table after REFERENCES / `CREATE INDEX s.ix ON t` in the
+  created object's schema, while `FileEngineReferenceFinder.Resolve` prefers the default schema (`CREATE TABLE aux.c
+  (x INT REFERENCES p(b))` with p in main and aux reports main.p). Next: time a 5,000-column CREATE TABLE in a
+  `FileEngineReferenceTests` case; pass the header's schema to an unqualified REFERENCES / ON target on SQLite.
+- **2026-12-06 · SQL Server, MySQL / MariaDB, Oracle · renaming a column of a view not checked.** SQLite and DuckDB
+  refuse `ALTER TABLE <view> RENAME COLUMN` (measured) and the preview now says so first (`TableColumnsOnly`); the
+  other engines' scripts for a view's column were not measured (MySQL and Oracle have no RENAME COLUMN for a view;
+  PostgreSQL has). Next: run such a script on the fixture per engine; refuse with the reason where it fails, as for
+  SQLite and DuckDB (`RefactorService.PreviewRenameAsync`, `COLUMN_RENAME_REFUSAL` in `src/explorer/menus.ts`).
 
 ## Busy feedback
 
@@ -143,8 +210,26 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   touched no sidecar code. A warm full parse here was 1.2 s against about 0.4 s on the reference box. Next: run it on the
   reference machine. If it still misses, profile `TSqlCompletion` at random offsets with `dotnet-trace`.
 
-- **2026-12-03 · Phase 1 completion work (uncommitted on `dev`).** Not run: `node scripts/bench/smoke-ui.mjs out/`,
+- **2026-12-03 · Phase 1 completion work (committed in `ddc5472`).** Not run: `node scripts/bench/smoke-ui.mjs out/`,
   `pnpm bench`, `QUERITHM_IT=1` for SQL Server, MySQL / MariaDB and Oracle (only PostgreSQL's metadata-depth tests ran).
+- **2026-12-06 · Completion Phase 2 slices 1a and 1b: SQL Server integration tests not run against the fixture.**
+  `QUERITHM_IT=1 dotnet test sidecar` (slice 1b, fixture up): 7191 passed, 52 failed, all outside what the slices
+  touch. SQL Server: 48 (Monitor*, Pool, Trace) dial port 14333, held by another project's container ("Login failed
+  for user 'sa'"), and the scratch server on 14335 has no SalesDB (`gen-schema --apply` needs that port); 2 SSH tests
+  tunnel to the fixture's SQL Server service, not running. Also `CompletionCacheTimingTests` (timing entry below) and
+  the DuckDB SignInMatrix flake below. PostgreSQL, MySQL / MariaDB, Oracle and the file engines passed. Next: free port
+  14333, `node scripts/bench/gen-schema.mjs --apply`, run again.
+- **2026-12-06 · Completion Phase 2 slice 1a (scoped find usages).** Slice 1a's run: the §14 bench (entry under
+  Completion and metadata). Full `vitest run` 8130/8131: `webviewPortability.test.ts`
+  timed out at 5 s once and passed alone (3/3); no TS file changed. Full `dotnet test sidecar` 6620 passed, 2 failed:
+  `MonitorTests.B10_a_1000_node_tree_builds_within_5ms` (timing, passed alone) and
+  `SignInMatrixFileEnginesTests.Allow_writes_upgrades_the_grant_and_the_next_session_writes(DuckDb)`, which failed
+  twice in a row ("This database file is already open with w…" where a read-only refusal was expected, after a
+  ReadWrite session closed), then passed alone (26/26) and passed at HEAD once. The change touched no provider or
+  session code; looks like the DuckDB file handle not yet released when the next session opens. Next: loop that test
+  50× at HEAD to see whether it is flaky there too; if so, find what holds the handle after `session.close`.
 - **2026-12-03 · Timing tests that failed under load** and passed on another run or alone; run again on an idle machine:
   `Tier2CancellationTests` (1 MB, the failing engine varies), `CompletionCacheTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (over 300 ms with the old and the new key logic alike), `src/editor/__tests__/semanticProviderPerf.test.ts`.
+  2026-12-06: the CompletionCacheTests one failed again in the full run and once alone (354.8 ms median), and at HEAD
+  in a clean worktree on the same machine (341.7 ms), then passed alone; slice 1b touched no T-SQL code.

@@ -65,6 +65,44 @@ beforeEach(() => {
   useTabs.setState({ tabs: {}, order: [], activeId: undefined } as never);
 });
 
+// Completion Phase 2 slice 1b: Find usages and Rename on every engine; a kind the engine cannot rename says why up front.
+describe.each<[Engine, SnapObject["kind"], string | undefined]>([
+  ["sqlite", "table", undefined],
+  ["sqlite", "view", "SQLite cannot rename a view; create it again under the new name"],
+  ["duckDb", "table", undefined],
+  ["duckDb", "view", undefined],
+  ["duckDb", "func", "DuckDB cannot rename a macro; create it under the new name"],
+  ["duckDb", "sequence", "Rename on DuckDB covers tables, views and columns"],
+  ["mySql", "proc", "MySQL cannot rename a routine; create it under the new name"],
+  ["mySql", "view", undefined],
+  ["pg", "func", undefined],
+  ["oracle", "view", undefined],
+  ["mssql", "proc", undefined],
+])("Rename… on %s %s", (engine, kind, reason) => {
+  it(reason ? "is unavailable with the engine's reason" : "is available", () => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    const menu = objectMenu(objRow(obj(kind, kind === "func" || kind === "proc" ? { params: [] } : {})));
+    expect(find(menu, "Rename…").unavailable).toBe(reason);
+    expect(find(menu, "Find usages").unavailable).toBeUndefined();
+  });
+});
+
+// Review of slice 1b: SQLite and DuckDB rename only a table's columns; a view's column says why up front.
+describe.each<[Engine, SnapObject["kind"], string | undefined]>([
+  ["sqlite", "view", "SQLite cannot rename a column of a view; name it with AS in the view's definition"],
+  ["sqlite", "table", undefined],
+  ["duckDb", "view", "DuckDB cannot rename a column of a view; name it with AS in the view's definition"],
+  ["duckDb", "table", undefined],
+  ["pg", "view", undefined],
+])("Rename… on a column of a %s %s", (engine, kind, reason) => {
+  it(reason ? "is unavailable with the engine's reason" : "is available", () => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    const leaf = leafMenu({ ...base, t: "leaf", key: "k", text: "id", icon: "column", tone: "muted", obj: obj(kind), profileId: "p", db: "AppDb", column: "id" } as never);
+    expect(find(leaf, "Rename…").unavailable).toBe(reason);
+    expect(find(leaf, "Find usages").unavailable).toBeUndefined();
+  });
+});
+
 describe.each<Engine>(["mssql", "pg"])("object menus (%s)", (engine) => {
   beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "prod" } as never] }));
 

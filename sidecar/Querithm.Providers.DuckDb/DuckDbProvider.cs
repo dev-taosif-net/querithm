@@ -32,7 +32,9 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     public IImportDialect Import { get; } = new DuckDbImport();
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
-    public IReferenceFinder? References => null;
+    public IReferenceFinder? References => Querithm.Intelligence.DuckDb.DuckDbLanguageService.References;
+    /// <summary>Completion Phase 2 slice 1b: no schema compare, but the DDL a rename script needs.</summary>
+    public IRenameScripts? RenameScripts { get; } = new DuckDbRenameScripts();
     public IActivityProvider? Activity => null;
     public ITransactionControl Transactions { get; } = new DuckDbTransactions();
 
@@ -52,7 +54,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         Feature.Import => null,
         Feature.SchemaCompare or Feature.SchemaCompareApply => "Schema compare is not available for DuckDB yet.",
         Feature.DataCompare or Feature.DataCompareApply => "Data compare is not available for DuckDB yet.",
-        Feature.References => "Find usages and rename are not available for DuckDB yet.",
+        Feature.References => null,
         Feature.Monitor => "A DuckDB database runs inside Querithm: there is no server activity to monitor.",
         _ => "Not available for DuckDB.",
     };

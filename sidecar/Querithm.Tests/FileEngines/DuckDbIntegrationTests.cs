@@ -394,11 +394,12 @@ public class DuckDbIntegrationTests
         await using var h = new DuckDbHost();
         var (_, sid) = await h.OpenFileAsync(h.NewDatabase());
         var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid });
-        foreach (var (name, info) in new[] { ("schema compare", caps.SchemaCompare), ("data compare", caps.DataCompare), ("references", caps.References), ("monitor", caps.Monitor), ("trace", caps.Trace), ("debugger", caps.Debugger) })
+        foreach (var (name, info) in new[] { ("schema compare", caps.SchemaCompare), ("data compare", caps.DataCompare), ("monitor", caps.Monitor), ("trace", caps.Trace), ("debugger", caps.Debugger) })
         {
             Assert.False(info.Available, name);
             Assert.Contains("DuckDB", info.Reason);
         }
+        Assert.True(caps.References.Available); // completion Phase 2 slice 1b: Find usages and Rename
         var side = new DataCompareSide { SessionId = sid, Table = "t" };
         var dc = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.DataCompareStart(new DataCompareParams { Source = side, Target = side }));
         Assert.Equal(("unsupported", caps.DataCompare.Reason), (dc.Code, dc.Message));

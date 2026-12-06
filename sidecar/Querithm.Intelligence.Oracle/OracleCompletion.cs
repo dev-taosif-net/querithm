@@ -29,7 +29,7 @@ public static class OracleCompletion
     /// <summary>Package members are labelled schema.package.member: their <see cref="SnapObject.Schema"/> holds "schema.package" as written.</summary>
     const long MemberId = long.MinValue;
 
-    static PgToken ToPg(OracleToken t) => new(t.Kind switch
+    internal static PgToken ToPg(OracleToken t) => new(t.Kind switch
     {
         OracleTokenKind.Word => PgTokenKind.Word, OracleTokenKind.QuotedIdent => PgTokenKind.QuotedIdent, OracleTokenKind.String => PgTokenKind.String,
         OracleTokenKind.Number => PgTokenKind.Number, OracleTokenKind.Operator => PgTokenKind.Operator, OracleTokenKind.Punct => PgTokenKind.Punct,
@@ -294,6 +294,8 @@ public static class OracleCompletion
         SearchPath = [Public], IsReserved = OracleKeywords.IsReserved, IsPlain = OracleIdentifiers.CanBeBare, DollarBodiesAreCode = false,
         Tokenize = Tokenize, Statements = Statements, StartsUnit = StartsUnit, PartitionClauses = true, TempTablesApart = false, Unquote = Unquote, Delimit = d => "\"" + d + "\"", NamedArguments = true,
         StringOpen = Unterminated, MemberRoutines = Members, RoutineLabel = Label, EndsFromItem = EndsFromItem, SetOperators = SetOperators,
+        // Recursive subquery factoring: a query name used in its own subquery is the query, with no RECURSIVE keyword.
+        CteSelfReference = true,
         // Phase 1 item 6: SYS.STANDARD's SQL functions (signature help) and the V$ / ALL_ / USER_ views (public synonyms).
         BuiltinRoutines = CatalogRoutines, SystemRelations = CatalogRelations, UnqualifiedSystemSchemas = PublicOnly,
         // The types CAST(x AS …) takes.

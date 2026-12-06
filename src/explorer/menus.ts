@@ -44,6 +44,31 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   oracle: () => "EXECUTE",
 };
 /**
+ * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
+ * Rename… instead of an error after the dialog opens. Completion Phase 2 slice 1b added SQLite and DuckDB.
+ */
+export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undefined> = {
+  mssql: () => undefined,
+  pg: () => undefined,
+  sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a view; create it again under the new name" : undefined),
+  mySql: (kind) => (kind === "proc" || kind === "func" ? "MySQL cannot rename a routine; create it under the new name" : undefined),
+  duckDb: (kind) =>
+    kind === "func" || kind === "tvf" ? "DuckDB cannot rename a macro; create it under the new name"
+    : kind === "sequence" || kind === "type" ? "Rename on DuckDB covers tables, views and columns"
+    : undefined,
+  oracle: () => undefined,
+};
+
+/**
+ * Why the engine cannot rename a column of an object of this kind (the sidecar refuses with the same reason). SQLite and
+ * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b).
+ */
+export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
+  sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  duckDb: (kind) => (kind === "view" ? "DuckDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+};
+
+/**
  * Why a trigger cannot be enabled or disabled from here: `always` where the engine has no such statement, `onView`
  * where it refuses a trigger on a view.
  */
@@ -159,7 +184,9 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
       : isPackage(o) ? PACKAGE_REFACTOR
       : waiting;
     out.push(item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "Shift+F12", unavailable: noRefactor }));
-    out.push(item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "F2", unavailable: noRefactor }));
+    out.push(item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), {
+      hint: "F2", unavailable: noRefactor ?? (engine ? RENAME_REFUSAL[engine](o.kind) : undefined),
+    }));
   }
   if (!isExternal(o)) {
     out.push(item("Dependencies", () => useUi.getState().openDialog({ kind: "dependencies", profileId, database: db, schema: o.schema, name: o.name, objectId: o.id, kind2: o.kind }), { unavailable: waiting }));
@@ -288,7 +315,9 @@ export function leafMenu(row: RowOf<"leaf">): MenuEntry[] {
     item("Copy name", () => void copyText(column), { hint: "Ctrl+C" }),
     "sep",
     item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "Shift+F12", unavailable: waiting }),
-    item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "F2", unavailable: waiting }),
+    item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), {
+      hint: "F2", unavailable: waiting ?? (engine ? COLUMN_RENAME_REFUSAL[engine]?.(o.kind) : undefined),
+    }),
   ];
 }
 
