@@ -5,13 +5,30 @@ import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
 
 const m = vi.hoisted(() => ({
-  rpc: vi.fn(), invoke: vi.fn(), openTool: vi.fn(), activeTabState: vi.fn(), saveBytes: vi.fn(), toast: vi.fn(), tauri: { v: false },
+  rpc: vi.fn(), invoke: vi.fn(), openTool: vi.fn(), activeTabState: vi.fn(), saveBytes: vi.fn(), toast: vi.fn(), tauri: { v: false }, written: [] as number[][],
 }));
 vi.mock("../../ipc/client", () => ({ rpc: m.rpc, onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return m.tauri.v; }, transport: () => ({ invoke: m.invoke }) }));
 vi.mock("../../app/actions", () => ({ activeTabState: m.activeTabState }));
 vi.mock("../../app/toolActions", () => ({ openTool: m.openTool }));
-vi.mock("../../app/saveBytes", () => ({ saveBytes: m.saveBytes }));
+// As the real saveChunks: the dialog answer first (null = cancelled, nothing pulled), then every part.
+vi.mock("../../app/saveBytes", () => ({
+  saveChunks: async (
+    name: string,
+    next: () => Promise<Uint8Array | null>,
+    filter: unknown,
+    work: <T>(f: () => Promise<T>) => Promise<T> = (f) => f(),
+  ) => {
+    const path = await m.saveBytes(name, filter);
+    if (!path) return null;
+    const bytes: number[] = [];
+    await work(async () => {
+      for (let c = await next(); c; c = await next()) bytes.push(...c);
+    });
+    m.written.push(bytes);
+    return path;
+  },
+}));
 vi.mock("../../store/ui", () => ({ toast: m.toast }));
 
 const A = await import("../compareActions");
@@ -124,29 +141,42 @@ describe("sideParams", () => {
 });
 
 describe("exportSchemaModel", () => {
-  it("saves the model JSON as a file and confirms", async () => {
-    m.rpc.mockResolvedValue({ fileName: "db.qschema.json", json: "{}" });
+  // N-S7: the sidecar stages the model; the webview copies it a part at a time with export.readChunk.
+  it("copies the staged model to the picked file in parts and confirms", async () => {
+    m.written.length = 0;
+    const parts = [{ data: btoa('{"a":'), next: 5, done: false }, { data: btoa("1}"), next: 7, done: true }];
+    m.rpc.mockImplementation(async (method: string) =>
+      method === "schemaCompare.exportModel" ? { fileName: "db.qschema.json", path: "/data/exports/schema-model-1.json", bytes: 7 } : parts.shift());
     m.saveBytes.mockResolvedValue("/tmp/db.qschema.json");
     await A.exportSchemaModel({ kind: "live", profileId: "p", database: "db", schema: "dbo" });
     expect(m.rpc).toHaveBeenCalledWith("schemaCompare.exportModel", { sessionId: "sess", database: "db", schema: "dbo" });
-    const [name, bytes, filter] = m.saveBytes.mock.calls[0];
+    expect(m.rpc).toHaveBeenCalledWith("export.readChunk", { path: "/data/exports/schema-model-1.json", offset: 0 });
+    expect(m.rpc).toHaveBeenCalledWith("export.readChunk", { path: "/data/exports/schema-model-1.json", offset: 5 });
+    const [name, filter] = m.saveBytes.mock.calls[0];
     expect(name).toBe("db.qschema.json");
-    expect(new TextDecoder().decode(bytes)).toBe("{}");
+    expect(new TextDecoder().decode(Uint8Array.from(m.written[0]))).toBe('{"a":1}');
     expect(filter.extension).toBe("json");
     expect(m.toast).toHaveBeenCalledWith("success", "Saved /tmp/db.qschema.json");
   });
   it("stays quiet when the save dialog is cancelled, and ignores sides that are not ready", async () => {
-    m.rpc.mockResolvedValue({ fileName: "f", json: "{}" });
+    m.rpc.mockImplementation(async (method: string) =>
+      method === "schemaCompare.exportModel" ? { fileName: "f", path: "/data/exports/f.json", bytes: 2 } : { data: btoa("{}"), next: 2, done: true });
     m.saveBytes.mockResolvedValue(null);
     await A.exportSchemaModel({ kind: "live", profileId: "p", database: "db" });
     expect(m.toast).not.toHaveBeenCalled();
     await A.exportSchemaModel({ kind: "file", token: "t", name: "n" });
     await A.exportSchemaModel({ kind: "live" });
-    expect(m.rpc).toHaveBeenCalledTimes(1);
+    // The export and its first part (read before the dialog, so a swept file fails at once); nothing after the cancel.
+    expect(m.rpc.mock.calls.map((c) => c[0])).toEqual(["schemaCompare.exportModel", "export.readChunk"]);
   });
-  it("reports failures", async () => {
-    m.rpc.mockRejectedValue(new Error("no access"));
+  it("reports failures including plain string rejections", async () => {
+    m.rpc.mockRejectedValueOnce(new Error("no access"));
     await A.exportSchemaModel({ kind: "live", profileId: "p", database: "db" });
     expect(m.toast).toHaveBeenCalledWith("error", "no access");
+
+    m.toast.mockClear();
+    m.rpc.mockRejectedValueOnce("disk full");
+    await A.exportSchemaModel({ kind: "live", profileId: "p", database: "db" });
+    expect(m.toast).toHaveBeenCalledWith("error", "disk full");
   });
 });

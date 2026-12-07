@@ -8,7 +8,10 @@ import { unzip } from "./zip";
 
 type Handler = (e: { data: unknown }) => Promise<void>;
 const posted: unknown[] = [];
-const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown) => void } = { postMessage: (m) => void posted.push(m) };
+// As a real worker: the transfer list detaches what it names, so a buffer sent twice fails as it would in the webview.
+const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown, transfer?: Transferable[]) => void } = {
+  postMessage: (m, transfer = []) => void posted.push(structuredClone(m, { transfer })),
+};
 
 beforeAll(async () => {
   vi.stubGlobal("self", fakeSelf);
@@ -16,13 +19,38 @@ beforeAll(async () => {
 });
 afterEach(() => (posted.length = 0));
 
+/**
+ * Drives the worker's pull protocol (memory audit 2026-11-27 M3): the request, then "next" until done or an error.
+ * Leaves the joined bytes (or the error message) as the one posted message, as the old single reply was.
+ */
+async function drive(data: unknown): Promise<void> {
+  const start = posted.length;
+  await fakeSelf.onmessage!({ data });
+  const parts: Uint8Array[] = [];
+  for (;;) {
+    await fakeSelf.onmessage!({ data: "next" });
+    const m = posted.pop() as { chunk?: Uint8Array; done?: boolean; error?: string };
+    if (m.chunk) parts.push(m.chunk);
+    else {
+      posted.length = start;
+      if (m.done) {
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let off = 0;
+        for (const p of parts) (out.set(p, off), (off += p.length));
+        posted.push(out);
+      } else posted.push(m);
+      return;
+    }
+  }
+}
+
 const ipc = (b: RecordBatch) => {
   const bytes = tableToIPC(new Table([b]), "stream");
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 };
 async function run(format: string, b: RecordBatch) {
   posted.length = 0;
-  await fakeSelf.onmessage!({ data: { format, batches: [ipc(b)], sheetName: "Result" } });
+  await drive({ format, batches: [ipc(b)], sheetName: "Result" });
   return posted[0] as Uint8Array;
 }
 const text = async (format: string, b: RecordBatch) => new TextDecoder().decode(await run(format, b));

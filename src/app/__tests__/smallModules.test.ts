@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: (...a: any[]) => h.save(...a
 vi.mock("@tauri-apps/plugin-fs", () => ({ writeFile: (...a: any[]) => (h.write as any)(...a) }));
 
 import { DATA_PLANE_LOST, EngineDown, installEngineStatus, showStartupNotices, useEngineStatus, whyEngineDown } from "../engineStatus";
-import { saveBytes } from "../saveBytes";
+import { saveBytes, saveChunks, WRITE_CHUNK_BYTES } from "../saveBytes";
 import { closeTool, openTool } from "../toolActions";
 import { workspaceHooks } from "../actions";
 import { useUi } from "../../store/ui";
@@ -207,6 +207,87 @@ describe("saveBytes", () => {
     expect(await saveBytes("d.png", new Uint8Array([1, 2]), filter)).toBe("/tmp/d.png");
     expect(h.write).toHaveBeenCalledWith("/tmp/d.png", new Uint8Array([1, 2]));
     expect(h.save).toHaveBeenLastCalledWith({ defaultPath: "d.png", filters: [{ name: "PNG", extensions: ["png"] }] });
+  });
+});
+
+// Memory audit 2026-11-27 M3 / N-S7: an export's parts are appended as they come; the whole file is never held.
+describe("saveChunks", () => {
+  beforeEach(() => { h.save.mockReset(); h.write.mockReset(); h.write.mockImplementation(async () => {}); });
+  const parts = (...p: Uint8Array[]) => { const q = [...p]; return vi.fn(async () => q.shift() ?? null); };
+  it("Tauri: dialog first, then the first write replaces the file and the rest append; small parts are joined without copying large ones", async () => {
+    h.tauri = true;
+    h.save.mockResolvedValueOnce("/tmp/x.csv");
+    let works = 0;
+    const work = <T,>(f: () => Promise<T>) => (works++, f());
+    const big = new Uint8Array(WRITE_CHUNK_BYTES);
+    expect(await saveChunks("x.csv", parts(new Uint8Array([1]), new Uint8Array([2]), big, new Uint8Array([3])), filter, work)).toBe("/tmp/x.csv");
+    expect(works).toBe(1);
+    expect(h.write).toHaveBeenCalledTimes(3);
+    const [first, second, third] = h.write.mock.calls as unknown as [string, Uint8Array, { append: boolean }][];
+    expect(first[0]).toBe("/tmp/x.csv");
+    expect([...first[1]]).toEqual([1, 2]); // small parts joined before the multi-MB chunk
+    expect(first[2]).toEqual({ append: false });
+    expect(second[1]).toBe(big); // large chunk passed through without an extra copy
+    expect(second[2]).toEqual({ append: true });
+    expect([...third[1]]).toEqual([3]);
+    expect(third[2]).toEqual({ append: true });
+  });
+  it("Tauri: a cancelled dialog pulls nothing; an export with no parts still writes an empty file", async () => {
+    h.tauri = true;
+    h.save.mockResolvedValueOnce(null);
+    const next = parts(new Uint8Array([1]));
+    expect(await saveChunks("x.csv", next, filter)).toBeNull();
+    expect(next).not.toHaveBeenCalled();
+    h.save.mockResolvedValueOnce("/tmp/e.csv");
+    expect(await saveChunks("e.csv", parts(), filter)).toBe("/tmp/e.csv");
+    expect(h.write).toHaveBeenCalledWith("/tmp/e.csv", new Uint8Array(0), { append: false });
+  });
+  it("Tauri: a failure after a write empties the file and says so; string rejections and failed cleanup report accurately", async () => {
+    h.tauri = true;
+    h.save.mockResolvedValueOnce("/tmp/f.csv");
+    const big = new Uint8Array(WRITE_CHUNK_BYTES);
+    let n = 0;
+    const failing = vi.fn(async () => (n++ === 0 ? big : Promise.reject(new Error("The export failed."))));
+    await expect(saveChunks("f.csv", failing, filter)).rejects.toThrow("The export failed. The file /tmp/f.csv was left empty.");
+    expect(h.write).toHaveBeenLastCalledWith("/tmp/f.csv", new Uint8Array(0));
+
+    // Tauri plugin-fs rejects with plain strings; failed cleanup must not claim the file was emptied.
+    h.write.mockReset();
+    h.write
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce("No space left on device (os error 28)")
+      .mockRejectedValueOnce("No space left on device (os error 28)");
+    h.save.mockResolvedValueOnce("/tmp/full.csv");
+    await expect(saveChunks("full.csv", parts(big, new Uint8Array([1])), filter)).rejects.toThrow(
+      "No space left on device (os error 28) The file /tmp/full.csv could not be cleared and may be incomplete.",
+    );
+
+    // A first writeFile failing with a plain string wraps into an Error and attempts cleanup.
+    h.write.mockReset();
+    h.write.mockRejectedValueOnce("Permission denied").mockResolvedValueOnce(undefined);
+    h.save.mockResolvedValueOnce("/tmp/first.csv");
+    await expect(saveChunks("first.csv", parts(new Uint8Array([1])), filter)).rejects.toThrow(
+      "Permission denied The file /tmp/first.csv was left empty.",
+    );
+
+    // Failure before any writeFile leaves no file touched.
+    h.write.mockReset();
+    h.write.mockImplementation(async () => {});
+    h.save.mockResolvedValueOnce("/tmp/g.csv");
+    await expect(saveChunks("g.csv", vi.fn(async () => Promise.reject(new Error("boom"))), filter)).rejects.toThrow(/^boom$/);
+    expect(h.write).not.toHaveBeenCalled();
+  });
+  it("browser: every part goes into one download", async () => {
+    vi.useFakeTimers();
+    h.tauri = false;
+    let blob: Blob | undefined;
+    URL.createObjectURL = vi.fn((b: Blob) => ((blob = b), "blob:2"));
+    URL.revokeObjectURL = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    expect(await saveChunks("b.csv", parts(new Uint8Array([65]), new Uint8Array([66])), filter)).toBe("b.csv");
+    expect(await blob!.text()).toBe("AB");
+    click.mockRestore();
+    vi.useRealTimers();
   });
 });
 

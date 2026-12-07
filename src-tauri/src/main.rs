@@ -9,6 +9,7 @@ mod injection;
 mod instance;
 mod ipc;
 mod keyring;
+mod memory;
 mod native;
 mod shell_log;
 mod sidecar;
@@ -19,8 +20,11 @@ mod window_state;
 use tauri::{Manager, RunEvent, WindowEvent};
 
 fn main() {
-    // M18/M21: a panic leaves a crash record in the shell log before `panic = "abort"` ends the process.
+    // M18/M21: a panic leaves a crash record in the shell log before `panic = "abort"` ends the process (no threads spawned).
     shell_log::install_panic_hook();
+    // H4: before any thread starts (Linux with glibc only; memory.rs).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    memory::limit_linux_threads_and_arenas();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -43,10 +47,17 @@ fn main() {
             // before the slower steps below (§16).
             if let Some(window) = app.get_webview_window(close::MAIN) {
                 theme::apply(&window, app.path().app_config_dir().ok().as_deref());
+                // M11: WebKitGTK's document-viewer cache model (memory.rs).
+                #[cfg(target_os = "linux")]
+                memory::document_viewer_cache(&window);
                 window_state::restore(&window);
             }
             // M23: the first instance owns the saved tabs; a second window starts with a new tab.
-            app.manage(data.as_deref().map(instance::claim).unwrap_or(instance::Workspace::UNCLAIMED));
+            let workspace = data.as_deref().map(instance::claim).unwrap_or(instance::Workspace::UNCLAIMED);
+            if workspace.owner {
+                app.state::<files::DbGrants>().prune_unbound();
+            }
+            app.manage(workspace);
             // Spawned on the main thread: Linux PR_SET_PDEATHSIG fires when the *spawning thread* exits (§4 step 4). A
             // spawn that fails (M18: a quarantined or missing binary) never aborts the app: the window opens and says why.
             sidecar::start(app.handle());
@@ -82,6 +93,14 @@ fn main() {
         // H4: closing the main window first asks the webview what closing would end (src/app/quit.ts).
         RunEvent::WindowEvent { label, event: WindowEvent::CloseRequested { api, .. }, .. } if label == close::MAIN => {
             close::on_request(handle, || api.prevent_close());
+        }
+        // N-R2: a minimized or hidden main window asks WebView2 for its low memory target, a shown one for the normal
+        // one (memory.rs). Minimizing resizes the window and takes its focus; restoring does both again.
+        #[cfg(windows)]
+        RunEvent::WindowEvent { label, event: WindowEvent::Resized(_) | WindowEvent::Focused(_), .. } if label == close::MAIN => {
+            if let Some(window) = handle.get_webview_window(close::MAIN) {
+                memory::follow_window(&window);
+            }
         }
         // The OS quitting the app while the window is open (macOS Quit) asks the same; a programmatic exit or restart
         // (code set) never waits.

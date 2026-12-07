@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { tableFromArrays, tableToIPC, type RecordBatch, type Schema } from "apache-arrow";
 
 import {
-  decodeStream, isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution, FRAME_BATCH, FRAME_END_EXECUTION, FRAME_END_RESULT, FRAME_GONE, FRAME_SCHEMA,
+  decodeStream, isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution, FRAME_BATCH, FRAME_END_EXECUTION, FRAME_END_RESULT, FRAME_ENVELOPE, FRAME_GONE, FRAME_SCHEMA,
 } from "../frames";
 
 const { queue, resultsNext, invoke } = vi.hoisted(() => {
@@ -12,12 +12,13 @@ const { queue, resultsNext, invoke } = vi.hoisted(() => {
 vi.mock("../transport", () => ({ transport: () => ({ resultsNext, invoke }) }));
 
 const ipc = (cols: Record<string, Int32Array>) => tableToIPC(tableFromArrays(cols), "stream");
+/** The shell's envelope (FRAME_ENVELOPE = 8): [kind][resultIndex u16 LE][5 zero bytes][payload]. */
 const frame = (kind: number, resultIndex: number, payload: Uint8Array = new Uint8Array(0)) => {
-  const f = new Uint8Array(3 + payload.length);
+  const f = new Uint8Array(FRAME_ENVELOPE + payload.length);
   f[0] = kind;
   f[1] = resultIndex & 0xff;
   f[2] = resultIndex >> 8;
-  f.set(payload, 3);
+  f.set(payload, FRAME_ENVELOPE);
   return f;
 };
 
@@ -36,12 +37,27 @@ function recorder() {
 
 describe("frames: decodeStream", () => {
   it("decodes a payload that sits at an unaligned offset inside a larger buffer", () => {
-    const f = frame(FRAME_BATCH, 0, ipc({ id: Int32Array.from([7, 8, 9]) }));
+    const bytes = ipc({ id: Int32Array.from([7, 8, 9]) });
+    const f = new Uint8Array(3 + bytes.length);
+    f.set(bytes, 3);
     const payload = f.subarray(3);
     expect(payload.byteOffset % 8).not.toBe(0);
     const { schema, batches } = decodeStream(payload);
     expect(schema.fields.map((x) => x.name)).toEqual(["id"]);
     expect(batches[0].getChildAt(0)!.toArray()).toEqual(Int32Array.from([7, 8, 9]));
+  });
+  // Memory audit 2026-11-27 M1: the shell's 8-byte envelope keeps the payload aligned, so it is decoded in place.
+  it("decodes a payload after the 8-byte envelope in place, without copying it", () => {
+    expect(FRAME_ENVELOPE).toBe(8);
+    const f = frame(FRAME_BATCH, 0, ipc({ id: Int32Array.from([1, 2]) }));
+    const payload = f.subarray(FRAME_ENVELOPE);
+    expect(payload.byteOffset % 8).toBe(0);
+    const slice = vi.spyOn(payload, "slice");
+    const { batches } = decodeStream(payload);
+    expect(slice).not.toHaveBeenCalled();
+    expect(batches[0].getChildAt(0)!.toArray()).toEqual(Int32Array.from([1, 2]));
+    // The decoded column reads the frame's own buffer: no copy was made.
+    expect((batches[0].getChildAt(0)!.data[0].values as Int32Array).buffer).toBe(f.buffer);
   });
   it("drops empty batches (a schema-only stream has none)", () => {
     expect(decodeStream(ipc({ id: new Int32Array(0) })).batches).toEqual([]);
@@ -134,6 +150,11 @@ describe("frames: streamExecution", () => {
     await expect(done).rejects.toBeInstanceOf(ResultsDroppedError);
     await expect(done).rejects.toThrow(/dropped: nothing read them for 30 s/);
     expect(invoke).not.toHaveBeenCalled();
+  });
+  it("a truncated non-empty frame shorter than the envelope ends the stream and discards", async () => {
+    queue.push(Uint8Array.of(FRAME_BATCH, 0, 0));
+    await expect(streamExecution("short", recorder().sink).done).rejects.toThrow("Truncated results frame");
+    expect(invoke).toHaveBeenCalledWith("results_discard", { executionId: "short" });
   });
   it("a stream that reached its end discards nothing when cancelled later", async () => {
     queue.push(frame(FRAME_END_EXECUTION, 0));

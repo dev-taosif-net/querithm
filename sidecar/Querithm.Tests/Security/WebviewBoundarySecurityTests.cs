@@ -97,7 +97,9 @@ public sealed class WebviewBoundarySecurityTests
         Assert.Equal(["$DATA/querithm/scripts"], perms.Single(p => p.Id == "fs:allow-read-dir").Allow);
         // Binary writes go only to a path the user picked in the save dialog (the dialog adds it to the scope at run time).
         Assert.Empty(perms.Single(p => p.Id == "fs:allow-write-file").Allow);
-        Assert.True(Allows("fs:allow-read-text-file", "$DATA/querithm/exports/sessions.csv"));
+        // N-S7: staged exports reach the webview a part at a time over RPC (export.readChunk); no fs read scope reaches them.
+        Assert.False(Allows("fs:allow-read-text-file", "$DATA/querithm/exports/sessions.csv"));
+        Assert.Equal(["$DATA/querithm/scripts/*"], perms.Single(p => p.Id == "fs:allow-read-text-file").Allow);
         Assert.False(Allows("fs:allow-read-text-file", "$DATA/querithm/store.db"));
         Assert.False(Allows("fs:allow-read-text-file", "$DATA/querithm/known_hosts"));
     }

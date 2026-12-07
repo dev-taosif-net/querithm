@@ -95,7 +95,7 @@ public sealed class Services : IAsyncDisposable
             Debug = new DebugService(sessions, notifier, logs.CreateLogger("debug"), executions.Guard),
             DataEditor = dataEditor,
             Imports = new Core.Import.ImportService(sessions, executions, metadata, notifier, dir, logs.CreateLogger("import")),
-            SchemaCompare = new Core.Compare.SchemaCompareService(sessions, objects, providers, definitions, logs.CreateLogger("compare")),
+            SchemaCompare = new Core.Compare.SchemaCompareService(sessions, objects, providers, definitions, logs.CreateLogger("compare"), monitors.Exporter),
             Definitions = definitions,
             DataCompare = new Core.Compare.DataCompareService(sessions, metadata, executions, notifier, logs.CreateLogger("datacompare")),
             Refactor = new Core.Refactor.RefactorService(sessions, metadata, objects, definitions, providers),
@@ -848,6 +848,11 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<HistoryResult> MonitorHistory(HistoryParams p) => Task.FromResult(s.Monitors.History(p));
     public Task MonitorHistorySettings(HistorySettingsParams p) { s.Monitors.HistorySettings(p); return Task.CompletedTask; }
     public Task<MonitorFileResult> MonitorExport(MonitorExportParams p) => Task.Run(() => s.Monitors.Export(p));
+    public Task<ExportChunk> ExportReadChunk(ExportChunkParams p)
+    {
+        var req = Required(p, "export.readChunk");
+        return Task.Run(() => s.Monitors.Exporter.ReadChunk(req.Path, req.Offset));
+    }
 
     public Task<QueryExecuteResult> BenchSynthetic(SyntheticParams p) => Task.FromResult(s.Executions.Synthetic(p));
 }

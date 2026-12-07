@@ -56,6 +56,10 @@ const uiPort = Number(process.env.QUERITHM_UI_PORT ?? 1420);
 const bridgePort = Number(process.env.QUERITHM_BRIDGE_PORT ?? 1421);
 // The SQL Server fixture's host, as for the integration tests (ARCHITECTURE §16).
 const mssqlHost = process.env.QUERITHM_IT_MSSQL_HOST || "localhost";
+// As the integration suite: another SQL Server can stand in for the fixture's 14333 (e.g. a scratch container).
+const mssqlPort = Number(process.env.QUERITHM_IT_MSSQL_PORT || 14333);
+// The container that stands in for it, where sqlcmd runs the checks made outside Querithm.
+const mssqlContainer = process.env.QUERITHM_SMOKE_MSSQL_CONTAINER || "querithm-fixture-mssql-1";
 // --no-build reuses the bench's dist/; when there is none (CI skips the bench after a failed step) it builds anyway, or
 // vite preview exits at once and the run reports a busy port it never had.
 // On Windows pnpm is pnpm.cmd, which only a shell finds: without one the build silently did not run and the page then
@@ -81,17 +85,17 @@ function mssqlActivity() {
     "(SELECT COUNT(*) FROM sys.dm_tran_session_transactions x WHERE x.session_id = s.session_id) AS open_tx, LEFT(t.text, 160) AS sql " +
     "FROM sys.dm_exec_sessions s LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) t " +
     "WHERE s.is_user_process = 1 AND s.session_id <> @@SPID ORDER BY s.session_id";
-  const r = spawnSync("docker", ["exec", "querithm-fixture-mssql-1", "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-W", "-s", "|", "-Q", sql], { encoding: "utf8", timeout: 15_000 });
+  const r = spawnSync("docker", ["exec", mssqlContainer, "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-W", "-s", "|", "-Q", sql], { encoding: "utf8", timeout: 15_000 });
   return r.status === 0 ? r.stdout : `(sqlcmd failed: ${r.error?.message ?? r.stderr})`;
 }
 /** A foreign session on the fixture SQL Server (sqlcmd in the container), left running in the background. */
 function sqlBg(sql) {
-  return spawn("docker", ["exec", "querithm-fixture-mssql-1", "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", "SalesDB", "-Q", sql],
+  return spawn("docker", ["exec", mssqlContainer, "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", "SalesDB", "-Q", sql],
     { stdio: "ignore", env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
 }
 /** A short statement on the fixture SQL Server; returns its single-column output. */
 function sqlNow(sql, db = "SalesDB") {
-  const r = spawnSync("docker", ["exec", "querithm-fixture-mssql-1", "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", db, "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + sql],
+  const r = spawnSync("docker", ["exec", mssqlContainer, "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", db, "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + sql],
     { encoding: "utf8", timeout: 60_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
   return (r.stdout ?? "").trim();
 }
@@ -642,7 +646,7 @@ try {
   await shot("01b-update-failed");
   await clickButton("Later");
   if (await page.evaluate(() => !document.querySelector('button[aria-label="Update to Querithm 9.9.9"]'))) errors.push("Update button vanished after a failed install");
-  const fx = await page.evaluate((host, password) => window.__bench.setupFixture({ host, port: 14333, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW);
+  const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);
   console.log("fixture", fx);
   await sleep(1500);
   await shot("02-connected");
@@ -1344,11 +1348,11 @@ try {
   await shot("06-palette");
   await page.keyboard.press("Escape");
   // Production guard: a Prod profile, then DELETE without WHERE must show the sidecar-enforced dialogs.
-  await page.evaluate(async (host) => {
+  await page.evaluate(async (host, mssqlPort) => {
     const b = window.__bench;
-    const p = await b.rpc("profile.save", { id: "", name: "Primary Billing", engine: "mssql", host, port: 14333, auth: "sql", username: "sa", environment: "prod", tlsMode: "mandatory", trustCert: true, databaseDefault: "SalesDB" });
+    const p = await b.rpc("profile.save", { id: "", name: "Primary Billing", engine: "mssql", host, port: mssqlPort, auth: "sql", username: "sa", environment: "prod", tlsMode: "mandatory", trustCert: true, databaseDefault: "SalesDB" });
     window.__prodProfile = p.id;
-  }, mssqlHost);
+  }, mssqlHost, mssqlPort);
   await page.evaluate((pw) => window.__bench.useProd(window.__prodProfile, pw), MSSQL_PW);
   await sleep(1500);
   // Strict mode verifies the calm first-query guard, then the destructive statement guard (always restore default Risky).

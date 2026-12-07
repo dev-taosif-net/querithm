@@ -4,7 +4,7 @@ import ExportWorker from "./export.worker?worker";
 import type { ExportFormat, ExportRequest } from "./export.worker";
 import { isTauri } from "../ipc/transport";
 import { toast } from "../store/ui";
-import { saveBytes } from "../app/saveBytes";
+import { saveChunks } from "../app/saveBytes";
 import { busyKey, trackBusy } from "../app/busy";
 
 /**
@@ -34,13 +34,65 @@ function setBuffers(rs: ArrowResultSet): ArrayBuffer[] {
   return rs.schema ? [toBuffer(tableToIPC(new Table(rs.schema), "stream"))] : [];
 }
 
-function inWorker(request: ExportRequest, transfer: ArrayBuffer[]): Promise<Uint8Array> {
-  const worker = new ExportWorker();
-  return new Promise<Uint8Array>((resolve, reject) => {
-    worker.onmessage = (e) => (e.data instanceof Uint8Array ? resolve(e.data) : reject(new Error((e.data as { error: string }).error)));
-    worker.onerror = (e) => reject(new Error(e.message));
-    worker.postMessage(request, transfer);
-  }).finally(() => worker.terminate());
+/**
+ * The export's bytes from a worker, a part per call (memory audit 2026-11-27 M3): each `next` asks the worker for one
+ * part, so nothing is built ahead of the file writer. Null at the end. `close` ends the worker (also after an error).
+ * The worker starts only on the first `next`, after the save dialog, so a cancelled dialog formats nothing.
+ */
+export function workerChunks(
+  prepare: () => { request: ExportRequest; transfer: ArrayBuffer[] },
+  make: () => Worker = () => new ExportWorker(),
+) {
+  let worker: Worker | undefined;
+  let finished = false;
+  let settlePending: (() => void) | undefined;
+  const close = () => {
+    finished = true;
+    worker?.terminate();
+    worker = undefined;
+    const settle = settlePending;
+    settlePending = undefined;
+    settle?.();
+  };
+  const next = (): Promise<Uint8Array | null> => {
+    if (finished) return Promise.resolve(null);
+    if (!worker) {
+      const { request, transfer } = prepare();
+      const w = make();
+      try {
+        w.postMessage(request, transfer);
+      } catch (e) {
+        w.terminate();
+        finished = true;
+        return Promise.reject(e);
+      }
+      worker = w;
+    }
+    const w = worker;
+    return new Promise<Uint8Array | null>((resolve, reject) => {
+      settlePending = () => resolve(null);
+      w.onmessage = (e) => {
+        settlePending = undefined;
+        const d = e.data as { chunk?: Uint8Array; done?: boolean; error?: string };
+        if (d.chunk) return resolve(d.chunk);
+        close();
+        if (d.done) resolve(null);
+        else reject(new Error(d.error ?? "The export failed."));
+      };
+      w.onerror = (e) => {
+        settlePending = undefined;
+        close();
+        reject(new Error(e.message || "The export worker failed."));
+      };
+      w.onmessageerror = () => {
+        settlePending = undefined;
+        close();
+        reject(new Error("The export worker sent an unreadable message."));
+      };
+      w.postMessage("next");
+    });
+  };
+  return { next, close };
 }
 
 /** Exports being built or saved; a second click on the same one while it is open is ignored. */
@@ -58,12 +110,18 @@ export async function exportResultSet(rs: ArrowResultSet, format: ExportFormat, 
   exporting.add(key);
   try {
     const info = exportFormats.find((f) => f.format === format)!;
-    const batches = setBuffers(rs);
-    const bytes = await trackBusy(key, `Exporting ${rs.rowCount.toLocaleString()} rows to ${format.toUpperCase()}…`,
-      () => inWorker({ format, batches, sheetName: baseName }, batches), { short: "Exporting…" });
-    const path = await saveBytes(`${baseName}.${format}`, bytes, { name: info.filter, extension: format, mime: info.mime });
-    if (path && isTauri) toast("success", `Exported ${rs.rowCount.toLocaleString()} rows to ${path}`);
-    return !!path;
+    const chunks = workerChunks(() => {
+      const batches = setBuffers(rs);
+      return { request: { format, batches, sheetName: baseName }, transfer: batches };
+    });
+    try {
+      const path = await saveChunks(`${baseName}.${format}`, chunks.next, { name: info.filter, extension: format, mime: info.mime },
+        (f) => trackBusy(key, `Exporting ${rs.rowCount.toLocaleString()} rows to ${format.toUpperCase()}…`, f, { short: "Exporting…" }));
+      if (path && isTauri) toast("success", `Exported ${rs.rowCount.toLocaleString()} rows to ${path}`);
+      return !!path;
+    } finally {
+      chunks.close();
+    }
   } finally {
     exporting.delete(key);
   }
@@ -94,12 +152,19 @@ export async function exportAllResultSets(sets: readonly ArrowResultSet[], forma
 }
 
 async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportFormat, baseName: string, key: string) {
-  const all = sets.map((rs) => ({ name: `Result set ${rs.index + 1}`, batches: setBuffers(rs) }));
-  const bytes = await trackBusy(key, `Exporting ${sets.length} result sets…`,
-    () => inWorker({ format, batches: [], all }, all.flatMap((a) => a.batches)), { short: "Exporting…" });
   const ext = format === "xlsx" ? "xlsx" : "zip";
   const filter = format === "xlsx" ? exportFormats.find((f) => f.format === "xlsx")! : { filter: `${format.toUpperCase()} files (zip)`, mime: "application/zip" };
-  const path = await saveBytes(`${baseName}-all-results.${ext}`, bytes, { name: filter.filter, extension: ext, mime: filter.mime });
+  const chunks = workerChunks(() => {
+    const all = sets.map((rs) => ({ name: `Result set ${rs.index + 1}`, batches: setBuffers(rs) }));
+    return { request: { format, batches: [], all }, transfer: all.flatMap((a) => a.batches as ArrayBuffer[]) };
+  });
+  let path: string | null;
+  try {
+    path = await saveChunks(`${baseName}-all-results.${ext}`, chunks.next, { name: filter.filter, extension: ext, mime: filter.mime },
+      (f) => trackBusy(key, `Exporting ${sets.length} result sets…`, f, { short: "Exporting…" }));
+  } finally {
+    chunks.close();
+  }
   const rows = sets.reduce((n, rs) => n + rs.rowCount, 0);
   const cut = sets.filter((rs) => rs.truncated).length;
   if (path && isTauri) toast(cut ? "warn" : "success", `Exported ${sets.length} result sets (${rows.toLocaleString()} rows) to ${path}${cut ? `. The row limit cut ${cut === 1 ? "one of them" : `${cut} of them`}: they hold the fetched rows only.` : ""}`);

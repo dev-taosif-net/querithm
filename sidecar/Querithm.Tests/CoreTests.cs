@@ -302,6 +302,38 @@ public class TruncatedCellStoreTests
         Assert.Equal(TruncatedCellStore.BudgetBytes, b.Remaining); // the released run may store again
     }
 
+    // Review 2026-12-07: runs still streaming no longer evict each other in turn while an ended run holds values.
+    [Fact]
+    public void A_full_shared_budget_releases_an_ended_run_before_a_streaming_one()
+    {
+        var budget = new TruncatedCellBudget(100);
+        var streaming = new TruncatedCellStore(budget);
+        var ended = new TruncatedCellStore(budget);
+        var next = new TruncatedCellStore(budget);
+        Assert.True(streaming.TryAdd(0, 0, 0, "s", 40));
+        Assert.True(ended.TryAdd(0, 0, 0, "e", 40));
+        ended.MarkEnded(); // used more recently than the streaming run, but it ended
+
+        Assert.True(next.TryAdd(0, 0, 0, "n", 40));
+
+        Assert.Null(ended.Get(0, 0, 0));
+        Assert.Equal("s", streaming.Get(0, 0, 0));
+        Assert.Equal("n", next.Get(0, 0, 0));
+        // Only streaming runs left: least recently used goes, as before.
+        Assert.True(new TruncatedCellStore(budget).TryAdd(0, 0, 0, "m", 40));
+        Assert.Null(streaming.Get(0, 0, 0)); // read before next above
+        Assert.Equal("n", next.Get(0, 0, 0));
+    }
+
+    [Fact]
+    public void A_finished_execution_marks_its_store_ended()
+    {
+        var e = new Execution(Ulid.New(), null, "", new ExecuteOptions());
+        Assert.False(e.Cells.Ended);
+        e.Finished = true;
+        Assert.True(e.Cells.Ended);
+    }
+
     [Fact]
     public void A_run_never_releases_its_own_values_and_refuses_what_cannot_fit()
     {
@@ -313,6 +345,40 @@ public class TruncatedCellStoreTests
         Assert.False(new TruncatedCellStore(budget).TryAdd(0, 0, 0, "huge", 101));
         Assert.Equal("a1", a.Get(0, 0, 0)); // a value larger than the whole budget evicts nothing
         Assert.Equal(70, budget.Bytes);
+
+        // When owner itself cannot fit within LimitBytes even if every other store is cleared, nothing else is evicted.
+        var b = new TruncatedCellStore(budget);
+        Assert.True(b.TryAdd(0, 0, 0, "b1", 20));
+        Assert.False(a.TryAdd(0, 2, 0, "a3", 40)); // 70 + 40 > 100
+        Assert.Equal("b1", b.Get(0, 0, 0));
+        Assert.Equal(90, budget.Bytes);
+    }
+
+    [Fact]
+    public void Rename_script_create_module_handles_trailing_line_comments_and_duckdb_if_not_exists()
+    {
+        var sqlite = new Querithm.Providers.Sqlite.SqliteRenameScripts();
+        var sql1 = sqlite.CreateModule(new Querithm.Contract.Providers.ModelModule
+        {
+            Schema = "main", Name = "v", Kind = Querithm.Contract.Providers.ModuleKind.View,
+            Definition = "CREATE VIEW v AS SELECT 1 -- keep comment",
+        }, 3);
+        Assert.EndsWith("-- keep comment\n;", sql1);
+        Assert.Equal("CREATE VIEW v AS SELECT 1;", sqlite.CreateModule(new Querithm.Contract.Providers.ModelModule
+        {
+            Schema = "main", Name = "v", Kind = Querithm.Contract.Providers.ModuleKind.View,
+            Definition = "CREATE VIEW v AS SELECT 1;",
+        }, 3));
+
+        var duck = new Querithm.Providers.DuckDb.DuckDbRenameScripts();
+        var sql2 = duck.CreateModule(new Querithm.Contract.Providers.ModelModule
+        {
+            Schema = "main", Name = "v", Kind = Querithm.Contract.Providers.ModuleKind.View,
+            Definition = "CREATE VIEW IF NOT EXISTS v AS SELECT 1 -- tail",
+        }, 1);
+        Assert.StartsWith("CREATE OR REPLACE VIEW", sql2);
+        Assert.DoesNotContain("IF NOT EXISTS", sql2, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("-- tail\n;", sql2);
     }
 
     [Fact]

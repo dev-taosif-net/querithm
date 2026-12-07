@@ -103,11 +103,28 @@ describe("bridge transport", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(JSON.parse(ws.sent[0])).toMatchObject({ cmd: "results_next", args: { executionId: "exec" } });
-    const buf = new ArrayBuffer(7);
+    // [u32 id][4 zero bytes][frame]: the frame starts at byte 8, so its payload (after the 8-byte envelope) is aligned (M1).
+    const buf = new ArrayBuffer(8 + 9);
     new DataView(buf).setUint32(0, 1, true);
-    new Uint8Array(buf).set([2, 5, 0], 4);
+    new Uint8Array(buf).set([2, 5, 0, 0, 0, 0, 0, 0, 42], 8);
     ws.onmessage!({ data: buf });
-    expect(Array.from(await p)).toEqual([2, 5, 0]);
+    const f = await p;
+    expect(Array.from(f)).toEqual([2, 5, 0, 0, 0, 0, 0, 0, 42]);
+    expect(f.byteOffset).toBe(8);
+    expect(f.subarray(8).byteOffset % 8).toBe(0);
+  });
+
+  it("rejects truncated binary replies without throwing in onmessage", async () => {
+    const { t, ws } = await load();
+    ws.onopen!();
+    const p = t.resultsNext("exec");
+    await Promise.resolve();
+    await Promise.resolve();
+    const short = new ArrayBuffer(6);
+    new DataView(short).setUint32(0, 1, true);
+    ws.onmessage!({ data: short });
+    await expect(p).rejects.toThrow("Truncated bridge binary reply");
+    expect(() => ws.onmessage!({ data: new ArrayBuffer(2) })).not.toThrow();
   });
 
   it("dispatches events to listeners and supports unlisten", async () => {

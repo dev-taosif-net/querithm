@@ -185,15 +185,18 @@ public sealed class LocalStore
     /// <summary>
     /// An in-memory store gives the pages that deletes freed back to the process (incremental vacuum). A file store does
     /// nothing: SQLite reuses its free pages and each pooled connection's page cache is already bounded by SQLite's
-    /// default (2,000 KiB). A store another connection is writing makes it wait, as the deletes before it do (busy
-    /// retry up to the command timeout); one that still fails keeps its free pages, which the next write reuses.
+    /// default (2,000 KiB). A store another connection is writing makes it wait up to <see cref="VacuumTimeoutSeconds"/>;
+    /// one that still fails keeps its free pages, which the next write reuses.
     /// </summary>
     public void ReclaimFreePages(SqliteConnection c)
     {
         if (!_inMemory) return;
         try
         {
+            // Review 2026-12-07: a short wait, not the default 30 s. Callers may hold a lock (ForgetConnection's publish
+            // lock with the fallback in-memory main store); free pages that stay are reused by the next write.
             using var cmd = c.Cmd("PRAGMA incremental_vacuum;");
+            cmd.CommandTimeout = VacuumTimeoutSeconds;
             cmd.ExecuteNonQuery();
         }
         catch (SqliteException ex)
@@ -201,6 +204,9 @@ public sealed class LocalStore
             _log?.LogDebug("The in-memory store kept its free pages ({Code}); they are reused by the next write", ex.SqliteErrorCode);
         }
     }
+
+    /// <summary>How long <see cref="ReclaimFreePages"/> waits for another connection's write (seconds).</summary>
+    internal const int VacuumTimeoutSeconds = 1;
 
     /// <summary>Pages the database holds, free ones included (tests).</summary>
     internal long PageCount()

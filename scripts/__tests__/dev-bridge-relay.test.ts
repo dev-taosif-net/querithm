@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error plain .mjs dev script without type declarations
 import * as relayModule from "../dev-bridge-relay.mjs";
 
-const { createRelay, framingError, ulid, GONE, KIND_GONE, MAX_FRAME_LEN, FRAME_HEADER_LEN, STALE_CONSUMER_MS, MAX_BUFFERED_BATCHES, REMEMBERED_ENDS, POLL_WAIT_MS } = relayModule;
+const { createRelay, envelope, framingError, ulid, ENVELOPE_LEN, GONE, KIND_GONE, MAX_FRAME_LEN, FRAME_HEADER_LEN, STALE_CONSUMER_MS, MAX_BUFFERED_BATCHES, REMEMBERED_ENDS, POLL_WAIT_MS } = relayModule;
 
 const A = "01AAAAAAAAAAAAAAAAAAAAAAAA";
 const B = "01BBBBBBBBBBBBBBBBBBBBBBBB";
@@ -29,12 +29,23 @@ describe("dev bridge relay = src-tauri/src/ipc.rs relay", () => {
     expect(value("MAX_BUFFERED_BATCHES")).toBe(String(MAX_BUFFERED_BATCHES));
     expect(value("KIND_GONE")).toBe(`0x${KIND_GONE.toString(16).toUpperCase()}`);
     expect(value("FRAME_HEADER_LEN")).toBe("1 + 16 + 2");
+    expect(value("ENVELOPE_LEN")).toBe(String(ENVELOPE_LEN));
+    expect(ENVELOPE_LEN).toBe(8);
+    expect([...GONE]).toEqual([KIND_GONE, 0, 0, 0, 0, 0, 0, 0]);
     expect(FRAME_HEADER_LEN).toBe(19);
     expect(value("MAX_FRAME_LEN")).toBe("256 * 1024 * 1024");
     expect(MAX_FRAME_LEN).toBe(256 * 1024 * 1024);
     expect(value("STALE_CONSUMER")).toBe(`Duration::from_secs(${STALE_CONSUMER_MS / 1000})`);
     expect(value("REMEMBERED_ENDS")).toBe(String(REMEMBERED_ENDS));
     expect(value("POLL_WAIT")).toBe(`Duration::from_secs(${POLL_WAIT_MS / 1000})`);
+  });
+
+  // Memory audit 2026-11-27 M1: [kind][resultIndex u16][5 zero bytes][payload], so the payload stays 8-byte aligned.
+  it("wraps a sidecar frame body in the webview's 8-byte envelope", () => {
+    const body = Buffer.concat([Buffer.from([2]), Buffer.alloc(16, 9), Buffer.from([0x34, 0x12]), Buffer.from("arrow")]);
+    const out = envelope(body);
+    expect([...out.subarray(0, 8)]).toEqual([2, 0x34, 0x12, 0, 0, 0, 0, 0]);
+    expect(out.subarray(8).toString()).toBe("arrow");
   });
 
   it("eight batches are buffered, then the reader must wait until one is taken", async () => {

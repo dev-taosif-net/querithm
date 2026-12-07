@@ -13,8 +13,12 @@ namespace Querithm.Core.Compare;
 /// schemaCompare.*: reads both models, compares them, keeps the last few comparisons so the diff view and the
 /// migration script work from the sidecar's own models — the webview only names items by key.
 /// </summary>
-public sealed class SchemaCompareService(SessionManager sessions, ObjectService objects, ProviderRegistry providers, DefinitionFetcher definitions, ILogger log)
+public sealed class SchemaCompareService(SessionManager sessions, ObjectService objects, ProviderRegistry providers, DefinitionFetcher definitions, ILogger log,
+    Monitoring.MonitorExporter? exports = null)
 {
+    /// <summary>Where exported models are staged for the webview (the app's exports folder; tests: a temp folder).</summary>
+    readonly Monitoring.MonitorExporter _exports = exports ?? new Monitoring.MonitorExporter(Path.Combine(Path.GetTempPath(), "querithm", "exports"));
+
     sealed record Entry(Comparison Comparison, CompareSideInfo Source, CompareSideInfo Target, string? Refusal, DateTime At)
     {
         /// <summary>When the diff view or the script last read it (UTC ticks): an entry idle past <see cref="IdleLimit"/> goes.</summary>
@@ -249,6 +253,10 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
         var model = SchemaComparer.Filter(await ReadLiveAsync(p.SessionId, p.Database, ct).ConfigureAwait(false), p.Schema, dialect.Names);
         var stamp = DateTimeOffset.FromUnixTimeMilliseconds(model.CapturedAt).ToString("yyyyMMdd-HHmm", System.Globalization.CultureInfo.InvariantCulture);
         var baseName = string.Concat($"{model.Database}{(p.Schema != null ? $"-{p.Schema}" : "")}".Select(ch => Path.GetInvalidFileNameChars().Contains(ch) || ch == '/' || ch == '\\' ? '_' : ch));
-        return new SchemaModelFile { FileName = $"{baseName}-{stamp}.qschema.json", Json = JsonSerializer.Serialize(model, Json.Context.SchemaModel) };
+        // N-S7: serialized straight into the staged file, never one string (a model is up to 64 MB) nor a JSON-escaped copy
+        // of it in this result; the webview reads it back in parts.
+        ct.ThrowIfCancellationRequested();
+        var staged = _exports.WriteJson("schema-model", w => JsonSerializer.Serialize(w, model, Json.Context.SchemaModel));
+        return new SchemaModelFile { FileName = $"{baseName}-{stamp}.qschema.json", Path = staged.Path, Bytes = staged.Bytes };
     }
 }

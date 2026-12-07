@@ -6,7 +6,10 @@ import { unzip } from "./zip";
 
 type Handler = (e: { data: unknown }) => Promise<void>;
 const posted: unknown[] = [];
-const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown) => void } = { postMessage: (m) => void posted.push(m) };
+// As a real worker: the transfer list detaches what it names, so a buffer sent twice fails as it would in the webview.
+const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown, transfer?: Transferable[]) => void } = {
+  postMessage: (m, transfer = []) => void posted.push(structuredClone(m, { transfer })),
+};
 
 beforeAll(async () => {
   vi.stubGlobal("self", fakeSelf);
@@ -14,12 +17,37 @@ beforeAll(async () => {
 });
 afterEach(() => (posted.length = 0));
 
+/**
+ * Drives the worker's pull protocol (memory audit 2026-11-27 M3): the request, then "next" until done or an error.
+ * Leaves the joined bytes (or the error message) as the one posted message, as the old single reply was.
+ */
+async function drive(data: unknown): Promise<void> {
+  const start = posted.length;
+  await fakeSelf.onmessage!({ data });
+  const parts: Uint8Array[] = [];
+  for (;;) {
+    await fakeSelf.onmessage!({ data: "next" });
+    const m = posted.pop() as { chunk?: Uint8Array; done?: boolean; error?: string };
+    if (m.chunk) parts.push(m.chunk);
+    else {
+      posted.length = start;
+      if (m.done) {
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let off = 0;
+        for (const p of parts) (out.set(p, off), (off += p.length));
+        posted.push(out);
+      } else posted.push(m);
+      return;
+    }
+  }
+}
+
 const ipc = (b = ordersBatch()) => {
   const bytes = tableToIPC(new Table([b]), "stream");
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 };
 async function run(format: string, batches: ArrayBuffer[], sheetName = "S") {
-  await fakeSelf.onmessage!({ data: { format, batches, sheetName } });
+  await drive({ format, batches, sheetName });
   return posted[0];
 }
 const text = (u: unknown) => new TextDecoder().decode(u as Uint8Array);
@@ -45,6 +73,39 @@ describe("export worker", () => {
     expect(batches).toEqual([null, null, null]);
   });
 
+  // Memory audit 2026-11-27 (M3, rest): CSV/TSV/JSON go out a batch at a time; the next batch is read only when the
+  // writer asks for the next part, so the whole file is never built.
+  it.each(["csv", "tsv", "json"])("%s: parts come a batch at a time, each batch read only when its part is asked for", async (format) => {
+    const batches: (ArrayBuffer | null)[] = [ipc(), ipc(), ipc()];
+    await fakeSelf.onmessage!({ data: { format, batches } });
+    expect(batches.filter(Boolean)).toHaveLength(3); // the request alone formats nothing
+    const sizes: number[] = [];
+    for (;;) {
+      await fakeSelf.onmessage!({ data: "next" });
+      const m = posted.pop() as { chunk?: Uint8Array; done?: boolean };
+      if (!m.chunk) break;
+      sizes.push(m.chunk.length);
+      expect(m.chunk.byteOffset).toBe(0);
+      expect(m.chunk.byteLength).toBe(m.chunk.buffer.byteLength); // its own buffer: transferred, not a view into a bigger one
+    }
+    // header (csv/tsv) or "[" (json), one part per batch, then "]" for json
+    expect(sizes).toHaveLength(format === "json" ? 5 : 4);
+    expect(batches).toEqual([null, null, null]);
+  });
+
+  it("an xlsx part list joins to the same workbook finish() builds", async () => {
+    const { XlsxWriter } = await import("../xlsx");
+    const make = () => {
+      const w = new XlsxWriter([{ name: "a", kind: "text", arrowTypeId: 5 } as never]);
+      w.addRow(["x"]);
+      return w;
+    };
+    const whole = await make().finish();
+    const parts = await make().finishParts();
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.reduce((n, p) => n + p.length, 0)).toBe(whole.length);
+  });
+
   it("drain lets go of a batch before it hands out the next one", async () => {
     const { drain } = await import("../export.worker");
     const batches: (ArrayBuffer | null)[] = [new ArrayBuffer(1), null, new ArrayBuffer(2), new ArrayBuffer(3)];
@@ -63,7 +124,7 @@ describe("export worker", () => {
     for (const format of ["xlsx", "csv"]) {
       const copy = all.map((s) => ({ name: s.name, batches: [...s.batches] }));
       posted.length = 0;
-      await fakeSelf.onmessage!({ data: { format, batches: [], all: copy } });
+      await drive({ format, batches: [], all: copy });
       expect(posted[0]).toBeInstanceOf(Uint8Array);
       expect(copy.flatMap((s) => s.batches)).toEqual([null, null, null]);
     }
@@ -141,7 +202,7 @@ describe("export worker: all result sets of a run (one save)", () => {
   };
   const other = () => ipc(makeBatch([{ name: "code", type: new Utf8(), values: ["A", "B"] }]));
   async function runAll(format: string, all: { name: string; batches: ArrayBuffer[] }[]) {
-    await fakeSelf.onmessage!({ data: { format, batches: [], all } });
+    await drive({ format, batches: [], all });
     return posted[0] as Uint8Array;
   }
 

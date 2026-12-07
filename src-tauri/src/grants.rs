@@ -83,6 +83,9 @@ pub struct Registry {
 
 pub const VERSION: u32 = 1;
 
+/// Unbound grants kept at most (L4). Only the editor's latest pick is waiting for a save, so past this the oldest go.
+pub const MAX_UNBOUND: usize = 32;
+
 impl Registry {
     /// The registry at `file`; a missing file is empty, and so is an unreadable or foreign one (fail closed: no grants).
     pub fn load(file: &Path) -> Registry {
@@ -98,7 +101,7 @@ impl Registry {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = file.with_extension("json.tmp");
+        let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
         let text = serde_json::to_string_pretty(&Registry { version: VERSION, grants: self.grants.clone() }).map_err(io::Error::other)?;
         write_private(&tmp, text.as_bytes())?;
         std::fs::rename(&tmp, file)
@@ -123,7 +126,30 @@ impl Registry {
         let identity = identity_of(&path)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.grants.insert(id.clone(), Grant { path, identity, access: Access::ReadOnly, profile_id: None, consent_at: None, created_at: now });
+        self.cap_unbound(&id);
         Ok((id, name))
+    }
+
+    /// L4: picks no profile took. Unbound grants are named only by the webview's memory (the editor's latest pick), so
+    /// none outlives the run that made it: called at load. Returns how many went.
+    pub fn prune_unbound(&mut self) -> usize {
+        let before = self.grants.len();
+        self.grants.retain(|_, g| g.profile_id.is_some());
+        before - self.grants.len()
+    }
+
+    /// Keeps at most MAX_UNBOUND unbound grants, `keep` (the pick just made) among them; the oldest others go.
+    fn cap_unbound(&mut self, keep: &str) {
+        let mut others: Vec<(u64, String)> =
+            self.grants.iter().filter(|(id, g)| g.profile_id.is_none() && id.as_str() != keep).map(|(id, g)| (g.created_at, id.clone())).collect();
+        if others.len() < MAX_UNBOUND {
+            return;
+        }
+        others.sort();
+        let excess = others.len() + 1 - MAX_UNBOUND;
+        for (_, id) in others.into_iter().take(excess) {
+            self.grants.remove(&id);
+        }
     }
 
     /// Called only after the user answered "Allow writes" in the shell's own dialog; the webview cannot reach this.
@@ -153,13 +179,16 @@ impl Registry {
     }
 
     /// Binds an unbound grant to the profile that saved it; a grant bound to another profile is refused, so duplicating
-    /// a profile never carries its (possibly writable) grant along.
+    /// a profile never carries its (possibly writable) grant along. A profile names one file: any other grant it holds
+    /// (the file it named before another was picked in the editor) goes (L4). True when the registry changed.
     pub fn bind(&mut self, id: &str, profile_id: &str) -> Result<bool, GrantError> {
         self.check_binding(id, Some(profile_id))?;
         let g = self.grants.get_mut(id).ok_or(GrantError::Unknown)?;
-        let changed = g.profile_id.is_none();
+        let newly = g.profile_id.is_none();
         g.profile_id = Some(profile_id.to_owned());
-        Ok(changed)
+        let before = self.grants.len();
+        self.grants.retain(|gid, g| gid.as_str() == id || g.profile_id.as_deref() != Some(profile_id));
+        Ok(newly || self.grants.len() != before)
     }
 
     /// The grant ready for injection: bound to this profile (or unbound), the file still there, at the same canonical
@@ -405,5 +434,92 @@ mod tests {
         assert!(r.get("a").is_none() && r.get("b").is_some());
         assert!(r.revoke("b"));
         assert!(!r.revoke("b"));
+    }
+
+    /// L4: a file picked in the editor for a saved profile replaced its file, but the old grant stayed bound forever.
+    #[test]
+    fn binding_a_new_grant_drops_the_profiles_old_one_only() {
+        let d = dir();
+        let f = file(&d, "a.db");
+        let mut r = Registry::default();
+        r.register(&f, "old".into(), 1).unwrap();
+        r.register(&file(&d, "b.db"), "new".into(), 2).unwrap();
+        r.register(&file(&d, "c.db"), "other".into(), 3).unwrap();
+        r.register(&f, "waiting".into(), 4).unwrap();
+        r.bind("old", "p1").unwrap();
+        r.allow_writes("old", 5).unwrap();
+        r.bind("other", "p2").unwrap();
+        assert!(r.bind("new", "p1").unwrap());
+        assert!(r.get("old").is_none(), "the replaced grant (writable, too) is gone");
+        assert_eq!(r.resolve("old", Some("p1")), Err(GrantError::Unknown));
+        assert!(r.resolve("new", Some("p1")).is_ok());
+        assert!(r.get("other").is_some(), "another profile's grant stays");
+        assert!(r.get("waiting").is_some(), "an unbound pick waiting for its save stays");
+        assert_eq!(r.len(), 3);
+        // Saving the profile again with the same grant changes nothing.
+        assert!(!r.bind("new", "p1").unwrap());
+        // A refused bind removes nothing.
+        assert_eq!(r.bind("other", "p1"), Err(GrantError::BoundToOtherProfile));
+        assert!(r.get("new").is_some() && r.get("other").is_some());
+    }
+
+    #[test]
+    fn a_save_with_its_current_grant_clears_older_duplicates_of_that_profile() {
+        // grants.json written before L4 can hold several grants bound to one profile.
+        let d = dir();
+        let f = file(&d, "a.db");
+        let mut r = Registry::default();
+        r.register(&f, "g1".into(), 1).unwrap();
+        r.register(&f, "g2".into(), 2).unwrap();
+        r.bind("g1", "p1").unwrap();
+        r.grants.get_mut("g2").unwrap().profile_id = Some("p1".into());
+        assert!(r.bind("g2", "p1").unwrap(), "a removed duplicate is a change to save");
+        assert!(r.get("g1").is_none() && r.get("g2").is_some());
+    }
+
+    #[test]
+    fn unbound_grants_do_not_survive_a_restart() {
+        let d = dir();
+        let store = d.join("cfg").join("grants.json");
+        let f = file(&d, "a.db");
+        let mut r = Registry::load(&store);
+        r.register(&f, "bound".into(), 1).unwrap();
+        r.register(&f, "unbound".into(), 2).unwrap();
+        r.bind("bound", "p1").unwrap();
+        r.save(&store).unwrap();
+        let mut back = Registry::load(&store);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back.prune_unbound(), 1);
+        assert!(back.get("bound").is_some() && back.get("unbound").is_none());
+        assert_eq!(back.resolve("unbound", None), Err(GrantError::Unknown));
+        assert_eq!(back.prune_unbound(), 0);
+    }
+
+    #[test]
+    fn unbound_picks_are_capped_oldest_first_and_bound_ones_never_count() {
+        let d = dir();
+        let f = file(&d, "a.db");
+        let mut r = Registry::default();
+        r.register(&f, "bound".into(), 0).unwrap();
+        r.bind("bound", "p1").unwrap();
+        let extra = 5;
+        for i in 0..MAX_UNBOUND + extra {
+            r.register(&f, format!("u{i}"), 10 + i as u64).unwrap();
+        }
+        assert_eq!(r.len(), MAX_UNBOUND + 1);
+        assert!(r.get("bound").is_some());
+        for i in 0..extra {
+            assert!(r.get(&format!("u{i}")).is_none(), "u{i} is among the oldest");
+        }
+        for i in extra..MAX_UNBOUND + extra {
+            assert!(r.get(&format!("u{i}")).is_some(), "u{i} is among the newest");
+        }
+        // The pick just made always stays, even when every other one was made in the same second.
+        let mut same = Registry::default();
+        for i in 0..MAX_UNBOUND + 1 {
+            same.register(&f, format!("s{i}"), 7).unwrap();
+        }
+        assert_eq!(same.len(), MAX_UNBOUND);
+        assert!(same.get(&format!("s{MAX_UNBOUND}")).is_some());
     }
 }

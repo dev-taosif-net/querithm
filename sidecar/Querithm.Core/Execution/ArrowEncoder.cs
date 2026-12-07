@@ -231,12 +231,14 @@ public sealed class TruncatedCellBudget(long limitBytes)
     /// <summary>Under <see cref="Gate"/>: makes room for <paramref name="bytes"/> for <paramref name="owner"/>, releasing others first.</summary>
     internal bool Reserve(TruncatedCellStore owner, long bytes)
     {
-        if (bytes > LimitBytes) return false;
+        if (bytes < 0 || owner.BytesLocked + bytes > LimitBytes) return false;
         while (_bytes + bytes > LimitBytes)
         {
+            // Review 2026-12-07: a run that ended gives way before one still streaming, least recently used first in
+            // each group, so several LOB-heavy runs streaming at once do not evict each other's values in turn.
             TruncatedCellStore? victim = null;
             foreach (var h in _holders)
-                if (!ReferenceEquals(h, owner) && (victim == null || h.LastUsed < victim.LastUsed)) victim = h;
+                if (!ReferenceEquals(h, owner) && (victim == null || Before(h, victim))) victim = h;
             if (victim == null) return false;
             victim.ClearLocked();
         }
@@ -244,6 +246,9 @@ public sealed class TruncatedCellBudget(long limitBytes)
         if (!_holders.Contains(owner)) _holders.Add(owner);
         return true;
     }
+
+    static bool Before(TruncatedCellStore a, TruncatedCellStore b) =>
+        a.Ended != b.Ended ? a.Ended : a.LastUsed < b.LastUsed;
 
     /// <summary>Under <see cref="Gate"/>: a store gave back everything it held.</summary>
     internal void Release(TruncatedCellStore owner, long bytes)
@@ -269,6 +274,18 @@ public sealed class TruncatedCellStore(TruncatedCellBudget budget)
 
     /// <summary>The budget this store counts against.</summary>
     internal TruncatedCellBudget Budget => budget;
+
+    /// <summary>Bytes this store holds (read under <see cref="TruncatedCellBudget.Gate"/>).</summary>
+    internal long BytesLocked => _bytes;
+
+    /// <summary>The run stopped adding values (<see cref="MarkEnded"/>): its store is evicted before a streaming one.</summary>
+    internal bool Ended { get; private set; }
+
+    /// <summary>The run ended (done, failed or cancelled): its values give way first when the shared budget is full.</summary>
+    public void MarkEnded()
+    {
+        lock (budget.Gate) Ended = true;
+    }
 
     /// <summary>When the store last added or served a value, on the budget's clock (guarded by its gate).</summary>
     internal long LastUsed { get; private set; }

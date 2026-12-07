@@ -327,8 +327,20 @@ public class SchemaCompareIntegrationTests
         var file = await h.Rpc.SchemaCompareExportModel(new SchemaExportParams { SessionId = src, Database = Src });
         Assert.EndsWith(".qschema.json", file.FileName);
         Assert.StartsWith(Src, file.FileName);
+        // N-S7: the model is staged under <data dir>/exports and read back in parts, as the webview does.
+        Assert.StartsWith(Path.Combine(h.DataDir, "exports") + Path.DirectorySeparatorChar, file.Path);
         var path = Path.Combine(h.DataDir, file.FileName);
-        await File.WriteAllTextAsync(path, file.Json);
+        await using (var outFile = File.Create(path))
+        {
+            for (long offset = 0; ;)
+            {
+                var part = await h.Rpc.ExportReadChunk(new ExportChunkParams { Path = file.Path, Offset = offset });
+                await outFile.WriteAsync(Convert.FromBase64String(part.Data));
+                offset = part.Next;
+                if (part.Done) break;
+            }
+        }
+        Assert.Equal(file.Bytes, new FileInfo(path).Length);
 
         var fromFile = await h.Rpc.SchemaCompareRun(new SchemaCompareParams
         {

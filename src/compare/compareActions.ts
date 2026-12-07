@@ -6,7 +6,7 @@ import { isTauri, transport } from "../ipc/transport";
 import { activeTabState } from "../app/actions";
 import { lastBindingTarget } from "../app/lastBinding";
 import { openTool } from "../app/toolActions";
-import { saveBytes } from "../app/saveBytes";
+import { saveStaged } from "../app/stagedExport";
 import { isBusy, trackBusy } from "../app/busy";
 import { ownSessionFor, sessionParam, tabScope, toolSession } from "../store/snapshots";
 import { toast } from "../store/ui";
@@ -95,10 +95,12 @@ export async function exportSchemaModel(s: SideState): Promise<void> {
       const sessionId = await toolSession(live);
       return rpc("schemaCompare.exportModel", { sessionId, database: live.database!, schema: live.schema ?? null });
     }, { short: "Reading…" });
-    const saved = await saveBytes(file.fileName, new TextEncoder().encode(file.json), { name: "Querithm schema", extension: "json", mime: "application/json" });
+    // N-S7: the sidecar staged the model as it serialized it; it reaches the picked file a part at a time.
+    const saved = await saveStaged(file.path, file.fileName, { name: "Querithm schema", extension: "json", mime: "application/json" },
+      (f) => trackBusy(key, `Saving ${file.fileName}…`, f, { short: "Saving…" }));
     if (saved) toast("success", `Saved ${saved}`);
   } catch (e) {
-    toast("error", (e as Error).message);
+    toast("error", e instanceof Error ? e.message : String(e));
   }
 }
 

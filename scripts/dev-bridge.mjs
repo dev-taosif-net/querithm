@@ -18,7 +18,7 @@ import { isAllowedOrigin, parseMessage } from "./dev-bridge-guard.mjs";
 import { createFileTokens, refuseShellKeys } from "./dev-bridge-files.mjs";
 import { wantedSecrets, sameEndpoint, createProfileLocks, validCredentialAccount } from "./dev-bridge-secrets.mjs";
 import { createGrants } from "./dev-bridge-grants.mjs";
-import { createRelay, framingError, kindError, POLL_WAIT_MS, ulid } from "./dev-bridge-relay.mjs";
+import { createRelay, envelope, framingError, kindError, POLL_WAIT_MS, ulid } from "./dev-bridge-relay.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const port = Number(process.env.QUERITHM_BRIDGE_PORT ?? 1421);
@@ -143,8 +143,8 @@ function connectData(attempt = 0) {
         if (buf.length < 4 + len) break;
         const body = buf.subarray(4, 4 + len);
         const kind = body[0];
-        // The webview gets [kind][resultIndex u16][payload]; the id is implied by the call.
-        if (!relay.push(ulid(body.subarray(1, 17)), kind, Buffer.concat([Buffer.from([kind]), body.subarray(17)]), generation)) {
+        // The webview gets [kind][resultIndex u16][5 zero bytes][payload] (ENVELOPE_LEN); the id is implied by the call.
+        if (!relay.push(ulid(body.subarray(1, 17)), kind, envelope(body), generation)) {
           sock.pause();
           return;
         }
@@ -278,13 +278,6 @@ async function handle(cmd, args) {
     case "db_grant_read_only":
       grants.readOnly(String(args.grantId));
       return null;
-    case "export_read": {
-      // Browser stand-in for the fs plugin's scoped read: only files the sidecar wrote under <data dir>/exports.
-      const root = path.resolve(dataDir, "exports");
-      const target = path.resolve(String(args.path ?? ""));
-      if (!target.startsWith(root + path.sep)) throw new Error("Only exported files can be read.");
-      return readFileSync(target, "utf8");
-    }
     case "secret_set":
       secrets.set(args.profileId, { value: args.secret, entered: Date.now() });
       return null;
@@ -350,9 +343,10 @@ wss.on("connection", (ws) => {
     const { id, cmd, args } = msg;
     if (cmd === "results_next") {
       const frame = await relay.next(String(args.executionId), POLL_WAIT_MS);
-      const out = Buffer.alloc(4 + frame.length);
+      // [u32 id][4 zero bytes][frame]: the frame, and so its Arrow payload, stays 8-byte aligned (M1).
+      const out = Buffer.alloc(8 + frame.length);
       out.writeUInt32LE(id, 0);
-      frame.copy(out, 4);
+      frame.copy(out, 8);
       ws.send(out);
       return;
     }

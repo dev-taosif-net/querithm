@@ -19,7 +19,21 @@ export const MAX_FRAME_LEN = 256 * 1024 * 1024;
 export const STALE_CONSUMER_MS = 30_000;
 export const REMEMBERED_ENDS = 1024;
 export const POLL_WAIT_MS = 20_000;
-export const GONE = Buffer.from([KIND_GONE, 0, 0]);
+/**
+ * The webview's envelope, as ipc.rs's ENVELOPE_LEN: [kind][resultIndex u16 LE][5 zero bytes][payload]. Eight bytes keep
+ * the Arrow payload 8-byte aligned, so the webview decodes it without a copy (memory audit 2026-11-27 M1).
+ */
+export const ENVELOPE_LEN = 8;
+export const GONE = Buffer.from([KIND_GONE, 0, 0, 0, 0, 0, 0, 0]);
+
+/** The webview's frame for a sidecar frame body ([kind][16-byte id][resultIndex u16][payload]). */
+export function envelope(body) {
+  const out = Buffer.alloc(ENVELOPE_LEN + body.length - FRAME_HEADER_LEN);
+  out[0] = body[0];
+  body.copy(out, 1, 17, 19);
+  body.copy(out, ENVELOPE_LEN, FRAME_HEADER_LEN);
+  return out;
+}
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 

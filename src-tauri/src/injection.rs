@@ -22,7 +22,7 @@ pub struct Needs {
 pub fn needs(profile: &Value) -> Needs {
     let db_secret = matches!(profile.get("auth").and_then(Value::as_str).unwrap_or("sql"), "sql" | "password" | "entraToken");
     let ssh_secret = profile.get("ssh").is_some_and(Value::is_object);
-    let file_grant = if profile.get("location").and_then(Value::as_str) == Some("file") {
+    let file_grant = if profile.get("location").and_then(Value::as_str).is_some_and(|l| l.eq_ignore_ascii_case("file")) {
         profile.get("file").and_then(|f| f.get("grantId")).and_then(Value::as_str).map(str::to_owned)
     } else {
         None

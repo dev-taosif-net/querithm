@@ -126,9 +126,16 @@ public sealed record SchemaExportParams
     public string? Schema { get; init; }
 }
 
-/// <summary>A schema model for saving to a file (the webview saves it through the shell's save dialog).</summary>
+/// <summary>
+/// A schema model staged for saving (memory audit 2026-11-27 N-S7): the sidecar writes it under &lt;data dir&gt;/exports
+/// as it serializes (never one string, never JSON-escaped into this result); the webview reads it in parts with
+/// <c>export.readChunk</c> and appends them to the file the user picks.
+/// </summary>
 public sealed record SchemaModelFile
 {
+    /// <summary>The name the save dialog suggests.</summary>
     public required string FileName { get; init; }
-    public required string Json { get; init; }
+    /// <summary>Absolute path of the staged file under &lt;data dir&gt;/exports.</summary>
+    public required string Path { get; init; }
+    public long Bytes { get; init; }
 }

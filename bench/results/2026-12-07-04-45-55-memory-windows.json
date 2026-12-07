@@ -1,0 +1,136 @@
+{
+  "date": "2026-12-07T04:45:55.164Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "memGb": 24,
+  "label": "windows",
+  "measure": "private bytes",
+  "steps": {
+    "S1": {
+      "note": "cold idle, editor ready, no connection",
+      "rendererMB": 106.9,
+      "gpuMB": 114.9,
+      "sidecarMB": 18.4,
+      "jsHeapUsedMB": 13.1,
+      "arrayBuffersMB": 5.8,
+      "domNodes": 490,
+      "listeners": 865
+    },
+    "S2": {
+      "note": "connected to SQL Server, 1155 objects in the snapshot",
+      "rendererMB": 110.6,
+      "gpuMB": 108.1,
+      "sidecarMB": 41.8,
+      "jsHeapUsedMB": 15.1,
+      "arrayBuffersMB": 5.8,
+      "domNodes": 604,
+      "listeners": 890
+    },
+    "S3a": {
+      "note": "30 tabs; typing and tier-1 completion on a 12,000-line script",
+      "rendererMB": 188.8,
+      "gpuMB": 130.9,
+      "sidecarMB": 268.3,
+      "jsHeapUsedMB": 44.1,
+      "arrayBuffersMB": 9.3,
+      "domNodes": 4157,
+      "listeners": 9766
+    },
+    "S3b": {
+      "note": "29 tabs closed with Ctrl+W",
+      "rendererMB": 155.2,
+      "gpuMB": 154.4,
+      "sidecarMB": 310.5,
+      "jsHeapUsedMB": 22,
+      "arrayBuffersMB": 5.8,
+      "domNodes": 663,
+      "listeners": 892
+    },
+    "S3b+15s": {
+      "note": "15 s idle after that",
+      "rendererMB": 137.9,
+      "gpuMB": 109,
+      "sidecarMB": 28.1,
+      "jsHeapUsedMB": 22,
+      "arrayBuffersMB": 5.8,
+      "domNodes": 663,
+      "listeners": 892
+    },
+    "S4a": {
+      "note": "a 1M x 40 result shown",
+      "rendererMB": 452.9,
+      "gpuMB": 119.9,
+      "sidecarMB": 50.3,
+      "jsHeapUsedMB": 27.8,
+      "arrayBuffersMB": 314.3,
+      "domNodes": 1110,
+      "listeners": 1068
+    },
+    "S4b": {
+      "note": "three more 200k x 40 results in the same tab",
+      "rendererMB": 641.2,
+      "gpuMB": 131.8,
+      "sidecarMB": 44.4,
+      "jsHeapUsedMB": 29.9,
+      "arrayBuffersMB": 499.2,
+      "domNodes": 1106,
+      "listeners": 1068
+    },
+    "S5a": {
+      "note": "a chart of 200k rows",
+      "rendererMB": 710,
+      "gpuMB": 129.8,
+      "sidecarMB": 51.8,
+      "jsHeapUsedMB": 31,
+      "arrayBuffersMB": 560.9,
+      "domNodes": 1081,
+      "listeners": 1061
+    },
+    "S5b": {
+      "note": "result layouts, 500-session monitor, 25k-object Explorer tree",
+      "rendererMB": 718.4,
+      "gpuMB": 131.6,
+      "sidecarMB": 44.9,
+      "jsHeapUsedMB": 35.9,
+      "arrayBuffersMB": 560.9,
+      "domNodes": 1719,
+      "listeners": 1133
+    },
+    "S6": {
+      "note": "every tab closed with Ctrl+W",
+      "rendererMB": 146.8,
+      "gpuMB": 112.5,
+      "sidecarMB": 44.8,
+      "jsHeapUsedMB": 25.8,
+      "arrayBuffersMB": 5.5,
+      "domNodes": 1674,
+      "listeners": 1193
+    }
+  },
+  "gates": [
+    {
+      "name": "S6 renderer ArrayBuffers after every tab closed",
+      "value": 5.5,
+      "max": 16,
+      "pass": true
+    },
+    {
+      "name": "S6 renderer private bytes ÷ idle (S1)",
+      "value": 1.37,
+      "max": 1.6,
+      "pass": true
+    },
+    {
+      "name": "S3b+15s sidecar after closing 29 editor tabs",
+      "value": 28.1,
+      "max": 60,
+      "pass": true
+    },
+    {
+      "name": "S6 sidecar after every result closed",
+      "value": 44.8,
+      "max": 80,
+      "pass": true
+    }
+  ]
+}

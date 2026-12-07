@@ -263,6 +263,29 @@ public class AuditFollowUpSessionTests
         Assert.True(local.PageCount() < empty + 20);
     }
 
+    // Review 2026-12-07: the vacuum waits about a second for another connection's write, not the default 30 s; callers
+    // may hold a lock while it runs.
+    [Fact]
+    public void The_in_memory_vacuum_gives_up_quickly_while_another_connection_writes()
+    {
+        var local = LocalStore.InMemory();
+        var store = new MetadataStore(local);
+        var stamps = Enumerable.Range(1, 500).Select(i => new ObjectStamp(i, "main", $"table_{i}", ObjectKind.Table, i, null)).ToList();
+        store.ApplyRefresh("p", "main#s1", true, stamps, [], new MetadataBundle([], [], [], []), "1");
+        using (var d = local.Open())
+            d.Cmd("DELETE FROM obj").ExecuteNonQuery(); // free pages for the vacuum to hand back
+
+        using var writer = local.Open();
+        using var tx = writer.BeginTransaction();
+        writer.Cmd("DELETE FROM schema_snapshot", tx).ExecuteNonQuery();
+        using var c = local.Open();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        local.ReclaimFreePages(c); // logs and keeps the free pages; never throws
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(LocalStore.VacuumTimeoutSeconds + 4), $"waited {sw.Elapsed}");
+        tx.Rollback();
+    }
+
     [Fact]
     public void A_file_store_keeps_auto_vacuum_off_and_the_vacuum_call_is_harmless()
     {

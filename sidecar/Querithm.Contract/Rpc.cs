@@ -164,6 +164,8 @@ public interface IQuerithmRpc
     [RpcMethod("monitor.history")] Task<HistoryResult> MonitorHistory(HistoryParams p);
     [RpcMethod("monitor.historySettings")] Task MonitorHistorySettings(HistorySettingsParams p);
     [RpcMethod("monitor.export")] Task<MonitorFileResult> MonitorExport(MonitorExportParams p);
+    /// <summary>A part of a staged export (schema model, monitor files) for the webview to append to the user's file.</summary>
+    [RpcMethod("export.readChunk")] Task<ExportChunk> ExportReadChunk(ExportChunkParams p);
 
     /// <summary>Milestone-1 synthetic result stream used by the bench harness (metrics 11–13).</summary>
     [RpcMethod("bench.synthetic")] Task<QueryExecuteResult> BenchSynthetic(SyntheticParams p);

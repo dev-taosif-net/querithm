@@ -35,7 +35,7 @@ describe("useExecutionStream (real frame reader)", () => {
   });
 
   it("a stream that already ended is only closed: the shell has nothing left to drop", async () => {
-    m.next.mockResolvedValueOnce(Uint8Array.of(0x04, 0, 0));
+    m.next.mockResolvedValueOnce(Uint8Array.of(0x04, 0, 0, 0, 0, 0, 0, 0));
     const { unmount } = renderHook(() => useExecutionStream("prev1"));
     await waitFor(() => expect(isStreaming("prev1")).toBe(false));
     unmount();
@@ -45,7 +45,7 @@ describe("useExecutionStream (real frame reader)", () => {
 
   it("a frame that does not decode ends the stream: the shell drops the rest and what arrived is marked finished", async () => {
     const cut = tableToIPC(tableFromArrays({ a: Int32Array.from([1]) }), "stream").slice(0, 20); // cut inside its schema message
-    m.next.mockResolvedValueOnce(Uint8Array.of(0x02, 0, 0, ...cut));
+    m.next.mockResolvedValueOnce(Uint8Array.of(0x02, 0, 0, 0, 0, 0, 0, 0, ...cut));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { result } = renderHook(() => useExecutionStream("bad1"));
     await waitFor(() => expect(result.current?.streamEnded).toBe(true));

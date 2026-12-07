@@ -23,7 +23,13 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     public TruncatedCellStore Cells { get; } = new(TruncatedCellBudget.Shared);
     public long LastTouchedMs { get; set; } = Time.NowMs();
     public long LastProgressMs { get; set; } = Time.NowMs();
-    public bool Finished { get; set; }
+    /// <summary>The run ended; its truncated values then give way first on the shared budget.</summary>
+    public bool Finished
+    {
+        get => _finished;
+        set { _finished = value; if (value) Cells.MarkEnded(); }
+    }
+    volatile bool _finished;
     /// <summary>What each data result set read: kept until the tab closes or re-runs, so grid edits resolve the table here.</summary>
     public ConcurrentDictionary<int, RecordedResult> Results { get; } = new();
     /// <summary>M13: the run's messages, coalesced (created on the first one; see <see cref="ExecutionService"/>.Message).</summary>

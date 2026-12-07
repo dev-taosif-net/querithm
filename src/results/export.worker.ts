@@ -1,7 +1,7 @@
 // Export runs off the main thread over the same Arrow data (§7 Grid wiring): CSV, TSV, JSON or Excel.
 import { tableFromIPC, Type, type Vector } from "apache-arrow";
 import { buildColumns, exactNumber, formatValue, StorageClass, storageClassAt, type ColumnModel } from "./model";
-import { XlsxWriter, zip } from "./xlsx";
+import { XlsxWriter, zipParts } from "./xlsx";
 
 export type ExportFormat = "csv" | "json" | "tsv" | "xlsx";
 
@@ -40,7 +40,7 @@ export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> 
   }
 }
 
-async function xlsx({ batches, sheetName }: ExportRequest): Promise<Uint8Array> {
+async function xlsx({ batches, sheetName }: ExportRequest): Promise<Uint8Array[]> {
   let writer: XlsxWriter | undefined;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
@@ -56,11 +56,11 @@ async function xlsx({ batches, sheetName }: ExportRequest): Promise<Uint8Array> 
       }
     }
   }
-  return (writer ?? new XlsxWriter([], { sheetName })).finish();
+  return (writer ?? new XlsxWriter([], { sheetName })).finishParts();
 }
 
 /** Every result set in one workbook, a sheet each (more when a set passes Excel's row limit). */
-async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Array> {
+async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Array[]> {
   const writer = new XlsxWriter([]);
   for (const set of all) {
     let started = false;
@@ -80,7 +80,7 @@ async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Arr
     }
     if (!started) writer.nextResult([], set.name);
   }
-  return writer.finish();
+  return writer.finishParts();
 }
 
 /** File names inside the .zip: the set's name, made safe for every file system, and unique. */
@@ -95,36 +95,73 @@ export function zipEntryNames(names: readonly string[], ext: string): string[] {
   });
 }
 
-self.onmessage = async (e: MessageEvent<ExportRequest>) => {
-  const { format, batches, all } = e.data;
+/**
+ * The export's bytes in order (memory audit 2026-11-27 M3). CSV, TSV and JSON of one set come a batch at a time, so the
+ * whole file is never held; a workbook or a .zip is built (its entries are deflated whole), then handed out in parts,
+ * never joined into one more buffer.
+ */
+export async function* exportChunks(request: ExportRequest): AsyncGenerator<Uint8Array> {
+  const { format, batches, all } = request;
+  if (all) {
+    if (format === "xlsx") yield* await xlsxAll(all);
+    else {
+      const names = zipEntryNames(all.map((a) => a.name), format);
+      yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches)]]));
+    }
+  } else if (format === "xlsx") yield* await xlsx(request);
+  else yield* textParts(format, batches);
+}
+
+/**
+ * Pull protocol: the page sends the request, then `"next"` for each chunk it is ready to write; the worker answers
+ * `{ chunk }` (transferred), `{ done: true }` or `{ error }`. Nothing is produced ahead of the writer, so a slow disk
+ * never lets chunks pile up in memory.
+ */
+let stream: AsyncGenerator<Uint8Array> | undefined;
+self.onmessage = async (e: MessageEvent<ExportRequest | "next">) => {
+  const post = (m: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
   try {
-    let out: Uint8Array;
-    if (all) {
-      if (format === "xlsx") out = await xlsxAll(all);
-      else {
-        const names = zipEntryNames(all.map((a) => a.name), format);
-        out = await zip(all.map((a, i) => [names[i], [textFile(format, a.batches)]]));
-      }
-    } else out = format === "xlsx" ? await xlsx(e.data) : textFile(format, batches);
-    (self as unknown as Worker).postMessage(out, [out.buffer]);
+    if (e.data !== "next") {
+      stream = exportChunks(e.data);
+      return;
+    }
+    const r = await stream!.next();
+    if (r.done) post({ done: true });
+    else {
+      // A part may be a view into a larger buffer: send only its own bytes.
+      const c = r.value.byteOffset === 0 && r.value.byteLength === r.value.buffer.byteLength ? r.value : r.value.slice();
+      post({ chunk: c }, [c.buffer]);
+    }
   } catch (err) {
-    (self as unknown as Worker).postMessage({ error: err instanceof Error ? err.message : String(err) });
+    post({ error: err instanceof Error ? err.message : String(err) });
   }
 };
 
 /** CSV, TSV or JSON of one result set. The header comes from the schema, so a set without rows still has one. */
 export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[]): Uint8Array {
+  const parts = [...textParts(format, batches)];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+/** {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. */
+export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[]): Generator<Uint8Array> {
   const encoder = new TextEncoder();
-  const parts: Uint8Array[] = [];
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";
-  if (format === "json") parts.push(encoder.encode("[\n"));
+  if (format === "json") yield encoder.encode("[\n");
   let firstRow = true;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = buildColumns(table.schema);
     if (!header && format !== "json") {
-      parts.push(encoder.encode(cols.map((c) => csvCell(c.name, sep)).join(sep) + "\r\n"));
+      yield encoder.encode(cols.map((c) => csvCell(c.name, sep)).join(sep) + "\r\n");
       header = true;
     }
     for (const batch of table.batches) {
@@ -145,16 +182,8 @@ export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayB
           firstRow = false;
         } else lines.push(values.map((v) => csvCell(v, sep)).join(sep));
       }
-      parts.push(encoder.encode(format === "json" ? lines.join("") : lines.join("\r\n") + (lines.length ? "\r\n" : "")));
+      yield encoder.encode(format === "json" ? lines.join("") : lines.join("\r\n") + (lines.length ? "\r\n" : ""));
     }
   }
-  if (format === "json") parts.push(encoder.encode("\n]\n"));
-  const total = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
+  if (format === "json") yield encoder.encode("\n]\n");
 }

@@ -8,6 +8,12 @@ export const FRAME_END_RESULT = 0x03;
 export const FRAME_END_EXECUTION = 0x04;
 /** Made by the shell, never by the sidecar: the run's frames were dropped (nothing read them for 30 s), so none follow. */
 export const FRAME_GONE = 0xfe;
+/**
+ * The shell's envelope before each payload: [kind u8][resultIndex u16 LE][5 zero bytes]. Eight bytes keep the Arrow
+ * payload 8-byte aligned in the buffer results_next answers, so it decodes in place (memory audit 2026-11-27 M1;
+ * ENVELOPE_LEN in src-tauri/src/ipc.rs and scripts/dev-bridge-relay.mjs).
+ */
+export const FRAME_ENVELOPE = 8;
 
 export interface FrameSink {
   onSchema(resultIndex: number, schema: Schema): void;
@@ -25,8 +31,8 @@ export class ResultsDroppedError extends Error {
 
 /** Each 0x01/0x02 payload is a self-contained Arrow IPC stream (schema + at most one batch). */
 export function decodeStream(payload: Uint8Array): { schema: Schema; batches: RecordBatch[] } {
-  // Arrow reads flatbuffers and value buffers in place; a view at an unaligned offset (e.g. inside a transport
-  // envelope) decodes wrongly in the browser build, so copy those into a fresh, 8-byte-aligned buffer.
+  // Arrow reads flatbuffers and value buffers in place; a view at an unaligned offset decodes wrongly in the browser
+  // build. The shell's 8-byte envelope keeps payloads aligned (M1); anything else is copied into an aligned buffer.
   const bytes = payload.byteOffset % 8 === 0 ? payload : payload.slice();
   const table = tableFromIPC(bytes);
   return { schema: table.schema, batches: table.batches.filter((b) => b.numRows > 0) };
@@ -70,9 +76,10 @@ export function streamExecution(executionId: string, sink: FrameSink): StreamHan
         const frame = await transport().resultsNext(executionId);
         if (stopped) return;
         if (frame.byteLength === 0) continue;
+        if (frame.byteLength < FRAME_ENVELOPE) throw new Error(`Truncated results frame (${frame.byteLength} bytes).`);
         const kind = frame[0];
         const resultIndex = frame[1] | (frame[2] << 8);
-        const payload = frame.subarray(3);
+        const payload = frame.subarray(FRAME_ENVELOPE);
         switch (kind) {
           case FRAME_SCHEMA:
             sink.onSchema(resultIndex, decodeStream(payload).schema);

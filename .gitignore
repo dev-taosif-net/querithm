@@ -38,6 +38,10 @@ coverage/
 *.sqlite-shm
 *.duckdb
 *.duckdb.wal
+# With core.ignorecase (Windows, macOS) the two lines above also match the engine project folders
+# (Querithm.Providers.Sqlite, …DuckDb): new source files there were silently ignored. Re-include them.
+!/sidecar/Querithm.*.Sqlite/
+!/sidecar/Querithm.*.DuckDb/
 *.dmp
 *.nettrace
 *.gcdump

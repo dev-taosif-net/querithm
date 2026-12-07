@@ -25,6 +25,17 @@ const KIND_END_OF_EXECUTION: u8 = 0x04;
 const KIND_GONE: u8 = 0xFE;
 /// What the length field counts besides the payload: kind, execution id, result index.
 const FRAME_HEADER_LEN: usize = 1 + 16 + 2;
+/// The webview's envelope: `[kind][resultIndex u16 LE][5 zero bytes][payload]`. Eight bytes, so the Arrow payload starts
+/// 8-byte aligned in the ArrayBuffer results_next answers and the webview decodes it in place, without a copy (memory
+/// audit 2026-11-27 M1). `scripts/dev-bridge-relay.mjs` and `src/ipc/frames.ts` use the same length.
+const ENVELOPE_LEN: usize = 8;
+
+/// The shell-made "gone" frame in the webview's envelope.
+fn gone() -> Vec<u8> {
+    let mut f = vec![0u8; ENVELOPE_LEN];
+    f[0] = KIND_GONE;
+    f
+}
 /// The largest length field accepted (`FrameLimits.MaxLength` in the sidecar, the same value). Batches flush at 10,000
 /// rows or 4 MB, so one goes past 4 MB only by its last row, whose cells are capped (text 1 M characters, about 3 MB of
 /// UTF-8 at most; binary 64 KB); schema, end and import-preview frames are far smaller, and a data-compare batch (flushed
@@ -232,7 +243,7 @@ impl Relay {
         true
     }
 
-    /// The next frame of an execution, waiting up to `wait`. Empty = nothing yet; `[KIND_GONE, 0, 0]` = its frames were
+    /// The next frame of an execution, waiting up to `wait`. Empty = nothing yet; [`gone`] = its frames were
     /// dropped (or it already ended), so there is nothing to wait for.
     async fn next(&self, exec_id: &str, wait: Duration) -> Vec<u8> {
         let deadline = Instant::now() + wait;
@@ -259,7 +270,7 @@ impl Relay {
         self.sweep(&mut queues, logs);
         let ended = queues.ended_set.contains(exec_id);
         match queues.by_id.get_mut(exec_id) {
-            Some(q) if q.discarded => Some((vec![KIND_GONE, 0, 0], false)),
+            Some(q) if q.discarded => Some((gone(), false)),
             Some(q) => {
                 q.last_poll = Instant::now();
                 let frame = q.frames.pop_front()?;
@@ -272,7 +283,7 @@ impl Relay {
                 }
                 Some((frame, true))
             }
-            None if ended => Some((vec![KIND_GONE, 0, 0], false)),
+            None if ended => Some((gone(), false)),
             None => None,
         }
     }
@@ -352,12 +363,11 @@ pub async fn read_frames<R: AsyncRead + Unpin>(relay: &Relay, generation: u64, m
             skip(&mut stream, len - FRAME_HEADER_LEN).await?;
             continue;
         }
-        // The webview gets [kind][resultIndex u16][payload]; the id is implied by the call.
-        let mut frame = Vec::with_capacity(3 + len - FRAME_HEADER_LEN);
-        frame.push(kind);
-        frame.extend_from_slice(&header[17..]);
-        frame.resize(3 + len - FRAME_HEADER_LEN, 0);
-        stream.read_exact(&mut frame[3..]).await?;
+        // The webview gets [kind][resultIndex u16][5 zero bytes][payload] (ENVELOPE_LEN); the id is implied by the call.
+        let mut frame = vec![0u8; ENVELOPE_LEN + len - FRAME_HEADER_LEN];
+        frame[0] = kind;
+        frame[1..3].copy_from_slice(&header[17..]);
+        stream.read_exact(&mut frame[ENVELOPE_LEN..]).await?;
         relay.push(generation, exec_id, kind, frame).await;
     }
 }
@@ -374,7 +384,7 @@ async fn skip<R: AsyncRead + Unpin>(stream: &mut R, mut n: usize) -> std::io::Re
 }
 
 /// Next frame of an execution as raw bytes (never JSON, §15 rule 4). Empty response = nothing yet; poll again.
-/// `[0xFE, 0, 0]` = the run's frames were dropped; stop polling.
+/// [`gone`] (`0xFE` then seven zero bytes) = the run's frames were dropped; stop polling.
 #[tauri::command]
 pub async fn results_next(execution_id: String, relay: State<'_, Relay>) -> Result<Response, String> {
     Ok(Response::new(relay.next(&execution_id, POLL_WAIT).await))
@@ -482,18 +492,26 @@ async fn relay_rpc<E: Engine>(
         }
     }
     let reply = sup.call(&method, params).await;
+    let mut configure_err = None;
     if let Ok(value) = &reply {
         let profiles = if method == "profile.list" { value.as_array().cloned().unwrap_or_default() } else if method == "profile.save" { vec![value.clone()] } else { vec![] };
         for profile in profiles {
             crate::injection::remember(&profile);
-            crate::keyring::configure(&profile, method == "profile.save").await.map_err(|e| json!({ "code": -32001, "message": e, "data": { "code": "keyring" } }))?;
+            if configure_err.is_none() {
+                if let Err(e) = crate::keyring::configure(&profile, method == "profile.save").await {
+                    configure_err = Some(json!({ "code": -32001, "message": e, "data": { "code": "keyring" } }));
+                }
+            }
         }
     }
-    if reply.is_ok() {
+    if let Ok(saved) = &reply {
         match method.as_str() {
             "profile.save" => {
-                if let (Some(grant), Some(id)) = (bind, reply.as_ref().ok().and_then(|v| v.get("id")).and_then(Value::as_str)) {
-                    grants.bind(&grant, id);
+                match (bind, saved.get("id").and_then(Value::as_str)) {
+                    (Some(grant), Some(id)) => grants.bind(&grant, id),
+                    // L4: a profile saved without a database file (switched to a server) keeps no grant to its old file.
+                    (None, Some(id)) if crate::injection::needs(saved).file_grant.is_none() => grants.remove_profile(id),
+                    _ => {}
                 }
             }
             // A deleted profile takes its grants along; a revoked grant is gone until the file is picked again.
@@ -515,6 +533,9 @@ async fn relay_rpc<E: Engine>(
     }
     if let Some(token) = run_token {
         files.settle_run(&token, crate::files::run_started(&reply));
+    }
+    if let Some(err) = configure_err {
+        return Err(err);
     }
     reply
 }
@@ -602,10 +623,10 @@ mod tests {
 
         // The dropped run's later frames go nowhere, and a consumer that comes back is told instead of waiting forever.
         push(&relay, A, batch(9)).await;
-        assert_eq!(relay.next(A, Duration::from_secs(1)).await, vec![KIND_GONE, 0, 0]);
+        assert_eq!(relay.next(A, Duration::from_secs(1)).await, gone());
         push(&relay, A, end()).await;
         assert_eq!(entries(&relay), 0);
-        assert_eq!(relay.next(A, Duration::from_secs(1)).await, vec![KIND_GONE, 0, 0]);
+        assert_eq!(relay.next(A, Duration::from_secs(1)).await, gone());
     }
 
     #[tokio::test]
@@ -624,7 +645,7 @@ mod tests {
             // Slower than the producer (the queue stays full), but each poll comes well within the bound.
             tokio::time::sleep(Duration::from_millis(20)).await;
             let frame = relay.next(A, Duration::from_secs(2)).await;
-            assert_ne!(frame, vec![KIND_GONE, 0, 0], "an active consumer was dropped");
+            assert_ne!(frame, gone(), "an active consumer was dropped");
             if frame == end() {
                 break;
             }
@@ -751,7 +772,7 @@ mod tests {
         // Their later frames go nowhere, and a consumer that comes back is told instead of waiting.
         push(&relay, A, batch(2)).await;
         assert_eq!(entries(&relay), 1);
-        assert_eq!(relay.next(A, Duration::from_secs(1)).await, vec![KIND_GONE, 0, 0]);
+        assert_eq!(relay.next(A, Duration::from_secs(1)).await, gone());
         // A consumer that keeps polling within the bound keeps its entry.
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -759,6 +780,22 @@ mod tests {
         }
         push(&relay, "01DDDDDDDDDDDDDDDDDDDDDDDD", batch(1)).await;
         assert!(relay.queues.lock().unwrap().by_id.contains_key("01CCCCCCCCCCCCCCCCCCCCCCCC"), "a reading consumer was cut off");
+    }
+
+    // Memory audit 2026-11-27 M1: an 8-byte envelope keeps the Arrow payload 8-byte aligned for the webview.
+    #[tokio::test]
+    async fn the_webview_envelope_is_eight_bytes_with_the_result_index_after_the_kind() {
+        let relay = Relay::with_stale_after(Duration::from_secs(60));
+        let a = [3u8; 16];
+        let mut bytes = wire(KIND_BATCH, &a, b"arrow");
+        bytes[4 + 17] = 0x34; // resultIndex 0x1234, little-endian
+        bytes[4 + 18] = 0x12;
+        let _ = read_frames(&relay, relay.generation(), &bytes[..]).await;
+        let frame = relay.next(&ulid_string(&a), Duration::from_secs(1)).await;
+        assert_eq!(ENVELOPE_LEN, 8);
+        assert_eq!(&frame[..ENVELOPE_LEN], &[KIND_BATCH, 0x34, 0x12, 0, 0, 0, 0, 0]);
+        assert_eq!(&frame[ENVELOPE_LEN..], b"arrow");
+        assert_eq!(gone(), vec![KIND_GONE, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[tokio::test]
@@ -771,7 +808,7 @@ mod tests {
         bytes.extend_from_slice(&torn[..4 + FRAME_HEADER_LEN + 10]);
         let err = read_frames(&relay, relay.generation(), &bytes[..]).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-        let mut want = vec![0x01, 0, 0];
+        let mut want = vec![0x01, 0, 0, 0, 0, 0, 0, 0];
         want.extend_from_slice(b"schema");
         assert_eq!(relay.next(&ulid_string(&a), Duration::from_secs(1)).await, want);
         assert_eq!(relay.next(&ulid_string(&b), Duration::from_millis(50)).await, Vec::<u8>::new());
@@ -798,12 +835,12 @@ mod tests {
         bytes.extend(wire(KIND_BATCH, &b, b"rows"));
         let err = read_frames(&relay, relay.generation(), &bytes[..]).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-        let mut want = vec![KIND_BATCH, 0, 0];
+        let mut want = vec![KIND_BATCH, 0, 0, 0, 0, 0, 0, 0];
         want.extend_from_slice(b"rows");
         assert_eq!(relay.next(&ulid_string(&b), Duration::from_secs(1)).await, want);
         // The discarded run's end removed its entry; it is remembered as ended.
         assert!(!relay.queues.lock().unwrap().by_id.contains_key(&ulid_string(&a)));
-        assert_eq!(relay.next(&ulid_string(&a), Duration::from_secs(1)).await, vec![KIND_GONE, 0, 0]);
+        assert_eq!(relay.next(&ulid_string(&a), Duration::from_secs(1)).await, gone());
         assert_eq!(entries(&relay), 1, "B only");
         // A torn payload of a dropped frame still ends the read as a torn stream.
         let torn = wire(KIND_BATCH, &a, &vec![1u8; 50_000]);
@@ -938,6 +975,35 @@ mod tests {
         crate::keyring::fail_vault(id, false).await;
         assert_eq!(refused.unwrap_err()["data"]["code"], "keyring");
         assert!(engine.sent("profile.save").is_empty(), "the edit reached the sidecar although its secrets could not be retired");
+    }
+
+    // Memory audit 2026-11-27 L4: a file profile switched to a server keeps no grant to its old file.
+    #[tokio::test]
+    async fn a_file_profile_saved_as_a_server_profile_drops_its_grant() {
+        let dir = std::env::temp_dir().join(format!("querithm-ipc-l4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sales.db");
+        std::fs::write(&db, b"x").unwrap();
+        let grants = crate::files::DbGrants::load(dir.join("grants.json"));
+        grants.registry().register(&db, "g-l4".into(), 1).unwrap();
+        let files = crate::files::PickedFiles::default();
+        let engine = FakeEngine::new(vec![]);
+        let id = "wire-l4";
+        let file_profile = json!({ "id": id, "name": id, "engine": "sqlite", "location": "file", "auth": "none", "file": { "grantId": "g-l4" } });
+        relay_rpc(&engine, "profile.save".into(), Some(file_profile.clone()), &files, &grants).await.unwrap();
+        assert_eq!(grants.registry().get("g-l4").and_then(|g| g.profile_id.clone()).as_deref(), Some(id));
+
+        let mut renamed = file_profile;
+        renamed["name"] = json!("Renamed");
+        renamed["location"] = json!("File"); // case-insensitive location must still bind and keep the grant
+        relay_rpc(&engine, "profile.save".into(), Some(renamed), &files, &grants).await.unwrap();
+        assert!(grants.registry().get("g-l4").is_some(), "a rename dropped the file's grant");
+
+        let server = json!({ "id": id, "name": id, "engine": "pg", "location": "server", "host": "db.invalid", "port": 5432, "auth": "password", "username": "u" });
+        relay_rpc(&engine, "profile.save".into(), Some(server), &files, &grants).await.unwrap();
+        assert!(grants.registry().get("g-l4").is_none(), "the server profile kept a grant to its old file");
+        assert!(crate::grants::Registry::load(&dir.join("grants.json")).get("g-l4").is_none(), "the saved registry still lists it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

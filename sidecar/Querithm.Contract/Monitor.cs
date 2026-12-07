@@ -514,6 +514,28 @@ public sealed record MonitorFileResult
     public long Bytes { get; init; }
 }
 
+/// <summary>A part of a file the sidecar staged under &lt;data dir&gt;/exports (N-S7).</summary>
+public sealed record ExportChunkParams
+{
+    /// <summary>A path an export call returned.</summary>
+    public required string Path { get; init; }
+    /// <summary>Byte offset to read from.</summary>
+    public long Offset { get; init; }
+}
+
+public sealed record ExportChunk
+{
+    /// <summary>Up to <c>MaxBytes</c> of the file, base64.</summary>
+    public required string Data { get; init; }
+    /// <summary>The offset after this part.</summary>
+    public long Next { get; init; }
+    /// <summary>This part reaches the end of the file.</summary>
+    public bool Done { get; init; }
+
+    /// <summary>The most one part holds (1 MiB): the webview never holds a whole export.</summary>
+    public const int MaxBytes = 1024 * 1024;
+}
+
 public sealed record RequestDetail
 {
     public required SessionKey Key { get; init; }

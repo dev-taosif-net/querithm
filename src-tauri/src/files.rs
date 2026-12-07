@@ -161,8 +161,19 @@ pub struct DbGrants {
 
 impl DbGrants {
     pub fn load(file: PathBuf) -> Self {
-        let registry = Mutex::new(crate::grants::Registry::load(&file));
-        Self { file, registry }
+        Self { file, registry: Mutex::new(crate::grants::Registry::load(&file)) }
+    }
+
+    /// L4: picks no profile saved in an earlier run go at load (nothing can name them any more), from the file too.
+    /// Called only by the sole/primary instance (`workspace.owner`) after the shell log is ready, so a second window
+    /// never wipes an unbound pick another running window holds.
+    pub fn prune_unbound(&self) {
+        let mut r = self.registry();
+        if r.prune_unbound() > 0 {
+            if let Err(e) = self.save(&r) {
+                crate::shell_log::write("warn", &format!("file access list not tidied: {e}"));
+            }
+        }
     }
 
     /// Never held across an await (std mutex).
@@ -174,18 +185,26 @@ impl DbGrants {
         r.save(&self.file).map_err(|e| format!("Could not save the file access list: {e}"))
     }
 
-    /// Binds an unbound grant to the profile that was just saved with it.
+    /// Binds an unbound grant to the profile that was just saved with it; the profile's earlier grant goes (L4).
     pub fn bind(&self, grant: &str, profile_id: &str) {
         let mut r = self.registry();
-        if r.bind(grant, profile_id).unwrap_or(false) {
-            let _ = self.save(&r);
+        match r.bind(grant, profile_id) {
+            Ok(true) => {
+                if let Err(e) = self.save(&r) {
+                    crate::shell_log::write("warn", &format!("file access list not saved after bind: {e}"));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => crate::shell_log::write("warn", &format!("file grant {grant} not bound to {profile_id}: {}", e.code())),
         }
     }
 
     pub fn remove_profile(&self, profile_id: &str) {
         let mut r = self.registry();
         if r.remove_profile(profile_id) > 0 {
-            let _ = self.save(&r);
+            if let Err(e) = self.save(&r) {
+                crate::shell_log::write("warn", &format!("file access list not saved after remove: {e}"));
+            }
         }
     }
 }

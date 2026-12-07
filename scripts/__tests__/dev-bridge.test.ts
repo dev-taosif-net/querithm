@@ -440,9 +440,10 @@ describe("data plane", () => {
     sock.emit("data", frame(1, 7, "SCHEMA"));
     const out = (await nextFrame(ws, 77, 7))!;
     expect(out.readUInt32LE(0)).toBe(77);
-    expect(out[4]).toBe(1);
-    expect(out.readUInt16LE(5)).toBe(0); // the result index travels to the webview
-    expect(out.subarray(7).toString()).toBe("SCHEMA");
+    expect(out.readUInt32LE(4)).toBe(0);
+    expect(out[8]).toBe(1);
+    expect(out.readUInt16LE(9)).toBe(0); // the result index travels to the webview
+    expect(out.subarray(16).toString()).toBe("SCHEMA");
   });
 
   it("reassembles frames split across reads and delivers several in order", async () => {
@@ -452,8 +453,8 @@ describe("data plane", () => {
     sock.emit("data", all.subarray(0, 6));
     sock.emit("data", all.subarray(6, a.length + 2));
     sock.emit("data", all.subarray(a.length + 2));
-    expect((await nextFrame(ws, 1, 3))!.subarray(7).toString()).toBe("AAA");
-    expect((await nextFrame(ws, 2, 3))!.subarray(7).toString()).toBe("BB");
+    expect((await nextFrame(ws, 1, 3))!.subarray(16).toString()).toBe("AAA");
+    expect((await nextFrame(ws, 2, 3))!.subarray(16).toString()).toBe("BB");
   });
 
   it("N-misc: a large frame in many reads is joined once it is complete, not copied again on every read", async () => {
@@ -465,7 +466,7 @@ describe("data plane", () => {
     const joins = concat.mock.calls.filter((c) => (c[0] as Buffer[]).some((b) => b.length === 1000)).length;
     concat.mockRestore();
     expect(joins).toBeLessThanOrEqual(2); // the header read, then the completed frame (was one per read: 200)
-    expect((await nextFrame(ws, 1, 4))!.subarray(7).toString()).toBe(body);
+    expect((await nextFrame(ws, 1, 4))!.subarray(16).toString()).toBe(body);
   });
 
   it("waits for a frame that has not arrived yet", async () => {
@@ -475,14 +476,14 @@ describe("data plane", () => {
     expect(ws.sent).toHaveLength(0);
     sock.emit("data", frame(3, 9, "late"));
     await flush();
-    expect((ws.sent.at(-1) as Buffer).subarray(7).toString()).toBe("late");
+    expect((ws.sent.at(-1) as Buffer).subarray(16).toString()).toBe("late");
   });
 
   it("returns an empty frame when nothing arrives within 20 s", async () => {
     const { ws } = await connected();
     const out = (await nextFrame(ws, 4, 11, true))!;
     expect(out.readUInt32LE(0)).toBe(4);
-    expect(out.length).toBe(4);
+    expect(out.length).toBe(8);
   });
 
   it("applies backpressure: holds 8 batches, pauses the socket on the ninth and resumes once one is taken", async () => {
@@ -491,25 +492,25 @@ describe("data plane", () => {
     expect(sock.paused).toBe(false);
     sock.emit("data", frame(2, 5, "b8"));
     expect(sock.paused).toBe(true);
-    expect((await nextFrame(ws, 1, 5))!.subarray(7).toString()).toBe("b0");
+    expect((await nextFrame(ws, 1, 5))!.subarray(16).toString()).toBe("b0");
     expect(sock.paused).toBe(false);
-    for (let i = 1; i <= 8; i++) expect((await nextFrame(ws, i + 1, 5))!.subarray(7).toString()).toBe(`b${i}`);
+    for (let i = 1; i <= 8; i++) expect((await nextFrame(ws, i + 1, 5))!.subarray(16).toString()).toBe(`b${i}`);
   });
 
   it("answers an ended or discarded run with the shell's 0xFE frame, as ipc.rs does", async () => {
     const { sock, ws } = await connected();
     sock.emit("data", frame(4, 6, "end"));
-    expect((await nextFrame(ws, 1, 6))![4]).toBe(4);
+    expect((await nextFrame(ws, 1, 6))![8]).toBe(4);
     // After its end the run is gone: a late poll ends at once instead of waiting 20 s.
-    expect([...(await nextFrame(ws, 2, 6))!.subarray(4)]).toEqual([0xfe, 0, 0]);
+    expect([...(await nextFrame(ws, 2, 6))!.subarray(8)]).toEqual([0xfe, 0, 0, 0, 0, 0, 0, 0]);
     // discard: queued frames vanish, later batches are ignored, the poll loop is told to stop, the end frame forgets it
     sock.emit("data", frame(2, 8, "x"));
     await send(ws, 3, "results_discard", { executionId: ulid(idBytes(8)) });
     sock.emit("data", frame(2, 8, "ignored"));
-    expect([...(await nextFrame(ws, 4, 8))!.subarray(4)]).toEqual([0xfe, 0, 0]);
+    expect([...(await nextFrame(ws, 4, 8))!.subarray(8)]).toEqual([0xfe, 0, 0, 0, 0, 0, 0, 0]);
     sock.emit("data", frame(4, 8, ""));
     expect(sock.paused).toBe(false);
-    expect([...(await nextFrame(ws, 9, 8))!.subarray(4)]).toEqual([0xfe, 0, 0]);
+    expect([...(await nextFrame(ws, 9, 8))!.subarray(8)]).toEqual([0xfe, 0, 0, 0, 0, 0, 0, 0]);
   });
 
   it("closes and reconnects on a frame length outside the shell's bounds, before reading or keeping it", async () => {
@@ -524,7 +525,7 @@ describe("data plane", () => {
     vi.advanceTimersByTime(60);
     expect(h.sockets).toHaveLength(2);
     // Whole frames that came before stay readable.
-    expect((await nextFrame(ws, 1, 7))!.subarray(7).toString()).toBe("kept");
+    expect((await nextFrame(ws, 1, 7))!.subarray(16).toString()).toBe("kept");
     // A length shorter than the header is no frame either.
     h.sockets[1].emit("connect");
     const short = Buffer.alloc(4);
@@ -546,8 +547,8 @@ describe("data plane", () => {
     vi.advanceTimersByTime(30_000);
     expect(sock.paused).toBe(false);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("nothing asked for them for 30 s"));
-    expect([...(await nextFrame(ws, 1, 5))!.subarray(4)]).toEqual([0xfe, 0, 0]);
-    expect((await nextFrame(ws, 2, 6))!.subarray(7).toString()).toBe("other");
+    expect([...(await nextFrame(ws, 1, 5))!.subarray(8)]).toEqual([0xfe, 0, 0, 0, 0, 0, 0, 0]);
+    expect((await nextFrame(ws, 2, 6))!.subarray(16).toString()).toBe("other");
     warn.mockRestore();
   });
 

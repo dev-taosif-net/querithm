@@ -188,6 +188,11 @@ export class XlsxWriter {
   }
 
   async finish(): Promise<Uint8Array> {
+    return concat(await this.finishParts());
+  }
+
+  /** The workbook's bytes in order, not joined (memory audit 2026-11-27 M3): an export streams them to its file. */
+  async finishParts(): Promise<Uint8Array[]> {
     if (!this.sheets.length) this.startSheet();
     this.endSheet();
     const n = this.sheets.length;
@@ -215,7 +220,7 @@ export class XlsxWriter {
       ["xl/styles.xml", xml(STYLES)],
       ...this.sheets.map((s, i): [string, Uint8Array[]] => [`xl/worksheets/sheet${i + 1}.xml`, s.chunks]),
     ];
-    return zip(files);
+    return zipParts(files);
   }
 }
 
@@ -277,6 +282,14 @@ async function deflateRaw(chunks: readonly Uint8Array[]): Promise<Uint8Array | n
 
 /** A plain (non-zip64) archive: up to 4 GB per entry, which a 1M-row sheet stays well under once deflated. */
 export async function zip(files: [string, Uint8Array[]][]): Promise<Uint8Array> {
+  return concat(await zipParts(files));
+}
+
+/**
+ * The archive's bytes in order, not joined into one buffer (memory audit 2026-11-27 M3): an export writes them to its
+ * file one by one. Each entry's input chunks are let go of once the entry is deflated.
+ */
+export async function zipParts(files: [string, Uint8Array[]][]): Promise<Uint8Array[]> {
   const parts: Uint8Array[] = [];
   const central: Uint8Array[] = [];
   let offset = 0;
@@ -311,15 +324,19 @@ export async function zip(files: [string, Uint8Array[]][]): Promise<Uint8Array> 
     dir.setUint16(28, nameBytes.length, true);
     dir.setUint32(42, offset, true);
     parts.push(new Uint8Array(local.buffer), nameBytes, data);
-    central.push(new Uint8Array(dir.buffer), nameBytes);
+    chunks.length = 0; // both deflated and concat(chunks) own their own buffer; raw input chunks are no longer needed
+    // Its own copy: the export worker transfers (detaches) each part it sends, so one array must not be sent twice.
+    central.push(new Uint8Array(dir.buffer), nameBytes.slice());
     offset += 30 + nameBytes.length + data.length;
   }
   const dirSize = central.reduce((n, c) => n + c.length, 0);
+  if (offset > 0xffffffff || dirSize > 0xffffffff || files.length > 0xffff)
+    throw new Error("The export is larger than 4 GB: export it as CSV instead.");
   const end = new DataView(new ArrayBuffer(22));
   end.setUint32(0, 0x06054b50, true);
   end.setUint16(8, files.length, true);
   end.setUint16(10, files.length, true);
   end.setUint32(12, dirSize, true);
   end.setUint32(16, offset, true);
-  return concat([...parts, ...central, new Uint8Array(end.buffer)]);
+  return [...parts, ...central, new Uint8Array(end.buffer)];
 }

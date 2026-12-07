@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 export interface Transport {
   readonly kind: "tauri" | "bridge";
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
-  /** Next data-plane frame of an execution: [kind u8][resultIndex u16 LE][payload]; empty = poll again. */
+  /** Next data-plane frame of an execution: [kind u8][resultIndex u16 LE][5 zero bytes][payload]; empty = poll again. */
   resultsNext(executionId: string): Promise<Uint8Array>;
   listen(event: string, cb: (payload: unknown) => void): Promise<() => void>;
 }
@@ -27,7 +27,10 @@ class TauriTransport implements Transport {
   }
 }
 
-/** Dev-only WebSocket bridge. Request: {id, cmd, args}. Reply: {id, ok, result|error}. Binary reply: [u32 id][frame]. */
+/**
+ * Dev-only WebSocket bridge. Request: {id, cmd, args}. Reply: {id, ok, result|error}. Binary reply: [u32 id][4 zero
+ * bytes][frame], so the frame's payload stays 8-byte aligned as in the app (M1).
+ */
 class BridgeTransport implements Transport {
   readonly kind = "bridge" as const;
   private ws: WebSocket;
@@ -45,8 +48,16 @@ class BridgeTransport implements Transport {
     });
     this.ws.onmessage = (m) => {
       if (m.data instanceof ArrayBuffer) {
+        if (m.data.byteLength < 8) {
+          if (m.data.byteLength >= 4) {
+            const id = new DataView(m.data).getUint32(0, true);
+            this.pending.get(id)?.reject(new Error(`Truncated bridge binary reply (${m.data.byteLength} bytes).`));
+            this.pending.delete(id);
+          }
+          return;
+        }
         const id = new DataView(m.data).getUint32(0, true);
-        this.pending.get(id)?.resolve(new Uint8Array(m.data, 4));
+        this.pending.get(id)?.resolve(new Uint8Array(m.data, 8));
         this.pending.delete(id);
         return;
       }

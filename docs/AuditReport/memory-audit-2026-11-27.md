@@ -496,3 +496,51 @@ Ordered by likely contribution on the owner's platform, not by the §3 IDs:
 
 **Still open:** listed in [OPEN-ITEMS.md](../OPEN-ITEMS.md) under "Memory (audit 2026-11-27)". That covers M1, N-R2, H4,
 M11, N-S7 and the rest of M3 (both need the shell to write the file), M13, the L4 grants and the Windows re-measure.
+
+### 8.7 Fix status (2026-12-07, second pass, on `dev`)
+
+**Measured on Windows** (`scripts/bench/memory-scenarios.mjs`, §14 row `2mem`). The built webview runs in headless Chrome
+as a stand-in for WebView2, through the dev bridge and the Release sidecar, against SQL Server with SalesDB. The steps are
+the same on both builds: 0.1.7 is a worktree of its tag, and "now" is `d75ca1c` plus this pass. Private bytes in MB, after
+two page collections and a 2.5 s pause. Two runs of each build; the ranges cover both.
+
+| Step | 0.1.7 renderer | now renderer | 0.1.7 sidecar | now sidecar | now ArrayBuffers |
+|---|---|---|---|---|---|
+| S1 idle, editor ready | 104.2–104.4 | 102.8–106.9 | 17.6 | 18.4–19.3 | 5.8 |
+| S3a 30 tabs of editor work | — | 188.8 | 302–364 | 268–387 | 9.3 |
+| S3b+15s, 29 tabs closed, 15 s later | — | 137.9 | 89.5 | 28.0–28.1 | 5.8 |
+| S4–S5 big results and a chart | 716–722 (peak) | 710–718 (peak) | 94–131 | 35–52 | up to 561 |
+| S6 every tab closed | 272.5–272.8 | 144.9–146.8 | — | 44.8 | 5.5 (0.1.7: 128.7) |
+
+- After every tab is closed, the renderer gives back about 127 MB more than 0.1.7 did (Arrow buffers were kept alive).
+  The sidecar settles at about 28 MB after closing editor tabs, against 89.5 MB on 0.1.7.
+- Peaks with big results are the same: the rows on screen are the data the user asked for.
+- `System.GC.ConserveMemory=7` against 0: sidecar 28.0 vs 31.5 MB after closing tabs, 35–49 vs 50–54 MB after results.
+  The renderer at S6 was 145 vs 149.5 MB.
+- H5 (the smaller Monaco bundle): no difference at idle that the noise between runs (about 3 MB) would show.
+- The GPU process (92–172 MB) moves from run to run and did not change between builds.
+
+**M13 checked, no leak.** A `dotnet-gcdump` after 1 and after 50 Script-as calls on SQL Server (SMO) and on Oracle each
+shows exactly one `ServerConnection`, `SqlConnection`, `OracleConnection` and `OracleConnectionImpl`. No fix needed.
+
+**Fixed in this pass, each with a test:**
+- M1: the webview frame envelope is 8 bytes (`[kind][result index u16][5 zero bytes]`), and so is the dev bridge's reply
+  prefix. Arrow payloads now start 8-byte aligned and are read in place, without a copy (§5, §16 row).
+- M3: result exports (CSV, TSV, JSON, SQL, Markdown, XLSX) come from the worker a part at a time. They are appended to
+  the picked file in writes of up to 4 MiB, so no layer holds the whole file. A failed write leaves the file empty and
+  says so.
+- N-S7: the schema model export is written by the sidecar into its exports folder. The webview reads it in 1 MiB parts
+  through `export.readChunk` (contract 1.25.0) and appends them to the picked file. The webview's read permission on the
+  exports folder is gone (§13.6, §16 row).
+- The shared full-value budget lets go of a finished run before one still streaming.
+- The in-memory store's vacuum gives up after 1 s instead of 30 s while another connection writes.
+- L4 remainder (Rust, not compiled here): unbound grants are pruned at load and capped at 32. A profile keeps one
+  grant. A profile saved without a file drops its grant.
+- N-R2, H4, M11 (Rust, not compiled here): WebView2 memory target LOW while minimized or hidden; glibc arenas and Tokio
+  workers capped on Linux; the WebKitGTK document-viewer cache model.
+- Found on the way: `.gitignore`'s `*.sqlite` / `*.duckdb` matched the provider folders (case-insensitive git), so two
+  source files of those providers were never committed. The folders are now excluded from those patterns.
+
+**Still open:** in [OPEN-ITEMS.md](../OPEN-ITEMS.md) under "Memory (audit 2026-11-27)". That covers the Rust fixes
+waiting for CI and a measurement in the real app, the real WebView2 app and Linux measurements, and the truncated-cell
+lock.
