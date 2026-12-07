@@ -109,10 +109,15 @@ export function leftColumn(x: number, offsets: ArrayLike<number>): { col: number
 export function keepLeftColumn(memory: Pick<GridViewMemory, "x" | "left">, font: string, offsets: ArrayLike<number>): number | null {
   const left = memory.left;
   if (!left || left.font === font || offsets.length < 2) return null;
+  memory.left = { col: Math.min(left.col, offsets.length - 2), frac: left.frac, font };
+  return (memory.x = leftColumnX(memory.left, offsets));
+}
+
+/** The scrollLeft that puts `left` (a column and how far into it) at the left edge of columns at `offsets`. */
+export function leftColumnX(left: { col: number; frac: number }, offsets: ArrayLike<number>): number {
+  if (offsets.length < 2) return 0;
   const col = Math.min(left.col, offsets.length - 2);
-  memory.left = { col, frac: left.frac, font };
-  memory.x = Math.round(offsets[col] + left.frac * (offsets[col + 1] - offsets[col]));
-  return memory.x;
+  return Math.round(offsets[col] + left.frac * (offsets[col + 1] - offsets[col]));
 }
 
 function cssVar(name: string) {
@@ -1230,19 +1235,29 @@ export function ResultGrid({
   const viewportWidth = useRef(0);
   const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key });
   live.current = { offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key };
+  // A grid shown again after a font change while it was hidden starts on its column at the refitted widths: worked out
+  // in the first render, because Glide applies scrollOffsetX only once its scroller has a size (after our frames), and
+  // the scroll it then makes would otherwise be taken for the user's.
+  const startX = useRef<number | null>(null);
+  if (startX.current === null) startX.current = keepLeftColumn(memory, gf.key, offsets) ?? memory.x;
+  /** A restore waits for the next frame: widths that change again before it must not drop it. */
+  const restoring = useRef(false);
   // A new grid font refits the columns: the column at the left edge stays there (next frame, as the row is kept above).
-  // Also for a grid shown again after a font change while it was hidden.
   useLayoutEffect(() => {
-    const x = keepLeftColumn(memory, gf.key, offsets);
+    let x = keepLeftColumn(memory, gf.key, offsets);
+    if (x === null && restoring.current && memory.left) x = memory.x = leftColumnX(memory.left, offsets);
     if (x === null) {
       // The same font, other widths (a batch widened a number column, a user resize): the left edge is over another
       // column now, which a later font change must bring back.
       if (memory.left) memory.left = { ...leftColumn(memory.x, offsets), font: gf.key };
       return;
     }
+    const to = x;
+    restoring.current = true;
     const frame = requestAnimationFrame(() => {
+      restoring.current = false;
       const el = box.current?.querySelector<HTMLElement>(".dvn-scroller");
-      if (el && el.scrollLeft !== x) el.scrollLeft = x;
+      if (el && el.scrollLeft !== to) el.scrollLeft = to;
     });
     return () => cancelAnimationFrame(frame);
   }, [memory, gf.key, offsets]);
@@ -1450,7 +1465,7 @@ export function ResultGrid({
     >
     <DataEditor
       ref={ref}
-      scrollOffsetX={initialScroll.x}
+      scrollOffsetX={startX.current}
       scrollOffsetY={initialScroll.y}
       columns={columns}
       rows={totalRows}

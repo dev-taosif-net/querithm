@@ -26,7 +26,7 @@ import { defOf } from "../registry";
 import { defaultSettings, useSettings, useSettingsStatus } from "../../store/settings";
 import { useUi } from "../../store/ui";
 import { forgetFontChecks, FONT_KEYS } from "../fontSettings";
-import { useFontStatus } from "../../app/fontEffects";
+import { resetFontEffects, useFontStatus } from "../../app/fontEffects";
 import { gridMetrics } from "../../theme/fonts";
 
 const close = vi.fn();
@@ -39,6 +39,7 @@ const preset = (name: string) => within(screen.getByRole("radiogroup", { name: "
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetFontEffects(); // an apply a previous test's retry started never lands in this one
   h.available.mockImplementation(() => true);
   h.mono.mockImplementation(() => true);
   forgetFontChecks();

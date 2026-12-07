@@ -1846,13 +1846,33 @@ describe("grid font", () => {
     expect(after[0]).toBeGreaterThan(before[0]);
     act(() => frames.splice(0).forEach((f) => f(0)));
     expect(scroll.scrollLeft).toBe(Math.round(after[0] + after[1] / 4));
-    // Hidden while the font changes: shown again, it comes back to the same column.
+    // Hidden while the font changes: shown again, Glide gets that column's position from the start (it applies
+    // scrollOffsetX once its scroller has a size, later than any frame of the grid's).
     view.unmount();
     setGridFont(metricsAt(10));
-    const again = render(<ResultGrid rs={rs} executionId="gf-left" />);
+    render(<ResultGrid rs={rs} executionId="gf-left" />);
     const small = [P().columns[0].width, P().columns[1].width] as number[];
-    act(() => frames.splice(0).forEach((f) => f(0)));
-    expect(again.getByTestId("scroll").scrollLeft).toBe(Math.round(small[0] + small[1] / 4));
+    expect(P().scrollOffsetX).toBe(Math.round(small[0] + small[1] / 4));
+  });
+
+  it("a restore still pending when widths change again (a batch, a resize) lands on the column at the newest widths", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.set(++id, f), id));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((n) => void frames.delete(n));
+    const rs = rowsSet(50);
+    const view = render(<ResultGrid rs={rs} executionId="gf-left3" />);
+    const scroll = view.getByTestId("scroll");
+    const before = [P().columns[0].width, P().columns[1].width] as number[];
+    scroll.scrollLeft = before[0] + before[1] / 2;
+    fireEvent.scroll(scroll);
+    setGridFont(metricsAt(20));
+    // Before the frame: the first column is resized.
+    act(() => P().onColumnResize({ id: "0" }, 300, 0));
+    act(() => [...frames.values()].forEach((f) => f(0)));
+    const w = [P().columns[0].width, P().columns[1].width] as number[];
+    expect(w[0]).toBe(300);
+    expect(scroll.scrollLeft).toBe(Math.round(300 + w[1] / 2));
   });
 
   it("widths that change at the same font (a user resize) move the remembered left column with them", () => {
