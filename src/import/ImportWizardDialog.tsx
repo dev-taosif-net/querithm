@@ -145,9 +145,14 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     return s;
   };
 
+  // Checks still running, and the newest one's number: two remaps in a row run two checks, and only the newest one's
+  // answer applies (an older one ending late would put back its mapping), while Import waits until none runs.
+  const checks = useRef({ latest: 0, running: 0 });
   const check = async (m: ImportMapping[] | null = mapping) => {
     // Not while the import starts: its DDL and run use what was checked, and this check's end would clear that busy.
     if (!ins || !table.trim() || (busy && action === "run")) return;
+    const seq = ++checks.current.latest;
+    checks.current.running++;
     setAction("check");
     setBusy(true);
     try {
@@ -155,15 +160,17 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       const r = await rpc("import.checkTarget", {
         sessionId: sid, inspectionId: ins.inspectionId, schema: schema.trim(), table: table.trim(), newTable, mapping: m, typeOverrides: types, primaryKey: pk,
       });
+      if (seq !== checks.current.latest) return;
       setTarget(r);
       setMapping(r.mapping);
       setDdl(r.createTableSql ?? "");
       setFixes(new Set(r.verdicts.map((v, i) => (v.kind === "widen" && v.suggestedSql ? i : -1)).filter((i) => i >= 0)));
       setStep("target");
     } catch (e) {
-      toast("error", (e as Error).message);
+      // A newer check answers for the mapping now on screen; this one's failure no longer applies.
+      if (seq === checks.current.latest) toast("error", (e as Error).message);
     } finally {
-      setBusy(false);
+      if (--checks.current.running === 0) setBusy(false);
     }
   };
 

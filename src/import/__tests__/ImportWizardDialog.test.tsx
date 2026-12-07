@@ -296,6 +296,27 @@ describe("target step", () => {
     expect(m.rpc.mock.calls.filter((c) => c[0] === "import.checkTarget")[1][1]).toMatchObject({ newTable: false, mapping: expect.arrayContaining([{ fileColumn: "id", targetColumn: "Amt" }]) });
   });
 
+  it("two remaps in a row: Import waits for both checks, and only the newest check's answer applies (regression)", async () => {
+    useSnapshots.setState({ entries: { [snapKey("p", "Sales")]: { key: "k", profileId: "p", database: "Sales", status: "fresh", version: 1, snapshot: { objects: [{ schema: "dbo", name: "t", kind: "table", columns: [{ name: "id" }, { name: "Amt" }, { name: "Note" }] }] } } as never } });
+    await toTarget(INS(), TARGET({ tableExists: true }), { table: "t", schema: "dbo" });
+    const answers: ((v: unknown) => void)[] = [];
+    m.rpc.mockImplementation((method: string) => (method === "import.checkTarget" ? new Promise((r) => answers.push(r)) : Promise.resolve(undefined)));
+    const noteSelect = () => (screen.getAllByRole("combobox") as HTMLSelectElement[]).find((s) => s.closest("tr")?.textContent?.startsWith("note"))!;
+    const importBtn = () => screen.getByText(/^Import 1,234 rows/).closest("button") as HTMLButtonElement;
+    fireEvent.change(noteSelect(), { target: { value: "Amt" } });
+    fireEvent.change(noteSelect(), { target: { value: "Note" } });
+    await waitFor(() => expect(answers).toHaveLength(2));
+    const mapped = (note: string) => TARGET({ tableExists: true, mapping: [{ fileColumn: "id", targetColumn: "id" }, { fileColumn: "amount", targetColumn: "amount" }, { fileColumn: "note", targetColumn: note }] });
+    // The newest answers first: the older one is still running, so Import stays unavailable.
+    await act(async () => answers[1](mapped("Note")));
+    expect(noteSelect().value).toBe("Note");
+    expect(importBtn().disabled).toBe(true);
+    // The older one ends late: its mapping is not applied, and now nothing runs.
+    await act(async () => answers[0](mapped("Amt")));
+    expect(noteSelect().value).toBe("Note");
+    expect(importBtn().disabled).toBe(false);
+  });
+
   it("shows engine-specific load options: SQL Server has bulk-copy switches, PostgreSQL does not", async () => {
     await toTarget();
     expect(screen.getByText(/Fire triggers/)).toBeTruthy();
