@@ -14,6 +14,8 @@ export interface BusyEntry {
   startedAt: number;
   /** Where the action started (`busySource`): the rows or tabs that show it. */
   sources: readonly string[];
+  /** Set for an action the user can stop: the status item's Cancel calls it (`cancelBusy`). */
+  cancellable?: boolean;
 }
 
 interface BusyState {
@@ -29,6 +31,11 @@ export interface BusyOptions {
   /** Defaults to `label`. */
   short?: string;
   source?: string | readonly string[];
+  /**
+   * The status item offers Cancel: it aborts the signal `work` gets, removes the entry at once and lets the next click
+   * start afresh. `work` must end quietly on that abort (`isCancelled` from ipc/cancellable).
+   */
+  cancellable?: boolean;
 }
 
 /**
@@ -36,14 +43,16 @@ export interface BusyOptions {
  * starting the work again. The entry is removed whatever happens (success, error, a rejected call after an engine
  * restart), so the indicator never sticks.
  */
-export function trackBusy<T>(key: string, label: string, work: () => Promise<T>, opts: BusyOptions = {}): Promise<T> {
+export function trackBusy<T>(key: string, label: string, work: (signal: AbortSignal) => Promise<T>, opts: BusyOptions = {}): Promise<T> {
   const pending = running.get(key);
   if (pending) return pending as Promise<T>;
   const source = opts.source;
   const entry: BusyEntry = {
     id: ++nextId, key, label, short: opts.short ?? label, startedAt: Date.now(),
     sources: source == null ? [] : typeof source === "string" ? [source] : source,
+    ...(opts.cancellable ? { cancellable: true } : {}),
   };
+  const controller = new AbortController();
   // Registered before `work` starts, so a call with the same key made from inside it (or from a store subscriber)
   // joins this run instead of starting a second one. `work` still starts synchronously. `work` must never await a
   // call with its own key: that call returns this run's promise, which would then wait on itself forever.
@@ -54,15 +63,54 @@ export function trackBusy<T>(key: string, label: string, work: () => Promise<T>,
     if (running.get(key) === tracked) running.delete(key);
     useBusy.setState((s) => ({ entries: s.entries.filter((e) => e !== entry) }));
   };
-  const tracked: Promise<T> = result.finally(done);
+  const tracked: Promise<T> = result.finally(() => {
+    controls.delete(entry.id);
+    done();
+  });
   running.set(key, tracked);
+  controls.set(entry.id, {
+    abort: () => {
+      controller.abort();
+      done();
+    },
+    hide: () => useBusy.setState((s) => ({ entries: s.entries.filter((e) => e !== entry) })),
+  });
   useBusy.setState((s) => ({ entries: [...s.entries, entry] }));
   try {
-    settle.resolve(work());
+    settle.resolve(work(controller.signal));
   } catch (e) {
     settle.reject(e);
   }
   return tracked;
+}
+
+/** How each running entry is stopped (cancellable ones) or taken off the status bar. Kept out of the store. */
+const controls = new Map<number, { abort: () => void; hide: () => void }>();
+
+/**
+ * The status item's Cancel: stops the cancellable action `id` (its work's signal aborts) and removes its entry at
+ * once, so the next click on the same action starts afresh. False when it is not running or not cancellable.
+ */
+export function cancelBusy(id: number): boolean {
+  const entry = useBusy.getState().entries.find((e) => e.id === id);
+  const c = controls.get(id);
+  if (!entry?.cancellable || !c) return false;
+  controls.delete(id);
+  c.abort();
+  return true;
+}
+
+/**
+ * A tab closed: what was working for it leaves the status bar. Its cancellable actions stop (a session still opening is
+ * closed when it answers); the others are only taken off the bar, and still end as they would (a COMMIT is never cut
+ * short behind the user's back).
+ */
+export function dropBusyFrom(source: string) {
+  for (const e of useBusy.getState().entries) {
+    if (!e.sources.includes(source)) continue;
+    if (e.cancellable) cancelBusy(e.id);
+    else controls.get(e.id)?.hide();
+  }
 }
 
 /** A busy key from its parts, joined by a separator no name contains in practice (U+001F). */
@@ -113,8 +161,11 @@ export const TX_BUSY = { begin: "Beginning transaction…", commit: "Committing�
 
 /** The busy key of a tab's transaction action (one at a time per tab). */
 export const txBusyKey = (tabId: string) => ["tx", tabId].join(SEP);
-/** The busy key of switching a tab to `database`; the top bar's database button looks for any switch of its tab. */
-export const changeDatabaseBusyKey = (tabId: string, database: string) => ["changeDatabase", tabId, database].join(SEP);
+/**
+ * The busy key of switching a tab's session to `database`; the top bar's database button looks for any switch of its
+ * tab. The session is part of it: a switch on a tab's new session never joins one still running on its old one.
+ */
+export const changeDatabaseBusyKey = (tabId: string, database: string, sessionId = "") => ["changeDatabase", tabId, database, sessionId].join(SEP);
 const changeDatabasePrefix = (tabId: string) => ["changeDatabase", tabId, ""].join(SEP);
 /** The label of the tab's database switch waiting on the server ("Switching to Sales…"), else undefined. */
 export function useSwitchingDatabase(tabId: string | undefined): string | undefined {
@@ -143,5 +194,6 @@ export function useBusyLabel(source: string | undefined): string | undefined {
 /** Tests: forget every running action. */
 export function resetBusy() {
   running.clear();
+  controls.clear();
   useBusy.setState({ entries: [] });
 }

@@ -44,6 +44,9 @@ import { useSettings } from "../../store/settings";
 import { useUi } from "../../store/ui";
 import { useTabs } from "../../store/tabs";
 import { catMenu, dbMenu, leafMenu, menuFor, objectMenu, PACKAGE_REFACTOR, serverMenu } from "../menus";
+import { rpc } from "../../ipc/client";
+import { cancelBusy, resetBusy, useBusy } from "../../app/busy";
+import { ENGINE_LIST } from "../../engines";
 import type { RowOf } from "../tree";
 
 type Item = Exclude<MenuEntry, "sep">;
@@ -469,5 +472,31 @@ describe("linked servers, foreign servers and database link menus", () => {
     const defCatMenu = menuFor({ ...base, t: "linkedCatalog", key: "lc:p:ERP:", profileId: "p", serverName: "ERP", catalog: { name: "", description: "Default catalog" } })!;
     expect(find(defCatMenu, "Copy name").unavailable).toBe("Virtual default catalog");
     expect(find(defCatMenu, "Refresh tables").unavailable).toBeUndefined();
+  });
+});
+
+// OPEN-ITEMS "no Cancel for a slow Script as / Modify / Count rows": Count rows on a server that never answers.
+describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
+  beforeEach(() => {
+    resetBusy();
+    useUi.setState({ toasts: [] } as never);
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+  });
+
+  it("Cancel on the status item ends a count that never answers: no toast, the server is told to stop, and the next click counts", async () => {
+    const send = vi.mocked(rpc);
+    send.mockImplementation(((method: string) => (method === "meta.cancel" ? Promise.resolve({ cancelled: true }) : new Promise(() => {}))) as never);
+    find(objectMenu(objRow(obj("table"))), "Count rows").run();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith("meta.rowCounts", expect.objectContaining({ objectIds: [7], cancelId: expect.any(String) })));
+    const entry = useBusy.getState().entries[0];
+    expect(entry).toMatchObject({ short: "Counting…", cancellable: true });
+    expect(cancelBusy(entry.id)).toBe(true);
+    const { cancelId } = send.mock.calls.find((c) => c[0] === "meta.rowCounts")![1] as { cancelId: string };
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith("meta.cancel", { cancelId }));
+    expect(useBusy.getState().entries).toEqual([]);
+
+    send.mockImplementation((async () => [{ objectId: 7, rows: 42, estimated: false }]) as never);
+    find(objectMenu(objRow(obj("table"))), "Count rows").run();
+    await vi.waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["dbo.Orders: 42 rows"]));
   });
 });

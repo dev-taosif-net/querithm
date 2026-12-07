@@ -3,7 +3,6 @@
 import { quoteIdentifier } from "../editor/completion/quoteIdentifier";
 import type { Engine, LinkedTableInfo, SnapObject } from "../ipc/contract";
 import { assertNever, dialectOf, DIALECTS, engineTraits } from "../engines";
-import { rpc } from "../ipc/client";
 import { useConnections } from "../store/connections";
 import { useLinkedServers } from "../store/linkedServers";
 import { useProfiles } from "../store/profiles";
@@ -14,6 +13,7 @@ import { editorForTab } from "../editor/editors";
 import { tabForNewConnection } from "../app/tabActions";
 import { objectLabel } from "../app/tabTitle";
 import { busySource, trackBusy } from "../app/busy";
+import { cancellableRpc, isCancelled } from "../ipc/cancellable";
 
 export type { Engine };
 
@@ -133,20 +133,22 @@ export function modifyTrigger(profileId: string, db: string, o: SnapObject): Pro
   if (!engineTraits(useProfiles.getState().byId(profileId)?.engine).triggerFunctions) return openDefinition(profileId, db, ref(o), true);
   const engine = useProfiles.getState().byId(profileId)?.engine;
   // The trigger's id: names repeat across tables, and each trigger has its own function.
-  return trackBusy(`triggerFunction\u001f${profileId}\u001f${db}\u001f${o.id}`, `Finding the function of ${objectLabel(o.schema, o.name, engine)}…`, async () => {
+  return trackBusy(`triggerFunction\u001f${profileId}\u001f${db}\u001f${o.id}`, `Finding the function of ${objectLabel(o.schema, o.name, engine)}…`, async (signal) => {
     try {
       const sessionId = await useConnections.getState().sessionFor(profileId);
-      const deps = await rpc("meta.dependencies", { sessionId, object: { ...ref(o), profileId, database: db } });
+      const deps = await cancellableRpc("meta.dependencies", { sessionId, object: { ...ref(o), profileId, database: db } }, signal);
       const fn = deps.find((d) => d.direction === "uses" && d.object.kind === "func");
       if (!fn) {
         toast("error", `The function of trigger ${o.name} was not found (it may not be visible to this login).`);
         return;
       }
-      await openDefinition(profileId, db, { schema: fn.object.schema, name: fn.object.name, kind: "func", objectId: fn.object.objectId }, true);
+      if (signal.aborted) return;
+      // The function's read is a step of this action: Cancel on it stops that read too.
+      await openDefinition(profileId, db, { schema: fn.object.schema, name: fn.object.name, kind: "func", objectId: fn.object.objectId }, true, signal);
     } catch (e) {
-      toast("error", (e as Error).message);
+      if (!isCancelled(e)) toast("error", (e as Error).message);
     }
-  }, { short: "Opening…", source: busySource.object(profileId, db, o) });
+  }, { short: "Opening…", source: busySource.object(profileId, db, o), cancellable: true });
 }
 
 /** The double-click / Enter action of an object: Select top 1000 for tables and views, CREATE script for external objects, else Modify. */

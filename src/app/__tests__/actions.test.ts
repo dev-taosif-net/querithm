@@ -84,7 +84,7 @@ import { useClosedTabs } from "../../store/closedTabs";
 import * as A from "../actions";
 import { ENGINE_LIST } from "../../engines";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
-import { applyBusyKey, busySource, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
+import { applyBusyKey, busySource, cancelBusy, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
 
 const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "dev", auth: "windows", databaseDefault: "master" };
 const pg: any = { id: "pg1", name: "Pg", engine: "pg", environment: "dev", auth: "trust", databaseDefault: "postgres" };
@@ -413,6 +413,23 @@ describe("closeTab on a running tab (D20)", () => {
       expect(tabOf(id)).toBeTruthy();
       expect(toasts().join()).toMatch(/has not stopped yet; the tab stays open/);
       expect(h.rpc.mock.calls.map((c) => c[0])).not.toContain("session.close");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("deleting the profile says the profile was kept, not the tab, when the query does not stop in time", async () => {
+    vi.useFakeTimers();
+    try {
+      h.rpc.mockResolvedValue(undefined);
+      const id = running();
+      const p = A.settleTab(id, { deletingProfile: true });
+      await vi.advanceTimersByTimeAsync(0);
+      answer("busyClose", true);
+      await vi.advanceTimersByTimeAsync(A.CLOSE_CANCEL_WAIT_MS);
+      expect(await p).toBe(false);
+      expect(toasts().join()).toMatch(/has not stopped yet; the profile was not deleted\. Try again once it has\./);
+      expect(toasts().join()).not.toMatch(/tab stays open/);
     } finally {
       vi.useRealTimers();
     }
@@ -1998,6 +2015,104 @@ describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
     expect(entries()).toEqual([]);
   });
 
+  it.each(ENGINE_LIST)("%s: Script as on a server that never answers ends on Cancel: no tab, no toast, and the server is told to stop", async (engine) => {
+    useProfiles.setState({ profiles: every, groups: [] });
+    connectAll();
+    const profileId = `p-${engine}`;
+    const obj: any = { schema: "sales", name: "Orders", kind: "table", objectId: 3 };
+    const q = hold("meta.script", { sql: "-- late" }); // never released before the cancel
+    const before = tabCount();
+    const run = A.scriptObject(profileId, "db", obj, "create");
+    await tick();
+    expect(entries()[0]).toMatchObject({ short: "Scripting…", cancellable: true });
+    expect(cancelBusy(entries()[0].id)).toBe(true);
+    await run;
+    const sent = q.calls.find((c) => c[0] === "meta.script")![1] as { cancelId: string };
+    expect(q.calls).toContainEqual(["meta.cancel", { cancelId: sent.cancelId }]);
+    expect(entries()).toEqual([]);
+    expect(toasts()).toEqual([]);
+    // The sidecar's late answer opens nothing.
+    q.release();
+    await tick();
+    expect(tabCount()).toBe(before);
+  });
+
+  it.each(ENGINE_LIST)("%s: Modify that never answers ends on Cancel with nothing opened", async (engine) => {
+    useProfiles.setState({ profiles: every, groups: [] });
+    connectAll();
+    const q = hold("meta.definition", { sql: "create proc p", definitionHash: "h" });
+    const before = tabCount();
+    const run = A.openDefinition(`p-${engine}`, "db", { schema: "app", name: "p", kind: "proc", objectId: 9 }, true);
+    await tick();
+    expect(cancelBusy(entries()[0].id)).toBe(true);
+    await run;
+    expect(q.count("meta.cancel")).toBe(1);
+    q.release();
+    await tick();
+    expect(tabCount()).toBe(before);
+    expect(toasts()).toEqual([]);
+  });
+
+  it("Cancel on a tab's \"Connecting…\" ends the run quietly, and a session that opens afterwards is closed", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const q = hold("session.open", { sessionId: "late", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1", text: "select 1" });
+    const run = A.runQuery(id);
+    await tick();
+    const connecting = entries().find((e) => e.short === "Connecting…")!;
+    expect(connecting.cancellable).toBe(true);
+    cancelBusy(connecting.id);
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(tabOf(id).sessionError).toBeUndefined();
+    q.release();
+    await vi.waitFor(() => expect(q.calls).toContainEqual(["session.close", { sessionId: "late", force: true }]));
+    expect(tabOf(id).sessionId).toBeUndefined();
+    expect(q.count("query.execute")).toBe(0);
+  });
+
+  it("closing a tab whose session is still opening takes its status item off at once (regression: kept counting)", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const q = hold("session.open", { sessionId: "late", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1", text: "select 1" });
+    const run = A.runQuery(id);
+    await tick();
+    expect(entries().some((e) => e.sources.includes(busySource.tab(id)))).toBe(true);
+    expect(await A.closeTab(id)).toBe(true);
+    expect(entries()).toEqual([]);
+    expect(await run).toBeUndefined();
+    q.release();
+    await vi.waitFor(() => expect(q.calls).toContainEqual(["session.close", { sessionId: "late", force: true }]));
+    expect(toasts()).toEqual([]);
+  });
+
+  it("closing a tab while its session opens ends ensureSession as abandoned, the quiet end every caller (the debugger too) knows", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    hold("session.open", { sessionId: "late", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const open = A.ensureSession(id);
+    await tick();
+    expect(await A.closeTab(id)).toBe(true);
+    await expect(open).rejects.toMatchObject({ name: "SessionAbandoned" });
+  });
+
+  it("Modify's later step stops with it: a definition read started for an action that was cancelled opens nothing", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("meta.definition", { sql: "create function f", definitionHash: "h" });
+    const outer = new AbortController();
+    const before = tabCount();
+    const run = A.openDefinition("ms1", "db", { schema: "dbo", name: "f", kind: "func", objectId: 4 }, true, outer.signal);
+    await tick();
+    outer.abort();
+    await run;
+    expect(q.count("meta.cancel")).toBe(1);
+    q.release();
+    await tick();
+    expect(tabCount()).toBe(before);
+    expect(entries()).toEqual([]);
+    expect(toasts()).toEqual([]);
+  });
+
   it("a failed script clears the indicator and says why; nothing opens", async () => {
     useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
     h.rpc.mockRejectedValue(new Error("permission denied"));
@@ -2123,8 +2238,115 @@ describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
     await tick();
     q.release();
     await Promise.all([a, b]);
-    expect(q.count("session.changeDatabase")).toBe(2);
+    // B was chosen before A was sent: only the last choice goes to the server.
+    expect(q.calls.filter((c) => c[0] === "session.changeDatabase").map((c) => (c[1] as any).database)).toEqual(["b"]);
     expect(tabOf(id).database).toBe("b");
+  });
+
+  /** Each session.changeDatabase waits until the test answers it; answered newest first, as a server may. */
+  function switchesAnsweredNewestFirst() {
+    const pending: (() => void)[] = [];
+    const sent: string[] = [];
+    h.rpc.mockImplementation(async (m: string, p: any) => {
+      if (m !== "session.changeDatabase") return undefined;
+      sent.push(p.database);
+      return new Promise((resolve) => pending.push(() => resolve({ database: p.database })));
+    });
+    const answerAll = async () => {
+      for (let i = 0; i < 10; i++) {
+        await tick();
+        while (pending.length) pending.pop()!();
+      }
+    };
+    return { sent, answerAll };
+  }
+
+  it("two quick switches whose answers come back out of order still end on the last one (regression: ended on the first)", async () => {
+    const s = switchesAnsweredNewestFirst();
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const a = A.changeDatabase(id, "a");
+    await tick();
+    const b = A.changeDatabase(id, "b");
+    await tick();
+    expect(s.sent).toEqual(["a"]); // B waits for A's answer: the server applies them in order
+    await s.answerAll();
+    await Promise.all([a, b]);
+    expect(s.sent).toEqual(["a", "b"]);
+    expect(tabOf(id).database).toBe("b");
+  });
+
+  it("switching back to the original database before the first switch answers ends on the original (regression: ignored)", async () => {
+    const s = switchesAnsweredNewestFirst();
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const away = A.changeDatabase(id, "a");
+    await tick();
+    const back = A.changeDatabase(id, "postgres");
+    await s.answerAll();
+    await Promise.all([away, back]);
+    expect(s.sent).toEqual(["a", "postgres"]);
+    expect(tabOf(id).database).toBe("postgres");
+    // Choosing the same database again while it is the last choice sends nothing more.
+    await A.changeDatabase(id, "postgres");
+    expect(s.sent).toEqual(["a", "postgres"]);
+  });
+
+  it("a database chosen after Change connection is applied even while a switch on the old server is pending", async () => {
+    useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { id: "pg2", name: "Other PG", engine: "pg", environment: "dev", databaseDefault: "postgres" } as never] });
+    const s = switchesAnsweredNewestFirst();
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const away = A.changeDatabase(id, "sales");
+    await tick();
+    await A.changeConnection(id, "pg2", "postgres");
+    // On the new server the same name and another one both count as new choices (no session yet: taken at once).
+    await A.changeDatabase(id, "sales");
+    expect(tabOf(id)).toMatchObject({ profileId: "pg2", database: "sales" });
+    await A.changeDatabase(id, "hr");
+    expect(tabOf(id).database).toBe("hr");
+    // The old server's late answer changes nothing on the tab.
+    await s.answerAll();
+    await away;
+    expect(tabOf(id)).toMatchObject({ profileId: "pg2", database: "hr" });
+  });
+
+  it("Change connection to the same server drops the switches still queued: none is sent on the new session, and a choice after it counts", async () => {
+    const s = switchesAnsweredNewestFirst();
+    const id = A.newQueryTab({ profileId: "pg1", database: "db1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const first = A.changeDatabase(id, "db2");
+    await tick();
+    const queued = A.changeDatabase(id, "db4");
+    await A.changeConnection(id, "pg1", "db3");
+    useTabs.getState().update(id, { sessionId: "s2" });
+    // The same name as the pending switch is a new choice on the new session.
+    const again = A.changeDatabase(id, "db2");
+    await s.answerAll();
+    await Promise.all([first, queued, again]);
+    expect(s.sent).toEqual(["db2", "db2"]); // db4 was never sent
+    expect(tabOf(id)).toMatchObject({ sessionId: "s2", database: "db2" });
+    expect(h.rpc.mock.calls.filter((c) => c[0] === "session.changeDatabase").map((c) => (c[1] as any).sessionId)).toEqual(["s1", "s2"]);
+  });
+
+  it("a switch that fails leaves the tab where it was, and a queued switch back to it sends nothing", async () => {
+    const pending: ((ok: boolean) => void)[] = [];
+    const sent: string[] = [];
+    h.rpc.mockImplementation(async (m: string, p: any) => {
+      if (m !== "session.changeDatabase") return undefined;
+      sent.push(p.database);
+      return new Promise((resolve, reject) => pending.push((ok) => (ok ? resolve({ database: p.database }) : reject(new Error("no such database")))));
+    });
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const away = A.changeDatabase(id, "gone");
+    await tick();
+    const back = A.changeDatabase(id, "postgres");
+    pending.shift()!(false);
+    await Promise.all([away, back]);
+    expect(sent).toEqual(["gone"]);
+    expect(tabOf(id).database).toBe("postgres");
+    expect(toasts().join()).toMatch(/Could not switch to gone/);
   });
 
   it("a tab moved to another server while its session opened: that session is closed and the next run opens its own", async () => {
@@ -2140,7 +2362,9 @@ describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
     expect(await second).toBe("s-pg1");
     expect(q.calls).toContainEqual(["session.close", { sessionId: "s-ms1", force: true }]);
     expect(tabOf(id).sessionId).toBe("s-pg1");
-    expect(toasts()).toEqual([]);
+    // What the first open was for did not run: said once, as information (regression: dropped with no word).
+    expect(toasts()).toHaveLength(1);
+    expect(toasts()[0]).toMatch(/Nothing ran in ".*": it moved to another server or database while connecting/);
   });
 
   it("a run whose tab closed while connecting ends quietly (no 'tab closed' toast)", async () => {
@@ -2293,13 +2517,22 @@ describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
   });
 
   it("closing a tab whose BEGIN is still connecting does not wait for it", async () => {
-    hold("session.open", { sessionId: "s1", database: "postgres" });
-    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
-    const id = A.newQueryTab({ profileId: "pg1" });
-    void A.txAction(id, "begin");
-    await tick();
-    expect(await A.settleTab(id)).toBe(true);
-    expect(toasts()).toEqual([]);
+    // Fake timers: a regression (waiting the 10 s close limit for the BEGIN) fails on the assertion below, not as a test timeout.
+    vi.useFakeTimers();
+    try {
+      hold("session.open", { sessionId: "s1", database: "postgres" });
+      useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+      const id = A.newQueryTab({ profileId: "pg1" });
+      void A.txAction(id, "begin");
+      await vi.advanceTimersByTimeAsync(0);
+      let settled: boolean | undefined;
+      void A.settleTab(id).then((v) => (settled = v));
+      await vi.advanceTimersByTimeAsync(1); // far below CLOSE_CANCEL_WAIT_MS
+      expect(settled).toBe(true);
+      expect(toasts()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("Disconnect while a tab's session opens: that session is closed and the server stays disconnected (regression: silent reconnect)", async () => {

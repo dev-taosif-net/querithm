@@ -34,6 +34,7 @@ vi.mock("../../refactor/refactorActions", () => ({ findUsagesOf: m.findUsagesOf,
 vi.mock("../../monitor/monitorActions", () => ({ openActivityMonitor: vi.fn() }));
 
 import { Explorer, generateDmlTemplate, modifyTrigger } from "../Explorer";
+import { cancelBusy, useBusy } from "../../app/busy";
 import { explorerHooks } from "../explorerWindow";
 import { useExplorer } from "../explorerState";
 import { useConnections } from "../../store/connections";
@@ -1087,7 +1088,8 @@ describe.each<Engine>(["mssql", "pg"])("Explorer triggers (%s)", (engine) => {
   it(engine === "pg" ? "Modify opens the trigger function found through its dependencies" : "Modify opens the trigger itself", async () => {
     m.rpc.mockImplementation(async (method: unknown) => (method === "meta.dependencies" ? [{ direction: "uses", object: { schema: s, name: "audit_fn", kind: "func", objectId: 40 } }] : details));
     await modifyTrigger("p1", "AppDb", objects()[2]);
-    expect(m.openDefinition).toHaveBeenCalledWith("p1", "AppDb", engine === "pg" ? { schema: s, name: "audit_fn", kind: "func", objectId: 40 } : { schema: s, name: "b_audit", kind: "trigger", objectId: 3 }, true);
+    if (engine === "pg") expect(m.openDefinition).toHaveBeenCalledWith("p1", "AppDb", { schema: s, name: "audit_fn", kind: "func", objectId: 40 }, true, expect.any(AbortSignal));
+    else expect(m.openDefinition).toHaveBeenCalledWith("p1", "AppDb", { schema: s, name: "b_audit", kind: "trigger", objectId: 3 }, true);
   });
 });
 
@@ -1102,6 +1104,33 @@ describe("Explorer triggers: failure paths", () => {
     m.rpc.mockRejectedValueOnce(new Error("boom"));
     await modifyTrigger("p1", "AppDb", obj(3, "public", "t", "trigger"));
     expect(useUi.getState().toasts.at(-1)?.text).toBe("boom");
+  });
+  it("a dependency lookup that never answers ends on Cancel: no toast, nothing opens, and the server is told to stop", async () => {
+    const toastsBefore = useUi.getState().toasts.length;
+    m.rpc.mockImplementation((method: unknown) => (method === "meta.cancel" ? Promise.resolve({ cancelled: true }) : new Promise(() => {})));
+    const run = modifyTrigger("p1", "AppDb", obj(3, "public", "t", "trigger"));
+    await vi.waitFor(() => expect(m.rpc).toHaveBeenCalledWith("meta.dependencies", expect.objectContaining({ cancelId: expect.any(String) })));
+    const entry = useBusy.getState().entries.find((e) => e.label.startsWith("Finding the function"))!;
+    expect(cancelBusy(entry.id)).toBe(true);
+    await run;
+    const sent = m.rpc.mock.calls.find((c: unknown[]) => c[0] === "meta.dependencies")![1] as { cancelId: string };
+    expect(m.rpc).toHaveBeenCalledWith("meta.cancel", { cancelId: sent.cancelId });
+    expect(m.openDefinition).not.toHaveBeenCalled();
+    expect(useUi.getState().toasts.length).toBe(toastsBefore);
+  });
+  it("Cancel while the function itself is being opened stops that step too (one Cancel, nothing opens)", async () => {
+    m.rpc.mockImplementation(async (method: unknown) => (method === "meta.dependencies" ? [{ direction: "uses", object: { schema: "public", name: "audit_fn", kind: "func", objectId: 40 } }] : undefined));
+    let step!: AbortSignal;
+    m.openDefinition.mockImplementationOnce(async (...a: unknown[]) => {
+      step = a[4] as AbortSignal;
+      await new Promise((r) => step.addEventListener("abort", r));
+    });
+    const run = modifyTrigger("p1", "AppDb", obj(3, "public", "t", "trigger"));
+    await vi.waitFor(() => expect(step).toBeTruthy());
+    const entry = useBusy.getState().entries.find((e) => e.label.startsWith("Finding the function"))!;
+    cancelBusy(entry.id);
+    expect(step.aborted).toBe(true);
+    await run;
   });
 });
 

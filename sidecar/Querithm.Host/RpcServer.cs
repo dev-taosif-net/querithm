@@ -39,6 +39,8 @@ public sealed class Services : IAsyncDisposable
     public required SidecarDiagnostics Diagnostics { get; init; }
     /// <summary>P4: memory back to the OS once the engine is quiet after work.</summary>
     public required IdleMemoryTrim MemoryTrim { get; init; }
+    /// <summary>The metadata calls <c>meta.cancel</c> can stop (Script as, Modify, Count rows).</summary>
+    public CallCancellation Calls { get; } = new();
 
     public static Services Create(LocalStore store, IFrameSink frames, INotifier notifier, ILoggerFactory logs, ProviderRegistry providers, string? dataDir = null)
     {
@@ -159,25 +161,62 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     Task Interactive(string what, Func<CancellationToken, Task> work) => Bounded(what, InteractiveDeadline, async ct => { await work(ct).ConfigureAwait(false); return true; });
 
     /// <summary>
-    /// Runs <paramref name="work"/> with a token that fires at <paramref name="deadline"/>. The driver then cancels its
-    /// command (Npgsql and MySqlConnector break the connection after their cancellation timeout; on SQL Server the
-    /// metadata path closes a connection whose cancel is not acknowledged, ObjectService); the RPC answers with
-    /// <c>timeout</c> at most <see cref="StopGrace"/> later even if the call has not stopped.
+    /// An interactive call (the <see cref="InteractiveDeadline"/>) that <c>meta.cancel</c> with
+    /// <paramref name="cancelId"/> also stops (the status bar's Cancel): the RPC then answers <c>cancelled</c> at most
+    /// <see cref="StopGrace"/> later. A null id: the deadline alone.
     /// </summary>
-    static async Task<T> Bounded<T>(string what, TimeSpan deadline, Func<CancellationToken, Task<T>> work)
+    async Task<T> Interactive<T>(string what, string? cancelId, Func<CancellationToken, Task<T>> work)
+    {
+        using var call = s.Calls.Begin(cancelId);
+        return await Bounded(what, InteractiveDeadline, work, call).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="work"/> with a token that fires at <paramref name="deadline"/> (or when <paramref name="call"/>
+    /// is cancelled). The driver then cancels its command (Npgsql and MySqlConnector break the connection after their
+    /// cancellation timeout; on SQL Server the metadata path closes a connection whose cancel is not acknowledged,
+    /// ObjectService); the RPC answers with <c>timeout</c> (or <c>cancelled</c>) at most <see cref="StopGrace"/> later even
+    /// if the call has not stopped.
+    /// </summary>
+    static async Task<T> Bounded<T>(string what, TimeSpan deadline, Func<CancellationToken, Task<T>> work, CallCancellation.Call? call = null)
     {
         using var cts = new CancellationTokenSource(deadline);
+        // The answer comes at the latest StopGrace after the deadline (fixed: a driver's slow cancel never moves it), or
+        // StopGrace after the user's Cancel when that is sooner.
+        using var giveUp = new CancellationTokenSource(deadline + StopGrace);
+        var latest = Stopwatch.GetTimestamp() + (long)((deadline + StopGrace).TotalSeconds * Stopwatch.Frequency);
+        // Not a linked source: disposing one waits for its callbacks, and cancelling cts runs the drivers' cancel (some
+        // open a connection to send it), so the answer would wait for them. The Cancel sets the grace first, then cancels
+        // cts off this callback.
+        using var cancelling = call?.Source is { } user
+            ? user.Token.Register(() =>
+            {
+                if (Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), latest) > StopGrace)
+                    try { giveUp.CancelAfter(StopGrace); }
+                    catch (ObjectDisposedException) { /* the call already answered */ }
+                _ = Task.Run(() =>
+                {
+                    try { cts.Cancel(); }
+                    catch (ObjectDisposedException) { /* the call already answered */ }
+                    catch (AggregateException) { /* a driver's cancel callback failed: the grace still ends the wait */ }
+                });
+            })
+            : default;
+        // A cancel that overtook its call: the call starts cancelled, here, before any driver callback is registered.
+        if (call is { IsCancellationRequested: true }) cts.Cancel();
         try
         {
-            return await work(cts.Token).WaitAsync(deadline + StopGrace).ConfigureAwait(false);
+            return await work(cts.Token).WaitAsync(giveUp.Token).ConfigureAwait(false);
         }
         // Whatever the driver throws once its command was cancelled (an OperationCanceledException, a server error for the
-        // cancelled statement, a broken connection) is the deadline's doing; Querithm's own refusals pass through.
-        catch (Exception ex) when (cts.IsCancellationRequested && ex is not Core.QuerithmException)
+        // cancelled statement, a broken connection) is the deadline's (or the Cancel's) doing; Querithm's own refusals pass through.
+        catch (Exception ex) when ((cts.IsCancellationRequested || call is { IsCancellationRequested: true }) && ex is not Core.QuerithmException)
         {
-            throw TimedOut(what, deadline);
+            throw call is { IsCancellationRequested: true } ? Cancelled(what) : TimedOut(what, deadline);
         }
     }
+
+    internal static Core.QuerithmException Cancelled(string what) => new("cancelled", $"{what} was cancelled.");
 
     internal static Core.QuerithmException TimedOut(string what, TimeSpan deadline) => new("timeout",
         $"{what} did not finish within {Describe(deadline)}: the server did not answer (a lock held by another session, a server that stopped responding, or this tab's connection busy with a long query). Try again, or check the server.");
@@ -684,11 +723,13 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<SnapFk[]> MetaForeignKeys(ForeignKeysParams p) => Task.Run(() => s.Metadata.ForeignKeys(p));
     public Task<JobRef> MetaRefresh(RefreshParams p) => Task.FromResult(s.Metadata.Refresh(p));
     public Task<ObjectDetails> MetaObjectDetails(ObjectDetailsParams p) => Task.Run(() => s.Metadata.Details(p));
-    public Task<DefinitionResult> MetaDefinition(DefinitionParams p) => Interactive("Reading the definition", ct => s.Objects.EditableDefinitionAsync(p, ct));
-    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", ct => s.Objects.DependenciesAsync(p, ct));
+    public Task<DefinitionResult> MetaDefinition(DefinitionParams p) => Interactive("Reading the definition", p?.CancelId, ct => s.Objects.EditableDefinitionAsync(p!, ct));
+    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", p?.CancelId, ct => s.Objects.DependenciesAsync(p!, ct));
     public Task<ObjectRef[]> MetaSearch(SearchParams p) => Task.Run(() => s.Metadata.Search(p));
-    public Task<SqlText> MetaScript(ScriptParams p) => Interactive("Scripting the object", ct => s.Objects.ScriptAsync(p, ct));
-    public Task<RowCount[]> MetaRowCounts(RowCountsParams p) => Interactive("Loading row counts", ct => s.Objects.RowCountsAsync(p, ct));
+    public Task<SqlText> MetaScript(ScriptParams p) => Interactive("Scripting the object", p?.CancelId, ct => s.Objects.ScriptAsync(p!, ct));
+    public Task<RowCount[]> MetaRowCounts(RowCountsParams p) => Interactive("Loading row counts", p?.CancelId, ct => s.Objects.RowCountsAsync(p!, ct));
+    public Task<CancelResult> MetaCancel(CallCancelParams p) =>
+        Task.FromResult(new CancelResult { Cancelled = s.Calls.Cancel(p?.CancelId ?? throw QuerithmException.Invalid("meta.cancel needs a cancelId.")) });
     public Task<LinkedServersResult> MetaLinkedServers(SessionRef p) => Interactive("Listing linked servers", ct => s.Objects.LinkedServersAsync(Required(p, "meta.linkedServers"), ct));
     public Task<LinkedCatalogInfo[]> MetaLinkedCatalogs(LinkedServerRef p) => Bounded("Listing linked server catalogs", LinkedServerDeadline, ct => s.Objects.LinkedCatalogsAsync(Required(p, "meta.linkedCatalogs"), ct));
     public Task<LinkedTablesResult> MetaLinkedTables(LinkedTablesParams p) => Bounded("Listing linked server tables", LinkedServerDeadline, ct => s.Objects.LinkedTablesAsync(Required(p, "meta.linkedTables"), ct));

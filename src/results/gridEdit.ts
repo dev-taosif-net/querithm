@@ -77,11 +77,22 @@ export function scheduleTokens(executionId: string, staging: GridStaging) {
 }
 
 /** Review SQL: the generated statements with literals (read-only). Resolves true when the user chose Apply. */
-export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging): Promise<boolean> {
+/**
+ * Shows the SQL Apply would run and asks first. `onReading(true)` right before the SQL is read from the server and
+ * `onReading(false)` once it arrived (or failed): the caller's "Preparing the SQL…" covers that read only, never a dialog
+ * (neither the rows-changed confirm before it nor the review after it).
+ */
+export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging, onReading?: (reading: boolean) => void): Promise<boolean> {
   const patch = await preparePatch(executionId, staging, false);
   if (!patch) return false;
   try {
-    const preview = await rpc("data.previewPatch", patch);
+    let preview;
+    onReading?.(true);
+    try {
+      preview = await rpc("data.previewPatch", patch);
+    } finally {
+      onReading?.(false);
+    }
     return await ask<boolean>((resolve) => ({ kind: "gridPreview", title: titleOf(staging), sql: preview.sql, notes: preview.notes, engine: engineOf(tabId), resolve }));
   } catch (e) {
     toast("error", (e as Error).message);

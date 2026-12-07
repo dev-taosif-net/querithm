@@ -1,6 +1,6 @@
 // The Results view of the bottom panel (§12 bottom panel): the statement ledger and the tools on one 28 px row, the
 // notice line, the grid (or chart, error card, run summary, comparison) and a 22 px footer about the shown result set.
-import { BusyButtonContent, LoadingStatus } from "../app/LoadingStatus";
+import { BusyButtonContent, BusySpinner, LoadingStatus, useShowAfter } from "../app/LoadingStatus";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { TabState } from "../store/tabs";
@@ -885,6 +885,9 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
   const compact = width === "narrow";
   // A review dialog opened from the menu is in flight before the Apply starts; staging.busy covers every Apply.
   const [reviewing, setReviewing] = useState(false);
+  // Only the review's first read (the SQL from the server) says so: the dialog that follows is the user's own wait.
+  const [preparing, setPreparing] = useState(false);
+  const preparingShown = useShowAfter(preparing);
   const busy = staging.busy || reviewing;
   const profile = useProfiles((s) => s.profiles.find((p) => p.id === useTabs.getState().tabs[tabId]?.profileId));
   const env = profile?.environment;
@@ -958,6 +961,13 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
           <span className="text-muted">No changes</span>
         )}
       </span>
+      {/* Always mounted and filled when shown, so a screen reader hears it once (as the status bar's busy item). */}
+      <span role="status" className="sr-only">{preparingShown ? "Preparing the SQL…" : ""}</span>
+      {preparingShown && (
+        <span aria-hidden="true" className="text-[11.5px] text-muted flex items-center gap-1 shrink-0" data-q-review-preparing>
+          <BusySpinner />Preparing the SQL…
+        </span>
+      )}
       <span className="flex-1" />
       {filterBox}
       {/* Fixed order, nothing ever hidden: the same button is always in the same place for repetitive work. */}
@@ -981,8 +991,11 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
             run: () => {
               setReviewing(true);
               void (async () => {
-                if (await reviewChanges(tabId, executionId, staging)) await applyChanges(tabId, executionId, staging, false, true);
-              })().finally(() => setReviewing(false));
+                if (await reviewChanges(tabId, executionId, staging, setPreparing)) await applyChanges(tabId, executionId, staging, false, true);
+              })().finally(() => {
+                setPreparing(false);
+                setReviewing(false);
+              });
             },
           },
         ]}

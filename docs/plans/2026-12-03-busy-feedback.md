@@ -2,8 +2,10 @@
 
 Status (2026-12-03): **slices A, B and C built** (`src/app/busy.ts`, `BusyStatus.tsx`; tests in
 `src/app/__tests__/busy.test.tsx`, `actions.test.ts` "busy feedback", `Bars.test.tsx`, `Explorer.test.tsx`,
-`SchemaCompareTab.test.tsx`). Left open (docs/OPEN-ITEMS.md "Busy feedback"): Cancel for metadata calls, a browser
-check and smoke step, and the grid's Review SQL label. Owner request: "Many places have no loading. Script as takes a
+`SchemaCompareTab.test.tsx`). Left open (docs/OPEN-ITEMS.md "Busy feedback"): a browser check and smoke step.
+2026-12-07: Cancel for Script as / Modify / Count rows and a tab's "Connecting…" (decision 4 superseded, §16 "Cancel
+for metadata calls"), closed tabs leave the status bar, database switches serialized per tab, and the grid's Review SQL
+says "Preparing the SQL…" during its first read. Owner request: "Many places have no loading. Script as takes a
 while, but there is no way to tell that it is working."
 
 ## 1. Problem
@@ -42,7 +44,7 @@ The full list (about 45 actions, with `file:line`, RPC and expected speed) is in
      `aria-live` is polite only on start.
 3. **No placeholder tab.** Opening an empty "Scripting…" tab right away was rejected. It flickers on fast actions,
    has to be closed again on errors, and pushes the preview-tab logic (`actions.ts:1120`) into a third state.
-4. **No Cancel in this plan.** `meta.script` / `meta.definition` take no cancellation today. Adding it means
+4. **No Cancel in this plan** (superseded 2026-12-07: `meta.cancel` with a `cancelId`, ARCHITECTURE §16). `meta.script` / `meta.definition` take no cancellation today. Adding it means
    contract and sidecar work on all six engines. That becomes an OPEN-ITEMS entry. `src/ipc/client.ts` has no
    timeout of its own, so a hung metadata call shows a busy item that keeps counting. That is still better than
    showing nothing, and the Cancel entry covers it.

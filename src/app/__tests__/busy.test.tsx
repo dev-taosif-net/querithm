@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { busySource, isBusy, resetBusy, trackBusy, useBusy, whenDone } from "../busy";
+import { busySource, cancelBusy, dropBusyFrom, isBusy, resetBusy, trackBusy, useBusy, whenDone } from "../busy";
 import { BusyStatus } from "../BusyStatus";
 
 function deferred<T>() {
@@ -148,5 +148,73 @@ describe("BusyStatus (status bar)", () => {
       await p2;
     });
     expect(container.textContent).toBe("");
+  });
+});
+
+describe("Cancel and closed tabs (OPEN-ITEMS: no Cancel for a slow Script as / Modify / Count rows)", () => {
+  it("cancelBusy aborts the work's signal, removes the entry at once and lets the next click start afresh", async () => {
+    let signal!: AbortSignal;
+    const never = new Promise<void>(() => {});
+    const p = trackBusy("script", "Scripting…", (s) => {
+      signal = s;
+      return never;
+    }, { cancellable: true });
+    void p;
+    const id = useBusy.getState().entries[0].id;
+    expect(useBusy.getState().entries[0].cancellable).toBe(true);
+    expect(cancelBusy(id)).toBe(true);
+    expect(signal.aborted).toBe(true);
+    expect(useBusy.getState().entries).toEqual([]);
+    expect(isBusy("script")).toBe(false);
+    let again = 0;
+    await trackBusy("script", "Scripting…", async () => void again++, { cancellable: true });
+    expect(again).toBe(1);
+    expect(cancelBusy(id)).toBe(false); // already gone
+  });
+
+  it("an action that is not cancellable cannot be cancelled", () => {
+    void trackBusy("commit", "Committing…", () => new Promise(() => {}));
+    expect(cancelBusy(useBusy.getState().entries[0].id)).toBe(false);
+    expect(useBusy.getState().entries).toHaveLength(1);
+  });
+
+  it("closing a tab drops its status items: cancellable ones stop, the others only leave the bar and still end as they would", async () => {
+    const commit = deferred<string>();
+    let connecting!: AbortSignal;
+    const c = trackBusy("connect", "Connecting to Sales…", (s) => {
+      connecting = s;
+      return new Promise<void>(() => {});
+    }, { cancellable: true, source: [busySource.tab("t1"), busySource.session("t1")] });
+    void c;
+    const tx = trackBusy("tx", "Committing…", () => commit.promise, { source: busySource.tab("t1") });
+    void trackBusy("other", "Scripting…", () => new Promise(() => {}), { cancellable: true, source: busySource.tab("t2") });
+
+    dropBusyFrom(busySource.tab("t1"));
+
+    expect(connecting.aborted).toBe(true);
+    expect(useBusy.getState().entries.map((e) => e.key)).toEqual(["other"]);
+    expect(isBusy("tx")).toBe(true); // a COMMIT is never cut short: it is only off the bar
+    commit.resolve("done");
+    expect(await tx).toBe("done");
+    expect(isBusy("tx")).toBe(false);
+  });
+
+  it("the status item offers Cancel for a cancellable action and shows it before an older one that cannot be cancelled", async () => {
+    let signal!: AbortSignal;
+    render(<BusyStatus />);
+    act(() => {
+      void trackBusy("trace", "Starting trace…", () => new Promise(() => {}));
+      void trackBusy("count", "Counting rows in dbo.T…", (s) => {
+        signal = s;
+        return new Promise(() => {});
+      }, { cancellable: true });
+    });
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(screen.getByRole("status").textContent).toBe("Counting rows in dbo.T…");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel: Counting rows in dbo.T…" }));
+    expect(signal.aborted).toBe(true);
+    // The trace start is left: shown now, with no Cancel.
+    expect(screen.getByRole("status").textContent).toBe("Starting trace…");
+    expect(screen.queryByRole("button", { name: /^Cancel/ })).toBeNull();
   });
 });

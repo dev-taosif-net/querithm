@@ -30,7 +30,8 @@ import { resolvePendingEdits } from "../results/gridEdit";
 import { keptPins } from "../results/resultLayout";
 import { budgetText, RESULT_BUDGET_BYTES, runsToRelease, type HeldRun } from "../results/budget";
 import { notebookHooks } from "../notebook/hooks";
-import { applyBusyKey, busyKey, busySource, changeDatabaseBusyKey, compareBusyKey, isBusy, trackBusy, txBusyKey, TX_BUSY, whenDone } from "./busy";
+import { applyBusyKey, busyKey, busySource, changeDatabaseBusyKey, compareBusyKey, dropBusyFrom, isBusy, trackBusy, txBusyKey, TX_BUSY, whenDone } from "./busy";
+import { abortable, cancellableRpc, isCancelled } from "../ipc/cancellable";
 
 const KEEP_EXECUTIONS = 3;
 
@@ -188,14 +189,16 @@ function whenIdle(id: string, ms: number): Promise<boolean> {
  * engine's connections), and a COMMIT or ROLLBACK that fails offers "Quit anyway" (the server rolls back what was not
  * committed when the connection closes).
  */
-export async function settleTab(id: string, o: { quit?: boolean } = {}): Promise<boolean> {
+export async function settleTab(id: string, o: { quit?: boolean; deletingProfile?: boolean } = {}): Promise<boolean> {
+  // What stays when settling gives up: the tab (closing it), or the profile (deleting it keeps everything).
+  const stays = o.deletingProfile ? "the profile was not deleted" : "the tab stays open";
   if (!tab(id)) return true;
   if (tab(id)!.busy) {
     if (!(await ask<boolean>((resolve) => ({ kind: "busyClose", tabId: id, quit: o.quit, resolve })))) return false;
     await cancelQuery(id);
     if (!(await whenIdle(id, CLOSE_CANCEL_WAIT_MS))) {
       if (o.quit) return confirmStagedLoss(id);
-      toast("warn", `The query in "${tab(id)?.title}" has not stopped yet; the tab stays open. Try again once it has.`);
+      toast("warn", `The query in "${tab(id)?.title}" has not stopped yet; ${stays}. Try again once it has.`);
       return false;
     }
     // The run's end and its session state arrive separately: read the transaction state now, so a transaction the
@@ -234,7 +237,7 @@ export async function settleTab(id: string, o: { quit?: boolean } = {}): Promise
         resolve,
       }));
     }
-    toast("warn", `The ${word} in "${title}" has not answered yet; the tab stays open. Try again once it has.`);
+    toast("warn", `The ${word} in "${title}" has not answered yet; ${stays}. Try again once it has.`);
     return false;
   }
   // A run started on the tab during any wait above (the session state read, the transaction) is asked about like any
@@ -320,6 +323,8 @@ function removeTab(id: string, batch?: string) {
   for (const ex of t.executions) disposeExecution(ex);
   if (t.notebook) notebookHooks.dispose?.(id);
   if (t.sessionId) void rpc("session.close", { sessionId: t.sessionId, force: false }).catch(() => {});
+  // What was working for the tab leaves the status bar: its session still opening stops (closed when it answers).
+  dropBusyFrom(busySource.tab(id));
   workspaceHooks.onTabRemoved?.(id);
   useTabs.getState().remove(id);
   disposeModel(id);
@@ -404,12 +409,20 @@ export async function ensureSession(tabId: string): Promise<string> {
   const profile = profileOf(t);
   if (!profile) throw new Error("Choose a connection for this tab first (Ctrl+Shift+U).");
   // Keyed by where it connects: after the tab moved to another server or database, a new open starts.
-  return trackBusy(["session", tabId, profile.id, t.database ?? ""].join("\u001f"), `Connecting to ${profile.name}…`, () => openTabSession(tabId, t, profile), {
-    short: "Connecting…", source: [busySource.tab(tabId), busySource.session(tabId)],
+  return trackBusy(["session", tabId, profile.id, t.database ?? ""].join("\u001f"), `Connecting to ${profile.name}…`, (signal) => openTabSession(tabId, t, profile, signal), {
+    short: "Connecting…", source: [busySource.tab(tabId), busySource.session(tabId)], cancellable: true,
   });
 }
 
-async function openTabSession(tabId: string, t: TabState, profile: Profile): Promise<string> {
+/** The user cancelled the tab's "Connecting…" (or closed the tab): nothing runs, and nothing is said. */
+export class ConnectCancelled extends ReconnectDeclined {
+  constructor() {
+    super("Connection cancelled.");
+    this.name = "ConnectCancelled";
+  }
+}
+
+async function openTabSession(tabId: string, t: TabState, profile: Profile, signal?: AbortSignal): Promise<string> {
   if (useConnections.getState().disconnected[profile.id]) {
     const ok = await ask<boolean>((resolve) => ({
       kind: "confirm", title: `Reconnect to “${profile.name}”?`,
@@ -423,8 +436,13 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile): Pro
   if (secret === null) throw new Error("Connection cancelled.");
   let opened;
   try {
-    opened = await rpc("session.open", { profileId: profile.id, database: t.database ?? null, secret: secret ?? null });
+    // Cancel ends the wait at once; a session that opens afterwards is nobody's, so it is closed.
+    opened = await abortable(() => rpc("session.open", { profileId: profile.id, database: t.database ?? null, secret: secret ?? null }), {
+      signal, onLate: (late) => void rpc("session.close", { sessionId: late.sessionId, force: true }).catch(() => {}),
+    });
   } catch (e) {
+    // Cancelled because the tab closed: as quiet as any other abandoned open (the debugger checks for that name).
+    if (isCancelled(e)) throw tab(tabId) ? new ConnectCancelled() : new SessionAbandoned();
     // A database file whose grant is gone (moved, replaced, revoked): say how to pick it again, and the server offers it.
     if (e instanceof RpcError && needsRepick(e.appCode)) {
       useConnections.getState().markNeedsFile(profile.id, `${e.message} ${REPICK_HINT}`);
@@ -439,8 +457,12 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile): Pro
   // (the reconnect below would clear it, and the query would run on the server they just left).
   const now = tab(tabId);
   const disconnected = !!useConnections.getState().disconnected[profile.id] || isBusy(busyKey("disconnect", profile.id));
-  if (disconnected || !now || now.profileId !== profile.id || (now.database ?? null) !== (t.database ?? null) || (now.sessionId && now.sessionId !== opened.sessionId)) {
+  const moved = !!now && (now.profileId !== profile.id || (now.database ?? null) !== (t.database ?? null));
+  if (disconnected || !now || moved || (now.sessionId && now.sessionId !== opened.sessionId)) {
     void rpc("session.close", { sessionId: opened.sessionId, force: true }).catch(() => {});
+    // Moved by the user while connecting: what they started did not run, and the tab says so (an explicit disconnect
+    // and a closed tab need no word).
+    if (moved && !disconnected) toast("info", `Nothing ran in "${tabTitleText(now!.title)}": it moved to another server or database while connecting. Run it again there.`);
     throw new SessionAbandoned();
   }
   useTabs.getState().update(tabId, { sessionId: opened.sessionId, database: opened.database ?? t.database, sessionError: undefined, memoryLost: undefined });
@@ -456,6 +478,8 @@ export async function changeConnection(tabId: string, profileId: string, databas
     toast("warn", "Cancel the running query before switching connection.");
     return;
   }
+  // Database switches still queued for the old session are void: none is sent on it while it closes, nor on the new one.
+  dropDatabaseSwitches(tabId);
   if (t.sessionId) await rpc("session.close", { sessionId: t.sessionId, force: true }).catch(() => {});
   const profile = useProfiles.getState().byId(profileId);
   const db = database ?? profile?.databaseDefault ?? undefined;
@@ -470,10 +494,18 @@ async function confirmTxSwitch(tabId: string) {
   return ask<boolean>((resolve) => ({ kind: "txSwitch", tabId, resolve }));
 }
 
-/** Changing a tab's database is explicit and visible (§6). SQL Server: one USE roundtrip; PostgreSQL: new pooled connection. */
+/**
+ * Changing a tab's database is explicit and visible (§6). SQL Server: one USE roundtrip; PostgreSQL: new pooled connection.
+ * A tab's switches run one at a time, in order (OPEN-ITEMS "two quick database switches", busy-feedback plan): the
+ * server applies them in the order sent, so the tab always ends on the last database chosen. A switch still waiting
+ * behind another is skipped once a newer one was chosen, and "already there" is judged against the last choice, so
+ * switching back to the original database before the first answer is not ignored.
+ */
 export async function changeDatabase(tabId: string, database: string) {
   const t = tab(tabId);
-  if (!t || t.database === database) return;
+  if (!t) return;
+  const queue = dbSwitches.get(tabId);
+  if ((queue ? queue.wanted : t.database) === database) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching database.");
     return;
@@ -482,26 +514,66 @@ export async function changeDatabase(tabId: string, database: string) {
     toast("warn", `Commit or roll back the ${t.txState === "open" ? "open" : "possibly open"} transaction before switching database.`);
     return;
   }
-  const t0 = performance.now();
-  if (t.sessionId) {
-    const sessionId = t.sessionId;
-    const sources = [busySource.tab(tabId), ...(t.profileId ? [busySource.database(t.profileId, database)] : [])];
-    const switched = await trackBusy(changeDatabaseBusyKey(tabId, database), `Switching to ${database}…`, async () => {
-      try {
-        const r = await rpc("session.changeDatabase", { sessionId, database });
-        useTabs.getState().update(tabId, { database: r.database });
-        if (benchMarks.on) benchMarks.dbSwitch.push(performance.now() - t0);
-        return true;
-      } catch (e) {
-        toast("error", `Could not switch to ${database}: ${(e as Error).message}`);
-        return false;
-      }
-    }, { short: "Switching…", source: sources });
-    if (!switched) return;
-  } else {
+  if (!t.sessionId && !queue) {
     useTabs.getState().update(tabId, { database });
+    ensureTabSnapshot(tab(tabId));
+    return;
   }
-  ensureTabSnapshot(tab(tabId));
+  const q = queue ?? { wanted: database, profileId: t.profileId, tail: Promise.resolve(), waiting: 0 };
+  q.wanted = database;
+  q.waiting++;
+  dbSwitches.set(tabId, q);
+  const mine = q.tail.then(() => switchDatabaseNow(tabId, database, q));
+  q.tail = mine.catch(() => {});
+  try {
+    await mine;
+  } finally {
+    if (--q.waiting === 0 && dbSwitches.get(tabId) === q) dbSwitches.delete(tabId);
+  }
+}
+
+/** Per tab: the database last chosen, and the switches still to send (one at a time). */
+const dbSwitches = new Map<string, { wanted: string; profileId?: string; tail: Promise<void>; waiting: number; dropped?: boolean }>();
+
+/** Change connection: the tab's queued switches are for a session that is gone. */
+function dropDatabaseSwitches(tabId: string) {
+  const q = dbSwitches.get(tabId);
+  if (!q) return;
+  q.dropped = true;
+  dbSwitches.delete(tabId);
+}
+
+async function switchDatabaseNow(tabId: string, database: string, q: { wanted: string; profileId?: string; dropped?: boolean }) {
+  // A newer choice came while this one waited (only the last one is sent), or the tab changed connection meanwhile.
+  if (q.wanted !== database || q.dropped) return;
+  const t = tab(tabId);
+  // The tab closed, or moved to another server, while this waited: nothing to switch.
+  if (!t || t.profileId !== q.profileId || t.database === database) return;
+  if (t.busy || t.txState !== "none") {
+    toast("warn", `Not switched to ${database}: ${t.busy ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
+    return;
+  }
+  if (!t.sessionId) {
+    useTabs.getState().update(tabId, { database });
+    ensureTabSnapshot(tab(tabId));
+    return;
+  }
+  const t0 = performance.now();
+  const sessionId = t.sessionId;
+  const sources = [busySource.tab(tabId), ...(t.profileId ? [busySource.database(t.profileId, database)] : [])];
+  const switched = await trackBusy(changeDatabaseBusyKey(tabId, database, sessionId), `Switching to ${database}…`, async () => {
+    try {
+      const r = await rpc("session.changeDatabase", { sessionId, database });
+      // The answer belongs to the session it was sent on: a tab that moved on meanwhile keeps its own database.
+      if (tab(tabId)?.sessionId === sessionId) useTabs.getState().update(tabId, { database: r.database });
+      if (benchMarks.on) benchMarks.dbSwitch.push(performance.now() - t0);
+      return true;
+    } catch (e) {
+      toast("error", `Could not switch to ${database}: ${(e as Error).message}`);
+      return false;
+    }
+  }, { short: "Switching…", source: sources });
+  if (switched) ensureTabSnapshot(tab(tabId));
 }
 
 /** Timings for the bench harness; recorded only while it is installed (L3: never grows in normal use). */
@@ -1311,19 +1383,35 @@ function objectSource(profileId: string, database: string, obj: ObjectRef) {
   return busySource.object(profileId, database, { ...obj, id: obj.objectId });
 }
 
-export function openDefinition(profileId: string, database: string, obj: ObjectRef, editable: boolean): Promise<void> {
+/** `outer`: the signal of an action this opening is a step of (Modify trigger): its Cancel stops this read too. */
+export function openDefinition(profileId: string, database: string, obj: ObjectRef, editable: boolean, outer?: AbortSignal): Promise<void> {
   return trackBusy(
     objectKey("definition", profileId, database, obj, editable),
     `Opening ${busyName(profileId, obj)}…`,
-    () => openDefinitionNow(profileId, database, obj, editable),
-    { short: "Opening…", source: objectSource(profileId, database, obj) },
+    (signal) => openDefinitionNow(profileId, database, obj, editable, outer ? eitherSignal(signal, outer) : signal),
+    { short: "Opening…", source: objectSource(profileId, database, obj), cancellable: true },
   );
 }
 
-async function openDefinitionNow(profileId: string, database: string, obj: ObjectRef, editable: boolean) {
+/** Aborts when either signal does (AbortSignal.any is not in every webview this app runs in). */
+function eitherSignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (a.aborted) return a;
+  if (b.aborted) return b;
+  const both = new AbortController();
+  const stop = () => {
+    both.abort();
+    a.removeEventListener("abort", stop);
+    b.removeEventListener("abort", stop);
+  };
+  a.addEventListener("abort", stop, { once: true });
+  b.addEventListener("abort", stop, { once: true });
+  return both.signal;
+}
+
+async function openDefinitionNow(profileId: string, database: string, obj: ObjectRef, editable: boolean, signal?: AbortSignal) {
   try {
     const sessionId = await useConnections.getState().sessionFor(profileId);
-    const def = await rpc("meta.definition", { sessionId, object: { ...obj, profileId, database } });
+    const def = await cancellableRpc("meta.definition", { sessionId, object: { ...obj, profileId, database } }, signal);
     if (!editable) {
       await openReadOnlyDefinition(profileId, database, obj, def.sql);
       return;
@@ -1336,7 +1424,7 @@ async function openDefinitionNow(profileId: string, database: string, obj: Objec
         : undefined,
     });
   } catch (e) {
-    toast("error", (e as Error).message);
+    if (!isCancelled(e)) toast("error", (e as Error).message);
   }
 }
 
@@ -1359,19 +1447,19 @@ export function scriptObject(profileId: string, database: string, obj: ObjectRef
   return trackBusy(
     objectKey("script", profileId, database, obj, kind, run, withBody),
     run ? `Opening ${busyName(profileId, obj)}…` : `Scripting ${verb} ${busyName(profileId, obj)}…`,
-    () => scriptObjectNow(profileId, database, obj, kind, run, withBody),
-    { short: run ? "Opening…" : "Scripting…", source: objectSource(profileId, database, obj) },
+    (signal) => scriptObjectNow(profileId, database, obj, kind, run, withBody, signal),
+    { short: run ? "Opening…" : "Scripting…", source: objectSource(profileId, database, obj), cancellable: true },
   );
 }
 
-async function scriptObjectNow(profileId: string, database: string, obj: ObjectRef, kind: ScriptKind, run: boolean, withBody: boolean) {
+async function scriptObjectNow(profileId: string, database: string, obj: ObjectRef, kind: ScriptKind, run: boolean, withBody: boolean, signal?: AbortSignal) {
   try {
     const sessionId = await useConnections.getState().sessionFor(profileId);
-    const r = await rpc("meta.script", { sessionId, object: { ...obj, profileId, database }, kind, withBody });
+    const r = await cancellableRpc("meta.script", { sessionId, object: { ...obj, profileId, database }, kind, withBody }, signal);
     const id = newQueryTab({ profileId, database, text: r.sql, title: scriptTitle(obj, kind, useProfiles.getState().byId(profileId)?.engine) });
     if (run) setTimeout(() => void runQuery(id), 50);
   } catch (e) {
-    toast("error", (e as Error).message);
+    if (!isCancelled(e)) toast("error", (e as Error).message);
   }
 }
 

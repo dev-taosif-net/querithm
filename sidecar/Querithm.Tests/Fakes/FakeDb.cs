@@ -267,7 +267,9 @@ public sealed class FakeDbProvider : IDbProvider
     public IMetadataProvider Metadata => MetadataImpl ?? throw new NotSupportedException();
     public IPlanProvider? PlansImpl { get; set; }
     public IPlanProvider Plans => PlansImpl ?? throw new NotSupportedException();
-    public IObjectScripter Scripter => throw new NotSupportedException();
+    /// <summary>Scripting for Script as tests; null = not supported, as before.</summary>
+    public IObjectScripter? ScripterImpl { get; set; }
+    public IObjectScripter Scripter => ScripterImpl ?? throw new NotSupportedException();
     public ITraceProvider? Trace { get; set; }
     public IDebugProvider? Debugger { get; set; }
     public ILinkedServerProvider? LinkedServers { get; set; }

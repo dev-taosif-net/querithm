@@ -13,6 +13,7 @@ import { useUi } from "../store/ui";
 import { useTabs } from "../store/tabs";
 import { disconnectServer, newQueryTab, openDefinition, scriptObject } from "../app/actions";
 import { busyKey, busySource, trackBusy } from "../app/busy";
+import { cancellableRpc, isCancelled } from "../ipc/cancellable";
 import { objectLabel } from "../app/tabTitle";
 import { startDebug } from "../debug/startDebug";
 import { openErdForDatabase, openErdForTable } from "../erd/erdActions";
@@ -21,7 +22,6 @@ import { openActivityMonitor } from "../monitor/monitorActions";
 import { findUsagesOf, renameOf } from "../refactor/refactorActions";
 import { isFileProfile, repickFile, revokeFileAccess } from "../connections/fileAccess";
 import { confirmDeleteGroup } from "../connections/groupActions";
-import { rpc } from "../ipc/client";
 import { useLinkedServers } from "../store/linkedServers";
 import { toast } from "../store/ui";
 import {
@@ -205,17 +205,17 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
 
 function countRows(profileId: string, db: string, o: SnapObject): Promise<void> {
   const label = objectLabel(o.schema, o.name, useProfiles.getState().byId(profileId)?.engine);
-  return trackBusy(busyKey("countRows", profileId, db, o.id), `Counting rows in ${label}…`, async () => {
+  return trackBusy(busyKey("countRows", profileId, db, o.id), `Counting rows in ${label}…`, async (signal) => {
     try {
       const sid = await useConnections.getState().sessionFor(profileId);
-      const counts = await rpc("meta.rowCounts", { sessionId: sid, database: db, objectIds: [o.id] });
+      const counts = await cancellableRpc("meta.rowCounts", { sessionId: sid, database: db, objectIds: [o.id] }, signal);
       const count = counts[0];
       if (count && count.rows != null) toast("info", `${o.schema}.${o.name}: ${count.rows.toLocaleString()} rows${count.estimated ? " (estimated)" : ""}`);
       else toast("warn", `Could not count rows for ${o.schema}.${o.name}`);
     } catch (e) {
-      toast("error", (e as Error).message);
+      if (!isCancelled(e)) toast("error", (e as Error).message);
     }
-  }, { short: "Counting…", source: busySource.object(profileId, db, o) });
+  }, { short: "Counting…", source: busySource.object(profileId, db, o), cancellable: true });
 }
 
 /** A group row (§6): rename and the rest in the group manager, move its connections elsewhere, or delete it. */

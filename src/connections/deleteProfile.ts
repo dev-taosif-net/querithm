@@ -30,7 +30,7 @@ export async function confirmDeleteProfile(p: Pick<Profile, "id" | "name">, iden
 export async function deleteProfile(profileId: string): Promise<boolean> {
   for (const id of [...useTabs.getState().order]) {
     const t = useTabs.getState().tabs[id];
-    if (t?.profileId === profileId && t.sessionId && !(await settleTab(id))) return false;
+    if (t?.profileId === profileId && t.sessionId && !(await settleTab(id, { deletingProfile: true }))) return false;
   }
   let keyringError: string | undefined;
   try {

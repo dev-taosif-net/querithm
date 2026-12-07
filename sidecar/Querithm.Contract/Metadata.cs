@@ -262,6 +262,11 @@ public sealed record DefinitionParams
 {
     public required string SessionId { get; init; }
     public required ObjectRef Object { get; init; }
+    /// <summary>
+    /// Optional: names this call so <c>meta.cancel</c> can stop it (the status bar's Cancel). 1–64 characters of
+    /// <c>[A-Za-z0-9_-]</c>, chosen by the webview, unique among its running calls.
+    /// </summary>
+    public string? CancelId { get; init; }
 }
 
 public sealed record DefinitionResult
@@ -309,6 +314,11 @@ public sealed record ScriptParams
     /// literal of the parameter's type (or refuses it). Null: a template with NULL / defaults. Ignored by other kinds.
     /// </summary>
     public ScriptArgument[]? Arguments { get; init; }
+    /// <summary>
+    /// Optional: names this call so <c>meta.cancel</c> can stop it (the status bar's Cancel). 1–64 characters of
+    /// <c>[A-Za-z0-9_-]</c>, chosen by the webview, unique among its running calls.
+    /// </summary>
+    public string? CancelId { get; init; }
 }
 
 /// <summary>One Execute dialog value: the parameter's name as the catalog spells it, and its value (NULL, the default, or text).</summary>
@@ -316,6 +326,12 @@ public sealed record ScriptArgument
 {
     public required string Name { get; init; }
     public required GridValue Value { get; init; }
+}
+
+/// <summary>Stops the metadata call that was sent with this <c>CancelId</c> (meta.script, meta.definition, meta.dependencies, meta.rowCounts).</summary>
+public sealed record CallCancelParams
+{
+    public required string CancelId { get; init; }
 }
 
 public sealed record SqlText
@@ -328,6 +344,11 @@ public sealed record RowCountsParams
     public required string SessionId { get; init; }
     public string? Database { get; init; }
     public required long[] ObjectIds { get; init; }
+    /// <summary>
+    /// Optional: names this call so <c>meta.cancel</c> can stop it (the status bar's Cancel). 1–64 characters of
+    /// <c>[A-Za-z0-9_-]</c>, chosen by the webview, unique among its running calls.
+    /// </summary>
+    public string? CancelId { get; init; }
 }
 
 /// <summary>Rows per table for the ER diagram's "Load row counts"; null when the server has no count yet.</summary>

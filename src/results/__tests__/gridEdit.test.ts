@@ -132,6 +132,27 @@ describe("reviewChanges", () => {
     });
   }
 
+  it("says when the SQL read starts and ends (before the dialog opens), whether the read worked or failed", async () => {
+    const { staging } = setup();
+    staging.setCell(ex(0), 1, { value: "uno" });
+    const order: string[] = [];
+    rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : { sql: "UPDATE ...", notes: [] }));
+    ask.mockImplementationOnce((_dialog: unknown, answer: (v: boolean) => void) => {
+      order.push("dialog");
+      answer(false);
+    });
+    expect(await reviewChanges("tab1", EX, staging, (on) => order.push(on ? "reading" : "read"))).toBe(false);
+    expect(order).toEqual(["reading", "read", "dialog"]);
+    expect(toast).not.toHaveBeenCalled();
+    rpc.mockImplementation(async (m: string) => {
+      if (m === "data.rowTokens") return { tokens: ["t"] };
+      throw new Error("bad sql");
+    });
+    const read = vi.fn();
+    expect(await reviewChanges("tab1", EX, staging, read)).toBe(false);
+    expect(read.mock.calls).toEqual([[true], [false]]);
+  });
+
   it("returns false and toasts when the preview fails", async () => {
     const { staging } = setup();
     staging.setCell(ex(0), 1, { value: "uno" });

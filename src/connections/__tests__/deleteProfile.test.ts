@@ -10,7 +10,7 @@ const { rpc, secretDelete, settleTab, RpcError } = vi.hoisted(() => {
   return {
     rpc: vi.fn(async (..._args: unknown[]): Promise<unknown> => undefined),
     secretDelete: vi.fn(async () => {}),
-    settleTab: vi.fn(async (_id: string) => true),
+    settleTab: vi.fn(async (_id: string, _o?: object) => true),
     RpcError,
   };
 });
@@ -61,7 +61,7 @@ describe.each<Engine>(["mssql", "pg", "mySql", "sqlite", "duckDb"])("deleting a 
 
   it("settles each of its tabs that holds a session first, as closing it would", async () => {
     expect(await deleteProfile("gone")).toBe(true);
-    expect(settleTab.mock.calls.map(([id]) => id)).toEqual(["t1"]);
+    expect(settleTab.mock.calls).toEqual([["t1", { deletingProfile: true }]]); // its toasts name the profile, not "the tab stays open"
     expect(settleTab.mock.invocationCallOrder[0]).toBeLessThan(rpc.mock.invocationCallOrder[rpc.mock.calls.findIndex(([m]) => m === "profile.delete")]);
   });
 

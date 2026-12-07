@@ -779,6 +779,35 @@ describe("ResultsPanel edit mode", () => {
     expect(menuItem(`Review SQL, Apply always shows the SQL on ${word}`).getAttribute("aria-disabled")).toBe("true");
   });
 
+  it("Review SQL says it is preparing the SQL while it reads it, and not while its dialog is open", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    let reading!: (on: boolean) => void;
+    let answer!: (ok: boolean) => void;
+    edit.reviewChanges.mockImplementationOnce(async (...a: unknown[]) => {
+      reading = a[3] as (on: boolean) => void;
+      return new Promise<boolean>((r) => (answer = r));
+    });
+    const status = () => document.querySelector("[role=status].sr-only") as HTMLElement;
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    fireEvent.click(menuItem("Review SQL"));
+    // Nothing before the read starts (a rows-changed confirm may come first).
+    await act(() => new Promise((r) => setTimeout(r, 250)));
+    expect(document.querySelector("[data-q-review-preparing]")).toBeNull();
+    expect(status().textContent).toBe("");
+    // Shown after the spinners' 180 ms while the SQL is read from the server, in a live region mounted beforehand.
+    act(() => reading(true));
+    await waitFor(() => expect(document.querySelector("[data-q-review-preparing]")).toBeTruthy());
+    expect(status().textContent).toBe("Preparing the SQL…");
+    // The SQL arrived and the dialog opened: the wait is the user's now.
+    act(() => reading(false));
+    await waitFor(() => expect(document.querySelector("[data-q-review-preparing]")).toBeNull());
+    expect(status().textContent).toBe("");
+    await act(async () => answer(false));
+    expect(edit.applyChanges).not.toHaveBeenCalled();
+  });
+
   it("Review SQL that is cancelled does not apply", async () => {
     setup({ 0: editInfo() });
     await openEditing();

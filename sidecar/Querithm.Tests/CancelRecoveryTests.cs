@@ -888,12 +888,32 @@ public class CancelRecoveryTests
         public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => throw new NotSupportedException();
         public Task<Dependency[]> GetDependenciesAsync(System.Data.Common.DbConnection c, ObjectRef obj, CancellationToken ct) => throw new NotSupportedException();
         public string ToEditableScript(string definition, Capabilities caps) => definition;
-        public Task<RowCount[]> GetRowCountsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => throw new NotSupportedException();
+        public async Task<RowCount[]> GetRowCountsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT definition_rows FROM catalog";
+            await cmd.ExecuteScalarAsync(ct);
+            return [.. objectIds.Select(id => new RowCount { ObjectId = id, Rows = 1 })];
+        }
     }
 
-    static async Task<(TestHostWithFake Host, string SessionId)> CatalogHost(Func<FakeDbCommand, CancellationToken, Task<FakeResult>> definitionRead, bool closeAborts)
+    /// <summary>Script as with one catalog command, as every engine's scripter reads the catalog.</summary>
+    sealed class CommandScripter : Contract.Providers.IObjectScripter
     {
-        var h = new TestHostWithFake(TimeSpan.FromMilliseconds(300));
+        public async Task<string> ScriptAsync(System.Data.Common.DbConnection c, ObjectRef obj, ScriptKind kind, CancellationToken ct)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT definition_script FROM catalog";
+            await cmd.ExecuteScalarAsync(ct);
+            return "CREATE VIEW v AS SELECT 1";
+        }
+    }
+
+    static async Task<(TestHostWithFake Host, string SessionId)> CatalogHost(Func<FakeDbCommand, CancellationToken, Task<FakeResult>> definitionRead, bool closeAborts,
+        TimeSpan? deadline = null)
+    {
+        var h = new TestHostWithFake(deadline ?? TimeSpan.FromMilliseconds(300));
+        h.Provider.ScripterImpl = new CommandScripter();
         h.Services.Objects.StopGrace = TimeSpan.FromMilliseconds(100);
         h.Provider.CloseAbortsCommand = closeAborts;
         h.Provider.MetadataImpl = new CommandCatalog();
@@ -930,5 +950,130 @@ public class CancelRecoveryTests
         var ex = await Assert.ThrowsAsync<QuerithmException>(() => ReadDefinition(h, sid)).WaitAsync(Wait);
         Assert.Equal("timeout", ex.Code);
         Assert.All(h.Provider.Opened, c => Assert.Equal(ConnectionState.Open, c.State)); // nothing closed: the cancel ended it
+    }
+
+    // ------------------------------------------------------------------ Cancel on Script as / Modify / Count rows
+
+    /// <summary>
+    /// The deadline is far away (the shipped 60 s): only meta.cancel can end these calls within the test's wait. Before
+    /// the fix nothing could stop them, and the status item counted until the deadline.
+    /// </summary>
+    static readonly TimeSpan FarDeadline = TimeSpan.FromSeconds(60);
+
+    static async Task<T> CancelledMidCall<T>(TestHostWithFake h, Func<string, Task<T>> call)
+    {
+        var running = h.Provider.Handler;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        h.Provider.Handler = (cmd, ct) =>
+        {
+            if (cmd.CommandText.Contains("definition")) entered.TrySetResult();
+            return running!(cmd, ct);
+        };
+        var id = "c" + Guid.NewGuid().ToString("N");
+        var task = call(id);
+        await entered.Task.WaitAsync(Wait);
+        Assert.True((await h.Rpc.MetaCancel(new CallCancelParams { CancelId = id })).Cancelled);
+        return await task.WaitAsync(Wait);
+    }
+
+    public static TheoryData<string> MetaCalls => new() { "script", "definition", "dependencies", "rowCounts" };
+
+    static Task<object> Call(TestHostWithFake h, string sid, string what, string? cancelId)
+    {
+        var obj = new ObjectRef { Schema = "dbo", Name = "v", Kind = ObjectKind.View, ObjectId = 7 };
+        return what switch
+        {
+            "script" => h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = obj, Kind = ScriptKind.Create, CancelId = cancelId }).ContinueWith(t => (object)t.GetAwaiter().GetResult(), TaskScheduler.Default),
+            "definition" => h.Rpc.MetaDefinition(new DefinitionParams { SessionId = sid, Object = obj, CancelId = cancelId }).ContinueWith(t => (object)t.GetAwaiter().GetResult(), TaskScheduler.Default),
+            "dependencies" => h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = obj, CancelId = cancelId }).ContinueWith(t => (object)t.GetAwaiter().GetResult(), TaskScheduler.Default),
+            _ => h.Rpc.MetaRowCounts(new RowCountsParams { SessionId = sid, ObjectIds = [7], CancelId = cancelId }).ContinueWith(t => (object)t.GetAwaiter().GetResult(), TaskScheduler.Default),
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(MetaCalls))]
+    public async Task Cancel_ends_a_metadata_call_on_a_server_that_never_acknowledges_it_and_frees_the_connection(string what)
+    {
+        var (h, sid) = await CatalogHost((cmd, _) => UntilClosed(cmd), closeAborts: true, FarDeadline); // SQL Server-like
+        await using var _ = h;
+        h.Provider.MetadataImpl = new CommandCatalog();
+        if (what == "dependencies") h.Provider.MetadataImpl = new DependencyCatalog();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => CancelledMidCall(h, id => Call(h, sid, what, id)));
+
+        Assert.Equal("cancelled", ex.Code);
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(5)), $"took {sw.Elapsed}");
+        // The connection under the stuck read was closed, so the pool slot is not held for good, and nothing stays registered.
+        Assert.Contains(h.Provider.Opened, c => c.State != ConnectionState.Open);
+        Assert.Equal(0, h.Services.Calls.Running);
+    }
+
+    [Theory]
+    [MemberData(nameof(MetaCalls))]
+    public async Task Cancel_ends_a_metadata_call_where_the_driver_honours_the_token_and_the_next_call_works(string what)
+    {
+        var stuck = true;
+        var (h, sid) = await CatalogHost(async (_, ct) =>
+        {
+            if (stuck) await Task.Delay(Timeout.Infinite, ct);
+            return FakeResult.Value("CREATE VIEW v AS SELECT 1");
+        }, closeAborts: false, FarDeadline);
+        await using var _ = h;
+        if (what == "dependencies") h.Provider.MetadataImpl = new DependencyCatalog();
+
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => CancelledMidCall(h, id => Call(h, sid, what, id)));
+        Assert.Equal("cancelled", ex.Code);
+        Assert.All(h.Provider.Opened, c => Assert.Equal(ConnectionState.Open, c.State)); // nothing closed: the cancel ended it
+
+        stuck = false;
+        await Call(h, sid, what, "next-" + what).WaitAsync(Wait);
+        Assert.Equal(0, h.Services.Calls.Running);
+    }
+
+    [Fact]
+    public async Task A_cancel_that_overtakes_its_call_stops_the_call_as_it_starts()
+    {
+        var reads = 0;
+        var (h, sid) = await CatalogHost((_, _) => { Interlocked.Increment(ref reads); return Task.FromResult(FakeResult.Value("CREATE VIEW v AS SELECT 1")); },
+            closeAborts: false, FarDeadline);
+        await using var _ = h;
+
+        Assert.False((await h.Rpc.MetaCancel(new CallCancelParams { CancelId = "early" })).Cancelled);
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => Call(h, sid, "script", "early").WaitAsync(Wait));
+
+        Assert.Equal("cancelled", ex.Code);
+        Assert.Equal(0, reads);
+        // The early cancel was used up: the same id runs normally next time.
+        await Call(h, sid, "script", "early").WaitAsync(Wait);
+    }
+
+    [Fact]
+    public async Task Without_a_cancel_id_a_metadata_call_still_ends_at_its_deadline()
+    {
+        var (h, sid) = await CatalogHost(async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return FakeResult.None; }, closeAborts: false);
+        await using var _ = h;
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => Call(h, sid, "rowCounts", null).WaitAsync(Wait));
+        Assert.Equal("timeout", ex.Code);
+    }
+
+    /// <summary>Dependencies read with one command (Modify of a PostgreSQL trigger reads them first).</summary>
+    sealed class DependencyCatalog : Contract.Providers.IMetadataProvider
+    {
+        readonly CommandCatalog _inner = new();
+        public async Task<Dependency[]> GetDependenciesAsync(System.Data.Common.DbConnection c, ObjectRef obj, CancellationToken ct)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT definition_deps FROM catalog";
+            await cmd.ExecuteScalarAsync(ct);
+            return [];
+        }
+
+        public Task<string?> GetDefinitionAsync(System.Data.Common.DbConnection c, ObjectRef obj, CancellationToken ct) => _inner.GetDefinitionAsync(c, obj, ct);
+        public Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(System.Data.Common.DbConnection c, CancellationToken ct) => throw new NotSupportedException();
+        public Task<MetadataBundle> GetDetailsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => throw new NotSupportedException();
+        public string ToEditableScript(string definition, Capabilities caps) => definition;
+        public Task<RowCount[]> GetRowCountsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => _inner.GetRowCountsAsync(c, objectIds, ct);
     }
 }

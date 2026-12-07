@@ -97,6 +97,8 @@ public interface IQuerithmRpc
     [RpcMethod("meta.search")] Task<ObjectRef[]> MetaSearch(SearchParams p);
     [RpcMethod("meta.script")] Task<SqlText> MetaScript(ScriptParams p);
     [RpcMethod("meta.rowCounts")] Task<RowCount[]> MetaRowCounts(RowCountsParams p);
+    /// <summary>Stops a running meta.script / meta.definition / meta.dependencies / meta.rowCounts by its CancelId; one not (yet) running is remembered briefly, so a cancel that overtakes its call still stops it.</summary>
+    [RpcMethod("meta.cancel")] Task<CancelResult> MetaCancel(CallCancelParams p);
     [RpcMethod("meta.linkedServers")] Task<LinkedServersResult> MetaLinkedServers(SessionRef p);
     [RpcMethod("meta.linkedCatalogs")] Task<LinkedCatalogInfo[]> MetaLinkedCatalogs(LinkedServerRef p);
     [RpcMethod("meta.linkedTables")] Task<LinkedTablesResult> MetaLinkedTables(LinkedTablesParams p);

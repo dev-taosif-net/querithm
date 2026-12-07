@@ -99,36 +99,42 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Busy feedback
 
-- **2026-12-03 · All engines · no Cancel for a slow Script as / Modify / Count rows.** They now show that they work
-  (`src/app/busy.ts`), but `meta.script`, `meta.definition` and `meta.rowCounts` take no cancellation, and
-  `src/ipc/client.ts` has no timeout, so a hung server leaves the status item counting. The same holds for a tab's
-  first `session.open` (driver or SSH connect timeout): Run stays "Connecting…" and F5 says the run is still starting.
-  Closing the tab frees the tab, but its status item keeps counting until the call ends. A `tx.commit` that never
-  answers keeps Commit / Rollback unavailable, and closing that tab waits 10 s, then keeps it open with the reason.
-  Next: a cancellable token on those RPCs (contract + every provider), a Cancel on the status item, and dropping a
-  closed tab's items; test with a fake that never answers.
-- **2026-12-03 · All engines · two quick database switches can end on the first one** (pre-existing). Each sends its
-  own `session.changeDatabase`, and the tab takes whichever answer comes last (`src/app/actions.ts` `changeDatabase`);
-  switching back to the original database before the first answer is ignored (the early return reads the old value).
-  Next: serialize switches per tab or drop a stale answer by sequence number; test with answers released out of order.
-  Plan: [2026-12-03-busy-feedback.md](plans/2026-12-03-busy-feedback.md) decision 4.
+- **2026-12-07 · All engines · a COMMIT or ROLLBACK that never answers has no Cancel** (decided, not built). Script as,
+  Modify, Count rows and a tab's "Connecting…" now have a Cancel (ARCHITECTURE §16 "Cancel for metadata calls"); a
+  `tx.commit` / `tx.rollback` does not: one cut short has an unknown outcome, so it keeps its own bound
+  (`SessionManager.TxEndLimit`, 30 min, or the tab's forced close), Commit / Rollback stay unavailable while it waits,
+  and closing the tab waits 10 s, then keeps it with the reason (`src/app/actions.ts` `settleTab`). Next (owner
+  decision): whether a "Stop waiting" that marks the outcome unknown (as after a lost connection) is wanted; test with a
+  fake whose COMMIT never answers.
+- **2026-12-07 · SQL Server, PostgreSQL, MySQL / MariaDB, Oracle · metadata Cancel not run on the fixture.**
+  `sidecar/Querithm.Tests/Integration/MetaCancelIntegrationTests.cs` (a cancelled Script as / Count rows /
+  dependencies ends `cancelled` and the session answers after) was written but not run: Docker was not up. A call
+  stopped mid-way is covered with fake servers only (`CancelRecoveryTests`); SQLite and DuckDB ran
+  (`MetaCancelFileEngineTests`). Next: `QUERITHM_IT=1 dotnet test sidecar --filter MetaCancelIntegrationTests`; for a
+  mid-call case per engine, hold a lock the catalog read waits on, then `meta.cancel`.
+- **2026-12-07 · PostgreSQL (debugger) · Cancel on a debug tab's "Connecting…" toasts.** Clicking the status item's
+  Cancel while Start Debug's tab connects shows "Debugger: Connection cancelled." (`src/debug/startDebug.ts` stays
+  quiet only for `SessionAbandoned`; the cancel throws `ConnectCancelled`, quiet everywhere else via
+  `instanceof ReconnectDeclined`). Closing that tab stays quiet. Left because another session is changing that line
+  (the declined-reconnect toast, "Pre-existing, found in the busy-feedback reviews" (2)). Next: return quietly for
+  `ConnectCancelled` there too; test in `startDebug.test.ts`.
 - **2026-12-03 · All engines · busy feedback not checked in a browser.** §14 #41 (indicator ≤ 200 ms after the click)
-  is covered by Vitest and CSS only; `node scripts/bench/smoke-ui.mjs` and `pnpm bench` were not run (the SQL Server
+  and #41b (Cancel on the status item, 2026-12-07) are covered by Vitest and CSS only; `node scripts/bench/smoke-ui.mjs` and `pnpm bench` were not run (the SQL Server
   fixture cannot start while `peopledesk-tests-mssql` holds port 14333) and the smoke has no Script as step. Next: add
-  "Script as ▸ CREATE shows Scripting… then one tab" to `smoke-ui.mjs`, run it and `pnpm bench` with the fixture up.
-- **2026-12-03 · UI · busy feedback leftovers.** (1) A run dropped because its tab moved to another server or database
-  while connecting ends with no message (`SessionAbandoned` is quiet by design). (2) Busy lookups scan the few running
-  entries (`useBusy` selectors in every visible Explorer row and tab header); not measured, and only start/end trigger
-  them. (3) The "the tab stays open" toast reads oddly when deleting a profile. (4) The test "closing a tab whose BEGIN
-  is still connecting" runs on real timers, so a regression shows as a timeout. Next: an info toast for (1); profile
-  (2) with 25,000 Explorer rows before indexing it (§14 #33 fixture).
-- **2026-12-03 · Sidecar · gate run with a separate build folder.** `dotnet test sidecar` could not build in place (the
-  owner's dev bridge holds `Querithm.Host/bin`), so it ran with `--artifacts-path sidecar/qtest`. 13 failed under load
-  and 10 of them passed alone. The 3 `SidecarProcessTests` cannot run in that layout (they look for the host at its
-  usual path). No sidecar code changed. Next: run `pnpm test` with the dev bridge stopped.
-- **2026-12-03 · UI · two waits still show only a disabled button.** The grid's "Review SQL" (`ResultsPanel.tsx`
-  `setReviewing`: the wait includes the review dialog, so a status label would be wrong) and the group manager's
-  buttons (local store, fast). Next: a label for the review's first read only; test in `ResultsPanel.test.tsx`.
+  "Script as ▸ CREATE shows Scripting… then one tab" (and its Cancel) to `smoke-ui.mjs`, run it and `pnpm bench` with the fixture up.
+- **2026-12-03 · UI · busy feedback: lookups not profiled.** Busy lookups scan the few running entries (`useBusy`
+  selectors in every visible Explorer row and tab header); not measured, and only start/end trigger them. (The other
+  leftovers were fixed 2026-12-07: a run dropped because its tab moved says so, the profile-delete toast, fake timers in
+  the BEGIN-connecting test.) Next: profile with 25,000 Explorer rows before indexing it (§14 #33 fixture).
+- **2026-12-07 · Sidecar · gate run in a worktree: 4 tests the machine or the path fails.** `pnpm test` built in place in
+  the `fix-cancel-meta-rpcs` worktree (no dev bridge there; the 3 `SidecarProcessTests` passed). `dotnet test sidecar`:
+  6,722 passed, 8 failed; 4 timing tests passed alone (`CompletionBudgetTests` nested derived tables,
+  `LargeDocumentTests` PG tier 2 10k lines, `Tier2CompletionTests` 12k-line proc, `MonitorTests` B10). Still failing
+  alone: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses` (median 777 ms with
+  about 7 sessions building at once; completion code not changed) and the 3
+  `PentestConnStrInjectionTests` socket-host cases (the worktree's test folder makes the domain-socket path longer
+  than the 108 characters Windows allows). Vitest: only 5 s timeouts under load, each file green alone. Next: run
+  both on a quiet machine from the main checkout; if the socket tests fail there too, give them a short temp path.
 
 ## Fonts and readability
 
