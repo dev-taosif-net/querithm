@@ -29,6 +29,8 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
   const [timeMs, setTimeMs] = useState("0");
   const [maxDiffs, setMaxDiffs] = useState("50000");
   const [start, setStart] = useState<DataCompareStart | null>(null);
+  // The sides the shown compare ran on: its sync script opens on that target, never on the sides as they are now.
+  const [compared, setCompared] = useState<{ source: DataSideState; target: DataSideState } | null>(null);
   const [progress, setProgress] = useState<DataCompareProgressEvent | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<DiffFilter>("all");
@@ -124,6 +126,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
       }
       setProgress(null);
       setStart(r);
+      setCompared({ source, target });
       const label = (x: DataSideState) => (x.mode === "table" ? x.table : "query");
       useToolTabs.getState().update(tool.id, { title: `Data · ${label(source)} → ${label(target)}`, profileId: target.profileId, database: target.database });
     } catch (e) {
@@ -131,6 +134,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
       // against the new target.
       setProgress(null);
       setStart(null);
+      setCompared(null);
       setError((e as Error).message);
     }
   };
@@ -139,13 +143,18 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
 
   const openSync = () => trackBusy(syncKey, "Writing the sync script…", writeSync, { short: "Writing…" });
 
+  // Production safety: after a Swap or a new side, the shown differences no longer describe the sides on screen, so the
+  // script is not offered until they are compared again (or put back).
+  const sidesChanged = !!compared && (!sameSide(compared.source, source) || !sameSide(compared.target, target));
+
   const writeSync = async () => {
     // Not while a new compare starts: the shown results belong to the previous one, and its script must not open
-    // against the sides the user just chose.
-    if (!start || isBusy(startKey)) return;
+    // against the sides the user just chose. Not once the sides changed either (see sidesChanged).
+    if (!start || !compared || sidesChanged || isBusy(startKey)) return;
+    const on = compared.target;
     try {
       const r = await rpc("dataCompare.syncSql", { compareId: start.compareId, ...sync });
-      newQueryTab({ profileId: target.profileId, database: target.database, text: r.sql, title: "Sync.sql" });
+      newQueryTab({ profileId: on.profileId, database: on.database, text: r.sql, title: "Sync.sql" });
       toast("info", `${r.statements} statement(s) for ${count(r.rows)} row(s) in a new tab on the target. Review it, then run it.${r.notes.length ? ` ${r.notes.join(" ")}` : ""}`);
     } catch (e) {
       toast("error", (e as Error).message);
@@ -250,9 +259,11 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
             <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={sync.update} onChange={(e) => setSync({ ...sync, update: e.target.checked })} /> Update different rows</label>
             <label className={`flex items-center gap-1 cursor-pointer ${sync.delete ? "text-err" : ""}`}><input type="checkbox" checked={sync.delete} onChange={(e) => setSync({ ...sync, delete: e.target.checked })} /> Delete target-only rows</label>
             <div className="flex-1" />
-            <button className="q-btn q-btn-primary h-[22px]" aria-disabled={starting || syncing || undefined} disabled={!p?.done || !!p.error || target.mode !== "table" || !(sync.insert || sync.update || sync.delete)}
+            {sidesChanged ? <span className="text-warn truncate" role="status">{SIDES_CHANGED}</span> : null}
+            <button className="q-btn q-btn-primary h-[22px]" aria-disabled={starting || syncing || undefined}
+              disabled={!p?.done || !!p.error || !compared || sidesChanged || compared.target.mode !== "table" || !(sync.insert || sync.update || sync.delete)}
               aria-busy={syncing || undefined}
-              title={target.mode !== "table" ? "The target is a query: a sync script needs a table" : `Script for ${name(target.profileId)} · ${target.database}`}
+              title={sidesChanged ? SIDES_CHANGED : compared?.target.mode !== "table" ? "The target is a query: a sync script needs a table" : `Script for ${name(compared.target.profileId)} · ${compared.target.database}`}
               onClick={() => void openSync()}>
               <BusyButtonContent busy={syncing} label="Open sync script" busyLabel="Writing script…" />
             </button>
@@ -314,6 +325,14 @@ function DataSidePicker({ label, side, onChange }: { label: string; side: DataSi
       )}
     </div>
   );
+}
+
+export const SIDES_CHANGED = "The source or target changed since this compare: compare again (or change them back) to script the sync.";
+
+/** Same server, database and table or query: what a compare's differences, and so its sync script, depend on. */
+function sameSide(a: DataSideState, b: DataSideState): boolean {
+  return a.profileId === b.profileId && a.database === b.database && a.mode === b.mode
+    && (a.mode === "table" ? a.table === b.table : (a.query ?? "").trim() === (b.query ?? "").trim());
 }
 
 /** Shown in a compare whose run the engine took with it (a restart or a stop): nothing reports its end any more. */

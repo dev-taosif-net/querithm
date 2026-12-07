@@ -20,7 +20,7 @@ vi.mock("../../app/actions", () => ({ newQueryTab: m.newQueryTab }));
 vi.mock("../../results/useExecutionStream", () => ({ useExecutionStream: () => (m.stream.rs ? { resultSets: [m.stream.rs] } : undefined) }));
 vi.mock("../../results/ResultGrid", () => ({ ResultGrid: (p: any) => { m.grid.props = p; return createElement("div", { "data-testid": "grid" }); } }));
 
-const { DataCompareTab, dataCompareBench, COMPARE_INTERRUPTED } = await import("../DataCompareTab");
+const { DataCompareTab, dataCompareBench, COMPARE_INTERRUPTED, SIDES_CHANGED } = await import("../DataCompareTab");
 
 const START = { compareId: "c1", executionId: "e1", key: [{ source: "id", target: "id" }], columns: [{ source: "id", target: "id" }, { source: "name", target: "name" }], notes: ["note one"] };
 const progress = (o: Record<string, unknown> = {}) => ({ compareId: "c1", sourceRows: 1200, targetRows: 1100, identical: 1000, different: 5, sourceOnly: 3, targetOnly: 2, done: false, cancelled: false, truncated: false, elapsedMs: 321.6, ...o });
@@ -264,6 +264,35 @@ describe("DataCompareTab", () => {
       await act(async () => {});
       expect(m.rpc.mock.calls.some((c) => c[0] === "dataCompare.syncSql")).toBe(false);
       await act(async () => answerStart({ ...START, compareId: "cmp2", executionId: "ex2" }));
+    });
+
+    it("after a Swap the old compare's script is not offered, and says why; swapping back offers it on the compared target", async () => {
+      await withGrid();
+      act(() => m.notify!(progress({ done: true })));
+      const btn = () => screen.getByText("Open sync script").closest("button") as HTMLButtonElement;
+      expect(btn().disabled).toBe(false);
+      fireEvent.click(screen.getByLabelText("Swap source and target"));
+      expect(btn().disabled).toBe(true);
+      expect(btn().title).toBe(SIDES_CHANGED);
+      expect(screen.getByRole("status").textContent).toBe(SIDES_CHANGED);
+      fireEvent.click(btn());
+      await act(async () => {});
+      expect(m.rpc.mock.calls.some((c) => c[0] === "dataCompare.syncSql")).toBe(false);
+      fireEvent.click(screen.getByLabelText("Swap source and target"));
+      expect(btn().disabled).toBe(false);
+      m.rpc.mockResolvedValueOnce({ sql: "DELETE ...", statements: 1, rows: 1, notes: [] });
+      fireEvent.click(btn());
+      await waitFor(() => expect(m.newQueryTab).toHaveBeenCalledWith({ profileId: "p", database: "Sales", text: "DELETE ...", title: "Sync.sql" }));
+    });
+
+    it("a new target database after the compare disables the sync script (production safety)", async () => {
+      await withGrid();
+      act(() => m.notify!(progress({ done: true })));
+      const target = within(screen.getByRole("group", { name: "Target" }));
+      fireEvent.change(target.getByLabelText("Target database"), { target: { value: "sys" } });
+      const btn = screen.getByText("Open sync script").closest("button") as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+      expect(btn.title).toBe(SIDES_CHANGED);
     });
 
     it("reports a sync script failure and disables it when no operation is chosen", async () => {
