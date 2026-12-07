@@ -248,7 +248,7 @@ describe.each<Engine>(["mssql", "pg", "mySql", "oracle", "sqlite", "duckDb"])("E
     key("ArrowLeft", { ctrlKey: true, shiftKey: true });
     key("ArrowLeft", { ctrlKey: true, altKey: true });
     expect(ex().expanded.size).toBeGreaterThan(1);
-    expect(names().length).toBeGreaterThanOrEqual(open - 6); // at most the Keys row folded, never the whole tree
+    expect(names()).toHaveLength(open); // not even one row folded (review 2026-12-03: only a bare ← folds)
     expect(maybe(/^Database AppDb/)).toBeTruthy();
   });
 });
@@ -893,6 +893,25 @@ describe.each<Engine>(["mssql", "pg"])("Explorer keyboard (%s)", (engine) => {
     expect(item(/^DEV, Srv-p1/).getAttribute("aria-selected")).toBe("true");
     expect(item(/^DEV, Srv-p1/).getAttribute("aria-level")).toBe("1");
     expect(item("Database AppDb").getAttribute("aria-level")).toBe("2");
+  });
+
+  it("only a bare ← / → folds, opens or moves: Alt (Go back / forward), Shift and Ctrl+Shift / Ctrl+Alt leave the tree as it is", () => {
+    render(<Explorer />);
+    fireEvent.focus(tree());
+    key("ArrowDown");
+    key("ArrowRight");
+    expect(item("Database AppDb").getAttribute("aria-expanded")).toBe("true");
+    for (const mods of [{ altKey: true }, { shiftKey: true }, { ctrlKey: true, shiftKey: true }, { ctrlKey: true, altKey: true }, { metaKey: true, altKey: true }]) {
+      key("ArrowLeft", mods);
+      expect(item("Database AppDb").getAttribute("aria-expanded")).toBe("true");
+      expect(item("Database AppDb").getAttribute("aria-selected")).toBe("true");
+      key("ArrowRight", mods);
+      expect(item("Database AppDb").getAttribute("aria-selected")).toBe("true");
+    }
+    key("ArrowLeft");
+    expect(item("Database AppDb").getAttribute("aria-expanded")).toBe("false");
+    key("ArrowRight", { altKey: true });
+    expect(item("Database AppDb").getAttribute("aria-expanded")).toBe("false");
   });
 
   it("Enter runs the default action; Ctrl+Enter inserts the name, Ctrl+Alt+Enter the column list", () => {

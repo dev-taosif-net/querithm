@@ -502,6 +502,9 @@ export function Explorer() {
       if (!searchingRef.current) collapseAll();
       return;
     }
+    // Only a bare ← / → folds, opens or moves: Alt+← / Alt+→ are the global Go back / forward, and the other
+    // combinations mean nothing here (a row folded as well would be a second effect of one key).
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && (e.altKey || e.shiftKey || ctrl)) return;
     if (selIndex < 0) return go(0);
     if (e.key === "ArrowRight") {
       e.preventDefault();
