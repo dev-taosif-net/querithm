@@ -15,7 +15,7 @@ namespace Querithm.Intelligence.PgSql.Structure;
 /// column of the same name there is only "possible".
 /// </para>
 /// </summary>
-public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked) : IReferenceFinder
+public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked) : IReferenceFinder
 {
     static readonly StringComparer N = StringComparer.OrdinalIgnoreCase;
 

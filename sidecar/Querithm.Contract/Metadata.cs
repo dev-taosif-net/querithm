@@ -247,6 +247,8 @@ public sealed record IndexInfo
     /// uses it as a row key. Internal: sidecar-only, never in the UI contract.
     /// </summary>
     internal bool NotAKey { get; init; }
+    /// <summary>A PRIMARY KEY or UNIQUE constraint, not a CREATE INDEX index (DuckDB, <see cref="Providers.IndexRow.Constraint"/>). Internal: sidecar-only.</summary>
+    internal bool Constraint { get; init; }
 }
 
 public sealed record ObjectDetails

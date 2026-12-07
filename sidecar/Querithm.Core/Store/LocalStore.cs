@@ -217,7 +217,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 14;
+    public const int Version = 15;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -361,6 +361,18 @@ public sealed class LocalStore
             // M6: the login's default schema / search path, read with every refresh.
             if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "search_path")) c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN search_path TEXT;", tx).ExecuteNonQuery();
             if (HasTable(c, tx, "obj")) c.Cmd("UPDATE obj SET modify_date = NULL;", tx).ExecuteNonQuery();
+        }),
+        // Review of completion Phase 2 slice 1b: whether an index row is a PRIMARY KEY / UNIQUE constraint or a CREATE INDEX
+        // index (DuckDB lists both; only the second blocks a rename). Additive and downgrade-safe (§8): an older build never
+        // names the column. Rows cached before it say "index" for both, and a table's marker does not change when the column
+        // first appears, so DuckDB snapshots are marked empty (one that failed keeps its error): their next refresh is a
+        // full one. Other engines do not set the flag and stay as they are.
+        (15, (_, c, tx) =>
+        {
+            if (HasTable(c, tx, "idx") && !HasColumn(c, tx, "idx", "from_constraint"))
+                c.Cmd("ALTER TABLE idx ADD COLUMN from_constraint INTEGER;", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "schema_snapshot") && HasTable(c, tx, "profile"))
+                c.Cmd("UPDATE schema_snapshot SET status = 'empty' WHERE status <> 'error' AND profile_id IN (SELECT id FROM profile WHERE lower(engine) = 'duckdb');", tx).ExecuteNonQuery();
         }),
     ];
 

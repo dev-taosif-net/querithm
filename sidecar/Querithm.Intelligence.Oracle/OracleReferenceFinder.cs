@@ -26,7 +26,7 @@ namespace Querithm.Intelligence.Oracle;
 /// A bare name resolves in the context's default schema (a unit's owner; a tab's current schema). EXECUTE IMMEDIATE,
 /// DBMS_SQL.PARSE and OPEN … FOR a string mark dynamic SQL.
 /// </summary>
-public sealed class OracleReferenceFinder : IReferenceFinder
+public sealed partial class OracleReferenceFinder : IReferenceFinder
 {
     readonly record struct Tok(OracleTokenKind Kind, int Offset, int Length, string Text, int Unit)
     {

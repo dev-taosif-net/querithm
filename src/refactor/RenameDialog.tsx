@@ -74,7 +74,7 @@ function ObjectRename({ d }: { d: RenameDialogProps }) {
     const t = setTimeout(() => {
       setBusy(true);
       request()
-        .then((r) => { if (!live) return; setPreview(r); setError(null); setFocus((f) => f ?? r.objects.find((o) => !o.serverUpdated)?.key ?? r.objects[0]?.key ?? null); })
+        .then((r) => { if (!live) return; setPreview(r); setError(null); setFocus((f) => f ?? r.objects.find((o) => !o.serverUpdated && !o.notInScript)?.key ?? r.objects[0]?.key ?? null); })
         .catch((e) => live && setError((e as Error).message))
         .finally(() => live && setBusy(false));
     }, 300);
@@ -136,8 +136,16 @@ function ObjectRename({ d }: { d: RenameDialogProps }) {
                     <button className="w-full text-left px-2 py-1 font-semibold flex items-center gap-2 hover:bg-hover" onClick={() => setFocus(o.key)}>
                       {o.object.schema}.{o.object.name}
                       {o.serverUpdated && <span className="text-muted text-[10px] font-normal">updated by the server</span>}
+                      {o.notInScript && <span className="text-warn text-[10px] font-normal">not in the script</span>}
                     </button>
-                    {!o.serverUpdated && o.hits.map((h) => {
+                    {/* Left out of the script (a DuckDB macro): its hits are listed, but a checkbox would change nothing. */}
+                    {o.notInScript && o.hits.map((h) => (
+                      <div key={h.id} className="flex items-center gap-2 pl-5 pr-2 py-0.5" title={h.reason ?? undefined}>
+                        <span className="text-muted w-10 shrink-0">{h.line}</span>
+                        <span className="font-mono truncate flex-1">{h.snippet}</span>
+                      </div>
+                    ))}
+                    {!o.serverUpdated && !o.notInScript && o.hits.map((h) => {
                       const possible = h.confidence === "possible";
                       const on = possible ? include.has(h.id) : !exclude.has(h.id);
                       return (

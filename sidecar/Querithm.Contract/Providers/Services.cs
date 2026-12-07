@@ -81,7 +81,11 @@ public sealed record ColumnRow(
 public sealed record ParamRow(long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, bool Output, bool HasDefault, string? Default = null);
 
 /// <summary>One index; <paramref name="NotAKey"/>: partial / filtered, an expression key part, disabled or invalid — never a grid row key.</summary>
-public sealed record IndexRow(long ObjectId, string Name, bool Unique, bool Primary, string[] Columns, bool NotAKey = false);
+/// <param name="Constraint">
+/// The row is a PRIMARY KEY or UNIQUE constraint rather than an index made with CREATE INDEX, where the engine lists both
+/// (DuckDB: a CREATE INDEX blocks a rename, a constraint does not). False where the engine does not tell them apart.
+/// </param>
+public sealed record IndexRow(long ObjectId, string Name, bool Unique, bool Primary, string[] Columns, bool NotAKey = false, bool Constraint = false);
 
 public sealed record FkRow(string Name, long Parent, long Referenced, FkColumnPair[] Columns);
 

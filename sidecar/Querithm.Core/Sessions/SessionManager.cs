@@ -212,7 +212,7 @@ public sealed class SessionManager : IAsyncDisposable
     public async Task<System.Data.Common.DbConnection> OpenConnectionAsync(Profile profile, IDbProvider provider, string? secret, string? sshSecret, string? database,
         CancellationToken ct, Ssh.SshTunnelManager.Tunnel? tunnel = null, string? kind = Monitoring.ConnectionRegistry.Kinds.Pool, FileGrant? file = null)
     {
-        var conn = await OpenPhysicalAsync(profile, provider, secret, sshSecret, database, ct, tunnel, file).ConfigureAwait(false);
+        var conn = await OpenPhysicalAsync(profile, provider, secret, sshSecret, database, ct, tunnel, file, helper: kind == Monitoring.ConnectionRegistry.Kinds.Dedicated).ConfigureAwait(false);
         if (kind == null || provider.Activity is not { } activity) return conn;
         // B1b: identity before anyone gets the connection. A failed connection (e.g. killed during its registration window)
         // is an ordinary open failure (K9).
@@ -240,7 +240,7 @@ public sealed class SessionManager : IAsyncDisposable
     }
 
     async Task<System.Data.Common.DbConnection> OpenPhysicalAsync(Profile profile, IDbProvider provider, string? secret, string? sshSecret, string? database,
-        CancellationToken ct, Ssh.SshTunnelManager.Tunnel? tunnel, FileGrant? file)
+        CancellationToken ct, Ssh.SshTunnelManager.Tunnel? tunnel, FileGrant? file, bool helper = false)
     {
         if (ProfileRules.LocationOf(profile) == LocationKind.File)
         {
@@ -249,7 +249,20 @@ public sealed class SessionManager : IAsyncDisposable
             if (file == null || file.GrantId != profile.File?.GrantId)
                 throw GrantRefused("fileGrant", "This connection has no access to its database file. Pick the file again (Re-pick file…).");
             VerifyFile(file);
-            var opened = await provider.OpenAsync(profile, null, database, file, ct).ConfigureAwait(false);
+            HelperFile? held = null;
+            if (provider.Traits.OneAccessModePerFile)
+            {
+                if (helper) held = HoldForHelper(file);
+                else await WaitForHelpersAsync(file, ct).ConfigureAwait(false);
+            }
+            System.Data.Common.DbConnection opened;
+            try { opened = await provider.OpenAsync(profile, null, database, file, ct).ConfigureAwait(false); }
+            catch
+            {
+                if (held != null) ReleaseHelper(file.Identity, held);
+                throw;
+            }
+            if (held != null) ReleaseOnClose(opened, file.Identity, held);
             try { VerifyFile(file); }
             catch
             {
@@ -261,6 +274,87 @@ public sealed class SessionManager : IAsyncDisposable
         var conn = await OpenTransportAsync(profile, provider, secret, sshSecret, database, ct, tunnel).ConfigureAwait(false);
         if (ProfileRules.Interactive(profile.Auth) && !string.IsNullOrEmpty(profile.Id)) _signedIn[profile.Id] = profile;
         return conn;
+    }
+
+    /// <summary>
+    /// Helper connections (<see cref="Monitoring.ConnectionRegistry.Kinds.Dedicated"/>: the metadata read a closed tab still
+    /// asked for) open or opening on one file, by its identity, with the access mode they opened in.
+    /// </summary>
+    sealed class HelperFile(FileAccessMode mode)
+    {
+        public FileAccessMode Mode { get; } = mode;
+        public int Count;
+        public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    readonly Dictionary<string, HelperFile> _helperFiles = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// How long a tab's connection to a file waits for helper connections that opened it in the other access mode (DuckDB
+    /// holds one mode per file in a process). A helper reads and closes; past this the open goes ahead and the provider says
+    /// why it cannot. Settable for tests.
+    /// </summary>
+    internal TimeSpan HelperWaitLimit { get; set; } = TimeSpan.FromSeconds(15);
+
+    HelperFile HoldForHelper(FileGrant file)
+    {
+        lock (_helperFiles)
+        {
+            // A second helper in the other mode joins the first: the provider refuses it, as before, and it lets go at once.
+            if (!_helperFiles.TryGetValue(file.Identity, out var h)) _helperFiles[file.Identity] = h = new HelperFile(file.Mode);
+            h.Count++;
+            return h;
+        }
+    }
+
+    void ReleaseHelper(string identity, HelperFile h)
+    {
+        lock (_helperFiles)
+        {
+            if (--h.Count > 0) return;
+            if (_helperFiles.TryGetValue(identity, out var current) && current == h) _helperFiles.Remove(identity);
+        }
+        h.Released.TrySetResult();
+    }
+
+    /// <summary>The helper's hold ends when its connection closes (its caller disposes it after the read), once.</summary>
+    void ReleaseOnClose(System.Data.Common.DbConnection c, string identity, HelperFile h)
+    {
+        var released = 0;
+        void OnState(object? _, System.Data.StateChangeEventArgs e)
+        {
+            if (e.CurrentState == System.Data.ConnectionState.Open || Interlocked.Exchange(ref released, 1) != 0) return;
+            c.StateChange -= OnState;
+            ReleaseHelper(identity, h);
+        }
+        c.StateChange += OnState;
+        // Closed before the handler was attached (a broken open): let go now.
+        if (c.State != System.Data.ConnectionState.Open && Interlocked.Exchange(ref released, 1) == 0)
+        {
+            c.StateChange -= OnState;
+            ReleaseHelper(identity, h);
+        }
+    }
+
+    /// <summary>
+    /// The 2026-12-06 flake (SignInMatrixFileEnginesTests, DuckDB): a run's metadata read, queued for a tab that then closed,
+    /// reads the file on a connection of its own with the grant as it was (writes allowed). A tab opened right after in the
+    /// other mode (read-only) collided with it: "already open with writes allowed". The tab now waits for such helpers to
+    /// close, bounded by <see cref="HelperWaitLimit"/> and its own token; in the same mode it shares the file at once.
+    /// </summary>
+    async Task WaitForHelpersAsync(FileGrant file, CancellationToken ct)
+    {
+        Task released;
+        lock (_helperFiles)
+        {
+            if (!_helperFiles.TryGetValue(file.Identity, out var h) || h.Mode == file.Mode) return;
+            released = h.Released.Task;
+        }
+        try { await released.WaitAsync(HelperWaitLimit, ct).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            _log.LogInformation("A metadata read still holds the file in the other access mode after {Seconds:0} s; the tab opens it anyway", HelperWaitLimit.TotalSeconds);
+        }
     }
 
     async Task<System.Data.Common.DbConnection> OpenTransportAsync(Profile profile, IDbProvider provider, string? secret, string? sshSecret, string? database,

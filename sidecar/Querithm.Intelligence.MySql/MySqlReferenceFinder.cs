@@ -15,7 +15,7 @@ namespace Querithm.Intelligence.MySql;
 /// unqualified name may be a local variable or parameter, so such column hits are only "possible"; PREPARE … FROM marks
 /// dynamic SQL.
 /// </summary>
-public sealed class MySqlReferenceFinder : IReferenceFinder
+public sealed partial class MySqlReferenceFinder : IReferenceFinder
 {
     static readonly StringComparer Cols = StringComparer.OrdinalIgnoreCase;
 

@@ -590,6 +590,35 @@ public class StoreMigrationTests : IDisposable
         // meta.objects (a subset) carries the same.
         Assert.Equal("Gross", meta.Load("p", "db", [10]).Objects.Single().Columns!.Single(c => c.Name == "Amount").Comment);
     }
+
+    [Fact]
+    public void A_v14_file_gains_the_constraint_flag_and_only_its_duckdb_snapshots_ask_for_a_full_refresh()
+    {
+        // Review of completion Phase 2 slice 1b: DuckDB lists UNIQUE constraints with its CREATE INDEX indexes, and only the
+        // second block a rename. Rows cached before v15 cannot tell them apart, so a DuckDB snapshot reads every table again.
+        var path = Path.Combine(_dir, $"v14-{Guid.NewGuid():N}.db");
+        _ = new LocalStore(path);
+        SqliteConnection.ClearAllPools();
+        Exec(path, """
+            ALTER TABLE idx DROP COLUMN from_constraint;
+            INSERT INTO profile (id, name, engine) VALUES ('duck', 'd', 'duckDb'), ('pg', 'p', 'pg');
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error) VALUES
+              ('duck', 'shop', 1000, 'v1.5.6', 'fresh', NULL), ('duck', 'old', 1000, 'v1.5.6', 'error', 'gone'), ('pg', 'db', 1000, '16', 'fresh', NULL);
+            INSERT INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date) VALUES ('duck', 'shop', 1, 'main', 'coupons', 'table', 5);
+            INSERT INTO idx (profile_id, database, object_id, name, is_unique, is_primary, columns_json, not_key) VALUES ('duck', 'shop', 1, 'coupons_code_key', 1, 0, '["code"]', 0);
+            PRAGMA user_version = 14;
+            """);
+        Assert.False(HasColumn(path, "idx", "from_constraint"));
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.True(HasColumn(path, "idx", "from_constraint"));
+        Assert.Equal("empty", Scalar(path, "SELECT status FROM schema_snapshot WHERE profile_id = 'duck' AND database = 'shop'"));
+        Assert.Equal("error", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'old'")); // keeps its message
+        Assert.Equal("fresh", Scalar(path, "SELECT status FROM schema_snapshot WHERE profile_id = 'pg'"));
+        // The cached row reads as an index until the refresh says otherwise; a new row keeps the flag.
+        var meta = new MetadataStore(store);
+        Assert.False(Assert.Single(meta.Details("duck", "shop", 1).Indexes).Constraint);
+    }
 }
 
 /// <summary>

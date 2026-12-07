@@ -112,6 +112,11 @@ public sealed record RenameObjectPreview
     public required UsageHit[] Hits { get; init; }
     /// <summary>The server rewrites it itself; shown, not scripted.</summary>
     public bool ServerUpdated { get; init; }
+    /// <summary>
+    /// It reads the old name but the script leaves it out (a DuckDB macro: the catalog does not give back its parameter
+    /// defaults): <see cref="After"/> is its rewritten text, for the user to create it again by hand; its hits cannot be ticked.
+    /// </summary>
+    public bool NotInScript { get; init; }
 }
 
 public sealed record TextEdit

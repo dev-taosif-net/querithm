@@ -1398,6 +1398,7 @@ export interface RenameObjectPreview {
   after: string;
   hits: UsageHit[];
   serverUpdated: boolean;
+  notInScript: boolean;
 }
 export interface RenameParams {
   sessionId: string;

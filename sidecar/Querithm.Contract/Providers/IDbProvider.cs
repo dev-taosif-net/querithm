@@ -298,6 +298,11 @@ public sealed record EngineTraits
     /// </summary>
     public int? FixedCommandTimeoutS { get; init; }
     /// <summary>
+    /// The engine holds one access mode per file in a process (DuckDB: one instance per file, read-only or with writes), so a
+    /// tab's connection in the other mode waits for helper connections on the file to close (SessionManager, 2026-12-07).
+    /// </summary>
+    public bool OneAccessModePerFile { get; init; }
+    /// <summary>
     /// Phase D4 (O6): why the engine cannot run on this computer at all (Oracle's driver has no Intel macOS build), or null.
     /// The engine is listed with the reason (the picker shows it disabled), and every profile of it is refused with it.
     /// </summary>

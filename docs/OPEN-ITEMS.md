@@ -59,28 +59,74 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   SQLite and set the flag where it runs.
 - **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c, 1d, the completion benchmark and
   items 2–7 are open: [completion-phase2.md](plans/completion-phase2.md#order).
-- **2026-12-06 · MySQL / MariaDB, Oracle, DuckDB · a column rename renames a view's output column.** A view the rename
-  script creates again from its rewritten text names an unaliased `col` by the new name, so a view or query that reads
-  `col` from it breaks (pre-existing on MySQL and Oracle; slice 1b only warns, for every engine). Where:
-  `sidecar/Querithm.Core/Refactor/RefactorService.cs` `PreviewRenameAsync` (`recreatedViews`). Next: the finder marks
-  a hit that is a whole select-list item of a view without an alias, and the rewrite writes `new AS old` there; a
-  `FileEngineRefactorTests` case where a second view reads the renamed column, then the MySQL and Oracle ones.
-- **2026-12-06 · DuckDB · a rename leaves the macros that name the old name broken.** `duckdb_functions()` gives a
-  macro's parameters without their defaults (measured on 1.5.6: `m(a, b := 5)` reads as `m(a, b)`), so the script
-  cannot create a macro again without risking that loss; it leaves macros out and the preview names them with their
-  rewritten text, and it refuses the whole rename when a view it recreates calls such a macro (DuckDB checks the
-  macro as the view is created again). The same metadata makes Script as for a macro drop defaults, parameter types (`parameter_types` is
-  read but not written) and every overload but the first (`DuckDbMetadata.MacroSql`, `GetDefinitionsAsync`'s
-  `DistinctBy`). Next: check a newer DuckDB for a column with the defaults or the CREATE text; then write every
-  overload with its types and defaults, and recreate macros in `RefactorService` (`RoutinesLeftAsTheyAre` off) with a
-  `FileEngineRefactorTests` case of an overloaded macro with a default.
-- **2026-12-06 · DuckDB · rename preview: two review nits left (slice 1b round 2).** A macro left out of the script
-  still shows in the rename dialog like a rewritten object, with hit checkboxes that change nothing
-  (`src/refactor/RenameDialog.tsx`; needs a "not in the script" flag on `RenameObjectPreview`, then
-  `pnpm gen:contract`). The index line in the preview names UNIQUE constraints too, which do not block the rename
-  (`RefactorService.ForeignKeyBlocks`; `DuckDbMetadata` puts constraint indexes and `duckdb_indexes()` rows in one
-  list). Next: carry the source on the index row and name only CREATE INDEX ones; a `FileEngineRefactorTests` case
-  with `UNIQUE (x)` and no index line; the dialog flag with a Vitest case.
+- **2026-12-07 · SQL Server · a column rename breaks a view that reads it through a derived table.** In
+  `SELECT d.Total FROM (SELECT Total FROM dbo.Orders) d` the finder renames the inner `Total` but not `d.Total`
+  (`TSqlReferenceFinder` does not follow a derived table's column to the query that reads it; the MySQL finder does), so
+  the recreated view fails. Found while fixing the output-column rename (only a view's own select list gets
+  `new AS old`; an alias inside the derived table would break MySQL, whose finder renames `d.total` too). Where:
+  `sidecar/Querithm.Intelligence.TSql/TSqlReferenceFinder.cs` (the scoped-usages work rewrites it). Next: report
+  `d.Total` as a hit of the table's column; a `RenameOutputColumnTests` case
+  (`CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Total FROM dbo.Orders) d` → `d.Amount AS Total … SELECT Amount`).
+- **2026-12-07 · SQL Server, MySQL / MariaDB, Oracle · `new AS old` in a recreated view not run on a server.** A
+  column rename now writes `new AS old` where a view's own select list had the bare column (`RefactorService.Rewrite`,
+  `IReferenceFinder.UnaliasedSelectItems`); the rewrite is unit-tested per engine (`RenameOutputColumnTests`) and run on
+  DuckDB files (`FileEngineRefactorTests.Duckdb_a_column_rename_keeps_the_output_column_another_view_reads`), but no
+  script was run on the Docker fixture (not up). Next: with `QUERITHM_IT=1`, a case per engine in
+  `Integration/MySqlRefactorTests.cs`, `OracleRefactorTests.cs` and `RefactorIntegrationTests.cs` where a second view
+  reads the renamed column of the first, and the script runs. Not measured either: the rename preview now reads each
+  recreated view's text twice more (tokens, or a ScriptDom parse on SQL Server) to place the aliases; §14 #24 times find
+  usages, which this does not touch, and no §14 row times the rename preview. Next: time `refactor.previewRename` of a
+  column read by 150 views on the #9 fixture before and after, and add a row.
+- **2026-12-07 · DuckDB · a tab and a closed tab's metadata read can still collide on the file's access mode.** A tab
+  now waits (up to `SessionManager.HelperWaitLimit`, 15 s) for helper connections that hold the file in the other mode,
+  which fixed the SignInMatrix flake (0 failures in 280 runs under load, 7 before). The check runs once: a helper that
+  starts just after it, or a second one after the first closed, still gets "already open with writes allowed" (rarer than
+  before; found in review). Where: `SessionManager.WaitForHelpersAsync` / `HoldForHelper`. Next: hold the file's mode in
+  one place, e.g. let a helper take the tab's mode when a tab is open, or retry the tab's open once after a helper closed;
+  a `FileHelperModeTests` case that starts a second helper during the wait.
+- **2026-12-07 · MySQL / MariaDB · a column rename breaks a stored union view ordered by the column (pre-existing).**
+  MySQL keeps a view's text with an alias on every item, so `` select `t`.`total` AS `total` … union … order by `total` ``
+  is renamed to `` `t`.`amount` AS `total` … order by `amount` ``: the ORDER BY of a set operation names output
+  columns, and `amount` is none. Found in review round 2; the round-3 rule (no aliases in a view whose set operation
+  has an ORDER BY hit) does not help here, because the aliases are MySQL's own. Where: `RefactorService.Rewrite`,
+  `MySqlReferenceFinder` (the ORDER BY hit). Next: leave a set operation's ORDER BY hit as written when the first
+  branch's matching item already has an alias equal to the old name; a `RenameOutputColumnTests` case with MySQL's
+  stored text, and an `Integration/MySqlRefactorTests.cs` run.
+- **2026-12-07 · All engines that recreate views · rename review lines left rough (review rounds 1–2).** The line
+  "created again from the rewritten text … check what reads col" shows for nearly every recreated view, since a WHERE,
+  JOIN or GROUP BY hit never gets an alias; it is meant for `*` over a subquery and items the token walk could not
+  read. A view with its own column list (`CREATE VIEW v (a) AS SELECT col …`) still gets "the output column keeps the
+  name col", though the list names it. After the 15 s helper wait the tab sees DuckDB's "close the tabs of that
+  connection" although a background metadata read holds the file. Where: `RefactorService.PreviewRenameAsync` (`partly`,
+  `keptViews`), `SessionManager.WaitForHelpersAsync`. Next: count only select-list hits in `partly`; skip the line when
+  the view header has a column list; say "a metadata read holds the file" after the wait. Also from the last review: a
+  set operation's ORDER BY hit inside a call (`ORDER BY lower(col)`) is not seen by `SelectItems.InSetOperationOrderBy`
+  (no engine's finder reports one today: MySQL stores aliased text, Oracle and SQL Server refuse it, DuckDB's finder
+  skips that ORDER BY); the "keeps the name" line names a union view whose bare item is only in a later branch.
+- **2026-12-07 · DuckDB · the constraint flag after a downgrade.** An older build that writes index rows into a v15
+  store leaves `idx.from_constraint` NULL, and the next upgrade runs no step (the file already says 15), so a UNIQUE
+  constraint shows in the rename's index line again until that table changes. Only an extra review line; found in review.
+  Where: `LocalStore` step 15. Next: if it matters, read `from_constraint IS NULL` on a DuckDB index row as "unknown" and
+  re-read the table's details; a `StoreMigrationTests` case.
+- **2026-12-06 · DuckDB · a rename leaves the macros that name the old name broken (parameter defaults).**
+  The rename script still leaves macros out (the preview shows them, marked "not in the script", with their rewritten
+  text) and refuses a rename where a view it recreates calls such a macro, because a macro rebuilt from the catalog
+  could lose its parameter defaults. Measured on the pinned DuckDB 1.5.6 (2026-12-07): `duckdb_functions()` lists
+  `m(a, b := 5)` as `parameters = [a, b]`, `macro_definition = (a + b)`, with no column holding the defaults or the
+  CREATE text (no `sql` column; `information_schema` has no `routines` or `parameters`); `EXPORT DATABASE` would write the
+  defaults, but it writes files and data, outside the sidecar's sandbox. Done 2026-12-07: Script as, Modify and the rename
+  preview now write every overload with its parameter types (`DuckDbMetadata.MacroSql`; `GetDefinitionsAsync` no longer
+  keeps only the first row; `DuckDbMacroScriptTests`). Where: `RefactorService` `RoutinesLeftAsTheyAre`. Next: when a
+  newer DuckDB is pinned, look again for the defaults (or the CREATE text) in `duckdb_functions()`; if they are there,
+  write them in `MacroSql`, turn `RoutinesLeftAsTheyAre` off and add a `FileEngineRefactorTests` case of an overloaded
+  macro with a default that still works after the rename.
+- **2026-12-06 · SQLite, DuckDB · find usages: two review nits left (slice 1b round 5).** A CREATE TABLE with a
+  REFERENCES now makes every bare name walk back to the table's opening parenthesis
+  (`StatementScope.InsertColumnListAt`, as for an INSERT target): quadratic in the column list, not measured, only
+  thousands of columns would show it. SQLite reads the table after REFERENCES / `CREATE INDEX s.ix ON t` in the
+  created object's schema, while `FileEngineReferenceFinder.Resolve` prefers the default schema (`CREATE TABLE aux.c
+  (x INT REFERENCES p(b))` with p in main and aux reports main.p). Next: time a 5,000-column CREATE TABLE in a
+  `FileEngineReferenceTests` case; pass the header's schema to an unqualified REFERENCES / ON target on SQLite.
 - **2026-12-06 · SQL Server, MySQL / MariaDB, Oracle · renaming a column of a view not checked.** SQLite and DuckDB
   refuse `ALTER TABLE <view> RENAME COLUMN` (measured) and the preview now says so first (`TableColumnsOnly`); the
   other engines' scripts for a view's column were not measured (MySQL and Oracle have no RENAME COLUMN for a view;
@@ -337,17 +383,19 @@ this machine has no Rust toolchain.
   touch. SQL Server: 48 (Monitor*, Pool, Trace) dial port 14333, held by another project's container ("Login failed
   for user 'sa'"), and the scratch server on 14335 has no SalesDB (`gen-schema --apply` needs that port); 2 SSH tests
   tunnel to the fixture's SQL Server service, not running. Also `CompletionCacheTimingTests` (timing entry below) and
-  the DuckDB SignInMatrix flake below. PostgreSQL, MySQL / MariaDB, Oracle and the file engines passed. Next: free port
+  the DuckDB SignInMatrix flake (fixed 2026-12-07, `FileHelperModeTests`). PostgreSQL, MySQL / MariaDB, Oracle and the file engines passed. Next: free port
   14333, `node scripts/bench/gen-schema.mjs --apply`, run again.
 - **2026-12-06 · Completion Phase 2 slice 1a (scoped find usages).** Slice 1a's run: the §14 bench (entry under
   Completion and metadata). Full `vitest run` 8130/8131: `webviewPortability.test.ts`
   timed out at 5 s once and passed alone (3/3); no TS file changed. Full `dotnet test sidecar` 6620 passed, 2 failed:
-  `MonitorTests.B10_a_1000_node_tree_builds_within_5ms` (timing, passed alone) and
-  `SignInMatrixFileEnginesTests.Allow_writes_upgrades_the_grant_and_the_next_session_writes(DuckDb)`, which failed
-  twice in a row ("This database file is already open with w…" where a read-only refusal was expected, after a
-  ReadWrite session closed), then passed alone (26/26) and passed at HEAD once. The change touched no provider or
-  session code; looks like the DuckDB file handle not yet released when the next session opens. Next: loop that test
-  50× at HEAD to see whether it is flaky there too; if so, find what holds the handle after `session.close`.
+  `MonitorTests.B10_a_1000_node_tree_builds_within_5ms` (timing, passed alone) and the DuckDB SignInMatrix flake (fixed
+  2026-12-07: a closed tab's metadata read held the file with writes allowed; `SessionManager.WaitForHelpersAsync`,
+  `FileHelperModeTests`). Next: run `MonitorTests.B10…` again on an idle machine.
+- **2026-12-07 · `PentestConnStrInjectionTests` fail in a deep git worktree (Windows).** In
+  `.claude/worktrees/fix-rename-refactor-69f870` the three socket-host cases failed: the test's Unix socket under
+  `bin/Debug/net10.0/qpt1m-*/mysql.sock` is longer than the 108 characters Windows allows ("is of an invalid length for
+  use with domain sockets"); the PostgreSQL pair times out the same way. Not related to the change being tested. Next:
+  make the socket under `Path.GetTempPath()` with a short name, or run the suite from the main checkout.
 - **2026-12-03 · Timing tests that failed under load** and passed on another run or alone; run again on an idle machine:
   `Tier2CancellationTests` (1 MB, the failing engine varies), `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (over 300 ms with the old and the new key logic alike), `src/editor/__tests__/semanticProviderPerf.test.ts`.

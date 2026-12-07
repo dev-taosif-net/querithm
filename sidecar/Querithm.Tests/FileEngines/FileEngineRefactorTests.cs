@@ -207,7 +207,11 @@ public class FileEngineRefactorTests
         // Review of slice 1b: DuckDB gives no parameter defaults back, so a macro is not rebuilt; the preview names it.
         Assert.DoesNotContain("MACRO", preview.Sql);
         Assert.Contains(preview.Warnings, w => w.Contains("main.big_count reads the old name") && w.Contains("parameter defaults"));
-        Assert.Contains("FROM sales", Assert.Single(preview.Objects, o => o.Object.Name == "big_count").After);
+        var macro = Assert.Single(preview.Objects, o => o.Object.Name == "big_count");
+        Assert.Contains("FROM sales", macro.After);
+        // Review of slice 1b: the dialog shows a left-out macro without hit checkboxes (they would change nothing).
+        Assert.True(macro.NotInScript);
+        Assert.All(preview.Objects.Where(o => o.Object.Kind == ObjectKind.View), o => Assert.False(o.NotInScript));
         // A primary key alone does not block the rename: no index line (review of slice 1b).
         Assert.DoesNotContain(preview.Warnings, w => w.Contains("index"));
         var (done, _, id) = await h.RunAsync(sid, preview.Sql);
@@ -267,14 +271,145 @@ public class FileEngineRefactorTests
             SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
         });
         Assert.Contains("RENAME COLUMN \"amount\" TO \"total\"", preview.Sql);
-        // A view that selected the column without an alias would now name it total: the preview says so.
-        Assert.Contains(preview.Warnings, w => w.Contains("main.v_big is created again") && w.Contains("AS amount"));
+        // v_big names its item (amount AS amount): nothing to keep, so no line about output columns.
+        Assert.DoesNotContain(preview.Warnings, w => w.Contains("without an alias"));
         var (done, _, id) = await h.RunAsync(sid, preview.Sql);
         Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
         // v_big names its output column (AS amount), so v_top, which reads it, still works.
         var (check, batches, _) = await h.RunAsync(sid, "SELECT m FROM v_top");
         Assert.True(check.Error == null, check.Error?.Message);
         Assert.Equal(20, Long(batches[0]));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_column_rename_keeps_the_output_column_another_view_reads()
+    {
+        // Review of slice 1b: v_plain selects amount without an alias; created again as SELECT total, its output column
+        // would be total and v_sum, which reads amount from it, would break. The script writes total AS amount there.
+        var (h, sid) = await DuckDbAsync("CREATE VIEW v_plain AS SELECT id, amount FROM orders; CREATE VIEW v_sum AS SELECT sum(amount) AS s FROM v_plain;");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        Assert.Contains("SELECT id, total AS amount FROM orders", Assert.Single(preview.Objects, o => o.Object.Name == "v_plain").After);
+        // v_big names its item already (amount AS amount): renamed alone, and its WHERE is no select item.
+        Assert.Contains("SELECT id, total AS amount FROM orders WHERE", Assert.Single(preview.Objects, o => o.Object.Name == "v_big").After);
+        Assert.Contains(preview.Warnings, w => w.StartsWith("main.v_plain selects amount without an alias") && w.Contains("total AS amount"));
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (check, batches, _) = await h.RunAsync(sid, "SELECT s FROM v_sum; SELECT max(total) FROM orders");
+        Assert.True(check.Error == null, check.Error?.Message);
+        Assert.Equal(25, Long(batches[0]));
+        Assert.Equal(20, Long(batches[1]));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_preview_shows_every_overload_of_a_left_out_macro()
+    {
+        // Review of slice 1b: the definition held one overload only (GetDefinitionsAsync's DistinctBy).
+        var (h, sid) = await DuckDbAsync("""
+            CREATE MACRO order_sum(lim) AS (SELECT sum(amount) FROM orders WHERE amount > lim),
+                                  (lim, cap) AS (SELECT sum(amount) FROM orders WHERE amount BETWEEN lim AND cap);
+            """);
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "main", Name = "orders" }, NewName = "sales",
+        });
+        var macro = Assert.Single(preview.Objects, o => o.Object.Name == "order_sum");
+        Assert.True(macro.NotInScript);
+        Assert.Contains("(lim) AS ((SELECT sum(amount) FROM sales", macro.After);
+        Assert.Contains("(lim, cap) AS ((SELECT sum(amount) FROM sales", macro.After);
+        Assert.Equal(2, macro.Hits.Length);
+    }
+
+    [Fact]
+    public async Task Duckdb_a_macro_with_only_possible_hits_is_left_out_and_not_counted_for_ticking()
+    {
+        // Review of 2026-12-07: "not in the script" follows the kind, not the ticks; its possible hits have no checkbox, so
+        // the line that asks to tick possible references does not count them.
+        var (h, sid) = await DuckDbAsync("CREATE MACRO poss() AS TABLE (WITH c AS (SELECT * FROM range(3)) SELECT amount FROM orders, c);"); // c's columns are unknown: possible
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        var macro = Assert.Single(preview.Objects, o => o.Object.Name == "poss");
+        Assert.All(macro.Hits, x => Assert.Equal(UsageConfidence.Possible, x.Confidence));
+        Assert.True(macro.NotInScript);
+        Assert.DoesNotContain(preview.Warnings, w => w.Contains("possible reference(s) are left"));
+        Assert.Contains(preview.Warnings, w => w.StartsWith("main.poss may read the old name"));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_union_view_ordered_by_the_column_is_created_again_and_works()
+    {
+        // Review of 2026-12-07: a set operation's ORDER BY names output columns; the script that recreates such a view must
+        // run and the view keep working (DuckDB's finder does not report that ORDER BY; MySQL's and Oracle's do, and there
+        // the view is renamed throughout: RenameOutputColumnTests).
+        var (h, sid) = await DuckDbAsync("CREATE VIEW v_u AS SELECT amount FROM orders UNION ALL SELECT amount FROM orders ORDER BY amount;");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (check, batches, _) = await h.RunAsync(sid, "SELECT max(amount) FROM v_u");
+        Assert.True(check.Error == null, check.Error?.Message);
+        Assert.Equal(20, Long(batches[0]));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_union_by_name_view_keeps_one_column()
+    {
+        // Review of 2026-12-07: BY NAME matches the branches by name; `total AS amount` on one branch and `*` (now total) on
+        // the other gave two half-empty columns. Such a view is renamed throughout instead: one column, total.
+        var (h, sid) = await DuckDbAsync("CREATE VIEW v_bn AS SELECT id, amount FROM orders WHERE id < 2 UNION ALL BY NAME SELECT * EXCLUDE (customer_id) FROM orders WHERE id >= 2;");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        Assert.DoesNotContain(" AS amount", Assert.Single(preview.Objects, o => o.Object.Name == "v_bn").After);
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (check, batches, _) = await h.RunAsync(sid, "SELECT count(*) FROM v_bn WHERE total IS NOT NULL");
+        Assert.True(check.Error == null, check.Error?.Message);
+        Assert.Equal(2, Long(batches[0]));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_view_that_passes_the_column_on_through_star_gets_a_review_line()
+    {
+        // Review of 2026-12-07: an item inside a derived table gets no alias (the rename follows such columns outward), so
+        // a SELECT * over it names its output column by the new name: the preview says to check that view.
+        var (h, sid) = await DuckDbAsync("CREATE VIEW v_star AS SELECT * FROM (SELECT id, amount FROM orders) d;");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        Assert.Contains(preview.Warnings, w => w.Contains("main.v_star") && w.Contains("created again from the rewritten text") && w.Contains("now named total"));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_unique_constraint_gets_no_index_line_and_the_rename_runs()
+    {
+        // Review of slice 1b: the snapshot lists UNIQUE constraints with the indexes; only CREATE INDEX blocks the rename.
+        var (h, sid) = await DuckDbAsync("CREATE TABLE coupons (id INTEGER, code VARCHAR, UNIQUE (code)); INSERT INTO coupons VALUES (1, 'a');");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "main", Name = "coupons" }, NewName = "vouchers",
+        });
+        Assert.DoesNotContain(preview.Warnings, w => w.Contains("index", StringComparison.OrdinalIgnoreCase));
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (check, batches, _) = await h.RunAsync(sid, "SELECT count(*) FROM vouchers");
+        Assert.True(check.Error == null, check.Error?.Message);
+        Assert.Equal(1, Long(batches[0]));
     }
 
     [Fact]

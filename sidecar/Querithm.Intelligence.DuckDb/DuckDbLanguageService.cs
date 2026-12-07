@@ -362,6 +362,9 @@ public sealed class DuckDbLanguageService : IDialectService
     static bool Plain(string name) =>
         name.Length > 0 && (char.IsAsciiLetter(name[0]) || name[0] == '_') && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '$') && !ReservedWords.Contains(name);
 
+    /// <summary>A name DuckDB reads bare as itself (a plain word that is not reserved): Script as writes it unquoted.</summary>
+    public static bool IsPlainName(string name) => Plain(name);
+
     static readonly HashSet<string> SampleMethods = new(["RESERVOIR", "BERNOULLI", "SYSTEM"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>

@@ -20,7 +20,10 @@ namespace Querithm.Providers.DuckDb;
 public sealed class DuckDbMetadata : IMetadataProvider
 {
     /// <param name="Comment">Phase 1 item 7: the object's description (COMMENT ON); for a table, its columns' descriptions follow in <see cref="ColumnComments"/>.</param>
-    internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows, string? Comment = null, string? ColumnComments = null);
+    /// <param name="ParamNames">A macro overload's parameter names, in order (<see cref="Params"/> is them as one text).</param>
+    /// <param name="ParamTypes">A macro overload's parameter types, null where a parameter has none (DuckDB 1.5: <c>m(a INTEGER, b)</c>).</param>
+    internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows, string? Comment = null, string? ColumnComments = null,
+        string[]? ParamNames = null, string?[]? ParamTypes = null);
 
     /// <summary>The database (catalog) each connection opened on, read once at open: <c>USE</c> never changes what a snapshot lists.</summary>
     static readonly ConditionalWeakTable<DbConnection, string> Databases = new();
@@ -34,21 +37,21 @@ public sealed class DuckDbMetadata : IMetadataProvider
     // Phase 1 item 7: COMMENT ON changes no object's sql, so the description (and a relation's column descriptions, as
     // one text) is read here with the rest and hashed into the marker.
     static readonly string SchemaQuery = $"""
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'table', table_name, NULL, sql, NULL, estimated_size, comment, cc.text
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'table', table_name, NULL, sql, NULL, estimated_size, comment, cc.text, NULL::VARCHAR[], NULL::VARCHAR[]
           FROM duckdb_tables() LEFT JOIN ({CommentedColumns}) cc ON cc.db_ = database_name AND cc.schema_ = schema_name AND cc.table_ = table_name WHERE {Filter}
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'view', view_name, NULL, sql, NULL, NULL, comment, cc.text
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'view', view_name, NULL, sql, NULL, NULL, comment, cc.text, NULL, NULL
           FROM duckdb_views() LEFT JOIN ({CommentedColumns}) cc ON cc.db_ = database_name AND cc.schema_ = schema_name AND cc.table_ = view_name WHERE {Filter}
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'index', index_name, table_name, sql, NULL, NULL, NULL, NULL FROM duckdb_indexes() WHERE database_name IN ($db, 'temp')
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'index', index_name, table_name, sql, NULL, NULL, NULL, NULL, NULL, NULL FROM duckdb_indexes() WHERE database_name IN ($db, 'temp')
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'sequence', sequence_name, NULL, sql, NULL, NULL, comment, NULL FROM duckdb_sequences() WHERE database_name IN ($db, 'temp')
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'sequence', sequence_name, NULL, sql, NULL, NULL, comment, NULL, NULL, NULL FROM duckdb_sequences() WHERE database_name IN ($db, 'temp')
         UNION ALL
-        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, function_type, function_name, NULL, macro_definition, array_to_string(parameters, ', '), NULL, comment, NULL
+        SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, function_type, function_name, NULL, macro_definition, array_to_string(parameters, ', '), NULL, comment, NULL, parameters, parameter_types
           FROM duckdb_functions() WHERE {Filter} AND function_type IN ('macro', 'table_macro')
         UNION ALL
         SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, 'type', type_name, NULL,
-               type_oid::VARCHAR || ':' || logical_type || ':' || coalesce(to_json(labels)::VARCHAR, ''), NULL, NULL, comment, NULL
+               type_oid::VARCHAR || ':' || logical_type || ':' || coalesce(to_json(labels)::VARCHAR, ''), NULL, NULL, comment, NULL, NULL, NULL
           FROM duckdb_types() WHERE {Filter}
         """;
 
@@ -68,7 +71,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var list = new List<Entry>();
         while (await r.ReadAsync(ct).ConfigureAwait(false))
             list.Add(new Entry(r.GetString(0), r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4),
-                r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetInt64(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8)));
+                r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetInt64(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8),
+                r.IsDBNull(9) ? null : [.. NullableStrings(r.GetValue(9)).Select(x => x ?? "")], r.IsDBNull(10) ? null : NullableStrings(r.GetValue(10))));
         return list;
     }
 
@@ -127,7 +131,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
                 ObjectKind.Table => string.Join("\n", indexesOf[(e.Schema, e.Name.ToLowerInvariant())]
                     .OrderBy(d => d.Name, StringComparer.Ordinal).Select(d => d.Sql).Prepend(e.Sql)),
                 ObjectKind.Sequence => SequenceMarker(e.Sql),
-                _ => string.Join("\n", g.Select(x => $"{x.Params}|{x.Sql}").Order(StringComparer.Ordinal)),
+                _ => string.Join("\n", g.Select(x => $"{x.Params}|{string.Join(",", x.ParamTypes ?? [])}|{x.Sql}").Order(StringComparer.Ordinal)),
             };
             stamps.Add(new ObjectStamp(IdOf(e.Schema, e.Type, e.Name), e.Schema, e.Name, kind, Hash(marker, e.Comment, e.ColumnComments), null, null, SessionLocal: e.Schema == "temp"));
         }
@@ -186,10 +190,10 @@ public sealed class DuckDbMetadata : IMetadataProvider
                 switch (r.GetString(2))
                 {
                     case "PRIMARY KEY":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, true, cols));
+                        indexes.Add(new IndexRow(id, r.GetString(3), true, true, cols, Constraint: true));
                         break;
                     case "UNIQUE":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, false, cols));
+                        indexes.Add(new IndexRow(id, r.GetString(3), true, false, cols, Constraint: true));
                         break;
                     case "FOREIGN KEY" when !r.IsDBNull(5):
                         // DuckDB keeps a foreign key inside one schema.
@@ -232,11 +236,16 @@ public sealed class DuckDbMetadata : IMetadataProvider
         {
             var id = IdOf(e.Schema, e.Type, e.Name);
             if (!wanted.Contains(id) || parameters.Any(p => p.ObjectId == id)) continue;
-            var names = (e.Params ?? "").Split(", ", StringSplitOptions.RemoveEmptyEntries);
-            for (var i = 0; i < names.Length; i++) parameters.Add(new ParamRow(id, i + 1, names[i], "", null, false, false));
+            // The first overload's parameters, with their types where it has them.
+            var names = e.ParamNames ?? (e.Params ?? "").Split(", ", StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < names.Length; i++)
+                parameters.Add(new ParamRow(id, i + 1, names[i], e.ParamTypes is { } types && i < types.Length ? types[i] ?? "" : "", null, false, false));
         }
         return new MetadataBundle(columns, parameters, indexes, fks, Comments: comments);
     }
+
+    /// <summary>A list value's items as text, null items kept as null.</summary>
+    static string?[] NullableStrings(object v) => v is System.Collections.IEnumerable e and not string ? e.Cast<object?>().Select(x => x == null ? null : Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture)).ToArray() : [];
 
     static string[] Strings(object v) => v is System.Collections.IEnumerable e and not string ? e.Cast<object?>().Select(x => Convert.ToString(x, System.Globalization.CultureInfo.InvariantCulture) ?? "").ToArray() : [];
 
@@ -257,11 +266,46 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return items.Where(i => i.Count > 0).Select(i => i.Count == 1 && i[0].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent ? DuckDbTokenizer.Unquote(i[0]) : "(expression)").ToArray();
     }
 
-    /// <summary>A macro's CREATE statement from its parameters and body (DuckDB stores only the body).</summary>
-    static string MacroSql(Entry e) =>
-        $"CREATE MACRO {DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}({e.Params}) AS {(e.Type == "table_macro" ? "TABLE " : "")}{e.Sql};";
+    /// <summary>
+    /// A macro's CREATE statement from every overload's parameters (with their types where the overload has them) and body:
+    /// DuckDB stores only the bodies, one catalog row per overload. Parameter defaults are not in the catalog (DuckDB 1.5.6:
+    /// <c>m(a, b := 5)</c> lists <c>a, b</c>), so they cannot be written back: see docs/OPEN-ITEMS.md.
+    /// </summary>
+    static string MacroSql(IReadOnlyList<Entry> overloads)
+    {
+        var e = overloads[0];
+        var table = e.Type == "table_macro" ? "TABLE " : "";
+        // Several overloads: each body in parentheses, or a table macro's SELECT would run on into the next overload (1.5.6: a parser error).
+        var several = overloads.Count > 1;
+        var bodies = overloads.Select(o => $"({Parameters(o)}) AS {table}{(several ? $"({o.Sql})" : o.Sql)}");
+        // A temp macro: DuckDB takes the "temp" catalog only with TEMP ("Only TEMPORARY table names can use the \"temp\" catalog").
+        var name = e.Schema == "temp" ? $"TEMP MACRO {DuckDbTokenizer.Quote(e.Name)}" : $"MACRO {DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}";
+        return $"CREATE {name}{string.Join(", ", bodies)};";
+    }
 
-    internal static string? SqlOf(Entry e) => e.Type switch { "macro" or "table_macro" => MacroSql(e), "type" => null, _ => e.Sql };
+    /// <summary>One overload's parameter list: each name (quoted where it is not a plain lower-case word) and its type, if any.</summary>
+    static string Parameters(Entry o)
+    {
+        if (o.ParamNames == null) return o.Params ?? "";
+        return string.Join(", ", o.ParamNames.Select((n, i) =>
+        {
+            // Lower case and not reserved (a parameter named "order" must be quoted); anything else quoted.
+            var name = n.All(c => !char.IsAsciiLetterUpper(c)) && DuckDbLanguageService.IsPlainName(n) ? n : DuckDbTokenizer.Quote(n);
+            return o.ParamTypes is { } types && i < types.Length && !string.IsNullOrEmpty(types[i]) ? $"{name} {types[i]}" : name;
+        }));
+    }
+
+    /// <summary>Every overload of <paramref name="e"/>'s macro in <paramref name="entries"/> (catalog order); <paramref name="e"/> alone for anything else.</summary>
+    static IReadOnlyList<Entry> OverloadsOf(Entry e, IEnumerable<Entry> entries)
+    {
+        if (e.Type is not ("macro" or "table_macro")) return [e];
+        var id = IdOf(e.Schema, e.Type, e.Name);
+        var all = entries.Where(x => x.Type == e.Type && IdOf(x.Schema, x.Type, x.Name) == id).ToList();
+        return all.Count > 0 ? all : [e];
+    }
+
+    internal static string? SqlOf(Entry e, IEnumerable<Entry> entries) =>
+        e.Type switch { "macro" or "table_macro" => MacroSql(OverloadsOf(e, entries)), "type" => null, _ => e.Sql };
 
     /// <summary>
     /// A user type's CREATE statement: an ENUM from its labels; any other type from the logical type DuckDB resolves it to
@@ -290,25 +334,26 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return $"CREATE TYPE {name} AS {Convert.ToString(await t.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture)};";
     }
 
-    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, CancellationToken ct) => e.Type == "type" ? await TypeSqlAsync(c, e, ct).ConfigureAwait(false) : SqlOf(e);
+    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, IEnumerable<Entry> entries, CancellationToken ct) =>
+        e.Type == "type" ? await TypeSqlAsync(c, e, ct).ConfigureAwait(false) : SqlOf(e, entries);
 
     public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         var e = entries.FirstOrDefault(e => e.Type != "index" && (obj.ObjectId is { } id ? IdOf(e.Schema, e.Type, e.Name) == id
             : string.Equals(e.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(e.Name, obj.Name, StringComparison.OrdinalIgnoreCase)));
-        return e == null ? null : await DefinitionOf(connection, e, ct).ConfigureAwait(false);
+        return e == null ? null : await DefinitionOf(connection, e, entries, ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var wanted = objectIds.ToHashSet();
         var list = new List<(long Id, string? Definition)>();
-        foreach (var e in (await ReadSchemaAsync(connection, ct).ConfigureAwait(false)).Where(e => e.Type != "index").DistinctBy(e => IdOf(e.Schema, e.Type, e.Name)))
-        {
-            var id = IdOf(e.Schema, e.Type, e.Name);
-            if (wanted.Contains(id)) list.Add((id, await DefinitionOf(connection, e, ct).ConfigureAwait(false)));
-        }
+        var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
+        // One definition per object: a macro's covers every overload (SqlOf), not only the first row's. Grouped once, so
+        // each macro's overloads are looked up in its own group, not in every row.
+        foreach (var g in entries.Where(e => e.Type != "index").GroupBy(e => IdOf(e.Schema, e.Type, e.Name)))
+            if (wanted.Contains(g.Key)) list.Add((g.Key, await DefinitionOf(connection, g.First(), g, ct).ConfigureAwait(false)));
         return list;
     }
 
@@ -380,11 +425,12 @@ public sealed class DuckDbScripter : IObjectScripter
 {
     public async Task<string> ScriptAsync(DbConnection connection, ObjectRef obj, ScriptKind kind, CancellationToken ct)
     {
-        var e = (await DuckDbMetadata.ReadSchemaAsync(connection, ct).ConfigureAwait(false))
+        var entries = await DuckDbMetadata.ReadSchemaAsync(connection, ct).ConfigureAwait(false);
+        var e = entries
                     .FirstOrDefault(x => x.Type != "index" && string.Equals(x.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Name, obj.Name, StringComparison.OrdinalIgnoreCase))
                 ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} no longer exists.");
         var name = $"{DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}";
-        var create = ((await DuckDbMetadata.DefinitionOf(connection, e, ct).ConfigureAwait(false)) ?? "").TrimEnd().TrimEnd(';') + ";";
+        var create = ((await DuckDbMetadata.DefinitionOf(connection, e, entries, ct).ConfigureAwait(false)) ?? "").TrimEnd().TrimEnd(';') + ";";
         var word = e.Type switch { "table_macro" => "MACRO TABLE", "macro" => "MACRO", _ => e.Type.ToUpperInvariant() };
         var drop = $"DROP {word} {name};";
         return kind switch

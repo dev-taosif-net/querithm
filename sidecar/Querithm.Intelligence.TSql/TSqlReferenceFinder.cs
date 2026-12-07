@@ -9,7 +9,7 @@ namespace Querithm.Intelligence.TSql;
 /// with their aliases resolved per query scope, procedure and function calls, user types, sequences and module headers.
 /// Strings and comments are never matched. An unqualified column is exact only when one table in scope has it.
 /// </summary>
-public sealed class TSqlReferenceFinder : IReferenceFinder
+public sealed partial class TSqlReferenceFinder : IReferenceFinder
 {
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 

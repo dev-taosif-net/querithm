@@ -151,6 +151,29 @@ describe("object rename", () => {
     await waitFor(() => expect(m.rpc.mock.calls.at(-1)![1].include).toEqual([]));
   });
 
+  it("shows an object left out of the script with its hits but no checkboxes, and its rewritten text on click", async () => {
+    // Review of slice 1b (DuckDB): a macro the script leaves out is listed for the user to create again by hand; ticking
+    // its hits would change nothing, so it has none to tick.
+    m.rpc.mockResolvedValue(preview({
+      objects: [
+        { key: "o1", object: { schema: "main", name: "v_big", kind: "view" }, before: "B1", after: "A1", hits: [hit("v1")], serverUpdated: false, notInScript: false },
+        { key: "o2", object: { schema: "main", name: "big_count", kind: "func" }, before: "MB", after: "MA", hits: [hit("m1"), hit("m2", { confidence: "possible", reason: "macro parameter" })], serverUpdated: false, notInScript: true },
+      ],
+    }));
+    render(<RenameDialog d={objDialog()} />);
+    fireEvent.change(nameInput(), { target: { value: "N" } });
+    expect(await screen.findByText("not in the script")).toBeTruthy();
+    expect(screen.getByText("ref m1").closest("label")).toBeNull();
+    expect(screen.getByText("ref m2").closest("div")!.querySelector("input")).toBeNull();
+    expect(screen.queryByText("possible")).toBeNull();
+    // Only the view's hit has a checkbox.
+    expect(screen.getAllByRole("checkbox").filter((c) => c.closest("[data-q-rename-objects]"))).toHaveLength(1);
+    // Focus starts on the scripted view; the macro's rewritten text shows on click.
+    await waitFor(() => expect(m.diffs[0].model.modified.getValue()).toBe("A1"));
+    fireEvent.click(screen.getByText("main.big_count"));
+    await waitFor(() => expect(m.diffs[0].model.modified.getValue()).toBe("MA"));
+  });
+
   it("opens the script in a new query tab, applies open-tab edits unless declined, then closes", async () => {
     const d = objDialog();
     useUi.getState().openDialog(d);

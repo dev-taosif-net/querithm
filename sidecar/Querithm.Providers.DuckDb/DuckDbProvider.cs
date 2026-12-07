@@ -44,6 +44,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         AuthKinds = [AuthKind.None], Locations = [LocationKind.File, LocationKind.Memory],
         // DuckDB keeps the case of names but compares them case-insensitively, quoted or not.
         NameMatch = StringComparer.OrdinalIgnoreCase,
+        OneAccessModePerFile = true, // DuckDbInstances: one instance, one mode per file
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch

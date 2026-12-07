@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS idx (
   profile_id TEXT, database TEXT, object_id INTEGER, name TEXT, is_unique INTEGER, is_primary INTEGER,
   columns_json TEXT,
   not_key INTEGER,                                                        -- partial / filtered, expression part, disabled: never a grid row key (v6)
+  from_constraint INTEGER,                                                -- a PRIMARY KEY / UNIQUE constraint, not CREATE INDEX (v15)
   PRIMARY KEY (profile_id, database, object_id, name)
 );
 

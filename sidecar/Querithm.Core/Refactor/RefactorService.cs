@@ -368,11 +368,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                                                   || (fk.Referenced == table.Id && fk.Columns.Any(c => r.Names.Equals(c.Referenced, t.Column)))))
                 warnings.Add($"{t.Column} is in the foreign key {fk.Name}: DuckDB refuses to rename a column of a foreign key, so the script will stop.");
         }
-        // The snapshot lists CREATE INDEX indexes and UNIQUE constraints alike (non-primary); only the first block the rename.
+        // The snapshot lists CREATE INDEX indexes and PRIMARY KEY / UNIQUE constraints alike; only the first block the rename.
         if (table.Columns == null)
             warnings.Add($"DuckDB also refuses the rename while {t.Schema}.{t.Name} has an index (CREATE INDEX): drop it first and create it again after.");
-        else if ((table.Indexes ?? []).Where(i => !i.IsPrimary).Select(i => i.Name).ToList() is { Count: > 0 } indexes)
-            warnings.Add($"{t.Schema}.{t.Name} has {string.Join(", ", indexes)}: DuckDB refuses the rename while the table has an index made with CREATE INDEX (a UNIQUE constraint does not block it), so drop such an index first and create it again after.");
+        else if ((table.Indexes ?? []).Where(i => !i.IsPrimary && !i.Constraint).Select(i => i.Name).ToList() is { Count: > 0 } indexes)
+            warnings.Add($"{t.Schema}.{t.Name} has {string.Join(", ", indexes)}: DuckDB refuses the rename while the table has an index made with CREATE INDEX, so drop {(indexes.Count == 1 ? "it" : "them")} first and create {(indexes.Count == 1 ? "it" : "them")} again after.");
     }
 
     /// <summary>Rewritten modules in drop order (dependents first) and create order (dependencies first), from the catalog's references.</summary>
@@ -434,6 +434,37 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         return ModuleOrder.Create(nodes, r.Names, w => { if (warned.Add(w)) warnings.Add(w); }).Select(k => byKey[k]).ToList();
     }
 
+    /// <summary>
+    /// <paramref name="text"/> with every hit renamed to <paramref name="newName"/> (written the way the hit was). With
+    /// <paramref name="keepOutputNames"/> (a column rename in a view the script creates again), a hit that is a whole
+    /// select-list item with no alias becomes <c>new AS old</c>, the old name as it was written: its quoting and case read
+    /// back to the same column name, so the view's output column keeps it (review of completion Phase 2 slice 1b).
+    /// Not where the view's own set operation has an ORDER BY hit: that ORDER BY names output columns, and which of them
+    /// keep their names depends on every branch (a <c>*</c>, a derived first branch), so such a view is renamed throughout
+    /// as before, consistent, and the preview asks the user to check it (review of 2026-12-07, round 3).
+    /// </summary>
+    internal static string Rewrite(IReferenceFinder finder, string text, IEnumerable<RefHit> hits, string newName, bool keepOutputNames, out int kept)
+    {
+        var result = text;
+        kept = 0;
+        var ordered = hits.OrderByDescending(h => h.Offset).ToList();
+        // Each question reads the text once for all its hits (a T-SQL view is parsed once per question, not once per hit).
+        var offsets = keepOutputNames ? ordered.Select(h => h.Offset).ToHashSet() : null;
+        var bare = offsets != null && finder.SetOperationOrderItems(text, offsets).Count == 0 ? finder.UnaliasedSelectItems(text, offsets) : null;
+        foreach (var h in ordered)
+        {
+            var original = text.Substring(h.Offset, h.Length);
+            var renamed = finder.Rename(original, newName);
+            if (bare?.Contains(h.Offset) == true)
+            {
+                renamed += " AS " + original;
+                kept++;
+            }
+            result = result[..h.Offset] + renamed + result[(h.Offset + h.Length)..];
+        }
+        return result;
+    }
+
     public async Task<RenamePreviewResult> PreviewRenameAsync(RenameParams p, CancellationToken ct)
     {
         var typed = CheckedName(p.NewName);
@@ -460,53 +491,75 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var warnings = new List<string>();
         bool Accepted(Found f) => f.Hit.Confidence == RefConfidence.Exact ? !exclude.Contains(HitId(f)) : include.Contains(HitId(f));
         var accepted = r.Found.Where(Accepted).ToList();
-        var possibleLeft = r.Found.Count(f => f.Hit.Confidence == RefConfidence.Possible && !include.Contains(HitId(f)));
+        // A routine the script leaves out (DuckDB macros): shown with its rewritten text, its hits not tickable, so its
+        // possible hits are not counted as left for the user to tick (review of 2026-12-07).
+        var serverUpdated = r.ServerUpdated.Select(o => o.Id).ToHashSet();
+        bool LeftOut(SnapObject? o) => o != null && rules.RoutinesLeftAsTheyAre && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && !serverUpdated.Contains(o.Id);
+        var possibleLeft = r.Found.Count(f => f.Hit.Confidence == RefConfidence.Possible && !include.Contains(HitId(f)) && !LeftOut(f.Object));
         if (possibleLeft > 0) warnings.Add($"{possibleLeft} possible reference(s) are left as they are: check them and tick the ones to rename.");
         if (!r.Unchecked.IsEmpty) warnings.Add($"{r.Unchecked.Count} object(s) cannot be checked (dynamic SQL or encrypted): review them by hand.");
 
-        string Apply(string text, IEnumerable<Found> hits)
+        // A view created again from its rewritten text names a bare `col` item by the new name; `new AS old` keeps its
+        // output column, so whatever reads `col` from the view keeps working (review of slice 1b).
+        var aliased = new HashSet<long>();
+        // Views with a hit that got no alias: one in an expression, or a column a `*` over a subquery passes on, may still
+        // change an output column's name, so the review line below asks the user to check them.
+        var partly = new HashSet<long>();
+        string Apply(string text, List<Found> hits, bool keepOutputNames)
         {
-            var result = text;
-            foreach (var h in hits.OrderByDescending(h => h.Hit.Offset))
-                result = result[..h.Hit.Offset] + r.Finder.Rename(text.Substring(h.Hit.Offset, h.Hit.Length), newName) + result[(h.Hit.Offset + h.Hit.Length)..];
+            var result = Rewrite(r.Finder, text, hits.Select(h => h.Hit), newName, keepOutputNames, out var kept);
+            if (keepOutputNames && hits.Count > 0 && hits[0].Object is { } owner)
+            {
+                if (kept > 0) aliased.Add(owner.Id);
+                if (kept < hits.Count) partly.Add(owner.Id);
+            }
             return result;
         }
 
-        var serverUpdated = r.ServerUpdated.Select(o => o.Id).ToHashSet();
         var isSelf = (SnapObject o) => t.Kind != RefactorKind.Column && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name);
         var previews = new List<RenameObjectPreview>();
         var rewritten = new List<(SnapObject Obj, string After, bool SchemaBound)>();
         var leftAlone = new List<(SnapObject Obj, string After, bool SchemaBound)>();
+        var maybeLeftAlone = new List<SnapObject>();
         foreach (var g in r.Found.Where(f => f.Object != null).GroupBy(f => f.Object!.Id))
         {
             var o = g.First().Object!;
-            var mine = g.Where(Accepted).ToList();
+            // A left-out routine has no checkboxes: its exact hits are applied to the text shown, whatever include / exclude say.
+            var mine = LeftOut(o) ? g.Where(f => f.Hit.Confidence == RefConfidence.Exact).ToList() : g.Where(Accepted).ToList();
             // PostgreSQL renames a routine or view by ALTER … RENAME; its own header needs no rewrite.
             if (rules.ServerRenamesOwnHeader && isSelf(o)) mine.RemoveAll(f => f.Hit.Definition);
             var before = r.Definitions[o.Id];
-            var after = Apply(before, mine);
             var byServer = serverUpdated.Contains(o.Id);
+            var after = Apply(before, mine, keepOutputNames: t.Kind == RefactorKind.Column && o.Kind == ObjectKind.View && !byServer);
+            // By kind, not by the ticks: a macro with only possible hits is left out too, and ticking one must not hide the box.
+            var notInScript = LeftOut(o);
             previews.Add(new RenameObjectPreview
             {
                 Key = $"o:{o.Id}", Object = Ref(r, o), Before = before, After = after, Hits = g.Select(f => Hit(r, f)).ToArray(), ServerUpdated = byServer,
+                NotInScript = notInScript,
             });
-            if (mine.Count > 0 && !byServer && rules.RoutinesLeftAsTheyAre && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc)
-                leftAlone.Add((o, after, false));
+            if (notInScript)
+            {
+                // Accepted hits: it reads the old name (and a recreated view calling it is refused below). Only possible ones:
+                // it may, and nothing can be ticked, so a review line names it.
+                if (mine.Count > 0) leftAlone.Add((o, after, false));
+                else maybeLeftAlone.Add(o);
+            }
             else if (mine.Count > 0 && !byServer) rewritten.Add((o, after, rules.SchemaBinding && d.NormalizeBody(before).Split(' ').Contains("SCHEMABINDING")));
             if (rules.SchemaBinding && mine.Count < g.Count(f => f.Hit.Confidence == RefConfidence.Exact) && d.NormalizeBody(before).Split(' ').Contains("SCHEMABINDING"))
                 warnings.Add($"{o.Schema}.{o.Name} is schema-bound and still references the old name: the rename will fail until it is changed too.");
         }
 
         // DuckDB binds a view when it is created, macros it calls included: a recreated view (or macro) that calls a
-        // left-out macro would fail, and a macro cannot be recreated faithfully (the catalog gives one overload's text,
-        // no parameter defaults). Review of slice 1b, rounds 2–3: refuse with the reason before any script.
+        // left-out macro would fail, and a macro cannot be recreated faithfully (the catalog gives every overload with its
+        // types, but no parameter defaults). Review of slice 1b, rounds 2–3: refuse with the reason before any script.
         foreach (var m in leftAlone)
         {
             var caller = rewritten.FirstOrDefault(x => RefText.ContainsWord(r.Definitions[x.Obj.Id], m.Obj.Name)
                 && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names)).Hits.Any(h => !h.Definition));
             if (caller.Obj != null)
                 throw new QuerithmException("refactorUnsupported",
-                    $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults or other overloads (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
+                    $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
         }
 
         // The script: blockers out, the rename, blockers back with the new name, then every rewritten module.
@@ -612,6 +665,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             var one = leftAlone.Count == 1;
             warnings.Add($"{string.Join(", ", leftAlone.Select(x => $"{x.Obj.Schema}.{x.Obj.Name}"))} {(one ? "reads" : "read")} the old name but {(one ? "is" : "are")} left out of the script: DuckDB does not give back a macro's parameter defaults, so creating {(one ? "it" : "them")} again from the catalog could drop them. After the rename {(one ? "it fails" : "each fails")} until you create it again; {(one ? "its" : "their")} rewritten text is in the preview.");
         }
+        if (maybeLeftAlone.Count > 0)
+        {
+            var one = maybeLeftAlone.Count == 1;
+            warnings.Add($"{string.Join(", ", maybeLeftAlone.Select(x => $"{x.Schema}.{x.Name}"))} may read the old name (possible references only) and {(one ? "is" : "are")} left out of the script: check {(one ? "it" : "them")} by hand. If {(one ? "it does" : "one does")}, a view the script creates again that calls it fails, and DuckDB then rolls the whole script back.");
+        }
         var tracked = previews.Where(x => x.ServerUpdated).Select(x => $"{x.Object.Schema}.{x.Object.Name}").ToList();
         // A PostgreSQL view follows the column but keeps its own output column name, so its readers keep working.
         var views = previews.Where(x => x.ServerUpdated && x.Object.Kind == ObjectKind.View).Select(x => $"{x.Object.Schema}.{x.Object.Name}").ToList();
@@ -619,10 +677,15 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             warnings.Add(rules.ViewsRenameOutputColumn
                 ? $"{string.Join(", ", views)} follow(s) the rename, and the output column {t.Column} of each becomes {newName} too: whatever reads {t.Column} from them must change (the engine refuses the rename if another view does)."
                 : $"{string.Join(", ", views)} follow(s) the rename but keep(s) the output column name {t.Column}; rename that by hand if you want it too.");
-        // A view rewritten from its text (SQL Server, MySQL, Oracle, DuckDB) names an unaliased column by the column itself: the new name.
-        var recreatedViews = rewritten.Where(x => x.Obj.Kind == ObjectKind.View).Select(x => $"{x.Obj.Schema}.{x.Obj.Name}").ToList();
-        if (t.Kind == RefactorKind.Column && recreatedViews.Count > 0)
-            warnings.Add($"{string.Join(", ", recreatedViews)} {(recreatedViews.Count == 1 ? "is" : "are")} created again from the rewritten text: where one selects {t.Column} without an alias, its output column becomes {newName}, so whatever reads {t.Column} from it must change too (give it AS {t.Column} to keep the name).");
+        // A view rewritten from its text (SQL Server, MySQL, Oracle, DuckDB) would name an unaliased column by the new name:
+        // Apply wrote `new AS old` there, so the view keeps its output column.
+        string Names(IEnumerable<SnapObject> objs) => string.Join(", ", objs.Select(o => $"{o.Schema}.{o.Name}"));
+        var keptViews = rewritten.Select(x => x.Obj).Where(o => aliased.Contains(o.Id)).ToList();
+        if (t.Kind == RefactorKind.Column && keptViews.Count > 0)
+            warnings.Add($"{Names(keptViews)} {(keptViews.Count == 1 ? "selects" : "select")} {t.Column} without an alias: the script writes {newName} AS {t.Column} there, so the output column keeps the name {t.Column} and whatever reads it from the view keeps working.");
+        var checkViews = rewritten.Select(x => x.Obj).Where(o => o.Kind == ObjectKind.View && partly.Contains(o.Id)).ToList();
+        if (t.Kind == RefactorKind.Column && checkViews.Count > 0)
+            warnings.Add($"{Names(checkViews)} {(checkViews.Count == 1 ? "is" : "are")} created again from the rewritten text: where an output column still comes from {t.Column} under its own name (through * over a subquery, for example), it is now named {newName}, so check what reads {t.Column} from {(checkViews.Count == 1 ? "it" : "them")}.");
         var header = string.Join("\n",
             "-- Querithm rename",
             $"-- {CommentText.Safe($"{t.Schema}.{t.Name}{(t.Column != null ? "." + t.Column : "")} → {newName} in {r.Session.Profile.Name} · {r.Database}")}",

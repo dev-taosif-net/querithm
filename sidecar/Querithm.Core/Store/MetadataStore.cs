@@ -151,13 +151,13 @@ public sealed class MetadataStore(LocalStore store)
                 cmd.ExecuteNonQuery();
             }
         }
-        using (var cmd = c.Cmd("INSERT OR REPLACE INTO idx (profile_id, database, object_id, name, is_unique, is_primary, columns_json, not_key) VALUES ($p,$d,$o,$n,$u,$pk,$cols,$nk)", tx))
+        using (var cmd = c.Cmd("INSERT OR REPLACE INTO idx (profile_id, database, object_id, name, is_unique, is_primary, columns_json, not_key, from_constraint) VALUES ($p,$d,$o,$n,$u,$pk,$cols,$nk,$fc)", tx))
         {
             Param(cmd, "$p", profileId); Param(cmd, "$d", database);
-            var o = Param(cmd, "$o"); var n = Param(cmd, "$n"); var u = Param(cmd, "$u"); var pk = Param(cmd, "$pk"); var cols = Param(cmd, "$cols"); var nk = Param(cmd, "$nk");
+            var o = Param(cmd, "$o"); var n = Param(cmd, "$n"); var u = Param(cmd, "$u"); var pk = Param(cmd, "$pk"); var cols = Param(cmd, "$cols"); var nk = Param(cmd, "$nk"); var fc = Param(cmd, "$fc");
             foreach (var i in details.Indexes)
             {
-                o.Value = i.ObjectId; n.Value = i.Name; u.Value = i.Unique ? 1 : 0; pk.Value = i.Primary ? 1 : 0; cols.Value = JsonSerializer.Serialize(i.Columns, StoreJsonContext.Default.StringArray); nk.Value = i.NotAKey ? 1 : 0;
+                o.Value = i.ObjectId; n.Value = i.Name; u.Value = i.Unique ? 1 : 0; pk.Value = i.Primary ? 1 : 0; cols.Value = JsonSerializer.Serialize(i.Columns, StoreJsonContext.Default.StringArray); nk.Value = i.NotAKey ? 1 : 0; fc.Value = i.Constraint ? 1 : 0;
                 cmd.ExecuteNonQuery();
             }
         }
@@ -233,7 +233,7 @@ public sealed class MetadataStore(LocalStore store)
         // columns mark the key columns as before.
         var pkCols = new Dictionary<long, HashSet<string>>();
         var indexesOf = new Dictionary<long, List<IndexInfo>>();
-        using (var cmd = c.Cmd($"SELECT object_id, name, is_unique, is_primary, columns_json, not_key FROM idx WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, is_primary DESC, name", null, key))
+        using (var cmd = c.Cmd($"SELECT object_id, name, is_unique, is_primary, columns_json, not_key, from_constraint FROM idx WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, is_primary DESC, name", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
@@ -242,7 +242,7 @@ public sealed class MetadataStore(LocalStore store)
                 var primary = r.Bool(3);
                 if (primary) pkCols[oid] = new HashSet<string>(cols, StringComparer.OrdinalIgnoreCase);
                 if (!indexesOf.TryGetValue(oid, out var list)) indexesOf[oid] = list = [];
-                list.Add(new IndexInfo { Name = r.Str(1) ?? "", IsUnique = r.Bool(2), IsPrimary = primary, Columns = cols, NotAKey = r.Bool(5) });
+                list.Add(new IndexInfo { Name = r.Str(1) ?? "", IsUnique = r.Bool(2), IsPrimary = primary, Columns = cols, NotAKey = r.Bool(5), Constraint = r.Bool(6) });
             }
 
         var columns = new Dictionary<long, List<SnapColumn>>();

@@ -72,4 +72,20 @@ public interface IReferenceFinder
     /// <c>emp2</c> to EMP2 and keeps <c>"emp2"</c> exact). Default: as typed.
     /// </summary>
     string CatalogName(string typed) => typed;
+
+    /// <summary>
+    /// Of <paramref name="offsets"/> (hits: each the last part of a column reference), those that are a whole item of the statement's
+    /// own select list (a view's output columns; not a derived table's, a CTE's or a subquery's) with no alias, so the item's
+    /// output column takes the column's name: a column rename writes <c>new AS old</c> there in a view it
+    /// creates again, and the view keeps its output column (review of completion Phase 2 slice 1b). Default: none.
+    /// One call per text: it is read once for all its hits.
+    /// </summary>
+    IReadOnlySet<int> UnaliasedSelectItems(string text, IReadOnlyCollection<int> offsets) => new HashSet<int>();
+
+    /// <summary>
+    /// Of <paramref name="offsets"/>, those in the ORDER BY of the statement's own set operation (<c>SELECT … UNION SELECT …
+    /// ORDER BY col</c>, parenthesised or not), which can name only output columns: where there is one, the rename writes no
+    /// <c>new AS old</c> in that text (which output names stay would depend on every branch). Default: none.
+    /// </summary>
+    IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) => new HashSet<int>();
 }
