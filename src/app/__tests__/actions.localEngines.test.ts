@@ -236,6 +236,27 @@ describe("an in-memory session that vanished", () => {
     expect(viewOf(id).messages[0]).toMatchObject({ message: A.MEMORY_GONE });
   });
 
+  it("a run sent from a file database whose tab moved to an in-memory one meanwhile leaves the new database alone (review round 3)", async () => {
+    let lose!: () => void;
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "query.execute") return new Promise((_r, reject) => (lose = () => reject(new RpcError("Session not found", -32004, "notFound"))));
+      if (m === "session.open") return { sessionId: "s2" };
+      return undefined;
+    });
+    const id = mkTab("file", "select 1", "s1");
+    const run = A.executeOnTab(id, "select 1", 1);
+    await vi.waitFor(() => expect(lose).toBeTypeOf("function"));
+    const database = tabOf(id).database;
+    // The tab moves to the in-memory profile, whose database is already open on its new session.
+    useTabs.getState().update(id, { profileId: "mem", database: database === "main" ? "memdb" : "main", sessionId: "m1" });
+    lose();
+    expect(await run).toBeUndefined();
+    expect(tabOf(id)).toMatchObject({ sessionId: "m1" });
+    expect(tabOf(id).memoryLost).toBeUndefined();
+    expect(calls("session.open")).toEqual([]);
+    expect(calls("query.execute")).toHaveLength(1);
+  });
+
   it("a server or file session that vanished still reopens once (unchanged)", async () => {
     let first = true;
     h.rpc.mockImplementation(async (m: string) => {

@@ -643,6 +643,8 @@ export async function executeOnTab(
     toast("error", (e as Error).message);
     return;
   }
+  // Where this run goes: the session's server and database as it opened (a lost session is reopened only there).
+  const target = { profileId: tab(tabId)?.profileId, database: tab(tabId)?.database };
   const engine = engineTraits(profile.engine);
   const parameters = extra?.parameters ?? (await collectParameters(sql, engine.dialect));
   if (parameters === null) return;
@@ -672,14 +674,23 @@ export async function executeOnTab(
       result = await rpc("query.execute", { sessionId, sql, options });
     } catch (e) {
       if (e instanceof RpcError && e.appCode === "notFound") {
+        // The tab moved to another server or database while this run was sent (its session closed with the move): the
+        // text, and any Prod or destructive confirmation it carries, was for the old target. Nothing runs on the new one,
+        // and the new target's state (an in-memory database already open there) is left alone.
+        const now = tab(tabId);
+        if (!now || now.profileId !== target.profileId || now.database !== target.database) {
+          if (now) toast("info", "The tab moved to another connection or database while the query was sent: it was not run there. Run it again to run it on the new one.");
+          return;
+        }
         // An in-memory database went with its session: never run the text on a new, empty one as if it were the old one.
-        if (inMemory(tab(tabId))) {
+        if (inMemory(now)) {
           markMemoryLost(tabId, MEMORY_GONE);
           onRefused?.(MEMORY_GONE);
           return;
         }
-        // The session vanished (sidecar restart): reopen once.
-        useTabs.getState().update(tabId, { sessionId: undefined });
+        // The session vanished (sidecar restart): reopen once. Clear only the session that failed: when another run
+        // on this tab (a notebook cell) already reopened it, use that one rather than open a third and leak the second.
+        if (tab(tabId)?.sessionId === sessionId) useTabs.getState().update(tabId, { sessionId: undefined });
         try {
           sessionId = await ensureSession(tabId);
         } catch (reopen) {

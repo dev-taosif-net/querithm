@@ -1849,6 +1849,50 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     answer("guard", true);
     expect(await run).toMatchObject({ sessionId: "s1", executionId: "e9", options: { confirmedProd: true } });
   });
+
+  it("a run whose tab moved to another server while it was sent is not run again there when its session is gone (production safety)", async () => {
+    useProfiles.setState({ profiles: [{ ...ms, environment: "prod" }, pg] });
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } } });
+    useTabs.getState().add({ id: "t1", title: "q.sql", profileId: "ms1", database: "master", sessionId: "s1" });
+    let lose!: () => void;
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "query.execute") return new Promise((_r, reject) => (lose = () => reject(new RpcError("gone", -32000, "notFound"))));
+      if (m === "session.open") return { sessionId: "s9" };
+      return {};
+    });
+    const run = A.executeOnTab("t1", "DELETE FROM t", 1, { confirmedDestructive: true });
+    await vi.waitFor(() => expect(lose).toBeTypeOf("function"));
+    // The user moves the tab (its old session closes, so the execute answers notFound).
+    useTabs.getState().update("t1", { profileId: "pg1", database: "postgres", sessionId: undefined });
+    lose();
+    expect(await run).toBeUndefined();
+    expect(h.rpc.mock.calls.filter((c) => c[0] === "query.execute")).toHaveLength(1);
+    expect(h.rpc.mock.calls.some((c) => c[0] === "session.open")).toBe(false);
+  });
+
+  it("two runs that both lose the session reopen it once: the later notFound keeps the session the first reopened", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } } });
+    useTabs.getState().add({ id: "t1", title: "a.sqlbook", notebook: true, profileId: "ms1", sessionId: "s1" });
+    const lost: (() => void)[] = [];
+    let opens = 0;
+    h.rpc.mockImplementation(async (m: string, p: any) => {
+      if (m === "query.execute") {
+        if (p.sessionId === "s1") return new Promise((_r, reject) => lost.push(() => reject(new RpcError("gone", -32000, "notFound"))));
+        return { executionId: `e-${p.sql}` };
+      }
+      if (m === "session.open") return { sessionId: `s${++opens + 1}` };
+      return {};
+    });
+    const a = A.executeOnTab("t1", "a", 1);
+    const b = A.executeOnTab("t1", "b", 1);
+    await vi.waitFor(() => expect(lost).toHaveLength(2));
+    lost[0]();
+    expect(await a).toMatchObject({ sessionId: "s2", executionId: "e-a" });
+    lost[1]();
+    expect(await b).toMatchObject({ sessionId: "s2", executionId: "e-b" });
+    expect(opens).toBe(1);
+    expect(tabOf("t1").sessionId).toBe("s2");
+  });
 });
 
 // D4 S06: Oracle runs carry the tab's DBMS_OUTPUT toggle; errors mark the editor from the server's column.
