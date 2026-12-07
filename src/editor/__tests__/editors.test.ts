@@ -2,9 +2,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useSettings } from "../../store/settings";
 
+const monacoState = vi.hoisted(() => ({ ready: true }));
 vi.mock("../monaco", async () => {
   const { fake } = await import("./fakeMonaco");
-  return { initMonaco: vi.fn(), monaco: fake.monaco };
+  return { initMonaco: vi.fn(), monaco: fake.monaco, isMonacoReady: () => monacoState.ready, applyMonacoTheme: vi.fn() };
 });
 
 const { fake } = await import("./fakeMonaco");
@@ -303,5 +304,70 @@ describe("models owned by another tab (notebook cells, Phase C3)", () => {
     const back = ed.attachEditor("gc", document.createElement("div"), "q1", false) as any;
     expect(back).toBe(e);
     expect(e.options.minimap.enabled).toBe(useSettings.getState().minimap);
+  });
+});
+
+// docs/plans/font-picker.md §4: one font for every Monaco editor, applied once the font has loaded (src/app/fontEffects.ts).
+describe("editor font", () => {
+  it("every editor follows the applied editor font — shared, spare, diff and viewer — then Monaco re-measures", async () => {
+    const fx = await import("../../app/fontEffects");
+    const { applyMonacoTheme } = (await import("../monaco")) as unknown as { applyMonacoTheme: ReturnType<typeof vi.fn> };
+    fx.resetFontEffects();
+    for (const id of ["gd", "g1", "gb", "g6", "gs", "gm", "gc"]) ed.disposeGroupEditor(id);
+    const t = tid();
+    ed.createModel(t, "select 1", "tsql");
+    ed.attachEditor("gf1", document.createElement("div"), t, false);
+    // A dialog's own viewer and diff editors (Dialogs.tsx, SchemaCompareTab.tsx, RenameDialog.tsx, GridDialogs.tsx).
+    const viewer = fake.monaco.editor.create(document.createElement("div"), { fontSize: 99 }) as any;
+    const diff = fake.monaco.editor.createDiffEditor(document.createElement("div"), {}) as any;
+    ed.disposeGroupEditor("gf1");
+    // The spare: lent to a dialog while no tab has an editor.
+    const lent = ed.borrowEditor(document.createElement("div"), "x", "tsql");
+    const spare = lent.editor as any;
+    lent.release();
+    const shared2 = ed.attachEditor("gf2", document.createElement("div"), t, false) as any;
+    expect(shared2).toBe(spare);
+    const other = ed.attachEditor("gf3", document.createElement("div"), t, false) as any;
+
+    const order: string[] = [];
+    fake.monaco.editor.remeasureFonts.mockImplementation(() => void order.push("remeasure"));
+    for (const e of [viewer, other, spare]) {
+      const up = e.updateOptions.bind(e);
+      e.updateOptions = (o: Record<string, unknown>) => (o.fontFamily && order.push("update"), up(o));
+    }
+    useSettings.setState({ editorFontFamily: "jetbrains-mono", editorFontSize: 11, editorFontWeight: "500", editorLineHeight: 150 } as never);
+    expect(await fx.applyFonts(useSettings.getState(), { fonts: { load: vi.fn(async () => []) } as never })).toBe(true);
+    const font = { fontFamily: `"JetBrains Mono Variable", ${(await import("../../theme/fonts")).MONO_FALLBACK}`, fontSize: 11, fontWeight: "500", lineHeight: 17, fontLigatures: false };
+    for (const e of [other, spare, viewer, diff]) expect(e.options).toMatchObject(font);
+    expect(order.at(-1)).toBe("remeasure");
+    expect(order.filter((x) => x === "remeasure")).toHaveLength(1);
+    expect(order.indexOf("remeasure")).toBeGreaterThan(order.lastIndexOf("update"));
+    expect(applyMonacoTheme).toHaveBeenCalled();
+    // JetBrains Mono has no italic face: the token rules drop italic (data-editor-italic, read by applyMonacoTheme).
+    expect(document.documentElement.dataset.editorItalic).toBe("none");
+    // A new editor is made with the applied font.
+    const third = ed.attachEditor("gf4", document.createElement("div"), t, false) as any;
+    expect(third.opts).toMatchObject(font);
+
+    // The same font again: nothing to update, no re-measure.
+    fake.monaco.editor.remeasureFonts.mockClear();
+    await fx.applyFonts(useSettings.getState(), { fonts: { load: vi.fn(async () => []) } as never });
+    expect(fake.monaco.editor.remeasureFonts).not.toHaveBeenCalled();
+    for (const id of ["gf2", "gf3", "gf4"]) ed.disposeGroupEditor(id);
+    fake.monaco.editor.remeasureFonts.mockImplementation(() => {});
+    fx.resetFontEffects();
+  });
+
+  it("before Monaco has started, a font change touches no editor (the first one is made with the applied font)", async () => {
+    const fx = await import("../../app/fontEffects");
+    fx.resetFontEffects();
+    monacoState.ready = false;
+    fake.monaco.editor.remeasureFonts.mockClear();
+    useSettings.setState({ editorFontFamily: "cascadia-mono", editorFontSize: 15 } as never);
+    expect(await fx.applyFonts(useSettings.getState(), { fonts: undefined })).toBe(true);
+    expect(fake.monaco.editor.remeasureFonts).not.toHaveBeenCalled();
+    monacoState.ready = true;
+    expect(fx.fontOptions()).toMatchObject({ fontSize: 15, fontFamily: (await import("../../theme/fonts")).MONO_FALLBACK });
+    fx.resetFontEffects();
   });
 });

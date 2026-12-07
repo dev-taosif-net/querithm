@@ -172,6 +172,9 @@ importers:
       '@dagrejs/dagre':
         specifier: 3.1.1
         version: 3.1.1
+      '@fontsource-variable/cascadia-mono':
+        specifier: 5.3.1
+        version: 5.3.1
       '@fontsource-variable/jetbrains-mono':
         specifier: 5.3.0
         version: 5.3.0
@@ -619,6 +622,9 @@ packages:
     peerDependenciesMeta:
       '@noble/hashes':
         optional: true
+
+  '@fontsource-variable/cascadia-mono@5.3.1':
+    resolution: {integrity: sha512-vSYGD/rRn06f+eoQQFlfmYsG55fd3T7/LMU44Y+dvP0Xu5QJ0s/6X0WPizR0A35XrllyxH5PtxdWVnw9pO296Q==}
 
   '@fontsource-variable/jetbrains-mono@5.3.0':
     resolution: {integrity: sha512-F32xpS2NsGYoQi2ADSkKTgpJj7ozajsGgDJ8woTnqjmIB+dxDIqImjl4pXZVEExu8UFZ2ndhmX18EBS/hdz3Lw==}
@@ -2429,6 +2435,8 @@ snapshots:
     optional: true
 
   '@exodus/bytes@1.16.0': {}
+
+  '@fontsource-variable/cascadia-mono@5.3.1': {}
 
   '@fontsource-variable/jetbrains-mono@5.3.0': {}
 

@@ -207,7 +207,7 @@ describe("Settings: rows", () => {
   });
 
   it("a number applies when valid, is never stored empty or out of range, and reverts on blur", () => {
-    open({ page: "editor" });
+    open({ page: "appearance" });
     const box = screen.getByRole("spinbutton", { name: "Font size" });
     fireEvent.focus(box);
     fireEvent.change(box, { target: { value: "1" } });
@@ -279,13 +279,14 @@ describe("Settings: rows", () => {
   });
 
   it("Restore defaults asks once, resets only that page, and never touches custom order", async () => {
-    useSettings.setState({ wordWrap: true, editorFontSize: 18, theme: "light" });
+    useSettings.setState({ wordWrap: true, minimap: false, editorFontSize: 18, theme: "light" });
     open({ page: "editor" });
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Restore defaults" }));
     expect(screen.getByText("Reset 2 settings on this page?")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Reset" }));
-    expect(useSettings.getState()).toMatchObject({ wordWrap: false, editorFontSize: 13, theme: "light", profileOrder: ["p1"] });
+    // Font size lives on Appearance now: the Editor page's reset leaves it.
+    expect(useSettings.getState()).toMatchObject({ wordWrap: false, minimap: true, editorFontSize: 18, theme: "light", profileOrder: ["p1"] });
     expect(screen.queryByRole("button", { name: "Restore defaults" })).toBeNull();
   });
 

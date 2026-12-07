@@ -16,6 +16,9 @@ import { snapKey, useSnapshots } from "../store/snapshots";
 import { completionStats } from "../editor/providers";
 import { useSettings } from "../store/settings";
 import { APP_THEMES } from "../theme/appThemes";
+import { fontStack, gridMetrics } from "../theme/fonts";
+import { cellFont } from "../results/gridScale";
+import { useFontStatus } from "./fontEffects";
 
 const raf = () => new Promise<number>((r) => requestAnimationFrame(r));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -228,6 +231,80 @@ async function themeSwitch30(rounds = 3) {
     await sleep(250);
   }
   return { ...active, activeLines: start ? (getModel(start)?.getLineCount() ?? null) : null, oneLine, tabs: useTabs.getState().order.length };
+}
+
+/**
+ * Metric 42 (docs/plans/font-picker.md §10): with 30 tabs open, the 12k-line procedure in front and (when the harness
+ * has run bigResult) a 1M-row grid below it, a font setting change (`set({...})`, Settings closed) → the frame showing
+ * the new --font-editor and, on every mounted grid, the new data-q-grid-font and data-q-grid-row. Steps through the
+ * bundled fonts, a size step and a row density step. Round 0 loads each font once and is reported apart (`firstLoad`):
+ * the target is for a font that has loaded. Long tasks (> 50 ms) in the measured rounds are counted. The settings and
+ * the tab are put back.
+ */
+async function fontSwitch30(rounds = 3) {
+  const start = useTabs.getState().activeId;
+  const base = start ? useTabs.getState().tabs[start] : undefined;
+  while (useTabs.getState().order.length < 30) {
+    newQueryTab({ profileId: base?.profileId ?? "", database: base?.database, text: `SELECT ${useTabs.getState().order.length};`, activate: false, atEnd: true });
+  }
+  await sleep(500);
+  const s0 = useSettings.getState();
+  const keys = ["editorFontFamily", "editorFontSize", "gridFontFamily", "gridFontSize", "gridRowDensity"] as const;
+  const before = Object.fromEntries(keys.map((k) => [k, s0[k]])) as Pick<typeof s0, (typeof keys)[number]>;
+  const steps: Partial<typeof s0>[] = [
+    { editorFontFamily: "jetbrains-mono", gridFontFamily: "editor" },
+    { editorFontFamily: "cascadia-mono" },
+    { editorFontSize: s0.editorFontSize + 1, gridFontSize: s0.gridFontSize + 1 },
+    { gridRowDensity: s0.gridRowDensity === "roomy" ? "compact" : "roomy" },
+    before,
+  ];
+  const root = document.documentElement;
+  /** What the page shows once a step has applied (the fonts drawn when they loaded). */
+  const shown = () => {
+    const s = useSettings.getState();
+    const editor = fontStack(s, "editor");
+    const m = gridMetrics(s);
+    const grid = cellFont(fontStack(s, "grid"), m);
+    return () => {
+      if (root.style.getPropertyValue("--font-editor") !== editor) return false;
+      for (const el of document.querySelectorAll<HTMLElement>("[data-q-grid-font]")) {
+        if (el.dataset.qGridFont !== grid || el.dataset.qGridRow !== String(m.row)) return false;
+      }
+      return true;
+    };
+  };
+  const longTasks: number[] = [];
+  let measuring = false;
+  const observer = typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("longtask")
+    ? new PerformanceObserver((list) => {
+        if (measuring) for (const e of list.getEntries()) longTasks.push(e.duration);
+      })
+    : null;
+  observer?.observe({ type: "longtask", buffered: false });
+  const firstLoad: number[] = [];
+  const all: number[] = [];
+  try {
+    for (let round = 0; round <= rounds; round++) {
+      measuring = round > 0;
+      for (const step of steps) {
+        const t0 = performance.now();
+        useSettings.getState().set(step);
+        const t1 = await paintedWhen(shown());
+        (round > 0 ? all : firstLoad).push(t1 - t0);
+        await sleep(250); // Monaco's re-layout of the shown model and the settings save run between steps
+      }
+    }
+  } finally {
+    measuring = false;
+    observer?.disconnect();
+    useSettings.getState().set(before);
+    await sleep(250);
+  }
+  return {
+    all, firstLoad, longTasks, longTasksObserved: observer !== null, status: useFontStatus.getState(),
+    grids: document.querySelectorAll("[data-q-grid-font]").length,
+    activeLines: start ? (getModel(start)?.getLineCount() ?? null) : null, tabs: useTabs.getState().order.length,
+  };
 }
 
 /** Metrics 11–13: synthetic 1M × 40 result → first batch painted, scroll frame time, memory delta. */
@@ -931,6 +1008,7 @@ export function installBench() {
     tabSwitch,
     tabSwitch30,
     themeSwitch30,
+    fontSwitch30,
     bigResult,
     resultBudget,
     resultHoldings,

@@ -5,9 +5,10 @@ vi.mock("../../store/ui", async (orig) => ({ ...(await orig<typeof import("../..
 
 import { useSettings } from "../../store/settings";
 import { useTabs } from "../../store/tabs";
-import { GRID_HEADER_PX, GRID_ROW_PX } from "../gridScale";
+import { DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
+import { gridMetrics, MONO_FALLBACK } from "../../theme/fonts";
 import {
-  chosenLayout, cleanLayout, COLLAPSE_AFTER, fitHeight, heightRange, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
+  chosenLayout, cleanLayout, COLLAPSE_AFTER, fitHeight, heightRange, heightStep, HEIGHT_STEP, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
   shownLayout, sideColumns, SIDE_TOO_NARROW, toggleResultMaximized, togglePin,
 } from "../resultLayout";
 
@@ -59,11 +60,22 @@ describe("layout choice", () => {
 });
 
 describe("stacked sizes and the mount window", () => {
-  const min = GRID_HEADER_PX + 3 * GRID_ROW_PX + 14;
+  // The default grid font: 12 px, comfortable (src/theme/fonts.ts gridMetrics): 22 px rows under a 26 px header, the
+  // sizes the grid had at its old 0.93 scale.
+  const { row, headerRow } = gridMetrics({ gridFontSize: 12, gridFontWeight: "400", gridRowDensity: "comfortable" });
+  const min = headerRow + 3 * row + 14;
+  beforeEach(() => useGridFont.setState(DEFAULT_GRID_FONT, true));
+
+  it("the default grid font gives 22 px rows and a 26 px header", () => {
+    expect([row, headerRow]).toEqual([22, 26]);
+    expect(DEFAULT_GRID_FONT.metrics).toMatchObject({ row, headerRow });
+    expect(HEIGHT_STEP).toBe(row);
+  });
+
   it("a pane fits its rows, between 3 rows and 60 % of the panel", () => {
     expect(fitHeight(0, 1000)).toBe(min);
     expect(fitHeight(1, 1000)).toBe(min);
-    expect(fitHeight(10, 1000)).toBe(GRID_HEADER_PX + 10 * GRID_ROW_PX + 14);
+    expect(fitHeight(10, 1000)).toBe(headerRow + 10 * row + 14);
     expect(fitHeight(1_000_000, 1000)).toBe(600);
     // A panel too low for 60 % to hold 3 rows still gets 3 rows.
     expect(fitHeight(1_000_000, 50)).toBe(min);
@@ -72,6 +84,19 @@ describe("stacked sizes and the mount window", () => {
   it("the splitter's range: 3 rows up to 90 % of the panel", () => {
     expect(heightRange(1000)).toEqual({ min, max: 900 });
     expect(heightRange(10)).toEqual({ min, max: min });
+  });
+
+  it("follows the grid font: rows and header from gridMetrics at the chosen size and density", () => {
+    for (const [size, density] of [[9, "compact"], [16, "roomy"], [20, "comfortable"]] as const) {
+      const m = gridMetrics({ gridFontSize: size, gridFontWeight: "400", gridRowDensity: density });
+      useGridFont.setState(gridFontOf(MONO_FALLBACK, m, true), true);
+      const least = m.headerRow + 3 * m.row + 14;
+      expect(fitHeight(10, 10_000)).toBe(m.headerRow + 10 * m.row + 14);
+      expect(fitHeight(0, 10_000)).toBe(least);
+      expect(heightRange(10)).toEqual({ min: least, max: least });
+      expect(heightStep()).toBe(m.row);
+      expect(Number.isInteger(fitHeight(7, 10_000))).toBe(true);
+    }
   });
 
   it("mounts the kept panes and the visible ones, up to the cap", () => {

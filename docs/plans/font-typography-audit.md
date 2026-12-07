@@ -1,5 +1,11 @@
 # Font Rendering & Typography Audit — 2026-12-02
 
+> **Cross-checked 2026-12-07:** [AuditReport/font-typography-crosscheck-2026-12-07.md](../AuditReport/font-typography-crosscheck-2026-12-07.md).
+> Corrections: the Slice 1 fix (static Fontsource JetBrains Mono) is unhinted too; ligatures come from `calt`, not
+> `liga`; Glide already redraws after the first font load; the owner's web-vs-installed gap on Windows came mostly
+> from two separate settings stores. The plan to build is [font-picker.md](font-picker.md); this page is kept as the
+> original finding.
+
 **Scope:** Querithm `v0.1.8` (`dev` HEAD `9b7aa91`) — bundled web fonts (`package.json`, `dist/assets/`), CSS typography tokens (`src/theme/tokens.css`, `public/boot-splash.css`), Monaco SQL & diff editors (`src/editor/`, `src/compare/`, `src/refactor/`, `src/app/Dialogs.tsx`, `src/results/GridDialogs.tsx`), Glide Data Grid canvas (`src/results/ResultGrid.tsx`, `src/results/gridScale.ts`), Object Explorer (`src/explorer/Explorer.tsx`), Settings (`src/store/settings.ts`, `src/settings/registry.ts`), and Tauri v2 WebView2 CSP/packaging (`src-tauri/tauri.conf.json`).
 
 **Problem Statement:**

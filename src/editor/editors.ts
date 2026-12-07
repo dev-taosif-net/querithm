@@ -1,6 +1,6 @@
 // Monaco models are created once per tab and disposed on close (§12). Editor instances are shared: one per
 // visible Dockview group (normally one), and switching tabs calls setModel() — never one Monaco per tab.
-import { initMonaco, monaco } from "./monaco";
+import { applyMonacoTheme, initMonaco, isMonacoReady, monaco } from "./monaco";
 import { semanticWanted, setPaletteChangeHook } from "./themeState";
 import { setSemanticEnabled } from "./semanticTokens";
 import { clearSemanticTokens } from "./monacoInternals";
@@ -8,6 +8,7 @@ import { useSettings } from "../store/settings";
 import { createOverflowHost, pruneOverflowHost } from "./overflowHost";
 import { installTextDrop } from "./textDrop";
 import { languageOf } from "../engines";
+import { fontOptions, onFontsApplied } from "../app/fontEffects";
 import type { Engine } from "../ipc/contract";
 
 // V7 (docs/app-themes §4.3): semantic tokens already drawn hold color ids of the previous palette; drop them on every
@@ -107,10 +108,8 @@ function editorOptions(): monaco.editor.IStandaloneEditorConstructionOptions {
   const semantic = semanticWanted();
   return {
     automaticLayout: true,
-    fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Menlo, monospace',
-    fontSize: s.editorFontSize,
-    lineHeight: Math.round(s.editorFontSize * 1.7),
-    fontLigatures: false,
+    // Family, size, weight and line height as last applied (src/app/fontEffects.ts), never a stack of its own.
+    ...fontOptions(),
     minimap: { enabled: s.minimap && !s.reducedDecorations, renderCharacters: false, scale: 1 },
     wordWrap: s.wordWrap ? "on" : "off",
     glyphMargin: true,
@@ -178,6 +177,24 @@ export function refreshEditorOptions() {
   for (const e of editors.values()) e.editor.updateOptions(e.compact ? compactOptions() : editorOptions());
   spare?.entry.editor.updateOptions(editorOptions());
 }
+
+/**
+ * A new editor font (src/app/fontEffects.ts applyFonts, once the font has loaded): every Monaco editor takes it — the
+ * shared and spare editors with all their options, and every other editor (diff, viewer, rename and schema compare
+ * dialogs) with the font options — then Monaco measures its glyphs again, so the cursor and selections line up. The
+ * token rules follow too: italic only in a font with a real italic face (data-editor-italic). Before Monaco has started
+ * there is nothing to update: the first editor is made with the applied options.
+ */
+export function applyEditorFonts() {
+  if (!isMonacoReady()) return;
+  applyMonacoTheme();
+  refreshEditorOptions();
+  const font = fontOptions();
+  for (const e of monaco.editor.getEditors()) e.updateOptions(font);
+  for (const d of monaco.editor.getDiffEditors()) d.updateOptions(font);
+  monaco.editor.remeasureFonts();
+}
+onFontsApplied(applyEditorFonts);
 
 /**
  * Puts the group's shared editor into `container` showing `tabId`'s model. `compact`: the notebook cell form, swapped

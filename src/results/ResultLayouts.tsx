@@ -5,7 +5,7 @@ import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ArrowResultSet } from "./model";
 import { Icon } from "../app/icons";
 import { toast } from "../store/ui";
-import { COLLAPSE_AFTER, fitHeight, HEIGHT_STEP, heightRange, mountedPanes } from "./resultLayout";
+import { COLLAPSE_AFTER, fitHeight, heightRange, heightStep, mountedPanes } from "./resultLayout";
 
 /** One result set on screen: of the shown run, or pinned from another kept run (read-only). */
 export interface PaneModel {
@@ -124,7 +124,8 @@ function Splitter({ label, height, range, target, onChange, onFit }: {
       }}
       onDoubleClick={onFit}
       onKeyDown={(e) => {
-        const to = e.key === "ArrowUp" ? height - HEIGHT_STEP : e.key === "ArrowDown" ? height + HEIGHT_STEP : e.key === "Home" ? range.min : e.key === "End" ? range.max : null;
+        const step = heightStep();
+        const to = e.key === "ArrowUp" ? height - step : e.key === "ArrowDown" ? height + step : e.key === "Home" ? range.min : e.key === "End" ? range.max : null;
         if (e.key === "Enter") {
           e.preventDefault();
           onFit();

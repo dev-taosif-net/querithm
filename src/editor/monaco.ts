@@ -8,6 +8,10 @@ import { rulesFor, SUGGEST_COLORS } from "./syntaxTheme";
 import { resolveDocumentAppTheme, resolveSyntax } from "../theme/resolve";
 import { paletteChanged, semanticWanted, setSemanticWanted, WARN_MARK_FALLBACK } from "./themeState";
 import { ignoreMonacoCancellations } from "./cancellation";
+import { useSettings } from "../store/settings";
+import { monoPreset, surfaceFont, type FontSettings } from "../theme/fonts";
+import { withTimeLimit } from "../ipc/timeLimit";
+import { FONT_LOAD_LIMIT_MS } from "../app/fontEffects";
 
 export { WARN_MARK_FALLBACK };
 
@@ -20,6 +24,9 @@ declare global {
 self.MonacoEnvironment = { getWorker: () => new EditorWorker() };
 
 let initialized = false;
+
+/** Whether initMonaco has run (before it, nothing of Monaco's needs updating). */
+export const isMonacoReady = () => initialized;
 
 export function initMonaco() {
   if (initialized) return monaco;
@@ -37,16 +44,24 @@ export function initMonaco() {
   return monaco;
 }
 
+/** The bundled faces the chosen editor font draws with (upright, and italic when it has one); none for an installed font. */
+export function editorFaces(s: FontSettings = useSettings.getState()): string[] {
+  const p = monoPreset(surfaceFont(s, "editor").id);
+  if (!p.bundled || !p.family) return [];
+  const upright = `${s.editorFontWeight} 14px "${p.family}"`;
+  return p.italic ? [upright, `italic ${upright}`] : [upright];
+}
+
 /**
  * Monaco caches glyph widths when the first editor is created. The bundled webfont loads lazily, so on Windows that
- * first measure uses the Cascadia Code fallback and selections/cursor end up offset from the JetBrains Mono glyphs
- * (a selection stops short of the last character). Re-measure whenever a font finishes loading.
+ * first measure may use a fallback font and selections/cursor end up offset from the real glyphs (a selection stops
+ * short of the last character). Load the chosen face(s) now and re-measure, and again whenever a font finishes loading.
  */
-export function remeasureOnFontLoad(fonts: FontFaceSet | undefined) {
+export function remeasureOnFontLoad(fonts: FontFaceSet | undefined, faces: string[] = editorFaces()) {
   if (!fonts) return;
   fonts.addEventListener("loadingdone", () => monaco.editor.remeasureFonts());
-  fonts
-    .load('14px "JetBrains Mono Variable"')
+  // Bounded like every font wait (src/app/fontEffects.ts): a load that never settles leaves the first measure in place.
+  withTimeLimit(Promise.all(faces.map((f) => fonts.load(f))), FONT_LOAD_LIMIT_MS, "The editor font did not load in time")
     .then(() => monaco.editor.remeasureFonts())
     .catch(() => {});
 }
@@ -92,11 +107,13 @@ export function applyMonacoTheme(): boolean {
   const app = resolveDocumentAppTheme(root);
   const dark = app.mode === "dark";
   const syn = resolveSyntax(root.dataset.syntax, app, root.dataset.comments === "upright");
+  // A font without an italic face (src/app/fontEffects.ts sets data-editor-italic="none") draws every token upright.
+  const italic = root.dataset.editorItalic !== "none";
   const palette = syn.palette;
   const definition: monaco.editor.IStandaloneThemeData = {
     base: dark ? "vs-dark" : "vs",
     inherit: true,
-    rules: rulesFor(syn.palette, syn.fontStyle, hex("--q-fg")),
+    rules: rulesFor(syn.palette, syn.fontStyle, hex("--q-fg"), italic),
     colors: {
       "editor.background": hex("--q-bg"),
       "editor.foreground": hex("--q-fg"),

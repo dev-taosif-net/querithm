@@ -40,6 +40,9 @@ for (const dep of Object.keys(rootPkg.dependencies ?? {})) walk(fsReal(path.join
 lines.push("## Webview (npm)", "", "| Package | Version | License |", "|---|---|---|");
 for (const p of [...npm.values()].sort((a, b) => a.name.localeCompare(b.name))) lines.push(`| ${p.name} | ${p.version} | ${p.license} |`);
 lines.push("");
+// OFL-1.1 §3: a Modified Version may not use a Reserved Font Name. The font files are shipped as published.
+if ([...npm.values()].some((p) => p.name === "@fontsource-variable/cascadia-mono"))
+  lines.push("Fonts: Cascadia Mono (`@fontsource-variable/cascadia-mono`, \© 2021 Microsoft Corporation) and JetBrains Mono (`@fontsource-variable/jetbrains-mono`) are under the SIL Open Font License 1.1. Cascadia's upstream license names a Reserved Font Name; Querithm ships the package's WOFF2 files exactly as published (not subset, converted or given another font name), and the OFL text is in each package's `LICENSE`.", "");
 
 // ---- NuGet (sidecar) ----
 const assets = path.join(root, "sidecar", "Querithm.Host", "obj", "project.assets.json");

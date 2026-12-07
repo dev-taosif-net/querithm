@@ -82,8 +82,10 @@ describe("settings registry", () => {
   });
 
   it("search matches every word in labels, descriptions and keywords", () => {
-    // Larger text: the whole interface's scale (L26) and the editor's own font size.
-    expect(searchSettings("font").map((d) => d.id)).toEqual(["uiScale", "editorFontSize"]);
+    // Larger text: the whole interface's scale (L26), the Readability preset and every font row.
+    expect(searchSettings("font").map((d) => d.id)).toEqual([
+      "uiScale", "readability", "editorFontFamily", "editorFontSize", "editorLineHeight", "editorFontWeight", "gridFontFamily", "gridFontSize", "gridRowDensity", "gridFontWeight",
+    ]);
     expect(searchSettings("zoom").map((d) => d.id)).toEqual(expect.arrayContaining(["uiScale", "editorFontSize"]));
     expect(searchSettings("statistics").map((d) => d.id)).toEqual(["statisticsTime", "statisticsIo"]);
     expect(searchSettings("sql server").map((d) => d.id)).toEqual(expect.arrayContaining(["leadingCommas", "statisticsIo"]));

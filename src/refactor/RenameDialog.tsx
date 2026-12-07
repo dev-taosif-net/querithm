@@ -13,6 +13,7 @@ import { ServerChip } from "../app/EnvTag";
 import { newQueryTab } from "../app/actions";
 import { getModel } from "../editor/editors";
 import { initMonaco, monaco } from "../editor/monaco";
+import { fontOptions } from "../app/fontEffects";
 import { languageFor } from "../editor/editors";
 import { kindLabel, localRenameText, targetLabel } from "./refactor";
 import { applyTabEdits, openTabsFor } from "./refactorActions";
@@ -171,8 +172,7 @@ function RenameDiff({ before, after, language }: { before: string; after: string
   useEffect(() => {
     initMonaco();
     const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, fontSize: 12, originalEditable: false, scrollBeyondLastLine: false,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace',
+      readOnly: true, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(), originalEditable: false, scrollBeyondLastLine: false,
       // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
       renderLineHighlight: "none",
     });

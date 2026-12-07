@@ -16,6 +16,7 @@ const h = vi.hoisted(() => ({
   restored: false,
   calls: [] as string[],
   refresh: vi.fn(),
+  applyFonts: vi.fn(async () => true),
   applyTheme: vi.fn(),
   runAppBench: vi.fn(async () => {}),
   topBarRenders: 0,
@@ -31,6 +32,7 @@ vi.mock("../../ipc/transport", () => ({ get isTauri() { return h.tauri; } }));
 vi.mock("../../editor/monaco", () => ({ initMonaco: () => h.calls.push("initMonaco"), applyMonacoTheme: () => h.applyTheme() }));
 vi.mock("../../editor/providers", () => ({ installProviders: () => h.calls.push("providers") }));
 vi.mock("../../editor/editors", () => ({ refreshEditorOptions: () => h.refresh() }));
+vi.mock("../fontEffects", async (orig) => ({ ...(await orig<typeof import("../fontEffects")>()), applyFonts: () => h.applyFonts() }));
 vi.mock("../../store/snapshots", () => ({ installSnapshotListeners: () => h.calls.push("snapshots") }));
 vi.mock("../../store/diag", () => ({ installDiagListeners: () => h.calls.push("diag") }));
 vi.mock("../stateCleanup", () => ({ installStateCleanup: () => h.calls.push("cleanup") }));
@@ -516,13 +518,30 @@ describe("App", () => {
       }
     });
 
-    it("refreshes editor options when font, minimap, wrap or decorations change", async () => {
+    it("refreshes editor options when minimap, wrap or decorations change", async () => {
       const App = await loadApp();
       render(<App />);
       await screen.findByText("workspace");
       h.refresh.mockClear();
+      act(() => useSettings.setState({ minimap: !useSettings.getState().minimap } as any));
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    // docs/plans/font-picker.md §4: fonts go through applyFonts (load, then every editor and the grid), once per change.
+    it("applies the fonts at start and on every font setting change, never on other settings", async () => {
+      const App = await loadApp();
+      render(<App />);
+      await screen.findByText("workspace");
+      await waitFor(() => expect(h.applyFonts).toHaveBeenCalled());
+      h.applyFonts.mockClear();
+      h.refresh.mockClear();
       act(() => useSettings.setState({ editorFontSize: 20 } as any));
-      expect(h.refresh).toHaveBeenCalled();
+      expect(h.applyFonts).toHaveBeenCalledTimes(1);
+      expect(h.refresh).not.toHaveBeenCalled();
+      act(() => useSettings.setState({ gridFontSize: 15, gridRowDensity: "roomy" } as any));
+      expect(h.applyFonts).toHaveBeenCalledTimes(2);
+      act(() => useSettings.setState({ wordWrap: !useSettings.getState().wordWrap } as any));
+      expect(h.applyFonts).toHaveBeenCalledTimes(2);
     });
   });
 });

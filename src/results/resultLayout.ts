@@ -6,7 +6,7 @@ import { useSettings } from "../store/settings";
 import { useTabs, type TabState } from "../store/tabs";
 import { toast } from "../store/ui";
 import type { PanelWidth } from "../app/panelKit";
-import { GRID_HEADER_PX, GRID_ROW_PX } from "./gridScale";
+import { DEFAULT_GRID_FONT, gridFontNow } from "./gridScale";
 
 export type ResultLayout = "tabs" | "stacked" | "side";
 export const RESULT_LAYOUTS: readonly ResultLayout[] = ["tabs", "stacked", "side"];
@@ -49,8 +49,9 @@ export function setResultLayout(tabId: string, layout: ResultLayout) {
   useTabs.getState().update(tabId, { resultLayout: layout, resultMaximized: undefined, bottomTab: "results", bottomOpen: true });
 }
 
-const ROW_PX = GRID_ROW_PX;
-const HEADER_PX = GRID_HEADER_PX;
+/** The grid's row and header heights now (Settings → results grid font size and row height; src/theme/fonts.ts gridMetrics). */
+const rowPx = () => gridFontNow().metrics.row;
+const headerPx = () => gridFontNow().metrics.headerRow;
 /** Room for the grid's horizontal scrollbar, so a set that fits its rows never needs a vertical one. */
 const SCROLLBAR_PX = 14;
 export const MIN_PANE_ROWS = 3;
@@ -60,19 +61,22 @@ export const MIN_PANE_ROWS = 3;
  * filtered one, so a filter never resizes a pane and moves the ones below it under the pointer.
  */
 export function fitHeight(rowCount: number, available: number): number {
-  const min = HEADER_PX + MIN_PANE_ROWS * ROW_PX + SCROLLBAR_PX;
+  const row = rowPx(), header = headerPx();
+  const min = header + MIN_PANE_ROWS * row + SCROLLBAR_PX;
   const max = Math.max(min, Math.floor(available * 0.6));
-  return Math.min(max, Math.max(min, HEADER_PX + rowCount * ROW_PX + SCROLLBAR_PX));
+  return Math.min(max, Math.max(min, header + rowCount * row + SCROLLBAR_PX));
 }
 
 /** The limits a stacked pane can be resized within (its splitter's range). */
 export function heightRange(available: number): { min: number; max: number } {
-  const min = HEADER_PX + MIN_PANE_ROWS * ROW_PX + SCROLLBAR_PX;
+  const min = headerPx() + MIN_PANE_ROWS * rowPx() + SCROLLBAR_PX;
   return { min, max: Math.max(min, Math.floor(available * 0.9)) };
 }
 
-/** One step of the splitter's arrow keys: a row. */
-export const HEIGHT_STEP = ROW_PX;
+/** One step of the splitter's arrow keys: a row at the grid's current size. */
+export const heightStep = () => rowPx();
+/** A row at the default grid font (prefer heightStep(), which follows the grid font). */
+export const HEIGHT_STEP = DEFAULT_GRID_FONT.metrics.row;
 
 /**
  * The run's sets that side by side shows, in `slots` columns: the tab's choice (sets that still exist, no repeats),

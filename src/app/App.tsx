@@ -5,6 +5,7 @@ import { isTauri } from "../ipc/transport";
 import { initMonaco, applyMonacoTheme } from "../editor/monaco";
 import { installProviders } from "../editor/providers";
 import { refreshEditorOptions } from "../editor/editors";
+import { applyFonts, fontKey } from "./fontEffects";
 import { takeSyntaxMigrationNotice, useSettings, useSettingsStatus } from "../store/settings";
 import { toast } from "../store/ui";
 import { resolveAppTheme } from "../theme/resolve";
@@ -179,8 +180,12 @@ function SettingsEffects() {
   // The tab layout sets the strip's height (--q-strip-h), which the Object Explorer's header follows.
   const tabLayout = useSettings((s) => s.tabLayout);
   useLayoutEffect(() => void (document.documentElement.dataset.tabLayout = tabLayout), [tabLayout]);
-  const font = useSettings((s) => `${s.editorFontSize}|${s.minimap}|${s.wordWrap}|${s.reducedDecorations}`);
-  useEffect(() => refreshEditorOptions(), [font]);
+  const display = useSettings((s) => `${s.minimap}|${s.wordWrap}|${s.reducedDecorations}`);
+  useEffect(() => refreshEditorOptions(), [display]);
+  // Editor and grid fonts (docs/plans/font-picker.md §4): applied once the chosen font has loaded (at most 3 s), the
+  // latest change winning. One primitive key, so nothing else re-renders on a font change.
+  const fonts = useSettings((s) => fontKey(s));
+  useEffect(() => void applyFonts().catch((e) => console.error("applying the fonts failed", e)), [fonts]);
   // Only once the settings have loaded: before, uiScale is the default, and applying it would undo the scale the window
   // started at (applyCachedUiScale, W8) until the saved one arrived.
   const scale = useSettings((s) => (s.loaded ? s.uiScale : null));

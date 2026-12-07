@@ -1,5 +1,10 @@
 /* Theme tokens (§12 Theme): defined once for dark and light. Tailwind, Monaco, Glide and Dockview read these. */
 @import "tailwindcss";
+/* The bundled editor and grid fonts (src/theme/fonts.ts MONO_PRESETS). Each @font-face downloads only when text uses it,
+   and then only the subsets (unicode-range) that text needs. Cascadia Mono (the default, hinted) upright and italic;
+   JetBrains Mono upright only (it has no italic face, so nothing draws it slanted). */
+@import "@fontsource-variable/cascadia-mono";
+@import "@fontsource-variable/cascadia-mono/wght-italic.css";
 @import "@fontsource-variable/jetbrains-mono";
 
 @theme {
@@ -47,7 +52,8 @@
   --color-obj-synonym: var(--q-obj-synonym);
   --color-obj-index: var(--q-obj-index);
   --color-ident: var(--q-ident);
-  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  /* The same order as src/theme/fonts.ts MONO_FALLBACK (the stack every editor and grid font falls back to). */
+  --font-mono: "Cascadia Mono Variable", "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif;
 }
 
@@ -779,6 +785,20 @@ select {
   .q-mono {
     font-family: var(--font-mono);
   }
+  /* No code ligatures in mono text: JetBrains Mono draws `->`, `!=` and `||` as one glyph through calt (it has no liga),
+     which `none` turns off too. */
+  .q-mono,
+  .font-mono {
+    font-variant-ligatures: none;
+  }
+}
+
+/* The editor's and the results grid's font as applied (src/app/fontEffects.ts sets them on the root once the chosen
+   font has loaded; the default font until then). Static notebook cells draw with the editor's. */
+:root {
+  --font-editor: var(--font-mono);
+  --font-editor-weight: 400;
+  --font-grid: var(--font-mono);
 }
 
 /* The editor tab strip's height (Settings › Tab layout, §16 2026-11-19): 40 px for the two-line layouts, 32 px for the

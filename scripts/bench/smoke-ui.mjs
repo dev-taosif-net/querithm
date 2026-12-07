@@ -634,6 +634,53 @@ try {
     await page.keyboard.press("Escape"); // clears the search, keeps the dialog
     if (!(await page.evaluate(() => !!document.querySelector('[role="dialog"] [role="tablist"]')))) errors.push("Escape in the settings search closed the dialog");
   }
+  // Fonts (docs/plans/font-picker.md §5): Appearance → Readability → Large reaches the editor (15 px) and, once a grid
+  // is drawn with the new metrics, the grid's rows; a typed font that is not installed is reported; Reset fonts puts the
+  // defaults back so the rest of the run sees the usual sizes.
+  {
+    console.log("[step] Settings fonts: Large, missing font, reset");
+    const openAppearance = async () => {
+      if (!(await page.$('[role="dialog"] [role="tablist"]'))) await clickButton("Settings");
+      await page.waitForSelector('[role="dialog"] [role="tablist"]', { timeout: 5_000 });
+      await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] [role="tab"]')].find((t) => t.textContent?.trim() === "Appearance")?.click());
+      await page.waitForSelector("#setting-readability", { timeout: 5_000 }).catch(() => errors.push("fonts: Appearance has no Readability row"));
+    };
+    await openAppearance();
+    await page.evaluate(() => document.querySelector('#setting-readability input[value="large"]')?.click());
+    await sleep(200);
+    if (!(await page.evaluate(() => document.querySelector('#setting-readability input[value="large"]')?.checked))) errors.push("fonts: Readability Large was not chosen");
+    await shot("01f-settings-fonts-large");
+    await clickButton("Done");
+    await sleep(400);
+    const editorPx = await page.evaluate(() => {
+      const v = document.querySelector(".monaco-editor .view-lines");
+      return v ? getComputedStyle(v).fontSize : null;
+    });
+    if (editorPx === null) console.log("[skip] fonts: no editor open to measure");
+    else if (editorPx !== "15px") errors.push(`fonts: Large left the editor at ${editorPx}, expected 15px`);
+    // gridMetrics(14 px, roomy).row = round(14 × 4/3) + 10 = 29 (src/theme/fonts.ts). The attribute is the rendering half's.
+    const gridRow = await page.evaluate(() => document.querySelector("[data-q-grid-row]")?.getAttribute("data-q-grid-row") ?? null);
+    if (gridRow === null) console.log("[skip] fonts: no grid with data-q-grid-row on screen");
+    else if (gridRow !== "29") errors.push(`fonts: Large drew grid rows of ${gridRow} px, expected 29`);
+    await openAppearance();
+    await page.focus("#setting-editorFontFamily");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#setting-editorFontFamily-custom", { timeout: 5_000 }).catch(() => errors.push("fonts: Other installed font… showed no name field"));
+    await page.focus("#setting-editorFontFamily-custom");
+    await page.keyboard.type("NoSuchFont123");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.body.innerText.includes("NoSuchFont123 isn't installed on this computer. Querithm is using Cascadia Mono."), { timeout: 5_000 })
+      .catch(() => errors.push("fonts: a font that is not installed gave no warning"));
+    if (!(await page.evaluate(() => [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Use Cascadia Mono")))) errors.push("fonts: the missing-font warning has no Use Cascadia Mono button");
+    await shot("01g-settings-fonts-missing");
+    await clickButton("Reset fonts to defaults");
+    await sleep(150);
+    await clickButton("Reset");
+    await sleep(300);
+    if (await page.evaluate(() => document.body.innerText.includes("NoSuchFont123 isn't installed"))) errors.push("fonts: Reset fonts left the missing font");
+    if (!(await page.evaluate(() => document.querySelector('#setting-readability input[value="comfortable"]')?.checked))) errors.push("fonts: Reset fonts did not bring Comfortable back");
+  }
   await clickButton("Done");
   await clickButton("Update to Querithm 9.9.9");
   await page.waitForFunction(() => document.body.innerText.toLowerCase().includes("querithm 9.9.9 is available"), { timeout: 5_000 }).catch(() => errors.push("update dialog did not open"));

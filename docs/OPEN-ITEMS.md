@@ -143,6 +143,51 @@ derived table's select list ends the list early (`StatementScope.SelectListHas`,
   `setReviewing`: the wait includes the review dialog, so a status label would be wrong) and the group manager's
   buttons (local store, fast). Next: a label for the review's first read only; test in `ResultsPanel.test.tsx`.
 
+## Fonts and readability
+
+- **2026-12-07 · All engines (UI) · font picker: what is left.** Done: Cascadia Mono (hinted) is the bundled default,
+  whole-pixel grid sizes (`GRID_SCALE` removed), one font for every Monaco editor, italic only with a real italic face,
+  no `calt` ligatures in `.q-mono` / `.font-mono`, Settings → Appearance font controls with presets and preview
+  (ARCHITECTURE §12 "Fonts", §16). Open:
+  (1) presets IBM Plex Mono, Fira Mono and a hinted JetBrains Mono NL (the official release, vendored and SHA-256
+  pinned): the "JetBrains Mono" preset is still the unhinted Fontsource build;
+  (2) Ctrl+wheel font zoom over the editor and the grid (check WebView2's own zoom first);
+  (3) proportional grid fonts: the grid cuts text by one fixed advance, so a typed proportional grid font falls back
+  to the default (`useFontStatus` "proportional", named in the grid font row's warning);
+  (4) bench #42 (`fontSwitch30`, §14) and `42long` were added but never run: run `pnpm bench` and record the numbers;
+  (5) the chosen font is applied once the settings load; until then the default draws (no `querithm.fontBoot` start
+  cache, plan §2), so a user with another font sees one switch at start;
+  (6) a stacked result pane's fitted height follows a new grid font only at its next render (`ResultLayouts.tsx`;
+  its keyboard step already uses `heightStep()`);
+  (7) the new smoke-ui font steps (`scripts/bench/smoke-ui.mjs`, Settings section) were written but not run (needs a
+  web build and the fixture);
+  (8) UI text: 340 sizes under 12 px (plan slice S4, owner decision);
+  (9) review nits left (round 1 of the font change): `ResultGrid.tsx` `keepTopRow` keeps the top row but not the
+  horizontal position after a refit; when JetBrains Mono times out the fallback stack starts with Cascadia, which may not
+  have loaded either (Glide then caches that string's metrics); for up to 3 s after a font change the Settings warning
+  pairs the new font's name with the previous apply's status; `--font-grid` is set but unread; `FontPicker.tsx`
+  `lastGridFont` is module state; names with `+`, `&` or `'` (e.g. "M+ 1m") are refused by `sanitizeFontFamily`;
+  round 2: a notebook cell is sized for a new line height up to 3 s before Monaco draws with it (`Cell.tsx`, clears on
+  the next content-size change); `HEIGHT_STEP` and `editorItalic` are exported but used only by tests;
+  round 3 (review cap reached, not fixed): picking a preset keeps the typed `editorFontCustom` / `gridFontCustom`, so the
+  row stays "Modified" and Reset offers a change you cannot see (`FontPicker.tsx`); a bundled face that really failed
+  (decode error) never recovers in the session (`FontFaceSet.load` returns the same rejected promise) although the
+  warning says to reopen Settings; after a timeout nothing re-applies when the face finishes loading later
+  (`fontEffects.ts`, only opening Settings does); the installed-font cache is cleared after the first render, so a typed
+  font uninstalled mid-session shows no warning until a status changes; fitted widths assume a 0.6 em advance
+  (`ResultGrid.tsx` ~360, ~1353), so a typed monospace font wider than about 0.66 em can show "###" in auto-fitted
+  columns, and narrow ones (Consolas, ~0.55 em) get columns about 9 % too wide;
+  (10) Activity → Sessions grid (pre-existing): it now follows the grid font, but keeps Glide's 34 px rows / 36 px header
+  and fixed column widths, so Row height does nothing there and large sizes cut more cells
+  (`src/monitor/SessionsPane.tsx` DataEditor: pass `gf.metrics.row` / `headerRow`).
+  Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md),
+  plan [font-picker.md](plans/font-picker.md). Next: each as its own slice; verify with the plan's §10 gate.
+- **2026-12-07 · macOS, Linux · web vs installed text look not measured.** On Windows WebView2 and Chrome render
+  pixel-identically and the gap was traced to two settings stores (dev bridge `~/.local/share/querithm-dev`, app
+  `%APPDATA%\querithm`); WKWebView / WebKitGTK differences
+  (`system-ui`, fontconfig hinting, `-webkit-font-smoothing`) are unverified. Next: on each OS, compare the installed
+  build and Chrome with the same `ui.settings`, same window and scale; record in the cross-check report.
+
 ## Object Explorer
 
 - **2026-12-03 · All engines · Alt+←, Ctrl+Shift+← and Ctrl+Alt+← in the tree fold one row** (pre-existing, found in

@@ -6,6 +6,7 @@ import type { Engine } from "../ipc/contract";
 import { knownEngine } from "../engines";
 import { monaco } from "../editor/monaco";
 import { useSettings } from "../store/settings";
+import { editorLineHeightPx } from "../theme/fonts";
 import { toast } from "../store/ui";
 import { Icon } from "../app/icons";
 import { CellOutput } from "./CellOutput";
@@ -28,9 +29,9 @@ export interface CellProps {
 
 const MIN_LINES = 3;
 
-/** Lines → pixels, as the editor draws them (its line height is 1.7 × the font size, plus 6 px padding each side). */
-function heightFor(lines: number, fontSize: number): number {
-  return Math.max(MIN_LINES, lines) * Math.round(fontSize * 1.7) + 12;
+/** Lines → pixels, as the editor draws them (its line height in px, src/theme/fonts.ts editorLineHeightPx, plus 6 px padding each side). */
+function heightFor(lines: number, lineHeight: number): number {
+  return Math.max(MIN_LINES, lines) * lineHeight + 12;
 }
 
 export const Cell = memo(function Cell(p: CellProps) {
@@ -95,8 +96,8 @@ function SqlBody(p: CellProps) {
 /** The shared editor, moved into this cell and sized to its text. */
 function SqlEditor({ tabId, cell, groupId }: CellProps) {
   const box = useRef<HTMLDivElement>(null);
-  const fontSize = useSettings((s) => s.editorFontSize);
-  const [height, setHeight] = useState(() => heightFor(cellSource(tabId, cell).split("\n").length, fontSize));
+  const lineHeight = useSettings(editorLineHeightPx);
+  const [height, setHeight] = useState(() => heightFor(cellSource(tabId, cell).split("\n").length, lineHeight));
   useLayoutEffect(() => {
     if (!box.current) return;
     cellModel(tabId, cell);
@@ -104,14 +105,14 @@ function SqlEditor({ tabId, cell, groupId }: CellProps) {
     if (!(document.activeElement instanceof HTMLInputElement) && !(document.activeElement instanceof HTMLTextAreaElement && !document.activeElement.closest(".monaco-editor"))) editor.focus();
     const fit = () => {
       const h = editor.getContentHeight?.();
-      if (h) setHeight(Math.max(heightFor(MIN_LINES, fontSize), Math.min(h, Math.round(window.innerHeight * 0.6))));
+      if (h) setHeight(Math.max(heightFor(MIN_LINES, lineHeight), Math.min(h, Math.round(window.innerHeight * 0.6))));
     };
     fit();
     const sub = editor.onDidContentSizeChange?.(fit);
     return () => sub?.dispose();
     // The cell keeps its id; re-attach when the notebook is shown again or moves to another group.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabId, cell.id, groupId, fontSize]);
+  }, [tabId, cell.id, groupId, lineHeight]);
   return <div ref={box} className="relative" style={{ height }} data-q-cell-editor />;
 }
 
@@ -119,6 +120,7 @@ function SqlEditor({ tabId, cell, groupId }: CellProps) {
 function SqlStatic({ tabId, cell, engine }: CellProps) {
   const source = cellSource(tabId, cell);
   const fontSize = useSettings((s) => s.editorFontSize);
+  const lineHeight = useSettings(editorLineHeightPx);
   const [html, setHtml] = useState<{ for: string; html: string } | null>(null);
   const el = useRef<HTMLDivElement>(null);
   const inView = useInView(el);
@@ -131,7 +133,7 @@ function SqlStatic({ tabId, cell, engine }: CellProps) {
       stale = true;
     };
   }, [inView, source, lang, html?.for]);
-  const style = { fontSize, lineHeight: `${Math.round(fontSize * 1.7)}px`, minHeight: heightFor(MIN_LINES, fontSize) };
+  const style = { fontSize, lineHeight: `${lineHeight}px`, minHeight: heightFor(MIN_LINES, lineHeight) };
   return (
     // Clicking the text (or Enter on it) moves the editor here; clicking the output does not.
     <div
@@ -142,7 +144,8 @@ function SqlStatic({ tabId, cell, engine }: CellProps) {
       // Monaco's class and colors: the colouriser's token classes read correctly on the editor's own background, the
       // same pairing the syntax themes are checked for (4.5:1), whatever the app theme.
       className="monaco-editor px-2.5 py-1.5 cursor-text whitespace-pre overflow-x-auto rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-accent"
-      style={{ ...style, fontFamily: "var(--font-mono)", background: "var(--vscode-editor-background, var(--q-bg))", color: "var(--vscode-editor-foreground, var(--q-fg))" }}
+      // The editor's font as applied (--font-editor, src/app/fontEffects.ts), so the text does not move when the editor arrives.
+      style={{ ...style, fontFamily: "var(--font-editor)", fontWeight: "var(--font-editor-weight)", background: "var(--vscode-editor-background, var(--q-bg))", color: "var(--vscode-editor-foreground, var(--q-fg))" }}
       onClick={() => focusCell(tabId, cell.id)}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {

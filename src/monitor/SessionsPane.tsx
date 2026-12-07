@@ -6,6 +6,7 @@ import { DataEditor, GridCellKind, CompactSelection, type DataEditorRef, type Gr
 import "@glideapps/glide-data-grid/dist/index.css";
 import type { ActivityRow } from "../ipc/contract";
 import { drawFitted, gridTheme } from "../results/ResultGrid";
+import { useGridFont } from "../results/gridScale";
 import { COLUMNS, DEFAULT_COLUMNS, changedCells, querithmLabel, type Column, type MonitorModel } from "./model";
 import { keyOf, waitColorVar } from "./format";
 import { useTopics } from "./useModel";
@@ -30,7 +31,9 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
   const prev = useRef<ActivityRow[]>(model.rows);
   const [sortTag, setSortTag] = useState("");
   const themeKey = useThemeKey();
-  const theme = useMemo(gridTheme, [themeKey]);
+  // The results grid font (Settings → Appearance), followed when it changes like the results grids do.
+  const gf = useGridFont();
+  const theme = useMemo(() => gridTheme(gf), [themeKey, gf]);
   useTopics(model, ["connection"]); // dim when paused
   const paused = model.paused;
 

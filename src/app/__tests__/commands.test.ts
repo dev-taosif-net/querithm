@@ -335,6 +335,31 @@ describe("commands: keyboard dispatch", () => {
     handler(key({ key: "0", code: "Digit0", ctrlKey: true }));
     expect(useSettings.getState().uiScale).toBe(100);
   });
+  it("font commands (palette only) step within the limits, apply a Readability preset and open font settings", async () => {
+    const ids = ["view.editorFontLarger", "view.editorFontSmaller", "view.editorFontReset", "view.gridFontLarger", "view.gridFontSmaller", "view.gridFontReset",
+      "view.readabilityCompact", "view.readabilityComfortable", "view.readabilityLarge", "view.fontSettings"];
+    expect(ids.map((id) => cmd(id).title)).toEqual([
+      "Editor font: larger", "Editor font: smaller", "Editor font: reset", "Results grid font: larger", "Results grid font: smaller", "Results grid font: reset",
+      "Readability: Compact", "Readability: Comfortable", "Readability: Large", "Open font settings",
+    ]);
+    // No default keys: Ctrl+= / Ctrl+- / Ctrl+0 stay the interface scale.
+    for (const id of ids) expect(cmd(id).keys ?? []).toEqual([]);
+    useSettings.setState({ editorFontSize: 13, gridFontSize: 12 });
+    for (let i = 0; i < 40; i++) await cmd("view.gridFontLarger").run();
+    expect(useSettings.getState().gridFontSize).toBe(20);
+    for (let i = 0; i < 40; i++) await cmd("view.editorFontSmaller").run();
+    expect(useSettings.getState().editorFontSize).toBe(9);
+    await cmd("view.editorFontReset").run();
+    await cmd("view.gridFontReset").run();
+    expect(useSettings.getState()).toMatchObject({ editorFontSize: 13, gridFontSize: 12 });
+    await cmd("view.readabilityLarge").run();
+    expect(useSettings.getState()).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy" });
+    await cmd("view.readabilityComfortable").run();
+    useUi.setState({ dialogs: [] });
+    await cmd("view.fontSettings").run();
+    expect(useUi.getState().dialogs).toEqual([{ kind: "settings", page: "appearance", focus: "editorFontFamily" }]);
+    useUi.setState({ dialogs: [] });
+  });
   it("the Object Explorer's tree keeps its own keys: Ctrl+Enter inserts a name there instead of running the query (B4)", () => {
     actions.runQuery.mockClear();
     const inside = (sel: string, tagName: string) => ({ tagName, closest: (q: string) => (q === sel ? {} : null) });

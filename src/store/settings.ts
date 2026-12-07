@@ -6,6 +6,7 @@ import { joinBinding, splitBinding, UNBOUND, usableShortcut } from "../app/short
 import { toast } from "./ui";
 import { DEFAULT_SYNTAX_CHOICE, SYNTAX_CHOICES, SYNTAX_THEME_IDS, type SyntaxChoice, type SyntaxThemeId } from "../editor/syntaxTheme";
 import { DARK_APP_THEME_IDS, LIGHT_APP_THEME_IDS } from "../theme/appThemes";
+import { DEFAULT_MONO_PRESET, FONT_WEIGHTS, GRID_DENSITIES, MONO_PRESET_IDS, sanitizeFontFamily } from "../theme/fonts";
 
 export interface Settings {
   /** The mode (§12 Theme): the dark pick, the light pick, or follow the OS between them ("system"). */
@@ -33,6 +34,22 @@ export interface Settings {
   /** Line comment prefix used on MySQL connections (`-- ` or `# `). */
   mysqlLineCommentStyle: "-- " | "# ";
   editorFontSize: number;
+  /** Editor font (docs/plans/font-picker.md): a preset id of src/theme/fonts.ts MONO_PRESETS. */
+  editorFontFamily: string;
+  /** The family name typed for the "custom" preset (sanitizeFontFamily: never quotes or punctuation). */
+  editorFontCustom: string;
+  /** "400" | "500" | "600". */
+  editorFontWeight: string;
+  /** Editor line height in percent of the font size. */
+  editorLineHeight: number;
+  /** Results grid font: "editor" (the editor's font) or a preset id. Monospace only: the grid cuts text by one fixed advance. */
+  gridFontFamily: string;
+  gridFontCustom: string;
+  /** Results grid text size in px (whole pixels: src/theme/fonts.ts gridMetrics). */
+  gridFontSize: number;
+  gridFontWeight: string;
+  /** Results grid row height around the text: "compact" | "comfortable" | "roomy". */
+  gridRowDensity: string;
   minimap: boolean;
   wordWrap: boolean;
   /** Default row limit per result set; 0 = unlimited (§7 Row fetch limits). */
@@ -162,6 +179,15 @@ export const defaultSettings: Settings = {
   commentSkipBlankLines: true,
   mysqlLineCommentStyle: "-- ",
   editorFontSize: 13,
+  editorFontFamily: DEFAULT_MONO_PRESET,
+  editorFontCustom: "",
+  editorFontWeight: "400",
+  editorLineHeight: 170,
+  gridFontFamily: "editor",
+  gridFontCustom: "",
+  gridFontSize: 12,
+  gridFontWeight: "400",
+  gridRowDensity: "comfortable",
   minimap: true,
   wordWrap: false,
   maxRows: 50_000,
@@ -205,6 +231,8 @@ export const defaultSettings: Settings = {
 /** Numeric ranges: the store clamps to them on load and on every change, and the Settings page shows them. */
 export const settingLimits = {
   editorFontSize: { min: 9, max: 24 },
+  editorLineHeight: { min: 120, max: 200 },
+  gridFontSize: { min: 9, max: 20 },
   indentSize: { min: 1, max: 8 },
   /** 0 = no limit. */
   maxRows: { min: 0, max: 10_000_000 },
@@ -223,6 +251,11 @@ const choices: Partial<Record<keyof Settings, readonly string[]>> = {
   commentPlacement: ["indent", "column1"],
   mysqlLineCommentStyle: ["-- ", "# "],
   prodConfirmations: PROD_CONFIRM_MODES,
+  editorFontFamily: MONO_PRESET_IDS,
+  editorFontWeight: FONT_WEIGHTS,
+  gridFontFamily: ["editor", ...MONO_PRESET_IDS],
+  gridFontWeight: FONT_WEIGHTS,
+  gridRowDensity: GRID_DENSITIES,
 };
 
 /** One value read from store.db or passed to set(): the cleaned value, or undefined when it is unusable. */
@@ -245,6 +278,8 @@ function clean<K extends keyof Settings>(key: K, v: unknown): Settings[K] | unde
     }
     return out as Settings[K];
   }
+  // A typed font name reaches CSS and canvas font strings: anything but a plain name is dropped (src/theme/fonts.ts).
+  if (key === "editorFontCustom" || key === "gridFontCustom") return (typeof v === "string" && (v === "" || sanitizeFontFamily(v)) ? sanitizeFontFamily(v) : undefined) as Settings[K] | undefined;
   // At most 40 characters (alias.ts ALIAS_MASK_MAX; not imported here: the store loads at start, the keyword lists later).
   if (key === "aliasMask") return (typeof v === "string" ? v.replace(/[\r\n\t]/g, "").slice(0, 40) : undefined) as Settings[K] | undefined;
   if (key === "recentProfiles") return (Array.isArray(v) && v.every((x) => typeof x === "string") ? [...new Set(v)].slice(0, RECENT_PROFILES_MAX) : undefined) as Settings[K] | undefined;

@@ -93,8 +93,16 @@ export class FakeEditor {
   onDidChangeModelLanguage(cb: () => void) { this.languageCbs.push(cb); return { dispose() {} }; }
 }
 
+/** A diff editor: only what the font update touches. */
+export class FakeDiffEditor {
+  options: Record<string, unknown> = {};
+  constructor(public host: unknown, public opts: Record<string, unknown>) {}
+  updateOptions(o: Record<string, unknown>) { Object.assign(this.options, o); }
+}
+
 export function makeFakeMonaco() {
   const created: FakeEditor[] = [];
+  const diffs: FakeDiffEditor[] = [];
   const models: FakeModel[] = [];
   const providers: Record<string, Record<string, any>> = {};
   const reg = (kind: string) => (lang: string, p: unknown) => { (providers[lang] ??= {})[kind] = p; return { dispose() {} }; };
@@ -110,6 +118,8 @@ export function makeFakeMonaco() {
       create: vi.fn((host: unknown, opts: Record<string, unknown>) => { const e = new FakeEditor(host, opts); created.push(e); return e; }),
       setModelLanguage: vi.fn((m: FakeModel, l: string) => { m.lang = l; }),
       getEditors: () => created,
+      createDiffEditor: vi.fn((host: unknown, opts: Record<string, unknown>) => { const d = new FakeDiffEditor(host, opts); diffs.push(d); return d; }),
+      getDiffEditors: () => diffs,
       getModels: () => models,
       setModelMarkers: vi.fn(),
       registerCommand: vi.fn((id: string, fn: (...a: any[]) => void) => { commands[id] = fn; }),
@@ -138,7 +148,7 @@ export function makeFakeMonaco() {
       registerDocumentRangeSemanticTokensProvider: reg("semanticTokens"),
     },
   };
-  return { monaco, created, models, providers, commands };
+  return { monaco, created, diffs, models, providers, commands };
 }
 
 export const fake = makeFakeMonaco();

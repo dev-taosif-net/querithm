@@ -1,0 +1,185 @@
+// Fonts for the SQL editor and the results grid (docs/plans/font-picker.md): the presets, the stacks Monaco and the
+// grid's canvas draw with, and the grid's whole-pixel metrics. Pure: no DOM at import, so the settings store, the grid
+// and the Settings page share it. Monaco options and canvas font strings cannot read CSS variables, so every surface
+// gets a concrete stack from here.
+
+/** Mono presets. Bundled ones ship with the app (offline); "system" uses the OS's own; "custom" a name the user typed. */
+export const MONO_PRESET_IDS = ["cascadia-mono", "jetbrains-mono", "system", "custom"] as const;
+export type MonoPresetId = (typeof MONO_PRESET_IDS)[number];
+
+export interface MonoPreset {
+  id: MonoPresetId;
+  label: string;
+  /** The CSS family name the preset draws with first; null for "custom" (the typed name). */
+  family: string | null;
+  /** Shipped with the app: always available, loaded on first use. */
+  bundled: boolean;
+  /** Has a real italic face (otherwise the editor and grid draw comments and NULL upright, never a synthetic slant). */
+  italic: boolean;
+}
+
+export const MONO_PRESETS: readonly MonoPreset[] = [
+  // Hinted: crispest of the measured fonts at 10–11 px on Windows (docs/AuditReport/font-typography-crosscheck-2026-12-07.md §1).
+  { id: "cascadia-mono", label: "Cascadia Mono", family: "Cascadia Mono Variable", bundled: true, italic: true },
+  // The font Querithm shipped before 0.1.9 (unhinted variable build, upright only).
+  { id: "jetbrains-mono", label: "JetBrains Mono", family: "JetBrains Mono Variable", bundled: true, italic: false },
+  // ui-monospace is SF Mono in WebKit; Chromium skips it and takes the next installed one.
+  { id: "system", label: "System monospace", family: "ui-monospace", bundled: false, italic: true },
+  { id: "custom", label: "Other installed font…", family: null, bundled: false, italic: true },
+];
+
+export const DEFAULT_MONO_PRESET: MonoPresetId = "cascadia-mono";
+
+/** The installed fonts the "system" preset's stack names (after the generic ui-monospace, which canvas cannot test). */
+export const SYSTEM_MONO_FAMILIES = ["SF Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Liberation Mono"] as const;
+
+export function monoPreset(id: string): MonoPreset {
+  return MONO_PRESETS.find((p) => p.id === id) ?? MONO_PRESETS[0];
+}
+
+/** What every stack falls back to: the bundled default, then common installed monospace fonts, then the generic. */
+export const MONO_FALLBACK = '"Cascadia Mono Variable", "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
+
+/** Font weights offered (no Light: thin strokes read badly at small sizes on Windows). */
+export const FONT_WEIGHTS = ["400", "500", "600"] as const;
+export type FontWeight = (typeof FONT_WEIGHTS)[number];
+export const FONT_WEIGHT_LABELS: Record<FontWeight, string> = { "400": "Regular", "500": "Medium", "600": "Semibold" };
+
+export const GRID_DENSITIES = ["compact", "comfortable", "roomy"] as const;
+export type GridDensity = (typeof GRID_DENSITIES)[number];
+export const GRID_DENSITY_LABELS: Record<GridDensity, string> = { compact: "Compact", comfortable: "Comfortable", roomy: "Roomy" };
+
+const GENERIC_FAMILIES = new Set([
+  "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace",
+  "ui-rounded", "math", "emoji", "fangsong", "inherit", "initial", "unset", "revert", "revert-layer", "default",
+]);
+
+/** Longest family name accepted. */
+export const FONT_NAME_MAX = 64;
+
+/**
+ * A typed font family name made safe for CSS and canvas font strings, or "" when it cannot be used. Letters (any
+ * script), digits, spaces, `.`, `_` and `-` only, so quotes, commas, `;`, braces and backslashes never reach a font
+ * string; generic and CSS-wide keywords are refused (they are not a font the user picked).
+ */
+export function sanitizeFontFamily(v: unknown): string {
+  if (typeof v !== "string") return "";
+  const raw = v.normalize("NFC");
+  // Checked before spaces are collapsed: a tab or newline is refused, not turned into a space.
+  if (!/^[\p{L}\p{N} ._-]*$/u.test(raw)) return "";
+  const s = raw.trim().replace(/ +/g, " ");
+  if (!s || s.length > FONT_NAME_MAX) return "";
+  if (GENERIC_FAMILIES.has(s.toLowerCase())) return "";
+  return s;
+}
+
+/** The family list for one preset choice, ending in MONO_FALLBACK. A "custom" choice with no usable name is the default. */
+export function monoStack(id: string, custom = ""): string {
+  const p = monoPreset(id);
+  if (p.id === "custom") {
+    const name = sanitizeFontFamily(custom);
+    return name ? `"${name}", ${MONO_FALLBACK}` : MONO_FALLBACK;
+  }
+  if (p.id === "system") return `ui-monospace, ${SYSTEM_MONO_FAMILIES.map((f) => `"${f}"`).join(", ")}, ${MONO_FALLBACK}`;
+  return p.family === "Cascadia Mono Variable" ? MONO_FALLBACK : `"${p.family}", ${MONO_FALLBACK}`;
+}
+
+/** The settings fonts.ts reads (a structural subset of Settings, so the store does not import this module's callers). */
+export interface FontSettings {
+  editorFontFamily: string;
+  editorFontCustom: string;
+  editorFontSize: number;
+  editorFontWeight: string;
+  /** Line height in percent of the font size. */
+  editorLineHeight: number;
+  /** "editor" (follow the editor's font) or a preset id. */
+  gridFontFamily: string;
+  gridFontCustom: string;
+  gridFontSize: number;
+  gridFontWeight: string;
+  gridRowDensity: string;
+}
+
+/** The preset id and custom name a surface draws with ("editor" resolved for the grid). */
+export function surfaceFont(s: FontSettings, surface: "editor" | "grid"): { id: string; custom: string } {
+  if (surface === "grid" && s.gridFontFamily !== "editor") return { id: s.gridFontFamily, custom: s.gridFontCustom };
+  return { id: s.editorFontFamily, custom: s.editorFontCustom };
+}
+
+export function fontStack(s: FontSettings, surface: "editor" | "grid"): string {
+  const f = surfaceFont(s, surface);
+  return monoStack(f.id, f.custom);
+}
+
+/** Whether the surface's font has a real italic face (a typed or system font is assumed to). */
+export function hasItalic(s: FontSettings, surface: "editor" | "grid"): boolean {
+  return monoPreset(surfaceFont(s, surface).id).italic;
+}
+
+/** Monaco's line height in whole pixels. */
+export function editorLineHeightPx(s: Pick<FontSettings, "editorFontSize" | "editorLineHeight">): number {
+  return Math.max(s.editorFontSize + 2, Math.round((s.editorFontSize * s.editorLineHeight) / 100));
+}
+
+export interface GridMetrics {
+  /** Cell text size in px. */
+  font: number;
+  /** Header and row-marker text size in px. */
+  header: number;
+  /** Key / foreign-key mark size in px. */
+  mark: number;
+  /** Cell text weight. */
+  weight: string;
+  /** Horizontal cell padding in px. */
+  padding: number;
+  row: number;
+  headerRow: number;
+}
+
+const DENSITY_PAD: Record<GridDensity, number> = { compact: 4, comfortable: 6, roomy: 10 };
+
+/**
+ * The grid's sizes, all whole pixels (fractional canvas text draws blurrier on Windows). Comfortable at 12 px gives
+ * 22 px rows and a 26 px header, the sizes the grid had at its old 0.93 scale.
+ */
+export function gridMetrics(s: Pick<FontSettings, "gridFontSize" | "gridFontWeight" | "gridRowDensity">): GridMetrics {
+  const font = Math.round(s.gridFontSize);
+  const pad = DENSITY_PAD[(GRID_DENSITIES as readonly string[]).includes(s.gridRowDensity) ? (s.gridRowDensity as GridDensity) : "comfortable"];
+  const row = Math.round(font * 4 / 3) + pad;
+  return {
+    font,
+    header: Math.max(9, font - 1),
+    mark: Math.max(8, Math.round(font * 0.75)),
+    weight: (FONT_WEIGHTS as readonly string[]).includes(s.gridFontWeight) ? s.gridFontWeight : "400",
+    padding: Math.round((font * 2) / 3),
+    row,
+    headerRow: row + 4,
+  };
+}
+
+/**
+ * Whether `family` is installed (or loaded as a web font): text in "family, fallback" must measure differently from the
+ * fallback alone, for both a monospace and a serif fallback (one of them may happen to match). document.fonts.check()
+ * cannot tell: it answers true for a family it does not know. Null when there is no canvas (tests, a locked-down webview).
+ */
+export function isFontAvailable(family: string, ctx?: Pick<CanvasRenderingContext2D, "font" | "measureText"> | null): boolean | null {
+  const c = ctx ?? (typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null);
+  if (!c) return null;
+  const sample = "mmmmmmmmmmlli10OWQ@#";
+  const width = (font: string) => {
+    c.font = font;
+    return c.measureText(sample).width;
+  };
+  for (const generic of ["monospace", "serif"]) {
+    if (width(`72px "${family}", ${generic}`) !== width(`72px ${generic}`)) return true;
+  }
+  return false;
+}
+
+/** Whether `family` draws every character the same width (the grid cuts text by one fixed advance). */
+export function isMonospace(family: string, ctx?: Pick<CanvasRenderingContext2D, "font" | "measureText"> | null): boolean | null {
+  const c = ctx ?? (typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null);
+  if (!c) return null;
+  c.font = `72px "${family}", monospace`;
+  return Math.abs(c.measureText("iiiii").width - c.measureText("WWWWW").width) < 0.5;
+}

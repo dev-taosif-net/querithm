@@ -25,7 +25,9 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, GRID_SCALE, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepTopRow, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { cellFont, DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
+import { gridMetrics, MONO_FALLBACK, type GridMetrics } from "../../theme/fonts";
 import { decimalData, dynamicColumn, editInfo, makeBatch } from "./fixtures";
 import { EngineValues } from "../../ipc/contract";
 import { columnDetail, columnOffsets, createVisibleColumns, fullyVisibleColumns, matchColumns, readoutText } from "../goToColumn";
@@ -63,6 +65,15 @@ const handle = () => {
   return ref;
 };
 
+/** The default grid font's sizes (12 px, comfortable): what every grid draws with unless a test sets another font. */
+const M = DEFAULT_GRID_FONT.metrics;
+/** Header mark widths at those sizes: one letter (P / F), PF, and "?" (whole pixels). */
+const LEAD = M.mark, LEAD_PF = Math.round(M.mark * 1.55), NULLABLE = Math.round(M.header * 0.73);
+/** Grid font metrics at a size and density. */
+const metricsAt = (gridFontSize: number, gridRowDensity = "comfortable", gridFontWeight = "400") => gridMetrics({ gridFontSize, gridFontWeight, gridRowDensity });
+/** Publishes a grid font, as src/app/fontEffects.ts does once the font has loaded. */
+const setGridFont = (m: GridMetrics, stack = MONO_FALLBACK, italic = true) => act(() => useGridFont.setState(gridFontOf(stack, m, italic), true));
+
 /** A canvas that records every fillText with the ink and font it was drawn in; monospace, 7 px per character. */
 function headerCtx() {
   const texts: { text: string; x: number; fill: string; font: string }[] = [];
@@ -82,6 +93,7 @@ const headerTheme = (font: string) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  useGridFont.setState(DEFAULT_GRID_FONT, true);
   useUi.setState({ dialogs: [] });
   document.documentElement.style.setProperty("--q-null", "#999");
   document.documentElement.style.setProperty("--q-warn", "#f59e0b");
@@ -106,8 +118,9 @@ describe("tint / gridTheme", () => {
     document.documentElement.style.setProperty("--q-accent", "#123456");
     const t = gridTheme();
     expect(t.accentColor).toBe("#123456");
-    expect(t.fontFamily).toContain("JetBrains Mono");
-    expect(t.cellHorizontalPadding).toBeCloseTo(8 * 0.93);
+    expect(t.fontFamily).toBe(MONO_FALLBACK);
+    expect(t.fontFamily?.startsWith('"Cascadia Mono Variable"')).toBe(true);
+    expect(t.cellHorizontalPadding).toBe(8);
   });
   it("labels the accent fill (a selected column's header) in the theme's --q-accent-fg; white when a theme sets none", () => {
     const s = document.documentElement.style;
@@ -155,7 +168,6 @@ describe("tint / gridTheme", () => {
 });
 
 describe("fit-to-data widths", () => {
-  const S = GRID_SCALE;
   const textCol = (name: string, values: (string | null)[], meta: Record<string, string> = {}) => ({ name, type: new Utf8(), values, meta: { "q:typeName": "nvarchar", ...meta } });
   const intCol = (name: string, values: (number | null)[], meta: Record<string, string> = {}) => ({ name, type: new Int32(), values, meta: { "q:typeName": "int", ...meta } });
   const widthOf = (i: number) => P().columns[i].width;
@@ -171,15 +183,15 @@ describe("fit-to-data widths", () => {
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="w" />);
-    // 6 characters of value, a 4-character header: the value decides (6 × 6.696 + 2 × 7.44).
-    expect(widthOf(0)).toBe(Math.round(6 * 0.6 * 12 * S + 16 * S));
-    expect(widthOf(0)).toBe(55);
+    // 6 characters of value, a 4-character header: the value decides (6 × 7.2 + 2 × 8).
+    expect(widthOf(0)).toBe(Math.round(6 * 0.6 * M.font + 2 * M.padding));
+    expect(widthOf(0)).toBe(59);
     // 123456 + 2 characters of headroom.
-    expect(widthOf(1)).toBe(Math.round(8 * 0.6 * 12 * S + 16 * S));
+    expect(widthOf(1)).toBe(Math.round(8 * 0.6 * M.font + 2 * M.padding));
     // 100 characters are capped at 34, then at 240 px.
     expect(widthOf(2)).toBe(240);
     // A long name over a short value: the header gets max(1 + 6, 12) characters and loses its middle to "…".
-    expect(widthOf(3)).toBe(Math.round(12 * 0.6 * 11 * S + 16 * S));
+    expect(widthOf(3)).toBe(Math.round(12 * 0.6 * M.header + 2 * M.padding));
     // A tiny value never makes a column narrower than 48 px.
     expect(widthOf(4)).toBe(48);
     expect(fitWidth(rs.columns[4], 40, true)).toBeGreaterThan(240); // numbers are never capped (never cut)
@@ -194,21 +206,21 @@ describe("fit-to-data widths", () => {
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="w" />);
-    const label = 8 * 0.6 * 11 * S;
-    expect(widthOf(0)).toBe(Math.round(Math.max(4 * 0.6 * 12 * S, label) + 16 * S));
-    expect(widthOf(1)).toBe(Math.round(label + 14 * S + 16 * S));
-    expect(widthOf(2)).toBe(Math.round(label + 9 * S + 8 * S + 16 * S));
+    const label = 8 * 0.6 * M.header;
+    expect(widthOf(0)).toBe(Math.round(Math.max(4 * 0.6 * M.font, label) + 2 * M.padding));
+    expect(widthOf(1)).toBe(Math.round(label + LEAD_PF + 2 * M.padding));
+    expect(widthOf(2)).toBe(Math.round(label + LEAD + NULLABLE + 2 * M.padding));
   });
 
   it("uses a type-based width until rows arrive (and for a set without rows)", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([textCol("customer_name", []), intCol("n", [])]));
     render(<ResultGrid rs={rs} executionId="w" />);
-    expect(widthOf(0)).toBe(Math.round(118 * S));
-    expect(widthOf(1)).toBe(Math.round(64 * S));
+    expect(widthOf(0)).toBe(Math.round((118 * M.font) / 12));
+    expect(widthOf(1)).toBe(Math.round((64 * M.font) / 12));
     act(() => rs.append(makeBatch([textCol("customer_name", ["Contoso"]), intCol("n", [7])])));
     expect(widthOf(1)).toBe(48);
-    expect(widthOf(0)).toBe(Math.round(13 * 0.6 * 11 * S + 16 * S));
+    expect(widthOf(0)).toBe(Math.round(13 * 0.6 * M.header + 2 * M.padding));
   });
 
   it("grows a number column once when a later batch holds a wider value, never shrinks it, and leaves text columns alone", () => {
@@ -217,7 +229,7 @@ describe("fit-to-data widths", () => {
     render(<ResultGrid rs={rs} executionId="w" />);
     const n0 = widthOf(0), t0 = widthOf(1);
     act(() => rs.append(makeBatch([intCol("n", [1234567890, 3]), textCol("t", ["a much longer text value than before", "x"])])));
-    expect(widthOf(0)).toBe(Math.round(12 * 0.6 * 12 * S + 16 * S));
+    expect(widthOf(0)).toBe(Math.round(12 * 0.6 * M.font + 2 * M.padding));
     expect(widthOf(0)).toBeGreaterThan(n0);
     expect(widthOf(1)).toBe(t0);
     const grown = widthOf(0);
@@ -257,7 +269,6 @@ describe("fit-to-data widths", () => {
 });
 
 describe("header marks", () => {
-  const S = GRID_SCALE;
   const menuBounds = { x: 70, y: 0, width: 30, height: 28 };
   const rect = { x: 0, y: 0, width: 100, height: 28 };
   const header = (col: number, opts: { selected?: boolean; hovered?: boolean; width?: number; font?: string; rs?: ArrowResultSet } = {}) => {
@@ -274,12 +285,12 @@ describe("header marks", () => {
     expect(id.map((t) => t.text)).toEqual(["P", "id"]);
     expect(id[0]).toMatchObject({ fill: "#f59e0b" });
     expect(id[0].font).toContain("800");
-    expect(id[1]).toMatchObject({ fill: "#1e293b", x: id[0].x + 9 * S });
+    expect(id[1]).toMatchObject({ fill: "#1e293b", x: id[0].x + LEAD });
     // name: foreign key, nullable: "F", "name", "?".
     const name = header(1);
     expect(name.map((t) => t.text)).toEqual(["F", "name", "?"]);
     expect(name[0]).toMatchObject({ x: 8, fill: "#3b82f6" });
-    expect(name[2]).toMatchObject({ fill: "#999", x: 8 + 9 * S + 4 * 7 });
+    expect(name[2]).toMatchObject({ fill: "#999", x: 8 + LEAD + 4 * 7 });
     expect(name[2].font).toContain("400");
     // qty: key and foreign key, nullability unknown: "PF", no "?".
     expect(header(2).map((t) => [t.text, t.fill])).toEqual([["PF", "#f59e0b"], ["qty", "#1e293b"]]);
@@ -301,8 +312,8 @@ describe("header marks", () => {
   it("right-aligns a number column's title over its values", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
     const [p, idText] = header(0, { font: "marks-right" });
-    // Block = P (9 × S) + "id" (2 × 7), ending at the right padding.
-    expect(p.x).toBeCloseTo(100 - 8 - (9 * S + 14));
+    // Block = P (the mark's width) + "id" (2 × 7), ending at the right padding.
+    expect(p.x).toBeCloseTo(100 - 8 - (LEAD + 14));
     expect(idText.x + 14).toBeCloseTo(92);
     // A text column stays on the left.
     expect(header(1)[0].x).toBe(8);
@@ -313,7 +324,7 @@ describe("header marks", () => {
     rs.setSort(1, "asc");
     render(<ResultGrid rs={rs} executionId="h" />);
     const sorted = header(1, { width: 100, font: "marks-sort" });
-    const end = (t: { text: string; x: number }) => t.x + (t.text === "?" ? 8 * S : t.text.length * 7);
+    const end = (t: { text: string; x: number }) => t.x + (t.text === "?" ? NULLABLE : t.text.length * 7);
     for (const t of sorted) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
     const hovered = header(0, { hovered: true, font: "marks-hover" });
     for (const t of hovered) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
@@ -1287,8 +1298,7 @@ describe("goToColumn helpers", () => {
 
 // ---- Review fixes (B1, S1–S6, S10): numbers are never cut, Go to column keeps no stray rows, the readout stays current.
 describe("number widths read every row (B1)", () => {
-  const S = GRID_SCALE;
-  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * 12 * S + 16 * S);
+  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * M.font + 2 * M.padding);
   const ints = (n: number, wide: { at: number; value: number }) => Array.from({ length: n }, (_, i) => (i === wide.at ? wide.value : i % 10));
 
   it("the first batch: a wide number past the first 200 rows sizes the column", () => {
@@ -1424,7 +1434,6 @@ describe("number widths read every row (B1)", () => {
 });
 
 describe("header names keep their end (S3) and wide characters count double (S4)", () => {
-  const S = GRID_SCALE;
   it("similar long names cut in the middle stay distinct, with at least 12 characters of name", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([
@@ -1433,7 +1442,7 @@ describe("header names keep their end (S3) and wide characters count double (S4)
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="s3" />);
-    expect(P().columns[0].width).toBe(Math.round(12 * 0.6 * 11 * S + 16 * S));
+    expect(P().columns[0].width).toBe(Math.round(12 * 0.6 * M.header + 2 * M.padding));
     const draw = (col: number) => {
       const { ctx, texts } = headerCtx();
       // 12 characters of room at 7 px.
@@ -1471,20 +1480,19 @@ describe("header names keep their end (S3) and wide characters count double (S4)
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="s4" />);
-    expect(P().columns[0].width).toBe(Math.round(14 * 0.6 * 12 * S + 16 * S));
-    expect(P().columns[1].width).toBe(Math.round(7 * 0.6 * 12 * S + 16 * S));
+    expect(P().columns[0].width).toBe(Math.round(14 * 0.6 * M.font + 2 * M.padding));
+    expect(P().columns[1].width).toBe(Math.round(7 * 0.6 * M.font + 2 * M.padding));
   });
 });
 
 describe("a finished set without rows (S2)", () => {
   it("fits the whole column name (names are all it shows); before the set finishes it uses the type's width", () => {
-    const S = GRID_SCALE;
-    const rs = new ArrowResultSet(0);
+      const rs = new ArrowResultSet(0);
     rs.append(makeBatch([{ name: "customer_lifetime_value_bucket", type: new Int32(), values: [], meta: { "q:typeName": "int", "q:pk": "1" } }]));
     render(<ResultGrid rs={rs} executionId="s2" />);
-    expect(P().columns[0].width).toBe(Math.round(64 * S));
+    expect(P().columns[0].width).toBe(Math.round((64 * M.font) / 12));
     act(() => rs.finish(false));
-    expect(P().columns[0].width).toBe(Math.round(30 * 0.6 * 11 * S + 9 * S + 16 * S));
+    expect(P().columns[0].width).toBe(Math.round(30 * 0.6 * M.header + LEAD + 2 * M.padding));
   });
 });
 
@@ -1607,8 +1615,7 @@ describe("the footer readout stays current (S5, S6)", () => {
 });
 
 describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
-  const S = GRID_SCALE;
-  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * 12 * S + 16 * S);
+  const numPx = (chars: number) => Math.round((chars + 2) * 0.6 * M.font + 2 * M.padding);
   /** A frame queue the test runs by hand: what is pending, and what was cancelled. */
   function frames() {
     const pending = new Map<number, FrameRequestCallback>();
@@ -1642,7 +1649,7 @@ describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
     // Nothing read synchronously at batch time: the first rows' width (1.5) holds meanwhile ("###" covers wider ones).
     expect(reads).toEqual([]);
     const first = P().columns[0].width;
-    expect(first).toBe(48);
+    expect(first).toBe(numPx(3)); // "1.5" + 2 characters of headroom
     const slices: number[] = [];
     let columnsBefore = P().columns;
     while (q.pending.size) {
@@ -1686,7 +1693,7 @@ describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
     rs.append(floats(10, 99));
     render(<ResultGrid rs={rs} executionId="fl" />);
     while (q.pending.size) q.run();
-    expect(P().columns[0].width).toBe(48);
+    expect(P().columns[0].width).toBe(numPx(3));
     act(() => rs.append(floats(5_000, 4_000)));
     expect(q.pending.size).toBe(1); // the new batch replaced the frame, never added one
     while (q.pending.size) q.run();
@@ -1708,5 +1715,158 @@ describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
     unmount();
     expect(q.pending.size).toBe(0);
     expect(window.cancelAnimationFrame).toHaveBeenCalled();
+  });
+});
+
+// ---- Fonts and readability (docs/plans/font-picker.md §4): whole-pixel sizes from the grid font, applied by
+// src/app/fontEffects.ts once the font has loaded.
+describe("grid font", () => {
+  const STACK = '"JetBrains Mono Variable", ' + MONO_FALLBACK;
+  const rowsSet = (n: number) => {
+    const rs = new ArrowResultSet(0);
+    const v = Array.from({ length: n }, (_, i) => i);
+    rs.append(makeBatch([
+      { name: "id", type: new Int32(), values: v, meta: { "q:typeName": "int", "q:ordinal": "0" } },
+      { name: "name", type: new Utf8(), values: v.map((i) => `name ${i}`), meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+    ]));
+    rs.finish(false);
+    return rs;
+  };
+
+  it("theme font strings are whole pixels at every size, weight and density (no 11.16 px, no float noise)", () => {
+    for (let size = 9; size <= 20; size++) {
+      for (const density of ["compact", "comfortable", "roomy"]) {
+        for (const weight of ["400", "500", "600"]) {
+          const m = metricsAt(size, density, weight);
+          const t = gridTheme(gridFontOf(STACK, m, false));
+          expect(t.baseFontStyle).toBe(`${weight} ${size}px`);
+          expect(t.headerFontStyle).toBe(`600 ${m.header}px`);
+          expect(t.markerFontStyle).toBe(`${m.header}px`);
+          expect(t.editorFontSize).toBe(`${size}px`);
+          expect(t.fontFamily).toBe(STACK);
+          expect(Number.isInteger(t.cellHorizontalPadding)).toBe(true);
+          for (const f of [t.baseFontStyle, t.headerFontStyle, t.markerFontStyle]) expect(f).toMatch(/^(\d{3} )?\d+px$/);
+        }
+      }
+    }
+  });
+
+  it("a mounted grid follows the grid font: theme, row and header height, padding and the data attributes", () => {
+    const { container } = render(<ResultGrid rs={build()} executionId="gf" />);
+    const box = container.querySelector<HTMLElement>("[data-q-grid-font]")!;
+    expect(P().theme).toMatchObject({ baseFontStyle: "400 12px", headerFontStyle: "600 11px", fontFamily: MONO_FALLBACK, cellHorizontalPadding: 8 });
+    expect([P().rowHeight, P().headerHeight]).toEqual([22, 26]);
+    expect(box.dataset.qGridFont).toBe(`400 12px ${MONO_FALLBACK}`);
+    expect(box.dataset.qGridRow).toBe("22");
+    const m = metricsAt(16, "roomy", "500");
+    setGridFont(m, STACK, false);
+    expect(P().theme).toMatchObject({ baseFontStyle: "500 16px", headerFontStyle: `600 ${m.header}px`, fontFamily: STACK, cellHorizontalPadding: m.padding });
+    expect([P().rowHeight, P().headerHeight]).toEqual([m.row, m.headerRow]);
+    expect(box.dataset.qGridFont).toBe(cellFont(STACK, m));
+    expect(box.dataset.qGridFont).toBe(`500 16px ${STACK}`);
+    expect(box.dataset.qGridRow).toBe(String(m.row));
+  });
+
+  it("header marks take the grid font's whole-pixel sizes", () => {
+    render(<ResultGrid rs={build()} executionId="gf-marks" />);
+    const m = metricsAt(18);
+    setGridFont(m);
+    const { ctx, texts } = headerCtx();
+    P().drawHeader({ ctx, columnIndex: 1, menuBounds: { x: 170, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("gf-marks"), rect: { x: 0, y: 0, width: 200, height: 28 } }, vi.fn());
+    expect(texts.map((t) => [t.text, t.font.split(" ").slice(0, 2).join(" ")])).toEqual([["F", `800 ${m.mark}px`], ["name", "600 10px"], ["?", `400 ${m.header}px`]]);
+    expect(texts[1].x).toBe(8 + m.mark);
+  });
+
+  it("fit-to-data widths are worked out again from the stored character counts; a user's width stays", () => {
+    const rs = rowsSet(20);
+    render(<ResultGrid rs={rs} executionId="gf-fit" />);
+    const at = (m: GridMetrics) => [fitWidth(rs.columns[0], 2, true, m), fitWidth(rs.columns[1], 7, false, m)];
+    expect([P().columns[0].width, P().columns[1].width]).toEqual(at(M));
+    const big = metricsAt(20);
+    setGridFont(big);
+    expect([P().columns[0].width, P().columns[1].width]).toEqual(at(big));
+    expect(P().columns[1].width).toBeGreaterThan(at(M)[1]);
+    act(() => P().onColumnResize({ id: "1" }, 300, 1));
+    const small = metricsAt(9);
+    setGridFont(small);
+    expect([P().columns[0].width, P().columns[1].width]).toEqual([at(small)[0], 300]);
+    expect(P().columns[0].width).toBeLessThan(at(big)[0]); // a smaller font narrows a fitted column again
+  });
+
+  it("keeps the top row when the row height changes, and a grid shown again later starts on that row", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const rs = rowsSet(500);
+    const view = render(<ResultGrid rs={rs} executionId="gf-scroll" />);
+    const scroll = view.getByTestId("scroll");
+    scroll.scrollTop = 40 * 22; // row 40 at the top
+    fireEvent.scroll(scroll);
+    const m = metricsAt(16, "roomy");
+    setGridFont(m);
+    expect(scrollTo).not.toHaveBeenCalled(); // next frame, once Glide has laid out the new heights
+    act(() => frames.splice(0).forEach((f) => f(0)));
+    expect(scrollTo).toHaveBeenCalledWith(0, 40, "vertical", 0, 0, { vAlign: "start" });
+    // The same font again: nothing moves.
+    scrollTo.mockClear();
+    setGridFont(m);
+    act(() => frames.splice(0).forEach((f) => f(0)));
+    expect(scrollTo).not.toHaveBeenCalled();
+    // Hidden (unmounted) while the font changes: it mounts on row 40 at the new height.
+    view.unmount();
+    const compact = metricsAt(10, "compact");
+    setGridFont(compact);
+    render(<ResultGrid rs={rs} executionId="gf-scroll" />);
+    expect(P().scrollOffsetY).toBe(40 * compact.row);
+  });
+
+  it("keepTopRow: the nearest row at the old height, moved to the new one; no change, no move", () => {
+    const mem = { y: 22 * 7 + 10, rowPx: 22 };
+    expect(keepTopRow(mem, 22)).toBeNull();
+    expect(keepTopRow(mem, 30)).toBe(7);
+    expect(mem).toEqual({ y: 210, rowPx: 30 });
+    expect(keepTopRow({ y: 50, rowPx: 0 }, 20)).toBe(0);
+  });
+
+  it("forgets the measured advance when the grid font changes (a string measured before its font loaded)", () => {
+    const ctx = { font: "", measureText: vi.fn(() => ({ width: 7 })) };
+    const font = "400 12px gf-advance";
+    fitText(ctx as never, "x".repeat(40), 100, font);
+    fitText(ctx as never, "x".repeat(40), 100, font);
+    expect(ctx.measureText).toHaveBeenCalledTimes(1);
+    setGridFont(metricsAt(13));
+    fitText(ctx as never, "x".repeat(40), 100, font);
+    expect(ctx.measureText).toHaveBeenCalledTimes(2);
+  });
+
+  it("draws a narrow NULL italic only in a font with a real italic face", () => {
+    const narrow = (italic: boolean) => {
+      setGridFont(M, STACK, italic);
+      const { ctx, texts } = headerCtx();
+      drawFitted({ ctx, rect: { x: 0, y: 0, width: 40, height: 22 }, theme: { cellHorizontalPadding: 8, baseFontFull: "12px gf-null", textDark: "#n", textBubble: "#f" }, cell: { kind: GridCellKind.Text, data: "", displayData: "NULL", allowOverlay: false }, highlighted: false } as never, vi.fn());
+      return texts[0].font;
+    };
+    expect(narrow(true)).toBe("italic 12px gf-null");
+    expect(narrow(false)).toBe("12px gf-null");
+  });
+
+  // ResultGrid's one engine-specific draw path: SQLite's integer / real cells right-aligned like a number column.
+  it.each([9, 20])("SQLite: integer and real cells stay right-aligned at grid font %i px, and fit or show ### by that size", (size) => {
+    const m = metricsAt(size);
+    setGridFont(m);
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch(dynamicColumn("v", [[1, "42"], [2, "1.5"], [3, "it's"], [1, "1234567890123"]], 0)));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId={`sqlite-${size}`} engine="sqlite" />);
+    expect([0, 1, 2, 3].map((r) => cell(0, r).contentAlign)).toEqual(["right", "right", undefined, "right"]);
+    expect(P().theme.baseFontStyle).toBe(`400 ${size}px`);
+    // The tooltip shows a number only when it does not fit the column at this size (0.6 em per character).
+    const fits = (width: number) => {
+      act(() => P().onItemHovered({ kind: "cell", location: [0, 3], bounds: { x: 0, y: 0, width, height: m.row } }));
+      return document.querySelector('[role="tooltip"]') === null;
+    };
+    const need = 13 * 0.6 * size + 2 * m.padding;
+    expect(fits(Math.ceil(need))).toBe(true);
+    expect(fits(Math.floor(need) - 1)).toBe(false);
   });
 });

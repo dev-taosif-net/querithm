@@ -16,7 +16,8 @@ import { toast, useUi } from "../store/ui";
 import { selectionStats, type SelectionStats } from "./selectionStats";
 export { formatStatNumber, type SelectionStats } from "./selectionStats";
 import { clampLeft } from "./tipPosition";
-import { GRID_HEADER_PX, GRID_ROW_PX, GRID_SCALE } from "./gridScale";
+import { cellFont, gridFontNow, useGridFont, type GridFont } from "./gridScale";
+import type { GridMetrics } from "../theme/fonts";
 import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
@@ -40,6 +41,9 @@ interface AutoWidths {
   batches: number;
   /** Bumped on every change, so the column list is rebuilt only then. */
   stamp: number;
+  /** The grid font the widths were fitted at (GridFont key and metrics): a new font fits them again from `chars`. */
+  font: string;
+  m: GridMetrics;
 }
 
 // Result-owned state survives view switches and is released with the result set.
@@ -50,18 +54,32 @@ interface GridViewMemory {
   order: number;
   x: number;
   y: number;
+  /** The row height `y` was scrolled at: a grid shown again after a font change starts on the same row. */
+  rowPx: number;
 }
 const gridViews = new WeakMap<ArrowResultSet, Map<string, GridViewMemory>>();
 function gridView(rs: ArrowResultSet, key: string): GridViewMemory {
   let views = gridViews.get(rs);
   if (!views) gridViews.set(rs, views = new Map());
   let view = views.get(key);
-  if (!view) views.set(key, view = { widths: {}, auto: null, selection: { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, order: rs.viewVersion, x: 0, y: 0 });
+  if (!view) views.set(key, view = { widths: {}, auto: null, selection: { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, order: rs.viewVersion, x: 0, y: 0, rowPx: gridFontNow().metrics.row });
   if (view.order !== rs.viewVersion) {
     view.selection = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
     view.order = rs.viewVersion;
   }
   return view;
+}
+
+/**
+ * The remembered scroll position moved to `row` px rows, on the same top row (round(y / old row)). Returns that row, or
+ * null when the row height did not change.
+ */
+export function keepTopRow(memory: Pick<GridViewMemory, "y" | "rowPx">, row: number): number | null {
+  if (memory.rowPx === row) return null;
+  const top = memory.rowPx > 0 ? Math.round(memory.y / memory.rowPx) : 0;
+  memory.rowPx = row;
+  memory.y = top * row;
+  return top;
 }
 
 function cssVar(name: string) {
@@ -127,7 +145,12 @@ function alphaOf(value: string, fallback: number): number {
   return v.endsWith("%") ? n / 100 : n;
 }
 
-export function gridTheme(): Partial<Theme> {
+/**
+ * The grid's theme: colors from the CSS variables, fonts and padding from the grid font (whole pixels:
+ * src/theme/fonts.ts gridMetrics; fractional canvas text draws blurrier on Windows).
+ */
+export function gridTheme(gf: GridFont = gridFontNow()): Partial<Theme> {
+  const m = gf.metrics;
   // Text on the accent fill (a selected column's header): the theme's own label color. Several App Themes have a light
   // accent with a dark label, where white was 1.6–2.0:1 (Cortado, Fathom, Damson, Juniper).
   const accentFg = cssVar("--q-accent-fg") || "#ffffff";
@@ -160,12 +183,12 @@ export function gridTheme(): Partial<Theme> {
     horizontalBorderColor: tint(cssVar("--q-line"), 0.55),
     drilldownBorder: cssVar("--q-line"),
     linkColor: cssVar("--q-accent"),
-    headerFontStyle: `600 ${11 * GRID_SCALE}px`,
-    baseFontStyle: `${12 * GRID_SCALE}px`,
-    markerFontStyle: `${11 * GRID_SCALE}px`,
-    fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", "Cascadia Code", Menlo, monospace',
-    editorFontSize: `${12 * GRID_SCALE}px`,
-    cellHorizontalPadding: 8 * GRID_SCALE,
+    headerFontStyle: `600 ${m.header}px`,
+    baseFontStyle: `${m.weight} ${m.font}px`,
+    markerFontStyle: `${m.header}px`,
+    fontFamily: gf.stack,
+    editorFontSize: `${m.font}px`,
+    cellHorizontalPadding: m.padding,
     cellVerticalPadding: 3,
     lineHeight: 1.4,
   };
@@ -178,6 +201,8 @@ const headerIcons: SpriteMap = { qEmpty: () => `<svg xmlns="http://www.w3.org/20
 /** The fixed advance of the grid's monospace font, per canvas font string; measured again once the web font loads. */
 const advance = new Map<string, number>();
 if (typeof document !== "undefined") document.fonts?.addEventListener?.("loadingdone", () => advance.clear());
+// A new grid font: the old strings' advances are never asked for again.
+useGridFont.subscribe(() => advance.clear());
 /** Latin keeps the monospace advance; other text (CJK, emoji, ⏎) is measured. A code-unit scan, not a pattern: cells hold SQL. */
 function latin(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -313,7 +338,8 @@ function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
   ctx.fillStyle = ink;
   ctx.textAlign = "left";
   if (chipW > rect.width - 2 * pad) {
-    ctx.font = `italic ${font}`;
+    // Italic only in a font with a real italic face: never a synthetic slant.
+    ctx.font = gridFontNow().italic ? `italic ${font}` : font;
     ctx.fillText("NULL", right ? rect.x + rect.width - pad - textW : rect.x + pad, y);
   } else {
     const chipH = Math.max(4, rect.height - 8);
@@ -330,9 +356,9 @@ function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
 }
 
 // ---- Fit-to-data widths: a monospace advance of 0.6 em, never measured (no measureText while sizing or scrolling).
-const CELL_ADVANCE = 0.6 * 12 * GRID_SCALE;
-const HEADER_ADVANCE = 0.6 * 11 * GRID_SCALE;
-const CELL_PADDING = 8 * GRID_SCALE;
+// The grid takes monospace fonts only (fitText cuts by one fixed advance).
+const cellAdvance = (m: GridMetrics) => 0.6 * m.font;
+const headerAdvance = (m: GridMetrics) => 0.6 * m.header;
 /** Rows sampled for a text column's starting width (number columns read every row). */
 const WIDTH_SAMPLE = 200;
 /** Text values wider than this many characters are cut with "…" (the user can widen the column). */
@@ -344,10 +370,10 @@ const MAX_WIDTH = 240;
 
 /** The header's mark before the name: P (primary key), F (foreign key) or PF. */
 const leadMark = (c: ColumnModel) => (c.pk && c.fk ? "PF" : c.pk ? "P" : c.fk ? "F" : "");
-/** Room the header's marks take: the lead letter(s) and "?" after the name when the column is nullable. */
-function markWidth(c: ColumnModel): { lead: number; nullable: number } {
+/** Room the header's marks take (whole pixels): the lead letter(s) and "?" after the name when the column is nullable. */
+function markWidth(c: ColumnModel, m: GridMetrics): { lead: number; nullable: number } {
   const lead = leadMark(c);
-  return { lead: (lead === "PF" ? 14 : lead ? 9 : 0) * GRID_SCALE, nullable: c.nullable === true ? 8 * GRID_SCALE : 0 };
+  return { lead: lead === "PF" ? Math.round(m.mark * 1.55) : lead ? m.mark : 0, nullable: c.nullable === true ? Math.round(m.header * 0.73) : 0 };
 }
 
 /**
@@ -355,11 +381,11 @@ function markWidth(c: ColumnModel): { lead: number; nullable: number } {
  * number gets 2 characters of headroom and is never cut. The header gets min(name, max(value + 6, 12)) characters, and
  * a longer name loses its middle to "…", keeping the end that tells similar names apart (the tooltip holds it whole).
  */
-export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean): number {
+export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, gm: GridMetrics = gridFontNow().metrics): number {
   const v = numeric ? valueChars + 2 : Math.min(valueChars, TEXT_CHARS);
   const label = Math.min(advances(c.name), Math.max(v + 6, LABEL_MIN));
-  const m = markWidth(c);
-  const px = Math.max(v * CELL_ADVANCE, label * HEADER_ADVANCE + m.lead + m.nullable) + 2 * CELL_PADDING;
+  const m = markWidth(c, gm);
+  const px = Math.max(v * cellAdvance(gm), label * headerAdvance(gm) + m.lead + m.nullable) + 2 * gm.padding;
   return Math.round(Math.min(Math.max(px, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH));
 }
 
@@ -367,7 +393,7 @@ export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean): 
  * Width before any row has arrived: a typical value of the type. A finished set without rows shows only its names, so
  * there the whole name (and its marks) fits too.
  */
-function fallbackWidth(c: ColumnModel, complete: boolean): number {
+function fallbackWidth(c: ColumnModel, complete: boolean, gm: GridMetrics): number {
   const t = c.typeName.toLowerCase();
   const d = t === "date" ? 84
     : t.includes("offset") || t.includes("tz") ? 200
@@ -376,10 +402,11 @@ function fallbackWidth(c: ColumnModel, complete: boolean): number {
     : t.includes("unique") || t === "uuid" ? 260
     : t.includes("char") || t.includes("text") || t === "xml" ? 110
     : 56;
-  const typical = Math.round((d + 8) * GRID_SCALE);
+  // The typical widths are for 12 px text.
+  const typical = Math.round(((d + 8) * gm.font) / 12);
   if (!complete) return typical;
-  const m = markWidth(c);
-  return Math.max(typical, Math.round(advances(c.name) * HEADER_ADVANCE + m.lead + m.nullable + 2 * CELL_PADDING));
+  const m = markWidth(c, gm);
+  return Math.max(typical, Math.round(advances(c.name) * headerAdvance(gm) + m.lead + m.nullable + 2 * gm.padding));
 }
 
 /**
@@ -417,12 +444,22 @@ function sampleColumn(rs: ArrowResultSet, col: number, from: number, to: number)
  * integer / real cells of a dynamically typed column), which only ever grow, so no number is cut. Returns the stamp the
  * column list is rebuilt on.
  */
-function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory): number {
+function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory, gf: GridFont = gridFontNow()): number {
   let a = memory.auto;
   const fresh = !a;
+  if (a && a.font !== gf.key) {
+    // Another font or size: every fitted width again from the stored character counts (user widths still win).
+    a.font = gf.key;
+    a.m = gf.metrics;
+    for (const [i, c] of rs.columns.entries()) {
+      const id = String(i);
+      if (a.chars[id] !== undefined) a.px[id] = fitWidth(c, a.chars[id], a.num[id], a.m);
+    }
+    a.stamp++;
+  }
   if (!a) {
     if (rs.rowCount === 0) return 0;
-    a = memory.auto = { px: {}, chars: {}, num: {}, classes: {}, scans: {}, batches: 0, stamp: 1 };
+    a = memory.auto = { px: {}, chars: {}, num: {}, classes: {}, scans: {}, batches: 0, stamp: 1, font: gf.key, m: gf.metrics };
     const n = Math.min(rs.rowCount, WIDTH_SAMPLE);
     rs.columns.forEach((c, i) => {
       const id = String(i);
@@ -467,7 +504,7 @@ function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory): number {
       const id = String(i);
       if (!fresh && !grown.has(i)) continue;
       // Only ever wider: a later batch or a staged value never narrows a column.
-      a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id]));
+      a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id], a.m));
     }
     if (!fresh && grown.size) a.stamp++;
   }
@@ -509,7 +546,7 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
     delete a.scans[id];
     if (job.chars <= a.chars[id]) continue;
     a.chars[id] = job.chars;
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], job.chars, true));
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], job.chars, true, a.m));
     grew = true;
   }
   if (grew) a.stamp++;
@@ -541,7 +578,7 @@ function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: Grid
     const id = String(i);
     if (chars <= a.chars[id]) continue;
     a.chars[id] = chars;
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], chars, true));
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], chars, true, a.m));
     grew = true;
   }
   if (grew) a.stamp++;
@@ -559,12 +596,13 @@ type HeaderTheme = Pick<Theme, "cellHorizontalPadding" | "textHeader" | "textHea
  */
 export function drawHeaderTitle(
   ctx: CanvasRenderingContext2D, c: ColumnModel, theme: HeaderTheme, rect: { x: number; y: number; width: number; height: number },
-  opts: { selected: boolean; numeric: boolean; end?: number; colors: { pk: string; fk: string; nul: string } },
+  opts: { selected: boolean; numeric: boolean; end?: number; colors: { pk: string; fk: string; nul: string }; metrics?: GridMetrics },
 ) {
+  const gm = opts.metrics ?? gridFontNow().metrics;
   const font = theme.headerFontFull ?? `${theme.headerFontStyle} ${theme.fontFamily}`;
   const ink = opts.selected ? theme.textHeaderSelected : theme.textHeader;
   const lead = leadMark(c);
-  const m = markWidth(c);
+  const m = markWidth(c, gm);
   const pad = theme.cellHorizontalPadding;
   const left = rect.x + pad;
   const right = opts.end ?? rect.x + rect.width - pad;
@@ -575,7 +613,7 @@ export function drawHeaderTitle(
   ctx.save();
   ctx.textAlign = "left";
   if (lead) {
-    ctx.font = `800 ${9 * GRID_SCALE}px ${theme.fontFamily}`;
+    ctx.font = `800 ${gm.mark}px ${theme.fontFamily}`;
     ctx.fillStyle = opts.selected ? ink : lead === "F" ? opts.colors.fk : opts.colors.pk;
     ctx.fillText(lead, x, y);
   }
@@ -583,7 +621,7 @@ export function drawHeaderTitle(
   ctx.fillStyle = ink;
   if (name) ctx.fillText(name, x + m.lead, y);
   if (m.nullable) {
-    ctx.font = `400 ${11 * GRID_SCALE}px ${theme.fontFamily}`;
+    ctx.font = `400 ${gm.header}px ${theme.fontFamily}`;
     ctx.fillStyle = opts.selected ? ink : opts.colors.nul;
     ctx.fillText("?", x + m.lead + nameW, y);
   }
@@ -600,8 +638,6 @@ function describe(c: ColumnModel, staging?: GridStaging): string {
   if (staging) parts.push(ec && !ec.locked ? "Editable" : `Read-only: ${ec?.lockReason ?? "not a table column"}`);
   return parts.join(" · ");
 }
-
-export { GRID_SCALE };
 
 /** An integer or real cell of a dynamically typed column (SQLite): right-aligned and copied unquoted, like a number column's. */
 const isNumberClass = (cls: StorageClass | null) => cls === StorageClass.Integer || cls === StorageClass.Real;
@@ -651,15 +687,29 @@ export function ResultGrid({
   const memory = useMemo(() => gridView(rs, viewKey), [rs, viewKey]);
   const [widths, setWidths] = useState(memory.widths);
   const [selection, setSelection] = useState(memory.selection);
-  const initialScroll = useRef({ x: memory.x, y: memory.y });
+  // The grid font (only mounted grids subscribe): a new value arrives once its font has loaded (src/app/fontEffects.ts).
+  const gf = useGridFont();
+  // Where the grid was, on the row it showed when the row height was another one (a font change while it was hidden).
+  const [initialScroll] = useState(() => {
+    keepTopRow(memory, gf.metrics.row);
+    return { x: memory.x, y: memory.y };
+  });
   /** The handle this grid last gave the panel (see the effect below the handle). */
   const ownHandle = useRef<ResultGridHandle | null>(null);
   useEffect(() => { memory.widths = widths; memory.selection = selection; }, [memory, widths, selection]);
   const ref = useRef<DataEditorRef>(null);
+  // A new row height (grid font size or row density): the same row stays at the top. Next frame, once Glide has laid
+  // out the new heights; `memory` holds the new position meanwhile, so a grid hidden before then still starts there.
+  useLayoutEffect(() => {
+    const top = keepTopRow(memory, gf.metrics.row);
+    if (top === null) return;
+    const frame = requestAnimationFrame(() => ref.current?.scrollTo(0, top, "vertical", 0, 0, { vAlign: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [memory, gf]);
   const box = useRef<HTMLDivElement>(null);
   // The shown App Theme (mode and id): two dark themes differ, so the grid's colours are read again on either change.
   const themeKey = useThemeKey();
-  const theme = useMemo(gridTheme, [themeKey]);
+  const theme = useMemo(() => gridTheme(gf), [themeKey, gf]);
   // "(default)", rows marked for deletion and unchanged compare cells are still read: the muted tier, not the faint one.
   const muted = theme.textMedium;
   // The row-number gutter wears the header background so it reads as a heading, not as data.
@@ -682,11 +732,11 @@ export function ResultGrid({
   // own work): `scanned` re-reads the widths when a scan finishes and grew a column.
   const [scanned, setScanned] = useState(0);
   const autoStamp = useMemo(() => {
-    updateAutoWidths(rs, memory);
+    updateAutoWidths(rs, memory, gf);
     if (staging) growForStaged(rs, memory, staging);
     return memory.auto?.stamp ?? 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rs, memory, version, staging, stagingVersion, scanned]);
+  }, [rs, memory, version, staging, stagingVersion, scanned, gf]);
   useEffect(() => {
     if (!memory.auto || !Object.keys(memory.auto.scans).length) return;
     // One pending frame at most; a new batch or a released grid cancels it (the scan's place stays in memory.auto).
@@ -728,10 +778,10 @@ export function ResultGrid({
       rs.columns.map((c, i) => {
         const id = String(i);
         // Glide's accessible table reads the title; drawHeader draws it with its marks.
-        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, rs.complete), hasMenu: true, menuIcon: "qEmpty" };
+        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, rs.complete, gf.metrics), hasMenu: true, menuIcon: "qEmpty" };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs.columns, widths, autoStamp, rs.complete, rs.sort?.col, rs.sort?.dir],
+    [rs.columns, widths, autoStamp, rs.complete, rs.sort?.col, rs.sort?.dir, gf],
   );
 
   /** One cell of an editable result set. */
@@ -839,6 +889,7 @@ export function ResultGrid({
           // Never under the sort arrow or the hover hint.
           end: isSorted || isHovered ? menuBounds.x : undefined,
           colors: markColors,
+          metrics: gf.metrics,
         });
       }
       if (isSorted) {
@@ -882,7 +933,7 @@ export function ResultGrid({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, rs.sort, memory, markColors, autoStamp],
+    [rs, rs.sort, memory, markColors, autoStamp, gf],
   );
 
   const onHeaderMenuClick = useCallback(
@@ -1140,7 +1191,7 @@ export function ResultGrid({
   // the footer readout gets the first and last fully visible columns through its store. A scroll event reads only
   // refs: the column offsets are summed when the columns change, the viewport's width comes from a ResizeObserver.
   const region = useRef<{ x: number; y: number; width: number; height: number; tx: number } | null>(null);
-  const markerWidth = Math.max(44, String(totalRows).length * 8 + 16);
+  const markerWidth = Math.max(44, String(totalRows).length * Math.ceil(headerAdvance(gf.metrics) + 1) + 16);
   const offsets = useMemo(() => columnOffsets(columns.map((c) => ("width" in c ? c.width : 0))), [columns]);
   const viewportWidth = useRef(0);
   const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs });
@@ -1299,7 +1350,7 @@ export function ResultGrid({
       const shown = row >= 0 && row < totalRows && col >= 0 && col < rs.columns.length ? getCellContent([col, row]) : null;
       const err = staging && shown ? staging.errorFor(refAt(row), rs.columns[col].ordinal) : undefined;
       if (!err && shown?.kind === GridCellKind.Text && shown.contentAlign === "right" && shown.data !== ""
-        && advances(shown.displayData) * CELL_ADVANCE > e.bounds.width - 2 * CELL_PADDING) {
+        && advances(shown.displayData) * cellAdvance(gf.metrics) > e.bounds.width - 2 * gf.metrics.padding) {
         setTip({ text: shown.displayData, x: e.bounds.x + 4, y: e.bounds.y + e.bounds.height + 4 });
         return;
       }
@@ -1330,6 +1381,9 @@ export function ResultGrid({
       aria-label={`Results: result set ${rs.index + 1}, ${rowsText}`}
       className="h-full w-full"
       data-q-grid-edit={staging ? "" : undefined}
+      // The font string and row height drawn with (the UI smoke test reads them after a font change).
+      data-q-grid-font={cellFont(gf.stack, gf.metrics)}
+      data-q-grid-row={gf.metrics.row}
       onScrollCapture={(event) => {
         const el = event.target as HTMLElement;
         // Ignore editor overlays; remember the grid's scroll viewport only.
@@ -1342,8 +1396,8 @@ export function ResultGrid({
     >
     <DataEditor
       ref={ref}
-      scrollOffsetX={initialScroll.current.x}
-      scrollOffsetY={initialScroll.current.y}
+      scrollOffsetX={initialScroll.x}
+      scrollOffsetY={initialScroll.y}
       columns={columns}
       rows={totalRows}
       getCellContent={getCellContent}
@@ -1367,8 +1421,8 @@ export function ResultGrid({
       smoothScrollX
       smoothScrollY
       overscrollX={0}
-      rowHeight={GRID_ROW_PX}
-      headerHeight={GRID_HEADER_PX}
+      rowHeight={gf.metrics.row}
+      headerHeight={gf.metrics.headerRow}
       width="100%"
       height="100%"
       theme={theme}

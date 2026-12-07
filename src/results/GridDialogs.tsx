@@ -5,6 +5,7 @@ import { useTabs } from "../store/tabs";
 import { Modal } from "../app/Modal";
 import { initMonaco, monaco } from "../editor/monaco";
 import { languageOf } from "../engines";
+import { fontOptions } from "../app/fontEffects";
 
 /** Read-only Monaco view of the generated statements (values shown as literals; they are sent as parameters). */
 export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPreview" }> }) {
@@ -12,8 +13,8 @@ export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPrevi
   useEffect(() => {
     initMonaco();
     const ed = monaco.editor.create(host.current!, {
-      value: d.sql, language: languageOf(d.engine), readOnly: true, automaticLayout: true, minimap: { enabled: false }, fontSize: 12,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace', scrollBeyondLastLine: false, wordWrap: "on",
+      value: d.sql, language: languageOf(d.engine), readOnly: true, automaticLayout: true, minimap: { enabled: false }, ...fontOptions(),
+      scrollBeyondLastLine: false, wordWrap: "on",
     });
     return () => {
       ed.getModel()?.dispose();

@@ -212,11 +212,20 @@ export function roleColor(p: SyntaxPalette, role: SyntaxRole, fg: string): strin
   }
 }
 
-/** Monaco theme rules for a palette and its font styles (foreground without '#', as Monaco wants). */
-export function rulesFor(p: SyntaxPalette, fontStyle: Partial<Record<SyntaxRole, FontStyle>>, fg: string) {
+/** A font style without its italic part ("bold italic" → "bold"). */
+export function withoutItalic(f: FontStyle): FontStyle {
+  return f.split(" ").filter((w) => w !== "italic").join(" ") as FontStyle;
+}
+
+/**
+ * Monaco theme rules for a palette and its font styles (foreground without '#', as Monaco wants). `italic` false: the
+ * editor font has no italic face, so no token is italic (the browser would draw a synthetic slant).
+ */
+export function rulesFor(p: SyntaxPalette, fontStyle: Partial<Record<SyntaxRole, FontStyle>>, fg: string, italic = true) {
   return TOKEN_ROLES.map((e) => {
     const role = effectiveRole(p, e);
-    return { token: e.token, foreground: roleColor(p, role, fg).slice(1, 7), fontStyle: fontStyle[role] ?? "" };
+    const style = fontStyle[role] ?? "";
+    return { token: e.token, foreground: roleColor(p, role, fg).slice(1, 7), fontStyle: italic ? style : withoutItalic(style) };
   });
 }
 

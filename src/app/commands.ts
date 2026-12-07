@@ -29,6 +29,7 @@ import { compareNext, stepError, stepOutput } from "../results/panelActions";
 import { pinShown, setResultLayout, toggleResultMaximized } from "../results/resultLayout";
 import { stepUiScale } from "./uiScale";
 import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
+import { applyReadability, openFontSettings, stepFontSize } from "../settings/fontSettings";
 
 export interface Command {
   id: string;
@@ -200,6 +201,17 @@ export const commands: Command[] = [
   { id: "view.zoomIn", title: "Interface scale: larger", keys: ["Ctrl+=", "Ctrl+Shift+="], category: "View", run: () => stepUiScale(1) },
   { id: "view.zoomOut", title: "Interface scale: smaller", keys: ["Ctrl+-"], category: "View", run: () => stepUiScale(-1) },
   { id: "view.zoomReset", title: "Interface scale: back to 100 %", keys: ["Ctrl+0"], category: "View", run: () => stepUiScale(0) },
+  // Fonts (docs/plans/font-picker.md §5): palette only. Ctrl+= / Ctrl+- / Ctrl+0 stay the interface scale above.
+  { id: "view.editorFontLarger", title: "Editor font: larger", category: "View", run: () => stepFontSize("editor", 1) },
+  { id: "view.editorFontSmaller", title: "Editor font: smaller", category: "View", run: () => stepFontSize("editor", -1) },
+  { id: "view.editorFontReset", title: "Editor font: reset", category: "View", run: () => stepFontSize("editor", 0) },
+  { id: "view.gridFontLarger", title: "Results grid font: larger", category: "View", run: () => stepFontSize("grid", 1) },
+  { id: "view.gridFontSmaller", title: "Results grid font: smaller", category: "View", run: () => stepFontSize("grid", -1) },
+  { id: "view.gridFontReset", title: "Results grid font: reset", category: "View", run: () => stepFontSize("grid", 0) },
+  { id: "view.readabilityCompact", title: "Readability: Compact", category: "View", run: () => applyReadability("compact") },
+  { id: "view.readabilityComfortable", title: "Readability: Comfortable", category: "View", run: () => applyReadability("comfortable") },
+  { id: "view.readabilityLarge", title: "Readability: Large", category: "View", run: () => applyReadability("large") },
+  { id: "view.fontSettings", title: "Open font settings", category: "View", run: openFontSettings },
   {
     id: "view.theme", title: "Toggle dark/light theme", category: "View",
     run: () => useSettings.getState().set({ theme: document.documentElement.dataset.theme === "light" ? "dark" : "light" }),

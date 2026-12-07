@@ -48,6 +48,10 @@ const TARGETS = {
   "7b": ["Tab switch 1 ↔ 30 with 30 tabs open (p95)", "ms", 50],
   // App Themes (docs/app-themes): a theme card's setting change → the frame showing the theme rendered, all nine in turn.
   "39switch": ["App Theme switch with 30 tabs open: theme card → frame rendered (p95)", "ms", 50],
+  // Fonts (docs/plans/font-picker.md §10): a font setting change → the frame showing the new editor and grid fonts, after
+  // the font has loaded (the first load of each font is reported apart). "42long": long tasks (> 50 ms) while switching.
+  42: ["Font switch with 30 tabs, the 12k-line proc in front and a 1M-row grid: setting → frame rendered (p95, font loaded)", "ms", 100],
+  "42long": ["Font switch: long tasks over 50 ms while switching", "tasks", 0],
   8: ["DB switch, SQL Server, existing connection (overhead over one roundtrip)", "ms", 20],
   9: ["Metadata snapshot load from SQLite", "ms", 80],
   10: ["Incremental refresh with 10 changed objects", "ms", 2000],
@@ -1622,6 +1626,13 @@ async function uiMetrics() {
     results[12] = { metric: TARGETS[12][0], unit: "ms", target: TARGETS[12][2], value: Math.round(p95(big.scrollFrames) * 10) / 10, refreshMs: Math.round(refresh * 10) / 10, longFrames, samples: big.scrollFrames.length, pass: p95(big.scrollFrames) <= refresh + 1.5 };
     console.log(`  #12 ${TARGETS[12][0]}: ${results[12].value} ms at a ${results[12].refreshMs} ms refresh, ${longFrames} long frame(s) ${results[12].pass ? "PASS" : "FAIL"}`);
     record(13, big.memoryDeltaBytes == null ? NaN : big.memoryDeltaBytes / 1024 / 1024);
+    // #42 with the 1M-row grid still shown.
+    const fonts = await page.evaluate(() => window.__bench.fontSwitch30(3));
+    record(42, p95(fonts.all), {
+      samples: fonts.all.length, tabs: fonts.tabs, activeTabLines: fonts.activeLines, grids: fonts.grids, status: fonts.status,
+      worstMs: Math.round(Math.max(...fonts.all) * 10) / 10, firstLoadMs: fonts.firstLoad.map((x) => Math.round(x * 10) / 10),
+    });
+    record("42long", fonts.longTasksObserved ? fonts.longTasks.filter((d) => d > 50).length : NaN, { worstMs: fonts.longTasks.length ? Math.round(Math.max(...fonts.longTasks)) : 0 });
     await page.evaluate(() => window.gc?.());
     const chart = await page.evaluate(() => window.__bench.chartToggle(1_000_000, 3));
     record(34, median(chart.firstPaint), { rows: chart.rows, samples: chart.firstPaint });

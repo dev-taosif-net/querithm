@@ -11,6 +11,11 @@ import { syntaxThemeById, type SyntaxChoice } from "../editor/syntaxTheme";
 import { appThemeById } from "../theme/appThemes";
 import { AppThemePicker } from "./AppThemePicker";
 import { SyntaxThemePicker } from "./SyntaxThemePicker";
+import { FontPicker } from "./FontPicker";
+import { useFontStatus } from "../app/fontEffects";
+import { LineSpacingControl, ReadabilityControl } from "./Readability";
+import { forgetFontChecks, LINE_SPACINGS, READABILITY } from "./fontSettings";
+import { monoPreset } from "../theme/fonts";
 import { defaultsOf, isModified, pages, settingDefs, type PageId, type SettingDef } from "./registry";
 
 const set = (patch: Partial<Settings>) => useSettings.getState().set(patch);
@@ -26,7 +31,7 @@ export const controlId = (id: SettingDef["id"]) => `setting-${id}`;
 /** Puts focus on a row's control: the input itself, or the checked choice of a radio group. */
 export function focusControl(id: SettingDef["id"]) {
   const el = document.getElementById(controlId(id));
-  const target = el?.matches("input") ? el : (el?.querySelector<HTMLElement>("input:checked") ?? el?.querySelector<HTMLElement>("input:not([disabled])"));
+  const target = el?.matches("input, [role='combobox']") ? el : (el?.querySelector<HTMLElement>("input:checked") ?? el?.querySelector<HTMLElement>("input:not([disabled])"));
   target?.focus();
 }
 
@@ -50,8 +55,17 @@ function defaultText(def: SettingDef): string {
       return v === "default" ? "Default" : syntaxThemeById(v as string).label;
     case "text":
       return v ? String(v) : def.control.placeholder;
+    case "readability":
+      return READABILITY.find((r) => r.id === "comfortable")!.label;
+    case "fontFamily":
+      return v === "editor" ? "the editor font" : monoPreset(String(v)).label;
+    case "lineSpacing":
+      return LINE_SPACINGS.find((o) => o.value === v)?.label ?? `${v} %`;
   }
 }
+
+/** Units as a screen reader should say them (aria-valuetext: "13 pixels", not "13 p x"). */
+const SPOKEN_UNIT: Record<string, string> = { px: "pixels", "%": "percent" };
 
 /** A short text setting, committed on Enter or when it loses focus; Escape puts the saved value back. */
 function TextField({ id, value, placeholder, maxLength, width, describedBy, disabledWhy, onCommit }: {
@@ -121,12 +135,19 @@ function RowLimit({ id, describedBy }: { id: string; describedBy: string }) {
 }
 
 export function SettingRow({ def, announce }: { def: SettingDef; announce: (text: string) => void }) {
+  // A font that finishes (or fails) loading changes a font row's warning without a settings change.
+  const fontRow = def.keys.some((k) => k === "editorFontFamily" || k === "gridFontFamily");
+  useFontStatus((f) => (fontRow ? `${f.editor}|${f.grid}` : ""));
+  // Reopening Settings checks installed fonts afresh and tries a font that failed again (the warning says so).
+  useEffect(() => void (fontRow && forgetFontChecks()), [fontRow]);
   const st = useSettings(
     useShallow((s) => ({
       value: def.id === "explorerMode" ? modeNow(s) : (s[def.keys[0]] as unknown),
       modified: isModified(def, s),
       why: def.disabledWhy?.(s) ?? null,
       warning: def.warning?.(s) ?? null,
+      // A fix that would store what is already stored (the default font itself failed to load) is not offered.
+      fixChanges: !!def.warningFix && Object.entries(def.warningFix.patch).some(([k, v]) => s[k as keyof Settings] !== v),
       note: def.note?.(s) ?? null,
       checklist: def.checklist?.(s) ?? null,
     })),
@@ -137,6 +158,12 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
   const describedBy = [ids.desc, st.checklist && ids.checklist, st.why && ids.why, st.warning && ids.warning, st.note && ids.note, st.modified && ids.modified].filter(Boolean).join(" ");
   const key = def.keys[0];
   const c = def.control;
+  // Number fields say their value with its unit in words. NumberField has no prop for it; the attribute is set on the
+  // input it renders with the row's id (React never manages it, so it is not overwritten).
+  const valueText = c.kind === "number" ? `${st.value as number} ${SPOKEN_UNIT[c.unit] ?? c.unit}` : null;
+  useEffect(() => {
+    if (valueText) document.getElementById(id)?.setAttribute("aria-valuetext", valueText);
+  }, [id, valueText]);
   let control: ReactNode;
   switch (c.kind) {
     case "switch":
@@ -175,6 +202,23 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
         </div>
       );
       break;
+    case "readability":
+      control = (
+        <div id={id}>
+          <ReadabilityControl name={id} labelledBy={labelId} describedBy={describedBy} announce={announce} />
+        </div>
+      );
+      break;
+    case "fontFamily":
+      control = <FontPicker surface={c.surface} id={id} labelledBy={labelId} describedBy={describedBy} disabledWhy={st.why} />;
+      break;
+    case "lineSpacing":
+      control = (
+        <span id={id}>
+          <LineSpacingControl name={id} labelledBy={labelId} describedBy={describedBy} />
+        </span>
+      );
+      break;
     case "syntaxTheme":
       control = (
         <div id={id}>
@@ -185,7 +229,7 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
   }
   const labelled = c.kind === "switch" || c.kind === "number" || c.kind === "text";
   // The theme cards need the row's width: they sit under the label instead of beside it.
-  const wide = c.kind === "syntaxTheme" || c.kind === "appTheme";
+  const wide = c.kind === "syntaxTheme" || c.kind === "appTheme" || c.kind === "readability";
   const reset = () => {
     resetRow(def);
     announce(`${def.label} reset to ${defaultText(def)}.`);
@@ -197,10 +241,12 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
         <div className="flex items-center gap-2 flex-wrap">
           {labelled ? (
             <label id={labelId} htmlFor={id} className="text-[12px] font-medium text-fg">
+              {def.context && <><span className="sr-only">{def.context}</span>{" "}</>}
               {def.label}
             </label>
           ) : (
             <span id={labelId} className="text-[12px] font-medium text-fg">
+              {def.context && <><span className="sr-only">{def.context}</span>{" "}</>}
               {def.label}
             </span>
           )}
@@ -243,9 +289,22 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
         )}
         {st.warning && (
           <div id={ids.warning} className="flex items-start gap-1.5 text-[11px] leading-[15px] text-warn max-w-[460px] mt-1">
-            <Icon name="alert" size={12} className="mt-px" />
+            <Icon name="alert" size={12} className="mt-px shrink-0" />
             {st.warning}
           </div>
+        )}
+        {st.warning && def.warningFix && st.fixChanges && (
+          <button
+            type="button"
+            className="q-btn mt-1.5"
+            onClick={() => {
+              set(def.warningFix!.patch);
+              announce(`${def.context ?? def.label} font: ${def.warningFix!.label.replace(/^Use /, "")}.`);
+              requestAnimationFrame(() => focusControl(def.id));
+            }}
+          >
+            {def.warningFix.label}
+          </button>
         )}
       </div>
       <div className="flex items-center gap-1.5 justify-end">

@@ -288,3 +288,28 @@ describe("UI colors the syntax theme never touches", () => {
     expect(contrast(c("editorSuggestWidget.selectedForeground"), selected)).toBeGreaterThanOrEqual(7);
   });
 });
+
+// docs/plans/font-picker.md §2: a font without an italic face (JetBrains Mono) draws no token slanted.
+describe("italic off for a font without an italic face", () => {
+  it("withoutItalic keeps bold and underline, drops italic", async () => {
+    const { withoutItalic } = await import("../syntaxTheme");
+    expect(withoutItalic("italic")).toBe("");
+    expect(withoutItalic("bold italic")).toBe("bold");
+    expect(withoutItalic("bold")).toBe("bold");
+    expect(withoutItalic("bold underline")).toBe("bold underline");
+    expect(withoutItalic("")).toBe("");
+  });
+  it("rulesFor(…, italic false) leaves no italic rule in any theme and changes nothing else", async () => {
+    const { rulesFor, SYNTAX_THEMES } = await import("../syntaxTheme");
+    for (const t of SYNTAX_THEMES) {
+      for (const mode of ["dark", "light"] as const) {
+        const on = rulesFor(t[mode], t.fontStyle, "#808080");
+        const off = rulesFor(t[mode], t.fontStyle, "#808080", false);
+        expect(on.some((r) => r.fontStyle.includes("italic"))).toBe(true);
+        expect(off.some((r) => r.fontStyle.includes("italic"))).toBe(false);
+        expect(off.map((r) => [r.token, r.foreground])).toEqual(on.map((r) => [r.token, r.foreground]));
+        expect(off.filter((r) => r.fontStyle.includes("bold")).length).toBe(on.filter((r) => r.fontStyle.includes("bold")).length);
+      }
+    }
+  });
+});

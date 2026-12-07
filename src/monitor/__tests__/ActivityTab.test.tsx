@@ -42,6 +42,8 @@ import { useConnections } from "../../store/connections";
 import { useBlocking, MUTE_MS } from "../monitorActions";
 import { useTabs } from "../../store/tabs";
 import { txAction } from "../../app/actions";
+import { DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../../results/gridScale";
+import { gridMetrics } from "../../theme/fonts";
 
 const row = (id: number, o: Partial<ActivityRow> = {}): ActivityRow => ({ key: { id, instance: `i${id}` }, status: "running", blockedBy: [], isUserSession: true, rollingBack: false, ...o });
 let seq = 0;
@@ -432,6 +434,22 @@ describe("Kill / Cancel availability (U4): never armed while unavailable", () =>
     expect(btn.getAttribute("title")).toBe("No permission.");
     fireEvent.click(btn);
     expect(kill).not.toHaveBeenCalled();
+  });
+});
+
+describe("sessions grid font", () => {
+  it("follows a change of the results grid font while the monitor is open", async () => {
+    render(<ActivityTab tool={tool} />);
+    await ready();
+    push(snap([row(1, { login: "app" })]));
+    expect(gridProps.current.theme.baseFontStyle).toBe("400 12px");
+    try {
+      act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 16, gridFontWeight: "500", gridRowDensity: "roomy" }), true), true));
+      expect(gridProps.current.theme.fontFamily).toBe('"Hack", monospace');
+      expect(gridProps.current.theme.baseFontStyle).toBe("500 16px");
+    } finally {
+      act(() => useGridFont.setState(DEFAULT_GRID_FONT, true));
+    }
   });
 });
 

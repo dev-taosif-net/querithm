@@ -5,6 +5,8 @@ import { defaultSettings, settingLimits, type Settings } from "../store/settings
 import { modeOf } from "../explorer/layoutState";
 import { engineNames, ENGINES, ENGINES_BY_PLACE } from "../engines";
 import type { Engine } from "../ipc/contract";
+import { FONT_WEIGHT_LABELS, FONT_WEIGHTS, GRID_DENSITIES, GRID_DENSITY_LABELS } from "../theme/fonts";
+import { FALLBACK_FONT_LABEL, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
 
 export type PageId = "appearance" | "editor" | "formatting" | "execution" | "tabs" | "explorer" | "keyboard" | "about";
 
@@ -16,7 +18,7 @@ export interface Page {
 }
 
 export const pages: Page[] = [
-  { id: "appearance", title: "Appearance", keywords: ["theme", "dark", "light", "accessibility", "screen reader"] },
+  { id: "appearance", title: "Appearance", keywords: ["theme", "dark", "light", "accessibility", "screen reader", "font", "typeface"] },
   { id: "editor", title: "Editor", keywords: ["intellisense", "completion"] },
   { id: "formatting", title: "Formatting", keywords: ["format", "style"] },
   { id: "execution", title: "Query execution", keywords: ["run", "results"] },
@@ -26,9 +28,15 @@ export const pages: Page[] = [
   { id: "about", title: "About", keywords: ["version", "update", "updates", "license", "credit", "made by", "platform"] },
 ];
 
-/** A row's control. `rowLimit`, `explorerMode`, `appTheme` and `syntaxTheme` are custom rows drawn by the page itself. */
+/**
+ * A row's control. `rowLimit`, `explorerMode`, `appTheme`, `syntaxTheme`, `readability`, `fontFamily` and `lineSpacing`
+ * are custom rows drawn by the page itself.
+ */
 export type Control =
   | { kind: "appTheme" }
+  | { kind: "readability" }
+  | { kind: "fontFamily"; surface: "editor" | "grid" }
+  | { kind: "lineSpacing" }
   | { kind: "switch" }
   | { kind: "segmented"; options: { value: string; label: string }[] }
   | { kind: "number"; min: number; max: number; unit: string; width?: number }
@@ -38,13 +46,15 @@ export type Control =
   | { kind: "text"; placeholder: string; maxLength: number; width?: number };
 
 export interface SettingDef {
-  /** A Settings key, or a custom id whose value lives in `keys`. */
-  id: keyof Settings | "explorerMode";
+  /** A Settings key, or a custom id whose value lives in `keys` (Readability sets other rows' keys, so it has none). */
+  id: keyof Settings | "explorerMode" | "readability";
   /** The stored keys this row reads and resets. */
   keys: (keyof Settings)[];
   page: PageId;
   group: string;
   label: string;
+  /** Read before the label by screen readers only, where the page has two rows of one label ("Results grid" Font size). */
+  context?: string;
   description: string;
   control: Control;
   /** Set when the setting does something on one engine only; `other` says what to do on the rest. */
@@ -54,6 +64,8 @@ export interface SettingDef {
   disabledWhy?: (s: Settings) => string | null;
   /** A note for a value that carries a risk, or null. */
   warning?: (s: Settings) => string | null;
+  /** A button under the warning that fixes it ("Use Cascadia Mono"). */
+  warningFix?: { label: string; patch: Partial<Settings> };
   /** A neutral note that depends on the value, or null. */
   note?: (s: Settings) => string | null;
   /** Live checklist summarizing what the chosen mode enables or skips (returns stable array references for useShallow). */
@@ -73,6 +85,9 @@ const PROD_CHECKLIST_RISKY = [
 ] as const;
 
 const ROW_LIMIT_WARN = 1_000_000;
+
+const FONT_KEYWORDS = ["font", "typeface", "readable", "hard to read", "small text", "blurry", "dyslexia", "monospace", "consolas", "cascadia", "jetbrains"];
+const WEIGHT_OPTIONS = FONT_WEIGHTS.map((w) => ({ value: w, label: FONT_WEIGHT_LABELS[w] }));
 
 /** Engines whose Plan ▾ has Explain analyze… (an actual plan with timings), named in the SQL Server-only rows. */
 const EXPLAIN_ANALYZE = engineNames(ENGINES_BY_PLACE.filter((e) => ENGINES[e].actualPlan === "explainAnalyze"));
@@ -111,17 +126,70 @@ export const settingDefs: SettingDef[] = [
     // The layout is laid out for windows of at least 960 × 560; scaled up, the window needs as much more room.
     note: (s) => (s.uiScale > 100 ? `At ${s.uiScale} % the layout has the room of the smallest window (960 × 560) only in a window of at least ${Math.round(9.6 * s.uiScale)} × ${Math.round(5.6 * s.uiScale)}.` : null),
   },
+  // Appearance › Readability, Editor font, Results grid font (docs/plans/font-picker.md §5).
+  {
+    id: "readability", keys: [], page: "appearance", group: "Readability", label: "Text size",
+    description: "Sets the editor and results grid sizes, line spacing and row height together. Fonts and weight stay as they are. The preview shows the result.",
+    control: { kind: "readability" },
+    keywords: ["font", "typeface", "readable", "hard to read", "small text", "blurry", "dyslexia", "line height", "line spacing", "row height", "density", "compact", "comfortable", "large", "preset", "bigger", "smaller", "low vision"],
+    note: (s) => (s.uiScale !== 100 ? `At ${s.uiScale} % interface scale the editor shows ${Math.round((s.editorFontSize * s.uiScale) / 100)} px text and the results grid ${Math.round((s.gridFontSize * s.uiScale) / 100)} px.` : null),
+  },
+  {
+    id: "editorFontFamily", keys: ["editorFontFamily", "editorFontCustom"], page: "appearance", group: "Editor font", label: "Font", context: "Editor",
+    description: "The font of the SQL editor. Cascadia Mono and JetBrains Mono come with Querithm; Other installed font uses one on this computer.",
+    control: { kind: "fontFamily", surface: "editor" },
+    keywords: FONT_KEYWORDS,
+    warning: (s) => missingFontWarning(s, "editor"),
+    warningFix: { label: `Use ${FALLBACK_FONT_LABEL}`, patch: { editorFontFamily: "cascadia-mono" } },
+  },
+  {
+    id: "editorFontSize", keys: ["editorFontSize"], page: "appearance", group: "Editor font", label: "Font size",
+    description: "Text in the SQL editor. The results grid has its own size below.",
+    control: { kind: "number", ...settingLimits.editorFontSize, unit: "px" }, keywords: ["font", "zoom", "text size", "small text", "hard to read", "readable"],
+    note: (s) => (s.editorFontSize < SMALL_TEXT_PX ? SMALL_TEXT_NOTE : null),
+  },
+  {
+    id: "editorLineHeight", keys: ["editorLineHeight"], page: "appearance", group: "Editor font", label: "Line spacing",
+    description: "Room between lines in the editor: Tight 150 %, Normal 160 % or Relaxed 170 % of the font size.",
+    control: { kind: "lineSpacing" }, keywords: ["line height", "line spacing", "leading", "readable", "hard to read", "dyslexia", "font"],
+  },
+  {
+    id: "editorFontWeight", keys: ["editorFontWeight"], page: "appearance", group: "Editor font", label: "Weight", context: "Editor font",
+    description: "Medium makes thin text easier to read at small sizes, mostly at 100 % display scale.",
+    control: { kind: "segmented", options: WEIGHT_OPTIONS }, keywords: ["weight", "bold", "thin", "blurry", "font", "readable"],
+  },
+  {
+    id: "gridFontFamily", keys: ["gridFontFamily", "gridFontCustom"], page: "appearance", group: "Results grid font", label: "Font", context: "Results grid",
+    description: "The font of the results grid. It must be a monospace font, whose letters all have the same width.",
+    control: { kind: "fontFamily", surface: "grid" },
+    keywords: [...FONT_KEYWORDS, "results", "grid", "table", "use the editor font"],
+    disabledWhy: (s) => (s.gridFontFamily === "editor" ? "Follows the editor font." : null),
+    warning: (s) => missingFontWarning(s, "grid"),
+    warningFix: { label: `Use ${FALLBACK_FONT_LABEL}`, patch: { gridFontFamily: "cascadia-mono" } },
+  },
+  {
+    id: "gridFontSize", keys: ["gridFontSize"], page: "appearance", group: "Results grid font", label: "Font size", context: "Results grid",
+    description: "Text in the results grid.",
+    control: { kind: "number", ...settingLimits.gridFontSize, unit: "px" }, keywords: ["font", "zoom", "text size", "small text", "hard to read", "readable", "results", "grid", "table"],
+    note: (s) => (s.gridFontSize < SMALL_TEXT_PX ? SMALL_TEXT_NOTE : null),
+  },
+  {
+    id: "gridRowDensity", keys: ["gridRowDensity"], page: "appearance", group: "Results grid font", label: "Row height",
+    description: "Room around the text of each results grid row.",
+    control: { kind: "segmented", options: GRID_DENSITIES.map((d) => ({ value: d, label: GRID_DENSITY_LABELS[d] })) },
+    keywords: ["row height", "density", "compact", "roomy", "spacing", "results", "grid", "table", "readable"],
+  },
+  {
+    id: "gridFontWeight", keys: ["gridFontWeight"], page: "appearance", group: "Results grid font", label: "Weight", context: "Results grid font",
+    description: "Medium makes thin text easier to read at small sizes, mostly at 100 % display scale.",
+    control: { kind: "segmented", options: WEIGHT_OPTIONS }, keywords: ["weight", "bold", "thin", "blurry", "font", "results", "grid", "readable"],
+  },
   {
     id: "announceBackground", keys: ["announceBackground"], page: "appearance", group: "Accessibility", label: "Announce background events",
     description: "Screen readers hear when a query finishes, a server drops or a transaction is left open on a tab you are not looking at.",
     control: { kind: "switch" }, keywords: ["screen reader", "accessibility", "nvda", "voiceover", "orca"],
   },
-  // Editor
-  {
-    id: "editorFontSize", keys: ["editorFontSize"], page: "editor", group: "Text", label: "Font size",
-    description: "Text in the SQL editor. The results grid keeps its own size.",
-    control: { kind: "number", ...settingLimits.editorFontSize, unit: "px" }, keywords: ["font", "zoom", "text size"],
-  },
+  // Editor (Font size is under Appearance › Editor font)
   {
     id: "wordWrap", keys: ["wordWrap"], page: "editor", group: "Text", label: "Wrap long lines",
     description: "Long lines wrap at the edge of the editor instead of scrolling sideways.",

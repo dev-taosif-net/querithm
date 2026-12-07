@@ -155,12 +155,43 @@ describe("monaco bootstrap", () => {
       addEventListener: vi.fn((type: string, l: () => void) => { listeners[type] = l; }),
     } as unknown as FontFaceSet;
     m.remeasureOnFontLoad(fonts);
-    expect(fonts.load).toHaveBeenCalledWith('14px "JetBrains Mono Variable"');
-    await Promise.resolve();
-    expect(fake.monaco.editor.remeasureFonts).toHaveBeenCalledTimes(1);
+    // The chosen editor font (the default, Cascadia Mono): upright and its italic face.
+    expect(fonts.load).toHaveBeenCalledWith('400 14px "Cascadia Mono Variable"');
+    expect(fonts.load).toHaveBeenCalledWith('italic 400 14px "Cascadia Mono Variable"');
+    await vi.waitFor(() => expect(fake.monaco.editor.remeasureFonts).toHaveBeenCalledTimes(1));
     listeners.loadingdone();
     expect(fake.monaco.editor.remeasureFonts).toHaveBeenCalledTimes(2);
     m.remeasureOnFontLoad(undefined);
+  });
+
+  it("loads the face the editor font setting names: JetBrains Mono upright only; an installed font loads nothing", async () => {
+    const { useSettings } = await import("../../store/settings");
+    const s = useSettings.getState();
+    expect(m.editorFaces({ ...s, editorFontFamily: "jetbrains-mono", editorFontWeight: "500" })).toEqual(['500 14px "JetBrains Mono Variable"']);
+    expect(m.editorFaces({ ...s, editorFontFamily: "cascadia-mono", editorFontWeight: "600" })).toEqual(['600 14px "Cascadia Mono Variable"', 'italic 600 14px "Cascadia Mono Variable"']);
+    expect(m.editorFaces({ ...s, editorFontFamily: "system" })).toEqual([]);
+    expect(m.editorFaces({ ...s, editorFontFamily: "custom", editorFontCustom: "Fira Code" })).toEqual([]);
+    const fonts = { load: vi.fn(() => Promise.resolve([])), addEventListener: vi.fn() } as unknown as FontFaceSet;
+    m.remeasureOnFontLoad(fonts, ['500 14px "JetBrains Mono Variable"']);
+    expect(fonts.load).toHaveBeenCalledTimes(1);
+    expect(fonts.load).toHaveBeenCalledWith('500 14px "JetBrains Mono Variable"');
+  });
+
+  it("drops italic from every token rule when the editor font has no italic face (data-editor-italic)", () => {
+    const root = document.documentElement;
+    root.dataset.syntax = "color-blind"; // comments, #temp and variables italic
+    delete root.dataset.comments;
+    m.applyMonacoTheme();
+    const italicRules = () => theme().rules.filter((r) => r.fontStyle?.includes("italic")).map((r) => r.token);
+    expect(italicRules().length).toBeGreaterThan(0);
+    root.dataset.editorItalic = "none";
+    m.applyMonacoTheme();
+    expect(italicRules()).toEqual([]);
+    expect(theme().rules.some((r) => r.fontStyle === "bold")).toBe(true); // bold stays
+    delete root.dataset.editorItalic;
+    m.applyMonacoTheme();
+    expect(italicRules().length).toBeGreaterThan(0);
+    delete root.dataset.syntax;
   });
 
   it("uses the light base theme when the document is light", () => {

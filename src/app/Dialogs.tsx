@@ -19,6 +19,7 @@ import { PasswordRetention } from "../connections/PasswordRetention";
 import { ProfileEditor } from "../connections/ProfileEditor";
 import { initMonaco, monaco } from "../editor/monaco";
 import { installTextDrop } from "../editor/textDrop";
+import { fontOptions } from "./fontEffects";
 import { activateTab, changeConnection, newQueryTab, openDefinition, runQuery } from "./actions";
 import { tabForNewConnection } from "./tabActions";
 import { useConnections } from "../store/connections";
@@ -553,8 +554,8 @@ function DiffDialog({ d, close }: { d: Extract<Dialog, { kind: "diff" }>; close:
   useEffect(() => {
     initMonaco();
     const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: true, renderSideBySide: true, minimap: { enabled: false }, fontSize: 12,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace', originalEditable: false, scrollBeyondLastLine: false,
+      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: true, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(),
+      originalEditable: false, scrollBeyondLastLine: false,
       // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
       renderLineHighlight: "none",
     });
@@ -796,8 +797,8 @@ function CellViewer({ d, close }: { d: Extract<Dialog, { kind: "cellViewer" }>; 
       }
     }
     const ed = monaco.editor.create(host.current!, {
-      value: d.onSave ? d.value : text, language: d.language ?? "plaintext", readOnly: !d.onSave, automaticLayout: true, minimap: { enabled: false }, wordWrap: "on", fontSize: 12,
-      fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", monospace', scrollBeyondLastLine: false,
+      value: d.onSave ? d.value : text, language: d.language ?? "plaintext", readOnly: !d.onSave, automaticLayout: true, minimap: { enabled: false }, wordWrap: "on", ...fontOptions(),
+      scrollBeyondLastLine: false,
       dropIntoEditor: { enabled: false },
     });
     editor.current = ed;

@@ -20,9 +20,9 @@ import {
   type ClassFilter, type CompareTabParams, type GroupBy, type SideState,
 } from "./schemaCompare";
 import { exportSchemaModel, pickSchemaFile, sideParams } from "./compareActions";
+import { fontOptions } from "../app/fontEffects";
 
 const ROW = 24;
-const FONT = '"JetBrains Mono Variable", "JetBrains Mono", monospace';
 
 export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool: ToolTab }) {
   const params = tool.params as unknown as CompareTabParams;
@@ -264,8 +264,8 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
   useEffect(() => {
     initMonaco();
     const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: false, renderSideBySide: true, minimap: { enabled: false }, fontSize: 12,
-      fontFamily: FONT, originalEditable: false, scrollBeyondLastLine: false,
+      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: false, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(),
+      originalEditable: false, scrollBeyondLastLine: false,
       // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
       renderLineHighlight: "none",
     });
@@ -339,7 +339,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
   useEffect(() => {
     initMonaco();
     const ed = monaco.editor.create(host.current!, {
-      value: "", language, readOnly: true, automaticLayout: true, minimap: { enabled: false }, fontSize: 12, fontFamily: FONT, scrollBeyondLastLine: false,
+      value: "", language, readOnly: true, automaticLayout: true, minimap: { enabled: false }, ...fontOptions(), scrollBeyondLastLine: false,
     });
     editor.current = ed;
     return () => {
