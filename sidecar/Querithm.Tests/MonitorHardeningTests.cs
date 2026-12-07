@@ -58,6 +58,13 @@ public class MonitorHardeningTests
     /// <summary>Off xUnit's synchronization context, so the fake clock's inline continuations stay deterministic.</summary>
     static Task Sim(Func<Task> body) => Task.Run(body);
 
+    /// <summary>
+    /// A session id no fake connection will get: fake connections take their ids from one counter shared by every test
+    /// running in the process, so a fixed target id (500, …) could be a monitor's own connection in a full run and the
+    /// kill was refused as "ownMonitor" (K19 failed that way once on CI). Reserved from the same counter.
+    /// </summary>
+    static long FreeId() => new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)).Spid;
+
     static ActivityRow Row(long id, string status = "sleeping") =>
         new() { Key = new SessionKey { Id = id, Instance = FakeActivity.Inst(id) }, Status = status, BlockedBy = [], IsUserSession = true };
 
@@ -314,24 +321,19 @@ public class MonitorHardeningTests
         // The terminated set was per monitor: a second (or restarted) monitor did not know a killed sleeping session
         // (no request row while it rolls back) was rolling back, and sent KILL again, which the server accepts silently.
         await using var rig = new Rig();
-        var target = Row(500).Key;
+        var targetId = FreeId();
+        var target = Row(targetId).Key;
         var sessions = new List<FakeActivitySession>();
         rig.Activity.NewSession = () =>
         {
             var s = new FakeActivitySession();
-            s.Rows.Add(Row(500));
+            s.Rows.Add(Row(targetId));
             sessions.Add(s);
             return s;
         };
         var a = rig.Start().MonitorId;
         var b = rig.Start().MonitorId;
         rig.Clock.Run(2_000);
-        // The connects finish on the thread pool, not inline on the fake clock: on a loaded runner the first kill could
-        // otherwise find a monitor still connecting and be refused (seen once on CI's windows-latest). Bounded wait.
-        Assert.True(SpinWait.SpinUntil(() =>
-            rig.M(a).Connection == MonitorConnectionState.Connected && rig.M(b).Connection == MonitorConnectionState.Connected,
-            TimeSpan.FromSeconds(5)), $"{rig.M(a).Connection} / {rig.M(b).Connection}");
-        rig.Clock.Run(2_000); // ticks after the connect, so each monitor has the target in its latest snapshot
         var first = await rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = a, Target = target, Mode = KillMode.TerminateSession, ConfirmedKill = true });
         Assert.True(first.Outcome == KillOutcome.Done, $"{first.Outcome} {first.Code}: {first.Message}");
         rig.Clock.Run(2_000); // still there: rolling back
@@ -346,10 +348,11 @@ public class MonitorHardeningTests
     {
         // The registry was read once, before the kill lock, the control connection and the server-side preview.
         await using var rig = new Rig();
-        var target = Row(600, "running").Key;
+        var targetId = FreeId();
+        var target = Row(targetId, "running").Key;
         var id = rig.Start().MonitorId;
         var session = rig.Activity.Session!;
-        session.Rows.Add(Row(600, "running"));
+        session.Rows.Add(Row(targetId, "running"));
         rig.Clock.Run(2_000);
         var late = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None), 600);
         session.OnPreview = (_, _) => { rig.Sessions.Registry.Register(late, target, ConnectionRegistry.Kinds.Pool, "600"); return Task.CompletedTask; };
@@ -411,10 +414,12 @@ public class MonitorHardeningTests
         // The kill's time limits were not linked to stop, and stop closed the monitor connection while a KILL still ran on
         // it (ADO.NET connections are not concurrent) — or left the control connection open for up to 15 s.
         await using var rig = new Rig();
-        var target = Row(700).Key;
+        var targetId = FreeId();
+        var otherId = FreeId();
+        var target = Row(targetId).Key;
         var id = rig.Start().MonitorId;
         var session = rig.Activity.Session!;
-        session.Rows.Add(Row(700));
+        session.Rows.Add(Row(targetId));
         rig.Clock.Run(2_000);
         var monitorConn = rig.Provider.Opened.Last();
         var disposedWhileRunning = -1;
@@ -432,12 +437,12 @@ public class MonitorHardeningTests
             }
             return new KillResult { Outcome = KillOutcome.Done, Message = "terminated" };
         };
-        session.Rows.Add(Row(701));
+        session.Rows.Add(Row(otherId));
         rig.Clock.Run(1_000);
         var kill = rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = id, Target = target, Mode = KillMode.TerminateSession, ConfirmedKill = true });
         await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(5)));
         // A second kill waits for the per-server kill lock behind the first.
-        var queued = rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = id, Target = Row(701).Key, Mode = KillMode.TerminateSession, ConfirmedKill = true });
+        var queued = rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = id, Target = Row(otherId).Key, Mode = KillMode.TerminateSession, ConfirmedKill = true });
         await rig.Monitors.StopAsync(id).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
         var result = await kill.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(5)));
         var second = await queued.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
@@ -456,12 +461,13 @@ public class MonitorHardeningTests
         // With the terminated set shared, the first monitor whose read showed the session gone removed it, and the other
         // monitor never sent "done": its UI kept the last rollback progress for ever.
         await using var rig = new Rig();
-        var target = Row(510).Key;
+        var targetId = FreeId();
+        var target = Row(targetId).Key;
         var sessions = new List<FakeActivitySession>();
         rig.Activity.NewSession = () =>
         {
             var s = new FakeActivitySession();
-            s.Rows.Add(Row(510));
+            s.Rows.Add(Row(targetId));
             sessions.Add(s);
             return s;
         };

@@ -337,9 +337,11 @@ this machine has no Rust toolchain.
   thread-pool resume), `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms` (mysql,
   macos-15-intel: "cancelled at 427 ms, only 2 of 5 runs were still going"), and
   `Integration.MonitorMatrixTests+SqlServer.C2_C3_a_kill_while_a_job_holds…` ("Gone: The session already ended").
-  Each passed on the other run. `MonitorHardeningTests.K19` (windows-latest, the first kill refused) now waits for both
-  monitors to connect. Next: the same wait for L4 if it fails again; loop C2_C3 against the fixture to find what ends
-  the session early.
+  Each passed on the other run. `MonitorHardeningTests.K19` (windows-latest, the first kill refused in 6 ms): its fixed target id
+  (500) could be one of the monitors' own fake connections, whose ids come from one counter shared by every test in the
+  process; the kill tests in that file now reserve their target ids from that counter (`FreeId`). Other test files
+  with fixed session ids next to `FakeDbConnection` were not checked. Next: grep the monitor tests for fixed `Row(n)`
+  kill targets and reserve them the same way; loop C2_C3 against the fixture to find what ends the session early.
   The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
   (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
