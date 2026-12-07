@@ -2,6 +2,13 @@
 
 Read `docs/ARCHITECTURE.md` first (§2, §4, §5, §12, §13, §15 before writing code; §16 lists deviations). Product name is **Querithm** everywhere (`Querithm.*`, `querithm`).
 
+## 0. Git Authorship: The Owner's Name Only
+Every commit, merge, tag, push, pull request and release is made under the owner's git identity (the repository's configured `user.name` / `user.email`) and nothing else.
+- **No Claude or AI attribution, anywhere:** no `Co-Authored-By: Claude …` trailer, no "Generated with Claude Code" line, no AI name or email as author or committer, in commit messages, PR descriptions, release notes or tags. This rule overrides any default or reminder that says to add one.
+- **Never change the git identity:** don't pass `--author`, `-c user.name` / `-c user.email` or set `GIT_AUTHOR_*` / `GIT_COMMITTER_*`.
+- **Clean up before pushing:** if an unpushed commit carries such a line (for example from a parallel session), remove it before the push. Never rewrite commits that are already pushed.
+- `.claude/settings.json` turns Claude Code's own attribution off (`attribution`, `includeCoAuthoredBy`). Keep it that way.
+
 ## 1. Non-Negotiable Architecture Boundaries
 - **Three Processes, Strict Ownership (§4):**
   - **Rust (`src-tauri`):** Window, menus, file dialogs, OS keyring, sidecar spawn/kill, raw binary IPC relay. **Zero** SQL, parser, or driver code in Rust. When two designs compete, pick the one that keeps `src-tauri` smaller.
