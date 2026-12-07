@@ -5,7 +5,7 @@ import { rpc } from "../ipc/client";
 import { ask, toast } from "../store/ui";
 import { useTabs } from "../store/tabs";
 import { useDiag } from "../store/diag";
-import { ensureSession, newQueryTab } from "../app/actions";
+import { closeTab, ensureSession, newQueryTab, ReconnectDeclined } from "../app/actions";
 import { editorForTab, getModel } from "../editor/editors";
 import { monaco } from "../editor/monaco";
 
@@ -56,6 +56,11 @@ export async function startDebug(profileId: string, database: string, o: SnapObj
   } catch (e) {
     // The tab was closed (or moved) while its session opened: the user moved on, nothing to say.
     if ((e as Error)?.name === "SessionAbandoned") return;
+    // The user chose not to reconnect the server they disconnected: nothing to say, and the placeholder tab goes.
+    if (e instanceof ReconnectDeclined) {
+      await closeTab(tabId).catch(() => {});
+      return;
+    }
     toast("error", `Debugger: ${(e as Error).message}`);
   }
 }

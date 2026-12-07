@@ -4,11 +4,14 @@ import { useDiag } from "../../store/diag";
 import { useTabs } from "../../store/tabs";
 
 const m = vi.hoisted(() => ({
-  rpc: vi.fn(), ask: vi.fn(), toast: vi.fn(), newQueryTab: vi.fn(), ensureSession: vi.fn(), editors: new Map<string, any>(), models: new Map<string, any>(),
+  rpc: vi.fn(), ask: vi.fn(), toast: vi.fn(), newQueryTab: vi.fn(), ensureSession: vi.fn(), closeTab: vi.fn(async () => true), editors: new Map<string, any>(), models: new Map<string, any>(),
 }));
 vi.mock("../../ipc/client", () => ({ rpc: m.rpc, onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
 vi.mock("../../store/ui", () => ({ ask: m.ask, toast: m.toast }));
-vi.mock("../../app/actions", () => ({ ensureSession: m.ensureSession, newQueryTab: m.newQueryTab }));
+vi.mock("../../app/actions", () => {
+  class ReconnectDeclined extends Error {}
+  return { ensureSession: m.ensureSession, newQueryTab: m.newQueryTab, closeTab: m.closeTab, ReconnectDeclined };
+});
 vi.mock("../../editor/editors", () => ({ editorForTab: (id: string) => m.editors.get(id), getModel: (id: string) => m.models.get(id) }));
 vi.mock("../../editor/monaco", () => ({ monaco: { editor: { MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, GUTTER_LINE_NUMBERS: 3, CONTENT_TEXT: 6 } } } }));
 
@@ -115,6 +118,24 @@ describe("startDebug", () => {
     expect(m.rpc).toHaveBeenCalledTimes(1);
     expect(Object.keys(useDiag.getState().debugs)).toEqual([]);
     expect(model.setValue).toHaveBeenCalledWith(expect.stringContaining("was not run"));
+  });
+
+  it("a declined reconnect says nothing and closes the placeholder tab", async () => {
+    const { ReconnectDeclined } = await import("../../app/actions");
+    m.ask.mockResolvedValue("SELECT 1");
+    m.ensureSession.mockRejectedValue(new ReconnectDeclined("Not connected."));
+    await startDebug("p", "shop", fn());
+    expect(m.toast).not.toHaveBeenCalled();
+    expect(m.closeTab).toHaveBeenCalledWith("tab1");
+    expect(m.rpc).not.toHaveBeenCalled();
+  });
+
+  it("a failed connect is said and keeps the tab", async () => {
+    m.ask.mockResolvedValue("SELECT 1");
+    m.ensureSession.mockRejectedValue(new Error("login failed"));
+    await startDebug("p", "shop", fn());
+    expect(m.toast).toHaveBeenCalledWith("error", "Debugger: login failed");
+    expect(m.closeTab).not.toHaveBeenCalled();
   });
 
   it("reports attach failures (pldebugger missing) and leaves no session behind", async () => {
