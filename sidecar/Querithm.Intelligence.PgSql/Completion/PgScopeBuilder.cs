@@ -36,9 +36,10 @@ sealed class Source
 
 /// <summary>
 /// WITH name [(columns)] AS (body), visible in the SELECT level of its WITH. <paramref name="BodyEnd"/> is the offset of
-/// the body's closing parenthesis (int.MaxValue while it is open); <paramref name="Recursive"/>: WITH RECURSIVE.
+/// the body's closing parenthesis (int.MaxValue while it is open); <paramref name="Recursive"/>: WITH RECURSIVE;
+/// <paramref name="With"/>: the offset of its WITH keyword (-1 when not read).
 /// </summary>
-sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd, int BodyEnd = int.MaxValue, bool Recursive = false);
+sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd, int BodyEnd = int.MaxValue, bool Recursive = false, int With = -1);
 
 sealed class Scope
 {
@@ -141,6 +142,33 @@ static class PgScopeBuilder
     internal static bool IsDistinctFrom(List<Tok> s, int k) =>
         s[k].Is("FROM") && k >= 2 && s[k - 1].Is("DISTINCT") && (s[k - 2].Is("IS") || (s[k - 2].Is("NOT") && k >= 3 && s[k - 3].Is("IS")));
 
+    /// <summary>
+    /// The functions whose arguments take a FROM: <c>EXTRACT(YEAR FROM d)</c>, <c>TRIM(BOTH ' ' FROM s)</c>,
+    /// <c>SUBSTRING(s FROM 2 FOR 3)</c> / MySQL's SUBSTR, <c>OVERLAY(s PLACING t FROM 2)</c>.
+    /// </summary>
+    static readonly HashSet<string> FromFunctions = Set("extract trim substring substr overlay");
+
+    /// <summary>
+    /// FROM at <paramref name="k"/> is an argument separator of <see cref="FromFunctions"/>, not a FROM clause:
+    /// <paramref name="open"/> is the innermost '(' around it (-1: none). Before, <c>EXTRACT(YEAR FROM d)</c> named d a FROM
+    /// item, so Find usages gave d no hit and completion offered tables there (OPEN-ITEMS 2026-12-06).
+    /// </summary>
+    internal static bool IsCallFrom(List<Tok> s, int k, int open) =>
+        s[k].Is("FROM") && open >= 1 && open < k && s[open].IsP("(") && s[open - 1].Kind == PgTokenKind.Word && FromFunctions.Contains(s[open - 1].Text)
+        && !(open >= 2 && s[open - 2].IsP(".")) && !QueryAt(s, open + 1); // INSERT INTO trim (SELECT … FROM t): a query
+
+    /// <summary>The innermost '(' still open before <paramref name="k"/>, or -1 (a walk back: for one lookup, not per token).</summary>
+    internal static int OpenBefore(List<Tok> s, int k)
+    {
+        var depth = 0;
+        for (var i = k - 1; i >= 0; i--)
+        {
+            if (s[i].IsP(")")) depth++;
+            else if (s[i].IsP("(") && depth-- == 0) return i;
+        }
+        return -1;
+    }
+
     /// <summary>INTO at <paramref name="into"/> names the target of INSERT / REPLACE (true for <paramref name="insert"/>) or MERGE.</summary>
     internal static bool IsTargetInto(List<Tok> s, int into, out bool insert)
     {
@@ -193,7 +221,8 @@ static class PgScopeBuilder
             {
                 if (s[i].IsP("(")) lv.Push(i);
                 else if (s[i].IsP(")")) { if (lv.Count > 0) lv.Pop(); }
-                else if (s[i].Kind == PgTokenKind.Word && setOperators.Contains(s[i].Text))
+                // x.union names a column (OPEN-ITEMS 2026-12-06: it split the statement into two operands).
+                else if (s[i].Kind == PgTokenKind.Word && setOperators.Contains(s[i].Text) && !(i > 0 && s[i - 1].IsP(".")))
                 {
                     var key = lv.Count == 0 ? -1 : lv.Peek();
                     if (!setOps.TryGetValue(key, out var ops)) setOps[key] = ops = [];
@@ -238,7 +267,7 @@ static class PgScopeBuilder
             // (code audit 2026-11-25, L9). No other engine of the family has APPLY.
             var apply = t.Is("APPLY") && (prev.Is("CROSS") || prev.Is("OUTER"));
             // STRAIGHT_JOIN: MySQL's JOIN that keeps the table order (a reserved word there, never a name in practice elsewhere).
-            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i)) || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || update
+            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || update
                         || (t.Is("INTO") && IsTargetInto(s, i, out insert))
                         // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source —
                         // MERGE … USING (SELECT …) s too, a derived table (completion audit M10).
@@ -278,7 +307,7 @@ static class PgScopeBuilder
             if (j < s.Count && s[j].Is("MATERIALIZED")) j++;
             if (j >= s.Count || !s[j].IsP("(")) return;
             var end = Math.Min(match[j], s.Count);
-            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End, end < s.Count ? s[end].Offset : int.MaxValue, recursive));
+            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End, end < s.Count ? s[end].Offset : int.MaxValue, recursive, s[with].Offset));
             i = end + 1;
             if (i < s.Count && s[i].IsP(",")) i++;
             else return;

@@ -70,6 +70,7 @@ public static class MySqlCompletion
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
+        StringAliases = true,
         // Phase 1 item 6: built-in functions (signature help) and information_schema / performance_schema / sys relations.
         BuiltinRoutines = MySqlBuiltins.All, SystemRelations = CatalogRelations,
         // A reserved word after a FROM item starts a clause, never the alias: USE / FORCE / IGNORE INDEX, PARTITION (p0),

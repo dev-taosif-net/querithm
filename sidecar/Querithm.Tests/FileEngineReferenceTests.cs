@@ -230,4 +230,56 @@ public class FileEngineReferenceTests
         Assert.Empty(Hits(f, sql, Table("orders")));
         Assert.Empty(Hits(f, sql, Column("orders", "id")));
     }
+
+    // ------------------------------------------------------------- OPEN-ITEMS 2026-12-06: two review nits (slice 1b round 5)
+
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public void A_create_table_of_thousands_of_columns_with_references_stays_linear(string engine)
+    {
+        var f = engine == "sqlite" ? Sqlite : DuckDb;
+        // Before: every bare name of the target column walked back to the table's '(' to look for a REFERENCES list
+        // (quadratic when the name repeats: 5,000 generated columns that each read id).
+        var sql = "CREATE TABLE orders (id INTEGER, " + string.Join(", ", Enumerable.Range(0, 5000).Select(k => $"x{k} INTEGER AS (id + {k})"))
+                  + ", customer_id INTEGER REFERENCES customers(id))";
+        var target = Column("orders", "id");
+        Assert.Equal(5001, Hits(f, sql, target).Count); // also the warm-up
+        var best = double.MaxValue;
+        for (var run = 0; run < 3; run++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            f.Find(sql, target, Ctx());
+            best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+        }
+        // A/B 2026-12-07 (Release, minimum of 5 passes, two alternating rounds, i5-1335U under other builds): SQLite
+        // 86–132 ms at HEAD, 59–104 ms now: at 5,000 columns the old walk was a small part of Find. The bound only catches a
+        // gross regression (HEAD passes it too); the numbers are the record.
+        Assert.True(best < 2000, $"{engine}: Find on 5,000 columns took {best:F1} ms");
+    }
+
+    static RefContext TwoSchemas() => new()
+    {
+        DefaultSchema = "main",
+        Columns = (s, t) => t.Equals("orders", StringComparison.OrdinalIgnoreCase) ? ["id", "order_date"] : null,
+        SchemasOf = n => n.Equals("orders", StringComparison.OrdinalIgnoreCase) ? ["main", "aux"] : [],
+    };
+
+    [Theory]
+    [InlineData("CREATE TABLE aux.c (x INTEGER REFERENCES orders(id))", "orders(id)")]
+    [InlineData("CREATE INDEX aux.ix ON orders (order_date)", "orders (order_date)")]
+    [InlineData("CREATE UNIQUE INDEX IF NOT EXISTS aux.ix ON orders (order_date)", "orders (order_date)")]
+    [InlineData("ALTER TABLE aux.c ADD COLUMN x INTEGER REFERENCES orders(id)", "orders(id)")]
+    public void Sqlite_reads_an_unqualified_related_table_in_the_created_objects_schema(string sql, string part)
+    {
+        // SQLite: the table after REFERENCES or CREATE INDEX s.ix ON is in schema s. Before: main.orders (the search order).
+        var aux = new RefTarget(RefKind.Table, "aux", "orders");
+        Assert.Equal([(At(sql, part), RefConfidence.Exact)], Sqlite.Find(sql, aux, TwoSchemas()).Hits.Select(h => (h.Offset, h.Confidence)));
+        Assert.Empty(Sqlite.Find(sql, Table("orders"), TwoSchemas()).Hits);
+        Assert.Equal(aux, Sqlite.TargetAt(sql, At(sql, part, 0, 1), TwoSchemas()));
+        if (sql.Contains("(id)"))
+            Assert.Equal([At(sql, "(id", 0, 1)], Sqlite.Find(sql, new RefTarget(RefKind.Column, "aux", "orders", "id"), TwoSchemas()).Hits.Select(h => h.Offset));
+        // DuckDB resolves it on its search path, as before (main first, the other schema makes it possible).
+        Assert.Equal([(At(sql, part), RefConfidence.Possible)], DuckDb.Find(sql, Table("orders"), TwoSchemas()).Hits.Select(h => (h.Offset, h.Confidence)));
+    }
 }

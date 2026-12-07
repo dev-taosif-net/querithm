@@ -205,6 +205,8 @@ public static class SqliteCompletion
         OrConflictClause = true,
         // WITH t(n) AS (… FROM t): recursive without the RECURSIVE keyword.
         CteSelfReference = true,
+        // SELECT x AS 'n'; CREATE TABLE aux.c (… REFERENCES p) reads aux.p (OPEN-ITEMS 2026-12-06).
+        StringAliases = true, RelatedTablesInObjectSchema = true,
         // FROM t INDEXED BY ix: INDEXED is no fallback name in SQLite's grammar, so never the alias (audit H10).
         EndsFromItem = static (word, _) => word.Equals("INDEXED", StringComparison.OrdinalIgnoreCase),
         BuiltinTypes = ["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "ANY"],

@@ -94,15 +94,39 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
 
     /// <summary>
     /// The statement's FROM items, targets and CTEs by query level (completion audit Phase 2, slice 1a), plus the targets
-    /// that are no FROM items: <c>INSERT t</c> / <c>REPLACE t</c> without INTO, and DDL's <c>TABLE t</c>. Aliases compare
-    /// case-insensitively, table names exactly, as the server does.
+    /// that are no FROM items: <c>INSERT t</c> / <c>REPLACE t</c> without INTO, DDL's <c>TABLE t</c>, <c>REFERENCES t (a)</c>
+    /// (owning only its column list), and the names a multi-table <c>DELETE a, b FROM …</c> deletes from, which refer to
+    /// FROM items (OPEN-ITEMS 2026-12-06). Aliases compare case-insensitively, table names exactly, as the server does.
     /// </summary>
     static StatementScope ScopeOf(List<Tok> toks, int start, int end)
     {
         var scope = StatementScope.Read(toks, ToPg, start, end, Rules, i => toks[i].Name, Cols, StringComparer.Ordinal);
+        if (DeleteVerb(toks, start, end) is var verb && verb >= 0)
+        {
+            var j = verb + 1;
+            while (j < end && (toks[j].Is("LOW_PRIORITY") || toks[j].Is("QUICK") || toks[j].Is("IGNORE"))) j++;
+            // DELETE a[.*], b[.*] FROM … (DELETE FROM … USING names its targets after FROM, where they are FROM items).
+            while (j < end && toks[j].IsIdent && !toks[j].Is("FROM"))
+            {
+                var name = Chain(toks, j, end)[^1];
+                scope.AddReference(name);
+                j = name + 1;
+                // a.* is one operator token ('.' and '*' run together), a. * two (review 2026-12-07).
+                if (j < end && toks[j].Text == ".*") j++;
+                else if (j + 1 < end && toks[j].Text == "." && toks[j + 1].Text == "*") j += 2;
+                if (j < end && toks[j].Text == ",") j++;
+                else break;
+            }
+        }
         for (var i = start; i + 1 < end; i++)
         {
             var t = toks[i];
+            if (t.Is("REFERENCES"))
+            {
+                if (toks[i + 1].IsIdent && !(toks[i + 1].Kind == MySqlTokenKind.Word && NotAlias.Contains(toks[i + 1].Text)))
+                    scope.AddTarget(Chain(toks, i + 1, end)[^1], insertTarget: true);
+                continue;
+            }
             var insert = (t.Is("INSERT") || t.Is("REPLACE")) && i == start;
             if (!insert && !t.Is("TABLE")) continue;
             var j = i + 1;
@@ -112,6 +136,22 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
             scope.AddTarget(Chain(toks, j, end)[^1], insertTarget: insert);
         }
         return scope;
+    }
+
+    /// <summary>The statement's DELETE: its first token, or the first word after a WITH list (<c>WITH w AS (…) DELETE a FROM …</c>); -1 when it is no DELETE.</summary>
+    static int DeleteVerb(List<Tok> toks, int start, int end)
+    {
+        if (toks[start].Is("DELETE")) return start;
+        if (!toks[start].Is("WITH")) return -1;
+        var depth = 0;
+        for (var i = start + 1; i < end; i++)
+        {
+            if (toks[i].Text == "(") depth++;
+            else if (toks[i].Text == ")") depth--;
+            else if (depth == 0 && (toks[i].Is("DELETE") || toks[i].Is("SELECT") || toks[i].Is("UPDATE") || toks[i].Is("INSERT") || toks[i].Is("REPLACE") || toks[i].Is("TABLE")))
+                return toks[i].Is("DELETE") ? i : -1;
+        }
+        return -1;
     }
 
     /// <summary>Whether an item may have <paramref name="column"/>: a table by the snapshot (null when it is not there), a derived table, CTE or function by the column names it declares or selects.</summary>
@@ -166,7 +206,12 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
                 {
                     case RefKind.Table or RefKind.View:
                         if (last.Name != target.Name && !(chain.Count >= 2 && toks[chain[^2]].Name == target.Name)) break;
-                        if (Scope().IsSourceName(chain[^1]) || chain[^1] == objectWord)
+                        if (Scope().IsItemReference(chain[^1]))
+                        {
+                            // DELETE t FROM t …: the bare name is the unaliased FROM item it names.
+                            if (Scope().Qualifier(chain[^1]) is { AliasIndex: < 0 } d && IsTable(d)) Hit(last, RefConfidence.Exact);
+                        }
+                        else if (Scope().IsSourceName(chain[^1]) || chain[^1] == objectWord)
                         {
                             if (Scope().ItemAt(chain[^1]) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
                             var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
@@ -188,7 +233,7 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
                         }
                         break;
                     case RefKind.Column:
-                        if (!Cols.Equals(last.Name, target.Column) || call || Scope().IsSourceName(chain[^1])) break;
+                        if (!Cols.Equals(last.Name, target.Column) || call || Scope().IsSourceName(chain[^1]) || Scope().Declares(chain[^1]) || Scope().IsItemReference(chain[^1])) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && toks[i - 1].Is("AS")) break; // an output alias
@@ -276,6 +321,10 @@ public sealed class MySqlReferenceFinder : IReferenceFinder
         }
         if (scope.IsSourceName(chain[^1]))
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
+        if (scope.IsItemReference(chain[^1]))
+            return pos == chain.Count - 1 && scope.Qualifier(chain[^1]) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } deleted } d
+                ? new RefTarget(RefKind.Table, Resolve(d.Schema, ctx), deleted) : null;
+        if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
         if (call && pos == chain.Count - 1)
             return new RefTarget(start + 1 < end && toks[start].Is("CALL") && at <= start + 3 ? RefKind.Procedure : RefKind.Function, Schema(), toks[at].Name);
         if (pos == chain.Count - 1)

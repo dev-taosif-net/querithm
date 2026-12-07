@@ -93,13 +93,20 @@ public sealed class PgReferenceFinder : IReferenceFinder
 
     /// <summary>
     /// The statement's FROM items, targets and CTEs by query level (completion audit Phase 2, slice 1a), plus the tables DDL
-    /// names after TABLE (ALTER / DROP / TRUNCATE / LOCK TABLE t), which are no FROM items.
+    /// names after TABLE (ALTER / DROP / TRUNCATE / LOCK TABLE t), which are no FROM items, and the table after REFERENCES,
+    /// which owns only its own column list (OPEN-ITEMS 2026-12-06: <c>REFERENCES u (id)</c> gave id to the created table).
     /// </summary>
     static StatementScope ScopeOf(List<Tok> toks, int start, int end)
     {
         var scope = StatementScope.Read(toks, ToPg, start, end, PgCompletionRules.Postgres, i => toks[i].Name, StringComparer.Ordinal, StringComparer.Ordinal);
         for (var i = start; i + 1 < end; i++)
         {
+            if (toks[i].Is("REFERENCES"))
+            {
+                if (toks[i + 1].IsIdent && !(toks[i + 1].Kind == PgTokenKind.Word && PgScopeBuilder.NotAlias.Contains(toks[i + 1].Text)))
+                    scope.AddTarget(Chain(toks, i + 1, end)[^1], insertTarget: true);
+                continue;
+            }
             if (!toks[i].Is("TABLE")) continue;
             var j = i + 1;
             while (j < end && (toks[j].Is("IF") || toks[j].Is("NOT") || toks[j].Is("EXISTS") || toks[j].Is("ONLY"))) j++;
@@ -188,7 +195,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         if (cast && last.Name == target.Name && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
                     case RefKind.Column:
-                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || cast) break;
+                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || cast || Scope().Declares(chain[^1])) break;
                         if (chain.Count == 1)
                         {
                             // An output alias (… AS name) or a declared name is not a reference.
@@ -350,6 +357,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
         if (scope.IsSourceName(chain[^1]))
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name) : null;
+        if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
         if (call && pos == chain.Count - 1)
             return new RefTarget(RefKind.Function, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (pos == chain.Count - 1)
@@ -369,7 +377,8 @@ public sealed class PgReferenceFinder : IReferenceFinder
         {
             var q = toks[at].Name;
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, toks[chain[^3]].Name, q);
-            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
+            // name == q: not excluded.c, whose qualifier stands for the INSERT target's row, not its name.
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner && name == q ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
         }
         return null;
     }

@@ -94,6 +94,52 @@ PostgreSQL 0.78–0.83 × HEAD, MySQL 0.85–0.90 ×, Oracle 1.04–1.08 × (min
 4000 `UNION ALL` branches: 0.02–0.05 × HEAD (HEAD 1.8–3.9 s, now 36–101 ms); 2000 branches over derived tables:
 0.13–0.20 × (minimum).
 
+### Open items fixed (2026-12-07)
+
+The misses the slice 1a and 1b reviews left open, each with a `ScopedReferenceTests` (or `FileEngineReferenceTests`)
+case per engine that has the syntax; 43 of the new cases failed before the change.
+
+- `EXTRACT(YEAR FROM d)`, `TRIM(… FROM s)`, `SUBSTRING` / `SUBSTR` / `OVERLAY(… FROM …)`: the FROM belongs to the call
+  (`PgScopeBuilder.IsCallFrom`), in Find usages and in completion (`EXTRACT(YEAR FROM |)` offered tables).
+- Oracle and MySQL hints before a target (`INSERT /*+ APPEND */ INTO t`): already handled (both tokenizers drop hints as
+  trivia); the cases stay as regression tests.
+- `INSERT … ON CONFLICT … DO UPDATE SET …` (PostgreSQL, SQLite, DuckDB) belongs to the INSERT target alone, subqueries
+  cut out, `excluded.c` is the target's column; MySQL's `ON DUPLICATE KEY UPDATE` reads the target beside the SELECT's
+  tables, as the server does.
+- MySQL `DELETE a, b FROM t a …` (also after a WITH list): the names are uses of the items' aliases or table names
+  (`StatementScope.AddReference`).
+- `REFERENCES u (id)` owns only its column list on PostgreSQL, MySQL and Oracle too (it gave `id` to the created table;
+  on Oracle `u` took every bare name of the statement).
+- PostgreSQL `WITH RECURSIVE`: a CTE defined later in the list is visible (`PgCompletionRules.RecursiveForwardReference`;
+  "WITH queries need not be ordered"); MySQL, Oracle, SQLite and DuckDB keep the table.
+- A column alias list after an alias and a CTE's column list declare names (`StatementScope.Declares`).
+- `IS [NOT] DISTINCT FROM` and `x.from` / `x.union` no longer end a derived table's select list when it is read for
+  its column names, and a set-operator word after a dot is no operand boundary (a FROM / JOIN after a dot still opens a
+  FROM clause in `PgScopeBuilder.Build`: OPEN-ITEMS).
+- MySQL and SQLite string aliases (`AS 'n'`, `x 'n'`, MySQL `AS "n"`) name a derived table's column; a string after an
+  operator word (LIKE, BETWEEN … AND, THEN …) or a reserved word stays an operand.
+- A CTE body no longer sees the FROM items of the query its WITH belongs to (levels around that one stay visible).
+- SQLite reads an unqualified table after REFERENCES or `CREATE INDEX s.ix ON` in the created (or altered) object's
+  schema (`PgCompletionRules.RelatedTablesInObjectSchema`).
+
+**The two quadratic paths.** `InsertColumnListAt` walked back to the statement's start for every bare name of the
+target column; each INSERT target's column list (and each ON CONFLICT / ON DUPLICATE KEY clause) is now a span read
+once per statement and found by binary search. `TablesThrough` scanned every item once per derived table or CTE
+reference; the items are indexed by position once, each range is found by binary search, and the result is cached
+per range (every reference to one CTE shares it). Measured with an A/B console harness that builds HEAD's and this
+branch's finders in Release and times `Find(orders.id)`, minimum of 5 passes, two alternating rounds, i5-1335U shared
+with other builds (so the spread is wide):
+
+| Shape | HEAD | Now |
+|---|---|---|
+| `INSERT INTO orders (id) SELECT id FROM customers WHERE id = 1 UNION ALL …` × 4000 | PostgreSQL 501–1008 ms, MySQL 678–780 ms, Oracle 709–815 ms | PostgreSQL 147–155 ms, MySQL 78–103 ms, Oracle 110–125 ms |
+| `SELECT id FROM (SELECT id FROM orders) d WHERE id = 1 UNION ALL …` × 4000 | PostgreSQL 485–583 ms, MySQL 562–686 ms, Oracle 586–603 ms | PostgreSQL 224–269 ms, MySQL 203–241 ms, Oracle 118–236 ms |
+| SQLite `CREATE TABLE orders (id, x0 … AS (id + 0), …)`, 5,000 generated columns, one REFERENCES | 86–132 ms | 59–104 ms |
+
+The 5,000-column table was only mildly quadratic (the walk ran for the 5,001 names of the target column alone);
+`FileEngineReferenceTests` times it with a bound that only catches a gross regression. Also fixed: the `UsesLevelTree`
+/ `Levels()` comments name both cases where no tree is built, and `VisibleAt` reads the offset once for both paths.
+
 ## Slice 1b — Find usages and Rename on SQLite and DuckDB
 
 **Before.** Both engines refused Find usages and Rename ("not available for SQLite / DuckDB yet"): no reference

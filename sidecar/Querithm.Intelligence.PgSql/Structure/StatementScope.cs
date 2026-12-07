@@ -41,12 +41,14 @@ public sealed class ScopeItem
     internal bool StatementWide { get; init; }
     /// <summary>A function's column definition list or a derived table's column aliases, when written.</summary>
     internal IReadOnlyList<string>? ColumnNames { get; init; }
+    /// <summary>The schema a caller gave an unqualified target (<see cref="StatementScope.AddTarget"/>: SQLite's REFERENCES p in <c>CREATE TABLE aux.c</c>).</summary>
+    internal string? SchemaGiven { get; init; }
 
     /// <summary>The last name part's index (-1 for a derived table).</summary>
     public int NameIndex => Chain.Count > 0 ? Chain[^1] : -1;
     public string? Name => Chain.Count > 0 ? _owner.NameOf(Chain[^1]) : null;
     /// <summary>The qualifier before the name (schema, or database for MySQL), or null.</summary>
-    public string? Schema => Chain.Count >= 2 ? _owner.NameOf(Chain[^2]) : null;
+    public string? Schema => Chain.Count >= 2 ? _owner.NameOf(Chain[^2]) : SchemaGiven;
     public string? Alias => AliasIndex >= 0 ? _owner.NameOf(AliasIndex) : null;
 }
 
@@ -68,6 +70,9 @@ public sealed class StatementScope
     readonly StringComparer _tables;
     readonly bool _implicitLateral;
     readonly bool _cteSelfReference;
+    readonly bool _recursiveForward;
+    readonly bool _stringAliases;
+    readonly Func<string, bool> _isReserved;
     readonly List<ScopeItem> _items = [];
     /// <summary>The item of each source, by <see cref="Source.Id"/>.</summary>
     readonly ScopeItem?[] _bySource;
@@ -87,6 +92,9 @@ public sealed class StatementScope
         _tables = tables;
         _implicitLateral = rules.ImplicitLateral;
         _cteSelfReference = rules.CteSelfReference;
+        _recursiveForward = rules.RecursiveForwardReference;
+        _stringAliases = rules.StringAliases;
+        _isReserved = rules.IsReserved;
         _bySource = new ScopeItem?[scope.Sources.Count];
         _byName = new(scope.Sources.Count + 4);
         _sourceNames = new(scope.Sources.Count * 2 + 4);
@@ -150,7 +158,12 @@ public sealed class StatementScope
     void Index()
     {
         foreach (var c in _scope.Ctes)
-            if (TryIndexAt(c.Offset, out var at)) _ctes.Add((c, at));
+            if (TryIndexAt(c.Offset, out var at))
+            {
+                _ctes.Add((c, at));
+                // WITH w (a, b) AS …: the list declares w's columns, it reads none (OPEN-ITEMS 2026-12-06).
+                if (c.ColumnNames != null) Declare(at + 1);
+            }
         foreach (var s in _scope.Sources)
         {
             var level = (s.ScopeStart, s.ScopeEnd);
@@ -190,7 +203,47 @@ public sealed class StatementScope
             _items.Add(item);
             _hasInsertTarget |= item.InsertTarget;
             _bySource[s.Id] = item;
+            // JOIN (…) x (a, b) / f() AS x (a int): the list after the alias declares the item's columns (OPEN-ITEMS 2026-12-06:
+            // each name there was a possible reference to a table of the same level).
+            if ((s.ColumnAliases != null || s.ColumnDefs != null) && alias >= 0) Declare(alias + 1);
         }
+    }
+
+    readonly HashSet<int> _declared = [];
+
+    /// <summary>Marks the identifiers of the parenthesized list at <paramref name="open"/> as declared names.</summary>
+    void Declare(int open)
+    {
+        if (open >= End || !T(open).IsP("(")) return;
+        var close = Match(open);
+        for (var k = open + 1; k < close; k++)
+            if (T(k).IsIdent) _declared.Add(k);
+    }
+
+    /// <summary>
+    /// The token is a name a column alias list or a CTE column list declares (<c>JOIN (…) x (a, b)</c>,
+    /// <c>WITH w (a) AS …</c>): no reference to a table's column.
+    /// </summary>
+    public bool Declares(int index) => _declared.Contains(index);
+
+    int[]? _match;
+
+    /// <summary>The index of the ')' matching the '(' at <paramref name="open"/> (<see cref="End"/> while it is open): one pass over the statement, then a lookup.</summary>
+    int Match(int open)
+    {
+        if (_match == null)
+        {
+            _match = new int[_toks.Count];
+            var stack = new Stack<int>();
+            for (var k = 0; k < _toks.Count; k++)
+            {
+                _match[k] = -1;
+                if (_toks[k].IsP("(")) stack.Push(k);
+                else if (_toks[k].IsP(")") && stack.Count > 0) _match[stack.Pop()] = _base + k;
+            }
+            while (stack.Count > 0) _match[stack.Pop()] = End;
+        }
+        return _match[open - _base] is var m and >= 0 ? m : End;
     }
 
     /// <summary>The token range of a CTE's body: after its '(' up to its ')'.</summary>
@@ -222,7 +275,8 @@ public sealed class StatementScope
         foreach (var (c, idx) in _ctes)
         {
             if (!_aliases.Equals(NameOf(idx), name) || offset < c.ScopeStart || offset > c.ScopeEnd) continue;
-            var visible = offset > c.BodyEnd || ((c.Recursive || _cteSelfReference) && offset > c.Offset);
+            // PostgreSQL's WITH RECURSIVE also sees a CTE defined later in the list (OPEN-ITEMS 2026-12-06: it read the table).
+            var visible = offset > c.BodyEnd || ((c.Recursive || _cteSelfReference) && offset > c.Offset) || (c.Recursive && _recursiveForward && c.With >= 0 && offset > c.With);
             if (!visible) continue;
             if (best is not { } b || (long)c.ScopeEnd - c.ScopeStart < (long)b.Item1.ScopeEnd - b.Item1.ScopeStart) best = (c, idx);
         }
@@ -232,15 +286,19 @@ public sealed class StatementScope
     /// <summary>
     /// A table, view or CTE target the reader does not see as a FROM item (DDL <c>ALTER TABLE t</c>, <c>REFERENCES t</c>,
     /// Oracle <c>DELETE t</c>, MySQL <c>INSERT t</c>): visible in the whole statement. Ignored when the name already is an item.
+    /// <paramref name="insertTarget"/>: it owns only the column list after it (INSERT, REFERENCES p (a)).
+    /// <paramref name="schema"/>: the schema of an unqualified name when it is not the search path's.
     /// </summary>
-    public void AddTarget(int nameIndex, bool insertTarget = false, int aliasIndex = -1)
+    public void AddTarget(int nameIndex, bool insertTarget = false, int aliasIndex = -1, string? schema = null)
     {
         if (nameIndex < _base || nameIndex >= End || _byName.ContainsKey(nameIndex)) return;
         var chain = ChainEndingAt(nameIndex);
         var item = new ScopeItem(this)
         {
             Kind = ScopeItemKind.Table, Chain = chain, AliasIndex = aliasIndex, InsertTarget = insertTarget, Level = (int.MinValue, int.MaxValue), StatementWide = true,
+            SchemaGiven = chain.Count == 1 ? schema : null,
         };
+        _spans = null;
         _items.Add(item);
         _hasInsertTarget |= insertTarget;
         _statementWide.Add(item);
@@ -251,6 +309,21 @@ public sealed class StatementScope
     /// <summary>The token is part of a FROM item's or target's name (a table, view or CTE reference): no column.</summary>
     public bool IsSourceName(int index) => _sourceNames.Contains(index);
 
+    readonly HashSet<int> _references = [];
+
+    /// <summary>
+    /// A bare name that refers to a visible item by its alias or table name, not a column: MySQL's multi-table
+    /// <c>DELETE a, b FROM t a JOIN u b …</c> (OPEN-ITEMS 2026-12-06: the a was read as a column and left out of the alias's
+    /// highlight). <see cref="Qualifier"/> resolves it.
+    /// </summary>
+    public void AddReference(int index)
+    {
+        if (index >= _base && index < End && T(index).IsIdent) _references.Add(index);
+    }
+
+    /// <summary>The token is a reference <see cref="AddReference"/> added.</summary>
+    public bool IsItemReference(int index) => _references.Contains(index);
+
     /// <summary>The item whose last name part is token <paramref name="index"/>.</summary>
     public ScopeItem? ItemAt(int index) => _byName.GetValueOrDefault(index);
 
@@ -258,28 +331,85 @@ public sealed class StatementScope
     public ScopeItem? AliasAt(int index) => _items.FirstOrDefault(i => i.AliasIndex == index);
 
     /// <summary>The items visible at token <paramref name="index"/>, innermost query level first; statement-wide targets last.</summary>
-    public IReadOnlyList<ScopeItem> VisibleAt(int index)
+    public IReadOnlyList<ScopeItem> VisibleAt(int index) => Visible(index, Levels());
+
+    /// <summary><see cref="VisibleAt"/> by a scan of every source, as before the level tree (tests compare the two).</summary>
+    internal IReadOnlyList<ScopeItem> VisibleAtByScan(int index) => Visible(index, null);
+
+    List<ScopeItem> Visible(int index, Level[]? levels)
     {
         var list = new List<ScopeItem>();
         var offset = T(index).Offset;
-        if (Levels() is not { } levels) return VisibleAtByScan(index);
-        VisibleFromTree(levels, offset, list);
+        if (levels != null) VisibleFromTree(levels, offset, list);
+        else
+            foreach (var s in _scope.VisibleAt(offset, _implicitLateral))
+                if (_bySource[s.Id] is { } item) list.Add(item);
         list.AddRange(_statementWide);
+        HideOwnLevelFromCteBodies(offset, list);
         return list;
     }
 
-    /// <summary><see cref="VisibleAt"/> by a scan of every source, as before the level tree (tests compare the two).</summary>
-    internal IReadOnlyList<ScopeItem> VisibleAtByScan(int index)
-    {
-        var list = new List<ScopeItem>();
-        foreach (var s in _scope.VisibleAt(T(index).Offset, _implicitLateral))
-            if (_bySource[s.Id] is { } item) list.Add(item);
-        list.AddRange(_statementWide);
-        return list;
-    }
-
-    /// <summary>The level tree was built (false: overlapping levels, every lookup scans).</summary>
+    /// <summary>
+    /// The level tree was built: false when the statement has <see cref="TreeFrom"/> sources or fewer (a scan is cheaper)
+    /// or when two levels overlap without nesting; then every lookup scans.
+    /// </summary>
     internal bool UsesLevelTree => Levels() != null;
+
+    /// <summary>A CTE body (the offsets of its first token and of its closing ')') and the body around it (-1: none).</summary>
+    readonly record struct Body(int Start, int End, Cte Cte, int Parent);
+
+    Body[]? _bodies;
+
+    /// <summary>
+    /// Inside a CTE's body the FROM items of the query its WITH belongs to are not visible: that query reads the CTE, the
+    /// body cannot read its tables (OPEN-ITEMS 2026-12-06: the main query's FROM items spanned the whole statement, so a
+    /// name the body's tables lack fell to the outer table). Levels around the WITH's own level stay visible (a WITH
+    /// inside a correlated subquery). The bodies nest, so the walk goes up from the last one starting at or before the
+    /// offset, as <see cref="VisibleFromTree"/> does.
+    /// </summary>
+    void HideOwnLevelFromCteBodies(int offset, List<ScopeItem> list)
+    {
+        if (_ctes.Count == 0 || list.Count == 0) return;
+        var bodies = _bodies ??= BodyTree();
+        int lo = 0, hi = bodies.Length - 1, at = -1;
+        while (lo <= hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            if (bodies[mid].Start <= offset) { at = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        for (; at >= 0; at = bodies[at].Parent)
+        {
+            var b = bodies[at];
+            if (offset > b.End) continue;
+            var c = b.Cte;
+            var kept = 0;
+            for (var k = 0; k < list.Count; k++)
+            {
+                var item = list[k];
+                if (!(item.Level.Start <= c.Offset && item.Level.End >= c.BodyEnd && item.Level.Start >= c.ScopeStart && item.Level.End <= c.ScopeEnd))
+                    list[kept++] = item;
+            }
+            list.RemoveRange(kept, list.Count - kept);
+        }
+    }
+
+    Body[] BodyTree()
+    {
+        var raw = new List<(int Start, int End, Cte Cte)>(_ctes.Count);
+        foreach (var (c, _) in _ctes)
+            if (c.Body.Count > 0) raw.Add((c.Body[0].Offset, c.BodyEnd, c));
+        raw.Sort(static (a, b) => a.Start != b.Start ? a.Start.CompareTo(b.Start) : b.End.CompareTo(a.End));
+        var bodies = new Body[raw.Count];
+        var stack = new List<int>();
+        for (var i = 0; i < raw.Count; i++)
+        {
+            while (stack.Count > 0 && bodies[stack[^1]].End < raw[i].Start) stack.RemoveAt(stack.Count - 1);
+            bodies[i] = new Body(raw[i].Start, raw[i].End, raw[i].Cte, stack.Count > 0 ? stack[^1] : -1);
+            stack.Add(i);
+        }
+        return bodies;
+    }
 
     readonly List<ScopeItem> _statementWide = [];
 
@@ -300,8 +430,8 @@ public sealed class StatementScope
     bool _levelsRead;
 
     /// <summary>
-    /// The query levels as a tree, sorted by start (null when two levels overlap without nesting: then each lookup scans
-    /// every source). <see cref="Scope.VisibleAt(int, bool)"/> scans all sources per lookup, so a statement of thousands
+    /// The query levels as a tree, sorted by start (null when the statement has <see cref="TreeFrom"/> sources or fewer,
+    /// or when two levels overlap without nesting: then each lookup scans every source). <see cref="Scope.VisibleAt(int, bool)"/> scans all sources per lookup, so a statement of thousands
     /// of UNION ALL branches cost O(sources) per name: review 2026-12-06 measured Find 8× and LocalOccurrences 13× HEAD's
     /// time on 4000 branches. Levels that only touch (set operands share their operator's offset) count as apart: no
     /// name stands on an operator or a parenthesis.
@@ -369,6 +499,12 @@ public sealed class StatementScope
             if (item.AliasIndex >= 0) { if (_aliases.Equals(item.Alias, name)) return item; }
             else if (item.Chain.Count > 0 && (item.Kind == ScopeItemKind.CteReference ? _aliases : _tables).Equals(item.Name, name)) return item;
         }
+        // ON CONFLICT … DO UPDATE SET c = excluded.c: the row proposed for insertion, shaped as the INSERT target.
+        // A subquery in the clause sees it too (it is cut out of the clause's span, so the whole clause is kept apart).
+        if (!string.Equals(name, "excluded", StringComparison.OrdinalIgnoreCase) || !_hasInsertTarget) return null;
+        if (_spans == null) BuildSpans();
+        foreach (var (start, end, owner) in _upserts)
+            if (index >= start && index < end) return owner;
         return null;
     }
 
@@ -392,9 +528,11 @@ public sealed class StatementScope
         List<ScopeItem>? owners = null;
         var known = false;
         (int, int)? level = null;
+        // MySQL's ON DUPLICATE KEY UPDATE reads the INSERT target's columns beside those of the SELECT feeding it.
+        var shared = _hasInsertTarget ? SharedOwnerAt(index) : null;
         foreach (var item in VisibleAt(index))
         {
-            if (item.InsertTarget) continue;
+            if (item.InsertTarget && !ReferenceEquals(item, shared)) continue;
             if (level is { } l && item.Level != l && owners != null)
             {
                 yield return (owners, known);
@@ -474,7 +612,8 @@ public sealed class StatementScope
                 if (t.IsP("(")) { depth++; continue; }
                 if (t.IsP(")")) { if (--depth < 0) stop = true; else continue; }
                 else if (depth > 0) continue;
-                else if (t.IsP(";") || (t.Kind == PgTokenKind.Word && SelectListEnd.Contains(t.Text) && i > at)) stop = true;
+                // x.from names a column; IS [NOT] DISTINCT FROM compares (OPEN-ITEMS 2026-12-06: both ended the list).
+                else if (t.IsP(";") || (t.Kind == PgTokenKind.Word && SelectListEnd.Contains(t.Text) && i > at && !T(i - 1).IsP(".") && !DistinctFrom(i))) stop = true;
                 else if (!t.IsP(",")) continue;
             }
             // One item: [itemStart, i).
@@ -492,12 +631,41 @@ public sealed class StatementScope
         return unsure ? null : false;
     }
 
+    bool DistinctFrom(int i) =>
+        T(i).Is("FROM") && i - 2 >= _base && T(i - 1).Is("DISTINCT") && (T(i - 2).Is("IS") || (T(i - 2).Is("NOT") && i - 3 >= _base && T(i - 3).Is("IS")));
+
+    /// <summary>
+    /// Words before a string that make it an operand, a typed literal or a collation, not an alias: <c>DATE '2024-01-01'</c>,
+    /// <c>name LIKE 'x'</c>, <c>a BETWEEN 'p' AND 'q'</c> (besides the dialect's reserved words; review 2026-12-07: a string
+    /// after LIKE was read as the item's name).
+    /// </summary>
+    static readonly HashSet<string> LiteralPrefixes = new(
+        ["DATE", "TIME", "TIMESTAMP", "INTERVAL", "COLLATE", "BINARY", "AS", "LIKE", "ILIKE", "REGEXP", "RLIKE", "GLOB", "MATCH", "ESCAPE",
+         "AND", "OR", "XOR", "NOT", "IS", "IN", "BETWEEN", "DIV", "MOD", "SOUNDS", "THEN", "ELSE", "WHEN", "CASE", "MEMBER", "OF"],
+        StringComparer.OrdinalIgnoreCase);
+
     /// <summary>A select-list item [a, b): true when it is named <paramref name="column"/> (<c>… AS column</c>, a column reference <c>[q.]column</c>), null for <c>*</c> or an expression that reads such a column under no alias (engines name those differently), else false.</summary>
     bool? ItemName(int a, int b, string column, StringComparer names)
     {
         var last = T(b - 1);
         if (last.IsP("*") || last.IsP(".*")) return null;
         if (b - a >= 2 && T(b - 2).Is("AS") && last.IsIdent) return names.Equals(NameOf(b - 1), column);
+        if (_stringAliases && last.Kind == PgTokenKind.String && last.Text.Length >= 2)
+        {
+            // MySQL / SQLite: x AS 'n' and x 'n' name the item n (OPEN-ITEMS 2026-12-06: d had no column n, so an outer n
+            // was an exact hit). Not after another string ('a' 'b' is one literal) or an operator, nor DATE '…'.
+            var text = last.Text;
+            var named = names.Equals(text[1..^1].Replace(new string(text[0], 2), text[0].ToString()), column);
+            if (b - a >= 2)
+            {
+                var before = T(b - 2);
+                if (before.Is("AS")) return named;
+                if (before.IsP(")") || before.Kind == PgTokenKind.Number || before.Kind == PgTokenKind.QuotedIdent
+                    || (before.Kind == PgTokenKind.Word && !LiteralPrefixes.Contains(before.Text) && !_isReserved(before.Text))) return named;
+            }
+            // A lone string: MySQL names the item by its text, SQLite by the literal as written; unsure when they match.
+            else return named ? null : false;
+        }
         var chain = last.IsIdent;
         for (var k = b - 2; chain && k >= a; k -= 2) chain = T(k).IsP(".") && k - 1 >= a && T(k - 1).IsIdent;
         if (chain && (b - a) % 2 == 1) return names.Equals(NameOf(b - 1), column);
@@ -509,30 +677,61 @@ public sealed class StatementScope
     /// <summary>The table items inside a derived table's query or a referenced CTE's body, at any depth (nested CTE references followed once).</summary>
     public IReadOnlyList<ScopeItem> TablesThrough(ScopeItem item)
     {
-        // Cached per item: each unqualified name beside a derived table asks again, and the walk reads every item of the
-        // statement (review 2026-12-06 round 3: quadratic on thousands of UNION ALL branches over derived tables).
-        _through ??= new(ReferenceEqualityComparer.Instance);
-        if (!_through.TryGetValue(item, out var list))
-            _through[item] = list = TablesThrough(item, new HashSet<ScopeItem>(ReferenceEqualityComparer.Instance)).ToList();
+        // Cached per range: each unqualified name beside a derived table asks again, and every reference to one CTE reads
+        // the same body (review 2026-12-06 round 3: quadratic on thousands of UNION ALL branches over derived tables).
+        if (item.Inner.Start < 0) return [];
+        _through ??= [];
+        if (!_through.TryGetValue(item.Inner, out var list))
+        {
+            list = [];
+            TablesThrough(item.Inner, [], list);
+            _through[item.Inner] = list;
+        }
         return list;
     }
 
-    Dictionary<ScopeItem, List<ScopeItem>>? _through;
+    Dictionary<(int, int), List<ScopeItem>>? _through;
     /// <summary>An item is an INSERT target (set as items are added).</summary>
     bool _hasInsertTarget;
+    /// <summary>The FROM items (not statement-wide) by the index they start at, sorted: <see cref="TablesThrough(ScopeItem)"/> binary-searches a range.</summary>
+    ScopeItem[]? _byPosition;
+    int[]? _positions;
 
-    IEnumerable<ScopeItem> TablesThrough(ScopeItem item, HashSet<ScopeItem> seen)
+    static int StartOf(ScopeItem item) => item.Chain.Count > 0 ? item.Chain[0] : item.Inner.Start - 1;
+
+    void TablesThrough((int Start, int End) range, HashSet<(int, int)> seen, List<ScopeItem> into)
     {
-        if (!seen.Add(item) || item.Inner.Start < 0) yield break;
-        foreach (var inner in _items)
+        if (!seen.Add(range)) return;
+        if (_byPosition == null)
         {
-            if (inner.StatementWide) continue;
-            var at = inner.Chain.Count > 0 ? inner.Chain[0] : inner.Inner.Start - 1;
-            if (at < item.Inner.Start || at >= item.Inner.End) continue;
-            if (inner.Kind == ScopeItemKind.Table && !inner.InsertTarget) yield return inner;
-            else if (inner.Kind is ScopeItemKind.CteReference or ScopeItemKind.Derived)
-                foreach (var t in TablesThrough(inner, seen)) yield return t;
+            // Review 2026-12-06 round 4: each derived table or CTE reference scanned every item of the statement (O(n²) on
+            // thousands of them); the items are indexed once and each range is found by binary search.
+            var items = _items.Where(i => !i.StatementWide).ToArray();
+            var keys = items.Select(StartOf).ToArray();
+            Array.Sort(keys, items);
+            (_byPosition, _positions) = (items, keys);
         }
+        var at = LowerBound(_positions!, range.Start);
+        for (; at < _positions!.Length && _positions[at] < range.End; at++)
+        {
+            var inner = _byPosition[at];
+            if (inner.Kind == ScopeItemKind.Table && !inner.InsertTarget) into.Add(inner);
+            else if (inner.Kind is ScopeItemKind.CteReference or ScopeItemKind.Derived && inner.Inner.Start >= 0)
+                TablesThrough(inner.Inner, seen, into);
+        }
+    }
+
+    /// <summary>The first position in <paramref name="sorted"/> holding a value at or above <paramref name="value"/>.</summary>
+    static int LowerBound(int[] sorted, int value)
+    {
+        int lo = 0, hi = sorted.Length;
+        while (lo < hi)
+        {
+            var mid = (lo + hi) >>> 1;
+            if (sorted[mid] < value) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
 
     /// <summary>The CTE definitions (their name's index) of the statement.</summary>
@@ -541,24 +740,134 @@ public sealed class StatementScope
     /// <summary>Token <paramref name="i"/> qualifies a name: <c>q.</c>, not itself after a dot.</summary>
     public bool IsQualifier(int i) => i >= _base && i + 1 < End && T(i).IsIdent && T(i + 1).IsP(".") && (i == _base || !T(i - 1).IsP("."));
 
-    /// <summary>The INSERT target whose column list (<c>INSERT INTO t [alias] (a, b, …)</c>) holds token <paramref name="i"/>, or null.</summary>
-    public ScopeItem? InsertColumnListAt(int i)
+    /// <summary>
+    /// The INSERT target that owns token <paramref name="i"/> alone: in its column list (<c>INSERT INTO t [alias] (a, b, …)</c>,
+    /// <c>REFERENCES p (a)</c>), or in an <c>ON CONFLICT … DO UPDATE SET …</c> outside a subquery. Null otherwise.
+    /// </summary>
+    public ScopeItem? InsertColumnListAt(int i) => _hasInsertTarget && SpanAt(i) is { Shared: false } span ? span.Owner : null;
+
+    /// <summary>
+    /// A token range a target owns: <paramref name="Shared"/> when the names there may also be the visible items' (MySQL's
+    /// ON DUPLICATE KEY UPDATE).
+    /// </summary>
+    readonly record struct Span(int Start, int End, ScopeItem Owner, bool Shared);
+
+    Span[]? _spans;
+    int[]? _spanStarts;
+    /// <summary>Each ON CONFLICT clause whole, subqueries included: where <c>excluded</c> names its INSERT target's row.</summary>
+    readonly List<(int Start, int End, ScopeItem Owner)> _upserts = [];
+
+    /// <summary>The span holding token <paramref name="i"/>, by binary search (they never overlap).</summary>
+    Span? SpanAt(int i)
     {
-        // Without an INSERT target the walk back to the statement's start finds nothing (it was O(statement) per name).
         if (!_hasInsertTarget) return null;
-        var depth = 0;
-        for (var j = i - 1; j >= _base; j--)
+        if (_spans == null) BuildSpans();
+        var at = Array.BinarySearch(_spanStarts!, i);
+        if (at < 0) at = ~at - 1;
+        return at >= 0 && i < _spans![at].End ? _spans[at] : null;
+    }
+
+    ScopeItem? SharedOwnerAt(int i) => SpanAt(i) is { Shared: true } span ? span.Owner : null;
+
+    /// <summary>
+    /// Every INSERT target's owned ranges, read once per statement. Review 2026-12-06 round 4: the old lookup walked back to
+    /// the statement's start for every bare name (O(n²): 2.7–3.6 s on 4000 UNION ALL branches under one INSERT).
+    /// </summary>
+    void BuildSpans()
+    {
+        var spans = new List<Span>();
+        var targets = new List<ScopeItem>();
+        _upserts.Clear();
+        foreach (var item in _items)
         {
-            if (T(j).IsP(")")) depth++;
-            else if (T(j).IsP("("))
-            {
-                if (depth > 0) { depth--; continue; }
-                if (j - 1 < _base) return null;
-                var item = ItemAt(j - 1) ?? AliasAt(j - 1);
-                return item is { InsertTarget: true } ? item : null;
-            }
+            if (!item.InsertTarget) continue;
+            targets.Add(item);
+            var open = (item.AliasIndex >= 0 ? item.AliasIndex : item.NameIndex) + 1;
+            // INSERT INTO t (SELECT …): a parenthesized query, no column list (review 2026-12-07: its names were t's).
+            if (open > _base && open < End && T(open).IsP("(") && !(open + 1 < End && (T(open + 1).Is("SELECT") || T(open + 1).Is("WITH") || T(open + 1).Is("VALUES") || T(open + 1).Is("TABLE") || T(open + 1).IsP("("))))
+                spans.Add(new Span(open + 1, Match(open), item, false));
         }
-        return null;
+        targets.Sort(static (a, b) => a.NameIndex.CompareTo(b.NameIndex));
+        // INSERT … ON CONFLICT [(…)] DO UPDATE SET … (PostgreSQL, SQLite, DuckDB) and MySQL's ON DUPLICATE KEY UPDATE: the
+        // INSERT target before it owns the clause (OPEN-ITEMS 2026-12-06: no level owned those names). SQLite's DDL
+        // ON CONFLICT REPLACE is followed by none of '(', DO, ON CONSTRAINT.
+        var parens = new Stack<int>();
+        for (var i = _base; i + 1 < End; i++)
+        {
+            var t = T(i);
+            if (t.IsP("(")) { parens.Push(i); continue; }
+            if (t.IsP(")")) { if (parens.Count > 0) parens.Pop(); continue; }
+            if (!t.Is("ON")) continue;
+            int start;
+            bool shared;
+            if (T(i + 1).Is("CONFLICT") && i + 2 < End && (T(i + 2).IsP("(") || T(i + 2).Is("DO") || T(i + 2).Is("ON")))
+            {
+                start = i + 2;
+                // ON CONFLICT ON CONSTRAINT name: a constraint's name, no column.
+                if (T(start).Is("ON") && start + 2 < End && T(start + 1).Is("CONSTRAINT")) start += 3;
+                shared = false;
+            }
+            else if (i + 3 < End && T(i + 1).Is("DUPLICATE") && T(i + 2).Is("KEY") && T(i + 3).Is("UPDATE"))
+            {
+                start = i + 4;
+                shared = true;
+            }
+            else continue;
+            var owner = LastBefore(targets, i);
+            if (owner == null) continue;
+            var end = parens.Count > 0 ? Match(parens.Peek()) : End;
+            if (shared)
+            {
+                // The name before '=' at the top of the list is the target's alone (MySQL sets the inserted table's column
+                // there); the values may read the SELECT's tables too (review 2026-12-07: both sides were shared).
+                var from = start;
+                var atItem = true;
+                for (var k = start; k < end; k++)
+                {
+                    var tk = T(k);
+                    if (tk.IsP("(")) { k = Match(k); atItem = false; continue; }
+                    if (tk.IsP(",")) { atItem = true; continue; }
+                    if (atItem && tk.IsIdent && k + 1 < end && T(k + 1).IsP("="))
+                    {
+                        if (k > from) spans.Add(new Span(from, k, owner, true));
+                        spans.Add(new Span(k, k + 1, owner, false));
+                        from = k + 1;
+                    }
+                    atItem = false;
+                }
+                if (end > from) spans.Add(new Span(from, end, owner, true));
+            }
+            else
+            {
+                // A subquery in the SET list or the WHERE is a level of its own: cut it out.
+                _upserts.Add((start, end, owner));
+                var from = start;
+                for (var k = start; k < end; k++)
+                {
+                    if (!T(k).IsP("(") || k + 1 >= end || !(T(k + 1).Is("SELECT") || T(k + 1).Is("WITH"))) continue;
+                    if (k > from) spans.Add(new Span(from, k, owner, false));
+                    k = Match(k);
+                    from = k + 1;
+                }
+                if (end > from) spans.Add(new Span(from, end, owner, false));
+            }
+            i = end - 1;
+        }
+        spans.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        _spans = [.. spans];
+        _spanStarts = [.. spans.Select(s => s.Start)];
+    }
+
+    /// <summary>The target whose name comes last before token <paramref name="i"/> (targets sorted by name index).</summary>
+    static ScopeItem? LastBefore(List<ScopeItem> targets, int i)
+    {
+        ScopeItem? last = null;
+        foreach (var t in targets)
+        {
+            if (t.NameIndex >= i) break;
+            last = t;
+        }
+        return last;
     }
 
     /// <summary>
@@ -628,12 +937,12 @@ public sealed class StatementScope
     /// </summary>
     public IReadOnlyList<int>? LocalOccurrences(int at)
     {
-        var item = AliasAt(at) ?? (IsQualifier(at) && Qualifier(at) is { AliasIndex: >= 0 } q ? q : null);
+        var item = AliasAt(at) ?? ((IsQualifier(at) || _references.Contains(at)) && Qualifier(at) is { AliasIndex: >= 0 } q && _aliases.Equals(q.Alias, NameOf(at)) ? q : null);
         if (item != null)
         {
             var list = new List<int> { item.AliasIndex };
             for (var i = _base; i < End; i++)
-                if (IsQualifier(i) && _aliases.Equals(NameOf(i), item.Alias) && ReferenceEquals(Qualifier(i), item)) list.Add(i);
+                if ((IsQualifier(i) || _references.Contains(i)) && _aliases.Equals(NameOf(i), item.Alias) && ReferenceEquals(Qualifier(i), item)) list.Add(i);
             return list.Distinct().Order().ToList();
         }
         var def = _ctes.Any(c => c.Index == at) ? at

@@ -53,31 +53,26 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   another project's container (`scripts/bench/run.mjs` fixes the port). An in-process A/B on 550 views measured
   PostgreSQL at 0.78–0.83 × HEAD's time ([completion-phase2.md](plans/completion-phase2.md#slice-1a--shared-scope-scoped-references)).
   Next: `pnpm bench -- --engine` with port 14333 free; #24 must stay within 20 % of its last `bench/results/` run.
-- **2026-12-06 · PostgreSQL, MySQL / MariaDB, Oracle · scoped find usages: misses the slice 1a review left open.**
-  Pre-existing (the old finders did the same) unless noted: `EXTRACT(YEAR FROM col)` / `TRIM(… FROM col)` read as a
-  FROM item, so `col` gets no hit (`PgScopeBuilder.Build`, completion too); Oracle hints before a target
-  (`INSERT /*+ APPEND */ INTO t`); MySQL `ON DUPLICATE KEY UPDATE col` and PG `ON CONFLICT … DO UPDATE SET col` not
-  tied to the INSERT target; MySQL `DELETE a FROM t a` misses the bare `a`; PG `REFERENCES u (id)` in CREATE TABLE
-  gives `id` to the created table; `WITH RECURSIVE a AS (… b …), b AS (…)` reads the forward `b` as a table; a column
-alias list after an alias (`JOIN c x(order_date)`) is reported as a possible reference; `a IS DISTINCT FROM b` in a
-derived table's select list ends the list early (`StatementScope.SelectListHas`, harmless so far). Review round 3,
-  also pre-existing: MySQL string aliases (`AS 'n'`, `AS "n"`, `x 'n'`) are not read as a derived table's column
-  name, so an outer table that has `n` takes an exact hit (`StatementScope.ItemName`); a CTE column list
-  (`WITH w (name) AS …`) is sent to the column resolver as a reference, an exact hit when one table in scope has the
-  name; a set-operator word used as a column name (`x.union`) is a level boundary in `PgScopeBuilder`. New but
-  only with a stale snapshot: a CTE body sees the main query's FROM items (`StatementScope`, top-level sources span
-  the whole statement), so a name the body's tables lack falls to the outer table as possible. Where:
-  `sidecar/Querithm.Intelligence.PgSql/Structure/StatementScope.cs`, the three `*ReferenceFinder.cs`. Next: a
-  `ScopedReferenceTests` case per shape on each engine, then the fix in the shared scope.
-- **2026-12-06 · PostgreSQL, MySQL / MariaDB, Oracle · scoped find usages: two quadratic paths left (both faster
-  than HEAD).** Review round 4 measured, Debug, one run each: `StatementScope.InsertColumnListAt` still walks back to
-  the statement's start for every bare name when the statement has an INSERT target (`INSERT INTO orders (id) SELECT
-  … UNION ALL …` × 4000: Find 2.7–3.6 s; HEAD 5.6–15.2 s); `TablesThrough` scans every item once per derived table or
-  CTE reference (`SELECT id FROM (SELECT id FROM orders) d …` × 4000: 0.6–1.8 s; HEAD 12–30 s). Next: keep each INSERT
-  target's column-list span and test membership; index item positions once and binary-search each inner range; check
-  with the A/B harness described in [completion-phase2.md](plans/completion-phase2.md#slice-1a--shared-scope-scoped-references).
-  Also two nits there: the `UsesLevelTree` / `Levels()` comments still say null means only "overlapping levels" (it
-  also means 32 sources or fewer), and `VisibleAt` reads the offset before the small-statement fallback.
+- **2026-12-07 · PostgreSQL, MySQL / MariaDB, Oracle, SQLite, DuckDB · scoped find usages: shapes left after the
+  2026-12-06 misses were fixed.**
+  Fixed on 2026-12-07 with a `ScopedReferenceTests` case each ([completion-phase2.md](plans/completion-phase2.md#open-items-fixed-2026-12-07)).
+  Left, all pre-existing: MySQL `INSERT INTO t (a) SELECT … UNION SELECT … ON DUPLICATE KEY UPDATE a = 1` gives the
+  UPDATE list's `a` to the last operand's table (exact), since the target's level ends at the first UNION
+  (`StatementScope.OwnerLevels`, review 2026-12-07); MySQL's row alias `INSERT … VALUES (…) AS new ON DUPLICATE KEY
+  UPDATE c = new.c`, `DELETE FROM a USING t a …` (the names after FROM read as tables) and a multi-table `DELETE a
+  FROM t a` inside a stored program (`MySqlReferenceFinder.DeleteVerb` reads only a statement's first word or the word
+  after its WITH list) are not read; `StatementScope.TablesThrough` recurses once per nested derived table, so
+  100,000 levels could overflow the stack and end the sidecar (as the old iterators did; review 2026-12-07); under
+  `WITH RECURSIVE` a CTE defined later in the list stays the table on DuckDB and SQLite, not measured on either engine
+  (`PgCompletionRules.RecursiveForwardReference`, PostgreSQL only); a function's column definition list marks its type
+  names as declared too, so F2 on a type name there does nothing (`StatementScope.Declare`). Review round 3: a FROM /
+  JOIN / UPDATE word after a dot still opens a clause in `PgScopeBuilder.Build` (`SELECT o.from, status FROM orders o`
+  makes `status` a source, so `orders.status` gets no hit; pre-existing, same fix as the set-operator words: skip it
+  after '.'); in a PL/pgSQL body every bare name of an `ON CONFLICT … DO UPDATE` clause is exact, so under
+  `#variable_conflict use_variable` `SET note = note` renames the variable on the right too (`PgReferenceFinder.Find`
+  takes `InsertColumnListAt` before the PL/pgSQL rule; new with the ON CONFLICT span). Next: a case per shape;
+  for the CTE, run `WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a` on the bundled DuckDB and
+  SQLite and set the flag where it runs.
 - **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c, 1d, the completion benchmark and
   items 2–7 are open: [completion-phase2.md](plans/completion-phase2.md#order).
 - **2026-12-06 · MySQL / MariaDB, Oracle, DuckDB · a column rename renames a view's output column.** A view the rename
@@ -102,13 +97,6 @@ derived table's select list ends the list early (`StatementScope.SelectListHas`,
   (`RefactorService.ForeignKeyBlocks`; `DuckDbMetadata` puts constraint indexes and `duckdb_indexes()` rows in one
   list). Next: carry the source on the index row and name only CREATE INDEX ones; a `FileEngineRefactorTests` case
   with `UNIQUE (x)` and no index line; the dialog flag with a Vitest case.
-- **2026-12-06 · SQLite, DuckDB · find usages: two review nits left (slice 1b round 5).** A CREATE TABLE with a
-  REFERENCES now makes every bare name walk back to the table's opening parenthesis
-  (`StatementScope.InsertColumnListAt`, as for an INSERT target): quadratic in the column list, not measured, only
-  thousands of columns would show it. SQLite reads the table after REFERENCES / `CREATE INDEX s.ix ON t` in the
-  created object's schema, while `FileEngineReferenceFinder.Resolve` prefers the default schema (`CREATE TABLE aux.c
-  (x INT REFERENCES p(b))` with p in main and aux reports main.p). Next: time a 5,000-column CREATE TABLE in a
-  `FileEngineReferenceTests` case; pass the header's schema to an unqualified REFERENCES / ON target on SQLite.
 - **2026-12-06 · SQL Server, MySQL / MariaDB, Oracle · renaming a column of a view not checked.** SQLite and DuckDB
   refuse `ALTER TABLE <view> RENAME COLUMN` (measured) and the preview now says so first (`TableColumnsOnly`); the
   other engines' scripts for a view's column were not measured (MySQL and Oracle have no RENAME COLUMN for a view;
@@ -326,6 +314,17 @@ this machine has no Rust toolchain.
   tunnel to the fixture's SQL Server service, not running. Also `CompletionCacheTimingTests` (timing entry below) and
   the DuckDB SignInMatrix flake below. PostgreSQL, MySQL / MariaDB, Oracle and the file engines passed. Next: free port
   14333, `node scripts/bench/gen-schema.mjs --apply`, run again.
+- **2026-12-07 · Scoped find usages open items (branch `claude/fix-scoped-usages-1f9d6e`): gate failures outside the
+  change.** Focused suites (ScopedReference, FileEngineReference, PgFamilyAuditFollowUp, ReferenceFinder, Refactor,
+  TriggerReference) all passed. Full `vitest run` 8273/8277: `webviewPortability.test.ts` timed out at 5 s in the run and
+  alone; three ProfileEditor files timed out in the run and passed alone (no TypeScript changed). `dotnet test sidecar`
+  6759 passed, 12 failed: 2 `PentestConnStrInjectionTests` socket-host cases (this worktree's path makes the socket path
+  longer than 108 characters), `SessionDeferralTests` and `SqliteMetadataTests` timing (passed alone), and T-SQL timing
+  (`Twelve_thousand_line_proc…`, `CompletionCacheTimingTests`, `Chained_ctes_eight_by_thirty` on tsql; no T-SQL code
+  changed). `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` failed for SQLite and DuckDB also alone
+  (no answer in 60 s; PostgreSQL 0.8 s, MySQL 4.1 s, Oracle 1.3 s); the tab-strip session, which changed no sidecar
+  code, also saw LargeDocumentBuildTests fail alone on this machine. Next: run both suites on `dev` after the merge on an idle machine; if
+  LargeDocumentBuild still fails for SQLite / DuckDB there, profile the background read with `dotnet-trace`.
 - **2026-12-06 · Completion Phase 2 slice 1a (scoped find usages).** Slice 1a's run: the §14 bench (entry under
   Completion and metadata). Full `vitest run` 8130/8131: `webviewPortability.test.ts`
   timed out at 5 s once and passed alone (3/3); no TS file changed. Full `dotnet test sidecar` 6620 passed, 2 failed:

@@ -91,6 +91,24 @@ public sealed class PgCompletionRules
     /// </summary>
     public bool CteSelfReference { get; init; }
 
+    /// <summary>
+    /// Under <c>WITH RECURSIVE</c> a CTE may name one defined later in the same list (PostgreSQL: "WITH queries need not be
+    /// ordered"). MySQL / MariaDB allow only earlier ones, RECURSIVE or not; Oracle and SQLite have no keyword for it.
+    /// </summary>
+    public bool RecursiveForwardReference { get; init; }
+
+    /// <summary>
+    /// A string literal names a select-list item: <c>x AS 'n'</c> and <c>x 'n'</c> (MySQL / MariaDB, where a double-quoted
+    /// name is a string too without ANSI_QUOTES; SQLite, which reads a string where only a name fits as that name).
+    /// </summary>
+    public bool StringAliases { get; init; }
+
+    /// <summary>
+    /// An unqualified table after REFERENCES or CREATE INDEX … ON is in the created object's schema, not on the search
+    /// path (SQLite: <c>CREATE TABLE aux.c (x REFERENCES p)</c> reads aux.p).
+    /// </summary>
+    public bool RelatedTablesInObjectSchema { get; init; }
+
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
 
@@ -210,6 +228,7 @@ public sealed class PgCompletionRules
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
         DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens),
+        RecursiveForwardReference = true,
         BuiltinTypes =
         [
             "integer", "bigint", "smallint", "numeric", "real", "double precision", "text", "varchar", "char", "boolean", "date", "time",

@@ -333,4 +333,239 @@ public class ScopedReferenceTests
         var last = sql.LastIndexOf("x.id", StringComparison.Ordinal);
         Assert.Equal(3, e.Finder.LocalOccurrences(sql, last)!.Count);
     }
+
+    // ------------------------------------------------------------- OPEN-ITEMS 2026-12-06: misses the slice 1a review left open
+
+    /// <summary>Engines with EXTRACT(… FROM …) and TRIM(… FROM …) (SQLite has neither).</summary>
+    public static TheoryData<Engine> ExtractEngines => new() { Postgres, MySql, Oracle, DuckDb };
+
+    [Theory, MemberData(nameof(ExtractEngines))]
+    public void Extract_and_trim_read_a_column_after_from_not_a_from_item(Engine e)
+    {
+        const string sql = "SELECT EXTRACT(YEAR FROM order_date), TRIM(BOTH ' ' FROM customer_id) FROM orders WHERE id = 1";
+        // Before: order_date and customer_id were FROM items (tables), so neither got a hit and id only a possible one.
+        Assert.Equal([(At(sql, "order_date"), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "order_date")));
+        Assert.Equal([(At(sql, "customer_id"), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "customer_id")));
+        Assert.Equal([(At(sql, "WHERE id", 0, 6), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+        Assert.Equal([(At(sql, "FROM orders", 0, 5), RefConfidence.Exact)], Hits(e, sql, e.Table("orders")));
+        Assert.Equal(e.Column("orders", "order_date"), e.Finder.TargetAt(sql, At(sql, "order_date", 0, 1), e.Ctx));
+    }
+
+    /// <summary>Engines whose optimizer hints stand between the verb and its target.</summary>
+    public static TheoryData<Engine, string> Hinted => new()
+    {
+        { MySql, "INSERT /*+ SET_VAR(sort_buffer_size = 16M) */ INTO orders (id) SELECT id FROM customers" },
+        { Oracle, "INSERT /*+ APPEND */ INTO orders (id) SELECT id FROM customers" },
+        { MySql, "UPDATE /*+ NO_MERGE(o) */ orders o SET order_date = NULL WHERE o.id = 1" },
+        { Oracle, "UPDATE /*+ INDEX(o) */ orders o SET order_date = NULL WHERE o.id = 1" },
+        { Oracle, "MERGE /*+ LEADING(o) */ INTO orders o USING customers c ON (c.id = o.customer_id) WHEN MATCHED THEN UPDATE SET order_date = NULL" },
+        { Oracle, "DELETE /*+ FULL(o) */ FROM orders o WHERE o.id = 1" },
+    };
+
+    [Theory, MemberData(nameof(Hinted))]
+    public void A_hint_before_a_target_keeps_the_target(Engine e, string sql)
+    {
+        Assert.Equal([(At(sql, "orders"), RefConfidence.Exact)], Hits(e, sql, e.Table("orders")));
+        if (sql.Contains("(id)"))
+        {
+            Assert.Equal([(At(sql, "(id", 0, 1), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+            Assert.Equal([(At(sql, "SELECT id", 0, 7), RefConfidence.Exact)], Hits(e, sql, e.Column("customers", "id")));
+        }
+        if (sql.Contains("order_date")) Assert.Equal([(At(sql, "order_date"), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "order_date")));
+        if (sql.Contains("o.id")) Assert.Equal([(At(sql, "o.id", 0, 2), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+    }
+
+    [Fact]
+    public void Mysql_on_duplicate_key_update_reads_the_insert_target_and_the_select_tables()
+    {
+        var e = MySql;
+        const string sql = "INSERT INTO orders (id, order_date) SELECT id, name FROM customers ON DUPLICATE KEY UPDATE order_date = VALUES(order_date), customer_id = name";
+        // Before: the UPDATE list saw only the SELECT's customers, so the target's columns there got no hit.
+        Assert.Equal([(At(sql, "order_date"), RefConfidence.Exact), (At(sql, "UPDATE order_date", 0, 7), RefConfidence.Exact), (At(sql, "(order_date)", 0, 1), RefConfidence.Exact)],
+            Hits(e, sql, e.Column("orders", "order_date")));
+        Assert.Equal([(At(sql, "customer_id"), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "customer_id")));
+        // MySQL lets the UPDATE list read the SELECT's columns too.
+        Assert.Equal([(At(sql, "name"), RefConfidence.Exact), (At(sql, "= name", 0, 2), RefConfidence.Exact)], Hits(e, sql, e.Column("customers", "name")));
+        Assert.Equal(e.Column("orders", "customer_id"), e.Finder.TargetAt(sql, At(sql, "customer_id", 0, 1), e.Ctx));
+        // Review 2026-12-07: the name before '=' is the target's alone; a value both tables have is possible.
+        const string both = "INSERT INTO orders (id) SELECT id FROM customers ON DUPLICATE KEY UPDATE id = id + 1";
+        Assert.Equal([(At(both, "(id", 0, 1), RefConfidence.Exact), (At(both, "UPDATE id", 0, 7), RefConfidence.Exact), (At(both, "= id", 0, 2), RefConfidence.Possible)],
+            Hits(e, both, e.Column("orders", "id")));
+    }
+
+    /// <summary>Engines with <c>INSERT … ON CONFLICT … DO UPDATE SET</c> and <c>excluded</c>.</summary>
+    public static TheoryData<Engine> OnConflictEngines => new() { Postgres, Sqlite, DuckDb };
+
+    [Theory, MemberData(nameof(OnConflictEngines))]
+    public void On_conflict_do_update_belongs_to_the_insert_target(Engine e)
+    {
+        const string sql = "INSERT INTO orders (id, order_date) VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET order_date = (SELECT max(name) FROM customers WHERE id = excluded.id) WHERE order_date IS NULL";
+        // Before: no level owned these names (an INSERT target owns only its column list), so none got a hit.
+        Assert.Equal([(At(sql, "order_date"), RefConfidence.Exact), (At(sql, "SET order_date", 0, 4), RefConfidence.Exact), (At(sql, "WHERE order_date", 0, 6), RefConfidence.Exact)],
+            Hits(e, sql, e.Column("orders", "order_date")));
+        Assert.Equal([(At(sql, "(id", 0, 1), RefConfidence.Exact), (At(sql, "(id", 1, 1), RefConfidence.Exact), (At(sql, "excluded.id", 0, 9), RefConfidence.Exact)],
+            Hits(e, sql, e.Column("orders", "id")));
+        // The subquery in the SET list is a level of its own.
+        Assert.Equal([(At(sql, "WHERE id", 0, 6), RefConfidence.Exact)], Hits(e, sql, e.Column("customers", "id")));
+        Assert.Equal(e.Column("orders", "id"), e.Finder.TargetAt(sql, At(sql, "excluded.id", 0, 10), e.Ctx));
+        // excluded is the proposed row, not the table's name: no Rename of orders starts there (review 2026-12-07).
+        Assert.Null(e.Finder.TargetAt(sql, At(sql, "excluded.id", 0, 1), e.Ctx));
+        Assert.Equal(e.Column("orders", "order_date"), e.Finder.TargetAt(sql, At(sql, "SET order_date", 0, 5), e.Ctx));
+    }
+
+    [Fact]
+    public void Mysql_multi_table_delete_names_its_targets_by_alias()
+    {
+        var e = MySql;
+        const string sql = "DELETE a FROM orders a JOIN customers c ON c.id = a.customer_id WHERE c.name = 'x'";
+        // Before: the bare a after DELETE was no use of the alias (and read as a column).
+        Assert.Equal([(At(sql, "a "), 1), (At(sql, "orders a", 0, 7), 1), (At(sql, "a.customer_id"), 1)], e.Finder.LocalOccurrences(sql, At(sql, "orders a", 0, 7))!.OrderBy(x => x.Offset));
+        Assert.Equal([(At(sql, "a "), 1), (At(sql, "orders a", 0, 7), 1), (At(sql, "a.customer_id"), 1)], e.Finder.LocalOccurrences(sql, At(sql, "a "))!.OrderBy(x => x.Offset));
+        const string bare = "DELETE orders, c FROM orders JOIN customers c ON c.id = orders.customer_id";
+        // An unaliased target is the table itself: Rename must change it too.
+        Assert.Equal([(At(bare, "orders"), RefConfidence.Exact), (At(bare, "FROM orders", 0, 5), RefConfidence.Exact), (At(bare, "orders.customer_id"), RefConfidence.Exact)],
+            Hits(e, bare, e.Table("orders")));
+        Assert.Equal(e.Table("orders"), e.Finder.TargetAt(bare, 8, e.Ctx));
+        Assert.Empty(Hits(e, sql, new RefTarget(RefKind.Column, e.Schema, "orders", "a")));
+        // Review 2026-12-07: a.* (one token) and bare names alike.
+        const string star = "DELETE o.*, c.* FROM orders o JOIN customers c ON c.id = o.customer_id";
+        Assert.Equal([(At(star, "c.*"), 1), (At(star, "customers c", 0, 10), 1), (At(star, "c.id"), 1)], e.Finder.LocalOccurrences(star, At(star, "customers c", 0, 10))!.OrderBy(x => x.Offset));
+        const string tables = "DELETE customers.*, orders.* FROM orders JOIN customers ON customers.id = orders.customer_id";
+        Assert.Contains((At(tables, "orders.*"), RefConfidence.Exact), Hits(e, tables, e.Table("orders")));
+        // Review 2026-12-07: also after a WITH list.
+        const string with = "WITH w AS (SELECT id FROM customers) DELETE a FROM orders a JOIN w ON w.id = a.customer_id";
+        Assert.Equal([(At(with, "a "), 1), (At(with, "orders a", 0, 7), 1), (At(with, "a.customer_id"), 1)], e.Finder.LocalOccurrences(with, At(with, "a "))!.OrderBy(x => x.Offset));
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public void References_in_create_table_owns_only_its_column_list(Engine e)
+    {
+        const string sql = "CREATE TABLE payments (id INT, order_ref INT REFERENCES orders (id))";
+        // Before (PostgreSQL, MySQL, Oracle): REFERENCES orders was no target, so (id) went to the created table and
+        // orders had no hit; Oracle gave the created table's own id to orders.
+        Assert.Equal([(At(sql, "(id", 1, 1), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+        Assert.Equal([(At(sql, "orders"), RefConfidence.Exact)], Hits(e, sql, e.Table("orders")));
+        Assert.Equal(e.Column("orders", "id"), e.Finder.TargetAt(sql, At(sql, "(id", 1, 2), e.Ctx));
+        const string alter = "ALTER TABLE payments ADD CONSTRAINT fk FOREIGN KEY (order_ref) REFERENCES orders (id)";
+        Assert.Equal([(At(alter, "(id", 0, 1), RefConfidence.Exact)], Hits(e, alter, e.Column("orders", "id")));
+    }
+
+    [Fact]
+    public void Postgres_with_recursive_sees_a_cte_defined_later_in_the_list()
+    {
+        var e = Postgres;
+        const string sql = "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a";
+        // PostgreSQL: under RECURSIVE a WITH query may name a later one. Before: FROM customers was the table.
+        Assert.Empty(Hits(e, sql, e.Table("customers")));
+        Assert.Equal([(At(sql, "customers"), 9), (At(sql, "customers AS", 0, 0), 9)], e.Finder.LocalOccurrences(sql, At(sql, "customers AS"))!.OrderBy(x => x.Offset));
+        // Without RECURSIVE only an earlier one: the table.
+        const string plain = "WITH a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a";
+        Assert.Equal([(At(plain, "customers"), RefConfidence.Exact)], Hits(e, plain, e.Table("customers")));
+    }
+
+    public static TheoryData<Engine, string> LaterCteIsTheTable => new()
+    {
+        // MySQL: "a CTE can refer only to CTEs defined earlier", RECURSIVE or not. Oracle and SQLite: no forward reference
+        // either; DuckDB not measured, read as before (OPEN-ITEMS).
+        { MySql, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
+        { Oracle, "WITH a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
+        { Sqlite, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
+        { DuckDb, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
+    };
+
+    [Theory, MemberData(nameof(LaterCteIsTheTable))]
+    public void Elsewhere_a_later_cte_name_stays_the_table(Engine e, string sql) =>
+        Assert.Equal([(At(sql, "customers"), RefConfidence.Exact)], Hits(e, sql, e.Table("customers")));
+
+    /// <summary>Engines with <c>INSERT INTO t (SELECT …)</c>.</summary>
+    public static TheoryData<Engine> ParenthesizedInsertQuery => new() { Postgres, MySql, DuckDb };
+
+    [Theory, MemberData(nameof(ParenthesizedInsertQuery))]
+    public void A_parenthesized_query_after_the_insert_target_is_no_column_list(Engine e)
+    {
+        const string sql = "INSERT INTO orders (SELECT id FROM customers c WHERE c.name IN (SELECT name FROM customers))";
+        // Review 2026-12-07: the query's names were read as orders' columns (exact: Rename would change customers' id).
+        Assert.Empty(Hits(e, sql, e.Column("orders", "id")));
+        Assert.Equal([(At(sql, "id"), RefConfidence.Exact)], Hits(e, sql, e.Column("customers", "id")));
+        // Review 2026-12-07: also when the table is named like a function whose arguments take FROM (TRIM, EXTRACT …).
+        const string trim = "INSERT INTO trim (SELECT id FROM customers)";
+        Assert.Equal([(At(trim, "customers"), RefConfidence.Exact)], Hits(e, trim, e.Table("customers")));
+    }
+
+    /// <summary>Engines with a column alias list after a derived table's alias (Oracle and SQLite have none).</summary>
+    public static TheoryData<Engine> ColumnAliasListEngines => new() { Postgres, MySql, DuckDb };
+
+    [Theory, MemberData(nameof(ColumnAliasListEngines))]
+    public void A_column_alias_list_declares_names_it_does_not_read(Engine e)
+    {
+        const string sql = "SELECT 1 FROM orders o JOIN (SELECT id, name FROM customers) x (cid, order_date) ON x.cid = o.id";
+        // Before: order_date in the list was a possible reference to orders.order_date.
+        Assert.Empty(Hits(e, sql, e.Column("orders", "order_date")));
+        Assert.Null(e.Finder.TargetAt(sql, At(sql, "order_date", 0, 1), e.Ctx));
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public void A_cte_column_list_declares_names_it_does_not_read(Engine e)
+    {
+        const string sql = "WITH w (order_date) AS (SELECT name FROM customers) SELECT 1 FROM orders o, w";
+        // Before: the list's order_date went to the column resolver: an exact hit for orders.order_date.
+        Assert.Empty(Hits(e, sql, e.Column("orders", "order_date")));
+        Assert.Equal([(At(sql, "name"), RefConfidence.Exact)], Hits(e, sql, e.Column("customers", "name")));
+    }
+
+    /// <summary>Engines with IS [NOT] DISTINCT FROM.</summary>
+    public static TheoryData<Engine> DistinctFromEngines => new() { Postgres, Sqlite, DuckDb };
+
+    [Theory, MemberData(nameof(DistinctFromEngines))]
+    public void Is_distinct_from_does_not_end_a_derived_tables_select_list(Engine e)
+    {
+        const string sql = "SELECT order_date FROM orders o JOIN (SELECT id IS DISTINCT FROM 1 AS flag, name AS order_date FROM customers) d ON d.flag";
+        // Before: the list ended at DISTINCT FROM, so d had no order_date and the outer one was exact.
+        Assert.Equal([(At(sql, "order_date"), RefConfidence.Possible)], Hits(e, sql, e.Column("orders", "order_date")));
+    }
+
+    public static TheoryData<Engine, string> StringAliases => new()
+    {
+        { MySql, "name AS 'order_date'" },
+        { MySql, "name AS \"order_date\"" },
+        { MySql, "name 'order_date'" },
+        { Sqlite, "name AS 'order_date'" },
+        { Sqlite, "name 'order_date'" },
+    };
+
+    [Theory, MemberData(nameof(StringAliases))]
+    public void A_string_alias_names_a_derived_tables_column(Engine e, string item)
+    {
+        var sql = $"SELECT order_date FROM orders o JOIN (SELECT id, {item} FROM customers) d ON d.id = o.customer_id";
+        // Before: a string was no name, so d had no order_date and the outer one was exact.
+        Assert.Equal([(At(sql, "order_date"), RefConfidence.Possible)], Hits(e, sql, e.Column("orders", "order_date")));
+        // A string that is a value, not an alias, names no order_date (MySQL names a lone 'x' x; SQLite by the literal).
+        const string value = "SELECT order_date FROM orders o JOIN (SELECT id, 'x' FROM customers) d ON d.id = o.customer_id";
+        Assert.Equal([(At(value, "order_date"), RefConfidence.Exact)], Hits(e, value, e.Column("orders", "order_date")));
+        // Review 2026-12-07: a string after LIKE (or another operator word) is its operand, not the item's name.
+        foreach (var op in new[] { "name LIKE 'order_date'", "name BETWEEN 'a' AND 'order_date'", "CASE WHEN id > 0 THEN 'order_date' END" })
+        {
+            var operand = $"SELECT order_date FROM orders o JOIN (SELECT id, {op} FROM customers) d ON d.id = o.customer_id";
+            Assert.Equal([(At(operand, "order_date"), RefConfidence.Exact)], Hits(e, operand, e.Column("orders", "order_date")));
+        }
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public void A_set_operator_word_after_a_dot_is_a_column_name(Engine e)
+    {
+        const string sql = "SELECT x.id, x.union, x.minus FROM orders x";
+        // Before: x.union split the statement into two operands, and x.id saw no x.
+        Assert.Equal([(At(sql, "x.id", 0, 2), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public void A_cte_body_does_not_see_the_main_querys_from_items(Engine e)
+    {
+        const string sql = "WITH w AS (SELECT order_date FROM customers) SELECT 1 FROM orders o JOIN w ON 1 = 1";
+        // Before: the body saw orders o (its level spans the whole statement): an exact hit for orders.order_date.
+        Assert.Empty(Hits(e, sql, e.Column("orders", "order_date")));
+        // A correlated WITH inside a subquery still sees the levels around it.
+        const string inner = "SELECT 1 FROM orders o WHERE EXISTS (WITH w AS (SELECT c.id FROM customers c WHERE c.id = o.id) SELECT 1 FROM w)";
+        Assert.Equal([(At(inner, "o.id", 0, 2), RefConfidence.Exact)], Hits(e, inner, e.Column("orders", "id")));
+    }
 }

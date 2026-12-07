@@ -74,19 +74,21 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
         var scope = StatementScope.Read(d.Toks, start, end, _rules, d.Name, N, N);
         // CREATE [UNIQUE] INDEX … ON t (…): t is a table, and so is the one after REFERENCES (review of slice 1b, round 3).
         var index = start + 2 < end && d[start].Is("CREATE") && (d[start + 1].Is("INDEX") || (d[start + 1].Is("UNIQUE") && d[start + 2].Is("INDEX")));
+        // SQLite reads an unqualified table there in the created object's schema (OPEN-ITEMS 2026-12-06).
+        var related = _rules.RelatedTablesInObjectSchema ? CreatedSchema(d, start, end) : null;
         for (var i = start; i + 1 < end; i++)
         {
             // REFERENCES p (b): p owns only its own column list, as an INSERT target does, so the created table keeps its
             // bare columns (review of slice 1b, round 4). INDEX … ON t: t owns the whole statement (expression keys).
             if (d[i].Is("REFERENCES"))
             {
-                if (IsIdent(d[i + 1])) scope.AddTarget(Chain(d, i + 1, end)[^1], insertTarget: true);
+                if (IsIdent(d[i + 1])) scope.AddTarget(Chain(d, i + 1, end)[^1], insertTarget: true, schema: related);
                 continue;
             }
             if (index && d[i].Is("ON"))
             {
                 index = false; // the first ON only
-                if (IsIdent(d[i + 1])) scope.AddTarget(Chain(d, i + 1, end)[^1]);
+                if (IsIdent(d[i + 1])) scope.AddTarget(Chain(d, i + 1, end)[^1], schema: related);
                 continue;
             }
             if (!(d[i].Is("TABLE") || (d[i].Is("VIEW") && i > start && (d[i - 1].Is("DROP") || d[i - 1].Is("ALTER"))))) continue;
@@ -95,6 +97,20 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
             if (j < end && IsIdent(d[j]) && !(d[j].Kind == PgTokenKind.Word && PgScopeBuilder.NotAlias.Contains(d[j].Text))) scope.AddTarget(Chain(d, j, end)[^1]);
         }
         return scope;
+    }
+
+    /// <summary>The schema written before the name in CREATE [TEMP] TABLE / [UNIQUE] INDEX [IF NOT EXISTS] s.name or ALTER TABLE s.name, or null.</summary>
+    static string? CreatedSchema(Doc d, int start, int end)
+    {
+        if (start >= end || !(d[start].Is("CREATE") || d[start].Is("ALTER"))) return null;
+        var i = start + 1;
+        while (i < end && (d[i].Is("TEMP") || d[i].Is("TEMPORARY") || d[i].Is("UNIQUE"))) i++;
+        if (i >= end || !(d[i].Is("TABLE") || d[i].Is("INDEX"))) return null;
+        i++;
+        while (i < end && (d[i].Is("IF") || d[i].Is("NOT") || d[i].Is("EXISTS"))) i++;
+        if (i >= end || !IsIdent(d[i])) return null;
+        var chain = Chain(d, i, end);
+        return chain.Count >= 2 ? d.Name(chain[^2]) : null;
     }
 
     static string Resolve(string? schema, string name, RefContext ctx)
@@ -264,9 +280,11 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
                         if (Scope().IsSourceName(lastAt) || (lastAt == objectWord && headerKind is RefKind.Table or RefKind.View))
                         {
                             if (Scope().ItemAt(lastAt) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
-                            if (N.Equals(last, target.Name) && N.Equals(Resolve(Schema(), last, ctx), target.Schema))
+                            // A target's schema may be given (SQLite: REFERENCES p in CREATE TABLE aux.c is aux.p).
+                            var schema = Scope().ItemAt(lastAt) is { } item ? item.Schema : Schema();
+                            if (N.Equals(last, target.Name) && N.Equals(Resolve(schema, last, ctx), target.Schema))
                             {
-                                var why = Ambiguous(Schema(), target.Name, ctx);
+                                var why = Ambiguous(schema, target.Name, ctx);
                                 Hit(lastAt, why == null ? RefConfidence.Exact : RefConfidence.Possible, why, lastAt == objectWord && headerKind is RefKind.Table or RefKind.View);
                             }
                         }
@@ -291,7 +309,7 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
                         if (cast && N.Equals(last, target.Name) && N.Equals(Resolve(Schema(), last, ctx), target.Schema)) Hit(lastAt, RefConfidence.Exact);
                         break;
                     case RefKind.Column:
-                        if (!N.Equals(last, target.Column) || call || cast || Scope().IsSourceName(lastAt)) break;
+                        if (!N.Equals(last, target.Column) || call || cast || Scope().IsSourceName(lastAt) || Scope().Declares(lastAt)) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && d[i - 1].Is("AS")) break; // an output alias
@@ -381,7 +399,9 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
         var (header, kind) = Header(d, start, end);
         if (chain[^1] == header && pos == chain.Count - 1) return new RefTarget(kind, Schema(), d.Name(at));
         if (scope.IsSourceName(chain[^1]))
-            return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference ? new RefTarget(RefKind.Table, Schema(), d.Name(at)) : null;
+            return pos == chain.Count - 1 && scope.ItemAt(chain[^1]) is var item && item?.Kind != ScopeItemKind.CteReference
+                ? new RefTarget(RefKind.Table, item is { } given ? Resolve(given.Schema, d.Name(at), ctx) : Schema(), d.Name(at)) : null;
+        if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
         if (call && pos == chain.Count - 1) return new RefTarget(RefKind.Function, Schema(), d.Name(at));
         if (pos == chain.Count - 1)
         {
@@ -408,7 +428,8 @@ public sealed class FileEngineReferenceFinder(PgCompletionRules rules, Func<stri
         if (pos == chain.Count - 2 && chain.Count >= 2)
         {
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, d.Name(chain[^3]), d.Name(at));
-            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
+            // The same name: not excluded.c, whose qualifier stands for the INSERT target's row, not its name.
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner && N.Equals(name, d.Name(at)) ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
         }
         return null;
     }

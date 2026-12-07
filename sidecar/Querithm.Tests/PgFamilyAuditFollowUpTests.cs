@@ -135,6 +135,23 @@ public class PgFamilyAuditFollowUpTests
         Offers(engine, "SELECT | FROM orders WHERE status IS DISTINCT FROM customers", ["status"], ["customers.full_name", "full_name"]);
     }
 
+    /// <summary>
+    /// EXTRACT(field FROM x), TRIM(… FROM x), SUBSTRING(x FROM n): the FROM is part of the call, so x is a column (OPEN-ITEMS
+    /// 2026-12-06: Find usages read x as a FROM item, and completion offered tables there).
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("mysql")]
+    [InlineData("oracle")]
+    [InlineData("duckdb")]
+    public void The_from_inside_extract_or_trim_names_a_column(string engine)
+    {
+        Offers(engine, "SELECT EXTRACT(YEAR FROM |) FROM orders", ["status"], ["customers"]);
+        Offers(engine, "SELECT TRIM(BOTH ' ' FROM |) FROM orders", ["status"], ["customers"]);
+        // And the name there is no source of the call's own level.
+        Offers(engine, "SELECT TRIM(LEADING '0' FROM customers || |) FROM orders", ["status"], ["full_name"]);
+    }
+
     [Fact]
     public void A_comma_inside_an_array_is_no_set_list_comma()
     {

@@ -452,7 +452,7 @@ public static class PgTier2Completion
         {
             if (prev.Is("INTO")) return PgScopeBuilder.IsTargetInto(b, b.Count - 1, out _);
             if (prev.Is("UPDATE")) return StatementUpdate(b, b.Count - 1);
-            if (prev.Is("FROM")) return !PgScopeBuilder.IsDistinctFrom(b, b.Count - 1);
+            if (prev.Is("FROM")) return !PgScopeBuilder.IsDistinctFrom(b, b.Count - 1) && !PgScopeBuilder.IsCallFrom(b, b.Count - 1, PgScopeBuilder.OpenBefore(b, b.Count - 1));
             return true;
         }
         // UPDATE IGNORE | / UPDATE LOW_PRIORITY | (MySQL), UPDATE OR REPLACE | (SQLite, DuckDB): the dialect's modifiers

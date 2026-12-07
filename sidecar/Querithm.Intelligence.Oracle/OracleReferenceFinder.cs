@@ -122,7 +122,10 @@ public sealed class OracleReferenceFinder : IReferenceFinder
             if (t.IsP("(")) { depth++; continue; }
             if (t.IsP(")")) { depth--; continue; }
             var prev = i > start ? toks[i - 1] : default;
-            var insert = t.Is("INTO") && (prev.Is("ALL") || prev.Is("FIRST") || prev.Kind == OracleTokenKind.Punct && prev.Text == ")" && InsertAll(toks, start, i));
+            // REFERENCES t (a) owns only its column list, as an INSERT target does (OPEN-ITEMS 2026-12-06: t took the bare
+            // names of the whole statement, the created table's own columns too).
+            var insert = t.Is("INTO") && (prev.Is("ALL") || prev.Is("FIRST") || prev.Kind == OracleTokenKind.Punct && prev.Text == ")" && InsertAll(toks, start, i))
+                         || t.Is("REFERENCES");
             var introduces = insert
                 || t.Is("DELETE") && !(prev.Is("ON") || prev.Is("OR") || prev.Is("BEFORE") || prev.Is("AFTER")) && i + 1 < end && !toks[i + 1].Is("FROM") && toks[i + 1].IsIdent && !toks[i + 1].Is("WHERE")
                 || t.Is("TABLE") && i + 1 < end && toks[i + 1].IsIdent && (prev.Is("ALTER") || prev.Is("DROP") || prev.Is("TRUNCATE") || prev.Is("LOCK") || prev.Is("ANALYZE") || prev.Is("FLASHBACK") || prev.Is("ON") && toks[start].Is("COMMENT"))
@@ -272,7 +275,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
                     }
                     case RefKind.Column:
                     {
-                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || remote) break;
+                        if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || remote || Scope().Declares(chain[^1])) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && toks[i - 1].Is("AS")) break; // an output alias
@@ -448,6 +451,7 @@ public sealed class OracleReferenceFinder : IReferenceFinder
         }
         if (scope.IsSourceName(chain[^1]))
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference ? new RefTarget(RefKind.Table, Schema(), toks[at].Name) : null;
+        if (scope.Declares(at)) return null; // a CTE's column list
         if (chain.Count >= 2 && (toks[chain[^1]].Is("NEXTVAL") || toks[chain[^1]].Is("CURRVAL")) && pos == chain.Count - 2)
             return new RefTarget(RefKind.Sequence, Resolve(chain.Count >= 3 ? toks[chain[^3]].Name : null, ctx), toks[at].Name);
         if (call && pos == chain.Count - 1 && chain.Count <= 2 && (chain.Count == 1 || ctx.SchemasOf(toks[at].Name).Contains(toks[chain[0]].Name, StringComparer.Ordinal)))
