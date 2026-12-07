@@ -165,7 +165,13 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   handled. Next: only if users ask, with a §14 #12 measurement of an always-on listener;
   (13) the grid's own font is remembered for "Use the editor font" only while Settings shows the picker
   (`FontPicker.tsx` `lastGridFont`, a ref): reopened later, unticking gives the editor's font. Next: a stored
-  `gridFontLast` setting if users ask.
+  `gridFontLast` setting if users ask;
+  (14) review nits left (horizontal position, `src/results/ResultGrid.tsx` `restoring` / `startX`): a result set swapped
+  into the same grid (`DataCompareTab`, `ImportWizardDialog`: no `key`) in the frame after a font change leaves
+  `restoring` set, so a later same-font width change scrolls to keep the column instead of only remembering it; a font
+  change in the grid's first frames, before Glide's scroller has a size, is undone when Glide then applies the first
+  render's `scrollOffsetX` (the old `initialScroll.x` did the same). Next: clear `restoring` when the effect returns
+  early; a case in `ResultGrid.test.tsx` "grid font".
   Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md),
   plan [font-picker.md](plans/font-picker.md).
 - **2026-12-07 · macOS, Linux · web vs installed text look not measured.** On Windows WebView2 and Chrome render
