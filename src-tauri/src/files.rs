@@ -161,7 +161,8 @@ pub struct DbGrants {
 
 impl DbGrants {
     pub fn load(file: PathBuf) -> Self {
-        Self { file, registry: Mutex::new(crate::grants::Registry::load(&file)) }
+        let registry = Mutex::new(crate::grants::Registry::load(&file));
+        Self { file, registry }
     }
 
     /// L4: picks no profile saved in an earlier run go at load (nothing can name them any more), from the file too.
