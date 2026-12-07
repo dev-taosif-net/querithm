@@ -71,4 +71,13 @@ describe("staged exports", () => {
     expect(h.rpc).toHaveBeenCalledTimes(2); // the failed read, then the first part only
     expect(h.write).not.toHaveBeenCalled();
   });
+
+  // The next part is read as soon as the dialog returns (writes are joined up to 4 MiB, so none comes first): a dialog
+  // left open past the 10-minute sweep fails with the "export it again" message and nothing written.
+  it("a file swept while the save dialog was open fails before anything is written to the picked file", async () => {
+    h.rpc.mockResolvedValueOnce(part("{", 1, false)).mockRejectedValueOnce(new Error("The exported file is no longer there"));
+    h.save.mockResolvedValue("/home/u/m.json");
+    await expect(saveStaged("/d/exports/m.json", "m.json", filter)).rejects.toThrow("no longer there");
+    expect(h.write).not.toHaveBeenCalled();
+  });
 });

@@ -61,22 +61,36 @@ export function DeadlocksPane({ model, profileId }: { model: MonitorModel; profi
   );
 }
 
+/**
+ * Exports running, from the confirmation to the last part saved (by export key: monitor and event): the save dialog
+ * between the two busy steps is not tracked, and a second export there would take the key the first one's copy is
+ * about to use. Module-wide, so another event's export (or this event shown again) is not held up or let through.
+ */
+const exportsInFlight = new Set<string>();
+
 function DeadlockDetail({ event, model, profileId }: { event: DeadlockEvent; model: MonitorModel; profileId: string }) {
   const exportKey = busyKey("deadlockExport", model.monitorId, event.id);
-  const exporting = useBusyKey(exportKey);
+  const saveKey = busyKey("deadlockExportSave", model.monitorId, event.id);
+  const writing = useBusyKey(exportKey);
+  const saving = useBusyKey(saveKey);
+  const exporting = writing || saving;
   const exportXdl = async () => {
-    if (isBusy(exportKey)) return;
+    if (exportsInFlight.has(exportKey) || isBusy(exportKey) || isBusy(saveKey)) return;
     const ok = await ask<boolean>((resolve) => ({ kind: "confirm", title: "Export the deadlock graph?", body: "The .xdl file contains the query text of every process in the deadlock (user data).", ok: "Export", resolve }));
     if (!ok) return;
-    if (isBusy(exportKey)) return;
+    if (exportsInFlight.has(exportKey) || isBusy(exportKey) || isBusy(saveKey)) return;
+    exportsInFlight.add(exportKey);
     try {
       // The status bar says so while the engine writes the file, not while the save dialog is open.
       const f = await trackBusy(exportKey, "Exporting the deadlock graph…",
         () => rpc("monitor.deadlockXml", { monitorId: model.monitorId, eventId: event.id, confirmedText: true }), { short: "Exporting…" });
-      const saved = await saveExport(f.path, f.fileName, { name: "Deadlock graph", extension: "xdl", mime: "application/xml" });
+      const saved = await saveExport(f.path, f.fileName, { name: "Deadlock graph", extension: "xdl", mime: "application/xml" },
+        (save) => trackBusy(saveKey, `Saving ${f.fileName}…`, save, { short: "Saving…" }));
       if (saved) toast("success", `Saved ${saved}`);
     } catch (e) {
       toast("error", String((e as Error)?.message ?? e));
+    } finally {
+      exportsInFlight.delete(exportKey);
     }
   };
   return (

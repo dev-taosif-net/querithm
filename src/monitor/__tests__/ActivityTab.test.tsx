@@ -4,8 +4,8 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { forwardRef, useImperativeHandle } from "react";
 import type { ActivityRow, MonitorSnapshot, KillPreview } from "../../ipc/contract";
 
-const { rpc, handlers, gridProps, updateCells } = vi.hoisted(() => ({
-  rpc: vi.fn(), handlers: new Map<string, (p: unknown) => void>(), gridProps: { current: null as any }, updateCells: vi.fn(),
+const { rpc, handlers, gridProps, updateCells, saveExport } = vi.hoisted(() => ({
+  rpc: vi.fn(), handlers: new Map<string, (p: unknown) => void>(), gridProps: { current: null as any }, updateCells: vi.fn(), saveExport: vi.fn(),
 }));
 
 vi.mock("@glideapps/glide-data-grid", async (orig) => {
@@ -28,6 +28,7 @@ vi.mock("../../ipc/client", () => ({
 vi.mock("../../plans/PlanView", () => ({ PlanDiagram: () => <div data-testid="plan" /> }));
 vi.mock("../../app/actions", () => ({ newQueryTab: vi.fn(), txAction: vi.fn(), workspaceHooks: { activate: vi.fn() }, activeTabState: () => undefined }));
 vi.mock("../../app/toolActions", () => ({ openTool: vi.fn() }));
+vi.mock("../exportFile", () => ({ saveExport }));
 
 import { ActivityTab, activityTabRenders } from "../ActivityTab";
 import { KillDialog } from "../KillDialog";
@@ -35,6 +36,8 @@ import { BlockingTree } from "../BlockingTree";
 import { BlockingBanner } from "../BlockingBanner";
 import { SidePanel } from "../SidePanel";
 import { DeadlockGraph, DeadlocksPane } from "../DeadlocksPane";
+import { HistoryPane } from "../HistoryPane";
+import { resetBusy, useBusy } from "../../app/busy";
 import { MonitorModel } from "../model";
 import { useUi } from "../../store/ui";
 import { useProfiles } from "../../store/profiles";
@@ -355,6 +358,130 @@ describe("Deadlocks pane (B7)", () => {
     render(<DeadlocksPane model={m} profileId="p1" />);
     await screen.findByText("The query did not finish within its time limit");
     expect(screen.queryByText("No deadlocks in the last 24 hours")).toBeNull();
+  });
+});
+
+// Memory review nit 2026-12-07: copying a staged export to the picked file shows as busy, like the export itself.
+describe("monitor exports: the copy to the picked file shows busy", () => {
+  /** saveExport runs its copy under the pane's `work`; the copy waits until the test lets it end. */
+  function slowSave() {
+    let end!: () => void;
+    saveExport.mockImplementation(async (_path: string, _name: string, _filter: unknown, work?: <T>(f: () => Promise<T>) => Promise<T>) => {
+      expect(work).toBeTypeOf("function");
+      await work!(() => new Promise<void>((r) => (end = r)));
+      return "/home/u/saved";
+    });
+    return () => end();
+  }
+  const saving = () => useBusy.getState().entries.find((e) => e.label.startsWith("Saving "));
+  beforeEach(() => {
+    resetBusy();
+    saveExport.mockReset();
+    useUi.setState({ toasts: [], dialogs: [] });
+  });
+
+  it("History: Export… stays busy while the file is copied", async () => {
+    rpc.mockImplementation(async (method: string) => {
+      if (method === "monitor.history") return { ticks: [{ seq: 1, at: 1_000, gapBefore: false, sessions: 1, blocked: 0 }], retentionMinutes: 10, bytes: 10, capHit: false };
+      if (method === "monitor.export") return { path: "/d/exports/h.json", fileName: "h.json" };
+      return null;
+    });
+    const end = slowSave();
+    render(<HistoryPane model={new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }))} />);
+    const btn = await screen.findByText("Export…");
+    await vi.waitFor(() => expect(btn.closest("button")!.disabled).toBe(false));
+    fireEvent.click(btn);
+    await vi.waitFor(() => expect(saving()?.label).toBe("Saving h.json…"));
+    expect(screen.getByText("Exporting…").closest("button")!.getAttribute("aria-busy")).toBe("true");
+    await act(async () => end());
+    await vi.waitFor(() => expect(saving()).toBeUndefined());
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("Saved /home/u/saved");
+  });
+
+  it("History: a second Export… while the save dialog is open starts nothing, and the first copy still runs (review round 1)", async () => {
+    rpc.mockImplementation(async (method: string) => {
+      if (method === "monitor.history") return { ticks: [{ seq: 1, at: 1_000, gapBefore: false, sessions: 1, blocked: 0 }], retentionMinutes: 10, bytes: 10, capHit: false };
+      if (method === "monitor.export") return { path: "/d/exports/h.json", fileName: "h.json" };
+      return null;
+    });
+    let closeDialog!: () => void;
+    const copied = vi.fn();
+    saveExport.mockImplementation(async (_p: string, _n: string, _f: unknown, work: <T>(f: () => Promise<T>) => Promise<T>) => {
+      await new Promise<void>((r) => (closeDialog = r)); // the save dialog: no busy step runs
+      await work(async () => copied());
+      return "/home/u/saved";
+    });
+    render(<HistoryPane model={new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }))} />);
+    const btn = await screen.findByText("Export…");
+    await vi.waitFor(() => expect(btn.closest("button")!.disabled).toBe(false));
+    fireEvent.click(btn);
+    await vi.waitFor(() => expect(saveExport).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText("Export…"));
+    await act(async () => {});
+    expect(rpc.mock.calls.filter(([m]) => m === "monitor.export")).toHaveLength(1);
+    await act(async () => closeDialog());
+    await vi.waitFor(() => expect(copied).toHaveBeenCalledTimes(1));
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("Saved /home/u/saved");
+  });
+
+  it("Deadlocks: another event's export runs while the first one's save dialog is open; the same event's does not (review round 2)", async () => {
+    rpc.mockImplementation(async (method: string, p: any) => {
+      if (method === "monitor.deadlocks") return { events: [deadlock("d1", 2_000), deadlock("d2", 1_000)], status: { pane: "deadlocks", state: "ok" }, truncated: false };
+      if (method === "monitor.deadlockXml") return { path: `/d/exports/${p.eventId}.xdl`, fileName: `${p.eventId}.xdl` };
+      return null;
+    });
+    const dialogs: (() => void)[] = [];
+    const copied: string[] = [];
+    saveExport.mockImplementation(async (path: string, _n: string, _f: unknown, work: <T>(f: () => Promise<T>) => Promise<T>) => {
+      await new Promise<void>((r) => dialogs.push(r));
+      await work(async () => void copied.push(path));
+      return "/home/u/saved";
+    });
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(withDeadlocks()); });
+    render(<DeadlocksPane model={m} profileId="p1" />);
+    const exportOnce = async () => {
+      useUi.setState({ dialogs: [] });
+      fireEvent.click(await screen.findByText("Export .xdl…"));
+      await vi.waitFor(() => expect(useUi.getState().dialogs.at(-1)?.kind).toBe("confirm"));
+      act(() => (useUi.getState().dialogs.at(-1) as any).resolve(true));
+      await act(async () => {});
+    };
+    const exported = () => rpc.mock.calls.filter(([x]) => x === "monitor.deadlockXml").map(([, p]) => p.eventId);
+    await exportOnce();
+    await vi.waitFor(() => expect(dialogs).toHaveLength(1));
+    // The same event, its save dialog still open: nothing starts, not even the confirmation.
+    useUi.setState({ dialogs: [] });
+    fireEvent.click(screen.getByText("Export .xdl…"));
+    await act(async () => {});
+    expect(useUi.getState().dialogs).toHaveLength(0);
+    expect(exported()).toEqual(["d1"]);
+    fireEvent.click(screen.getByTestId("deadlock-list").querySelectorAll("button")[1]);
+    await exportOnce();
+    await vi.waitFor(() => expect(exported()).toEqual(["d1", "d2"]));
+    await vi.waitFor(() => expect(dialogs).toHaveLength(2));
+    await act(async () => dialogs.forEach((d) => d()));
+    await vi.waitFor(() => expect(copied.sort()).toEqual(["/d/exports/d1.xdl", "/d/exports/d2.xdl"]));
+  });
+
+  it("Deadlocks: Export .xdl… stays busy while the file is copied", async () => {
+    rpc.mockImplementation(async (method: string) => {
+      if (method === "monitor.deadlocks") return { events: [deadlock("d1", 1_000)], status: { pane: "deadlocks", state: "ok" }, truncated: false };
+      if (method === "monitor.deadlockXml") return { path: "/d/exports/d.xdl", fileName: "d.xdl" };
+      return null;
+    });
+    const end = slowSave();
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(withDeadlocks()); });
+    render(<DeadlocksPane model={m} profileId="p1" />);
+    fireEvent.click(await screen.findByText("Export .xdl…"));
+    await vi.waitFor(() => expect(useUi.getState().dialogs.at(-1)?.kind).toBe("confirm"));
+    act(() => (useUi.getState().dialogs.at(-1) as any).resolve(true));
+    await vi.waitFor(() => expect(saving()?.label).toBe("Saving d.xdl…"));
+    expect(screen.getByText("Exporting…").closest("button")!.getAttribute("aria-busy")).toBe("true");
+    await act(async () => end());
+    await vi.waitFor(() => expect(saving()).toBeUndefined());
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("Saved /home/u/saved");
   });
 });
 

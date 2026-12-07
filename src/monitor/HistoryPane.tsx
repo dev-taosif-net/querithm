@@ -10,6 +10,13 @@ import type { MonitorModel } from "./model";
 import { bytes, escapeForDisplay, ms } from "./format";
 import { saveExport } from "./exportFile";
 
+/**
+ * Exports running, from the click to the last part saved (by export key): the save dialog between the two busy steps is
+ * not tracked, and a second export there would take the key the first one's copy is about to use. Module-wide, so a
+ * pane shown again meanwhile still sees it.
+ */
+const exportsInFlight = new Set<string>();
+
 export function HistoryPane({ model }: { model: MonitorModel }) {
   const [hist, setHist] = useState<HistoryResult | null>(null);
   const [index, setIndex] = useState<number | null>(null);
@@ -28,16 +35,23 @@ export function HistoryPane({ model }: { model: MonitorModel }) {
   }, [index, hist, model.monitorId]);
   const ticks = hist?.ticks ?? [];
   const exportKey = busyKey("monitorExport", model.monitorId);
-  const exporting = useBusyKey(exportKey);
+  const saveKey = busyKey("monitorExportSave", model.monitorId);
+  const writing = useBusyKey(exportKey);
+  const saving = useBusyKey(saveKey);
+  const exporting = writing || saving;
   const exportJson = async () => {
-    if (isBusy(exportKey)) return;
+    if (exportsInFlight.has(exportKey) || isBusy(exportKey) || isBusy(saveKey)) return;
+    exportsInFlight.add(exportKey);
     try {
-      // The status bar says so while the engine writes the file, not while the save dialog is open.
+      // The status bar says so while the engine writes the file and while it is copied, not while the dialog is open.
       const f = await trackBusy(exportKey, "Exporting the monitor history…", () => rpc("monitor.export", { monitorId: model.monitorId, includeText }), { short: "Exporting…" });
-      const saved = await saveExport(f.path, f.fileName, { name: "Monitor history", extension: "json", mime: "application/json" });
+      const saved = await saveExport(f.path, f.fileName, { name: "Monitor history", extension: "json", mime: "application/json" },
+        (save) => trackBusy(saveKey, `Saving ${f.fileName}…`, save, { short: "Saving…" }));
       if (saved) toast("success", `Saved ${saved}`);
     } catch (e) {
       toast("error", String((e as Error)?.message ?? e));
+    } finally {
+      exportsInFlight.delete(exportKey);
     }
   };
   const tick = index != null ? ticks[index] : undefined;
