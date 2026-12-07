@@ -496,7 +496,7 @@ async function confirmTxSwitch(tabId: string) {
 
 /**
  * Changing a tab's database is explicit and visible (§6). SQL Server: one USE roundtrip; PostgreSQL: new pooled connection.
- * A tab's switches run one at a time, in order (OPEN-ITEMS "two quick database switches", busy-feedback plan): the
+ * A tab's switches run one at a time, in order (busy-feedback plan, 2026-12-07 update): the
  * server applies them in the order sent, so the tab always ends on the last database chosen. A switch still waiting
  * behind another is skipped once a newer one was chosen, and "already there" is judged against the last choice, so
  * switching back to the original database before the first answer is not ignored.

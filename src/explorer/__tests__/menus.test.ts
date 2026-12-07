@@ -475,7 +475,7 @@ describe("linked servers, foreign servers and database link menus", () => {
   });
 });
 
-// OPEN-ITEMS "no Cancel for a slow Script as / Modify / Count rows": Count rows on a server that never answers.
+// Cancel for metadata calls (ARCHITECTURE §16): Count rows on a server that never answers.
 describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
   beforeEach(() => {
     resetBusy();

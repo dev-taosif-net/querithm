@@ -23,16 +23,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   The 2.75 ms in §14 #5f is time only, and the 1 MB keystroke test collects garbage before each key, so this load is not
   measured. Found by the self-review, judged a nit. Next: measure gen-2 counts over 100 keystrokes (`dotnet-counters`),
   and if they rise, run the state machine over a pooled buffer or over the UTF-16 text directly.
-- **2026-12-07 · Tests · two pre-existing failures seen in a git worktree under load (catalog / tokenizer branch).**
-  `Security/PentestConnStrInjectionTests` (MySQL and PostgreSQL socket-host cases) fail in a `.claude/worktrees/…`
-  checkout: the test's socket path under `bin\Debug\net10.0` is over the 108-character limit for Unix domain sockets on
-  Windows (`ArgumentOutOfRangeException`), and the PostgreSQL cases time out after it; they fail the same at HEAD 623254e.
-  `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers` (2 MB document, 100 ms
-  deadlines, 60 s cap) failed for 4–5 engines in Debug while about 7 other test runs shared the machine, and also failed at
-  HEAD in the same conditions (SQLite 60 s, DuckDB 29 s); it passed in Release on the branch (8/8, 5 s) and in Debug at
-  HEAD when the machine was quieter (8/8, 9 s). Next: make the socket path short (a temp dir, not the output folder);
-  rerun the LargeDocument test on an idle machine and, if it still misses, look at `BackgroundBuild`'s slot semaphore
-  under load.
 - **2026-12-07 · SQL Server, DuckDB · bench and integration runs skipped for the catalog / tokenizer fixes.** No Docker:
   `pnpm bench` (§14 #10 for the parameter-defaults change, the engine pass) and `QUERITHM_IT=1` were not run; the new §14
   #10e row was measured in-process only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #10e, #5f). Next: `pnpm bench -- --engine`
@@ -116,20 +106,13 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   and #41b (Cancel on the status item, 2026-12-07) are covered by Vitest and CSS only; `node scripts/bench/smoke-ui.mjs` and `pnpm bench` were not run (the SQL Server
   fixture cannot start while `peopledesk-tests-mssql` holds port 14333) and the smoke has no Script as step. Next: add
   "Script as ▸ CREATE shows Scripting… then one tab" (and its Cancel) to `smoke-ui.mjs`, run it and `pnpm bench` with the fixture up.
+- **2026-12-08 · UI · the group manager's buttons show only a disabled state while they wait.** The other half of the
+  closed "two waits still show only a disabled button" entry (Review SQL now says "Preparing the SQL…"); kept because
+  "local store, fast" was never measured. Next: time a group change with 500 profiles; add a label if it passes 200 ms.
 - **2026-12-03 · UI · busy feedback: lookups not profiled.** Busy lookups scan the few running entries (`useBusy`
   selectors in every visible Explorer row and tab header); not measured, and only start/end trigger them. (The other
   leftovers were fixed 2026-12-07: a run dropped because its tab moved says so, the profile-delete toast, fake timers in
   the BEGIN-connecting test.) Next: profile with 25,000 Explorer rows before indexing it (§14 #33 fixture).
-- **2026-12-07 · Sidecar · gate run in a worktree: 4 tests the machine or the path fails.** `pnpm test` built in place in
-  the `fix-cancel-meta-rpcs` worktree (no dev bridge there; the 3 `SidecarProcessTests` passed). `dotnet test sidecar`:
-  6,722 passed, 8 failed; 4 timing tests passed alone (`CompletionBudgetTests` nested derived tables,
-  `LargeDocumentTests` PG tier 2 10k lines, `Tier2CompletionTests` 12k-line proc, `MonitorTests` B10). Still failing
-  alone: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses` (median 777 ms with
-  about 7 sessions building at once; completion code not changed) and the 3
-  `PentestConnStrInjectionTests` socket-host cases (the worktree's test folder makes the domain-socket path longer
-  than the 108 characters Windows allows). Vitest: only 5 s timeouts under load, each file green alone. Next: run
-  both on a quiet machine from the main checkout; if the socket tests fail there too, give them a short temp path.
-
 ## Fonts and readability
 
 - **2026-12-07 · All engines (UI) · font picker: what is left.** Done: Cascadia Mono (hinted) is the bundled default,
@@ -269,31 +252,38 @@ this machine has no Rust toolchain.
   still joins the columns to the rest of the word (`editorActions.ts` `pickColumnsIn`). (3) While a monitor export's save
   dialog is open the Export button looks enabled and a click does nothing (`HistoryPane.tsx`, `DeadlocksPane.tsx`;
   harmless while the dialog is modal). Next: a tested fix for each, in its own test file.
-- **2026-12-07 · Sidecar · gate run of the UI-correctness branch: 6 sidecar tests fail in this worktree.** No sidecar
-  code changed on that branch. `PentestConnStrInjectionTests.MySql_socket_host_refuses_a_server_without_tls` and
-  `Pg_socket_host_still_requires_tls_before_the_password` (both modes) fail because the test's socket path under
-  `.claude/worktrees/…/bin/Debug/net10.0/` is longer than the 108 characters a Unix domain socket allows. The timing
-  tests `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` (sqlite, duckdb, oracle, mysql),
-  `CompletionCacheTimingTests.Declarations_past_the_cache_budget…` and
-  `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine` (tsql p95 128 ms) failed with about 7 sessions
-  building and testing at once, and again when rerun alone under the same load. Next: put the pentest socket under a
-  short temp path (`Path.GetTempPath()`), and rerun the timing tests on a quiet machine after the merge.
-- **2026-12-07 · PostgreSQL · a declined debugger reconnect leaves its placeholder in Reopen closed tab (nit).**
-  `src/debug/startDebug.ts` closes the placeholder tab through `closeTab`, which records it, so Ctrl+Shift+T brings
+- **2026-12-07 · PostgreSQL · a declined debugger reconnect, or a Cancel on its "Connecting…", leaves its placeholder in
+  Reopen closed tab (nit).** `src/debug/startDebug.ts` closes the placeholder tab through `closeTab`, which records it, so Ctrl+Shift+T brings
   back an empty "🐞 fn" tab. Next: a way to close a tab without recording it (`src/app/actions.ts`), then a case in
   `startDebug.test.ts`.
+- **2026-12-08 · PostgreSQL · Cancel in the password prompt while a debug tab connects says "Debugger: Connection
+  cancelled." (pre-existing).** `src/app/actions.ts` `openTabSession` throws a plain `Error("Connection cancelled.")`
+  when `obtainSecret` returns null, so `startDebug` toasts it and keeps the placeholder tab, while the status item's
+  Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
+  other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
 ## Verification not yet run
 
-- **2026-12-07 · MySQL, PostgreSQL (tests) · socket-host security tests fail in a deep worktree.** In
-  `.claude/worktrees/<name>` the temp socket path under `sidecar/Querithm.Tests/bin/Debug/net10.0/` is longer than the
-  108 characters Windows allows for a domain socket: `PentestConnStrInjectionTests.MySql_socket_host_refuses_a_server_without_tls`
-  throws `ArgumentOutOfRangeException`, and the two `Pg_socket_host_still_requires_tls_before_the_password` cases are
-  cancelled after 10 s (`sidecar/Querithm.Tests/Security/PentestConnStrInjectionTests.cs`). Seen on the font
-  follow-up branch, which changes no sidecar code; in the main checkout the path is short enough. Next: put the socket in
-  `Path.GetTempPath()` (short) instead of the test's bin folder; check with `dotnet test sidecar --filter
-  PentestConnStrInjectionTests` from a worktree.
-
+- **2026-12-07 · Sidecar (tests) · gate failures seen while seven branches were built and tested at once (one entry
+  for all seven branches, merged into `dev` on 2026-12-08).** None of these tests' code was changed by those branches.
+  (1) `Security/PentestConnStrInjectionTests` socket-host cases: in a `.claude/worktrees/…` checkout the MySQL case's
+  socket path (under the test's `bin/Debug/net10.0/`) is over the 108 characters Windows allows
+  (`ArgumentOutOfRangeException`); the two `Pg_socket_host_still_requires_tls_before_the_password` cases are cancelled
+  after 10 s, in a worktree **and in the main checkout** (2026-12-08, run alone, with the temp folder given in long or
+  8.3 form), while CI's Windows runner passed them on 2026-12-07. Next: put the MySQL socket in a short temp directory;
+  for PostgreSQL, find why Npgsql never dials the planted socket on this machine (log the path it opens).
+  (2) `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers`: no answer in
+  60 s for SQLite / DuckDB (and MySQL / Oracle under load), also alone on the loaded machine; it failed the same way on
+  CI's `windows-latest` runner at `f3fc9c2` (sqlite, duckdb, mysql, oracle). Passed in Release (8/8, 5 s) and in Debug
+  on a quieter machine (8/8, 9 s). Next: profile the background read with `dotnet-trace`; check `BackgroundBuild`'s
+  slots (ProcessorCount / 2) against other tests' abandoned reads.
+  (3) Timing tests under load that passed alone or on another run: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
+  (also failed alone, median 777 ms under load), `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine`
+  (tsql), `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency`, `MonitorTests.B10_a_1000_node_tree_builds_within_5ms`,
+  `CompletionBudgetTests` nested derived tables, `LargeDocumentTests` PG tier 2 10k lines, `SessionDeferralTests`,
+  `SqliteMetadataTests`; Vitest 5 s timeouts (`webviewPortability.test.ts`, ProfileEditor files), each green alone.
+  The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
+  (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
   2026-11-05 security audit (the report was removed after its findings were fixed). `src-tauri/src/ipc.rs`: the `rpc` body
   is now `relay_rpc`, with tests that use a fake sidecar. They cover a forged host or jump-host edit, a rename, a locked
@@ -313,19 +303,6 @@ this machine has no Rust toolchain.
   one more strip measure (rAF-coalesced). Next: `node scripts/bench/smoke-ui.mjs out/` with the fixture up, then look at
   both new screenshots and check the console for "ResizeObserver loop" errors; then `pnpm bench -- --ui` (7b, 39switch)
   against the last `bench/results/` run.
-- **2026-12-07 · Sidecar · 11 `dotnet test sidecar` failures in a branch that changes no sidecar code (tab strip branch).**
-  Full run in worktree `fix-tab-strip-9611c5` under about 7 parallel sessions: 6696 passed, 11 failed. (1) Three
-  `Security/PentestConnStrInjectionTests` socket-host cases (`MySql_socket_host_refuses_a_server_without_tls`,
-  `Pg_socket_host_still_requires_tls_before_the_password` ×2) throw `ArgumentOutOfRangeException`: the Unix socket path
-  under the deep worktree's `bin/Debug/net10.0/` is over 108 characters. They depend on the checkout path, not the code.
-  (2) Timing: `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (p95 297 ms alone),
-  `MonitorTests.B10_a_1000_node_tree_builds_within_5ms` (p95 9.8 ms alone),
-  `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`,
-  `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine`. (3)
-  `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers` (sqlite, duckdb,
-  mysql, oracle) returned null after 1 min each, also when run alone on the loaded machine. Next: run the suite on `dev`
-  after the merge on an idle machine; put the socket in a short temp directory (for example `Path.GetTempPath()`) in the
-  pentest fixture; look into `LargeDocumentBuildTests` if it still fails when the machine is idle.
 - **2026-12-03 · Tab strip option A ([plan](plans/2026-12-03-tab-distinction.md) §3).** Not run: the new
   `scripts/bench/smoke-ui.mjs` tab-strip check (after `03c-erd`) and `pnpm bench -- --ui`. The Docker fixture was down and
   another project's container holds port 14333. A scratch harness drove `__bench.tabSwitch30` / `themeSwitch30` without
@@ -358,17 +335,6 @@ this machine has no Rust toolchain.
   tunnel to the fixture's SQL Server service, not running. Also `CompletionCacheTimingTests` (timing entry below) and
   the DuckDB SignInMatrix flake below. PostgreSQL, MySQL / MariaDB, Oracle and the file engines passed. Next: free port
   14333, `node scripts/bench/gen-schema.mjs --apply`, run again.
-- **2026-12-07 · Scoped find usages open items (branch `claude/fix-scoped-usages-1f9d6e`): gate failures outside the
-  change.** Focused suites (ScopedReference, FileEngineReference, PgFamilyAuditFollowUp, ReferenceFinder, Refactor,
-  TriggerReference) all passed. Full `vitest run` 8273/8277: `webviewPortability.test.ts` timed out at 5 s in the run and
-  alone; three ProfileEditor files timed out in the run and passed alone (no TypeScript changed). `dotnet test sidecar`
-  6759 passed, 12 failed: 2 `PentestConnStrInjectionTests` socket-host cases (this worktree's path makes the socket path
-  longer than 108 characters), `SessionDeferralTests` and `SqliteMetadataTests` timing (passed alone), and T-SQL timing
-  (`Twelve_thousand_line_proc…`, `CompletionCacheTimingTests`, `Chained_ctes_eight_by_thirty` on tsql; no T-SQL code
-  changed). `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` failed for SQLite and DuckDB also alone
-  (no answer in 60 s; PostgreSQL 0.8 s, MySQL 4.1 s, Oracle 1.3 s); the tab-strip session, which changed no sidecar
-  code, also saw LargeDocumentBuildTests fail alone on this machine. Next: run both suites on `dev` after the merge on an idle machine; if
-  LargeDocumentBuild still fails for SQLite / DuckDB there, profile the background read with `dotnet-trace`.
 - **2026-12-06 · Completion Phase 2 slice 1a (scoped find usages).** Slice 1a's run: the §14 bench (entry under
   Completion and metadata). Full `vitest run` 8130/8131: `webviewPortability.test.ts`
   timed out at 5 s once and passed alone (3/3); no TS file changed. Full `dotnet test sidecar` 6620 passed, 2 failed:

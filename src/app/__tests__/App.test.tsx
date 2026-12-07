@@ -545,7 +545,7 @@ describe("App", () => {
       expect(h.applyFonts).toHaveBeenCalledTimes(2);
     });
 
-    // OPEN-ITEMS "font picker: what is left" (5): the fonts of the last run draw from the start (querithm.fontBoot).
+    // Font start cache (plan font-picker.md §2): the fonts of the last run draw from the start (querithm.fontBoot).
     const savedFonts = (fonts: Record<string, unknown>) =>
       h.rpc.mockImplementation(async (m: string) =>
         m === "system.ping" ? { version: "1" } : m === "settings.get" ? [{ key: "ui.settings", valueJson: JSON.stringify(fonts) }] : m === "profile.list" || m === "group.list" ? [] : undefined,

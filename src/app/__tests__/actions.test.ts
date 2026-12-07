@@ -2071,6 +2071,21 @@ describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
     expect(q.count("query.execute")).toBe(0);
   });
 
+  it("a cancelled \"Connecting…\" rejects ensureSession with a ReconnectDeclined, which callers such as Start Debug keep quiet", async () => {
+    useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
+    const q = hold("session.open", { sessionId: "late", database: "postgres" });
+    const id = A.newQueryTab({ profileId: "pg1" });
+    const p = A.ensureSession(id);
+    p.catch(() => {});
+    await tick();
+    cancelBusy(entries().find((e) => e.short === "Connecting…")!.id);
+    const err = await p.then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(A.ConnectCancelled);
+    expect(err).toBeInstanceOf(A.ReconnectDeclined);
+    q.release();
+    await vi.waitFor(() => expect(q.calls).toContainEqual(["session.close", { sessionId: "late", force: true }]));
+  });
+
   it("closing a tab whose session is still opening takes its status item off at once (regression: kept counting)", async () => {
     useConnections.setState({ servers: { pg1: { profileId: "pg1", sessionId: "ex", status: "connected", databases: [] } }, order: ["pg1"] });
     const q = hold("session.open", { sessionId: "late", database: "postgres" });

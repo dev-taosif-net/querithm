@@ -1,4 +1,4 @@
-// Calls the user can stop (busy-feedback plan, OPEN-ITEMS "no Cancel for a slow Script as / Modify / Count rows"). The
+// Calls the user can stop (busy-feedback plan; ARCHITECTURE §16 "Cancel for metadata calls"). The
 // status bar's Cancel aborts the wait at once; a metadata call is also stopped in the sidecar (meta.cancel by the
 // call's cancelId), so its pooled connection is freed instead of running to the sidecar's 60 s deadline. A call that
 // never answers at all (an engine that stopped answering) ends at the per-call limit instead of counting for good.
