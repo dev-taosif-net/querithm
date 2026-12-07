@@ -280,6 +280,101 @@ public class TruncatedCellStoreTests
         Assert.Null(s.Get(0, 2, 3));
         Assert.Null(s.Get(1, 3, 2));
     }
+
+    // Memory audit 2026-11-27 (global cap): runs share one limit; the run used least recently gives way.
+    [Fact]
+    public void A_full_shared_budget_releases_the_run_used_least_recently()
+    {
+        var budget = new TruncatedCellBudget(100);
+        var a = new TruncatedCellStore(budget);
+        var b = new TruncatedCellStore(budget);
+        var c = new TruncatedCellStore(budget);
+        Assert.True(a.TryAdd(0, 0, 0, "a", 40));
+        Assert.True(b.TryAdd(0, 0, 0, "b", 40));
+        Assert.Equal("a", a.Get(0, 0, 0)); // a is now used more recently than b
+
+        Assert.True(c.TryAdd(0, 0, 0, "c", 40));
+
+        Assert.Null(b.Get(0, 0, 0));
+        Assert.Equal("a", a.Get(0, 0, 0));
+        Assert.Equal("c", c.Get(0, 0, 0));
+        Assert.Equal(80, budget.Bytes);
+        Assert.Equal(TruncatedCellStore.BudgetBytes, b.Remaining); // the released run may store again
+    }
+
+    [Fact]
+    public void A_run_never_releases_its_own_values_and_refuses_what_cannot_fit()
+    {
+        var budget = new TruncatedCellBudget(100);
+        var a = new TruncatedCellStore(budget);
+        Assert.True(a.TryAdd(0, 0, 0, "a1", 70));
+        Assert.False(a.TryAdd(0, 1, 0, "a2", 40));
+        Assert.Equal("a1", a.Get(0, 0, 0));
+        Assert.False(new TruncatedCellStore(budget).TryAdd(0, 0, 0, "huge", 101));
+        Assert.Equal("a1", a.Get(0, 0, 0)); // a value larger than the whole budget evicts nothing
+        Assert.Equal(70, budget.Bytes);
+    }
+
+    [Fact]
+    public void Clearing_a_store_gives_its_bytes_back_to_the_shared_budget()
+    {
+        var budget = new TruncatedCellBudget(100);
+        var a = new TruncatedCellStore(budget);
+        var b = new TruncatedCellStore(budget);
+        a.TryAdd(0, 0, 0, "a", 60);
+        a.Clear();
+        a.Clear(); // twice is harmless
+        Assert.Equal(0, budget.Bytes);
+        Assert.True(b.TryAdd(0, 0, 0, "b", 100));
+        Assert.Equal(100, budget.Bytes);
+    }
+
+    [Fact]
+    public void Stores_on_one_budget_add_and_evict_concurrently_without_losing_count()
+    {
+        var budget = new TruncatedCellBudget(1_000);
+        var stores = Enumerable.Range(0, 8).Select(_ => new TruncatedCellStore(budget)).ToArray();
+        Parallel.For(0, 8, i =>
+        {
+            for (var row = 0; row < 2_000; row++)
+            {
+                stores[i].TryAdd(0, row, 0, "v", 7);
+                stores[(i + 1) % 8].Get(0, row, 0);
+                if (row % 97 == 0) stores[i].Clear();
+            }
+        });
+        Assert.InRange(budget.Bytes, 0, 1_000);
+        foreach (var s in stores) s.Clear();
+        Assert.Equal(0, budget.Bytes);
+    }
+
+    // Review 2026-12-07: a tab closed while its run still streams. The encoder's next add must not put the closed run's
+    // values back on the shared budget, where nothing would clear them again.
+    [Fact]
+    public void A_closed_store_refuses_what_a_still_streaming_encoder_adds_later()
+    {
+        var budget = new TruncatedCellBudget(100);
+        var closed = new TruncatedCellStore(budget);
+        Assert.True(closed.TryAdd(0, 0, 0, "before", 30));
+        closed.Close();
+        Assert.Equal(0, budget.Bytes);
+
+        Assert.False(closed.TryAdd(0, 1, 0, "late", 30));
+        Assert.Equal(0, closed.Remaining); // an encoder still streaming a large value drains it instead of buffering it
+
+        Assert.Null(closed.Get(0, 1, 0));
+        Assert.Equal(0, budget.Bytes);
+        var other = new TruncatedCellStore(budget);
+        Assert.True(other.TryAdd(0, 0, 0, "x", 100)); // the whole budget is free: the closed store holds nothing on it
+    }
+
+    [Fact]
+    public void Executions_share_the_process_wide_budget()
+    {
+        var e = new Execution(Ulid.New(), null, "", new ExecuteOptions());
+        Assert.Same(TruncatedCellBudget.Shared, e.Cells.Budget);
+        Assert.Equal(4 * TruncatedCellStore.BudgetBytes, TruncatedCellBudget.Shared.LimitBytes);
+    }
 }
 
 public class ResultSetEncoderTests

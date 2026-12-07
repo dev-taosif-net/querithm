@@ -185,6 +185,64 @@ derived table's select list ends the list early (`StatementScope.SelectListHas`,
   read the same (`src/app/TabIdentity.tsx` `place`, ~line 201). Next: show the profile name when the database is the
   engine's default catalog; a case in `src/app/__tests__/QueryTab.test.tsx`.
 
+## Memory (audit 2026-11-27)
+
+Left open by [memory-audit-2026-11-27.md](AuditReport/memory-audit-2026-11-27.md) §8.5–§8.6. Items marked Rust need CI:
+this machine has no Rust toolchain.
+
+- **2026-11-29 · Windows · memory never measured after the fixes.** Every fix in §8.5 and §8.6 is checked by tests only.
+  `System.GC.ConserveMemory=7` is also not measured on Windows (§16 row). Next: private bytes of the WebView2 renderer
+  and GPU process and of the sidecar, before (0.1.7) and after, across the §6.1 scenarios with 10–30 tabs. Then add the
+  §6.1 rows (2c and the rest) to §14.
+- **2026-11-29 · Rust · Windows · WebView2 memory target on minimize (N-R2).** WebView2 is about 88 % of the private
+  idle footprint on Windows. `with_webview` → `ICoreWebView2_19::SetMemoryUsageTargetLevel(LOW)` on minimize or hide,
+  NORMAL on restore. Needs `webview2-com` / `windows` as Windows-only direct dependencies (already in `Cargo.lock`; a §2
+  row and `cargo audit`). Next: implement in `src-tauri/src/main.rs`, run CI, then measure renderer and GPU private bytes
+  minimized before and after.
+- **2026-11-29 · All layers · 3-byte frame header forces a copy of every Arrow frame (M1, Low).** `src/ipc/frames.ts`,
+  `src/ipc/transport.ts`, `src-tauri/src/ipc.rs`, `scripts/dev-bridge.mjs`. The fix pads the header to 8 bytes in all
+  three layers and the bridge prefix to 8 bytes. That is a protocol change, so it gets its own session. Next: change
+  together with the contract version, then check `byteOffset % 8 === 0` in a test on both transports.
+- **2026-11-29 · Rust · Linux · glibc arenas (H4) and the WebKitGTK cache model (M11).** `src-tauri/src/main.rs`:
+  `mallopt(M_ARENA_MAX, 2)` under `cfg(all(target_os = "linux", target_env = "gnu"))`, a 2-worker Tokio runtime, and
+  `with_webview` setting the document-viewer cache model. Next: implement, run CI, measure the shell's PSS on Linux.
+- **2026-11-29 · Rust + sidecar · schema model export copies the model twice (N-S7) and exports are built whole (M3).**
+  `SchemaCompareService.ExportAsync` returns the whole `.qschema.json` as one string inside the RPC result. Result exports
+  build the whole file in the worker (`export.worker.ts`) before `writeFile`. On 2026-12-07 the export worker started to
+  let go of each input batch once it is written; the whole output is still built in memory. Both real fixes write
+  through the shell: the sidecar writes the model into `<appDataDir>/querithm` and Rust copies it to the picked path, or
+  `writeFile` takes a stream. That needs a contract change and a new `fs` permission (§13.6, a §16 row). Next: decide
+  between those two designs, then measure the peak with a 64 MB model and a 1M-row CSV.
+- **2026-11-29 · SQL Server / Oracle · driver handler retention (M13), not verified.** SMO `ServerConnection` events
+  on pooled connections, and ODP.NET Self Tuning with `Pooling=false`. Next: a heap snapshot (`dotnet-gcdump`) after 50
+  Script-as calls on the fixture. Fix only if `ServerConnection` graphs stay rooted.
+- **2026-11-29 · Rust · database file grants are never pruned (L4 remainder, negligible).** `src-tauri/src/grants.rs`:
+  `grants::Registry` keeps unbound and re-picked grants in memory and in `grants.json` (bytes to KB each). The files and
+  keyring parts of L4 are done. Next: prune unbound grants and replace a profile's old grant when a new one is bound,
+  with a `cargo test` in `grants.rs`; run CI.
+- **2026-12-07 · Sidecar · the shared full-value budget can evict a run that is still streaming (review nit).**
+  `TruncatedCellBudget.Reserve` (`sidecar/Querithm.Core/Execution/ArrowEncoder.cs`) picks the store used least recently,
+  finished or not. With five or more LOB-heavy runs streaming at once (over 256 MB together), they evict each other's
+  values in turn. Next: prefer stores of finished runs as victims (the run marks its store when it ends); a test with
+  two streaming stores and one finished store on a small budget. Related: tests share the same static budget, so test
+  classes that together keep over 256 MB of truncated values could evict each other; suspect this first if a `query.cell`
+  test ever answers `unavailable`.
+- **2026-12-07 · Sidecar · the in-memory store's vacuum can wait up to 30 s (review nit).** `LocalStore.ReclaimFreePages`
+  runs `PRAGMA incremental_vacuum` with the default command timeout. While another session's refresh writes the
+  in-memory store, session close (`MetadataService.RemoveScope`) waits as the deletes before it already do. With the
+  fallback in-memory main store, that wait happens under `lock (_publish)` in `ForgetConnection`. Next: give the vacuum
+  command a short `CommandTimeout` (about 1 s) and a test that holds a write transaction while forgetting.
+- **2026-12-07 · Sidecar · one process-wide lock for truncated cells (review nit, not measured).** `TruncatedCellStore`
+  `TryAdd` / `Get` now share the budget's gate across all runs (`ArrowEncoder.cs`). Only cells over 1 MB of text or 64 KB of
+  binary reach it. Next: time several LOB-heavy runs streaming at once with `dotnet-counters` (lock contention) and
+  compare with 0.1.8.
+- **2026-12-07 · WebView · startup memory effect of the smaller Monaco bundle not measured (H5).** The startup JS is
+  119.9 kB smaller (§16 row). Next: renderer private bytes at idle before and after, on Windows (WebView2).
+- **2026-12-07 · UI smoke not run for the memory changes.** `scripts/bench/smoke-ui.mjs` dials SQL Server on port 14333
+  (hard-coded at its `setupFixture` and profile steps), which another project's container holds. A scratch headless-Chrome
+  check of the editor (typing, Find, suggest, F1, Ctrl+G, folding margin) gave the same results on the old and new
+  builds. Next: `node scripts/bench/smoke-ui.mjs out/` with port 14333 free; check the editor steps and the cell viewer.
+
 ## Verification not yet run
 
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
@@ -241,4 +299,4 @@ derived table's select list ends the list early (`StatementScope.SelectListHas`,
   `Tier2CancellationTests` (1 MB, the failing engine varies), `CompletionCacheTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (over 300 ms with the old and the new key logic alike), `src/editor/__tests__/semanticProviderPerf.test.ts`.
   2026-12-06: the CompletionCacheTests one failed again in the full run and once alone (354.8 ms median), and at HEAD
-  in a clean worktree on the same machine (341.7 ms), then passed alone; slice 1b touched no T-SQL code.
+  in a clean worktree on the same machine (341.7 ms), then passed alone; slice 1b touched no T-SQL code. 2026-12-07 (memory audit fixes, no T-SQL change): failed in the full run and alone (321.4 ms median); `LargeDocumentTests.Pg_tier2_on_a_10k_line_plpgsql_function…` failed in the full run (edited max 847.5 ms) and passed alone.

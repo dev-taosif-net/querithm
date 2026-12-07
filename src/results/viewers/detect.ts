@@ -9,6 +9,14 @@ export const STRUCTURED_MAX_CHARS = 10 * 1024 * 1024;
 /** Longest text the raw / long-text view draws; Copy still copies all of it. */
 export const RAW_DISPLAY_CHARS = 2 * 1024 * 1024;
 
+/** query.cell answered `unavailable`: the run was closed, idle, or gave way to newer runs under the shared memory limit. */
+export const UNAVAILABLE_NOTE = unavailableNote("fetch");
+
+/** The same note, ending with what re-running gets the user ("fetch" it, or "edit" it from the grid). */
+export function unavailableNote(verb: "fetch" | "edit"): string {
+  return `The full value is no longer available (the run was closed, or its full values were let go to save memory). Re-run the query to ${verb} it.`;
+}
+
 /** First non-whitespace character code at or after `from` (-1 when none). */
 function firstNonSpace(s: string, from = 0): number {
   for (let i = from; i < s.length; i++) {

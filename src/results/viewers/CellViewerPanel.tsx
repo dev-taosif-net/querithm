@@ -8,7 +8,7 @@ import type { Engine } from "../../ipc/contract";
 import { rpc } from "../../ipc/client";
 import { toast } from "../../store/ui";
 import { StorageClass, type ArrowResultSet } from "../model";
-import { RAW_DISPLAY_CHARS, base64ToBytes, byteSize, bytesToBase64, hexDump, hexLiteral, hexToBytes, sniffImage, viewerKind, type ViewerKind } from "./detect";
+import { RAW_DISPLAY_CHARS, UNAVAILABLE_NOTE, base64ToBytes, byteSize, bytesToBase64, hexDump, hexLiteral, hexToBytes, sniffImage, viewerKind, type ViewerKind } from "./detect";
 import { parseJson } from "./parseJson";
 import type { JsonViewResult } from "./jsonView";
 import { buildXmlView } from "./xmlView";
@@ -27,7 +27,7 @@ export interface CellViewerPanelProps {
   onClose(): void;
 }
 
-export const UNAVAILABLE_NOTE = "The full value is no longer available (the execution was closed). Re-run the query to fetch it.";
+export { UNAVAILABLE_NOTE };
 
 type Loaded =
   | { state: "loading" }

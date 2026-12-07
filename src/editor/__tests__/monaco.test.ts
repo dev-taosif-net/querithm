@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("monaco-editor/esm/vs/editor/edcore.main", () => ({}));
+vi.mock("../monacoContrib", () => ({}));
 vi.mock("monaco-editor/esm/vs/editor/editor.worker?worker", () => ({ default: class FakeWorker {} }));
 vi.mock("monaco-editor/esm/vs/editor/editor.api", async () => {
   const { fake } = await import("./fakeMonaco");

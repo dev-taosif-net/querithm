@@ -160,7 +160,10 @@ public sealed class LocalStore
         return target;
     }
 
-    /// <summary>In-memory store for tests (shared cache keeps the db alive while any connection is open).</summary>
+    /// <summary>
+    /// In-memory store (shared cache keeps the db alive while any connection is open): tests, and the sessions' own
+    /// metadata views (<c>MetadataService.Ephemeral</c>).
+    /// </summary>
     public static LocalStore InMemory() => new($"querithm-{Guid.NewGuid():N}", inMemory: true);
 
     readonly SqliteConnection? _keepAlive;
@@ -172,7 +175,39 @@ public sealed class LocalStore
         _connectionString = $"Data Source={uri};Mode=Memory;Cache=Shared";
         _keepAlive = new SqliteConnection(_connectionString);
         _keepAlive.Open();
+        // Memory audit 2026-11-27 (LocalStore): an in-memory database never shrinks by itself, so the pages a closed
+        // session's snapshot used would stay held until exit. Incremental auto-vacuum lets ReclaimFreePages hand them back;
+        // it must be set before the first table exists.
+        using (var cmd = _keepAlive.Cmd("PRAGMA auto_vacuum = INCREMENTAL;")) cmd.ExecuteNonQuery();
         Initialize();
+    }
+
+    /// <summary>
+    /// An in-memory store gives the pages that deletes freed back to the process (incremental vacuum). A file store does
+    /// nothing: SQLite reuses its free pages and each pooled connection's page cache is already bounded by SQLite's
+    /// default (2,000 KiB). A store another connection is writing makes it wait, as the deletes before it do (busy
+    /// retry up to the command timeout); one that still fails keeps its free pages, which the next write reuses.
+    /// </summary>
+    public void ReclaimFreePages(SqliteConnection c)
+    {
+        if (!_inMemory) return;
+        try
+        {
+            using var cmd = c.Cmd("PRAGMA incremental_vacuum;");
+            cmd.ExecuteNonQuery();
+        }
+        catch (SqliteException ex)
+        {
+            _log?.LogDebug("The in-memory store kept its free pages ({Code}); they are reused by the next write", ex.SqliteErrorCode);
+        }
+    }
+
+    /// <summary>Pages the database holds, free ones included (tests).</summary>
+    internal long PageCount()
+    {
+        using var c = Open();
+        using var cmd = c.Cmd("PRAGMA page_count;");
+        return (long)cmd.ExecuteScalar()!;
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>

@@ -20,6 +20,7 @@ import { GRID_HEADER_PX, GRID_ROW_PX, GRID_SCALE } from "./gridScale";
 import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
+import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 
 /**
  * Starting widths fitted to the data (by column id): computed once from the first rows, then only a number column grows
@@ -960,7 +961,7 @@ export function ResultGrid({
           const full = await fetchCell(ref.row, c.ordinal, c.name);
           if (full === undefined) return;
           if (!full || full.unavailable || full.value == null || full.isBinary) {
-            useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: `${value}\n\n— The full value is no longer available. Re-run the query to edit it.` });
+            useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: `${value}\n\n— ${unavailableNote("edit")}` });
             return;
           }
           value = full.value;
@@ -989,7 +990,7 @@ export function ResultGrid({
         const full = await fetchCell(rs.physicalRow(row), c.ordinal, c.name);
         if (full === undefined) return;
         if (full && !full.unavailable && full.value != null) value = full.isBinary ? `0x${base64ToHex(full.value)}` : full.value;
-        else value += "\n\n— The full value is no longer available (the execution was closed). Re-run the query to fetch it.";
+        else value += `\n\n— ${UNAVAILABLE_NOTE}`;
       }
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
       useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value, language: lang });

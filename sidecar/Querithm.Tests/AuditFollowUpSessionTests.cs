@@ -240,6 +240,48 @@ public class AuditFollowUpSessionTests
         Assert.Equal(1, Volatile.Read(ref rig.Ended));
     }
 
+    // Memory audit 2026-11-27 (LocalStore): the in-memory store behind sessions' own views gives a forgotten view's pages back.
+    [Fact]
+    public void Forgetting_a_view_in_the_in_memory_store_gives_its_pages_back()
+    {
+        var local = LocalStore.InMemory();
+        var store = new MetadataStore(local);
+        var empty = local.PageCount();
+        var stamps = Enumerable.Range(1, 2_000).Select(i => new ObjectStamp(i, "main", $"table_{i}", ObjectKind.Table, i, null)).ToList();
+        var cols = stamps.SelectMany(t => Enumerable.Range(0, 10).Select(o =>
+            new ColumnRow(t.Id, o, $"column_with_a_long_name_{o}", "varchar", 255, null, null, true, false, false, null))).ToList();
+        store.ApplyRefresh("p", "main#s1", true, stamps, [], new MetadataBundle(cols, [], [], []), "1");
+        var filled = local.PageCount();
+        Assert.True(filled > empty + 100, $"filled {filled}, empty {empty}");
+
+        store.Forget("p", "main#s1");
+
+        Assert.True(local.PageCount() < empty + 20, $"after forget {local.PageCount()}, empty {empty}, filled {filled}");
+        store.ApplyRefresh("p", "main#s1", true, stamps.Take(5).ToList(), [], new MetadataBundle([], [], [], []), "1");
+        Assert.Equal(5, store.Load("p", "main#s1").Objects.Length); // the store still works after the vacuum
+        store.ForgetProfile("p");
+        Assert.True(local.PageCount() < empty + 20);
+    }
+
+    [Fact]
+    public void A_file_store_keeps_auto_vacuum_off_and_the_vacuum_call_is_harmless()
+    {
+        var dir = Directory.CreateTempSubdirectory("querithm-vacuum-");
+        try
+        {
+            var local = new LocalStore(Path.Combine(dir.FullName, "store.db"));
+            using var c = local.Open();
+            local.ReclaimFreePages(c); // no-op: never writes to the user's store
+            using var cmd = c.Cmd("PRAGMA auto_vacuum;");
+            Assert.Equal(0L, (long)cmd.ExecuteScalar()!);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            dir.Delete(true);
+        }
+    }
+
     [Fact]
     public void A_foreign_key_to_a_removed_table_stays_until_its_own_table_changes()
     {

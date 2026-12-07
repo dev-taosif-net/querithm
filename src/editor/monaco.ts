@@ -1,5 +1,5 @@
-// Monaco bootstrap (§12): editor core + contributions, SQL languages only, workers bundled via Vite ?worker.
-import "monaco-editor/esm/vs/editor/edcore.main";
+// Monaco bootstrap (§12): editor core + the contributions Querithm uses (monacoContrib.ts), SQL languages only, workers bundled via Vite ?worker.
+import "./monacoContrib";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api";
 import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
 import { LANGUAGES } from "./languages";

@@ -8,12 +8,12 @@ export type ExportFormat = "csv" | "json" | "tsv" | "xlsx";
 export interface ExportRequest {
   format: ExportFormat;
   sheetName?: string;
-  batches: ArrayBuffer[];
+  batches: (ArrayBuffer | null)[];
   /**
    * "Export all result sets": every set of the run, each as Arrow IPC streams (a set without rows sends its schema).
    * Excel gets a sheet per set; CSV, TSV and JSON a file per set in one .zip. `batches` is then unused.
    */
-  all?: { name: string; batches: ArrayBuffer[] }[];
+  all?: { name: string; batches: (ArrayBuffer | null)[] }[];
 }
 
 function csvCell(v: string | null, sep: string): string {
@@ -28,9 +28,21 @@ function dynamicKind(c: ColumnModel, vectors: Vector[], i: number): ColumnModel[
   return cls === StorageClass.Integer || cls === StorageClass.Real ? "number" : "text";
 }
 
+/**
+ * Each input stream in turn, let go of as soon as it is handed out (memory audit 2026-11-27, M3): a formatted batch is no
+ * longer held while the rest of the file is written. The array is the worker's own (transferred), so emptying it is safe.
+ */
+export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> {
+  for (let i = 0; i < batches.length; i++) {
+    const buf = batches[i];
+    batches[i] = null;
+    if (buf) yield buf;
+  }
+}
+
 async function xlsx({ batches, sheetName }: ExportRequest): Promise<Uint8Array> {
   let writer: XlsxWriter | undefined;
-  for (const buf of batches) {
+  for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = buildColumns(table.schema);
     const dynamic = cols.some((c) => c.classField != null);
@@ -52,7 +64,7 @@ async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Arr
   const writer = new XlsxWriter([]);
   for (const set of all) {
     let started = false;
-    for (const buf of set.batches) {
+    for (const buf of drain(set.batches)) {
       const table = tableFromIPC(new Uint8Array(buf));
       const cols = buildColumns(table.schema);
       const dynamic = cols.some((c) => c.classField != null);
@@ -101,14 +113,14 @@ self.onmessage = async (e: MessageEvent<ExportRequest>) => {
 };
 
 /** CSV, TSV or JSON of one result set. The header comes from the schema, so a set without rows still has one. */
-export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: readonly ArrayBuffer[]): Uint8Array {
+export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[]): Uint8Array {
   const encoder = new TextEncoder();
   const parts: Uint8Array[] = [];
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";
   if (format === "json") parts.push(encoder.encode("[\n"));
   let firstRow = true;
-  for (const buf of batches) {
+  for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = buildColumns(table.schema);
     if (!header && format !== "json") {

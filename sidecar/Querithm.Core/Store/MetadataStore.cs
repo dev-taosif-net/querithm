@@ -492,6 +492,7 @@ public sealed class MetadataStore(LocalStore store)
         foreach (var t in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache" })
             c.Cmd($"DELETE FROM {t} WHERE profile_id=$p AND database=$d", tx, ("$p", profileId), ("$d", database)).ExecuteNonQuery();
         tx.Commit();
+        store.ReclaimFreePages(c);
     }
 
     /// <summary>Drops everything recorded for the profile in every database: its connection now reads another server.</summary>
@@ -502,6 +503,7 @@ public sealed class MetadataStore(LocalStore store)
         foreach (var t in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache" })
             c.Cmd($"DELETE FROM {t} WHERE profile_id=$p", tx, ("$p", profileId)).ExecuteNonQuery();
         tx.Commit();
+        store.ReclaimFreePages(c);
     }
 
     public string[] KnownDatabases(string profileId)

@@ -20,7 +20,7 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     public CancellationTokenSource Cts { get; } = new();
     public volatile DbCommand? CurrentCommand;
     public ExecState State { get; set; } = ExecState.Queued;
-    public TruncatedCellStore Cells { get; } = new();
+    public TruncatedCellStore Cells { get; } = new(TruncatedCellBudget.Shared);
     public long LastTouchedMs { get; set; } = Time.NowMs();
     public long LastProgressMs { get; set; } = Time.NowMs();
     public bool Finished { get; set; }
@@ -1252,7 +1252,7 @@ public sealed class ExecutionService : IAsyncDisposable
         if (_executions.TryRemove(executionId, out var exec))
         {
             if (!exec.Finished) RequestCancel(exec);
-            exec.Cells.Clear();
+            exec.Cells.Close();
         }
     }
 
@@ -1486,6 +1486,10 @@ public sealed class ExecutionService : IAsyncDisposable
         _sessions.SessionClosing -= OnSessionClosing;
         _stopping.Cancel(); // a metadata read a recheck waits on
         await _watchdog.DisposeAsync().ConfigureAwait(false);
-        foreach (var e in _executions.Values) e.Cts.Cancel();
+        foreach (var e in _executions.Values)
+        {
+            e.Cts.Cancel();
+            e.Cells.Close(); // the shared budget is static: a disposed service's values must not stay on it
+        }
     }
 }

@@ -481,3 +481,18 @@ Ordered by likely contribution on the owner's platform, not by the §3 IDs:
 - `pnpm bench`: needs the SQL Server fixture.
 
 **Memory not re-measured yet.** The next step is a before/after Windows private-bytes run of §6.1 scenarios.
+
+### 8.6 Fix status (2026-12-07, on `dev`)
+
+**Fixed, each with a test:**
+- Global `TruncatedCellStore` cap: all runs share 256 MB (`TruncatedCellBudget`). A run that needs room lets go of the full
+  values of the run used least recently, never its own. The cell viewer then says the full value is no longer available.
+- `LocalStore`: the in-memory store behind sessions' own views gives a forgotten view's pages back (incremental vacuum).
+  Measured in the test: 2,000 tables of 10 columns, 37 → 531 pages, and 531 after the forget without the vacuum. `store.db`
+  is unchanged: each pooled connection's page cache is already bounded by SQLite's default (2,000 KiB).
+- M3, webview part: the export worker lets go of each input batch once it is written.
+- H5: Monaco contributions are imported one by one, without the 16 that need a provider Querithm never registers.
+  Startup JS is 119.9 kB smaller (gzip 30.4 kB). The webview's memory effect is not measured.
+
+**Still open:** listed in [OPEN-ITEMS.md](../OPEN-ITEMS.md) under "Memory (audit 2026-11-27)". That covers M1, N-R2, H4,
+M11, N-S7 and the rest of M3 (both need the shell to write the file), M13, the L4 grants and the Windows re-measure.

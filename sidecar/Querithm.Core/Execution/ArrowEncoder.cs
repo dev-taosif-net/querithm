@@ -205,41 +205,131 @@ public sealed class ResultSetEncoder
     }
 }
 
-/// <summary>Full values of truncated cells for query.cell, bounded per execution (§16 deviation).</summary>
-public sealed class TruncatedCellStore
+/// <summary>
+/// One limit for the full values every run keeps for query.cell (memory audit 2026-11-27, global cap). A run that needs
+/// room releases the full values of the run used least recently — never its own — until the value fits; a released run
+/// answers query.cell with <c>unavailable</c>, as one the 10-minute idle sweep cleared. One lock guards the budget and
+/// every store that shares it, so an eviction never waits on another store's lock (no lock order to get wrong); nothing
+/// under it calls a driver or awaits.
+/// </summary>
+public sealed class TruncatedCellBudget(long limitBytes)
+{
+    /// <summary>Four runs at the per-run limit.</summary>
+    public const long DefaultLimitBytes = 256L * 1024 * 1024;
+    public static readonly TruncatedCellBudget Shared = new(DefaultLimitBytes);
+
+    internal readonly object Gate = new();
+    readonly List<TruncatedCellStore> _holders = [];
+    long _bytes;
+    long _clock;
+
+    public long LimitBytes { get; } = limitBytes;
+    public long Bytes { get { lock (Gate) return _bytes; } }
+
+    internal long Tick() => ++_clock;
+
+    /// <summary>Under <see cref="Gate"/>: makes room for <paramref name="bytes"/> for <paramref name="owner"/>, releasing others first.</summary>
+    internal bool Reserve(TruncatedCellStore owner, long bytes)
+    {
+        if (bytes > LimitBytes) return false;
+        while (_bytes + bytes > LimitBytes)
+        {
+            TruncatedCellStore? victim = null;
+            foreach (var h in _holders)
+                if (!ReferenceEquals(h, owner) && (victim == null || h.LastUsed < victim.LastUsed)) victim = h;
+            if (victim == null) return false;
+            victim.ClearLocked();
+        }
+        _bytes += bytes;
+        if (!_holders.Contains(owner)) _holders.Add(owner);
+        return true;
+    }
+
+    /// <summary>Under <see cref="Gate"/>: a store gave back everything it held.</summary>
+    internal void Release(TruncatedCellStore owner, long bytes)
+    {
+        _bytes -= bytes;
+        _holders.Remove(owner);
+    }
+}
+
+/// <summary>
+/// Full values of truncated cells for query.cell, bounded per execution (§16 deviation) and, across executions, by a
+/// shared <see cref="TruncatedCellBudget"/>.
+/// </summary>
+public sealed class TruncatedCellStore(TruncatedCellBudget budget)
 {
     public const long BudgetBytes = 64L * 1024 * 1024;
     readonly Dictionary<(int, long, int), object> _cells = new();
     long _bytes;
+    bool _closed;
+
+    /// <summary>A store of its own (tests and one-off encoders): only the per-execution limit applies.</summary>
+    public TruncatedCellStore() : this(new TruncatedCellBudget(BudgetBytes)) { }
+
+    /// <summary>The budget this store counts against.</summary>
+    internal TruncatedCellBudget Budget => budget;
+
+    /// <summary>When the store last added or served a value, on the budget's clock (guarded by its gate).</summary>
+    internal long LastUsed { get; private set; }
 
     /// <summary>
-    /// Bytes still free. An encoder reading a large value stops buffering it once it cannot fit (N-S8): such a value is
-    /// never stored, exactly as when <see cref="TryAdd"/> refuses it, so buffering it only cost memory.
+    /// Bytes still free in this execution's limit. An encoder reading a large value stops buffering it once it cannot fit
+    /// (N-S8): such a value is never stored, exactly as when <see cref="TryAdd"/> refuses it, so buffering it only cost
+    /// memory. The shared budget is not counted: other runs' values give way to this one.
     /// </summary>
     public long Remaining
     {
-        get { lock (_cells) return BudgetBytes - _bytes; }
+        get { lock (budget.Gate) return _closed ? 0 : BudgetBytes - _bytes; } // closed: a value still streaming is drained, not kept
     }
 
     public bool TryAdd(int resultIndex, long row, int col, object value, long bytes)
     {
-        lock (_cells)
+        lock (budget.Gate)
         {
-            if (_bytes + bytes > BudgetBytes) return false;
-            _cells[(resultIndex, row, col)] = value;
+            if (_closed) return false;
+            var key = (resultIndex, row, col);
+            if (_cells.ContainsKey(key)) return true; // the same cell twice (re-read) keeps the first copy and its count
+            if (_bytes + bytes > BudgetBytes || !budget.Reserve(this, bytes)) return false;
+            _cells[key] = value;
             _bytes += bytes;
+            LastUsed = budget.Tick();
             return true;
         }
     }
 
     public object? Get(int resultIndex, long row, int col)
     {
-        lock (_cells) return _cells.GetValueOrDefault((resultIndex, row, col));
+        lock (budget.Gate)
+        {
+            var v = _cells.GetValueOrDefault((resultIndex, row, col));
+            if (v != null) LastUsed = budget.Tick();
+            return v;
+        }
     }
 
     public void Clear()
     {
-        lock (_cells) { _cells.Clear(); _bytes = 0; }
+        lock (budget.Gate) ClearLocked();
+    }
+
+    /// <summary>
+    /// The execution is gone (closed, or its service disposed): lets go of everything and refuses what an encoder still
+    /// streaming adds afterwards. Without this a late add would put the store back on the shared budget, where nothing
+    /// would ever clear it again.
+    /// </summary>
+    public void Close()
+    {
+        lock (budget.Gate) { _closed = true; ClearLocked(); }
+    }
+
+    /// <summary>Under the budget's gate.</summary>
+    internal void ClearLocked()
+    {
+        if (_cells.Count == 0 && _bytes == 0) return;
+        _cells.Clear();
+        budget.Release(this, _bytes);
+        _bytes = 0;
     }
 }
 

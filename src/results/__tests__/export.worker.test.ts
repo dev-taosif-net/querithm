@@ -37,6 +37,38 @@ describe("export worker", () => {
     expect(text(await run("tsv", [ipc(t)]))).toBe('a\tn\r\n"x\ty"\t1\r\nno,comma\t2\r\n');
   });
 
+  // Memory audit 2026-11-27 (M3): a formatted input batch is let go of before the next one is read.
+  it.each(["csv", "tsv", "json", "xlsx"])("%s: each input batch is released once it is written", async (format) => {
+    const batches: (ArrayBuffer | null)[] = [ipc(), ipc(), ipc()];
+    const out = await run(format, batches as ArrayBuffer[]);
+    expect(out).toBeInstanceOf(Uint8Array);
+    expect(batches).toEqual([null, null, null]);
+  });
+
+  it("drain lets go of a batch before it hands out the next one", async () => {
+    const { drain } = await import("../export.worker");
+    const batches: (ArrayBuffer | null)[] = [new ArrayBuffer(1), null, new ArrayBuffer(2), new ArrayBuffer(3)];
+    const seen: number[] = [];
+    for (const buf of drain(batches)) {
+      seen.push(buf.byteLength);
+      // Everything up to and including the batch just handed out is already gone from the array.
+      expect(batches.filter((b) => b !== null).length).toBe(3 - seen.length);
+    }
+    expect(seen).toEqual([1, 2, 3]); // a null slot is skipped
+    expect(batches).toEqual([null, null, null, null]);
+  });
+
+  it("export all: every set's batches are released too", async () => {
+    const all = [{ name: "a", batches: [ipc(), ipc()] as (ArrayBuffer | null)[] }, { name: "b", batches: [ipc()] as (ArrayBuffer | null)[] }];
+    for (const format of ["xlsx", "csv"]) {
+      const copy = all.map((s) => ({ name: s.name, batches: [...s.batches] }));
+      posted.length = 0;
+      await fakeSelf.onmessage!({ data: { format, batches: [], all: copy } });
+      expect(posted[0]).toBeInstanceOf(Uint8Array);
+      expect(copy.flatMap((s) => s.batches)).toEqual([null, null, null]);
+    }
+  });
+
   it("header is written once across batches", async () => {
     expect(text(await run("csv", [ipc(), ipc()])).split("\r\n").filter((l) => l === "id,name,qty")).toHaveLength(1);
   });
