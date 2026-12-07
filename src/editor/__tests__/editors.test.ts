@@ -370,4 +370,40 @@ describe("editor font", () => {
     expect(fx.fontOptions()).toMatchObject({ fontSize: 15, fontFamily: (await import("../../theme/fonts")).MONO_FALLBACK });
     fx.resetFontEffects();
   });
+
+  it("Ctrl+wheel over the editor steps the editor font size before Monaco sees the wheel; a plain wheel passes", () => {
+    const t = tid();
+    ed.createModel(t, "x", "tsql");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    ed.attachEditor("gwheel", container, t, false);
+    // A wheel on Monaco's own element inside the host: the host's capture listener runs first.
+    const inner = document.createElement("div");
+    container.firstElementChild!.appendChild(inner);
+    const monacoSaw = vi.fn();
+    inner.addEventListener("wheel", monacoSaw);
+    useSettings.setState({ editorFontSize: 13, gridFontSize: 12, loaded: true } as never);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", ctrlKey: true }));
+    const host = container.firstElementChild!;
+    try {
+      const zoom = new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100 });
+      inner.dispatchEvent(zoom);
+      expect(zoom.defaultPrevented).toBe(true);
+      expect(monacoSaw).not.toHaveBeenCalled();
+      expect(useSettings.getState()).toMatchObject({ editorFontSize: 14, gridFontSize: 12 });
+      inner.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 }));
+      expect(monacoSaw).toHaveBeenCalledTimes(1);
+      expect(useSettings.getState().editorFontSize).toBe(14);
+      // Disposed: the host is no font surface any more (nothing keeps it, a Ctrl+wheel on it does nothing).
+      ed.disposeGroupEditor("gwheel");
+      const after = new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100 });
+      host.dispatchEvent(after);
+      expect(after.defaultPrevented).toBe(false);
+      expect(useSettings.getState().editorFontSize).toBe(14);
+    } finally {
+      window.dispatchEvent(new KeyboardEvent("keyup", { key: "Control" }));
+      ed.disposeGroupEditor("gwheel");
+      container.remove();
+    }
+  });
 });

@@ -793,12 +793,12 @@ select {
   }
 }
 
-/* The editor's and the results grid's font as applied (src/app/fontEffects.ts sets them on the root once the chosen
-   font has loaded; the default font until then). Static notebook cells draw with the editor's. */
+/* The editor's font as applied (src/app/fontEffects.ts sets it on the root once the chosen font has loaded; the
+   default font until then). Static notebook cells draw with it. The results grid is a canvas: it reads its font from
+   src/results/gridScale.ts, never from CSS. */
 :root {
   --font-editor: var(--font-mono);
   --font-editor-weight: 400;
-  --font-grid: var(--font-mono);
 }
 
 /* The editor tab strip's height (Settings › Tab layout, §16 2026-11-19): 40 px for the two-line layouts, 32 px for the

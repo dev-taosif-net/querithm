@@ -9,6 +9,7 @@ import { createOverflowHost, pruneOverflowHost } from "./overflowHost";
 import { installTextDrop } from "./textDrop";
 import { languageOf } from "../engines";
 import { fontOptions, onFontsApplied } from "../app/fontEffects";
+import { installFontWheel } from "../app/fontWheel";
 import type { Engine } from "../ipc/contract";
 
 // V7 (docs/app-themes §4.3): semantic tokens already drawn hold color ids of the previous palette; drop them on every
@@ -22,7 +23,11 @@ const tabOfModel = new Map<string, string>();
 /** Model key → the tab it belongs to, for models that are not a tab's own (a notebook's cells, Phase C3). */
 const ownerOfModel = new Map<string, string>();
 const viewStates = new Map<string, monaco.editor.ICodeEditorViewState | null>();
-type EditorEntry = { editor: monaco.editor.IStandaloneCodeEditor; host: HTMLDivElement; overflow: HTMLDivElement; tabId?: string; readOnly?: boolean; compact?: boolean };
+type EditorEntry = {
+  editor: monaco.editor.IStandaloneCodeEditor; host: HTMLDivElement; overflow: HTMLDivElement; tabId?: string; readOnly?: boolean; compact?: boolean;
+  /** Takes the host off the Ctrl+wheel font surfaces (src/app/fontWheel.ts), when the editor is disposed. */
+  offWheel: () => void;
+};
 const editors = new Map<string, EditorEntry>();
 // The editor lent to a dialog before any query tab exists: the first group takes it over instead of creating another.
 let spare: { entry: EditorEntry; borrowed: boolean } | undefined;
@@ -279,6 +284,7 @@ export function borrowEditor(container: HTMLElement, text: string, language: str
 function disposeSpare() {
   if (!spare) return;
   spare.entry.editor.dispose();
+  spare.entry.offWheel();
   spare.entry.host.remove();
   spare.entry.overflow.remove();
   spare = undefined;
@@ -308,6 +314,8 @@ function createEntry(): EditorEntry {
   };
   host.addEventListener("mouseup", noPrimaryPaste, true);
   host.addEventListener("auxclick", noPrimaryPaste, true);
+  // Ctrl+wheel: the editor font one size larger or smaller (src/app/fontWheel.ts), before Monaco sees the wheel.
+  const offWheel = installFontWheel(host, "editor");
   const overflow = createOverflowHost(document);
   setSemanticEnabled(semanticWanted());
   const editor = monaco.editor.create(host, { ...editorOptions(), overflowWidgetsDomNode: overflow });
@@ -315,7 +323,7 @@ function createEntry(): EditorEntry {
   editor.onDidChangeModel(() => pruneOverflowHost(overflow));
   installTextDrop(editor, host);
   editorCreated.forEach((l) => l(editor));
-  return { editor, host, overflow };
+  return { editor, host, overflow, offWheel };
 }
 
 export function editorForTab(tabId: string): monaco.editor.IStandaloneCodeEditor | undefined {
@@ -332,6 +340,7 @@ export function disposeGroupEditor(groupId: string) {
   const e = editors.get(groupId);
   if (!e) return;
   e.editor.dispose();
+  e.offWheel();
   e.host.remove();
   e.overflow.remove();
   editors.delete(groupId);

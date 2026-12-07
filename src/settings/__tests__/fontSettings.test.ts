@@ -12,7 +12,7 @@ import { defaultSettings, settingLimits, useSettings, type Settings } from "../.
 import { useUi } from "../../store/ui";
 import { useFontStatus } from "../../app/fontEffects";
 import {
-  applyReadability, changedFontKeys, FONT_KEYS, forgetFontChecks, LINE_SPACINGS, missingFont, missingFontWarning, openFontSettings, presetAvailable,
+  applyReadability, changedFontKeys, FONT_KEYS, fontKeyInUse, forgetFontChecks, LINE_SPACINGS, missingFont, missingFontWarning, openFontSettings, presetAvailable,
   READABILITY, readabilityOf, resetFonts, stepFontSize,
 } from "../fontSettings";
 import { defOf, searchSettings, settingDefs } from "../registry";
@@ -92,34 +92,76 @@ describe("reset fonts", () => {
 
 describe("missing fonts", () => {
   it("a proportional font the grid would use is named, also when the grid follows the editor", () => {
-    useFontStatus.setState({ editor: "ok", grid: "proportional" });
+    useFontStatus.setState({ editor: "ok", grid: "proportional", editorFor: "custom|Segoe UI", gridFor: "custom|Segoe UI" });
     try {
       expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "Segoe UI" }), "grid")).toBe(
         "Segoe UI is not a monospace font, so the results grid uses Cascadia Mono.",
       );
+      useFontStatus.setState({ gridFor: "custom|Arial" });
       expect(missingFontWarning(s({ gridFontFamily: "custom", gridFontCustom: "Arial" }), "grid")).toMatch(/^Arial is not a monospace font/);
       expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "Segoe UI" }), "editor")).toBeNull();
     } finally {
       useFontStatus.setState({ editor: "ok", grid: "ok" });
     }
   });
-  it("an installed font that did not load in time says so; the grid that follows the editor stays quiet", () => {
-    useFontStatus.setState({ editor: "timeout", grid: "timeout" });
+  it("a font still loading or that could not be read says so; the grid that follows the editor stays quiet", () => {
+    useFontStatus.setState({ editor: "timeout", grid: "timeout", editorFor: "jetbrains-mono|", gridFor: "jetbrains-mono|" });
     try {
       expect(missingFontWarning(s({ editorFontFamily: "jetbrains-mono" }), "editor")).toBe(
-        "JetBrains Mono did not load. Querithm is using Cascadia Mono for now; reopen Settings or restart to try again.",
+        "JetBrains Mono is still loading. Querithm is using Cascadia Mono until it is ready.",
       );
-      expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "Hack" }), "editor")).toMatch(/^Hack did not load\./);
+      useFontStatus.setState({ editor: "failed", editorFor: "jetbrains-mono|" });
+      expect(missingFontWarning(s({ editorFontFamily: "jetbrains-mono" }), "editor")).toBe(
+        "JetBrains Mono could not be loaded. Querithm is using Cascadia Mono; restart Querithm to try again.",
+      );
+      useFontStatus.setState({ editor: "timeout", editorFor: "custom|Hack" });
+      expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "Hack" }), "editor")).toMatch(/^Hack is still loading\./);
+      // The default had not loaded either: installed fonts draw, and the warning says so.
+      useFontStatus.setState({ editor: "timeout", editorFor: "jetbrains-mono|", editorUsing: "installed" });
+      expect(missingFontWarning(s({ editorFontFamily: "jetbrains-mono" }), "editor")).toBe(
+        "JetBrains Mono is still loading. Querithm is using an installed monospace font until it is ready.",
+      );
+      useFontStatus.setState({ editor: "missing", editorFor: "custom|Gone", editorUsing: "installed" });
+      h.available.mockImplementation((f) => f !== "Gone");
+      forgetFontChecks();
+      expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "Gone" }), "editor")).toBe(
+        "Gone isn't installed on this computer. Querithm is using an installed monospace font.",
+      );
+      useFontStatus.setState({ editorUsing: "default" });
+      // "Other installed font…" with no name yet: the default is what is loading.
+      useFontStatus.setState({ editor: "timeout", editorFor: "custom|", editorUsing: "installed" });
+      expect(missingFontWarning(s({ editorFontFamily: "custom", editorFontCustom: "" }), "editor")).toBe(
+        "Cascadia Mono is still loading. Querithm is using an installed monospace font until it is ready.",
+      );
+      useFontStatus.setState({ editorUsing: "default" });
+      useFontStatus.setState({ editor: "timeout", grid: "timeout", editorFor: "cascadia-mono|", gridFor: "cascadia-mono|" });
       expect(missingFontWarning(s(), "grid")).toBeNull();
       // The default itself did not load: the message never claims to use the font that failed.
       expect(missingFontWarning(s(), "editor")).toBe(
-        "Cascadia Mono did not load. Querithm is using an installed monospace font for now; reopen Settings or restart to try again.",
+        "Cascadia Mono is still loading. Querithm is using an installed monospace font until it is ready.",
       );
       useFontStatus.setState({ editor: "ok", grid: "ok" });
       expect(missingFontWarning(s({ editorFontFamily: "jetbrains-mono" }), "editor")).toBeNull();
     } finally {
       useFontStatus.setState({ editor: "ok", grid: "ok" });
     }
+  });
+  it("a status found for the previous font says nothing about the new one while it loads", () => {
+    // The previous apply found JetBrains Mono slow; the user has since picked Cascadia Mono, whose apply is still running.
+    useFontStatus.setState({ editor: "timeout", grid: "timeout", editorFor: "jetbrains-mono|", gridFor: "jetbrains-mono|" });
+    try {
+      expect(missingFontWarning(s({ editorFontFamily: "cascadia-mono" }), "editor")).toBeNull();
+      expect(missingFontWarning(s({ editorFontFamily: "jetbrains-mono" }), "editor")).toMatch(/^JetBrains Mono is still loading/);
+    } finally {
+      useFontStatus.setState({ editor: "ok", grid: "ok", editorFor: "", gridFor: "" });
+    }
+  });
+  it("a typed name kept after picking a preset is no change you can see (not Modified, not counted by Reset fonts)", () => {
+    const st = s({ editorFontFamily: "jetbrains-mono", editorFontCustom: "Hack", gridFontFamily: "editor", gridFontCustom: "Hack" });
+    expect(changedFontKeys(st)).toEqual(["editorFontFamily"]);
+    expect(fontKeyInUse(st, "editorFontCustom")).toBe(false);
+    expect(fontKeyInUse(s({ editorFontFamily: "custom" }), "editorFontCustom")).toBe(true);
+    expect(changedFontKeys(s({ editorFontFamily: "custom", editorFontCustom: "Hack" }))).toEqual(["editorFontFamily", "editorFontCustom"]);
   });
   it("bundled presets are never checked; a typed name is; System needs one of its installed fonts", () => {
     expect(presetAvailable("cascadia-mono")).toBe(true);

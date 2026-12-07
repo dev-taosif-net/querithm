@@ -1,9 +1,10 @@
 // Settings → Appearance fonts (docs/plans/font-picker.md §5): the Readability presets, line spacing choices, the
 // missing-font check the Settings rows use, and the actions the command palette shares with the page. No React.
+import { create } from "zustand";
 import { defaultSettings, settingLimits, useSettings, type Settings } from "../store/settings";
 import { useUi } from "../store/ui";
 import { announce } from "../store/announce";
-import { retryFailedFonts, useFontStatus } from "../app/fontEffects";
+import { fontChoiceKey, retryFailedFonts, useFontStatus } from "../app/fontEffects";
 import { isFontAvailable, monoPreset, sanitizeFontFamily, surfaceFont, SYSTEM_MONO_FAMILIES } from "../theme/fonts";
 
 /** Every key "Reset fonts to defaults" puts back (and nothing else). */
@@ -47,6 +48,12 @@ export const FALLBACK_FONT_LABEL = monoPreset("cascadia-mono").label;
 /** Canvas checks, once per family per opening of the picker (forgetFontChecks): a settings change re-reads the cache. */
 const checked = new Map<string, boolean | null>();
 
+/**
+ * Bumped whenever the cached checks are forgotten: the font rows subscribe, so a row drawn from the old cache (Settings
+ * opened after a font was uninstalled) draws again with fresh checks.
+ */
+export const useFontChecks = create<{ version: number }>(() => ({ version: 0 }));
+
 /** Whether `family` is installed; null when it cannot be told (no canvas). Cached. */
 export function fontAvailable(family: string): boolean | null {
   if (!checked.has(family)) checked.set(family, isFontAvailable(family));
@@ -56,6 +63,7 @@ export function fontAvailable(family: string): boolean | null {
 /** Forget the cached checks (the picker opens: a font installed meanwhile shows up). */
 export function forgetFontChecks() {
   checked.clear();
+  useFontChecks.setState((v) => ({ version: v.version + 1 }));
   // A font installed (or a load that failed) since the last apply: try it again, so the editor and grid use it.
   void retryFailedFonts();
 }
@@ -92,25 +100,36 @@ export function missingFont(s: Settings, surface: "editor" | "grid"): string | n
 }
 
 export function missingFontWarning(s: Settings, surface: "editor" | "grid"): string | null {
-  const status = useFontStatus.getState()[surface];
+  // A status is about the font it was found for: right after a change it still describes the previous font (the new one
+  // is loading, at most 3 s), so it says nothing until the new font's own status arrives.
+  const st = useFontStatus.getState();
+  const current = st[`${surface}For`] === fontChoiceKey(s, surface);
+  const status = current ? st[surface] : "ok";
+  // What draws instead: the bundled default, or installed fonts when the default has not loaded either.
+  const standIn = current && st[`${surface}Using`] === "installed" ? "an installed monospace font" : FALLBACK_FONT_LABEL;
   if (surface === "grid" && status === "proportional") {
     // The grid cuts text by one fixed advance: a proportional font (its own, or the editor's it follows) is not used.
     const f = surfaceFont(s, "grid");
-    return `${sanitizeFontFamily(f.custom) || "This font"} is not a monospace font, so the results grid uses ${FALLBACK_FONT_LABEL}.`;
+    return `${sanitizeFontFamily(f.custom) || "This font"} is not a monospace font, so the results grid uses ${standIn}.`;
   }
   const name = missingFont(s, surface);
   if (name) {
     return name === "System monospace"
-      ? `None of the system monospace fonts (${SYSTEM_MONO_FAMILIES.join(", ")}) is installed on this computer. Querithm is using ${FALLBACK_FONT_LABEL}.`
-      : `${name} isn't installed on this computer. Querithm is using ${FALLBACK_FONT_LABEL}.`;
+      ? `None of the system monospace fonts (${SYSTEM_MONO_FAMILIES.join(", ")}) is installed on this computer. Querithm is using ${standIn}.`
+      : `${name} isn't installed on this computer. Querithm is using ${standIn}.`;
   }
   // Installed, but the webview did not load it (failed, or not within the limit: src/app/fontEffects.ts): the default draws.
   if (surface === "grid" && s.gridFontFamily === "editor") return null;
-  if (status !== "timeout") return null;
+  if (status !== "timeout" && status !== "failed") return null;
   const f = surfaceFont(s, surface);
-  const label = monoPreset(f.id).id === "custom" ? sanitizeFontFamily(f.custom) : monoPreset(f.id).label;
-  const using = label === FALLBACK_FONT_LABEL ? "an installed monospace font" : FALLBACK_FONT_LABEL;
-  return `${label} did not load. Querithm is using ${using} for now; reopen Settings or restart to try again.`;
+  // "Other installed font…" with no name yet draws the default: it is the default that is loading.
+  const label = (monoPreset(f.id).id === "custom" ? sanitizeFontFamily(f.custom) : monoPreset(f.id).label) || FALLBACK_FONT_LABEL;
+  const using = label === FALLBACK_FONT_LABEL ? "an installed monospace font" : standIn;
+  // A face that could not be read stays failed until the window restarts (FontFaceSet keeps the answer); a slow one is
+  // applied by itself once it arrives.
+  return status === "failed"
+    ? `${label} could not be loaded. Querithm is using ${using}; restart Querithm to try again.`
+    : `${label} is still loading. Querithm is using ${using} until it is ready.`;
 }
 
 // Actions shared by the palette and the page. Each says what it did through the app's status region, once per action.
@@ -142,9 +161,19 @@ export function readabilityText(id: ReadabilityId): string {
   return `Readability ${p.label}: editor font ${p.values.editorFontSize} px, results grid font ${p.values.gridFontSize} px`;
 }
 
-/** The font keys that differ from their defaults. */
+/**
+ * Whether a font key's value is in use: a typed name counts only while its surface uses "Other installed font…" (a
+ * preset picked afterwards keeps the name for coming back, but it changes nothing you can see).
+ */
+export function fontKeyInUse(s: Pick<Settings, "editorFontFamily" | "gridFontFamily">, k: keyof Settings): boolean {
+  if (k === "editorFontCustom") return s.editorFontFamily === "custom";
+  if (k === "gridFontCustom") return s.gridFontFamily === "custom";
+  return true;
+}
+
+/** The font keys that differ from their defaults (a typed name only while it is in use). */
 export function changedFontKeys(s: Settings): FontKey[] {
-  return FONT_KEYS.filter((k) => s[k] !== defaultSettings[k]);
+  return FONT_KEYS.filter((k) => s[k] !== defaultSettings[k] && fontKeyInUse(s, k));
 }
 
 export function resetFonts() {

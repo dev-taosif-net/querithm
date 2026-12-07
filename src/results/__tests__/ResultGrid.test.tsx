@@ -25,7 +25,8 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepTopRow, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { defaultSettings, useSettings } from "../../store/settings";
 import { cellFont, DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK, type GridMetrics } from "../../theme/fonts";
 import { decimalData, dynamicColumn, editInfo, makeBatch } from "./fixtures";
@@ -1828,6 +1829,115 @@ describe("grid font", () => {
     expect(keepTopRow({ y: 50, rowPx: 0 }, 20)).toBe(0);
   });
 
+  it("keeps the column at the left edge when a new font refits the widths, also for a grid shown again later", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const rs = rowsSet(50);
+    const view = render(<ResultGrid rs={rs} executionId="gf-left" />);
+    const scroll = view.getByTestId("scroll");
+    const before = [P().columns[0].width, P().columns[1].width] as number[];
+    // A quarter into the second column.
+    scroll.scrollLeft = before[0] + before[1] / 4;
+    fireEvent.scroll(scroll);
+    const big = metricsAt(20);
+    setGridFont(big);
+    const after = [P().columns[0].width, P().columns[1].width] as number[];
+    expect(after[0]).toBeGreaterThan(before[0]);
+    act(() => frames.splice(0).forEach((f) => f(0)));
+    expect(scroll.scrollLeft).toBe(Math.round(after[0] + after[1] / 4));
+    // Hidden while the font changes: shown again, it comes back to the same column.
+    view.unmount();
+    setGridFont(metricsAt(10));
+    const again = render(<ResultGrid rs={rs} executionId="gf-left" />);
+    const small = [P().columns[0].width, P().columns[1].width] as number[];
+    act(() => frames.splice(0).forEach((f) => f(0)));
+    expect(again.getByTestId("scroll").scrollLeft).toBe(Math.round(small[0] + small[1] / 4));
+  });
+
+  it("widths that change at the same font (a user resize) move the remembered left column with them", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const rs = rowsSet(50);
+    const view = render(<ResultGrid rs={rs} executionId="gf-left2" />);
+    const scroll = view.getByTestId("scroll");
+    const w0 = P().columns[0].width as number;
+    scroll.scrollLeft = w0 + 5; // just into the second column
+    fireEvent.scroll(scroll);
+    // The first column grows past the left edge: the edge is now over the first column.
+    act(() => P().onColumnResize({ id: "0" }, w0 + 100, 0));
+    setGridFont(metricsAt(20));
+    act(() => frames.splice(0).forEach((f) => f(0)));
+    const first = P().columns[0].width as number;
+    expect(scroll.scrollLeft).toBeLessThan(first);
+  });
+
+  it("leftColumn / keepLeftColumn: the column under the left edge and how far into it, moved onto new widths", () => {
+    const off = columnOffsets([50, 100, 80]);
+    expect(leftColumn(0, off)).toEqual({ col: 0, frac: 0 });
+    expect(leftColumn(75, off)).toEqual({ col: 1, frac: 0.25 });
+    expect(leftColumn(230, off)).toEqual({ col: 2, frac: 1 });
+    expect(leftColumn(10, columnOffsets([]))).toEqual({ col: 0, frac: 0 });
+    const mem = { x: 75, left: { ...leftColumn(75, off), font: "a" } };
+    expect(keepLeftColumn(mem, "a", off)).toBeNull(); // same font: nothing moves
+    expect(keepLeftColumn(mem, "b", columnOffsets([60, 200, 80]))).toBe(110);
+    expect(mem).toEqual({ x: 110, left: { col: 1, frac: 0.25, font: "b" } });
+    // Fewer columns than remembered: the last one.
+    expect(keepLeftColumn({ x: 0, left: { col: 5, frac: 0, font: "a" } }, "b", columnOffsets([40, 40]))).toBe(40);
+    expect(keepLeftColumn({ x: 0, left: null }, "b", off)).toBeNull();
+  });
+
+  it("fitted widths use the grid font's measured character width, not 0.6 em", () => {
+    const rs = rowsSet(3);
+    const narrow = { ...M, advance: 6.6 }, wide = { ...M, advance: 8.4 };
+    const col = rs.columns[1];
+    expect(fitWidth(col, 20, false, wide)).toBe(Math.round(20 * 8.4 + 2 * M.padding));
+    expect(fitWidth(col, 20, false, narrow)).toBe(Math.round(20 * 6.6 + 2 * M.padding));
+    // A grid font measured wider than 0.6 em gets wider fitted columns at once.
+    render(<ResultGrid rs={rs} executionId="gf-adv" />);
+    const w0 = P().columns[1].width;
+    setGridFont({ ...M, advance: M.advance * 1.25, headerAdvance: M.headerAdvance * 1.25 });
+    expect(P().columns[1].width).toBeGreaterThan(w0);
+  });
+
+  it("Ctrl+wheel over the grid changes the grid font size by one per notch; a plain wheel only scrolls", () => {
+    useSettings.setState({ ...defaultSettings, loaded: true });
+    try {
+      const view = render(<ResultGrid rs={rowsSet(5)} executionId="gf-wheel" />);
+      const target = view.getByTestId("glide");
+      const wheel = (init: WheelEventInit) => {
+        const e = new WheelEvent("wheel", { bubbles: true, cancelable: true, ...init });
+        target.dispatchEvent(e);
+        return e;
+      };
+      const size = defaultSettings.gridFontSize;
+      // No listener until Ctrl is held: a plain wheel over the grid never waits for the page.
+      expect(wheel({ ctrlKey: true, deltaY: -100 }).defaultPrevented).toBe(false);
+      expect(useSettings.getState().gridFontSize).toBe(size);
+      fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+      expect(wheel({ ctrlKey: true, deltaY: -100 }).defaultPrevented).toBe(true);
+      expect(useSettings.getState().gridFontSize).toBe(size + 1);
+      wheel({ ctrlKey: true, deltaY: 100 });
+      wheel({ ctrlKey: true, deltaY: 100 });
+      expect(useSettings.getState().gridFontSize).toBe(size - 1);
+      expect(useSettings.getState().editorFontSize).toBe(defaultSettings.editorFontSize);
+      expect(wheel({ deltaY: -100 }).defaultPrevented).toBe(false);
+      expect(useSettings.getState().gridFontSize).toBe(size - 1);
+      // Ctrl let go: the listener is gone again.
+      fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+      expect(wheel({ ctrlKey: true, deltaY: -100 }).defaultPrevented).toBe(false);
+      fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+      // Unmounted: the listener is gone.
+      view.unmount();
+      target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100 }));
+      expect(useSettings.getState().gridFontSize).toBe(size - 1);
+    } finally {
+      fireEvent.keyUp(window, { key: "Control" });
+      useSettings.setState({ ...defaultSettings, loaded: true });
+    }
+  });
+
   it("forgets the measured advance when the grid font changes (a string measured before its font loaded)", () => {
     const ctx = { font: "", measureText: vi.fn(() => ({ width: 7 })) };
     const font = "400 12px gf-advance";
@@ -1860,7 +1970,8 @@ describe("grid font", () => {
     render(<ResultGrid rs={rs} executionId={`sqlite-${size}`} engine="sqlite" />);
     expect([0, 1, 2, 3].map((r) => cell(0, r).contentAlign)).toEqual(["right", "right", undefined, "right"]);
     expect(P().theme.baseFontStyle).toBe(`400 ${size}px`);
-    // The tooltip shows a number only when it does not fit the column at this size (0.6 em per character).
+    // The tooltip shows a number only when it does not fit the column at this size (the grid font's advance: 0.6 em
+    // until it is measured).
     const fits = (width: number) => {
       act(() => P().onItemHovered({ kind: "cell", location: [0, 3], bounds: { x: 0, y: 0, width, height: m.row } }));
       return document.querySelector('[role="tooltip"]') === null;

@@ -133,42 +133,41 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 ## Fonts and readability
 
 - **2026-12-07 · All engines (UI) · font picker: what is left.** Done: Cascadia Mono (hinted) is the bundled default,
-  whole-pixel grid sizes (`GRID_SCALE` removed), one font for every Monaco editor, italic only with a real italic face,
-  no `calt` ligatures in `.q-mono` / `.font-mono`, Settings → Appearance font controls with presets and preview
-  (ARCHITECTURE §12 "Fonts", §16). Open:
+  whole-pixel grid sizes, one font for every Monaco editor, italic only with a real italic face, no ligatures, Settings →
+  Appearance font controls; follow-ups (same day): Ctrl+wheel font size over the editor, a results grid and Activity →
+  Sessions (listeners only while Ctrl is held), the `querithm.fontBoot` start cache, stacked panes and the Sessions grid
+  following the grid font, measured character widths, the review nits of rounds 1–3 (ARCHITECTURE §12 "Fonts", §16).
+  Open:
   (1) presets IBM Plex Mono, Fira Mono and a hinted JetBrains Mono NL (the official release, vendored and SHA-256
-  pinned): the "JetBrains Mono" preset is still the unhinted Fontsource build;
-  (2) Ctrl+wheel font zoom over the editor and the grid (check WebView2's own zoom first);
-  (3) proportional grid fonts: the grid cuts text by one fixed advance, so a typed proportional grid font falls back
-  to the default (`useFontStatus` "proportional", named in the grid font row's warning);
-  (4) bench #42 (`fontSwitch30`, §14) and `42long` were added but never run: run `pnpm bench` and record the numbers;
-  (5) the chosen font is applied once the settings load; until then the default draws (no `querithm.fontBoot` start
-  cache, plan §2), so a user with another font sees one switch at start;
-  (6) a stacked result pane's fitted height follows a new grid font only at its next render (`ResultLayouts.tsx`;
-  its keyboard step already uses `heightStep()`);
-  (7) the new smoke-ui font steps (`scripts/bench/smoke-ui.mjs`, Settings section) were written but not run (needs a
-  web build and the fixture);
+  pinned) need a download: the "JetBrains Mono" preset is still the unhinted Fontsource build;
+  (3) proportional grid fonts, not done: `fitText` / `fitMiddle` (`src/results/ResultGrid.tsx`) cut Latin text by one
+  fixed advance so a scroll frame never calls `measureText`, and fit-to-data widths count characters at batch time; a
+  proportional font needs a measured cut for every overflowing cell on every scroll frame and per-value widths, a §14
+  #12 hot-path change that needs a profile first. Until then a typed proportional grid font draws with the default
+  (`useFontStatus` "proportional", named in the warning). Next: profile a measured `fitText` on #12 and decide;
+  (4) bench #42 / `42long` were measured only with a scratch driver of the same `__bench` steps without the SQL Server
+  fixture, on a busy machine (about 7 builds at once): #42 p95 83.6 ms (target 100, pass), `42long` 2 long tasks over
+  50 ms, worst 61 ms (target 0, **fail**, not profiled) — ARCHITECTURE §14 row 42,
+  `bench/results/2026-12-07-17-10-16-font42-windows.json`. The full `pnpm bench -- --ui` needs the fixture
+  (`setupFixture`). Next: on a quiet machine with the fixture, run it; if long tasks remain, profile a font switch
+  (Performance panel: Monaco `remeasureFonts` and the grid re-theme are the likely ones) before changing code;
+  (7) the smoke-ui font steps (`scripts/bench/smoke-ui.mjs`, Settings section) were written but not run (needs a web
+  build and the fixture); Ctrl+wheel and the start cache have Vitest cases only. Next: run the smoke with the fixture;
   (8) UI text: 340 sizes under 12 px (plan slice S4, owner decision);
-  (9) review nits left (round 1 of the font change): `ResultGrid.tsx` `keepTopRow` keeps the top row but not the
-  horizontal position after a refit; when JetBrains Mono times out the fallback stack starts with Cascadia, which may not
-  have loaded either (Glide then caches that string's metrics); for up to 3 s after a font change the Settings warning
-  pairs the new font's name with the previous apply's status; `--font-grid` is set but unread; `FontPicker.tsx`
-  `lastGridFont` is module state; names with `+`, `&` or `'` (e.g. "M+ 1m") are refused by `sanitizeFontFamily`;
-  round 2: a notebook cell is sized for a new line height up to 3 s before Monaco draws with it (`Cell.tsx`, clears on
-  the next content-size change); `HEIGHT_STEP` and `editorItalic` are exported but used only by tests;
-  round 3 (review cap reached, not fixed): picking a preset keeps the typed `editorFontCustom` / `gridFontCustom`, so the
-  row stays "Modified" and Reset offers a change you cannot see (`FontPicker.tsx`); a bundled face that really failed
-  (decode error) never recovers in the session (`FontFaceSet.load` returns the same rejected promise) although the
-  warning says to reopen Settings; after a timeout nothing re-applies when the face finishes loading later
-  (`fontEffects.ts`, only opening Settings does); the installed-font cache is cleared after the first render, so a typed
-  font uninstalled mid-session shows no warning until a status changes; fitted widths assume a 0.6 em advance
-  (`ResultGrid.tsx` ~360, ~1353), so a typed monospace font wider than about 0.66 em can show "###" in auto-fitted
-  columns, and narrow ones (Consolas, ~0.55 em) get columns about 9 % too wide;
-  (10) Activity → Sessions grid (pre-existing): it now follows the grid font, but keeps Glide's 34 px rows / 36 px header
-  and fixed column widths, so Row height does nothing there and large sizes cut more cells
-  (`src/monitor/SessionsPane.tsx` DataEditor: pass `gf.metrics.row` / `headerRow`).
+  (11) not checked in the installed app (no Rust toolchain or installed build of this branch here): that WebView2 does
+  not page-zoom on Ctrl+wheel with `zoomHotkeysEnabled` off, and that a user with another font sees no switch at start.
+  Next: on the next installed build, Ctrl+wheel over the editor, the grid and the Explorer (nothing there), restart with
+  JetBrains Mono at 15 px;
+  (12) a touchpad pinch (Ctrl+wheel with no Ctrl key press) does not change the font size: the wheel listeners exist
+  only while Ctrl is held, so a plain scroll over the grid never waits for the page (`src/app/fontWheel.ts`). For the
+  same reason Ctrl pressed before the window had focus is not seen (Monaco or Glide scroll; the dev bridge page-zooms),
+  and Ctrl+wheel over Monaco's suggest or hover widgets (drawn in the overflow host, outside the editor host) is not
+  handled. Next: only if users ask, with a §14 #12 measurement of an always-on listener;
+  (13) the grid's own font is remembered for "Use the editor font" only while Settings shows the picker
+  (`FontPicker.tsx` `lastGridFont`, a ref): reopened later, unticking gives the editor's font. Next: a stored
+  `gridFontLast` setting if users ask.
   Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md),
-  plan [font-picker.md](plans/font-picker.md). Next: each as its own slice; verify with the plan's §10 gate.
+  plan [font-picker.md](plans/font-picker.md).
 - **2026-12-07 · macOS, Linux · web vs installed text look not measured.** On Windows WebView2 and Chrome render
   pixel-identically and the gap was traced to two settings stores (dev bridge `~/.local/share/querithm-dev`, app
   `%APPDATA%\querithm`); WKWebView / WebKitGTK differences
@@ -279,6 +278,15 @@ this machine has no Rust toolchain.
   `startDebug.test.ts`.
 
 ## Verification not yet run
+
+- **2026-12-07 · MySQL, PostgreSQL (tests) · socket-host security tests fail in a deep worktree.** In
+  `.claude/worktrees/<name>` the temp socket path under `sidecar/Querithm.Tests/bin/Debug/net10.0/` is longer than the
+  108 characters Windows allows for a domain socket: `PentestConnStrInjectionTests.MySql_socket_host_refuses_a_server_without_tls`
+  throws `ArgumentOutOfRangeException`, and the two `Pg_socket_host_still_requires_tls_before_the_password` cases are
+  cancelled after 10 s (`sidecar/Querithm.Tests/Security/PentestConnStrInjectionTests.cs`). Seen on the font
+  follow-up branch, which changes no sidecar code; in the main checkout the path is short enough. Next: put the socket in
+  `Path.GetTempPath()` (short) instead of the test's bin folder; check with `dotnet test sidecar --filter
+  PentestConnStrInjectionTests` from a worktree.
 
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
   2026-11-05 security audit (the report was removed after its findings were fixed). `src-tauri/src/ipc.rs`: the `rpc` body

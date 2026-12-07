@@ -110,6 +110,7 @@ afterEach(async () => {
   document.getElementById("splash")?.remove();
   localStorage.removeItem("querithm.theme");
   localStorage.removeItem("querithm.themeBoot"); // read before the settings load: never from another test
+  localStorage.removeItem("querithm.fontBoot");
 });
 
 /** index.html's start screen (§16), as the page holds it before the app renders. */
@@ -542,6 +543,50 @@ describe("App", () => {
       expect(h.applyFonts).toHaveBeenCalledTimes(2);
       act(() => useSettings.setState({ wordWrap: !useSettings.getState().wordWrap } as any));
       expect(h.applyFonts).toHaveBeenCalledTimes(2);
+    });
+
+    // OPEN-ITEMS "font picker: what is left" (5): the fonts of the last run draw from the start (querithm.fontBoot).
+    const savedFonts = (fonts: Record<string, unknown>) =>
+      h.rpc.mockImplementation(async (m: string) =>
+        m === "system.ping" ? { version: "1" } : m === "settings.get" ? [{ key: "ui.settings", valueJson: JSON.stringify(fonts) }] : m === "profile.list" || m === "group.list" ? [] : undefined,
+      );
+
+    it("with the last run's fonts kept, the start draws them and the loaded settings apply nothing new", async () => {
+      localStorage.setItem("querithm.fontBoot", JSON.stringify({ v: 1, editorFontFamily: "jetbrains-mono", editorFontSize: 18 }));
+      savedFonts({ editorFontFamily: "jetbrains-mono", editorFontSize: 18 });
+      const App = await loadApp();
+      // The mocked module outlives resetModules: forget a start cache an earlier test read.
+      (await import("../fontEffects")).resetFontEffects();
+      render(<App />);
+      await screen.findByText("workspace");
+      expect(useSettings.getState().loaded).toBe(true);
+      expect(h.applyFonts).toHaveBeenCalledTimes(1); // at start, with the kept fonts; the load changed no font
+    });
+
+    it("without a kept copy the default draws until the settings load (one more apply), then they are kept", async () => {
+      savedFonts({ editorFontFamily: "jetbrains-mono", gridFontSize: 15 });
+      const App = await loadApp();
+      (await import("../fontEffects")).resetFontEffects();
+      render(<App />);
+      await screen.findByText("workspace");
+      expect(h.applyFonts).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(JSON.parse(localStorage.getItem("querithm.fontBoot") ?? "{}")).toMatchObject({ v: 1, editorFontFamily: "jetbrains-mono", gridFontSize: 15 }));
+      act(() => useSettings.getState().set({ editorFontSize: 16 }));
+      await waitFor(() => expect(JSON.parse(localStorage.getItem("querithm.fontBoot") ?? "{}").editorFontSize).toBe(16));
+    });
+
+    it("settings that could not be read never replace the kept fonts with the defaults", async () => {
+      const kept = JSON.stringify({ v: 1, editorFontFamily: "jetbrains-mono" });
+      localStorage.setItem("querithm.fontBoot", kept);
+      h.rpc.mockImplementation(async (m: string) => {
+        if (m === "settings.get") throw new Error("store busy");
+        return m === "system.ping" ? { version: "1" } : m === "profile.list" || m === "group.list" ? [] : undefined;
+      });
+      const App = await loadApp();
+      render(<App />);
+      await screen.findByText("workspace");
+      expect(useSettings.getState().loaded).toBe(true);
+      expect(localStorage.getItem("querithm.fontBoot")).toBe(kept);
     });
   });
 });

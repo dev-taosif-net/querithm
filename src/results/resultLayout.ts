@@ -6,7 +6,7 @@ import { useSettings } from "../store/settings";
 import { useTabs, type TabState } from "../store/tabs";
 import { toast } from "../store/ui";
 import type { PanelWidth } from "../app/panelKit";
-import { DEFAULT_GRID_FONT, gridFontNow } from "./gridScale";
+import { gridFontNow } from "./gridScale";
 
 export type ResultLayout = "tabs" | "stacked" | "side";
 export const RESULT_LAYOUTS: readonly ResultLayout[] = ["tabs", "stacked", "side"];
@@ -75,8 +75,6 @@ export function heightRange(available: number): { min: number; max: number } {
 
 /** One step of the splitter's arrow keys: a row at the grid's current size. */
 export const heightStep = () => rowPx();
-/** A row at the default grid font (prefer heightStep(), which follows the grid font). */
-export const HEIGHT_STEP = DEFAULT_GRID_FONT.metrics.row;
 
 /**
  * The run's sets that side by side shows, in `slots` columns: the tab's choice (sets that still exist, no repeats),

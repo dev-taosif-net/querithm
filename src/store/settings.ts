@@ -36,7 +36,7 @@ export interface Settings {
   editorFontSize: number;
   /** Editor font (docs/plans/font-picker.md): a preset id of src/theme/fonts.ts MONO_PRESETS. */
   editorFontFamily: string;
-  /** The family name typed for the "custom" preset (sanitizeFontFamily: never quotes or punctuation). */
+  /** The family name typed for the "custom" preset (sanitizeFontFamily: letters, digits, spaces and . _ - + & ' only, never a double quote or backslash). */
   editorFontCustom: string;
   /** "400" | "500" | "600". */
   editorFontWeight: string;

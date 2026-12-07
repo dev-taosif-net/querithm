@@ -6,7 +6,7 @@ import { modeOf } from "../explorer/layoutState";
 import { engineNames, ENGINES, ENGINES_BY_PLACE } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { FONT_WEIGHT_LABELS, FONT_WEIGHTS, GRID_DENSITIES, GRID_DENSITY_LABELS } from "../theme/fonts";
-import { FALLBACK_FONT_LABEL, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
+import { FALLBACK_FONT_LABEL, fontKeyInUse, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
 
 export type PageId = "appearance" | "editor" | "formatting" | "execution" | "tabs" | "explorer" | "keyboard" | "about";
 
@@ -404,7 +404,7 @@ export const defOf = (id: SettingDef["id"]) => settingDefs.find((d) => d.id === 
 /** Whether a row differs from its default. */
 export function isModified(def: SettingDef, s: Settings): boolean {
   if (def.id === "explorerMode") return modeOf({ visible: s.explorerVisible, autoHide: s.explorerAutoHide }) !== modeOf({ visible: defaultSettings.explorerVisible, autoHide: defaultSettings.explorerAutoHide });
-  return def.keys.some((k) => JSON.stringify(s[k]) !== JSON.stringify(defaultSettings[k]));
+  return def.keys.some((k) => JSON.stringify(s[k]) !== JSON.stringify(defaultSettings[k]) && fontKeyInUse(s, k));
 }
 
 /** The default values of a row's keys (what Reset writes). */

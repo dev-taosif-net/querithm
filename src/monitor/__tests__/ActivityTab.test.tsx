@@ -38,7 +38,7 @@ import { SidePanel } from "../SidePanel";
 import { DeadlockGraph, DeadlocksPane } from "../DeadlocksPane";
 import { HistoryPane } from "../HistoryPane";
 import { resetBusy, useBusy } from "../../app/busy";
-import { MonitorModel } from "../model";
+import { COLUMNS, MonitorModel, SESSIONS_DESIGN_ADVANCE } from "../model";
 import { useUi } from "../../store/ui";
 import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
@@ -574,6 +574,27 @@ describe("sessions grid font", () => {
       act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 16, gridFontWeight: "500", gridRowDensity: "roomy" }), true), true));
       expect(gridProps.current.theme.fontFamily).toBe('"Hack", monospace');
       expect(gridProps.current.theme.baseFontStyle).toBe("500 16px");
+    } finally {
+      act(() => useGridFont.setState(DEFAULT_GRID_FONT, true));
+    }
+  });
+
+  it("takes the grid font's row and header height and widens its columns by the font's character width", async () => {
+    render(<ActivityTab tool={tool} />);
+    await ready();
+    push(snap([row(1, { login: "app" })]));
+    const m0 = DEFAULT_GRID_FONT.metrics;
+    expect([gridProps.current.rowHeight, gridProps.current.headerHeight]).toEqual([m0.row, m0.headerRow]);
+    const widths = () => (gridProps.current.columns as { id: string; width: number }[]).map((c) => c.width);
+    const base = widths();
+    const login = COLUMNS.find((c) => c.id === "login")!;
+    // Unmeasured (jsdom has no canvas), the advance is 12 px at 0.6 em, what the widths were set for: unchanged.
+    expect(base[(gridProps.current.columns as { id: string }[]).findIndex((c) => c.id === "login")]).toBe(login.width);
+    try {
+      const m = { ...gridMetrics({ gridFontSize: 16, gridFontWeight: "400", gridRowDensity: "roomy" }), advance: 9.6 };
+      act(() => useGridFont.setState(gridFontOf('"Hack", monospace', m, true), true));
+      expect([gridProps.current.rowHeight, gridProps.current.headerHeight]).toEqual([m.row, m.headerRow]);
+      expect(widths()).toEqual(base.map((w) => Math.round(w * (9.6 / SESSIONS_DESIGN_ADVANCE))));
     } finally {
       act(() => useGridFont.setState(DEFAULT_GRID_FONT, true));
     }

@@ -8,7 +8,7 @@ import { useTabs } from "../../store/tabs";
 import { DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK } from "../../theme/fonts";
 import {
-  chosenLayout, cleanLayout, COLLAPSE_AFTER, fitHeight, heightRange, heightStep, HEIGHT_STEP, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
+  chosenLayout, cleanLayout, COLLAPSE_AFTER, fitHeight, heightRange, heightStep, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
   shownLayout, sideColumns, SIDE_TOO_NARROW, toggleResultMaximized, togglePin,
 } from "../resultLayout";
 
@@ -69,7 +69,7 @@ describe("stacked sizes and the mount window", () => {
   it("the default grid font gives 22 px rows and a 26 px header", () => {
     expect([row, headerRow]).toEqual([22, 26]);
     expect(DEFAULT_GRID_FONT.metrics).toMatchObject({ row, headerRow });
-    expect(HEIGHT_STEP).toBe(row);
+    expect(heightStep()).toBe(row);
   });
 
   it("a pane fits its rows, between 3 rows and 60 % of the panel", () => {

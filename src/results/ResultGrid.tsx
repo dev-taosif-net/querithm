@@ -17,6 +17,7 @@ import { selectionStats, type SelectionStats } from "./selectionStats";
 export { formatStatNumber, type SelectionStats } from "./selectionStats";
 import { clampLeft } from "./tipPosition";
 import { cellFont, gridFontNow, useGridFont, type GridFont } from "./gridScale";
+import { installFontWheel } from "../app/fontWheel";
 import type { GridMetrics } from "../theme/fonts";
 import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
@@ -56,13 +57,18 @@ interface GridViewMemory {
   y: number;
   /** The row height `y` was scrolled at: a grid shown again after a font change starts on the same row. */
   rowPx: number;
+  /**
+   * The column at the left edge when `x` was scrolled, and how far into it (0–1), at the grid font `font` (GridFont
+   * key): a new font refits the widths, and the same column comes back to the left edge (keepLeftColumn).
+   */
+  left: { col: number; frac: number; font: string } | null;
 }
 const gridViews = new WeakMap<ArrowResultSet, Map<string, GridViewMemory>>();
 function gridView(rs: ArrowResultSet, key: string): GridViewMemory {
   let views = gridViews.get(rs);
   if (!views) gridViews.set(rs, views = new Map());
   let view = views.get(key);
-  if (!view) views.set(key, view = { widths: {}, auto: null, selection: { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, order: rs.viewVersion, x: 0, y: 0, rowPx: gridFontNow().metrics.row });
+  if (!view) views.set(key, view = { widths: {}, auto: null, selection: { columns: CompactSelection.empty(), rows: CompactSelection.empty() }, order: rs.viewVersion, x: 0, y: 0, rowPx: gridFontNow().metrics.row, left: null });
   if (view.order !== rs.viewVersion) {
     view.selection = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
     view.order = rs.viewVersion;
@@ -80,6 +86,33 @@ export function keepTopRow(memory: Pick<GridViewMemory, "y" | "rowPx">, row: num
   memory.rowPx = row;
   memory.y = top * row;
   return top;
+}
+
+/** The column whose span holds `x` (a column's offsets, columnOffsets) and how far into it, 0–1. A binary search. */
+export function leftColumn(x: number, offsets: ArrayLike<number>): { col: number; frac: number } {
+  const last = offsets.length - 2;
+  if (last < 0) return { col: 0, frac: 0 };
+  let lo = 0, hi = last;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= x) lo = mid;
+    else hi = mid - 1;
+  }
+  const w = offsets[lo + 1] - offsets[lo];
+  return { col: lo, frac: w > 0 ? Math.min(1, Math.max(0, (x - offsets[lo]) / w)) : 0 };
+}
+
+/**
+ * The remembered horizontal position moved onto the refitted widths of grid font `font`: the same column, as far into it,
+ * at the left edge. Returns the new scrollLeft, or null when the font did not change since it was scrolled.
+ */
+export function keepLeftColumn(memory: Pick<GridViewMemory, "x" | "left">, font: string, offsets: ArrayLike<number>): number | null {
+  const left = memory.left;
+  if (!left || left.font === font || offsets.length < 2) return null;
+  const col = Math.min(left.col, offsets.length - 2);
+  memory.left = { col, frac: left.frac, font };
+  memory.x = Math.round(offsets[col] + left.frac * (offsets[col + 1] - offsets[col]));
+  return memory.x;
 }
 
 function cssVar(name: string) {
@@ -355,10 +388,11 @@ function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
   ctx.restore();
 }
 
-// ---- Fit-to-data widths: a monospace advance of 0.6 em, never measured (no measureText while sizing or scrolling).
-// The grid takes monospace fonts only (fitText cuts by one fixed advance).
-const cellAdvance = (m: GridMetrics) => 0.6 * m.font;
-const headerAdvance = (m: GridMetrics) => 0.6 * m.header;
+// ---- Fit-to-data widths: the grid font's character width, measured once when the font is applied (src/app/fontEffects.ts,
+// measureAdvances; 0.6 em until then), so no measureText runs while sizing or scrolling. The grid takes monospace fonts
+// only (fitText cuts by one fixed advance).
+const cellAdvance = (m: GridMetrics) => m.advance;
+const headerAdvance = (m: GridMetrics) => m.headerAdvance;
 /** Rows sampled for a text column's starting width (number columns read every row). */
 const WIDTH_SAMPLE = 200;
 /** Text values wider than this many characters are cut with "…" (the user can widen the column). */
@@ -1194,8 +1228,26 @@ export function ResultGrid({
   const markerWidth = Math.max(44, String(totalRows).length * Math.ceil(headerAdvance(gf.metrics) + 1) + 16);
   const offsets = useMemo(() => columnOffsets(columns.map((c) => ("width" in c ? c.width : 0))), [columns]);
   const viewportWidth = useRef(0);
-  const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs });
-  live.current = { offsets, marker: markerWidth, store: visibleColumns, rs };
+  const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key });
+  live.current = { offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key };
+  // A new grid font refits the columns: the column at the left edge stays there (next frame, as the row is kept above).
+  // Also for a grid shown again after a font change while it was hidden.
+  useLayoutEffect(() => {
+    const x = keepLeftColumn(memory, gf.key, offsets);
+    if (x === null) {
+      // The same font, other widths (a batch widened a number column, a user resize): the left edge is over another
+      // column now, which a later font change must bring back.
+      if (memory.left) memory.left = { ...leftColumn(memory.x, offsets), font: gf.key };
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      const el = box.current?.querySelector<HTMLElement>(".dvn-scroller");
+      if (el && el.scrollLeft !== x) el.scrollLeft = x;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [memory, gf.key, offsets]);
+  // Ctrl+wheel: the grid font one size larger or smaller (src/app/fontWheel.ts), before Glide sees the wheel.
+  useEffect(() => (box.current ? installFontWheel(box.current, "grid") : undefined), []);
   /** The readout from the last region: on scroll, and again when widths or the viewport change under it. */
   const publishVisible = useCallback(() => {
     const r = region.current;
@@ -1388,6 +1440,8 @@ export function ResultGrid({
         const el = event.target as HTMLElement;
         // Ignore editor overlays; remember the grid's scroll viewport only.
         if (!el.classList.contains("dvn-scroller")) return;
+        // Where the left edge is, by column (a binary search over the summed widths; no render), only when it moved.
+        if (el.scrollLeft !== memory.x || !memory.left) memory.left = { ...leftColumn(el.scrollLeft, live.current.offsets), font: live.current.font };
         memory.x = el.scrollLeft;
         memory.y = el.scrollTop;
       }}

@@ -30,6 +30,9 @@ const textOf = (r: ActivityRow, m: MonitorModel) => {
 
 const blockers = (r: ActivityRow) => (r.blockedByNote ? `${r.blockedByNote}` : r.blockedBy.length ? r.blockedBy.join(", ") : "");
 
+/** The character width the COLUMNS widths were set for: 12 px text at 0.6 em (SessionsPane scales them by the grid font). */
+export const SESSIONS_DESIGN_ADVANCE = 7.2;
+
 export const COLUMNS: Column[] = [
   { id: "spid", title: "Session", width: 70, value: (r) => r.key.id, display: (r) => String(r.key.id) },
   { id: "login", title: "Login", width: 110, value: (r) => r.login, display: (r) => escapeForDisplay(text(r.login)) },

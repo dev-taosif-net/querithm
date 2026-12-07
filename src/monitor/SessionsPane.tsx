@@ -7,7 +7,8 @@ import "@glideapps/glide-data-grid/dist/index.css";
 import type { ActivityRow } from "../ipc/contract";
 import { drawFitted, gridTheme } from "../results/ResultGrid";
 import { useGridFont } from "../results/gridScale";
-import { COLUMNS, DEFAULT_COLUMNS, changedCells, querithmLabel, type Column, type MonitorModel } from "./model";
+import { installFontWheel } from "../app/fontWheel";
+import { COLUMNS, DEFAULT_COLUMNS, SESSIONS_DESIGN_ADVANCE, changedCells, querithmLabel, type Column, type MonitorModel } from "./model";
 import { keyOf, waitColorVar } from "./format";
 import { useTopics } from "./useModel";
 import { tabTitleForSession } from "./monitorActions";
@@ -34,6 +35,12 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
   // The results grid font (Settings → Appearance), followed when it changes like the results grids do.
   const gf = useGridFont();
   const theme = useMemo(() => gridTheme(gf), [themeKey, gf]);
+  // Column widths are set for 12 px text at 0.6 em: scaled by the grid font's measured character width (Cascadia Mono
+  // at 12 px measures about 7.0 px, so its columns are about 2 % narrower than the numbers in COLUMNS).
+  const widthScale = gf.metrics.advance / SESSIONS_DESIGN_ADVANCE;
+  const box = useRef<HTMLDivElement>(null);
+  // Ctrl+wheel: the grid font one size larger or smaller, as over a results grid (src/app/fontWheel.ts).
+  useEffect(() => (box.current ? installFontWheel(box.current, "grid") : undefined), []);
   useTopics(model, ["connection"]); // dim when paused
   const paused = model.paused;
 
@@ -61,9 +68,9 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
   }, [model, cols, syncSelection]);
 
   const gridColumns = useMemo<GridColumn[]>(
-    () => cols.map((c) => ({ id: c.id, title: c.title + (model.sort?.column === c.id ? (model.sort.desc ? " ▼" : " ▲") : ""), width: c.width })),
+    () => cols.map((c) => ({ id: c.id, title: c.title + (model.sort?.column === c.id ? (model.sort.desc ? " ▼" : " ▲") : ""), width: Math.round(c.width * widthScale) })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cols, sortTag],
+    [cols, sortTag, widthScale],
   );
 
   const getCellContent = useCallback(
@@ -84,7 +91,7 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
   );
 
   return (
-    <div className="flex-1 min-h-0 relative" data-testid="sessions-grid">
+    <div ref={box} className="flex-1 min-h-0 relative" data-testid="sessions-grid" data-q-grid-row={gf.metrics.row}>
       <DataEditor
         ref={ref}
         columns={gridColumns}
@@ -93,6 +100,8 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
         drawCell={drawFitted}
         theme={theme}
         rowMarkers="none"
+        rowHeight={gf.metrics.row}
+        headerHeight={gf.metrics.headerRow}
         smoothScrollX
         smoothScrollY
         width="100%"

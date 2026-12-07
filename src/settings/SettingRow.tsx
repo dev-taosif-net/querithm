@@ -14,7 +14,7 @@ import { SyntaxThemePicker } from "./SyntaxThemePicker";
 import { FontPicker } from "./FontPicker";
 import { useFontStatus } from "../app/fontEffects";
 import { LineSpacingControl, ReadabilityControl } from "./Readability";
-import { forgetFontChecks, LINE_SPACINGS, READABILITY } from "./fontSettings";
+import { forgetFontChecks, LINE_SPACINGS, READABILITY, useFontChecks } from "./fontSettings";
 import { monoPreset } from "../theme/fonts";
 import { defaultsOf, isModified, pages, settingDefs, type PageId, type SettingDef } from "./registry";
 
@@ -137,8 +137,10 @@ function RowLimit({ id, describedBy }: { id: string; describedBy: string }) {
 export function SettingRow({ def, announce }: { def: SettingDef; announce: (text: string) => void }) {
   // A font that finishes (or fails) loading changes a font row's warning without a settings change.
   const fontRow = def.keys.some((k) => k === "editorFontFamily" || k === "gridFontFamily");
-  useFontStatus((f) => (fontRow ? `${f.editor}|${f.grid}` : ""));
-  // Reopening Settings checks installed fonts afresh and tries a font that failed again (the warning says so).
+  useFontStatus((f) => (fontRow ? `${f.editor}|${f.grid}|${f.editorFor}|${f.gridFor}|${f.editorUsing}|${f.gridUsing}` : ""));
+  // Reopening Settings checks installed fonts afresh (the row draws again with the fresh checks) and tries a font that
+  // failed again.
+  useFontChecks((c) => (fontRow ? c.version : 0));
   useEffect(() => void (fontRow && forgetFontChecks()), [fontRow]);
   const st = useSettings(
     useShallow((s) => ({

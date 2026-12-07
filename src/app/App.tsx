@@ -5,7 +5,7 @@ import { isTauri } from "../ipc/transport";
 import { initMonaco, applyMonacoTheme } from "../editor/monaco";
 import { installProviders } from "../editor/providers";
 import { refreshEditorOptions } from "../editor/editors";
-import { applyFonts, fontKey } from "./fontEffects";
+import { applyFonts, fontKey, keepFontBoot, shownFonts } from "./fontEffects";
 import { takeSyntaxMigrationNotice, useSettings, useSettingsStatus } from "../store/settings";
 import { toast } from "../store/ui";
 import { resolveAppTheme } from "../theme/resolve";
@@ -183,9 +183,11 @@ function SettingsEffects() {
   const display = useSettings((s) => `${s.minimap}|${s.wordWrap}|${s.reducedDecorations}`);
   useEffect(() => refreshEditorOptions(), [display]);
   // Editor and grid fonts (docs/plans/font-picker.md §4): applied once the chosen font has loaded (at most 3 s), the
-  // latest change winning. One primitive key, so nothing else re-renders on a font change.
-  const fonts = useSettings((s) => fontKey(s));
+  // latest change winning. One primitive key, so nothing else re-renders on a font change. Before the settings load,
+  // the fonts of the last run (querithm.fontBoot), so the loaded ones change nothing; kept again only once loaded.
+  const fonts = useSettings((s) => fontKey(shownFonts(s)));
   useEffect(() => void applyFonts().catch((e) => console.error("applying the fonts failed", e)), [fonts]);
+  useEffect(() => void (loaded && !unread && keepFontBoot(useSettings.getState())), [loaded, unread, fonts]);
   // Only once the settings have loaded: before, uiScale is the default, and applying it would undo the scale the window
   // started at (applyCachedUiScale, W8) until the saved one arrived.
   const scale = useSettings((s) => (s.loaded ? s.uiScale : null));

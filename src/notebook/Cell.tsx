@@ -5,8 +5,7 @@ import { attachEditor, languageFor } from "../editor/editors";
 import type { Engine } from "../ipc/contract";
 import { knownEngine } from "../engines";
 import { monaco } from "../editor/monaco";
-import { useSettings } from "../store/settings";
-import { editorLineHeightPx } from "../theme/fonts";
+import { useEditorFontPx } from "../app/fontEffects";
 import { toast } from "../store/ui";
 import { Icon } from "../app/icons";
 import { CellOutput } from "./CellOutput";
@@ -29,7 +28,7 @@ export interface CellProps {
 
 const MIN_LINES = 3;
 
-/** Lines → pixels, as the editor draws them (its line height in px, src/theme/fonts.ts editorLineHeightPx, plus 6 px padding each side). */
+/** Lines → pixels, as the editor draws them (its applied line height in px, useEditorFontPx, plus 6 px padding each side). */
 function heightFor(lines: number, lineHeight: number): number {
   return Math.max(MIN_LINES, lines) * lineHeight + 12;
 }
@@ -96,7 +95,8 @@ function SqlBody(p: CellProps) {
 /** The shared editor, moved into this cell and sized to its text. */
 function SqlEditor({ tabId, cell, groupId }: CellProps) {
   const box = useRef<HTMLDivElement>(null);
-  const lineHeight = useSettings(editorLineHeightPx);
+  // The line height Monaco draws with (applied once its font has loaded), not the setting it is still loading.
+  const { lineHeight } = useEditorFontPx();
   const [height, setHeight] = useState(() => heightFor(cellSource(tabId, cell).split("\n").length, lineHeight));
   useLayoutEffect(() => {
     if (!box.current) return;
@@ -119,8 +119,8 @@ function SqlEditor({ tabId, cell, groupId }: CellProps) {
 /** A SQL cell without the editor: its text in the editor's colours (Monaco's colouriser escapes the text). */
 function SqlStatic({ tabId, cell, engine }: CellProps) {
   const source = cellSource(tabId, cell);
-  const fontSize = useSettings((s) => s.editorFontSize);
-  const lineHeight = useSettings(editorLineHeightPx);
+  // The editor's size as applied (src/app/fontEffects.ts): the text keeps its place when the editor arrives.
+  const { size: fontSize, lineHeight } = useEditorFontPx();
   const [html, setHtml] = useState<{ for: string; html: string } | null>(null);
   const el = useRef<HTMLDivElement>(null);
   const inView = useInView(el);

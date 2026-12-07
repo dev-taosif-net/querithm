@@ -21,6 +21,8 @@ vi.mock("../../theme/fonts", async (orig) => ({
 }));
 
 import { SettingsDialog } from "../SettingsDialog";
+import { SettingRow } from "../SettingRow";
+import { defOf } from "../registry";
 import { defaultSettings, useSettings, useSettingsStatus } from "../../store/settings";
 import { useUi } from "../../store/ui";
 import { forgetFontChecks, FONT_KEYS } from "../fontSettings";
@@ -218,13 +220,13 @@ describe("Appearance → font picker (APG select-only combobox)", () => {
   });
 
   it("when the default font itself did not load, the warning offers no button that would change nothing", () => {
-    useFontStatus.setState({ editor: "timeout", grid: "timeout" });
+    useFontStatus.setState({ editor: "failed", grid: "failed", editorFor: "cascadia-mono|", gridFor: "cascadia-mono|" });
     try {
       open();
-      expect(screen.getByText(/^Cascadia Mono did not load\. Querithm is using an installed monospace font/)).toBeInTheDocument();
+      expect(screen.getByText(/^Cascadia Mono could not be loaded\. Querithm is using an installed monospace font/)).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Use Cascadia Mono" })).toBeNull();
     } finally {
-      useFontStatus.setState({ editor: "ok", grid: "ok" });
+      useFontStatus.setState({ editor: "ok", grid: "ok", editorFor: "", gridFor: "" });
     }
   });
 
@@ -271,6 +273,64 @@ describe("Appearance → Results grid font", () => {
     expect(useSettings.getState().gridFontFamily).toBe("editor");
     await user.click(follow);
     expect(useSettings.getState().gridFontFamily).toBe("jetbrains-mono"); // its own last font comes back
+  });
+
+  it("the grid's own last font is remembered by the picker on screen, never across Settings openings or tests", async () => {
+    open();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("checkbox", { name: "Use the editor font" }));
+    useSettings.setState({ gridFontFamily: "jetbrains-mono" });
+    await user.click(screen.getByRole("checkbox", { name: "Use the editor font" }));
+    expect(useSettings.getState().gridFontFamily).toBe("editor");
+    cleanup();
+    open();
+    await user.click(screen.getByRole("checkbox", { name: "Use the editor font" }));
+    // A new picker knows no earlier grid font: the editor's, so nothing visibly changes.
+    expect(useSettings.getState().gridFontFamily).toBe("cascadia-mono");
+  });
+
+  it("a typed name kept after picking a preset is not a change: the row is not Modified and offers no Reset", async () => {
+    useSettings.setState({ editorFontFamily: "custom", editorFontCustom: "Hack" });
+    open();
+    const reset = () => screen.queryAllByRole("button", { name: /^Reset Font to the default/ });
+    expect(reset()).toHaveLength(1);
+    const cb = editorFont();
+    cb.focus();
+    fireEvent.keyDown(cb, { key: "Home" });
+    fireEvent.keyDown(cb, { key: "Enter" });
+    expect(useSettings.getState()).toMatchObject({ editorFontFamily: "cascadia-mono", editorFontCustom: "Hack" });
+    expect(reset()).toHaveLength(0);
+    // Back to Other installed font…: the typed name is still there.
+    fireEvent.keyDown(cb, { key: "End" });
+    fireEvent.keyDown(cb, { key: "Enter" });
+    expect(useSettings.getState()).toMatchObject({ editorFontFamily: "custom", editorFontCustom: "Hack" });
+  });
+
+  it("the warning follows what draws instead when only that changes (the default arriving late)", () => {
+    h.available.mockImplementation((f) => f !== "Gone");
+    useSettings.setState({ editorFontFamily: "custom", editorFontCustom: "Gone" });
+    useFontStatus.setState({ editor: "missing", editorFor: "custom|Gone", editorUsing: "installed" });
+    try {
+      render(<SettingRow def={defOf("editorFontFamily")} announce={() => {}} />);
+      expect(screen.getByText("Gone isn't installed on this computer. Querithm is using an installed monospace font.")).toBeInTheDocument();
+      act(() => useFontStatus.setState({ editorUsing: "default" }));
+      expect(screen.getByText("Gone isn't installed on this computer. Querithm is using Cascadia Mono.")).toBeInTheDocument();
+    } finally {
+      useFontStatus.setState({ editor: "ok", grid: "ok", editorFor: "", gridFor: "", editorUsing: "default", gridUsing: "default" });
+    }
+  });
+
+  it("a font uninstalled since Settings last showed it is warned about when Settings opens again (no stale check)", async () => {
+    useSettings.setState({ editorFontFamily: "custom", editorFontCustom: "Hack" });
+    // The row alone, so nothing else on the page re-renders it: only the fresh checks can bring the warning.
+    const row = () => render(<SettingRow def={defOf("editorFontFamily")} announce={() => {}} />);
+    row();
+    const warning = "Hack isn't installed on this computer. Querithm is using Cascadia Mono.";
+    expect(screen.queryByText(warning)).toBeNull();
+    cleanup();
+    h.available.mockImplementation((f) => f !== "Hack"); // uninstalled meanwhile; no font status changes
+    row();
+    await waitFor(() => expect(screen.getByText(warning)).toBeInTheDocument());
   });
 
   it("refuses a proportional font for the grid with a note, and stores nothing", async () => {

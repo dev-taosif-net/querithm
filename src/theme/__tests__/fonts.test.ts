@@ -19,8 +19,15 @@ describe("sanitizeFontFamily", () => {
     expect(sanitizeFontFamily("ＭＳ ゴシック")).toBe("ＭＳ ゴシック");
     expect(sanitizeFontFamily("나눔고딕코딩")).toBe("나눔고딕코딩");
   });
+  it("accepts the + & and ' of real font names, which cannot end the double-quoted name they are written in", () => {
+    expect(sanitizeFontFamily("M+ 1m")).toBe("M+ 1m");
+    expect(sanitizeFontFamily("Fira Code & Co")).toBe("Fira Code & Co");
+    expect(sanitizeFontFamily("Hack N'Roll")).toBe("Hack N'Roll");
+    expect(monoStack("custom", "Hack N'Roll")).toBe(`"Hack N'Roll", ${MONO_FALLBACK}`);
+  });
   it.each([
-    ["a;b"], ['x"y'], ["x'y"], ["a,b"], ["a{b}"], ["a(b)"], ["a\\b"], ["a/b"], ["a\nb"], [""], ["   "],
+    ["a;b"], ['x"y'], ['x\\"y'], ["a,b"], ["a{b}"], ["a(b)"], ["a\\b"], ["a/b"], ["a\nb"], ["a<b"], ["a\u0000b"], [""], ["   "],
+    ['M+"; } body { color: red'], ["a'; x: url(y)"],
   ])("refuses %j (could break out of a font string)", (v) => {
     expect(sanitizeFontFamily(v)).toBe("");
   });

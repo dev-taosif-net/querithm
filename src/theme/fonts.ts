@@ -37,8 +37,11 @@ export function monoPreset(id: string): MonoPreset {
   return MONO_PRESETS.find((p) => p.id === id) ?? MONO_PRESETS[0];
 }
 
+/** Common installed monospace fonts, then the generic: no bundled web font, so nothing in it is still loading. */
+export const MONO_INSTALLED_FALLBACK = 'Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
+
 /** What every stack falls back to: the bundled default, then common installed monospace fonts, then the generic. */
-export const MONO_FALLBACK = '"Cascadia Mono Variable", "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
+export const MONO_FALLBACK = `"Cascadia Mono Variable", "Cascadia Mono", ${MONO_INSTALLED_FALLBACK}`;
 
 /** Font weights offered (no Light: thin strokes read badly at small sizes on Windows). */
 export const FONT_WEIGHTS = ["400", "500", "600"] as const;
@@ -59,14 +62,15 @@ export const FONT_NAME_MAX = 64;
 
 /**
  * A typed font family name made safe for CSS and canvas font strings, or "" when it cannot be used. Letters (any
- * script), digits, spaces, `.`, `_` and `-` only, so quotes, commas, `;`, braces and backslashes never reach a font
- * string; generic and CSS-wide keywords are refused (they are not a font the user picked).
+ * script), digits, spaces and `. _ - + & '` only ("M+ 1m", "Fira Code & Co", "Hack N'Roll"). The name is always written
+ * inside double quotes, so none of these can end it: a double quote, backslash, comma, `;`, braces, `<` and control
+ * characters never reach a font string. Generic and CSS-wide keywords are refused (they are not a font the user picked).
  */
 export function sanitizeFontFamily(v: unknown): string {
   if (typeof v !== "string") return "";
   const raw = v.normalize("NFC");
   // Checked before spaces are collapsed: a tab or newline is refused, not turned into a space.
-  if (!/^[\p{L}\p{N} ._-]*$/u.test(raw)) return "";
+  if (!/^[\p{L}\p{N} ._\-+&']*$/u.test(raw)) return "";
   const s = raw.trim().replace(/ +/g, " ");
   if (!s || s.length > FONT_NAME_MAX) return "";
   if (GENERIC_FAMILIES.has(s.toLowerCase())) return "";
@@ -134,7 +138,14 @@ export interface GridMetrics {
   padding: number;
   row: number;
   headerRow: number;
+  /** Width of one character of the cell font in px: 0.6 em until the font has loaded and been measured (measureAdvances). */
+  advance: number;
+  /** The same for the header font (600 weight, `header` px). */
+  headerAdvance: number;
 }
+
+/** 0.6 em to 1/100 px: the advance of the common monospace fonts, used until the real one is measured. */
+const em06 = (px: number) => Math.round(px * 60) / 100;
 
 const DENSITY_PAD: Record<GridDensity, number> = { compact: 4, comfortable: 6, roomy: 10 };
 
@@ -154,7 +165,35 @@ export function gridMetrics(s: Pick<FontSettings, "gridFontSize" | "gridFontWeig
     padding: Math.round((font * 2) / 3),
     row,
     headerRow: row + 4,
+    advance: em06(font),
+    headerAdvance: em06(Math.max(9, font - 1)),
   };
+}
+
+type Measuring = Pick<CanvasRenderingContext2D, "font" | "measureText">;
+
+/**
+ * A 2D context to measure text with, or null where there is none. jsdom (the UI tests) has no canvas and logs "not
+ * implemented" for getContext, so it is not asked.
+ */
+export function measuringContext(): Measuring | null {
+  if (typeof document === "undefined" || (typeof navigator !== "undefined" && /jsdom/.test(navigator.userAgent))) return null;
+  return document.createElement("canvas").getContext("2d");
+}
+
+/**
+ * `m` with the real character widths of `stack` (the width of "0", which every monospace character shares), to 1/100 px
+ * so the grid font's key stays stable. Unchanged without a context or when a width is not usable. Measured once per
+ * font apply, never while drawing or scrolling.
+ */
+export function measureAdvances(m: GridMetrics, stack: string, ctx: Measuring | null): GridMetrics {
+  if (!ctx) return m;
+  const at = (font: string, fallback: number) => {
+    ctx.font = font;
+    const w = ctx.measureText("0").width;
+    return Number.isFinite(w) && w > 0 ? Math.round(w * 100) / 100 : fallback;
+  };
+  return { ...m, advance: at(`${m.weight} ${m.font}px ${stack}`, m.advance), headerAdvance: at(`600 ${m.header}px ${stack}`, m.headerAdvance) };
 }
 
 /**
@@ -162,8 +201,8 @@ export function gridMetrics(s: Pick<FontSettings, "gridFontSize" | "gridFontWeig
  * fallback alone, for both a monospace and a serif fallback (one of them may happen to match). document.fonts.check()
  * cannot tell: it answers true for a family it does not know. Null when there is no canvas (tests, a locked-down webview).
  */
-export function isFontAvailable(family: string, ctx?: Pick<CanvasRenderingContext2D, "font" | "measureText"> | null): boolean | null {
-  const c = ctx ?? (typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null);
+export function isFontAvailable(family: string, ctx?: Measuring | null): boolean | null {
+  const c = ctx === undefined ? measuringContext() : ctx;
   if (!c) return null;
   const sample = "mmmmmmmmmmlli10OWQ@#";
   const width = (font: string) => {
@@ -177,8 +216,8 @@ export function isFontAvailable(family: string, ctx?: Pick<CanvasRenderingContex
 }
 
 /** Whether `family` draws every character the same width (the grid cuts text by one fixed advance). */
-export function isMonospace(family: string, ctx?: Pick<CanvasRenderingContext2D, "font" | "measureText"> | null): boolean | null {
-  const c = ctx ?? (typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null);
+export function isMonospace(family: string, ctx?: Measuring | null): boolean | null {
+  const c = ctx === undefined ? measuringContext() : ctx;
   if (!c) return null;
   c.font = `72px "${family}", monospace`;
   return Math.abs(c.measureText("iiiii").width - c.measureText("WWWWW").width) < 0.5;

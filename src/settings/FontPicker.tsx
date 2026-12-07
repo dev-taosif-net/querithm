@@ -25,14 +25,11 @@ interface Option {
   missing: boolean;
 }
 
-/** The last font the grid had of its own, so unticking "Use the editor font" brings it back. */
-let lastGridFont: { id: string; custom: string } | null = null;
-
 const nameProblem = (raw: string, surface: Surface): string | null => {
   const t = raw.trim();
   if (!t) return "Type the name of a font installed on this computer.";
   const name = sanitizeFontFamily(t);
-  if (!name) return `Use letters, digits, spaces, dots, dashes and underscores only, at most ${FONT_NAME_MAX} characters, and not a generic name such as monospace.`;
+  if (!name) return `Use letters, digits, spaces and . _ - + & ' only, at most ${FONT_NAME_MAX} characters, and not a generic name such as monospace.`;
   // Only a proportional font the canvas can measure is refused: a font that is not installed measures as the fallback.
   if (surface === "grid" && isMonospace(name) === false) return `${name} is not a monospace font. The results grid needs one whose letters all have the same width.`;
   return null;
@@ -49,7 +46,11 @@ export function FontPicker({
   // While the grid follows the editor, its picker shows the editor's font (inactive).
   const shownId = following ? s.editorFamily : s.family;
   const shownCustom = following ? s.editorCustom : s.custom;
-  if (surface === "grid" && !following) lastGridFont = { id: s.family, custom: s.custom };
+  // The last font the grid had of its own while this picker is shown, so unticking "Use the editor font" brings it back.
+  const lastGridFont = useRef<{ id: string; custom: string } | null>(null);
+  useEffect(() => {
+    if (surface === "grid" && !following) lastGridFont.current = { id: s.family, custom: s.custom };
+  }, [surface, following, s.family, s.custom]);
   const [wantCustom, setWantCustom] = useState(false);
   const fieldRef = useRef<HTMLInputElement>(null);
   const showField = !following && (s.family === "custom" || wantCustom);
@@ -69,7 +70,7 @@ export function FontPicker({
   const follow = (on: boolean) => {
     if (on) return set({ gridFontFamily: "editor" });
     // Off: the grid's own last font, else the editor's (so nothing visibly changes), else the default.
-    const from = lastGridFont ?? { id: s.editorFamily, custom: s.editorCustom };
+    const from = lastGridFont.current ?? { id: s.editorFamily, custom: s.editorCustom };
     const ok = from.id !== "custom" || (sanitizeFontFamily(from.custom) && isMonospace(sanitizeFontFamily(from.custom)) !== false);
     set(ok ? { gridFontFamily: from.id, gridFontCustom: from.id === "custom" ? from.custom : s.custom } : { gridFontFamily: MONO_PRESETS[0].id });
   };

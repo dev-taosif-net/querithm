@@ -1,0 +1,69 @@
+{
+  "date": "2026-12-07T17:10:16.255Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "note": "Scratch driver of the pnpm bench --ui steps (typing → 12k-line procedure, tabSwitch30, bigResult 1M x 40, fontSwitch30) without the SQL Server fixture (Docker not running). Noisy: about 7 parallel sessions were building. #7b is the load reference (quiet machine 2026-11-24: 31–36 ms).",
+  "results": {
+    "42": {
+      "metric": "Font switch with 30 tabs, the 12k-line procedure in front, the 1M-row grid below (p95)",
+      "unit": "ms",
+      "target": 100,
+      "value": 83.6,
+      "pass": true,
+      "p95": 83.6,
+      "samples": 15,
+      "worstMs": 83.6,
+      "tabs": 30,
+      "activeTabLines": 12004,
+      "grids": 1,
+      "status": {
+        "editor": "ok",
+        "grid": "ok",
+        "editorFor": "cascadia-mono|",
+        "gridFor": "cascadia-mono|",
+        "editorUsing": "default",
+        "gridUsing": "default"
+      },
+      "firstLoadMs": [
+        488.3,
+        69.9,
+        83.9,
+        23.1,
+        47.1
+      ],
+      "all": [
+        74,
+        77.9,
+        83.6,
+        9,
+        49.6,
+        75.9,
+        81.9,
+        48.9,
+        21.5,
+        46.5,
+        82.4,
+        71.4,
+        40.3,
+        10.5,
+        43.2
+      ]
+    },
+    "42long": {
+      "metric": "Font switch: long tasks over 50 ms while switching",
+      "unit": "tasks",
+      "target": 0,
+      "value": 2,
+      "pass": false,
+      "worstMs": 61
+    },
+    "7b": {
+      "metric": "Tab switch with 30 tabs (p95), load reference",
+      "unit": "ms",
+      "value": 44.4,
+      "samples": 50
+    }
+  }
+}

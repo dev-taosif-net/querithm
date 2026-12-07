@@ -21,7 +21,8 @@ export interface GridFont {
 export const cellFont = (stack: string, m: GridMetrics) => `${m.weight} ${m.font}px ${stack}`;
 
 export function gridFontOf(stack: string, metrics: GridMetrics, italic: boolean): GridFont {
-  return { key: `${cellFont(stack, metrics)}|${metrics.header}|${metrics.mark}|${metrics.padding}|${metrics.row}|${metrics.headerRow}|${italic ? "i" : "n"}`, stack, metrics, italic };
+  const m = metrics;
+  return { key: `${cellFont(stack, m)}|${m.header}|${m.mark}|${m.padding}|${m.row}|${m.headerRow}|${m.advance}|${m.headerAdvance}|${italic ? "i" : "n"}`, stack, metrics, italic };
 }
 
 /** What the grid draws with before the fonts are applied: the default font and size. */

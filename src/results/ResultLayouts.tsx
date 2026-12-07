@@ -6,6 +6,7 @@ import type { ArrowResultSet } from "./model";
 import { Icon } from "../app/icons";
 import { toast } from "../store/ui";
 import { COLLAPSE_AFTER, fitHeight, heightRange, heightStep, mountedPanes } from "./resultLayout";
+import { useGridFont } from "./gridScale";
 
 /** One result set on screen: of the shown run, or pinned from another kept run (read-only). */
 export interface PaneModel {
@@ -143,6 +144,8 @@ interface StackPaneProps {
   setHeight: (h: number | undefined) => void; setCollapsed: (c: boolean) => void; observe: (el: HTMLElement | null) => void; chart: boolean; cb: PaneCallbacks;
   /** What the caption shows of the set (rows and state): a pane re-renders when it changes. */
   stamp: string;
+  /** The grid's row and header height (Settings → results grid font): a fitted pane takes a new size at once. */
+  rowSize: string;
 }
 
 /**
@@ -152,7 +155,7 @@ interface StackPaneProps {
 const samePane = (a: StackPaneProps, b: StackPaneProps) =>
   !a.selected && !b.selected && a.pane.key === b.pane.key && a.pane.rs === b.pane.rs && a.pane.pinned === b.pane.pinned && a.stamp === b.stamp &&
   a.index === b.index && a.mounted === b.mounted && a.avail === b.avail && a.height === b.height && a.collapsed === b.collapsed && a.chart === b.chart &&
-  a.cb.locked === b.cb.locked;
+  a.cb.locked === b.cb.locked && a.rowSize === b.rowSize;
 
 const StackPane = memo(function StackPane({ pane, index, selected, mounted, avail, height, collapsed, setHeight, setCollapsed, observe, chart, cb }: StackPaneProps) {
   const body = useRef<HTMLDivElement>(null);
@@ -230,6 +233,8 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
   const io = useRef<IntersectionObserver | null>(null);
   const [live, setLive] = useState<string[]>([]);
   const liveRef = useRef<string[]>([]);
+  // A new grid row or header height re-fits every pane (fitHeight reads the grid font): a rare change, never a scroll.
+  const rowSize = useGridFont((g) => `${g.metrics.row}|${g.metrics.headerRow}`);
 
   // The panel's height from the ResizeObserver's first report (after the browser's own layout): measuring it here
   // forced a synchronous layout of every pane, 150 ms of a 500-set switch (CPU profile, §14 metric 37, 2026-11-14).
@@ -342,6 +347,7 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
             chart={chartKeys.has(p.key)}
             cb={cb}
             stamp={`${p.rs.rowCount}|${p.rs.complete}|${p.rs.truncated}|${p.rs.interrupted}`}
+            rowSize={rowSize}
           />
         );
       })}
