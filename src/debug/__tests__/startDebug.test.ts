@@ -10,7 +10,9 @@ vi.mock("../../ipc/client", () => ({ rpc: m.rpc, onNotify: () => () => {}, shell
 vi.mock("../../store/ui", () => ({ ask: m.ask, toast: m.toast }));
 vi.mock("../../app/actions", () => {
   class ReconnectDeclined extends Error {}
-  return { ensureSession: m.ensureSession, newQueryTab: m.newQueryTab, closeTab: m.closeTab, ReconnectDeclined };
+  // As in actions.ts: the status item's Cancel on "Connecting…" throws a ReconnectDeclined subclass.
+  class ConnectCancelled extends ReconnectDeclined {}
+  return { ensureSession: m.ensureSession, newQueryTab: m.newQueryTab, closeTab: m.closeTab, ReconnectDeclined, ConnectCancelled };
 });
 vi.mock("../../editor/editors", () => ({ editorForTab: (id: string) => m.editors.get(id), getModel: (id: string) => m.models.get(id) }));
 vi.mock("../../editor/monaco", () => ({ monaco: { editor: { MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, GUTTER_LINE_NUMBERS: 3, CONTENT_TEXT: 6 } } } }));
@@ -124,6 +126,16 @@ describe("startDebug", () => {
     const { ReconnectDeclined } = await import("../../app/actions");
     m.ask.mockResolvedValue("SELECT 1");
     m.ensureSession.mockRejectedValue(new ReconnectDeclined("Not connected."));
+    await startDebug("p", "shop", fn());
+    expect(m.toast).not.toHaveBeenCalled();
+    expect(m.closeTab).toHaveBeenCalledWith("tab1");
+    expect(m.rpc).not.toHaveBeenCalled();
+  });
+
+  it("a cancelled Connecting… says nothing and closes the placeholder tab", async () => {
+    const { ConnectCancelled } = (await import("../../app/actions")) as unknown as { ConnectCancelled: new (msg?: string) => Error };
+    m.ask.mockResolvedValue("SELECT 1");
+    m.ensureSession.mockRejectedValue(new ConnectCancelled("Connection cancelled."));
     await startDebug("p", "shop", fn());
     expect(m.toast).not.toHaveBeenCalled();
     expect(m.closeTab).toHaveBeenCalledWith("tab1");

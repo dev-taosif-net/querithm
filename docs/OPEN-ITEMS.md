@@ -112,12 +112,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   stopped mid-way is covered with fake servers only (`CancelRecoveryTests`); SQLite and DuckDB ran
   (`MetaCancelFileEngineTests`). Next: `QUERITHM_IT=1 dotnet test sidecar --filter MetaCancelIntegrationTests`; for a
   mid-call case per engine, hold a lock the catalog read waits on, then `meta.cancel`.
-- **2026-12-07 · PostgreSQL (debugger) · Cancel on a debug tab's "Connecting…" toasts.** Clicking the status item's
-  Cancel while Start Debug's tab connects shows "Debugger: Connection cancelled." (`src/debug/startDebug.ts` stays
-  quiet only for `SessionAbandoned`; the cancel throws `ConnectCancelled`, quiet everywhere else via
-  `instanceof ReconnectDeclined`). Closing that tab stays quiet. Left because another session is changing that line
-  (the declined-reconnect toast, "Pre-existing, found in the busy-feedback reviews" (2)). Next: return quietly for
-  `ConnectCancelled` there too; test in `startDebug.test.ts`.
 - **2026-12-03 · All engines · busy feedback not checked in a browser.** §14 #41 (indicator ≤ 200 ms after the click)
   and #41b (Cancel on the status item, 2026-12-07) are covered by Vitest and CSS only; `node scripts/bench/smoke-ui.mjs` and `pnpm bench` were not run (the SQL Server
   fixture cannot start while `peopledesk-tests-mssql` holds port 14333) and the smoke has no Script as step. Next: add
