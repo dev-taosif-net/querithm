@@ -4,7 +4,8 @@ Goal: schema-aware natural language → SQL, "explain this query/plan", and fix-
 model first (Ollama), cloud providers only behind explicit opt-in and the PII scrubber (CLAUDE.md §3).
 
 Slices: **E1** provider abstraction + settings → **E2** prompt context + scrubber → **E3** editor
-features (Ctrl+I, explain, fix error) → **E4** plan "Explain & optimize" → **E5** cloud providers (opt-in).
+features (Ctrl+I, explain, fix error) → **E4** plan "Explain & optimize" → **E5** cloud providers (opt-in)
+→ **E6** verified AI completion (ghost text, optional).
 
 **Start with E1.** Add the disabled-by-default setting, a sidecar provider interface, and a local fixture
 that verifies the loopback-only network policy. Then implement E2 before wiring editor actions.
@@ -62,7 +63,7 @@ RPC: `ai.settings.get/set`, `ai.models` (list from Ollama `/api/tags`), `ai.run`
   mode) → Tab accept / Esc reject.
 - "Explain selection" → side panel with markdown (rendered with HTML disabled).
 - On query error in Messages: "Ask AI to fix" → sends error text + scrubbed query → diff.
-- No inline ghost text on every keystroke in v1 (latency/cost; revisit later with a numeric target).
+- No inline ghost text on every keystroke in v1 (latency/cost); it is E6, with a numeric target.
 - Vitest: accept/reject flows, cancel mid-stream, no re-render per chunk (append to a ref, throttle paint 50 ms).
 
 ## E4 — Plan "Explain & optimize"
@@ -78,6 +79,20 @@ RPC: `ai.settings.get/set`, `ai.models` (list from Ollama `/api/tags`), `ai.run`
 - Security tests: cloud call refused without `CloudOptIn`; key never in logs/crash dumps; non-allow-listed
   host refused.
 
+## E6 — Verified AI completion (ghost text)
+Optional, opt-in, after E1–E3. Moved here from Phase 3 of the
+[completion audit](../AuditReport/completion-audit-2026-11-25.md) (2026-12-07).
+
+- Schema-grounded ghost text from a **local** model by default. A cloud model is possible only through the
+  PII scrubber (E2), with explicit opt-in (E5, CLAUDE.md §3).
+- The differentiator: every suggestion passes through tier 2 completion before it is shown:
+  - each identifier must resolve;
+  - unknown names are marked;
+  - destructive statements are never auto-accepted.
+- Accept word by word or line by line.
+- Needs: a §2 library row, a §13 / §16 entry for any new capability, and a §14 latency row (keystroke →
+  ghost text p95, plus a check that tier 1 / tier 2 completion budgets stay unchanged).
+
 ## Failure paths
 - Ollama not running → "Start Ollama or pick another provider" (no stack trace). Model missing → list models.
 - Stream cut mid-way → partial text shown as partial, nothing inserted.
@@ -89,3 +104,4 @@ RPC: `ai.settings.get/set`, `ai.models` (list from Ollama `/api/tags`), `ai.run`
 
 ## Phase E done when
 - E1–E4 on every active engine with the local provider set, E5 behind opt-in, all Security tests green, release notes explain privacy.
+- E6 is optional and does not block Phase E.

@@ -138,7 +138,7 @@ exponentially, and nothing in tier 2 can be cancelled. Being "the best" starts w
 | Automatic aliases | Mid tier | Yes; no custom masks | Small |
 | Keyword case on typing | Mid tier | Yes (option) | Parity |
 | Live diagnostics with quick fixes | Advanced tier | T-SQL ScriptDom diagnostics; none for other engines | Opportunity |
-| AI ghost text | Rare | No | Opportunity (offline / local model) |
+| AI ghost text | Rare | No | Opportunity (offline / local model); planned in [ai-copilot.md](../plans/ai-copilot.md) E6 |
 
 ## 2. Findings
 
@@ -313,19 +313,10 @@ Goal: no empty list or wrong insertion on common SQL, no runaway request, no sta
 6. **Surround-with snippets** (`$SELECTEDTEXT$`) and postfix completion.
 7. **Large-schema mode**: table names first, columns per object on demand (or columnar arrays), and per-session file-database views sending only their own objects. Target: 100k objects with an unchanged keystroke budget.
 
-### Phase 3 — Verified AI completion (optional, opt-in)
+### AI completion (moved)
 
-Schema-grounded ghost text from a **local** model by default. A cloud model is possible only through the PII scrubber, with explicit opt-in (CLAUDE.md §3).
-
-The differentiator is that every suggestion passes through tier 2 before it is shown:
-- Each identifier must resolve.
-- Unknown names are marked.
-- Destructive statements are never auto-accepted.
-
-Accepting can be done word by word or line by line. This needs:
-- a §2 library row;
-- a §13 / §16 entry for any new capability;
-- a §14 latency row.
+Verified AI completion (ghost text), the former Phase 3, is no longer part of this roadmap. It is slice E6 of the
+AI Copilot plan: [docs/plans/ai-copilot.md](../plans/ai-copilot.md#e6--verified-ai-completion-ghost-text).
 
 ## 4. How to prove "best"
 
