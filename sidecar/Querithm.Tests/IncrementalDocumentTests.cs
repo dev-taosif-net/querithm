@@ -17,7 +17,7 @@ namespace Querithm.Tests;
 /// engine — and a dialect whose state crosses statements (MySQL DELIMITER, executable comments) is always read whole.
 /// </summary>
 [Collection("timing")]
-public class IncrementalDocumentTests
+public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     static PgCompletionRules Rules(string engine) => engine switch
     {
@@ -191,6 +191,61 @@ public class IncrementalDocumentTests
         AssertSame(Whole(rules, text), doc, "mysql");
     }
 
+    // External review 2026-12-03 item 2 (M13 g): DuckDB maps U+00A0 and similar characters to spaces by a state machine that
+    // does not know block comments, so the quote in `/* don't */` changes the mapping of every later one. A region read on
+    // its own starts that machine afresh.
+
+    const string Nbsp = " ";
+
+    static void TypeAndCompare(PgCompletionRules rules, ref string text, string docId, int at, string typed, string what)
+    {
+        foreach (var ch in typed)
+        {
+            text = text.Insert(at++, ch.ToString());
+            PgDocument partial;
+            using (PgCompletionRules.Use(rules)) partial = PgDocument.Get(text, docId);
+            AssertSame(Whole(rules, text), partial, $"{what} (typed up to '{ch}' at {at})");
+        }
+    }
+
+    [Fact]
+    public void A_duckdb_unicode_space_typed_after_a_quote_in_a_block_comment_reads_as_a_whole_read()
+    {
+        var rules = Rules("duckdb");
+        var text = "/* don't */\n" + Script("duckdb", 40_000);
+        var docId = "duckdb-nbsp-" + Guid.NewGuid();
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        TypeAndCompare(rules, ref text, docId, text.LastIndexOf("USE shop.main;", StringComparison.Ordinal), "SELECT a" + Nbsp + "b FROM t;\n", "duckdb, U+00A0 after /* don't */");
+    }
+
+    [Fact]
+    public void A_duckdb_quote_typed_into_a_block_comment_changes_later_unicode_spaces_as_a_whole_read()
+    {
+        // The edit is at the top; the U+00A0 it changes is in a statement kept from the old document.
+        var rules = Rules("duckdb");
+        var text = "/* dont */\n" + Script("duckdb", 40_000) + "SELECT a" + Nbsp + "b FROM t;\n" + Script("duckdb", 2_000);
+        var docId = "duckdb-nbsp-suffix-" + Guid.NewGuid();
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        TypeAndCompare(rules, ref text, docId, "/* don".Length, "'", "duckdb, quote typed into a comment");
+        TypeAndCompare(rules, ref text, docId, "/* don't".Length, "'", "duckdb, second quote");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_duckdb_script_with_a_quote_in_a_block_comment_is_still_read_in_part(bool unicodeSpaceFarAway)
+    {
+        // The reverted fix read such a script whole on every keystroke (§14 #5f). Only an edit whose region or later text
+        // DuckDB would map differently is read whole now.
+        var rules = Rules("duckdb");
+        var text = "/* don't */\nSELECT 1" + (unicodeSpaceFarAway ? Nbsp : " ") + "AS x;\n" + Script("duckdb", 48_000);
+        var docId = "duckdb-dont-" + Guid.NewGuid();
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        var before = PgDocument.IncrementalBuilds;
+        TypeAndCompare(rules, ref text, docId, text.LastIndexOf("USE shop.main;", StringComparison.Ordinal), "SELECT orders;", "duckdb, /* don't */");
+        Assert.True(PgDocument.IncrementalBuilds - before >= 10, $"only {PgDocument.IncrementalBuilds - before} of 14 keystrokes read in part");
+    }
+
     [Fact]
     public void A_short_document_is_read_whole()
     {
@@ -226,9 +281,11 @@ public class IncrementalDocumentTests
     [InlineData("oracle")]
     [InlineData("sqlite")]
     [InlineData("duckdb")]
+    [InlineData("duckdb-dont")] // external review 2026-12-03 item 2: `/* don't */` and a U+00A0 at the top
     public void A_keystroke_in_a_1_mb_document_is_answered_within_the_budget(string engine)
     {
         var sb = new StringBuilder();
+        if (engine == "duckdb-dont") sb.Append("/* don't */\nSELECT 1").Append(Nbsp).Append("AS x;\n");
         for (var i = 0; sb.Length < 1_000_000; i++)
             sb.Append("SELECT o.id, o.status, c.full_name FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.total > ")
               .Append(i).Append(" AND o.status = 'open';\n");
@@ -266,6 +323,7 @@ public class IncrementalDocumentTests
         }
         times.Sort();
         var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
+        output.WriteLine($"{engine}: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms");
         Assert.True(p95 <= 150, $"{engine}: a keystroke in a 1 MB document took p95 {p95:F1} ms (median {times[times.Count / 2]:F1} ms)");
     }
 }

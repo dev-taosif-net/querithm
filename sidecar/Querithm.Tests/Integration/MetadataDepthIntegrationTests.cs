@@ -110,6 +110,46 @@ public class PgMetadataDepthIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task A_domain_with_a_NOT_VALID_check_and_a_named_NOT_NULL_scripts_as_it_was()
+    {
+        // External review 2026-12-03 item 5: the NOT VALID CHECK was copied into CREATE DOMAIN, and a named NOT NULL
+        // (PostgreSQL 17+, a pg_constraint row) lost its name.
+        await using var h = new TestHost();
+        await h.EnsureDatabaseAsync(Engine.Pg, Db);
+        var (_, sid) = await h.OpenPgAsync(Db);
+        await Ok(h, sid, """
+            DROP TABLE IF EXISTS q_v_items; DROP DOMAIN IF EXISTS q_v_qty;
+            CREATE DOMAIN q_v_qty AS int CONSTRAINT q_v_qty_required NOT NULL CONSTRAINT q_v_qty_max CHECK (VALUE < 1000);
+            CREATE TABLE q_v_items (q q_v_qty);
+            INSERT INTO q_v_items VALUES (-5);
+            ALTER DOMAIN q_v_qty ADD CONSTRAINT q_v_qty_pos CHECK (VALUE > 0) NOT VALID;
+            """);
+        async Task<string> One(string query)
+        {
+            var (done, batches, _) = await h.RunAsync(sid, query);
+            Assert.Equal(ExecState.Done, done.State);
+            return ((Apache.Arrow.StringArray)batches[0].Column(0)).GetString(0);
+        }
+        var major = int.Parse(await One("SHOW server_version_num"), System.Globalization.CultureInfo.InvariantCulture) / 10000;
+
+        var sql = (await h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = new ObjectRef { Schema = "public", Name = "q_v_qty", Kind = ObjectKind.Type }, Kind = ScriptKind.Create })).Sql;
+        var create = sql[..(sql.IndexOf(';') + 1)];
+        Assert.StartsWith("CREATE DOMAIN public.q_v_qty AS integer", create);
+        Assert.Contains("CONSTRAINT q_v_qty_max CHECK", create);
+        Assert.DoesNotContain("NOT VALID", create);
+        Assert.DoesNotContain("q_v_qty_pos", create);
+        Assert.Contains("ALTER DOMAIN public.q_v_qty ADD CONSTRAINT q_v_qty_pos CHECK ((VALUE > 0)) NOT VALID;", sql);
+        if (major >= 17) Assert.Contains("CONSTRAINT q_v_qty_required NOT NULL", create);
+        else Assert.Contains(" NOT NULL", create);
+
+        // The script runs (CREATE DOMAIN refuses NOT VALID) and gives the domain back with the same validated flags.
+        await Ok(h, sid, "DROP TABLE q_v_items; DROP DOMAIN q_v_qty;\n" + sql);
+        Assert.Equal("q_v_qty_max:true,q_v_qty_pos:false",
+            await One("SELECT string_agg(conname || ':' || convalidated, ',' ORDER BY conname) FROM pg_constraint WHERE contypid = 'q_v_qty'::regtype AND contype = 'c'"));
+        await Ok(h, sid, "DROP DOMAIN q_v_qty;");
+    }
+
+    [IntegrationFact]
     public async Task COMMENT_ON_is_seen_by_an_incremental_refresh()
     {
         await using var h = new TestHost();

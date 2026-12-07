@@ -5,25 +5,41 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Completion and metadata
 
-- **2026-12-03 · SQL Server · parameter defaults cost on a full refresh (unprofiled).**
-  `sidecar/Querithm.Intelligence.TSql/ModuleParameterDefaults.cs` `Read` lexes up to 64 KB of each module's definition
-  with a new ScriptDom parser. Next: time a refresh of about 500 procedures of 64 KB, then try a growing prefix that stops at
-  the header's AS / RETURNS; add a §14 row. Detail: [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 1.
-- **2026-12-03 · DuckDB · partial re-read vs Unicode spaces after `/* don't */`.**
-  `PgDocument.Incremental` can tokenize a U+00A0 differently from a whole read when a block comment holds a quote. A
-  `CarriesState` fix was reverted (whole re-read on every keystroke). Next: a narrower trigger plus the test in
-  [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 2.
-- **2026-12-03 · DuckDB · niladic built-ins missing from `Data/duckdb.json`** (`current_timestamp`, `current_time`,
-  `localtime`, `localtimestamp`). No user effect until something reads `SystemCatalog.Niladic`. Item 3 of the same report.
-- **2026-12-03 · Catalogs · polish.** DuckDB `arg_max` family floods signature help (about 92 overloads); `pg.json`
-  lacks `array_cat` / `starts_with` (description filter in `SystemCatalogGenerator.Pg`); unquoted names in the generator's
-  SQL (dev only); per-object key strings on catalog load. Item 4 of the same report.
+- **2026-12-07 · PostgreSQL · `pg.json` entries added by hand, generator not run.** `array_cat` and `starts_with` were
+  written into `sidecar/Querithm.Intelligence.Catalog/Data/pg.json` as the changed `SystemCatalogGenerator.Pg` would
+  write them (its description filter now keeps `DocumentedOperatorFunctions`); the PostgreSQL generator needs the Docker
+  fixture, which was not running. Next: `QUERITHM_IT=1 QUERITHM_GEN_CATALOGS=1 dotnet test sidecar --filter
+  "FullyQualifiedName~SystemCatalogGenerator.Pg"` on the fixture; `git diff` of `pg.json` must show no change. Detail:
+  [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 4.
 - **2026-12-03 · All engines · "Pick columns…" from the command palette replaces the word at the caret**
   (`src/editor/editorActions.ts` `pickColumnsIn`: `SELECT * FROM orders|` → `SELECT * FROM a, b`). Next: replace the word
   only on the completion path; test in `src/editor/__tests__/editorActions.test.ts`.
-- **2026-12-03 · PostgreSQL · type scripting of domains.** `PostgresPlans.cs` `ScriptTypeAsync`: a `NOT VALID` CHECK is
-  copied into CREATE DOMAIN (probably refused; check on the fixture); a named NOT NULL constraint (PostgreSQL 17+) loses
-  its name. Next: an integration case in `PgMetadataDepthIntegrationTests`.
+- **2026-12-07 · PostgreSQL · domain scripting fix not run against a server.** `PostgresScripter.DomainScript` now writes a
+  NOT VALID CHECK as `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` after the CREATE and keeps a named NOT NULL (PostgreSQL
+  17+); unit tests in `sidecar/Querithm.Tests/PgDomainScriptTests.cs` pass, but the integration case
+  `PgMetadataDepthIntegrationTests.A_domain_with_a_NOT_VALID_check_and_a_named_NOT_NULL_scripts_as_it_was` was not run
+  (no Docker), and the fixture's `postgres` is 16, so the named NOT NULL path needs the `postgres17` service. Next: run
+  that test with `QUERITHM_IT=1` on both. Detail: [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 5.
+- **2026-12-07 · DuckDB · a 1 MB UTF-8 copy per keystroke when a script holds a U+00A0-like character (unmeasured GC cost).**
+  `DuckDbTokenizer.SameInPart` (via `WholeOffsets` → `MappedOffsets`) encodes the whole new text with
+  `Encoding.UTF8.GetBytes` on each keystroke of such a script: a large-object-heap array freed only by gen-2 collections.
+  The 2.75 ms in §14 #5f is time only, and the 1 MB keystroke test collects garbage before each key, so this load is not
+  measured. Found by the self-review, judged a nit. Next: measure gen-2 counts over 100 keystrokes (`dotnet-counters`),
+  and if they rise, run the state machine over a pooled buffer or over the UTF-16 text directly.
+- **2026-12-07 · Tests · two pre-existing failures seen in a git worktree under load (catalog / tokenizer branch).**
+  `Security/PentestConnStrInjectionTests` (MySQL and PostgreSQL socket-host cases) fail in a `.claude/worktrees/…`
+  checkout: the test's socket path under `bin\Debug\net10.0` is over the 108-character limit for Unix domain sockets on
+  Windows (`ArgumentOutOfRangeException`), and the PostgreSQL cases time out after it; they fail the same at HEAD 623254e.
+  `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers` (2 MB document, 100 ms
+  deadlines, 60 s cap) failed for 4–5 engines in Debug while about 7 other test runs shared the machine, and also failed at
+  HEAD in the same conditions (SQLite 60 s, DuckDB 29 s); it passed in Release on the branch (8/8, 5 s) and in Debug at
+  HEAD when the machine was quieter (8/8, 9 s). Next: make the socket path short (a temp dir, not the output folder);
+  rerun the LargeDocument test on an idle machine and, if it still misses, look at `BackgroundBuild`'s slot semaphore
+  under load.
+- **2026-12-07 · SQL Server, DuckDB · bench and integration runs skipped for the catalog / tokenizer fixes.** No Docker:
+  `pnpm bench` (§14 #10 for the parameter-defaults change, the engine pass) and `QUERITHM_IT=1` were not run; the new §14
+  #10e row was measured in-process only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #10e, #5f). Next: `pnpm bench -- --engine`
+  with the fixture up; #10 must stay within 20 % of its last `bench/results/` run.
 - **2026-12-03 · All engines · a session view's notes are cleared by its own `meta.updated`** (`src/store/snapshots.ts`,
   `notes: e.notes ?? null` in both update paths; the session-local event carries no notes). Next: keep them as `pathOf`
   keeps the search path; test in `src/store/__tests__/snapshots.test.ts`.

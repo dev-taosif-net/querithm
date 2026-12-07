@@ -259,8 +259,9 @@ public sealed class SqlServerMetadata : IMetadataProvider
                 // At most what ModuleParameterDefaults reads: a large module's body never crosses the wire for its header.
                 cmd.CommandText = $"SELECT m.object_id, LEFT(m.definition, {ModuleParameterDefaults.MaxHeaderChars}) FROM sys.sql_modules m WHERE m.object_id IN ({string.Join(",", withParams.Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)))})";
                 await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                var parser = TSqlParsing.NewParser(); // one for every module of this read
                 while (await r.ReadAsync(ct).ConfigureAwait(false))
-                    if (!r.IsDBNull(1) && ModuleParameterDefaults.Read(r.GetString(1)) is { Count: > 0 } d) defaults[r.GetInt32(0)] = d;
+                    if (!r.IsDBNull(1) && ModuleParameterDefaults.Read(r.GetString(1), parser) is { Count: > 0 } d) defaults[r.GetInt32(0)] = d;
             }
         }
         if (columnComments.Count > 0)

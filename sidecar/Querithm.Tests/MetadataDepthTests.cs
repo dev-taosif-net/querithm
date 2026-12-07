@@ -1,4 +1,5 @@
 using Querithm.Intelligence.TSql;
+using Xunit.Abstractions;
 
 namespace Querithm.Tests;
 
@@ -65,6 +66,47 @@ public class ModuleParameterDefaultsTests
         Assert.Equal("1", d["@a"]);
         Assert.False(d.ContainsKey("@late"));
     }
+
+    [Fact]
+    public void A_header_cut_by_a_prefix_at_any_point_reads_as_the_whole_text()
+    {
+        // External review 2026-12-03 item 1: the text is lexed in growing prefixes (2 KB, then ×4). Whatever token the first
+        // prefix cuts (a string default, a parameter name, the AS itself, a comment), the answer is the whole header's.
+        var parser = TSqlParsing.NewParser();
+        for (var pad = ModuleParameterDefaults.FirstPrefixChars - 120; pad < ModuleParameterDefaults.FirstPrefixChars + 40; pad++)
+        {
+            var filler = new string('x', pad - 60);
+            var cases = new (string Sql, Dictionary<string, string> Want)[]
+            {
+                ($"CREATE PROCEDURE p @a int = 1, @s nvarchar(max) = N'{filler}' AS SELECT 1", new() { ["@a"] = "1", ["@s"] = $"N'{filler}'" }),
+                ($"CREATE PROCEDURE p @a int = 1, @{filler} int = 7 AS SELECT 1", new() { ["@a"] = "1", [$"@{filler}"] = "7" }),
+                ($"CREATE PROCEDURE p @a int = 1 /* {filler} */, @b int = 2 AS SELECT 1", new() { ["@a"] = "1", ["@b"] = "2" }),
+                ($"CREATE PROCEDURE p @a int = 1, @b int = 2 {new string(' ', pad - 40)}AS SELECT @x = 3", new() { ["@a"] = "1", ["@b"] = "2" }),
+                ($"CREATE FUNCTION f (@a int = 1, @b varchar(9) = 'q') -- {filler}\nRETURNS int AS BEGIN RETURN 1 END", new() { ["@a"] = "1", ["@b"] = "'q'" }),
+                ($"/* {filler} */ CREATE PROCEDURE p @a int = 4 AS SELECT 1", new() { ["@a"] = "4" }),
+            };
+            foreach (var (sql, want) in cases)
+            {
+                var body = sql + "\n" + string.Concat(Enumerable.Repeat("DECLARE @z int = 9; SELECT @z;\n", 400));
+                Assert.Equal(want, ModuleParameterDefaults.Read(body, parser).ToDictionary(k => k.Key, k => k.Value));
+            }
+        }
+    }
+
+    [Fact]
+    public void A_name_that_only_starts_like_a_keyword_at_the_cut_is_not_read_as_one()
+    {
+        // A prefix that ends inside `ASSEMBLY_X` lexes an `AS` there, which ends a list without parentheses: trusting the
+        // prefix's last token would lose @b's default.
+        var parser = TSqlParsing.NewParser();
+        for (var pad = ModuleParameterDefaults.FirstPrefixChars - 40; pad < ModuleParameterDefaults.FirstPrefixChars + 10; pad++)
+        {
+            var sql = "CREATE PROCEDURE p @a int = 1, @b sysname =" + new string(' ', pad - 43) + "ASSEMBLY_X AS SELECT 1" + NL + new string('-', 9000);
+            Assert.Equal(new Dictionary<string, string> { ["@a"] = "1", ["@b"] = "ASSEMBLY_X" }, ModuleParameterDefaults.Read(sql, parser).ToDictionary(k => k.Key, k => k.Value));
+        }
+    }
+
+    const string NL = "\n";
 }
 
 /// <summary>Review 2026-12-02: a PostgreSQL search_path setting read as the server reads it (case, quotes, commas, $user).</summary>
@@ -80,4 +122,45 @@ public class PgSearchPathNamesTests
     [InlineData("Ärger, X", "u", new[] { "Ärger", "x" })]
     public void Names_follow_the_servers_own_reading(string setting, string user, string[] expected) =>
         Assert.Equal(expected, Querithm.Providers.Postgres.PostgresMetadata.SearchPathNames(setting, user));
+}
+
+/// <summary>
+/// External review 2026-12-03 item 1: the cost of reading parameter defaults on a full SQL Server refresh, which fetches up
+/// to <see cref="ModuleParameterDefaults.MaxHeaderChars"/> of every module with parameters (§14 #10e).
+/// </summary>
+[Collection("timing")]
+public class ModuleParameterDefaultsTimingTests(ITestOutputHelper output)
+{
+    /// <summary>A procedure as the fixture writes them: a short header with defaults, then a body that fills 64 KB.</summary>
+    internal static string Module(int n)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"CREATE PROCEDURE dbo.p{n} @id int, @top int = 10, @name nvarchar(40) = N'x', @from datetime2 = NULL, @flag bit = 0\nAS\nBEGIN\n");
+        var i = 0;
+        while (sb.Length < ModuleParameterDefaults.MaxHeaderChars - 200)
+            sb.Append($"  SELECT o.OrderId, o.Total, c.Name FROM dbo.Orders{i % 40} o JOIN dbo.Customers c ON c.Id = o.CustomerId WHERE o.Total > @top AND c.Name = @name; -- line {i++}\n");
+        return sb.Append("END\n").ToString();
+    }
+
+    [Fact]
+    [Trait("Category", "Measure")]
+    public void Five_hundred_64_KB_modules_read_their_defaults_within_the_budget()
+    {
+        var modules = Enumerable.Range(0, 500).Select(Module).ToArray();
+        ModuleParameterDefaults.Read(modules[0]); // JIT
+        var times = new List<double>();
+        for (var run = 0; run < 5; run++)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var found = 0;
+            var parser = TSqlParsing.NewParser(); // as SqlServerMetadata: one per read
+            foreach (var m in modules) found += ModuleParameterDefaults.Read(m, parser).Count;
+            times.Add(sw.Elapsed.TotalMilliseconds);
+            Assert.Equal(500 * 4, found);
+        }
+        times.Sort();
+        output.WriteLine($"500 modules of {modules[0].Length / 1024} KB: median {times[2]:F1} ms, worst {times[4]:F1} ms");
+        // Before (the whole 64 KB lexed per module, a parser each): 6,416 ms median on this machine under load. §14 #10e.
+        Assert.True(times[2] < TestTime.Budget(500), $"median {times[2]:F1} ms");
+    }
 }

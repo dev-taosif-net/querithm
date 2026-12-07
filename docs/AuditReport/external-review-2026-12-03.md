@@ -9,49 +9,53 @@ This report now lists only what is still open: the findings that were fixed and 
 
 | Finding | What is open |
 |---|---|
-| M7 T-SQL parameter defaults | The performance part (item 1) |
-| M12 (d) DuckDB `pg_catalog` | The niladic part (item 3) |
-| M13 (g) DuckDB `CarriesState` | The whole finding; the fix was reverted (item 2) |
-| L-e catalog / generator polish | The whole finding (item 4) |
+| L-e catalog / generator polish | `pg.json`'s two new entries were added by hand: regenerate on the fixture to confirm (item 4) |
+
+Fixed 2026-12-07 (branch `claude/fix-catalogs-tokenizer-37a027`): M7's performance part (item 1), M12 (d)'s niladic part
+(item 3), M13 (g) (item 2), the rest of L-e (item 4) and the domain bullet of item 5 (its server run is still open, see
+there).
 
 ## Open items
 
-1. **T-SQL parameter defaults: cost on a full refresh (M7, perf part).**
-   `sidecar/Querithm.Intelligence.TSql/ModuleParameterDefaults.cs` `Read` builds a new `TSql160Parser` for each module and
-   lexes up to 64 KB of its definition. `SqlServerMetadata` fetches `LEFT(definition, 65536)` for every module with parameters,
-   so the class comment "a body costs nothing" is wrong. Not changed: no profile yet (CLAUDE.md §4 "Profile before
-   optimizing"). Next step: time a refresh of about 500 procedures of 64 KB each, then try a growing prefix (2 KB, ×4 up to
-   64 KB) that stops once the header walk finds AS / RETURNS before the prefix ends, and one parser per `GetDetails` call.
-   Add a §14 row with the numbers.
+1. **T-SQL parameter defaults: cost on a full refresh (M7, perf part). Fixed 2026-12-07.** Profiled first (500
+   procedures of 64 KB, `dotnet-trace` on a Release console replay): 96 % of `Read` was ScriptDom's `GetTokenStream`, a
+   parser's construction about 0. `Read` now lexes a growing prefix (2 KB, ×4 up to 64 KB) and stops once the header walk
+   ends at a token the prefix holds whole (16 characters of lexer lookahead to spare); `SqlServerMetadata` passes one parser
+   for the whole read. 500 modules: 6,416 ms → 138 ms median (§14 #10e). The "a body costs nothing" comment is fixed.
+   Tests: `ModuleParameterDefaultsTests` (any cut point of the first prefix reads as the whole text; both new ones fail
+   without the whole-token check) and `ModuleParameterDefaultsTimingTests`.
 
-2. **DuckDB partial re-read vs Unicode spaces (M13 g).**
-   DuckDB maps U+00A0 and similar characters to spaces, but its mapper does not know block comments: a quote inside
-   `/* don't */` changes the mapping for later statements. `PgDocument.Incremental` re-reads a region from a fresh state, so
-   in a script of 32 KB or more with such a comment, a U+00A0 typed later can tokenize differently from a whole read.
-   A fix (`CarriesState` = "a block comment holds a quote") was tried and reverted: every DuckDB script with
-   `/* don't */` would be read whole on each keystroke (150–650 ms a key on 1 MB, §14 #5f). Needs a narrower trigger, for
-   example one that also sees a mapped-space character in the edited region. Test idea: a 32 KB+ DuckDB script with
-   `/* don't */` early and `SELECT a` + U+00A0 + `b FROM t;` later; compare the incremental tokens with a whole read.
+2. **DuckDB partial re-read vs Unicode spaces (M13 g). Fixed 2026-12-07.** A new rules hook,
+   `PgCompletionRules.SameInPart`, asked before each region read: DuckDB's (`DuckDbTokenizer.SameInPart`) compares the
+   characters a whole read of the new text maps with those the region read on its own maps and, after the region, with
+   those the old text mapped. Only when they differ is the text read whole; a script without a U+00A0-like character, or
+   whose region and later text map as before, is still read in part, `/* don't */` or not. Cost on 1 MB: 0.05 ms a
+   keystroke without such a character (the old text's answer is kept per text, the region scanned), 2.75 ms with one
+   (§14 #5f). Tests in `IncrementalDocumentTests`: the report's 32 KB+ case and a quote typed into the comment above a kept
+   U+00A0 both failed before the fix; a `/* don't */` script is still read in part; the 1 MB keystroke test has a
+   `duckdb-dont` case.
 
-3. **DuckDB niladic built-ins (M12 d).** `Data/duckdb.json` lacks `current_timestamp`, `current_time`, `localtime`,
-   `localtimestamp` as niladic entries (the generator only flags names `duckdb_functions()` returns). Nothing outside tests
-   reads `SystemCatalog.Niladic` today, so no user sees it; add them the way the PG generator does when something does.
+3. **DuckDB niladic built-ins (M12 d). Fixed 2026-12-07.** The generator adds the four names `duckdb_functions()` does not
+   list, typed by the engine's `typeof`, as the PostgreSQL generator adds its own; `duckdb.json` regenerated with the
+   bundled DuckDB 1.5.6 (an unchanged generator reproduced the old file byte for byte first).
 
-4. **Catalog and generator polish (L-e).**
-   - `duckdb.json`: the `arg_max` / `arg_min` family (10 names × about 92 overloads) is about 918 of 2,489 overloads;
-     signature help shows 92 signatures. Dedupe overloads by parameter names, or cap them.
-   - `pg.json`: `array_cat` and `starts_with` are still missing. They are now dropped by the description filter in
-     `SystemCatalogGenerator.Pg` ("implementation of … operator"), not by the removed `pg_operator` filter.
-   - The generator interpolates names into SQL unquoted (dev-only, fixture-only).
-   - `SystemCatalog` builds a `schema + "\u0001" + name` string per object while loading (about 2,200 on Oracle, once).
+4. **Catalog and generator polish (L-e). Fixed 2026-12-07, one check open.**
+   - `duckdb.json`: overloads merged per list of parameter names (a parameter keeps its type where the merged ones
+     agree), 2,489 → 911; `arg_max` shows 2 signatures.
+   - `pg.json`: the description filter keeps `array_cat` and `starts_with` (`DocumentedOperatorFunctions`); both entries
+     were added to `pg.json` by hand as the generator writes them. **Open:** regenerate on the fixture to confirm (no
+     Docker on 2026-12-07; `docs/OPEN-ITEMS.md`).
+   - The generator quotes the names it reads back into SQL (DuckDB, SQLite; the SQLite file regenerated unchanged).
+   - `SystemCatalog.IdOf` hashes schema and name in turn, no joined string; the ids are unchanged (tested).
 
 5. **Found by the self-review, in earlier Phase 1 code (not part of the fix pass).**
    - `src/editor/editorActions.ts` `pickColumnsIn`: run from the command palette with the caret touching a word, the
      picked columns replace that whole word (`SELECT * FROM orders|` → `SELECT * FROM a, b`). The completion path is fine.
      Replace the word only on the completion path, or only when it is a column-name prefix; otherwise insert at the caret.
-   - `sidecar/Querithm.Providers.Postgres/PostgresPlans.cs` `ScriptTypeAsync` (domain): a CHECK added `NOT VALID` comes
-     back from `pg_get_constraintdef` with `NOT VALID`, which CREATE DOMAIN probably refuses (not checked on a server);
-     a named domain NOT NULL constraint (PostgreSQL 17+) loses its name.
+   - `sidecar/Querithm.Providers.Postgres/PostgresPlans.cs` `ScriptTypeAsync` (domain). **Fixed 2026-12-07:** a NOT VALID
+     CHECK (read as `CHECK (` + `pg_get_expr(conbin, 0)` + `)`) follows the CREATE as `ALTER DOMAIN … ADD CONSTRAINT …
+     NOT VALID`; a PostgreSQL 17+ NOT NULL row keeps its name. Unit tests `PgDomainScriptTests`; the integration case in
+     `PgMetadataDepthIntegrationTests` was written but not run (no Docker; the PG 17 path needs `postgres17`).
    - `src/store/snapshots.ts` (`notes: e.notes ?? null`, both update paths): a session view's own `meta.updated` carries no
      notes, so it clears the view's notes. The search path already keeps its value in that case (`pathOf`); notes need
      the same.

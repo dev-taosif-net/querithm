@@ -244,14 +244,24 @@ public sealed class PostgresScripter : IObjectScripter
                 create = $"CREATE TYPE {name} AS ENUM (\n{string.Join(",\n", lines)}\n);";
                 break;
             case "d":
+                var constraints = new List<DomainConstraint>();
                 await using (var cmd = c.CreateCommand())
                 {
-                    cmd.CommandText = "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE contypid = @o::oid AND contype <> 'n' ORDER BY conname";
+                    // A NOT VALID CHECK's text without the NOT VALID pg_get_constraintdef appends (the same deparse it uses);
+                    // NOT NULL rows exist from PostgreSQL 17 on (named: CONSTRAINT x NOT NULL). External review 2026-12-03 item 5.
+                    cmd.CommandText = """
+                        SELECT conname, contype = 'n', convalidated,
+                               CASE WHEN contype = 'n' THEN 'NOT NULL'
+                                    WHEN NOT convalidated THEN 'CHECK (' || pg_get_expr(conbin, 0) || ')'
+                                    ELSE pg_get_constraintdef(oid) END
+                        FROM pg_constraint WHERE contypid = @o::oid ORDER BY contype <> 'n', conname
+                        """;
                     Param(cmd, "o", typeOid);
                     await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-                    while (await r.ReadAsync(ct).ConfigureAwait(false)) lines.Add($"    CONSTRAINT {PostgresMetadata.QuoteIdent(r.GetString(0))} {r.GetString(1)}");
+                    while (await r.ReadAsync(ct).ConfigureAwait(false))
+                        constraints.Add(new DomainConstraint(r.GetString(0), r.GetBoolean(1), r.GetBoolean(2), r.GetString(3)));
                 }
-                create = $"CREATE DOMAIN {name} AS {baseType}{(def != null ? " DEFAULT " + def : "")}{(notNull ? " NOT NULL" : "")}{(lines.Count > 0 ? "\n" + string.Join("\n", lines) : "")};";
+                create = DomainScript(name, baseType ?? "", def, notNull, constraints);
                 break;
             case "c":
                 await using (var cmd = c.CreateCommand())
@@ -272,6 +282,28 @@ public sealed class PostgresScripter : IObjectScripter
         {
             var p = cmd.CreateParameter(); p.ParameterName = n; p.Value = v; cmd.Parameters.Add(p);
         }
+    }
+
+    /// <summary>A domain's constraint: its name, whether it is NOT NULL (PostgreSQL 17+ rows), validated, and its definition without NOT VALID.</summary>
+    internal sealed record DomainConstraint(string Name, bool IsNotNull, bool Validated, string Definition);
+
+    /// <summary>
+    /// CREATE DOMAIN with its validated constraints, then one <c>ALTER DOMAIN … ADD CONSTRAINT … NOT VALID</c> per constraint
+    /// that was added NOT VALID (external review 2026-12-03 item 5): CREATE DOMAIN takes no NOT VALID, and creating the
+    /// constraint valid would claim a check the existing data was never put through. A NOT NULL row (PostgreSQL 17+) keeps
+    /// its name; before 17 there is none and <paramref name="notNull"/> (<c>typnotnull</c>) says it.
+    /// </summary>
+    internal static string DomainScript(string name, string baseType, string? defaultExpr, bool notNull, IReadOnlyList<DomainConstraint> constraints)
+    {
+        var sb = new StringBuilder($"CREATE DOMAIN {name} AS {baseType}");
+        if (defaultExpr != null) sb.Append(" DEFAULT ").Append(defaultExpr);
+        if (notNull && !constraints.Any(k => k.IsNotNull)) sb.Append(" NOT NULL");
+        foreach (var k in constraints.Where(k => k.Validated))
+            sb.Append("\n    CONSTRAINT ").Append(PostgresMetadata.QuoteIdent(k.Name)).Append(' ').Append(k.Definition);
+        sb.Append(';');
+        foreach (var k in constraints.Where(k => !k.Validated))
+            sb.Append("\nALTER DOMAIN ").Append(name).Append(" ADD CONSTRAINT ").Append(PostgresMetadata.QuoteIdent(k.Name)).Append(' ').Append(k.Definition).Append(" NOT VALID;");
+        return sb.ToString();
     }
 
     static async Task<string> ScriptForeignServerAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)

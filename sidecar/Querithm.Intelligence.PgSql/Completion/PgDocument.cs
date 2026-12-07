@@ -191,6 +191,9 @@ sealed class PgDocument
             if (b >= sts.Count) c = sts.Count;
             var to = c < sts.Count ? starts[c] + delta : text.Length; // exclusive, in the new text
             if (to - from > text.Length / 2) return null; // as much as reading it whole
+            // A pass over the whole text before tokenizing (DuckDB's Unicode spaces) must see the region and the text after it
+            // as it did; checked first, as it is cheaper than the region's read (external review 2026-12-03 item 2).
+            if (rules.SameInPart?.Invoke(o, text, from, to) == false) return null;
             var middle = Read(text, from, to, a < 0 ? 0 : raw[leftRaw].Line, rules);
             if (middle == null) return null;
             var (midRaw, midStatements, midUnits) = middle.Value;

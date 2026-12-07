@@ -169,6 +169,14 @@ public sealed class PgCompletionRules
     /// </summary>
     public Func<List<PgToken>, bool>? CarriesState { get; init; }
 
+    /// <summary>
+    /// Whether a document read in part — new text [from..to) read on its own, the old document's tokens kept before and after
+    /// it (moved by the change) — sees the text as a whole read does, as far as a pass the dialect makes over the whole text
+    /// before tokenizing goes (DuckDB: the Unicode spaces it maps to ASCII spaces, by a state machine that does not know
+    /// block comments). Arguments: old text, new text, from, to (in the new text). Null: no such pass. False: read whole.
+    /// </summary>
+    public Func<string, string, int, int, bool>? SameInPart { get; init; }
+
     internal readonly ConditionalWeakTable<SchemaSnapshot, PgSchema> Schemas = new();
 
     public string Quote(string name) => IsPlain(name) ? name : Delimit(name);

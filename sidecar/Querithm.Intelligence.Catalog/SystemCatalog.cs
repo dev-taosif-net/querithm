@@ -103,10 +103,16 @@ public sealed class SystemCatalog
     }
 
     /// <summary>A stable negative id per (schema, name): never one a server gives a user object (they are positive or hashes ≥ 0).</summary>
-    static long IdOf(string schema, string name)
+    /// <remarks>
+    /// FNV-1a over schema, U+0001, name — fed in turn, not joined into a string per object first (review 2026-12-03 L-e:
+    /// about 2,200 strings on Oracle's load); the ids are the ones the joined string gave.
+    /// </remarks>
+    internal static long IdOf(string schema, string name)
     {
         var h = 14695981039346656037UL;
-        foreach (var ch in schema + "\u0001" + name) { h ^= ch; h *= 1099511628211UL; }
+        foreach (var ch in schema) { h ^= ch; h *= 1099511628211UL; }
+        h ^= '\u0001'; h *= 1099511628211UL;
+        foreach (var ch in name) { h ^= ch; h *= 1099511628211UL; }
         return -2 - (long)(h & 0x3FFF_FFFF_FFFF_FFFFUL);
     }
 }

@@ -80,6 +80,18 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
 
     // ------------------------------------------------------------------------------------------ PostgreSQL
 
+    /// <summary>
+    /// Functions the PostgreSQL documentation lists by name although pg_proc describes them as an operator's implementation
+    /// (external review 2026-12-03 item 4: the description filter dropped them): kept, with that description.
+    /// </summary>
+    static readonly string[] DocumentedOperatorFunctions = ["array_cat", "starts_with"];
+
+    /// <summary>A PostgreSQL / DuckDB string literal ('' doubled).</summary>
+    static string PgLiteral(string s) => "'" + s.Replace("'", "''") + "'";
+
+    /// <summary>A PostgreSQL / DuckDB / SQLite delimited identifier ("" doubled).</summary>
+    static string Ident(string s) => "\"" + s.Replace("\"", "\"\"") + "\"";
+
     [IntegrationFact(Gate)]
     public async Task Pg()
     {
@@ -95,7 +107,7 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
             """);
         // Functions a query calls: not an operator's, a type's I/O, an aggregate's support or a handler, nothing taking
         // or returning internal / cstring, nothing named _x. Parameters as written in CREATE FUNCTION, defaults in [ ].
-        var fn = await Rows(c, """
+        var fn = await Rows(c, $$"""
             SELECT p.proname,
                    ARRAY(SELECT CASE WHEN a.inord > p.pronargs - p.pronargdefaults THEN '[' ELSE '' END
                                 || CASE WHEN a.mode = 'v' THEN 'VARIADIC ' ELSE '' END
@@ -118,8 +130,8 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
               AND p.prorettype NOT IN ('internal'::regtype, 'cstring'::regtype, 'trigger'::regtype, 'event_trigger'::regtype, 'language_handler'::regtype,
                                        'fdw_handler'::regtype, 'index_am_handler'::regtype, 'table_am_handler'::regtype, 'tsm_handler'::regtype)
               AND NOT ('internal'::regtype::oid = ANY(p.proargtypes::oid[])) AND NOT ('cstring'::regtype::oid = ANY(p.proargtypes::oid[]))
-              AND COALESCE(d.description, '') NOT LIKE 'implementation of %' AND COALESCE(d.description, '') NOT LIKE 'I/O%'
-              AND COALESCE(d.description, '') NOT LIKE '%support'
+              AND (COALESCE(d.description, '') NOT LIKE 'implementation of %' OR p.proname IN ({{string.Join(", ", DocumentedOperatorFunctions.Select(PgLiteral))}}))
+              AND COALESCE(d.description, '') NOT LIKE 'I/O%' AND COALESCE(d.description, '') NOT LIKE '%support'
             ORDER BY p.proname, p.oid
             """);
         string[] niladic = ["current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp", "current_user", "localtime", "localtimestamp", "session_user", "system_user", "user"];
@@ -240,6 +252,26 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
 
     // ------------------------------------------------------------------------------------------ DuckDB
 
+    /// <summary>
+    /// One overload per list of parameter names (external review 2026-12-03 item 4): DuckDB lists one per type combination,
+    /// so arg_max and its family had 92 each and signature help showed them all. A parameter keeps its type where every
+    /// merged overload agrees, else shows its name alone; the result likewise, else none.
+    /// </summary>
+    internal static CatalogOverload[] MergeSameNames(CatalogOverload[] overloads)
+    {
+        static string NameOf(string param) => param.IndexOf(' ') is var sp and > 0 ? param[..sp] : param;
+        return overloads.GroupBy(o => string.Join(",", o.Params.Select(NameOf)), StringComparer.Ordinal).Select(g =>
+        {
+            var first = g.First();
+            if (g.Count() == 1) return first;
+            return new CatalogOverload
+            {
+                Params = first.Params.Select((p, i) => g.All(o => o.Params[i] == p) ? p : NameOf(p)).ToArray(),
+                Returns = g.All(o => o.Returns == first.Returns) ? first.Returns : "",
+            };
+        }).ToArray();
+    }
+
     [IntegrationFact(Gate)]
     public async Task DuckDb()
     {
@@ -257,9 +289,9 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
             catch (DuckDBException) { /* takes arguments: not listed */ }
         }
         foreach (var r in await Rows(c, "SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type = 'table' AND function_name LIKE 'duckdb\\_%' ESCAPE '\\' ORDER BY 1"))
-            await Describe("main", S(r[0]), "function", S(r[0]) + "()");
+            await Describe("main", S(r[0]), "function", Ident(S(r[0])) + "()");
         foreach (var r in await Rows(c, "SELECT schema_name, view_name FROM duckdb_views() WHERE internal AND schema_name IN ('information_schema', 'pg_catalog') ORDER BY 1, 2"))
-            await Describe(S(r[0]), S(r[1]), "view", $"{S(r[0])}.{S(r[1])}");
+            await Describe(S(r[0]), S(r[1]), "view", $"{Ident(S(r[0]))}.{Ident(S(r[1]))}");
         var fn = await Rows(c, """
             SELECT function_name, function_type, parameters, parameter_types, return_type, description, varargs
             FROM duckdb_functions()
@@ -279,8 +311,12 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
                 if (r[6] is string va && va.Length > 0) ps.Add($"{va}…");
                 return new CatalogOverload { Params = [.. ps], Returns = S(r[4]) };
             }).DistinctBy(o => string.Join(",", o.Params)).ToArray(),
-        }).ToList();
+        }).Select(f => f with { Overloads = MergeSameNames(f.Overloads) }).ToList();
+        // Written without parentheses (review 2026-12-03 M12 d): duckdb_functions() lists current_date only, the others are
+        // keywords of its grammar. Added the way the PostgreSQL catalog adds them, with the type the engine gives each.
         string[] niladic = ["current_date", "current_timestamp", "current_time", "localtime", "localtimestamp"];
+        foreach (var n in niladic.Where(n => functions.All(f => f.Name != n)))
+            functions.Add(new CatalogFunction { Name = n, Niladic = true, Overloads = [new CatalogOverload { Params = [], Returns = S((await Rows(c, $"SELECT typeof({n})"))[0][0]) }] });
         functions = functions.Select(f => niladic.Contains(f.Name) ? f with { Niladic = true } : f).ToList();
         Write(new CatalogFile { Engine = "duckdb", Source = "DuckDB " + version, Relations = [.. relations], Functions = [.. functions] });
     }
@@ -305,15 +341,15 @@ public sealed class SystemCatalogGenerator(ITestOutputHelper output)
             }
             catch (SqliteException) { /* not readable this way */ }
         }
-        foreach (var t in new[] { "sqlite_schema", "sqlite_master" }) await Columns("main", t, "table", t);
-        await Columns("temp", "sqlite_temp_schema", "table", "sqlite_temp_schema");
+        foreach (var t in new[] { "sqlite_schema", "sqlite_master" }) await Columns("main", t, "table", Ident(t));
+        await Columns("temp", "sqlite_temp_schema", "table", Ident("sqlite_temp_schema"));
         // Pragma table-valued functions (pragma_table_info(…)): those that read a table get its name as the argument.
         foreach (var r in await Rows(c, "SELECT name FROM pragma_pragma_list ORDER BY name"))
         {
             var p = S(r[0]);
             var before = relations.Count;
-            await Columns("main", "pragma_" + p, "function", $"pragma_{p}()");
-            if (relations.Count == before) await Columns("main", "pragma_" + p, "function", $"pragma_{p}('sqlite_schema')");
+            await Columns("main", "pragma_" + p, "function", $"{Ident("pragma_" + p)}()");
+            if (relations.Count == before) await Columns("main", "pragma_" + p, "function", $"{Ident("pragma_" + p)}('sqlite_schema')");
             if (relations.Count > before && relations[^1].Columns.Length == 0) relations.RemoveAt(relations.Count - 1);
         }
         // Functions are SqliteCompletion.Builtins (hand-written, with sqlite.org's parameter names).

@@ -20,7 +20,7 @@ public class SystemCatalogTests
     public static TheoryData<string, int, int> Engines => new()
     {
         // engine, at least this many relations, at least this many routine overloads
-        { "mssql", 500, 0 }, { "pg", 150, 1000 }, { "mysql", 200, 0 }, { "oracle", 1500, 300 }, { "duckdb", 40, 1500 }, { "sqlite", 30, 0 },
+        { "mssql", 500, 0 }, { "pg", 150, 1000 }, { "mysql", 200, 0 }, { "oracle", 1500, 300 }, { "duckdb", 40, 800 }, { "sqlite", 30, 0 },
     };
 
     [Theory]
@@ -178,6 +178,60 @@ public class SystemCatalogTests
         Assert.Contains("duckdb_tables", Labels(Dialect.DuckDb, snap, "SELECT * FROM duckdb_t|"));
         Assert.Contains("tables", Labels(Dialect.DuckDb, snap, "SELECT * FROM information_schema.|"));
         Assert.Contains(Signature(Dialect.DuckDb, snap, "SELECT list_transform(|").Signatures, s => s.Label.StartsWith("list_transform(", StringComparison.Ordinal));
+        // External review 2026-12-03 item 4: one signature per list of parameter names, not 92 (one per type pair).
+        var argMax = Signature(Dialect.DuckDb, snap, "SELECT arg_max(|").Signatures;
+        Assert.InRange(argMax.Length, 1, 3);
+        Assert.Contains(argMax, s => s.Label.StartsWith("arg_max(arg, val", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DuckDB_niladic_built_ins_are_in_its_catalog()
+    {
+        // External review 2026-12-03 item 3 (M12 d): duckdb_functions() lists current_date only.
+        var c = SystemCatalog.For("duckdb")!;
+        foreach (var n in new[] { "CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_TIME", "LOCALTIME", "LOCALTIMESTAMP" })
+        {
+            Assert.Contains(n, c.Niladic);
+            Assert.Contains(c.Routines, r => r.Name.Equals(n, StringComparison.OrdinalIgnoreCase) && r.Params is { Length: 0 } && r.ReturnType!.Length > 0);
+        }
+    }
+
+    [Fact]
+    public void Overloads_that_differ_only_in_types_merge_keeping_what_they_agree_on()
+    {
+        CatalogOverload O(string r, params string[] p) => new() { Params = p, Returns = r };
+        var merged = Querithm.Tests.Integration.SystemCatalogGenerator.MergeSameNames(
+        [
+            O("INTEGER", "arg INTEGER", "val INTEGER"), O("BIGINT", "arg BIGINT", "val INTEGER"),
+            O("ANY[]", "arg", "val", "n BIGINT"),
+            O("DOUBLE", "x DOUBLE"), O("DOUBLE", "x DOUBLE"),
+        ]);
+        // arg's type differs (name alone), val's agrees (kept); the results differ (none); one overload is kept as it was.
+        Assert.Equal(["arg, val INTEGER → ", "arg, val, n BIGINT → ANY[]", "x DOUBLE → DOUBLE"],
+            merged.Select(o => string.Join(", ", o.Params) + " → " + o.Returns));
+    }
+
+    [Fact]
+    public void PostgreSQL_functions_described_as_an_operators_implementation_that_are_documented_are_kept()
+    {
+        // External review 2026-12-03 item 4: the generator's description filter dropped them.
+        var pg = SystemCatalog.For("pg")!;
+        Assert.Contains(pg.Routines, r => r.Name == "array_cat" && r.Params!.Length == 2);
+        Assert.Contains(pg.Routines, r => r.Name == "starts_with" && r.Params!.Select(p => p.Name).SequenceEqual(["text", "text"]));
+    }
+
+    [Fact]
+    public void A_system_relations_id_is_the_hash_of_its_schema_and_name_joined()
+    {
+        // The ids are fed in parts now (no string per object on load); they must stay the ones the joined string gave.
+        static long Joined(string schema, string name)
+        {
+            var h = 14695981039346656037UL;
+            foreach (var ch in schema + "\u0001" + name) { h ^= ch; h *= 1099511628211UL; }
+            return -2 - (long)(h & 0x3FFF_FFFF_FFFF_FFFFUL);
+        }
+        foreach (var (s, n) in new[] { ("sys", "objects"), ("", "x"), ("pg_catalog", ""), ("PUBLIC", "V$SESSION"), ("é", "名") })
+            Assert.Equal(Joined(s, n), SystemCatalog.IdOf(s, n));
     }
 
     [Fact]
