@@ -151,7 +151,7 @@ describe("BusyStatus (status bar)", () => {
   });
 });
 
-describe("Cancel and closed tabs (OPEN-ITEMS: no Cancel for a slow Script as / Modify / Count rows)", () => {
+describe("Cancel and closed tabs (ARCHITECTURE §16 \"Cancel for metadata calls\")", () => {
   it("cancelBusy aborts the work's signal, removes the entry at once and lets the next click start afresh", async () => {
     let signal!: AbortSignal;
     const never = new Promise<void>(() => {});

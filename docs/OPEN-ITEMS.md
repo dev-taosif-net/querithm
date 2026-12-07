@@ -265,23 +265,27 @@ this machine has no Rust toolchain.
 ## Verification not yet run
 
 - **2026-12-07 · Sidecar (tests) · gate failures seen while seven branches were built and tested at once (one entry
-  for all seven branches, merged into `dev` on 2026-12-08).** None of these tests' code was changed by those branches.
+  for what six of them wrote down, merged into `dev` on 2026-12-08).** None of these tests' code was changed by those branches.
   (1) `Security/PentestConnStrInjectionTests` socket-host cases: in a `.claude/worktrees/…` checkout the MySQL case's
   socket path (under the test's `bin/Debug/net10.0/`) is over the 108 characters Windows allows
   (`ArgumentOutOfRangeException`); the two `Pg_socket_host_still_requires_tls_before_the_password` cases are cancelled
   after 10 s, in a worktree **and in the main checkout** (2026-12-08, run alone, with the temp folder given in long or
-  8.3 form), while CI's Windows runner passed them on 2026-12-07. Next: put the MySQL socket in a short temp directory;
-  for PostgreSQL, find why Npgsql never dials the planted socket on this machine (log the path it opens).
+  8.3 form), while CI's Windows runner passed them on 2026-12-07. Next: put the MySQL socket in a short temp directory
+  (`Path.GetTempPath()`), and verify from a `.claude/worktrees/…` checkout (the main checkout passes either way):
+  `dotnet test sidecar --filter PentestConnStrInjectionTests`; for PostgreSQL, find why Npgsql never dials the planted
+  socket on this machine (log the path it opens), and verify with the same filter in the main checkout.
   (2) `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers`: no answer in
   60 s for SQLite / DuckDB (and MySQL / Oracle under load), also alone on the loaded machine; it failed the same way on
   CI's `windows-latest` runner at `f3fc9c2` (sqlite, duckdb, mysql, oracle). Passed in Release (8/8, 5 s) and in Debug
   on a quieter machine (8/8, 9 s). Next: profile the background read with `dotnet-trace`; check `BackgroundBuild`'s
   slots (ProcessorCount / 2) against other tests' abandoned reads.
-  (3) Timing tests under load that passed alone or on another run: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
+  (3) Timing tests under load. Failed also when run alone on the loaded machine:
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (p95 297 ms), `MonitorTests.B10_a_1000_node_tree_builds_within_5ms`
+  (p95 9.8 ms against 5 ms), `webviewPortability.test.ts` (5 s timeout). Passed alone or on another run: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (also failed alone, median 777 ms under load), `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine`
-  (tsql), `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency`, `MonitorTests.B10_a_1000_node_tree_builds_within_5ms`,
+  (tsql),
   `CompletionBudgetTests` nested derived tables, `LargeDocumentTests` PG tier 2 10k lines, `SessionDeferralTests`,
-  `SqliteMetadataTests`; Vitest 5 s timeouts (`webviewPortability.test.ts`, ProfileEditor files), each green alone.
+  `SqliteMetadataTests`; Vitest 5 s timeouts (ProfileEditor files), each green alone.
   The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
   (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
@@ -345,7 +349,7 @@ this machine has no Rust toolchain.
   session code; looks like the DuckDB file handle not yet released when the next session opens. Next: loop that test
   50× at HEAD to see whether it is flaky there too; if so, find what holds the handle after `session.close`.
 - **2026-12-03 · Timing tests that failed under load** and passed on another run or alone; run again on an idle machine:
-  `Tier2CancellationTests` (1 MB, the failing engine varies), `CompletionCacheTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
+  `Tier2CancellationTests` (1 MB, the failing engine varies), `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (over 300 ms with the old and the new key logic alike), `src/editor/__tests__/semanticProviderPerf.test.ts`.
   2026-12-06: the CompletionCacheTests one failed again in the full run and once alone (354.8 ms median), and at HEAD
   in a clean worktree on the same machine (341.7 ms), then passed alone; slice 1b touched no T-SQL code. 2026-12-07 (memory audit fixes, no T-SQL change): failed in the full run and alone (321.4 ms median); `LargeDocumentTests.Pg_tier2_on_a_10k_line_plpgsql_function…` failed in the full run (edited max 847.5 ms) and passed alone.
