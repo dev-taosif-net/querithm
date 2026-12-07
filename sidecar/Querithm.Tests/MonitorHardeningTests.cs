@@ -326,8 +326,14 @@ public class MonitorHardeningTests
         var a = rig.Start().MonitorId;
         var b = rig.Start().MonitorId;
         rig.Clock.Run(2_000);
+        // The connects finish on the thread pool, not inline on the fake clock: on a loaded runner the first kill could
+        // otherwise find a monitor still connecting and be refused (seen once on CI's windows-latest). Bounded wait.
+        Assert.True(SpinWait.SpinUntil(() =>
+            rig.M(a).Connection == MonitorConnectionState.Connected && rig.M(b).Connection == MonitorConnectionState.Connected,
+            TimeSpan.FromSeconds(5)), $"{rig.M(a).Connection} / {rig.M(b).Connection}");
+        rig.Clock.Run(2_000); // ticks after the connect, so each monitor has the target in its latest snapshot
         var first = await rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = a, Target = target, Mode = KillMode.TerminateSession, ConfirmedKill = true });
-        Assert.Equal(KillOutcome.Done, first.Outcome);
+        Assert.True(first.Outcome == KillOutcome.Done, $"{first.Outcome} {first.Code}: {first.Message}");
         rig.Clock.Run(2_000); // still there: rolling back
         var second = await rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = b, Target = target, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true });
         Assert.Equal(KillOutcome.Refused, second.Outcome);

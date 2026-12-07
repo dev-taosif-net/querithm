@@ -147,7 +147,8 @@ public class RefactorIntegrationTests
         if (engine == "mssql")
         {
             Assert.Equal(1, await Scalar(h, sid, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.q_rf') AND name = 'placed_at'"));
-            await Ok(h, sid, "EXEC dbo.q_rf_p1; EXEC dbo.q_rf_p2 '2026-02-02'; EXEC dbo.q_rf_p3; SELECT placed_at FROM dbo.q_rf_v; SELECT placed_at FROM dbo.q_rf_sb; SELECT total FROM dbo.q_rf;");
+            // The views follow the renamed column but keep their output name (`placed_at AS order_date`), as on PostgreSQL.
+            await Ok(h, sid, "EXEC dbo.q_rf_p1; EXEC dbo.q_rf_p2 '2026-02-02'; EXEC dbo.q_rf_p3; SELECT order_date FROM dbo.q_rf_v; SELECT order_date FROM dbo.q_rf_sb; SELECT total FROM dbo.q_rf;");
             Assert.Equal(1, await Scalar(h, sid, "SELECT COUNT(*) FROM sys.check_constraints WHERE name = 'ck_q_rf'"));
             Assert.Equal(1, await Scalar(h, sid, "SELECT COUNT(*) FROM sys.indexes WHERE name = 'ix_q_rf_recent' AND has_filter = 1"));
             Assert.Equal(0, await Scalar(h, sid, "SELECT COUNT(*) FROM sys.sql_modules WHERE definition LIKE '%r.order_date%'"));
@@ -249,7 +250,8 @@ public class RefactorIntegrationTests
             Assert.True(At("CREATE OR ALTER VIEW dbo.q_rf_zvw") < At("CREATE OR ALTER VIEW dbo.q_rf_avw"), preview.Sql);
         }
         await Ok(h, sid, preview.Sql);
-        var probe = engine == "mssql" ? "SELECT placed_on, d2 FROM dbo.q_rf_zvw; SELECT placed_on FROM dbo.q_rf_avw;" : "SELECT order_date, d2 FROM q_rf_zvw; SELECT order_date FROM q_rf_avw;";
+        // Every engine keeps a view's output name (SQL Server writes `placed_on AS order_date`), so readers keep working.
+        var probe = engine == "mssql" ? "SELECT order_date, d2 FROM dbo.q_rf_zvw; SELECT order_date FROM dbo.q_rf_avw;" : "SELECT order_date, d2 FROM q_rf_zvw; SELECT order_date FROM q_rf_avw;";
         await Ok(h, sid, probe);
     }
 

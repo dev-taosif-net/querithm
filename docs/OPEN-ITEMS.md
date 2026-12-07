@@ -332,6 +332,14 @@ this machine has no Rust toolchain.
   (tsql),
   `CompletionBudgetTests` nested derived tables, `LargeDocumentTests` PG tier 2 10k lines, `SessionDeferralTests`,
   `SqliteMetadataTests`; Vitest 5 s timeouts (ProfileEditor files), each green alone.
+  (4) CI flakes on `dev` (runs 47886148504 and 47891194214, 2026-12-08), one each, in code those branches did not change:
+  `MonitorHardeningTests.L4_a_server_that_accepts_the_login_and_then_stalls…` (ubuntu-24.04, its 5 s wait for the
+  thread-pool resume), `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms` (mysql,
+  macos-15-intel: "cancelled at 427 ms, only 2 of 5 runs were still going"), and
+  `Integration.MonitorMatrixTests+SqlServer.C2_C3_a_kill_while_a_job_holds…` ("Gone: The session already ended").
+  Each passed on the other run. `MonitorHardeningTests.K19` (windows-latest, the first kill refused) now waits for both
+  monitors to connect. Next: the same wait for L4 if it fails again; loop C2_C3 against the fixture to find what ends
+  the session early.
   The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
   (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
 - **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
