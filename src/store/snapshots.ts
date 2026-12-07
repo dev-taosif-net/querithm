@@ -508,7 +508,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
       const cur = s.entries[k];
       if (!cur) return s;
       const searchPath = pathOf(e, cur.snapshot?.searchPath);
-      const snapshot = cur.snapshot && { ...cur.snapshot, notes: e.notes ?? null, searchPath };
+      const snapshot = cur.snapshot && { ...cur.snapshot, notes: notesOf(e, cur.snapshot.notes), searchPath };
       const index = snapshot && !samePath(cur.snapshot?.searchPath, searchPath)
         ? buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId))
         : cur.index;
@@ -547,7 +547,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   // An FK belongs to the table it is declared on: a changed or removed table's FKs are replaced, and one that points at a
   // removed table goes too.
   const fks = base.fks.filter((f) => !drop.has(f.parent) && !removed.has(f.referenced)).concat(changedFks);
-  const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: e.notes ?? null, searchPath: pathOf(e, base.searchPath) };
+  const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: notesOf(e, base.notes), searchPath: pathOf(e, base.searchPath) };
   const idx = buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
   useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: { ...succeeded(s.entries[k]), snapshot, index: idx, status, version: s.entries[k].version + 1 } } } : s));
 }
@@ -556,6 +556,17 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
 function pathOf(e: MetaUpdatedEvent, had: string[] | null | undefined): string[] | null {
   if (e.searchPath != null) return e.searchPath;
   return e.sessionId ? had ?? null : null;
+}
+
+/**
+ * The notes an update leaves (what the refresh could not read): the event's. A file database's session view gets a
+ * second event of its own for its temporary objects, which carries none: that one keeps the notes the view had, as
+ * pathOf keeps the search path. An in-memory database's refresh is its one event (it carries the session too), so
+ * there no notes means nothing was left out.
+ */
+function notesOf(e: MetaUpdatedEvent, had: string[] | null | undefined): string[] | null {
+  if (e.notes != null) return e.notes;
+  return e.sessionId && !isMemoryProfile(e.profileId) ? had ?? null : null;
 }
 
 function samePath(a: string[] | null | undefined, b: string[] | null | undefined): boolean {

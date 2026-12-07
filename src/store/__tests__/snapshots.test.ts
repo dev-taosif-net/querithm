@@ -274,6 +274,19 @@ describe("snapshots: meta.updated", () => {
     expect(s().entries[key]?.snapshot?.searchPath).toEqual(["audit"]);
     expect(s().entries[key]?.index?.defaultSchema).toBe("audit");
   });
+  it("a session view's own update keeps the notes the view has, changed or not (review 2026-12-03)", async () => {
+    const key = snapKey("p1", "Sales", "s1");
+    const notes = ["Triggers are not listed: this login cannot read ALL_TRIGGERS (ORA-00942)."];
+    useSnapshots.setState({ entries: { ...s().entries, [key]: { ...s().entries[snapKey("p1", "Sales")], key, sessionId: "s1", snapshot: { ...s().entries[snapKey("p1", "Sales")].snapshot!, notes } } } });
+    rpc.mockResolvedValueOnce([obj(9, "audit", "Tmp")]).mockResolvedValueOnce([]);
+    await emit(event({ sessionId: "s1", changed: 1, changedIds: [9] }));
+    expect(s().entries[key]?.snapshot?.notes).toEqual(notes);
+    await emit(event({ sessionId: "s1", changed: 0, changedIds: [] }));
+    expect(s().entries[key]?.snapshot?.notes).toEqual(notes);
+    // Notes the session's own event does carry replace them.
+    await emit(event({ sessionId: "s1", changed: 0, changedIds: [], notes: ["other"] }));
+    expect(s().entries[key]?.snapshot?.notes).toEqual(["other"]);
+  });
   it("a patch that lands after forget (disconnect) does not re-create the entry", async () => {
     const d = deferred<SnapObject[]>();
     rpc.mockReturnValueOnce(d.promise);

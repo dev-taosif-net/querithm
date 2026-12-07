@@ -127,6 +127,17 @@ describe("meta.updated", () => {
     expect(s().get("mem", "main", "s1")?.snapshot?.objects.map((o) => o.name)).toEqual(["a", "b"]);
     expect(s().get("mem", "main", "s2")?.snapshot?.objects.map((o) => o.name)).toEqual(["a"]);
   });
+  it("notes: a file view's own temporary-object event keeps them; an in-memory database's refresh without notes clears them", async () => {
+    const withNotes = (key: string) => useSnapshots.setState((st) => ({ entries: { ...st.entries, [key]: { ...st.entries[key], snapshot: { ...st.entries[key].snapshot!, notes: ["left out"] } } } }));
+    seed(snapKey("file", "main", "s1"), { profileId: "file", sessionId: "s1", objects: [obj(1, "a")] });
+    seed(snapKey("mem", "main", "s2"), { sessionId: "s2", objects: [obj(1, "a")] });
+    withNotes(snapKey("file", "main", "s1"));
+    withNotes(snapKey("mem", "main", "s2"));
+    await send(event({ profileId: "file", sessionId: "s1", changed: 0, changedIds: [] }));
+    await send(event({ sessionId: "s2", changed: 0, changedIds: [] }));
+    expect(s().get("file", "main", "s1")?.snapshot?.notes).toEqual(["left out"]);
+    expect(s().get("mem", "main", "s2")?.snapshot?.notes).toBeNull();
+  });
   it("a shared entry keeps ignoring an event that carries a sessionId (temporary tables stay out of the shared snapshot)", async () => {
     seed(snapKey("file", "main"), { profileId: "file", objects: [obj(1, "a")] });
     await send(event({ profileId: "file", sessionId: "s1", changed: 1, changedIds: [9] }));
