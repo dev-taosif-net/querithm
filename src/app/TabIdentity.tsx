@@ -5,7 +5,7 @@
 // revision 5; the Guard rail layout writes PRD / STG).
 import { useEffect, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
 import { escapeForDisplay } from "../monitor/format";
-import type { EnvironmentKind, Profile } from "../ipc/contract";
+import type { Engine, EnvironmentKind, Profile } from "../ipc/contract";
 import type { ToolKind } from "../store/toolTabs";
 import { envColor, envLabel } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
@@ -192,6 +192,23 @@ function useConnectionColor(profile: Profile | undefined, surfaces: readonly str
 }
 
 /**
+ * The catalog every session of a file engine is in, whatever its file: SQLite's `main`, and DuckDB's `memory` for an
+ * in-memory database (a DuckDB file's catalog is named after the file, so it already tells files apart).
+ */
+const UNNAMED_CATALOG: Partial<Record<Engine, string>> = { sqlite: "main", duckDb: "memory" };
+
+/**
+ * What the strip names as a tab's database: the database, or the profile's name where the database is the engine's
+ * fixed catalog (two SQLite tabs on different files would both read `main`). The tooltip and spoken name keep the
+ * real database.
+ */
+export function placeName(profile: Profile | undefined, database: string | undefined): { name: string; isProfile: boolean } | undefined {
+  if (database == null) return undefined;
+  const fixed = profile ? UNNAMED_CATALOG[profile.engine] : undefined;
+  return fixed && database.toLowerCase() === fixed ? { name: profile!.name, isProfile: true } : { name: database, isProfile: false };
+}
+
+/**
  * `fullDatabase` (a query tab on the strip): the database is never cut; the tab widens to fit it (useFullDatabase) and
  * the server after it takes the "…". Compare tabs and the Ctrl+P / Ctrl+Tab rows keep the middle cut.
  */
@@ -206,8 +223,10 @@ export function TabLine2({ f, surfaces = TAB_SURFACES, fullDatabase = false, lay
     return <span className={cls} data-q-tab-subtitle>{f.kind === "query" ? "No connection" : ""}</span>;
   }
   const engine = f.profile?.engine ?? f.target?.profile?.engine;
-  // The database carries the environment's colour; with no database the server does.
-  const place = f.database ?? (f.target ? f.profile?.name : undefined);
+  // The database carries the environment's colour; with no database the server does. A file engine's fixed catalog
+  // (`main`) names no file: the profile's name stands in for it, and is not repeated after it.
+  const db = placeName(f.profile, f.database);
+  const place = db?.name ?? (f.target ? f.profile?.name : undefined);
   return (
     // data-pair: source → target on one line. Two names can't both stay whole in a 240 px tab, so this tail shrinks
     // and both names take the middle cut, as on line 2 of the two-line layouts.
@@ -230,12 +249,12 @@ export function TabLine2({ f, surfaces = TAB_SURFACES, fullDatabase = false, lay
           <span className="shrink-0" aria-hidden>→</span>
           {guard && <EnvChip profile={f.target.profile} />}
           <span className="q-tab-db" style={{ color: targetColor }}>
-            <Cut text={f.target.database ?? f.target.file ?? f.target.profile?.name ?? "…"} keep={5} />
+            <Cut text={placeName(f.target.profile, f.target.database)?.name ?? f.target.file ?? f.target.profile?.name ?? "…"} keep={5} />
           </span>
         </>
       )}
       {/* The separator belongs to the server, so it goes when the server is cut away. */}
-      {!f.target && f.profile && place && !tail && <span className="q-tab-server">{`· ${f.profile.name}`}</span>}
+      {!f.target && f.profile && place && !db?.isProfile && !tail && <span className="q-tab-server">{`· ${f.profile.name}`}</span>}
     </span>
   );
 }
@@ -247,20 +266,23 @@ export function TabLine2({ f, surfaces = TAB_SURFACES, fullDatabase = false, lay
  * does not grow with the tab, so the observer cannot loop.
  */
 export function useFullDatabase(root: RefObject<HTMLElement | null>, tabEl: MutableRefObject<HTMLElement | null>, key: string) {
+  // The tab element that holds the inline min-width. Kept across re-measures: a header that cannot be measured right
+  // now (hidden) keeps its last minimum instead of losing it until its ResizeObserver fires.
+  const holder = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => () => void holder.current?.style.removeProperty("min-width"), []);
   useLayoutEffect(() => {
     // One line: whatever closes the line ("No connection", a server with no database) is measured as the database is.
     const db = root.current?.querySelector<HTMLElement>("[data-q-tab-db-full]") ?? root.current?.querySelector<HTMLElement>(".q-tab-top > .q-tab-tail");
     // Dockview moves the same header into a new tab element when the tab goes to another group (a split, a drag) and
     // the header does not re-render then: the tab element is looked up on every fit, and the old one let go, so the
     // min-width never stays on a detached element while the new one overflows onto its neighbours.
-    let el: HTMLElement | null = null;
     const current = () => {
       const now = root.current?.closest<HTMLElement>(".dv-tab") ?? tabEl.current;
-      if (now !== el) {
-        el?.style.removeProperty("min-width");
-        el = now;
+      if (now !== holder.current) {
+        holder.current?.style.removeProperty("min-width");
+        holder.current = now;
       }
-      return el;
+      return now;
     };
     if (!db) {
       current()?.style.removeProperty("min-width");
@@ -290,10 +312,8 @@ export function useFullDatabase(root: RefObject<HTMLElement | null>, tabEl: Muta
     if (name) ro?.observe(name);
     // A move to another group resizes the header (the new tab element has no min-width yet): measured again then.
     if (root.current) ro?.observe(root.current);
-    return () => {
-      ro?.disconnect();
-      el?.style.removeProperty("min-width");
-    };
+    // The minimum stays until the next fit replaces it (or the header unmounts): a hidden header keeps its width.
+    return () => ro?.disconnect();
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps -- refs; re-measured when line 2's text changes
 }
 

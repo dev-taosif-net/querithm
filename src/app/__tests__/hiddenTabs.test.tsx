@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
-import { hiddenIds, stickyOffsets, useStripLayout } from "../hiddenTabs";
+import { hiddenIds, stickyOffsets, useStripLayout, writePx } from "../hiddenTabs";
 
 /** An element whose box spans [left, right) horizontally. */
 function box(left: number, right: number, el: HTMLElement = document.createElement("div")) {
@@ -44,17 +44,19 @@ describe("hiddenIds", () => {
 });
 
 describe("useHiddenTabs", () => {
-  let resize: (() => void) | undefined;
+  let resize: ((entries: { target: Element }[]) => void) | undefined;
+  let observed: Element[] = [];
   let disconnected = 0;
   let frames: FrameRequestCallback[] = [];
   const flushFrames = () => act(() => { const f = frames; frames = []; f.forEach((cb) => cb(0)); });
 
   beforeEach(() => {
     disconnected = 0;
+    observed = [];
     frames = [];
     vi.stubGlobal("ResizeObserver", class {
-      constructor(cb: () => void) { resize = cb; }
-      observe() {}
+      constructor(cb: (entries: { target: Element }[]) => void) { resize = cb; }
+      observe(el: Element) { observed.push(el); }
       disconnect() { disconnected++; }
     });
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb));
@@ -101,7 +103,7 @@ describe("useHiddenTabs", () => {
     expect(result.current).toBe(first); // nothing crossed an edge: no new array, no re-render
 
     box(100, 400, g.strip); // the strip got narrower
-    act(() => resize!());
+    act(() => resize!([{ target: g.strip }]));
     flushFrames();
     expect(result.current).toEqual(["b"]);
     box(0, 200, g.byId.a); // scrolled: a now sticks out on the left
@@ -153,7 +155,7 @@ describe("useHiddenTabs", () => {
     g.strip.dispatchEvent(new Event("scroll"));
     flushFrames();
     expect(into).toHaveBeenCalledTimes(1);
-    act(() => resize!());
+    act(() => resize!([{ target: g.strip }]));
     flushFrames();
     expect(into).toHaveBeenCalledTimes(2);
   });
@@ -164,9 +166,40 @@ describe("useHiddenTabs", () => {
     g.byId.b.scrollIntoView = into;
     renderHook(() => useStripLayout(g.group, g.panels, none, "b"));
     g.strip.dispatchEvent(new Event("scroll"));
-    act(() => resize!());
+    act(() => resize!([{ target: g.strip }]));
     flushFrames();
     expect(into).toHaveBeenCalledTimes(2);
+  });
+
+  it("a tab that widens moves the pins after it, with no reveal (its min-width is inline, not a strip resize)", async () => {
+    const g = group([["p1", 100, 160], ["p2", 160, 220], ["c", 220, 400]]);
+    Object.defineProperty(g.strip, "clientWidth", { value: 400 });
+    const into = vi.fn();
+    g.byId.c.scrollIntoView = into;
+    const isPinned = pinnedIds("p1", "p2"); // stable, as App's is: a new one re-runs the effect, which reveals
+    renderHook(() => useStripLayout(g.group, g.panels, isPinned, "c"));
+    const p2 = g.byId.p2 as HTMLElement;
+    expect(p2.style.left).toBe("60px");
+    expect(observed).toEqual([g.strip]); // no ResizeObserver per tab (see the hook)
+    await act(async () => {}); // the measure's own writes
+    flushFrames();
+    into.mockClear();
+    // useFullDatabase gives p1 a wider inline min-width: only p1's box changes, not the strip's.
+    box(100, 190, g.byId.p1);
+    box(190, 250, g.byId.p2);
+    g.byId.p1.style.minWidth = "90px";
+    await act(async () => {});
+    expect(frames).toHaveLength(1);
+    flushFrames();
+    expect(p2.style.left).toBe("90px");
+    expect(g.strip.style.scrollPaddingLeft).toBe("150px");
+    expect(into).not.toHaveBeenCalled();
+    // The measure's own writes settle: a changed `left` schedules one more measure, which writes nothing new.
+    await act(async () => {});
+    flushFrames();
+    await act(async () => {});
+    expect(frames).toHaveLength(0);
+    expect(into).not.toHaveBeenCalled();
   });
 
   it("re-measures when tabs are added to the strip", async () => {
@@ -187,6 +220,27 @@ describe("useHiddenTabs", () => {
     expect(disconnected).toBe(1);
     expect(remove).toHaveBeenCalledWith("scroll", expect.any(Function));
     expect(cancelAnimationFrame).toHaveBeenCalled(); // the pending frame is dropped
+  });
+});
+
+describe("writePx", () => {
+  it("writes only a changed length, comparing numbers: a value the browser read back rounded is not rewritten", () => {
+    // A style that reads px back as Chrome does: 6 significant digits.
+    let stored = "";
+    const writes: string[] = [];
+    const style = {
+      get left() { return stored === "" ? "" : `${Number(parseFloat(stored).toPrecision(6))}px`; },
+      set left(v: string) { writes.push(v); stored = v; },
+    } as unknown as CSSStyleDeclaration;
+    writePx(style, "left", 143.0625);
+    expect(writes).toEqual(["143.0625px"]);
+    expect(style.left).not.toBe("143.0625px"); // rounded on the way back
+    writePx(style, "left", 143.0625);
+    expect(writes).toHaveLength(1); // the rounded read-back is the same length
+    writePx(style, "left", 150);
+    writePx(style, "left", null);
+    writePx(style, "left", null);
+    expect(writes).toEqual(["143.0625px", "150px", ""]);
   });
 });
 

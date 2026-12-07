@@ -46,6 +46,18 @@ export function stickyOffsets(widths: readonly number[], stripWidth: number, sha
   return { offsets, covered: x };
 }
 
+/**
+ * Sets a px length (`null`: clears it) only when it differs from the one there, compared as numbers: browsers read
+ * fractional px back rounded (`143.0625px` reads `143.062px`), so a string compare would rewrite it on every measure.
+ * The strip's style observer then sees no write of the measure's own.
+ */
+export function writePx(style: CSSStyleDeclaration, prop: "left" | "scrollPaddingLeft", px: number | null) {
+  const cur = style[prop];
+  if (px == null) {
+    if (cur !== "") style[prop] = "";
+  } else if (!(Math.abs(parseFloat(cur) - px) < 0.01)) style[prop] = `${px}px`;
+}
+
 /** A tab cut by an edge (partly visible): the edge fade goes over it, never over a fully visible tab (D14). */
 function cutAt(s: DOMRect, r: DOMRect, left: number): "left" | "right" | undefined {
   if (r.left < left - 1 && r.right > left + 1) return "left";
@@ -79,13 +91,13 @@ export function useStripLayout(group: DockviewGroupPanel | undefined, panels: ID
       const { offsets, covered } = stickyOffsets(pinned.map((t) => t.el.getBoundingClientRect().width), strip.clientWidth);
       pinned.forEach((t, i) => {
         const held = i < offsets.length;
-        t.el.style.left = held ? `${offsets[i]}px` : "";
+        writePx(t.el.style, "left", held ? offsets[i] : null);
         t.el.toggleAttribute("data-q-sticky", held);
         // An overlay by design: tabs scroll under it (the UI smoke's layout check skips such layers).
         t.el.toggleAttribute("data-layout-layer", held);
         t.el.toggleAttribute("data-q-sticky-edge", held && i === offsets.length - 1);
       });
-      strip.style.scrollPaddingLeft = `${covered}px`;
+      writePx(strip.style, "scrollPaddingLeft", covered);
       strip.toggleAttribute("data-q-scrolled", strip.scrollLeft > 0);
       const tabs: StripTab[] = els.map((t, i) => ({ ...t, sticky: i < offsets.length && isPinned(t.id) }));
       if (frameBox) {
@@ -123,9 +135,12 @@ export function useStripLayout(group: DockviewGroupPanel | undefined, panels: ID
     measure(true);
     const resize = new ResizeObserver(onResize);
     resize.observe(strip);
-    // Adding, closing, renaming or moving a tab can change what fits without resizing the strip itself.
-    const mutations = new MutationObserver(() => schedule(true));
-    mutations.observe(strip, { childList: true, subtree: true, characterData: true });
+    // Adding, closing, renaming or moving a tab can change what fits without resizing the strip itself. A style change
+    // (a tab's inline min-width from useFullDatabase) can widen a pinned tab: the pins after it are measured again,
+    // without the reveal. A MutationObserver, not a ResizeObserver on each tab: useFullDatabase sets that min-width
+    // inside its own ResizeObserver callback, and a shallower observed .dv-tab would raise "ResizeObserver loop" errors.
+    const mutations = new MutationObserver((records) => schedule(records.some((r) => r.type !== "attributes")));
+    mutations.observe(strip, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["style"] });
     strip.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       if (frame) cancelAnimationFrame(frame);

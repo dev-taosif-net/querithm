@@ -291,12 +291,13 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
   useTabSemantics(root, tabEl, facts, setMenu, () => setEditing(true));
   useFullDatabase(root, tabEl, `${profile?.id ?? ""}|${facts?.database ?? ""}|${facts?.disconnected ?? false}|${layout}|${!!v?.dirty}|${!!v?.pinned}|${groupId}|${renames}`);
   if (!v || !facts) return null;
-  const finishRename = (value: string | null) => {
+  const finishRename = (value: string | null, refocus: boolean) => {
     setEditing(false);
     setRenames((n) => n + 1);
     if (value != null && useTabs.getState().rename(tabId, value)) props.api.setTitle(useTabs.getState().tabs[tabId].title);
-    // Focus goes back to the tab (D22), whichever way the rename started.
-    tabEl.current?.focus();
+    // Focus goes back to the tab (D22), whichever way the rename started, unless the rename ended because focus moved
+    // somewhere else (a click on another tab, the editor): that element keeps it.
+    if (refocus) tabEl.current?.focus();
   };
   return (
     <div
@@ -362,13 +363,13 @@ export function QueryTabHeader(props: IDockviewPanelHeaderProps<Params>) {
 }
 
 /** Inline rename in the tab header: Enter or leaving the field keeps the name, Escape cancels. */
-function TitleEditor({ initial, onDone }: { initial: string; onDone: (value: string | null) => void }) {
+function TitleEditor({ initial, onDone }: { initial: string; onDone: (value: string | null, refocus: boolean) => void }) {
   const input = useRef<HTMLInputElement>(null);
   const done = useRef(false);
-  const finish = (v: string | null) => {
+  const finish = (v: string | null, refocus = true) => {
     if (done.current) return;
     done.current = true;
-    onDone(v);
+    onDone(v, refocus);
   };
   useEffect(() => {
     const el = input.current;
@@ -399,7 +400,8 @@ function TitleEditor({ initial, onDone }: { initial: string; onDone: (value: str
         if (e.key === "Enter") finish(e.currentTarget.value);
         if (e.key === "Escape") finish(null);
       }}
-      onBlur={(e) => finish(e.currentTarget.value)}
+      // Focus that left for another element stays there; focus that went nowhere (a click on empty space) returns to the tab.
+      onBlur={(e) => finish(e.currentTarget.value, !e.relatedTarget)}
     />
   );
 }

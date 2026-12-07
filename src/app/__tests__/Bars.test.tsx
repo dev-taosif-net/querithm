@@ -783,6 +783,8 @@ describe("StatusBar", () => {
     view(state, { elapsedMs: 120 });
     render(<StatusBar />);
     expect(screen.getByText(new RegExp(`^${text}`))).toBeInTheDocument();
+    // The UI smoke waits on this attribute for the run to end.
+    expect(screen.getByText(new RegExp(`^${text}`))).toHaveAttribute("data-q-run-state", state);
   });
 
   it("finished execution shows row counts, sets, client and server timings", () => {

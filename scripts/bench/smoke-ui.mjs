@@ -982,12 +982,15 @@ try {
   await sleep(800);
   await shot("03c-erd");
   // Tab strip (owner revision 4): with the query tab and the diagram side by side, the shown tab takes the editor's
-  // surface with --q-tab-edge side edges, and the other tab's name is dimmer. Checked in both themes.
+  // surface with --q-tab-edge side edges, and the other tab's name is --q-muted. Checked in both themes; the light one
+  // is also kept as a screenshot.
   for (const theme of ["dark", "light"]) {
-    const strip = await page.evaluate((t) => {
-      const was = document.documentElement.dataset.theme || "dark";
+    await page.evaluate((t) => {
+      window.__smokeThemeWas = document.documentElement.dataset.theme || "dark";
       document.documentElement.dataset.theme = t;
-      try {
+    }, theme);
+    try {
+      const strip = await page.evaluate(() => {
         const tok = (v) => {
           const probe = document.createElement("i");
           probe.style.color = `var(${v})`;
@@ -1007,25 +1010,39 @@ try {
           tabs: tabs.length,
           shownBg: getComputedStyle(shown).backgroundColor,
           bg: tok("--q-bg"),
+          // Without `content` the pseudo-element is not drawn, though its computed borders still read as set.
+          edgeContent: edges.content,
           edgeL: edges.borderLeftColor,
           edgeR: edges.borderRightColor,
           edgeLine: `${edges.borderLeftStyle} ${edges.borderLeftWidth}`,
           edge: tok("--q-tab-edge"),
           fg: tok("--q-fg"),
+          muted: tok("--q-muted"),
+          otherHovered: other.matches(":hover"),
           shownName: getComputedStyle(nameEl(shown)).color,
           otherName: getComputedStyle(nameEl(other)).color,
         };
-      } finally {
-        document.documentElement.dataset.theme = was;
+      });
+      if (strip.tabs < 2 || strip.missing) errors.push(`tab strip (${theme}): expected the query tab and the ER diagram side by side with their headers, found ${strip.tabs} tab(s)${strip.missing ? " (a header or name is missing)" : ""}`);
+      else {
+        if (strip.shownBg !== strip.bg) errors.push(`tab strip (${theme}): the shown tab is ${strip.shownBg}, not the editor's surface ${strip.bg}`);
+        if (strip.edgeContent === "none" || strip.edgeContent === "normal") errors.push(`tab strip (${theme}): the shown tab's ::before has no content (${strip.edgeContent}), so its edges are not drawn`);
+        // A missing --q-tab-edge would make the probe and the border both fall back to the text colour and still match.
+        if (strip.edge === strip.fg) errors.push(`tab strip (${theme}): --q-tab-edge resolves to the text colour ${strip.fg}; is the token defined?`);
+        if (strip.edgeL !== strip.edge || strip.edgeR !== strip.edge || strip.edgeLine !== "solid 1px") errors.push(`tab strip (${theme}): the shown tab's edges are ${strip.edgeL} / ${strip.edgeR} (${strip.edgeLine}), expected solid 1px ${strip.edge}`);
+        if (strip.shownName === strip.otherName) errors.push(`tab strip (${theme}): the shown and the other tab's names are the same colour (${strip.shownName})`);
+        // A hovered tab's name is --q-fg by design: only checked when the pointer is elsewhere.
+        if (!strip.otherHovered && strip.otherName !== strip.muted) errors.push(`tab strip (${theme}): the other tab's name is ${strip.otherName}, not --q-muted ${strip.muted}`);
       }
-    }, theme);
-    if (strip.tabs < 2 || strip.missing) errors.push(`tab strip (${theme}): expected the query tab and the ER diagram side by side with their headers, found ${strip.tabs} tab(s)${strip.missing ? " (a header or name is missing)" : ""}`);
-    else {
-      if (strip.shownBg !== strip.bg) errors.push(`tab strip (${theme}): the shown tab is ${strip.shownBg}, not the editor's surface ${strip.bg}`);
-      // A missing --q-tab-edge would make the probe and the border both fall back to the text colour and still match.
-      if (strip.edge === strip.fg) errors.push(`tab strip (${theme}): --q-tab-edge resolves to the text colour ${strip.fg}; is the token defined?`);
-      if (strip.edgeL !== strip.edge || strip.edgeR !== strip.edge || strip.edgeLine !== "solid 1px") errors.push(`tab strip (${theme}): the shown tab's edges are ${strip.edgeL} / ${strip.edgeR} (${strip.edgeLine}), expected solid 1px ${strip.edge}`);
-      if (strip.shownName === strip.otherName) errors.push(`tab strip (${theme}): the shown and the other tab's names are the same colour (${strip.shownName})`);
+      if (theme === "light") {
+        await sleep(150);
+        await page.screenshot({ path: path.join(out, "03c-tab-strip-light.png") });
+      }
+    } finally {
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = window.__smokeThemeWas;
+        delete window.__smokeThemeWas;
+      });
     }
   }
   await sleep(200);
@@ -1033,6 +1050,46 @@ try {
   await page.keyboard.down("Control"); await page.keyboard.press("W"); await page.keyboard.up("Control");
   await sleep(400);
   if (await page.evaluate(() => document.querySelectorAll(".react-flow__node").length > 0)) errors.push("Ctrl+W did not close the ER diagram tab");
+  // Tab strip, pin and modified dot (review nit h): in the one-line layout a pinned tab and a modified tab on a long
+  // database keep their slot (the pin, the dot) clear of the database name. Regression: the slot's spacer had no
+  // height, Chrome left it out of the line's width, and the pin covered the end of the database.
+  {
+    const longDb = "Querithm_Smoke_PeopleDeskMatador_Reporting";
+    sqlNow(`IF DB_ID(N'${longDb}') IS NULL CREATE DATABASE [${longDb}];`, "master");
+    let opened;
+    try {
+      opened = await page.evaluate((db) => window.__bench.stripTabs([
+        { title: "sprEmployeeLeaveBalancePinned.sql", database: db, pinned: true },
+        { title: "sprPyrSalaryGenerateModified.sql", database: db, dirty: true },
+      ]), longDb);
+      await sleep(800);
+      const slots = await page.evaluate(() => ["Pinned", "Modified"].map((kind) => {
+        const header = [...document.querySelectorAll(".dv-tab .q-tab")].find((h) => h.querySelector("[data-q-tab-title]")?.textContent?.endsWith(kind));
+        const slot = header?.querySelector(".q-tab-slot")?.getBoundingClientRect();
+        const db = header?.querySelector("[data-q-tab-db-full]")?.getBoundingClientRect();
+        if (!header || !slot || !db) return { kind, missing: true };
+        return {
+          kind, layout: header.getAttribute("data-layout"), pinned: header.hasAttribute("data-pinned"), dirty: header.hasAttribute("data-dirty"),
+          slot: [slot.left, slot.right], db: [db.left, db.right], dbWidth: db.width,
+        };
+      }));
+      for (const t of slots) {
+        if (t.missing) { errors.push(`tab strip, one line: the ${t.kind} tab, its slot or its database is missing`); continue; }
+        if (t.layout !== "singleLine") errors.push(`tab strip, one line: the ${t.kind} tab is in the ${t.layout} layout`);
+        if (t.kind === "Pinned" && !t.pinned) errors.push("tab strip, one line: the pinned tab is not marked pinned");
+        if (t.kind === "Modified" && !t.dirty) errors.push("tab strip, one line: the modified tab is not marked modified");
+        if (!(t.dbWidth > 0)) errors.push(`tab strip, one line: the ${t.kind} tab's database is not laid out`);
+        // Half a pixel of rounding either way.
+        if (t.slot[0] < t.db[1] - 0.5 && t.slot[1] > t.db[0] + 0.5) errors.push(`tab strip, one line: the ${t.kind} tab's slot [${t.slot.map(Math.round)}] overlaps its database [${t.db.map(Math.round)}]`);
+      }
+      await shot("03c-tab-strip-pins");
+    } finally {
+      if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), opened).catch((e) => errors.push(`tab strip, one line: closing the test tabs failed: ${e.message}`));
+      // A pooled connection of the app can still sit in the database: end it, then check the drop really happened.
+      sqlNow(`IF DB_ID(N'${longDb}') IS NOT NULL BEGIN ALTER DATABASE [${longDb}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${longDb}]; END;`, "master");
+      if (sqlNow(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${longDb}'`, "master") !== "0") errors.push(`tab strip, one line: the test database ${longDb} was not dropped`);
+    }
+  }
   console.log("[step] Schema compare");
   // Schema compare: Ctrl+Shift+D takes the tab's database as the source; compare it with another one.
   await page.click(".monaco-editor .view-lines");
@@ -1411,11 +1468,16 @@ try {
     await page.waitForFunction(() => document.body.innerText.includes("First query on PRODUCTION"), { timeout: 15_000 }).catch(() => errors.push("prod first-run guard did not appear"));
     await shot("08-prod-first");
     await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Continue on PROD"))?.click());
-    // Wait for the first TLS query to finish so the tab is no longer busy when F5 runs DELETE.
-    await page.waitForFunction(
-      () => !document.body.innerText.includes("First query on PRODUCTION") && !document.body.innerText.includes("Executing"),
-      { timeout: 15_000 },
-    ).catch(() => errors.push("prod first query did not finish"));
+    // Wait for the first TLS query to finish so the tab is no longer busy when F5 runs DELETE. Until the run starts the
+    // status bar shows no state at all (so waiting for "Executing" to go passed at once and F5 hit a busy tab): wait for
+    // the status bar's run state to be final, then check it is Done.
+    const firstRun = await page.waitForFunction(
+      () => !document.body.innerText.includes("First query on PRODUCTION")
+        && ["done", "failed", "cancelled"].includes(document.querySelector("[data-q-run-state]")?.getAttribute("data-q-run-state") ?? "")
+        && document.querySelector("[data-q-run-state]").getAttribute("data-q-run-state"),
+      { timeout: 30_000 },
+    ).then((h) => h.jsonValue()).catch(() => "no final state within 30 s");
+    if (firstRun !== "done") errors.push(`prod first query did not finish: ${firstRun}`);
     await page.click(".monaco-editor").catch(() => {});
     await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
     await page.keyboard.type("DELETE FROM dbo.OrderTotals;");

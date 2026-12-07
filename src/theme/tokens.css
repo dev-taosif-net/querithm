@@ -1378,6 +1378,11 @@ select {
   .dv-tab.dv-active-tab .q-tab::before {
     border-color: Highlight;
   }
+  /* An unfocused split group's shown tab: edges in the same colour as its bar, so only the focused group's tab is
+     drawn in Highlight. */
+  .dv-inactive-group .dv-tab.dv-active-tab .q-tab::before {
+    border-color: CanvasText;
+  }
   .q-tab-sep {
     forced-color-adjust: none;
     border-color: GrayText;

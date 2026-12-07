@@ -96,7 +96,8 @@ export function StatusBar() {
         <BusyStatus />
         {view && (
           <>
-            <span className="text-fg font-medium">
+            {/* data-q-run-state: the UI smoke waits on it (a run that has not started yet shows no "Executing"). */}
+            <span className="text-fg font-medium" data-q-run-state={view.state}>
               {view.state === "queued" ? "Queued" : running ? "Executing" : view.state === "failed" ? "Error" : view.state === "cancelled" ? "Cancelled" : "Done"}
               {rows > 0 ? ` · ${rows.toLocaleString()} rows${data && data.resultSets.length > 1 ? ` (${data.resultSets.length} sets)` : ""}` : ""}
               {view.affectedRows != null && rows === 0 ? ` · ${view.affectedRows.toLocaleString()} affected` : ""}

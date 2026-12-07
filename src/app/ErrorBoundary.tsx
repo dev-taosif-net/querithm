@@ -89,7 +89,8 @@ export class ErrorBoundary extends Component<Props, State> {
     const variant = this.props.variant ?? "panel";
     if (variant === "tab")
       return (
-        <button type="button" className="q-tab text-err text-xs px-2" title={`This tab's header failed: ${r.message}. Click to reload it.`} onClick={this.reload}>
+        // The whole tab wide: the shown tab's edges (::before) and bar (::after) are drawn on .q-tab.
+        <button type="button" className="q-tab w-full text-err text-xs px-2" title={`This tab's header failed: ${r.message}. Click to reload it.`} onClick={this.reload}>
           Tab failed · reload
         </button>
       );

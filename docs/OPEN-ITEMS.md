@@ -206,33 +206,24 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   (`DECLARE … EXEC dbo.spr…`), on `SELECT 1; UPDATE …`, and Explain names no tab. Plan §4:
   [2026-12-03-tab-distinction.md](plans/2026-12-03-tab-distinction.md). Next: per-engine failing cases in
   `statementTitle.test.ts`, then the Splitter loop.
-- **2026-12-03 · All engines · tab strip option A, review nits left after the 3-round cap.**
-  - (a) The error fallback `button.q-tab` (`src/app/ErrorBoundary.tsx:92`) is only as wide as its text, so the shown tab's `::before` edges and `::after` bar stop short of the tab. Fix: `width: 100%`.
-  - (b) The forced-colors block (`src/theme/tokens.css`) gives an unfocused split group's shown tab `Highlight` edges too; only its bar is `CanvasText`.
-  - (d) The `tabStyle.test.ts` "state rules" guard misses the `border` / `border-left` shorthands.
-  - (e) The smoke step after `03c-erd` passes even without `content` on `::before`, does not check that the other tab is `--q-muted`, and takes no light-theme screenshot.
-  - (f) There is no separator after the last tab (separators are on left edges now).
-  - (g) Pre-existing: pinned-tab sticky offsets (`src/app/hiddenTabs.ts` ~76–83, 118–120) are measured again only on
-    resize or child/text changes, not when `useFullDatabase` changes a tab's inline min-width. A later width change
-    leaves the next pin's `left` stale, so while the strip scrolls it can cover the previous pin. Pinned one-line tabs
-    are wider now (the pin fix), so this path runs more often.
-  - (h) The pin / modified-dot overlap fix (`.q-tab-top::after` `height: 1px`) is guarded only by a CSS-text test and a
-    jsdom measurement test. Add a smoke-ui step: one-line layout, a pinned and a modified tab with a long database;
-    assert the `.q-tab-slot` rect does not overlap `[data-q-tab-db-full]`.
-  - (i) Prod is now told apart on the strip by the database colour alone. No test checks that Prod's and Dev's fitted
-    colours differ on the tab surfaces.
+- **2026-12-03 · All engines · tab strip: no separator after the last tab (option A review nit (f), owner's call).**
+  Separators sit on each tab's left edge (`.q-tab-sep`, `src/theme/tokens.css`), so the last tab has none on its right.
+  The other nits, (a)–(e) and (g)–(k), were fixed on 2026-12-07. Next: the owner decides whether the last tab gets a right
+  separator; if so, a `tabStyle.test.ts` CSS-text case and a look in both themes.
 
-  - (j) Pre-existing: a rename that ends by blur because the user clicked another tab calls `tabEl.current?.focus()`
-    (`src/app/QueryTab.tsx` `finishRename`), which may pull keyboard focus back to the renamed tab. A rename that ends
-    while the header is hidden (`useFullDatabase` returns at `!r.width`) flashes without its min-width until its
-    ResizeObserver fires.
-  - (k) The rename re-measure test covers Enter only and has no ResizeObserver stub, so the Escape path and the
-    detached-element observer are untested.
-
-  Next: fix (a), (b), (d), (e), (g)–(k) with a test each; confirm (f) with the owner.
-- **2026-12-03 · SQLite, DuckDB · every file-engine tab shows `main` as its database**, so tabs on two different files
-  read the same (`src/app/TabIdentity.tsx` `place`, ~line 201). Next: show the profile name when the database is the
-  engine's default catalog; a case in `src/app/__tests__/QueryTab.test.tsx`.
+- **2026-12-07 · All engines · an unpinned tab that does not move keeps its sticky place (pre-existing, found in review).**
+  `src/app/hiddenTabs.ts` `measure` writes `left` and `data-q-sticky*` only on tabs pinned now and never clears them on
+  a tab that was pinned before. Unpin B of pins [A, B]: B is already where unpinned tabs start, so it keeps its `.dv-tab`
+  element, `data-q-sticky` and `left`, and stays held at the left while the strip scrolls. Worked out from the code, not
+  seen in a browser. Next: clear `left` and the `data-q-sticky*` attributes on every tab that is not held; a
+  `hiddenTabs.test.tsx` case that unpins the last pin without moving it.
+- **2026-12-07 · All engines · tab strip review nits left at the 3-round cap.** (1) `src/app/bench.ts` `stripTabs`:
+  if opening a case throws, the `void Promise.all(closeTab…)` cleanup has no `.catch`, so a failing close is an
+  unhandled rejection; it is a smoke-only path. (2) The `tabStyle.test.ts` "state rules" guard does not catch
+  `border-inline*`, `gap` or `column-gap`; no state rule uses them today. (3) The smoke's pinned/modified step drops its
+  database 800 ms after opening the tabs; a metadata load still running then is cut off by `ROLLBACK IMMEDIATE`, which
+  could log a console error that fails the smoke. Next: add the `.catch`, widen the regex, and wait until the tabs'
+  metadata has loaded before the drop.
 
 ## Memory (audit 2026-11-27)
 
@@ -260,12 +251,12 @@ this machine has no Rust toolchain.
   `DbGrants::prune_unbound` now runs after `shell_log::init` (for the owning instance only), but `src-tauri/src/memory.rs`
   (`limit_linux_threads_and_arenas`) still runs first in `main` before setup, so it falls back to the default log dir
   (or drops the warning if unset). Next: hold startup messages until `shell_log::init`, then flush; check with CI.
-- **2026-12-07 · UI smoke · the Production destructive-guard step can press F5 while the tab is still busy (flaky).**
-  `scripts/bench/smoke-ui.mjs` (Production guard step): after "Continue on PROD" it waits until the text "Executing" is
-  gone, then types `DELETE` and presses F5. In one of two runs on 2026-12-07, the first TLS query on the scratch SQL Server
-  took 2.5 s on a busy machine. F5 did nothing, and "destructive guard did not appear". The second run passed. Next:
-  wait for the status bar's "Done" (or the tab's idle state) instead of the missing "Executing" text, then repeat the
-  smoke three times.
+- **2026-12-07 · UI smoke · the Production destructive-guard fix is written but not run.** The step pressed F5 while
+  the first TLS query was still busy: it waited for the text "Executing" to go, which is not there before the run starts.
+  `scripts/bench/smoke-ui.mjs` (Production guard step) now waits, up to 30 s, for the status bar's `data-q-run-state`
+  (`src/app/StatusBar.tsx`) to reach a final state, and fails unless that state is `done`. The script parses (`node --check`); it was
+  not run (Docker fixture down). Next: `node scripts/bench/smoke-ui.mjs out/` three times with the fixture up; the step
+  must pass every time.
 - **2026-12-07 · Sidecar · one process-wide lock for truncated cells (review nit, not measured).** `TruncatedCellStore`
   `TryAdd` / `Get` share the budget's gate across all runs (`ArrowEncoder.cs`). Only cells over 1 MB of text or 64 KB of
   binary reach it. Next: time several LOB-heavy runs streaming at once with `dotnet-counters` (lock contention) and
@@ -282,6 +273,29 @@ this machine has no Rust toolchain.
   the registered commands. Next: run `ci.yml` on `dev`. Both `cargo test` steps must pass on all four runners. If the Linux
   keyring step fails, check the `dbus-run-session` / `gnome-keyring-daemon --unlock` setup first.
 
+- **2026-12-07 · Tab strip review nits (e), (h): new UI smoke checks written, not run.** `scripts/bench/smoke-ui.mjs`:
+  after `03c-erd` the strip check now also fails when the shown tab's `::before` has no `content` and when the other
+  tab's name is not `--q-muted`, and keeps `03c-tab-strip-light.png`. After the ER diagram closes, a new step opens a
+  pinned and a modified tab on a long database (created and dropped on the fixture) in the one-line layout through
+  `__bench.stripTabs` / `closeStripTabs` and fails if a `.q-tab-slot` overlaps `[data-q-tab-db-full]` (`03c-tab-strip-pins`).
+  The script parses; Docker was down, so it was not run. Also not measured: the strip observer now also watches `style`
+  changes in the strip (nit (g), `src/app/hiddenTabs.ts`), so a tab's new min-width or a theme's colour change costs
+  one more strip measure (rAF-coalesced). Next: `node scripts/bench/smoke-ui.mjs out/` with the fixture up, then look at
+  both new screenshots and check the console for "ResizeObserver loop" errors; then `pnpm bench -- --ui` (7b, 39switch)
+  against the last `bench/results/` run.
+- **2026-12-07 · Sidecar · 11 `dotnet test sidecar` failures in a branch that changes no sidecar code (tab strip branch).**
+  Full run in worktree `fix-tab-strip-9611c5` under about 7 parallel sessions: 6696 passed, 11 failed. (1) Three
+  `Security/PentestConnStrInjectionTests` socket-host cases (`MySql_socket_host_refuses_a_server_without_tls`,
+  `Pg_socket_host_still_requires_tls_before_the_password` ×2) throw `ArgumentOutOfRangeException`: the Unix socket path
+  under the deep worktree's `bin/Debug/net10.0/` is over 108 characters. They depend on the checkout path, not the code.
+  (2) Timing: `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (p95 297 ms alone),
+  `MonitorTests.B10_a_1000_node_tree_builds_within_5ms` (p95 9.8 ms alone),
+  `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`,
+  `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine`. (3)
+  `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers` (sqlite, duckdb,
+  mysql, oracle) returned null after 1 min each, also when run alone on the loaded machine. Next: run the suite on `dev`
+  after the merge on an idle machine; put the socket in a short temp directory (for example `Path.GetTempPath()`) in the
+  pentest fixture; look into `LargeDocumentBuildTests` if it still fails when the machine is idle.
 - **2026-12-03 · Tab strip option A ([plan](plans/2026-12-03-tab-distinction.md) §3).** Not run: the new
   `scripts/bench/smoke-ui.mjs` tab-strip check (after `03c-erd`) and `pnpm bench -- --ui`. The Docker fixture was down and
   another project's container holds port 14333. A scratch harness drove `__bench.tabSwitch30` / `themeSwitch30` without

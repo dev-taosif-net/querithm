@@ -118,6 +118,8 @@ describe("ErrorBoundary (M17)", () => {
       </>,
     );
     expect(screen.getByText("panel t1")).toBeInTheDocument();
+    // As wide as the tab, so the shown tab's edges and bar (pseudo-elements of .q-tab) reach its sides.
+    expect(screen.getByRole("button", { name: "Tab failed · reload" })).toHaveClass("q-tab", "w-full");
     boom.on = false;
     await userEvent.setup().click(screen.getByRole("button", { name: "Tab failed · reload" }));
     expect(screen.getByText("fragile panel works")).toBeInTheDocument();

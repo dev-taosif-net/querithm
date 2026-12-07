@@ -469,6 +469,70 @@ describe("QueryTabHeader", () => {
     }
   });
 
+  it("one line: a rename ended by Escape is measured again, its observer follows the new elements, and a hidden header keeps its minimum", async () => {
+    useSettings.setState({ tabLayout: "singleLine" });
+    setTab({ title: "q.sql", profileId: "pg1", database: "PeopleDeskMatador", pinned: true });
+    // A recording ResizeObserver: which elements each one watches, and whether it was let go.
+    const observers: { els: Element[]; cb: () => void; off: boolean }[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      r: { els: Element[]; cb: () => void; off: boolean };
+      constructor(cb: () => void) { this.r = { els: [], cb, off: false }; observers.push(this.r); }
+      observe(el: Element) { this.r.els.push(el); }
+      unobserve() {}
+      disconnect() { this.r.off = true; }
+    });
+    let hidden = false;
+    let content = 160;
+    const rect = (left: number, right: number) => ({ left, right, width: right - left, top: 0, bottom: 16, height: 16, x: left, y: 0, toJSON() {} }) as DOMRect;
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches("[data-q-tab-db-full]")) return hidden ? rect(0, 0) : rect(40, 150);
+      if (this.matches(".q-tab-top")) return rect(18, 130);
+      if (this.matches(".dv-tab")) return rect(10, 130);
+      return rect(0, 0);
+    });
+    const width = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".q-tab-top") ? content : 0;
+    });
+    const style = document.createElement("style");
+    style.textContent = ".dv-tab { min-width: 120px; }";
+    document.head.appendChild(style);
+    const live = () => observers.filter((o) => !o.off);
+    try {
+      const { container } = header(fakeApi().api);
+      const tab = container.querySelector(".dv-tab") as HTMLElement;
+      expect(tab.style.getPropertyValue("min-width")).toBe("168px"); // 18 + 160 − 10
+      const user = userEvent.setup();
+      fireEvent.doubleClick(screen.getByText("q"));
+      // While the field is open the line's content grows (the font arrived, a UI scale step): Escape keeps the name,
+      // but the line and the database are new elements and are measured again.
+      content = 200;
+      await user.type(screen.getByLabelText("Tab name"), "{Escape}");
+      expect(useTabs.getState().tabs.t1.title).toBe("q.sql");
+      expect(tab.style.getPropertyValue("min-width")).toBe("208px");
+      // One observer is left, and it watches the elements now in the tab, not the ones the field replaced.
+      expect(live()).toHaveLength(1);
+      expect(live()[0].els.every((el) => el.isConnected)).toBe(true);
+      expect(live()[0].els).toContain(container.querySelector("[data-q-tab-db-full]"));
+      expect(live()[0].els).toContain(container.querySelector(".q-tab-l1"));
+      // A rename that ends while the header is hidden (not laid out) keeps the last minimum rather than none…
+      hidden = true;
+      content = 260;
+      fireEvent.doubleClick(screen.getByText("q"));
+      await user.clear(screen.getByLabelText("Tab name"));
+      await user.type(screen.getByLabelText("Tab name"), "sprEmployeeLeaveBalance.sql{Enter}");
+      expect(tab.style.getPropertyValue("min-width")).toBe("208px");
+      // …and is measured once it is laid out again (its observer fires).
+      hidden = false;
+      act(() => live()[0].cb());
+      expect(tab.style.getPropertyValue("min-width")).toBe("268px");
+    } finally {
+      spy.mockRestore();
+      width.mockRestore();
+      style.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("one line: moved to another group (a split), the new tab element gets the minimum, so names never overlap", () => {
     useSettings.setState({ tabLayout: "singleLine" });
     setTab({ title: "sprPyrSalaryGenerate.sql", profileId: "pg1", database: "PeopleDeskMatador" });
@@ -551,6 +615,39 @@ describe("QueryTabHeader", () => {
       spy.mockRestore();
       style.remove();
     }
+  });
+
+  describe("file engines: the fixed catalog names no file, so the profile's name stands in for it", () => {
+    const sl: any = { id: "sl1", name: "inventory.db", engine: "sqlite", environment: "dev", auth: "none" };
+    const dk: any = { id: "dk1", name: "Lake", engine: "duckDb", environment: "dev", auth: "none" };
+    beforeEach(() => useProfiles.setState({ profiles: [ms, pg, sl, dk], groups: [] }));
+
+    it.each([
+      ["SQLite main", "sl1", "main", "inventory.db", "inventory.db"],
+      ["SQLite, any case", "sl1", "MAIN", "inventory.db", "inventory.db"],
+      ["DuckDB in memory", "dk1", "memory", "Lake", "Lake"],
+      ["DuckDB file catalog", "dk1", "sales", "sales", "sales· Lake"],
+      ["a server database named main", "pg1", "main", "main", "main· Analytics"],
+    ])("two lines, %s", (_n, pid, database, shown, line2) => {
+      setTab({ profileId: pid, database });
+      const { container } = header(fakeApi().api);
+      expect(container.querySelector("[data-q-tab-db-full]")!.textContent).toBe(shown);
+      expect(container.querySelector("[data-q-tab-subtitle]")!.textContent).toBe(line2);
+      // The accessible name and tooltip keep the real database.
+      expect(container.querySelector(".dv-tab")!.getAttribute("aria-label")).toContain(`database ${database}`);
+    });
+
+    it("one line: two SQLite tabs on different files read differently", () => {
+      useSettings.setState({ tabLayout: "singleLine" });
+      useProfiles.setState({ profiles: [ms, pg, sl, { ...sl, id: "sl2", name: "orders.sqlite" }], groups: [] });
+      setTab({ profileId: "sl1", database: "main" });
+      const a = header(fakeApi().api);
+      expect(a.container.querySelector(".q-tab-top [data-q-tab-db-full]")!.textContent).toBe("inventory.db");
+      cleanup();
+      setTab({ profileId: "sl2", database: "main" });
+      const b = header(fakeApi().api);
+      expect(b.container.querySelector(".q-tab-top [data-q-tab-db-full]")!.textContent).toBe("orders.sqlite");
+    });
   });
 
   it("without a connection says so, in words and in the spoken name", () => {
@@ -734,6 +831,30 @@ describe("QueryTabHeader", () => {
       await user.type(screen.getByLabelText("Tab name"), "blur.sql");
       fireEvent.blur(screen.getByLabelText("Tab name"));
       expect(useTabs.getState().tabs.t1.title).toBe("blur.sql");
+    });
+    it("ended because focus moved elsewhere (another tab, the editor), focus stays there; ended by a key or a click on nothing, it returns to the tab", async () => {
+      const other = document.createElement("button");
+      document.body.append(other);
+      try {
+        const { container } = header(fakeApi().api);
+        const tab = container.querySelector(".dv-tab") as HTMLElement;
+        tab.tabIndex = -1;
+        const user = userEvent.setup();
+        fireEvent.doubleClick(screen.getByText("one"));
+        await user.keyboard("two"); // replaces the selected name, keeps .sql
+        act(() => other.focus());
+        expect(screen.queryByLabelText("Tab name")).toBeNull();
+        expect(useTabs.getState().tabs.t1.title).toBe("two.sql");
+        expect(document.activeElement).toBe(other);
+        fireEvent.doubleClick(screen.getByText("two"));
+        act(() => (screen.getByLabelText("Tab name") as HTMLInputElement).blur());
+        expect(document.activeElement).toBe(tab);
+        fireEvent.doubleClick(screen.getByText("two"));
+        await user.type(screen.getByLabelText("Tab name"), "{Escape}");
+        expect(document.activeElement).toBe(tab);
+      } finally {
+        other.remove();
+      }
     });
     it("works for pinned tabs", async () => {
       setTab({ pinned: true });

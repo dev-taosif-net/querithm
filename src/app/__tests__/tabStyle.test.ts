@@ -51,7 +51,12 @@ describe("tab surfaces (strip redesign D1–D3, owner revision 4)", () => {
     expect(css.indexOf(".dv-tab.dv-active-tab .q-tab {")).toBeGreaterThan(css.indexOf(".dv-tab:hover .q-tab {"));
     // Every rule whose selector depends on the active, hovered or focused state may only paint: a size change there
     // would make useFullDatabase measure again on every switch.
-    const sizing = /(?:^|[;{\s])(?:padding|margin|border-width|font-weight|font-size|letter-spacing|width|min-width|max-width)\s*:/;
+    // `border` and `border-left` etc. set a width too (`border-color` / `border-style` alone do not).
+    const sizing =
+      /(?:^|[;{\s])(?:padding|margin|border|border-(?:top|right|bottom|left)|border(?:-(?:top|right|bottom|left))?-width|font-weight|font-size|letter-spacing|width|min-width|max-width)\s*:/;
+    // The guard itself: it catches the shorthands, and lets colour-only borders through.
+    for (const bad of ["border: 1px solid red", "border-left: 2px solid", "border-right-width: 2px", "padding: 0"]) expect(`{ ${bad}; }`).toMatch(sizing);
+    for (const ok of ["border-color: red", "border-left-color: red", "border-style: solid"]) expect(`{ ${ok}; }`).not.toMatch(sizing);
     const stateRules = [...css.matchAll(/([^{}]*\.dv-tab[^{}]*(?:\.dv-active-tab|:hover|:focus-visible)[^{}]*)\{([^}]*)\}/g)]
       .filter((m) => /\.q-tab/.test(m[1]) && !/\.q-tab-(?:x|slot|top)|\[data-q-sticky\]|:has\(/.test(m[1]));
     expect(stateRules.length).toBeGreaterThan(5);
@@ -81,6 +86,8 @@ describe("tab surfaces (strip redesign D1–D3, owner revision 4)", () => {
     expect(block).toMatch(/\.dv-inactive-group \.dv-tab\.dv-active-tab \.q-tab::after \{\s*forced-color-adjust: none;\s*background: CanvasText;/);
     expect(block).toMatch(/\.q-tab::before \{\s*forced-color-adjust: none;/);
     expect(block).toMatch(/\.dv-tab\.dv-active-tab \.q-tab::before \{\s*border-color: Highlight;/);
+    // An unfocused split group's shown tab: edges and bar both CanvasText (its selector outranks the Highlight one).
+    expect(block).toMatch(/\.dv-inactive-group \.dv-tab\.dv-active-tab \.q-tab::before \{\s*border-color: CanvasText;/);
     expect(block).toMatch(/\.q-tab-sep \{\s*forced-color-adjust: none;\s*border-color: GrayText;/);
   });
 
@@ -236,6 +243,19 @@ describe("connection text on a tab", () => {
       vars(t);
       const prod = connectionText("var(--q-env-prod)");
       for (const s of [t.panel, t.hover, t.bg]) expect(contrastRatio(rgb(prod), rgb(s))).toBeGreaterThanOrEqual(4.5);
+    });
+
+    it.each([0, 1])("theme %i: Prod's and Dev's fitted database colours stay apart on the tab surfaces (the strip's only Prod cue)", (i) => {
+      const t = themes[i];
+      vars(t);
+      const prod = connectionText("var(--q-env-prod)");
+      const dev = connectionText("var(--q-env-dev)");
+      expect(prod).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(dev).toMatch(/^#[0-9a-f]{6}$/i);
+      // Fitting moves lightness only (hue kept within 12°): the two stay in clearly different hue families.
+      expect(hueShift(prod, dev), `${prod} vs ${dev}`).toBeGreaterThanOrEqual(60);
+      // And both stay coloured, not washed toward the same grey.
+      for (const c of [prod, dev]) expect(toOklch(rgb(c))[1], c).toBeGreaterThan(0.08);
     });
 
     it.each([0, 1])("theme %i: connectionText fits a theme variable on the tab's three surfaces", (i) => {

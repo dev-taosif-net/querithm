@@ -14,7 +14,7 @@ import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
 import { snapKey, useSnapshots } from "../store/snapshots";
 import { completionStats } from "../editor/providers";
-import { useSettings } from "../store/settings";
+import { useSettings, type TabLayout } from "../store/settings";
 import { APP_THEMES } from "../theme/appThemes";
 import { fontStack, gridMetrics } from "../theme/fonts";
 import { cellFont } from "../results/gridScale";
@@ -160,6 +160,51 @@ async function tabSwitch30(samples = 50) {
   }
   if (start) activateTab(start);
   return times;
+}
+
+/**
+ * UI smoke, tab strip (pin / modified-dot overlap): opens query tabs on the active tab's connection, one per case, in
+ * the one-line layout, without activating them (after any pinned tabs, so they are in view). Returns their ids and the
+ * layout it replaced, for `closeStripTabs`.
+ */
+function stripTabs(cases: { title: string; database: string; pinned?: boolean; dirty?: boolean }[]) {
+  const start = useTabs.getState().activeId;
+  const base = start ? useTabs.getState().tabs[start] : undefined;
+  const layout = useSettings.getState().tabLayout;
+  const ids: string[] = [];
+  try {
+    for (const c of cases) {
+      const id = newQueryTab({ profileId: base?.profileId ?? "", database: c.database, title: c.title, pinned: c.pinned, text: "", activate: false });
+      ids.push(id);
+      if (c.dirty) useTabs.getState().update(id, { dirty: true });
+    }
+  } catch (e) {
+    // Leave nothing behind for the steps after this one.
+    for (const id of ids) useTabs.getState().update(id, { dirty: false });
+    void Promise.all(ids.map((id) => closeTab(id)));
+    throw e;
+  }
+  useSettings.getState().set({ tabLayout: "singleLine" });
+  return { ids, layout, active: start };
+}
+
+/**
+ * Closes what `stripTabs` opened (marked saved first, so no save prompt), puts the tab layout back and activates the
+ * tab that was active before (Dockview may have activated a tab added inactive).
+ */
+async function closeStripTabs(opened: { ids: string[]; layout: TabLayout; active?: string | null }) {
+  const left: string[] = [];
+  try {
+    for (const id of opened.ids) {
+      if (useTabs.getState().tabs[id]) useTabs.getState().update(id, { dirty: false, pinned: false });
+      if (!(await closeTab(id).catch(() => false))) left.push(id);
+    }
+  } finally {
+    // The layout and the active tab come back even if a close failed.
+    useSettings.getState().set({ tabLayout: opened.layout });
+    if (opened.active && useTabs.getState().tabs[opened.active]) activateTab(opened.active);
+  }
+  if (left.length) throw new Error(`tabs not closed: ${left.join(", ")}`);
 }
 
 /** Resolves once `done()` holds in a frame and that frame has been rendered: a task posted from its rAF callback runs
@@ -1007,6 +1052,8 @@ export function installBench() {
     tier1,
     tabSwitch,
     tabSwitch30,
+    stripTabs,
+    closeStripTabs,
     themeSwitch30,
     fontSwitch30,
     bigResult,
