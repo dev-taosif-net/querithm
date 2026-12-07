@@ -847,7 +847,7 @@ export function installProviders() {
   // Completion audit Phase 1 item 8: "Pick columns…" in the completion list opens the picker on the editor it was accepted in.
   monaco.editor.registerCommand("querithm.pickColumns", () => {
     const ed = focusedEditor(); // now: focus may move while the chunk loads
-    void import("./editorActions").then((m) => m.pickColumnsIn(ed)).catch((e: unknown) => {
+    void import("./editorActions").then((m) => m.pickColumnsIn(ed, { replaceWord: true })).catch((e: unknown) => {
       void import("../store/ui").then(({ toast }) => toast("error", `Pick columns failed: ${e instanceof Error ? e.message : String(e)}`));
     });
   });

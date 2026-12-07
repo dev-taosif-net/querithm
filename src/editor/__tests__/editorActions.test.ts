@@ -57,6 +57,37 @@ describe("after a USE above the cursor (review 2026-12-03 H5)", () => {
   });
 });
 
+describe("pickColumnsIn: where the picked columns go (review 2026-12-03)", () => {
+  function atEnd() {
+    const text = "SELECT * FROM dbo.Orders WHERE Ord";
+    const { model, ed } = setup(text, text.length, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema: IDX });
+    Object.assign(model, { getWordUntilPosition: () => ({ word: "Ord", startColumn: 32, endColumn: 35 }) });
+    Object.assign(ed, { focus: () => {} });
+    ed.model = model;
+    ask.mockResolvedValueOnce(["OrderId", "Total"]);
+    return ed;
+  }
+
+  it("from the command palette the word at the caret stays: the columns follow it at the caret, after a space", async () => {
+    const ed = atEnd();
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 35, endLineNumber: 1, endColumn: 35 }, text: " OrderId, Total" });
+  });
+
+  it("from the command palette after a space, the columns go in as they are", async () => {
+    const ed = atEnd();
+    Object.assign(ed.model!, { getWordUntilPosition: () => ({ word: "", startColumn: 35, endColumn: 35 }) });
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 35, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+  });
+
+  it("from the completion list they replace the word being typed", async () => {
+    const ed = atEnd();
+    await pickColumnsIn(ed as never, { replaceWord: true });
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 32, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+  });
+});
+
 describe("goToDefinition", () => {
   it("does nothing without an editor", async () => {
     await goToDefinition("t");

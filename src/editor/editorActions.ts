@@ -87,9 +87,11 @@ export function duplicateLine(tabId?: string) {
 
 /**
  * Completion audit Phase 1 item 8: the column picker at the cursor of `ed` (the focused editor: a notebook cell's too).
- * The picked columns replace the word being typed, joined with ", ", as one undoable edit.
+ * The picked columns, joined with ", ", replace the selection, else go in at the caret, as one undoable edit. Only from
+ * the completion list (`replaceWord`) do they also replace the word being typed: from the command palette the word at
+ * the caret is the user's text (`SELECT * FROM orders|` keeps `orders`).
  */
-export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined) {
+export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, o: { replaceWord?: boolean } = {}) {
   const model = ed?.getModel();
   const pos = ed?.getPosition();
   if (!ed || !model || !pos) return;
@@ -102,17 +104,21 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined) {
   const version = model.getVersionId();
   // Where the picked columns go, decided now: the caret or selection may move while the picker is open.
   const sel = ed.getSelection();
+  const selected = !!sel && !sel.isEmpty();
   const word = model.getWordUntilPosition(pos);
-  const range = sel && !sel.isEmpty()
+  const range = selected
     ? { startLineNumber: sel.startLineNumber, startColumn: sel.startColumn, endLineNumber: sel.endLineNumber, endColumn: sel.endColumn }
-    : { startLineNumber: pos.lineNumber, startColumn: word.startColumn, endLineNumber: pos.lineNumber, endColumn: pos.column };
+    : { startLineNumber: pos.lineNumber, startColumn: o.replaceWord ? word.startColumn : pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column };
+  // At the caret right after a word the user keeps (`SELECT|`, `WHERE Ord|`), a space keeps the two apart: whether a
+  // comma belongs there depends on what the word is, which the user sees and the picker does not decide.
+  const lead = !selected && !o.replaceWord && word.word ? " " : "";
   const picked = await ask<string[] | null>((resolve) => ({ kind: "columnPicker", choices, resolve }));
   if (!picked?.length || model.isDisposed()) return;
   if (ed.getModel() !== model) return toast("info", "Another script is shown now: the picked columns were not inserted.");
   if (model.getVersionId() !== version) return toast("info", "The script changed while the picker was open: nothing was inserted.");
   ed.focus();
   ed.pushUndoStop();
-  ed.executeEdits("pickColumns", [{ range, text: picked.join(", ") }]);
+  ed.executeEdits("pickColumns", [{ range, text: lead + picked.join(", ") }]);
   ed.pushUndoStop();
 }
 
