@@ -11,9 +11,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   fixture, which was not running. Next: `QUERITHM_IT=1 QUERITHM_GEN_CATALOGS=1 dotnet test sidecar --filter
   "FullyQualifiedName~SystemCatalogGenerator.Pg"` on the fixture; `git diff` of `pg.json` must show no change. Detail:
   [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 4.
-- **2026-12-03 · All engines · "Pick columns…" from the command palette replaces the word at the caret**
-  (`src/editor/editorActions.ts` `pickColumnsIn`: `SELECT * FROM orders|` → `SELECT * FROM a, b`). Next: replace the word
-  only on the completion path; test in `src/editor/__tests__/editorActions.test.ts`.
 - **2026-12-07 · PostgreSQL · domain scripting fix not run against a server.** `PostgresScripter.DomainScript` now writes a
   NOT VALID CHECK as `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` after the CREATE and keeps a named NOT NULL (PostgreSQL
   17+); unit tests in `sidecar/Querithm.Tests/PgDomainScriptTests.cs` pass, but the integration case
@@ -40,9 +37,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   `pnpm bench` (§14 #10 for the parameter-defaults change, the engine pass) and `QUERITHM_IT=1` were not run; the new §14
   #10e row was measured in-process only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #10e, #5f). Next: `pnpm bench -- --engine`
   with the fixture up; #10 must stay within 20 % of its last `bench/results/` run.
-- **2026-12-03 · All engines · a session view's notes are cleared by its own `meta.updated`** (`src/store/snapshots.ts`,
-  `notes: e.notes ?? null` in both update paths; the session-local event carries no notes). Next: keep them as `pathOf`
-  keeps the search path; test in `src/store/__tests__/snapshots.test.ts`.
 - **2026-12-02 · Several engines · low items carried to Phase 2** (T-SQL alias / temp-table labels, label de-duplication
   across kinds, usage-score decay, text-keyed caches, DuckDB `* EXCLUDE / REPLACE` and `COLUMNS()`, SQLite `json_each`,
   PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, SQL Server index columns split on `,`, …).
@@ -128,17 +122,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   them. (3) The "the tab stays open" toast reads oddly when deleting a profile. (4) The test "closing a tab whose BEGIN
   is still connecting" runs on real timers, so a regression shows as a timeout. Next: an info toast for (1); profile
   (2) with 25,000 Explorer rows before indexing it (§14 #33 fixture).
-- **2026-12-03 · Pre-existing, found in the busy-feedback reviews.** (1) Two notebook cells that both hit `notFound`
-  can leak a reopened session (`actions.ts` `executeOnTab` clears `sessionId` unconditionally). Fix: clear only the
-  session that failed. (2) `startDebug.ts`: a declined reconnect still toasts "Debugger: Not connected." and keeps the
-  placeholder tab. (3) **Production safety:** data compare's "Open sync script" uses the sides as they are now, not
-  as compared: change the target (or Swap) after a compare and the old compare's INSERT/UPDATE/DELETE opens in a tab
-  on the new target (`src/compare/DataCompareTab.tsx` `writeSync` reads `target`). Fix: keep the compared target with
-  `start` and use it, or disable the button while the sides differ. (4) Import wizard: two mapping changes in a row
-  run two checks; the first to end clears busy, so Import can start while the second check is pending, and its late
-  answer puts the wizard back on the target step mid-import (`ImportWizardDialog.tsx` `check`). Fix: a request counter
-  so only the newest check applies, or disable the mapping selects while any check runs. Each needs a regression test
-  in its area's suite.
 - **2026-12-03 · Sidecar · gate run with a separate build folder.** `dotnet test sidecar` could not build in place (the
   owner's dev bridge holds `Querithm.Host/bin`), so it ran with `--artifacts-path sidecar/qtest`. 13 failed under load
   and 10 of them passed alone. The 3 `SidecarProcessTests` cannot run in that layout (they look for the host at its
@@ -192,13 +175,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   (`system-ui`, fontconfig hinting, `-webkit-font-smoothing`) are unverified. Next: on each OS, compare the installed
   build and Chrome with the same `ui.settings`, same window and scale; record in the cross-check report.
 
-## Object Explorer
-
-- **2026-12-03 · All engines · Alt+←, Ctrl+Shift+← and Ctrl+Alt+← in the tree fold one row** (pre-existing, found in
-  the Collapse all review). `src/explorer/Explorer.tsx` `onTreeKey`: the plain ← branch does not check modifiers, so Alt+←
-  folds a row *and* the global Go back runs. Next: let only a bare ← fold a row; a case in
-  `src/explorer/__tests__/Explorer.test.tsx` ("Explorer keyboard").
-
 ## Editor tab strip
 
 - **2026-12-03 · All engines · auto-title still leaves `QueryNN` (tab distinction, Slice B not built).** The owner
@@ -242,11 +218,6 @@ this machine has no Rust toolchain.
   `scripts/bench/memory-scenarios.mjs` drive the built webview in Chrome through the dev bridge; WebView2 inside the
   Tauri shell (and its GPU process) may differ. Next: the same steps against the installed app with Task Manager /
   `Get-CimInstance Win32_Process` on `msedgewebview2.exe`, then compare with the `2mem` numbers; and one run on Linux.
-- **2026-12-07 · WebView · monitor staged exports show no busy state while they copy (review nit).** `saveStaged` is now
-  wrapped with `trackBusy` in `src/compare/compareActions.ts`, but `HistoryPane.tsx` and `DeadlocksPane.tsx` still call
-  `saveExport` without `work`. A save dialog left open over 10 minutes lets the sweep delete the staged file: a file over
-  1 MiB then stops after its first part, is emptied, and the message says so. Next: pass the pane's `trackBusy` as `work`
-  and touch the file once the dialog returns; a Vitest case each.
 - **2026-12-07 · Rust · warnings from `memory.rs` Linux startup run before the shell log folder is set (review nit).**
   `DbGrants::prune_unbound` now runs after `shell_log::init` (for the owning instance only), but `src-tauri/src/memory.rs`
   (`limit_linux_threads_and_arenas`) still runs first in `main` before setup, so it falls back to the default log dir
@@ -261,6 +232,51 @@ this machine has no Rust toolchain.
   `TryAdd` / `Get` share the budget's gate across all runs (`ArrowEncoder.cs`). Only cells over 1 MB of text or 64 KB of
   binary reach it. Next: time several LOB-heavy runs streaming at once with `dotnet-counters` (lock contention) and
   compare with 0.1.8.
+
+## UI correctness (review of the 2026-12-07 fixes)
+
+- **2026-12-07 · UI · Import wizard: a check still running for the previous file can land after "← File".**
+  (pre-existing, found in review.) `src/import/ImportWizardDialog.tsx`: re-inspecting a file neither bumps
+  `checks.current.latest` nor waits for running checks, so an old check can put back its mapping and the target step
+  for the old file. `inspect` and `check` also share `busy`, so either one's end clears it while the other runs. And when
+  the newest check fails, `target`, `ddl` and the verdicts stay from an earlier check while the mapping shows the
+  unchecked remap, so Import uses stale verdicts. Next: bump the counter in `inspect`, count inspects with the running
+  checks, and clear the target state when the newest check fails; cases in `ImportWizardDialog.test.tsx`.
+- **2026-12-07 · UI · a save dialog left open over 10 minutes fails a staged export over 1 MiB.** The sidecar's sweep
+  deletes a staged file 10 minutes after its last read (`MonitorExporter.StaleAfter`), and the first part is read before
+  the dialog opens. The next part is read as soon as the dialog returns, before anything is written, so the export fails
+  with "…deleted after 10 minutes. Export it again." and no file (test in `src/app/__tests__/stagedExport.test.ts`).
+  Next, only if users hit it: let an open save hold the file (a lease the sweep honours), with a sidecar test.
+- **2026-12-07 · All engines · a database switch that lands while a run is being sent runs it on the new database.**
+  (pre-existing, found in review.) `changeDatabase` (`src/app/actions.ts`) switches the same session in place and checks
+  `t.busy`, not `startingRuns`, so a run still in its `query.execute` round trip, with any destructive confirmation it
+  carries, runs on the new database. `executeOnTab` now refuses to reopen a lost session after a move, but a switch in
+  place gives no notFound. Next: refuse `changeDatabase` / `changeConnection` while `startingRuns.has(tabId)`; a case in
+  `actions.test.ts` with the execute answer held.
+- **2026-12-07 · SQLite / DuckDB · a late notFound on an in-memory tab can drop a newer session (pre-existing).**
+  `src/app/actions.ts` `executeOnTab`: the in-memory branch calls `markMemoryLost` even when the tab's `sessionId` is no
+  longer the one that failed, so a session a newer run opened is cleared without being closed and the tab is marked
+  lost. Hard to reach today (notebook cells run one at a time; `runQuery` waits on `startingRuns` and `busy`). Next: the
+  same "only the session that failed" check before `markMemoryLost`; a case in `actions.localEngines.test.ts`.
+- **2026-12-07 · UI · review nits left from the UI-correctness fixes.** (1) A profile deleted while a run is sent now
+  gets the "the tab moved to another connection" toast (`executeOnTab`); it could say the connection was removed.
+  (2) "Pick columns…" from the palette with the caret inside a word (`Ord|ers`) or right before one (`SELECT |FROM`)
+  still joins the columns to the rest of the word (`editorActions.ts` `pickColumnsIn`). (3) While a monitor export's save
+  dialog is open the Export button looks enabled and a click does nothing (`HistoryPane.tsx`, `DeadlocksPane.tsx`;
+  harmless while the dialog is modal). Next: a tested fix for each, in its own test file.
+- **2026-12-07 · Sidecar · gate run of the UI-correctness branch: 6 sidecar tests fail in this worktree.** No sidecar
+  code changed on that branch. `PentestConnStrInjectionTests.MySql_socket_host_refuses_a_server_without_tls` and
+  `Pg_socket_host_still_requires_tls_before_the_password` (both modes) fail because the test's socket path under
+  `.claude/worktrees/…/bin/Debug/net10.0/` is longer than the 108 characters a Unix domain socket allows. The timing
+  tests `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` (sqlite, duckdb, oracle, mysql),
+  `CompletionCacheTimingTests.Declarations_past_the_cache_budget…` and
+  `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine` (tsql p95 128 ms) failed with about 7 sessions
+  building and testing at once, and again when rerun alone under the same load. Next: put the pentest socket under a
+  short temp path (`Path.GetTempPath()`), and rerun the timing tests on a quiet machine after the merge.
+- **2026-12-07 · PostgreSQL · a declined debugger reconnect leaves its placeholder in Reopen closed tab (nit).**
+  `src/debug/startDebug.ts` closes the placeholder tab through `closeTab`, which records it, so Ctrl+Shift+T brings
+  back an empty "🐞 fn" tab. Next: a way to close a tab without recording it (`src/app/actions.ts`), then a case in
+  `startDebug.test.ts`.
 
 ## Verification not yet run
 
