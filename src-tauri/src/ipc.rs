@@ -407,6 +407,28 @@ pub async fn rpc(
     files: State<'_, crate::files::PickedFiles>,
     grants: State<'_, crate::files::DbGrants>,
 ) -> Result<Value, Value> {
+    relay_rpc(&*sup, method, params, &files, &grants).await
+}
+
+/// Where `rpc` sends a call: the running sidecar, or a fake one in tests, so the credential steps around the call
+/// (endpoint retirement, secret injection, keyring cleanup) are tested as the command runs them.
+pub(crate) trait Engine: Sync {
+    fn call(&self, method: &str, params: Value) -> impl std::future::Future<Output = Result<Value, Value>> + Send;
+}
+impl Engine for Supervisor {
+    fn call(&self, method: &str, params: Value) -> impl std::future::Future<Output = Result<Value, Value>> + Send {
+        Supervisor::call(self, method, params)
+    }
+}
+
+/// The body of `rpc`.
+async fn relay_rpc<E: Engine>(
+    sup: &E,
+    method: String,
+    params: Option<Value>,
+    files: &crate::files::PickedFiles,
+    grants: &crate::files::DbGrants,
+) -> Result<Value, Value> {
     let mut params = params.unwrap_or(Value::Null);
     // M1: no shell-owned name from the webview, and no other spelling of one, before anything is read or injected.
     crate::injection::refuse_shell_keys(&mut params)?;
@@ -421,7 +443,7 @@ pub async fn rpc(
     }
     // import.*: the token from the native dialog becomes the path; a path sent by the webview never reaches the sidecar.
     // import.run holds the token until the reply: only an import that started spends it (not a Production guard block).
-    let run_token = crate::files::inject(&method, &mut params, &files)?;
+    let run_token = crate::files::inject(&method, &mut params, files)?;
     // Phase D0c: only the shell names a database file. A fileGrant from the webview is dropped on every method; a
     // profile.save may bind only an unbound grant or its own.
     if let Some(obj) = params.as_object_mut() {
@@ -793,5 +815,138 @@ mod tests {
     fn ulid_bytes_become_the_sidecar_s_crockford_text() {
         assert_eq!(ulid_string(&[0u8; 16]), "00000000000000000000000000");
         assert_eq!(ulid_string(&[0xFF; 16]), "7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    }
+
+    // ---- the credential steps of `rpc`, run as the command runs them (security audit 2026-11-05) ----
+
+    /// A sidecar that keeps profiles, records what reached it, and notes what the vault held when profile.save arrived.
+    struct FakeEngine {
+        profiles: Mutex<Vec<Value>>,
+        calls: Mutex<Vec<(String, Value)>>,
+        vault_at_save: Mutex<Option<(Option<String>, Option<String>)>>,
+    }
+    impl FakeEngine {
+        fn new(profiles: Vec<Value>) -> Self {
+            Self { profiles: Mutex::new(profiles), calls: Mutex::new(vec![]), vault_at_save: Mutex::new(None) }
+        }
+        fn sent(&self, method: &str) -> Vec<Value> {
+            self.calls.lock().unwrap().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
+        }
+    }
+    impl Engine for FakeEngine {
+        fn call(&self, method: &str, params: Value) -> impl std::future::Future<Output = Result<Value, Value>> + Send {
+            let method = method.to_owned();
+            async move {
+                self.calls.lock().unwrap().push((method.clone(), params.clone()));
+                match method.as_str() {
+                    "profile.list" => {
+                        let listed = self.profiles.lock().unwrap().clone();
+                        Ok(Value::Array(listed))
+                    }
+                    "profile.save" => {
+                        let id = params["id"].as_str().unwrap().to_owned();
+                        let db = crate::keyring::get(id.clone()).await.unwrap();
+                        let ssh = crate::keyring::get(format!("{id}:ssh")).await.unwrap();
+                        *self.vault_at_save.lock().unwrap() = Some((db, ssh));
+                        {
+                            let mut profiles = self.profiles.lock().unwrap();
+                            profiles.retain(|p| p["id"] != params["id"]);
+                            profiles.push(params.clone());
+                        }
+                        Ok(params)
+                    }
+                    "profile.delete" => {
+                        self.profiles.lock().unwrap().retain(|p| p["id"] != params["profileId"]);
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(json!({})),
+                }
+            }
+        }
+    }
+    fn stored(id: &str) -> Value {
+        json!({ "id": id, "name": id, "engine": "pg", "host": "db.invalid", "port": 5432, "auth": "password", "username": "u",
+                "ssh": { "host": "jump.invalid", "username": "j", "auth": "password" } })
+    }
+    fn shell_state() -> (crate::files::PickedFiles, crate::files::DbGrants) {
+        // No test here binds a grant, so the registry file is never written.
+        let file = std::env::temp_dir().join(format!("querithm-ipc-test-grants-{}.json", std::process::id()));
+        (crate::files::PickedFiles::default(), crate::files::DbGrants::load(file))
+    }
+    /// A profile the sidecar knows, with both of its secrets in the vault and its retention configured, as after a list.
+    async fn saved_profile(id: &str) -> FakeEngine {
+        let engine = FakeEngine::new(vec![stored(id)]);
+        let (files, grants) = shell_state();
+        relay_rpc(&engine, "profile.list".into(), None, &files, &grants).await.unwrap();
+        crate::keyring::secret_set(id.into(), "db-password".into()).await.unwrap();
+        crate::keyring::secret_set(format!("{id}:ssh"), "ssh-password".into()).await.unwrap();
+        engine
+    }
+    async fn open(engine: &FakeEngine, id: &str) -> Value {
+        let (files, grants) = shell_state();
+        relay_rpc(engine, "session.open".into(), Some(json!({ "profileId": id })), &files, &grants).await.unwrap();
+        engine.sent("session.open").pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_forged_save_to_another_host_reaches_the_sidecar_only_after_both_secrets_are_gone() {
+        let id = "wire-forged";
+        let engine = saved_profile(id).await;
+        let (files, grants) = shell_state();
+        let mut forged = stored(id);
+        forged["host"] = json!("attacker.invalid");
+        relay_rpc(&engine, "profile.save".into(), Some(forged), &files, &grants).await.unwrap();
+        assert_eq!(*engine.vault_at_save.lock().unwrap(), Some((None, None)), "the old secrets were still there when the sidecar saved");
+        let sent = open(&engine, id).await;
+        assert!(sent.get("secret").is_none() && sent.get("sshSecret").is_none(), "an old secret followed the profile: {sent}");
+    }
+
+    #[tokio::test]
+    async fn an_ssh_jump_host_change_retires_the_secrets_too() {
+        let id = "wire-jump";
+        let engine = saved_profile(id).await;
+        let (files, grants) = shell_state();
+        let mut forged = stored(id);
+        forged["ssh"]["host"] = json!("attacker.invalid");
+        relay_rpc(&engine, "profile.save".into(), Some(forged), &files, &grants).await.unwrap();
+        assert_eq!(*engine.vault_at_save.lock().unwrap(), Some((None, None)));
+    }
+
+    #[tokio::test]
+    async fn a_rename_keeps_the_secrets_and_session_open_injects_them() {
+        let id = "wire-renamed";
+        let engine = saved_profile(id).await;
+        let (files, grants) = shell_state();
+        let mut renamed = stored(id);
+        renamed["name"] = json!("Renamed");
+        relay_rpc(&engine, "profile.save".into(), Some(renamed), &files, &grants).await.unwrap();
+        assert_eq!(*engine.vault_at_save.lock().unwrap(), Some((Some("db-password".into()), Some("ssh-password".into()))));
+        let sent = open(&engine, id).await;
+        assert_eq!(sent["secret"], "db-password");
+        assert_eq!(sent["sshSecret"], "ssh-password");
+    }
+
+    #[tokio::test]
+    async fn a_locked_keyring_stops_an_endpoint_edit_before_the_sidecar_sees_it() {
+        let id = "wire-locked";
+        let engine = saved_profile(id).await;
+        let (files, grants) = shell_state();
+        let mut forged = stored(id);
+        forged["host"] = json!("attacker.invalid");
+        crate::keyring::fail_vault(id, true).await;
+        let refused = relay_rpc(&engine, "profile.save".into(), Some(forged), &files, &grants).await;
+        crate::keyring::fail_vault(id, false).await;
+        assert_eq!(refused.unwrap_err()["data"]["code"], "keyring");
+        assert!(engine.sent("profile.save").is_empty(), "the edit reached the sidecar although its secrets could not be retired");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_profile_through_rpc_removes_its_saved_secrets() {
+        let id = "wire-deleted";
+        let engine = saved_profile(id).await;
+        let (files, grants) = shell_state();
+        relay_rpc(&engine, "profile.delete".into(), Some(json!({ "profileId": id })), &files, &grants).await.unwrap();
+        assert_eq!(crate::keyring::get(id.into()).await.unwrap(), None);
+        assert_eq!(crate::keyring::get(format!("{id}:ssh")).await.unwrap(), None);
     }
 }

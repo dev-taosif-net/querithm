@@ -187,6 +187,15 @@ derived table's select list ends the list early (`StatementScope.SelectListHas`,
 
 ## Verification not yet run
 
+- **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
+  2026-11-05 security audit (the report was removed after its findings were fixed). `src-tauri/src/ipc.rs`: the `rpc` body
+  is now `relay_rpc`, with tests that use a fake sidecar. They cover a forged host or jump-host edit, a rename, a locked
+  keyring and a delete. `src-tauri/src/keyring.rs`: `os_keyring_round_trips_what_the_shell_stores` exercises the real OS
+  vault and is `#[ignore]` by default. `ci.yml` has a new step that runs it on Windows, macOS and Linux (GNOME keyring).
+  This machine has no Rust toolchain, so none of this has been compiled. Still untested: Tauri's own argument decoding for
+  the registered commands. Next: run `ci.yml` on `dev`. Both `cargo test` steps must pass on all four runners. If the Linux
+  keyring step fails, check the `dbus-run-session` / `gnome-keyring-daemon --unlock` setup first.
+
 - **2026-12-03 · Tab strip option A ([plan](plans/2026-12-03-tab-distinction.md) §3).** Not run: the new
   `scripts/bench/smoke-ui.mjs` tab-strip check (after `03c-erd`) and `pnpm bench -- --ui`. The Docker fixture was down and
   another project's container holds port 14333. A scratch harness drove `__bench.tabSwitch30` / `themeSwitch30` without

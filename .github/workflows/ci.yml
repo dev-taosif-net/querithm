@@ -40,6 +40,19 @@ jobs:
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
       # The shell's own tests (relay, grants, injection, keyring, updater): `pnpm test` covers only Vitest and xUnit.
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      # The vault adapters against the real OS keyring (Credential Manager, Keychain, Secret Service), under a test-only
+      # service name. Linux runners have no unlocked Secret Service: a throwaway session bus and GNOME keyring give one.
+      # The output must say "1 passed": a renamed test would otherwise leave the step green with nothing run.
+      - if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored --exact keyring::tests::os_keyring_round_trips_what_the_shell_stores | tee keyring-test.log
+          grep -q "test result: ok. 1 passed" keyring-test.log
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y gnome-keyring dbus
+          dbus-run-session -- bash -o pipefail -c 'echo -n ci-only | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored --exact keyring::tests::os_keyring_round_trips_what_the_shell_stores | tee keyring-test.log'
+          grep -q "test result: ok. 1 passed" keyring-test.log
 
   # Phase D release gate: the trimmed single-file sidecar of every shipped RID runs its --self-test on that OS (trim roots,
   # SQLite, MySqlConnector and DuckDB natives — on macOS the thinned libduckdb.dylib slice), and reports its size (metric 17).

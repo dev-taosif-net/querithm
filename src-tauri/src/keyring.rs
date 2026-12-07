@@ -77,24 +77,29 @@ fn existing(id: &str) -> Option<Slot> {
 fn validate_id(id: &str) -> Result<(), String> {
     if crate::credential_guard::valid_account(id) { Ok(()) } else { Err("invalid profile id".into()) }
 }
+/// The OS vault's entry `account` of `service`. Blocking (an unlock prompt may wait for the user): callers run it off
+/// the async threads. The shell uses the service "querithm"; the real-keyring test (os_keyring_*) its own.
+fn os_read(service: &str, account: &str) -> Result<Option<String>, String> {
+    let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(s) => Ok(Some(s)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+/// Writes `secret`, or deletes the entry when `None` (deleting a missing entry succeeds).
+fn os_write(service: &str, account: &str, secret: Option<&str>) -> Result<(), String> {
+    let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
+    let result = if let Some(s) = secret { entry.set_password(s) } else { entry.delete_credential() };
+    match result { Ok(()) | Err(keyring::Error::NoEntry) => Ok(()), Err(e) => Err(e.to_string()) }
+}
 #[cfg(not(test))]
 async fn read_disk(id: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let entry = keyring::Entry::new("querithm", &id).map_err(|e| e.to_string())?;
-        match entry.get_password() {
-            Ok(s) => Ok(Some(s)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    }).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || os_read("querithm", &id)).await.map_err(|e| e.to_string())?
 }
 #[cfg(not(test))]
 async fn write_disk(id: String, secret: Option<String>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let entry = keyring::Entry::new("querithm", &id).map_err(|e| e.to_string())?;
-        let result = if let Some(s) = secret { entry.set_password(&s) } else { entry.delete_credential() };
-        match result { Ok(()) | Err(keyring::Error::NoEntry) => Ok(()), Err(e) => Err(e.to_string()) }
-    }).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || os_write("querithm", &id, secret.as_deref())).await.map_err(|e| e.to_string())?
 }
 
 async fn load_secret(id: &str, c: &mut Credential) -> Result<Option<String>, String> {
@@ -284,6 +289,12 @@ async fn read_disk(id: String) -> Result<Option<String>, String> {
 fn test_failing() -> &'static Mutex<std::collections::HashSet<String>> {
     static FAILING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     FAILING.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+/// Makes the test vault refuse (or accept again) one account, for tests outside this module.
+#[cfg(test)]
+pub(crate) async fn fail_vault(account: &str, fail: bool) {
+    let mut failing = test_failing().lock().await;
+    if fail { failing.insert(account.into()); } else { failing.remove(account); }
 }
 #[cfg(test)]
 async fn write_disk(id: String, secret: Option<String>) -> Result<(), String> {
@@ -498,6 +509,44 @@ mod tests {
         assert!(accounts().contains_key("kept-policy"));
         secret_set("kept-policy".into(), "typed".into()).await.unwrap();
         assert!(read_disk("kept-policy".into()).await.unwrap().is_none(), "a session password reached the vault");
+    }
+
+    /// The audit of 2026-11-05 found every other test here runs on the in-memory vault. This one runs the shell's own
+    /// adapters (os_read / os_write) against the real OS keyring: Windows Credential Manager, the macOS Keychain, the
+    /// Secret Service on Linux. It writes under its own service, never "querithm", and removes what it wrote.
+    #[test]
+    #[ignore = "uses the real OS keyring; CI runs it with --ignored in the os-keyring step"]
+    fn os_keyring_round_trips_what_the_shell_stores() {
+        const SERVICE: &str = "querithm-ci-test";
+        let account = format!("ci-{}-{}", std::process::id(), now_seconds());
+        assert!(crate::credential_guard::valid_account(&account));
+        let accounts = [account.clone(), format!("{account}:timed"), format!("{account}:ssh"), format!("{account}:ssh:timed")];
+        let cleanup = || { for a in &accounts { let _ = os_write(SERVICE, a, None); } };
+        cleanup();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(os_read(SERVICE, &account).unwrap(), None, "a missing entry reads as none, not an error");
+            os_write(SERVICE, &account, Some("pässwörd ✓ with spaces \"quotes\"")).unwrap();
+            assert_eq!(os_read(SERVICE, &account).unwrap().as_deref(), Some("pässwörd ✓ with spaces \"quotes\""));
+            os_write(SERVICE, &account, Some("replaced")).unwrap();
+            assert_eq!(os_read(SERVICE, &account).unwrap().as_deref(), Some("replaced"), "an overwrite kept the old secret");
+            // The timed envelope and the SSH accounts are separate entries: none of them overwrites the plain one.
+            let envelope = serde_json::to_string(&TimedSecret { secret: "t".repeat(300), expires_at: now_seconds() + 7 * 86400 }).unwrap();
+            os_write(SERVICE, &accounts[1], Some(&envelope)).unwrap();
+            os_write(SERVICE, &accounts[2], Some("passphrase")).unwrap();
+            os_write(SERVICE, &accounts[3], Some(&envelope)).unwrap();
+            assert_eq!(os_read(SERVICE, &account).unwrap().as_deref(), Some("replaced"));
+            let saved: TimedSecret = serde_json::from_str(&os_read(SERVICE, &accounts[1]).unwrap().unwrap()).unwrap();
+            assert_eq!(saved.secret, "t".repeat(300));
+            assert_eq!(os_read(SERVICE, &accounts[2]).unwrap().as_deref(), Some("passphrase"));
+            // Deleting removes each entry; deleting one that is gone succeeds (forget_profile tries all four).
+            for a in &accounts {
+                os_write(SERVICE, a, None).unwrap();
+                assert_eq!(os_read(SERVICE, a).unwrap(), None, "{a} survived its delete");
+                os_write(SERVICE, a, None).unwrap();
+            }
+        }));
+        cleanup();
+        if let Err(panic) = result { std::panic::resume_unwind(panic); }
     }
 
     #[test]
