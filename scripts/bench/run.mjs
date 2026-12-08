@@ -10,6 +10,7 @@
 //   pnpm bench -- --mysql      # MySQL per-engine metrics only (the mysql84 fixture)
 //   pnpm bench -- --duckdb     # DuckDB per-engine metrics only (temp-dir files, no Docker)
 //   pnpm bench -- --oracle     # Oracle per-engine metrics only (the oracle fixture, --profile oracle), and 3 / 4 on Oracle
+//   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse; hidden engine)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
 import { spawn, spawnSync, execFileSync } from "node:child_process";
@@ -26,7 +27,7 @@ import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const args = process.argv.slice(2);
-const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tier1") ? "tier1" : "all";
+const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
 const RUNS = 5;
 
@@ -34,6 +35,7 @@ const MSSQL = { host: process.env.QUERITHM_IT_MSSQL_HOST || "localhost", port: N
 const PG = { host: process.env.QUERITHM_IT_PG_HOST || "localhost", port: 54329, user: "postgres", password: fixturePassword("pg"), db: "postgres" };
 const MYSQL = { host: "127.0.0.1", port: 33084, user: "root", password: fixturePassword("mysql"), db: "q_bench" };
 // Phase D4: Oracle Free's least-privileged app user over plain TCP (the fixture's TCPS certificate is self-signed).
+const CLICKHOUSE = { host: "127.0.0.1", port: 18123, user: "querithm", password: fixturePassword("clickhouse"), db: "querithm" };
 const ORACLE = { host: "127.0.0.1", port: 15210, user: "querithm_app", password: fixturePassword("oracle"), service: "FREEPDB1" };
 
 // metric id → [name, unit, target, compare] ; compare: "le" (value must be ≤ target)
@@ -128,6 +130,11 @@ const TARGETS = {
   "15.oracle": ["Oracle: cancel latency (OracleCommand.Cancel of a running SELECT)", "ms", 500],
   "9.oracle": ["Oracle: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)", "ms", 80],
   "10.oracle": ["Oracle: incremental refresh with 10 changed objects (least-privileged user, ALL_* views)", "ms", 2000],
+  // Phase D5: ClickHouse (hidden engine), the fixture's ClickHouse 26.8 over plain HTTP.
+  "3.clickhouse": ["ClickHouse: execute → first batch of SELECT number, toString(number) FROM numbers(1000000) (median)", "ms", 1000],
+  "15.clickhouse": ["ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)", "ms", 500],
+  "9.clickhouse": ["ClickHouse: full metadata refresh of 600 tables × 15 columns", "ms", 3000],
+  "9b.clickhouse": ["ClickHouse: metadata refresh after 1 of those 600 tables changed (details read for that table only)", "ms", 2000],
   // D4 S06: the editor on an Oracle tab (oracle language, Oracle lexer rules, the app user's snapshot).
   "3.oracle": ["Oracle: typing latency in a 12k-line PL/SQL package body (p95)", "ms", 16],
   "4.oracle": ["Oracle: tier-1 completion latency in a 12k-line PL/SQL package body (p95)", "ms", 5],
@@ -1335,6 +1342,102 @@ END;
  * Phase D2 per-engine metrics for MySQL 8.4 (exposed with QUERITHM_DEV_ENGINES), on the Docker fixture. The fixture's
  * certificate is self-signed, so the profiles take the explicit Required downgrade, as the integration tests do.
  */
+/**
+ * Phase D5 (lead review): ClickHouse's §14 ids through the RPC surface on the fixture (QUERITHM_DEV_ENGINES=clickhouse):
+ * #3 first batch of a 1M-row SELECT (the whole read beside it), #15 cancel of a running sum, #9 a full refresh of 600 × 15
+ * and #9b an ordinary refresh after one of them changed. The bench database is made and dropped here.
+ */
+async function clickhouseMetrics() {
+  console.log("clickhouse metrics");
+  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "clickhouse" });
+  const { call, until, frames } = sc;
+  const BENCH_DB = "q_bench_ch";
+  const profileOf = (name, db) => call("profile.save", { id: "", name, engine: "clickHouse", host: CLICKHOUSE.host, port: CLICKHOUSE.port, auth: "password", username: CLICKHOUSE.user, environment: "dev", tlsMode: "disable", databaseDefault: db });
+  let failures = 0;
+  const admin = await profileOf("Bench ClickHouse", CLICKHOUSE.db);
+  const { sessionId } = await call("session.open", { profileId: admin.id, secret: CLICKHOUSE.password });
+  const run = async (sql) => {
+    const ex = await call("query.execute", { sessionId, sql, options: { noHistory: true } });
+    const done = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 900_000, "clickhouse run", true);
+    if (done.error) throw new Error(`clickhouse bench: ${done.error.message}`);
+    return done;
+  };
+  try {
+    const first = [];
+    const whole = [];
+    for (let i = 0; i < RUNS; i++) {
+      const before = new Set(frames.keys());
+      const t0 = performance.now();
+      const ex = await call("query.execute", { sessionId, sql: "SELECT number, toString(number) FROM numbers(1000000)", options: { noHistory: true, maxRows: 0 } });
+      const done = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 120_000, "clickhouse 1M", true);
+      if (done.error) throw new Error(`#3.clickhouse: ${done.error.message}`);
+      whole.push(performance.now() - t0);
+      const f = [...frames.entries()].find(([k, v]) => !before.has(k) && v.firstAt)?.[1];
+      if (!f) throw new Error("#3.clickhouse: no batch frame");
+      first.push(f.firstAt - t0);
+    }
+    record("3.clickhouse", median(first), { samples: first.map((x) => Math.round(x)), wholeReadMedianMs: Math.round(median(whole)), wholeSamples: whole.map((x) => Math.round(x)) });
+
+    const cancel = [];
+    for (let i = 0; i < RUNS; i++) {
+      const ex = await call("query.execute", { sessionId, sql: "SELECT sum(cityHash64(number)) FROM numbers(100000000000)", options: { noHistory: true } });
+      await sleep(200);
+      const t0 = performance.now();
+      await call("query.cancel", { executionId: ex.executionId });
+      const d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "clickhouse cancel", true);
+      if (d.state !== "cancelled") throw new Error(`#15.clickhouse: state ${d.state}`);
+      cancel.push(Math.round((performance.now() - t0) * 10) / 10);
+    }
+    record("15.clickhouse", median(cancel), { samples: cancel });
+
+    await run(`DROP DATABASE IF EXISTS ${BENCH_DB} SYNC`);
+    await run(`CREATE DATABASE ${BENCH_DB}`);
+    const cols = Array.from({ length: 15 }, (_, c) => `c${c + 1} ${(c + 1) % 3 === 0 ? "Nullable(String)" : (c + 1) % 3 === 1 ? "UInt64" : "Decimal(18, 4)"}`).join(", ");
+    for (let t = 0; t < 600; t++) await run(`CREATE TABLE ${BENCH_DB}.t${String(t).padStart(3, "0")} (${cols}) ENGINE = MergeTree ORDER BY c1`);
+    try {
+      const bench = await profileOf("Bench ClickHouse catalog", BENCH_DB);
+      const opened = await call("session.open", { profileId: bench.id, secret: CLICKHOUSE.password });
+      const full = [];
+      for (let i = 0; i < RUNS; i++) {
+        const done = until((m, p) => m === "meta.updated" && p.profileId === bench.id && p.status === "fresh" && p.full, 300_000, "clickhouse full refresh");
+        const t0 = performance.now();
+        await call("meta.refresh", { profileId: bench.id, database: BENCH_DB, full: true });
+        await done;
+        full.push(performance.now() - t0);
+      }
+      const snap = await call("meta.snapshot", { profileId: bench.id, database: BENCH_DB });
+      if (snap.objects.length !== 600) throw new Error(`#9.clickhouse: ${snap.objects.length} objects, not 600`);
+      record("9.clickhouse", median(full), { samples: full.map((x) => Math.round(x)), objects: snap.objects.length });
+      const one = [];
+      for (let i = 0; i < RUNS; i++) {
+        await run(`ALTER TABLE ${BENCH_DB}.t${String(i).padStart(3, "0")} ADD COLUMN extra UInt8`);
+        await sleep(300);
+        const done = until((m, p) => m === "meta.updated" && p.profileId === bench.id && p.status === "fresh", 120_000, "clickhouse one changed");
+        const t0 = performance.now();
+        await call("meta.refresh", { profileId: bench.id, database: BENCH_DB });
+        const e = await done;
+        one.push(performance.now() - t0);
+        if (e.changed != null && e.changed < 1) throw new Error(`#9b.clickhouse: the refresh saw ${e.changed} changed objects`);
+      }
+      record("9b.clickhouse", median(one), { samples: one.map((x) => Math.round(x)) });
+      await call("session.close", { sessionId: opened.sessionId, force: true });
+      await call("profile.delete", { profileId: bench.id });
+    } finally {
+      await run(`DROP DATABASE IF EXISTS ${BENCH_DB} SYNC`);
+    }
+  } catch (e) {
+    console.log(`  clickhouse metrics failed: ${e.message}`);
+    for (const k of ["3.clickhouse", "15.clickhouse", "9.clickhouse", "9b.clickhouse"])
+      if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+    failures++;
+  } finally {
+    await call("session.close", { sessionId, force: true }).catch(() => {});
+    await call("profile.delete", { profileId: admin.id }).catch(() => {});
+    sc.kill();
+  }
+  return failures;
+}
+
 async function mysqlMetrics() {
   console.log("mysql metrics");
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "mySql" });
@@ -1878,6 +1981,7 @@ if (only === "all" || only === "engine" || only === "sqlite") await sqliteMetric
 if (only === "all" || only === "engine" || only === "mysql") await mysqlMetrics();
 if (only === "all" || only === "engine" || only === "duckdb") await duckdbMetrics();
 if (only === "all" || only === "engine" || only === "oracle") await oracleMetrics();
+if (only === "all" || only === "engine" || only === "clickhouse") await clickhouseMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.
 const stepErrors = [];
 if (only === "engine" || only === "all") await capAndIdleMetrics().catch((e) => {

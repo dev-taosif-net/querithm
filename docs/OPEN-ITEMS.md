@@ -421,10 +421,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
-- **2026-12-09 · ClickHouse · 9b refresh time is mostly outside the provider.** An ordinary refresh after one of 600 tables
-  changed took 824 ms (median of 5, `ClickHouseMeasureTests`, machine under load), of which the server's stamps read is ~105 ms
-  and the changed table's details ~10 ms (curl on the fixture). The rest was not profiled. Next: a `dotnet-trace` of the 9b
-  loop to see whether it is Core's snapshot work (then a cross-engine item) or the provider's.
 - **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
   lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only.
   Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
@@ -440,10 +436,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   `*Cluster` secret positions, URI / header over-masking, two weak tests) were fixed and tested, but no fourth review ran
   on those fixes. Next: a review of `ClickHouseLanguageService.AuthMethodSecret` / `UriWithCredentials` /
   `CredentialHeader` and the round-3 tests.
-- **2026-12-08 · ClickHouse · §14 numbers come from an opt-in xUnit measurement, not `pnpm bench`.**
-  `ClickHouseMeasureTests` (QUERITHM_IT=1 QUERITHM_PERF=1) measured metrics 3 / 9 / 15 once on the dev machine. Next: a
-  `--clickhouse` engine in `scripts/bench/run.mjs` so CI's bench records them and the 20 % regression rule applies.
-
 ## Verification not yet run
 
 - **2026-12-08 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar`: 7,079 passed, 16
@@ -453,7 +445,7 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   and others) and `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
   base commit 85f79c0 in this worktree (the socket path passes the 108-character Unix-socket limit under the deep
   worktree path; timings under other sessions' load). Next: run them on a quiet machine from a short checkout path.
-  The `--clickhouse` UI smoke and the bench were not run locally (CI runs the smoke). Vitest: the full run under load
+  The `--clickhouse` UI smoke was not run locally (CI runs it); `pnpm bench -- --clickhouse` ran (2026-12-09). Vitest: the full run under load
   failed 53 tests, all but `webviewPortability.test.ts` (5 s limit, listed above) pass when their files run alone.
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items

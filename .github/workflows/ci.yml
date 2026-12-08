@@ -118,7 +118,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
-      # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites.
+      # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and
+      # the bench's ClickHouse metrics (3 / 15 / 9 / 9b.clickhouse).
       - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile clickhouse up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile clickhouse ps)
       - run: node scripts/bench/gen-schema.mjs --apply   # waits until SQL Server and PostgreSQL take queries (no healthchecks)
       - run: node scripts/fixture/load-testdb.mjs   # querithm_test for PostgresTestDbIntegrationTests
