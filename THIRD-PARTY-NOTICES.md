@@ -78,6 +78,7 @@ Fonts: Cascadia Mono (`@fontsource-variable/cascadia-mono`, © 2021 Microsoft Co
 | Azure.Core | 1.50.0 | MIT |
 | Azure.Identity | 1.17.1 | MIT |
 | BouncyCastle.Cryptography | 2.7.0 | MIT |
+| ClickHouse.Driver | 1.7.0 | MIT |
 | DuckDB.NET.Bindings.Full | 1.5.6.1 | MIT |
 | DuckDB.NET.Data.Full | 1.5.6.1 | MIT |
 | MessagePack | 2.5.307 | MIT |
@@ -89,12 +90,19 @@ Fonts: Cascadia Mono (`@fontsource-variable/cascadia-mono`, © 2021 Microsoft Co
 | Microsoft.Data.Sqlite.Core | 10.0.13 | MIT |
 | Microsoft.Extensions.Caching.Abstractions | 9.0.11 | MIT |
 | Microsoft.Extensions.Caching.Memory | 9.0.11 | MIT |
-| Microsoft.Extensions.DependencyInjection | 10.0.13 | MIT |
-| Microsoft.Extensions.DependencyInjection.Abstractions | 10.0.13 | MIT |
-| Microsoft.Extensions.Logging | 10.0.13 | MIT |
-| Microsoft.Extensions.Logging.Abstractions | 10.0.13 | MIT |
-| Microsoft.Extensions.Options | 10.0.13 | MIT |
-| Microsoft.Extensions.Primitives | 10.0.13 | MIT |
+| Microsoft.Extensions.Configuration | 10.0.15 | MIT |
+| Microsoft.Extensions.Configuration.Abstractions | 10.0.15 | MIT |
+| Microsoft.Extensions.Configuration.Binder | 10.0.15 | MIT |
+| Microsoft.Extensions.DependencyInjection | 10.0.15 | MIT |
+| Microsoft.Extensions.DependencyInjection.Abstractions | 10.0.15 | MIT |
+| Microsoft.Extensions.Diagnostics | 10.0.15 | MIT |
+| Microsoft.Extensions.Diagnostics.Abstractions | 10.0.15 | MIT |
+| Microsoft.Extensions.Http | 10.0.15 | MIT |
+| Microsoft.Extensions.Logging | 10.0.15 | MIT |
+| Microsoft.Extensions.Logging.Abstractions | 10.0.15 | MIT |
+| Microsoft.Extensions.Options | 10.0.15 | MIT |
+| Microsoft.Extensions.Options.ConfigurationExtensions | 10.0.15 | MIT |
+| Microsoft.Extensions.Primitives | 10.0.15 | MIT |
 | Microsoft.Identity.Client | 4.84.2 | MIT |
 | Microsoft.Identity.Client.Broker | 4.84.2 | MIT |
 | Microsoft.Identity.Client.Extensions.Msal | 4.78.0 | MIT |
@@ -105,6 +113,7 @@ Fonts: Cascadia Mono (`@fontsource-variable/cascadia-mono`, © 2021 Microsoft Co
 | Microsoft.IdentityModel.Protocols | 7.7.1 | MIT |
 | Microsoft.IdentityModel.Protocols.OpenIdConnect | 7.7.1 | MIT |
 | Microsoft.IdentityModel.Tokens | 7.7.1 | MIT |
+| Microsoft.IO.RecyclableMemoryStream | 3.0.1 | MIT |
 | Microsoft.NET.StringTools | 17.6.3 | MIT |
 | Microsoft.SqlServer.Server | 1.0.0 | MIT |
 | Microsoft.SqlServer.SqlManagementObjects | 181.37.1 | MIT |
@@ -115,6 +124,7 @@ Fonts: Cascadia Mono (`@fontsource-variable/cascadia-mono`, © 2021 Microsoft Co
 | Nerdbank.MessagePack | 1.3.88 | MIT |
 | Nerdbank.Streams | 2.13.16 | MIT |
 | Newtonsoft.Json | 13.0.4 | MIT |
+| NodaTime | 3.3.7 | Apache-2.0 |
 | Npgsql | 10.0.3 | PostgreSQL |
 | Oracle.ManagedDataAccess.Core | 23.26.400 | file: LICENSE.txt |
 | PolyType | 1.4.1 | MIT |
@@ -696,6 +706,159 @@ them also carry the engine's own one-line function descriptions:
 | zvariant_utils | 2.1.0 | MIT |
 
 ## License texts included verbatim
+
+### ClickHouse.Driver 1.7.0 — LICENSE
+
+```
+MIT License
+
+Copyright (c) 2025 ClickHouse, Inc.
+Copyright (c) 2019-2025 Oleg V. Kozlyuk
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### ClickHouse.Driver 1.7.0 — THIRD-PARTY-NOTICES.txt
+
+```
+ClickHouse.Driver — Third-Party Notices
+=======================================
+
+The ClickHouse.Driver package embeds third-party source code, compiled into
+ClickHouse.Driver.Common.dll. This file reproduces the copyright and permission
+notices for that code, as those licenses require. Each component's vendored
+source lives under ClickHouse.Driver.Common/Vendor/ in the project repository,
+https://github.com/ClickHouse/clickhouse-cs, alongside a README recording the
+upstream version and the modifications applied.
+
+ClickHouse.Driver's own license is MIT; see LICENSE.
+
+
+===============================================================================
+K4os.Compression.LZ4 (1.3.8)
+K4os.Compression.LZ4.Streams (1.3.8)
+K4os.Hash.xxHash (1.0.8)
+
+https://github.com/MiloszKrajewski/K4os.Compression.LZ4
+https://github.com/MiloszKrajewski/K4os.Hash.xxHash
+
+Vendored at ClickHouse.Driver.Common/Vendor/K4os/, namespace-prefixed and
+internalized.
+===============================================================================
+
+MIT License
+
+Copyright (c) 2017 Milosz Krajewski
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+===============================================================================
+ZstdSharp (0.8.8)
+
+https://github.com/oleg-st/ZstdSharp
+
+Vendored at ClickHouse.Driver.Common/Vendor/ZstdSharp/, namespace-prefixed and
+internalized.
+===============================================================================
+
+MIT License
+
+Copyright (c) 2021 Oleg Stepanischev
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+-------------------------------------------------------------------------------
+ZstdSharp is a C# port of Zstandard (zstd) v1.5.7, including the copy of xxHash
+bundled in that library. No zstd C source is redistributed here — only Oleg
+Stepanischev's C# port of it, under the MIT terms above. The notice below is
+reproduced for the work the port derives from.
+
+Zstandard — https://github.com/facebook/zstd
+Dual-licensed BSD-3-Clause / GPL-2.0; BSD-3-Clause is selected here. The
+bundled xxHash is credited to Yann Collet under the same terms.
+-------------------------------------------------------------------------------
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ### Oracle.ManagedDataAccess.Core 23.26.400 — LICENSE.txt
 

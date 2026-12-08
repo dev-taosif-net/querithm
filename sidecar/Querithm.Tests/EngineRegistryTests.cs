@@ -41,7 +41,8 @@ public class EngineRegistryTests
     [Fact]
     public void The_shipped_build_exposes_every_engine_and_the_flag_still_hides_one_named_behind_it()
     {
-        Assert.Empty(EngineSetup.BehindFlag); // Oracle left it on 2026-11-15 (D4 S13-a)
+        // Oracle left it on 2026-11-15 (D4 S13-a); ClickHouse (Phase D5) is behind it until the owner exposes it.
+        Assert.Equal([Engine.ClickHouse], EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -49,8 +50,13 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Empty(registry.Hidden);
-            Assert.Equal(Enum.GetValues<Engine>().Length, registry.All.Count());
+            Assert.Equal(Engine.ClickHouse, Assert.Single(registry.Hidden).Engine);
+            Assert.Null(registry.TryGet(Engine.ClickHouse));
+            Assert.Null(registry.ForDialect(Dialect.ClickHouse));
+            Assert.Equal(Enum.GetValues<Engine>().Length - 1, registry.All.Count());
+            var withClickHouse = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "clickhouse"));
+            Assert.IsType<Querithm.Providers.ClickHouse.ClickHouseProvider>(withClickHouse.TryGet(Engine.ClickHouse));
+            Assert.Empty(withClickHouse.Hidden);
             Assert.NotNull(registry.TryGet(Engine.Oracle));
             Assert.NotNull(registry.ForDialect(Dialect.Oracle));
             // The mechanism stays for the next engine: one named behind the flag is hidden until the dev setting exposes it.
@@ -76,7 +82,8 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            Assert.All(engines, e => Assert.True(e.Exposed, $"{e.Engine} hidden"));
+            // Every engine but ClickHouse (Phase D5), which stays hidden behind the dev setting.
+            Assert.All(engines, e => Assert.True(e.Exposed == (e.Engine != Engine.ClickHouse), $"{e.Engine} exposed: {e.Exposed}"));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile

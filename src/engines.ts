@@ -244,6 +244,11 @@ export interface EngineTraits {
    * `system.engines` says the same; this is the fallback when it cannot be asked.
    */
   locations: LocationKind[];
+  /**
+   * The engine ships behind the dev setting (Phase D merge model): the picker offers it only when the sidecar exposes it,
+   * and it is not named where Querithm lists the engines it works with (welcome screen, empty Explorer, product text).
+   */
+  hidden: boolean;
 }
 
 export const ENGINES: Record<Engine, EngineTraits> = {
@@ -277,6 +282,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   pg: {
     label: "PostgreSQL",
@@ -309,6 +315,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   sqlite: {
     label: "SQLite",
@@ -340,6 +347,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   mySql: {
     label: "MySQL / MariaDB",
@@ -371,6 +379,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   duckDb: {
     label: "DuckDB",
@@ -404,6 +413,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   // Phase D4, hidden engine (the picker offers only what the sidecar exposes). Since S06 the editor, profile dialog and
   // Messages know it, since S09 plans, since S11 procedures (Execute), compare and rename, since S12 the activity monitor
@@ -445,6 +455,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: true,
     locations: ["server"],
+    hidden: false,
   },
   // Phase D5, hidden engine behind the dev setting (QUERITHM_DEV_ENGINES / dev.engines = clickhouse). HTTPS on 8443 by
   // default; the sidecar refuses transactions, grid edits, import, compare and rename with the reason, and EXPLAIN never
@@ -479,6 +490,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["server"],
+    hidden: true,
   },
 };
 
@@ -486,13 +498,13 @@ export const ENGINES: Record<Engine, EngineTraits> = {
 export const ENGINE_LIST = Object.keys(ENGINES) as Engine[];
 export const DIALECT_LIST = Object.keys(DIALECTS) as Dialect[];
 
-/** Engines whose databases live on a server, in display order. */
-export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => ENGINES[e].locations.includes("server"));
-/** Engines whose databases live on this computer (a file, or memory), in display order. */
-export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on a server, in display order (a hidden engine is not named). */
+export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on this computer (a file, or memory), in display order (a hidden engine is not named). */
+export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && !ENGINES[e].locations.includes("server"));
 /**
  * Every engine Querithm works with, servers first: the one list the welcome screen, the empty Explorer and the product
- * description name, so a new engine shows up in all of them at once.
+ * description name, so a new engine shows up in all of them at once — once it leaves the hidden-engine flag.
  */
 export const ENGINES_BY_PLACE: Engine[] = [...SERVER_ENGINES, ...LOCAL_ENGINES];
 

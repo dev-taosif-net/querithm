@@ -395,6 +395,49 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## ClickHouse (Phase D5, hidden engine)
+
+- **2026-12-08 · ClickHouse · exposing it in the picker is the owner's decision.** The engine ships behind the dev setting
+  (`EngineSetup.BehindFlag = [ClickHouse]`; `QUERITHM_DEV_ENGINES=clickhouse` or the `dev.engines` setting exposes it).
+  Before exposing: CI's trimmed self-test (`clickhouse ok`) and installer-size check on every RID, the `--clickhouse` UI
+  smoke in CI (written, not run locally: it needs the web build and Chrome), release notes, and the owner's call. Then:
+  move ClickHouse out of `BehindFlag` and `ENGINES.clickHouse.hidden`, update the README and the smoke's default-build check.
+- **2026-12-08 · ClickHouse · grid edit and data compare refused.** A MergeTree sorting / primary key does not make a row
+  unique, ClickHouse has no row address, and an UPDATE / DELETE is a mutation no transaction undoes
+  (`ClickHouseUnavailable.DataEditReason`, [ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a
+  design that proves one row (for example a key the user confirms plus a `count() = 1` check in the same mutation), with
+  tests on the fixture before `FeatureRefusal(DataEdit)` returns null.
+- **2026-12-08 · ClickHouse · import refused.** An INSERT is stored block by block; one that fails part-way keeps its
+  blocks (measured: `ClickHouseTunnelImportTests.An_insert_that_fails_part_way_keeps_the_blocks_it_already_stored`) and a
+  dropped connection leaves the client unable to tell how much. Next: an idempotent design — one insert per file with an
+  `insert_deduplication_token` per block on a table with `non_replicated_deduplication_window` (or a Replicated engine),
+  so a retry after an ambiguous failure stores nothing twice — proved with a kill-the-connection test before enabling it.
+- **2026-12-08 · ClickHouse · schema compare, find usages / rename, activity monitor not implemented.** Each refuses with
+  its reason. Next, one at a time: `system.processes` / `system.query_log` for the monitor (kill by query id), a
+  ClickHouse `ISchemaCompareDialect`, a reference finder on `ClickHouseTokenizer` tokens.
+- **2026-12-08 · ClickHouse · no bundled function catalog.** Tier-2 completion has no built-in routines for signature help
+  (no `Data/clickhouse.json`; tier 1 lists a fixed set of common functions). Next: a `SystemCatalogGenerator` case reading
+  `system.functions` on the fixture, then a signature-help test.
+- **2026-12-08 · ClickHouse · `DateTime64(8–9)` shows 7 fraction digits.** ClickHouse.Driver 1.7.0 turns the raw value
+  into 100 ns ticks before any accessor (§16 "ClickHouse DateTime64(8–9)"). Next: ask upstream for a raw-ticks accessor
+  (or read such a column with `toString` in a wrapping query, which needs a parse of the user's statement); test with
+  `toDateTime64('…123456789', 9)`.
+- **2026-12-08 · ClickHouse · String values that are not valid UTF-8 lose their bytes.** The driver decodes String as
+  UTF-8 text (invalid bytes become U+FFFD). Next: `ReadStringsAsByteArrays` and a per-value check (text when valid, the
+  ClickHouse `\xHH` literal otherwise), with a `unhex('ff')` case in `ClickHouseIntegrationTests`.
+- **2026-12-08 · ClickHouse · run dialog does not offer `{name:Type}` placeholders.** The sidecar binds them
+  (`ClickHouseProvider.AddParameter`, tested), but the webview's `undeclaredParameters` returns none for ClickHouse.
+  Next: find `{name:Type}` in the webview lexer and ask for the values, with a `sqlText.test.ts` case.
+- **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
+  forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
+  connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
+- **2026-12-08 · ClickHouse · a `readonly = 1` user with a command timeout is refused on every query.** The timeout is
+  sent as `max_execution_time`, a setting such a user may not change (the error now says to clear the timeout). Next:
+  for `ReadOnlyLevel == 1`, leave the setting out and bound the run with Querithm's own timer, with a fixture test.
+- **2026-12-08 · ClickHouse · §14 numbers come from an opt-in xUnit measurement, not `pnpm bench`.**
+  `ClickHouseMeasureTests` (QUERITHM_IT=1 QUERITHM_PERF=1) measured metrics 3 / 9 / 15 once on the dev machine. Next: a
+  `--clickhouse` engine in `scripts/bench/run.mjs` so CI's bench records them and the 20 % regression rule applies.
+
 ## Verification not yet run
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items

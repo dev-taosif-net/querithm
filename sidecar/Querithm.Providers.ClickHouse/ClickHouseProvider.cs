@@ -262,7 +262,7 @@ public sealed class ClickHouseProvider : IDbProvider
             {
                 394 => "The statement was cancelled.",
                 159 => $"The statement ran longer than the command timeout and was stopped by the server. ({text})",
-                164 => $"This ClickHouse user is read-only (readonly = 1): it may only read, and may change no setting. ({text})",
+                164 => $"This ClickHouse user is read-only (readonly = 1): it may only read, and may change no setting — a command timeout in the connection profile is sent as one (max_execution_time), so clear it for this user. ({text})",
                 516 => $"Sign-in failed: check the user name and password. ({text})",
                 _ => text,
             };
