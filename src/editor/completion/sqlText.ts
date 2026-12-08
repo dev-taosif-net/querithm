@@ -152,6 +152,8 @@ function isUseStatement(T: Token[], i: number): boolean {
  * prompt would bind nothing.
  * Oracle: `:name`, `:1` and `:"name"` binds in first-use order (names compare as the server folds them), none in SQL*Plus
  * commands or in stored PL/SQL (a trigger's `:NEW` / `:OLD`), exactly as the sidecar binds them (oracleStatements.ts).
+ * ClickHouse: `{name:Type}` placeholders, each name once in first-use order (names keep their case), shown as written so
+ * the dialog says the type the server reads the value as.
  */
 export function undeclaredParameters(text: string, dialect: Dialect): string[] {
   if (typeof text !== "string") return [];
@@ -165,8 +167,7 @@ export function undeclaredParameters(text: string, dialect: Dialect): string[] {
       case "mySql": return [];
       case "duckDb": return duckDbParams(T);
       case "oracle": return oracleBinds(text);
-      // Phase D5: {name:Type} placeholders are not offered in the run dialog yet (the sidecar binds them when given).
-      case "clickHouse": return [];
+      case "clickHouse": return clickHouseParams(text, T);
       default: return assertNever(d);
     }
   } catch {
@@ -250,6 +251,37 @@ function sqliteParams(T: Token[]): string[] {
  * DuckDB binds by position (`?` in order as ?1, ?2…; `$1`, `$2`) or by name (`$name`, compared case-insensitively); the
  * sidecar binds names starting with ? or a digit by position, in this order.
  */
+/**
+ * ClickHouse `{name:Type}` placeholders on tokens: `{`, a name, `:`, the type's tokens up to the `}` that closes at the
+ * same depth (types nest: `{d:DateTime64(3, 'UTC')}`). A map literal `{'k': 1}` starts with a string, so it is no
+ * placeholder; a brace that never closes is still being typed.
+ */
+function clickHouseParams(text: string, T: Token[]): string[] {
+  // The lexer gives braces and the colon as operators and parentheses as punctuation; either is read.
+  const is = (t: Token, v: string) => isPunct(t, v) || isOp(t, v);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i + 3 < T.length; i++) {
+    if (!is(T[i], "{") || !isNameTok(T[i + 1]) || !is(T[i + 2], ":")) continue;
+    let depth = 0;
+    let close = -1;
+    for (let k = i + 3; k < T.length; k++) {
+      if (is(T[k], "(")) depth++;
+      else if (is(T[k], ")")) depth--;
+      else if (is(T[k], "{") || is(T[k], ";")) break;
+      else if (is(T[k], "}") && depth === 0) { close = k; break; }
+    }
+    if (close < 0 || close === i + 3) continue;
+    const name = T[i + 1].value;
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(text.slice(T[i].start, T[close].end));
+    }
+    i = close;
+  }
+  return out;
+}
+
 function duckDbParams(T: Token[]): string[] {
   let question = 0;
   const nums = new Set<number>();

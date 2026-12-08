@@ -418,9 +418,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · no bundled function catalog.** Tier-2 completion has no built-in routines for signature help
   (no `Data/clickhouse.json`; tier 1 lists a fixed set of common functions). Next: a `SystemCatalogGenerator` case reading
   `system.functions` on the fixture, then a signature-help test.
-- **2026-12-08 · ClickHouse · run dialog does not offer `{name:Type}` placeholders.** The sidecar binds them
-  (`ClickHouseProvider.AddParameter`, tested), but the webview's `undeclaredParameters` returns none for ClickHouse.
-  Next: find `{name:Type}` in the webview lexer and ask for the values, with a `sqlText.test.ts` case.
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.

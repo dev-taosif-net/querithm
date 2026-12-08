@@ -510,7 +510,8 @@ function TxSwitchDialog({ d }: { d: Extract<Dialog, { kind: "txSwitch" }> }) {
  * for there (the sidecar would not use it: S04).
  */
 const UNTYPED_PARAMS: Record<Dialect, string | null> = {
-  tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null, clickHouse: null,
+  tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null,
+  clickHouse: "Each value is sent as text; the server reads it as the type its placeholder names ({name:Type}).",
   oracle: "Each value is bound as text (VARCHAR2); Oracle converts it to the type of the column or expression it meets. A trigger's :NEW and :OLD are never asked for.",
 };
 
