@@ -278,8 +278,11 @@ public sealed class ClickHouseScripter(ClickHouseMetadata metadata) : IObjectScr
                 {
                     var definition = await metadata.GetDefinitionAsync(connection, obj, ct).ConfigureAwait(false) ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} is not in the catalog any more.");
                     if (obj.Kind != ObjectKind.View) throw new NotSupportedException("Script as ALTER is available for views; change a ClickHouse table with ALTER TABLE … statements.");
-                    if (ClickHouseTokenizer.Tokenize(definition).Where(t => !t.IsTrivia).Skip(1).FirstOrDefault().Is("MATERIALIZED"))
+                    var kindWord = ClickHouseTokenizer.Tokenize(definition).Where(t => !t.IsTrivia).Skip(1).FirstOrDefault();
+                    if (kindWord.Is("MATERIALIZED"))
                         throw new NotSupportedException("Script as ALTER is not available for a materialized view: change its query with ALTER TABLE … MODIFY QUERY.");
+                    if (kindWord.Is("LIVE") || kindWord.Is("WINDOW"))
+                        throw new NotSupportedException($"Script as ALTER is not available for a {kindWord.Text.ToLowerInvariant()} view: drop it and create it again.");
                     return metadata.ToEditableScript(definition, null!) + ";";
                 }
             case ScriptKind.Drop:

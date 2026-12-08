@@ -193,9 +193,15 @@ public sealed class ClickHouseProvider : IDbProvider
             {
                 throw new ClickHouseTlsException(reason, ex);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException or HttpRequestException && limit.IsCancellationRequested && !ct.IsCancellationRequested)
+            // The limit or the caller's token cut the sockets: whatever the driver threw then (I/O, disposed stream, cancel) is
+            // the timeout or the cancel, said as such.
+            catch (Exception ex) when (ex is not ClickHouseServerException && ct.IsCancellationRequested)
             {
-                throw new TimeoutException($"The server did not answer within {Math.Max(5, (profile.TimeoutS ?? 15) * 2)} s.");
+                throw new OperationCanceledException("The connection attempt was cancelled.", ex, ct);
+            }
+            catch (Exception ex) when (ex is not ClickHouseServerException && limit.IsCancellationRequested)
+            {
+                throw new TimeoutException($"The server did not answer within {Math.Max(5, (profile.TimeoutS ?? 15) * 2)} s.", ex);
             }
             return c;
         }
@@ -398,7 +404,9 @@ public sealed class ClickHouseProvider : IDbProvider
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT 1";
-        await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        // A cancel cuts the sockets; the pool must read it as the cancel it is, not as a broken connection.
+        try { await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException && ct.IsCancellationRequested) { throw new OperationCanceledException("Cancelled.", ex, ct); }
     }
 
     /// <summary>How long the server-side KILL QUERY may take before it is given up (the read here has ended already).</summary>

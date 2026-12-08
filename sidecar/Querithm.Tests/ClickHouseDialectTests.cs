@@ -168,6 +168,7 @@ public class ClickHouseDialectTests
     [InlineData("COMMIT", "Transactions are not available")]
     [InlineData("ROLLBACK", "Transactions are not available")]
     [InlineData("CREATE TEMPORARY TABLE t (a Int32)", "temporary table")]
+    [InlineData("REPLACE TEMPORARY TABLE t (a Int32)", "temporary table")]
     [InlineData("SELECT 1 FORMAT JSON", "FORMAT is not available")]
     [InlineData("SELECT 1 FORMAT CSV SETTINGS max_threads = 1", "FORMAT is not available")]
     [InlineData("SELECT 1 INTO OUTFILE 'x.csv'", "INTO OUTFILE")]
@@ -215,6 +216,13 @@ public class ClickHouseDialectTests
     [InlineData("SELECT * FROM redis('h:6379', 'k', 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")]
     [InlineData("SELECT * FROM url('http://user:Secr3t!pw@h/data.csv', CSV)", "Secr3t!pw")]
     [InlineData("SELECT * FROM mongodb('mongodb://user:Secr3t!pw@h:27017/db', 'coll', 'a String')", "Secr3t!pw")]
+    // Review round 2: the S3- and Azure-shaped engines, ArrowFlight, YTsaurus, authorization headers, URIs outside calls.
+    [InlineData("SELECT * FROM icebergS3('https://b/t', 'AKIAX', 'Secr3tKey/abc')", "Secr3tKey/abc")]
+    [InlineData("CREATE TABLE q ENGINE = S3Queue('https://b/*', 'AKIAX', 'Secr3tKey/abc', 'CSV')", "Secr3tKey/abc")]
+    [InlineData("SELECT * FROM deltaLakeAzure('DefaultEndpointsProtocol=https;AccountKey=Secr3tKey==', 'c', 'p')", "Secr3tKey==")]
+    [InlineData("CREATE TABLE f ENGINE = ArrowFlight('h:8815', 'ds', 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Authorization' = 'Bearer Secr3tTok'))", "Bearer Secr3tTok")]
+    [InlineData("CREATE NAMED COLLECTION c AS url = 'https://u:Secr3t!pw@h/x'", "Secr3t!pw")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);

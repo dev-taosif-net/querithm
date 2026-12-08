@@ -58,7 +58,8 @@ public sealed class ClickHousePlans : IPlanProvider
                         ["database"] = r.GetString(0), ["table"] = r.GetString(1), ["rows"] = Convert.ToInt64(r.GetValue(3), CultureInfo.InvariantCulture),
                     });
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // A cancel cuts the sockets, so it can surface as an I/O error: only a statement without an estimate is skipped.
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
                 // Some statements have a plan but no estimate (no table read, a table function): the plan stands without it.
             }

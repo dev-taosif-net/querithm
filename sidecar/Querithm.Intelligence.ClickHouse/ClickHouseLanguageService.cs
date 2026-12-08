@@ -43,6 +43,11 @@ public sealed class ClickHouseLanguageService : IDialectService
             // azureBlobStorage('connection string' | 'url', 'container', 'path', 'account_name', 'account_key', …): an Azure
             // connection string carries AccountKey / SharedAccessSignature, so the first argument is masked whatever it holds.
             ["AZUREBLOBSTORAGE"] = [0, 4], ["AZUREBLOBSTORAGECLUSTER"] = [1, 5],
+            // The engines and table functions that take S3 keys or an Azure connection string the same way.
+            ["S3QUEUE"] = [1, 2], ["ICEBERG"] = [1, 2], ["ICEBERGS3"] = [1, 2], ["DELTALAKE"] = [1, 2], ["HUDI"] = [1, 2],
+            ["AZUREQUEUE"] = [0, 4], ["ICEBERGAZURE"] = [0, 4], ["DELTALAKEAZURE"] = [0, 4],
+            // ArrowFlight('host:port', 'dataset', 'user', 'password'); YTsaurus('url', 'path', 'oauth_token').
+            ["ARROWFLIGHT"] = [2, 3], ["YTSAURUS"] = [2],
         },
         ConnectionArguments = new Dictionary<string, int[]>
         {
@@ -50,7 +55,8 @@ public sealed class ClickHouseLanguageService : IDialectService
             ["ODBC"] = [0], ["JDBC"] = [0], ["URL"] = [0], ["MONGODB"] = [0],
         },
         Extra = AuthMethodSecret,
-        Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "HASH"],
+        Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "_HASH",
+            "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "AUTHORIZATION", "://"],
     };
 
     /// <summary>
@@ -60,7 +66,15 @@ public sealed class ClickHouseLanguageService : IDialectService
     /// </summary>
     static int AuthMethodSecret(IReadOnlyList<RedactToken> t, int i)
     {
-        if (t[i].Kind != RedactTokenKind.String || i < 2) return -1;
+        if (t[i].Kind != RedactTokenKind.String) return -1;
+        // A URI that carries user:password@ wherever it stands (a dictionary SOURCE(HTTP(url '…')), a named collection).
+        if (t[i].Text.Contains("://", StringComparison.Ordinal) && SecretRedaction.HoldsCredential(t[i].Text)) return i;
+        // headers('Authorization' = 'Bearer …'): a header value after a header name that names a credential.
+        if (i >= 2 && t[i - 1].IsP("=") && t[i - 2].Kind == RedactTokenKind.String
+            && (t[i - 2].Text.Contains("AUTHORIZATION", StringComparison.OrdinalIgnoreCase) || t[i - 2].Text.Contains("TOKEN", StringComparison.OrdinalIgnoreCase)
+                || t[i - 2].Text.Contains("KEY", StringComparison.OrdinalIgnoreCase) || t[i - 2].Text.Contains("SECRET", StringComparison.OrdinalIgnoreCase)))
+            return i;
+        if (i < 2) return -1;
         var by = t[i - 1].Is("KEY") && i >= 3 ? i - 2 : i - 1;
         if (!t[by].Is("BY") || by < 1 || t[by - 1].Kind != RedactTokenKind.Word) return -1;
         var method = t[by - 1].Name.ToUpperInvariant();
@@ -221,7 +235,7 @@ public sealed class ClickHouseLanguageService : IDialectService
             return "USE has no effect here: ClickHouse over HTTP keeps no session between statements. Pick the database in the toolbar, or name it in the query (database.table).";
         if (first.Is("BEGIN") || first.Is("COMMIT") || first.Is("ROLLBACK") || (first.Is("START") && code.Count > 1 && code[1].Is("TRANSACTION")))
             return "Transactions are not available for ClickHouse in Querithm: the HTTP interface keeps no session to hold one, and the server's transactions are experimental. Each statement takes effect when it runs.";
-        if (first.Is("CREATE") && code.Count > 1 && (code[1].Is("TEMPORARY") || (code.Count > 3 && code[1].Is("OR") && code[2].Is("REPLACE") && code[3].Is("TEMPORARY"))))
+        if ((first.Is("CREATE") || first.Is("REPLACE")) && code.Count > 1 && (code[1].Is("TEMPORARY") || (code.Count > 3 && code[1].Is("OR") && code[2].Is("REPLACE") && code[3].Is("TEMPORARY"))))
             return "A temporary table would end with this statement: ClickHouse over HTTP keeps no session between statements. Create an ordinary table (ENGINE = Memory) and drop it when you are done.";
         var depth = 0;
         for (var i = 0; i < code.Count; i++)

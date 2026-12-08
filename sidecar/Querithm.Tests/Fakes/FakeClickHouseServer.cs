@@ -26,6 +26,9 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// <summary>The open query gets no answer at all (a server that accepts the connection and then hangs).</summary>
     public bool StallOpen { get; set; }
 
+    /// <summary>The open query gets its headers and then nothing more.</summary>
+    public bool StallOpenAfterHeaders { get; set; }
+
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Sockets the server holds open now (a stalled response keeps its socket until the client closes it).</summary>
@@ -62,6 +65,12 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                 if (request == null) return;
                 Requests.Enqueue(request);
                 if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal) && StallOpen) await Task.Delay(Timeout.Infinite, _stop.Token);
+                if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal) && StallOpenAfterHeaders)
+                {
+                    await WriteHeadersAsync(stream, _stop.Token);
+                    await stream.FlushAsync(_stop.Token);
+                    await Task.Delay(Timeout.Infinite, _stop.Token);
+                }
                 if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal))
                 {
                     await WriteRowsAsync(stream, [("v", "String"), ("db", "String"), ("tz", "String"), ("ro", "Int64")],

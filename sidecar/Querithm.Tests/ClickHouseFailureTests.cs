@@ -160,6 +160,41 @@ public class ClickHouseFailureTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"the read took {sw.Elapsed} to end");
     }
 
+    /// <summary>Review round 2: a plan cancelled while its estimate is read throws (it was swallowed and the plan sent).</summary>
+    [Fact]
+    public async Task A_plan_cancelled_while_its_estimate_is_read_throws_instead_of_returning()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("EXPLAIN json", StringComparison.Ordinal))
+            {
+                await FakeClickHouseServer.WriteRowsAsync(s, [("explain", "String")], [[FakeClickHouseServer.Str("[{\"Plan\": {\"Node Type\": \"ReadFromStorage\"}}]")]], ct: ct);
+                return;
+            }
+            await FakeClickHouseServer.WriteHeadersAsync(s, ct);
+            await s.WriteAsync(FakeClickHouseServer.Header(("database", "String"), ("table", "String"), ("parts", "UInt64"), ("rows", "UInt64"), ("marks", "UInt64")), ct);
+            await s.FlushAsync(ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
+        await Assert.ThrowsAnyAsync<Exception>(() => provider.Plans.GetPlanAsync(c, "SELECT 1", PlanMode.Estimated, cts.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    /// <summary>Review round 2: an open whose server sends the headers and then stops ends within its limit as a timeout.</summary>
+    [Fact]
+    public async Task An_open_the_server_stops_answering_after_the_headers_is_a_timeout()
+    {
+        await using var server = new FakeClickHouseServer { StallOpenAfterHeaders = true };
+        var provider = new ClickHouseProvider();
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(ProfileOf(server) with { TimeoutS = 1 }, "pw", null, null, CancellationToken.None));
+        Assert.IsType<TimeoutException>(ex);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"open took {sw.Elapsed}");
+    }
+
     [Fact]
     public async Task One_user_cancel_sends_one_kill()
     {
@@ -179,7 +214,9 @@ public class ClickHouseFailureTests
         await using var r = await cmd.ExecuteReaderAsync();
         provider.Cancel(cmd);
         provider.Cancel(cmd); // Core calls it twice for one cancel
-        await Task.Delay(1000);
+        var deadline = Stopwatch.StartNew();
+        while (Volatile.Read(ref kills) == 0 && deadline.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(20);
+        await Task.Delay(500); // a second kill, if any, would arrive within this
         Assert.Equal(1, Volatile.Read(ref kills));
     }
 
