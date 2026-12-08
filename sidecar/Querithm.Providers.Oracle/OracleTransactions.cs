@@ -11,7 +11,8 @@ namespace Querithm.Providers.Oracle;
 /// server allocate the transaction at once (<c>DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE)</c>) — an Oracle transaction
 /// otherwise starts only at its first change, so "begun, nothing changed yet" and "ended by a typed COMMIT" would look the
 /// same. The state is then the server's own: a transaction id while one is open, none once a typed COMMIT / ROLLBACK, a
-/// PL/SQL block's COMMIT or DDL's implicit commit ended it (<see cref="StateAsync"/> turns autocommit back on then). A
+/// PL/SQL block's COMMIT or DDL's implicit commit ended it (<see cref="StateAsync"/> turns autocommit back on then); a
+/// read-only transaction is asked of the server the same way (<see cref="ReadOnlyStillOpenAsync"/>). A
 /// transaction that already holds changes when BEGIN arrives is adopted, never ended. No PL/SQL <c>BEGIN</c> block is ever
 /// used to begin one (it is a block, not a transaction).
 /// </summary>
@@ -31,6 +32,7 @@ public sealed class OracleTransactions : ITransactionControl
     public async Task BeginAsync(DbConnection connection, CancellationToken ct)
     {
         var c = Ora(connection);
+        ReadOnly.Remove(c);
         c.AutoCommit = false;
         try { await ScalarAsync(c, AllocateSql, ct).ConfigureAwait(false); }
         catch
@@ -66,9 +68,9 @@ public sealed class OracleTransactions : ITransactionControl
     public async Task CommitAsync(DbConnection connection, CancellationToken ct)
     {
         var c = Ora(connection);
-        if (await ScalarAsync(c, IdSql, ct).ConfigureAwait(false) == null && !ReadOnlyOpen(c))
+        if (await ScalarAsync(c, IdSql, ct).ConfigureAwait(false) == null && !await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false))
         {
-            c.AutoCommit = true;
+            Forget(c);
             throw new NoTransactionOpenException("No transaction was open on this connection, so nothing was committed.");
         }
         await RunAsync(c, "COMMIT", ct).ConfigureAwait(false);
@@ -94,9 +96,9 @@ public sealed class OracleTransactions : ITransactionControl
 
     /// <summary>
     /// Open while the server holds a transaction id for the session. Without one, an explicit transaction a statement ended
-    /// returns the connection to autocommit. A read-only transaction has no id (it allocates no undo): while autocommit is
-    /// off with none, the explicit transaction Querithm began is reported open, since nothing on the server says otherwise
-    /// and a typed COMMIT in it ends nothing that could be lost.
+    /// returns the connection to autocommit. A read-only transaction Querithm began is asked of the server too
+    /// (<see cref="ReadOnlyStillOpenAsync"/>): Oracle 23ai gives it an id, older releases may not (it allocates no undo),
+    /// and a typed COMMIT, ROLLBACK or DDL ends it either way.
     /// </summary>
     public async Task<TxState> StateAsync(DbConnection connection, CancellationToken ct)
     {
@@ -107,13 +109,38 @@ public sealed class OracleTransactions : ITransactionControl
             // driver-side failure): adopted as open, so Core pins the connection and the user ends it.
             return TxState.Open;
         }
-        if (ReadOnlyOpen(c)) return TxState.Open;
-        c.AutoCommit = true;
+        if (await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false)) return TxState.Open;
+        Forget(c);
         return TxState.None;
     }
 
-    /// <summary>Autocommit off with no transaction id: only a read-only transaction Querithm began (BeginAsync always allocates an id).</summary>
-    static bool ReadOnlyOpen(OracleConnection c) => !c.AutoCommit && ReadOnly.TryGetValue(c, out _);
+    /// <summary>Autocommit off after a read-only transaction Querithm began (BeginAsync always allocates an id and forgets it).</summary>
+    static bool ReadOnlyBegun(OracleConnection c) => !c.AutoCommit && ReadOnly.TryGetValue(c, out _);
+
+    /// <summary>
+    /// Whether the read-only transaction Querithm began is still open on the server, for when the session holds no
+    /// transaction id. SET TRANSACTION must be a transaction's first statement: the server refuses it (ORA-01453) while
+    /// one is open, and the refusal leaves that transaction as it was. Accepted, it began a new read-only transaction
+    /// because a typed COMMIT, ROLLBACK or DDL had ended Querithm's; that probe is rolled back at once (it holds nothing).
+    /// </summary>
+    static async Task<bool> ReadOnlyStillOpenAsync(OracleConnection c, CancellationToken ct)
+    {
+        if (!ReadOnlyBegun(c)) return false;
+        try { await ExecuteAsync(c, "SET TRANSACTION READ ONLY", ct).ConfigureAwait(false); }
+        catch (OracleException ex) when (ex.Number == SetTransactionNotFirst) { return true; }
+        await ExecuteAsync(c, "ROLLBACK", ct).ConfigureAwait(false);
+        return false;
+    }
+
+    /// <summary>ORA-01453: SET TRANSACTION must be first statement of transaction.</summary>
+    internal const int SetTransactionNotFirst = 1453;
+
+    /// <summary>No transaction of Querithm's is open any more: back to autocommit, the read-only mark dropped.</summary>
+    static void Forget(OracleConnection c)
+    {
+        ReadOnly.Remove(c);
+        c.AutoCommit = true;
+    }
 
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OracleConnection, object> ReadOnly = new();
 
@@ -123,11 +150,16 @@ public sealed class OracleTransactions : ITransactionControl
 
     static async Task RunAsync(OracleConnection c, string sql, CancellationToken ct)
     {
+        await ExecuteAsync(c, sql, ct).ConfigureAwait(false);
+        if (sql == "SET TRANSACTION READ ONLY") ReadOnly.AddOrUpdate(c, true);
+        else if (sql is "COMMIT" or "ROLLBACK") ReadOnly.Remove(c);
+    }
+
+    static async Task ExecuteAsync(OracleConnection c, string sql, CancellationToken ct)
+    {
         await using var cmd = c.CreateCommand();
         cmd.CommandText = sql;
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-        if (sql == "SET TRANSACTION READ ONLY") ReadOnly.AddOrUpdate(c, true);
-        else if (sql is "COMMIT" or "ROLLBACK") ReadOnly.Remove(c);
     }
 
     static async Task<object?> ScalarAsync(OracleConnection c, string sql, CancellationToken ct)
