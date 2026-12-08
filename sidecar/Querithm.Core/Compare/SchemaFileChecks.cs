@@ -67,7 +67,8 @@ public static class SchemaFileChecks
             // A table's own CREATE TABLE (SQLite): one statement of that kind, whatever the splitter makes of the rest (a
             // trigger-like BEGIN would hide a ';' from it).
             if (Statement(t.Definition, $"the definition of {at}") is { } why) return why;
-            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true))) return $"the definition of {at} is not one CREATE TABLE";
+            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true, built: Built(() => d.CreateTable(t)))))
+                return $"the definition of {at} is not one CREATE TABLE";
             foreach (var c in t.Columns)
             {
                 var col = $"column {c.Name} of {at}";
@@ -130,8 +131,25 @@ public static class SchemaFileChecks
     /// statement whose text ends in a comment (SQL Server's GO, SQLite's ';' on a line of its own): a module saved with a
     /// last-line comment is a real one (review round 9).
     /// </summary>
-    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false) =>
-        d.CodeTokens(text + (statement ? "\n;" : " ;")) is { Count: > 0 } code && code[^1] == ";";
+    /// <param name="built">
+    /// The statement the script holds when it is not <paramref name="text"/> itself (a SQLite table's stored CREATE TABLE
+    /// gets its ';' when the script is built); null when it cannot be built (refused).
+    /// </param>
+    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, string? built = "")
+    {
+        if (d.CodeTokens(text + (statement ? "\n;" : " ;")) is not { Count: > 0 } probe || probe[^1] != ";") return false;
+        if (!statement || d.EndsStepsOnOwnLine) return true;
+        // A statement as the dialect wrote it must also end in its own terminator: a trailing line comment would take in
+        // the ';' the dialect put on the same line (review round 10).
+        var sql = built == "" ? text : built;
+        return sql != null && d.CodeTokens(sql) is { Count: > 0 } code && code[^1] is ";" or "/";
+    }
+
+    static string? Built(Func<string> build)
+    {
+        try { return build(); }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException) { return null; }
+    }
 
     /// <summary>A collation is a name: words, quoted names and dots only.</summary>
     static string? Name(ISchemaCompareDialect d, string? text, string what)

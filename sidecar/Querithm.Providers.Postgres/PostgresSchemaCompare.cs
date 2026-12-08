@@ -332,7 +332,10 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         var tokens = PgTokenizer.Tokenize(text, standardStrings: false);
         // Every token closed at the end in this reading too: a '\' that opens a string here would take in what the
         // script puts after it (review round 8).
-        if (PgTokenizer.Tokenize(text + " ;", standardStrings: false).LastOrDefault(t => !t.IsTrivia) is not { Text: ";" })
+        // A module or index is a statement ending in its own ';' (probed on the next line); a part sits mid-line.
+        var statement = part is ExpressionPart.Module or ExpressionPart.Index;
+        if (PgTokenizer.Tokenize(text + (statement ? "\n;" : " ;"), standardStrings: false).LastOrDefault(t => !t.IsTrivia) is not { Text: ";" }
+            || statement && tokens.LastOrDefault(t => !t.IsTrivia) is not { Text: ";" })
             return "a string is left open when strings are read with backslash escapes";
         if (part is ExpressionPart.Module or ExpressionPart.Index)
             return PgTokenizer.Statements(tokens).Count(st => st.Any(t => !t.IsTrivia)) <= 1 || part == ExpressionPart.Module && OneRoutine(text, standardStrings: false)
@@ -541,7 +544,12 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
             var first = PgTokenizer.Tokenize(def).FirstOrDefault(t => !t.IsTrivia);
             if (first.Is("CREATE")) def = def[..(first.Offset + first.Length)] + " OR REPLACE" + def[(first.Offset + first.Length)..];
         }
-        return def;
+        // The statement ends in its own ';' (the reader writes one; a saved file may not): on a line of its own after a
+        // trailing line comment, or the comment would take it in and the next step would run on in this one.
+        var tokens = PgTokenizer.Tokenize(def);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
+        var last = tokens.LastOrDefault();
+        return def + (last.Kind == PgTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 
     /// <summary>

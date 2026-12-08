@@ -314,6 +314,9 @@ public sealed class SqlServerSchemaCompare : ISchemaCompareDialect
 
     public IReadOnlyList<string> CodeTokens(string text) => Tokens(text).Where(t => !Trivia(t)).Select(t => t.Text).ToList();
 
+    /// <summary>Wrap ends every step with GO on a line of its own.</summary>
+    public bool EndsStepsOnOwnLine => true;
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);

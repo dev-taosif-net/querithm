@@ -410,11 +410,13 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   (`MySqlSchemaCompare.cs`), so a routine or trigger body ending in `-- …` or `# …` takes the `$$` into the comment and
   the statement runs on into the next step (a syntax error; MySQL has no transactional DDL, so earlier steps stay).
   Oracle's `OracleMetadata.ViewDefinition` writes `…;` after `ALL_VIEWS.TEXT`, and a `DATA_DEFAULT` /
-  `SEARCH_CONDITION` ending in a comment would do the same inside `MODIFY (…)` (not checked on a server). SQL Server
-  (`GO` on its own line), PostgreSQL (deparsed text) and SQLite (fixed in this change for CREATE TABLE; views already
-  did it) are not affected. The saved-file check does not refuse these: it probes a statement with its terminator on
-  the next line. Next: write `\n$$` / `\n;` after a trailing line comment, as `SqliteRenameScripts.CreateModule` does,
-  with a test per engine.
+  `SEARCH_CONDITION` ending in a comment would do the same inside `MODIFY (…)` (not checked on a server); so would an
+  index definition from a saved file on PostgreSQL, MySQL, SQLite and Oracle. SQL Server (`GO` on its own line),
+  PostgreSQL modules and SQLite tables and views (fixed in this change: the ';' goes on a line of its own) are not
+  affected. A saved file with such a view, routine body's last line or index is refused by the file check (a statement
+  must end in the terminator the dialect wrote); a live compare still writes the broken script. Next: write `\n$$` /
+  `\n;` after a trailing line comment in MySQL's and Oracle's `CreateModule` and in each `CreateIndex`, as
+  `SqliteRenameScripts.CreateModule` does, with a test per engine.
 
 - **2026-12-09 · Compare (all engines) · review findings of the D1 follow-ups judged real but left as minor.** Each is
   a missed optimisation, a narrow false refusal or a benign race; none loses data or bypasses a guard.

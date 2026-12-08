@@ -341,6 +341,38 @@ public class SchemaFileChecksTests
     public void A_module_whose_last_line_is_a_comment_is_accepted(string engine, ModuleKind kind, string definition) =>
         Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
 
+    // Review round 10: where the dialect writes a step's ';' on the same line as the saved text (every engine but SQL
+    // Server, whose script ends each step with GO on its own line), a trailing line comment would take that ';' in.
+    [Theory]
+    [InlineData("pg", "CREATE INDEX ix ON s.t (c) -- x")]
+    [InlineData("mysql", "INDEX `ix` (`c`) -- x")]
+    [InlineData("sqlite", "CREATE INDEX ix ON t (c) -- x")]
+    public void An_index_whose_terminator_a_trailing_comment_would_take_in_is_refused(string engine, string definition) =>
+        Assert.StartsWith("the statement of index ix on table s.t is not one CREATE INDEX",
+            Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["c"], Definition = definition }] }])));
+
+    [Fact]
+    public void An_oracle_index_column_ending_in_a_comment_is_refused() =>
+        Assert.StartsWith("the statement of index ix on table s.t is not one CREATE INDEX",
+            Check("oracle", Model([Table(new ModelColumn { Name = "A", Type = "NUMBER" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["A", "B) -- x"] }] }])));
+
+    [Theory]
+    [InlineData("mysql", "CREATE VIEW m AS SELECT 1 AS a -- x")]
+    [InlineData("oracle", "CREATE VIEW m AS SELECT 1 AS a FROM dual -- x")]
+    public void A_view_whose_terminator_a_trailing_comment_would_take_in_is_refused(string engine, string definition) =>
+        Assert.StartsWith("the definition of view s.m is not one CREATE VIEW",
+            Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = definition }])));
+
+    [Fact]
+    public void A_postgres_module_saved_without_its_terminator_gets_one_on_a_line_of_its_own()
+    {
+        var d = new PostgresSchemaCompare();
+        Assert.Equal("CREATE VIEW s.m AS SELECT 1;", d.CreateModule(new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE VIEW s.m AS SELECT 1" }, 16));
+        Assert.Equal("CREATE VIEW s.m AS SELECT 1 -- x\n;", d.CreateModule(new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE VIEW s.m AS SELECT 1 -- x" }, 16));
+        Assert.Equal("CREATE VIEW s.m AS SELECT 1;", d.CreateModule(new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE VIEW s.m AS SELECT 1;" }, 16));
+        Assert.Null(Check("pg", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE VIEW s.m AS SELECT 1 -- x" }])));
+    }
+
     [Fact]
     public void A_module_left_open_at_its_end_is_still_refused() =>
         Assert.StartsWith("the definition of procedure s.m is not one CREATE PROCEDURE",

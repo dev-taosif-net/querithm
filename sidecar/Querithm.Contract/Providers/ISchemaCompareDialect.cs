@@ -340,6 +340,12 @@ public interface ISchemaCompareDialect : IRenameScripts
     bool ModuleIsOneStatement(string script) => false;
 
     /// <summary>
+    /// The migration script ends each step on a line of its own (SQL Server: GO), so a step's text need not end in its own
+    /// terminator; elsewhere a step's statement ends in the ';' (Oracle units: the '/') the dialect wrote after it.
+    /// </summary>
+    bool EndsStepsOnOwnLine => false;
+
+    /// <summary>
     /// Phase D1: what makes two tables' <see cref="ModelTable.Definition"/>s differ beyond the parts compared (options,
     /// column order, clauses, constraints as written), one line each; empty when the dialect cannot say.
     /// </summary>
