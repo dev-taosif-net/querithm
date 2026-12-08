@@ -61,9 +61,15 @@ public class MonitorHardeningTests
     /// <summary>
     /// A session id no fake connection will get: fake connections take their ids from one counter shared by every test
     /// running in the process, so a fixed target id (500, …) could be a monitor's own connection in a full run and the
-    /// kill was refused as "ownMonitor" (K19 failed that way once on CI). Reserved from the same counter.
+    /// kill was refused ("ownMonitor" or "querithmConnection"; K19 failed that way once on CI). Reserved from the same
+    /// counter, and kept under SQL Server's session id limit, which the kill's shape check enforces.
     /// </summary>
-    static long FreeId() => new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)).Spid;
+    static long FreeId()
+    {
+        long id = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)).Spid;
+        Assert.InRange(id, 101, 32_767);
+        return id;
+    }
 
     static ActivityRow Row(long id, string status = "sleeping") =>
         new() { Key = new SessionKey { Id = id, Instance = FakeActivity.Inst(id) }, Status = status, BlockedBy = [], IsUserSession = true };
@@ -354,8 +360,8 @@ public class MonitorHardeningTests
         var session = rig.Activity.Session!;
         session.Rows.Add(Row(targetId, "running"));
         rig.Clock.Run(2_000);
-        var late = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None), 600);
-        session.OnPreview = (_, _) => { rig.Sessions.Registry.Register(late, target, ConnectionRegistry.Kinds.Pool, "600"); return Task.CompletedTask; };
+        var late = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None), (int)targetId);
+        session.OnPreview = (_, _) => { rig.Sessions.Registry.Register(late, target, ConnectionRegistry.Kinds.Pool, targetId.ToString(System.Globalization.CultureInfo.InvariantCulture)); return Task.CompletedTask; };
         var r = await rig.Monitors.KillAsync(new MonitorKillParams { MonitorId = id, Target = target, Mode = KillMode.TerminateSession, ConfirmedKill = true });
         Assert.Equal(KillOutcome.Refused, r.Outcome);
         Assert.Equal("querithmConnection", r.Code);
