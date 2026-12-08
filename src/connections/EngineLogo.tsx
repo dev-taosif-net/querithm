@@ -82,6 +82,18 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
           <path d="M7 8h4M7 12h10M13 16h4M11 8v4M13 12v4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       );
+    case "tiDb":
+      // Our own mark (not TiDB's logo): stacked storage nodes of a distributed database, joined by one line.
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
+          {!decorative && <title>{name}</title>}
+          <rect x="3.5" y="3.5" width="17" height="17" rx="3" fill={mono ? "currentColor" : "#d9383a"} />
+          <circle cx="8" cy="8.5" r="1.8" fill={cut} />
+          <circle cx="16" cy="8.5" r="1.8" fill={cut} />
+          <circle cx="12" cy="15.5" r="1.8" fill={cut} />
+          <path d="M8 8.5h8M8 8.5l4 7M16 8.5l-4 7" stroke={cut} strokeWidth="1.2" strokeLinecap="round" />
+        </svg>
+      );
     case "cockroachDb":
       // Our own mark (not CockroachDB's logo): three linked nodes of a cluster.
       return (

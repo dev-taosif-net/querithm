@@ -74,7 +74,7 @@ public sealed class OracleScriptIntegrationTests
             if (_made) return;
             await using var c = await OpenAsync();
             foreach (var (k, n) in new[] { ("MATERIALIZED VIEW", "q_s11_mv"), ("TRIGGER", "q_s11_trg"), ("VIEW", "q_s11_v"), ("PROCEDURE", "q_s11_p"), ("FUNCTION", "q_s11_f"),
-                         ("FUNCTION", "q_s11_fb"), ("FUNCTION", "q_s11_fc"), ("SYNONYM", "q_s11_syn"), ("SEQUENCE", "q_s11_seq"), ("TABLE", "q_s11_emp"), ("TABLE", "q_s11_dept"), ("TYPE", "q_s11_t"),
+                         ("FUNCTION", "q_s11_fb"), ("FUNCTION", "q_s11_fc"), ("FUNCTION", "q_s11_fo"), ("SYNONYM", "q_s11_syn"), ("SEQUENCE", "q_s11_seq"), ("TABLE", "q_s11_emp"), ("TABLE", "q_s11_dept"), ("TYPE", "q_s11_t"),
                          ("PROCEDURE", "q_s11_wrapped") })
                 await DropAsync(c, k, n);
             await RunScriptAsync(c, """
@@ -106,6 +106,9 @@ public sealed class OracleScriptIntegrationTests
                 CREATE FUNCTION q_s11_fb RETURN BOOLEAN AS BEGIN RETURN TRUE; END;
                 /
                 CREATE FUNCTION q_s11_fc (c IN CHAR, n IN NCHAR) RETURN VARCHAR2 AS BEGIN RETURN c || '|' || n; END;
+                /
+                CREATE FUNCTION q_s11_fo ("OUT" OUT VARCHAR2, result IN OUT NUMBER) RETURN NUMBER AS
+                BEGIN "OUT" := 'out ' || result; result := result * 2; RETURN result + 1; END;
                 /
                 CREATE TRIGGER q_s11_trg BEFORE INSERT ON q_s11_emp FOR EACH ROW BEGIN :NEW.name := TRIM(:NEW.name); END;
                 /
@@ -293,6 +296,24 @@ public sealed class OracleScriptIntegrationTests
         // CHAR / NCHAR parameters have no length in ALL_ARGUMENTS: more than one character is taken (regression: CHAR(1)).
         var fc = (await h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = F("Q_S11_FC"), Kind = ScriptKind.Execute, Arguments = [Arg("C", "AB"), Arg("N", "αβγ")] })).Sql;
         Assert.Equal("AB|αβγ", Text(Assert.Single((await RunAsync(h, sid, fc)).Batches).Batch, "RESULT"));
+    }
+
+    /// <summary>Parameters named OUT and RESULT beside the function's result and the result row's cursor (regression: PLS-00371).</summary>
+    [IntegrationFact]
+    public async Task Execute_keeps_parameters_named_OUT_and_RESULT_apart_from_the_blocks_own_locals()
+    {
+        await SchemaAsync();
+        var (h, sid, pid) = await HostAsync();
+        await using var _ = h;
+        var obj = new ObjectRef { ProfileId = pid, Database = OracleIntegrationTests.Service, Schema = Schema, Name = "Q_S11_FO", Kind = ObjectKind.Func };
+        var sql = (await h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = obj, Kind = ScriptKind.Execute, Arguments = [Arg("RESULT", "5")] })).Sql;
+        var (done, batches, messages) = await RunAsync(h, sid, sql);
+        Assert.True(done.State == ExecState.Done, string.Join(" | ", messages.Select(m => m.Message)) + done.Error?.Message);
+        var row = Assert.Single(batches).Batch;
+        Assert.Equal(["RESULT", "OUT", "RESULT_1"], row.Schema.FieldsList.Select(f => f.Name)); // the grid names a repeated column apart
+        Assert.Equal("11", Text(row, "RESULT")); // the function's result
+        Assert.Equal("out 5", Text(row, "OUT"));
+        Assert.Equal("10", Text(row, "RESULT_1")); // the IN OUT parameter
     }
 
     [IntegrationFact]

@@ -40,7 +40,11 @@ public sealed class ProviderRegistry(IEnumerable<IDbProvider> providers, IEnumer
 
     public IDbProvider? TryGet(Engine engine) => _byEngine.GetValueOrDefault(engine);
 
-    public IDbProvider? ForDialect(Dialect dialect) => _byEngine.Values.FirstOrDefault(p => p.Dialect == dialect);
+    /// <summary>
+    /// The provider of a dialect, for calls that name no session. Two engines can share one (TiDB reads MySQL's, §16
+    /// 2026-12-08): the lowest engine wins, whatever the registration order.
+    /// </summary>
+    public IDbProvider? ForDialect(Dialect dialect) => _byEngine.Values.Where(p => p.Dialect == dialect).MinBy(p => p.Engine);
 
     public IEnumerable<IDbProvider> All => _byEngine.Values;
 }

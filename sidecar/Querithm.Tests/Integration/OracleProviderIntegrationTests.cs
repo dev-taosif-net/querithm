@@ -335,6 +335,69 @@ public sealed class OracleProviderIntegrationTests
         await Assert.ThrowsAsync<NoTransactionOpenException>(() => tx.CommitAsync(c, CancellationToken.None));
     }
 
+    /// <summary>
+    /// A read-only transaction ended by a statement the user typed (COMMIT, ROLLBACK, or DDL's implicit commit) is reported
+    /// ended, as the server sees it, and the connection is back in autocommit: before, the state read kept reporting it
+    /// open (autocommit stayed off), and a later explicit transaction a typed COMMIT ended was still reported open too.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("COMMIT")]
+    [InlineData("ROLLBACK")]
+    [InlineData("DDL")]
+    public async Task A_read_only_transaction_ended_by_a_typed_statement_is_reported_ended(string typed)
+    {
+        var table = "q_s03_ro_" + typed.ToLowerInvariant();
+        await FreshTableAsync(table);
+        var provider = TestOracle.Supported(Directory.CreateTempSubdirectory("qora-ro-").FullName);
+        await using var c = await provider.OpenAsync(Tcp(), AppPassword, null, null, CancellationToken.None);
+        var tx = provider.Transactions;
+        async Task ExecAsync(string sql)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        // (Not the fresh table: a read-only snapshot taken right after its DDL is refused with ORA-01466.)
+        await ExecAsync("SELECT COUNT(*) FROM dual");
+        Assert.Equal(TxState.Open, await tx.StateAsync(c, CancellationToken.None));
+        await ExecAsync(typed == "DDL" ? $"CREATE INDEX {table}_x ON {table} (id + 0)" : typed);
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        // The state read leaves nothing open behind it, and the connection commits on its own again.
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        await ExecAsync($"INSERT INTO {table} VALUES (1)");
+        Assert.Equal(1, await CountFromOutsideAsync(table));
+        // Nothing open: an app-owned COMMIT says so rather than reporting a commit.
+        await Assert.ThrowsAsync<NoTransactionOpenException>(() => tx.CommitAsync(c, CancellationToken.None));
+
+        // A later explicit transaction ended by a typed COMMIT is not mistaken for the read-only one.
+        await tx.BeginAsync(c, CancellationToken.None);
+        await ExecAsync($"INSERT INTO {table} VALUES (2)");
+        await ExecAsync("COMMIT");
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        Assert.Equal(2, await CountFromOutsideAsync(table));
+    }
+
+    [IntegrationFact]
+    public async Task An_app_owned_commit_or_rollback_still_ends_a_read_only_transaction()
+    {
+        var provider = TestOracle.Supported(Directory.CreateTempSubdirectory("qora-ro-").FullName);
+        await using var c = await provider.OpenAsync(Tcp(), AppPassword, null, null, CancellationToken.None);
+        var tx = provider.Transactions;
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        Assert.Equal(TxState.Open, await tx.StateAsync(c, CancellationToken.None));
+        await tx.CommitAsync(c, CancellationToken.None);
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        await tx.RollbackAsync(c, CancellationToken.None);
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        // A second read-only transaction can begin right away (nothing the state read began is left open).
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        Assert.Equal(TxState.Open, await tx.StateAsync(c, CancellationToken.None));
+        await tx.RollbackAsync(c, CancellationToken.None);
+    }
+
     // ---- cancel ----
 
     [IntegrationFact]

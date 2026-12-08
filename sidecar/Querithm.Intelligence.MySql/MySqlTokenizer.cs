@@ -17,9 +17,10 @@ public readonly record struct MySqlToken(MySqlTokenKind Kind, int Offset, int Le
 /// set the reading is a server of that version: MySQL runs <c>/*!NNNNN</c> when NNNNN ≤ it and never MariaDB's
 /// <c>/*M!</c>; with <paramref name="MariaDb"/>, MariaDB runs <c>/*M!NNNNNN</c> when ≤ it, <c>/*M!</c> always, and
 /// <c>/*!NNNNN</c> below 50700 (MySQL 5.7+ comments are skipped) or a six-digit one ≤ it. A skipped one is a comment that
-/// may hold one nested <c>/* … */</c> (the server's consume_comment(lip, 1)).
+/// may hold one nested <c>/* … */</c> (the server's consume_comment(lip, 1)). With <paramref name="TiDb"/> (Phase D7) TiDB's own
+/// executable comments, <c>/*T! … */</c> and <c>/*T![feature,…] … */</c>, are code too (TiDB runs them; MySQL reads a comment).
 /// </summary>
-public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscapes = false, int CodeUpTo = int.MaxValue, bool MariaDb = false)
+public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscapes = false, int CodeUpTo = int.MaxValue, bool MariaDb = false, bool TiDb = false)
 {
     public static readonly MySqlLexMode Default = new();
 
@@ -96,7 +97,7 @@ public static class MySqlTokenizer
                 while (i < s.Length && s[i] != '\n') i++;
                 kind = MySqlTokenKind.Comment;
             }
-            else if (c == '/' && At(s, i + 1) == '*' && Executable(s, i) is { } marker)
+            else if (c == '/' && At(s, i + 1) == '*' && Executable(s, i, mode.TiDb) is { } marker)
             {
                 if (mode.Runs(marker.Maria, marker.Version))
                 {
@@ -199,11 +200,25 @@ public static class MySqlTokenizer
     /// <summary>
     /// The executable comment opening at <paramref name="i"/> (<c>/*!</c>, <c>/*!NNNNN</c>, <c>/*M!</c>, <c>/*M!NNNNNN</c>):
     /// whether it is MariaDB's, its version (5 or 6 digits; none for an ungated one) and where its code starts. Null otherwise.
+    /// With <paramref name="tidb"/>, TiDB's <c>/*T!</c> and <c>/*T![feature,…]</c> too: never gated (the feature list is read
+    /// as always supported, so the code is seen; a reading without <paramref name="tidb"/> sees the comment).
     /// </summary>
-    internal static (bool Maria, int? Version, int End)? Executable(string s, int i)
+    internal static (bool Maria, int? Version, int End)? Executable(string s, int i, bool tidb = false)
     {
         bool maria;
         int j;
+        if (tidb && At(s, i + 2) == 'T' && At(s, i + 3) == '!')
+        {
+            j = i + 4;
+            if (At(s, j) == '[')
+            {
+                // The feature list is names and commas only; anything else ends the marker where it is (TiDB then reads a comment).
+                var k = j + 1;
+                while (k < s.Length && (SqlChars.IsDigit(s[k]) || s[k] is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or '_' or ',')) k++;
+                if (At(s, k) == ']') j = k + 1;
+            }
+            return (false, null, j);
+        }
         if (At(s, i + 2) == '!') { maria = false; j = i + 3; }
         else if (At(s, i + 2) == 'M' && At(s, i + 3) == '!') { maria = true; j = i + 4; }
         else return null;
@@ -261,7 +276,7 @@ public static class MySqlTokenizer
         var open = new Stack<(int Offset, bool Maria, int? Version, int Parens, bool Risky)>();
         foreach (var t in Lex(s, 0, 1, mode with { CodeUpTo = int.MaxValue, MariaDb = false }))
         {
-            if (t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset) is { } e)
+            if (t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset, mode.TiDb) is { } e)
             {
                 open.Push((t.Offset, e.Maria, e.Version, 0, false));
                 continue;
@@ -271,7 +286,7 @@ public static class MySqlTokenizer
             if (t.Kind == MySqlTokenKind.Comment && t.Text == "*/")
             {
                 var line = 0;
-                var commentEnd = SkippedEnd(s, Executable(s, top.Offset)!.Value.End, ref line);
+                var commentEnd = SkippedEnd(s, Executable(s, top.Offset, mode.TiDb)!.Value.End, ref line);
                 if ((top.Maria || top.Version != null) && (top.Risky || top.Parens != 0 || commentEnd != t.Offset + 2)) result.Add((top.Maria, top.Version));
                 if (open.Count > 0) { var outer = open.Pop(); open.Push(outer with { Risky = true }); } // nested executable comments
                 continue;

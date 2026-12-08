@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
 import { BusyButtonContent } from "../app/LoadingStatus";
-import type { DeadlockEvent, DeadlockProcess } from "../ipc/contract";
+import type { DeadlockEvent, DeadlockProcess, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { ask, toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
@@ -14,7 +14,8 @@ import { useTopics } from "./useModel";
 import { PaneNotice, PaneStateBody, paneView } from "./PaneStateView";
 import { saveExport } from "./exportFile";
 
-export function DeadlocksPane({ model, profileId }: { model: MonitorModel; profileId: string }) {
+/** `engine`: the .xdl export is SQL Server's deadlock graph (Phase D7: TiDB's deadlocks have no such file). */
+export function DeadlocksPane({ model, profileId, engine }: { model: MonitorModel; profileId: string; engine?: Engine }) {
   useTopics(model, ["deadlocks", "status", "connection"]);
   const [selected, setSelected] = useState<string | null>(null);
   // The full read runs once per monitor (and on Refresh), never on every visit to this pane (B7, metric 30).
@@ -55,7 +56,7 @@ export function DeadlocksPane({ model, profileId }: { model: MonitorModel; profi
             </button>
           ))}
         </div>
-        {ev && <DeadlockDetail event={ev} model={model} profileId={profileId} />}
+        {ev && <DeadlockDetail event={ev} model={model} profileId={profileId} engine={engine} />}
       </div>
     </div>
   );
@@ -68,7 +69,8 @@ export function DeadlocksPane({ model, profileId }: { model: MonitorModel; profi
  */
 const exportsInFlight = new Set<string>();
 
-function DeadlockDetail({ event, model, profileId }: { event: DeadlockEvent; model: MonitorModel; profileId: string }) {
+function DeadlockDetail({ event, model, profileId, engine }: { event: DeadlockEvent; model: MonitorModel; profileId: string; engine?: Engine }) {
+  const canExport = !engine || engine === "mssql";
   const exportKey = busyKey("deadlockExport", model.monitorId, event.id);
   const saveKey = busyKey("deadlockExportSave", model.monitorId, event.id);
   const writing = useBusyKey(exportKey);
@@ -98,29 +100,40 @@ function DeadlockDetail({ event, model, profileId }: { event: DeadlockEvent; mod
       <div className="px-3 py-1.5 border-b border-line flex items-center gap-2 text-[11px]">
         <span className="text-muted">{event.source}{event.partial ? " · the report was cut off; what could be read is shown" : ""}</span>
         <span className="flex-1" />
-        <button className="q-btn" aria-disabled={exporting || undefined} aria-busy={exporting || undefined} onClick={() => void exportXdl()}>
-          <BusyButtonContent busy={exporting} label="Export .xdl…" busyLabel="Exporting…" />
-        </button>
+        {canExport && (
+          <button className="q-btn" aria-disabled={exporting || undefined} aria-busy={exporting || undefined} onClick={() => void exportXdl()}>
+            <BusyButtonContent busy={exporting} label="Export .xdl…" busyLabel="Exporting…" />
+          </button>
+        )}
       </div>
       <div className="flex-1 min-h-0 overflow-auto">
-        <DeadlockGraph event={event} />
+        <DeadlockGraph event={event} engine={engine} />
         <div className="p-3 space-y-2 text-[11.5px]">
-          {event.processes.map((p) => <ProcessCard key={p.id} p={p} profileId={profileId} />)}
+          {event.processes.map((p) => <ProcessCard key={p.id} p={p} profileId={profileId} engine={engine} />)}
         </div>
       </div>
     </div>
   );
 }
 
-function ProcessCard({ p, profileId }: { p: DeadlockProcess; profileId: string }) {
+/**
+ * A deadlock process as the user knows it: its session; on TiDB, which records no session, its transaction (`short`: the
+ * id's last 8 digits, for the graph's box). Elsewhere a process without a session (a cut-off report) stays "session ?".
+ */
+export function processLabel(p: DeadlockProcess, engine?: Engine, short = false): string {
+  if (p.spid != null || engine !== "tiDb") return `session ${p.spid ?? "?"}`;
+  return `transaction ${short && p.id.length > 8 ? `…${p.id.slice(-8)}` : p.id}`;
+}
+
+function ProcessCard({ p, profileId, engine }: { p: DeadlockProcess; profileId: string; engine?: Engine }) {
   return (
     <div className={`border rounded p-2 ${p.victim ? "border-err" : "border-line"}`}>
       <div className="flex gap-2 items-baseline">
-        <b className={p.victim ? "text-err" : "text-fg"}>{p.victim ? "Victim · " : ""}session {p.spid ?? "?"}</b>
+        <b className={p.victim ? "text-err" : "text-fg"}>{p.victim ? "Victim · " : ""}{escapeForDisplay(processLabel(p, engine))}</b>
         <span className="text-muted">{escapeForDisplay([p.login, p.host, p.program].filter(Boolean).join(" · "))}</span>
         <span className="flex-1" />
         {p.text && <button className="q-btn !h-[18px] text-[10px]" onClick={() => void navigator.clipboard.writeText(p.text!)}>Copy text</button>}
-        {p.text && <button className="q-btn !h-[18px] text-[10px]" onClick={() => newQueryTab({ profileId, text: p.text!, title: `Deadlock ${p.spid}.sql` })}>Open in new tab</button>}
+        {p.text && <button className="q-btn !h-[18px] text-[10px]" onClick={() => newQueryTab({ profileId, text: p.text!, title: `Deadlock ${p.spid ?? p.id}.sql` })}>Open in new tab</button>}
       </div>
       <div className="text-muted">{escapeForDisplay([p.isolationLevel, p.lockMode && `mode ${p.lockMode}`, p.waitResource && `waits on ${p.waitResource}`, p.waitMs != null && `for ${ms(p.waitMs)}`].filter(Boolean).join(" · "))}</div>
       {p.text && <pre className="q-mono text-[11px] mt-1 whitespace-pre-wrap max-h-[120px] overflow-auto select-text">{escapeBlock(p.text)}</pre>}
@@ -131,7 +144,7 @@ function ProcessCard({ p, profileId }: { p: DeadlockProcess; profileId: string }
 /** Processes on the left, resources on the right; owner edges solid, waiter edges dashed; the victim in the error colour.
  *  Drawn at its own size (1 unit = 1 px): scaled to the pane (380 px in a 960 px window) its 11 px labels shrank to 6 px.
  *  A narrower pane scrolls sideways. */
-export function DeadlockGraph({ event }: { event: DeadlockEvent }) {
+export function DeadlockGraph({ event, engine }: { event: DeadlockEvent; engine?: Engine }) {
   const W = 760, rowH = 46;
   const procs = event.processes;
   const res = event.resources;
@@ -154,7 +167,7 @@ export function DeadlockGraph({ event }: { event: DeadlockEvent }) {
         {procs.map((p, i) => (
           <g key={p.id}>
             <rect x={10} y={py(i)} width={220} height={28} rx={14} fill="var(--q-panel)" stroke={p.victim ? "var(--q-err)" : "var(--q-line-strong)"} strokeWidth={p.victim ? 2.5 : 1} />
-            <text x={24} y={py(i) + 18} fill="var(--q-fg)" fontSize={11}>{`${p.victim ? "✕ " : ""}session ${p.spid ?? "?"}${p.lockMode ? ` (${escapeForDisplay(p.lockMode)})` : ""}`}</text>
+            <text x={24} y={py(i) + 18} fill="var(--q-fg)" fontSize={11}>{`${p.victim ? "✕ " : ""}${escapeForDisplay(processLabel(p, engine, true))}${p.lockMode ? ` (${escapeForDisplay(p.lockMode)})` : ""}`}</text>
           </g>
         ))}
         {res.map((r, i) => (

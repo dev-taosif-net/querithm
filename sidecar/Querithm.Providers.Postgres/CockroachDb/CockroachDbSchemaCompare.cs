@@ -230,6 +230,11 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     public string NormalizeExpression(string expression) => _pg.NormalizeExpression(expression);
     public string NormalizeBody(string definition) => _pg.NormalizeBody(definition);
     public string WithoutHeader(string definition) => _pg.WithoutHeader(definition);
+    // A saved schema file's checks (SchemaFileChecks) read CockroachDB's text with PostgreSQL's tokens; the backslash-escape
+    // reading PostgreSQL also checks only refuses more, and a BEGIN ATOMIC body CockroachDB lacks is refused by the server.
+    public IReadOnlyList<string> CodeTokens(string text) => _pg.CodeTokens(text);
+    public bool ModuleIsOneStatement(string script) => _pg.ModuleIsOneStatement(script);
+    public string? ExpressionRefusal(string text, ExpressionPart part) => _pg.ExpressionRefusal(text, part);
     public string RenameSchema(string sql, string from, string to) => _pg.RenameSchema(sql, from, to);
     public string CreateSchema(string schema) => _pg.CreateSchema(schema);
     public string DropSchema(string schema) => _pg.DropSchema(schema);

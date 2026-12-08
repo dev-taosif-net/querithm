@@ -39,10 +39,11 @@ public class EngineRegistryTests
         Assert.Equal(stillHidden, ProviderRegistry.HiddenEngines([Engine.Pg], setting));
 
     [Fact]
-    public void The_shipped_build_exposes_every_engine_but_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
+    public void The_shipped_build_exposes_every_engine_but_tidb_and_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
     {
-        // Oracle left the flag on 2026-11-15 (D4 S13-a); CockroachDB (Phase D6) ships behind it.
-        Assert.Equal([Engine.CockroachDb], EngineSetup.BehindFlag);
+        // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7) and CockroachDB (Phase D6) ship behind it until the
+        // owner exposes them.
+        Assert.Equal([Engine.TiDb, Engine.CockroachDb], EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -50,8 +51,23 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Equal(Engine.CockroachDb, Assert.Single(registry.Hidden).Engine);
-            Assert.Equal(Enum.GetValues<Engine>().Length - 1, registry.All.Count());
+            Assert.Equal([Engine.TiDb, Engine.CockroachDb], registry.Hidden.Select(h => h.Engine).Order());
+            Assert.Null(registry.TryGet(Engine.TiDb));
+            Assert.Null(registry.TryGet(Engine.CockroachDb));
+            Assert.Equal(Enum.GetValues<Engine>().Length - 2, registry.All.Count());
+            // TiDB reads MySQL's dialect: a dialect-only call goes to the MySQL provider, exposed or not (lowest engine wins).
+            Assert.IsType<Querithm.Providers.MySql.MySqlProvider>(registry.ForDialect(Dialect.MySql));
+            var withTiDb = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
+            Assert.Equal(Engine.CockroachDb, Assert.Single(withTiDb.Hidden).Engine);
+            Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(withTiDb.TryGet(Engine.TiDb));
+            Assert.Equal(Engine.MySql, withTiDb.ForDialect(Dialect.MySql)!.Engine);
+            var reversed = new ProviderRegistry(shipped.Reverse(), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
+            Assert.Equal(Engine.MySql, reversed.ForDialect(Dialect.MySql)!.Engine);
+            // CockroachDB has a dialect of its own: hidden, no dialect call reaches it; exposed, it owns its dialect.
+            Assert.Null(registry.ForDialect(Dialect.CockroachDb));
+            var both = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb,cockroachDb"));
+            Assert.Empty(both.Hidden);
+            Assert.Equal(Engine.CockroachDb, both.ForDialect(Dialect.CockroachDb)!.Engine);
             Assert.NotNull(registry.TryGet(Engine.Oracle));
             Assert.NotNull(registry.ForDialect(Dialect.Oracle));
             // The mechanism stays for the next engine: one named behind the flag is hidden until the dev setting exposes it.
@@ -77,7 +93,7 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            Assert.All(engines, e => Assert.Equal(e.Engine != Engine.CockroachDb, e.Exposed));
+            Assert.All(engines, e => Assert.Equal(e.Engine is not (Engine.TiDb or Engine.CockroachDb), e.Exposed));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile
@@ -100,6 +116,48 @@ public class EngineRegistryTests
                 (r.Profile.Engine, r.Profile.Host, r.Profile.Port, r.Profile.DatabaseDefault, r.Profile.Username, r.Secret));
         }
         Directory.Delete(dir, true);
+    }
+
+    [Fact]
+    public async Task The_shipped_build_lists_tidb_hidden_until_the_dev_setting_exposes_it()
+    {
+        var dir = Directory.CreateTempSubdirectory("qtidb-").FullName;
+        var profile = new Profile { Id = "", Name = "ti", Engine = Engine.TiDb, Host = "tidb.example.test", Port = 4000, Auth = AuthKind.Password, Username = "root" };
+        const string pasted = "Server=tidb.example.test;Port=4000;User ID=app;Password=pw;Database=shop";
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.Mssql, Auth = AuthKind.Sql };
+        try
+        {
+            // Hidden (no dev setting): listed hidden, its profiles refused, a pasted string never read as TiDB.
+            var hidden = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
+                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null)), dir);
+            await using (hidden)
+            {
+                var rpc = new RpcServer(hidden, () => { });
+                var ti = (await rpc.Engines()).Single(e => e.Engine == Engine.TiDb);
+                Assert.False(ti.Exposed);
+                Assert.Equal((Dialect.MySql, 4000), (ti.Dialect, ti.DefaultPort));
+                Assert.Equal("invalidProfile", (await Assert.ThrowsAsync<QuerithmException>(() => rpc.ProfileSave(profile))).Code);
+                var stored = hidden.Profiles.Save(profile);
+                Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => hidden.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id })).Code);
+                Assert.Equal(Engine.MySql, (await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = pasted })).Profile.Engine);
+            }
+            // Exposed by the dev setting: offered, saved, and a string with TiDB's port reads as TiDB.
+            var exposed = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
+                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb")), dir);
+            await using (exposed)
+            {
+                var rpc = new RpcServer(exposed, () => { });
+                Assert.True((await rpc.Engines()).Single(e => e.Engine == Engine.TiDb).Exposed);
+                var saved = await rpc.ProfileSave(profile);
+                Assert.Null(Assert.Single(await rpc.ProfileList(), x => x.Id == saved.Id).Unsupported);
+                var r = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = pasted });
+                Assert.Equal((Engine.TiDb, 4000, "pw"), (r.Profile.Engine, r.Profile.Port, r.Secret));
+                // MySQL's port stays MySQL's.
+                var my = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Server=h;Port=3306;User ID=u" });
+                Assert.Equal(Engine.MySql, my.Profile.Engine);
+            }
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     /// <summary>The shipped providers with Oracle named behind the flag, as it shipped until 2026-11-15.</summary>

@@ -399,17 +399,19 @@ describe("database files and namespace levels (Phase D)", () => {
   const dbRow = { ...base, t: "db" as const, key: "d:p:main", profileId: "p", db: "main", active: false, state: "ok" as const };
 
   it("schema and data compare say why the engine lacks them (the sidecar's capability reason); available engines say nothing", () => {
-    const reason = (f: string) => `SQLite has no ${f} in Querithm.`;
+    // DuckDB lacks both; SQLite has had them since Phase D1 (the second half below).
+    const reason = (f: string) => `DuckDB has no ${f} in Querithm.`;
     const caps = (available: boolean) => ({ schemaCompare: { available, reason: available ? null : reason("schema compare") }, dataCompare: { available, reason: available ? null : reason("data compare") } });
-    useProfiles.setState({ profiles: [fileProfile as never] });
+    useProfiles.setState({ profiles: [{ ...fileProfile, engine: "duckDb" } as never] });
     useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [], caps: caps(false) as never } } } as never);
     expect(find(dbMenu(dbRow as never), "Schema compare…").unavailable).toBe(reason("schema compare"));
     expect(find(dbMenu(dbRow as never), "Data compare…").unavailable).toBe(reason("data compare"));
     expect(find(menuFor({ ...base, t: "schema", key: "sc", profileId: "p", db: "main", schema: "main" } as never)!, "Schema compare…").unavailable).toBe(reason("schema compare"));
     expect(find(objectMenu({ ...objRow(obj("table", { schema: "main" })), db: "main" }), "Compare data…").unavailable).toBe(reason("data compare"));
-    // The ER diagram and import stay: SQLite has both.
+    // The ER diagram and import stay: DuckDB has both.
     expect(find(dbMenu(dbRow as never), "View ER diagram").unavailable).toBeUndefined();
     expect(find(dbMenu(dbRow as never), "Import data…").unavailable).toBeUndefined();
+    useProfiles.setState({ profiles: [fileProfile as never] });
     useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [], caps: caps(true) as never } } } as never);
     expect(find(dbMenu(dbRow as never), "Schema compare…").unavailable).toBeUndefined();
     expect(find(objectMenu(objRow(obj("table"))), "Compare data…").unavailable).toBeUndefined();

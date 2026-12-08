@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
-// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach]
+// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb]
 // --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach), with the
 // hidden engine exposed by the dev setting.
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
+// --tidb (Phase D7): only the TiDB workflow, with the hidden engine exposed by the dev setting, on the TiDB single server
+// alone (docker compose --profile tidb up -d --wait tidb).
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -24,6 +26,8 @@ const oracleOnly = process.argv.includes("--oracle");
 const cockroachOnly = process.argv.includes("--cockroach");
 // Read only in --cockroach (the compose file holds it; the default run never needs the CockroachDB fixture).
 const COCKROACH_PW = cockroachOnly ? fixturePassword("cockroach") : "";
+const tidbOnly = process.argv.includes("--tidb");
+const TIDB_PW = tidbOnly ? fixturePassword("tidb") : "";
 const appVersion = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8")).version;
 const out = path.resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? path.join(os.tmpdir(), "querithm-smoke"));
 mkdirSync(out, { recursive: true });
@@ -78,7 +82,9 @@ const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.m
   // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). No QUERITHM_DEV_ENGINES:
   // the engine picker must offer SQLite, MySQL and DuckDB (they left the hidden-engine flag in 0.2.0) and Oracle (it left
   // it on 2026-11-15) in a default build, --oracle included.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
+  // --cockroach exposes CockroachDB (Phase D6) and --tidb exposes TiDB (Phase D7), both hidden behind the dev setting; the
+  // default run checks the picker does not offer TiDB.
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : tidbOnly ? "tidb" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -136,6 +142,12 @@ try {
   }
   // A busy port must fail the run, not silently test whatever server already listens there.
   if (preview.exitCode !== null || bridge.exitCode !== null) throw new Error(`port ${uiPort} or ${bridgePort} is in use; set QUERITHM_UI_PORT / QUERITHM_BRIDGE_PORT`);
+  // On a busy machine the preview server can take longer than the 3 s above to listen: wait for it (at most 60 s).
+  for (const end = Date.now() + 60_000; ; await sleep(500)) {
+    if (preview.exitCode !== null) throw new Error(`the preview server on port ${uiPort} exited`);
+    if (await fetch(`http://127.0.0.1:${uiPort}/`).then((r) => r.ok, () => false)) break;
+    if (Date.now() > end) throw new Error(`the preview server did not answer on port ${uiPort} within 60 s`);
+  }
   const chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
   const page = await browser.newPage();
@@ -458,7 +470,128 @@ try {
   // up -d --wait oracle) and nothing else: no dev flag → the picker offers Oracle → a profile made in the dialog (plain TCP,
   // the warned downgrade) → a PL/SQL block with DBMS_OUTPUT and an ad-hoc :bind → result + message → a compile error that
   // jumps to its line and column → Cancel of a DBMS_SESSION.SLEEP → the session runs the next statement → the explorer.
-  if (oracleOnly) {
+  if (tidbOnly) {
+    // Phase D7 (--tidb): the dev setting exposes TiDB → the picker offers it with its port → a profile made in the dialog
+    // (Require: the fixture's certificate is its own CA) → a query → Cancel of a SLEEP keeps the session → the explorer
+    // lists a new table → its rows are editable (TiDB's tables are transactional).
+    console.log("[step] TiDB profile, query, cancel, explorer, grid edit");
+    const editorText = (sql) => page.evaluate((x) => window.__bench.setEditorText?.(x), sql);
+    const typeSql = async (sql) => {
+      await page.click(".monaco-editor .view-lines");
+      if (!(await editorText(sql))) {
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type(sql);
+        await page.keyboard.press("Escape");
+      }
+    };
+    const messagesText = () => page.evaluate(() => document.querySelector("[data-q-messages]")?.textContent ?? "(no Messages pane)");
+    const showMessages = () => page.evaluate(() => document.querySelector('[data-q-panel-tab="messages"]')?.click());
+    const runAndShowMessages = async (timeout = 30_000) => {
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 5_000 }).catch(() => {});
+      await page.waitForFunction(() => !document.querySelector('button[aria-label="Cancel the running query"]'), { timeout }).catch(() => errors.push("tidb: a run did not end"));
+      await showMessages();
+      await page.waitForSelector("[data-q-messages]", { timeout: 5_000 }).catch(() => {});
+    };
+    await closeDialogs();
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("P"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.activeElement?.tagName === "INPUT" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+      .catch(() => errors.push("tidb: command palette did not open"));
+    await page.keyboard.type("New connection profile");
+    await sleep(300);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]', { timeout: 10_000 }).catch(() => errors.push("tidb: the profile editor did not open"));
+    await sleep(800); // system.engines answers: the picker then offers the exposed engines
+    await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
+    const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("TiDB")), { timeout: 5_000 }).then(() => true, () => false);
+    if (!offered) errors.push(`tidb: the picker does not offer TiDB with the dev setting on: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("TiDB"))?.click());
+    await sleep(300);
+    const portPlaceholder = await page.evaluate(() => {
+      const l = [...document.querySelectorAll('[role="dialog"] label')].find((x) => x.textContent?.trim() === "Port");
+      return (l?.htmlFor ? document.getElementById(l.htmlFor)?.getAttribute("placeholder") : null) ?? "";
+    });
+    if (portPlaceholder !== "4000") errors.push(`tidb: the Port field does not default to 4000 (placeholder "${portPlaceholder}")`);
+    const fill = (label, value) => page.evaluate((l) => {
+      const el = [...document.querySelectorAll('[role="dialog"] label')].find((x) => x.textContent?.trim() === l);
+      const input = el?.htmlFor ? document.getElementById(el.htmlFor) : null;
+      if (!input) return false;
+      input.focus();
+      input.select?.();
+      return true;
+    }, label).then(async (ok) => { if (ok) await page.keyboard.type(value); else errors.push(`tidb: no "${label}" field`); });
+    await fill("Host", "127.0.0.1");
+    await fill("Port", "14000");
+    await fill("User name", "root");
+    await fill("Password", TIDB_PW);
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.startsWith("Encryption"))?.click());
+    await page.waitForSelector('[role="dialog"] select[aria-label="Encryption"]', { timeout: 5_000 }).catch(() => errors.push("tidb: the Encryption row did not open"));
+    await page.select('[role="dialog"] select[aria-label="Encryption"]', "require");
+    await page.evaluate(() => document.querySelector('[role="dialog"] button[aria-pressed][aria-label="Dev"]')?.click());
+    await fill("Name", "Smoke TiDB");
+    await shot("28-tidb-profile");
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Save")?.click());
+    await page.waitForFunction(() => !document.querySelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]'), { timeout: 10_000 })
+      .catch(async () => errors.push(`tidb: the profile did not save: ${await openDialogText()}`));
+    const ti = await page.evaluate(() => window.__bench.rpc("profile.list").then((ps) => ps.find((p) => p.name === "Smoke TiDB")));
+    if (!ti) errors.push("tidb: the saved profile is not in profile.list");
+    else {
+      if (ti.engine !== "tiDb" || ti.tlsMode !== "require" || ti.port !== 14000) errors.push(`tidb: the saved profile is not the one typed: ${JSON.stringify({ engine: ti.engine, tlsMode: ti.tlsMode, port: ti.port })}`);
+      if (JSON.stringify(ti).includes(TIDB_PW)) errors.push("tidb: the password reached the stored profile");
+      await page.evaluate((id, pw) => window.__bench.useProd(id, pw), ti.id, TIDB_PW);
+      await sleep(1500);
+      await typeSql("USE querithm;\nSELECT 'ok' AS status, 42 AS answer, VERSION() AS v");
+      await runAndShowMessages();
+      await page.waitForFunction(() => /\b1 row\b/.test(document.body.innerText) && document.body.innerText.includes("TiDB"), { timeout: 30_000 })
+        .catch(async () => errors.push(`tidb: the grid did not show the query's row: ${(await messagesText()).slice(0, 300)}`));
+      await shot("28a-tidb-results");
+
+      // Cancel a SLEEP: Querithm's own KILL QUERY (never the driver's, which breaks a TiDB connection), then the same
+      // session runs the next statement.
+      await typeSql("SELECT SLEEP(30)");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 10_000 })
+        .catch(() => errors.push("tidb: the sleep did not start running"));
+      await sleep(1000);
+      const t0 = Date.now();
+      await page.evaluate(() => document.querySelector('button[aria-label="Cancel the running query"]')?.click());
+      await showMessages();
+      const cancelled = await page.waitForFunction(() => document.querySelector("[data-q-messages]")?.textContent?.includes("Cancelled by user"), { timeout: 20_000 }).then(() => true, () => false);
+      if (!cancelled) errors.push(`tidb: Cancel did not end the sleep: ${(await messagesText()).slice(-300)}`);
+      else console.log(`  tidb cancel → cancelled in ${Date.now() - t0} ms`);
+      if ((await messagesText()).includes("__MySqlConnector")) errors.push("tidb: the driver's cancel cleanup reached the user");
+      await shot("28b-tidb-cancelled");
+      await typeSql("DROP TABLE IF EXISTS smoke_tidb_t;\nCREATE TABLE smoke_tidb_t (id INT PRIMARY KEY, name VARCHAR(40));\nINSERT INTO smoke_tidb_t VALUES (1, 'one'), (2, 'two');");
+      await runAndShowMessages();
+      if (!/Completed/.test(await messagesText())) errors.push(`tidb: the session did not run the next statements after Cancel: ${(await messagesText()).slice(-300)}`);
+
+      // The explorer lists the new table.
+      const clickRow = (label) => page.evaluate((l) => {
+        const r = [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].find((x) => x.getAttribute("aria-label")?.startsWith(l));
+        r?.click();
+        return !!r;
+      }, label);
+      const rows = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].map((x) => x.getAttribute("aria-label")).join(" | ").slice(0, 400));
+      await sleep(2000); // the DDL's metadata refresh
+      if (!(await clickRow("Database querithm"))) errors.push(`tidb: the explorer has no querithm database row: ${await rows()}`);
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.startsWith("Tables,")), { timeout: 15_000 })
+        .catch(async () => errors.push(`tidb: querithm did not list its categories: ${await rows()}`));
+      await clickRow("Tables,");
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.includes("smoke_tidb_t")), { timeout: 15_000 })
+        .catch(async () => errors.push(`tidb: Tables does not list smoke_tidb_t: ${await rows()}`));
+      await shot("28c-tidb-explorer");
+
+      // Its rows are editable: before D7's own catalog query, every TiDB table but one read as non-transactional.
+      await typeSql("SELECT id, name FROM smoke_tidb_t ORDER BY id");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => /\b2 rows\b/.test(document.body.innerText), { timeout: 20_000 })
+        .catch(async () => errors.push(`tidb: the grid did not show 2 rows: ${(await messagesText()).slice(0, 300)}`));
+      await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
+        .catch(async () => errors.push(`tidb: the grid Edit button did not appear (the result should be editable): ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
+      await shot("28d-tidb-editable");
+    }
+  } else if (oracleOnly) {
     console.log("[step] Oracle profile, PL/SQL, DBMS_OUTPUT, cancel");
     const editorText = (sql) => page.evaluate((s) => window.__bench.setEditorText?.(s), sql);
     // Waits (up to 30 s) until the sidecar's snapshot of FREEPDB1 has (or no longer has) an object of that exact name, then
@@ -1776,6 +1909,8 @@ try {
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction((label) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim() === label), { timeout: 5_000 }, e.label).then(() => true, () => false);
     if (!offered) errors.push(`${e.key}: the engine picker does not offer ${e.label} in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    // Phase D7: TiDB stays behind the dev setting in a default build.
+    if (await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("TiDB")))) errors.push(`${e.key}: the picker offers the hidden TiDB engine in a default build`);
     if (!(await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database"))))) errors.push(`${e.key}: the picker does not offer Oracle in a default build`);
     await page.evaluate((label) => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim() === label)?.click(), e.label);
     await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] button')].some((b) => b.textContent === "Pick file…"), { timeout: 5_000 })
@@ -1893,6 +2028,30 @@ try {
           .catch(async () => errors.push(`${e.key}: the refused statement did not show its reason in Messages: ${await page.evaluate(() => document.querySelector("[data-q-messages]")?.textContent?.slice(0, 300) ?? "(no Messages pane)")}`));
         await sleep(300);
         await shot(`${e.shot}d-${e.key}-refused`);
+        if (e.compare) {
+          // Phase D1: schema compare of the file with itself from its tab (Ctrl+Shift+D prefills the source with the tab's
+          // file and session): every object identical, none different. Diffs, rebuilds and data compare are covered by
+          // SqliteSchemaCompareTests / SqliteDataCompareTests on temp files.
+          await page.click(".monaco-editor .view-lines");
+          await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("D"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+          await page.waitForSelector('select[aria-label="Target connection"]', { timeout: 10_000 }).catch(() => errors.push(`${e.key}: schema compare tab did not open`));
+          const source = await page.evaluate(() => document.querySelector('select[aria-label="Source connection"]')?.value);
+          if (source) {
+            if (await page.evaluate(() => !!document.querySelector('[role="note"]'))) errors.push(`${e.key}: schema compare shows a refusal: ${await page.evaluate(() => document.querySelector('[role="note"]')?.textContent)}`);
+            await page.select('select[aria-label="Target connection"]', source);
+            await page.waitForFunction(() => [...(document.querySelector('select[aria-label="Target database"]')?.options ?? [])].some((o) => o.value === "main"), { timeout: 10_000 })
+              .catch(() => errors.push(`${e.key}: schema compare target databases did not load`));
+            await page.select('select[aria-label="Target database"]', "main");
+            await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Compare")?.click());
+            await page.waitForFunction(() => /Hide identical \(([1-9]\d*)\)/.test(document.body.innerText), { timeout: 60_000 })
+              .catch(async () => errors.push(`${e.key}: schema compare found no identical objects: ${(await page.evaluate(() => document.body.innerText)).slice(0, 300)}`));
+            if (!(await page.evaluate(() => /Different 0\b/.test(document.body.innerText)))) errors.push(`${e.key}: the file's schema differs from itself`);
+            await sleep(400);
+            await shot(`${e.shot}e-${e.key}-schema-compare`);
+          } else errors.push(`${e.key}: schema compare source was not prefilled from the tab`);
+          await page.keyboard.down("Control"); await page.keyboard.press("W"); await page.keyboard.up("Control");
+          await sleep(400);
+        }
       }
     }
     await closeDialogs();
@@ -1900,7 +2059,7 @@ try {
   await fileEngine({
     key: "sqlite", label: "SQLite", engine: "sqlite", ext: "sqlite", shot: "25",
     setup: "CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t(v) VALUES (1),('a'); SELECT * FROM t;",
-    refused: "ATTACH DATABASE 'other.db' AS other;", reason: "ATTACH and DETACH are not available",
+    refused: "ATTACH DATABASE 'other.db' AS other;", reason: "ATTACH and DETACH are not available", compare: true,
   });
   // DuckDB (Phase D3, behind the dev flag): an empty picked file with writes allowed becomes a new database.
   await fileEngine({

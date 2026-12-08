@@ -94,7 +94,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         foreach (var m in AllModes)
             if (!(m.AnsiQuotes == mode.AnsiQuotes && m.NoBackslashEscapes == mode.NoBackslashEscapes)
                 && (backslash || m.NoBackslashEscapes == mode.NoBackslashEscapes) && (doubleQuote || m.AnsiQuotes == mode.AnsiQuotes))
-                bases.Add(m);
+                bases.Add(m with { TiDb = mode.TiDb }); // Phase D7: a TiDB reading stays one in every sql_mode
         yield return mode;
         foreach (var m in bases)
         {

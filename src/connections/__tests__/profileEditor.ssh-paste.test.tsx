@@ -34,7 +34,7 @@ const SERVER: ServerEngine[] = ["mssql", "pg", "mySql"];
 const LABEL: Record<ServerEngine, string> = { mssql: "Microsoft SQL Server", pg: "PostgreSQL", mySql: "MySQL / MariaDB" };
 const AUTH: Record<ServerEngine, Profile["auth"]> = { mssql: "sql", pg: "password", mySql: "password" };
 const info = (engine: Engine, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
-  engine, dialect: engine === "mssql" ? "tsql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,
+  engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,
 });
 
 const base = (id: string, engine: Engine, over: Partial<Profile> = {}): Profile => ({

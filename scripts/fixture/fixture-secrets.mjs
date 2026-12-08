@@ -42,6 +42,8 @@ export function fixturePassword(engine, text) {
     case "ssh": return composeValue("ssh", "SSH_PASSWORD", text);
     // Phase D4: Oracle Free's least-privileged test user (the admin password stays inside the fixture's setup).
     case "oracle": return composeValue("oracle", "QUERITHM_APP_PASSWORD", text);
+    // Phase D7: TiDB's root (the single server's and the cluster's; tidb/start.sh sets it on the first bootstrap).
+    case "tidb": return composeValue("tidb", "TIDB_ROOT_PASSWORD", text);
     // Phase D6: CockroachDB's admin test user (the hidden engine's UI smoke signs in as it).
     case "cockroach": return composeValue("cockroach", "COCKROACH_PASSWORD", text);
     default: throw new Error(`no fixture password for ${engine}`);

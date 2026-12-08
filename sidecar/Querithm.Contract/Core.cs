@@ -3,13 +3,19 @@ namespace Querithm.Contract;
 /// <summary>Contract version; system.ping returns it and the webview refuses to run on a mismatch (§5).</summary>
 public static class ContractInfo
 {
-    public const string Version = "1.27.0";
+    public const string Version = "1.28.0";
 }
 
-/// <summary>Members are appended as providers land (Phase D); existing spellings never change ("mssql", "pg").</summary>
-public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle, CockroachDb }
+/// <summary>
+/// Members are appended as providers land (Phase D); existing spellings never change ("mssql", "pg"). TiDb (Phase D7) speaks
+/// MySQL's language and so has no dialect of its own (§16, 2026-12-08).
+/// </summary>
+public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle, TiDb, CockroachDb }
 
-/// <summary>Every engine has a dialect of its own (Phase D0a): language calls route by dialect to exactly one provider.</summary>
+/// <summary>
+/// Every engine has a dialect of its own (Phase D0a): language calls route by dialect to exactly one provider. One exception
+/// (§16, 2026-12-08): TiDB reads MySQL's dialect, and a dialect-only call goes to the MySQL provider (the lowest engine).
+/// </summary>
 public enum Dialect { Tsql, Pg, Sqlite, MySql, DuckDb, Oracle, CockroachDb }
 
 public enum EnvironmentKind { Dev, Staging, Prod, Local, Test }

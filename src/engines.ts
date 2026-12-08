@@ -261,8 +261,9 @@ export interface EngineTraits {
   locations: LocationKind[];
   /**
    * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
-   * exposes it, and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer, settings hints)
-   * leave it out. Exposing an engine is an owner decision; it then drops this flag.
+   * exposes it (`system.engines`), and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer,
+   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today: CockroachDB
+   * (Phase D6) and TiDB (Phase D7).
    */
   hidden: boolean;
 }
@@ -511,15 +512,53 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     locations: ["server"],
     hidden: true,
   },
+  // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
+  // MySQL's dialect: the editor's lang.* calls go to MySQL's service; the run's guard, plans, history redaction and the
+  // row-limit stop use TiDB's reading in the sidecar (its /*T! comments as code). No stored routines, triggers or events;
+  // actual plans are EXPLAIN ANALYZE of SELECT / TABLE only, in a transaction rolled back. Completion adds TiDB's own
+  // statements and functions (engine words in completion/keywords.ts); the monitor reads TiDB's cluster tables.
+  tiDb: {
+    label: "TiDB",
+    shortLabel: "TiDB",
+    listLabel: "TiDB",
+    badge: "TI",
+    dialect: "mySql",
+    language: DIALECTS.mySql.language,
+    defaultSchema: DIALECTS.mySql.defaultSchema,
+    defaultPort: 4000,
+    defaultAuth: "password",
+    defaultUser: "root",
+    defaultDatabase: null,
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "explainAnalyze",
+    actualPlanConfirm:
+      "EXPLAIN ANALYZE executes the statement and reads every row it returns. Querithm allows it only for SELECT and TABLE statements, runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay.",
+    actualPlanRun: "Run EXPLAIN ANALYZE",
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    triggerFunctions: false,
+    procedures: false,
+    monitor: true,
+    serverOutput: false,
+    locations: ["server"],
+    hidden: true,
+  },
 };
 
 /** Engines in display order (the profile editor's picker, the empty explorer). */
 export const ENGINE_LIST = Object.keys(ENGINES) as Engine[];
 export const DIALECT_LIST = Object.keys(DIALECTS) as Dialect[];
 
-/** Engines whose databases live on a server, in display order (a hidden engine left out). */
+/** Engines whose databases live on a server, in display order (hidden engines left out). */
 export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].locations.includes("server"));
-/** Engines whose databases live on this computer (a file, or memory), in display order (a hidden engine left out). */
+/** Engines whose databases live on this computer (a file, or memory), in display order (hidden engines left out). */
 export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && !ENGINES[e].locations.includes("server"));
 /**
  * Every engine Querithm works with, servers first: the one list the welcome screen, the empty Explorer and the product

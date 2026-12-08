@@ -151,11 +151,13 @@ describe("CellViewerPanel: JSON and XML", () => {
     expect(PLAN_FORMATS.explainJson.title).toBe("Show this PostgreSQL EXPLAIN plan in the Plan panel");
     expect(planEngine("sqliteEqp")).toBe("sqlite");
     expect(planEngine("mysqlJson")).toBe("mySql");
+    expect(planEngine("tidbPlan")).toBe("tiDb");
   });
 
   it.each([
     ["sqlite", '[{"text": "SELECT * FROM t", "rows": [[2, 0, "SCAN t"]]}]', "Show this SQLite query plan in the Plan panel"],
     ["mySql", '[{"text": "SELECT 1", "plan": "{}"}]', "Show this MySQL EXPLAIN plan in the Plan panel"],
+    ["tiDb", '[{"id": "Projection_3", "estRows": "1.00", "taskType": "root", "operatorInfo": "1->Column#1"}]', "Show this TiDB plan in the Plan panel"],
   ])("a %s plan value opens with that engine's parser", async (engine, raw, title) => {
     useTabs.getState().add({ id: "tab1", title: "q.sql", activeExecutionId: "e1" });
     useExecutions.getState().put(view("e1"));

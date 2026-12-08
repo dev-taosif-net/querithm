@@ -90,8 +90,10 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             try
             {
                 // On the pinned connection the reads run inside a savepoint where a failed or cancelled one would abort the
-                // user's transaction (PostgreSQL), and a stopped read re-reads the state.
-                await sessions.PinnedReadAsync(session, conn, async () =>
+                // user's transaction (PostgreSQL), and a stopped read re-reads the state. On TiDB a stopped read is stopped
+                // through the provider first (DriverToken), so the connection and that transaction stay.
+                await using var driver = DriverToken.For(session.Provider, conn.Db, ct);
+                await sessions.PinnedReadAsync(session, conn, () => driver.RunAndEnd(async _ =>
                 {
                     foreach (var group in groups)
                     {
@@ -99,10 +101,10 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                         var perRow = keyCols.Length + expect.Length;
                         // Bounded by the parameter budget and by the rows one derived table may hold (SQLite: 500 compound terms).
                         foreach (var chunk in group.Chunk(Math.Max(1, Math.Min(d.MaxRelationRows, MaxParamsPerStatement / Math.Max(1, perRow)))))
-                            await ReadTokensAsync(d, conn.Db, session, edit, keyCols, expect.Select(n => byName[n]).ToArray(), p, chunk, tokens, ct).ConfigureAwait(false);
+                            await ReadTokensAsync(d, conn.Db, session, edit, keyCols, expect.Select(n => byName[n]).ToArray(), p, chunk, tokens, driver.Token).ConfigureAwait(false);
                     }
                     return true;
-                }, ct).ConfigureAwait(false);
+                }), ct).ConfigureAwait(false);
             }
             finally { await sessions.ReleaseAsync(session, conn, borrowed).ConfigureAwait(false); }
         }
@@ -217,9 +219,13 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     {
         var session = ctx.Session;
         var db = ctx.Connection.Db;
-        var ct = ctx.Ct;
         var tx = session.Provider.Transactions;
         var inTx = await ctx.InTransactionAsync("write the grid changes").ConfigureAwait(false);
+        // The statements' driver token (TiDB: the driver's own cancel only 4 s after the run's; the run's Cancel stops the
+        // running statement itself, Execution.CurrentCommand, so no second stop is sent). Disposed before the commit or
+        // undo; whether the patch was cancelled is read on the run's own token (ctx.Ct), checked before each statement.
+        await using var driver = ctx.DriverScope(stopThroughProvider: false);
+        var ct = driver.Token;
         // The transaction opened while the run waited in the queue: the same refusal as at the request (L15).
         if (inTx && !tx.Traits.Savepoints) throw NoSavepoints(session);
         var errors = new List<string>();
@@ -263,6 +269,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 ctx.Execution.CurrentCommand = cmd;
                 try
                 {
+                    // After the stop is armed: a cancel before it is seen here, one after it stops the statement.
+                    ctx.Ct.ThrowIfCancellationRequested();
                     if (s.Kind == PatchStatementKind.Insert)
                     {
                         var key = await ReadRowAsync(cmd, ct).ConfigureAwait(false);
@@ -287,7 +295,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                     }
                 }
                 // A cancel, a lost connection or anything else unexpected ends the patch through the catch below.
-                catch (Exception ex) when (ex is DbException or InvalidOperationException && !ct.IsCancellationRequested && ctx.Connection.IsOpen)
+                catch (Exception ex) when (ex is DbException or InvalidOperationException && !ctx.Ct.IsCancellationRequested && ctx.Connection.IsOpen)
                 {
                     lock (errors) errors.Add(session.Provider.TranslateException(ex, s.Sql).FirstOrDefault()?.Message ?? ex.Message);
                 }
@@ -300,6 +308,10 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 }
             }
 
+            // No stop reaches the commit or the undo: the token ends, and a stop the run's Cancel queued for the last
+            // statement is waited for (bounded) — it would otherwise stop the COMMIT or ROLLBACK TO SAVEPOINT instead.
+            await driver.DisposeAsync().ConfigureAwait(false);
+            await ctx.StopsSettledAsync().ConfigureAwait(false);
             if (conflicts.Count == 0)
             {
                 open = false;
@@ -313,14 +325,18 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         catch (Exception ex) when (open)
         {
             log.LogWarning("Grid changes stopped before they were written ({Type}); undoing them", ex.GetType().Name);
+            await driver.DisposeAsync().ConfigureAwait(false);
+            await ctx.StopsSettledAsync().ConfigureAwait(false);
             await UndoAsync(ctx, inTx).ConfigureAwait(false);
-            if (ex is OperationCanceledException || ct.IsCancellationRequested)
+            if (ex is OperationCanceledException || ctx.Ct.IsCancellationRequested)
                 throw new QuerithmException("cancelled", "The grid changes were cancelled and rolled back: nothing was written.");
             throw;
         }
         // Rows that matched nothing: changed or deleted by someone else. Show the server's current row.
         var resolved = new List<GridConflictRow>();
         var reads = 0;
+        await using var reread = ctx.DriverScope();
+        ct = reread.Token;
         foreach (var c in conflicts)
         {
             if (c.Reason != "changedOnServer" || reads++ >= MaxConflictReads) { resolved.Add(c); continue; }

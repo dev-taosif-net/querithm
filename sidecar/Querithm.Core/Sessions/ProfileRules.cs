@@ -284,6 +284,7 @@ public static class ProfileRules
         Engine.MySql => "MySQL / MariaDB",
         Engine.DuckDb => "DuckDB",
         Engine.Oracle => "Oracle",
+        Engine.TiDb => "TiDB",
         Engine.CockroachDb => "CockroachDB",
         _ => engine.ToString(),
     };

@@ -410,6 +410,21 @@ public class PgLanguageServiceTests
     }
 
     [Fact]
+    public void Begin_atomic_hides_no_statement_from_the_classifier()
+    {
+        // Every ';' at depth 0 ends a statement, a SQL-standard routine body's included (Phase D1 review: a splitter that
+        // kept BEGIN ATOMIC … END whole hid later statements whenever a CASE label or a missing END misled it). BEGIN and
+        // ATOMIC are unreserved words, and a body's ';' still splits: each DROP after them is classified.
+        var alias = Pg.Classify("SELECT begin atomic FROM (SELECT 1 AS begin) s; DROP TABLE users;");
+        Assert.Equal(2, alias.Batches.Length);
+        Assert.NotEmpty(alias.Destructive);
+        var label = Pg.Classify("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; DROP TABLE users;");
+        Assert.Contains(label.Destructive, f => f.Rule == "drop");
+        var open = Pg.Classify("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; DROP TABLE users;");
+        Assert.Contains(open.Destructive, f => f.Rule == "drop");
+    }
+
+    [Fact]
     public void Statements_without_semicolons_become_separate_batches()
     {
         var sql = "SELECT * FROM hr.employees emp\nSELECT * FROM hr.departments dep";

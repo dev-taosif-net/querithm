@@ -82,7 +82,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             RoutineOverloads: true, RelationsShareNamespace: true),
         // MySQL / MariaDB: a module's bare names resolve in its own database; RENAME TABLE renames tables and views (one name
         // space), leaving every definition that names them alone; routines cannot be renamed (the dialect refuses).
-        Engine.MySql => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
+        // TiDB (Phase D7): MySQL's statements and name rules; it has no routines or triggers, only views to recreate.
+        Engine.MySql or Engine.TiDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true), // no CREATE OR REPLACE for routines and triggers
         // Oracle (D4 S11): a unit's bare names resolve in its owner's schema; view and PL/SQL text is stored as written and
         // only becomes invalid on a rename; ALTER TABLE … RENAME [COLUMN] exists, views and routines are recreated.
@@ -610,7 +611,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // The catalog model and the DDL around a column rename come from schema compare (SQL Server only, ColumnRenameNeedsModel).
         var sc = rules.ColumnRenameNeedsModel ? r.Session.Provider.SchemaCompare : null;
         var model = sc != null && (t.Kind == RefactorKind.Column || ordered)
-            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, c => sc.ReadModelAsync(c, ct), ct).ConfigureAwait(false)
+            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, (c, dct) => sc.ReadModelAsync(c, dct), ct).ConfigureAwait(false)
             : null;
         var (dropOrder, createOrder) = ordered ? Ordered(r, rewritten, model!, warnings) : (rewritten, rewritten);
         if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)

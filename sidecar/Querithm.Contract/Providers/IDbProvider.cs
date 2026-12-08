@@ -321,6 +321,14 @@ public sealed record EngineTraits
     /// closing the reader stops the server's work at once (Oracle's cursor, SQLite's and DuckDB's steps).
     /// </summary>
     public bool ReadsRemainingRows { get; init; }
+    /// <summary>
+    /// Phase D7: the driver's own cancel (a cancelled token, a command timeout) breaks the connection on this product, so a
+    /// user batch is cancelled only through <see cref="IDbProvider.Cancel"/> and the driver gets no token to cancel it with
+    /// (Core's registration still calls Cancel). TiDB: MySqlConnector follows its KILL QUERY with <c>SELECT SLEEP(0) INTO
+    /// @var</c>, which TiDB cannot parse, and the connection is left unusable — an open transaction lost with it. Such a
+    /// provider also sets <see cref="FixedCommandTimeoutS"/> to 0 and applies the profile's timeout itself.
+    /// </summary>
+    public bool CancelsOnlyThroughProvider { get; init; }
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>

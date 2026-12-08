@@ -113,14 +113,15 @@ public class OraclePackageTests
     const string SpecDdl = "CREATE OR REPLACE EDITIONABLE PACKAGE \"APP\".\"PKG\" AS\n  PROCEDURE p(a NUMBER);\n  PROCEDURE p(a VARCHAR2);\nEND;\n/";
     const string BodyDdl = "CREATE PACKAGE BODY \"APP\".\"PKG\" AS\n  PROCEDURE p(a NUMBER) IS BEGIN NULL; END;\n  PROCEDURE p(a VARCHAR2) IS BEGIN NULL; END;\nEND;\n/";
 
-    static (OracleScripter Scripter, List<ObjectRef> Asked) Scripter(bool bodyVisible = true)
+    static (OracleScripter Scripter, List<ObjectRef> Asked) Scripter(bool bodyVisible = true, bool knownNoBody = false)
     {
         var asked = new List<ObjectRef>();
         var s = new OracleScripter((_, o, _) =>
         {
             asked.Add(o);
             return Task.FromResult<string?>(o.Kind == ObjectKind.Package ? SpecDdl : bodyVisible ? BodyDdl : null);
-        }, Editable);
+        }, Editable, (_, _, _) => Task.FromResult<string?>(null), (_, _, _) => Task.FromResult<IReadOnlyList<OracleArgument>>([]),
+            (_, _, _) => Task.FromResult(knownNoBody));
         return (s, asked);
     }
 
@@ -179,6 +180,21 @@ public class OraclePackageTests
         var dropCreate = Script(s, ObjectKind.Package, ScriptKind.DropCreate);
         Assert.StartsWith(OracleScripter.BodyLost, dropCreate);
         Assert.Contains("DROP PACKAGE APP.PKG;", dropCreate);
+    }
+
+    /// <summary>
+    /// The login's own package without a body has none to lose: no warning that a body would be lost (before, DROP and
+    /// CREATE of such a package said "WARNING … the package body, which this login cannot read … would be lost").
+    /// </summary>
+    [Fact]
+    public void A_package_known_to_have_no_body_scripts_no_warning_that_a_body_would_be_lost()
+    {
+        var (s, _) = Scripter(bodyVisible: false, knownNoBody: true);
+        Assert.Equal($"{OracleScripter.NoBodyNote}\n\n{SpecDdl}", Script(s, ObjectKind.Package, ScriptKind.Create, withBody: true));
+        var dropCreate = Script(s, ObjectKind.Package, ScriptKind.DropCreate);
+        Assert.Equal($"{OracleScripter.NoBodyNote}\n\nDROP PACKAGE APP.PKG;\n\n{SpecDdl}", dropCreate);
+        Assert.DoesNotContain("lost", dropCreate);
+        Assert.DoesNotContain("WARNING", dropCreate);
     }
 
     [Theory]

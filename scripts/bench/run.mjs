@@ -10,6 +10,7 @@
 //   pnpm bench -- --mysql      # MySQL per-engine metrics only (the mysql84 fixture)
 //   pnpm bench -- --duckdb     # DuckDB per-engine metrics only (temp-dir files, no Docker)
 //   pnpm bench -- --oracle     # Oracle per-engine metrics only (the oracle fixture, --profile oracle), and 3 / 4 on Oracle
+//   pnpm bench -- --tidb       # TiDB per-engine metrics only (the tidb fixture, --profile tidb; hidden engine exposed)
 //   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6, hidden engine; the fixture's --profile cockroach)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
@@ -27,13 +28,15 @@ import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const args = process.argv.slice(2);
-const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--cockroach") ? "cockroach" : args.includes("--tier1") ? "tier1" : "all";
+const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--tier1") ? "tier1" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
 const RUNS = 5;
 
 const MSSQL = { host: process.env.QUERITHM_IT_MSSQL_HOST || "localhost", port: Number(process.env.QUERITHM_IT_MSSQL_PORT || 14333), user: "sa", password: fixturePassword("mssql"), db: "SalesDB" };
 const PG = { host: process.env.QUERITHM_IT_PG_HOST || "localhost", port: 54329, user: "postgres", password: fixturePassword("pg"), db: "postgres" };
 const MYSQL = { host: "127.0.0.1", port: 33084, user: "root", password: fixturePassword("mysql"), db: "q_bench" };
+// Phase D7: the TiDB 8.5 single server (unistore), hidden behind the dev setting.
+const TIDB = { host: "127.0.0.1", port: 14000, user: "root", password: fixturePassword("tidb"), db: "q_bench" };
 // Phase D4: Oracle Free's least-privileged app user over plain TCP (the fixture's TCPS certificate is self-signed).
 const ORACLE = { host: "127.0.0.1", port: 15210, user: "querithm_app", password: fixturePassword("oracle"), service: "FREEPDB1" };
 // Phase D6: CockroachDB's single secure node (TLS Require), the fixture's admin test user. Read only when --cockroach runs.
@@ -123,9 +126,19 @@ const TARGETS = {
   "5.sqlite": ["SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   "20.sqlite": ["SQLite: grid edits, DML preview for 100 staged cells", "ms", 15],
   "23.sqlite": ["SQLite: import 100k × 10 CSV into a new table (median of 3)", "ms", 2000],
+  "21.sqlite": ["SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)", "ms", 2000],
+  "22.sqlite": ["SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)", "ms", 1500],
+  "22b.sqlite": ["SQLite: data compare 100k × 10 keyed on a text column no index serves (key proven by its rows, sorted twice)", "ms", 3000],
   // Completion Phase 2 slice 1b: find usages on the 600-table fixture (150 views, 200 triggers), as #24.oracle.
   "24.sqlite": ["SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)", "ms", 120],
   // Phase D2: MySQL 8.4 (the fixture's mysql84, TLS required), hidden behind the dev setting like SQLite.
+  // Phase D7: TiDB 8.5 (hidden engine), the fixture's single server (unistore, TLS required).
+  "11cold.tidb": ["TiDB: execute → first batch on a cold pool connection (TCP, TLS, login, CONNECTION_ID read, SELECT 1, median)", "ms", 300],
+  "8.tidb": ["TiDB: database switch on an existing connection (COM_INIT_DB, median)", "ms", 20],
+  "15.tidb": ["TiDB: cancel latency (Querithm's KILL QUERY on a side connection)", "ms", 500],
+  "9.tidb": ["TiDB: metadata snapshot load from SQLite (600 tables, 150 views)", "ms", 80],
+  "10.tidb": ["TiDB: incremental refresh with 10 changed objects (TiDB's own stamp query)", "ms", 2000],
+  "5.tidb": ["TiDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   // Phase D4: Oracle (hidden engine), the fixture's Oracle Free.
   "11b.oracle": ["Oracle: execute → first batch on a cold pool connection (TCP, login, product + identity read, SELECT 1 FROM dual, median)", "ms", 300],
   "15.oracle": ["Oracle: cancel latency (OracleCommand.Cancel of a running SELECT)", "ms", 500],
@@ -982,6 +995,106 @@ async function sqliteMetrics() {
     record("20.sqlite", edit.ms, { samples: edit.samples });
     const imp = await importMetric(sc, run, sessionId, { engine: "sqlite", schema: "main", csv: writeImportCsv(dir) });
     record("23.sqlite", imp.ms, { rows: imp.rows, samples: imp.samples });
+
+    // #21.sqlite (Phase D1): the fixture file compared with itself, read on two tabs (two connections) in parallel.
+    const fixture = path.join(dir, "fixture.db");
+    const second = await open(fixture, "fixture2");
+    {
+      const sides = { source: { sessionId, database: "main" }, target: { sessionId: second.sessionId, database: "main" } };
+      await call("schemaCompare.run", sides); // warm-up
+      const runs = [];
+      let items = 0;
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        const r = await call("schemaCompare.run", sides);
+        runs.push(performance.now() - t0);
+        items = r.items.length;
+        if (r.items.some((x) => x.class !== "identical")) throw new Error("#21.sqlite: the file differs from itself");
+      }
+      record("21.sqlite", median(runs), { objects: items, samples: runs.map((x) => Math.round(x)) });
+    }
+
+    // #22.sqlite: 100k × 10 against a copy with 1,000 changed rows, each table read on its own tab; the rowid key is proven
+    // from the catalog (no scan). Sidecar memory delta ≤ 64 MB, as #22.
+    {
+      for (const sql of [
+        "DROP TABLE IF EXISTS q_bench_dc_a; DROP TABLE IF EXISTS q_bench_dc_b;",
+        "CREATE TABLE q_bench_dc_a (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, code TEXT, note TEXT, ratio REAL);",
+        `WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 100000)
+          INSERT INTO q_bench_dc_a SELECT i, 'name ' || i, i % 100, (i % 1000) + 0.25, i % 2, date('2026-01-01', '+' || (i % 365) || ' days'),
+          datetime('2026-01-01', '+' || i || ' minutes'), 'C' || i, 'note ' || i, (i % 10) / 10.0 FROM k;`,
+        "CREATE TABLE q_bench_dc_b (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, code TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_b SELECT * FROM q_bench_dc_a; UPDATE q_bench_dc_b SET name = name || '!' WHERE id % 100 = 0;",
+      ]) {
+        const d = await run(sessionId, sql);
+        if (d.error) throw new Error(`#22.sqlite setup: ${d.error.message}`);
+      }
+      for (const s of [{ id: profile.id, sessionId }, { id: second.profile.id, sessionId: second.sessionId }]) {
+        const done = until((m, p) => m === "meta.updated" && p.profileId === s.id && p.status === "fresh", 120_000, "sqlite #22 refresh");
+        await call("meta.refresh", { profileId: s.id, database: "main", sessionId: s.sessionId, full: true });
+        await done;
+      }
+      const runs = [];
+      let peak = 0;
+      let rows = 0;
+      for (let i = 0; i < 3; i++) {
+        const before = rssMb(sc.child.pid);
+        const timer = setInterval(() => { peak = Math.max(peak, rssMb(sc.child.pid) - before); }, 20);
+        const t0 = performance.now();
+        const st = await call("dataCompare.start", {
+          source: { sessionId, database: "main", schema: "main", table: "q_bench_dc_a" },
+          target: { sessionId: second.sessionId, database: "main", schema: "main", table: "q_bench_dc_b" },
+        });
+        const done = await until((m, p) => m === "dataCompare.progress" && p.compareId === st.compareId && p.done, 120_000, "sqlite data compare", true);
+        runs.push(performance.now() - t0);
+        clearInterval(timer);
+        if (done.error) throw new Error(`#22.sqlite: ${done.error}`);
+        rows = done.different;
+        await call("query.close", { executionId: st.executionId }).catch(() => {});
+      }
+      if (rows !== 1000) throw new Error(`#22.sqlite: ${rows} differences, not 1,000`);
+      record("22.sqlite", median(runs), { differences: rows, memoryDeltaMb: Math.round(peak), memoryGatePass: peak <= 64, samples: runs.map((x) => Math.round(x)) });
+    }
+
+    // #22b.sqlite (Phase D1 review): the same rows keyed on code, a text column no index serves: the key proof's GROUP BY
+    // and the read's ORDER BY each sort the table (temp_store = MEMORY keeps the sorter in the sidecar). Time and memory.
+    {
+      for (const sql of [
+        "DROP TABLE IF EXISTS q_bench_dc_c; DROP TABLE IF EXISTS q_bench_dc_d;",
+        "CREATE TABLE q_bench_dc_c (code TEXT NOT NULL, id INTEGER, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_c SELECT code, id, name, qty, price, ok, born, at, note, ratio FROM q_bench_dc_a;",
+        "CREATE TABLE q_bench_dc_d (code TEXT NOT NULL, id INTEGER, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_d SELECT code, id, name, qty, price, ok, born, at, note, ratio FROM q_bench_dc_b;",
+      ]) {
+        const d = await run(sessionId, sql);
+        if (d.error) throw new Error(`#22b.sqlite setup: ${d.error.message}`);
+      }
+      for (const s of [{ id: profile.id, sessionId }, { id: second.profile.id, sessionId: second.sessionId }]) {
+        const done = until((m, p) => m === "meta.updated" && p.profileId === s.id && p.status === "fresh", 120_000, "sqlite #22b refresh");
+        await call("meta.refresh", { profileId: s.id, database: "main", sessionId: s.sessionId, full: true });
+        await done;
+      }
+      const runs = [];
+      let peak = 0;
+      let rows = 0;
+      for (let i = 0; i < 3; i++) {
+        const before = rssMb(sc.child.pid);
+        const timer = setInterval(() => { peak = Math.max(peak, rssMb(sc.child.pid) - before); }, 20);
+        const t0 = performance.now();
+        const st = await call("dataCompare.start", {
+          source: { sessionId, database: "main", schema: "main", table: "q_bench_dc_c" },
+          target: { sessionId: second.sessionId, database: "main", schema: "main", table: "q_bench_dc_d" }, key: ["code"],
+        });
+        const done = await until((m, p) => m === "dataCompare.progress" && p.compareId === st.compareId && p.done, 120_000, "sqlite data compare #22b", true);
+        runs.push(performance.now() - t0);
+        clearInterval(timer);
+        if (done.error) throw new Error(`#22b.sqlite: ${done.error}`);
+        rows = done.different;
+        await call("query.close", { executionId: st.executionId }).catch(() => {});
+      }
+      if (rows !== 1000) throw new Error(`#22b.sqlite: ${rows} differences, not 1,000`);
+      record("22b.sqlite", median(runs), { differences: rows, memoryDeltaMb: Math.round(peak), memoryGatePass: peak <= 64, samples: runs.map((x) => Math.round(x)) });
+    }
   } finally {
     sc.kill();
   }
@@ -1524,6 +1637,106 @@ END;
  * Phase D2 per-engine metrics for MySQL 8.4 (exposed with QUERITHM_DEV_ENGINES), on the Docker fixture. The fixture's
  * certificate is self-signed, so the profiles take the explicit Required downgrade, as the integration tests do.
  */
+/** Phase D7: TiDB's engine metrics, as MySQL's (no triggers: TiDB has none). */
+async function tidbMetrics() {
+  console.log("tidb metrics");
+  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "tidb" });
+  const { call, until, frames } = sc;
+  const profileOf = (name, db) => call("profile.save", { id: "", name, engine: "tiDb", host: TIDB.host, port: TIDB.port, auth: "password", username: TIDB.user, environment: "dev", tlsMode: "require", databaseDefault: db });
+  const run = async (sessionId, sql) => {
+    const ex = await call("query.execute", { sessionId, sql, options: { noHistory: true } });
+    return until((m, p) => m === "query.done" && p.executionId === ex.executionId, 300_000, "tidb run", true);
+  };
+  try {
+    const admin = await profileOf("Bench TiDB admin", "mysql");
+    const { sessionId: adminSid } = await call("session.open", { profileId: admin.id, database: "mysql", secret: TIDB.password });
+    const reset = await run(adminSid, `DROP DATABASE IF EXISTS ${TIDB.db}; CREATE DATABASE ${TIDB.db}; DROP DATABASE IF EXISTS q_bench_other; CREATE DATABASE q_bench_other;`);
+    if (reset.error) throw new Error(`tidb fixture: ${reset.error.message}`);
+
+    // #11cold.tidb: each sample a new profile, so a new physical connection: TCP, TLS, login, CONNECTION_ID(), SELECT 1.
+    const cold = [];
+    for (let i = 0; i < 15; i++) {
+      const profile = await profileOf(`Bench TiDB cold ${i}`, TIDB.db);
+      const { sessionId } = await call("session.open", { profileId: profile.id, database: TIDB.db, secret: TIDB.password });
+      const before = new Set(frames.keys());
+      const t0 = performance.now();
+      const ex = await call("query.execute", { sessionId, sql: "SELECT 1", options: { noHistory: true } });
+      await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "tidb cold", true);
+      let f;
+      for (let w = 0; w < 100 && !(f = [...frames.entries()].find(([k, v]) => !before.has(k) && v.firstAt)?.[1]); w++) await sleep(10);
+      if (!f) throw new Error("#11cold.tidb: no batch frame");
+      cold.push(f.firstAt - t0);
+      await call("session.close", { sessionId, force: true });
+      await call("profile.delete", { profileId: profile.id });
+    }
+    record("11cold.tidb", median(cold), { samples: cold.map((x) => Math.round(x * 10) / 10) });
+
+    const profile = await profileOf("Bench TiDB", TIDB.db);
+    const { sessionId } = await call("session.open", { profileId: profile.id, database: TIDB.db, secret: TIDB.password });
+    await run(sessionId, "SELECT 1");
+    const switches = [];
+    for (let i = 0; i < RUNS * 2; i++) {
+      const t0 = performance.now();
+      await call("session.changeDatabase", { sessionId, database: i % 2 === 0 ? "q_bench_other" : TIDB.db });
+      switches.push(performance.now() - t0);
+    }
+    if ((await call("session.state", { sessionId })).database !== TIDB.db) await call("session.changeDatabase", { sessionId, database: TIDB.db });
+    record("8.tidb", median(switches), { samples: switches });
+
+    // The schema for #9 / #10 / #5: 600 tables × 15 columns and 150 views (TiDB has no triggers).
+    const ddl = [];
+    for (let t = 1; t <= 600; t++) ddl.push(`CREATE TABLE t${t} (id INT PRIMARY KEY, ${Array.from({ length: 14 }, (_, c) => `c${c} VARCHAR(40)`).join(", ")});`);
+    for (let v = 1; v <= 150; v++) ddl.push(`CREATE VIEW v${v} AS SELECT id, c0 FROM t${v} WHERE id > ${v};`);
+    for (let k = 0; k < ddl.length; k += 100) {
+      const made = await run(sessionId, ddl.slice(k, k + 100).join("\n"));
+      if (made.error) throw new Error(`tidb fixture: ${made.error.message}`);
+    }
+    const refreshed = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status === "fresh" && p.full, 300_000, "tidb full refresh");
+    await call("meta.refresh", { profileId: profile.id, database: TIDB.db, full: true });
+    await refreshed;
+    const snaps = [];
+    let objects = 0;
+    for (let i = 0; i < RUNS; i++) {
+      const t0 = performance.now();
+      const s = await call("meta.snapshot", { profileId: profile.id, database: TIDB.db });
+      snaps.push(performance.now() - t0);
+      objects = s.objects.length;
+    }
+    record("9.tidb", median(snaps), { objects, samples: snaps });
+
+    const incr = [];
+    for (let r = 0; r < RUNS; r++) {
+      const changes = Array.from({ length: 10 }, (_, k) => `CREATE OR REPLACE VIEW v${k + 1} AS SELECT id, c0, c1 FROM t${k + 1} WHERE id > ${r};`).join("\n");
+      await run(sessionId, changes);
+      await sleep(300);
+      const done = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status === "fresh", 60_000, "tidb incremental");
+      const t0 = performance.now();
+      await call("meta.refresh", { profileId: profile.id, database: TIDB.db });
+      await done;
+      incr.push(performance.now() - t0);
+    }
+    record("10.tidb", median(incr), { samples: incr });
+
+    // #15.tidb: cancel SELECT SLEEP(30) after 200 ms; query.cancel → query.done(cancelled), through Querithm's KILL QUERY.
+    const cancels = [];
+    for (let i = 0; i < RUNS; i++) {
+      const ex = await call("query.execute", { sessionId, sql: "SELECT SLEEP(30)", options: { noHistory: true } });
+      await sleep(200);
+      const t0 = performance.now();
+      await call("query.cancel", { executionId: ex.executionId });
+      const d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "tidb cancel", true);
+      if (d.state !== "cancelled") throw new Error(`#15.tidb: state ${d.state}`);
+      cancels.push(performance.now() - t0);
+    }
+    record("15.tidb", median(cancels), { samples: cancels });
+
+    const t2 = await tier2Metric(sc, { dialect: "mySql", profileId: profile.id, database: TIDB.db, sessionId });
+    record("5.tidb", t2.p95, t2);
+  } finally {
+    sc.kill();
+  }
+}
+
 async function mysqlMetrics() {
   console.log("mysql metrics");
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "mySql" });
@@ -2067,6 +2280,7 @@ if (only === "all" || only === "engine" || only === "sqlite") await sqliteMetric
 if (only === "all" || only === "engine" || only === "mysql") await mysqlMetrics();
 if (only === "all" || only === "engine" || only === "duckdb") await duckdbMetrics();
 if (only === "all" || only === "engine" || only === "oracle") await oracleMetrics();
+if (only === "all" || only === "engine" || only === "tidb") await tidbMetrics();
 // Phase D6: the hidden engine's fixture is opt-in (compose profile `cockroach`), so its metrics run only when asked for.
 if (only === "cockroach") await cockroachMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.

@@ -227,6 +227,15 @@ public sealed class OraclePackageIntegrationTests
         await RunScriptAsync(c, await scripter.ScriptAsync(c, body, ScriptKind.Alter, Timeout()));
         Assert.Equal(("VALID", "VALID"), (await StatusAsync(c, "Q_S08_PKG", "PACKAGE"), await StatusAsync(c, "Q_S08_PKG", "PACKAGE BODY")));
 
+        // The login's own package without a body: nothing would be lost, and the script says so instead of a warning.
+        var noBody = new ObjectRef { Schema = AppSchema, Name = "Q_S08_NOBODY", Kind = ObjectKind.Package };
+        var noBodyScript = await scripter.ScriptAsync(c, noBody, ScriptKind.DropCreate, Timeout());
+        Assert.StartsWith(OracleScripter.NoBodyNote, noBodyScript);
+        Assert.DoesNotContain("lost", noBodyScript);
+        Assert.StartsWith(OracleScripter.NoBodyNote, await scripter.ScriptAsync(c, noBody, ScriptKind.Create, withBody: true, Timeout()));
+        await RunScriptAsync(c, noBodyScript);
+        Assert.Equal("VALID", await StatusAsync(c, "Q_S08_NOBODY", "PACKAGE"));
+
         await DropPackageAsync(c, "Q_S08_TMP");
         await RunScriptAsync(c, "CREATE PACKAGE q_s08_tmp AS PROCEDURE p; END;\n/\nCREATE PACKAGE BODY q_s08_tmp AS PROCEDURE p IS BEGIN NULL; END; END;\n/");
         var tmp = new ObjectRef { Schema = AppSchema, Name = "Q_S08_TMP", Kind = ObjectKind.PackageBody };

@@ -172,6 +172,61 @@ public sealed class OracleExecuteIntegrationTests
         Assert.Contains("value not shown", Text(b, "COLL"));
     }
 
+    /// <summary>
+    /// ROWID and UROWID values as the server types them (not ROWIDTOCHAR text): a heap table's ROWID, an index-organized
+    /// table's logical row id (UROWID) and a UROWID column arrive as their text; the text finds its row again.
+    /// </summary>
+    [IntegrationFact]
+    public async Task ROWID_and_UROWID_results_arrive_as_text_that_finds_the_row_again()
+    {
+        await DropAsync("Q_FU_RID_HEAP");
+        await DropAsync("Q_FU_RID_IOT");
+        await ExecAsync("CREATE TABLE Q_FU_RID_HEAP (id NUMBER PRIMARY KEY, kept UROWID)");
+        await ExecAsync("CREATE TABLE Q_FU_RID_IOT (id NUMBER PRIMARY KEY, name VARCHAR2(10)) ORGANIZATION INDEX");
+        await ExecAsync("INSERT INTO Q_FU_RID_IOT VALUES (7, 'seven')");
+        await ExecAsync("INSERT INTO Q_FU_RID_HEAP SELECT 1, ROWID FROM Q_FU_RID_IOT");
+        try
+        {
+            var (h, sid) = await OpenAsync();
+            await using var _ = h;
+            var run = await Run(h, sid, "SELECT h.ROWID AS heap_rid, h.kept, i.ROWID AS iot_rid FROM Q_FU_RID_HEAP h JOIN Q_FU_RID_IOT i ON i.id = 7");
+            Assert.True(run.Done.State == ExecState.Done, string.Join(" | ", run.Messages.Select(m => m.Message)) + run.Done.Error?.Message);
+            var b = run.Batches.Single().Batch;
+            var cols = run.Sets.Single().Schema.ToDictionary(c => c.Name);
+            // ODP.NET describes a ROWID / UROWID result column as VARCHAR2 (its schema table names no row id type): the grid's
+            // type label says VARCHAR2 (ARCHITECTURE §16); the value is the row id's own text.
+            foreach (var name in new[] { "HEAP_RID", "KEPT", "IOT_RID" })
+            {
+                Assert.Equal("utf8", cols[name].ArrowType);
+                Assert.StartsWith("VARCHAR2(", cols[name].TypeName);
+            }
+            var heap = Text(b, "HEAP_RID")!;
+            Assert.Matches("^[A-Za-z0-9+/]{18}$", heap); // an extended ROWID's 18 characters
+            Assert.False(string.IsNullOrEmpty(Text(b, "IOT_RID")));
+            Assert.Equal(Text(b, "IOT_RID"), Text(b, "KEPT"));
+            // The text is the row's address: CHARTOROWID finds the same row.
+            var again = await Run(h, sid, $"SELECT id FROM Q_FU_RID_HEAP WHERE ROWID = CHARTOROWID('{heap}')");
+            Assert.Equal(1, again.Batches.Single().Batch.Length);
+        }
+        finally
+        {
+            await DropAsync("Q_FU_RID_HEAP");
+            await DropAsync("Q_FU_RID_IOT");
+        }
+    }
+
+    /// <summary>
+    /// Oracle has no escape for a double quote inside a quoted name: the server refuses one (ARCHITECTURE §16), and
+    /// Querithm's quoting refuses it before any SQL is built instead of doubling it as other engines do.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_name_with_a_double_quote_is_refused_by_the_server_and_never_quoted_by_Querithm()
+    {
+        var refused = await Assert.ThrowsAsync<OracleException>(() => ExecAsync("CREATE TABLE \"Q_FU\"\"QUOTE\" (id NUMBER)"));
+        Assert.Contains(refused.Number, new[] { 25716, 904, 1741, 911 }); // 23ai: ORA-25716, the identifier contains a double quotation mark
+        Assert.Throws<ArgumentException>(() => Querithm.Intelligence.Oracle.OracleIdentifiers.Quote("Q_FU\"QUOTE"));
+    }
+
     [IntegrationFact]
     public async Task Number_38_max_and_a_40_digit_unconstrained_number_are_exact()
     {

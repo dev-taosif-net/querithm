@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { forwardRef, useImperativeHandle } from "react";
-import type { ActivityRow, MonitorSnapshot, KillPreview } from "../../ipc/contract";
+import type { ActivityRow, DeadlockProcess, MonitorSnapshot, KillPreview } from "../../ipc/contract";
 
 const { rpc, handlers, gridProps, updateCells, saveExport } = vi.hoisted(() => ({
   rpc: vi.fn(), handlers: new Map<string, (p: unknown) => void>(), gridProps: { current: null as any }, updateCells: vi.fn(), saveExport: vi.fn(),
@@ -35,7 +35,7 @@ import { KillDialog } from "../KillDialog";
 import { BlockingTree } from "../BlockingTree";
 import { BlockingBanner } from "../BlockingBanner";
 import { SidePanel } from "../SidePanel";
-import { DeadlockGraph, DeadlocksPane } from "../DeadlocksPane";
+import { DeadlockGraph, DeadlocksPane, processLabel } from "../DeadlocksPane";
 import { HistoryPane } from "../HistoryPane";
 import { resetBusy, useBusy } from "../../app/busy";
 import { COLUMNS, MonitorModel, SESSIONS_DESIGN_ADVANCE } from "../model";
@@ -328,6 +328,26 @@ describe("Deadlocks pane (B7)", () => {
     const notice = document.querySelector("[data-pane-notice]")?.textContent;
     expect(notice).toContain("Showing the newest 200 of 213 deadlocks.");
     expect(notice).not.toContain("1,000");
+  });
+
+  it("D7: the .xdl export is SQL Server's deadlock graph: a TiDB deadlock offers none", async () => {
+    rpc.mockImplementation(async (method: string) =>
+      method === "monitor.deadlocks" ? { events: [deadlock("d1", 1_000)], status: { pane: "deadlocks", state: "ok" }, truncated: false } : null);
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(withDeadlocks()); });
+    render(<DeadlocksPane model={m} profileId="p1" engine="tiDb" />);
+    await screen.findByTestId("deadlock-graph");
+    expect(screen.queryByRole("button", { name: /Export \.xdl/ })).toBeNull();
+    // TiDB records no session: a process is named by its transaction, in the card and the graph.
+    expect(processLabel({ id: "471011833050038272" } as DeadlockProcess, "tiDb")).toBe("transaction 471011833050038272");
+    expect(processLabel({ id: "471011833050038272" } as DeadlockProcess, "tiDb", true)).toBe("transaction …50038272"); // fits the graph's box
+    expect(processLabel({ id: "p1", spid: 54 } as DeadlockProcess, "mssql")).toBe("session 54");
+    // A SQL Server report cut off before the spid keeps "session ?", never its XDL process id as a transaction.
+    expect(processLabel({ id: "process1a2b3c" } as DeadlockProcess, "mssql")).toBe("session ?");
+    cleanup();
+    render(<DeadlocksPane model={m} profileId="p1" engine="mssql" />);
+    await screen.findByTestId("deadlock-graph");
+    expect(screen.getByRole("button", { name: /Export \.xdl/ })).toBeTruthy();
   });
 
   it("S4: a process's statement text is shown escaped in its card", async () => {

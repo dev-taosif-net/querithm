@@ -413,8 +413,18 @@ public sealed class FakeDbProvider : IDbProvider
     /// <summary>P2 tests: thrown by <see cref="Cancel"/> instead of cancelling (a cancel that could not be sent).</summary>
     public Exception? CancelFails { get; set; }
 
+    /// <summary>D7 tests: how many times <see cref="Cancel"/> was asked, and on which connections.</summary>
+    public int CancelCount => Volatile.Read(ref _cancels);
+    int _cancels;
+    public System.Collections.Concurrent.ConcurrentQueue<DbConnection?> CancelledOn { get; } = new();
+    /// <summary>D7 tests: runs inside <see cref="Cancel"/> (a stop that takes a round trip).</summary>
+    public Action<DbCommand>? OnCancel { get; set; }
+
     public void Cancel(DbCommand command)
     {
+        Interlocked.Increment(ref _cancels);
+        CancelledOn.Enqueue(command.Connection);
+        OnCancel?.Invoke(command);
         if (CancelFails is { } fail) throw fail;
         command.Cancel();
     }

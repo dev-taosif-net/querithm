@@ -71,6 +71,8 @@ public sealed partial class SqlServerProvider : IDbProvider
     public string? ValidateProfile(Profile p)
     {
         if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A SQL Server profile connects to a server; it has no file or memory location.";
+        if (p.Options != null && (p.Options.ContainsKey(TunnelHostOption) || p.Options.ContainsKey(TunnelPortOption)))
+            return "The options tunnelHost and tunnelPort are Querithm's own: they mark a connection through an SSH tunnel. Remove them from the profile.";
         // Sql and Password are the same SQL login (profiles from connection strings may carry either).
         return p.Auth is AuthKind.None ? "SQL Server needs a sign-in: a SQL login, Windows, Kerberos or Microsoft Entra ID." : null;
     }
@@ -94,15 +96,38 @@ public sealed partial class SqlServerProvider : IDbProvider
         return (host, port, null);
     }
 
-    /// <summary>The certificate is still checked against the real server name (HostNameInCertificate), not 127.0.0.1.</summary>
+    /// <summary>
+    /// The certificate is still checked against the real server name (HostNameInCertificate), not 127.0.0.1. The real
+    /// server rides along (<see cref="TunnelOf"/>): through the tunnel the open asks for Application Intent ReadWrite (no
+    /// read-only routing to a secondary), turns transparent reconnects off, and refuses a session that a server's routing
+    /// took outside the forward.
+    /// </summary>
     public (Profile Profile, string? Note) RouteThrough(Profile p, string host, int port)
     {
-        var (real, _, _) = TunnelTarget(p);
+        var (real, realPort, _) = TunnelTarget(p);
         var options = new Dictionary<string, string>(p.Options ?? []);
         if (!options.ContainsKey("hostNameInCertificate")) options["hostNameInCertificate"] = real;
         options.Remove("multiSubnetFailover");
+        options[TunnelHostOption] = real;
+        options[TunnelPortOption] = realPort.ToString(CultureInfo.InvariantCulture);
         return (p with { Host = host, Port = port, Options = options }, null);
     }
+
+    /// <summary>Set by <see cref="RouteThrough"/> only; <see cref="ValidateProfile"/> refuses a profile that names them itself.</summary>
+    public const string TunnelHostOption = "tunnelHost", TunnelPortOption = "tunnelPort";
+
+    /// <summary>The real server behind the SSH forward this profile dials (a loopback IP), or null for a direct connection.</summary>
+    internal static (string Host, int Port)? TunnelOf(Profile p) =>
+        p.Options?.GetValueOrDefault(TunnelHostOption) is { Length: > 0 } host
+            && int.TryParse(p.Options.GetValueOrDefault(TunnelPortOption), NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port is > 0 and <= 65535
+            && System.Net.IPAddress.TryParse(p.Host, out var ip) && System.Net.IPAddress.IsLoopback(ip) && p.Port is > 0
+            ? (host, port) : null;
+
+    /// <summary>A routing ENVCHANGE SqlClient followed outside the SSH tunnel (the open succeeded at the other address).</summary>
+    internal static string TunnelBypassed(string serverHost, int serverPort) =>
+        $"SQL Server at {serverHost}:{serverPort} routed the connection to another server (Azure SQL's Redirect connection policy, or an availability group's routing), " +
+        "and the driver reached it directly, outside the SSH tunnel: the sign-in went to that server without the tunnel. Querithm closed the connection before using it. " +
+        "Connect to that server's own address through the tunnel, set the server's connection policy to Proxy, or connect without the SSH tunnel.";
 
     // Keywords ParseConnectionString maps onto profile fields; anything else the driver knows is reported as not applied.
     static readonly HashSet<string> Mapped = new(StringComparer.OrdinalIgnoreCase)
@@ -265,6 +290,9 @@ public sealed partial class SqlServerProvider : IDbProvider
         if (!string.IsNullOrEmpty(database)) b.InitialCatalog = database;
         // The activity monitor turns transparent reconnects off: a drop must be seen (reconnect, re-probe, new identity).
         if (p.Options?.GetValueOrDefault("connectRetryCount") is { } retry && int.TryParse(retry, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) b.ConnectRetryCount = n;
+        // Through an SSH tunnel no transparent reconnect: SqlClient would sign in again on its own and follow a routing
+        // redirect outside the tunnel, unchecked (OpenAsync checks only the open). A dropped connection is seen and reopened.
+        if (TunnelOf(p) != null) b.ConnectRetryCount = 0;
         // §13 rule 2: TLS on by default. Strict where supported (2022+), else Mandatory.
         b.Encrypt = p.TlsMode switch
         {
@@ -274,7 +302,10 @@ public sealed partial class SqlServerProvider : IDbProvider
             _ => strict == true && !p.TrustCert ? SqlConnectionEncryptOption.Strict : SqlConnectionEncryptOption.Mandatory,
         };
         if (p.Options?.GetValueOrDefault("hostNameInCertificate") is { Length: > 0 } hn) b.HostNameInCertificate = hn;
-        if (p.Options?.GetValueOrDefault("applicationIntent") == "readOnly") b.ApplicationIntent = ApplicationIntent.ReadOnly;
+        // Through an SSH tunnel always ReadWrite: an availability group routes read-only intent to a readable secondary,
+        // which the driver would dial itself, outside the tunnel. (SQL Server 2019+ also routes ReadWrite from a secondary
+        // to the primary; OpenAsync refuses any session that left the forward.)
+        if (p.Options?.GetValueOrDefault("applicationIntent") == "readOnly" && TunnelOf(p) == null) b.ApplicationIntent = ApplicationIntent.ReadOnly;
         if (p.Options?.GetValueOrDefault("multiSubnetFailover") == "true") b.MultiSubnetFailover = true;
         switch (p.Auth)
         {
@@ -308,6 +339,23 @@ public sealed partial class SqlServerProvider : IDbProvider
     /// endpoint instead of "A task was canceled.".
     /// </summary>
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
+    {
+        if (TunnelOf(profile) is not { } via) return await OpenDirectAsync(profile, secret, database, ct).ConfigureAwait(false);
+        var onForward = TunnelForward.Before(profile.Port!.Value);
+        var conn = await OpenDirectAsync(profile, secret, database, ct).ConfigureAwait(false);
+        try
+        {
+            if (!TunnelForward.StayedOnForward(onForward, profile.Port.Value)) throw new InvalidOperationException(TunnelBypassed(via.Host, via.Port));
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    async Task<DbConnection> OpenDirectAsync(Profile profile, string? secret, string? database, CancellationToken ct)
     {
         var budgetS = Math.Max(0, profile.TimeoutS ?? 15); // 0: no limit of our own (SqlClient's meaning); ct still ends it
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);

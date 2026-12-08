@@ -180,9 +180,11 @@ function lineAndColumn(s: string, at: number): { line: number; column: number } 
  * SQLite query plan `[{"text", "rows": [[id, parent, detail], …]}]` (format "sqlite-eqp"); and its MySQL plan
  * `[{"text", "plan": "<EXPLAIN FORMAT=JSON text>"}]` (format "mysql-json"); and its DuckDB plan
  * `[{"text", "actual", "plan": <EXPLAIN (FORMAT JSON) value>}]` (format "duckdb-json"); and its Oracle plan
- * `[{"text", "actual", "operations": [{id, parentId, operation, …}]}]` (format "oracle-json", D4 S09).
+ * `[{"text", "actual", "operations": [{id, parentId, operation, …}]}]` (format "oracle-json", D4 S09); and TiDB's (D7):
+ * the sidecar's plan table `[{"text", "columns": […], "rows": [[…], …]}]` (format "tidb-table") or the cell
+ * `EXPLAIN FORMAT='tidb_json'` returns, `[{"id", "estRows", "taskType", "subOperators": […]}]`.
  */
-export type JsonPlanFormat = "explainJson" | "sqliteEqp" | "mysqlJson" | "duckdbJson" | "oracleJson";
+export type JsonPlanFormat = "explainJson" | "sqliteEqp" | "mysqlJson" | "duckdbJson" | "oracleJson" | "tidbPlan";
 
 export function jsonPlanOf(text: string): JsonPlanFormat | null {
   if (!text.trimStart().startsWith("[")) return null;
@@ -191,7 +193,9 @@ export function jsonPlanOf(text: string): JsonPlanFormat | null {
     if (!Array.isArray(v) || !v.length || !v[0] || typeof v[0] !== "object" || Array.isArray(v[0])) return null;
     const first = v[0] as Record<string, unknown>;
     if ("Plan" in first) return "explainJson";
+    if (typeof first.id === "string" && typeof first.estRows === "string" && typeof first.taskType === "string") return "tidbPlan";
     if (typeof first.text !== "string") return null;
+    if (Array.isArray(first.columns) && Array.isArray(first.rows)) return "tidbPlan";
     if (Array.isArray(first.rows) && first.rows.every((r) => Array.isArray(r) && r.length === 3)) return "sqliteEqp";
     if (typeof first.plan === "string") return "mysqlJson";
     if (typeof first.actual === "boolean" && first.plan !== null && typeof first.plan === "object") return "duckdbJson";
