@@ -621,8 +621,12 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var def = (m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim();
         var plsql = m.Kind is not (ModuleKind.View or ModuleKind.MaterializedView);
         if (plsql && !def.EndsWith("\n/", StringComparison.Ordinal)) def += "\n/";
-        if (!plsql && !def.EndsWith(';')) def += ";";
-        return def;
+        if (plsql) return def;
+        // A view's ';' on a line of its own after a trailing line comment (the comment would take it in).
+        var tokens = OracleTokenizer.Tokenize(def);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
+        var last = tokens.LastOrDefault();
+        return def + (last.Kind == OracleTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

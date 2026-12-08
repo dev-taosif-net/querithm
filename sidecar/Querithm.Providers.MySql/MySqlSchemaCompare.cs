@@ -501,7 +501,17 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
     public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {c.Expression};";
 
     public string CreateIndex(ModelTable t, ModelIndex i) =>
-        $"ALTER TABLE {N(t.Schema, t.Name)} ADD {i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")};";
+        Terminated($"ALTER TABLE {N(t.Schema, t.Name)} ADD {(i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim().TrimEnd(';')}", ";");
+
+    static bool EndsInLineComment(string sql) =>
+        MySqlTokenizer.Tokenize(sql).LastOrDefault() is { Kind: MySqlTokenKind.Comment } c && (c.Text.StartsWith("--", StringComparison.Ordinal) || c.Text.StartsWith('#'));
+
+    /// <summary>
+    /// <paramref name="sql"/> ended by <paramref name="terminator"/>, on a line of its own when the text ends in a line
+    /// comment (the comment would take it in, and the step would run on into the next: D1 review round 11).
+    /// </summary>
+    static string Terminated(string sql, string terminator) =>
+        MySqlTokenizer.Tokenize(sql).LastOrDefault(t => !t.IsTrivia).Text == terminator ? sql : sql + (EndsInLineComment(sql) ? "\n" : "") + terminator;
 
     public string DropIndex(ModelTable t, ModelIndex i) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP INDEX {Q(i.Name)};";
 
@@ -518,9 +528,10 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
             var first = MySqlTokenizer.Tokenize(def).FirstOrDefault(t => !t.IsTrivia);
             var second = MySqlTokenizer.Tokenize(def).Where(t => !t.IsTrivia).Skip(1).FirstOrDefault();
             if (first.Is("CREATE") && !second.Is("OR")) def = def[..(first.Offset + first.Length)] + " OR REPLACE" + def[(first.Offset + first.Length)..];
-            return def + ";";
+            return Terminated(def, ";");
         }
-        return $"DELIMITER $$\n{def}$$\nDELIMITER ;";
+        // The body's end marker on a line of its own after a trailing line comment (the comment would take it in).
+        return $"DELIMITER $$\n{def}{(EndsInLineComment(def) ? "\n" : "")}$$\nDELIMITER ;";
     }
 
     /// <summary>MySQL has no CREATE OR REPLACE for routines and triggers: those are dropped and created.</summary>

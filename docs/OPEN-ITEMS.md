@@ -405,18 +405,13 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   else). Next: when the script is generated, rewrite a plain `'…'` literal holding `\` as `E'…'` with its backslashes
   doubled, on tokens (it reads the same in both modes), then accept such parts; test with the `split_part` default.
 
-- **2026-12-09 · MySQL, Oracle · a module whose text ends in a line comment breaks the migration script.** Pre-existing;
-  found by the D1 review (round 9). MySQL's `CreateModule` writes `{def}$$` on the body's last line
-  (`MySqlSchemaCompare.cs`), so a routine or trigger body ending in `-- …` or `# …` takes the `$$` into the comment and
-  the statement runs on into the next step (a syntax error; MySQL has no transactional DDL, so earlier steps stay).
-  Oracle's `OracleMetadata.ViewDefinition` writes `…;` after `ALL_VIEWS.TEXT`, and a `DATA_DEFAULT` /
-  `SEARCH_CONDITION` ending in a comment would do the same inside `MODIFY (…)` (not checked on a server); so would an
-  index definition from a saved file on PostgreSQL, MySQL, SQLite and Oracle. SQL Server (`GO` on its own line),
-  PostgreSQL modules and SQLite tables and views (fixed in this change: the ';' goes on a line of its own) are not
-  affected. A saved file with such a view, routine body's last line or index is refused by the file check (a statement
-  must end in the terminator the dialect wrote); a live compare still writes the broken script. Next: write `\n$$` /
-  `\n;` after a trailing line comment in MySQL's and Oracle's `CreateModule` and in each `CreateIndex`, as
-  `SqliteRenameScripts.CreateModule` does, with a test per engine.
+- **2026-12-09 · Oracle · a column default or check condition read from the server that ends in a line comment would
+  break a live compare's script.** Pre-existing; found by the D1 review (round 9). `DATA_DEFAULT` / `SEARCH_CONDITION`
+  go into `MODIFY (c DEFAULT … )` / `CHECK (…)` on one line, so a trailing `-- …` would take in what follows (not checked
+  on a server: Oracle may not keep such a comment). Modules and index statements of every engine now put their
+  terminator on a line of its own after a line comment (fixed in this change), and a saved file's expression part that
+  ends in one is refused. Next: on the Oracle fixture, create a column default and a check ending in a comment and see
+  what `ALL_TAB_COLUMNS` / `ALL_CONSTRAINTS` return; if the comment stays, end such a part with a line break.
 
 - **2026-12-09 · Compare (all engines) · review findings of the D1 follow-ups judged real but left as minor.** Each is
   a missed optimisation, a narrow false refusal or a benign race; none loses data or bypasses a guard.

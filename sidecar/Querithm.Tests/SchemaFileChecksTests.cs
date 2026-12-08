@@ -341,28 +341,43 @@ public class SchemaFileChecksTests
     public void A_module_whose_last_line_is_a_comment_is_accepted(string engine, ModuleKind kind, string definition) =>
         Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
 
-    // Review round 10: where the dialect writes a step's ';' on the same line as the saved text (every engine but SQL
-    // Server, whose script ends each step with GO on its own line), a trailing line comment would take that ';' in.
+    // Review rounds 10–11: a statement whose text ends in a line comment gets its terminator on a line of its own (the
+    // comment would take in a ';' on its line and the step would run on into the next), and the file check accepts it.
     [Theory]
-    [InlineData("pg", "CREATE INDEX ix ON s.t (c) -- x")]
-    [InlineData("mysql", "INDEX `ix` (`c`) -- x")]
-    [InlineData("sqlite", "CREATE INDEX ix ON t (c) -- x")]
-    public void An_index_whose_terminator_a_trailing_comment_would_take_in_is_refused(string engine, string definition) =>
-        Assert.StartsWith("the statement of index ix on table s.t is not one CREATE INDEX",
-            Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["c"], Definition = definition }] }])));
+    [InlineData("pg", "CREATE INDEX ix ON s.t (c) -- x", "-- x\n;")]
+    [InlineData("mysql", "INDEX `ix` (`c`) -- x", "-- x\n;")]
+    [InlineData("mysql", "INDEX `ix` (`c`) # x", "# x\n;")]
+    [InlineData("sqlite", "CREATE INDEX ix ON t (c) -- x", "-- x\n;")]
+    [InlineData("pg", "CREATE INDEX ix ON s.t (c);", "(c);")]
+    public void An_index_ending_in_a_line_comment_ends_on_a_line_of_its_own(string engine, string definition, string end)
+    {
+        var table = Table(new ModelColumn { Name = "c", Type = "int" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["c"], Definition = definition }] };
+        Assert.Null(Check(engine, Model([table])));
+        Assert.EndsWith(end, Engine(engine).D.CreateIndex(table, table.Indexes[0]));
+    }
+
+    [Theory]
+    [InlineData("mysql", ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS a -- x", "-- x\n;")]
+    [InlineData("oracle", ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS a FROM dual -- x", "-- x\n;")]
+    [InlineData("mysql", ModuleKind.Procedure, "CREATE PROCEDURE m() BEGIN SELECT 1; END -- x", "-- x\n$$\nDELIMITER ;")]
+    [InlineData("pg", ModuleKind.View, "CREATE VIEW s.m AS SELECT 1 -- x", "-- x\n;")]
+    public void A_module_ending_in_a_line_comment_ends_on_a_line_of_its_own(string engine, ModuleKind kind, string definition, string end)
+    {
+        var module = new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition };
+        Assert.Null(Check(engine, Model(modules: [module])));
+        Assert.EndsWith(end, Engine(engine).D.CreateModule(module, 8));
+    }
+
+    [Theory]
+    [InlineData("B) -- x")] // closes the column list early and comments out the rest
+    [InlineData("B); DROP TABLE x")]
+    public void An_oracle_index_key_part_that_is_an_expression_must_be_one(string part) =>
+        Assert.StartsWith("a key part of index ix on table s.t is not one expression",
+            Check("oracle", Model([Table(new ModelColumn { Name = "A", Type = "NUMBER" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["A", part] }] }])));
 
     [Fact]
-    public void An_oracle_index_column_ending_in_a_comment_is_refused() =>
-        Assert.StartsWith("the statement of index ix on table s.t is not one CREATE INDEX",
-            Check("oracle", Model([Table(new ModelColumn { Name = "A", Type = "NUMBER" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["A", "B) -- x"] }] }])));
-
-    [Theory]
-    [InlineData("mysql", "CREATE VIEW m AS SELECT 1 AS a -- x")]
-    [InlineData("oracle", "CREATE VIEW m AS SELECT 1 AS a FROM dual -- x")]
-    public void A_view_whose_terminator_a_trailing_comment_would_take_in_is_refused(string engine, string definition) =>
-        Assert.StartsWith("the definition of view s.m is not one CREATE VIEW",
-            Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = definition }])));
-
+    public void An_oracle_function_based_index_key_part_is_accepted() =>
+        Assert.Null(Check("oracle", Model([Table(new ModelColumn { Name = "A", Type = "VARCHAR2(10)" }) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["UPPER(\"A\")"] }] }])));
     [Fact]
     public void A_postgres_module_saved_without_its_terminator_gets_one_on_a_line_of_its_own()
     {

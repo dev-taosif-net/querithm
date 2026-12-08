@@ -67,7 +67,7 @@ public static class SchemaFileChecks
             // A table's own CREATE TABLE (SQLite): one statement of that kind, whatever the splitter makes of the rest (a
             // trigger-like BEGIN would hide a ';' from it).
             if (Statement(t.Definition, $"the definition of {at}") is { } why) return why;
-            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true, built: Built(() => d.CreateTable(t)))))
+            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true, built: () => d.CreateTable(t))))
                 return $"the definition of {at} is not one CREATE TABLE";
             foreach (var c in t.Columns)
             {
@@ -85,6 +85,10 @@ public static class SchemaFileChecks
                 var ix = $"index {i.Name} on {at}";
                 if ((Expression(i.Filter, ExpressionPart.Filter, $"the filter of {ix}") ?? Expression(i.Kind, ExpressionPart.Kind, $"the kind of {ix}")
                     ?? Statement(i.Definition, $"the definition of {ix}")) is { } bad) return bad;
+                // A key part that is no column of the table is an expression the script writes as it is (Oracle's
+                // function-based indexes); a column's name is quoted.
+                foreach (var c in i.Columns.Where(c => !t.Columns.Any(x => string.Equals(x.Name, c, StringComparison.Ordinal))))
+                    if (Expression(c, ExpressionPart.Expression, $"a key part of {ix}") is { } part) return part;
                 // The statement the script will hold (built from the parts, or the saved definition).
                 string sql;
                 try { sql = d.CreateIndex(t, i); }
@@ -135,20 +139,20 @@ public static class SchemaFileChecks
     /// The statement the script holds when it is not <paramref name="text"/> itself (a SQLite table's stored CREATE TABLE
     /// gets its ';' when the script is built); null when it cannot be built (refused).
     /// </param>
-    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, string? built = "")
+    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null)
     {
         if (d.CodeTokens(text + (statement ? "\n;" : " ;")) is not { Count: > 0 } probe || probe[^1] != ";") return false;
         if (!statement || d.EndsStepsOnOwnLine) return true;
         // A statement as the dialect wrote it must also end in its own terminator: a trailing line comment would take in
-        // the ';' the dialect put on the same line (review round 10).
-        var sql = built == "" ? text : built;
-        return sql != null && d.CodeTokens(sql) is { Count: > 0 } code && code[^1] is ";" or "/";
-    }
-
-    static string? Built(Func<string> build)
-    {
-        try { return build(); }
-        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException) { return null; }
+        // a ';' put on the same line (review round 10; the dialects now put it on a line of its own). Oracle's PL/SQL '/'
+        // counts only on a line of its own, as the dialect writes it.
+        string sql;
+        try { sql = built?.Invoke() ?? text; }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException or NullReferenceException) { return false; }
+        if (d.CodeTokens(sql) is not { Count: > 0 } code) return false;
+        if (code[^1] == ";") return true;
+        var trimmed = sql.TrimEnd();
+        return code[^1] == "/" && trimmed.EndsWith("\n/", StringComparison.Ordinal);
     }
 
     /// <summary>A collation is a name: words, quoted names and dots only.</summary>

@@ -528,7 +528,19 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public string DropConstraint(ModelTable t, string name) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP CONSTRAINT {Q(name)};";
     public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {c.Expression};";
 
-    public string CreateIndex(ModelTable t, ModelIndex i) => (i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).TrimEnd(';') + ";";
+    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim(), ";");
+
+    /// <summary>
+    /// <paramref name="sql"/> ended by <paramref name="terminator"/>, on a line of its own when the text ends in a line
+    /// comment (the comment would take it in, and the step would run on into the next: D1 review round 11).
+    /// </summary>
+    static string Terminated(string sql, string terminator)
+    {
+        var tokens = PgTokenizer.Tokenize(sql);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == terminator) return sql;
+        var last = tokens.LastOrDefault();
+        return sql + (last.Kind == PgTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n" : "") + terminator;
+    }
     public string DropIndex(ModelTable t, ModelIndex i) => $"DROP INDEX {N(t.Schema, i.Name)};";
 
     public string AddFk(ModelTable t, ModelFk f) =>
@@ -544,12 +556,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
             var first = PgTokenizer.Tokenize(def).FirstOrDefault(t => !t.IsTrivia);
             if (first.Is("CREATE")) def = def[..(first.Offset + first.Length)] + " OR REPLACE" + def[(first.Offset + first.Length)..];
         }
-        // The statement ends in its own ';' (the reader writes one; a saved file may not): on a line of its own after a
-        // trailing line comment, or the comment would take it in and the next step would run on in this one.
-        var tokens = PgTokenizer.Tokenize(def);
-        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
-        var last = tokens.LastOrDefault();
-        return def + (last.Kind == PgTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
+        // The statement ends in its own ';' (the reader writes one; a saved file may not).
+        return Terminated(def, ";");
     }
 
     /// <summary>

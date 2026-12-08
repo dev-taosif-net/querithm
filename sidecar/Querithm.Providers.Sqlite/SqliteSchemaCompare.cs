@@ -459,11 +459,18 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
         var at = code.FindIndex(x => x.Is("INDEX"));
         // A saved file may keep IF NOT EXISTS: the name follows it.
         if (at >= 0 && at + 3 < code.Count && code[at + 1].Is("IF") && code[at + 2].Is("NOT") && code[at + 3].Is("EXISTS")) at += 3;
-        if (at < 0 || at + 1 >= code.Count) return i.Definition.TrimEnd().TrimEnd(';') + ";";
+        if (at < 0 || at + 1 >= code.Count) return Terminated(i.Definition.Trim().TrimEnd(';').TrimEnd());
         var name = code[at + 1];
         // schema.name: the whole qualified name is replaced.
         if (at + 3 < code.Count && code[at + 2].IsP(".")) name = code[at + 3] with { Offset = name.Offset, Length = code[at + 3].Offset + code[at + 3].Length - name.Offset };
-        return i.Definition[..name.Offset] + N(t.Schema, i.Name) + i.Definition[(name.Offset + name.Length)..].TrimEnd().TrimEnd(';') + ";";
+        return Terminated(i.Definition[..name.Offset] + N(t.Schema, i.Name) + i.Definition[(name.Offset + name.Length)..].TrimEnd().TrimEnd(';').TrimEnd());
+    }
+
+    /// <summary>The statement's ';', on a line of its own after a trailing line comment (D1 review round 11).</summary>
+    static string Terminated(string sql)
+    {
+        var last = SqliteTokenizer.Tokenize(sql).LastOrDefault();
+        return sql + (last.Kind == SqliteTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 
     public string DropIndex(ModelTable t, ModelIndex i) => $"DROP INDEX {N(t.Schema, i.Name)};";
