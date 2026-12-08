@@ -98,9 +98,9 @@ public sealed partial class SqlServerProvider : IDbProvider
 
     /// <summary>
     /// The certificate is still checked against the real server name (HostNameInCertificate), not 127.0.0.1. The real
-    /// server rides along (<see cref="TunnelOf"/>): through the tunnel the open asks for Application Intent ReadWrite (an
-    /// availability group routes only read-only intent to a secondary) and refuses a session that a server's routing took
-    /// outside the forward.
+    /// server rides along (<see cref="TunnelOf"/>): through the tunnel the open asks for Application Intent ReadWrite (no
+    /// read-only routing to a secondary), turns transparent reconnects off, and refuses a session that a server's routing
+    /// took outside the forward.
     /// </summary>
     public (Profile Profile, string? Note) RouteThrough(Profile p, string host, int port)
     {
@@ -290,6 +290,9 @@ public sealed partial class SqlServerProvider : IDbProvider
         if (!string.IsNullOrEmpty(database)) b.InitialCatalog = database;
         // The activity monitor turns transparent reconnects off: a drop must be seen (reconnect, re-probe, new identity).
         if (p.Options?.GetValueOrDefault("connectRetryCount") is { } retry && int.TryParse(retry, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) b.ConnectRetryCount = n;
+        // Through an SSH tunnel no transparent reconnect: SqlClient would sign in again on its own and follow a routing
+        // redirect outside the tunnel, unchecked (OpenAsync checks only the open). A dropped connection is seen and reopened.
+        if (TunnelOf(p) != null) b.ConnectRetryCount = 0;
         // §13 rule 2: TLS on by default. Strict where supported (2022+), else Mandatory.
         b.Encrypt = p.TlsMode switch
         {
@@ -299,8 +302,9 @@ public sealed partial class SqlServerProvider : IDbProvider
             _ => strict == true && !p.TrustCert ? SqlConnectionEncryptOption.Strict : SqlConnectionEncryptOption.Mandatory,
         };
         if (p.Options?.GetValueOrDefault("hostNameInCertificate") is { Length: > 0 } hn) b.HostNameInCertificate = hn;
-        // Through an SSH tunnel always ReadWrite: an availability group routes read-only intent to a secondary, which the
-        // driver would dial itself, outside the tunnel (OpenAsync refuses a session that left the forward either way).
+        // Through an SSH tunnel always ReadWrite: an availability group routes read-only intent to a readable secondary,
+        // which the driver would dial itself, outside the tunnel. (SQL Server 2019+ also routes ReadWrite from a secondary
+        // to the primary; OpenAsync refuses any session that left the forward.)
         if (p.Options?.GetValueOrDefault("applicationIntent") == "readOnly" && TunnelOf(p) == null) b.ApplicationIntent = ApplicationIntent.ReadOnly;
         if (p.Options?.GetValueOrDefault("multiSubnetFailover") == "true") b.MultiSubnetFailover = true;
         switch (p.Auth)

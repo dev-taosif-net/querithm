@@ -121,13 +121,17 @@ public static class KeyComparers
             {
                 if (s[at] != '.') return false;
                 var digits = 0;
+                long nanos = 0;
                 for (at++; at < s.Length; at++, digits++)
                 {
                     if (!char.IsAsciiDigit(s[at]) || digits >= 9) return false;
-                    if (digits < 7) fraction = fraction * 10 + (s[at] - '0'); // ticks are 100 ns, as DateTime's text form keeps
+                    nanos = nanos * 10 + (s[at] - '0');
                 }
                 if (digits == 0) return false;
-                for (var d = Math.Min(digits, 7); d < 7; d++) fraction *= 10;
+                for (var d = digits; d < 9; d++) nanos *= 10;
+                // Ticks are 100 ns: rounded, as DateTime reads 8 or 9 digits and as SQL Server's datetime2(7) stores them
+                // (an Oracle TIMESTAMP(9) value synced there comes back rounded); a carry into the next second adds up.
+                fraction = (nanos + 50) / 100;
             }
         }
         astronomicalYear = s[0] == '-' ? -year : year;
@@ -181,7 +185,7 @@ public static class KeyComparers
             // "label time tail": the tail is an offset or a region.
             var (label, tail) = (t[..space], t[(space + 1)..]);
             if (OffsetMinutes(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, out ticks);
-            if (tail.Any(char.IsAsciiLetter) && TryTicks(label, out _))
+            if (tail.Any(char.IsAsciiLetter) && tail is not ("BC" or "AD") && TryTicks(label, out _))
             {
                 why = $"its time zone is a region ({(tail.Length > 40 ? tail[..40] + "…" : tail)}), whose offset on that day the text does not give: key on SYS_EXTRACT_UTC(column) in a custom query";
                 return false;
@@ -196,9 +200,18 @@ public static class KeyComparers
         return false;
     }
 
+    /// <summary>
+    /// The label's instant. Labels 1582-10-05…14 have days of their own between Oracle's 1582-10-04 and 1582-10-15
+    /// (<see cref="TryTicks"/>); an offset that carries a label across the switch skips them, as Oracle's own day after
+    /// 1582-10-04 is 1582-10-15 (1582-10-15 02:00 +05:00 is 1582-10-04 21:00 UTC). A label inside them (another engine's
+    /// proleptic date) is shifted as it is.
+    /// </summary>
     static bool Shift(long local, int offsetMinutes, out long ticks)
     {
+        const long Gap = 10 * TimeSpan.TicksPerDay;
         ticks = local - offsetMinutes * TimeSpan.TicksPerMinute;
+        if (local >= GregorianStartTicks && ticks < GregorianStartTicks) ticks -= Gap;
+        else if (local < GregorianStartTicks - Gap && ticks >= GregorianStartTicks - Gap) ticks += Gap;
         return true;
     }
 

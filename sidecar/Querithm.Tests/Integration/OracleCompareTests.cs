@@ -220,7 +220,7 @@ public sealed class OracleCompareTests
     [IntegrationFact]
     public async Task Long_NVARCHAR2_keys_with_characters_above_U_FFFF_line_up_from_tables_and_queries()
     {
-        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt"];
+        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt"];
         await using (var c = await OpenAsync())
         {
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
@@ -241,6 +241,12 @@ public sealed class OracleCompareTests
                 INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\D83D\DE00'), 1);
                 INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\FF21'), 1);
                 INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\E001'), 1);
+                INSERT INTO q_fu_lk_src SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lk_tgt SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                CREATE TABLE q_fu_lv_src (k VARCHAR2(4000) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_lv_tgt (k VARCHAR2(4000) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_lv_src SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lv_tgt SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b', 'd'));
                 COMMIT;
                 """);
         }
@@ -250,8 +256,9 @@ public sealed class OracleCompareTests
             var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") });
             var done = await WaitAsync(h, start.CompareId);
             Assert.Null(done.Error);
-            // 1,200 a + U+E000 only in the source, U+E001 only in the target, 1,200 a + 😀 differs in v.
-            Assert.Equal((1, 1, 1, 5), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+            // 1,200 a + U+E000 only in the source, U+E001 only in the target, 1,200 a + 😀 differs in v; the three keys of
+            // 700 € (2,100 bytes) that differ only after NLSSORT's 2,000-byte key are told apart (they tied before).
+            Assert.Equal((1, 1, 1, 8), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
 
             // The same keys through custom queries (their column types come from the driver).
             var queries = await h.Rpc.DataCompareStart(new DataCompareParams
@@ -262,13 +269,18 @@ public sealed class OracleCompareTests
             });
             var q = await WaitAsync(h, queries.CompareId);
             Assert.Null(q.Error);
-            Assert.Equal((1, 1, 1, 5), (q.SourceOnly, q.TargetOnly, q.Different, q.Identical));
+            Assert.Equal((1, 1, 1, 8), (q.SourceOnly, q.TargetOnly, q.Different, q.Identical));
+
+            // VARCHAR2(4000) keys sharing their first 2,500 bytes.
+            var lv = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lv_src"), Target = Table(h, "q_fu_lv_tgt") })).CompareId);
+            Assert.Null(lv.Error);
+            Assert.Equal((0, 1, 0, 3), (lv.SourceOnly, lv.TargetOnly, lv.Different, lv.Identical));
 
             var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
             Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
             var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") })).CompareId);
             Assert.Null(again.Error);
-            Assert.Equal((0, 7), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+            Assert.Equal((0, 10), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
         }
         finally
         {

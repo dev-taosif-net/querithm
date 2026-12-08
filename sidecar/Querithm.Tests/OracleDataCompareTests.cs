@@ -63,21 +63,34 @@ public sealed class OracleDataCompareTests
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", cp1252));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", unknown));
         Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)", utf8));
-        // TO_CHAR returns at most 4,000 bytes (MAX_STRING_SIZE = STANDARD; more is ORA-01401): a longer declared key is
-        // ordered by pieces of 1,000 whole characters (4 bytes each at most), a missing piece (a shorter value) first.
-        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(1000)", utf8));
+        // NLSSORT's BINARY key keeps 1,999 bytes of a value (measured: 2,000 with its closing zero byte, under MAX_STRING_SIZE
+        // = STANDARD). A key that can be longer is ordered by pieces of 499 whole characters (4 bytes each at most), a missing
+        // piece (a shorter value) first; national text through TO_CHAR in an AL32UTF8 database.
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(666)", utf8));
         Assert.Equal(
-            "NLSSORT(TO_CHAR(SUBSTRC(\"N\", 1, 1000)), 'NLS_SORT=BINARY') NULLS FIRST, NLSSORT(TO_CHAR(SUBSTRC(\"N\", 1001, 1000)), 'NLS_SORT=BINARY') NULLS FIRST",
-            D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", utf8));
-        Assert.Equal(2, D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8).Split("NULLS FIRST").Length - 1); // unknown: the type's longest, 2,000
+            "NLSSORT(TO_CHAR(SUBSTRC(\"N\", 1, 499)), 'NLS_SORT=BINARY') NULLS FIRST, NLSSORT(TO_CHAR(SUBSTRC(\"N\", 500, 499)), 'NLS_SORT=BINARY') NULLS FIRST",
+            D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(667)", utf8));
+        Assert.Equal(5, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", utf8)));
+        Assert.Equal(5, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8))); // unknown: the type's longest, 2,000
         Assert.Null(D.KeyOrderCaveat(utf8, "NVARCHAR2(2000)"));
-        // MAX_STRING_SIZE = EXTENDED: 32,767 bytes, pieces of 8,191 characters; an unknown NVARCHAR2 is up to 16,383.
+        // The same cut applies to VARCHAR2 / CHAR: a declared length that can pass 1,999 bytes is ordered in pieces too.
+        Assert.Equal("NLSSORT(\"V\", 'NLS_SORT=BINARY')", D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(1999 BYTE)", utf8));
+        Assert.Equal(9, Pieces(D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(4000 BYTE)", utf8)));
+        Assert.Contains("NLSSORT(SUBSTRC(\"V\", 500, 499), 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(4000 BYTE)", utf8));
+        Assert.Equal(2, Pieces(D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(500 CHAR)", utf8))); // 2,000 bytes at most
+        Assert.Equal(5, Pieces(D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(2000)", cp1252)));
+        Assert.Equal(9, Pieces(D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2", unknown))); // unknown length: 4,000 bytes
+        // MAX_STRING_SIZE = EXTENDED: the key keeps 32,766 bytes, pieces of 8,191 characters; an unknown NVARCHAR2 is up to 16,383.
         using var extended = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
         OracleCharsets.Set(extended, "AL32UTF8", "AL16UTF16", 32767);
         Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", extended));
         Assert.Contains("SUBSTRC(\"N\", 8192, 8191)", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(16383)", extended));
-        Assert.Equal(3, D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", extended).Split("NULLS FIRST").Length - 1);
+        Assert.Equal(3, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", extended)));
+        Assert.Equal("NLSSORT(\"V\", 'NLS_SORT=BINARY')", D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(32766 BYTE)", extended));
+        Assert.Equal(5, Pieces(D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(32767 BYTE)", extended)));
     }
+
+    static int Pieces(string order) => order.Split("NULLS FIRST").Length - 1;
 
     /// <summary>
     /// BINARY order is the bytes of the database character set: code-point order (what the merge matches rows in) for

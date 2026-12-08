@@ -100,6 +100,17 @@ public class DataCompareTests
         Assert.True(KeyComparers.TryTicks("1582-10-04", out var lastJulian));
         Assert.True(KeyComparers.TryTicks("1582-10-15", out var firstGregorian));
         Assert.True(firstGregorian > lastJulian);
+        // Past 7 fractional digits the 100 ns tick is rounded, as DateTime reads it and as SQL Server's datetime2(7) stores
+        // an Oracle TIMESTAMP(9) value synced to it (truncating made the two differ on every compare after a sync).
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.123456789", out var nine));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.1234568", out var seven));
+        Assert.Equal(seven, nine);
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.12345674", out var down));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.1234567", out var sevenDown));
+        Assert.Equal(sevenDown, down);
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:59.99999999", out var carried));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:01:00", out var next));
+        Assert.Equal(next, carried);
         Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:05", out var modern));
         Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:06", out var second));
         Assert.Equal(TimeSpan.TicksPerSecond, second - modern);
@@ -123,6 +134,17 @@ public class DataCompareTests
         Assert.Equal(K("2026-10-21 12:00:00.0000000 +02:00"), K("2026-10-21 10:00:00+00"));
         Assert.Equal(K("2026-10-21 12:00:00-02"), K("2026-10-21 14:00:00Z"));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "-0100-03-04 05:06:07 +05:00", "-0100-03-04 00:06:07 +00:00", O));
+        // Across Oracle's switch to the Gregorian calendar an offset skips the ten days it dropped: 1582-10-15 02:00 +05:00
+        // is 1582-10-04 21:00 UTC, before 1582-10-04 22:00 UTC, as the server orders them.
+        Assert.True(K("1582-10-15 02:00:00 +05:00") < K("1582-10-04 22:00:00 +00:00"));
+        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-04 21:00:00 +00:00"));
+        Assert.Equal(K("1582-10-04 23:00:00 -05:00"), K("1582-10-15 04:00:00 +00:00"));
+        // Without an offset the label is UTC, on every computer (before, this computer's own time zone).
+        Assert.Equal(K("2024-01-01 10:00:00 +00:00"), K("2024-01-01 10:00:00"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTime, "2024-01-01 10:00:00 +00:00", "2024-01-01 10:00:00", O));
+        // PostgreSQL's era suffix is not a time zone region.
+        var era = Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTimeOffset, "0044-03-15 10:00:00+00 BC", false, "ts"));
+        Assert.DoesNotContain("region", era.Message);
         var region = Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTimeOffset, "-0100-03-04 05:06:07.000000 EUROPE/PARIS", false, "ts"));
         Assert.Equal("compareKey", region.Code);
         Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Message);

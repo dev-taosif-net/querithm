@@ -125,9 +125,11 @@ public sealed class SshTests : IDisposable
         Assert.Equal(("db.internal", 1433), SqlServerProvider.TunnelOf(routed));
         var b = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(mssql.BuildConnectionString(routed, "x", "master"));
         Assert.Equal(Microsoft.Data.SqlClient.ApplicationIntent.ReadWrite, b.ApplicationIntent);
+        Assert.Equal(0, b.ConnectRetryCount); // no transparent sign-in again that could follow a routing redirect unchecked
         // A direct connection keeps the profile's ReadOnly.
         var direct = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(mssql.BuildConnectionString(readOnly, "x", "master"));
         Assert.Equal(Microsoft.Data.SqlClient.ApplicationIntent.ReadOnly, direct.ApplicationIntent);
+        Assert.NotEqual(0, direct.ConnectRetryCount);
         // Markers on a profile that dials a real host are not read, and saving one that names them is refused.
         var planted = Mssql("db.internal", 1433) with { Options = new() { [SqlServerProvider.TunnelHostOption] = "evil.example.test", [SqlServerProvider.TunnelPortOption] = "1433" } };
         Assert.Null(SqlServerProvider.TunnelOf(planted));
