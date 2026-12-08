@@ -347,7 +347,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   change. A bracketed name holding `[` (`[a[b]`) reads as left unclosed, and so does any name with an unclosed quote
   later on its own line (`SELECT Ord|ers, 'abc`): the columns then go in at the caret, splitting it (an unclosed quote
   on a later line no longer matters). The `pickColumnsIn` tests stub `columnChoices`, so none checks that the picker and
-  `wordSpanAt` read the same region (both call `sqlRegionAtOffset` today). Next: a space
+  `wordSpanAt` read the same region (both call `sqlRegionAtOffset` today). A `"…"` / `` `…` `` name left unclosed is
+  told from a closed one by a guess, as the text alone cannot always tell (`"ord, "AS"x"` and `"col"AS"alias"` lex
+  alike): it ends in a comma, `(` or a space, or a plain name and the same quote are glued to it. So a real name ending
+  in one of those falls back to the caret, and an unclosed one before a keyword-named qualified column with the line's
+  quotes paired (`"ord|, t."select" -- "`) is still read as closed. Oracle `:"…"` binds lex as one parameter, so an
+  unclosed one is not seen at all (pre-existing). Next: a space
   on both sides when both touch, and after any token that ends at the caret; skip a following `(` / `.` glued to the
   name; cases in `sqlText.test.ts`. The completion provider's own `closesOwnName` (`src/editor/providers.ts`) still
   takes `-`, `(` or `,` inside a closed quoted name (`[E|-mail]`, `"e|-mail"`) for the sign of an unclosed one
@@ -394,7 +399,10 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   `CompletionBudgetTests` nested derived tables, `LargeDocumentTests` PG tier 2 10k lines, `SessionDeferralTests`,
   `SqliteMetadataTests`; Vitest 5 s timeouts (ProfileEditor files), each green alone. 2026-12-08 (a UI-only change, in
   a full `vitest run` after a full `pnpm test`): `perf.test.ts` "tier-1 completion while typing … 458 KB line: tsql"
-  (§14 #4) and `webviewPortability.test.ts` failed once, both green alone (16/16).
+  (§14 #4) and `webviewPortability.test.ts` failed once, both green alone (16/16). A later full run (review agents
+  probing at the same time): 7 `perf.test.ts` cases (#4b 5,000-table schema on five engines, #4 458 KB line, the
+  unclosed `$$` body), `lexer.test.ts` "M4 … total character cap" and `FontSettingsPage.test.tsx` "a preset sets all its
+  values" failed; the three files passed alone (100/100).
   (4) CI flakes on `dev` (runs 47886148504 and 47891194214, 2026-12-08), one each, in code those branches did not change:
   `MonitorHardeningTests.L4_a_server_that_accepts_the_login_and_then_stalls…` (ubuntu-24.04, its 5 s wait for the
   thread-pool resume), `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms` (mysql,

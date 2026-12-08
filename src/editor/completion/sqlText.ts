@@ -2,7 +2,7 @@
 // hover / go-to-definition). Built on the tier-1 tokenizer (§15 rule 6: never regex over raw query text).
 import type { Dialect, SnapObject } from "../../ipc/contract";
 import type { SchemaIndex } from "./types";
-import { getStream, type Token, type TokenStream } from "./lexer";
+import { getStream, isSpace, type Token, type TokenStream } from "./lexer";
 import { sqlRegionAtOffset } from "./sqlRegion";
 import { CONTINUATION_PREV, statementKeywords } from "./keywords";
 import {
@@ -398,15 +398,19 @@ export function wordSpanAt(text: string, offset: number, dialect: Dialect): { st
       let lineEnd = span.end;
       while (lineEnd < src.length && src[lineEnd] !== "\n" && src[lineEnd] !== "\r") lineEnd++;
       if (T.some((t) => t.open && t.end > span.start && t.start < lineEnd)) return null;
-      const qi = T.findIndex((t) => t.kind === "qident" && t.start < at && at < t.end);
-      const quoted = qi >= 0 ? T[qi] : undefined;
-      // A name glued to the quoted one's end and then the same quote (`"ord|, "name"` reads `"ord, "`, `name`, `"…`): the
-      // "closing" quote was the next name's opening one, whatever the rest of the line holds (`-- note "` can close the
-      // leftover quote). A keyword or variable glued to a closed name (`"col"FROM`, `[col]@v`) has no quote after it.
-      const next = quoted ? T[qi + 1] : undefined;
-      const after = quoted ? T[qi + 2] : undefined;
-      if (quoted && next && after && next.start === quoted.end && nameLike(next) && after.start === next.end
-        && src[after.start] === src[quoted.start]) return null;
+      const quoted = T.find((t) => t.kind === "qident" && t.start < at && at < t.end);
+      // A `"…"` or `` `…` `` name the lexer closed at the next name's opening quote, whatever the rest of the line holds
+      // (`-- note "` can pair the leftover quote): it ends in what came before that quote, a comma, `(` or a space
+      // (`"ord|, "name"` reads `"ord, "`, `"ord|, upper("name")` reads `"ord, upper("`), or a plain name is glued to it
+      // and then the same quote (`"ord|, t."name"` reads `"ord, t."`, `name`, `"…`). A real name almost never ends so,
+      // and a keyword glued to a closed one (`"col"AS"alias"`) is no plain name.
+      if (quoted && src[quoted.start] !== "[" && quoted.end - quoted.start > 2) {
+        const last = src.charCodeAt(quoted.end - 2);
+        if (last === 44 /* , */ || last === 40 /* ( */ || isSpace(last)) return null;
+        const next = T[T.indexOf(quoted) + 1];
+        const after = T[T.indexOf(quoted) + 2];
+        if (next?.kind === "ident" && next.start === quoted.end && after?.start === next.end && src[after.start] === src[quoted.start]) return null;
+      }
       // A `[` between the caret and the closing `]` opens the next name: this one was left unclosed.
       if (quoted && src[quoted.start] === "[" && src.slice(at, quoted.end - 1).includes("[")) return null;
       return { start: span.start + region.base, end: span.end + region.base };

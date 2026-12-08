@@ -229,6 +229,24 @@ describe("wordSpanAt: the name touching the caret, whole (Pick columns, 2026-12-
     ["oracle", 'SELECT "Ord|, "Name" -- "'],
     ["sqlite", 'SELECT "ord|, "name" /* " */ FROM t'],
     ["duckDb", 'SELECT "ord|, "name" -- "'],
+    // The next name holds a space, punctuation or a digit, and the rest of the line pairs the quotes (review round 7).
+    ["pg", 'SELECT "ord|, "my name" FROM t -- "'],
+    ["pg", 'SELECT "ord|, "e-mail" FROM t -- "'],
+    ["pg", 'SELECT "ord|, "2024" FROM t -- "'],
+    ["tsql", 'SELECT "ord|, "my name" -- "'],
+    ["mySql", "SELECT `ord|, `my name` -- `"],
+    ["sqlite", 'SELECT "ord|, "a b" FROM t -- "'],
+    ["duckDb", 'SELECT "ord|, "a b" FROM t -- "'],
+    // The next name qualified or in a call; a no-break space before it (review round 8).
+    ["pg", 'SELECT "ord|, t."name" -- "'],
+    ["pg", 'SELECT "ord|, upper("name") -- "'],
+    ["pg", 'SELECT "ord|,("name") -- "'],
+    ["pg", 'SELECT "ord|, "name" -- "'],
+    ["tsql", 'SELECT "ord|, t."name" -- "'],
+    ["mySql", "SELECT `ord|, t.`name` -- `"],
+    ["oracle", 'SELECT "Ord|, t."Name" -- "'],
+    ["sqlite", 'SELECT "ord|, lower("name") -- "'],
+    ["duckDb", 'SELECT "ord|, t."name" -- "'],
   ] as const)("%s: none on an unclosed quoted name (%s)", (dialect, sql) => {
     expect(span(sql, dialect)).toBeNull();
   });
@@ -248,6 +266,15 @@ describe("wordSpanAt: the name touching the caret, whole (Pick columns, 2026-12-
     ["mySql", "SELECT `co|l`FROM t", "`col`"],
     ["sqlite", 'SELECT "co|l"FROM t', '"col"'],
     ["duckDb", 'SELECT "a""|b" FROM t', '"a""b"'],
+    // Glued keyword and a second quoted name (minified or generated SQL) leave the first one whole (review round 7).
+    ["tsql", 'SELECT "co|l"AS"alias" FROM t', '"col"'],
+    ["tsql", "SELECT [co|l]AS[a b] FROM t", "[col]"],
+    ["pg", 'SELECT "co|l"FROM"t"', '"col"'],
+    ["pg", 'SELECT U&"d|x"AS"x"', '"dx"'],
+    ["mySql", "SELECT `co|l`AS`alias`", "`col`"],
+    ["oracle", 'SELECT "co|l"FROM"t"@"link"', '"col"'],
+    ["sqlite", "SELECT [co|l]AS[alias]", "[col]"],
+    ["duckDb", 'SELECT "co|l"AS"alias"', '"col"'],
   ] as const)("%s: a quoted name with punctuation is whole (%s)", (dialect, sql, expected) => {
     expect(span(sql, dialect)).toBe(expected);
   });

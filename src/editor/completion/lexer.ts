@@ -44,7 +44,7 @@ function isMark(t: Token): boolean {
 
 const C_NL = 10, C_CR = 13, C_SP = 32, C_TAB = 9;
 
-function isSpace(c: number): boolean {
+export function isSpace(c: number): boolean {
   return c === C_SP || c === C_TAB || c === C_NL || c === C_CR || c === 11 || c === 12 || c === 0xa0 || c === 0xfeff ||
     c === 0x2028 || c === 0x2029;
 }
