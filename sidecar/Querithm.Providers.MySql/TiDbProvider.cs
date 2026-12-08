@@ -115,12 +115,13 @@ public sealed class TiDbProvider : MySqlProvider
             if (ServerRefusal(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
             // The profile's command timeout, in TiDB's own terms: max_execution_time stops a read-only statement past it
             // with 3024 and leaves the connection as it was. Writes are not bounded by it (TiDB applies it to reads only).
-            if (profile.CommandTimeoutS is > 0 and var seconds)
-            {
-                await using var cmd = c.CreateCommand();
-                cmd.CommandText = $"SET SESSION max_execution_time = {Math.Min((long)seconds * 1000, int.MaxValue).ToString(CultureInfo.InvariantCulture)}";
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
+            // One round trip with the connection's own id (see ConnectionIdOf).
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = (profile.CommandTimeoutS is > 0 and var seconds
+                ? $"SET SESSION max_execution_time = {Math.Min((long)seconds * 1000, int.MaxValue).ToString(CultureInfo.InvariantCulture)}; " : "")
+                + "SELECT CONNECTION_ID()";
+            var id = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            Ids.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<ulong>(Convert.ToUInt64(id, CultureInfo.InvariantCulture)));
             return c;
         }
         catch
@@ -135,6 +136,20 @@ public sealed class TiDbProvider : MySqlProvider
         WarningsAsync(connection, "SHOW WARNINGS", ct);
 
     /// <summary>
+    /// Each connection's id as <c>CONNECTION_ID()</c> reads it at open. On a PD / TiKV cluster TiDB's ids pass 2^31 (measured:
+    /// 2,969,567,238), and MySqlConnector's ServerThread is a signed int, so <c>KILL QUERY</c> with it is a syntax error
+    /// (<c>KILL QUERY -1325400058</c>); a 64-bit id (TiDB's fallback past its 32-bit pool) is not in the handshake at all.
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, System.Runtime.CompilerServices.StrongBox<ulong>> Ids = new();
+
+    /// <summary>The server's id of <paramref name="c"/>: read at open, else the handshake's, read as unsigned.</summary>
+    internal static ulong ConnectionIdOf(MySqlConnection c) => Ids.TryGetValue(c, out var id) ? id.Value : unchecked((uint)c.ServerThread);
+
+    /// <summary>The tab's server id where it fits the session's 32-bit field; null for a larger one (shown as unknown, never wrong).</summary>
+    public override Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult(connection is MySqlConnection c && ConnectionIdOf(c) is var id && id <= int.MaxValue ? (int?)(int)id : null);
+
+    /// <summary>
     /// <c>KILL QUERY id</c> on a connection of its own (the same server and sign-in: CloneWith keeps the password), never
     /// MySqlConnector's Cancel (see the class remarks). Bounded: 3 s to connect, 3 s for the KILL. A KILL that arrives after the
     /// statement ended does nothing on TiDB (measured), so no cleanup statement follows it.
@@ -142,7 +157,7 @@ public sealed class TiDbProvider : MySqlProvider
     public override void Cancel(DbCommand command)
     {
         if (command.Connection is not MySqlConnection c || c.State != ConnectionState.Open) return;
-        var id = c.ServerThread;
+        var id = ConnectionIdOf(c);
         var b = new MySqlConnectionStringBuilder(c.ConnectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3 };
         b.Remove("Password"); // CloneWith takes this connection's own
         using var side = c.CloneWith(b.ConnectionString);

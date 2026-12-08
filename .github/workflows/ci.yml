@@ -84,7 +84,7 @@ jobs:
           status=0; "$exe" --self-test 2> self-test.txt || status=$?
           cat self-test.txt
           test "$status" -eq 0
-          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "duckdb ok" "oracle ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
+          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "tidb ok" "duckdb ok" "oracle ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
           # D4 S13: Intel macOS lists Oracle with the driver's reason (owner decision O6); every other RID supports it.
           if [ "${{ matrix.rid }}" = osx-x64 ]; then want="oracle platform unavailable: Oracle's driver"; else want="oracle platform supported"; fi
           grep -q "$want" self-test.txt || { echo "::error::missing '$want'"; exit 1; }
@@ -118,7 +118,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
-      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle ps)
+      # D7: --profile tidb adds the TiDB 8.5 single server (unistore, about 300 MB RAM) for the TiDB suites; the PD / TiKV
+      # cluster (--profile tidb-cluster) runs only locally (QUERITHM_IT_TIDB_CLUSTER=1).
+      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile tidb up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile tidb ps)
       - run: node scripts/bench/gen-schema.mjs --apply   # waits until SQL Server and PostgreSQL take queries (no healthchecks)
       - run: node scripts/fixture/load-testdb.mjs   # querithm_test for PostgresTestDbIntegrationTests
       # Before the tests: W10 runs the trimmed release sidecar's --self-test (wait dictionary under trimming).
@@ -131,6 +133,9 @@ jobs:
       - if: ${{ !cancelled() }}
         name: UI smoke, Oracle workflow (hidden engine exposed)
         run: node scripts/bench/smoke-ui.mjs smoke-screens-oracle --oracle --no-build
+      - if: ${{ !cancelled() }}
+        name: UI smoke, TiDB workflow (hidden engine exposed by the dev setting)
+        run: node scripts/bench/smoke-ui.mjs smoke-screens-tidb --tidb --no-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -139,6 +144,7 @@ jobs:
             bench/results/
             smoke-screens/
             smoke-screens-oracle/
+            smoke-screens-tidb/
 
   audit:
     runs-on: ubuntu-24.04

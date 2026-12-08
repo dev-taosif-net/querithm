@@ -340,7 +340,7 @@ public class MySqlProvider : IDbProvider
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => ((MySqlConnection)connection).ChangeDatabaseAsync(database, ct);
     public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
     public string ServerVersion(DbConnection connection) => $"{Product(connection).Name} {Product(connection).Version}";
-    public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(((MySqlConnection)connection).ServerThread);
+    public virtual Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(((MySqlConnection)connection).ServerThread);
 
     /// <summary>
     /// Warnings MySqlConnector already raised through InfoMessage during the current batch (it does for statements without

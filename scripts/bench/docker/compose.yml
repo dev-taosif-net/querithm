@@ -88,12 +88,14 @@ services:
       retries: 40
   # Phase D7 (hidden engine): TiDB 8.5 LTS, pinned by tag and digest. `tidb` is one server on its built-in unistore
   # storage (no PD / TiKV), enough for SQL, TLS, cancel and limits; tidb/start.sh mints a throwaway TLS certificate at
-  # every start (nothing committed) and init.sql sets root's fixture password on the first bootstrap:
+  # every start (nothing committed) and sets root's fixture password (below) on the first bootstrap:
   #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb
   tidb:
     image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
     profiles: ["tidb"]
     entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
     command: ["--store=unistore", "--path=/tmp/tidb"]
     volumes: ["./tidb:/opt/querithm:ro"]
     ports: ["127.0.0.1:14000:4000"]
@@ -122,6 +124,8 @@ services:
     image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
     profiles: ["tidb-cluster"]
     entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
     command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb-cluster"]
     volumes: ["./tidb:/opt/querithm:ro"]
     ports: ["127.0.0.1:14001:4000"]
@@ -136,6 +140,8 @@ services:
     image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
     profiles: ["tidb-cluster"]
     entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
     command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb-cluster-2"]
     volumes: ["./tidb:/opt/querithm:ro"]
     ports: ["127.0.0.1:14002:4000"]

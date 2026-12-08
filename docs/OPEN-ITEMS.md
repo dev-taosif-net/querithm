@@ -395,6 +395,53 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## TiDB (Phase D7, hidden engine)
+
+Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
+`--profile tidb-cluster` (local, `QUERITHM_IT_TIDB_CLUSTER=1`).
+
+- **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
+  it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
+  118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the
+  smoke's default-run check that the picker does not offer it (`smoke-ui.mjs`, flip it). Next: the owner's go, then
+  `BehindFlag => []` with `EngineRegistryTests` updated as for Oracle (commit a14d09b).
+- **2026-12-08 · TiDB · schema and data compare refused.** `TiDbProvider.CompareRefusal`: MySQL's compare
+  (`MySqlSchemaCompare`, model `Engine = MySql`) is not validated against TiDB's DDL (clustered keys, AUTO_RANDOM,
+  placement rules, multi-schema change) nor its online schema changes. Next: run `MySqlSchemaCompareTests` /
+  `MySqlCompareTests` shapes against the TiDB fixture with a TiDB-tagged model; expose `Feature.SchemaCompare` /
+  `DataCompare` only when those pass, apply last.
+- **2026-12-08 · TiDB · activity monitor refused.** `TiDbProvider.MonitorRefusal`; TiDB has no performance_schema threads.
+  Next: a `TiDbActivity` over `information_schema.CLUSTER_PROCESSLIST` (instance + id identity), `DATA_LOCK_WAITS`,
+  `STATEMENTS_SUMMARY`, kills by `KILL <id>` (global kill) re-checked on the server, with `MonitorRules.For(TiDb)`;
+  verify on both fixtures (two servers: a session on the other server).
+- **2026-12-08 · TiDB · non-batch cancels close the connection.** Only the user batch path gives the driver a delayed
+  token (`CancelsOnlyThroughProvider`); a cancelled token on metadata, compare, import, plan or transaction calls still
+  runs MySqlConnector's cancel, whose `SELECT SLEEP(0) INTO @var` cleanup TiDB rejects, so that connection is closed
+  (the run ends; the error says the connection was lost). Next: route those cancels through `IDbProvider.Cancel` too
+  (one helper in Core for driver calls with a token), with a `CancelRecoveryTests` case per path; or a MySqlConnector
+  change upstream (skip the cleanup on TiDB).
+- **2026-12-08 · TiDB · an undetermined commit is not reproduced.** Error code 2 ("execution result undetermined") is
+  explained (`TiDbErrors.Explain`, unit test) but no fixture test makes TiDB return it: stopping TiKV before COMMIT gives
+  9005 after 81 s with nothing applied. Next: on the cluster fixture, cut TiKV's network (`docker network disconnect`)
+  between prewrite and commit of a large transaction, and assert the message and that the outcome is then checked.
+- **2026-12-08 · TiDB / MySQL · a MySQL profile pointed at a TiDB server keeps MySQL's behaviour** (owner decision):
+  its Cancel breaks the connection (driver cleanup), `SHOW WARNINGS LIMIT 50` fails after each batch (logged, dropped),
+  plans fail (no `FORMAT=JSON`), and the guard does not read `/*T!` comments. Next, when TiDB is exposed: have
+  `MySqlProvider.OpenAsync` refuse a server whose version names TiDB with "use a TiDB connection" (as the TiDB profile
+  refuses MySQL), with an integration test on the fixture.
+- **2026-12-08 · TiDB · not yet covered by a TiDB test:** rename / find usages scripts (MySQL's rules, `RefactorService`),
+  completion of TiDB-only keywords and functions (none are offered: `BATCH`, `FLASHBACK`, `SPLIT`, `TIDB_*()`), and
+  "Open as plan" for a TiDB plan table in a result cell (`openAsPlan.ts` detects MySQL's JSON only). Next: a
+  `TiDbIntegrationTests` rename case like `MySqlRefactorTests`; TiDB words in the MySQL keyword lists behind the dialect;
+  a `tidbTable` plan format in `openAsPlan.ts`.
+- **2026-12-08 · TiDB · versions before 8.5 are refused, untested.** `TiDbProvider.Minimum` = 8.5 (the pinned LTS);
+  7.5 LTS lacks nothing Querithm uses that is known (savepoints 6.2, global kill 6.1, `verbose` plans), but no fixture
+  runs it. Owner decision whether to support older LTS releases. Next: pin `pingcap/tidb:v7.5.x` as a second profile and
+  run `TiDbIntegrationTests` against it before lowering `Minimum`.
+- **2026-12-08 · TiDB · cluster tests run locally only.** `TiDbClusterTests` (global kill across servers, ids past 2^31,
+  TiKV stopped) need about 2 GB RAM and stop / start the TiKV container; CI runs the single server only. Next: decide
+  whether CI gets a nightly job with `--profile tidb-cluster` and `QUERITHM_IT_TIDB_CLUSTER=1`.
+
 ## Verification not yet run
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items

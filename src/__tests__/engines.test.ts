@@ -149,8 +149,10 @@ describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
     expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    expect([...ENGINES_BY_PLACE].sort()).toEqual([...ENGINE_LIST].sort());
-    for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e));
+    // Phase D7: a hidden engine (TiDB, behind the sidecar's dev setting) is in none of the lists Querithm names itself by.
+    expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
+    expect(ENGINES.tiDb.hidden).toBe(true);
+    for (const e of ENGINE_LIST) if (!ENGINES[e].hidden) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e));
   });
 
   it("joins list labels without a serial comma, with and / or", () => {

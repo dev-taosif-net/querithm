@@ -53,7 +53,7 @@ public sealed class TiDbIntegrationTests
     };
 
     internal static string Cs(int port = Port, string? database = Db) =>
-        $"Server=127.0.0.1;Port={port};User ID=root;Password={TestHost.MySqlPassword};SslMode=Required;Pooling=False" + (database == null ? "" : $";Database={database}");
+        $"Server=127.0.0.1;Port={port};User ID=root;Password={TestHost.TiDbPassword};SslMode=Required;Pooling=False" + (database == null ? "" : $";Database={database}");
 
     internal static async Task ExecAsync(string sql, int port = Port, string? database = Db)
     {
@@ -78,7 +78,7 @@ public sealed class TiDbIntegrationTests
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", port, null);
         var h = new Host();
         var p = await h.Rpc.ProfileSave(profile ?? ProfileFor(port: port));
-        var s = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword });
+        var s = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.TiDbPassword });
         return (h, p, s.SessionId);
     }
 
@@ -150,15 +150,15 @@ public sealed class TiDbIntegrationTests
     {
         await using var h = new Host();
         // The fixture's certificate is its own CA: Verify full refuses it until the profile names it.
-        var untrusted = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Default), Secret = TestHost.MySqlPassword });
+        var untrusted = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Default), Secret = TestHost.TiDbPassword });
         Assert.False(untrusted.Ok);
         var ca = await FixtureCaAsync(h.Dir);
-        var verified = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Default) with { CaPath = ca }, Secret = TestHost.MySqlPassword });
+        var verified = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Default) with { CaPath = ca }, Secret = TestHost.TiDbPassword });
         Assert.True(verified.Ok, verified.Error);
         // Issued for localhost and 127.0.0.1: a name it was not issued for fails Verify full, Verify CA still passes.
         var otherName = ProfileFor(TlsMode.Default) with { Host = "127.0.0.2", CaPath = ca };
-        Assert.False((await h.Rpc.ProfileTest(new ProfileTestParams { Profile = otherName, Secret = TestHost.MySqlPassword })).Ok);
-        var require = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Require), Secret = TestHost.MySqlPassword });
+        Assert.False((await h.Rpc.ProfileTest(new ProfileTestParams { Profile = otherName, Secret = TestHost.TiDbPassword })).Ok);
+        var require = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(TlsMode.Require), Secret = TestHost.TiDbPassword });
         Assert.True(require.Ok, require.Error);
         // The session really encrypts.
         var (h2, _, sid) = await OpenAsync(ProfileFor(TlsMode.Default) with { CaPath = ca });
@@ -172,7 +172,7 @@ public sealed class TiDbIntegrationTests
     public async Task A_mysql_server_under_a_tidb_profile_is_refused_with_the_reason()
     {
         await using var h = new Host();
-        var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(database: null, port: MySqlIntegrationTests.Port("mysql")), Secret = TestHost.MySqlPassword });
+        var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(database: null, port: MySqlIntegrationTests.Port("mysql")), Secret = TestHost.TiDbPassword });
         Assert.False(r.Ok);
         Assert.Contains("not TiDB", r.Error);
         Assert.Contains("MySQL / MariaDB connection", r.Error);
@@ -406,7 +406,7 @@ public sealed class TiDbIntegrationTests
     {
         var (h, _, a) = await OpenAsync();
         await using var _ = h;
-        var b = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = (await h.Rpc.ProfileList()).Single().Id, Secret = TestHost.MySqlPassword })).SessionId;
+        var b = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = (await h.Rpc.ProfileList()).Single().Id, Secret = TestHost.TiDbPassword })).SessionId;
         await Run(h, a, "DROP TABLE IF EXISTS wc; CREATE TABLE wc (id INT PRIMARY KEY, v INT); INSERT INTO wc VALUES (1, 0)");
         // Optimistic transactions: both write the row, the second commit finds the first one's change.
         await Run(h, a, "SET SESSION tidb_txn_mode = 'optimistic'; START TRANSACTION; UPDATE wc SET v = 1 WHERE id = 1");
@@ -423,7 +423,7 @@ public sealed class TiDbIntegrationTests
     {
         var (h, _, a) = await OpenAsync();
         await using var _ = h;
-        var b = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = (await h.Rpc.ProfileList()).Single().Id, Secret = TestHost.MySqlPassword })).SessionId;
+        var b = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = (await h.Rpc.ProfileList()).Single().Id, Secret = TestHost.TiDbPassword })).SessionId;
         await Run(h, a, "DROP TABLE IF EXISTS lk; CREATE TABLE lk (id INT PRIMARY KEY, v INT); INSERT INTO lk VALUES (1, 0), (2, 0)");
         // Pessimistic (the default): b waits on a's row lock past innodb_lock_wait_timeout; b's statement fails, its
         // transaction stays open with its earlier row.
@@ -526,7 +526,7 @@ public sealed class TiDbIntegrationTests
             CREATE SEQUENCE m_seq;
             """);
         var meta = (MySqlMetadata)new TiDbProvider().Metadata;
-        await using var c = (MySqlConnection)await new TiDbProvider().OpenAsync(ProfileFor(), TestHost.MySqlPassword, Db, null, default);
+        await using var c = (MySqlConnection)await new TiDbProvider().OpenAsync(ProfileFor(), TestHost.TiDbPassword, Db, null, default);
         var stamps = await meta.GetStampsAsync(c, default);
         var child = stamps.Single(s => s.Name == "m_child");
         Assert.Equal(ObjectKind.Table, child.Kind);
@@ -685,11 +685,11 @@ public sealed class TiDbSshTests
         await File.WriteAllTextAsync(ca, seen!.ExportCertificatePem());
         var profile = TiDbIntegrationTests.ProfileFor(TlsMode.Default) with { Name = "tidb via SSH", Host = "tidb", Port = 4000, CaPath = ca, Ssh = Bastion() };
         var p = await h.Rpc.ProfileSave(profile);
-        var first = await h.Rpc.ProfileTest(new ProfileTestParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword });
+        var first = await h.Rpc.ProfileTest(new ProfileTestParams { ProfileId = p.Id, Secret = TestHost.TiDbPassword });
         if (first.UntrustedHostKey is { } key) await h.Rpc.SshTrustHostKey(key);
-        var test = await h.Rpc.ProfileTest(new ProfileTestParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword });
+        var test = await h.Rpc.ProfileTest(new ProfileTestParams { ProfileId = p.Id, Secret = TestHost.TiDbPassword });
         Assert.True(test.Ok, test.Error);
-        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword })).SessionId;
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.TiDbPassword })).SessionId;
         var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT SLEEP(30)" });
         await Task.Delay(400);
         var sw = System.Diagnostics.Stopwatch.StartNew();

@@ -113,6 +113,21 @@ if (args is ["--self-test"])
     }
     catch (Exception ex) { Console.Error.WriteLine($"mysql self-test error: {ex.GetType().Name}: {ex.Message}"); }
     Console.Error.WriteLine($"mysql {(mysqlOk ? "ok" : "FAILED")}");
+    // Phase D7 (hidden engine): TiDB as trimmed — no driver command timeout (its cancel breaks TiDB connections), the
+    // table-format plan through System.Text.Json nodes, and the guard reading TiDB's /*T! comments as code.
+    var tidbOk = false;
+    try
+    {
+        var tp = new Profile { Id = "self-test", Name = "self-test", Engine = Engine.TiDb, Host = "db.invalid", Auth = AuthKind.Password, Username = "u", CommandTimeoutS = 30 };
+        var provider = new Querithm.Providers.MySql.TiDbProvider();
+        var built = new MySqlConnector.MySqlConnectionStringBuilder(provider.BuildConnectionString(tp, "x", "d"));
+        tidbOk = !built.AllowLoadLocalInfile && built.DefaultCommandTimeout == 0 && built.Port == 4000 && built.SslMode == MySqlConnector.MySqlSslMode.VerifyFull;
+        var plan = provider.Plans.Parse("""[{"text":"SELECT 1","columns":["id","estRows","actRows","task","execution info"],"rows":[["Projection_3","1.00","1","root","time:12.4µs, loops:2"],["└─TableDual_4","1.00","1","root","time:2.3µs, loops:2"]]}]""");
+        tidbOk &= plan.Statements[0].Root is { ActualRows: 1, Children.Length: 1 };
+        tidbOk &= provider.Language.Classify("/*T! DELETE FROM t */").Destructive.Any(f => f.Rule == "deleteWithoutWhere");
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"tidb self-test error: {ex.GetType().Name}: {ex.Message}"); }
+    Console.Error.WriteLine($"tidb {(tidbOk ? "ok" : "FAILED")}");
     // Phase D3: the trimmed build keeps DuckDB's native library and policy (locked settings, refused file access), its
     // provider-specific values (exact decimals) and the generic read of a list holding a NULL.
     var duckdbOk = false;
@@ -164,7 +179,7 @@ if (args is ["--self-test"])
         Console.Error.WriteLine(oracleTraits.Unavailable is { } why ? $"oracle platform unavailable: {why}" : "oracle platform supported");
     }
     catch (Exception ex) { Console.Error.WriteLine($"oracle platform self-test error: {ex.GetType().Name}: {ex.Message}"); oracleOk = false; }
-    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && arrowOk && duckdbOk && oracleOk ? 0 : 1;
+    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && tidbOk && arrowOk && duckdbOk && oracleOk ? 0 : 1;
 }
 
 var dataDir = Environment.GetEnvironmentVariable("QUERITHM_DATA_DIR") ?? Paths.DefaultDataDir();
