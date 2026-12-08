@@ -228,4 +228,29 @@ public class OraclePlanTests
 
     [Fact]
     public void The_provider_plans_with_OraclePlans() => Assert.IsType<OraclePlans>(new OracleProvider(null, null).Plans);
+
+    /// <summary>
+    /// The actual plan's statistics are read again (never the statement) when the server lists none yet, a bounded number
+    /// of times, and the caller's Cancel ends the wait between reads.
+    /// </summary>
+    [Fact]
+    public async Task Missing_run_statistics_are_read_again_a_bounded_number_of_times_never_by_running_the_statement_again()
+    {
+        var reads = 0;
+        var later = await OraclePlans.ReadStatisticsAsync(_ => Task.FromResult(++reads < 3 ? new List<Op>() : [Row(0, null, "SELECT STATEMENT")]), 4, TimeSpan.Zero, CancellationToken.None);
+        Assert.Single(later);
+        Assert.Equal(3, reads);
+
+        reads = 0;
+        var never = await OraclePlans.ReadStatisticsAsync(_ => { reads++; return Task.FromResult(new List<Op>()); }, OraclePlans.StatisticsReads, TimeSpan.Zero, CancellationToken.None);
+        Assert.Empty(never); // the caller then refuses with the aged-out reason
+        Assert.Equal(OraclePlans.StatisticsReads, reads);
+        Assert.True(OraclePlans.StatisticsReads * OraclePlans.StatisticsDelay < TimeSpan.FromSeconds(1.5));
+
+        reads = 0;
+        using var cts = new CancellationTokenSource();
+        var cancelled = OraclePlans.ReadStatisticsAsync(_ => { reads++; cts.Cancel(); return Task.FromResult(new List<Op>()); }, 4, TimeSpan.FromMinutes(5), cts.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(1, reads);
+    }
 }

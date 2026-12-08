@@ -38,9 +38,10 @@ public sealed class OracleScripter : IObjectScripter
     readonly Func<string, string> _editable;
     readonly Func<DbConnection, ObjectRef, CancellationToken, Task<string?>> _objectType;
     readonly Func<DbConnection, ObjectRef, CancellationToken, Task<IReadOnlyList<OracleArgument>>> _arguments;
+    readonly Func<DbConnection, ObjectRef, CancellationToken, Task<bool>> _hasNoBody;
 
     public OracleScripter(OracleMetadata metadata)
-        : this(metadata.GetDefinitionAsync, OracleMetadata.Editable, ObjectTypeAsync, ArgumentsAsync) { }
+        : this(metadata.GetDefinitionAsync, OracleMetadata.Editable, ObjectTypeAsync, ArgumentsAsync, HasNoBodyAsync) { }
 
     /// <param name="definition">Tests: the definition reader (GET_DDL, or ALL_SOURCE without it).</param>
     /// <param name="editable">CREATE → CREATE OR REPLACE where the text lacks it.</param>
@@ -49,19 +50,24 @@ public sealed class OracleScripter : IObjectScripter
 
     /// <param name="objectType">Tests: ALL_OBJECTS.OBJECT_TYPE of the object (null: not found).</param>
     /// <param name="arguments">Tests: the routine's ALL_ARGUMENTS rows.</param>
+    /// <param name="hasNoBody">Tests: whether the package certainly has no body (<see cref="HasNoBodyAsync"/>); false when that cannot be told.</param>
     internal OracleScripter(Func<DbConnection, ObjectRef, CancellationToken, Task<string?>> definition, Func<string, string> editable,
         Func<DbConnection, ObjectRef, CancellationToken, Task<string?>> objectType,
-        Func<DbConnection, ObjectRef, CancellationToken, Task<IReadOnlyList<OracleArgument>>> arguments)
+        Func<DbConnection, ObjectRef, CancellationToken, Task<IReadOnlyList<OracleArgument>>> arguments,
+        Func<DbConnection, ObjectRef, CancellationToken, Task<bool>>? hasNoBody = null)
     {
         _definition = definition;
         _editable = editable;
         _objectType = objectType;
         _arguments = arguments;
+        _hasNoBody = hasNoBody ?? ((_, _, _) => Task.FromResult(false));
     }
 
     internal const string NotRun = "A package is not run as a whole: run one of its subprograms. Scripting package members is not available yet.";
     internal const string BodyLeftOut = "-- The package body is not visible to this login (it needs DEBUG on the package), or there is none: it is not in this script.";
-    internal const string BodyLost = "-- WARNING: DROP PACKAGE also drops the package body, which this login cannot read. It is not in this script and would be lost.";
+    internal const string BodyLost = "-- WARNING: if the package has a body, DROP PACKAGE drops it too. This login cannot read it (it needs DEBUG on the package), so it is not in this script and would be lost.";
+    /// <summary>The login's own package without a body (the owner always sees its body): nothing is left out or lost.</summary>
+    internal const string NoBodyNote = "-- The package has no body.";
     internal const string DropsBoth = "-- DROP PACKAGE drops the specification and its body.";
     internal const string NoReplaceTable = "Oracle has no CREATE OR REPLACE TABLE: change a table with ALTER TABLE, or script DROP and CREATE (its rows are lost).";
     internal const string NoReplaceSequence = "Oracle has no CREATE OR REPLACE SEQUENCE: change it with ALTER SEQUENCE (INCREMENT BY, MAXVALUE, CACHE, …), or script DROP and CREATE.";
@@ -210,6 +216,7 @@ public sealed class OracleScripter : IObjectScripter
                 {
                     var bodyRef = new ObjectRef { ProfileId = obj.ProfileId, Database = obj.Database, Schema = obj.Schema, Name = obj.Name, Kind = ObjectKind.PackageBody };
                     if (await _definition(connection, bodyRef, ct).ConfigureAwait(false) is { } b) parts.Add(_editable(b));
+                    else if (await _hasNoBody(connection, obj, ct).ConfigureAwait(false)) parts.Insert(0, NoBodyNote);
                     else parts.Insert(0, kind == ScriptKind.DropCreate ? BodyLost : BodyLeftOut);
                 }
                 return string.Join("\n\n", parts);
@@ -291,7 +298,9 @@ public sealed class OracleScripter : IObjectScripter
     /// whether it is required in a comment after the separator. An IN value the user gave is a typed literal (<see
     /// cref="OracleDataEdit.PreviewLiteral"/>, refused when the type cannot take it); without one an IN parameter with a
     /// default is left out (its default applies, listed as a comment) and a required one is NULL. OUT and IN OUT go
-    /// through local variables (<c>Q$name</c>, so a SELECT's column names cannot capture them); an IN OUT value is the
+    /// through local variables (<c>Q$name</c>, so a SELECT's column names cannot capture them; a name already taken — a
+    /// parameter named RESULT or OUT beside the function's result or the result row's cursor — gets a quoted
+    /// <c>"q$n_name"</c>); an IN OUT value is the
     /// variable's start value. The values that can come back through SQL return as one implicit result row; booleans as
     /// TRUE / FALSE text; ref cursors each as their own result set.
     /// </summary>
@@ -309,17 +318,27 @@ public sealed class OracleScripter : IObjectScripter
         var cursors = new List<(string Var, string Column)>();
         var notShown = new List<string>();
         var n = 0;
+        // Every local the block declares, as the server compares them (a bare name in upper case, a quoted one as written):
+        // a parameter named OUT or RESULT never takes the result cursor's or the function result's name, nor they its.
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        string Quoted(string stem)
+        {
+            string v;
+            do v = "q$" + n++.ToString(CultureInfo.InvariantCulture) + "_" + stem; while (!used.Add(v));
+            return OracleIdentifiers.Quote(v);
+        }
         string Local(string name)
         {
             var v = "Q$" + name;
-            return OracleIdentifiers.CanBeBare(v) ? v : OracleIdentifiers.Quote("q$" + n++.ToString(CultureInfo.InvariantCulture) + "_" + name);
+            return OracleIdentifiers.CanBeBare(v) && used.Add(v.ToUpperInvariant()) ? v : Quoted(name);
         }
         void Keep(string var, Slot s, string column, string label)
         {
             if (s.Cursor) cursors.Add((var, column));
             else if (s.Boolean)
             {
-                var text = OracleIdentifiers.Quote(((string)var).Trim('"') + "$text");
+                var textName = var.Trim('"') + "$text";
+                var text = used.Add(textName) ? OracleIdentifiers.Quote(textName) : Quoted(textName);
                 declare.Add($"  {text} VARCHAR2(5);");
                 after.Add($"  {text} := CASE WHEN {var} THEN 'TRUE' WHEN NOT {var} THEN 'FALSE' END;");
                 returned.Add((text, column));
@@ -366,7 +385,8 @@ public sealed class OracleScripter : IObjectScripter
 
         var sb = new StringBuilder();
         var hasResultRow = returned.Count > 0;
-        if (hasResultRow) declare.Add("  Q$OUT SYS_REFCURSOR;");
+        var rowCursor = hasResultRow ? Local("OUT") : null;
+        if (hasResultRow) declare.Add($"  {rowCursor} SYS_REFCURSOR;");
         if (declare.Count > 0) sb.Append("DECLARE\n").Append(string.Join("\n", declare)).Append('\n');
         sb.Append("BEGIN\n");
         var call = resultVar != null ? $"  {resultVar} := {routine}" : $"  {routine}";
@@ -382,9 +402,9 @@ public sealed class OracleScripter : IObjectScripter
         foreach (var a in after) sb.Append(a).Append('\n');
         if (hasResultRow)
         {
-            sb.Append("  OPEN Q$OUT FOR SELECT ")
+            sb.Append("  OPEN ").Append(rowCursor).Append(" FOR SELECT ")
               .Append(string.Join(", ", returned.Select(r => $"{r.Expr} AS {OracleIdentifiers.Quote(r.Column)}")))
-              .Append(" FROM DUAL;\n  DBMS_SQL.RETURN_RESULT(Q$OUT);\n");
+              .Append(" FROM DUAL;\n  DBMS_SQL.RETURN_RESULT(").Append(rowCursor).Append(");\n");
         }
         foreach (var (v, column) in cursors)
         {
@@ -433,6 +453,23 @@ public sealed class OracleScripter : IObjectScripter
         cmd.Parameters.Add(new OracleParameter("owner", o.Schema));
         cmd.Parameters.Add(new OracleParameter("name", o.Name));
         return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+    }
+
+    /// <summary>
+    /// A package of the login's own user with no body listed has none: the owner always sees its body (the rule behind
+    /// <see cref="OracleMetadata.NoBody"/>). Another schema's body is listed only with DEBUG on the package, so there a
+    /// missing body cannot be told from a hidden one (false).
+    /// </summary>
+    static async Task<bool> HasNoBodyAsync(DbConnection c, ObjectRef o, CancellationToken ct)
+    {
+        await using var cmd = Command(c, $"""
+            SELECT {OracleMetadata.NoFeedback} CASE WHEN :owner = SYS_CONTEXT('USERENV', 'SESSION_USER') AND NOT EXISTS (
+              SELECT 1 FROM ALL_OBJECTS WHERE owner = :owner AND object_name = :name AND object_type = 'PACKAGE BODY') THEN 1 ELSE 0 END
+            FROM DUAL
+            """);
+        cmd.Parameters.Add(new OracleParameter("owner", o.Schema));
+        cmd.Parameters.Add(new OracleParameter("name", o.Name));
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == 1;
     }
 
     /// <summary>The routine's top-level arguments (DATA_LEVEL 0), in position order; position 0 is a function's result.</summary>

@@ -201,6 +201,28 @@ public sealed class OracleScriptTests
         Assert.Contains("cannot be declared", Assert.Throws<NotSupportedException>(() => OracleScripter.ExecuteBlock("APP.F", true, [new(0, null, "PL/SQL RECORD", "OUT", false)], [])).Message);
     }
 
+    /// <summary>
+    /// A parameter named OUT or RESULT gets a local of its own: before, its <c>Q$OUT</c> / <c>Q$RESULT</c> was declared a
+    /// second time next to the result row's cursor or the function's result (PLS-00371 when the block ran).
+    /// </summary>
+    [Fact]
+    public void Parameters_named_OUT_and_RESULT_keep_locals_apart_from_the_result_cursor_and_the_function_result()
+    {
+        var sql = OracleScripter.ExecuteBlock("APP.F", true,
+            [new(0, null, "NUMBER", "OUT", false), new(1, "OUT", "VARCHAR2", "OUT", false), new(2, "RESULT", "NUMBER", "IN/OUT", false)], [Arg("RESULT", "5")]);
+        var declared = sql.Split('\n').TakeWhile(l => l != "BEGIN").Skip(1).Select(l => l.Trim().Split(' ')[0]).ToList();
+        Assert.Equal(declared.Count, declared.Select(d => d.StartsWith('"') ? d : d.ToUpperInvariant()).Distinct().Count());
+        Assert.Contains("Q$RESULT NUMBER; -- the function's result (NUMBER)", sql);
+        Assert.Contains("Q$RESULT := APP.F(", sql);
+        Assert.Contains("\"OUT\" => Q$OUT, -- OUT VARCHAR2", sql); // OUT is a reserved word: the formal is quoted
+        Assert.Contains("Q$OUT VARCHAR2(32767); -- OUT VARCHAR2", sql);
+        Assert.Contains("RESULT => \"q$0_RESULT\" -- IN OUT NUMBER", sql);
+        Assert.Contains("\"q$0_RESULT\" NUMBER := 5; -- IN OUT NUMBER", sql);
+        Assert.Contains("\"q$1_OUT\" SYS_REFCURSOR;", sql);
+        Assert.Contains("OPEN \"q$1_OUT\" FOR SELECT Q$RESULT AS \"RESULT\", Q$OUT AS \"OUT\", \"q$0_RESULT\" AS \"RESULT\" FROM DUAL;", sql);
+        Assert.Contains("DBMS_SQL.RETURN_RESULT(\"q$1_OUT\");", sql);
+    }
+
     [Fact]
     public void A_parameter_name_that_cannot_be_bare_is_quoted_and_its_local_too()
     {
