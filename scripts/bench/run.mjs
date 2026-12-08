@@ -1698,6 +1698,8 @@ async function uiMetrics() {
     const beforeMb = await heldMb();
     const bud = await page.evaluate(() => window.__bench.resultBudget(4, 1_000_000));
     const afterMb = await heldMb();
+    // Over target: say what still holds rows (CI could only report "1 released" on 2026-12-07/08).
+    if (afterMb > TARGETS["13budget"][2] || bud.released < 3) console.log(`  #13budget holdings: ${JSON.stringify(await page.evaluate(() => window.__bench.resultHoldings()))}`);
     await page.evaluate((ids) => window.__bench.closeTabs(ids), bud.tabs);
     record("13budget", afterMb, { beforeMb: Math.round(beforeMb), released: bud.released, gridsShown: bud.gridsShown });
     // Passes vacuously if nothing went over the budget or no grid was shown (nothing to hold): say so instead.

@@ -455,7 +455,9 @@ function resultHoldings() {
     }),
   );
   const orphans = [...executionData.entries()].filter(([id]) => !owned.has(id)).map(([id, d]) => ({ id, mb: Math.round(d.bytes / 1048576), view: !!views[id], ended: d.streamEnded }));
-  return { runs: runs.filter((r) => r.mb > 0), orphans: orphans.filter((o) => o.mb > 0) };
+  // A stream that never ended (any size) keeps the budget from clearing shown runs at all (enforceResultBudget).
+  const streaming = [...executionData.entries()].filter(([id, d]) => !d.streamEnded && !!views[id]).map(([id, d]) => ({ id, mb: Math.round(d.bytes / 1048576), state: views[id]?.state, owned: owned.has(id) }));
+  return { runs: runs.filter((r) => r.mb > 0), orphans: orphans.filter((o) => o.mb > 0), streaming };
 }
 
 /**
