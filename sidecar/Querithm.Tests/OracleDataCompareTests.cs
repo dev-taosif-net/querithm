@@ -48,6 +48,41 @@ public sealed class OracleDataCompareTests
         Assert.False(D.PadsTrailingSpaces);
         Assert.True(D.EmptyTextIsNull);
         Assert.True(D.QueryTypesFromProvider);
+        // What Core asks for, with the column's type: VARCHAR2 / CHAR as they are, NCHAR / NVARCHAR2 (UTF-16, whose BINARY
+        // order puts U+10000 and up before U+E000) through the AL32UTF8 database character set, in code-point order.
+        Assert.Equal("NLSSORT(\"NAME\", 'NLS_SORT=BINARY')", D.OrderExpression("\"NAME\"", ValueKind.Text, "VARCHAR2(40 CHAR)"));
+        Assert.Equal("NLSSORT(\"C\", 'NLS_SORT=BINARY')", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(3)"));
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)"));
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.PaddedText, "NCHAR(3)"));
+        Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)"));
+    }
+
+    /// <summary>
+    /// BINARY order is the bytes of the database character set: code-point order (what the merge matches rows in) for
+    /// VARCHAR2 / CHAR keys in AL32UTF8, US7ASCII and WE8ISO8859P1 only, and NCHAR / NVARCHAR2 keys are ordered through an
+    /// AL32UTF8 database character set. Any other text key is refused before the read, naming the character set; other
+    /// types, and a connection whose character set is unknown, are not refused (the merge still checks the order it gets).
+    /// </summary>
+    [Theory]
+    [InlineData("AL32UTF8", "VARCHAR2(40)", null)]
+    [InlineData("AL32UTF8", "NVARCHAR2(40)", null)]
+    [InlineData("US7ASCII", "CHAR(3)", null)]
+    [InlineData("WE8ISO8859P1", "VARCHAR2(40)", null)]
+    [InlineData("WE8ISO8859P1", "NCHAR(3)", "database character set is WE8ISO8859P1, not AL32UTF8")]
+    [InlineData("WE8MSWIN1252", "VARCHAR2(40)", "bytes of the database character set WE8MSWIN1252")]
+    [InlineData("WE8MSWIN1252", "CHAR(3)", "bytes of the database character set WE8MSWIN1252")]
+    [InlineData("UTF8", "VARCHAR2(40)", "bytes of the database character set UTF8")]
+    [InlineData("JA16SJIS", "NVARCHAR2(10)", "database character set is JA16SJIS")]
+    [InlineData("WE8MSWIN1252", "NUMBER(10)", null)]
+    [InlineData("WE8MSWIN1252", "DATE", null)]
+    public void Text_keys_whose_binary_order_is_not_character_order_are_refused_naming_the_character_set(string charset, string type, string? reason)
+    {
+        using var c = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
+        Assert.Null(D.KeyOrderRefusal(c, type)); // not known yet: not refused
+        OracleCharsets.Set(c, charset, "AL16UTF16");
+        var why = D.KeyOrderRefusal(c, type);
+        if (reason == null) Assert.Null(why);
+        else Assert.Contains(reason, why);
     }
 
     [Theory]

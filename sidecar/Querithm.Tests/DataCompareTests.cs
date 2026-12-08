@@ -46,6 +46,34 @@ public class DataCompareTests
         Assert.True(a.CompareTo(b) < 0);
     }
 
+    /// <summary>
+    /// Oracle prints a year before 1 signed (SYYYY: −1 is 1 BC, there is no year 0). Such a DATE / TIMESTAMP key orders by
+    /// value before every AD one; before, it was "not a date/time" and the compare stopped midway.
+    /// </summary>
+    [Fact]
+    public void BC_dates_order_by_value_before_AD_ones_and_compare_within_the_tolerance()
+    {
+        string[] chronological =
+        [
+            "-4712-01-01 00:00:00", "-0100-03-04 05:06:07", "-0100-03-04 05:06:07.25", "-0005-02-29 00:00:00", "-0001-12-31 23:59:59.999999999",
+            "0001-01-01 00:00:00", "0100-03-04 05:06:07", "2026-01-02 03:04:05.123456",
+        ];
+        var keys = chronological.Select(t => KeyComparers.Normalize(ValueKind.DateTime, t, false, "d")).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, $"{chronological[i - 1]} < {chronological[i]}");
+        Assert.Equal(0, KeyComparers.CompareKeys([KeyComparers.Normalize(ValueKind.DateTime, "-0100-03-04 05:06:07.250", false, "d")], [keys[2]]));
+        // 1 BC is the astronomical year 0, a leap year: its 29 February exists and is one day before 1 March.
+        Assert.True(KeyComparers.TryTicks("-0001-02-29", out var leap));
+        Assert.True(KeyComparers.TryTicks("-0001-03-01", out var march));
+        Assert.Equal(TimeSpan.TicksPerDay, march - leap);
+        Assert.True(KeyComparers.TryTicks("0001-01-01", out var ad1));
+        Assert.True(KeyComparers.TryTicks("-0001-12-31 00:00:00", out var bc1));
+        Assert.Equal(TimeSpan.TicksPerDay, ad1 - bc1);
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07.000000001", "-0100-03-04 05:06:07.000000009", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07", "0100-03-04 05:06:07", O));
+        foreach (var bad in new[] { "-0000-01-01", "-0100-13-01", "-0100-03-04 25:00:00", "-0100-03-04x", "-01-03-04", "-0100-03-04 05:06:07.", "-0100-03-04 05:06:07.1234567890" })
+            Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, bad, false, "d")).Code);
+    }
+
     [Fact]
     public void Numbers_dates_and_offsets_order_by_value()
     {
@@ -434,7 +462,8 @@ public class DataCompareTests
         return (services, notifier, sid);
     }
 
-    internal static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid)
+    internal static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid,
+        bool expectError = false)
     {
         var start = await services.DataCompare.StartAsync(new DataCompareParams
         {
@@ -449,7 +478,7 @@ public class DataCompareTests
             Assert.True(DateTime.UtcNow < end, "the compare did not finish");
             await Task.Delay(10);
         }
-        Assert.Null(done.Error);
+        if (!expectError) Assert.Null(done.Error);
         return (start, done);
     }
 
@@ -577,6 +606,51 @@ public class DataCompareTests
         public bool QueryTypesFromProvider => inner.QueryTypesFromProvider;
         public bool SnapshotTooOld(Exception ex) => ex is SnapshotError;
         public TimeSpan SnapshotRetryDelay => TimeSpan.Zero;
+    }
+
+    /// <summary>SQL Server's dialect whose server cannot read the named side's key in the compare's order (as Oracle refuses a WE8MSWIN1252 text key).</summary>
+    sealed class KeyOrderRefusingDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
+    {
+        public List<string?> Asked { get; } = [];
+        public ValueKind KindOf(string? columnType) => inner.KindOf(columnType);
+        public string OrderExpression(string columnExpr, ValueKind kind) => inner.OrderExpression(columnExpr, kind);
+        public bool PadsTrailingSpaces => inner.PadsTrailingSpaces;
+        public string? QueryRefusal(string sql) => inner.QueryRefusal(sql);
+        public (string Prefix, string Body) DerivedQuery(string sql) => inner.DerivedQuery(sql);
+        public string IsolationHint => inner.IsolationHint;
+        public (string On, string Off)? IdentityInsert(string table) => inner.IdentityInsert(table);
+        public string? InsertOverriding => inner.InsertOverriding;
+        public int InsertBatch => inner.InsertBatch;
+        public (string Begin, string Commit) SyncTransaction => inner.SyncTransaction;
+        public string? KeyOrderRefusal(System.Data.Common.DbConnection connection, string? columnType)
+        {
+            lock (Asked) Asked.Add(columnType);
+            return why;
+        }
+    }
+
+    [Fact]
+    public async Task A_key_the_server_cannot_read_in_the_compares_order_stops_it_before_any_row_is_read()
+    {
+        var sent = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        KeyOrderRefusingDialect? dialect = null;
+        var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2), Rows(2, 2), p =>
+        {
+            p.DataCompareImpl = dialect = new KeyOrderRefusingDialect(p.DataCompareImpl!, "the database sorts it in another order.");
+            var rows = p.Handler;
+            p.Handler = (cmd, ct) =>
+            {
+                sent.Enqueue(cmd.CommandText);
+                return rows(cmd, ct);
+            };
+        });
+        await using var _ = services;
+        var (_, done) = await CompareAsync(services, notifier, sid, expectError: true);
+        Assert.Contains("id cannot be a key in the", done.Error);
+        Assert.Contains("the database sorts it in another order.", done.Error);
+        Assert.DoesNotContain(sent, c => c.Contains("ORDER BY")); // nothing read, so nothing to sync
+        Assert.Contains("int", dialect!.Asked);
+        Assert.Equal(0, done.SourceRows + done.TargetRows);
     }
 
     [Theory]

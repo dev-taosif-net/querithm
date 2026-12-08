@@ -133,6 +133,78 @@ public sealed class OracleCompareTests
         }
     }
 
+    /// <summary>
+    /// BC DATE and TIMESTAMP keys line up by value (before: "is not a date/time" and the compare stopped midway), and the
+    /// sync block writes BC keys back as BC; NVARCHAR2 keys with characters above U+FFFF and in U+E000–U+FFFF arrive in
+    /// code-point order (before: UTF-16 BINARY order, which the merge refused as out of order).
+    /// </summary>
+    [IntegrationFact]
+    public async Task BC_date_and_timestamp_keys_and_NVARCHAR2_keys_above_U_FFFF_line_up_and_sync()
+    {
+        string[] tables = ["q_fu_bck_src", "q_fu_bck_tgt", "q_fu_nk_src", "q_fu_nk_tgt"];
+        await using (var c = await OpenAsync())
+        {
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+            await RunScriptAsync(c, """
+                CREATE TABLE q_fu_bck_src (d DATE, t TIMESTAMP(9), v NUMBER, PRIMARY KEY (d, t));
+                CREATE TABLE q_fu_bck_tgt (d DATE, t TIMESTAMP(9), v NUMBER, PRIMARY KEY (d, t));
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0001-12-31', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0001-12-31 23:59:59', 'SYYYY-MM-DD HH24:MI:SS'), 3);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 20);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
+                CREATE TABLE q_fu_nk_src (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_nk_tgt (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('a'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\E000x'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\D83D\DE01'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('a'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\FF21'), 2);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\E000y'), 1);
+                COMMIT;
+                """);
+        }
+        try
+        {
+            await using var h = await OracleS11Host.OpenAsync();
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") });
+            var done = await WaitAsync(h, start.CompareId);
+            Assert.Null(done.Error);
+            // -0001-12-31 only in the source, 0100-03-04 (AD) only in the target, -0100-03-04 differs in v.
+            Assert.Equal((1, 1, 1, 3), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Contains("TO_DATE('-0001-12-31 00:00:00', 'SYYYY-MM-DD HH24:MI:SS')", sync.Sql);
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
+            var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") })).CompareId);
+            Assert.Null(again.Error);
+            Assert.Equal((0, 5), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+
+            var n = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_nk_src"), Target = Table(h, "q_fu_nk_tgt") });
+            var nd = await WaitAsync(h, n.CompareId);
+            Assert.Null(nd.Error);
+            // U+E000 x and the second emoji only in the source, U+E000 y only in the target, U+FF21 differs.
+            Assert.Equal((2, 1, 1, 2), (nd.SourceOnly, nd.TargetOnly, nd.Different, nd.Identical));
+            var nsync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = n.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Equal(ExecState.Done, (await h.RunAsync(nsync.Sql)).State);
+            var nagain = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_nk_src"), Target = Table(h, "q_fu_nk_tgt") })).CompareId);
+            Assert.Null(nagain.Error);
+            Assert.Equal((0, 5), (nagain.Different + nagain.SourceOnly + nagain.TargetOnly, nagain.Identical));
+        }
+        finally
+        {
+            await using var c = await OpenAsync();
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+        }
+    }
+
     [IntegrationFact]
     public async Task A_sync_block_that_fails_changes_nothing()
     {

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Oracle;
 
@@ -10,6 +11,9 @@ namespace Querithm.Providers.Oracle;
 /// digits, through Core's exact comparer); DATE and TIMESTAMP by value. CHAR is padded text; intervals, ROWIDs, LOBs, LONG,
 /// XMLTYPE, JSON, VECTOR and object types are never keys, and LOB-like values are not compared at all (the grid's text of
 /// them is partial or a placeholder). Oracle stores '' as NULL, so the two are one value (<see cref="EmptyTextIsNull"/>).
+/// BINARY order is the bytes of the column's character set: code-point order for VARCHAR2 / CHAR only in an AL32UTF8,
+/// US7ASCII or WE8ISO8859P1 database, and NCHAR / NVARCHAR2 (UTF-16) are ordered through an AL32UTF8 database character
+/// set; any other key text is refused before the read, naming the character set (<see cref="KeyOrderRefusal"/>).
 /// A custom query must be one SELECT (or WITH … SELECT) without FOR UPDATE; it runs in a READ ONLY transaction. The sync
 /// script is one anonymous PL/SQL block: Oracle undoes every change of a block that fails, so nothing is half-applied, and
 /// a session in autocommit commits it once at its end.
@@ -38,6 +42,37 @@ public sealed class OracleDataCompare : IDataCompareDialect
         ValueKind.Text or ValueKind.PaddedText => $"NLSSORT({columnExpr}, 'NLS_SORT=BINARY')",
         _ => columnExpr,
     };
+
+    /// <summary>
+    /// NCHAR / NVARCHAR2 are stored in UTF-16 (AL16UTF16, or Oracle's UTF8, which is CESU-8): their BINARY order puts a
+    /// character above U+FFFF before U+E000–U+FFFF. Converted to the database character set first — AL32UTF8 wherever such
+    /// a key is accepted (<see cref="KeyOrderRefusal"/>) — they sort by code point like every other engine's keys.
+    /// </summary>
+    public string OrderExpression(string columnExpr, ValueKind kind, string? columnType) =>
+        kind is ValueKind.Text or ValueKind.PaddedText && OracleColumnType.Parse(columnType).Kind is OracleValueKind.NChar or OracleValueKind.NVarChar
+            ? $"NLSSORT(TO_CHAR({columnExpr}), 'NLS_SORT=BINARY')"
+            : OrderExpression(columnExpr, kind);
+
+    /// <summary>Database character sets whose byte order is code-point order (Latin-1's bytes are its code points).</summary>
+    static bool BytesInCodePointOrder(string charset) => charset is "AL32UTF8" or "US7ASCII" or "WE8ISO8859P1";
+
+    /// <summary>
+    /// A text key on a database whose character set does not sort it in code-point order, with the reason; null where it
+    /// does, for other types, and where the character set is unknown (the merge still refuses keys that arrive out of order).
+    /// </summary>
+    public string? KeyOrderRefusal(DbConnection connection, string? columnType)
+    {
+        var t = OracleColumnType.Parse(columnType);
+        if (t.Kind is not (OracleValueKind.Char or OracleValueKind.VarChar or OracleValueKind.NChar or OracleValueKind.NVarChar)) return null;
+        if (OracleCharsets.Of(connection) is not { } cs) return null;
+        var national = t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar;
+        if (national ? cs.Database == "AL32UTF8" : BytesInCodePointOrder(cs.Database)) return null;
+        return national
+            ? $"the database character set is {cs.Database}, not AL32UTF8, so Oracle cannot sort {t.Name} text in character order. " +
+              "Choose another key column, or compare queries that key on a number or a date."
+            : $"Oracle sorts {t.Name} text by the bytes of the database character set {cs.Database}, which is not character order " +
+              "(only AL32UTF8, US7ASCII and WE8ISO8859P1 are). Choose another key column, or compare queries that key on a number or a date.";
+    }
 
     /// <summary>VARCHAR2 compares without padding; CHAR is <see cref="ValueKind.PaddedText"/> by its kind.</summary>
     public bool PadsTrailingSpaces => false;
@@ -134,4 +169,20 @@ public sealed class OracleDataCompare : IDataCompareDialect
         "-- One PL/SQL block: if a statement fails, Oracle undoes the whole block. Outside a transaction it commits when the block ends;\n" +
         "-- inside your open transaction it becomes part of it (COMMIT or ROLLBACK it yourself).\nBEGIN",
         "END;\n/");
+}
+
+/// <summary>
+/// The database's character sets (NLS_DATABASE_PARAMETERS), read with the product at open (<see cref="OracleProvider"/>)
+/// and kept with the connection: what data compare needs to know about the order Oracle sorts text keys in.
+/// </summary>
+internal static class OracleCharsets
+{
+    internal sealed record Sets(string Database, string? National);
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, Sets> Known = new();
+
+    internal static void Set(DbConnection c, string database, string? national) =>
+        Known.AddOrUpdate(c, new Sets(database.Trim().ToUpperInvariant(), national?.Trim().ToUpperInvariant()));
+
+    internal static Sets? Of(DbConnection c) => Known.TryGetValue(c, out var s) ? s : null;
 }

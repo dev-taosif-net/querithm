@@ -182,12 +182,14 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         return (conn, () => pool.ReturnAsync(conn));
     }
 
-    async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, string sql, Func<DbDataReader, CancellationToken, Task<T>> read, CancellationToken ct)
+    async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, string sql, Func<DbDataReader, CancellationToken, Task<T>> read, CancellationToken ct,
+        Action<DbConnection>? before = null)
     {
         var (conn, release) = await BorrowForReadAsync(s, db, ct).ConfigureAwait(false);
         var tx = new ReadTransaction();
         try
         {
+            before?.Invoke(conn.Db);
             await using var cmd = conn.Db.CreateCommand();
             cmd.CommandText = sql;
             cmd.CommandTimeout = 0;
@@ -343,7 +345,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         string Name(ColumnPair c) => source ? c.Source : c.Target;
         string Type(string col) => r.Columns.First(c => string.Equals(c.Name, col, StringComparison.OrdinalIgnoreCase)).Type;
         var list = key.Concat(values).Select((c, i) => $"{q.ValueText(Expr(Name(c)), Type(Name(c)))} AS {q.Quote($"c{i}")}");
-        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), r.Compare.KindOf(Type(Name(c)))));
+        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), r.Compare.KindOf(Type(Name(c))), Type(Name(c))));
         var (prefix, body) = r.Table != null ? ("", "") : r.Compare.DerivedQuery(r.Query!);
         var from = r.Table != null ? $"{q.Quote(r.Schema!)}.{q.Quote(r.Table)}" : $"(\n{body}\n) q";
         return $"{prefix}SELECT {string.Join(", ", list)} FROM {from} ORDER BY {string.Join(", ", order)}";
@@ -379,7 +381,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             var srcSql = SelectSql(st.Source, st.Key, st.Columns, true);
             var tgtSql = SelectSql(st.Target, st.Key, st.Columns, false);
             // Both readers stay open while the merge pulls from them: two connections, each streaming in key order.
-            var targetRows = Channel(st.Target, tgtSql, ct);
+            var targetRows = Channel(st.Target, tgtSql, KeyOrderCheck(st.Target, st.Key, false), ct);
             await ReadAsync(st.Source.Session, st.Source.Database, st.Source.Compare, srcSql, async (r, c) =>
             {
                 await using var tgt = targetRows.GetAsyncEnumerator(c);
@@ -408,7 +410,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                     if (now - lastProgress >= 250) { lastProgress = now; Progress(false); }
                 }, c).ConfigureAwait(false);
                 return true;
-            }, ct).ConfigureAwait(false);
+            }, ct, KeyOrderCheck(st.Source, st.Key, true)).ConfigureAwait(false);
             await Flush().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -441,12 +443,13 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     }
 
     /// <summary>The target side as a lazily started stream (it opens its reader when the merge first asks for a row).</summary>
-    async IAsyncEnumerable<string?[]> Channel(Resolved r, string sql, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    async IAsyncEnumerable<string?[]> Channel(Resolved r, string sql, Action<DbConnection> before, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         var (conn, release) = await BorrowForReadAsync(r.Session, r.Database, ct).ConfigureAwait(false);
         var tx = new ReadTransaction();
         try
         {
+            before(conn.Db);
             await using var cmd = conn.Db.CreateCommand();
             cmd.CommandText = sql;
             cmd.CommandTimeout = 0;
@@ -459,6 +462,21 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             await release().ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Before a side's SELECT, on the connection that runs it: a key column its server cannot read in the compare's order
+    /// (<see cref="IDataCompareDialect.KeyOrderRefusal"/>) stops the compare with the reason, before any row is read.
+    /// </summary>
+    static Action<DbConnection> KeyOrderCheck(Resolved r, ColumnPair[] key, bool source) => db =>
+    {
+        foreach (var k in key)
+        {
+            var name = source ? k.Source : k.Target;
+            var type = r.Columns.First(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)).Type;
+            if (r.Compare.KeyOrderRefusal(db, type) is { } why)
+                throw new QuerithmException("compareKey", $"{name} cannot be a key in the {(source ? "source" : "target")} ({r.Label}): {why}");
+        }
+    };
 
     static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {

@@ -31,6 +31,20 @@ public interface IDataCompareDialect
     /// <summary>ORDER BY expression for a key column in code-point / canonical order.</summary>
     string OrderExpression(string columnExpr, ValueKind kind);
 
+    /// <summary>
+    /// The ORDER BY expression given the column's own type too (Oracle orders an NCHAR / NVARCHAR2 key through the
+    /// database character set, a VARCHAR2 one as it is). What Core uses; the kind's expression where a dialect needs no more.
+    /// </summary>
+    string OrderExpression(string columnExpr, ValueKind kind, string? columnType) => OrderExpression(columnExpr, kind);
+
+    /// <summary>
+    /// Why the server cannot read this key column in the compare's order on this connection, or null: Oracle sorts text by
+    /// the bytes of the database character set, which is code-point order only for some (AL32UTF8, US7ASCII, WE8ISO8859P1).
+    /// Asked on the connection that reads, before its SELECT, so a compare that cannot line its rows up stops with the reason
+    /// instead of reading in an order the merge refuses midway.
+    /// </summary>
+    string? KeyOrderRefusal(System.Data.Common.DbConnection connection, string? columnType) => null;
+
     /// <summary>The engine compares text keys as if trailing spaces were absent (SQL Server pads; PostgreSQL text does not).</summary>
     bool PadsTrailingSpaces { get; }
 

@@ -282,14 +282,21 @@ public sealed class OracleProvider : IDbProvider
     static async Task<ProductInfo> ReadProductAsync(OracleConnection c, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
-        // D4 S10: the session's current schema rides along (the grid resolves unqualified table names there).
-        cmd.CommandText = "SELECT PRODUCT, VERSION_FULL, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM PRODUCT_COMPONENT_VERSION WHERE PRODUCT LIKE 'Oracle%' FETCH FIRST 1 ROWS ONLY";
+        // D4 S10: the session's current schema rides along (the grid resolves unqualified table names there), and the
+        // database's character sets (data compare: the order Oracle sorts text keys in, OracleCharsets).
+        cmd.CommandText = """
+            SELECT PRODUCT, VERSION_FULL, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'),
+              (SELECT value FROM NLS_DATABASE_PARAMETERS WHERE parameter = 'NLS_CHARACTERSET'),
+              (SELECT value FROM NLS_DATABASE_PARAMETERS WHERE parameter = 'NLS_NCHAR_CHARACTERSET')
+            FROM PRODUCT_COMPONENT_VERSION WHERE PRODUCT LIKE 'Oracle%' FETCH FIRST 1 ROWS ONLY
+            """;
         try
         {
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 OracleSessionSchema.Set(c, r.IsDBNull(2) ? null : r.GetString(2));
+                if (!r.IsDBNull(3)) OracleCharsets.Set(c, r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4));
                 var name = Printable(r.IsDBNull(0) ? null : r.GetString(0));
                 var version = CleanVersion(r.IsDBNull(1) ? c.ServerVersion : r.GetString(1));
                 return new ProductInfo { Name = string.IsNullOrEmpty(name) ? "Oracle" : name, Version = version };

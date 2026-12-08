@@ -49,6 +49,74 @@ public static class KeyComparers
         DateTime.TryParseExact(s.Trim(), TimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v) ||
         DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v);
 
+    /// <summary>
+    /// A date/time as ticks from 0001-01-01 (DateTime's): one <see cref="DateTime"/> can read, or a year before 1 in
+    /// Oracle's signed form (<c>-YYYY-MM-DD[ HH:MI:SS[.F…]]</c>, SYYYY, where −1 is 1 BC: there is no year 0) as negative
+    /// ticks — so BC keys sort before AD ones, by value, as the server orders them.
+    /// </summary>
+    public static bool TryTicks(string s, out long ticks)
+    {
+        if (TryDateTime(s, out var dt)) { ticks = dt.Ticks; return true; }
+        return TrySignedYearTicks(s, out ticks);
+    }
+
+    static bool TrySignedYearTicks(string text, out long ticks)
+    {
+        ticks = 0;
+        var s = text.Trim();
+        if (s.Length < 11 || s[0] != '-') return false;
+        var i = 1;
+        long year = 0;
+        var yearDigits = 0;
+        while (i < s.Length && char.IsAsciiDigit(s[i]) && yearDigits < 9) { year = year * 10 + (s[i] - '0'); i++; yearDigits++; }
+        if (yearDigits < 4 || year == 0) return false;
+        int Two(ref int at, char before)
+        {
+            if (at + 3 > s.Length || s[at] != before || !char.IsAsciiDigit(s[at + 1]) || !char.IsAsciiDigit(s[at + 2])) return -1;
+            var v = (s[at + 1] - '0') * 10 + (s[at + 2] - '0');
+            at += 3;
+            return v;
+        }
+        var month = Two(ref i, '-');
+        var day = Two(ref i, '-');
+        if (month is < 1 or > 12 || day < 1 || day > 31) return false;
+        int hour = 0, minute = 0, second = 0;
+        long fraction = 0;
+        if (i < s.Length)
+        {
+            if (s[i] is not (' ' or 'T')) return false;
+            var at = i;
+            hour = Two(ref at, s[i]);
+            minute = Two(ref at, ':');
+            second = Two(ref at, ':');
+            if (hour is < 0 or > 23 || minute is < 0 or > 59 || second is < 0 or > 59) return false;
+            if (at < s.Length)
+            {
+                if (s[at] != '.') return false;
+                var digits = 0;
+                for (at++; at < s.Length; at++, digits++)
+                {
+                    if (!char.IsAsciiDigit(s[at]) || digits >= 9) return false;
+                    if (digits < 7) fraction = fraction * 10 + (s[at] - '0'); // ticks are 100 ns, as DateTime's text form keeps
+                }
+                if (digits == 0) return false;
+                for (var d = Math.Min(digits, 7); d < 7; d++) fraction *= 10;
+            }
+        }
+        // Astronomical year: Oracle's −1 (1 BC) is year 0. Days from civil (H. Hinnant), valid for any year.
+        var y = 1 - year;
+        if (month <= 2) y--;
+        var era = (y >= 0 ? y : y - 399) / 400;
+        var yoe = y - era * 400;
+        var doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        var daysFromUnixEpoch = era * 146097 + doe - 719468;
+        const long UnixEpochDays = 719162; // 1970-01-01 counted from 0001-01-01
+        ticks = (daysFromUnixEpoch + UnixEpochDays) * TimeSpan.TicksPerDay
+                + ((hour * 60L + minute) * 60 + second) * TimeSpan.TicksPerSecond + fraction;
+        return true;
+    }
+
     /// <summary>"… +00:00" (SQL Server 121) and "…+00" / "…+05:30" (PostgreSQL) to an instant.</summary>
     public static bool TryOffset(string s, out DateTimeOffset v)
     {
@@ -100,7 +168,7 @@ public static class KeyComparers
             case ValueKind.Guid:
                 return Guid.TryParse(text, out var g) ? new CodePointString(g.ToString("D")) : throw Bad(column, text, "a GUID");
             case ValueKind.Date or ValueKind.DateTime:
-                return TryDateTime(text, out var dt) ? dt.Ticks : throw Bad(column, text, "a date/time");
+                return TryTicks(text, out var dt) ? dt : throw Bad(column, text, "a date/time");
             case ValueKind.DateTimeOffset:
                 return TryOffset(text, out var o) ? o.UtcTicks : throw Bad(column, text, "a date/time with offset");
             case ValueKind.Time:
@@ -160,7 +228,7 @@ public static class KeyComparers
         if (ks == ValueKind.DateTimeOffset || kt == ValueKind.DateTimeOffset)
             return TryOffset(a, out var p) && TryOffset(b, out var q) && Math.Abs((p.UtcDateTime - q.UtcDateTime).TotalMilliseconds) <= o.TimeToleranceMs;
         if (fs == "datetime" && ft == "datetime")
-            return TryDateTime(a, out var p) && TryDateTime(b, out var q) && Math.Abs((p - q).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryTicks(a, out var p) && TryTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (ks == ValueKind.Time && kt == ValueKind.Time)
             return TimeSpan.TryParse(a, CultureInfo.InvariantCulture, out var p) && TimeSpan.TryParse(b, CultureInfo.InvariantCulture, out var q) &&
                    Math.Abs((p - q).TotalMilliseconds) <= o.TimeToleranceMs;
