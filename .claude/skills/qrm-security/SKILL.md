@@ -28,9 +28,8 @@ something outside this machine.
 
 **Read first:** `docs/ARCHITECTURE.md` §13 (every rule) and §16 (accepted deviations — not findings unless the reason no
 longer holds), the latest `docs/AuditReport/security-audit-*.md` (re-check every earlier finding: still fixed?), and
-the list of `sidecar/Querithm.Tests/Security/*` suites. Report shape: same as
-`docs/AuditReport/performance-stress-postmortem-2026-11-30.md` (short answer first, how tested, tables, ranked
-findings, what is fine, order, limits) with the security content below.
+the list of `sidecar/Querithm.Tests/Security/*` suites. Report shape: short answer first, how tested, tables, ranked
+findings, what is fine, order, limits, with the security content below.
 
 ## Phase 0 — Scope and baseline
 1. Record branch + commit, OS, tree state, and what changed since the last security audit (`git log` from its date):

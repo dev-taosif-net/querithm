@@ -1,4 +1,4 @@
-// Memory scenarios (memory audit 2026-11-27 §6.1, §14 metric "2mem"): the built webview in headless Chrome (Chromium, as
+// Memory scenarios (memory audit 2026-11-27, §14 metric "2mem"): the built webview in headless Chrome (Chromium, as
 // WebView2) through the dev bridge and the Release sidecar, across idle, 30 tabs of editor work, closing them, big
 // results, a chart and closing everything. At each step, after two collections in the page and a 2.5 s pause: private
 // bytes of the Chrome renderer + GPU process and of the sidecar (Windows: Win32_Process.PrivatePageCount; Linux: PSS from

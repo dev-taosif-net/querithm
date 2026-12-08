@@ -304,36 +304,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   could log a console error that fails the smoke. Next: add the `.catch`, widen the regex, and wait until the tabs'
   metadata has loaded before the drop.
 
-## Memory (audit 2026-11-27)
-
-Left open by [memory-audit-2026-11-27.md](AuditReport/memory-audit-2026-11-27.md) §8.5–§8.7. Items marked Rust need CI:
-this machine has no Rust toolchain.
-
-- **2026-12-07 · Rust · Windows + Linux · shell memory fixes: real-app effect not measured (N-R2, H4, M11, L4 remainder).**
-  `src-tauri/src/memory.rs` (WebView2 memory target LOW while minimized or hidden; glibc `M_ARENA_MAX=2` and a 2-worker
-  Tokio runtime; WebKitGTK cache model), `grants.rs` / `files.rs`, `injection.rs` and `ipc.rs` now compile, and their
-  `cargo test` cases and `cargo audit` pass on all four CI runners (run 47963052322, 2026-12-08; the build had failed on
-  E0382 in `files.rs` until 275404f). Next: measure renderer and GPU private bytes with the real app minimized and
-  restored on Windows, and the shell's PSS on Linux.
-- **2026-12-07 · Windows · memory measured in headless Chrome, not in the real WebView2 app.** The §14 `2mem` row and
-  `scripts/bench/memory-scenarios.mjs` drive the built webview in Chrome through the dev bridge; WebView2 inside the
-  Tauri shell (and its GPU process) may differ. Next: the same steps against the installed app with Task Manager /
-  `Get-CimInstance Win32_Process` on `msedgewebview2.exe`, then compare with the `2mem` numbers; and one run on Linux.
-- **2026-12-07 · Rust · warnings from `memory.rs` Linux startup run before the shell log folder is set (review nit).**
-  `DbGrants::prune_unbound` now runs after `shell_log::init` (for the owning instance only), but `src-tauri/src/memory.rs`
-  (`limit_linux_threads_and_arenas`) still runs first in `main` before setup, so it falls back to the default log dir
-  (or drops the warning if unset). Next: hold startup messages until `shell_log::init`, then flush; check with CI.
-- **2026-12-07 · UI smoke · the Production destructive-guard fix is written but not run.** The step pressed F5 while
-  the first TLS query was still busy: it waited for the text "Executing" to go, which is not there before the run starts.
-  `scripts/bench/smoke-ui.mjs` (Production guard step) now waits, up to 30 s, for the status bar's `data-q-run-state`
-  (`src/app/StatusBar.tsx`) to reach a final state, and fails unless that state is `done`. The script parses (`node --check`); it was
-  not run (Docker fixture down). Next: `node scripts/bench/smoke-ui.mjs out/` three times with the fixture up; the step
-  must pass every time.
-- **2026-12-07 · Sidecar · one process-wide lock for truncated cells (review nit, not measured).** `TruncatedCellStore`
-  `TryAdd` / `Get` share the budget's gate across all runs (`ArrowEncoder.cs`). Only cells over 1 MB of text or 64 KB of
-  binary reach it. Next: time several LOB-heavy runs streaming at once with `dotnet-counters` (lock contention) and
-  compare with 0.1.8.
-
 ## UI correctness (review of the 2026-12-07 fixes)
 
 - **2026-12-07 · UI · Import wizard: a check still running for the previous file can land after "← File".**

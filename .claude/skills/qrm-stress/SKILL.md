@@ -1,6 +1,6 @@
 ---
 name: qrm-stress
-description: Heavy stress test of Querithm — §14 bench plus a long scripted real-user session (many tabs, huge results, floods, typing, concurrency, cancel) across engines, per-second memory/frame/DOM sampling, root-cause probes, then a postmortem report in docs/AuditReport/ in the same shape as performance-stress-postmortem-2026-11-30.md. Optional "fix" mode fixes the findings and appends an after-the-fixes section. Use when the user types /qrm-stress [focus] [fix].
+description: Heavy stress test of Querithm — §14 bench plus a long scripted real-user session (many tabs, huge results, floods, typing, concurrency, cancel) across engines, per-second memory/frame/DOM sampling, root-cause probes, then a postmortem report in docs/AuditReport/ in the shape Phase 5 sets out. Optional "fix" mode fixes the findings and appends an after-the-fixes section. Use when the user types /qrm-stress [focus] [fix].
 argument-hint: "[focus area, e.g. 'grid' / 'mysql' / blank = everything] [fix]"
 ---
 
@@ -15,9 +15,10 @@ Arguments: **$ARGUMENTS**
 Run every phase without asking between them. Ask only before starting Docker if it isn't running, or before stopping
 anything you didn't start.
 
-**Model report:** `docs/AuditReport/performance-stress-postmortem-2026-11-30.md`. Read it first — its sections, table
-columns, wording and level of evidence are the target. Also read the latest stress/audit reports in
-`docs/AuditReport/` so earlier findings are re-checked (still fixed? regressed?).
+**Report shape:** Phase 5 lists the sections and table columns. The first report in that shape (2026-11-30, removed
+once all its items were closed) is in git history: `git log --all -- docs/AuditReport/performance-stress-postmortem-2026-11-30.md`.
+Also read the latest stress/audit reports in `docs/AuditReport/` and the open items in `docs/OPEN-ITEMS.md`, so earlier
+findings are re-checked (still fixed? regressed?).
 
 ## Ground rules
 - Numbers or it didn't happen (CLAUDE.md §4): every claim has a metric, a stage, and before/after where relevant.
@@ -38,7 +39,7 @@ columns, wording and level of evidence are the target. Also read the latest stre
    `VITE_BRIDGE_URL`), then dev bridge + headless Chrome, the same setup `smoke-ui.mjs` / `bench --ui` use.
 
 ## Phase 1 — Devil's advocate + stress plan
-Spawn one `general-purpose` agent (give it the model report, the §14 table and the focus, not your opinion). It returns
+Spawn one `general-purpose` agent (give it the Phase 5 report shape, the §14 table and the focus, not your opinion). It returns
 the load patterns most likely to hurt **now**: unbounded collections (messages, rows, history, DOM), caps that are
 bypassed, per-tab state never released, hot-path re-renders, sidecar memory after heavy intelligence work, cancel under
 load, engine-specific driver behaviour. Merge with the stage list below into one stage plan; add stages for the focus
@@ -77,8 +78,8 @@ retainers, `dotnet-counters` / `dotnet-trace` for the sidecar, cap vs `TOP`/`LIM
 can name the line. Parallel `general-purpose` agents may investigate independent anomalies; you verify their claims.
 
 ## Phase 5 — The report
-Write `docs/AuditReport/performance-stress-postmortem-<yyyy-mm-dd>.md` (add `-<focus>` when focused), same structure
-as the model:
+Write `docs/AuditReport/performance-stress-postmortem-<yyyy-mm-dd>.md` (add `-<focus>` when focused), in this
+structure:
 
 1. Title, **Question asked**, **Short answer** (numbered top problems with the key numbers), **Scope** (commit, machine,
    builds, fixture).

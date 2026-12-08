@@ -1,4 +1,4 @@
-// Memory of the shell and its webview (memory audit 2026-11-27 §8: N-R2, H4, M11). Each part is for one OS and fails
+// Memory of the shell and its webview (memory audit 2026-11-27: N-R2, H4, M11). Each part is for one OS and fails
 // soft: a step that cannot be applied is logged and the app runs as it did before.
 //
 // - Windows (N-R2): while the main window is minimized or hidden, WebView2 is asked for its LOW memory target
