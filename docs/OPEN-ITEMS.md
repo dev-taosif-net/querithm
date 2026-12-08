@@ -424,7 +424,7 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   (`ClickHouseCreateHeader`), each with a `ClickHouseRefactorTests` case; a fake-server case for the "catalog unreadable"
   refusal, which has no automated test yet.
 - **2026-12-09 · ClickHouse · monitor and function-list costs not in `pnpm bench`.** Unmeasured against §14: the extra
-  identity read per physical open, the monitor's 4–5 reads per tick and its `query_log` reads on a busy server, and the
+  identity read per physical open (bounded at 15 s since review round 2), the monitor's 4–5 reads per tick and its `query_log` reads on a busy server, and the
   rename path. The `system.functions` read was measured once (318 ms, under load). Next: `pnpm bench -- --clickhouse` ids for
   them.
 - **2026-12-09 · ClickHouse · monitor: replicas and old servers.** It sees only the replica that received the request (no

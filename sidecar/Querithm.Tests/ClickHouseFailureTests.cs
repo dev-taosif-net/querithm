@@ -394,6 +394,85 @@ public class ClickHouseFailureTests
         Assert.True(await r.ReadAsync());
     }
 
+    /// <summary>
+    /// Review round 2: the command's own timer through a prepared ClickHouseQueryCommand. A result with a DateTime64(9) column
+    /// runs again; when the second run stalls, the timeout ends it (both runs killed) instead of leaving it unbounded.
+    /// </summary>
+    [Fact]
+    public async Task The_timeout_ends_a_second_run_that_stalls_and_kills_both_runs()
+    {
+        await using var server = new FakeClickHouseServer();
+        var kills = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        string? first = null, second = null;
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal))
+            {
+                kills.Enqueue(req.Query.GetValueOrDefault("param_qid"));
+                await FakeClickHouseServer.WriteRowsAsync(s, [("kill_status", "String")], [], ct: ct);
+                return;
+            }
+            if (req.Sql.StartsWith("SELECT * REPLACE", StringComparison.Ordinal))
+            {
+                second = req.QueryId;
+                await Task.Delay(Timeout.Infinite, ct); // the second run never answers
+                return;
+            }
+            first = req.QueryId;
+            await FakeClickHouseServer.WriteRowsAsync(s, [("t", "DateTime64(9, 'UTC')")], [[FakeClickHouseServer.I64(1)]], ct: ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        var cmd = ((System.Data.Common.DbConnection)c).CreateCommand();
+        cmd.CommandText = "SELECT t FROM x";
+        cmd.CommandTimeout = 1;
+        provider.PrepareCommand(cmd);
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => cmd.ExecuteReaderAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.NotNull(FindTimeout(ex));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(6), $"the timeout took {sw.Elapsed}");
+        var deadline = Stopwatch.StartNew();
+        while (!(kills.Contains(first) && kills.Contains(second)) && deadline.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        Assert.Contains(first, kills);
+        Assert.Contains(second, kills);
+        // Disposing the timed-out command clears the connection's timeout: the next statement runs.
+        cmd.Dispose();
+        server.Respond = (_, s, ct) => FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct);
+        await using var next = ((System.Data.Common.DbConnection)c).CreateCommand();
+        next.CommandText = "SELECT 1";
+        await using var r = await next.ExecuteReaderAsync();
+        Assert.True(await r.ReadAsync());
+    }
+
+    /// <summary>Review round 2: a command disposed before its timer fires cuts nothing and kills nothing later.</summary>
+    [Fact]
+    public async Task A_command_disposed_before_its_timeout_leaves_the_connection_alone()
+    {
+        await using var server = new FakeClickHouseServer();
+        var kills = 0;
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal)) Interlocked.Increment(ref kills);
+            await FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], keepAlive: true, ct: ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        await using (var cmd = ((System.Data.Common.DbConnection)c).CreateCommand())
+        {
+            cmd.CommandText = "SELECT 1";
+            cmd.CommandTimeout = 1;
+            provider.PrepareCommand(cmd);
+            await using var r = await cmd.ExecuteReaderAsync();
+            Assert.True(await r.ReadAsync());
+        }
+        await Task.Delay(1500); // past the disposed command's timeout
+        Assert.Equal(0, Volatile.Read(ref kills));
+        await using var next = ((System.Data.Common.DbConnection)c).CreateCommand();
+        next.CommandText = "SELECT 1";
+        await using var again = await next.ExecuteReaderAsync();
+        Assert.True(await again.ReadAsync());
+    }
+
     static ClickHouseTimeoutException? FindTimeout(Exception? e)
     {
         for (; e != null; e = e.InnerException)

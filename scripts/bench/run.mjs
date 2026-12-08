@@ -1380,7 +1380,12 @@ async function clickhouseMetrics() {
       await sleep(200);
       const t0 = performance.now();
       await call("query.cancel", { executionId: ex.executionId });
-      const d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "clickhouse cancel", true);
+      let d;
+      try {
+        d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "clickhouse cancel", true);
+      } catch (e) {
+        d = { state: `no query.done (${e.message})` };
+      }
       if (d.state !== "cancelled") {
         // Leave nothing running on the fixture: the 10^11-row sum would go on after the bench stops.
         await run("KILL QUERY WHERE query = 'SELECT sum(cityHash64(number)) FROM numbers(100000000000)' SYNC").catch(() => {});

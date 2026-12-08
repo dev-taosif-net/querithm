@@ -173,6 +173,28 @@ public sealed class ClickHouseRefactorTests
         finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
     }
 
+    /// <summary>
+    /// Review round 2 (after merging the definitions-based dependencies): a plain view is not a materialized view. One in
+    /// another database is a review line, not a refusal; a same-database one that selects * gets its own wording.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Plain_views_elsewhere_and_ones_that_select_star_are_review_lines_worded_as_views()
+    {
+        await using var r = await SetupAsync("CREATE VIEW {db}.sv AS SELECT * FROM {db}.src");
+        var column = await r.PreviewAsync(r.Column("src", "a"), "a2");
+        Assert.Contains(column.Warnings, w => w.StartsWith($"The view {r.Db}.sv reads {r.Db}.src but does not name a", StringComparison.Ordinal));
+        Assert.DoesNotContain(column.Warnings, w => w.Contains($"materialized view {r.Db}.sv", StringComparison.Ordinal));
+        var other = r.Db + "_p";
+        await TestClickHouse.ExecAsync($"CREATE DATABASE {other}");
+        try
+        {
+            await TestClickHouse.ExecAsync($"CREATE VIEW {other}.pv AS SELECT id FROM {r.Db}.src");
+            var table = await r.PreviewAsync(r.Table("src"), "src2");
+            Assert.Contains(table.Warnings, w => w.StartsWith($"The view {other}.pv in another database reads {r.Db}.src", StringComparison.Ordinal));
+        }
+        finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
+    }
+
     [IntegrationFact]
     public async Task Renaming_the_source_of_a_refreshable_materialized_view_changes_its_query()
     {

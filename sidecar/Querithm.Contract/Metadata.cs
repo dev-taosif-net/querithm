@@ -301,6 +301,11 @@ public sealed record Dependency
 {
     public DependencyDirection Direction { get; init; }
     public required ObjectRef Object { get; init; }
+    /// <summary>
+    /// What the related object is beyond its kind, where the engine says (ClickHouse: "materialized view", "dictionary",
+    /// "live view"; null for a plain view or table), as the explorer notes objects (<c>ObjectStamp.Note</c>).
+    /// </summary>
+    public string? Note { get; init; }
 }
 
 public sealed record SearchParams

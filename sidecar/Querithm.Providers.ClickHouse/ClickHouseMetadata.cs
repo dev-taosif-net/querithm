@@ -205,7 +205,14 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     internal static bool IsNullable(string type)
     {
         var t = type.Trim();
-        while (t.StartsWith("LowCardinality(", StringComparison.Ordinal) && t.EndsWith(')')) t = t["LowCardinality(".Length..^1].Trim();
+        while (true)
+        {
+            if (t.StartsWith("LowCardinality(", StringComparison.Ordinal) && t.EndsWith(')')) t = t["LowCardinality(".Length..^1].Trim();
+            // SimpleAggregateFunction(f, Nullable(T)) holds what its last argument holds (review round 2).
+            else if (t.StartsWith("SimpleAggregateFunction(", StringComparison.Ordinal) && t.EndsWith(')')
+                     && ClickHouseValues.LastArgument(t["SimpleAggregateFunction(".Length..^1]) is { } inner) t = inner;
+            else break;
+        }
         return t.StartsWith("Nullable(", StringComparison.Ordinal);
     }
 
@@ -273,7 +280,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     public async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
-        var found = new Dictionary<(DependencyDirection, string, string), ObjectKind>();
+        var found = new Dictionary<(DependencyDirection, string, string), (ObjectKind Kind, string? Note)>();
         await using (var cmd = (ClickHouseCommand)connection.CreateCommand())
         {
             cmd.CommandText = """
@@ -288,7 +295,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             Bind(cmd, obj);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
-                found.TryAdd((r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy, r.GetString(1), r.GetString(2)), KindOf(r.GetString(3)).Kind);
+                found.TryAdd((r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy, r.GetString(1), r.GetString(2)), KindOf(r.GetString(3)));
         }
         var engines = new Dictionary<(string, string), string>();
         var definitions = new List<(string Database, string Name, string Definition)>();
@@ -298,6 +305,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
                 SELECT database, name, engine, create_table_query FROM system.tables
                 WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary')
                   AND ((database = {db:String} AND name = {name:String}) OR position(create_table_query, {name:String}) > 0)
+                LIMIT 20000
                 """;
             Bind(cmd, obj);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -315,20 +323,20 @@ public sealed class ClickHouseMetadata : IMetadataProvider
                 if (self)
                 {
                     if (reference.Database == obj.Schema && reference.Name == obj.Name) continue;
-                    found.TryAdd((DependencyDirection.Uses, reference.Database, reference.Name), ObjectKind.Table);
+                    found.TryAdd((DependencyDirection.Uses, reference.Database, reference.Name), (ObjectKind.Table, null));
                 }
                 else if (reference.Database == obj.Schema && reference.Name == obj.Name)
-                    found.TryAdd((DependencyDirection.UsedBy, database, name), KindOf(engines[(database, name)]).Kind);
+                    found.TryAdd((DependencyDirection.UsedBy, database, name), KindOf(engines[(database, name)]));
             }
         }
-        return found.Select(f => new Dependency
+        return found.Select(f =>
         {
-            Direction = f.Key.Item1,
-            Object = new ObjectRef
+            var (kind, note) = engines.TryGetValue((f.Key.Item2, f.Key.Item3), out var engine) ? KindOf(engine) : f.Value;
+            return new Dependency
             {
-                Schema = f.Key.Item2, Name = f.Key.Item3, ObjectId = IdOf(f.Key.Item2, f.Key.Item3),
-                Kind = engines.TryGetValue((f.Key.Item2, f.Key.Item3), out var engine) ? KindOf(engine).Kind : f.Value,
-            },
+                Direction = f.Key.Item1, Note = note,
+                Object = new ObjectRef { Schema = f.Key.Item2, Name = f.Key.Item3, ObjectId = IdOf(f.Key.Item2, f.Key.Item3), Kind = kind },
+            };
         }).OrderBy(d => d.Direction).ThenBy(d => d.Object.Schema, StringComparer.Ordinal).ThenBy(d => d.Object.Name, StringComparer.Ordinal).ToArray();
     }
 

@@ -103,10 +103,11 @@ public sealed class ClickHouseLanguageService : IDialectService
     internal static bool CredentialHeader(string literal)
     {
         var name = literal.Trim('\'', '"', '`', ' ').ToUpperInvariant();
-        return name is "AUTHORIZATION" or "PROXY-AUTHORIZATION" or "COOKIE"
+        return name is "AUTHORIZATION" or "PROXY-AUTHORIZATION" or "COOKIE" or "TOKEN" or "SECRET" or "PASSPHRASE" or "CREDENTIAL" or "CREDENTIALS" or "APIKEY" or "API-KEY" or "API_KEY"
             || name.EndsWith("-KEY", StringComparison.Ordinal) || name.EndsWith("_KEY", StringComparison.Ordinal) || name.EndsWith("APIKEY", StringComparison.Ordinal)
             || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal)
-            || name.EndsWith("_SECRET", StringComparison.Ordinal) || name.Contains("PASSWORD", StringComparison.Ordinal) || name.Contains("PASSWD", StringComparison.Ordinal);
+            || name.EndsWith("_SECRET", StringComparison.Ordinal) || name.Contains("PASSWORD", StringComparison.Ordinal) || name.Contains("PASSWD", StringComparison.Ordinal)
+            || name.Contains("PASSPHRASE", StringComparison.Ordinal) || name.EndsWith("-CREDENTIAL", StringComparison.Ordinal) || name.EndsWith("_CREDENTIAL", StringComparison.Ordinal);
     }
 
     public Redaction RedactSecrets(string text) =>

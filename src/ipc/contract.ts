@@ -467,6 +467,7 @@ export interface DefinitionResult {
 export interface Dependency {
   direction: DependencyDirection;
   object: ObjectRef;
+  note?: string | null;
 }
 export interface DestructiveFinding {
   rule: string;

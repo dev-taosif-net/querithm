@@ -33,7 +33,9 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     int _timeoutS;
     Timer? _timer;
     volatile bool _timedOut;
-    volatile bool _disposed;
+    bool _disposed;
+    /// <summary>Review round 2: the timer's callback and Dispose take turns, so a late callback never cuts the next statement.</summary>
+    readonly Lock _timerGate = new();
 
     /// <summary>
     /// The command timeout is Querithm's own timer (lead review of D5): the driver turns a non-zero timeout into the
@@ -63,10 +65,15 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
 
     void TimedOut()
     {
-        // Review round 1: a callback that starts after the command was disposed must not cut the next statement's sockets.
-        if (_disposed) return;
-        _timedOut = true;
-        Owner.AbortStreams(_timeoutS);
+        // A callback that runs after the command was disposed must not cut the next statement's sockets (review rounds 1–2):
+        // the check and the cut happen under the gate Dispose takes. No driver call runs under it (the kill is sent in the
+        // background, the cut closes sockets).
+        lock (_timerGate)
+        {
+            if (_disposed) return;
+            _timedOut = true;
+            Owner.AbortStreams(_timeoutS);
+        }
         if (ClickHouseProvider.QueryIdOf(this) is { Length: > 0 } id) ClickHouseProvider.SendKill(Owner, id);
     }
 
@@ -74,10 +81,13 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     {
         if (disposing)
         {
-            _disposed = true;
+            lock (_timerGate)
+            {
+                _disposed = true;
+                // The connection's next statement (a provider read, the next run) is not this one's timeout.
+                if (_timedOut) Owner.ClearTimeout();
+            }
             _timer?.Dispose();
-            // The connection's next statement (a provider read, the next run) is not this one's timeout.
-            if (_timedOut) Owner.ClearTimeout();
         }
         base.Dispose(disposing);
     }

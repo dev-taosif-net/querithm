@@ -52,7 +52,7 @@ internal static class ClickHouseValues
     }
 
     /// <summary>The text after the last top-level comma of an argument list (<c>groupArrayArray(10), Array(String)</c> → Array(String)).</summary>
-    static string? LastArgument(string args)
+    internal static string? LastArgument(string args)
     {
         var depth = 0;
         var quoted = false;

@@ -150,15 +150,16 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     /// </summary>
     public void AbortStreams() => AbortStreams(null);
 
-    /// <summary>
-    /// <see cref="AbortStreams()"/> because a command ran past its timeout (<paramref name="timeoutS"/>): a read on a cut
-    /// socket then ends with <see cref="ClickHouseTimeoutException"/>, which says so, instead of an I/O error.
-    /// </summary>
+    /// <summary>The command timeout that fired on this connection (0: none): a socket that connects after it sends nothing.</summary>
     int _timeoutS;
 
     /// <summary>A new command starts: a timeout an earlier one left on this connection no longer applies.</summary>
     internal void ClearTimeout() => Volatile.Write(ref _timeoutS, 0);
 
+    /// <summary>
+    /// <see cref="AbortStreams()"/> because a command ran past its timeout (<paramref name="timeoutS"/>): a read on a cut
+    /// socket then ends with <see cref="ClickHouseTimeoutException"/>, which says so, instead of an I/O error.
+    /// </summary>
     internal void AbortStreams(int? timeoutS)
     {
         // Review round 1: a socket still connecting when the timer fired is not in the list yet; it ends at its connect.

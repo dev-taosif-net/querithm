@@ -57,20 +57,29 @@ public sealed class ClickHouseActivity : IActivityProvider
     public async Task<SessionKey> IdentityAsync(DbConnection connection, CancellationToken ct)
     {
         var sent = ClickHouseProvider.NewQueryId();
+        // Review round 2: a limit of its own (it runs on every physical open, after the open's own bounded read).
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(IdentityLimit);
         try
         {
             var (queryId, startMs) = await ReadAsync(connection, IdentitySql, null, async (r, t) =>
             {
                 if (!await r.ReadAsync(t).ConfigureAwait(false)) throw new InvalidOperationException("The server did not answer the identity read.");
                 return (r.GetString(0), Convert.ToInt64(r.GetValue(1), CultureInfo.InvariantCulture));
-            }, ct, sent).ConfigureAwait(false);
+            }, limit.Token, sent).ConfigureAwait(false);
             return KeyOf(queryId, startMs);
         }
         catch (ClickHouseServerException ex) when (!SignInRejected(ex))
         {
             return KeyOf(sent, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
+        catch (Exception ex) when (limit.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"The server did not answer the identity read within {IdentityLimit.TotalSeconds:0} s.", ex);
+        }
     }
+
+    internal static readonly TimeSpan IdentityLimit = TimeSpan.FromSeconds(15);
 
     internal const string IdentitySql = "SELECT queryID(), toUnixTimestamp64Milli(now64(3))";
 
