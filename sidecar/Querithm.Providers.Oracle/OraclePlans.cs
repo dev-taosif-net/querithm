@@ -166,14 +166,41 @@ public sealed class OraclePlans : IPlanProvider
             sqlId = r.GetString(0);
             child = Convert.ToInt64(r.GetValue(1), CultureInfo.InvariantCulture);
         }
-        await using var read = Command(connection,
-            $"SELECT {Columns}, last_starts, last_output_rows, last_elapsed_time, last_cr_buffer_gets, last_cu_buffer_gets, last_disk_reads, last_tempseg_size, last_memory_used " +
-            "FROM V$SQL_PLAN_STATISTICS_ALL WHERE sql_id = :s AND child_number = :c ORDER BY id");
-        read.Parameters.Add(new OracleParameter("s", sqlId));
-        read.Parameters.Add(new OracleParameter("c", child));
-        var rows = await Read(read, true, ct).ConfigureAwait(false);
-        if (rows.Count == 0) throw new NotSupportedException("Oracle no longer holds the statement's cursor (it was aged out of the shared pool), so its actual plan cannot be read. Ask for it again.");
+        async Task<List<Operation>> StatisticsAsync(CancellationToken c)
+        {
+            await using var read = Command(connection,
+                $"SELECT {Columns}, last_starts, last_output_rows, last_elapsed_time, last_cr_buffer_gets, last_cu_buffer_gets, last_disk_reads, last_tempseg_size, last_memory_used " +
+                "FROM V$SQL_PLAN_STATISTICS_ALL WHERE sql_id = :s AND child_number = :c ORDER BY id");
+            read.Parameters.Add(new OracleParameter("s", sqlId));
+            read.Parameters.Add(new OracleParameter("c", child));
+            return await Read(read, true, c).ConfigureAwait(false);
+        }
+        var rows = await ReadStatisticsAsync(StatisticsAsync, StatisticsReads, StatisticsDelay, ct).ConfigureAwait(false);
+        if (rows.Count == 0) throw new NotSupportedException(AgedOut);
         return rows;
+    }
+
+    internal const string AgedOut = "Oracle no longer holds the statement's cursor (it was aged out of the shared pool), so its actual plan cannot be read. Ask for it again.";
+
+    /// <summary>Reads of the run's statistics before the plan is refused as aged out, and the wait between them.</summary>
+    internal const int StatisticsReads = 4;
+    internal static readonly TimeSpan StatisticsDelay = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
+    /// The finished run's statistics, read again a few times when the server lists none yet: on a freshly started instance
+    /// the first actual plan once found its cursor's rows missing and was refused as aged out (D4 S13 STATUS; not seen again
+    /// since, not even after a flushed shared pool). Only the statistics are read again — never the user's statement, which
+    /// may change data. Bounded: <paramref name="reads"/> reads, <paramref name="delay"/> apart (under a second), and the
+    /// caller's token ends the wait.
+    /// </summary>
+    internal static async Task<List<Operation>> ReadStatisticsAsync(Func<CancellationToken, Task<List<Operation>>> read, int reads, TimeSpan delay, CancellationToken ct)
+    {
+        for (var i = 1; ; i++)
+        {
+            var rows = await read(ct).ConfigureAwait(false);
+            if (rows.Count > 0 || i >= reads) return rows;
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

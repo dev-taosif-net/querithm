@@ -265,8 +265,7 @@ public sealed class OracleProvider : IDbProvider
             if (tunnel is { } via && !OracleTunnelPeer.StayedOnForward(onForward!, profile.Port!.Value))
                 throw new InvalidOperationException(OracleErrors.TunnelBypassed(via.Host, via.Port));
             var product = await ReadProductAsync(c, ct).ConfigureAwait(false);
-            if (MajorOf(c.ServerVersion) is { } major && major < MinimumMajor)
-                throw new NotSupportedException($"This server runs Oracle {product.Version}. Querithm connects to Oracle {MinimumMajor}c or later.");
+            if (VersionRefusal(c.ServerVersion, product.Version) is { } tooOld) throw new NotSupportedException(tooOld);
             Products.AddOrUpdate(c, product);
             return c;
         }
@@ -276,6 +275,15 @@ public sealed class OracleProvider : IDbProvider
             throw;
         }
     }
+
+    /// <summary>
+    /// Why a server older than Oracle 19c is refused (the handshake's version decides; <paramref name="shown"/> is the
+    /// version the message names), or null. The connection is closed then, before the tab uses it.
+    /// </summary>
+    internal static string? VersionRefusal(string? serverVersion, string shown) =>
+        MajorOf(serverVersion) is { } major && major < MinimumMajor
+            ? $"This server runs Oracle {shown}. Querithm connects to Oracle {MinimumMajor}c or later."
+            : null;
 
     internal static int? MajorOf(string? version) =>
         version != null && int.TryParse(version.Split('.')[0], NumberStyles.None, CultureInfo.InvariantCulture, out var m) ? m : null;
