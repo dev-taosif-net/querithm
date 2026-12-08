@@ -69,7 +69,8 @@ public static class TSqlParsing
     /// <summary>
     /// Chain operators (OR, AND, arithmetic, NOT, JOIN, UNION / EXCEPT / INTERSECT) in one statement, plus
     /// <see cref="ControlFlowWeight"/> per IF / WHILE in the batch, past which text is not parsed. A single chain of
-    /// 1,000,000 terms parses on <see cref="DeepStack"/>, and 250,000 nested IFs do: one IF level costs about as much
+    /// 1,000,000 terms parses on <see cref="DeepStack"/> (a parse measured on Windows; walking the tree, below, sets the
+    /// limit now), and 250,000 nested IFs do: one IF level costs about as much
     /// stack as four chain terms (on a pool thread 1,000 nested IFs parsed against 8,000 chain terms), so a chain inside
     /// nested IFs stays within the stack too. A statement's chain ends at its <c>;</c> or at the next statement verb outside
     /// parentheses (INSERT, UPDATE, DECLARE, EXEC …; not SELECT, which UNION chains), a batch's IFs at GO: a script of
@@ -82,6 +83,15 @@ public static class TSqlParsing
 
     /// <summary>Chain terms one IF or WHILE counts for (see <see cref="MaxChainOperators"/>).</summary>
     public const int ControlFlowWeight = 4;
+
+    /// <summary>
+    /// Chain terms one JOIN, CROSS / OUTER (APPLY), PIVOT / UNPIVOT or set operator (UNION, EXCEPT, INTERSECT) counts for
+    /// in the parse's limit (2026-12-08). Querithm's own walks over a FROM clause or a set operation recurse once per
+    /// item (`ResultSources.Flatten`, completion's `Scope.Flatten`, the reference finder's `Collect`, `SelectItems`), at
+    /// about 600 B a level in Release and 930 B in Debug on Windows against ScriptDom's 160 B per OR; 390,000 JOINs
+    /// overflowed the deep stack in a Debug build. Weighted 6, a statement holds at most about 66,000 of them.
+    /// </summary>
+    public const int FromItemWeight = 6;
 
     /// <summary>
     /// The ScriptDom parse every caller uses: lexes once, refuses text nested or chained beyond what <see cref="DeepStack"/>
@@ -204,7 +214,9 @@ public static class TSqlParsing
     /// format, whose cost is a chain's length, not how many IFs a batch has (review 2026-11-26: a 5,001-line seed script
     /// of IF NOT EXISTS … INSERT was refused).
     /// </param>
-    internal static string? TooDeep(IList<TSqlParserToken> tokens, int maxNesting, long maxChain, int controlWeight = ControlFlowWeight)
+    /// <param name="fromItemWeight">Chain terms a JOIN / APPLY / PIVOT / set operator counts for: <see cref="FromItemWeight"/> for
+    /// the parse, 1 for format (its cost is the chain's length).</param>
+    internal static string? TooDeep(IList<TSqlParserToken> tokens, int maxNesting, long maxChain, int controlWeight = ControlFlowWeight, int fromItemWeight = FromItemWeight)
     {
         // Open frames: parentheses, CASE and BEGIN blocks (both closed by END), and the current run of NOT / ~.
         int parens = 0, blocks = 0, unary = 0;
@@ -241,14 +253,17 @@ public static class TSqlParsing
                     chain = 0;
                     break;
                 case TSqlTokenType.Go: chain = 0; control = 0; break;
-                case TSqlTokenType.Or or TSqlTokenType.And or TSqlTokenType.Not or TSqlTokenType.Tilde or TSqlTokenType.Join
+                case TSqlTokenType.Or or TSqlTokenType.And or TSqlTokenType.Not or TSqlTokenType.Tilde
                     or TSqlTokenType.Plus or TSqlTokenType.Minus or TSqlTokenType.Star or TSqlTokenType.Divide or TSqlTokenType.PercentSign
-                    or TSqlTokenType.Ampersand or TSqlTokenType.VerticalLine or TSqlTokenType.Circumflex
-                    or TSqlTokenType.Union or TSqlTokenType.Except or TSqlTokenType.Intersect
-                    // CROSS / OUTER APPLY and PIVOT / UNPIVOT nest left-deep like JOIN (round-3 review 2026-11-26: 200,000
-                    // APPLYs ended a 16 MiB stack); LEFT OUTER JOIN counts twice, which only refuses earlier.
-                    or TSqlTokenType.Cross or TSqlTokenType.Outer or TSqlTokenType.Pivot or TSqlTokenType.Unpivot:
+                    or TSqlTokenType.Ampersand or TSqlTokenType.VerticalLine or TSqlTokenType.Circumflex:
                     chain++;
+                    break;
+                // CROSS / OUTER APPLY and PIVOT / UNPIVOT nest left-deep like JOIN (round-3 review 2026-11-26: 200,000
+                // APPLYs ended a 16 MiB stack); LEFT OUTER JOIN counts twice, which only refuses earlier. Each weighs
+                // FromItemWeight: Querithm's own recursive walks over these cost more stack than ScriptDom's.
+                case TSqlTokenType.Join or TSqlTokenType.Union or TSqlTokenType.Except or TSqlTokenType.Intersect
+                    or TSqlTokenType.Cross or TSqlTokenType.Outer or TSqlTokenType.Pivot or TSqlTokenType.Unpivot:
+                    chain += fromItemWeight;
                     break;
             }
             if (parens + blocks + unary > maxNesting)

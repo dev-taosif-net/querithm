@@ -133,6 +133,26 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   PostgreSQL has). Next: run such a script on the fixture per engine; refuse with the reason where it fails, as for
   SQLite and DuckDB (`RefactorService.PreviewRenameAsync`, `COLUMN_RENAME_REFUSAL` in `src/explorer/menus.ts`).
 
+- **2026-12-08 · SQL Server · analysis limits: stack per level on Linux not measured.** `TSqlParsing.MaxChainOperators`
+  went from 750,000 to 400,000 and a JOIN / APPLY / PIVOT / set operator now counts 6 (`FromItemWeight`), from one CI
+  crash (ubuntu-24.04, a ScriptDom walk overflowed 256 MiB at about 668,000 ORs, about 2.5× the 160 B a level measured on
+  Windows) and Windows measurements of Querithm's own walks (`ResultSources.Flatten` about 600 B a JOIN in Release,
+  930 B in Debug). Why Linux takes more is not known. Next: a probe test in CI that walks growing chains on
+  `DeepStack` on ubuntu and macOS and prints the depth reached; check that the limits leave at least 30 % on each.
+- **2026-12-08 · SQL Server · dynamic SQL multiplies the analysis budget (pre-existing).** `Classifier.Dynamic`
+  (`sidecar/Querithm.Intelligence.TSql/Classifier.cs` ~217) parses and walks an `EXEC('…')` literal on the same deep stack
+  while the outer walk is open, up to `MaxDynamicDepth` (4), and each literal gets the full chain budget: about 100,000
+  nested IFs per level with 400,000 ORs innermost classified in 74 s on Windows (Debug) without a cancel, and would need
+  more than 256 MiB at the Linux rate. Every run classifies its text, so such a script could end the background
+  service. Next: count a literal's terms against the outer statement's budget (or halve it per level); a `DeepStackTests`
+  case with four nested EXEC literals.
+- **2026-12-08 · SQL Server · find usages / rename on a long JOIN or UNION chain is quadratic and cannot be cancelled
+  (pre-existing).** `TSqlReferenceFinder.Collect` (~186) and `SelectItems.Outputs` build nested `Concat`s (linear per
+  item): 12,500 JOINs 2 s, 25,000 3 s, 50,000 16 s (Release); `Find` takes no CancellationToken and `DeepStack.Run`
+  blocks until it ends. Next: collect into one list; pass the request's token; a timing case with 50,000 JOINs.
+- **2026-12-08 · Release notes · the lower T-SQL analysis limit.** A statement with more than 400,000 operators (or
+  about 66,000 JOINs) is now refused for analysis (750,000 before): on Production it then asks for the destructive-run
+  confirmation, and editor help is off for it. Next: one line in the next `docs/release-notes/` under Production safety.
 ## Busy feedback
 
 - **2026-12-07 · All engines · a COMMIT or ROLLBACK that never answers has no Cancel** (decided, not built). Script as,

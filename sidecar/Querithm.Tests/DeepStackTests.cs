@@ -136,8 +136,10 @@ public class DeepStackTests
     [Fact]
     public void Nested_ifs_count_four_chain_terms_each()
     {
-        // 250,000 nested IFs parse on the deep stack; one IF costs about four chain terms of stack.
-        Assert.Contains("too many", TSqlParsing.TooDeep(Lex(string.Concat(Enumerable.Repeat("IF 1=1 ", 187_501)) + "SELECT 1")));
+        // 250,000 nested IFs parse on the deep stack; one IF costs about four chain terms of stack. At the edge, not past it.
+        var edge = (int)(TSqlParsing.MaxChainOperators / TSqlParsing.ControlFlowWeight);
+        Assert.Null(TSqlParsing.TooDeep(Lex(string.Concat(Enumerable.Repeat("IF 1=1 ", edge)) + "SELECT 1")));
+        Assert.Contains("too many", TSqlParsing.TooDeep(Lex(string.Concat(Enumerable.Repeat("IF 1=1 ", edge + 1)) + "SELECT 1")));
         Assert.Null(TSqlParsing.TooDeep(Lex(string.Concat(Enumerable.Repeat("IF 1=1 ", 1_000)) + "SELECT 1")));
     }
 
@@ -202,6 +204,29 @@ public class DeepStackTests
         Assert.NotEmpty(scan.Hits);
         finder.TargetAt(sql, 16, ctx);
         finder.LocalOccurrences(sql, 16);
+        Assert.NotNull(ResultSources.Trace(sql, Empty, 0));
+    }
+
+    static string JoinChain(int joins) =>
+        "SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, joins).Select(i => $" JOIN dbo.t t{i} ON 1=1"));
+
+    [Fact]
+    public void Joins_count_as_from_items_against_the_chain_limit()
+    {
+        // 2026-12-08: Querithm's own walks recurse once per JOIN at about four times ScriptDom's stack a level, so a JOIN
+        // weighs FromItemWeight terms; 390,000 JOINs (inside the old 750,000 limit) overflowed the deep stack.
+        var edge = (int)(TSqlParsing.MaxChainOperators / TSqlParsing.FromItemWeight);
+        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(edge))));
+        Assert.Contains("too many", TSqlParsing.TooDeep(Lex(JoinChain(edge + 1))));
+        // Format keeps counting a JOIN once (its limit is about the generator's time, not stack).
+        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(Formatting.MaxChainOperators - 10)), 1_000, Formatting.MaxChainOperators, controlWeight: 0, fromItemWeight: 1));
+    }
+
+    [Fact]
+    public void Result_sources_trace_a_join_chain_at_the_limit_without_ending_the_process()
+    {
+        // ResultSources.Flatten recurses once per JOIN: the longest chain the parse accepts must trace on the deep stack.
+        var sql = JoinChain((int)(TSqlParsing.MaxChainOperators / TSqlParsing.FromItemWeight));
         Assert.NotNull(ResultSources.Trace(sql, Empty, 0));
     }
 

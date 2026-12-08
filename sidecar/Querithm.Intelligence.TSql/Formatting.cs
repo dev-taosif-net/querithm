@@ -49,7 +49,7 @@ public static class Formatting
         if (parsed.Errors.Count > 0 || parsed.Script == null)
             return new FormatResult { Text = text, Error = $"Cannot format: line {parsed.Errors[0].Line}: {parsed.Errors[0].Message}" };
         // Parentheses (subqueries) and CASE nest the generator's indentation too: the same depth limit (Gemini review 2026-11-26).
-        if (TSqlParsing.TooDeep(parsed.Tokens, MaxStatementDepth, MaxChainOperators, controlWeight: 0) is { } tooLong)
+        if (TSqlParsing.TooDeep(parsed.Tokens, MaxStatementDepth, MaxChainOperators, controlWeight: 0, fromItemWeight: 1) is { } tooLong)
             return new FormatResult { Text = text, Error = "Cannot format: " + tooLong.Replace("to analyse", "to format", StringComparison.Ordinal) };
         var depth = new StatementDepth();
         parsed.Script.Accept(depth); // on the caller's deep stack (lang.format runs on DeepStack)
