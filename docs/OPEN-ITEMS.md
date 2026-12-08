@@ -151,7 +151,8 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   item): 12,500 JOINs 2 s, 25,000 3 s, 50,000 16 s (Release); `Find` takes no CancellationToken and `DeepStack.Run`
   blocks until it ends. Next: collect into one list; pass the request's token; a timing case with 50,000 JOINs.
 - **2026-12-08 · Release notes · the lower T-SQL analysis limit.** A statement with more than 400,000 operators (or
-  about 66,000 JOINs) is now refused for analysis (750,000 before): on Production it then asks for the destructive-run
+  about 66,000 JOINs, UNION ALL rows of a seed script, EXCEPTs or INTERSECTs; about 33,000 LEFT / RIGHT / FULL OUTER or
+  CROSS JOINs) is now refused for analysis (750,000 before): on Production it then asks for the destructive-run
   confirmation, and editor help is off for it. Next: one line in the next `docs/release-notes/` under Production safety.
 ## Busy feedback
 

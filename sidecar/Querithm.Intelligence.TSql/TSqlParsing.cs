@@ -75,7 +75,7 @@ public static class TSqlParsing
     /// nested IFs stays within the stack too. A statement's chain ends at its <c>;</c> or at the next statement verb outside
     /// parentheses (INSERT, UPDATE, DECLARE, EXEC …; not SELECT, which UNION chains), a batch's IFs at GO: a script of
     /// many short statements is not refused for its total size (completion audit 2026-11-25 review).
-    /// 2026-12-08: lowered from 750,000. Walking a parsed chain (a TSqlFragmentVisitor) takes more stack than parsing it,
+    /// A JOIN, APPLY, PIVOT or set operator counts <see cref="FromItemWeight"/>. 2026-12-08: lowered from 750,000. Walking a parsed chain (a TSqlFragmentVisitor) takes more stack than parsing it,
     /// and on Linux (CI's ubuntu-24.04) the walk overflowed the deep stack after about 668,000 chained ORs inside 9,990
     /// parentheses, which ended the test host; 400,000 leaves about 40 % below that.
     /// </summary>
@@ -246,6 +246,10 @@ public static class TSqlParsing
                 // UPDATE( is a trigger's UPDATE(column) test inside an expression: `IF UPDATE(a) OR UPDATE(b) OR …` is one chain.
                 case TSqlTokenType.Update when parens == 0 && NextCode(tokens, i)?.TokenType == TSqlTokenType.LeftParenthesis:
                     break;
+                // MERGE JOIN is a join hint (`a INNER MERGE JOIN b`), not a MERGE statement: it must not end the chain
+                // (2026-12-08 review: 500,000 `INNER MERGE JOIN`s passed the limit and overflowed ResultSources.Flatten).
+                case TSqlTokenType.Merge when NextCode(tokens, i)?.TokenType == TSqlTokenType.Join:
+                    break;
                 case TSqlTokenType.Insert or TSqlTokenType.Delete or TSqlTokenType.Update or TSqlTokenType.Merge or TSqlTokenType.Declare
                     or TSqlTokenType.Set or TSqlTokenType.Exec or TSqlTokenType.Execute or TSqlTokenType.Print or TSqlTokenType.Raiserror
                     or TSqlTokenType.Create or TSqlTokenType.Alter or TSqlTokenType.Drop or TSqlTokenType.Truncate or TSqlTokenType.Return
@@ -259,8 +263,9 @@ public static class TSqlParsing
                     chain++;
                     break;
                 // CROSS / OUTER APPLY and PIVOT / UNPIVOT nest left-deep like JOIN (round-3 review 2026-11-26: 200,000
-                // APPLYs ended a 16 MiB stack); LEFT OUTER JOIN counts twice, which only refuses earlier. Each weighs
-                // FromItemWeight: Querithm's own recursive walks over these cost more stack than ScriptDom's.
+                // APPLYs ended a 16 MiB stack); CROSS JOIN and LEFT / RIGHT / FULL OUTER JOIN count twice, which only
+                // refuses earlier. Each weighs FromItemWeight: Querithm's own recursive walks over these cost more stack
+                // than ScriptDom's.
                 case TSqlTokenType.Join or TSqlTokenType.Union or TSqlTokenType.Except or TSqlTokenType.Intersect
                     or TSqlTokenType.Cross or TSqlTokenType.Outer or TSqlTokenType.Pivot or TSqlTokenType.Unpivot:
                     chain += fromItemWeight;
@@ -269,7 +274,9 @@ public static class TSqlParsing
             if (parens + blocks + unary > maxNesting)
                 return $"This script nests parentheses, CASE, BEGIN … END and NOT more than {maxNesting:N0} levels deep, too deep to analyse.";
             if (chain + controlWeight * control > maxChain)
-                return $"This script has a statement with more than {maxChain:N0} operators (OR, AND, +, UNION, JOIN, IF and similar), too many to analyse.";
+                return fromItemWeight > 1
+                    ? $"This script has a statement with too many operators to analyse: more than {maxChain:N0}, where OR, AND and + count 1, an IF {controlWeight} and a JOIN, APPLY or UNION {fromItemWeight} (about {maxChain / fromItemWeight:N0} JOINs or UNION ALL rows)."
+                    : $"This script has a statement with more than {maxChain:N0} operators (OR, AND, +, UNION, JOIN, IF and similar), too many to analyse.";
         }
         return null;
     }

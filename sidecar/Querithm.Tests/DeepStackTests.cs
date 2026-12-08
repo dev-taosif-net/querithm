@@ -218,8 +218,23 @@ public class DeepStackTests
         var edge = (int)(TSqlParsing.MaxChainOperators / TSqlParsing.FromItemWeight);
         Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(edge))));
         Assert.Contains("too many", TSqlParsing.TooDeep(Lex(JoinChain(edge + 1))));
-        // Format keeps counting a JOIN once (its limit is about the generator's time, not stack).
-        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(Formatting.MaxChainOperators - 10)), 1_000, Formatting.MaxChainOperators, controlWeight: 0, fromItemWeight: 1));
+        // A MERGE join hint is not a MERGE statement: it does not start a new count (2026-12-08 review).
+        static string MergeJoins(int joins) =>
+            "SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, joins).Select(i => $" INNER MERGE JOIN dbo.t t{i} ON 1=1"));
+        Assert.Null(TSqlParsing.TooDeep(Lex(MergeJoins(edge))));
+        Assert.Contains("too many", TSqlParsing.TooDeep(Lex(MergeJoins(edge + 1))));
+        // A MERGE statement after a SELECT still starts a new one.
+        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(edge) + ";" + Environment.NewLine + "MERGE dbo.t AS x USING dbo.t AS y ON 1=1 WHEN MATCHED THEN DELETE;"), TSqlParsing.MaxNesting, TSqlParsing.MaxChainOperators));
+    }
+
+    [Fact]
+    public void Format_counts_a_join_once()
+    {
+        // Format's limit is about its generator's time, not stack: 5,000 JOINs (30,000 weighted) still format.
+        var sql = JoinChain(5_000);
+        Assert.Null(TSqlParsing.TooDeep(Lex(sql), Formatting.MaxStatementDepth, Formatting.MaxChainOperators, controlWeight: 0, fromItemWeight: 1));
+        var r = new TSqlLanguageService().Format(new FormatParams { Text = sql, Dialect = Dialect.Tsql });
+        Assert.Null(r.Error);
     }
 
     [Fact]
@@ -227,7 +242,8 @@ public class DeepStackTests
     {
         // ResultSources.Flatten recurses once per JOIN: the longest chain the parse accepts must trace on the deep stack.
         var sql = JoinChain((int)(TSqlParsing.MaxChainOperators / TSqlParsing.FromItemWeight));
-        Assert.NotNull(ResultSources.Trace(sql, Empty, 0));
+        var traced = ResultSources.Trace(sql, Empty, 0);
+        Assert.False(traced.Why?.StartsWith("Querithm could not parse", StringComparison.Ordinal) ?? false, traced.Why); // it reached Flatten
     }
 
     [Fact]
