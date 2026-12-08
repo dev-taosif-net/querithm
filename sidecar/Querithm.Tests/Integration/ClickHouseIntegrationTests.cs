@@ -492,28 +492,40 @@ public sealed class ClickHouseIntegrationTests
 
     /// <summary>Review round 1: a source table lists the materialized views that read it (measured), so the directions are those.</summary>
     [IntegrationFact]
-    public async Task Dependencies_name_the_materialized_views_a_table_feeds_and_the_tables_they_read()
+    public async Task Dependencies_name_views_materialized_views_their_targets_and_dictionaries_both_ways()
     {
+        await TestClickHouse.ExecAsync("DROP VIEW IF EXISTS querithm.ch_dep_v2");
+        await TestClickHouse.ExecAsync("DROP DICTIONARY IF EXISTS querithm.ch_dep_dict");
+        await TestClickHouse.ExecAsync("DROP VIEW IF EXISTS querithm.ch_dep_v");
         await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_dep_mv SYNC");
         await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_dep_dst SYNC");
         await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_dep_src SYNC");
-        await TestClickHouse.ExecAsync("CREATE TABLE querithm.ch_dep_src (a UInt64) ENGINE = MergeTree ORDER BY a");
+        await TestClickHouse.ExecAsync("CREATE TABLE querithm.ch_dep_src (a UInt64, b UInt64) ENGINE = MergeTree ORDER BY a");
         await TestClickHouse.ExecAsync("CREATE TABLE querithm.ch_dep_dst (a UInt64) ENGINE = MergeTree ORDER BY a");
         await TestClickHouse.ExecAsync("CREATE MATERIALIZED VIEW querithm.ch_dep_mv TO querithm.ch_dep_dst AS SELECT a FROM querithm.ch_dep_src");
+        // Lead review: ordinary views, a materialized view's TO target and dictionaries are read from their definitions.
+        await TestClickHouse.ExecAsync("CREATE VIEW querithm.ch_dep_v AS WITH ch_dep_cte AS (SELECT 1 AS a) SELECT s.a, extract(DAY FROM now()) AS d FROM querithm.ch_dep_src AS s JOIN ch_dep_cte USING (a) ARRAY JOIN [1] AS ch_dep_dst");
+        await TestClickHouse.ExecAsync($"CREATE DICTIONARY querithm.ch_dep_dict (a UInt64, b UInt64) PRIMARY KEY a SOURCE(CLICKHOUSE(TABLE 'ch_dep_src' USER '{TestClickHouse.Admin}' PASSWORD '{TestClickHouse.Password()}')) LAYOUT(FLAT()) LIFETIME(0)");
+        await TestClickHouse.ExecAsync("CREATE VIEW querithm.ch_dep_v2 AS SELECT dictGet('querithm.ch_dep_dict', 'b', toUInt64(1)) AS x FROM numbers(1)");
         await using var h = new TestClickHouse.Host();
         var sid = await h.OpenAsync(TestClickHouse.Http());
-        var profileId = h.Services.Sessions.All.Single().Profile.Id;
-        var src = await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = "querithm", Name = "ch_dep_src", Kind = ObjectKind.Table } });
-        var used = Assert.Single(src);
-        Assert.Equal((DependencyDirection.UsedBy, "ch_dep_mv"), (used.Direction, used.Object.Name));
-        var mv = await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = "querithm", Name = "ch_dep_mv", Kind = ObjectKind.View } });
-        var uses = Assert.Single(mv);
-        Assert.Equal((DependencyDirection.Uses, "ch_dep_src"), (uses.Direction, uses.Object.Name));
+        async Task<(DependencyDirection, string)[]> Deps(string name, ObjectKind kind) =>
+            [.. (await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = "querithm", Name = name, Kind = kind } }))
+                .Select(d => (d.Direction, d.Object.Name)).OrderBy(d => d.Direction).ThenBy(d => d.Name, StringComparer.Ordinal)];
+        Assert.Equal([(DependencyDirection.UsedBy, "ch_dep_dict"), (DependencyDirection.UsedBy, "ch_dep_mv"), (DependencyDirection.UsedBy, "ch_dep_v")], await Deps("ch_dep_src", ObjectKind.Table));
+        Assert.Equal([(DependencyDirection.Uses, "ch_dep_dst"), (DependencyDirection.Uses, "ch_dep_src")], await Deps("ch_dep_mv", ObjectKind.View));
+        // The TO target is written by the view; an ARRAY JOIN alias of the same name in another view is no reference.
+        Assert.Equal([(DependencyDirection.UsedBy, "ch_dep_mv")], await Deps("ch_dep_dst", ObjectKind.Table));
+        Assert.Equal([(DependencyDirection.Uses, "ch_dep_src")], await Deps("ch_dep_v", ObjectKind.View));
+        Assert.Equal(new[] { (DependencyDirection.Uses, "ch_dep_src"), (DependencyDirection.UsedBy, "ch_dep_v2") }.OrderBy(d => d.Item1).ToArray(), await Deps("ch_dep_dict", ObjectKind.Table));
         var alter = await Assert.ThrowsAnyAsync<Exception>(() => h.Rpc.MetaScript(new ScriptParams
         {
             SessionId = sid, Object = new ObjectRef { Schema = "querithm", Name = "ch_dep_mv", Kind = ObjectKind.View }, Kind = ScriptKind.Alter,
         }));
         Assert.Contains("MODIFY QUERY", alter.Message);
+        await TestClickHouse.ExecAsync("DROP VIEW querithm.ch_dep_v2");
+        await TestClickHouse.ExecAsync("DROP DICTIONARY querithm.ch_dep_dict");
+        await TestClickHouse.ExecAsync("DROP VIEW querithm.ch_dep_v");
         await TestClickHouse.ExecAsync("DROP TABLE querithm.ch_dep_mv SYNC");
     }
 

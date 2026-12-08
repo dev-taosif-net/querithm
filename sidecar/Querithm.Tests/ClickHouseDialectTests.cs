@@ -406,6 +406,31 @@ public class ClickHouseDialectTests
             ClickHouseQueryCommand.Wrap("SELECT 1", ["we`ird"], [0]));
     }
 
+    // ---- definitions read on tokens (View dependencies) ----
+
+    [Theory]
+    [InlineData("CREATE VIEW d.v AS SELECT a FROM d.t", "R:d.t")]
+    [InlineData("CREATE VIEW d.v AS SELECT a FROM `my db`.\"T x\" AS s INNER JOIN t2 USING (a)", "R:d.t2|R:my db.T x")]
+    [InlineData("CREATE VIEW d.v AS WITH c AS (SELECT 1 AS a) SELECT * FROM c, d.t", "R:d.t")]
+    [InlineData("CREATE VIEW d.v AS SELECT * FROM d.a AS x, d.b y, `c` WHERE 1", "R:d.a|R:d.b|R:d.c")]
+    [InlineData("CREATE VIEW d.v AS SELECT extract(DAY FROM x) AS e, trim(BOTH ' ' FROM s) FROM numbers(10) ARRAY JOIN arr AS fake", "")]
+    [InlineData("CREATE VIEW d.v AS SELECT * FROM (SELECT * FROM d.inner_t) JOIN remote('h', d.r) USING (a)", "R:d.inner_t")]
+    [InlineData("CREATE MATERIALIZED VIEW d.mv TO d.dst (`a` UInt64) AS SELECT a FROM d.src", "W:d.dst|R:d.src")]
+    [InlineData("CREATE MATERIALIZED VIEW d.mv (`a` UInt64) ENGINE = Memory AS SELECT a FROM d.src", "R:d.src")]
+    [InlineData("CREATE VIEW d.v AS SELECT dictGet('o.dict', 'x', 1), dictGetOrDefault('dict2', 'x', 1, 0) FROM d.t", "R:d.dict2|R:d.t|R:o.dict")]
+    [InlineData("CREATE DICTIONARY d.dict (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'src' DB 'o' PASSWORD '[HIDDEN]')) LAYOUT(FLAT()) LIFETIME(0)", "R:o.src")]
+    [InlineData("CREATE DICTIONARY d.dict (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(FLAT()) LIFETIME(0)", "R:d.src")]
+    [InlineData("CREATE DICTIONARY d.dict (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(QUERY 'SELECT k FROM o.q WHERE k > 0')) LAYOUT(FLAT()) LIFETIME(0)", "R:o.q")]
+    [InlineData("CREATE DICTIONARY d.dict (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(HOST 'other.example' TABLE 'src')) LAYOUT(FLAT()) LIFETIME(0)", "")]
+    [InlineData("CREATE VIEW d.v AS SELECT 'FROM d.not_a_table' AS s /* FROM d.nor_this */ FROM d.t", "R:d.t")]
+    [InlineData("CREATE TABLE d.t (a UInt64) ENGINE = MergeTree ORDER BY a", "")]
+    public void A_definitions_reads_and_writes_are_found_on_tokens(string definition, string expected)
+    {
+        var refs = Querithm.Providers.ClickHouse.ClickHouseDefinitions.References(definition, "d")
+            .Select(r => $"{(r.Role == Querithm.Providers.ClickHouse.ClickHouseDefinitions.Role.Reads ? "R" : "W")}:{r.Database}.{r.Name}");
+        Assert.Equal(expected, string.Join("|", refs.OrderBy(x => x[0] == 'W' ? 0 : 1).ThenBy(x => x, StringComparer.Ordinal)));
+    }
+
     sealed class TestColumn : System.Data.Common.DbColumn
     {
         public TestColumn(int precision, int scale) { NumericPrecision = precision; NumericScale = scale; }

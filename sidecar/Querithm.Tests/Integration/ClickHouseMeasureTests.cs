@@ -78,6 +78,20 @@ public sealed class ClickHouseMeasureTests
             Assert.All(snap.Objects, o => Assert.Equal(15, o.Columns!.Length));
         }
         Line(FormattableString.Invariant($"9.clickhouse full metadata refresh, 600 tables x 15 columns: median {Median(refresh):0} ms"));
+
+        // Lead review: a refresh after one table changed reads that table's details only (9b).
+        var oneChanged = new List<double>();
+        for (var i = 0; i < 5; i++)
+        {
+            await TestClickHouse.ExecAsync($"ALTER TABLE q_meta_perf.t{i:000} ADD COLUMN extra UInt8");
+            var sw = Stopwatch.StartNew();
+            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = profileId, Database = "q_meta_perf" });
+            await h.Services.Metadata.WaitAsync(profileId, "q_meta_perf");
+            oneChanged.Add(sw.Elapsed.TotalMilliseconds);
+            var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = profileId, Database = "q_meta_perf" });
+            Assert.Equal(16, snap.Objects.Single(o => o.Name == $"t{i:000}").Columns!.Length);
+        }
+        Line(FormattableString.Invariant($"9b.clickhouse metadata refresh after 1 of 600 tables changed: median {Median(oneChanged):0} ms"));
         await TestClickHouse.ExecAsync("DROP DATABASE IF EXISTS q_meta_perf SYNC");
 
         var path = Path.Combine(Path.GetTempPath(), "querithm-clickhouse-measure.txt");

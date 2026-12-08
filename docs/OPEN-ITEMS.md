@@ -424,20 +424,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
-- **2026-12-08 · ClickHouse · dependencies list only materialized views.** `system.tables.dependencies_*` records the
-  materialized views that read a table; ordinary views and a materialized view's TO target are not recorded there, so
-  View dependencies does not list them (`ClickHouseMetadata.GetDependenciesAsync`). Next: read `as_select` /
-  `create_table_query` of views on `ClickHouseTokenizer` tokens (or `system.tables.loading_dependencies_*` where filled),
-  with a fixture test for a view and a TO target.
+- **2026-12-09 · ClickHouse · 9b refresh time is mostly outside the provider.** An ordinary refresh after one of 600 tables
+  changed took 824 ms (median of 5, `ClickHouseMeasureTests`, machine under load), of which the server's stamps read is ~105 ms
+  and the changed table's details ~10 ms (curl on the fixture). The rest was not profiled. Next: a `dotnet-trace` of the 9b
+  loop to see whether it is Core's snapshot work (then a cross-engine item) or the provider's.
 - **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
   lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only.
   Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
   tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
   key form), and a timing of `RedactSecrets` on the 1 MB document.
-- **2026-12-08 · ClickHouse · catalog reads read the whole database.** `GetDetailsAsync` reads every column, skipping
-  index and comment of the session's database and filters by the wanted ids here (as MySQL does); a refresh after one
-  table changed still reads them all (9.clickhouse: 1,496 ms for 600 × 15). Next: filter by name with an
-  `Array(String)` parameter, measured on the same shape.
 - **2026-12-09 · ClickHouse · a user without `SELECT ON system.processes` cannot kill its statement.** `KILL QUERY` needs
   that grant (measured on 26.8: `querithm_ro` gets 497 ACCESS_DENIED). Cancel and the command timeout still end the run in
   Querithm at once, but the statement runs on the server until it ends or its next write fails, and the user is not told.

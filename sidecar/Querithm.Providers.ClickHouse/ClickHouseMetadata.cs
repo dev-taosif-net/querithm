@@ -65,6 +65,19 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary ORDER BY name
         """;
 
+    /// <summary>
+    /// The names behind the ids the stamps handed out (an id is a hash of database and name): details are read for the
+    /// wanted tables only (lead review of D5), by name. Bounded; an id it does not hold is looked up in system.tables.
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentDictionary<long, (string Database, string Name)> _names = new();
+    const int MaxNames = 200_000;
+
+    void Remember(long id, string database, string name)
+    {
+        if (_names.Count >= MaxNames) _names.Clear();
+        _names[id] = (database, name);
+    }
+
     public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
     {
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
@@ -77,7 +90,9 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             var database = r.GetString(0);
             var name = r.GetString(1);
             var (kind, note) = KindOf(r.GetString(2));
-            list.Add(new ObjectStamp(IdOf(database, name), database, name, kind, r.GetInt64(3), null, Note: note));
+            var id = IdOf(database, name);
+            Remember(id, database, name);
+            list.Add(new ObjectStamp(id, database, name, kind, r.GetInt64(3), null, Note: note));
         }
         return list;
     }
@@ -87,14 +102,17 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         var database = await DatabaseAsync(connection, ct).ConfigureAwait(false);
         var wanted = objectIds.ToHashSet();
+        var tables = await NamesAsync(connection, database, wanted, ct).ConfigureAwait(false);
         var columns = new List<ColumnRow>();
         var sortingKeys = new Dictionary<long, (List<string> Sorting, List<string> Primary)>();
-        await using (var cmd = connection.CreateCommand())
+        if (tables.Length == 0) return new MetadataBundle(columns, [], [], [], Comments: []);
+        // system.columns, system.data_skipping_indices and system.tables filter on database and table before they read: only
+        // the wanted tables are read (9b.clickhouse in §14).
+        await using (var cmd = Filtered(connection, """
+            SELECT table, position, name, type, default_kind, default_expression, comment, is_in_sorting_key, is_in_primary_key
+            FROM system.columns WHERE database = currentDatabase()@table ORDER BY table, position
+            """, tables))
         {
-            cmd.CommandText = """
-                SELECT table, position, name, type, default_kind, default_expression, comment, is_in_sorting_key, is_in_primary_key
-                FROM system.columns WHERE database = currentDatabase() ORDER BY table, position
-                """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -121,9 +139,8 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             if (keys.Primary.Count > 0) indexes.Add(new IndexRow(id, "PRIMARY KEY", Unique: false, Primary: false, keys.Primary.ToArray(), NotAKey: true));
             if (keys.Sorting.Count > 0 && !keys.Sorting.SequenceEqual(keys.Primary)) indexes.Add(new IndexRow(id, "ORDER BY", Unique: false, Primary: false, keys.Sorting.ToArray(), NotAKey: true));
         }
-        await using (var cmd = connection.CreateCommand())
+        await using (var cmd = Filtered(connection, "SELECT table, name, expr, type FROM system.data_skipping_indices WHERE database = currentDatabase()@table ORDER BY table, name", tables))
         {
-            cmd.CommandText = "SELECT table, name, expr, type FROM system.data_skipping_indices WHERE database = currentDatabase() ORDER BY table, name";
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -132,9 +149,8 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             }
         }
         var comments = new List<ObjectNote>();
-        await using (var cmd = connection.CreateCommand())
+        await using (var cmd = Filtered(connection, "SELECT name, comment FROM system.tables WHERE database = currentDatabase()@name AND comment <> ''", tables))
         {
-            cmd.CommandText = "SELECT name, comment FROM system.tables WHERE database = currentDatabase() AND comment <> ''";
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
@@ -143,6 +159,46 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             }
         }
         return new MetadataBundle(columns, [], indexes, [], Comments: comments);
+    }
+
+    /// <summary>
+    /// The names travel in the request's URL: above this many, the read takes the whole database and keeps the wanted ids
+    /// here (a full refresh), so the URL stays far below the server's limit (http_max_uri_size, 1 MiB by default).
+    /// </summary>
+    internal const int MaxNamesInFilter = 1000;
+
+    /// <summary><paramref name="sql"/> with <c>@table</c> / <c>@name</c> as "AND that column IN the wanted names" (or nothing when they are many).</summary>
+    static ClickHouseCommand Filtered(DbConnection connection, string sql, string[] tables)
+    {
+        var cmd = (ClickHouseCommand)connection.CreateCommand();
+        var filter = tables.Length <= MaxNamesInFilter;
+        cmd.CommandText = sql.Replace("@table", filter ? " AND table IN {tables:Array(String)}" : "", StringComparison.Ordinal)
+            .Replace("@name", filter ? " AND name IN {tables:Array(String)}" : "", StringComparison.Ordinal);
+        if (filter) cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "tables", Value = tables, ClickHouseType = "Array(String)" });
+        return cmd;
+    }
+
+    /// <summary>The names of the wanted ids in <paramref name="database"/>: from the stamps, or read (names only) when one is not held.</summary>
+    async Task<string[]> NamesAsync(DbConnection connection, string database, HashSet<long> wanted, CancellationToken ct)
+    {
+        var names = new List<string>(wanted.Count);
+        var missing = false;
+        foreach (var id in wanted)
+            if (_names.TryGetValue(id, out var n) && n.Database == database) names.Add(n.Name);
+            else missing = true;
+        if (!missing) return [.. names];
+        names.Clear();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT name FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary";
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var name = r.GetString(0);
+            var id = IdOf(database, name);
+            Remember(id, database, name);
+            if (wanted.Contains(id)) names.Add(name);
+        }
+        return [.. names];
     }
 
     /// <summary>Nullable(T) and LowCardinality(Nullable(T)) hold NULL; every other type does not.</summary>
@@ -208,33 +264,78 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     }
 
     /// <summary>
-    /// The materialized views that read a table, and the tables a materialized view reads, from the catalog's own list
-    /// (<c>system.tables.dependencies_*</c>: a source table lists the materialized views that read it — measured on the
-    /// fixture). Ordinary views and a materialized view's TO target are not recorded there, so they are not listed.
+    /// What an object reads and what reads it. Two sources, merged: the catalog's own list (<c>system.tables.dependencies_*</c>:
+    /// a source table lists the materialized views that read it — measured on the fixture), and the stored definitions of
+    /// views, materialized views and dictionaries read on tokens (<see cref="ClickHouseDefinitions"/>): an ordinary view's
+    /// tables, a materialized view's TO target, a dictionary's ClickHouse source, a dictGet's dictionary (lead review of D5).
+    /// Definitions are fetched only when they can name the object (a server-side substring test), then decided on tokens.
     /// </summary>
     public async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
-        await using var cmd = (ClickHouseCommand)connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT 'usedBy' AS direction, d.1 AS dep_db, d.2 AS dep_name FROM system.tables AS s
-              ARRAY JOIN arrayZip(s.dependencies_database, s.dependencies_table) AS d
-              WHERE s.database = {db:String} AND s.name = {name:String}
-            UNION ALL
-            SELECT 'uses', t.database, t.name FROM system.tables AS t
-              WHERE has(arrayZip(t.dependencies_database, t.dependencies_table), ({db:String}, {name:String}))
-            """;
+        var found = new Dictionary<(DependencyDirection, string, string), ObjectKind>();
+        await using (var cmd = (ClickHouseCommand)connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT 'usedBy' AS direction, d.1 AS dep_db, d.2 AS dep_name, ifNull(e.engine, '') AS dep_engine FROM system.tables AS s
+                  ARRAY JOIN arrayZip(s.dependencies_database, s.dependencies_table) AS d
+                  LEFT JOIN system.tables AS e ON e.database = d.1 AND e.name = d.2
+                  WHERE s.database = {db:String} AND s.name = {name:String}
+                UNION ALL
+                SELECT 'uses', t.database, t.name, t.engine FROM system.tables AS t
+                  WHERE has(arrayZip(t.dependencies_database, t.dependencies_table), ({db:String}, {name:String}))
+                """;
+            Bind(cmd, obj);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+                found.TryAdd((r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy, r.GetString(1), r.GetString(2)), KindOf(r.GetString(3)).Kind);
+        }
+        var engines = new Dictionary<(string, string), string>();
+        var definitions = new List<(string Database, string Name, string Definition)>();
+        await using (var cmd = (ClickHouseCommand)connection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT database, name, engine, create_table_query FROM system.tables
+                WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary')
+                  AND ((database = {db:String} AND name = {name:String}) OR position(create_table_query, {name:String}) > 0)
+                """;
+            Bind(cmd, obj);
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                engines[(r.GetString(0), r.GetString(1))] = r.GetString(2);
+                definitions.Add((r.GetString(0), r.GetString(1), r.GetString(3)));
+            }
+        }
+        foreach (var (database, name, definition) in definitions)
+        {
+            var self = database == obj.Schema && name == obj.Name;
+            foreach (var reference in ClickHouseDefinitions.References(definition, database))
+            {
+                if (self)
+                {
+                    if (reference.Database == obj.Schema && reference.Name == obj.Name) continue;
+                    found.TryAdd((DependencyDirection.Uses, reference.Database, reference.Name), ObjectKind.Table);
+                }
+                else if (reference.Database == obj.Schema && reference.Name == obj.Name)
+                    found.TryAdd((DependencyDirection.UsedBy, database, name), KindOf(engines[(database, name)]).Kind);
+            }
+        }
+        return found.Select(f => new Dependency
+        {
+            Direction = f.Key.Item1,
+            Object = new ObjectRef
+            {
+                Schema = f.Key.Item2, Name = f.Key.Item3, ObjectId = IdOf(f.Key.Item2, f.Key.Item3),
+                Kind = engines.TryGetValue((f.Key.Item2, f.Key.Item3), out var engine) ? KindOf(engine).Kind : f.Value,
+            },
+        }).OrderBy(d => d.Direction).ThenBy(d => d.Object.Schema, StringComparer.Ordinal).ThenBy(d => d.Object.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    static void Bind(ClickHouseCommand cmd, ObjectRef obj)
+    {
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "db", Value = obj.Schema, ClickHouseType = "String" });
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "name", Value = obj.Name, ClickHouseType = "String" });
-        var list = new List<Dependency>();
-        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false))
-            list.Add(new Dependency
-            {
-                Direction = r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy,
-                Object = new ObjectRef { Schema = r.GetString(1), Name = r.GetString(2), Kind = ObjectKind.Table, ObjectId = IdOf(r.GetString(1), r.GetString(2)) },
-            });
-        return list.ToArray();
     }
 
     /// <summary>A view's CREATE becomes CREATE OR REPLACE VIEW (ClickHouse has no ALTER VIEW … AS for ordinary views).</summary>
