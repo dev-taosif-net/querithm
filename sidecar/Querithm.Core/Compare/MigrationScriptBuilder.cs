@@ -20,6 +20,8 @@ public sealed class MigrationScriptBuilder
     readonly Dictionary<MigrationPhase, List<MigrationStep>> _steps = Enum.GetValues<MigrationPhase>().ToDictionary(p => p, _ => new List<MigrationStep>());
     readonly List<string> _warnings = [];
     readonly List<string> _skipped = [];
+    /// <summary>Phase D1: tables rebuilt (SQLite), by their target model.</summary>
+    readonly List<ModelTable> _rebuilt = [];
 
     public MigrationScriptBuilder(Comparison comparison)
     {
@@ -104,14 +106,22 @@ public sealed class MigrationScriptBuilder
                 continue;
             }
             if (i.Class == CompareClass.SourceOnly) { plans.Add(new TablePlan((ModelTable)p.Source!, null, null)); continue; }
-            plans.Add(Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, renames.Where(r => r.TableKey == i.Key).ToList(), includeDataLoss, touched));
+            var tableRenames = renames.Where(r => r.TableKey == i.Key).ToList();
+            if (_d.RebuildsTables && NeedsRebuild(p.Table!))
+            {
+                if (PlanRebuild((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched) is { } rebuild) plans.Add(rebuild);
+                continue;
+            }
+            plans.Add(Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched));
         }
         var planByTable = plans.Where(x => x.Target != null).ToDictionary(x => TableId(x.Target!), _names);
         var created = plans.Where(x => x.Target == null).Select(x => TableId(x.Source)).ToHashSet(_names);
 
         // ------------------------------------------------------------------ 1. FKs to drop (and re-add in 6)
         var fkReadd = new List<(ModelTable Table, ModelFk Fk)>();
-        foreach (var t in _c.Target.Tables)
+        // Phase D1: where constraints live in the CREATE TABLE (SQLite) there is nothing to drop or add on its own: the guard
+        // before the transaction puts foreign keys off and the check at its end verifies them.
+        foreach (var t in _d.RebuildsTables ? [] : _c.Target.Tables)
         {
             var id = TableId(t);
             if (droppedTables.Contains(id))
@@ -184,6 +194,12 @@ public sealed class MigrationScriptBuilder
                 if (removedForGood.Contains(key)) continue;
                 if (create.ContainsKey(key)) continue;
                 var again = sourceModules.GetValueOrDefault(key) ?? m;
+                // A module of a table (or reading one) that is dropped goes with it: created again it would fail on it.
+                if (again.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
+                {
+                    _warnings.Add($"{Name(m.Schema, m.Name)} uses a table that is dropped: it is dropped too.");
+                    continue;
+                }
                 if (again.Definition == null) { _warnings.Add($"{Name(m.Schema, m.Name)} depends on a changed object but is encrypted: it is dropped and cannot be recreated."); continue; }
                 create[key] = again;
                 _warnings.Add($"{Name(m.Schema, m.Name)} depends on a changed object: it is dropped and recreated.");
@@ -210,7 +226,7 @@ public sealed class MigrationScriptBuilder
                     var refId = TableId(fk.RefSchema, fk.RefTable);
                     if (!created.Contains(refId) && !_c.Target.Tables.Any(x => _names.Equals(TableId(x), refId)))
                         _warnings.Add($"Foreign key {fk.Name} on {name} references {Name(fk.RefSchema, fk.RefTable)}, which is not in the target and not selected.");
-                    Emit(MigrationPhase.Fks, _d.AddFk(t, fk), $"add foreign key {fk.Name} on {name}");
+                    if (!_d.RebuildsTables) Emit(MigrationPhase.Fks, _d.AddFk(t, fk), $"add foreign key {fk.Name} on {name}");
                 }
                 continue;
             }
@@ -231,6 +247,29 @@ public sealed class MigrationScriptBuilder
             Emit(MigrationPhase.Modules, _d.RefreshModule(m), $"refresh {Name(m.Schema, m.Name)} (its tables changed)");
         }
         foreach (var (sql, comment) in drops7) Emit(MigrationPhase.Modules, sql, comment);
+
+        // Phase D1: constraints live in the CREATE TABLE, so a kept table's foreign key to a dropped table stays in it.
+        if (_d.RebuildsTables)
+            foreach (var t in _c.Target.Tables.Where(x => !droppedTables.Contains(TableId(x))))
+                // A rebuilt table keeps the source's keys, not the target's.
+                foreach (var fk in (_rebuilt.Contains(t) ? _c.Source.Tables.First(x => _names.Equals(TableId(x), TableId(t))).Fks : t.Fks)
+                             .Where(f => droppedTables.Contains(TableId(f.RefSchema, f.RefTable))))
+                    _warnings.Add($"Foreign key {fk.Name} on {Name(t.Schema, t.Name)} references {Name(fk.RefSchema, fk.RefTable)}, which is dropped: the check before COMMIT fails if a row uses it, and new rows that set it fail after.");
+
+        // Phase D1: a script that rebuilds or drops tables runs with foreign keys off (dropping a table would otherwise
+        // cascade into, or be refused by, the tables that reference it) and checks them before it commits.
+        if (_d.RebuildsTables && (_rebuilt.Count > 0 || droppedTables.Count > 0))
+        {
+            Emit(MigrationPhase.BeforeTransaction, _d.RebuildGuard, "foreign keys off while tables are rebuilt or dropped (no effect inside a transaction)");
+            var check = ForeignKeyCheckTables(droppedTables, created);
+            var existing = new HashSet<string>(_c.Target.Tables.Select(t => t.Name), _names);
+            if (check.Count > 0 && _d.ForeignKeyCheck(check, existing) is { } fk)
+            {
+                // First in the transaction: the counts the file had before any change.
+                Emit(MigrationPhase.DropFks, fk.Before, $"count the foreign keys that do not match in {string.Join(", ", check)}, before any change");
+                Emit(MigrationPhase.Modules, fk.After, $"check that no foreign key of {string.Join(", ", check)} stopped matching");
+            }
+        }
 
         var steps = _steps.OrderBy(kv => kv.Key).SelectMany(kv => kv.Value).ToList();
         var fullHeader = header;
@@ -412,6 +451,76 @@ public sealed class MigrationScriptBuilder
         return plan;
     }
 
+    // ---------------------------------------------------------------------------------------------- rebuilds (Phase D1)
+
+    /// <summary>Anything but its indexes changed: where ALTER TABLE cannot change it in place (SQLite), the table is rebuilt.</summary>
+    static bool NeedsRebuild(TableDiff d) =>
+        d.Added.Count + d.Dropped.Count + d.Altered.Count > 0 || d.PrimaryKey != null || d.Uniques.Any || d.Checks.Any || d.Fks.Any || d.DefinitionChanged;
+
+    /// <summary>
+    /// SQLite's procedure for any other table change (sqlite.org/lang_altertable.html §7): the source's CREATE TABLE under a
+    /// free name, the rows copied for the columns both keep (a confirmed rename copies the old column into the new one),
+    /// the old table dropped, the new one renamed. Its indexes are created again after it; its triggers and the views that
+    /// read it go before and come back after (they name it, so they count as its dependents). Null when the rebuild would
+    /// lose data and data-loss changes are not included: the whole table is left as it is then.
+    /// </summary>
+    TablePlan? PlanRebuild(ModelTable s, ModelTable t, TableDiff d, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
+    {
+        var name = Name(t.Schema, t.Name);
+        var map = new Dictionary<string, string>(_names); // source column → target column it is copied from
+        foreach (var c in s.Columns)
+            if (t.Columns.FirstOrDefault(x => _names.Equals(x.Name, c.Name)) is { } same) map[c.Name] = same.Name;
+        foreach (var r in renames)
+            if (d.Dropped.Any(c => _names.Equals(c.Name, r.From)) && d.Added.Any(c => _names.Equals(c.Name, r.To))) map[r.To] = r.From;
+        var copiedFrom = new HashSet<string>(map.Values, _names);
+        var losses = new List<string>();
+        foreach (var c in t.Columns.Where(c => c.Computed == null && !copiedFrom.Contains(c.Name))) losses.Add($"drops column {c.Name}");
+        foreach (var (was, now) in d.Altered)
+        {
+            if (SchemaComparer.TypeChanged(was, now)) losses.Add($"changes {now.Name} from {was.Type} to {now.Type}");
+            else if (was.Computed == null && now.Computed != null) losses.Add($"makes {now.Name} computed");
+        }
+        if (losses.Count > 0 && !includeDataLoss)
+        {
+            _skipped.Add($"rebuild table {name} ({string.Join("; ", losses)})");
+            return null;
+        }
+        foreach (var (was, now) in d.Altered.Where(a => a.From.Nullable && !a.To.Nullable))
+            _warnings.Add($"{name}.{now.Name} becomes NOT NULL: the script fails if it holds NULLs.");
+        foreach (var c in s.Columns.Where(c => !map.ContainsKey(c.Name) && !c.Nullable && c.Default == null && c.Computed == null && c.Identity == null))
+            _warnings.Add($"{name}.{c.Name} is added as NOT NULL without a default: the script fails if the table has rows.");
+        // Values go only into stored columns (a computed one computes its own); they may come from a computed one, whose
+        // values a rebuild keeps when it becomes stored.
+        var copy = s.Columns.Where(c => c.Computed == null && map.ContainsKey(c.Name)).Select(c => (From: map[c.Name], To: c.Name)).ToList();
+        var taken = new HashSet<string>(_c.Target.Tables.Concat(_c.Source.Tables).Select(x => x.Name).Concat(_c.Target.Modules.Concat(_c.Source.Modules).Select(m => m.Name)), _names);
+        foreach (var ix in _c.Target.Tables.Concat(_c.Source.Tables).SelectMany(x => x.Indexes)) taken.Add(ix.Name);
+
+        var plan = new TablePlan(s, t, d);
+        var steps = _d.RebuildTable(t, s, copy, taken);
+        for (var i = 0; i < steps.Count; i++) plan.Steps.Add((MigrationPhase.Tables, steps[i], i == 0 ? $"rebuild table {name}{(losses.Count > 0 ? $" (data loss: {string.Join("; ", losses)})" : "")}" : $"rebuild table {name}, step {i + 1}"));
+        foreach (var ix in s.Indexes) plan.Steps.Add((MigrationPhase.Keys, _d.CreateIndex(s, ix), $"create index {ix.Name} on {name} (after the rebuild)"));
+        // Every column counts as touched: whatever names the table is dropped before and created again after.
+        touchedByTable[TableId(t)] = new HashSet<string>(t.Columns.Select(c => c.Name), _names);
+        _rebuilt.Add(t);
+        return plan;
+    }
+
+    /// <summary>
+    /// The tables whose foreign keys a rebuild or drop can break, as the script leaves them: those rebuilt or created, and
+    /// those whose keys reference a rebuilt or dropped table.
+    /// </summary>
+    List<string> ForeignKeyCheckTables(HashSet<string> droppedTables, HashSet<string> created)
+    {
+        var changed = new HashSet<string>(_rebuilt.Select(TableId).Concat(droppedTables), _names);
+        var check = new List<string>();
+        void Add(string name) { if (!check.Contains(name, _names)) check.Add(name); }
+        foreach (var t in _rebuilt.Where(t => t.Fks.Length > 0 || _c.Source.Tables.Any(x => _names.Equals(TableId(x), TableId(t)) && x.Fks.Length > 0))) Add(t.Name);
+        foreach (var t in _c.Source.Tables.Where(x => created.Contains(TableId(x)) && x.Fks.Length > 0)) Add(t.Name);
+        foreach (var t in _c.Target.Tables.Where(x => !droppedTables.Contains(TableId(x))))
+            if (t.Fks.Any(f => changed.Contains(TableId(f.RefSchema, f.RefTable)))) Add(t.Name);
+        return check;
+    }
+
     // ---------------------------------------------------------------------------------------------- module order
 
     IEnumerable<string> CreateOrder(Dictionary<string, ModelModule> modules) => ModuleOrder.Create(modules, _names, _warnings.Add);
@@ -428,7 +537,8 @@ public sealed class MigrationScriptBuilder
             case ModelTable t:
                 var parts = new List<string> { d.CreateTable(t) };
                 parts.AddRange(t.Indexes.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).Select(i => d.CreateIndex(t, i)));
-                parts.AddRange(t.Fks.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase).Select(f => d.AddFk(t, f)));
+                // Phase D1: where foreign keys live in the CREATE TABLE (SQLite) they are already in it.
+                if (!d.RebuildsTables) parts.AddRange(t.Fks.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase).Select(f => d.AddFk(t, f)));
                 return string.Join("\n\n", parts) + "\n";
             case ModelModule m: return m.Definition == null ? "-- Encrypted: the definition is not available.\n" : m.Definition.Trim() + "\n";
             case ModelSequence s: return d.CreateSequence(s) + "\n";

@@ -44,7 +44,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
   const running = !!start && !progress?.done && !interrupted;
   const profiles = useProfiles((s) => s.profiles);
   const name = (id?: string) => profiles.find((p) => p.id === id)?.name ?? "?";
-  // SQLite and DuckDB have no data compare: the sidecar's reason, before anything runs (it refuses a call as well).
+  // An engine without data compare (DuckDB): the sidecar's reason, before anything runs (it refuses a call as well).
   const refusal = useConnections((s) => capabilityRefusal(s.servers, source.profileId, "dataCompare") ?? capabilityRefusal(s.servers, target.profileId, "dataCompare"));
 
   useEffect(() => {

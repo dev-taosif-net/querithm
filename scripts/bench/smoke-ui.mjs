@@ -120,6 +120,12 @@ try {
   await sleep(3000);
   // A busy port must fail the run, not silently test whatever server already listens there.
   if (preview.exitCode !== null || bridge.exitCode !== null) throw new Error(`port ${uiPort} or ${bridgePort} is in use; set QUERITHM_UI_PORT / QUERITHM_BRIDGE_PORT`);
+  // On a busy machine the preview server can take longer than the 3 s above to listen: wait for it (at most 60 s).
+  for (const end = Date.now() + 60_000; ; await sleep(500)) {
+    if (preview.exitCode !== null) throw new Error(`the preview server on port ${uiPort} exited`);
+    if (await fetch(`http://127.0.0.1:${uiPort}/`).then((r) => r.ok, () => false)) break;
+    if (Date.now() > end) throw new Error(`the preview server did not answer on port ${uiPort} within 60 s`);
+  }
   const chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
   const page = await browser.newPage();
@@ -1720,6 +1726,30 @@ try {
           .catch(async () => errors.push(`${e.key}: the refused statement did not show its reason in Messages: ${await page.evaluate(() => document.querySelector("[data-q-messages]")?.textContent?.slice(0, 300) ?? "(no Messages pane)")}`));
         await sleep(300);
         await shot(`${e.shot}d-${e.key}-refused`);
+        if (e.compare) {
+          // Phase D1: schema compare of the file with itself from its tab (Ctrl+Shift+D prefills the source with the tab's
+          // file and session): every object identical, none different. Diffs, rebuilds and data compare are covered by
+          // SqliteSchemaCompareTests / SqliteDataCompareTests on temp files.
+          await page.click(".monaco-editor .view-lines");
+          await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("D"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+          await page.waitForSelector('select[aria-label="Target connection"]', { timeout: 10_000 }).catch(() => errors.push(`${e.key}: schema compare tab did not open`));
+          const source = await page.evaluate(() => document.querySelector('select[aria-label="Source connection"]')?.value);
+          if (source) {
+            if (await page.evaluate(() => !!document.querySelector('[role="note"]'))) errors.push(`${e.key}: schema compare shows a refusal: ${await page.evaluate(() => document.querySelector('[role="note"]')?.textContent)}`);
+            await page.select('select[aria-label="Target connection"]', source);
+            await page.waitForFunction(() => [...(document.querySelector('select[aria-label="Target database"]')?.options ?? [])].some((o) => o.value === "main"), { timeout: 10_000 })
+              .catch(() => errors.push(`${e.key}: schema compare target databases did not load`));
+            await page.select('select[aria-label="Target database"]', "main");
+            await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Compare")?.click());
+            await page.waitForFunction(() => /Hide identical \(([1-9]\d*)\)/.test(document.body.innerText), { timeout: 60_000 })
+              .catch(async () => errors.push(`${e.key}: schema compare found no identical objects: ${(await page.evaluate(() => document.body.innerText)).slice(0, 300)}`));
+            if (!(await page.evaluate(() => /Different 0\b/.test(document.body.innerText)))) errors.push(`${e.key}: the file's schema differs from itself`);
+            await sleep(400);
+            await shot(`${e.shot}e-${e.key}-schema-compare`);
+          } else errors.push(`${e.key}: schema compare source was not prefilled from the tab`);
+          await page.keyboard.down("Control"); await page.keyboard.press("W"); await page.keyboard.up("Control");
+          await sleep(400);
+        }
       }
     }
     await closeDialogs();
@@ -1727,7 +1757,7 @@ try {
   await fileEngine({
     key: "sqlite", label: "SQLite", engine: "sqlite", ext: "sqlite", shot: "25",
     setup: "CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t(v) VALUES (1),('a'); SELECT * FROM t;",
-    refused: "ATTACH DATABASE 'other.db' AS other;", reason: "ATTACH and DETACH are not available",
+    refused: "ATTACH DATABASE 'other.db' AS other;", reason: "ATTACH and DETACH are not available", compare: true,
   });
   // DuckDB (Phase D3, behind the dev flag): an empty picked file with writes allowed becomes a new database.
   await fileEngine({

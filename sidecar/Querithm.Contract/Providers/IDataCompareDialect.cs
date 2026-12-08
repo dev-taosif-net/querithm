@@ -1,3 +1,5 @@
+using System.Data.Common;
+
 namespace Querithm.Contract.Providers;
 
 /// <summary>How values of a column type are compared (and, for keys, ordered) once read as the grid's text form.</summary>
@@ -18,7 +20,88 @@ public enum ValueKind
     Binary,
     /// <summary>No order the server and the compare agree on (xml, json, spatial): never a key.</summary>
     Unordered,
+    /// <summary>
+    /// Phase D1 (SQLite): the declared type says nothing certain, so every value carries its own storage class
+    /// (<see cref="StorageValue"/>) and is ordered and compared by it: numbers (integer and real, by value) before text
+    /// (code point) before blobs (bytes), as SQLite orders them under the BINARY collation. Against a typed column of
+    /// another engine a value must be of a class that fits that type (<see cref="StorageValue.Fits"/>).
+    /// </summary>
+    Dynamic,
 }
+
+/// <summary>
+/// Phase D1: a <see cref="ValueKind.Dynamic"/> value as it crosses the compare — its storage class as one letter, then
+/// its text: <c>i</c> + the integer, <c>r</c> + the real in round-trip form (<c>Inf</c> / <c>-Inf</c> for the
+/// infinities), <c>t</c> + the text, <c>b</c> + <c>0x</c> + the bytes in hex (the grid's form). NULL stays NULL (the class
+/// is the grid's <see cref="StorageClass"/>, Phase D0f; <see cref="StorageClass.Null"/> is never tagged).
+/// </summary>
+public static class StorageValue
+{
+    public static char Tag(StorageClass c) => c switch
+    {
+        StorageClass.Integer => 'i', StorageClass.Real => 'r', StorageClass.Text => 't', StorageClass.Blob => 'b',
+        _ => throw new ArgumentOutOfRangeException(nameof(c), "NULL has no tag: it stays NULL."),
+    };
+
+    public static string Encode(StorageClass c, string text) => Tag(c) + text;
+
+    /// <summary>The class and text of an encoded value; false when the text carries no known tag.</summary>
+    public static bool TryDecode(string encoded, out StorageClass c, out string text)
+    {
+        c = default;
+        text = "";
+        if (encoded.Length == 0) return false;
+        switch (encoded[0])
+        {
+            case 'i': c = StorageClass.Integer; break;
+            case 'r': c = StorageClass.Real; break;
+            case 't': c = StorageClass.Text; break;
+            case 'b': c = StorageClass.Blob; break;
+            default: return false;
+        }
+        text = encoded[1..];
+        return true;
+    }
+
+    /// <summary>The text alone, as the grid shows it (an unknown tag is shown as it came).</summary>
+    public static string? Display(string? encoded) => encoded == null ? null : TryDecode(encoded, out _, out var t) ? t : encoded;
+
+    /// <summary>The kind of a value of this class when it meets a typed column of another engine.</summary>
+    public static ValueKind KindOf(StorageClass c) => c switch
+    {
+        StorageClass.Integer => ValueKind.Integer,
+        StorageClass.Real => ValueKind.Float,
+        StorageClass.Text => ValueKind.Text,
+        _ => ValueKind.Binary,
+    };
+
+    /// <summary>
+    /// The storage classes whose values a typed key column of another engine can match: numbers for numbers and
+    /// booleans (0 / 1), text for text, GUIDs and date / time text (SQLite's convention), blobs for binary. Empty: none.
+    /// </summary>
+    public static StorageClass[] Fits(ValueKind typed) => typed switch
+    {
+        ValueKind.Integer or ValueKind.Bool => [StorageClass.Integer],
+        ValueKind.Decimal or ValueKind.Float => [StorageClass.Integer, StorageClass.Real],
+        ValueKind.Text or ValueKind.PaddedText or ValueKind.Guid or ValueKind.Date or ValueKind.DateTime or ValueKind.DateTimeOffset or ValueKind.Time => [StorageClass.Text],
+        ValueKind.Binary => [StorageClass.Blob],
+        ValueKind.Dynamic => [StorageClass.Integer, StorageClass.Real, StorageClass.Text, StorageClass.Blob],
+        _ => [],
+    };
+}
+
+/// <summary>
+/// Phase D1: what one side's read must prove about its key in its own snapshot, before its first row: the table (or the
+/// custom query's body) and the key columns, and whether the storage classes each key column holds are wanted (the
+/// other side is a typed engine).
+/// </summary>
+public sealed record KeyProofRequest(string? Schema, string? Table, string? QueryPrefix, string? QueryBody, IReadOnlyList<string> KeyColumns, bool WantClasses);
+
+/// <summary>
+/// The proof's outcome: a refusal (why the key does not identify rows exactly), else the storage classes each key column
+/// holds in this snapshot (when asked for), and how the uniqueness was proven (shown with the result).
+/// </summary>
+public sealed record KeyProof(string? Refusal, IReadOnlyList<StorageClass[]>? Classes = null, string? Note = null);
 
 /// <summary>
 /// A provider's data-compare rules: every engine orders keys in an order the compare reproduces in .NET —
@@ -83,4 +166,39 @@ public interface IDataCompareDialect
 
     /// <summary>How long a <see cref="SnapshotTooOld"/> read waits before its one retry.</summary>
     TimeSpan SnapshotRetryDelay => TimeSpan.FromSeconds(3);
+
+    // ---------------------------------------------------------------- Phase D1 (SQLite)
+
+    /// <summary>
+    /// The SELECT-list expression that reads a <see cref="ValueKind.Dynamic"/> column as a <see cref="StorageValue"/>
+    /// (class letter + text); only asked for columns of that kind.
+    /// </summary>
+    string TaggedValueText(string expr) => throw new NotSupportedException("This engine's values have declared types.");
+
+    /// <summary>
+    /// Opens the snapshot a read and its key proof share where the engine has no read-only transaction (SQLite: BEGIN, whose
+    /// first read fixes the snapshot; not when the tab already has a transaction open, whose snapshot the read joins).
+    /// True when it opened one: the read's end rolls it back.
+    /// </summary>
+    Task<bool> BeginSnapshotAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(false);
+
+    /// <summary>
+    /// Proves, in the read's snapshot and before its SELECT, that the key identifies each row exactly: unique (a constraint,
+    /// else the rows themselves), never NULL, and matched by its exact value (no collation folding text together). Null:
+    /// the engine's own key semantics need no proof (the server engines; the merge still stops on a repeated key).
+    /// </summary>
+    Task<KeyProof?> ProveKeyAsync(DbConnection connection, KeyProofRequest request, CancellationToken ct) => Task.FromResult<KeyProof?>(null);
+
+    /// <summary>
+    /// Both sides of one tab (two tables of one file) can stream at once on its single connection (SQLite runs several
+    /// reading statements on one connection; the target joins the source's read transaction, so both read one snapshot).
+    /// False: a session-owned engine's compare needs a tab per side (DuckDB).
+    /// </summary>
+    bool ReadsBothSidesOnOneConnection => false;
+
+    /// <summary>
+    /// The sync script's literal for a value of the given class (SQLite keeps the class the source had: <c>5</c>,
+    /// <c>5.0</c>, <c>'5'</c>, <c>X'05'</c>), or null to use the edit dialect's literal for the column's type.
+    /// </summary>
+    string? StorageLiteral(StorageClass c, string text) => null;
 }

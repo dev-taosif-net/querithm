@@ -85,6 +85,12 @@ public sealed record ModelTable
     public ModelCheck[] Checks { get; init; } = [];
     public ModelIndex[] Indexes { get; init; } = [];
     public ModelFk[] Fks { get; init; } = [];
+    /// <summary>
+    /// Phase D1 (SQLite): the CREATE TABLE as the engine stores it. Its keys, checks, foreign keys and options live only
+    /// there, so two tables also compare on it (without the name, on tokens), and a rebuild creates the table from it.
+    /// Null on the server engines.
+    /// </summary>
+    public string? Definition { get; init; }
 }
 
 /// <summary>Package and PackageBody (Phase D4 S11, Oracle): a rename rewrites a package that uses the target; schema compare does not model them.</summary>
@@ -281,4 +287,36 @@ public interface ISchemaCompareDialect : IRenameScripts
 
     /// <summary>Renames identifier <paramref name="from"/> wherever it appears in an expression (a computed column, check or filter of one table), on tokens.</summary>
     string RenameIdentifier(string expression, string from, string to);
+
+    // ---------------------------------------------------------------- table rebuilds (Phase D1, SQLite)
+
+    /// <summary>
+    /// Phase D1: ALTER TABLE cannot change a column, key, check or foreign key (SQLite), so a table that changes in any way
+    /// but its indexes is rebuilt (<see cref="RebuildTable"/>), and constraints are never added or dropped on their own:
+    /// they are part of <see cref="CreateTable"/>. False on the server engines.
+    /// </summary>
+    bool RebuildsTables => false;
+
+    /// <summary>
+    /// The statements that rebuild <paramref name="from"/> (the target's table) as <paramref name="to"/> (the source's):
+    /// a new table under a free name, the rows copied for the column pairs given (target name → source name), the old table
+    /// dropped and the new one renamed to its name. Indexes, triggers and views come back in their own steps.
+    /// </summary>
+    IReadOnlyList<string> RebuildTable(ModelTable from, ModelTable to, IReadOnlyList<(string From, string To)> copy, ISet<string> takenNames) =>
+        throw new NotSupportedException("This engine alters tables in place.");
+
+    /// <summary>
+    /// Runs before the transaction of a script that rebuilds or drops tables (SQLite: foreign keys off, so dropping a
+    /// table neither cascades into nor is refused by the tables that reference it), or null. The dialect's
+    /// <see cref="IRenameScripts.Wrap"/> turns it back on after the commit, and the provider once no transaction is open
+    /// after a run that did not get that far.
+    /// </summary>
+    string? RebuildGuard => null;
+
+    /// <summary>
+    /// The check the guard put off, for the tables given (<paramref name="existing"/>: those that exist before the
+    /// script): <c>Before</c> opens the transaction and counts each table's foreign keys that do not match; <c>After</c>
+    /// ends it and fails the script when a count went up — violations the file already had do not fail it. Null: none.
+    /// </summary>
+    (string Before, string After)? ForeignKeyCheck(IReadOnlyList<string> tables, ISet<string> existing) => null;
 }

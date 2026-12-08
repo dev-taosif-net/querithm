@@ -120,6 +120,8 @@ const TARGETS = {
   "5.sqlite": ["SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   "20.sqlite": ["SQLite: grid edits, DML preview for 100 staged cells", "ms", 15],
   "23.sqlite": ["SQLite: import 100k × 10 CSV into a new table (median of 3)", "ms", 2000],
+  "21.sqlite": ["SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)", "ms", 2000],
+  "22.sqlite": ["SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)", "ms", 1500],
   // Completion Phase 2 slice 1b: find usages on the 600-table fixture (150 views, 200 triggers), as #24.oracle.
   "24.sqlite": ["SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)", "ms", 120],
   // Phase D2: MySQL 8.4 (the fixture's mysql84, TLS required), hidden behind the dev setting like SQLite.
@@ -965,6 +967,66 @@ async function sqliteMetrics() {
     record("20.sqlite", edit.ms, { samples: edit.samples });
     const imp = await importMetric(sc, run, sessionId, { engine: "sqlite", schema: "main", csv: writeImportCsv(dir) });
     record("23.sqlite", imp.ms, { rows: imp.rows, samples: imp.samples });
+
+    // #21.sqlite (Phase D1): the fixture file compared with itself, read on two tabs (two connections) in parallel.
+    const fixture = path.join(dir, "fixture.db");
+    const second = await open(fixture, "fixture2");
+    {
+      const sides = { source: { sessionId, database: "main" }, target: { sessionId: second.sessionId, database: "main" } };
+      await call("schemaCompare.run", sides); // warm-up
+      const runs = [];
+      let items = 0;
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        const r = await call("schemaCompare.run", sides);
+        runs.push(performance.now() - t0);
+        items = r.items.length;
+        if (r.items.some((x) => x.class !== "identical")) throw new Error("#21.sqlite: the file differs from itself");
+      }
+      record("21.sqlite", median(runs), { objects: items, samples: runs.map((x) => Math.round(x)) });
+    }
+
+    // #22.sqlite: 100k × 10 against a copy with 1,000 changed rows, each table read on its own tab; the rowid key is proven
+    // from the catalog (no scan). Sidecar memory delta ≤ 64 MB, as #22.
+    {
+      for (const sql of [
+        "DROP TABLE IF EXISTS q_bench_dc_a; DROP TABLE IF EXISTS q_bench_dc_b;",
+        "CREATE TABLE q_bench_dc_a (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, code TEXT, note TEXT, ratio REAL);",
+        `WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 100000)
+          INSERT INTO q_bench_dc_a SELECT i, 'name ' || i, i % 100, (i % 1000) + 0.25, i % 2, date('2026-01-01', '+' || (i % 365) || ' days'),
+          datetime('2026-01-01', '+' || i || ' minutes'), 'C' || i, 'note ' || i, (i % 10) / 10.0 FROM k;`,
+        "CREATE TABLE q_bench_dc_b (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, code TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_b SELECT * FROM q_bench_dc_a; UPDATE q_bench_dc_b SET name = name || '!' WHERE id % 100 = 0;",
+      ]) {
+        const d = await run(sessionId, sql);
+        if (d.error) throw new Error(`#22.sqlite setup: ${d.error.message}`);
+      }
+      for (const s of [{ id: profile.id, sessionId }, { id: second.profile.id, sessionId: second.sessionId }]) {
+        const done = until((m, p) => m === "meta.updated" && p.profileId === s.id && p.status === "fresh", 120_000, "sqlite #22 refresh");
+        await call("meta.refresh", { profileId: s.id, database: "main", sessionId: s.sessionId, full: true });
+        await done;
+      }
+      const runs = [];
+      let peak = 0;
+      let rows = 0;
+      for (let i = 0; i < 3; i++) {
+        const before = rssMb(sc.child.pid);
+        const timer = setInterval(() => { peak = Math.max(peak, rssMb(sc.child.pid) - before); }, 20);
+        const t0 = performance.now();
+        const st = await call("dataCompare.start", {
+          source: { sessionId, database: "main", schema: "main", table: "q_bench_dc_a" },
+          target: { sessionId: second.sessionId, database: "main", schema: "main", table: "q_bench_dc_b" },
+        });
+        const done = await until((m, p) => m === "dataCompare.progress" && p.compareId === st.compareId && p.done, 120_000, "sqlite data compare", true);
+        runs.push(performance.now() - t0);
+        clearInterval(timer);
+        if (done.error) throw new Error(`#22.sqlite: ${done.error}`);
+        rows = done.different;
+        await call("query.close", { executionId: st.executionId }).catch(() => {});
+      }
+      if (rows !== 1000) throw new Error(`#22.sqlite: ${rows} differences, not 1,000`);
+      record("22.sqlite", median(runs), { differences: rows, memoryDeltaMb: Math.round(peak), memoryGatePass: peak <= 64, samples: runs.map((x) => Math.round(x)) });
+    }
   } finally {
     sc.kill();
   }

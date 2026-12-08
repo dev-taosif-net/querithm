@@ -395,7 +395,115 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## SQLite compare (Phase D1)
+
+- **2026-12-08 · SQLite · #22.sqlite (data compare 100k × 10) read 5,125 ms against its 1.5 s target.** Measured once,
+  on Windows under heavy load from other sessions' test runs: in the same `pnpm bench -- --sqlite` run the untouched
+  #5 / #20 / #23 / #24.sqlite read 2–13× their recorded values, so the number is not a baseline (the results file was not
+  committed); #21.sqlite read 921 ms (target 2 s). A Python check of the same SELECT on SQLite 3.49 put the storage-class
+  tag at about +15 % over the plain text form, so it is not the whole cost. Next: run `pnpm bench -- --sqlite` on a quiet
+  machine (or the Linux CI bench); if #22.sqlite is still over 1.5 s, take a `dotnet-trace` of the sidecar during it and
+  fix what the profile shows (reader `GetString` per value, `StorageValue` decoding in the merge, the tagged CASE).
+- **2026-12-08 · SQLite · a key no index serves is sorted twice, in memory, and not measured.** When no BINARY index
+  serves the key (none, or a column declared with another collation), the key proof's `GROUP BY` and the read's
+  `ORDER BY` each sort the whole table, and with `temp_store = MEMORY` (hardening) the sorter stays in the sidecar's
+  memory (`SqliteDataCompare.ProveKeyAsync`, `DataCompareService.SelectSql`). #22.sqlite measures the rowid key only.
+  Next: a #22.sqlite variant on an unindexed text key (time and sidecar RSS delta against the 64 MB gate); if it misses,
+  skip the GROUP BY when the read itself can see repeats (the merge already stops on them) for SQLite↔SQLite.
+- **2026-12-08 · All engines · a saved schema file's view, trigger and column text goes into the script as written.**
+  Pre-existing, found by the SQLite compare review: a `.qschema.json` used as the source is untrusted, and module
+  definitions (`IRenameScripts.CreateModule`, every engine) and column types / defaults / computed text (each dialect's
+  column DDL) are written into the migration script unchecked, so a crafted file can add a statement
+  (`CREATE VIEW v AS SELECT 1; DROP TABLE x`). The script is text the user reviews, and its destructive statements are
+  still confirmed when run; SQLite now checks table and index definitions (one CREATE statement) and refuses a table whose model has no CREATE TABLE, but its view and trigger definitions go in as read. Next: the same
+  one-statement check on every engine's tokens for module definitions and expression parts read from a file, with a
+  `SchemaCompareTests` case per engine.
+- **2026-12-08 · DuckDB · `SignInMatrixFileEnginesTests.A_revoked_grant_closes_the_session_and_the_next_open_is_refused(DuckDb)` flaked once.**
+  In a 515-test run on a loaded machine it failed with "A tab on this file has an open transaction or a running query"
+  (a helper read still on the connection when the grant was revoked); it passed 3 of 3 runs alone. No DuckDB code
+  changed. Next: run it in a loop on a quiet machine; if it fails, wait for the session's helper reads in the test (or in
+  the revoke path) before checking the open-transaction rule.
+- **2026-12-08 · SQLite · a child whose foreign key names a non-unique parent column makes the migration fail opaquely.**
+  Found by the round-3 review, not fixed: `pragma_foreign_key_check` raises "foreign key mismatch" (an error, not a
+  row) when a checked table's REFERENCES names a parent column with no unique index — common in files written with
+  foreign keys off — so the migration's before/after count fails with that message although the script makes nothing
+  worse (`SqliteSchemaCompare.ForeignKeyCheck`). Next: read each checked table's references in the model and leave a
+  table whose parent key is not unique out of the count with a warning that names it, with a
+  `SqliteSchemaCompareTests` case.
+- **2026-12-08 · SQLite · a double-quoted string literal's case is folded in definition compares.** SQLite reads
+  `"abc"` as a string when no column has that name; `SqliteSchemaCompare.Canonical` treats every double-quoted token as
+  a name and folds its ASCII case, so `DEFAULT "abc"` and `DEFAULT "ABC"` compare equal (the difference is not shown
+  and not migrated). Next: resolve double-quoted tokens in DEFAULT / CHECK / generated text against the table's column
+  names, folding only those that are names, with a `Definitions_compare_on_tokens_without_their_header` row.
+- **2026-12-08 · SQLite · a migration started inside the user's own transaction leaves the guard's mark behind.** Its
+  `CREATE TEMP TABLE "_querithm_fk_guard"` joins that transaction, its `PRAGMA foreign_keys = OFF` does nothing inside
+  it and `BEGIN IMMEDIATE` fails; once the user commits, the mark stays with foreign keys on, and a later deliberate
+  `PRAGMA foreign_keys = OFF` in that tab is turned back on after its run (`SqliteTransactions.AfterGuard`). Next: start
+  the guard with a statement that fails inside a transaction (so nothing of it runs there), with a
+  `SqliteSchemaCompareTests` case that runs the script in an open transaction, commits, and turns foreign keys off.
+- **2026-12-08 · SQLite · the diff grid shows 7 and '7' alike.** The compare tells an integer from text (their rows are
+  "≠", or + / − for keys), but the grid shows each value's text without its storage class
+  (`DataCompareService.DiffBatch`), so the reason is not visible. Next: send the class per dynamic cell as the grid's
+  `__class` sibling (Phase D0f, `StorageClass`) and mark a cell whose class differs, with a `DataCompareTab` test.
+- **2026-12-08 · All engines · data compare pairs columns case-insensitively (pre-existing).** `DataCompareService`
+  (`Find`, `TypeOf`, `SyncSql`'s column map) uses `StringComparer.OrdinalIgnoreCase`, so a table with `"Name"` and
+  `"name"` (PostgreSQL) or `"été"` and `"Été"` (SQLite) pairs the wrong column, and the sync script throws on the
+  duplicate key. Next: pair by exact name first and by case-insensitive name only when that is unique, using the
+  provider's `Traits.NameMatch`, with a case per engine in `DataCompareTests`.
+- **2026-12-08 · SQL Server, PostgreSQL, MySQL, Oracle · a data compare's cancel now also calls the driver's Cancel.**
+  `DataCompareService` registers `IDbProvider.Cancel(cmd)` on each side's read (as `ExecutionService` does for queries),
+  so SQLite's statement is interrupted; on the server engines it runs on the thread that stops the compare (the
+  `dataCompare.cancel` RPC, a closing tab's eviction), and MySqlConnector / Npgsql open a connection to send it, so an
+  unreachable server can hold that call for the driver's connect timeout — the same as a query's cancel today. No
+  per-engine data-compare cancel test covers it. Next: a `CancelRecoveryTests` case with a fake whose Cancel blocks,
+  asserting the RPC answers in time; if not, run the driver cancel off the caller's thread there and in
+  `ExecutionService`.
+- **2026-12-08 · SQLite · the migration's cancel path has no dedicated test.** A cancel inside a rebuild's copy makes
+  SQLite roll the transaction back by itself; the post-run state read then finds the guard's mark and turns foreign keys
+  on (the same path as the typed-ROLLBACK test, `SqliteSchemaCompareTests.A_typed_rollback_after_a_failed_migration_…`).
+  Not exercised with a real cancel because the window (a copy long enough to cancel inside) is timing-dependent. Next: a
+  `CancelFileEngineTests` case on a ~2 M-row table, asserting foreign keys are enforced after the cancelled run.
+- **2026-12-08 · SQLite · schema compare names some constraint changes only as "definition differs".** UNIQUE
+  constraint names, foreign key DEFERRABLE / MATCH clauses, conflict clauses (`ON CONFLICT …`) and PRIMARY KEY
+  DESC are not modeled part by part (`SqliteSchemaCompare.ReadAsync`); a change to them shows as "definition:
+  constraints, options or column order differ" and is rebuilt correctly, but the diff does not say which. Next: read
+  them from the CREATE TABLE tokens (`SqliteTableShape`) into `ModelKey` / `ModelFk`, with cases in
+  `SqliteSchemaCompareTests.Options_order_and_constraints_only_the_create_table_holds_are_differences`.
+- **2026-12-08 · SQLite · every table change is a rebuild, even an added nullable column.** `ALTER TABLE … ADD COLUMN`
+  would avoid copying the rows when only columns are appended, but its result's stored text (and so a later compare)
+  depends on the column order and SQLite's restrictions on defaults, so the builder always rebuilds
+  (`MigrationScriptBuilder.NeedsRebuild`). Not measured on a large table. Next: measure a rebuild of a 1 M-row table
+  (`pnpm bench -- --sqlite`, a new id), and if it matters, use ADD COLUMN when the source's new columns are the last
+  ones in the same order and ADD-COLUMN-able, asserting the next compare is identical.
+- **2026-12-08 · SQLite ↔ other engines · cross-engine data compare tested against a fake typed engine only.**
+  `SqliteDataCompareTests` pairs SQLite with a fake SQL Server (its real `SqlServerDataCompare` / `SqlServerDataEdit`
+  over fake rows); no integration test reads a real PostgreSQL or MySQL table against a SQLite file. Next: a
+  `QUERITHM_IT` case in `Integration/` (PostgreSQL `integer` / `text` / `bytea` keys against a SQLite file, both
+  directions, sync script run on each side), then the same for MySQL.
+- **2026-12-08 · SQLite · a real key beyond 17 significant digits against an integer key of nearly the same value.**
+  Reals are read in round-trip text (`printf('%!.17g')`), which for |x| above 10^17 is not the double's exact value,
+  so an integer key lying between the two could order differently from SQLite's exact comparison: the merge's order
+  check then stops the compare, or — in a column without affinity holding both, e.g. the real 1234567890123456768.0 in
+  one file and the integer 1234567890123456800 in the other — the two read as one key and are paired (a wrong "≠" or
+  identical row; the sync updates the integer row and never inserts the real one). Next: build a real's key from the
+  double's exact value (`CAST(x AS INTEGER)` when that round-trips, else its exact binary expansion), with a
+  `KeyComparers` case for that pair.
+
 ## Verification not yet run
+
+- **2026-12-08 · All engines · gate runs of the SQLite compare change that failed outside it (busy Windows machine).**
+  The full `dotnet test sidecar` (6,963 passed) failed 10 tests in code the change does not touch: three
+  `PentestConnStrInjectionTests` socket cases (the Unix socket path under this worktree's `bin` is over the 108-character
+  limit, "invalid length for use with domain sockets"), and the wall-clock gates `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency`,
+  `ModuleParameterDefaultsTimingTests`, `CompletionCacheTimingTests` and `LargeDocumentBuildTests` (sqlite, duckdb,
+  mysql, oracle), which failed again alone while other sessions' test hosts and a compiler server held the CPU. The UI
+  smoke (`node scripts/bench/smoke-ui.mjs out/`, ports 1562/1563) passed every step but the SQL Server deadlock monitor:
+  "deadlock graph did not render", "no toast for the new deadlock". `pnpm test`'s Vitest half passed 8,360 tests and failed
+  7 with "Test timed out in 5000ms" (`ResultsPanel`, `webviewPortability`, `ProfileEditor.oracle`,
+  `profileEditor.ssh-paste`, `profileEditor.tls-matrix`, `contrast`, `lexer`); run alone, 3 still timed out, in other
+  engine rows than the first time (`profileEditor.ssh-paste` pg / mySql, `webviewPortability`). Next: on a quiet machine (or CI) run the full
+  `pnpm test` and the smoke again; the socket cases from a checkout with a short path (or move their sockets under the
+  temp directory, a test-only change).
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
