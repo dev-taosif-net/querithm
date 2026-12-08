@@ -92,8 +92,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 // On the pinned connection the reads run inside a savepoint where a failed or cancelled one would abort the
                 // user's transaction (PostgreSQL), and a stopped read re-reads the state. On TiDB a stopped read is stopped
                 // through the provider first (DriverToken), so the connection and that transaction stay.
-                using var driver = DriverToken.For(session.Provider, conn.Db, ct);
-                await sessions.PinnedReadAsync(session, conn, async () =>
+                await using var driver = DriverToken.For(session.Provider, conn.Db, ct);
+                await sessions.PinnedReadAsync(session, conn, () => driver.RunAndEnd(async _ =>
                 {
                     foreach (var group in groups)
                     {
@@ -103,9 +103,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                         foreach (var chunk in group.Chunk(Math.Max(1, Math.Min(d.MaxRelationRows, MaxParamsPerStatement / Math.Max(1, perRow)))))
                             await ReadTokensAsync(d, conn.Db, session, edit, keyCols, expect.Select(n => byName[n]).ToArray(), p, chunk, tokens, driver.Token).ConfigureAwait(false);
                     }
-                    driver.ThrowIfStopped();
                     return true;
-                }, ct).ConfigureAwait(false);
+                }), ct).ConfigureAwait(false);
             }
             finally { await sessions.ReleaseAsync(session, conn, borrowed).ConfigureAwait(false); }
         }
@@ -225,7 +224,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         // The statements' driver token (TiDB: the driver's own cancel only 4 s after the run's; the run's Cancel stops the
         // running statement itself, Execution.CurrentCommand, so no second stop is sent). Disposed before the commit or
         // undo; whether the patch was cancelled is read on the run's own token (ctx.Ct), checked before each statement.
-        using var driver = ctx.DriverScope(stopThroughProvider: false);
+        await using var driver = ctx.DriverScope(stopThroughProvider: false);
         var ct = driver.Token;
         // The transaction opened while the run waited in the queue: the same refusal as at the request (L15).
         if (inTx && !tx.Traits.Savepoints) throw NoSavepoints(session);
@@ -309,7 +308,10 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 }
             }
 
-            driver.Dispose(); // no cancel reaches the commit or the undo
+            // No stop reaches the commit or the undo: the token ends, and a stop the run's Cancel queued for the last
+            // statement is waited for (bounded) — it would otherwise stop the COMMIT or ROLLBACK TO SAVEPOINT instead.
+            await driver.DisposeAsync().ConfigureAwait(false);
+            await ctx.StopsSettledAsync().ConfigureAwait(false);
             if (conflicts.Count == 0)
             {
                 open = false;
@@ -323,7 +325,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         catch (Exception ex) when (open)
         {
             log.LogWarning("Grid changes stopped before they were written ({Type}); undoing them", ex.GetType().Name);
-            driver.Dispose();
+            await driver.DisposeAsync().ConfigureAwait(false);
+            await ctx.StopsSettledAsync().ConfigureAwait(false);
             await UndoAsync(ctx, inTx).ConfigureAwait(false);
             if (ex is OperationCanceledException || ctx.Ct.IsCancellationRequested)
                 throw new QuerithmException("cancelled", "The grid changes were cancelled and rolled back: nothing was written.");
@@ -332,7 +335,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         // Rows that matched nothing: changed or deleted by someone else. Show the server's current row.
         var resolved = new List<GridConflictRow>();
         var reads = 0;
-        using var reread = ctx.DriverScope();
+        await using var reread = ctx.DriverScope();
         ct = reread.Token;
         foreach (var c in conflicts)
         {

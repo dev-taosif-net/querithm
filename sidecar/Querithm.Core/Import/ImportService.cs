@@ -343,7 +343,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         var savepointSet = false;
         // The load's driver token (TiDB: a cancel stops the running batch through the provider first); a cancel between
         // batches ends it when the loader asks for the next row (MappedRows). Disposed before the savepoint's release.
-        using var driver = ctx.DriverScope();
+        await using var driver = ctx.DriverScope();
         try
         {
             if (tx.Mode == BulkTxMode.Caller)
@@ -355,7 +355,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
             // the run's end stops the load instead. Every other engine keeps the profile's timeout as before.
             var timeoutS = session.Provider.Traits.CancelsOnlyThroughProvider ? 0 : session.Profile.CommandTimeoutS;
             await loader.LoadAsync(db, target, rows, options, tx, timeoutS, driver.Token).ConfigureAwait(false);
-            driver.Dispose();
+            await driver.DisposeAsync().ConfigureAwait(false);
             if (tx.Mode == BulkTxMode.Caller)
             {
                 // Every row is in: a cancel now is too late to change anything, so the release has the cleanup bound instead.
@@ -365,7 +365,8 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         }
         catch (Exception ex)
         {
-            driver.Dispose(); // waits for a stop in flight: none reaches the undo below (review 2026-12-09)
+            await driver.DisposeAsync().ConfigureAwait(false); // waits for a stop in flight: none reaches the undo below
+            await ctx.StopsSettledAsync().ConfigureAwait(false);
             cancelled = ctx.Ct.IsCancellationRequested || ex is OperationCanceledException;
             // A COMMIT of the loader's own that the server refused on a working connection wrote nothing (that batch, in
             // batches mode); one that found its transaction already gone (SQLite / DuckDB check before sending: an

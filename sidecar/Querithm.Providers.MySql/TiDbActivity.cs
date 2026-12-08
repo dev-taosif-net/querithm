@@ -113,14 +113,18 @@ public sealed class TiDbActivity : IActivityProvider
             Panes =
             [
                 Pane(MonitorPane.Sessions, true, p.Process ? "Every TiDB server of the cluster (CLUSTER_PROCESSLIST)." : "Other accounts' sessions are hidden (requires the PROCESS privilege)."),
-                Pane(MonitorPane.Locks, true, "TiDB lists the row locks transactions wait for and who holds them (DATA_LOCK_WAITS), not every lock held."),
+                Pane(MonitorPane.Locks, p.Process, p.Process
+                    ? "TiDB lists the row locks transactions wait for and who holds them (DATA_LOCK_WAITS), not every lock held."
+                    : "TiDB's lock waits (DATA_LOCK_WAITS) need the PROCESS privilege."),
                 Pane(MonitorPane.Waits, false, "TiDB has no wait counters; a session waiting for a row lock shows in the session list."),
                 Pane(MonitorPane.Metrics, true, NoCpu),
                 Pane(MonitorPane.Io, false, "TiDB does not report file I/O from SQL (TiKV's I/O is in its Prometheus metrics)."),
                 Pane(MonitorPane.TopQueries, p.StatementSummary, p.StatementSummary
                     ? "From TiDB's statement summary (CLUSTER_STATEMENTS_SUMMARY): it starts again every tidb_stmt_summary_refresh_interval (30 minutes by default)."
                     : "TiDB's statement summary is off (tidb_enable_stmt_summary = OFF)."),
-                Pane(MonitorPane.Deadlocks, false, "TiDB keeps recent deadlocks in CLUSTER_DEADLOCKS; Querithm does not read them yet."),
+                Pane(MonitorPane.Deadlocks, p.Process, p.Process
+                    ? "TiDB keeps the last deadlocks of each server (CLUSTER_DEADLOCKS; 10 by default, its pessimistic-txn.deadlock-history-capacity). It does not record which transaction it rolled back, nor the sessions."
+                    : "TiDB's deadlock history (CLUSTER_DEADLOCKS) needs the PROCESS privilege."),
             ],
             Login = p.Login,
             OtherLoginsReason = p.KillOthers ? null : "Cancelling or terminating another account's session requires SUPER or CONNECTION_ADMIN.",
@@ -137,11 +141,19 @@ public sealed class TiDbActivity : IActivityProvider
         JOIN information_schema.CLUSTER_TIDB_TRX hx ON hx.ID = w.CURRENT_HOLDING_TRX_ID
         """;
 
+    /// <summary>
+    /// The own-tab banner's lock-wait read stops itself on the server after this (TiDB reads hints on SELECT): under Core's
+    /// own 5 s bound for the check (BlockingBannerService.CheckTimeoutMs), so the server stops it first and the driver's
+    /// cancel — which would close the connection — is not reached.
+    /// </summary>
+    internal const int BannerReadLimitMs = 3000;
+
     public async Task<(BlockedBySummary[]? Rows, string? Unavailable)> BlockedByAsync(DbConnection connection, long[] ids, CancellationToken ct)
     {
         if (ids.Length == 0) return ([], null);
         await using var cmd = connection.CreateCommand();
-        cmd.CommandTimeout = 5;
+        // Bounded on the server (MAX_EXECUTION_TIME below), not by the driver: its timeout cancel breaks a TiDB connection.
+        cmd.CommandTimeout = 0;
         var names = new List<string>();
         for (var i = 0; i < ids.Length; i++)
         {
@@ -150,7 +162,7 @@ public sealed class TiDbActivity : IActivityProvider
         }
         cmd.CommandText = $"""
             SELECT EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p WHERE p.GRANTEE = CONCAT('''', SUBSTRING_INDEX(CURRENT_USER(), '@', 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AND p.PRIVILEGE_TYPE = 'PROCESS');
-            SELECT x.blocker, COUNT(DISTINCT x.waiter), MAX(TIMESTAMPDIFF(MICROSECOND, x.since, NOW(6)) DIV 1000)
+            SELECT /*+ MAX_EXECUTION_TIME({BannerReadLimitMs}) */ x.blocker, COUNT(DISTINCT x.waiter), MAX(TIMESTAMPDIFF(MICROSECOND, x.since, NOW(6)) DIV 1000)
             FROM ({WaitPairs}) x WHERE x.blocker IN ({string.Join(", ", names)}) GROUP BY x.blocker
             """;
         try
@@ -169,6 +181,8 @@ public sealed class TiDbActivity : IActivityProvider
         {
             return (null, $"TiDB's lock-wait tables cannot be read by this account ({ex.Number}).");
         }
+        // Its server-side limit (3024, or 1105 "context canceled" inside TiDB's memory tables) is thrown as it is: the banner
+        // retries silently next cycle on the same, still healthy connection, without hiding a banner it shows.
     }
 }
 
@@ -314,6 +328,7 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
     /// <summary>DATA_LOCK_WAITS: each wait as the waiter's "waiting" row and the holder's "granted" row on the same key.</summary>
     public async Task<PaneResult<LockRow[]>> LocksAsync(DbConnection connection, int max, CancellationToken ct)
     {
+        if (!probe.Process) return PaneResult<LockRow[]>.Degraded(Reason(MonitorPane.Locks));
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT wx.SESSION_ID, wx.INSTANCE, hx.SESSION_ID, hx.INSTANCE, w.KEY_INFO, w.KEY
@@ -416,8 +431,91 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
         return result;
     }
 
-    public Task<PaneResult<DeadlockEvent[]>> DeadlocksAsync(DbConnection connection, long fromMs, long toMs, int max, CancellationToken ct, bool recentOnly = false) =>
-        Task.FromResult(PaneResult<DeadlockEvent[]>.Degraded(Reason(MonitorPane.Deadlocks)));
+    /// <summary>
+    /// CLUSTER_DEADLOCKS: one row per transaction of a deadlock, with the key it tried to lock, the statement it ran and the
+    /// transaction holding that key. One event per (server, DEADLOCK_ID); retryable ones (resolved inside a statement, never
+    /// reported to the client) are left out. TiDB records neither the transaction it rolled back nor session ids.
+    /// </summary>
+    public async Task<PaneResult<DeadlockEvent[]>> DeadlocksAsync(DbConnection connection, long fromMs, long toMs, int max, CancellationToken ct, bool recentOnly = false)
+    {
+        if (!probe.Process) return PaneResult<DeadlockEvent[]>.Degraded(Reason(MonitorPane.Deadlocks));
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT INSTANCE, DEADLOCK_ID, UNIX_TIMESTAMP(OCCUR_TIME) * 1000, CAST(TRY_LOCK_TRX_ID AS CHAR), CAST(TRX_HOLDING_LOCK AS CHAR),
+                   CURRENT_SQL_DIGEST_TEXT, KEY_INFO, `KEY`
+            FROM information_schema.CLUSTER_DEADLOCKS
+            WHERE RETRYABLE = 0 AND UNIX_TIMESTAMP(OCCUR_TIME) * 1000 BETWEEN @from AND @to
+            ORDER BY OCCUR_TIME DESC, INSTANCE, DEADLOCK_ID
+            """;
+        cmd.Parameters.Add(new MySqlParameter("@from", fromMs));
+        cmd.Parameters.Add(new MySqlParameter("@to", toMs));
+        var rows = new List<(string Instance, long Id, long At, string Waiter, string? Holder, string? Text, string? KeyInfo, string? Key)>();
+        try
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                string? S(int i) => r.IsDBNull(i) ? null : Convert.ToString(r.GetValue(i), CultureInfo.InvariantCulture);
+                rows.Add((S(0) ?? "", Convert.ToInt64(r.GetValue(1), CultureInfo.InvariantCulture), (long)Convert.ToDecimal(r.GetValue(2), CultureInfo.InvariantCulture),
+                    S(3) ?? "", S(4), S(5), S(6), S(7)));
+            }
+        }
+        catch (MySqlException ex) { return PaneResult<DeadlockEvent[]>.Error(ex.Message); }
+        var events = rows.GroupBy(x => (x.Instance, x.Id)).Select(g => Event(g.Key.Instance, g.Key.Id, g.ToList())).ToList();
+        var kept = events.Take(Math.Max(1, max)).ToArray();
+        return events.Count > kept.Length ? PaneResult<DeadlockEvent[]>.Truncated(kept, events.Count, Reason(MonitorPane.Deadlocks)) : PaneResult<DeadlockEvent[]>.Ok(kept, Reason(MonitorPane.Deadlocks));
+    }
+
+    internal static DeadlockEvent Event(string instance, long deadlockId, IReadOnlyList<(string Instance, long Id, long At, string Waiter, string? Holder, string? Text, string? KeyInfo, string? Key)> rows)
+    {
+        // The id the monitor dedupes and exports by: 32 hex characters over the server, its deadlock number and the time.
+        var at = rows[0].At;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{instance}\u0001{deadlockId}\u0001{at}")));
+        var processes = new Dictionary<string, DeadlockProcess>(StringComparer.Ordinal);
+        var resources = new List<DeadlockResource>();
+        string? database = null;
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var x = rows[i];
+            var (db, obj) = KeyObject(x.KeyInfo);
+            database ??= db;
+            var what = obj != null ? $"{(db != null ? db + "." : "")}{obj} row {Handle(x.KeyInfo) ?? "?"}" : x.Key;
+            processes[x.Waiter] = new DeadlockProcess
+            {
+                Id = x.Waiter, Database = db, LockMode = "pessimistic", WaitResource = what,
+                Text = x.Text is { Length: > 4096 } t ? t[..4096] : x.Text,
+            };
+            var owners = new List<DeadlockResourceOwner> { new() { ProcessId = x.Waiter, Mode = "pessimistic", Role = "waiter" } };
+            if (x.Holder is { Length: > 0 } holder) owners.Insert(0, new() { ProcessId = holder, Mode = "pessimistic", Role = "owner" });
+            resources.Add(new DeadlockResource
+            {
+                Id = string.Create(CultureInfo.InvariantCulture, $"key{i}"), Kind = "keylock", Database = db, Object = obj, Owners = [.. owners],
+            });
+        }
+        // A holder that is not itself listed as waiting (a cut-off record) still appears as a process.
+        foreach (var holder in rows.Select(x => x.Holder).OfType<string>().Where(h => h.Length > 0 && !processes.ContainsKey(h)))
+            processes[holder] = new DeadlockProcess { Id = holder };
+        return new DeadlockEvent
+        {
+            Id = Convert.ToHexString(hash, 0, 16).ToLowerInvariant(), At = at, Victims = [], Processes = [.. processes.Values], Resources = [.. resources],
+            Database = database, Source = "CLUSTER_DEADLOCKS",
+        };
+    }
+
+    /// <summary>The row's handle in KEY_INFO ("handle_value", or the index values), for the resource's label.</summary>
+    static string? Handle(string? keyInfo)
+    {
+        if (keyInfo is not { Length: > 1 } || keyInfo[0] != '{') return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(keyInfo);
+            if (doc.RootElement.TryGetProperty("handle_value", out var h) && h.ValueKind == System.Text.Json.JsonValueKind.String) return h.GetString();
+            if (doc.RootElement.TryGetProperty("index_values", out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Array)
+                return string.Join(", ", v.EnumerateArray().Select(e => e.ToString()));
+            return null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
 
     public Task<string?> DeadlockXmlAsync(DbConnection connection, string eventId, long fromMs, long toMs, CancellationToken ct) => Task.FromResult<string?>(null);
 
@@ -465,7 +563,7 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
             if (Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == 1)
                 return kind == "QUERY"
                     ? new KillResult { Outcome = KillOutcome.Done, Message = $"Cancel sent to connection {key.Id} on {key.Instance}; its session stays connected." }
-                    : new KillResult { Outcome = KillOutcome.Done, Message = $"Connection {key.Id} on {key.Instance} was terminated; TiDB rolls back its open transaction." };
+                    : new KillResult { Outcome = KillOutcome.Done, Message = $"Connection {key.Id} on {key.Instance} was terminated; TiDB rolls back its open transaction. Sessions waiting on its row locks may wait up to about 20 s more, until TiDB expires them." };
         }
         // 1095: not the owner of the session (SUPER / CONNECTION_ADMIN needed); 1227: the KILL itself was denied.
         catch (MySqlException ex) when (ex.Number is 1095 or 1227)

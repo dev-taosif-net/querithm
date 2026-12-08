@@ -25,8 +25,9 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal))
                 throw new QuerithmException("unsupported", "This connection reaches one database; open the other one in a tab of its own.");
             await using var lease = await sessions.LeaseAsync(s, ct, lockHeld).ConfigureAwait(false);
-            using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
-            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.Run(work(lease.Conn, leased.Token)), ct).ConfigureAwait(false);
+            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
+            // Ended before PinnedReadAsync reads the state again after a stopped read: no stop meets that read.
+            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), ct).ConfigureAwait(false);
         }
         if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal) && s.Pinned == null)
         {
@@ -36,7 +37,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             try
             {
                 using var stuck = CloseIfStuck(c, s.Provider, ct);
-                using var other = DriverToken.For(s.Provider, c.Db, ct);
+                await using var other = DriverToken.For(s.Provider, c.Db, ct);
                 return await other.Run(work(c, other.Token)).ConfigureAwait(false);
             }
             finally { await pool.ReturnAsync(c).ConfigureAwait(false); }
@@ -44,8 +45,9 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
         try
         {
-            using var driver = DriverToken.For(s.Provider, conn.Db, ct);
-            if (!borrowed) return await sessions.PinnedReadAsync(s, conn, () => driver.Run(work(conn, driver.Token)), ct).ConfigureAwait(false); // the user's transaction lives there
+            await using var driver = DriverToken.For(s.Provider, conn.Db, ct);
+            // On the pinned connection the token ends before PinnedReadAsync's state read after a stopped read.
+            if (!borrowed) return await sessions.PinnedReadAsync(s, conn, () => driver.RunAndEnd(dct => work(conn, dct)), ct).ConfigureAwait(false); // the user's transaction lives there
             using var stuck = CloseIfStuck(conn, s.Provider, ct);
             return await driver.Run(work(conn, driver.Token)).ConfigureAwait(false);
         }

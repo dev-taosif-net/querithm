@@ -511,13 +511,17 @@ public sealed class TiDbMonitorRulesTests
         Assert.Equal("TiDB 8.5.8", full.ServerVersion);
         Assert.True(full.CanTerminate && full.CanCancelRequest && full.AllSessionsVisible);
         Assert.Null(full.TerminateReason);
-        foreach (var pane in new[] { MonitorPane.Waits, MonitorPane.Io, MonitorPane.Deadlocks })
+        Assert.True(full.Panes.Single(p => p.Pane == MonitorPane.Deadlocks).Available); // CLUSTER_DEADLOCKS (D7 follow-up)
+        foreach (var pane in new[] { MonitorPane.Waits, MonitorPane.Io })
             Assert.False(string.IsNullOrEmpty(full.Panes.Single(p => p.Pane == pane && !p.Available).Reason));
         Assert.True(full.Panes.Single(p => p.Pane == MonitorPane.TopQueries).Available);
         var limited = TiDbActivity.Capabilities(new TiDbActivity.Probe("8.5.8", Process: false, KillOthers: false, Login: "app@%", StatementSummary: false));
         Assert.Contains("PROCESS", limited.SessionsReason);
         Assert.Contains("SUPER or CONNECTION_ADMIN", limited.TerminateReason);
         Assert.Contains("tidb_enable_stmt_summary", limited.Panes.Single(p => p.Pane == MonitorPane.TopQueries && !p.Available).Reason);
+        // Lock waits and the deadlock history need PROCESS: without it the panes say so instead of failing every poll.
+        Assert.Contains("PROCESS", limited.Panes.Single(p => p.Pane == MonitorPane.Locks && !p.Available).Reason);
+        Assert.Contains("PROCESS", limited.Panes.Single(p => p.Pane == MonitorPane.Deadlocks && !p.Available).Reason);
     }
 
     [Fact]
@@ -538,6 +542,59 @@ public sealed class TiDbMonitorRulesTests
     [InlineData(null, null, null)]
     public void A_lock_key_is_named_by_the_table_tidb_decoded_it_to(string? keyInfo, string? db, string? obj) =>
         Assert.Equal((db, obj), TiDbActivitySession.KeyObject(keyInfo));
+
+    [Fact]
+    public async Task The_banners_lock_wait_read_is_bounded_on_the_server_not_by_the_drivers_timeout()
+    {
+        // The driver's timeout cancel breaks a TiDB connection: the read carries MAX_EXECUTION_TIME instead (review 2026-12-09).
+        string? text = null;
+        int? timeout = null;
+        var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
+        {
+            (text, timeout) = (cmd.CommandText, cmd.CommandTimeout);
+            return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
+                Querithm.Tests.Fakes.FakeResult.Table([("p", typeof(long))], [1L]),
+                Querithm.Tests.Fakes.FakeResult.Table([("blocker", typeof(long)), ("n", typeof(int)), ("ms", typeof(long))], [7L, 2, 1500L])]));
+        });
+        var (rows, unavailable) = await A.BlockedByAsync(conn, [7], CancellationToken.None);
+        Assert.Null(unavailable);
+        Assert.Equal(new BlockedBySummary(7, 2, 1500), Assert.Single(rows!));
+        Assert.Equal(0, timeout);
+        Assert.Contains($"/*+ MAX_EXECUTION_TIME({TiDbActivity.BannerReadLimitMs}) */", text);
+        // The server stops it before Core's own bound for the check fires (that cancel would close the connection).
+        Assert.True(TiDbActivity.BannerReadLimitMs < Querithm.Core.Monitoring.BlockingBannerService.CheckTimeoutMs);
+    }
+
+    [Fact]
+    public async Task A_banner_read_the_server_stopped_is_an_ordinary_failure_the_banner_retries_silently()
+    {
+        // Thrown, not "unavailable": the service retries next cycle and keeps a banner it shows (no flicker).
+        var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => throw TiDbProviderRulesTests.MySqlExceptionFor(3024, "maximum statement execution time exceeded"));
+        await Assert.ThrowsAsync<MySqlException>(() => A.BlockedByAsync(conn, [7], CancellationToken.None));
+    }
+
+    [Fact]
+    public void A_deadlock_is_one_event_with_each_transactions_statement_and_the_key_it_waited_for()
+    {
+        const string info1 = """{"db_name":"q_d7_tidb","table_name":"dl_it","handle_type":"int","handle_value":"2","db_id":1720,"table_id":4584}""";
+        const string info2 = """{"db_name":"q_d7_tidb","table_name":"dl_it","handle_type":"int","handle_value":"1","db_id":1720,"table_id":4584}""";
+        var e = TiDbActivitySession.Event("172.19.0.12:10080", 5,
+        [
+            ("172.19.0.12:10080", 5, 1_765_000_000_000, "101", "202", "update `dl_it` set `v` = ? where `id` = ?", info1, "7480"),
+            ("172.19.0.12:10080", 5, 1_765_000_000_000, "202", "101", "update `dl_it` set `v` = ? where `id` = ?", info2, "7481"),
+        ]);
+        Assert.True(Querithm.Core.Monitoring.TextStore.IsValidId(e.Id)); // the id Core's deadlock export accepts
+        Assert.Equal((1_765_000_000_000L, "q_d7_tidb", "CLUSTER_DEADLOCKS"), (e.At, e.Database, e.Source));
+        Assert.Equal(["101", "202"], e.Processes.Select(p => p.Id).Order());
+        Assert.Equal("q_d7_tidb.dl_it row 2", e.Processes.Single(p => p.Id == "101").WaitResource);
+        Assert.Equal(2, e.Resources.Length);
+        var r = e.Resources[0];
+        Assert.Equal(("keylock", "dl_it"), (r.Kind, r.Object));
+        Assert.Equal([("202", "owner"), ("101", "waiter")], r.Owners.Select(o => (o.ProcessId, o.Role)));
+        Assert.Empty(e.Victims); // TiDB does not record which one it rolled back
+        // The same deadlock read again gets the same id (the monitor sends each one once).
+        Assert.Equal(e.Id, TiDbActivitySession.Event("172.19.0.12:10080", 5, [("172.19.0.12:10080", 5, 1_765_000_000_000, "101", "202", null, null, "k")]).Id);
+    }
 
     [Fact]
     public void Core_takes_tidbs_session_ids_past_two_to_the_31()

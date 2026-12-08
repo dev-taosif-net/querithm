@@ -100,6 +100,14 @@ public sealed class TiDbMonitorTests
         Assert.Contains(":", h.Key.Instance); // the TiDB server's address
         Assert.True(h.TxElapsedMs >= 0);
 
+        // The own-tab banner's read on the server (bounded by its MAX_EXECUTION_TIME hint): the holder blocks one session.
+        await using (var banner = new MySqlConnection(Cs()))
+        {
+            await banner.OpenAsync();
+            var (blocked, why) = await new Querithm.Providers.MySql.TiDbActivity().BlockedByAsync(banner, [holderId], CancellationToken.None);
+            Assert.Null(why);
+            Assert.Equal((holderId, 1), (Assert.Single(blocked!).BlockerId, blocked![0].BlockedCount));
+        }
         var locks = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Locks?.Any(l => l.Key.Id == victimId && l.Status == "waiting") == true);
         Assert.Contains(locks.Locks!, l => l.Key.Id == holderId && l.Status == "granted" && l.Object?.StartsWith("mon_it") == true && l.Database == Db);
         var metrics = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Metrics?.Values.Any(x => x.Key == "userConnections" && x.Value >= 3) == true);
@@ -126,11 +134,46 @@ public sealed class TiDbMonitorTests
         Assert.Equal(1L, Convert.ToInt64(await new MySqlCommand("SELECT 1", holder).ExecuteScalarAsync())); // untouched by the refused one
         var done = await rig.H.Rpc.MonitorKill(new MonitorKillParams { MonitorId = m.MonitorId, Target = h.Key, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true });
         Assert.Equal(KillOutcome.Done, done.Outcome);
-        await victimDone.WaitAsync(TimeSpan.FromSeconds(15));
+        // TiDB does not free a terminated session's row locks at once: a waiter goes on when they expire (13–18 s measured
+        // on the fixture), within its own 40 s lock wait; the terminate's message says so.
+        Assert.Contains("until TiDB expires them", done.Message);
+        await victimDone.WaitAsync(TimeSpan.FromSeconds(45));
 
         // The UPDATEs above ran: the statement summary has them, keyed per server and window.
         var top = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Status.Any(x => x.Pane == MonitorPane.TopQueries && x.State == PaneState.Ok));
         Assert.DoesNotContain(top.Status, s => s.Pane == MonitorPane.TopQueries && s.State is PaneState.Error or PaneState.Degraded);
+        await rig.H.Rpc.MonitorStop(new MonitorRef { MonitorId = m.MonitorId });
+    }
+
+    [IntegrationFact]
+    public async Task A_deadlock_between_two_pessimistic_transactions_is_listed_with_both_statements()
+    {
+        await using var rig = new Rig();
+        await rig.InitAsync();
+        await ExecAsync("CREATE TABLE IF NOT EXISTS dl_it (id INT PRIMARY KEY, v INT); REPLACE INTO dl_it VALUES (1, 1), (2, 2);");
+        var a = await rig.ForeignAsync();
+        var b = await rig.ForeignAsync();
+        var since = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 5_000;
+        await ExecOnAsync(a, "BEGIN PESSIMISTIC; UPDATE dl_it SET v = v + 1 WHERE id = 1;");
+        await ExecOnAsync(b, "BEGIN PESSIMISTIC; UPDATE dl_it SET v = v + 1 WHERE id = 2;");
+        var aWaits = Task.Run(() => ExecOnAsync(a, "UPDATE dl_it SET v = v + 1 WHERE id = 2;"));
+        await Task.Delay(500);
+        // b closes the cycle: one of the two is rolled back with 1213 (TiDB's detector), the other goes on.
+        var bWaits = Task.Run(() => ExecOnAsync(b, "UPDATE dl_it SET v = v + 1 WHERE id = 1;"));
+        var outcomes = await Task.WhenAll(aWaits.ContinueWith(t => t.Exception?.InnerException), bWaits.ContinueWith(t => t.Exception?.InnerException)).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Contains(outcomes, ex => ex is MySqlException { Number: 1213 });
+        await ExecOnAsync(a, "ROLLBACK");
+        await ExecOnAsync(b, "ROLLBACK");
+
+        var m = await rig.H.Rpc.MonitorStart(new MonitorStartParams { ProfileId = rig.P.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions, MonitorPane.Deadlocks] });
+        await rig.WaitSnapshotAsync(m.MonitorId, s => s.Sessions != null); // connected
+        var r = await rig.H.Rpc.MonitorDeadlocks(new DeadlocksParams { MonitorId = m.MonitorId, FromMs = since });
+        Assert.Equal(PaneState.Ok, r.Status.State);
+        var e = Assert.Single(r.Events, x => x.Resources.Any(res => res.Object == "dl_it"));
+        Assert.Equal(2, e.Processes.Length);
+        Assert.All(e.Processes, p => Assert.Contains("dl_it", p.Text));
+        Assert.Equal(Db, e.Database);
+        Assert.All(e.Resources, res => Assert.Contains(res.Owners, o => o.Role == "owner"));
         await rig.H.Rpc.MonitorStop(new MonitorRef { MonitorId = m.MonitorId });
     }
 

@@ -172,16 +172,20 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
             });
         foreach (var (name, type) in routines)
         {
+            CallerCancel.ThrowIfRequested(); // one SHOW CREATE each: a cancel between them ends the read (Phase D7)
             var kind = type == "PROCEDURE" ? ObjectKind.Proc : ObjectKind.Func;
             var def = await CreateTextAsync(c, kind, db, name, ct).ConfigureAwait(false);
             modules.Add(new ModelModule { Schema = db, Name = name, Kind = type == "PROCEDURE" ? ModuleKind.Procedure : ModuleKind.Function, Definition = def });
         }
         foreach (var (name, table) in triggers)
+        {
+            CallerCancel.ThrowIfRequested();
             modules.Add(new ModelModule
             {
                 Schema = db, Name = name, Table = table, Kind = ModuleKind.Trigger, Definition = await CreateTextAsync(c, ObjectKind.Trigger, db, name, ct).ConfigureAwait(false),
                 References = [new ModelRef(db, table)],
             });
+        }
         // MySQL records no dependencies for views and routines: the names a definition mentions that are objects here.
         var known = tables.Keys.Concat(views.Select(v => v.Name)).ToHashSet(StringComparer.Ordinal);
         modules = modules.Select(m => m.Kind == ModuleKind.Trigger || m.Definition == null ? m : m with

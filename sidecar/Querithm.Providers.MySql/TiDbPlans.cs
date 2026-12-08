@@ -42,6 +42,8 @@ public sealed class TiDbPlans : IPlanProvider
         var statements = new JsonArray();
         foreach (var st in MySqlSplitter.Split(sql, TiDbLanguageService.TiDbMode).Where(st => st.Tokens.Any(t => !t.IsTrivia)))
         {
+            // A cancel between two statements: the provider's KILL found nothing running (CallerCancel says why).
+            CallerCancel.ThrowIfRequested();
             var text = sql[st.Start..st.End];
             await using var cmd = c.CreateCommand();
             cmd.CommandText = prefix + text;

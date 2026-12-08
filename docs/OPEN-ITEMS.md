@@ -435,32 +435,6 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
   ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
   `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
-- **2026-12-09 · TiDB · the monitor does not read deadlocks.** TiDB keeps recent deadlocks in
-  `information_schema.CLUSTER_DEADLOCKS` (keys, the transactions and their statements); `TiDbActivity` degrades the
-  Deadlocks pane with that reason (`TiDbActivity.Capabilities`). Next: map its rows to `DeadlockEvent` (one event per
-  DEADLOCK_ID and server), with a fixture test that makes two pessimistic transactions deadlock.
-- **2026-12-09 · TiDB · a run's KILL can still land on the grid save's undo or commit** (review round 2, before D7's
-  change the connection broke instead). `ExecutionService.RequestCancel` stops `Execution.CurrentCommand` through
-  `TiDbProvider.Cancel` (a side-connection handshake, up to 3 s + 3 s) and nothing waits for it: if the UPDATE ends first,
-  `DataEditorService.RunPatchAsync`'s ROLLBACK TO SAVEPOINT or COMMIT may be what the KILL stops, so the undo falls back
-  to a whole ROLLBACK, or the commit's outcome is reported unknown. Next: let the undo / commit wait for a stop in flight
-  (track the stop's task on the execution), with a CancelRecoveryTests case holding the fake's stop.
-- **2026-12-09 · TiDB · smaller cancel leftovers (review round 2).** (a) The KILL runs synchronously in the cancel
-  callback (`DriverToken`, and the batch path's registration since D7): `Cts.Cancel()` can block up to 6 s on a
-  side-connection handshake. (b) After a read on the tab's pinned connection was stopped, `PinnedReadAsync`'s state re-read
-  can meet the KILL and report the transaction state as unknown though nothing changed. (c) The own-tab blocking banner's
-  read on TiDB keeps a 5 s driver command timeout (`TiDbActivity.BlockedByAsync`), whose cancel closes that pool connection
-  (it is dropped on return). Next: send the stop off the cancelling thread; end the DriverToken before the state re-read; a
-  `MAX_EXECUTION_TIME` hint instead of the banner's command timeout.
-- **2026-12-09 · TiDB · a cancel between the statements of a multi-statement read is not seen until the next 4 s.**
-  `DriverToken` (Core) stops a tab's read through TiDB's KILL, which does nothing when no statement runs at that moment (TiDB
-  keeps no pending kill). Grid saves check the run's cancel before each statement and imports before each batch; plans check
-  it once before the provider's plan call. Work that issues several statements inside provider code with only the driver
-  token (a plan of several statements, `TiDbPlans.GetPlanAsync`; a schema-compare model read: one query batch, then one SHOW
-  CREATE per routine, trigger or checked table; Script as) goes on until the driver's own cancel 4 s later, which closes the
-  connection — the tab's open transaction with it, as before D7's fix. Not reproduced on the fixture. Next: give the dialects
-  the caller's token as well (or a `DriverToken` they check between statements), with a CancelRecoveryTests case.
-
 ## Verification not yet run
 
 - **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job

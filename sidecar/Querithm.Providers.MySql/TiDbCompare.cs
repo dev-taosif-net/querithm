@@ -93,6 +93,7 @@ public sealed class TiDbSchemaCompare : MySqlSchemaCompare
             // NOT ENFORCED is only in SHOW CREATE TABLE.
             if (table.Checks.Length > 0)
             {
+                CallerCancel.ThrowIfRequested(); // one SHOW CREATE per checked table
                 var def = await MySqlMetadata.ShowCreateAsync(c, ObjectKind.Table, model.Database, t.Name, ct).ConfigureAwait(false);
                 var notEnforced = def == null ? [] : NotEnforcedChecks(def);
                 if (notEnforced.Count > 0)

@@ -838,6 +838,87 @@ public class CancelRecoveryTests
         public PlanTree Parse(string raw) => new() { Statements = [] };
     }
 
+    /// <summary>
+    /// D7: a plan of several statements on a provider whose stop finds nothing to stop between two of them (TiDB keeps no
+    /// pending KILL): the provider code sees the caller's cancel before the next statement (CallerCancel), so the plan ends
+    /// at once, the next statement is never sent, and the driver's own cancel (4 s later) never has to close the connection.
+    /// </summary>
+    [Fact]
+    public async Task A_cancel_between_the_statements_of_a_plan_stops_it_before_the_next_and_keeps_the_connection()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = TimeSpan.FromSeconds(30);
+        rig.Provider.PlansImpl = new Querithm.Providers.MySql.TiDbPlans();
+        string? id = null;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var explains = new List<string>();
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (!cmd.CommandText.StartsWith("EXPLAIN", StringComparison.Ordinal)) return FakeResult.None;
+            lock (explains) explains.Add(cmd.CommandText);
+            await ready.Task;
+            if (explains.Count == 1) rig.Executions.Cancel(id!); // the first statement is done; the cancel lands before the second
+            return FakeResult.Rows(("id", typeof(string)), ("estRows", typeof(string)), ("task", typeof(string)), ("access object", typeof(string)), ("operator info", typeof(string)));
+        };
+        var s = rig.Open();
+        id = rig.Executions.Plan(new PlanParams { SessionId = s.Id, Sql = "SELECT 1; SELECT 2", Mode = PlanMode.Estimated }).ExecutionId!;
+        ready.SetResult();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(id)).State);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), "ended by the driver's delayed cancel, not between the statements");
+        Assert.Equal(["EXPLAIN FORMAT='verbose' SELECT 1"], explains);
+        var conn = Assert.Single(rig.Provider.Opened);
+        Assert.Equal(ConnectionState.Open, conn.State); // kept, not broken by the driver's cancel
+    }
+
+    /// <summary>
+    /// D7: a read on the tab's pinned connection (definition, script, row counts) stopped by its deadline, where the read
+    /// ends before the provider's stop has (TiDB: the KILL's round trip): the state read that follows the stopped read
+    /// (PinnedReadAsync) starts only after the stop ended, so the stop never meets it and the tab is not told its
+    /// transaction state is unknown when nothing changed.
+    /// </summary>
+    [Fact]
+    public async Task The_state_read_after_a_stopped_pinned_read_waits_for_the_stop()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        long stopEnded = 0, stateReadAt = 0;
+        rig.Provider.OnCancel = _ =>
+        {
+            stopStarted.TrySetResult();
+            Thread.Sleep(300);
+            Interlocked.Exchange(ref stopEnded, System.Diagnostics.Stopwatch.GetTimestamp());
+        };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        Assert.Equal(TxState.Open, s.TxState);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT")
+            {
+                Interlocked.CompareExchange(ref stateReadAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+                return FakeResult.Value(1);
+            }
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            await stopStarted.Task; // the read ends by itself as the stop goes out, before the stop's round trip ended
+            throw new InvalidOperationException("Query execution was interrupted");
+        };
+        var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<Exception>(() => objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOW READ";
+            return await cmd.ExecuteScalarAsync(dct);
+        }, deadline.Token));
+        Assert.True(Interlocked.Read(ref stateReadAt) > Interlocked.Read(ref stopEnded) && Interlocked.Read(ref stopEnded) > 0,
+            "the state read started while the stop was still on its way");
+        Assert.Equal(TxState.Open, s.TxState); // read as it is, not "unknown"
+    }
+
     [Fact]
     public async Task Cancel_ends_an_actual_plan_on_a_server_that_never_acknowledges_the_cancel()
     {

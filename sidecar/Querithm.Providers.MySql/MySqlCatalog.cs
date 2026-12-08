@@ -282,7 +282,10 @@ public class MySqlMetadata : IMetadataProvider
         var list = new List<(long, string?)>();
         foreach (var s in await GetStampsAsync(connection, ct).ConfigureAwait(false))
             if (wanted.Contains(s.Id) && s.Kind is not ObjectKind.Table)
+            {
+                CallerCancel.ThrowIfRequested(); // one SHOW CREATE each (Phase D7)
                 list.Add((s.Id, await ShowCreateAsync(connection, s.Kind, s.Schema, s.Name, ct).ConfigureAwait(false)));
+            }
         return list;
     }
 
