@@ -331,10 +331,27 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   same "only the session that failed" check before `markMemoryLost`; a case in `actions.localEngines.test.ts`.
 - **2026-12-07 · UI · review nits left from the UI-correctness fixes.** (1) A profile deleted while a run is sent now
   gets the "the tab moved to another connection" toast (`executeOnTab`); it could say the connection was removed.
-  (2) "Pick columns…" from the palette with the caret inside a word (`Ord|ers`) or right before one (`SELECT |FROM`)
-  still joins the columns to the rest of the word (`editorActions.ts` `pickColumnsIn`). (3) While a monitor export's save
-  dialog is open the Export button looks enabled and a click does nothing (`HistoryPane.tsx`, `DeadlocksPane.tsx`;
+  (2) While a monitor export's save dialog is open the Export button looks enabled and a click does nothing (`HistoryPane.tsx`, `DeadlocksPane.tsx`;
   harmless while the dialog is modal). Next: a tested fix for each, in its own test file.
+- **2026-12-08 · All engines · "Pick columns…" from the completion list right before a word joins the columns to it
+  (pre-existing).** Ctrl+Space at `SELECT |FROM` and accepting "Pick columns…" gives `SELECT OrderId, TotalFROM`: the
+  completion path (`pickColumnsIn` with `replaceWord`, `src/editor/editorActions.ts`) replaces Monaco's regex word up to
+  the caret and adds no space before a word that starts there; it also re-reads that word after the item already removed
+  the token-aware prefix (`src/editor/providers.ts` ~517). The palette path reads the engine's tokens (`wordSpanAt`)
+  since 2026-12-08. Found by that day's review. Next: use `wordSpanAt` for the trailing space and the prefix the item
+  removed; a case in `editorActions.test.ts` per engine. Also left from that review (palette path, rare, nits): two
+  names that touch with no space (`[a]|[b]`, T-SQL `1|abc`) get a space on one side only, so the columns join the other
+  (`[a] OrderId, Total[b]`); and the name stops before `(` or a dangling dot, so `COUNT|(*)` gives `COUNT OrderId,
+  Total(*)` and `dbo|. FROM` gives `dbo OrderId, Total.` (`wordSpanAt`, `src/editor/completion/sqlText.ts`). The caret
+  touching a token that is no name (`'abc'|`, `t.*|`, `COUNT(*)|`, T-SQL `N|'abc'`) gets no space either, as before the
+  change. A bracketed name holding `[` (`[a[b]`) reads as left unclosed, and so does any name with an unclosed quote
+  later on its own line (`SELECT Ord|ers, 'abc`): the columns then go in at the caret, splitting it (an unclosed quote
+  on a later line no longer matters). The `pickColumnsIn` tests stub `columnChoices`, so none checks that the picker and
+  `wordSpanAt` read the same region (both call `sqlRegionAtOffset` today). Next: a space
+  on both sides when both touch, and after any token that ends at the caret; skip a following `(` / `.` glued to the
+  name; cases in `sqlText.test.ts`. The completion provider's own `closesOwnName` (`src/editor/providers.ts`) still
+  takes `-`, `(` or `,` inside a closed quoted name (`[E|-mail]`, `"e|-mail"`) for the sign of an unclosed one
+  (pre-existing): check its replace range with those names, cases in the provider's tests.
 - **2026-12-07 · PostgreSQL · a declined debugger reconnect, or a Cancel on its "Connecting…", leaves its placeholder in
   Reopen closed tab (nit).** `src/debug/startDebug.ts` closes the placeholder tab through `closeTab`, which records it, so Ctrl+Shift+T brings
   back an empty "🐞 fn" tab. Next: a way to close a tab without recording it (`src/app/actions.ts`), then a case in
@@ -375,7 +392,9 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   (also failed alone, median 777 ms under load), `CompletionBudgetTimingTests.Chained_ctes_eight_by_thirty_per_engine`
   (tsql),
   `CompletionBudgetTests` nested derived tables, `LargeDocumentTests` PG tier 2 10k lines, `SessionDeferralTests`,
-  `SqliteMetadataTests`; Vitest 5 s timeouts (ProfileEditor files), each green alone.
+  `SqliteMetadataTests`; Vitest 5 s timeouts (ProfileEditor files), each green alone. 2026-12-08 (a UI-only change, in
+  a full `vitest run` after a full `pnpm test`): `perf.test.ts` "tier-1 completion while typing … 458 KB line: tsql"
+  (§14 #4) and `webviewPortability.test.ts` failed once, both green alone (16/16).
   (4) CI flakes on `dev` (runs 47886148504 and 47891194214, 2026-12-08), one each, in code those branches did not change:
   `MonitorHardeningTests.L4_a_server_that_accepts_the_login_and_then_stalls…` (ubuntu-24.04, its 5 s wait for the
   thread-pool resume), `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms` (mysql,
@@ -387,6 +406,11 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   process; the kill tests in that file now reserve their target ids from that counter (`FreeId`). Other test files
   with fixed session ids next to `FakeDbConnection` were not checked. Next: grep the monitor tests for fixed `Row(n)`
   kill targets and reserve them the same way; loop C2_C3 against the fixture to find what ends the session early.
+  (5) `Phase1CompletionTests.A_faulting_document_scan_answers_as_if_nothing_switched` failed once in a full
+  `pnpm test` (2026-12-08, a UI-only change): its `LogDebug` threw "Cannot write to a closed TextWriter", so a logger it
+  shares writes to a `StreamWriter` another test already disposed; the class passed alone (183/183). Next: find the
+  test that disposes a shared log writer (grep the tests for `StreamWriter` / `AddProvider` with a file or console
+  writer) and give each its own; loop the class inside the full run.
   The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
   (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
 - **2026-12-07 · Shell keyring and credential relay: Tauri's own argument decoding untested.** The `relay_rpc` tests

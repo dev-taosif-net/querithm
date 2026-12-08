@@ -10,6 +10,8 @@ This report now lists only what is still open: the findings that were fixed and 
 | Finding | What is open |
 |---|---|
 | L-e catalog / generator polish | `pg.json`'s two new entries were added by hand: regenerate on the fixture to confirm (item 4) |
+| Domain scripting (item 5) | The integration case was not run on a server (PostgreSQL 16 and 17) |
+| Gate steps (item 6) | Smoke, bench, three engines' integration suites and the load-sensitive timing tests not run |
 
 Fixed 2026-12-07 (branch `claude/fix-catalogs-tokenizer-37a027`): M7's performance part (item 1), M12 (d)'s niladic part
 (item 3), M13 (g) (item 2), the rest of L-e (item 4) and the domain bullet of item 5 (its server run is still open, see
@@ -51,9 +53,10 @@ there). Also fixed 2026-12-07, on `dev`: item 5's `pickColumnsIn` and session-vi
 5. **Found by the self-review, in earlier Phase 1 code (not part of the fix pass).**
    - `src/editor/editorActions.ts` `pickColumnsIn`: run from the command palette with the caret touching a word, the
      picked columns replaced that whole word (`SELECT * FROM orders|` → `SELECT * FROM a, b`). **Fixed 2026-12-07
-     (`22e9a40`):** only the completion path replaces the word; the palette inserts at the caret. The caret inside or
-     right before a word is still open ([OPEN-ITEMS.md](../OPEN-ITEMS.md), "UI · review nits left from the
-     UI-correctness fixes" (2)).
+     (`22e9a40`):** only the completion path replaces the word; the palette inserts at the caret. **Fixed 2026-12-08:**
+     the word at the caret is read from the engine's tokens (a quoted or dotted name is one): with the caret inside it
+     (`Ord|ers`, `[Ord|er Details]`) the columns go in after it, right before one (`SELECT |FROM`) a space follows them,
+     and the caret ends after the columns (`editorActions.test.ts`, a case per engine).
    - `sidecar/Querithm.Providers.Postgres/PostgresPlans.cs` `ScriptTypeAsync` (domain). **Fixed 2026-12-07:** a NOT VALID
      CHECK (read as `CHECK (` + `pg_get_expr(conbin, 0)` + `)`) follows the CREATE as `ALTER DOMAIN … ADD CONSTRAINT …
      NOT VALID`; a PostgreSQL 17+ NOT NULL row keeps its name. Unit tests `PgDomainScriptTests`; the integration case in

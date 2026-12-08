@@ -2,7 +2,7 @@
 // variable (§11: variable values are not available in Trace; this is the supported way to inspect state).
 import { editorForTab, focusedEditor, getModel } from "./editors";
 import type { monaco } from "./monaco";
-import { identifierAt, resolveObjectAt } from "./completion";
+import { identifierAt, resolveObjectAt, wordSpanAt } from "./completion";
 import { docContext, schemaAtOffset, useSchemaAt } from "./providers";
 import { openDefinition } from "../app/actions";
 import { useTabs } from "../store/tabs";
@@ -89,7 +89,8 @@ export function duplicateLine(tabId?: string) {
  * Completion audit Phase 1 item 8: the column picker at the cursor of `ed` (the focused editor: a notebook cell's too).
  * The picked columns, joined with ", ", replace the selection, else go in at the caret, as one undoable edit. Only from
  * the completion list (`replaceWord`) do they also replace the word being typed: from the command palette the word at
- * the caret is the user's text (`SELECT * FROM orders|` keeps `orders`).
+ * the caret is the user's text (`SELECT * FROM orders|` keeps `orders`), and is never split or joined to the columns:
+ * with the caret inside a word (`Ord|ers`) they go in after it, and right before a word (`SELECT |FROM`) a space follows.
  */
 export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, o: { replaceWord?: boolean } = {}) {
   const model = ed?.getModel();
@@ -105,20 +106,40 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, o
   // Where the picked columns go, decided now: the caret or selection may move while the picker is open.
   const sel = ed.getSelection();
   const selected = !!sel && !sel.isEmpty();
-  const word = model.getWordUntilPosition(pos);
-  const range = selected
+  let range = selected
     ? { startLineNumber: sel.startLineNumber, startColumn: sel.startColumn, endLineNumber: sel.endLineNumber, endColumn: sel.endColumn }
-    : { startLineNumber: pos.lineNumber, startColumn: o.replaceWord ? word.startColumn : pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column };
-  // At the caret right after a word the user keeps (`SELECT|`, `WHERE Ord|`), a space keeps the two apart: whether a
-  // comma belongs there depends on what the word is, which the user sees and the picker does not decide.
-  const lead = !selected && !o.replaceWord && word.word ? " " : "";
+    : { startLineNumber: pos.lineNumber, startColumn: pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column };
+  let lead = "";
+  let trail = "";
+  if (!selected && o.replaceWord) {
+    range = { ...range, startColumn: model.getWordUntilPosition(pos).startColumn };
+  } else if (!selected) {
+    // The name touching the caret is the user's (palette), read from the engine's tokens so a quoted or dotted name is
+    // one (`[Order Details]`, `dbo.Orders`): the columns go after it when the caret is inside it or at its end, with a
+    // space between (`SELECT|`, `WHERE Ord|`, `Ord|ers`: whether a comma belongs there depends on what the name is, which
+    // the user sees and the picker does not decide), and before it, with a space, at its start.
+    const span = wordSpanAt(text, at, ctx.dialect);
+    if (span && span.start < at) {
+      const end = model.getPositionAt(span.end);
+      range = { startLineNumber: end.lineNumber, startColumn: end.column, endLineNumber: end.lineNumber, endColumn: end.column };
+      lead = " ";
+    } else if (span) {
+      trail = " ";
+    }
+  }
   const picked = await ask<string[] | null>((resolve) => ({ kind: "columnPicker", choices, resolve }));
   if (!picked?.length || model.isDisposed()) return;
   if (ed.getModel() !== model) return toast("info", "Another script is shown now: the picked columns were not inserted.");
   if (model.getVersionId() !== version) return toast("info", "The script changed while the picker was open: nothing was inserted.");
   ed.focus();
   ed.pushUndoStop();
-  ed.executeEdits("pickColumns", [{ range, text: lead + picked.join(", ") }]);
+  const columns = lead + picked.join(", ");
+  // The caret goes after the columns (before a trailing space), wherever they went in: left where it was, inside a word
+  // the columns followed, the next key typed would split that word. Not when nothing went in (a read-only editor).
+  const lines = columns.split(/\r\n|\r|\n/);
+  if (ed.executeEdits("pickColumns", [{ range, text: columns + trail }])) ed.setPosition(lines.length === 1
+    ? { lineNumber: range.startLineNumber, column: range.startColumn + columns.length }
+    : { lineNumber: range.startLineNumber + lines.length - 1, column: lines[lines.length - 1].length + 1 });
   ed.pushUndoStop();
 }
 

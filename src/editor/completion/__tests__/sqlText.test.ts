@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { IDX, at } from "./fixture";
-import { detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters } from "../sqlText";
+import { detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters, wordSpanAt } from "../sqlText";
+import type { Dialect } from "../../../ipc/contract";
 
 const bounds = (sql: string, dialect: "tsql" | "pg" = "tsql") => {
   const { text, offset } = at(sql);
@@ -164,5 +165,115 @@ describe("SQLite and MySQL text helpers", () => {
     expect(duck(p, p.length - 3)).toBe("PIVOT t ON k USING sum(v)");
     // Other dialects never list FROM as a statement keyword: unchanged.
     expect(statementBoundsAt("SELECT a FROM t", 12, "pg")).toEqual({ start: 0, end: 15 });
+  });
+});
+
+describe("wordSpanAt: the name touching the caret, whole (Pick columns, 2026-12-08)", () => {
+  /** The text of the span at the caret of `sql`, or null. */
+  const span = (sql: string, dialect: Dialect = "tsql") => {
+    const { text, offset } = at(sql);
+    const s = wordSpanAt(text, offset, dialect);
+    return s ? text.slice(s.start, s.end) : null;
+  };
+
+  it.each([
+    ["tsql", "SELECT [Ord|er Details] FROM t", "[Order Details]"],
+    ["pg", 'SELECT "ord|er details" FROM t', '"order details"'],
+    ["mySql", "SELECT `order details`| FROM t", "`order details`"],
+    ["oracle", 'SELECT |"Order Details" FROM t', '"Order Details"'],
+    ["sqlite", "SELECT [a].|[b c] FROM t", "[a].[b c]"],
+    ["duckDb", 'SELECT x.|"y" FROM t', 'x."y"'],
+  ] as const)("%s: a quoted or dotted name is one", (dialect, sql, expected) => {
+    expect(span(sql, dialect)).toBe(expected);
+  });
+
+  it.each([
+    ["a keyword", "SELECT|", "SELECT"],
+    ["a keyword after the caret", "SELECT |FROM t", "FROM"],
+    ["a number", "SELECT TOP 10| *", "10"],
+    ["a variable", "SELECT @tot|al", "@total"],
+  ])("tsql: %s", (_, sql, expected) => {
+    expect(span(sql)).toBe(expected);
+  });
+
+  it.each([
+    ["pg", "SELECT $1| FROM t", "$1"],
+    ["oracle", "SELECT :x| FROM dual", ":x"],
+    ["duckDb", "SELECT $x| FROM t", "$x"],
+  ] as const)("%s: a parameter or variable", (dialect, sql, expected) => {
+    expect(span(sql, dialect)).toBe(expected);
+  });
+
+  it.each([
+    ["between words", "SELECT a, | b"],
+    ["in a string", "SELECT 'Ord|ers'"],
+    ["in a comment", "SELECT 1 -- Ord|ers"],
+    ["an empty text", "|"],
+  ])("none %s", (_, sql) => {
+    expect(span(sql)).toBeNull();
+  });
+
+  it.each([
+    ["pg", 'SELECT "ord|, x FROM t'],
+    ["pg", 'SELECT "ord|, "name" FROM t'],
+    ["oracle", 'SELECT "Ord|, x\nFROM t'],
+    ["tsql", "SELECT [Ord|, x FROM t"],
+    ["tsql", "SELECT [Ord|, [Name] FROM t"],
+    ["mySql", "SELECT `ord|, `name` FROM t"],
+    ["sqlite", "SELECT [ord|, [name] FROM t"],
+    ["duckDb", 'SELECT "ord|, "name" FROM t'],
+    // The rest of the line closes the leftover quote: no token is open, the glued name tells (review round 5).
+    ["pg", 'SELECT "ord|, "name" FROM t -- the "x'],
+    ["tsql", 'SELECT "Ord|, "Name" -- see "'],
+    ["mySql", "SELECT `ord|, `name` -- see `"],
+    ["oracle", 'SELECT "Ord|, "Name" -- "'],
+    ["sqlite", 'SELECT "ord|, "name" /* " */ FROM t'],
+    ["duckDb", 'SELECT "ord|, "name" -- "'],
+  ] as const)("%s: none on an unclosed quoted name (%s)", (dialect, sql) => {
+    expect(span(sql, dialect)).toBeNull();
+  });
+
+  // Punctuation and operators inside a closed quoted name are the name's own (review 2026-12-08 round 3).
+  it.each([
+    ["tsql", "SELECT [E|-mail] FROM t", "[E-mail]"],
+    ["tsql", "SELECT [Price |(USD)] FROM t", "[Price (USD)]"],
+    ["tsql", "SELECT [Sales|, 2024] FROM t", "[Sales, 2024]"],
+    ["pg", 'SELECT "e|-mail" FROM t', '"e-mail"'],
+    ["mySql", "SELECT `a|+b` FROM t", "`a+b`"],
+    ["oracle", 'SELECT "% Comp|lete" FROM t', '"% Complete"'],
+    // A keyword or variable glued to a closed name (no space) leaves it whole.
+    ["tsql", "SELECT [co|l]FROM t", "[col]"],
+    ["tsql", "SET @x=[co|l]@v", "[col]"],
+    ["pg", 'SELECT "co|l"FROM t', '"col"'],
+    ["mySql", "SELECT `co|l`FROM t", "`col`"],
+    ["sqlite", 'SELECT "co|l"FROM t', '"col"'],
+    ["duckDb", 'SELECT "a""|b" FROM t', '"a""b"'],
+  ] as const)("%s: a quoted name with punctuation is whole (%s)", (dialect, sql, expected) => {
+    expect(span(sql, dialect)).toBe(expected);
+  });
+
+  it.each([
+    ["a SQL function body", "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT x| FROM t $$", "x"],
+    ["a DO block", 'DO $$ BEGIN PERFORM "Ord|er Details" FROM t; END $$', '"Order Details"'],
+  ])("pg: in %s the name is read as code", (_, sql, expected) => {
+    expect(span(sql, "pg")).toBe(expected);
+  });
+
+  // An unclosed quote on a later line did not change how this name was read (review 2026-12-08 round 4).
+  it.each([
+    ["tsql", "SELECT Ord|ers FROM t;\nSELECT 'abc"],
+    ["tsql", "SELECT Ord|ers FROM t;\nGO\nSELECT [abc"],
+    ["pg", "SELECT Ord|ers FROM t;\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN"],
+    ["mySql", 'SELECT Ord|ers FROM t;\nSELECT "abc'],
+    ["oracle", "SELECT Ord|ers FROM t;\nPROMPT Don't do it\n"],
+    ["oracle", "SELECT Ord|ers FROM t;\r\nREM it's\r\n"],
+  ] as const)("%s: an unclosed quote further down leaves the name whole (%s)", (dialect, sql) => {
+    expect(span(sql, dialect)).toBe("Orders");
+  });
+
+  it("out-of-range offsets are no name", () => {
+    expect(wordSpanAt("SELECT a", -1, "tsql")).toBeNull();
+    expect(wordSpanAt("SELECT a", 99, "tsql")).toBeNull();
+    expect(wordSpanAt("SELECT a", Number.NaN, "tsql")).toBeNull();
   });
 });

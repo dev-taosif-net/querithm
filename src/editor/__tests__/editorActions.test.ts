@@ -2,12 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEditor, FakeModel, FakeRange } from "./fakeMonaco";
 import { IDX, PG_IDX } from "../completion/__tests__/fixture";
 import { useTabs } from "../../store/tabs";
+import type { Dialect } from "../../ipc/contract";
 
 const state = vi.hoisted(() => ({ editor: undefined as unknown, focused: undefined as unknown, model: undefined as unknown, ctx: null as unknown, used: undefined as { database: string; schema: unknown } | undefined }));
 const toast = vi.hoisted(() => vi.fn());
 const ask = vi.hoisted(() => vi.fn());
 const openDefinition = vi.hoisted(() => vi.fn());
 const scriptObject = vi.hoisted(() => vi.fn());
+const columnChoices = vi.hoisted(() => vi.fn());
 
 vi.mock("../editors", () => ({ editorForTab: () => state.editor, focusedEditor: () => state.focused, getModel: () => state.model }));
 vi.mock("../providers", () => ({
@@ -17,6 +19,12 @@ vi.mock("../providers", () => ({
 }));
 vi.mock("../../app/actions", () => ({ openDefinition, scriptObject }));
 vi.mock("../../store/ui", () => ({ toast, ask }));
+// The real picker, but a test can make it find a table (`mockReturnValueOnce`).
+vi.mock("../columnPicker", async (orig) => {
+  const m = await orig<typeof import("../columnPicker")>();
+  columnChoices.mockImplementation(m.columnChoices);
+  return { ...m, columnChoices };
+});
 
 const { commentLines, duplicateLine, goToDefinition, insertPrintForVariable, pickColumnsIn } = await import("../editorActions");
 
@@ -58,33 +66,147 @@ describe("after a USE above the cursor (review 2026-12-03 H5)", () => {
 });
 
 describe("pickColumnsIn: where the picked columns go (review 2026-12-03)", () => {
-  function atEnd() {
-    const text = "SELECT * FROM dbo.Orders WHERE Ord";
-    const { model, ed } = setup(text, text.length, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema: IDX });
-    Object.assign(model, { getWordUntilPosition: () => ({ word: "Ord", startColumn: 32, endColumn: 35 }) });
+  /**
+   * `src` with `|` at the caret, in `dialect`. The table at the caret is the column picker's own business (tested in
+   * columnPicker's tests): here it always finds one. Monaco's `getWordUntilPosition` is only read by the completion path.
+   */
+  function at(src: string, dialect: Dialect = "tsql") {
+    const cursor = src.indexOf("|");
+    const text = src.slice(0, cursor) + src.slice(cursor + 1);
+    const { model, ed } = setup(text, cursor, "tsql", { dialect, profileId: "p1", database: "SalesDB", schema: IDX });
+    Object.assign(model, {
+      getWordUntilPosition: () => {
+        let s = cursor;
+        while (s > 0 && /\w/.test(text[s - 1])) s--;
+        return { word: text.slice(s, cursor), startColumn: s + 1, endColumn: cursor + 1 };
+      },
+    });
     Object.assign(ed, { focus: () => {} });
     ed.model = model;
+    columnChoices.mockReturnValueOnce([]);
     ask.mockResolvedValueOnce(["OrderId", "Total"]);
-    return ed;
+    return { ed, text };
   }
+  /** The edit at 1-based `column` of line 1 inserting `text`. */
+  const insert = (column: number, text: string) => ({ range: { startLineNumber: 1, startColumn: column, endLineNumber: 1, endColumn: column }, text });
+  /** 1-based column just past `needle` in `text`. */
+  const after = (text: string, needle: string) => text.indexOf(needle) + needle.length + 1;
 
   it("from the command palette the word at the caret stays: the columns follow it at the caret, after a space", async () => {
-    const ed = atEnd();
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|");
     await pickColumnsIn(ed as never);
-    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 35, endLineNumber: 1, endColumn: 35 }, text: " OrderId, Total" });
+    expect(ed.edits[0].edits[0]).toEqual(insert(35, " OrderId, Total"));
+    expect(ed.position).toEqual({ lineNumber: 1, column: 50 });
   });
 
   it("from the command palette after a space, the columns go in as they are", async () => {
-    const ed = atEnd();
-    Object.assign(ed.model!, { getWordUntilPosition: () => ({ word: "", startColumn: 35, endColumn: 35 }) });
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord |");
     await pickColumnsIn(ed as never);
-    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 35, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+    expect(ed.edits[0].edits[0]).toEqual(insert(36, "OrderId, Total"));
+  });
+
+  it("from the command palette with the caret inside a word (`Ord|ers`), the word stays whole and the caret follows the columns", async () => {
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|ers");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(38, " OrderId, Total"));
+    expect(ed.position).toEqual({ lineNumber: 1, column: 38 + " OrderId, Total".length });
+  });
+
+  it("from the command palette right before a word (`SELECT |FROM`), a space keeps the columns apart from it", async () => {
+    const { ed } = at("SELECT |FROM dbo.Orders");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(8, "OrderId, Total "));
+    expect(ed.position).toEqual({ lineNumber: 1, column: 8 + "OrderId, Total".length });
+  });
+
+  it("a dotted name is one: the caret inside `dbo.|Orders` puts the columns after the whole name", async () => {
+    const { ed, text } = at("SELECT dbo.|Orders FROM t");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(after(text, "dbo.Orders"), " OrderId, Total"));
+  });
+
+  it("inside a string the caret's place is kept: a word there is no name", async () => {
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Note = 'Ord|ers'");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(43, "OrderId, Total"));
+  });
+
+  // Each engine's quoted names, read by its own lexer: never split, never joined.
+  it.each([
+    ["tsql", "SELECT [Ord|er Details] FROM t", "[Order Details]"],
+    ["pg", 'SELECT "ord|er details" FROM t', '"order details"'],
+    ["mySql", "SELECT `ord|er details` FROM t", "`order details`"],
+    ["oracle", 'SELECT "Ord|er Details" FROM t', '"Order Details"'],
+    ["sqlite", "SELECT [ord|er details] FROM t", "[order details]"],
+    ["duckDb", 'SELECT "ord|er details" FROM t', '"order details"'],
+  ] as const)("%s: the caret inside a quoted name puts the columns after it", async (dialect, src, name) => {
+    const { ed, text } = at(src, dialect);
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(after(text, name), " OrderId, Total"));
+  });
+
+  it.each([
+    ["tsql", "SELECT [Name]| FROM t", 14, " OrderId, Total"],
+    ["pg", 'SELECT "name"| FROM t', 14, " OrderId, Total"],
+    ["mySql", "SELECT `name`| FROM t", 14, " OrderId, Total"],
+    ["oracle", 'SELECT |"Name" FROM t', 8, "OrderId, Total "],
+    ["sqlite", 'SELECT |"name" FROM t', 8, "OrderId, Total "],
+    ["duckDb", 'SELECT |"name" FROM t', 8, "OrderId, Total "],
+  ] as const)("%s: at a quoted name's end or start a space keeps the columns apart from it", async (dialect, src, column, inserted) => {
+    const { ed } = at(src, dialect);
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(column, inserted));
+  });
+
+  it.each([
+    ["a keyword at the end", "SELECT|", 7, " OrderId, Total"],
+    ["a variable", "SELECT @total| FROM t", 14, " OrderId, Total"],
+    ["a comment (no name there)", "SELECT -- Ord|ers\n", 14, "OrderId, Total"],
+    ["the start of the text, before a name", "|Orders", 1, "OrderId, Total "],
+  ] as const)("tsql, the caret after or in %s", async (_, src, column, inserted) => {
+    const { ed } = at(src);
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(column, inserted));
+  });
+
+  it("an unclosed quoted name keeps the columns at the caret: its end is only where the lexer gave up", async () => {
+    const { ed } = at('SELECT "ord|, "name" FROM t', "pg");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(12, "OrderId, Total"));
+  });
+
+  it("pg: inside a function's $$ body the name at the caret is read as code, not as part of one string", async () => {
+    const { ed, text } = at("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT Ord|ers FROM t $$", "pg");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(after(text, "SELECT Orders"), " OrderId, Total"));
+  });
+
+  it("a read-only editor that takes no edit keeps the caret where it was", async () => {
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|ers");
+    Object.assign(ed, { executeEdits: () => false });
+    await pickColumnsIn(ed as never);
+    expect(ed.position).toEqual({ lineNumber: 1, column: 35 });
+  });
+
+  it("on a later line, the columns and the caret go on the name's line", async () => {
+    const { ed } = at("SELECT *\nFROM dbo.Orders\nWHERE Ord|ers");
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 3, startColumn: 13, endLineNumber: 3, endColumn: 13 }, text: " OrderId, Total" });
+    expect(ed.position).toEqual({ lineNumber: 3, column: 13 + " OrderId, Total".length });
   });
 
   it("from the completion list they replace the word being typed", async () => {
-    const ed = atEnd();
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|");
     await pickColumnsIn(ed as never, { replaceWord: true });
     expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 32, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+  });
+
+  it("a selection is replaced as it is, whatever word touches the caret", async () => {
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|ers");
+    ed.selection = new FakeRange(1, 32, 1, 35);
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 32, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+    expect(ed.position).toEqual({ lineNumber: 1, column: 32 + "OrderId, Total".length });
   });
 });
 

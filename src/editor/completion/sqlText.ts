@@ -3,6 +3,7 @@
 import type { Dialect, SnapObject } from "../../ipc/contract";
 import type { SchemaIndex } from "./types";
 import { getStream, type Token, type TokenStream } from "./lexer";
+import { sqlRegionAtOffset } from "./sqlRegion";
 import { CONTINUATION_PREV, statementKeywords } from "./keywords";
 import {
   collectVariables, isNameTok, isOp, isPunct, lastStartingBefore, locateStatement, scan, W,
@@ -368,6 +369,57 @@ export function identifierAt(text: string, offset: number, dialect: Dialect): Id
     }
     const parts = [...left, tok.value, ...right];
     return { parts, start: T[j].start, end: T[e].end, partIndex: left.length };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Offsets of the name the user typed that touches `offset` (inside it, or at its start or end): a dotted, quoted or
+ * bracketed identifier as a whole, a variable, a keyword or a number. Read in the SQL region at `offset` (a PostgreSQL
+ * `$$` body is code, as the column picker and completion read it). Null when none touches, inside a string or a
+ * comment, or when a quoted name is left unclosed, at the caret or before it: its end is then only where the lexer gave
+ * up (the line's end, or the next name's opening quote: `"ord|, "name"` lexes `"ord, "` as one name and leaves the last
+ * quote open; `[Ord|, [Name]` closes at the next name's `]`). Lets an insertion at the caret neither split nor join such
+ * a name ("Pick columns…").
+ */
+export function wordSpanAt(text: string, offset: number, dialect: Dialect): { start: number; end: number } | null {
+  if (typeof text !== "string" || !Number.isFinite(offset) || offset < 0 || offset > text.length) return null;
+  try {
+    const d = norm(dialect);
+    const region = sqlRegionAtOffset(text, offset, d);
+    const src = region.text;
+    const at = region.offset;
+    const T = getStream(src, d).code;
+    const whole = (span: { start: number; end: number }) => {
+      // An open token over the name, or starting later on its line (the quote the lexer left over when it closed this
+      // name at the next one's opening quote). One on a later line cannot have changed how this name was read: an
+      // open quoted name stops at its line's end (an Oracle `PROMPT Don't…` further down leaves this one alone).
+      let lineEnd = span.end;
+      while (lineEnd < src.length && src[lineEnd] !== "\n" && src[lineEnd] !== "\r") lineEnd++;
+      if (T.some((t) => t.open && t.end > span.start && t.start < lineEnd)) return null;
+      const qi = T.findIndex((t) => t.kind === "qident" && t.start < at && at < t.end);
+      const quoted = qi >= 0 ? T[qi] : undefined;
+      // A name glued to the quoted one's end and then the same quote (`"ord|, "name"` reads `"ord, "`, `name`, `"…`): the
+      // "closing" quote was the next name's opening one, whatever the rest of the line holds (`-- note "` can close the
+      // leftover quote). A keyword or variable glued to a closed name (`"col"FROM`, `[col]@v`) has no quote after it.
+      const next = quoted ? T[qi + 1] : undefined;
+      const after = quoted ? T[qi + 2] : undefined;
+      if (quoted && next && after && next.start === quoted.end && nameLike(next) && after.start === next.end
+        && src[after.start] === src[quoted.start]) return null;
+      // A `[` between the caret and the closing `]` opens the next name: this one was left unclosed.
+      if (quoted && src[quoted.start] === "[" && src.slice(at, quoted.end - 1).includes("[")) return null;
+      return { start: span.start + region.base, end: span.end + region.base };
+    };
+    const id = identifierAt(src, at, d);
+    if (id) return whole({ start: id.start, end: id.end });
+    const k = lastStartingBefore(T, at);
+    const word = (t: Token | undefined): t is Token => t !== undefined && (nameLike(t) || t.kind === "number");
+    const a = k >= 0 ? T[k] : undefined;
+    const b = T[k + 1];
+    if (word(a) && a.end >= at) return whole({ start: a.start, end: a.end });
+    if (word(b) && b.start === at) return whole({ start: b.start, end: b.end });
+    return null;
   } catch {
     return null;
   }
