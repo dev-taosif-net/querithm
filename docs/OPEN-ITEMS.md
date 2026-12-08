@@ -267,14 +267,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 Left open by [memory-audit-2026-11-27.md](AuditReport/memory-audit-2026-11-27.md) §8.5–§8.7. Items marked Rust need CI:
 this machine has no Rust toolchain.
 
-- **2026-12-07 · Rust · Windows + Linux · shell memory fixes written but not compiled (N-R2, H4, M11, L4 remainder).**
-  `src-tauri/src/memory.rs` (WebView2 `SetMemoryUsageTargetLevel(LOW)` while minimized or hidden, with rollback on transient errors; glibc
-  `M_ARENA_MAX=2` and a 2-worker Tokio runtime; WebKitGTK document-viewer cache model), `src-tauri/src/grants.rs` / `files.rs`
-  (unbound grants pruned by the owning instance after setup and capped at 32; one grant per profile; PID-scoped temp save file),
-  `src-tauri/src/injection.rs` (case-insensitive `location`), and `src-tauri/src/ipc.rs` (`profile.save`
-  without a file drops the profile's grant even if keyring configure fails), with new `cargo test` cases. This machine has no Rust toolchain. Next: run
-  `ci.yml` (build, `cargo test`, `cargo audit` for `webview2-com`, `windows`, `webkit2gtk`); then measure renderer and GPU
-  private bytes with the real app minimized and restored on Windows, and the shell's PSS on Linux.
+- **2026-12-07 · Rust · Windows + Linux · shell memory fixes: real-app effect not measured (N-R2, H4, M11, L4 remainder).**
+  `src-tauri/src/memory.rs` (WebView2 memory target LOW while minimized or hidden; glibc `M_ARENA_MAX=2` and a 2-worker
+  Tokio runtime; WebKitGTK cache model), `grants.rs` / `files.rs`, `injection.rs` and `ipc.rs` now compile, and their
+  `cargo test` cases and `cargo audit` pass on all four CI runners (run 47963052322, 2026-12-08; the build had failed on
+  E0382 in `files.rs` until 275404f). Next: measure renderer and GPU private bytes with the real app minimized and
+  restored on Windows, and the shell's PSS on Linux.
 - **2026-12-07 · Windows · memory measured in headless Chrome, not in the real WebView2 app.** The §14 `2mem` row and
   `scripts/bench/memory-scenarios.mjs` drive the built webview in Chrome through the dev bridge; WebView2 inside the
   Tauri shell (and its GPU process) may differ. Next: the same steps against the installed app with Task Manager /
@@ -364,21 +362,19 @@ this machine has no Rust toolchain.
   thread-pool resume), `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms` (mysql,
   macos-15-intel: "cancelled at 427 ms, only 2 of 5 runs were still going"), and
   `Integration.MonitorMatrixTests+SqlServer.C2_C3_a_kill_while_a_job_holds…` ("Gone: The session already ended").
-  Each passed on the other run. `MonitorHardeningTests.K19` (windows-latest, the first kill refused in 6 ms): its fixed target id
+  Each passed on the other run. Run 47963052322 (all jobs green) had one 33 ms+ frame in #36frames (target 0; the job
+  does not fail on it). `MonitorHardeningTests.K19` (windows-latest, the first kill refused in 6 ms): its fixed target id
   (500) could be one of the monitors' own fake connections, whose ids come from one counter shared by every test in the
   process; the kill tests in that file now reserve their target ids from that counter (`FreeId`). Other test files
   with fixed session ids next to `FakeDbConnection` were not checked. Next: grep the monitor tests for fixed `Row(n)`
   kill targets and reserve them the same way; loop C2_C3 against the fixture to find what ends the session early.
   The main-checkout gate on merged `dev` (2026-12-08): Vitest 8404/8404, `dotnet test sidecar` 6807 passed, 2 failed
   (the PostgreSQL socket cases of (1)). Next: run `pnpm test` on an idle machine and drop what passes.
-- **2026-12-07 · Shell keyring and credential relay: new Rust tests not run yet.** These close the last open points of the
-  2026-11-05 security audit (the report was removed after its findings were fixed). `src-tauri/src/ipc.rs`: the `rpc` body
-  is now `relay_rpc`, with tests that use a fake sidecar. They cover a forged host or jump-host edit, a rename, a locked
-  keyring and a delete. `src-tauri/src/keyring.rs`: `os_keyring_round_trips_what_the_shell_stores` exercises the real OS
-  vault and is `#[ignore]` by default. `ci.yml` has a new step that runs it on Windows, macOS and Linux (GNOME keyring).
-  This machine has no Rust toolchain, so none of this has been compiled. Still untested: Tauri's own argument decoding for
-  the registered commands. Next: run `ci.yml` on `dev`. Both `cargo test` steps must pass on all four runners. If the Linux
-  keyring step fails, check the `dbus-run-session` / `gnome-keyring-daemon --unlock` setup first.
+- **2026-12-07 · Shell keyring and credential relay: Tauri's own argument decoding untested.** The `relay_rpc` tests
+  (`src-tauri/src/ipc.rs`, fake sidecar) and `keyring.rs` `os_keyring_round_trips_what_the_shell_stores` (real OS vault)
+  passed on Windows, macOS and Linux (GNOME keyring) in CI run 47963052322 (2026-12-08). Still untested: Tauri's own
+  argument decoding for the registered commands. Next: a `tauri::test` mock-runtime case per command that sends a
+  malformed argument and expects a refusal.
 
 - **2026-12-07 · Tab strip review nits (e), (h): new UI smoke checks written, not run.** `scripts/bench/smoke-ui.mjs`:
   after `03c-erd` the strip check now also fails when the shown tab's `::before` has no `content` and when the other
