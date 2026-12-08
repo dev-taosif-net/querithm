@@ -48,7 +48,10 @@ public sealed class ClickHouseProvider : IDbProvider
     public IImportDialect Import => ClickHouseUnavailable.Instance;
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
-    public IReferenceFinder? References => null;
+    /// <summary>Find usages and rename on tokens (Phase D5): queries, materialized views' TO tables, dictionaries' sources, dictGet names.</summary>
+    public IReferenceFinder? References => ClickHouseReferenceFinder.Instance;
+    /// <summary>RENAME TABLE / RENAME COLUMN, views created again, materialized views changed with MODIFY QUERY; not atomic.</summary>
+    public IRenameScripts? RenameScripts => ClickHouseRenameScripts.Instance;
     public IActivityProvider? Activity => null;
     public ITransactionControl Transactions => ClickHouseUnavailable.Instance;
 
@@ -65,7 +68,6 @@ public sealed class ClickHouseProvider : IDbProvider
 
     public const string SchemaCompareReason = "Schema compare is not available for ClickHouse yet.";
     public const string DataCompareReason = "Data compare is not available for ClickHouse yet: a table's sorting key does not make a row unique, so rows cannot be paired safely.";
-    public const string ReferencesReason = "Find usages and rename are not available for ClickHouse yet.";
     public const string MonitorReason = "The activity monitor is not available for ClickHouse yet.";
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -76,7 +78,7 @@ public sealed class ClickHouseProvider : IDbProvider
         Feature.Import => ClickHouseUnavailable.ImportReason,
         Feature.SchemaCompare or Feature.SchemaCompareApply => SchemaCompareReason,
         Feature.DataCompare or Feature.DataCompareApply => DataCompareReason,
-        Feature.References => ReferencesReason,
+        Feature.References => null,
         Feature.Monitor => MonitorReason,
         _ => "Not available for ClickHouse.",
     };

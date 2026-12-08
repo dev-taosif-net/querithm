@@ -451,9 +451,13 @@ public class ClickHouseDialectTests
     [Fact]
     public void Every_unavailable_feature_is_refused_with_a_reason()
     {
-        foreach (var f in Enum.GetValues<Feature>().Where(f => f != Feature.ChangeDatabase))
+        // Find usages and rename are available (D5): what a rename cannot carry through is refused per dependent, with the reason.
+        foreach (var f in Enum.GetValues<Feature>().Where(f => f is not (Feature.ChangeDatabase or Feature.References)))
             Assert.False(string.IsNullOrWhiteSpace(Provider.FeatureRefusal(f)), f.ToString());
         Assert.Null(Provider.FeatureRefusal(Feature.ChangeDatabase));
+        Assert.Null(Provider.FeatureRefusal(Feature.References));
+        Assert.NotNull(Provider.References);
+        Assert.NotNull(Provider.RenameScripts);
         Assert.Contains("sorting key", Provider.FeatureRefusal(Feature.DataEdit));
         Assert.Contains("block by block", Provider.FeatureRefusal(Feature.Import));
     }

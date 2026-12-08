@@ -323,12 +323,37 @@ public sealed class ClickHouseLanguageService : IDialectService
 
     internal static PgCompletionRules RulesFor(string database) => RulesByDatabase.Get(database);
 
+    /// <summary>
+    /// The rules with the server's built-in functions once they are read for <paramref name="serverVersion"/> (the snapshot's,
+    /// <see cref="ClickHouseBuiltins"/>); without them until then. Keyed by both, so rules made before the read never keep an
+    /// empty list for the version.
+    /// </summary>
+    internal static PgCompletionRules RulesFor(string database, string? serverVersion) =>
+        serverVersion != null && ClickHouseBuiltins.For(serverVersion) != null ? RulesByDatabase.Get(database + VersionSeparator + serverVersion) : RulesFor(database);
+
+    const char VersionSeparator = '\u0001';
+
+    /// <summary>The server version of the snapshot completion reads (null without one; a failing source never fails completion).</summary>
+    static string? ServerVersionOf(ISchemaSource schema, string? profileId, string? database)
+    {
+        try { return schema.Get(profileId, database)?.ServerVersion; }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+    }
+
     /// <summary>ClickHouse's system relations a script reads unqualified only through system.x: none resolve without the database.</summary>
     static readonly IReadOnlySet<string> NoUnqualified = new HashSet<string>(StringComparer.Ordinal);
 
-    static PgCompletionRules CreateRules(string database) => new()
+    static PgCompletionRules CreateRules(string key)
     {
-        Id = "clickhouse:" + database, DocumentKey = "clickhouse", StarExpressions = true,
+        var cut = key.IndexOf(VersionSeparator);
+        var database = cut < 0 ? key : key[..cut];
+        // Phase D5: no bundled list — the server's own functions, read live per server version (empty until then).
+        return CreateRules(key, database, cut < 0 ? [] : ClickHouseBuiltins.For(key[(cut + 1)..]) ?? []);
+    }
+
+    static PgCompletionRules CreateRules(string key, string database, IReadOnlyList<SnapObject> builtins) => new()
+    {
+        Id = "clickhouse:" + key, DocumentKey = "clickhouse", StarExpressions = true, BuiltinRoutines = builtins,
         // Database, table and column names are case-sensitive in ClickHouse, quoted or not.
         Names = StringComparer.Ordinal, FoldsUnquoted = false, ExactRelationNames = true, DefaultSchema = database,
         IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
@@ -349,7 +374,7 @@ public sealed class ClickHouseLanguageService : IDialectService
     {
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        using var _ = PgCompletionRules.Use(RulesFor(p.Database ?? "default"));
+        using var _ = PgCompletionRules.Use(RulesFor(p.Database ?? "default", ServerVersionOf(schema, p.ProfileId, p.Database)));
         return PgTier2Completion.Complete(p, schema, ct);
     }
 
@@ -357,7 +382,7 @@ public sealed class ClickHouseLanguageService : IDialectService
     {
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        using var _ = PgCompletionRules.Use(RulesFor(p.Database ?? "default"));
+        using var _ = PgCompletionRules.Use(RulesFor(p.Database ?? "default", ServerVersionOf(schema, p.ProfileId, p.Database)));
         return PgTier2Completion.Signature(p, schema, ct);
     }
 

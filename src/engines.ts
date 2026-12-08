@@ -458,7 +458,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     hidden: false,
   },
   // Phase D5, hidden engine behind the dev setting (QUERITHM_DEV_ENGINES / dev.engines = clickhouse). HTTPS on 8443 by
-  // default; the sidecar refuses transactions, grid edits, import, compare and rename with the reason, and EXPLAIN never
+  // default; the sidecar refuses transactions, grid edits, import and compare with the reason, and EXPLAIN never
   // runs the query, so there is only the estimated plan.
   clickHouse: {
     label: "ClickHouse",
