@@ -414,6 +414,15 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   plans fail (no `FORMAT=JSON`), and the guard does not read `/*T!` comments. Next, when TiDB is exposed: have
   `MySqlProvider.OpenAsync` refuse a server whose version names TiDB with "use a TiDB connection" (as the TiDB profile
   refuses MySQL), with an integration test on the fixture.
+- **2026-12-09 · TiDB / Core · cancel-wait leftovers (final review nits, commit 022a951).** (a) One failed KILL may take
+  longer than its 3 s + 3 s: MySqlConnector likely cancels a KILL that hit its own command timeout through yet another side
+  connection (`TiDbProvider.SendKill`, unconfirmed in the driver's source), so two in a row can pass `DriverToken.StopWaitLimit`
+  (15 s) on a server that barely answers, and the late KILL can then meet the state read or undo (bounded, as documented).
+  (b) A grid save or import waits for stops up to three times (`DriverToken.DisposeAsync`, `ToolContext.StopsSettledAsync`,
+  the tool run's cleanup): after a first wait that timed out, the run's escalation message ("at most 60 s") is not strict.
+  (c) `ActivityTab.test.tsx` checks TiDB's process label through `processLabel` only, not rendered in the card and graph.
+  Next: set the side connection's `CancellationTimeout`, remember in `Execution.StopsSettledAsync` that it timed out once,
+  and render a TiDB deadlock without spids in the pane test.
 - **2026-12-09 · TiDB · releases before 8.5 are refused** (owner decision whether to support them). `TiDbProvider.Minimum` =
   8.5, the pinned LTS; the refusal is unit-tested on faked version strings (`A_release_before_the_supported_one_is_refused…`,
   6.5–8.4). 7.5 LTS lacks nothing Querithm is known to use (savepoints 6.2, global kill 6.1, `verbose` plans), but no
