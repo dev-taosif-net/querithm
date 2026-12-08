@@ -246,6 +246,9 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         return definition[..at] + " OR REPLACE" + definition[at..];
     }
 
+    /// <summary>The server's built-in functions for completion, read once per server version (<see cref="ClickHouseFunctions"/>).</summary>
+    public Task PrepareCompletionAsync(DbConnection connection, string? serverVersion, CancellationToken ct) => ClickHouseFunctions.EnsureAsync(connection, serverVersion, ct);
+
     /// <summary>Row counts the server keeps for MergeTree and Memory tables (<c>total_rows</c>): exact, no scan.</summary>
     public async Task<RowCount[]> GetRowCountsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
