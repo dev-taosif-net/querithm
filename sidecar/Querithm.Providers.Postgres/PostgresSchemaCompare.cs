@@ -17,6 +17,13 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     static string N(string schema, string name) => $"{Q(schema)}.{Q(name)}";
     static string Lit(string s) => PostgresDataEdit.Literal(s);
 
+    /// <summary>CockroachDB's catalog (Phase D6): <see cref="CockroachModelSql"/>, and the model says <see cref="Engine.CockroachDb"/>.</summary>
+    readonly bool _cockroach;
+
+    public PostgresSchemaCompare() { }
+
+    internal PostgresSchemaCompare(bool cockroach) => _cockroach = cockroach;
+
     public StringComparer Names => StringComparer.Ordinal;
     public bool TransactionalDdl => true;
     public bool AlterTypeNeedsDependentsDropped => false;
@@ -101,16 +108,39 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
                (SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND {UserNs})::int;
         """;
 
+    /// <summary>
+    /// PostgreSQL's model read on CockroachDB's <c>pg_catalog</c> (measured v26.2.13): its own schemas left out
+    /// (<c>crdb_internal</c>, <c>pg_extension</c>), <c>relispartition</c> NULL there (read as false), hidden columns
+    /// (the implicit <c>rowid</c>, hash-shard and expression-index columns) left out as SELECT * leaves them out, and a
+    /// view's text from <c>pg_views</c> / <c>pg_matviews</c> (pg_get_viewdef cost about 120 ms a call there).
+    /// </summary>
+    internal static readonly string CockroachModelSql = ModelSql
+        .Replace("n.nspname NOT LIKE 'pg\\_%'", "n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT IN ('crdb_internal','pg_extension')")
+        .Replace("NOT c.relispartition", "NOT COALESCE(c.relispartition, false)")
+        .Replace("WHERE c.relispartition AND", "WHERE COALESCE(c.relispartition, false) AND")
+        .Replace("NOT a.attisdropped", "NOT a.attisdropped AND a.attishidden IS NOT TRUE")
+        .Replace("pg_get_viewdef(c.oid, true),", "COALESCE(pv.definition, pm.definition),")
+        .Replace("""
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('v','m')
+            """, """
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_views pv ON pv.schemaname = n.nspname AND pv.viewname = c.relname
+            LEFT JOIN pg_matviews pm ON pm.schemaname = n.nspname AND pm.matviewname = c.relname
+            WHERE c.relkind IN ('v','m')
+            """);
+
     public async Task<SchemaModel> ReadModelAsync(DbConnection c, CancellationToken ct)
     {
         await using (var probe = c.CreateCommand())
         {
             probe.CommandText = "SELECT current_setting('server_version_num')::int";
-            if ((int)(await probe.ExecuteScalarAsync(ct).ConfigureAwait(false))! < 120000)
+            // Convert, not a cast: CockroachDB's ::int is INT8 (Phase D6).
+            if (Convert.ToInt32(await probe.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) < 120000)
                 throw new NotSupportedException("Schema compare needs PostgreSQL 12 or later (generated columns and the catalogs it reads).");
         }
         await using var cmd = c.CreateCommand();
-        cmd.CommandText = ModelSql;
+        cmd.CommandText = _cockroach ? CockroachModelSql : ModelSql;
         cmd.CommandTimeout = 300;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         async Task Each(Action row)
@@ -123,7 +153,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
         string db = "", version = "";
         var major = 0;
-        await Each(() => { db = r.GetString(0); version = r.GetString(1); major = r.GetInt32(2) / 10000; });
+        await Each(() => { db = r.GetString(0); version = r.GetString(1); major = Convert.ToInt32(r.GetValue(2), System.Globalization.CultureInfo.InvariantCulture) / 10000; });
         var schemas = new List<string>();
         await Each(() => schemas.Add(r.GetString(0)));
         var extensions = new List<string>();
@@ -222,7 +252,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         var notCompared = new List<string>();
         await Each(() =>
         {
-            void Note(int i, string what) { var n = r.GetInt32(i); if (n > 0) notCompared.Add($"{n} {what}"); }
+            void Note(int i, string what) { var n = Convert.ToInt32(r.GetValue(i), System.Globalization.CultureInfo.InvariantCulture); if (n > 0) notCompared.Add($"{n} {what}"); }
             Note(0, "partitions are not compared (only their parent tables)");
             Note(1, "exclusion constraints are not compared");
             Note(2, "aggregates and window functions are not compared");
@@ -233,7 +263,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
         return new SchemaModel
         {
-            Engine = Engine.Pg, ServerVersion = version, MajorVersion = major, Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Engine = _cockroach ? Engine.CockroachDb : Engine.Pg, ServerVersion = version, MajorVersion = major, Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Schemas = schemas.ToArray(), Extensions = extensions.ToArray(),
             Tables = tables.Select(kv => new ModelTable
             {

@@ -94,7 +94,7 @@ public class CockroachDbTests
     }
 
     /// <summary>The features proven on the fixture (each with its integration tests); every other one is refused.</summary>
-    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References, Feature.DataEdit, Feature.Import];
+    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References, Feature.DataEdit, Feature.Import, Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply];
 
     [Theory]
     [MemberData(nameof(Features))]
@@ -128,7 +128,6 @@ public class CockroachDbTests
         Assert.Null(_crdb.Debugger);
         Assert.Null(_crdb.Trace);
         Assert.Null(_crdb.Activity);
-        Assert.Null(_crdb.SchemaCompare);
     }
 
     [Theory]
@@ -622,5 +621,44 @@ public class CockroachDbTests
         Assert.Contains("pg_views", CockroachDbMetadata.DefinitionsSql);
         Assert.Contains("[SHOW TABLES]", CockroachDbMetadata.RowCountsSql);
         Assert.DoesNotContain("reltuples", CockroachDbMetadata.RowCountsSql);
+    }
+
+    // Schema compare (lead review of D6): definitions name database.schema.name on CockroachDB; the model's own database
+    // part goes, another database's stays; families and LOCALITY are named as not compared; the model SQL's CockroachDB
+    // replacements all took.
+    [Theory]
+    [InlineData("SELECT id FROM querithm.app.t", "SELECT id FROM app.t")]
+    [InlineData("SELECT id FROM \"querithm\".app.t JOIN other.app.u ON true", "SELECT id FROM app.t JOIN other.app.u ON true")]
+    [InlineData("CREATE INDEX i ON querithm.app.t USING btree (id ASC) USING HASH WITH (bucket_count=16)", "CREATE INDEX i ON app.t USING btree (id ASC) USING HASH WITH (bucket_count=16)")]
+    [InlineData("CREATE FUNCTION f() RETURNS INT8 LANGUAGE SQL AS $$ SELECT count(*) FROM querithm.app.t $$", "CREATE FUNCTION f() RETURNS INT8 LANGUAGE SQL AS $$ SELECT count(*) FROM app.t $$")]
+    [InlineData("SELECT 'querithm.app.t', app.t.querithm FROM app.t", "SELECT 'querithm.app.t', app.t.querithm FROM app.t")]
+    public void Definitions_lose_their_own_database_part_only(string sql, string expected) =>
+        Assert.Equal(expected, CockroachDbSchemaCompare.StripDatabase(sql, "querithm"));
+
+    [Fact]
+    public void Column_families_and_localities_are_read_from_SHOW_CREATE_and_named_as_not_compared()
+    {
+        Assert.Equal(("cp.fam", true, false), CockroachDbSchemaCompare.Read("CREATE TABLE cp.fam (\n id INT8 NOT NULL,\n a STRING NULL,\n CONSTRAINT fam_pkey PRIMARY KEY (id ASC),\n FAMILY f1 (id, a),\n FAMILY f2 (b)\n) WITH (schema_locked = true);"));
+        Assert.Equal(("cp.plain", false, false), CockroachDbSchemaCompare.Read("CREATE TABLE cp.plain (id INT8 NOT NULL, family STRING NULL, family2 DECIMAL(5, 2) NULL, CONSTRAINT p PRIMARY KEY (id ASC))"));
+        Assert.Equal(("r.t", false, true), CockroachDbSchemaCompare.Read("CREATE TABLE r.t (id INT8 NOT NULL) LOCALITY REGIONAL BY ROW"));
+        var notes = CockroachDbSchemaCompare.Notes(["cp.fam"], ["r.t"]);
+        Assert.Contains(notes, n => n.Contains("column families") && n.Contains("cp.fam"));
+        Assert.Contains(notes, n => n.Contains("LOCALITY") && n.Contains("r.t"));
+        Assert.Empty(CockroachDbSchemaCompare.Notes([], []));
+    }
+
+    [Fact]
+    public void The_compare_model_SQL_reads_CockroachDB_s_catalog_its_own_way()
+    {
+        var sql = Querithm.Providers.Postgres.PostgresSchemaCompare.CockroachModelSql;
+        Assert.DoesNotContain("pg_get_viewdef", sql);
+        Assert.Contains("'crdb_internal','pg_extension'", sql);
+        Assert.Contains("COALESCE(c.relispartition, false)", sql);
+        Assert.Contains("a.attishidden IS NOT TRUE", sql);
+        Assert.Contains("LEFT JOIN pg_views pv", sql);
+        Assert.False(_crdb.SchemaCompare!.TransactionalDdl);
+        Assert.DoesNotContain("BEGIN", _crdb.SchemaCompare.Wrap([new MigrationStep(MigrationPhase.Tables, "CREATE TABLE a (id INT8);", "c")], "-- h"));
+        Assert.Equal("(t.k)::STRING", _crdb.DataCompare!.OrderExpression("t.k", ValueKind.Text));
+        Assert.Null(_crdb.DataCompare.InsertOverriding);
     }
 }

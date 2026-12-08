@@ -1232,6 +1232,24 @@ async function cockroachMetrics() {
 
       const t2 = await tier2Metric(sc, { dialect: "cockroachDb", profileId: profile.id, database: "qbench", sessionId, table: "qb_t" });
       record("5.crdb", t2.p95, t2);
+
+      // #21.crdb (lead review of D6: schema compare): qbench compared with itself, both sides read in parallel.
+      {
+        const a = await call("session.open", { profileId: profile.id, database: "qbench", secret: password });
+        const b = await call("session.open", { profileId: profile.id, database: "qbench", secret: password });
+        const sides = { source: { sessionId: a.sessionId, database: "qbench" }, target: { sessionId: b.sessionId, database: "qbench" } };
+        await call("schemaCompare.run", sides); // warm-up
+        const runs = [];
+        let items = 0;
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          items = (await call("schemaCompare.run", sides)).items.length;
+          runs.push(performance.now() - t0);
+        }
+        record("21.crdb", median(runs), { objects: items, samples: runs.map((x) => Math.round(x)) });
+        await call("session.close", { sessionId: a.sessionId, force: true });
+        await call("session.close", { sessionId: b.sessionId, force: true });
+      }
     } finally {
       await call("session.close", { sessionId, force: true }).catch(() => {});
       await runOn(adminSession, "DROP DATABASE IF EXISTS qbench CASCADE").catch((e) => console.log(`  could not drop qbench: ${e.message}`));

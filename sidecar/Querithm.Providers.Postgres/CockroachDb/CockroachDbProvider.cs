@@ -38,8 +38,8 @@ public sealed class CockroachDbProvider : IDbProvider
     public IDebugProvider? Debugger => null;
     public IDataEditDialect DataEdit { get; } = new CockroachDbDataEdit();
     public IImportDialect Import { get; } = new CockroachDbImport();
-    public ISchemaCompareDialect? SchemaCompare => null;
-    public IDataCompareDialect? DataCompare => null;
+    public ISchemaCompareDialect? SchemaCompare { get; } = new CockroachDbSchemaCompare();
+    public IDataCompareDialect? DataCompare { get; } = new CockroachDbDataCompare();
     public IReferenceFinder? References { get; } = new Querithm.Intelligence.PgSql.CockroachDbReferenceFinder();
     public IRenameScripts? RenameScripts { get; } = new CockroachDbRenameScripts();
     public IActivityProvider? Activity => null;
@@ -57,10 +57,9 @@ public sealed class CockroachDbProvider : IDbProvider
         Feature.DataEdit => null,
         // Import into a table: batched INSERTs, no DDL inside the load (CockroachDbImport).
         Feature.Import => null,
-        Feature.SchemaCompare or Feature.SchemaCompareApply =>
-            "Schema compare is not available for CockroachDB yet: its catalog (column families, hash-sharded and partial indexes, regions) needs its own compare rules.",
-        Feature.DataCompare or Feature.DataCompareApply =>
-            "Data compare is not available for CockroachDB yet: keyed reads in one consistent snapshot on both sides are not yet proven on CockroachDB.",
+        // Schema compare on PostgreSQL's catalog reads with CockroachDB's differences (CockroachDbSchemaCompare); data
+        // compare with key orders proven per type (CockroachDbDataCompare).
+        Feature.SchemaCompare or Feature.SchemaCompareApply or Feature.DataCompare or Feature.DataCompareApply => null,
         // Find usages reads view and routine text (pg_depend is empty there); a rename is refused while one reads the target.
         Feature.References => null,
         Feature.Monitor =>
