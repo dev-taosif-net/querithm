@@ -10,6 +10,7 @@ using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using ClickHouse.Driver.ADO.Parameters;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 
 namespace Querithm.Providers.ClickHouse;
 
@@ -51,6 +52,38 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
 
     /// <summary>The user's <c>readonly</c> level at open (0 writes, 1 reads only and changes no setting, 2 reads and sets).</summary>
     public int ReadOnlyLevel { get; internal set; }
+
+    /// <summary>
+    /// Whether this user may stop its statements on the server (<c>KILL QUERY</c> needs <c>SELECT ON system.processes</c>):
+    /// probed at open (lead review 2); null when the probe could not tell.
+    /// </summary>
+    public bool? CanKill { get; internal set; }
+
+    /// <summary>What a cancel or timeout on a connection whose user cannot kill tells the run.</summary>
+    internal const string MayStillRunNote =
+        "This ClickHouse user may not stop statements on the server (KILL QUERY needs SELECT ON system.processes), so the server may still run it until it ends.";
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Action<ProviderMessage>, byte> _listeners = new();
+
+    /// <summary>A run's message listener (<see cref="IDbProvider.SubscribeMessages"/>): disposing it stops the messages.</summary>
+    internal IDisposable Listen(Action<ProviderMessage> onMessage)
+    {
+        _listeners[onMessage] = 0;
+        return new Unlisten(this, onMessage);
+    }
+
+    sealed class Unlisten(ClickHouseHttpConnection owner, Action<ProviderMessage> onMessage) : IDisposable
+    {
+        public void Dispose() => owner._listeners.TryRemove(onMessage, out _);
+    }
+
+    /// <summary>The run on this connection was cancelled or timed out: a user who cannot kill is told the server may still run it.</summary>
+    internal void NoteStop()
+    {
+        if (CanKill != false) return;
+        foreach (var l in _listeners.Keys)
+            try { l(new ProviderMessage(Severity.Warning, MayStillRunNote)); } catch { /* a listener's own failure */ }
+    }
 
     /// <summary>The sockets this connection's HTTP client has open now (a test reads it).</summary>
     internal int OpenStreams => _streams.Count;
@@ -224,6 +257,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         sibling.Version = Version;
         sibling.ServerTimeZone = ServerTimeZone;
         sibling.ReadOnlyLevel = ReadOnlyLevel;
+        sibling.CanKill = CanKill;
         if (!string.IsNullOrEmpty(Database)) sibling.ChangeDatabase(Database);
         return sibling;
     }

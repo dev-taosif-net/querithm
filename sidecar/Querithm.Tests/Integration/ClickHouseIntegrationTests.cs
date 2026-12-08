@@ -454,6 +454,44 @@ public sealed class ClickHouseIntegrationTests
         await TestClickHouse.ExecAsync("KILL QUERY WHERE query LIKE '%/* ro-timeout */' AND user = 'querithm_ro' SYNC");
     }
 
+    /// <summary>
+    /// Lead review 2: a user without SELECT ON system.processes cannot KILL its statement (querithm_ro). The open probes it, and
+    /// a cancel or a command timeout on such a connection says the server may still run the statement; a user who may kill
+    /// is not told so.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_user_who_cannot_kill_is_told_the_server_may_still_run_the_statement()
+    {
+        const string note = "the server may still run it";
+        await using var h = new TestClickHouse.Host();
+        var ro = await h.OpenAsync(TestClickHouse.Http(TestClickHouse.ReadOnly) with { CommandTimeoutS = 2 });
+        const string heavy = "SELECT count() FROM numbers(100000000000) WHERE cityHash64(number) = 0 /* ro-note */";
+        try
+        {
+            var timed = await h.RunAsync(ro, heavy, timeoutMs: 30_000);
+            Assert.Equal(ExecState.Failed, timed.Done.State);
+            Assert.Contains(h.Notifier.Of<ServerMessage>(), m => m.ExecutionId == timed.Done.ExecutionId && m.Message.Contains(note, StringComparison.Ordinal));
+            var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = ro, Sql = heavy });
+            await Task.Delay(500);
+            await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+            Assert.Equal(ExecState.Cancelled, (await h.Notifier.WaitDone(r.ExecutionId!, 30_000)).State);
+            var deadline = Stopwatch.StartNew();
+            while (!h.Notifier.Of<ServerMessage>().Any(m => m.ExecutionId == r.ExecutionId && m.Message.Contains(note, StringComparison.Ordinal)) && deadline.ElapsedMilliseconds < 5_000) await Task.Delay(20);
+            Assert.Contains(h.Notifier.Of<ServerMessage>(), m => m.ExecutionId == r.ExecutionId && m.Message.Contains(note, StringComparison.Ordinal));
+        }
+        finally
+        {
+            await TestClickHouse.ExecAsync("KILL QUERY WHERE query LIKE '%/* ro-note */' AND user = 'querithm_ro' SYNC");
+        }
+        // The admin may kill: no such note.
+        var admin = await h.OpenAsync(TestClickHouse.Http() with { CommandTimeoutS = 1 });
+        const string adminHeavy = "SELECT count() FROM numbers(100000000000) WHERE cityHash64(number) = 0 /* admin-note */";
+        var adminRun = await h.RunAsync(admin, adminHeavy, timeoutMs: 30_000);
+        Assert.Equal(ExecState.Failed, adminRun.Done.State);
+        Assert.DoesNotContain(h.Notifier.Of<ServerMessage>(), m => m.ExecutionId == adminRun.Done.ExecutionId && m.Message.Contains(note, StringComparison.Ordinal));
+        await WaitGoneAsync(adminHeavy);
+    }
+
     /// <summary>A read-only user allowed to see its processes: the kill that follows the timeout stops the query on the server.</summary>
     [IntegrationFact]
     public async Task A_read_only_user_that_may_kill_has_its_timed_out_query_stopped_on_the_server()

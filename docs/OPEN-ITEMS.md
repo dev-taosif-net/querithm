@@ -442,12 +442,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
   tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
   key form), and a timing of `RedactSecrets` on the 1 MB document.
-- **2026-12-09 · ClickHouse · a user without `SELECT ON system.processes` cannot kill its statement.** `KILL QUERY` needs
-  that grant (measured on 26.8: `querithm_ro` gets 497 ACCESS_DENIED). Cancel and the command timeout still end the run in
-  Querithm at once, but the statement runs on the server until it ends or its next write fails, and the user is not told.
-  Next: probe the grant at open (`ClickHouseProvider.OpenAsync`) and add "the server may still run it" to the cancel /
-  timeout message for such a user, with a fixture test on `querithm_ro`
-  (`ClickHouseIntegrationTests.A_read_only_user_with_a_command_timeout_runs_and_a_long_query_stops_at_the_timeout`).
 - **2026-12-09 · ClickHouse · rename checks left for later.** Not tested on the pinned image: live / window views (in another
   database they refuse the rename, in this one they get a review line; both are experimental types needing
   `allow_experimental_live_view` / `allow_experimental_window_view`, which the test user's profile does not enable). Not

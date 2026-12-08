@@ -571,6 +571,35 @@ public class ClickHouseFailureTests
         Assert.Contains("could not be read from the server's catalog", ex.Message);
     }
 
+    /// <summary>
+    /// Lead review 2: the open probes whether the user may kill (a KILL that matches nothing); a cancel on a connection whose
+    /// user may not tells the run that the server may still run the statement, and one whose user may says nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_kill_grant_is_probed_at_open_and_a_cancel_says_when_the_server_may_still_run_it(bool refused)
+    {
+        await using var server = new FakeClickHouseServer { RefuseKillProbe = refused };
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal)) { await FakeClickHouseServer.WriteRowsAsync(s, [("kill_status", "String")], [], ct: ct); return; }
+            await StartRowsAsync(s, ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        Assert.Equal(!refused, c.CanKill);
+        var messages = new System.Collections.Concurrent.ConcurrentQueue<Querithm.Contract.Providers.ProviderMessage>();
+        using var sub = provider.SubscribeMessages(c, messages.Enqueue);
+        await using var cmd = ((System.Data.Common.DbConnection)c).CreateCommand();
+        cmd.CommandText = "SELECT stall";
+        provider.PrepareCommand(cmd);
+        await using var r = await cmd.ExecuteReaderAsync();
+        provider.Cancel(cmd);
+        Assert.Equal(refused, messages.Any(m => m.Severity == Severity.Warning && m.Message.Contains("may still run it", StringComparison.Ordinal)));
+    }
+
     static ClickHouseTimeoutException? FindTimeout(Exception? e)
     {
         for (; e != null; e = e.InnerException)

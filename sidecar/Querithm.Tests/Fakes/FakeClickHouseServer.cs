@@ -35,6 +35,9 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// <summary>The identity read (ClickHouseActivity.IdentityAsync) is answered with this server error code instead.</summary>
     public int? IdentityError { get; set; }
 
+    /// <summary>The open's kill-grant probe is refused (lead review 2: a user who cannot kill), instead of answered.</summary>
+    public bool RefuseKillProbe { get; set; }
+
     /// <summary>The identity read gets no answer (review round 3: its own time limit).</summary>
     public bool StallIdentity { get; set; }
 
@@ -84,6 +87,14 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                     await WriteHeadersAsync(stream, _stop.Token);
                     await stream.FlushAsync(_stop.Token);
                     await Task.Delay(Timeout.Infinite, _stop.Token);
+                }
+                // The open's kill-grant probe (ClickHouseProvider.ProbeKillAsync): answered here, so scripts see only their own kills.
+                if (request.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal) && request.QueryId?.StartsWith("querithm-probe-", StringComparison.Ordinal) == true)
+                {
+                    if (RefuseKillProbe) await WriteErrorAsync(stream, 497, "ACCESS_DENIED", "u: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON system.processes", _stop.Token);
+                    else await WriteRowsAsync(stream, [("kill_status", "String")], [], keepAlive: true, ct: _stop.Token);
+                    if (RefuseKillProbe) return;
+                    continue;
                 }
                 if (request.Sql.StartsWith("SELECT version(), currentDatabase()", StringComparison.Ordinal))
                 {

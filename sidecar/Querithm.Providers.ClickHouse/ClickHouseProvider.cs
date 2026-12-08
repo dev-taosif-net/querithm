@@ -189,6 +189,10 @@ public sealed class ClickHouseProvider : IDbProvider
                 if (string.IsNullOrEmpty(database ?? profile.DatabaseDefault)) c.ChangeDatabase(r.GetString(1));
                 c.ServerTimeZone = r.GetString(2);
                 c.ReadOnlyLevel = (int)r.GetInt64(3);
+                await r.DisposeAsync().ConfigureAwait(false);
+                // Lead review 2: may this user stop its statements on the server? A KILL that matches nothing tells, without
+                // touching any query: the server checks the grant (SELECT ON system.processes) before it looks for a match.
+                c.CanKill = await ProbeKillAsync(c, limit.Token).ConfigureAwait(false);
             }
             catch (HttpRequestException ex) when (c.Endpoint.Failure is { } reason)
             {
@@ -211,6 +215,22 @@ public sealed class ClickHouseProvider : IDbProvider
             await c.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    static async Task<bool?> ProbeKillAsync(ClickHouseHttpConnection c, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "KILL QUERY WHERE query_id = {qid:String} ASYNC";
+            cmd.QueryId = "querithm-probe-" + Guid.NewGuid().ToString("N");
+            cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "qid", Value = "querithm-none-" + Guid.NewGuid().ToString("N"), ClickHouseType = "String" });
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false)) { /* nothing matches */ }
+            return true;
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode is 497 or 164) { return false; } // ACCESS_DENIED, READONLY
+        catch (ClickHouseServerException) { return null; } // the probe itself was refused otherwise: unknown, never claimed
     }
 
     /// <summary>The version's leading token only ("26.8.58.3"): it is shown in the status bar.</summary>
@@ -239,7 +259,9 @@ public sealed class ClickHouseProvider : IDbProvider
     /// <summary>HTTP has no session id: each statement is identified by its query id instead.</summary>
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(null);
 
-    public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage) => Nop.Instance;
+    /// <summary>The run's messages: a cancel or timeout on a connection whose user cannot kill says the server may still run it.</summary>
+    public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage) =>
+        connection is ClickHouseHttpConnection c ? c.Listen(onMessage) : Nop.Instance;
 
     public TlsCertError? ClassifyTlsCertificateError(Exception ex, Profile profile)
     {
@@ -451,6 +473,7 @@ public sealed class ClickHouseProvider : IDbProvider
         var queryId = QueryIds.TryGetValue(command, out var sent) ? sent : (command as ClickHouseCommand)?.QueryId;
         try { command.Cancel(); } catch (ObjectDisposedException) { /* the command ended */ }
         connection?.AbortStreams();
+        if (connection != null && !Killed.TryGetValue(command, out _)) connection.NoteStop();
         if (connection == null || string.IsNullOrEmpty(queryId)) return;
         // Core calls Cancel twice for one user cancel (directly, then through the run's token): one KILL is enough.
         if (!Killed.TryAdd(command, true)) return;

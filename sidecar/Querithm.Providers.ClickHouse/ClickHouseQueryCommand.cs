@@ -75,6 +75,7 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
             Owner.AbortStreams(_timeoutS);
         }
         if (ClickHouseProvider.QueryIdOf(this) is { Length: > 0 } id) ClickHouseProvider.SendKill(Owner, id);
+        Owner.NoteStop();
     }
 
     protected override void Dispose(bool disposing)
