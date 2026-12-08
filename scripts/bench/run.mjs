@@ -1645,14 +1645,13 @@ async function uiMetrics() {
     record("37memory", lay.memoryDeltaBytes == null ? NaN : lay.memoryDeltaBytes / 1024 / 1024);
     const { frames, left } = await page.evaluate(async () => {
       const ids = await window.__bench.startConcurrent(5, 60);
-      let frames = [];
-      let left = [];
+      let frames, left;
       // Ended here, not after their 60 s: an open stream keeps the result budget from clearing anything (#13budget).
       try { frames = await window.__bench.frameDrops(15_000); }
       finally { left = await window.__bench.stopConcurrent(ids); }
       return { frames, left };
     });
-    if (left.length) console.log(`  #14: ${left.length} of its queries did not stop within 15 s and stay open (they keep #13budget from clearing results)`);
+    if (left.length) console.log(`  #14: ${left.length} of its tabs did not settle within 15 s (still running, or a transaction state not "none") and stay open; one still running keeps #13budget from clearing results`);
     record(14, frames.filter((f) => f > 32).length, { frames: frames.length, worstMs: Math.max(...frames) });
     const flood = await page.evaluate(() => window.__bench.messageFlood(100_000, 2000));
     record("36frames", flood.longFrames, { ms: Math.round(flood.ms), state: flood.state, messages: flood.messages, frames: flood.frames, worstMs: Math.round(flood.worstFrameMs * 10) / 10 });
