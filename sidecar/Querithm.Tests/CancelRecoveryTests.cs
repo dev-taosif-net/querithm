@@ -568,6 +568,56 @@ public class CancelRecoveryTests
         Assert.Single(rig.Provider.Opened); // reused, not replaced
     }
 
+    // ------------------------------------------------------------------ cancel only through the provider (Phase D7, TiDB)
+
+    [Fact]
+    public async Task A_provider_that_cancels_only_itself_stops_the_run_without_the_driver_seeing_a_cancelled_token()
+    {
+        // TiDB: MySqlConnector's own cancel (on a cancelled token) breaks the connection, so the driver call must not see
+        // the user's Cancel; the provider's KILL QUERY stops the statement and the connection stays as it was.
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = TimeSpan.FromSeconds(30);
+        bool? driverTokenCancelled = null;
+        rig.StuckOn("SLEEP", async (cmd, ct) =>
+        {
+            while (!cmd.CancelCalled) await Task.Delay(5, CancellationToken.None);
+            driverTokenCancelled = ct.IsCancellationRequested;
+            throw new InvalidOperationException("Query execution was interrupted (cancelled by user)");
+        });
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT SLEEP(60)");
+        await rig.Entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(run);
+
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.False(driverTokenCancelled);
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Single(rig.Provider.Opened); // the connection was kept, not broken and replaced
+    }
+
+    [Fact]
+    public async Task A_provider_that_cancels_only_itself_still_ends_a_statement_its_cancel_did_not_stop()
+    {
+        // The provider's KILL never lands (the server does not answer it): the driver's own cancel, delayed, still ends the
+        // run — a lost connection rather than a tab busy forever.
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = Grace;
+        FakeDbCommand? stuck = null;
+        rig.StuckOn("SLEEP", async (cmd, ct) => { stuck = cmd; await Task.Delay(Timeout.Infinite, ct); return FakeResult.None; });
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT SLEEP(60)");
+        await rig.Entered.Task.WaitAsync(Wait);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        rig.Executions.Cancel(run);
+
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.True(sw.Elapsed >= Grace - TimeSpan.FromMilliseconds(50), $"ended after {sw.ElapsedMilliseconds} ms, before the driver's delay");
+        Assert.True(stuck!.CancelCalled); // the provider's cancel went first
+    }
+
     [Fact]
     public async Task A_run_that_even_closing_its_connection_cannot_stop_is_reported_with_the_way_out()
     {

@@ -215,7 +215,7 @@ public sealed class MySqlDataEdit : IDataEditDialect
 /// import.run — never LOAD DATA LOCAL (see MySqlProvider: local-infile stays off). New tables are InnoDB with types from the
 /// file's profile; a widening is offered as MODIFY COLUMN, which restates the whole column.
 /// </summary>
-public sealed class MySqlImport : IImportDialect
+public sealed class MySqlImport(ITransactionControl? transactions = null) : IImportDialect
 {
     static string Q(string s) => MySqlTokenizer.Quote(s);
 
@@ -361,7 +361,8 @@ public sealed class MySqlImport : IImportDialect
 
     public string AddColumn(string schema, string table, string column, string type) => $"ALTER TABLE {Q(schema)}.{Q(table)} ADD COLUMN {Q(column)} {type};";
 
-    public IBulkLoader? Loader { get; } = new MySqlInsertLoader(new MySqlTransactions());
+    /// <summary>Phase D7: TiDB's loader reads its transaction state its own way (<c>transactions</c>); MySQL's by default.</summary>
+    public IBulkLoader? Loader { get; } = new MySqlInsertLoader(transactions ?? new MySqlTransactions());
 }
 
 /// <summary>

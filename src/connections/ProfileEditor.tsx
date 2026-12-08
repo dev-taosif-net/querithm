@@ -82,6 +82,12 @@ const FIELDS: Record<Engine, EngineFields> = {
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
     aliases: "oracle ora plsql pl/sql",
   },
+  // Phase D7 (hidden engine): MySqlConnector's keywords; TiDB listens on 4000.
+  tiDb: {
+    connectionStringExample: "Server=localhost;Port=4000;User ID=root;Password=…;Database=…",
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
+    aliases: "tidb ti db pingcap",
+  },
 };
 
 /** Where an engine's databases live: the sidecar's answer when it gave one, else the engine table's. */
@@ -96,7 +102,7 @@ function locationsOf(info: readonly EngineInfo[] | null, engine: Engine): Locati
  * The sidecar refuses them too (OracleConnectionStrings.Validate).
  */
 export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[]> = {
-  mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [],
+  mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [], tiDb: [],
   oracle: [
     { label: "Oracle wallet", reason: "not available yet: give the CA file under Encryption for TCPS, and sign in with a password." },
     { label: "OS authentication (/)", reason: "not available yet: sign in as the database user with its password." },
@@ -130,6 +136,7 @@ const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   mySql: [{ id: "password", label: "Password" }],
   duckDb: [{ id: "none", label: "None (a database on this computer)" }],
   oracle: [{ id: "password", label: "Password" }],
+  tiDb: [{ id: "password", label: "Password" }],
 };
 
 const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
@@ -155,6 +162,14 @@ const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
     { id: "disable", label: "TCP — not encrypted (not recommended)" },
   ],
   mySql: [
+    { id: "default", label: "Default — Verify full (certificate and host name)" },
+    { id: "verifyCa", label: "Verify CA" },
+    { id: "require", label: "Require (encrypted, certificate not checked) — not recommended" },
+    { id: "prefer", label: "Prefer (falls back to plain text)" },
+    { id: "disable", label: "Disable — not recommended" },
+  ],
+  // Phase D7: MySqlConnector's modes, as for MySQL.
+  tiDb: [
     { id: "default", label: "Default — Verify full (certificate and host name)" },
     { id: "verifyCa", label: "Verify CA" },
     { id: "require", label: "Require (encrypted, certificate not checked) — not recommended" },
@@ -1592,7 +1607,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                       <Row label="Certificate" hint={p.trustCert ? <span className="q-profile-reveal text-warn">The server certificate is not validated: anyone on the network path could pose as this server. Use only for development servers.</span> : undefined} hintId={`${fid}-trust-hint`}>
                         <Check checked={p.trustCert} onChange={(v) => set({ trustCert: v })} describedBy={p.trustCert ? `${fid}-trust-hint` : undefined}>Trust server certificate</Check>
                       </Row>
-                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
+                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
                       <Row label="CA certificate" htmlFor={`${fid}-ca`} hint="Used by Verify CA / Verify full." hintId={`${fid}-ca-hint`}>
                         <input id={`${fid}-ca`} ref={refs.ca} className={`${INPUT} q-mono`} value={p.caPath ?? ""} onChange={(e) => set({ caPath: e.target.value || null })} placeholder="/etc/ssl/certs/root.crt" aria-describedby={`${fid}-ca-hint`} />
                       </Row>
@@ -1762,7 +1777,7 @@ function SshSection({ id, open, onToggle, ssh, onChange, secret, onSecret, saved
 }
 
 /** Bundled engine logos; null draws Querithm's own engine mark (EngineLogo) instead. */
-const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null };
+const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null, tiDb: null };
 
 function EngineMark({ engine, logo, size }: { engine: Engine; logo: string | null; size: number }) {
   return logo ? <img src={logo} alt="" style={{ width: size, height: size }} className="shrink-0" draggable={false} /> : <EngineLogo engine={engine} size={size} decorative />;

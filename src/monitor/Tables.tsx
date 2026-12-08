@@ -201,7 +201,7 @@ export function IoPane({ model }: { model: MonitorModel }) {
  */
 type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats";
 const TOP_QUERY_SOURCE: Record<Engine, TopQuerySource> = {
-  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats",
+  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats", tiDb: "statistics",
 };
 const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets" };
 const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID" };

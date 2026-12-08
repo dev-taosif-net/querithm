@@ -1,0 +1,262 @@
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using MySqlConnector;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.MySql;
+
+namespace Querithm.Providers.MySql;
+
+/// <summary>
+/// TiDB (Phase D7, hidden engine behind the dev setting): its own engine on the MySQL provider (MySqlConnector, MySQL's
+/// dialect), so its capabilities differ from MySQL's by product (§16, 2026-12-08). Measured on TiDB 8.5.8 (the pinned
+/// fixture) and kept where it differs from MySQL:
+/// <list type="bullet">
+/// <item>Cancel: MySqlConnector's own cancel (Cancel(), a cancelled token, a command timeout) follows its KILL QUERY with
+/// <c>SELECT SLEEP(0) INTO @var</c>, which TiDB cannot parse (1064): the command fails with that error and the connection is
+/// left unusable. So <see cref="Cancel"/> sends <c>KILL QUERY id</c> itself on a side connection, Core gives the driver no
+/// token to cancel a user batch with (<see cref="EngineTraits.CancelsOnlyThroughProvider"/>), the driver gets no command
+/// timeout, and the profile's command timeout becomes TiDB's <c>max_execution_time</c> (read-only statements only).</item>
+/// <item>KILL QUERY reaches a statement on any TiDB server of the cluster (global kill, on by default since 6.1), so a
+/// side connection that a load balancer sends to another server still stops it; a KILL that arrives after the statement
+/// ended does not touch the next one (no pending kill, unlike MySQL).</item>
+/// <item>No stored procedures, functions, triggers or events (CREATE fails), no mysql.servers, no performance_schema
+/// threads, no <c>SHOW WARNINGS LIMIT</c>, no <c>EXPLAIN FORMAT=JSON</c>; <c>@@tidb_current_ts</c> tells an open transaction.</item>
+/// </list>
+/// </summary>
+public sealed class TiDbProvider : MySqlProvider
+{
+    /// <summary>The oldest TiDB Querithm opens: the LTS the fixture pins (8.5); older releases are untested.</summary>
+    public static readonly Version Minimum = new(8, 5);
+
+    public override Engine Engine => Engine.TiDb;
+    public override IDialectService Language { get; } = new TiDbLanguageService();
+    public override IPlanProvider Plans { get; } = new TiDbPlans();
+    /// <summary>MySQL's catalog with TiDB's own stamp query (TiDbMetadata says why).</summary>
+    public override IMetadataProvider Metadata { get; } = new TiDbMetadata();
+    public override ITransactionControl Transactions { get; } = new TiDbTransactions();
+    public override IImportDialect Import { get; } = new MySqlImport(new TiDbTransactions());
+    /// <summary>TiDB has no performance_schema threads; its sessions are in CLUSTER_PROCESSLIST, not read yet (Monitor refused).</summary>
+    public override IActivityProvider? Activity => null;
+    /// <summary>TiDB has no mysql.servers (FEDERATED does not exist).</summary>
+    public override ILinkedServerProvider? LinkedServers => null;
+
+    public override EngineTraits Traits { get; } = new()
+    {
+        Name = "TiDB", DefaultDatabase = null, DefaultSchema = null, DefaultPort = 4000, DefaultAuth = AuthKind.Password,
+        AuthKinds = [AuthKind.Password], Locations = [LocationKind.Server],
+        // lower_case_table_names is 2 on TiDB (names kept as written, compared ignoring case); until it is read, exactly.
+        NameMatch = StringComparer.Ordinal,
+        ReadsRemainingRows = true,
+        // The driver's timeout cancel breaks the connection (see the class remarks): the profile's timeout is applied as
+        // max_execution_time when the connection opens instead.
+        FixedCommandTimeoutS = 0,
+        CancelsOnlyThroughProvider = true,
+    };
+
+    public const string CompareRefusal = "Schema and data compare are not available for TiDB yet: Querithm's MySQL compare has not been checked against TiDB's DDL (clustered primary keys, AUTO_RANDOM, placement rules) and its online schema changes.";
+    public const string MonitorRefusal = "The activity monitor does not read TiDB yet: TiDB has no performance_schema threads, and its sessions, locks and statement summaries are in its own tables (CLUSTER_PROCESSLIST, DATA_LOCK_WAITS, STATEMENTS_SUMMARY), which Querithm does not read.";
+
+    public override string? FeatureRefusal(Feature feature) => feature switch
+    {
+        Feature.ChangeDatabase or Feature.Transactions => null,
+        Feature.DataEdit or Feature.Import or Feature.References => null,
+        Feature.SchemaCompare or Feature.SchemaCompareApply or Feature.DataCompare or Feature.DataCompareApply => CompareRefusal,
+        Feature.Monitor => MonitorRefusal,
+        _ => "Not available for TiDB.",
+    };
+
+    public static bool IsTiDb(DbConnection c) => c.ServerVersion.Contains("TiDB", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>"8.0.11-TiDB-v8.5.8" → "8.5.8" (the MySQL version TiDB reports first is not TiDB's); kept to its version token.</summary>
+    internal static string TiDbVersion(string? raw)
+    {
+        var text = raw ?? "";
+        var at = text.IndexOf("-TiDB-", StringComparison.OrdinalIgnoreCase);
+        if (at < 0) return CleanVersion(text, false);
+        var rest = text[(at + 6)..];
+        if (rest.StartsWith('v') || rest.StartsWith('V')) rest = rest[1..];
+        return CleanVersion(rest, false);
+    }
+
+    /// <summary>The release's major and minor ("8.5.8" → 8.5); null when the version cannot be read.</summary>
+    internal static Version? ReleaseOf(string? raw)
+    {
+        var parts = TiDbVersion(raw).Split('.', '-');
+        return parts.Length >= 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var major)
+            && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var minor) ? new Version(major, minor) : null;
+    }
+
+    public override ProductInfo Product(DbConnection connection) => new() { Name = "TiDB", Version = TiDbVersion(connection.ServerVersion) };
+
+    /// <summary>Why this server cannot be used as TiDB (not TiDB, or older than <see cref="Minimum"/>), or null.</summary>
+    internal static string? ServerRefusal(string serverVersion)
+    {
+        if (!serverVersion.Contains("TiDB", StringComparison.OrdinalIgnoreCase))
+            return $"This server is not TiDB (it reports {CleanVersion(serverVersion, serverVersion.Contains("MariaDB", StringComparison.OrdinalIgnoreCase))}). Use a MySQL / MariaDB connection for it.";
+        if (ReleaseOf(serverVersion) is not { } v || v < Minimum)
+            return $"This TiDB server is version {TiDbVersion(serverVersion)}; Querithm works with TiDB {Minimum.Major}.{Minimum.Minor} and later.";
+        return null;
+    }
+
+    public override string BuildConnectionString(Profile p, string? secret, string? database)
+    {
+        // No command timeout in the driver: its timeout cancel breaks a TiDB connection (max_execution_time instead).
+        var b = new MySqlConnectionStringBuilder(base.BuildConnectionString(p, secret, database)) { DefaultCommandTimeout = 0 };
+        return b.ConnectionString;
+    }
+
+    public override async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
+    {
+        var c = await base.OpenAsync(profile, secret, database, file, ct).ConfigureAwait(false);
+        try
+        {
+            if (ServerRefusal(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
+            // The profile's command timeout, in TiDB's own terms: max_execution_time stops a read-only statement past it
+            // with 3024 and leaves the connection as it was. Writes are not bounded by it (TiDB applies it to reads only).
+            if (profile.CommandTimeoutS is > 0 and var seconds)
+            {
+                await using var cmd = c.CreateCommand();
+                cmd.CommandText = $"SET SESSION max_execution_time = {Math.Min((long)seconds * 1000, int.MaxValue).ToString(CultureInfo.InvariantCulture)}";
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            return c;
+        }
+        catch
+        {
+            await c.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>TiDB knows no <c>SHOW WARNINGS LIMIT</c>: the first 50 rows are kept.</summary>
+    public override Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        WarningsAsync(connection, "SHOW WARNINGS", ct);
+
+    /// <summary>
+    /// <c>KILL QUERY id</c> on a connection of its own (the same server and sign-in: CloneWith keeps the password), never
+    /// MySqlConnector's Cancel (see the class remarks). Bounded: 3 s to connect, 3 s for the KILL. A KILL that arrives after the
+    /// statement ended does nothing on TiDB (measured), so no cleanup statement follows it.
+    /// </summary>
+    public override void Cancel(DbCommand command)
+    {
+        if (command.Connection is not MySqlConnection c || c.State != ConnectionState.Open) return;
+        var id = c.ServerThread;
+        var b = new MySqlConnectionStringBuilder(c.ConnectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3 };
+        b.Remove("Password"); // CloneWith takes this connection's own
+        using var side = c.CloneWith(b.ConnectionString);
+        side.RemoteCertificateValidationCallback = c.RemoteCertificateValidationCallback;
+        side.Open();
+        using var kill = side.CreateCommand();
+        kill.CommandText = string.Create(CultureInfo.InvariantCulture, $"KILL QUERY {id}");
+        kill.CommandTimeout = 3;
+        kill.ExecuteNonQuery();
+    }
+
+    /// <summary>KILL QUERY ends a statement with 1317; max_execution_time with 3024.</summary>
+    public override bool IsCancelError(Exception error) =>
+        error is MySqlException { ErrorCode: MySqlErrorCode.QueryInterrupted };
+
+    /// <summary>The driver's own cancel failed on TiDB (its SLEEP(0) INTO cleanup, see the class remarks): the connection is gone.</summary>
+    internal static bool IsDriverCancelCleanup(Exception ex) =>
+        ex is MySqlException { Number: 1064 } m && m.Message.Contains("@__MySqlConnector__Sleep", StringComparison.Ordinal);
+
+    public override IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
+    {
+        if (IsDriverCancelCleanup(ex))
+            return [new ProviderMessage(Severity.Error,
+                "The statement was cancelled, and the connection was closed doing it (the driver's cancel ends with a statement TiDB cannot run). A transaction open on it was rolled back.", Number: 1317)];
+        var messages = base.TranslateException(ex, commandText);
+        if (ex is not MySqlException m || TiDbErrors.Explain(m.Number) is not { } why) return messages;
+        return [.. messages.Select((x, i) => i == 0 ? x with { Message = $"{x.Message} — {why}" } : x)];
+    }
+
+    public override Task<Capabilities> GetCapabilitiesAsync(DbConnection connection, CancellationToken ct)
+    {
+        var product = Product(connection);
+        return Task.FromResult(new Capabilities
+        {
+            Trace = CapabilityInfo.No("Querithm does not implement tracing for TiDB."),
+            Debugger = CapabilityInfo.No("TiDB has no stored programs to debug."),
+            EstimatedPlan = CapabilityInfo.Yes,
+            // SELECT and TABLE statements only (TiDbPlans.WriteRefusal says why for the rest).
+            ActualPlan = CapabilityInfo.Yes,
+            CreateOrAlter = false,
+            EncryptStrict = false,
+            MajorVersion = ReleaseOf(connection.ServerVersion)?.Major,
+            EngineEdition = product.Name,
+            CompletionTier = "tier1+tier2",
+            Namespaces = NamespaceModel.Databases,
+            Product = product,
+        });
+    }
+
+    protected override bool IsSystemDatabase(string name) =>
+        name.Equals("information_schema", StringComparison.OrdinalIgnoreCase) || name.Equals("performance_schema", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("metrics_schema", StringComparison.OrdinalIgnoreCase) || name.Equals("mysql", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("sys", StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// What TiDB's own error codes mean for the user (Phase D7), appended to the server's message. Codes from TiDB's errno list,
+/// checked on the fixtures (single server for limits and conflicts, the PD/TiKV cluster for the storage ones).
+/// </summary>
+public static class TiDbErrors
+{
+    public static string? Explain(int number) => number switch
+    {
+        // pkg/parser/terror CodeResultUndetermined: the commit may or may not have happened.
+        2 => "The outcome is not known: the cluster's storage stopped answering while the transaction committed. Check whether the change is there before running it again.",
+        // Only where the server sets txn-total-size-limit to other than its default (TiDB 6.5+ otherwise bounds a transaction by
+        // the session's memory, tidb_mem_quota_query: 8175 below).
+        8004 => "The transaction is larger than the server's limit (txn-total-size-limit). Nothing of it was committed; commit in smaller parts.",
+        8025 => "One row (with its index entries) is larger than TiDB's entry limit (txn-entry-size-limit, 6 MB by default). Nothing of it was written.",
+        8005 or 9007 => "Another transaction changed the same rows first (a write conflict at commit). This transaction was rolled back; run it again.",
+        8027 or 8028 => "A table this transaction used was changed (DDL) while it ran. The transaction was rolled back; run it again.",
+        8022 => "TiDB could not commit after retrying. The transaction was rolled back; run it again.",
+        8229 => "This transaction's row locks expired before it committed. The transaction was rolled back; run it again.",
+        8175 or 8176 => "The statement needed more memory than TiDB allows (tidb_mem_quota_query, 1 GB by default; an open transaction's uncommitted rows count toward it) and was stopped. An open transaction keeps its earlier changes: commit it, or roll it back.",
+        1213 => "Two transactions waited on each other's rows (deadlock). TiDB rolled this transaction back; run it again.",
+        1205 => "The rows were locked by another transaction for longer than innodb_lock_wait_timeout. The statement was not applied; the transaction is still open.",
+        3024 => "The statement ran past max_execution_time (the connection's command timeout) and was stopped. Nothing else changed.",
+        9001 or 9002 or 9003 or 9004 or 9005 or 9008 or 9010 or 9011 =>
+            "The TiDB cluster's storage (PD / TiKV) did not answer in time. The statement was not applied; run it again when the cluster is healthy.",
+        _ => null,
+    };
+}
+
+/// <summary>
+/// TiDB transactions (Phase D7): MySQL's statements (START TRANSACTION [READ ONLY], savepoints with RELEASE, DDL commits
+/// implicitly). The state is <c>@@tidb_current_ts</c>, the open transaction's start timestamp (0 outside one) — TiDB has
+/// neither MariaDB's @@in_transaction nor performance_schema transaction events.
+/// </summary>
+public sealed class TiDbTransactions : SqlTransactionControl
+{
+    public override TransactionTraits Traits { get; } = new()
+    {
+        AutocommitDefault = true, DdlCommitsImplicitly = true, Savepoints = true, ReleaseSavepoint = true, ReadOnlyTransactions = true,
+        FailedStatementAbortsTransaction = false,
+        UserStatements = ["START TRANSACTION", "BEGIN [WORK]", "COMMIT [WORK]", "ROLLBACK [WORK]", "SAVEPOINT", "RELEASE SAVEPOINT", "ROLLBACK TO [SAVEPOINT]", "SET autocommit"],
+    };
+
+    protected override string BeginSql => "START TRANSACTION";
+    protected override string? BeginReadOnlySql => "START TRANSACTION READ ONLY";
+    protected override string CommitSql => "COMMIT";
+    protected override string RollbackSql => "ROLLBACK";
+    protected override string SavepointSql(string name) => $"SAVEPOINT {name}";
+    protected override string RollbackToSavepointSql(string name) => $"ROLLBACK TO SAVEPOINT {name}";
+    protected override string? ReleaseSavepointSql(string name) => $"RELEASE SAVEPOINT {name}";
+
+    public override async Task<TxState> StateAsync(DbConnection connection, CancellationToken ct)
+    {
+        try
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT @@tidb_current_ts";
+            var v = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return v is null or DBNull ? TxState.Unknown : Convert.ToDecimal(v, CultureInfo.InvariantCulture) != 0 ? TxState.Open : TxState.None;
+        }
+        catch (MySqlException) { return TxState.Unknown; }
+    }
+}

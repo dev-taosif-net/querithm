@@ -226,6 +226,11 @@ export interface EngineTraits {
    * `system.engines` says the same; this is the fallback when it cannot be asked.
    */
   locations: LocationKind[];
+  /**
+   * Phase D7: the engine ships behind the sidecar's hidden-engine flag. It stays out of the places Querithm names the engines
+   * it works with (welcome tagline, empty explorer, engine lists) until it is exposed; the picker follows `system.engines`.
+   */
+  hidden?: boolean;
 }
 
 export const ENGINES: Record<Engine, EngineTraits> = {
@@ -428,16 +433,52 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     serverOutput: true,
     locations: ["server"],
   },
+  // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
+  // MySQL's dialect (the sidecar routes its language calls to TiDB's reading of it). No stored routines, triggers or events;
+  // actual plans are EXPLAIN ANALYZE of SELECT / TABLE only, in a transaction rolled back; no monitor or compare yet.
+  tiDb: {
+    label: "TiDB",
+    shortLabel: "TiDB",
+    listLabel: "TiDB",
+    badge: "TI",
+    dialect: "mySql",
+    language: DIALECTS.mySql.language,
+    defaultSchema: DIALECTS.mySql.defaultSchema,
+    defaultPort: 4000,
+    defaultAuth: "password",
+    defaultUser: "root",
+    defaultDatabase: null,
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "explainAnalyze",
+    actualPlanConfirm:
+      "EXPLAIN ANALYZE executes the statement and reads every row it returns. Querithm allows it only for SELECT and TABLE statements, runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay.",
+    actualPlanRun: "Run EXPLAIN ANALYZE",
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    triggerFunctions: false,
+    procedures: false,
+    monitor: false,
+    serverOutput: false,
+    locations: ["server"],
+    hidden: true,
+  },
 };
 
 /** Engines in display order (the profile editor's picker, the empty explorer). */
 export const ENGINE_LIST = Object.keys(ENGINES) as Engine[];
 export const DIALECT_LIST = Object.keys(DIALECTS) as Dialect[];
 
-/** Engines whose databases live on a server, in display order. */
-export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => ENGINES[e].locations.includes("server"));
-/** Engines whose databases live on this computer (a file, or memory), in display order. */
-export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on a server, in display order (hidden engines left out). */
+export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on this computer (a file, or memory), in display order (hidden engines left out). */
+export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && !ENGINES[e].locations.includes("server"));
 /**
  * Every engine Querithm works with, servers first: the one list the welcome screen, the empty Explorer and the product
  * description name, so a new engine shows up in all of them at once.

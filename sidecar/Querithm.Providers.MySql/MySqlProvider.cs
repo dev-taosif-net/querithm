@@ -15,31 +15,32 @@ namespace Querithm.Providers.MySql;
 /// MySQL and MariaDB (Phase D2): one provider family, two products told apart on the connection (<see cref="Product"/>).
 /// Pooled server connections; TLS VerifyFull by default (Required is an explicit, warned downgrade); local-infile off on
 /// every connection, whatever a profile or pasted string says; user variables allowed for the editor. Ships hidden behind the
-/// dev setting until its release gates pass.
+/// dev setting until its release gates pass. TiDB (Phase D7) is its own engine on this provider: <see cref="TiDbProvider"/>
+/// overrides what differs (virtual members), so MySQL / MariaDB behaviour stays exactly as it is here.
 /// </summary>
-public sealed class MySqlProvider : IDbProvider
+public class MySqlProvider : IDbProvider
 {
-    public Engine Engine => Engine.MySql;
+    public virtual Engine Engine => Engine.MySql;
     public Dialect Dialect => Dialect.MySql;
     /// <summary>A database switch is COM_INIT_DB on the same connection (one roundtrip).</summary>
     public bool DatabaseScopedConnections => false;
-    public IDialectService Language { get; } = new MySqlLanguageService();
+    public virtual IDialectService Language { get; } = new MySqlLanguageService();
     public bool StopOnBatchError => true;
-    public IMetadataProvider Metadata { get; } = new MySqlMetadata();
-    public IPlanProvider Plans { get; } = new MySqlPlans();
-    public IObjectScripter Scripter { get; } = new MySqlScripter();
+    public virtual IMetadataProvider Metadata { get; } = new MySqlMetadata();
+    public virtual IPlanProvider Plans { get; } = new MySqlPlans();
+    public virtual IObjectScripter Scripter { get; } = new MySqlScripter();
     public ITraceProvider? Trace => null;
     public IDebugProvider? Debugger => null;
-    public IDataEditDialect DataEdit { get; } = new MySqlDataEdit();
-    public IImportDialect Import { get; } = new MySqlImport();
-    public ISchemaCompareDialect? SchemaCompare { get; } = new MySqlSchemaCompare();
-    public IDataCompareDialect? DataCompare { get; } = new MySqlDataCompare();
-    public IReferenceFinder? References { get; } = new MySqlReferenceFinder();
-    public IActivityProvider? Activity { get; } = new MySqlActivity();
-    public ILinkedServerProvider? LinkedServers { get; } = new MySqlLinkedServers();
-    public ITransactionControl Transactions { get; } = new MySqlTransactions();
+    public virtual IDataEditDialect DataEdit { get; } = new MySqlDataEdit();
+    public virtual IImportDialect Import { get; } = new MySqlImport();
+    public virtual ISchemaCompareDialect? SchemaCompare { get; } = new MySqlSchemaCompare();
+    public virtual IDataCompareDialect? DataCompare { get; } = new MySqlDataCompare();
+    public virtual IReferenceFinder? References { get; } = new MySqlReferenceFinder();
+    public virtual IActivityProvider? Activity { get; } = new MySqlActivity();
+    public virtual ILinkedServerProvider? LinkedServers { get; } = new MySqlLinkedServers();
+    public virtual ITransactionControl Transactions { get; } = new MySqlTransactions();
 
-    public EngineTraits Traits { get; } = new()
+    public virtual EngineTraits Traits { get; } = new()
     {
         Name = "MySQL / MariaDB", DefaultDatabase = null, DefaultSchema = null, DefaultPort = 3306, DefaultAuth = AuthKind.Password,
         AuthKinds = [AuthKind.Password], Locations = [LocationKind.Server],
@@ -48,7 +49,7 @@ public sealed class MySqlProvider : IDbProvider
         ReadsRemainingRows = true, // MySqlConnector reads the rest of the result packets (P2)
     };
 
-    public string? FeatureRefusal(Feature feature) => feature switch
+    public virtual string? FeatureRefusal(Feature feature) => feature switch
     {
         Feature.ChangeDatabase or Feature.Transactions => null,
         Feature.DataEdit or Feature.Import or Feature.Monitor => null,
@@ -58,15 +59,15 @@ public sealed class MySqlProvider : IDbProvider
         _ => "Not available for MySQL / MariaDB.",
     };
 
-    public string? ValidateProfile(Profile p)
+    public virtual string? ValidateProfile(Profile p)
     {
-        if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A MySQL / MariaDB profile connects to a server.";
-        return p.Auth is AuthKind.Password or AuthKind.Sql ? null : "MySQL / MariaDB signs in with a user name and password.";
+        if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return $"A {Traits.Name} profile connects to a server.";
+        return p.Auth is AuthKind.Password or AuthKind.Sql ? null : $"{Traits.Name} signs in with a user name and password.";
     }
 
     public static bool IsMariaDb(DbConnection c) => c.ServerVersion.Contains("MariaDB", StringComparison.OrdinalIgnoreCase);
 
-    public ProductInfo Product(DbConnection connection) => new() { Name = IsMariaDb(connection) ? "MariaDB" : "MySQL", Version = CleanVersion(connection.ServerVersion, IsMariaDb(connection)) };
+    public virtual ProductInfo Product(DbConnection connection) => new() { Name = IsMariaDb(connection) ? "MariaDB" : "MySQL", Version = CleanVersion(connection.ServerVersion, IsMariaDb(connection)) };
 
     /// <summary>
     /// PT9-1: the handshake's version text is whatever the server (or a MITM before TLS) sends, and it is shown in the
@@ -87,7 +88,7 @@ public sealed class MySqlProvider : IDbProvider
     {
         var host = (p.Host ?? "localhost").Trim();
         if (host.StartsWith('/')) return ("", 0, "A Unix socket is a file on the server's machine; it cannot go through an SSH tunnel. Use the TCP host and port.");
-        return (host, p.Port ?? 3306, null);
+        return (host, p.Port ?? Traits.DefaultPort ?? 3306, null);
     }
 
     /// <summary>
@@ -172,12 +173,12 @@ public sealed class MySqlProvider : IDbProvider
     /// The connection string Querithm builds itself: nothing from a profile's extras reaches it, so AllowLoadLocalInfile
     /// stays false (with a verified TLS connection MySqlConnector would open any file the server names).
     /// </summary>
-    public string BuildConnectionString(Profile p, string? secret, string? database)
+    public virtual string BuildConnectionString(Profile p, string? secret, string? database)
     {
         var b = new MySqlConnectionStringBuilder
         {
             Server = string.IsNullOrWhiteSpace(p.Host) ? "localhost" : p.Host,
-            Port = (uint)(p.Port ?? 3306),
+            Port = (uint)(p.Port ?? Traits.DefaultPort ?? 3306),
             UserID = p.Username ?? "",
             Password = secret ?? "",
             Database = database ?? p.DatabaseDefault ?? "",
@@ -206,7 +207,7 @@ public sealed class MySqlProvider : IDbProvider
     static readonly HashSet<string> Conventional = new(StringComparer.OrdinalIgnoreCase) { "Server", "Uid", "User ID", "User", "Pwd", "Password", "Database", "Port", "SslMode" };
 
     public ConnectionStringAffinity ConnectionStringAffinity(IReadOnlyDictionary<string, string> keywords) => new(
-        ConnectionStringKeywords.CountKeys(keywords, OwnSpellings) + (ConnectionStringKeywords.HasPort(keywords, 3306) ? 1 : 0),
+        ConnectionStringKeywords.CountKeys(keywords, OwnSpellings) + (ConnectionStringKeywords.HasPort(keywords, Traits.DefaultPort ?? 3306) ? 1 : 0),
         ConnectionStringKeywords.CountKeys(keywords, Conventional));
 
     // MySqlConnector's ContainsKey is true only for a keyword already set; reading an unknown one throws ("Option 'x' not
@@ -248,7 +249,7 @@ public sealed class MySqlProvider : IDbProvider
             : (basis.Host, basis.Port);
         var p = basis with
         {
-            Engine = Engine.MySql, Host = host, Port = port, Username = k.Has("User ID") && !string.IsNullOrEmpty(b.UserID) ? b.UserID : basis.Username,
+            Engine = Engine, Host = host, Port = port, Username = k.Has("User ID") && !string.IsNullOrEmpty(b.UserID) ? b.UserID : basis.Username,
             DatabaseDefault = k.Has("Database") && !string.IsNullOrEmpty(b.Database) ? b.Database : basis.DatabaseDefault, Auth = AuthKind.Password,
             TlsMode = tls,
             CaPath = k.Has("SSL CA") && !string.IsNullOrEmpty(b.SslCa) ? b.SslCa : basis.CaPath,
@@ -305,7 +306,7 @@ public sealed class MySqlProvider : IDbProvider
         return missing != null ? new TracedOrigins(origins, $"{missing} is not in this database's cached metadata (a TEMPORARY table never is)", Stale: true) : new TracedOrigins(origins, elsewhere);
     }
 
-    public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
+    public virtual async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
         var connectionString = BuildConnectionString(profile, secret, database);
         RemoteCertificateValidationCallback? verify = null;
@@ -354,7 +355,11 @@ public sealed class MySqlProvider : IDbProvider
     /// The warnings of the batch that just ran: SHOW WARNINGS after each successful statement (a diagnostic statement: it
     /// reads, and does not clear, the list), minus those the driver raised itself (<see cref="Raised"/>).
     /// </summary>
-    public async Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct)
+    public virtual Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        WarningsAsync(connection, "SHOW WARNINGS LIMIT 50", ct);
+
+    /// <summary>The rows of <paramref name="showWarnings"/> (at most 50 kept), minus those the driver raised itself.</summary>
+    protected async Task<IReadOnlyList<ProviderMessage>> WarningsAsync(DbConnection connection, string showWarnings, CancellationToken ct)
     {
         var raised = RaisedOn(connection);
         List<(int Number, string Message)> already;
@@ -364,10 +369,10 @@ public sealed class MySqlProvider : IDbProvider
             raised.Clear();
         }
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SHOW WARNINGS LIMIT 50";
+        cmd.CommandText = showWarnings;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var list = new List<ProviderMessage>();
-        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        while (list.Count < 50 && await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var level = r.GetString(0);
             var number = Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture);
@@ -399,32 +404,32 @@ public sealed class MySqlProvider : IDbProvider
         return new Unsubscribe(() => c.InfoMessage -= Handler);
     }
 
-    public TlsCertError? ClassifyTlsCertificateError(Exception ex, Profile profile)
+    public virtual TlsCertError? ClassifyTlsCertificateError(Exception ex, Profile profile)
     {
         if (MapSsl(profile.TlsMode) is not (MySqlSslMode.VerifyFull or MySqlSslMode.VerifyCA)) return null;
         if (TlsCertificateClassifier.TryClassify(ex) is not { } m) return null;
-        var endpoint = TlsCertificateClassifier.FormatEndpoint(profile.Host, profile.Port, 3306);
+        var endpoint = TlsCertificateClassifier.FormatEndpoint(profile.Host, profile.Port, Traits.DefaultPort ?? 3306);
         return new TlsCertError
         {
-            Engine = Engine.MySql,
+            Engine = Engine,
             Host = endpoint,
             Reason = m.Reason,
             CanTrustCert = false,
             StrictMode = false,
             CanSwitchToRequire = true,
             SupportsCaPath = true,
-            Message = $"Connected to MySQL / MariaDB at {endpoint}, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(m.Reason)}). Provide the server's CA certificate file under Encryption, or switch Encryption to Require to encrypt without checking the certificate.",
+            Message = $"Connected to {Traits.Name} at {endpoint}, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(m.Reason)}). Provide the server's CA certificate file under Encryption, or switch Encryption to Require to encrypt without checking the certificate.",
             Detail = m.Detail,
         };
     }
 
-    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
+    public virtual IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
     {
         // Only classify client/connect-time TLS certificate errors — never server SQL errors (Number > 0) or non-TLS exceptions.
         var isClientTls = commandText == null && (ex is System.Security.Authentication.AuthenticationException || ex is MySqlException { Number: 0 });
         if (isClientTls && TlsCertificateClassifier.TryClassify(ex) is { } cert)
             return [new ProviderMessage(Severity.Error,
-                $"Connected to MySQL / MariaDB, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(cert.Reason)}). Provide the server's CA certificate file under Encryption, or switch Encryption to Require.")];
+                $"Connected to {Traits.Name}, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(cert.Reason)}). Provide the server's CA certificate file under Encryption, or switch Encryption to Require.")];
         return ex is MySqlException m
             ? [new ProviderMessage(Severity.Error, m.Number is 1148 or 3948 or 2068
                 ? "LOAD DATA LOCAL is turned off: it lets the server name any file on this computer to read. Use Import data… instead."
@@ -485,7 +490,7 @@ public sealed class MySqlProvider : IDbProvider
 
     public bool IsPlanResultSet(DbDataReader reader) => false;
 
-    public Task<Capabilities> GetCapabilitiesAsync(DbConnection connection, CancellationToken ct)
+    public virtual Task<Capabilities> GetCapabilitiesAsync(DbConnection connection, CancellationToken ct)
     {
         var product = Product(connection);
         return Task.FromResult(new Capabilities
@@ -506,7 +511,7 @@ public sealed class MySqlProvider : IDbProvider
         });
     }
 
-    public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct)
+    public virtual async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME";
@@ -515,10 +520,13 @@ public sealed class MySqlProvider : IDbProvider
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var name = r.GetString(0);
-            list.Add(new DatabaseInfo { Name = name, IsSystem = name is "information_schema" or "mysql" or "performance_schema" or "sys", State = "ONLINE" });
+            list.Add(new DatabaseInfo { Name = name, IsSystem = IsSystemDatabase(name), State = "ONLINE" });
         }
         return list.OrderBy(d => d.IsSystem).ThenBy(d => d.Name, StringComparer.Ordinal).ToArray();
     }
+
+    /// <summary>The server's own databases, listed after the user's.</summary>
+    protected virtual bool IsSystemDatabase(string name) => name is "information_schema" or "mysql" or "performance_schema" or "sys";
 
     public async Task ValidateAsync(DbConnection connection, CancellationToken ct)
     {
@@ -526,10 +534,10 @@ public sealed class MySqlProvider : IDbProvider
     }
 
     /// <summary>MySqlConnector cancels with KILL QUERY on a side connection, then closes the connection after its CancellationTimeout.</summary>
-    public void Cancel(DbCommand command) => command.Cancel();
+    public virtual void Cancel(DbCommand command) => command.Cancel();
 
     /// <summary>P2: a statement KILL QUERY stopped ends with 1317 (ER_QUERY_INTERRUPTED).</summary>
-    public bool IsCancelError(Exception error) => error is MySqlException { ErrorCode: MySqlErrorCode.QueryInterrupted };
+    public virtual bool IsCancelError(Exception error) => error is MySqlException { ErrorCode: MySqlErrorCode.QueryInterrupted };
 
     sealed class Unsubscribe(Action undo) : IDisposable
     {

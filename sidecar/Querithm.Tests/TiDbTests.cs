@@ -1,0 +1,312 @@
+using MySqlConnector;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.MySql;
+using Querithm.Providers.MySql;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Phase D7 (TiDB, hidden engine): the rules that need no server — TiDB's reading of executable comments and its own
+/// statements in the production guard, storage-URL secrets, the table-format plans, versions, refusals and errors. The
+/// same behaviour against the pinned server is in Integration/TiDbIntegrationTests.
+/// </summary>
+public sealed class TiDbLanguageTests
+{
+    static readonly TiDbLanguageService Ti = new();
+
+    static string[] Rules(string sql) => Ti.Classify(sql).Destructive.Select(f => f.Rule).ToArray();
+
+    [Theory]
+    // TiDB runs /*T! … */ (measured: `/*T! DELETE FROM g1 WHERE id = 1 */` deleted the row); MySQL reads a comment.
+    [InlineData("/*T! DELETE FROM t */", "deleteWithoutWhere")]
+    [InlineData("SELECT 1 /*T![clustered_index] ; DROP TABLE t */", "drop")]
+    [InlineData("SELECT 1 /*T![feature_a,feature_b] ; TRUNCATE TABLE t */", "truncate")]
+    // TiDB runs /*!NNNNN … */ whatever the version (measured with 99999).
+    [InlineData("/*!99999 DELETE FROM t */", "deleteWithoutWhere")]
+    // Statements only TiDB has.
+    [InlineData("BATCH ON id LIMIT 1000 DELETE FROM t WHERE created < '2020-01-01'", "nonTransactional")]
+    [InlineData("BATCH LIMIT 100 DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("FLASHBACK CLUSTER TO TIMESTAMP '2026-12-01 00:00:00'", "flashback")]
+    [InlineData("RESTORE DATABASE * FROM 'local:///backup'", "restore")]
+    [InlineData("IMPORT INTO t FROM '/data/t.csv'", "import")]
+    [InlineData("ADMIN CANCEL DDL JOBS 42", "admin")]
+    [InlineData("ADMIN CLEANUP INDEX t ix", "admin")]
+    [InlineData("SHUTDOWN", "shutdown")]
+    public void TiDbs_own_reading_and_statements_are_destructive_findings(string sql, string rule)
+    {
+        Assert.Contains(rule, Rules(sql));
+        Assert.True(Ti.Classify(sql).Destructive.All(f => f.Description.Length > 0));
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM t WHERE id = 1")]
+    [InlineData("BATCH ON id LIMIT 1000 DRY RUN DELETE FROM t")] // a dry run only prints the statements
+    [InlineData("FLASHBACK TABLE t TO t_restored")] // brings a dropped table back
+    [InlineData("ADMIN SHOW DDL JOBS")]
+    [InlineData("ADMIN CHECK TABLE t")]
+    [InlineData("SELECT 1 /* T! not an executable comment */")]
+    public void Reads_and_harmless_statements_are_not_findings(string sql) => Assert.Empty(Rules(sql));
+
+    [Fact]
+    public void An_unknown_feature_comment_is_also_read_as_a_comment_so_a_quote_inside_it_hides_nothing()
+    {
+        // A server without the feature skips the comment: the DROP after it runs. Read with the comment as code the quote
+        // opens a string that swallows the DROP, so both readings are classified.
+        var sql = "SELECT 1 /*T![no_such_feature] ' */; DROP TABLE t; -- '";
+        Assert.Contains("drop", Rules(sql));
+    }
+
+    [Theory]
+    [InlineData("CREATE PROCEDURE p() BEGIN SELECT 1; END", "stored procedures")]
+    [InlineData("CREATE DEFINER = `root`@`%` PROCEDURE p() SELECT 1", "stored procedures")]
+    [InlineData("CREATE FUNCTION f() RETURNS INT RETURN 1", "stored functions")]
+    [InlineData("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1", "triggers")]
+    [InlineData("CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1", "event scheduler")]
+    [InlineData("/*T! CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 */", "triggers")]
+    public void Object_kinds_TiDB_lacks_are_refused_before_they_run(string sql, string reason) =>
+        Assert.Contains(reason, Ti.Classify(sql).Refusal);
+
+    [Theory]
+    [InlineData("CREATE TABLE event (id INT)")]
+    [InlineData("CREATE VIEW v AS SELECT trigger_name AS `procedure` FROM t")]
+    [InlineData("CREATE SEQUENCE s")]
+    public void Other_creates_are_not_refused(string sql) => Assert.Null(Ti.Classify(sql).Refusal);
+
+    [Fact]
+    public void Mysql_reading_still_applies_on_top()
+    {
+        Assert.Contains("deleteWithoutWhere", Rules("DELETE FROM t"));
+        Assert.NotNull(Ti.Classify("LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t").Refusal);
+        Assert.True(Ti.Classify("RECOVER TABLE t").HasDdl);
+    }
+
+    [Theory]
+    [InlineData("BACKUP DATABASE * TO 's3://bucket/path?access-key=AKIAEXAMPLE&secret-access-key=examplesecret'", "examplesecret")]
+    [InlineData("RESTORE DATABASE shop FROM 'azure://c/p?account-key=examplekey'", "examplekey")]
+    [InlineData("IMPORT INTO t FROM 'gcs://b/f.csv?credentials-file=/k.json' WITH thread = 4", "credentials-file")]
+    [InlineData("LOAD DATA INFILE 's3://b/f.csv?access-key=AK&secret-access-key=examplesecret' INTO TABLE t", "examplesecret")]
+    [InlineData("/*T! BACKUP DATABASE * TO 's3://b/p?secret-access-key=hidden' */", "hidden")]
+    public void Storage_urls_are_masked_before_text_is_kept(string sql, string secret)
+    {
+        var r = Ti.RedactSecrets(sql);
+        Assert.DoesNotContain(secret, r.Text);
+        Assert.Contains(SecretRedaction.Mask, r.Text);
+        Assert.Equal("*** failed", r.Mask($"{r.Secrets.First()} failed"));
+    }
+
+    [Fact]
+    public void Mysqls_secrets_are_masked_in_both_readings_and_plain_text_is_left_alone()
+    {
+        Assert.DoesNotContain("pw1", Ti.RedactSecrets("CREATE USER u IDENTIFIED BY 'pw1'").Text);
+        Assert.DoesNotContain("pw2", Ti.RedactSecrets("/*T! ALTER USER u IDENTIFIED BY 'pw2' */").Text);
+        const string plain = "SELECT 'https://example.test/?q=1' AS url";
+        Assert.Equal(plain, Ti.RedactSecrets(plain).Text);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM t", true)]
+    [InlineData("SELECT * FROM t /*T! WHERE 1 = 0 */", false)]
+    [InlineData("SELECT * FROM t /*!50000 FOR UPDATE */", false)]
+    public void A_text_with_an_executable_comment_is_never_stopped_at_the_row_limit(string sql, bool plain)
+    {
+        var snap = new SchemaSnapshot
+        {
+            ProfileId = "p", Database = "db", Status = SnapshotStatus.Fresh, RefreshedAt = 1, Fks = [],
+            Objects = [new SnapObject { Schema = "db", Name = "t", Kind = ObjectKind.Table }],
+        };
+        Assert.Equal(plain, Ti.IsPlainQuery(sql, snap));
+    }
+}
+
+public sealed class TiDbPlanTests
+{
+    static readonly TiDbPlans Plans = new();
+
+    const string Verbose = """
+        [{"text":"SELECT * FROM t1 JOIN t2 ON t1.id = t2.p","columns":["id","estRows","estCost","task","access object","operator info"],"rows":[
+        ["IndexHashJoin_31","0.33","2033.87","root","","inner join, inner:TableReader_25"],
+        ["├─IndexReader_46(Build)","1.00","22.01","root","","index:IndexFullScan_45"],
+        ["│ └─IndexFullScan_45","1.00","203.50","cop[tikv]","table:t2, index:fk_p(p)","keep order:false, stats:pseudo"],
+        ["└─TableReader_25(Probe)","0.33","137.78","root","","data:Selection_24"],
+        ["  └─Selection_24","0.33","466.80","cop[tikv]","","gt(querithm.t1.v, \"a\")"],
+        ["    └─TableRangeScan_23","1.00","416.90","cop[tikv]","table:t1","range: decided by [querithm.t2.p], keep order:false"]]}]
+        """;
+
+    static IEnumerable<PlanNode> All(PlanNode n) => n.Children.SelectMany(All).Prepend(n);
+
+    [Fact]
+    public void The_verbose_table_becomes_the_operator_tree()
+    {
+        var st = Plans.Parse(Verbose).Statements.Single();
+        var root = st.Root!;
+        Assert.Equal("IndexHashJoin", root.Operator);
+        Assert.Equal(2, root.Children.Length);
+        Assert.Equal(("IndexReader (Build)", "TableReader (Probe)"), (root.Children[0].Operator, root.Children[1].Operator));
+        var scan = Assert.Single(root.Children[0].Children);
+        Assert.Equal(("IndexFullScan", "t2", 203.5), (scan.PhysicalOp, scan.ObjectName, scan.SubtreeCost));
+        Assert.Equal("TableRangeScan", root.Children[1].Children.Single().Children.Single().PhysicalOp);
+        Assert.Equal(6, All(root).Count());
+        Assert.Equal(2033.87, root.SubtreeCost);
+        Assert.Equal("cop[tikv]", scan.Properties["task"]);
+        // t2 has no statistics: the estimates are guesses, and the plan says so.
+        Assert.Contains(st.Warnings, w => w.Contains("t2") && w.Contains("stats:pseudo"));
+    }
+
+    [Fact]
+    public void Explain_analyze_carries_actual_rows_loops_and_time()
+    {
+        const string raw = """
+            [{"text":"SELECT 1","columns":["id","estRows","estCost","actRows","task","access object","execution info","operator info","memory","disk"],"rows":[
+            ["Projection_9","1.00","2042.86","3","root","","time:880.5µs, loops:2, RU:0.96, Concurrency:OFF","a","10.9 KB","N/A"],
+            ["└─TableReader_14","1.00","347.76","3","root","","time:1.5ms, loops:2, cop_task: {num: 1, max: 97.8µs}","data:x","N/A","N/A"]]}]
+            """;
+        var root = Plans.Parse(raw).Statements.Single().Root!;
+        Assert.Equal((3.0, 2.0), (root.ActualRows, root.ActualExecutions));
+        Assert.Equal(0.8805, root.ElapsedMs!.Value, 6);
+        Assert.Equal(1.5, root.Children.Single().ElapsedMs!.Value, 6);
+        Assert.False(root.Properties.ContainsKey("disk")); // N/A is no value
+    }
+
+    [Theory]
+    [InlineData("35ns", 0.000035)]
+    [InlineData("12.3ms", 12.3)]
+    [InlineData("1.5s", 1500)]
+    [InlineData("1m2.5s", 62500)]
+    [InlineData("2h1m0s", 7260000)]
+    public void Durations_read_in_every_unit_TiDB_prints(string text, double ms) =>
+        Assert.Equal(ms, TiDbPlans.Duration(text)!.Value, 6);
+
+    [Fact]
+    public void A_table_pasted_from_a_client_and_tidb_json_both_read()
+    {
+        const string boxed = """
+            +-----------------------+---------+-----------+---------------+----------------------+
+            | id                    | estRows | task      | access object | operator info        |
+            +-----------------------+---------+-----------+---------------+----------------------+
+            | TableReader_5         | 1.00    | root      |               | data:TableFullScan_4 |
+            | └─TableFullScan_4     | 1.00    | cop[tikv] | table:t1      | keep order:false     |
+            +-----------------------+---------+-----------+---------------+----------------------+
+            """;
+        var root = Plans.Parse(boxed).Statements.Single().Root!;
+        Assert.Equal(("TableReader", "TableFullScan", "t1"), (root.Operator, root.Children.Single().Operator, root.Children.Single().ObjectName));
+        var tabbed = "id\testRows\ttask\taccess object\toperator info\nTableReader_5\t1.00\troot\t\tdata:x\n└─TableFullScan_4\t1.00\tcop[tikv]\ttable:t1\tkeep order:false";
+        Assert.Single(Plans.Parse(tabbed).Statements.Single().Root!.Children);
+        const string json = """[{"id":"TableReader_5","estRows":"10000.00","actRows":"1","taskType":"root","executeInfo":"time:198.7µs, loops:2","subOperators":[{"id":"TableFullScan_4","estRows":"10000.00","taskType":"cop[tikv]","accessObject":"table:t1","operatorInfo":"keep order:false, stats:pseudo"}]}]""";
+        var j = Plans.Parse(json).Statements.Single();
+        Assert.Equal(("TableReader", 1.0, "t1"), (j.Root!.Operator, j.Root.ActualRows!.Value, j.Root.Children.Single().ObjectName));
+    }
+
+    [Theory]
+    [InlineData("not a plan")]
+    [InlineData("[{\"text\":\"x\"}]")]
+    [InlineData("[42]")]
+    [InlineData("id\tfoo\nx\ty")]
+    public void Anything_else_is_not_a_plan(string raw) =>
+        Assert.ThrowsAny<Exception>(() => Plans.Parse(raw));
+
+    [Fact]
+    public void Writes_and_executable_comments_get_no_plan_and_reads_get_both()
+    {
+        Assert.Null(Plans.Refusal("SELECT * FROM t", PlanMode.Actual));
+        Assert.Null(Plans.Refusal("TABLE t", PlanMode.Actual));
+        Assert.Null(Plans.Refusal("UPDATE t SET a = 1", PlanMode.Estimated));
+        Assert.Equal(TiDbPlans.WriteRefusal, Plans.Refusal("UPDATE t SET a = 1", PlanMode.Actual));
+        Assert.Equal(TiDbPlans.WriteRefusal, Plans.Refusal("BATCH ON id LIMIT 10 DELETE FROM t", PlanMode.Actual));
+        Assert.Equal(TiDbPlans.CommentRefusal, Plans.Refusal("SELECT 1 /*T! ; DELETE FROM t */", PlanMode.Estimated));
+        Assert.Equal(TiDbPlans.CommentRefusal, Plans.Refusal("SELECT 1 /*!99999 , 2 */", PlanMode.Estimated));
+    }
+}
+
+public sealed class TiDbProviderRulesTests
+{
+    static readonly TiDbProvider P = new();
+
+    [Theory]
+    [InlineData("8.0.11-TiDB-v8.5.8", "8.5.8")]
+    [InlineData("8.0.11-TiDB-v7.5.2-serverless", "7.5.2-serverless")]
+    [InlineData("5.7.25-TiDB-v6.5.0", "6.5.0")]
+    public void The_product_version_is_tidbs_not_the_mysql_version_it_reports_first(string raw, string version) =>
+        Assert.Equal(version, TiDbProvider.TiDbVersion(raw));
+
+    [Fact]
+    public void Only_a_tidb_server_of_the_supported_release_opens()
+    {
+        Assert.Null(TiDbProvider.ServerRefusal("8.0.11-TiDB-v8.5.8"));
+        Assert.Null(TiDbProvider.ServerRefusal("8.0.11-TiDB-v9.0.0"));
+        Assert.Contains("not TiDB", TiDbProvider.ServerRefusal("8.4.13"));
+        Assert.Contains("MySQL / MariaDB connection", TiDbProvider.ServerRefusal("11.8.9-MariaDB-ubu2404"));
+        Assert.Contains("8.5 and later", TiDbProvider.ServerRefusal("8.0.11-TiDB-v7.5.2"));
+        Assert.Contains("8.5 and later", TiDbProvider.ServerRefusal("8.0.11-TiDB-vX"));
+    }
+
+    [Fact]
+    public void The_driver_gets_no_command_timeout_and_core_cancels_through_the_provider()
+    {
+        var profile = new Profile { Id = "p", Name = "t", Engine = Engine.TiDb, Host = "db.example.test", Auth = AuthKind.Password, Username = "root", CommandTimeoutS = 30 };
+        var b = new MySqlConnectionStringBuilder(P.BuildConnectionString(profile, "x", null));
+        Assert.Equal(0u, b.DefaultCommandTimeout);
+        Assert.Equal(4000u, b.Port);
+        Assert.False(b.AllowLoadLocalInfile);
+        Assert.Equal(MySqlSslMode.VerifyFull, b.SslMode);
+        Assert.Equal((0, true, 4000, "TiDB"), (P.Traits.FixedCommandTimeoutS, P.Traits.CancelsOnlyThroughProvider, P.Traits.DefaultPort, P.Traits.Name));
+        Assert.Equal(("db.example.test", 4000, (string?)null), P.TunnelTarget(profile));
+        Assert.Equal(Engine.TiDb, P.Engine);
+        Assert.Equal(Dialect.MySql, P.Dialect);
+        Assert.False(new MySqlProvider().Traits.CancelsOnlyThroughProvider);
+    }
+
+    [Fact]
+    public void Features_tidb_lacks_are_refused_with_the_reason()
+    {
+        foreach (var f in new[] { Feature.ChangeDatabase, Feature.Transactions, Feature.DataEdit, Feature.Import, Feature.References }) Assert.Null(P.FeatureRefusal(f));
+        foreach (var f in new[] { Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply })
+            Assert.Equal(TiDbProvider.CompareRefusal, P.FeatureRefusal(f));
+        Assert.Equal(TiDbProvider.MonitorRefusal, P.FeatureRefusal(Feature.Monitor));
+        Assert.Null(P.Activity);
+        Assert.Null(P.LinkedServers);
+        Assert.IsType<TiDbLanguageService>(P.Language);
+        Assert.IsType<TiDbPlans>(P.Plans);
+        Assert.IsType<TiDbTransactions>(P.Transactions);
+    }
+
+    [Fact]
+    public void A_pasted_connection_string_is_read_as_a_tidb_profile()
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.TiDb, Auth = AuthKind.Password };
+        var r = P.ParseConnectionString("Server=tidb.example.test;Port=4000;User ID=app;Password=pw;Database=shop", basis);
+        Assert.Equal((Engine.TiDb, "tidb.example.test", (int?)4000, "app", "shop", "pw"), (r.Profile.Engine, r.Profile.Host, r.Profile.Port, r.Profile.Username, r.Profile.DatabaseDefault, r.Secret));
+        // Port 4000 ranks the string as TiDB's over MySQL's, the same keywords otherwise.
+        var keys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Server"] = "h", ["Port"] = "4000", ["User ID"] = "u" };
+        Assert.True(P.ConnectionStringAffinity(keys).Distinctive > new MySqlProvider().ConnectionStringAffinity(keys).Distinctive);
+    }
+
+    [Fact]
+    public void The_drivers_failed_cancel_cleanup_and_tidbs_errors_are_said_in_the_users_terms()
+    {
+        var cleanup = MySqlExceptionFor(1064, "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near \"@__MySqlConnector__Sleep;\" ");
+        var said = Assert.Single(P.TranslateException(cleanup, "SELECT SLEEP(10)"));
+        Assert.Contains("cancelled", said.Message);
+        Assert.Contains("rolled back", said.Message);
+        var tooLarge = Assert.Single(P.TranslateException(MySqlExceptionFor(8004, "Transaction is too large, size: 104857600"), "INSERT INTO t VALUES (1)"));
+        Assert.Contains("Transaction is too large", tooLarge.Message);
+        Assert.Contains("txn-total-size-limit", tooLarge.Message);
+        Assert.Contains("run it again", Assert.Single(P.TranslateException(MySqlExceptionFor(9007, "Write conflict, txnStartTS=1"), "COMMIT")).Message);
+        Assert.Contains("not known", TiDbErrors.Explain(2));
+        Assert.Equal("Duplicate entry", Assert.Single(P.TranslateException(MySqlExceptionFor(1062, "Duplicate entry"), "INSERT")).Message);
+        Assert.True(P.IsCancelError(MySqlExceptionFor(1317, "Query execution was interrupted")));
+        Assert.False(P.IsCancelError(MySqlExceptionFor(3024, "maximum statement execution time exceeded")));
+    }
+
+    /// <summary>MySqlConnector raises these itself; its constructors are internal (as MySqlTransactionStateTests builds them).</summary>
+    internal static MySqlException MySqlExceptionFor(int number, string message)
+    {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance;
+        var ctor = typeof(MySqlException).GetConstructors(flags)
+            .Where(c => c.GetParameters() is { Length: > 0 } ps && ps[0].ParameterType == typeof(MySqlErrorCode)
+                        && ps.Skip(1).All(p => p.ParameterType == typeof(string) || p.ParameterType == typeof(Exception)))
+            .OrderBy(c => c.GetParameters().Length).First();
+        var args = ctor.GetParameters().Select((p, i) => i == 0 ? (MySqlErrorCode)number : p.ParameterType == typeof(string) ? (object)message : null).ToArray();
+        return (MySqlException)ctor.Invoke(args);
+    }
+}

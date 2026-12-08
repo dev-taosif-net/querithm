@@ -14,7 +14,7 @@ namespace Querithm.Providers.MySql;
 /// triggers and storage engine of a table, or a module's definition — because UPDATE_TIME and CREATE_TIME are not reliable change markers.
 /// Ids are stable hashes of (schema, kind, name); names are kept exactly. Routine bodies come from SHOW CREATE on demand.
 /// </summary>
-public sealed class MySqlMetadata : IMetadataProvider
+public class MySqlMetadata : IMetadataProvider
 {
     internal static long Hash(params string?[] parts)
     {
@@ -57,6 +57,9 @@ public sealed class MySqlMetadata : IMetadataProvider
         SELECT tr.TRIGGER_NAME, 'TRIGGER', SHA2(CONCAT_WS('#', tr.ACTION_TIMING, tr.EVENT_MANIPULATION, tr.ACTION_STATEMENT, tr.SQL_MODE), 256), tr.EVENT_OBJECT_TABLE, NULL, NULL, NULL
         FROM information_schema.TRIGGERS tr WHERE tr.TRIGGER_SCHEMA = DATABASE()
         """;
+
+    /// <summary>The stamp query: name, type, marker, parent, return type, no-rollback engine, external engine (TiDB reads its own).</summary>
+    protected virtual string StampSql => StampQuery;
 
     static (ObjectKind Kind, string Group)? KindOf(string type) => type switch
     {
@@ -104,7 +107,7 @@ public sealed class MySqlMetadata : IMetadataProvider
     {
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = StampQuery;
+        cmd.CommandText = StampSql;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var list = new List<ObjectStamp>();
         while (await r.ReadAsync(ct).ConfigureAwait(false))

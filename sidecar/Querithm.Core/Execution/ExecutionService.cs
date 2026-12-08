@@ -243,6 +243,13 @@ public sealed class ExecutionService : IAsyncDisposable
     internal static readonly TimeSpan DefaultCancelGrace = TimeSpan.FromSeconds(5);
 
     /// <summary>
+    /// Phase D7: how long after the user's Cancel a provider that cancels only through <see cref="Contract.Providers.IDbProvider.Cancel"/>
+    /// (<see cref="Contract.Providers.EngineTraits.CancelsOnlyThroughProvider"/>) lets the driver cancel the run itself, which
+    /// may cost the connection. Below <see cref="DefaultCancelGrace"/>, so the escalation's message stays the one shown last. Settable for tests.
+    /// </summary>
+    internal TimeSpan DriverCancelDelay { get; set; } = TimeSpan.FromSeconds(4);
+
+    /// <summary>
     /// Raised after an execution containing DDL completes (§8 step 5), with the database the run started in (a USE in the
     /// run may have left it after DDL there, completion audit 2026-11-25, M22) and the one it ended in, read before the
     /// run let go of the tab: a queued run may move the session elsewhere before the handler runs (G#5).
@@ -788,17 +795,23 @@ public sealed class ExecutionService : IAsyncDisposable
         var dataResult = 0;
         SchemaSnapshot? snapshot = null;
         string? database = null;
+        // Phase D7: where the driver's own cancel breaks the connection (CancelsOnlyThroughProvider, TiDB), the driver calls get
+        // a token that fires only DriverCancelDelay after the user's: Cancel goes through the provider alone, and the driver's
+        // cancel is the last resort for a statement that did not stop by then (the connection is then lost, as reported).
+        using var late = session.Provider.Traits.CancelsOnlyThroughProvider ? new CancellationTokenSource() : null;
+        await using var lateReg = late != null ? ct.Register(() => { try { late.CancelAfter(DriverCancelDelay); } catch (ObjectDisposedException) { } }) : default;
+        var driverCt = late?.Token ?? ct;
         try
         {
             await using var reg = ct.Register(() => { try { session.Provider.Cancel(cmd); } catch { /* best effort */ } });
-            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, driverCt).ConfigureAwait(false);
             exec.State = ExecState.Streaming;
             do
             {
                 if (reader.FieldCount == 0) continue;
                 if (session.Provider.IsPlanResultSet(reader))
                 {
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                    while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
                     {
                         var xml = reader.GetString(0);
                         try
@@ -840,16 +853,16 @@ public sealed class ExecutionService : IAsyncDisposable
                 trace.ReadShape(snap);
                 bool truncated;
                 // The index is spent once the set started, even when it fails part-way: the UI may already hold its schema.
-                try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap).ConfigureAwait(false); }
+                try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap, driverCt).ConfigureAwait(false); }
                 finally { exec.NextResultIndex = resultIndex + 1; }
                 truncatedAny |= truncated;
                 if (!truncated) continue;
                 var stop = session.Provider.Traits.ReadsRemainingRows && mayStopAtLimit
-                    ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct).ConfigureAwait(false)
+                    ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct, driverCt).ConfigureAwait(false)
                     : LimitStop.NotTried;
                 RowLimitMessage(exec, session, resultIndex, batchIndex, maxRows, stop);
                 if (stop != LimitStop.NotTried) return (-1, true, stop == LimitStop.Stopped);
-            } while (await reader.NextResultAsync(ct).ConfigureAwait(false));
+            } while (await reader.NextResultAsync(driverCt).ConfigureAwait(false));
             return (reader.RecordsAffected, truncatedAny, false);
         }
         finally
@@ -878,7 +891,8 @@ public sealed class ExecutionService : IAsyncDisposable
     /// dropped connection, the statement's own error — is the run's, as it was before. The user's Cancel still ends the
     /// wait (<paramref name="ct"/>, and the command stays the one the escalation stops).
     /// </summary>
-    async Task<LimitStop> StopAtLimitAsync(Execution exec, Session session, DbCommand cmd, DbDataReader reader, string text, SchemaSnapshot? snapshot, CancellationToken ct)
+    async Task<LimitStop> StopAtLimitAsync(Execution exec, Session session, DbCommand cmd, DbDataReader reader, string text, SchemaSnapshot? snapshot, CancellationToken ct,
+        CancellationToken driverCt)
     {
         try
         {
@@ -902,7 +916,7 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         try
         {
-            while (await reader.NextResultAsync(ct).ConfigureAwait(false)) { /* one statement: nothing follows but the stop */ }
+            while (await reader.NextResultAsync(driverCt).ConfigureAwait(false)) { /* one statement: nothing follows but the stop */ }
             await reader.DisposeAsync().ConfigureAwait(false);
             return LimitStop.ReadToEnd;
         }
@@ -1023,9 +1037,11 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     async Task<bool> StreamResultSetAsync(Execution exec, DbDataReader reader, Contract.Providers.IDbProvider provider, int resultIndex, int batchIndex,
-        int maxRows, CancellationToken ct, ResultTrace? trace = null, SchemaSnapshot? snapshot = null)
+        int maxRows, CancellationToken ct, ResultTrace? trace = null, SchemaSnapshot? snapshot = null, CancellationToken? driverToken = null)
     {
-        var enc = new ResultSetEncoder(reader, provider, exec.Cells, resultIndex, trace != null ? cols => trace.ReadOrigins(cols, snapshot) : null, snapshot, ct);
+        // The driver's reads take driverToken where the run has one (see RunBatchAsync); frames always take the run's own.
+        var driverCt = driverToken ?? ct;
+        var enc = new ResultSetEncoder(reader, provider, exec.Cells, resultIndex, trace != null ? cols => trace.ReadOrigins(cols, snapshot) : null, snapshot, driverCt);
         var ri = checked((ushort)resultIndex); // below MaxResultSets (L13), never wrapped
         ResultEditInfo? edit = null;
         if (exec.Session is { } session && trace != null)
@@ -1061,7 +1077,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var truncated = false;
         try
         {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
             {
                 if (maxRows > 0 && row >= maxRows) { truncated = true; break; }
                 enc.AppendRow(reader, row++);
