@@ -291,6 +291,43 @@ public class CockroachDbIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task Row_counts_are_the_statistics_estimates_SHOW_TABLES_gives()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (p, sid) = await TestCockroach.OpenAsync(h);
+        var s = TestCockroach.NewSchema();
+        await Ok(h, sid, $"""
+            CREATE SCHEMA {s};
+            CREATE TABLE {s}."Big T" (id INT8 PRIMARY KEY);
+            INSERT INTO {s}."Big T" SELECT generate_series(1, 300);
+            CREATE STATISTICS q FROM {s}."Big T";
+            CREATE TABLE {s}.fresh (id INT8 PRIMARY KEY);
+            CREATE VIEW {s}.v AS SELECT id FROM {s}.fresh;
+            """);
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = "querithm", Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, "querithm");
+        var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = "querithm" });
+        long Id(string name) => Assert.Single(snap.Objects, o => o.Schema == s && o.Name == name).Id;
+        // The statistics reach SHOW TABLES through the node's statistics cache a moment after CREATE STATISTICS (measured
+        // about 1–3 s): wait for them, bounded.
+        RowCount[] counts;
+        var until = Stopwatch.StartNew();
+        do
+        {
+            counts = await h.Rpc.MetaRowCounts(new RowCountsParams { SessionId = sid, ObjectIds = [Id("Big T"), Id("fresh"), Id("v"), 999_999_999] });
+            if (counts.Any(c => c.ObjectId == Id("Big T") && c.Rows == 300)) break;
+            await Task.Delay(250);
+        } while (until.Elapsed < TimeSpan.FromSeconds(30));
+        var big = Assert.Single(counts, c => c.ObjectId == Id("Big T"));
+        Assert.Equal((300L, true), (big.Rows, big.Estimated));
+        Assert.True(Assert.Single(counts, c => c.ObjectId == Id("fresh")).Estimated);
+        Assert.Null(counts.SingleOrDefault(c => c.ObjectId == Id("v"))?.Rows);
+        Assert.DoesNotContain(counts, c => c.ObjectId == 999_999_999);
+        await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
+    }
+
+    [IntegrationFact]
     public async Task Scripts_come_from_SHOW_CREATE_and_routines_from_the_catalog_with_names_quoted()
     {
         await using var h = TestCockroach.NewHost();

@@ -428,9 +428,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   statement statistics) is closed to ordinary sessions from v26, and the `pg_stat_*` views are empty. Next: check what
   `SHOW SESSIONS` / `SHOW STATEMENTS` / `SHOW CLUSTER SESSIONS` give a VIEWACTIVITY user without unsafe internals, and
   build `IActivityProvider` on them; `GetSpidAsync` then maps `SHOW session_id`.
-- **2026-12-08 · CockroachDB · row counts unknown.** `pg_class.reltuples` is always NULL; `meta.rowCounts` reports
-  unknown (`CockroachDbMetadata.GetRowCountsAsync`). Next: the latest table statistics' row count (`SHOW STATISTICS FOR
-  TABLE` is per table; find a one-query source that needs no unsafe internals), measured on the #9.crdb schema.
 - **2026-12-08 · CockroachDB · sign-in by password only.** Client certificates (`sslcert` / `sslkey`) and JWT / OIDC are
   listed as unavailable in the profile editor (`AUTH_UNAVAILABLE.cockroachDb`). Next: client certificates through the OS
   keyring (the key is a secret, §13 rule 1), with a TLS integration case on the fixture's generated client certificate.

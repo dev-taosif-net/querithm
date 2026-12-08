@@ -1,4 +1,5 @@
 using System.Data.Common;
+using Npgsql;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 
@@ -150,9 +151,33 @@ public sealed class CockroachDbMetadata : IMetadataProvider
     /// </summary>
     public string ToEditableScript(string definition, Capabilities caps) => _pg.ToEditableScript(definition, caps with { MajorVersion = 14 });
 
-    /// <summary>CockroachDB keeps no pg_class.reltuples (always unknown there): counts are reported as unknown, never guessed.</summary>
+    /// <summary>
+    /// Row counts are estimates from the table statistics, as <c>SHOW TABLES</c> gives them (<c>estimated_row_count</c>):
+    /// CockroachDB keeps no <c>pg_class.reltuples</c> (always NULL) and closes <c>crdb_internal.table_row_statistics</c>
+    /// to ordinary sessions from v26 (measured v26.2.13). A table whose statistics were not collected yet reads 0; views and
+    /// sequences get no count (unknown; SHOW TABLES says 0 for them). The rows are matched to the snapshot's object ids by schema and name in the current database.
+    /// </summary>
+    internal const string RowCountsSql =
+        "SELECT c.oid::INT8, s.estimated_row_count FROM [SHOW TABLES] AS s"
+        + " JOIN pg_catalog.pg_namespace AS n ON n.nspname = s.schema_name"
+        + " JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = s.table_name"
+        + " WHERE c.oid = ANY(@ids::OID[]) AND s.type IN ('table', 'materialized view')";
+
     public Task<RowCount[]> GetRowCountsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) =>
-        Task.FromResult(objectIds.Select(id => new RowCount { ObjectId = id, Rows = null, Estimated = true }).ToArray());
+        CockroachDbErrors.ReadAsync(async t =>
+        {
+            var list = new List<RowCount>();
+            foreach (var chunk in objectIds.Chunk(500))
+            {
+                await using var cmd = (NpgsqlCommand)c.CreateCommand();
+                cmd.CommandText = RowCountsSql;
+                cmd.Parameters.AddWithValue("ids", chunk.ToArray());
+                await using var r = await cmd.ExecuteReaderAsync(t).ConfigureAwait(false);
+                while (await r.ReadAsync(t).ConfigureAwait(false))
+                    list.Add(new RowCount { ObjectId = r.GetInt64(0), Rows = r.IsDBNull(1) ? null : r.GetInt64(1), Estimated = true });
+            }
+            return list.ToArray();
+        }, ct);
 
     public Task<string[]?> SearchPathAsync(DbConnection c, CancellationToken ct) => CockroachDbErrors.ReadAsync(t => _pg.SearchPathAsync(c, t), ct);
 }
