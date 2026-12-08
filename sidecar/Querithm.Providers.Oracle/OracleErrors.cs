@@ -131,7 +131,7 @@ internal static class OracleErrors
     /// </summary>
     internal static string TunnelBypassed(string serverHost, int serverPort) =>
         $"The Oracle listener at {serverHost}:{serverPort} sent the connection on to another address (a RAC SCAN listener, a shared-server dispatcher or a REDIRECT), " +
-        "and the driver reached it directly, outside the SSH tunnel. Querithm closed that connection. " +
+        "and the driver reached it directly, outside the SSH tunnel: the sign-in went to that address without the tunnel. Querithm closed the connection before using it. " +
         "Connect to a node's own listener and service (not the SCAN name), or connect without the SSH tunnel.";
 
     static bool IsLoopback(string host) =>

@@ -52,7 +52,9 @@ public static class KeyComparers
     /// <summary>
     /// A date/time as ticks from 0001-01-01 (DateTime's): one <see cref="DateTime"/> can read, or a year before 1 in
     /// Oracle's signed form (<c>-YYYY-MM-DD[ HH:MI:SS[.F…]]</c>, SYYYY, where −1 is 1 BC: there is no year 0) as negative
-    /// ticks — so BC keys sort before AD ones, by value, as the server orders them.
+    /// ticks counted in Oracle's Julian calendar back from 0001-01-01 — so BC keys sort before AD ones, by value, as the
+    /// server orders them. (AD dates before 1582 are DateTime's proleptic Gregorian days: the same order, but a Julian
+    /// leap day such as 1500-02-29 is not read; OPEN-ITEMS.)
     /// </summary>
     public static bool TryTicks(string s, out long ticks)
     {
@@ -68,8 +70,9 @@ public static class KeyComparers
         var i = 1;
         long year = 0;
         var yearDigits = 0;
-        while (i < s.Length && char.IsAsciiDigit(s[i]) && yearDigits < 9) { year = year * 10 + (s[i] - '0'); i++; yearDigits++; }
-        if (yearDigits < 4 || year == 0) return false;
+        // SYYYY: four digits (Oracle's first year is −4712), so the day count never overflows.
+        while (i < s.Length && char.IsAsciiDigit(s[i]) && yearDigits < 5) { year = year * 10 + (s[i] - '0'); i++; yearDigits++; }
+        if (yearDigits != 4 || year == 0) return false;
         int Two(ref int at, char before)
         {
             if (at + 3 > s.Length || s[at] != before || !char.IsAsciiDigit(s[at + 1]) || !char.IsAsciiDigit(s[at + 2])) return -1;
@@ -103,18 +106,30 @@ public static class KeyComparers
                 for (var d = Math.Min(digits, 7); d < 7; d++) fraction *= 10;
             }
         }
-        // Astronomical year: Oracle's −1 (1 BC) is year 0. Days from civil (H. Hinnant), valid for any year.
+        // Astronomical year: Oracle's −1 (1 BC) is year 0. Oracle dates before 1582 are Julian (every fourth year a leap
+        // year, 1 BC included): days are counted in that calendar, so 29 February of −0101 is a day of its own.
         var y = 1 - year;
-        if (month <= 2) y--;
-        var era = (y >= 0 ? y : y - 399) / 400;
-        var yoe = y - era * 400;
-        var doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-        var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        var daysFromUnixEpoch = era * 146097 + doe - 719468;
-        const long UnixEpochDays = 719162; // 1970-01-01 counted from 0001-01-01
-        ticks = (daysFromUnixEpoch + UnixEpochDays) * TimeSpan.TicksPerDay
+        if (day > JulianDaysIn(y, month)) return false;
+        ticks = (JulianDays(y, month, day) - JulianDays(1, 1, 1)) * TimeSpan.TicksPerDay
                 + ((hour * 60L + minute) * 60 + second) * TimeSpan.TicksPerSecond + fraction;
         return true;
+    }
+
+    static int JulianDaysIn(long astronomicalYear, int month) => month switch
+    {
+        2 => ((astronomicalYear % 4) + 4) % 4 == 0 ? 29 : 28,
+        4 or 6 or 9 or 11 => 30,
+        _ => 31,
+    };
+
+    /// <summary>Days of a Julian calendar date from 1 March of the astronomical year 0 (a four-year cycle of 1,461 days).</summary>
+    static long JulianDays(long astronomicalYear, int month, int day)
+    {
+        var y = month <= 2 ? astronomicalYear - 1 : astronomicalYear;
+        var era = (y >= 0 ? y : y - 3) / 4;
+        var yoe = y - era * 4;
+        var doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        return era * 1461 + yoe * 365 + doy;
     }
 
     /// <summary>"… +00:00" (SQL Server 121) and "…+00" / "…+05:30" (PostgreSQL) to an instant.</summary>

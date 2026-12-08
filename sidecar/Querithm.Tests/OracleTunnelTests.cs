@@ -378,7 +378,7 @@ public sealed class OracleTunnelTests : IDisposable
     public void A_bypassed_tunnel_names_the_listener_and_what_to_do() =>
         Assert.Equal(
             "The Oracle listener at scan.example.test:1521 sent the connection on to another address (a RAC SCAN listener, a shared-server dispatcher or a REDIRECT), " +
-            "and the driver reached it directly, outside the SSH tunnel. Querithm closed that connection. " +
+            "and the driver reached it directly, outside the SSH tunnel: the sign-in went to that address without the tunnel. Querithm closed the connection before using it. " +
             "Connect to a node's own listener and service (not the SCAN name), or connect without the SSH tunnel.",
             OracleErrors.TunnelBypassed("scan.example.test", 1521));
 

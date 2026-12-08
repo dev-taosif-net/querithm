@@ -68,9 +68,16 @@ public class DataCompareTests
         Assert.True(KeyComparers.TryTicks("0001-01-01", out var ad1));
         Assert.True(KeyComparers.TryTicks("-0001-12-31 00:00:00", out var bc1));
         Assert.Equal(TimeSpan.TicksPerDay, ad1 - bc1);
+        // Oracle's BC dates are Julian: every fourth year has a 29 February, also where the Gregorian calendar has none
+        // (−0101 is astronomical −100). Before, it was read as 1 March and the two keys collided.
+        Assert.True(KeyComparers.TryTicks("-0101-02-29", out var julianLeap));
+        Assert.True(KeyComparers.TryTicks("-0101-03-01", out var julianMarch));
+        Assert.Equal(TimeSpan.TicksPerDay, julianMarch - julianLeap);
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0101-02-29", "-0101-03-01", O));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07.000000001", "-0100-03-04 05:06:07.000000009", O));
         Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07", "0100-03-04 05:06:07", O));
-        foreach (var bad in new[] { "-0000-01-01", "-0100-13-01", "-0100-03-04 25:00:00", "-0100-03-04x", "-01-03-04", "-0100-03-04 05:06:07.", "-0100-03-04 05:06:07.1234567890" })
+        foreach (var bad in new[] { "-0000-01-01", "-0100-13-01", "-0100-03-04 25:00:00", "-0100-03-04x", "-01-03-04", "-0100-03-04 05:06:07.", "-0100-03-04 05:06:07.1234567890",
+                     "-0102-02-29", "-0100-04-31", "-99999-01-01", "-012345-01-01" })
             Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, bad, false, "d")).Code);
     }
 
@@ -608,10 +615,10 @@ public class DataCompareTests
         public TimeSpan SnapshotRetryDelay => TimeSpan.Zero;
     }
 
-    /// <summary>SQL Server's dialect whose server cannot read the named side's key in the compare's order (as Oracle refuses a WE8MSWIN1252 text key).</summary>
-    sealed class KeyOrderRefusingDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
+    /// <summary>SQL Server's dialect whose server may sort the key differently from the compare (as Oracle on WE8MSWIN1252).</summary>
+    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
     {
-        public List<string?> Asked { get; } = [];
+        public System.Collections.Concurrent.ConcurrentQueue<string?> Asked { get; } = new();
         public ValueKind KindOf(string? columnType) => inner.KindOf(columnType);
         public string OrderExpression(string columnExpr, ValueKind kind) => inner.OrderExpression(columnExpr, kind);
         public bool PadsTrailingSpaces => inner.PadsTrailingSpaces;
@@ -622,35 +629,39 @@ public class DataCompareTests
         public string? InsertOverriding => inner.InsertOverriding;
         public int InsertBatch => inner.InsertBatch;
         public (string Begin, string Commit) SyncTransaction => inner.SyncTransaction;
-        public string? KeyOrderRefusal(System.Data.Common.DbConnection connection, string? columnType)
+        public string? KeyOrderCaveat(System.Data.Common.DbConnection connection, string? columnType)
         {
-            lock (Asked) Asked.Add(columnType);
+            Asked.Enqueue(columnType);
             return why;
         }
     }
 
+    /// <summary>
+    /// A server that may sort a key differently from the compare does not stop a compare whose keys arrive in order (plain
+    /// keys sort alike either way); when they do arrive out of order, the merge's message names why.
+    /// </summary>
     [Fact]
-    public async Task A_key_the_server_cannot_read_in_the_compares_order_stops_it_before_any_row_is_read()
+    public async Task Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before()
     {
-        var sent = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        KeyOrderRefusingDialect? dialect = null;
+        KeyOrderCaveatDialect? dialect = null;
+        const string Why = "Oracle sorts VARCHAR2 text by the bytes of the database character set WE8MSWIN1252.";
         var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2), Rows(2, 2), p =>
+            p.DataCompareImpl = dialect = new KeyOrderCaveatDialect(p.DataCompareImpl!, Why));
+        await using (services)
         {
-            p.DataCompareImpl = dialect = new KeyOrderRefusingDialect(p.DataCompareImpl!, "the database sorts it in another order.");
-            var rows = p.Handler;
-            p.Handler = (cmd, ct) =>
-            {
-                sent.Enqueue(cmd.CommandText);
-                return rows(cmd, ct);
-            };
-        });
-        await using var _ = services;
-        var (_, done) = await CompareAsync(services, notifier, sid, expectError: true);
-        Assert.Contains("id cannot be a key in the", done.Error);
-        Assert.Contains("the database sorts it in another order.", done.Error);
-        Assert.DoesNotContain(sent, c => c.Contains("ORDER BY")); // nothing read, so nothing to sync
-        Assert.Contains("int", dialect!.Asked);
-        Assert.Equal(0, done.SourceRows + done.TargetRows);
+            var (_, done) = await CompareAsync(services, notifier, sid);
+            Assert.Equal((1, 0, 2), (done.SourceOnly, done.TargetOnly, done.Identical));
+            Assert.Contains("int", dialect!.Asked); // asked on each reading connection
+        }
+
+        var (s2, n2, sid2) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2).Reverse().ToArray(), Rows(2, 2), p =>
+            p.DataCompareImpl = new KeyOrderCaveatDialect(p.DataCompareImpl!, Why));
+        await using (s2)
+        {
+            var (_, failed) = await CompareAsync(s2, n2, sid2, expectError: true);
+            Assert.Contains("returned keys in an order the compare cannot reproduce", failed.Error);
+            Assert.Contains("id in the source: " + Why, failed.Error);
+        }
     }
 
     [Theory]

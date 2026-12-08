@@ -13,7 +13,8 @@ namespace Querithm.Providers.Oracle;
 /// them is partial or a placeholder). Oracle stores '' as NULL, so the two are one value (<see cref="EmptyTextIsNull"/>).
 /// BINARY order is the bytes of the column's character set: code-point order for VARCHAR2 / CHAR only in an AL32UTF8,
 /// US7ASCII or WE8ISO8859P1 database, and NCHAR / NVARCHAR2 (UTF-16) are ordered through an AL32UTF8 database character
-/// set; any other key text is refused before the read, naming the character set (<see cref="KeyOrderRefusal"/>).
+/// set; elsewhere keys whose characters sort differently stop the merge, and its message names the character set
+/// (<see cref="KeyOrderCaveat"/>).
 /// A custom query must be one SELECT (or WITH … SELECT) without FOR UPDATE; it runs in a READ ONLY transaction. The sync
 /// script is one anonymous PL/SQL block: Oracle undoes every change of a block that fails, so nothing is half-applied, and
 /// a session in autocommit commits it once at its end.
@@ -45,11 +46,13 @@ public sealed class OracleDataCompare : IDataCompareDialect
 
     /// <summary>
     /// NCHAR / NVARCHAR2 are stored in UTF-16 (AL16UTF16, or Oracle's UTF8, which is CESU-8): their BINARY order puts a
-    /// character above U+FFFF before U+E000–U+FFFF. Converted to the database character set first — AL32UTF8 wherever such
-    /// a key is accepted (<see cref="KeyOrderRefusal"/>) — they sort by code point like every other engine's keys.
+    /// character above U+FFFF before U+E000–U+FFFF. Where the database character set is AL32UTF8 they are converted to it
+    /// first (lossless there) and sort by code point like every other engine's keys; elsewhere, or with the character set
+    /// unknown, they keep their own order (a conversion could lose characters), and <see cref="KeyOrderCaveat"/> says so.
     /// </summary>
-    public string OrderExpression(string columnExpr, ValueKind kind, string? columnType) =>
+    public string OrderExpression(string columnExpr, ValueKind kind, string? columnType, DbConnection connection) =>
         kind is ValueKind.Text or ValueKind.PaddedText && OracleColumnType.Parse(columnType).Kind is OracleValueKind.NChar or OracleValueKind.NVarChar
+            && OracleCharsets.Of(connection)?.Database == "AL32UTF8"
             ? $"NLSSORT(TO_CHAR({columnExpr}), 'NLS_SORT=BINARY')"
             : OrderExpression(columnExpr, kind);
 
@@ -57,10 +60,12 @@ public sealed class OracleDataCompare : IDataCompareDialect
     static bool BytesInCodePointOrder(string charset) => charset is "AL32UTF8" or "US7ASCII" or "WE8ISO8859P1";
 
     /// <summary>
-    /// A text key on a database whose character set does not sort it in code-point order, with the reason; null where it
-    /// does, for other types, and where the character set is unknown (the merge still refuses keys that arrive out of order).
+    /// A text key whose BINARY order on this database differs from code-point order for some characters, with the reason;
+    /// null where it does not, for other types, and where the character set is unknown. Keys whose characters sort alike
+    /// either way (plain ASCII, say) still compare; the merge stops only when keys really arrive out of order, and then
+    /// names this.
     /// </summary>
-    public string? KeyOrderRefusal(DbConnection connection, string? columnType)
+    public string? KeyOrderCaveat(DbConnection connection, string? columnType)
     {
         var t = OracleColumnType.Parse(columnType);
         if (t.Kind is not (OracleValueKind.Char or OracleValueKind.VarChar or OracleValueKind.NChar or OracleValueKind.NVarChar)) return null;
@@ -68,9 +73,9 @@ public sealed class OracleDataCompare : IDataCompareDialect
         var national = t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar;
         if (national ? cs.Database == "AL32UTF8" : BytesInCodePointOrder(cs.Database)) return null;
         return national
-            ? $"the database character set is {cs.Database}, not AL32UTF8, so Oracle cannot sort {t.Name} text in character order. " +
+            ? $"Oracle sorts {t.Name} text in UTF-16 order, which puts characters above U+FFFF before U+E000–U+FFFF (the database character set is {cs.Database}, not AL32UTF8). " +
               "Choose another key column, or compare queries that key on a number or a date."
-            : $"Oracle sorts {t.Name} text by the bytes of the database character set {cs.Database}, which is not character order " +
+            : $"Oracle sorts {t.Name} text by the bytes of the database character set {cs.Database}, which is not character order for every character " +
               "(only AL32UTF8, US7ASCII and WE8ISO8859P1 are). Choose another key column, or compare queries that key on a number or a date.";
     }
 

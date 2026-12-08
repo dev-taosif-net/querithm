@@ -412,21 +412,25 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   instead of hanging) and the first actual plan refused as aged out. Rechecked 2026-12-08: `OracleMonitorTests` +
   `OraclePlanIntegrationTests` 14/14 three times, each right after `ALTER SYSTEM FLUSH SHARED_POOL`; a freshly started
   instance was not tried (the shared fixture cannot be restarted while other sessions use it, and a second Oracle does
-  not fit the Docker VM's memory). The actual plan now reads its run statistics again up to 4 × 250 ms before refusing
+  not fit the Docker VM's memory). The actual plan now reads its run statistics up to 4 times in all, 250 ms apart, before refusing
   (`OraclePlans.ReadStatisticsAsync`, never re-running the statement). Next: on CI's fresh fixture (or `docker compose
   -p querithm-fixture … up -d oracle` on a fresh volume), run both classes first thing; if the monitor test fails, copy
   its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
   source (e.g. `V$SQL_PLAN_MONITOR`).
 
-- **2026-12-08 · Oracle · data compare on other character sets tested without a server.** The refusal of text keys whose
-  BINARY order is not character order (database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1; NCHAR /
-  NVARCHAR2 keys outside AL32UTF8) is unit-tested (`OracleDataCompareTests`,
-  `DataCompareTests.A_key_the_server_cannot_read_in_the_compares_order_stops_it_before_any_row_is_read`) but never ran
-  against such a database: the Free fixture is AL32UTF8 only. Also open: a TIMESTAMP WITH TIME ZONE key before year 1 is
-  still refused midway as "not a date/time with offset" (`KeyComparers.TryOffset`), and `OracleIdentifiers.MaxBytes`
-  counts a name's UTF-8 bytes, which over-counts non-ASCII names in a single-byte database. Next: a WE8MSWIN1252 PDB or
-  container in a CI job (or a manual run) for the compare refusal and the name limit; BC offsets in `TryOffset` with a
-  `DataCompareTests` case if a user needs them.
+- **2026-12-08 · Oracle · data compare on other character sets tested without a server; dates the key reader still
+  refuses.** On a database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1 (and for NCHAR / NVARCHAR2 keys
+  outside AL32UTF8) text keys keep Oracle's BINARY order, and the merge's out-of-order stop now names the character set
+  (`IDataCompareDialect.KeyOrderCaveat`); unit-tested (`OracleDataCompareTests`,
+  `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`) but never
+  run against such a database: the Free fixture is AL32UTF8 only. Such keys with characters that sort differently still
+  cannot be compared; ordering them by their AL32UTF8 bytes (`UTL_I18N.STRING_TO_RAW` or `CONVERT`, within the 2,000 /
+  4,000-byte limits) is the next step if users need it. Also open: a TIMESTAMP WITH TIME ZONE key before year 1
+  (`KeyComparers.TryOffset`) and an AD Julian-only leap day before 1582 such as 1500-02-29 (pre-existing: `DateTime`
+  cannot read it) still stop the compare as not a date/time; `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes,
+  which over-counts non-ASCII names in a single-byte database. Next: a WE8MSWIN1252 PDB or container in a CI job (or a
+  manual run) for the compare message and the name limit; AD Julian days and BC offsets in `KeyComparers` with
+  `DataCompareTests` cases if a user needs them.
 
 - **2026-12-08 · SQL Server · a server redirect through an SSH tunnel not checked.** Found while fixing the Oracle case
   (`OracleTunnelPeer`): SqlClient follows a routing redirect by itself (an availability group listener's read-only
@@ -438,6 +442,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Verification not yet run
 
+- **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
+  Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
+  `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
+  alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
+  on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
+  Oracle follow-ups branch; any failure that repeats there is real.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both
