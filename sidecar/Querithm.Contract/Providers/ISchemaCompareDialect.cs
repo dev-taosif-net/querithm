@@ -91,6 +91,11 @@ public sealed record ModelTable
     /// Null on the server engines.
     /// </summary>
     public string? Definition { get; init; }
+    /// <summary>
+    /// Phase D7: the table options the dialect compares, in its own canonical text (TiDB: collation, SHARD_ROW_ID_BITS,
+    /// placement policy); null where it compares none. Older saved models have none.
+    /// </summary>
+    public string? Options { get; init; }
 }
 
 /// <summary>Package and PackageBody (Phase D4 S11, Oracle): a rename rewrites a package that uses the target; schema compare does not model them.</summary>
@@ -284,6 +289,11 @@ public interface ISchemaCompareDialect : IRenameScripts
     string CreateIndex(ModelTable t, ModelIndex i);
     string DropIndex(ModelTable t, ModelIndex i);
     string AddFk(ModelTable t, ModelFk f);
+
+    /// <summary>Phase D7: why a primary key cannot change from <paramref name="from"/> to <paramref name="to"/> in place (TiDB clustered keys), or null.</summary>
+    string? KeyChangeRefusal(ModelKey? from, ModelKey? to) => null;
+    /// <summary>Phase D7: the statement that changes the target table's <see cref="ModelTable.Options"/> to the source's, or null.</summary>
+    string? AlterTableOptions(ModelTable target, ModelTable source) => null;
 
     /// <summary>
     /// The dependent stops its dependencies from being dropped or their columns from being altered (SQL Server:

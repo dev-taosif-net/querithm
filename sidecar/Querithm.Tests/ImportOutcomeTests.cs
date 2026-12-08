@@ -43,9 +43,10 @@ public sealed class ImportOutcomeTests : IDisposable
     sealed class ServerError(string message) : DbException(message);
 
     async Task<ImportProgressEvent> ImportAsync(string engine, Func<FakeDbCommand, Exception?> onTx, ImportRunOptions? options = null, int rows = 3,
-        Func<ITransactionControl, ITransactionControl>? transactions = null)
+        Func<ITransactionControl, ITransactionControl>? transactions = null, bool cancelsOnlyThroughProvider = false, int? commandTimeoutS = null)
     {
         await using var h = new TestHostWithFake();
+        if (cancelsOnlyThroughProvider) h.Provider.Traits = h.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
         h.Provider.DataEditImpl = engine == "pg" ? new PostgresDataEdit() : new SqlServerDataEdit();
         h.Provider.ImportImpl = new GenericImport(engine == "pg" ? new PostgresImport() : new SqlServerImport());
         if (engine == "pg") h.Provider.Transactions = new FakePgTransactions();
@@ -55,7 +56,7 @@ public sealed class ImportOutcomeTests : IDisposable
         await File.WriteAllTextAsync(file, "id,name\n" + string.Concat(Enumerable.Range(1, rows).Select(i => $"{i},n{i}\n")));
         var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = "tok", FilePath = file });
         var schema = engine == "pg" ? "public" : "dbo";
-        var p = await h.Rpc.ProfileSave(new Profile { Id = "", Name = "dev", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
+        var p = await h.Rpc.ProfileSave(new Profile { Id = "", Name = "dev", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u", CommandTimeoutS = commandTimeoutS });
         var s = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "x", Database = "db" });
         h.Services.Metadata.Store.ApplyRefresh(p.Id, "db", true, [new ObjectStamp(1, schema, "items", ObjectKind.Table, 1, null)], [],
             new MetadataBundle([new ColumnRow(1, 1, "id", engine == "pg" ? "integer" : "int", null, null, null, false, false, false, null),
@@ -103,6 +104,26 @@ public sealed class ImportOutcomeTests : IDisposable
         var done = await ImportAsync(engine, cmd => cmd.CommandText.Contains("INSERT INTO", StringComparison.Ordinal) ? new ServerError("duplicate key") : null);
         Assert.Null(done.ErrorCode);
         Assert.Contains("duplicate key", done.Error);
+    }
+
+    /// <summary>
+    /// D7: the loader's statements take the profile's timeout, except where the driver's timeout cancel breaks the connection
+    /// (TiDB, <see cref="EngineTraits.CancelsOnlyThroughProvider"/>): none there, a cancel stops the load through the provider.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 30)]
+    [InlineData(true, 0)]
+    public async Task The_load_takes_the_profiles_timeout_unless_the_drivers_timeout_would_break_the_connection(bool onlyThroughProvider, int expected)
+    {
+        var seen = new System.Collections.Concurrent.ConcurrentBag<int>();
+        var done = await ImportAsync("mssql", cmd =>
+        {
+            if (cmd.CommandText.Contains("INSERT INTO", StringComparison.Ordinal)) seen.Add(cmd.CommandTimeout);
+            return null;
+        }, cancelsOnlyThroughProvider: onlyThroughProvider, commandTimeoutS: 30);
+        Assert.Null(done.Error);
+        Assert.NotEmpty(seen);
+        Assert.All(seen, t => Assert.Equal(expected, t));
     }
 
     /// <summary>SQLite's / DuckDB's commit: it checks for the transaction first and sends nothing when it is gone.</summary>

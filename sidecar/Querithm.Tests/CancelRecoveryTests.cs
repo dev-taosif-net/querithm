@@ -568,6 +568,56 @@ public class CancelRecoveryTests
         Assert.Single(rig.Provider.Opened); // reused, not replaced
     }
 
+    // ------------------------------------------------------------------ cancel only through the provider (Phase D7, TiDB)
+
+    [Fact]
+    public async Task A_provider_that_cancels_only_itself_stops_the_run_without_the_driver_seeing_a_cancelled_token()
+    {
+        // TiDB: MySqlConnector's own cancel (on a cancelled token) breaks the connection, so the driver call must not see
+        // the user's Cancel; the provider's KILL QUERY stops the statement and the connection stays as it was.
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = TimeSpan.FromSeconds(30);
+        bool? driverTokenCancelled = null;
+        rig.StuckOn("SLEEP", async (cmd, ct) =>
+        {
+            while (!cmd.CancelCalled) await Task.Delay(5, CancellationToken.None);
+            driverTokenCancelled = ct.IsCancellationRequested;
+            throw new InvalidOperationException("Query execution was interrupted (cancelled by user)");
+        });
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT SLEEP(60)");
+        await rig.Entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(run);
+
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.False(driverTokenCancelled);
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Single(rig.Provider.Opened); // the connection was kept, not broken and replaced
+    }
+
+    [Fact]
+    public async Task A_provider_that_cancels_only_itself_still_ends_a_statement_its_cancel_did_not_stop()
+    {
+        // The provider's KILL never lands (the server does not answer it): the driver's own cancel, delayed, still ends the
+        // run — a lost connection rather than a tab busy forever.
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = Grace;
+        FakeDbCommand? stuck = null;
+        rig.StuckOn("SLEEP", async (cmd, ct) => { stuck = cmd; await Task.Delay(Timeout.Infinite, ct); return FakeResult.None; });
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT SLEEP(60)");
+        await rig.Entered.Task.WaitAsync(Wait);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        rig.Executions.Cancel(run);
+
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.True(sw.Elapsed >= Grace - TimeSpan.FromMilliseconds(50), $"ended after {sw.ElapsedMilliseconds} ms, before the driver's delay");
+        Assert.True(stuck!.CancelCalled); // the provider's cancel went first
+    }
+
     [Fact]
     public async Task A_run_that_even_closing_its_connection_cannot_stop_is_reported_with_the_way_out()
     {
@@ -786,6 +836,87 @@ public class CancelRecoveryTests
         }
 
         public PlanTree Parse(string raw) => new() { Statements = [] };
+    }
+
+    /// <summary>
+    /// D7: a plan of several statements on a provider whose stop finds nothing to stop between two of them (TiDB keeps no
+    /// pending KILL): the provider code sees the caller's cancel before the next statement (CallerCancel), so the plan ends
+    /// at once, the next statement is never sent, and the driver's own cancel (4 s later) never has to close the connection.
+    /// </summary>
+    [Fact]
+    public async Task A_cancel_between_the_statements_of_a_plan_stops_it_before_the_next_and_keeps_the_connection()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = TimeSpan.FromSeconds(30);
+        rig.Provider.PlansImpl = new Querithm.Providers.MySql.TiDbPlans();
+        string? id = null;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var explains = new List<string>();
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (!cmd.CommandText.StartsWith("EXPLAIN", StringComparison.Ordinal)) return FakeResult.None;
+            lock (explains) explains.Add(cmd.CommandText);
+            await ready.Task;
+            if (explains.Count == 1) rig.Executions.Cancel(id!); // the first statement is done; the cancel lands before the second
+            return FakeResult.Rows(("id", typeof(string)), ("estRows", typeof(string)), ("task", typeof(string)), ("access object", typeof(string)), ("operator info", typeof(string)));
+        };
+        var s = rig.Open();
+        id = rig.Executions.Plan(new PlanParams { SessionId = s.Id, Sql = "SELECT 1; SELECT 2", Mode = PlanMode.Estimated }).ExecutionId!;
+        ready.SetResult();
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(id)).State);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), "ended by the driver's delayed cancel, not between the statements");
+        Assert.Equal(["EXPLAIN FORMAT='verbose' SELECT 1"], explains);
+        var conn = Assert.Single(rig.Provider.Opened);
+        Assert.Equal(ConnectionState.Open, conn.State); // kept, not broken by the driver's cancel
+    }
+
+    /// <summary>
+    /// D7: a read on the tab's pinned connection (definition, script, row counts) stopped by its deadline, where the read
+    /// ends before the provider's stop has (TiDB: the KILL's round trip): the state read that follows the stopped read
+    /// (PinnedReadAsync) starts only after the stop ended, so the stop never meets it and the tab is not told its
+    /// transaction state is unknown when nothing changed.
+    /// </summary>
+    [Fact]
+    public async Task The_state_read_after_a_stopped_pinned_read_waits_for_the_stop()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        long stopEnded = 0, stateReadAt = 0;
+        rig.Provider.OnCancel = _ =>
+        {
+            stopStarted.TrySetResult();
+            Thread.Sleep(300);
+            Interlocked.Exchange(ref stopEnded, System.Diagnostics.Stopwatch.GetTimestamp());
+        };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        Assert.Equal(TxState.Open, s.TxState);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT")
+            {
+                Interlocked.CompareExchange(ref stateReadAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+                return FakeResult.Value(1);
+            }
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            await stopStarted.Task; // the read ends by itself as the stop goes out, before the stop's round trip ended
+            throw new InvalidOperationException("Query execution was interrupted");
+        };
+        var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<Exception>(() => objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOW READ";
+            return await cmd.ExecuteScalarAsync(dct);
+        }, deadline.Token));
+        Assert.True(Interlocked.Read(ref stateReadAt) > Interlocked.Read(ref stopEnded) && Interlocked.Read(ref stopEnded) > 0,
+            "the state read started while the stop was still on its way");
+        Assert.Equal(TxState.Open, s.TxState); // read as it is, not "unknown"
     }
 
     [Fact]

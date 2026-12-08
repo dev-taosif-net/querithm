@@ -502,6 +502,55 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   dialect for a trimmed order when the other side pads) and wrap VARCHAR2 keys in `RTRIM(col, ' ')` then, with an
   Oracle-vs-SQL Server case in `DataCompareIntegrationTests`.
 
+## TiDB (Phase D7, hidden engine)
+
+Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
+`--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
+
+- **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
+  it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
+  118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the
+  smoke's default-run check that the picker does not offer it (`smoke-ui.mjs`, flip it). Next: the owner's go, then
+  `BehindFlag => []` with `EngineRegistryTests` updated as for Oracle (commit a14d09b).
+- **2026-12-08 · TiDB · an undetermined commit is not reproduced.** Error code 2 ("execution result undetermined") is
+  explained (`TiDbErrors.Explain`, unit test) but no fixture test makes TiDB return it: stopping TiKV before COMMIT gives
+  9005 after 81 s with nothing applied. Next: on the cluster fixture, cut TiKV's network (`docker network disconnect`)
+  between prewrite and commit of a large transaction, and assert the message and that the outcome is then checked.
+- **2026-12-08 · TiDB / MySQL · a MySQL profile pointed at a TiDB server keeps MySQL's behaviour** (owner decision):
+  its Cancel breaks the connection (driver cleanup), `SHOW WARNINGS LIMIT 50` fails after each batch (logged, dropped),
+  plans fail (no `FORMAT=JSON`), and the guard does not read `/*T!` comments. Next, when TiDB is exposed: have
+  `MySqlProvider.OpenAsync` refuse a server whose version names TiDB with "use a TiDB connection" (as the TiDB profile
+  refuses MySQL), with an integration test on the fixture.
+- **2026-12-09 · TiDB / Core · cancel-wait leftovers (final review nits, commit 022a951).** (a) One failed KILL may take
+  longer than its 3 s + 3 s: MySqlConnector likely cancels a KILL that hit its own command timeout through yet another side
+  connection (`TiDbProvider.SendKill`, unconfirmed in the driver's source), so two in a row can pass `DriverToken.StopWaitLimit`
+  (15 s) on a server that barely answers, and the late KILL can then meet the state read or undo (bounded, as documented).
+  (b) A grid save or import waits for stops up to three times (`DriverToken.DisposeAsync`, `ToolContext.StopsSettledAsync`,
+  the tool run's cleanup): after a first wait that timed out, the run's escalation message ("at most 60 s") is not strict.
+  (c) `ActivityTab.test.tsx` checks TiDB's process label through `processLabel` only, not rendered in the card and graph.
+  Next: set the side connection's `CancellationTimeout`, remember in `Execution.StopsSettledAsync` that it timed out once,
+  and render a TiDB deadlock without spids in the pane test.
+- **2026-12-09 · TiDB · releases before 8.5 are refused** (owner decision whether to support them). `TiDbProvider.Minimum` =
+  8.5, the pinned LTS; the refusal is unit-tested on faked version strings (`A_release_before_the_supported_one_is_refused…`,
+  6.5–8.4). 7.5 LTS lacks nothing Querithm is known to use (savepoints 6.2, global kill 6.1, `verbose` plans), but no
+  fixture runs it. Next, if the owner wants older releases: pin `pingcap/tidb:v7.5.x` as a second profile, run the TiDB
+  integration suites against it, then lower `Minimum`.
+- **2026-12-08 · All engines · gate runs of the D7 branch on a shared machine (four other sessions building and testing).**
+  Failed in the full runs, passed alone and unrelated to the change: MariaDB `MySqlEditImportTests` (2) and
+  `MySqlCompareTests` (2) waiting 15 s for a metadata refresh (15/15 alone); Vitest `Dialogs.test.tsx`,
+  `pentest.shell-keyring.test.tsx`, `ResultsPanel.layouts.test.tsx`, `FontSettingsPage.test.tsx`,
+  `ProfileEditor.oracle.test.tsx` and `lexer.test.ts` M4 (all pass alone). Failed alone too, wall-clock gates on code
+  the branch does not touch: `semanticProviderPerf.test.ts` (26 ms vs 12), `perf.test.ts` #4b tier 1 for pg / duckDb /
+  oracle (15.1–16.6 ms vs 15), `webviewPortability.test.ts` (5 s timeout) — the same machine-load flakes listed under
+  "Verification not yet run". `dotnet test sidecar` (6,975 passed): the three Unix-socket tests whose path is too long in
+  this deep worktree (listed above) and ten wall-clock gates (`Tier2CompletionTests` 12k lines, `Tier2CancellationTests`
+  mysql / pg, `MonitorTests.B10`, `ModuleParameterDefaultsTimingTests`, `LargeDocumentBuildTests` ×4,
+  `CompletionCacheTimingTests`). Not run locally: the default `smoke-ui.mjs` run (its new check that the picker does not
+  offer TiDB) — the `--tidb` run passed. Next: re-run `pnpm test` and both smoke runs on a quiet machine or in CI; none
+  may fail there. 2026-12-09 (follow-ups): the seven MariaDB cases of `MySqlEditImportTests` / `MySqlCompareTests` run
+  together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
+  ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
+  `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
 ## Verification not yet run
 
 - **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only
@@ -544,7 +593,9 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
   on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
   Oracle follow-ups branch; any failure that repeats there is real.
-
+- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
+  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
+  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

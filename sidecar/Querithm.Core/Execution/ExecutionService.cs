@@ -19,6 +19,50 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     public ExecuteOptions Options { get; private set; } = options;
     public CancellationTokenSource Cts { get; } = new();
     public volatile DbCommand? CurrentCommand;
+
+    /// <summary>
+    /// The provider's stops of this run's statements (TiDB: KILL QUERY on a side connection, up to 3 s + 3 s; elsewhere the
+    /// driver's cancel), sent one after the other off the cancelling thread, so Cancel never waits for a round trip
+    /// (Phase D7). The run waits for them (<see cref="StopsSettledAsync"/>) before its undo, commit or cleanup uses the
+    /// connection, so a stop sent for a statement never reaches the next one.
+    /// </summary>
+    Task _stops = Task.CompletedTask;
+    readonly Lock _stopGate = new();
+    /// <summary>Set by <see cref="StopsSettledAsync"/>: the run's statements are over, so a stop asked for later is dropped.</summary>
+    bool _stopsFenced;
+
+    /// <summary>
+    /// Queues <paramref name="stop"/> after any stop already queued; its failure is the run's to notice, not the canceller's.
+    /// A stop asked for after the run fenced its stops (its undo or commit is next) is dropped: it was read for a statement
+    /// that has ended, and a connection-wide stop (TiDB's KILL, SQLite's interrupt) would reach the undo or commit instead.
+    /// </summary>
+    internal void QueueStop(Action stop)
+    {
+        lock (_stopGate)
+        {
+            if (_stopsFenced) return;
+            _stops = _stops.ContinueWith(static (_, s) => { try { ((Action)s!)(); } catch { /* best effort: the run's own token also ends it */ } },
+                stop, TaskScheduler.Default);
+        }
+    }
+
+    /// <summary>
+    /// Fences the run's stops (none is queued after this) and waits for those queued, at most <paramref name="limit"/>; a stop
+    /// past its own timeouts is not waited for longer. Called when the run's statements are over: before its undo, commit
+    /// or cleanup.
+    /// </summary>
+    internal async Task StopsSettledAsync(TimeSpan limit)
+    {
+        Task stops;
+        lock (_stopGate)
+        {
+            _stopsFenced = true;
+            stops = _stops;
+        }
+        if (stops.IsCompleted) return;
+        try { await stops.WaitAsync(limit).ConfigureAwait(false); }
+        catch (TimeoutException) { /* bounded */ }
+    }
     public ExecState State { get; set; } = ExecState.Queued;
     public TruncatedCellStore Cells { get; } = new(TruncatedCellBudget.Shared);
     public long LastTouchedMs { get; set; } = Time.NowMs();
@@ -156,12 +200,28 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
 }
 
 /// <summary>A Querithm-generated write running inside an execution (grid patch, import, sync): its connection and message sink.</summary>
-public sealed class ToolContext(Execution exec, Session session, PhysicalConnection conn, Action<Severity, string> message, ILogger? log = null)
+public sealed class ToolContext(Execution exec, Session session, PhysicalConnection conn, Action<Severity, string> message, ILogger? log = null,
+    TimeSpan? driverCancelDelay = null, TimeSpan? stopSettleLimit = null)
 {
     public Execution Execution { get; } = exec;
     public Session Session { get; } = session;
     public PhysicalConnection Connection { get; } = conn;
+    /// <summary>The run's cancel: check this one to tell a cancel from a failure.</summary>
     public CancellationToken Ct => Execution.Cts.Token;
+    /// <summary>
+    /// The token for the tool's driver calls on <see cref="Connection"/> while its statements run (Phase D7,
+    /// <see cref="DriverToken"/>): the run's own, except where the driver's cancel breaks the connection (TiDB), where a
+    /// cancel stops the statement through the provider first. Dispose it before the commit or undo that follows.
+    /// </summary>
+    public DriverToken DriverScope(bool stopThroughProvider = true) =>
+        DriverToken.For(Session.Provider, Connection.Db, Ct, driverCancelDelay, stopThroughProvider);
+
+    /// <summary>
+    /// Before an undo or commit on <see cref="Connection"/>: waits for the run's stops still on their way (Cancel stops the
+    /// running statement off its own thread, <see cref="Execution.QueueStop"/>), at most <see cref="DriverToken.StopWaitLimit"/>,
+    /// so a stop meant for the statement never stops the undo or the commit instead.
+    /// </summary>
+    public Task StopsSettledAsync() => Execution.StopsSettledAsync(stopSettleLimit ?? DriverToken.StopWaitLimit);
     public void Message(Severity severity, string text) => message(severity, text);
 
     /// <summary>
@@ -174,7 +234,11 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
         if (Session.Pinned != Connection || Session.TxState == TxState.None) return false;
         if (Session.TxState == TxState.Open) return true;
         TxState state;
-        try { state = await Session.Provider.Transactions.StateAsync(Connection.Db, Ct).ConfigureAwait(false); }
+        try
+        {
+            await using var driver = DriverScope();
+            state = await driver.Run(Session.Provider.Transactions.StateAsync(Connection.Db, driver.Token)).ConfigureAwait(false);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && !Ct.IsCancellationRequested) { state = TxState.Unknown; }
         return state switch
         {
@@ -241,6 +305,13 @@ public sealed class ExecutionService : IAsyncDisposable
     internal TimeSpan CancelGrace { get; set; } = DefaultCancelGrace;
 
     internal static readonly TimeSpan DefaultCancelGrace = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Phase D7: how long after the user's Cancel a provider that cancels only through <see cref="Contract.Providers.IDbProvider.Cancel"/>
+    /// (<see cref="Contract.Providers.EngineTraits.CancelsOnlyThroughProvider"/>) lets the driver cancel the run itself, which
+    /// may cost the connection. Below <see cref="DefaultCancelGrace"/>, so the escalation's message stays the one shown last. Settable for tests.
+    /// </summary>
+    internal TimeSpan DriverCancelDelay { get; set; } = TimeSpan.FromSeconds(4);
 
     /// <summary>
     /// Raised after an execution containing DDL completes (§8 step 5), with the database the run started in (a USE in the
@@ -365,10 +436,14 @@ public sealed class ExecutionService : IAsyncDisposable
         var tx = ctx.Session.Provider.Transactions;
         var actual = p.Mode == PlanMode.Actual;
         var savepoint = actual && ctx.Session.TxState != TxState.None;
+        // Driver calls until the undo below (TiDB: a cancel stops them through the provider); disposed before the undo, which
+        // a cancel must not reach. Each step checks the run's own cancel first: a stop that finds nothing running is lost.
+        await using var driver = ctx.DriverScope();
+        var dct = driver.Token;
         if (actual && ctx.Session.TxState == TxState.Unknown)
         {
             // Read it on the connection: a BEGIN inside an open transaction would end the user's, a savepoint outside one fails.
-            try { savepoint = await tx.StateAsync(db, ctx.Ct).ConfigureAwait(false) != TxState.None; }
+            try { savepoint = await tx.StateAsync(db, dct).ConfigureAwait(false) != TxState.None; }
             catch (Exception ex) when (ex is not OperationCanceledException) { savepoint = true; }
         }
         string Fail(string text)
@@ -387,19 +462,20 @@ public sealed class ExecutionService : IAsyncDisposable
             {
                 // The transaction opened while the run waited in the queue: the same refusal as at the request.
                 if (savepoint && !tx.Traits.Savepoints) return Fail(NoSavepoints(ctx.Session));
+                ctx.Ct.ThrowIfCancellationRequested();
                 try
                 {
                     if (savepoint)
                     {
                         // Set only once it exists: a rollback to a savepoint that was never made fails (on PostgreSQL it
                         // would abort the user's transaction); one cut short and left behind holds nothing.
-                        await tx.SavepointAsync(db, PlanSavepoint, ctx.Ct).ConfigureAwait(false);
+                        await tx.SavepointAsync(db, PlanSavepoint, dct).ConfigureAwait(false);
                         undo = true;
                     }
                     else
                     {
                         undo = true; // a BEGIN cut short may still have opened one; the rollback is a no-op when it did not
-                        await tx.BeginAsync(db, ctx.Ct).ConfigureAwait(false);
+                        await tx.BeginAsync(db, dct).ConfigureAwait(false);
                     }
                 }
                 catch (Exception ex) when (!ctx.Ct.IsCancellationRequested && ex is not OperationCanceledException)
@@ -411,7 +487,10 @@ public sealed class ExecutionService : IAsyncDisposable
             }
             try
             {
-                result = await plans.GetPlanAsync(db, p.Sql, p.Mode, ctx.Ct).ConfigureAwait(false);
+                ctx.Ct.ThrowIfCancellationRequested();
+                // A cancel the provider's KILL carried out may end the analysed statement as a result, not an error (TiDB):
+                // still cancelled (Run), and rolled back below.
+                result = await driver.Run(plans.GetPlanAsync(db, p.Sql, p.Mode, dct)).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ctx.Ct.IsCancellationRequested && ex is not OperationCanceledException)
             {
@@ -424,7 +503,12 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         finally
         {
-            if (undo) await UndoPlanAsync(ctx, savepoint).ConfigureAwait(false);
+            await driver.DisposeAsync().ConfigureAwait(false);
+            if (undo)
+            {
+                await ctx.StopsSettledAsync().ConfigureAwait(false);
+                await UndoPlanAsync(ctx, savepoint).ConfigureAwait(false);
+            }
         }
         FlushMessages(ctx.Execution);
         _notifier.Notify("query.plan", new QueryPlanEvent { ExecutionId = ctx.Execution.IdText, BatchIndex = 0, Plan = result.Plan, Raw = result.Raw });
@@ -690,8 +774,10 @@ public sealed class ExecutionService : IAsyncDisposable
                 try
                 {
                     // The run's token may have fired: these reads have the cleanup bound instead (and the escalation still
-                    // holds the connection until LetGo below).
+                    // holds the connection until LetGo below). A stop still on its way is waited for first (bounded), so it
+                    // never meets these reads.
                     using var cleanup = Contract.Providers.Cleanup.Start();
+                    await exec.StopsSettledAsync(StopSettleLimit).ConfigureAwait(false);
                     session.Database = session.Provider.CurrentDatabase(conn.Db) ?? session.Database;
                     // The driver may have reconnected during the run (connection resiliency): record the new identity now,
                     // so the monitor never shows this tab's connection as a foreign session (O2) — and the tab's SPID, read
@@ -788,17 +874,32 @@ public sealed class ExecutionService : IAsyncDisposable
         var dataResult = 0;
         SchemaSnapshot? snapshot = null;
         string? database = null;
+        // Phase D7: where the driver's own cancel breaks the connection (CancelsOnlyThroughProvider, TiDB), the driver calls get
+        // a token that fires only DriverCancelDelay after the user's: Cancel goes through the provider alone, and the driver's
+        // cancel is the last resort for a statement that did not stop by then (the connection is then lost, as reported).
+        using var late = session.Provider.Traits.CancelsOnlyThroughProvider ? new CancellationTokenSource() : null;
+        var driverCt = late?.Token ?? ct;
         try
         {
-            await using var reg = ct.Register(() => { try { session.Provider.Cancel(cmd); } catch { /* best effort */ } });
-            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
+            // Cancelled before anything runs: no KILL to send (it would reach an idle connection or the run's cleanup). Defensive:
+            // the batch loop already stops between batches, so only a cancel in the last few instructions reaches here.
+            if (late != null) ct.ThrowIfCancellationRequested();
+            // Queued off the cancelling thread (Execution.QueueStop): Cancel() never waits for the provider's round trip.
+            await using var reg = ct.Register(() => exec.QueueStop(() => session.Provider.Cancel(cmd)));
+            // Registered after reg: a token runs its callbacks last-registered first, so the driver's delay starts at the
+            // user's Cancel, not after the provider's (blocking) cancel returned.
+            await using var lateReg = late != null ? ct.Register(() => { try { late.CancelAfter(DriverCancelDelay); } catch (ObjectDisposedException) { } }) : default;
+            // A Cancel that came before reg existed found no command to stop: with a driver token that fires late, the
+            // statement must not start at all (review 2026-12-08).
+            if (late != null) ct.ThrowIfCancellationRequested();
+            await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, driverCt).ConfigureAwait(false);
             exec.State = ExecState.Streaming;
             do
             {
                 if (reader.FieldCount == 0) continue;
                 if (session.Provider.IsPlanResultSet(reader))
                 {
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                    while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
                     {
                         var xml = reader.GetString(0);
                         try
@@ -840,16 +941,16 @@ public sealed class ExecutionService : IAsyncDisposable
                 trace.ReadShape(snap);
                 bool truncated;
                 // The index is spent once the set started, even when it fails part-way: the UI may already hold its schema.
-                try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap).ConfigureAwait(false); }
+                try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap, driverCt).ConfigureAwait(false); }
                 finally { exec.NextResultIndex = resultIndex + 1; }
                 truncatedAny |= truncated;
                 if (!truncated) continue;
                 var stop = session.Provider.Traits.ReadsRemainingRows && mayStopAtLimit
-                    ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct).ConfigureAwait(false)
+                    ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct, driverCt).ConfigureAwait(false)
                     : LimitStop.NotTried;
                 RowLimitMessage(exec, session, resultIndex, batchIndex, maxRows, stop);
                 if (stop != LimitStop.NotTried) return (-1, true, stop == LimitStop.Stopped);
-            } while (await reader.NextResultAsync(ct).ConfigureAwait(false));
+            } while (await reader.NextResultAsync(driverCt).ConfigureAwait(false));
             return (reader.RecordsAffected, truncatedAny, false);
         }
         finally
@@ -878,7 +979,8 @@ public sealed class ExecutionService : IAsyncDisposable
     /// dropped connection, the statement's own error — is the run's, as it was before. The user's Cancel still ends the
     /// wait (<paramref name="ct"/>, and the command stays the one the escalation stops).
     /// </summary>
-    async Task<LimitStop> StopAtLimitAsync(Execution exec, Session session, DbCommand cmd, DbDataReader reader, string text, SchemaSnapshot? snapshot, CancellationToken ct)
+    async Task<LimitStop> StopAtLimitAsync(Execution exec, Session session, DbCommand cmd, DbDataReader reader, string text, SchemaSnapshot? snapshot, CancellationToken ct,
+        CancellationToken driverCt)
     {
         try
         {
@@ -902,7 +1004,7 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         try
         {
-            while (await reader.NextResultAsync(ct).ConfigureAwait(false)) { /* one statement: nothing follows but the stop */ }
+            while (await reader.NextResultAsync(driverCt).ConfigureAwait(false)) { /* one statement: nothing follows but the stop */ }
             await reader.DisposeAsync().ConfigureAwait(false);
             return LimitStop.ReadToEnd;
         }
@@ -1023,9 +1125,11 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     async Task<bool> StreamResultSetAsync(Execution exec, DbDataReader reader, Contract.Providers.IDbProvider provider, int resultIndex, int batchIndex,
-        int maxRows, CancellationToken ct, ResultTrace? trace = null, SchemaSnapshot? snapshot = null)
+        int maxRows, CancellationToken ct, ResultTrace? trace = null, SchemaSnapshot? snapshot = null, CancellationToken? driverToken = null)
     {
-        var enc = new ResultSetEncoder(reader, provider, exec.Cells, resultIndex, trace != null ? cols => trace.ReadOrigins(cols, snapshot) : null, snapshot, ct);
+        // The driver's reads take driverToken where the run has one (see RunBatchAsync); frames always take the run's own.
+        var driverCt = driverToken ?? ct;
+        var enc = new ResultSetEncoder(reader, provider, exec.Cells, resultIndex, trace != null ? cols => trace.ReadOrigins(cols, snapshot) : null, snapshot, driverCt);
         var ri = checked((ushort)resultIndex); // below MaxResultSets (L13), never wrapped
         ResultEditInfo? edit = null;
         if (exec.Session is { } session && trace != null)
@@ -1061,7 +1165,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var truncated = false;
         try
         {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
             {
                 if (maxRows > 0 && row >= maxRows) { truncated = true; break; }
                 enc.AppendRow(reader, row++);
@@ -1150,7 +1254,7 @@ public sealed class ExecutionService : IAsyncDisposable
     {
         exec.Cts.Cancel();
         if (exec.CurrentCommand is { } cmd && exec.Session is { } s)
-            try { s.Provider.Cancel(cmd); } catch { /* the token registration also cancels */ }
+            exec.QueueStop(() => s.Provider.Cancel(cmd)); // off this thread; the token registration also cancels
         if (Interlocked.Exchange(ref exec.CancelRequested, 1) == 1) return;
         _log.LogInformation("Execution {Id}: cancel requested ({State})", exec.IdText, exec.State);
         _ = EscalateCancelAsync(exec);
@@ -1162,6 +1266,9 @@ public sealed class ExecutionService : IAsyncDisposable
     /// PostgreSQL / MySQL drivers break a connection whose cancel is not answered within that too). Settable for tests.
     /// </summary>
     internal TimeSpan StuckLimit { get; set; } = Contract.Providers.Cleanup.Limit;
+
+    /// <summary>How long a run's undo, commit or cleanup waits for a stop still on its way (TiDB's KILL: 3 s + 3 s). Settable for tests.</summary>
+    internal TimeSpan StopSettleLimit { get; set; } = DriverToken.StopWaitLimit;
 
     /// <summary>
     /// A cancelled run that has not stopped after <see cref="CancelGrace"/> has its connection closed: the driver call
@@ -1333,7 +1440,7 @@ public sealed class ExecutionService : IAsyncDisposable
             (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             exec.Hold(conn);
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
-                new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log);
+                new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log, DriverCancelDelay, StopSettleLimit);
             var result = await body(ctx).ConfigureAwait(false);
             (affected, error) = outcome(result);
             exec.State = error == null ? ExecState.Done : ExecState.Failed;
@@ -1355,8 +1462,10 @@ public sealed class ExecutionService : IAsyncDisposable
                 try
                 {
                     // As after a query run: a reconnect inside the tool is identified again at once (O2), SPID included,
-                    // and the transaction state is refreshed even when that fails — within the cleanup bound.
+                    // and the transaction state is refreshed even when that fails — within the cleanup bound, after a stop
+                    // still on its way.
                     using var cleanup = Contract.Providers.Cleanup.Start();
+                    await exec.StopsSettledAsync(StopSettleLimit).ConfigureAwait(false);
                     try
                     {
                         if (conn.IsOpen) await _sessions.ReidentifyAsync(conn, cleanup.Token).ConfigureAwait(false);

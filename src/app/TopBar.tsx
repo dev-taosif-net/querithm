@@ -22,7 +22,7 @@ import { useLastBinding } from "./lastBinding";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
 import { useSettings } from "../store/settings";
-import { actualPlanWithRun, assertNever, engineTraits, ENGINE_LIST, ENGINES } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { busySource, txBusyKey, TX_BUSY, useBusy, useBusyLabel, useSwitchingDatabase } from "./busy";
 import { BusyIconSwap, useShowAfter } from "./LoadingStatus";
@@ -607,7 +607,8 @@ function CommentButton({ tab }: { tab: TabState | undefined }) {
           { label: "Advance cursor after line comment", checked: advanceCursor, run: () => useSettings.getState().set({ commentAdvanceCursor: !advanceCursor }) },
           { label: "Block-comment inline selections", checked: inlineBlock, run: () => useSettings.getState().set({ commentInlineBlock: !inlineBlock }) },
         ];
-        if (engine === "mySql") {
+        // The setting follows the dialect (smartComment): TiDB tabs (Phase D7) read MySQL's.
+        if (engine && dialectOf(engine) === "mySql") {
           items.push({
             label: "Use # for MySQL line comments",
             checked: mysqlStyle === "# ",

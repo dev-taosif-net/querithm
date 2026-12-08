@@ -31,7 +31,7 @@ public sealed class DefinitionFetcher(SessionManager sessions, ObjectService obj
         var missing = metadata.Store.MissingDefinitionIds(profileId, database);
         if (missing.Length == 0) return 0;
         var defs = await objects.OnConnectionAsync(sessionId, database,
-            c => sessions.Get(sessionId).Provider.Metadata.GetDefinitionsAsync(c, missing, ct), ct).ConfigureAwait(false);
+            (c, dct) => sessions.Get(sessionId).Provider.Metadata.GetDefinitionsAsync(c, missing, dct), ct).ConfigureAwait(false);
         // Ids the server no longer has are left out; an id it has without text is encrypted and recorded as such.
         metadata.Store.CacheDefinitions(profileId, database, defs);
         log.LogDebug("Cached {Count} definitions for {Database}", defs.Count, database);

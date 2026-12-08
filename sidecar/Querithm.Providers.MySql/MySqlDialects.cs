@@ -215,7 +215,7 @@ public sealed class MySqlDataEdit : IDataEditDialect
 /// import.run — never LOAD DATA LOCAL (see MySqlProvider: local-infile stays off). New tables are InnoDB with types from the
 /// file's profile; a widening is offered as MODIFY COLUMN, which restates the whole column.
 /// </summary>
-public sealed class MySqlImport : IImportDialect
+public sealed class MySqlImport(ITransactionControl? transactions = null) : IImportDialect
 {
     static string Q(string s) => MySqlTokenizer.Quote(s);
 
@@ -361,7 +361,8 @@ public sealed class MySqlImport : IImportDialect
 
     public string AddColumn(string schema, string table, string column, string type) => $"ALTER TABLE {Q(schema)}.{Q(table)} ADD COLUMN {Q(column)} {type};";
 
-    public IBulkLoader? Loader { get; } = new MySqlInsertLoader(new MySqlTransactions());
+    /// <summary>Phase D7: TiDB's loader reads its transaction state its own way (<c>transactions</c>); MySQL's by default.</summary>
+    public IBulkLoader? Loader { get; } = new MySqlInsertLoader(transactions ?? new MySqlTransactions());
 }
 
 /// <summary>
@@ -519,7 +520,7 @@ public sealed class MySqlInsertLoader(ITransactionControl transactions) : IBulkL
 /// BINARY)</c> — code-point order with no padding and no collation folding, on both products), which is the order the
 /// compare reproduces in .NET; a custom query runs in START TRANSACTION READ ONLY, so a write inside it fails on the server.
 /// </summary>
-public sealed class MySqlDataCompare : IDataCompareDialect
+public class MySqlDataCompare : IDataCompareDialect
 {
     public ValueKind KindOf(string? columnType)
     {
@@ -547,7 +548,7 @@ public sealed class MySqlDataCompare : IDataCompareDialect
     };
 
     /// <summary>MySQL 8's default collation (utf8mb4_0900_ai_ci) is NO PAD; the compare matches text keys exactly.</summary>
-    public bool PadsTrailingSpaces => false;
+    public virtual bool PadsTrailingSpaces => false;
 
     public string? QueryRefusal(string sql)
     {
@@ -573,11 +574,12 @@ public sealed class MySqlDataCompare : IDataCompareDialect
         return ("", sql[code[0].Offset..(code[^1].Offset + code[^1].Length)]);
     }
 
-    public string IsolationHint =>
+    public virtual string IsolationHint =>
         "Rows that change while the compare reads show up as differences: compare a quiet copy, or read both sides under REPEATABLE READ (InnoDB's default keeps one snapshot per transaction).";
 
     public (string On, string Off)? IdentityInsert(string table) => null; // an explicit AUTO_INCREMENT value is simply inserted
     public string? InsertOverriding => null;
     public int InsertBatch => 1000;
-    public (string Begin, string Commit) SyncTransaction => ("START TRANSACTION;", "COMMIT;");
+    public virtual (string Begin, string Commit) SyncTransaction => ("START TRANSACTION;", "COMMIT;");
+    public virtual string? SyncNote => null;
 }

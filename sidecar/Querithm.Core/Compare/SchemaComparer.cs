@@ -20,6 +20,8 @@ public sealed class TableDiff
     /// ROWID, conflict clauses, column order), so the table is rebuilt even where no part above changed.
     /// </summary>
     public bool DefinitionChanged { get; set; }
+    /// <summary>Phase D7: the table options (<see cref="ModelTable.Options"/>) differ: (target, source).</summary>
+    public (string? From, string? To)? Options { get; set; }
 }
 
 /// <summary>Elements matched by name, then by shape: only in the target, only in the source, or changed.</summary>
@@ -301,7 +303,10 @@ public static class SchemaComparer
             if (!same)
             {
                 diff.PrimaryKey = (t.PrimaryKey, s.PrimaryKey);
-                changes.Add($"primary key: {(t.PrimaryKey == null ? "none" : $"({string.Join(", ", t.PrimaryKey.Columns)})")} → {(s.PrimaryKey == null ? "none" : $"({string.Join(", ", s.PrimaryKey.Columns)})")}");
+                // The kind (SQL Server, TiDB: CLUSTERED / NONCLUSTERED) is said where it is what changed.
+                var kindChanged = s.PrimaryKey != null && t.PrimaryKey != null && s.PrimaryKey.Kind != t.PrimaryKey.Kind;
+                string Pk(ModelKey? k) => k == null ? "none" : $"({string.Join(", ", k.Columns)}){(kindChanged && k.Kind != null ? " " + k.Kind : "")}";
+                changes.Add($"primary key: {Pk(t.PrimaryKey)} → {Pk(s.PrimaryKey)}");
                 tags.Add(DiffTag.Constraints);
             }
         }
@@ -327,6 +332,12 @@ public static class SchemaComparer
                 changes.AddRange(described.Count > 0 ? described : ["definition: constraints, options or column order differ"]);
                 tags.Add(DiffTag.Options);
             }
+        }
+        if (!string.Equals(s.Options, t.Options, StringComparison.Ordinal))
+        {
+            diff.Options = (t.Options, s.Options);
+            changes.Add($"table options: {t.Options ?? "none"} → {s.Options ?? "none"}");
+            tags.Add(DiffTag.Options);
         }
         return (diff, changes, tags.Order().ToList());
     }

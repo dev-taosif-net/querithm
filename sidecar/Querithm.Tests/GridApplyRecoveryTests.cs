@@ -175,6 +175,47 @@ public class GridApplyRecoveryTests
         Assert.Equal(1, s.ExecLock.CurrentCount);
     }
 
+    /// <summary>
+    /// D7 (CancelRecovery): the run's Cancel stops the running statement through the provider off its own thread (TiDB: a
+    /// KILL on a side connection, a round trip). When the statement ends first, the stop is still on its way: the undo or the
+    /// commit that follows waits for it, so the KILL meant for the statement never stops the ROLLBACK or the COMMIT instead.
+    /// The fake's stop is held 300 ms; the undo / commit must start after it ended.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)] // cancelled during the first of two statements: the second is never sent, the patch is undone
+    [InlineData(2, true)]  // cancelled during the last one: too late to change anything, it commits
+    public async Task The_undo_or_commit_waits_for_a_stop_still_on_its_way(int cancelAt, bool commits)
+    {
+        await using var rig = new Rig("mysql");
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        long stopEnded = 0, finishAt = 0;
+        rig.Provider.OnCancel = _ =>
+        {
+            Thread.Sleep(300);
+            Interlocked.Exchange(ref stopEnded, System.Diagnostics.Stopwatch.GetTimestamp());
+        };
+        rig.BeforeTx = (sql, _) =>
+        {
+            if (sql is "ROLLBACK" or "COMMIT") Interlocked.CompareExchange(ref finishAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+        };
+        var s = rig.Open();
+        var (edit, patch) = rig.Inserts(s, 2);
+        rig.OnWrite = (n, _, _) =>
+        {
+            if (n == cancelAt) rig.Executions.Cancel(rig.Id!); // the statement itself ends before the stop lands
+            return Task.FromResult(FakeResult.None);
+        };
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+        if (commits) Assert.True((await run.WaitAsync(Wait)).Result.Ok);
+        else Assert.Equal("cancelled", (await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait))).Code);
+        await rig.Notifier.WaitDone(id);
+        Assert.Equal(1, rig.Provider.CancelCount); // one stop for one Cancel
+        Assert.Equal(cancelAt, rig.Writes);
+        Assert.Contains(commits ? "COMMIT" : "ROLLBACK", rig.Statements());
+        Assert.True(Interlocked.Read(ref stopEnded) > 0 && Interlocked.Read(ref finishAt) > Interlocked.Read(ref stopEnded),
+            "the undo or commit started before the stop sent for the statement ended");
+    }
+
     [Theory, MemberData(nameof(Engines))]
     public async Task A_cancel_inside_the_users_transaction_goes_back_to_the_savepoint_and_keeps_that_transaction(string engine)
     {

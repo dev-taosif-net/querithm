@@ -15,8 +15,39 @@ namespace Querithm.Providers.MySql;
 /// whole target definition (MODIFY restates the column: AUTO_INCREMENT, default and ON UPDATE included). DDL commits
 /// implicitly, so the script is not one transaction and says so. Normalisation is on <see cref="MySqlTokenizer"/> tokens.
 /// </summary>
-public sealed class MySqlSchemaCompare : ISchemaCompareDialect
+public class MySqlSchemaCompare : ISchemaCompareDialect
 {
+    /// <summary>The engine the model is tagged with (a compare needs both sides on one engine).</summary>
+    protected virtual Engine ModelEngine => Engine.MySql;
+    /// <summary>MySQL 8.0.16 / MariaDB 10.5 or later; a product with its own minimum (TiDB, checked at connect) skips this.</summary>
+    protected virtual bool ChecksServerVersion => true;
+
+    /// <summary>CHECK constraints: (table, name, clause, 'YES' / 'NO' enforced).</summary>
+    protected virtual string ChecksSql(bool maria) => maria
+        ? "SELECT cc.TABLE_NAME, cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, 'YES' FROM information_schema.CHECK_CONSTRAINTS cc WHERE cc.CONSTRAINT_SCHEMA = DATABASE() ORDER BY 1, 2"
+        : "SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, tc.ENFORCED FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY 1, 2";
+
+    /// <summary>
+    /// A column's collation is kept only where it differs from its table's. TiDB keeps every column's: there the table
+    /// collation is a compared option, and changing it leaves existing columns as they were, so they compare on their own.
+    /// </summary>
+    protected virtual bool ColumnCollationRelative => true;
+
+    /// <summary>The driver's command timeout for the model read (0: none; the caller's token bounds it).</summary>
+    protected virtual int ModelReadTimeoutS => 300;
+
+    /// <summary>A view's CHECK_OPTION as the model keeps it (NONE, LOCAL, CASCADED).</summary>
+    protected virtual string ViewCheckOption(string reported) => reported;
+
+    /// <summary>What the model leaves out of tables, said once with the result.</summary>
+    protected virtual string TableOptionsNote => "table options (engine, character set, row format) and column comments are not compared";
+
+    /// <summary>The table options a new table is created with (TiDB's, written from their tokens); MySQL's model has none.</summary>
+    protected virtual string? TableOptionsSql(string? options) => null;
+
+    /// <summary>The product's own additions to a model read the MySQL way (TiDB: clustered keys, AUTO_RANDOM, table options).</summary>
+    protected virtual Task<SchemaModel> CompleteAsync(DbConnection c, SchemaModel model, CancellationToken ct) => Task.FromResult(model);
+
     static string Q(string s) => MySqlTokenizer.Quote(s);
     static string N(string schema, string name) => $"{Q(schema)}.{Q(name)}";
     static string Lit(string s) => "'" + s.Replace("\\", "\\\\").Replace("'", "''") + "'";
@@ -35,7 +66,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         var maria = MySqlProvider.IsMariaDb(c);
         var parts = c.ServerVersion.Split('.', '-');
         int At(int i) => i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;
-        if (maria ? At(0) < 10 || At(0) == 10 && At(1) < 5 : At(0) < 8 || At(0) == 8 && At(1) == 0 && At(2) < 16)
+        if (ChecksServerVersion && (maria ? At(0) < 10 || At(0) == 10 && At(1) < 5 : At(0) < 8 || At(0) == 8 && At(1) == 0 && At(2) < 16))
             throw new NotSupportedException(maria ? "Schema compare needs MariaDB 10.5 or later (RENAME COLUMN, CHECK constraints)." : "Schema compare needs MySQL 8.0.16 or later (CHECK constraints).");
         string db;
         var tables = new Dictionary<string, (string Collation, List<ModelColumn> Columns, List<(string Index, bool Unique, int Seq, string? Column, int? Sub, bool Desc, string Type, string? Expr)> Idx,
@@ -46,9 +77,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         var notCompared = new List<string>();
         await using (var cmd = c.CreateCommand())
         {
-            var checks = maria
-                ? "SELECT cc.TABLE_NAME, cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, 'YES' FROM information_schema.CHECK_CONSTRAINTS cc WHERE cc.CONSTRAINT_SCHEMA = DATABASE() ORDER BY 1, 2"
-                : "SELECT tc.TABLE_NAME, tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE, tc.ENFORCED FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.CONSTRAINT_TYPE = 'CHECK' ORDER BY 1, 2";
+            var checks = ChecksSql(maria);
             var expression = maria ? "NULL" : "s.EXPRESSION";
             cmd.CommandText = $"""
                 SELECT DATABASE();
@@ -70,7 +99,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
                        (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'SEQUENCE'),
                        (SELECT COUNT(*) FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND PARTITION_NAME IS NOT NULL);
                 """;
-            cmd.CommandTimeout = 300;
+            cmd.CommandTimeout = ModelReadTimeoutS;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             string? S(int i) => r.IsDBNull(i) ? null : Convert.ToString(r.GetValue(i), CultureInfo.InvariantCulture);
             async Task Each(Action row)
@@ -93,13 +122,14 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
                     Default = generation.Length > 0 ? null : DefaultSql(S(4), extra, r.GetString(8), maria),
                     Computed = generation.Length > 0 ? generation : null, Persisted = extra.Contains("STORED", StringComparison.OrdinalIgnoreCase),
                     Identity = extra.Contains("auto_increment", StringComparison.OrdinalIgnoreCase) ? "auto_increment" : null,
-                    Collation = collation != null && !string.Equals(collation, t.Collation, StringComparison.OrdinalIgnoreCase) ? collation : null,
+                    Collation = collation != null && (!ColumnCollationRelative || !string.Equals(collation, t.Collation, StringComparison.OrdinalIgnoreCase)) ? collation : null,
                 });
             });
             await Each(() =>
             {
                 if (!tables.TryGetValue(r.GetString(0), out var t)) return;
-                t.Idx.Add((r.GetString(1), Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture) == 0, Convert.ToInt32(r.GetValue(3), CultureInfo.InvariantCulture), S(4),
+                // A key part with an EXPRESSION has no column: TiDB 8.5 reports its COLUMN_NAME as the text 'NULL' (measured), MySQL as NULL.
+                t.Idx.Add((r.GetString(1), Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture) == 0, Convert.ToInt32(r.GetValue(3), CultureInfo.InvariantCulture), S(8) != null ? null : S(4),
                     r.IsDBNull(5) ? null : Convert.ToInt32(r.GetValue(5), CultureInfo.InvariantCulture), S(6) == "D", S(7) ?? "BTREE", S(8)));
             });
             await Each(() =>
@@ -117,7 +147,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
                 f.Cols.Add(r.GetString(2));
                 f.RefCols.Add(r.GetString(5));
             });
-            await Each(() => views.Add((r.GetString(0), S(1) ?? "", S(2) ?? "NONE", S(3) ?? "DEFINER")));
+            await Each(() => views.Add((r.GetString(0), S(1) ?? "", ViewCheckOption(S(2) ?? "NONE"), S(3) ?? "DEFINER")));
             await Each(() => routines.Add((r.GetString(0), r.GetString(1))));
             await Each(() => triggers.Add((r.GetString(0), r.GetString(1))));
             await Each(() =>
@@ -128,7 +158,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
                 Note(2, "partitions are not compared (tables are compared without PARTITION BY)");
             });
         }
-        notCompared.Add("table options (engine, character set, row format) and column comments are not compared");
+        notCompared.Add(TableOptionsNote);
 
         var modules = new List<ModelModule>();
         // Views from information_schema.VIEWS: its definition keeps every table qualified by its database, where SHOW CREATE
@@ -142,16 +172,20 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
             });
         foreach (var (name, type) in routines)
         {
+            CallerCancel.ThrowIfRequested(); // one SHOW CREATE each: a cancel between them ends the read (Phase D7)
             var kind = type == "PROCEDURE" ? ObjectKind.Proc : ObjectKind.Func;
             var def = await CreateTextAsync(c, kind, db, name, ct).ConfigureAwait(false);
             modules.Add(new ModelModule { Schema = db, Name = name, Kind = type == "PROCEDURE" ? ModuleKind.Procedure : ModuleKind.Function, Definition = def });
         }
         foreach (var (name, table) in triggers)
+        {
+            CallerCancel.ThrowIfRequested();
             modules.Add(new ModelModule
             {
                 Schema = db, Name = name, Table = table, Kind = ModuleKind.Trigger, Definition = await CreateTextAsync(c, ObjectKind.Trigger, db, name, ct).ConfigureAwait(false),
                 References = [new ModelRef(db, table)],
             });
+        }
         // MySQL records no dependencies for views and routines: the names a definition mentions that are objects here.
         var known = tables.Keys.Concat(views.Select(v => v.Name)).ToHashSet(StringComparer.Ordinal);
         modules = modules.Select(m => m.Kind == ModuleKind.Trigger || m.Definition == null ? m : m with
@@ -159,13 +193,13 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
             References = NamesIn(m.Definition).Where(n => known.Contains(n) && n != m.Name).Distinct().Select(n => new ModelRef(db, n)).ToArray(),
         }).ToList();
 
-        return new SchemaModel
+        return await CompleteAsync(c, new SchemaModel
         {
-            Engine = Engine.MySql, ServerVersion = c.ServerVersion, MajorVersion = At(0), Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Engine = ModelEngine, ServerVersion = c.ServerVersion, MajorVersion = At(0), Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Schemas = [db],
             Tables = tables.Select(kv => Table(db, kv.Key, kv.Value.Columns, kv.Value.Idx, kv.Value.Checks, kv.Value.Fks)).ToArray(),
             Modules = modules.ToArray(), NotCompared = notCompared.ToArray(),
-        };
+        }, ct).ConfigureAwait(false);
     }
 
     static ModelTable Table(string db, string name, List<ModelColumn> columns, List<(string Index, bool Unique, int Seq, string? Column, int? Sub, bool Desc, string Type, string? Expr)> idx,
@@ -444,17 +478,30 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         if (c.Computed == null) sb.Append(c.Nullable ? " NULL" : " NOT NULL");
         else if (!c.Nullable) sb.Append(" NOT NULL");
         if (c.Default != null && c.Computed == null) sb.Append($" DEFAULT {c.Default}");
-        if (c.Identity != null) sb.Append(" AUTO_INCREMENT");
+        // TiDB's AUTO_RANDOM(shard[, range]) is kept as written by its model reader; anything else is AUTO_INCREMENT.
+        if (c.Identity != null) sb.Append(IsAutoRandom(c.Identity) ? " " + c.Identity.ToUpperInvariant() : " AUTO_INCREMENT");
         return sb.ToString();
+    }
+
+    /// <summary>A key's columns, with TiDB's CLUSTERED / NONCLUSTERED where the model has it (MySQL's never does).</summary>
+    static string KeyColumns(ModelKey k) => $"({string.Join(", ", k.Columns.Select(Q))}){(k.Kind is "CLUSTERED" or "NONCLUSTERED" ? " " + k.Kind : "")}";
+
+    /// <summary>TiDB's "auto_random(n)" or "auto_random(n, m)" as its model reader writes it (a model file is not trusted text).</summary>
+    static bool IsAutoRandom(string identity)
+    {
+        const string Head = "auto_random(";
+        if (!identity.StartsWith(Head, StringComparison.Ordinal) || !identity.EndsWith(')')) return false;
+        var args = identity[Head.Length..^1].Split(", ");
+        return args.Length is 1 or 2 && args.All(a => a.Length is > 0 and <= 3 && a.All(char.IsAsciiDigit));
     }
 
     public string CreateTable(ModelTable t)
     {
         var parts = t.Columns.Select(ColumnDef).ToList();
-        if (t.PrimaryKey is { } pk) parts.Add($"PRIMARY KEY ({string.Join(", ", pk.Columns.Select(Q))})");
+        if (t.PrimaryKey is { } pk) parts.Add($"PRIMARY KEY {KeyColumns(pk)}");
         parts.AddRange(t.Uniques.Select(u => $"CONSTRAINT {Q(u.Name)} UNIQUE ({string.Join(", ", u.Columns.Select(Q))})"));
         parts.AddRange(t.Checks.Select(c => $"CONSTRAINT {Q(c.Name)} {c.Expression}"));
-        return $"CREATE TABLE {N(t.Schema, t.Name)} (\n    {string.Join(",\n    ", parts)}\n);";
+        return $"CREATE TABLE {N(t.Schema, t.Name)} (\n    {string.Join(",\n    ", parts)}\n){(TableOptionsSql(t.Options) is { } options ? " " + options : "")};";
     }
 
     public string DropTable(ModelTable t) => $"DROP TABLE {N(t.Schema, t.Name)};";
@@ -471,7 +518,11 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         return same ? [] : [$"{ModifyNote}ALTER TABLE {N(t.Schema, t.Name)} MODIFY COLUMN {ColumnDef(to)};"];
     }
 
-    public string? AlterColumnRefusal(ModelColumn from, ModelColumn to) => null;
+    public virtual string? AlterColumnRefusal(ModelColumn from, ModelColumn to) => null;
+
+    public virtual string? KeyChangeRefusal(ModelKey? from, ModelKey? to) => null;
+
+    public virtual string? AlterTableOptions(ModelTable target, ModelTable source) => null;
 
     static bool HasOnUpdate(ModelColumn c) => c.Default?.Contains(" ON UPDATE ", StringComparison.OrdinalIgnoreCase) == true;
 
@@ -485,7 +536,7 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} SET DEFAULT {c.Default};";
 
     public string AddKey(ModelTable t, ModelKey k, bool primary) => primary
-        ? $"ALTER TABLE {N(t.Schema, t.Name)} ADD PRIMARY KEY ({string.Join(", ", k.Columns.Select(Q))});"
+        ? $"ALTER TABLE {N(t.Schema, t.Name)} ADD PRIMARY KEY {KeyColumns(k)};"
         : $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(k.Name)} UNIQUE ({string.Join(", ", k.Columns.Select(Q))});";
 
     /// <summary>MySQL drops each kind its own way: the table (the one holding the constraint) says which kind this is.</summary>
@@ -569,11 +620,15 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         return sb.ToString();
     }
 
+    /// <summary>The lines under the header that say how the script runs (DDL commits on its own).</summary>
+    protected virtual string ScriptNote =>
+        "-- MySQL / MariaDB commit every DDL statement on its own: this script is not one transaction. If a step fails,\n" +
+        "-- the steps before it stay applied; read it first and keep a backup.\n";
+
     public string Wrap(IReadOnlyList<MigrationStep> steps, string header)
     {
         var sb = new StringBuilder(header.TrimEnd()).Append("\n\n");
-        sb.Append("-- MySQL / MariaDB commit every DDL statement on its own: this script is not one transaction. If a step fails,\n");
-        sb.Append("-- the steps before it stay applied; read it first and keep a backup.\n\n");
+        sb.Append(ScriptNote).Append('\n');
         foreach (var s in steps)
             sb.Append("-- ").Append(CommentText.Safe(s.Comment)).Append('\n').Append(s.Sql.TrimEnd()).Append("\n\n");
         return sb.ToString();
