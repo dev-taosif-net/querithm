@@ -143,11 +143,15 @@ public class DataCompareTests
         Assert.Equal(K("2026-10-21 12:00:00.0000000 +02:00"), K("2026-10-21 10:00:00+00"));
         Assert.Equal(K("2026-10-21 12:00:00-02"), K("2026-10-21 14:00:00Z"));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "-0100-03-04 05:06:07 +05:00", "-0100-03-04 00:06:07 +00:00", O));
-        // Across Oracle's switch to the Gregorian calendar an offset skips the ten days it dropped: 1582-10-15 02:00 +05:00
-        // is 1582-10-04 21:00 UTC, before 1582-10-04 22:00 UTC, as the server orders them.
-        Assert.True(K("1582-10-15 02:00:00 +05:00") < K("1582-10-04 22:00:00 +00:00"));
-        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-04 21:00:00 +00:00"));
-        Assert.Equal(K("1582-10-04 23:00:00 -05:00"), K("1582-10-15 04:00:00 +00:00"));
+        // Across the 1582 switch an offset is plain label arithmetic, as SQL Server and PostgreSQL order their proleptic
+        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Oracle, whose day after 1582-10-04 is
+        // 1582-10-15, orders such a key differently; that compare stops as out of order: OPEN-ITEMS.)
+        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-14 21:00:00 +00:00"));
+        Assert.True(K("1582-10-15 02:00:00 +05:00") > K("1582-10-10 00:00:00 +00:00"));
+        // An "end of time" 9999-12-31 23:59:59.999999999 rounds one tick past the last day, not to a year 10000 nobody can read.
+        Assert.True(K("9999-12-31 23:59:59.999999999 +00:00") > K("9999-12-31 23:59:59.9999990 +00:00"));
+        Assert.True(KeyComparers.TryTicks("9999-12-31 23:59:59.999999999", out _));
+        Assert.False(KeyComparers.TryTicks("2023-02-29 23:59:59.99999995", out _)); // no such day, whatever the carry
         // Without an offset the label is UTC, on every computer (before, this computer's own time zone).
         Assert.Equal(K("2024-01-01 10:00:00 +00:00"), K("2024-01-01 10:00:00"));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTime, "2024-01-01 10:00:00 +00:00", "2024-01-01 10:00:00", O));

@@ -57,9 +57,16 @@ public sealed class OracleDataCompareTests
         OracleCharsets.Set(cp1252, "WE8MSWIN1252", "AL16UTF16");
         using var unknown = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
         Assert.Equal("NLSSORT(\"NAME\", 'NLS_SORT=BINARY')", D.OrderExpression("\"NAME\"", ValueKind.Text, "VARCHAR2(40 CHAR)", utf8));
-        Assert.Equal("NLSSORT(\"C\", 'NLS_SORT=BINARY')", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(3)", cp1252));
+        Assert.Equal("NLSSORT(\"C\", 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(3)", cp1252));
         Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", utf8));
-        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.PaddedText, "NCHAR(3)", utf8));
+        // CHAR / NCHAR compare without their trailing blanks, as the merge does: TO_CHAR and SUBSTR4 keep them, so RTRIM.
+        Assert.Equal("NLSSORT(TO_CHAR(RTRIM(\"N\", ' ')), 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"N\"", ValueKind.PaddedText, "NCHAR(3)", utf8));
+        Assert.Contains("SUBSTR4(RTRIM(\"C\", ' '), 500, 499)", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(2000)", utf8));
+        // A UTF8 (CESU-8) national character set beside an AL32UTF8 database: one ASCII code point is one byte there.
+        using var utf8National = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
+        OracleCharsets.Set(utf8National, "AL32UTF8", "UTF8");
+        Assert.Contains("CASE WHEN LENGTHB(\"N\") > 499 THEN", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", utf8National));
+        Assert.Equal(9, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8National))); // unknown: 4,000 one-byte characters
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", cp1252));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", unknown));
         Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)", utf8));

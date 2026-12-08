@@ -65,7 +65,8 @@ public static class KeyComparers
         {
             // 23:59:59.99999995 rounds to the next day: the next day of the label's own calendar (Oracle's 1582-10-04 is
             // followed by 1582-10-15), not the next number.
-            if (time >= TimeSpan.TicksPerDay)
+            // Past 9999-12-31 (an "end of time" 23:59:59.999999999) the number simply runs on: one tick after the last day.
+            if (time >= TimeSpan.TicksPerDay && !(year == 9999 && month == 12 && day == 31))
             {
                 if (!NextDay(ref year, ref month, ref day)) return false;
                 time -= TimeSpan.TicksPerDay;
@@ -81,13 +82,14 @@ public static class KeyComparers
     {
         if (year == 1582 && month == 10 && day == 4) { day = 15; return true; }
         var gregorian = year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)));
-        var last = gregorian ? (year > 9999 ? 31 : DateTime.DaysInMonth((int)year, month)) : JulianDaysIn(year, month);
+        var last = gregorian ? DateTime.DaysInMonth((int)year, month) : JulianDaysIn(year, month);
+        if (day > last) return false; // no such day (2023-02-29)
         if (day < last) { day++; return true; }
         day = 1;
         if (month < 12) { month++; return true; }
         month = 1;
         year++; // astronomical years, as TryLabel gives them: Oracle's day count has a year 0 between −0001 and 0001
-        return year <= 9999;
+        return true;
     }
 
     static bool FromLabel(long astronomicalYear, int month, int day, long time, out long ticks)
@@ -107,7 +109,7 @@ public static class KeyComparers
     /// <summary>
     /// <c>[-]YYYY-MM-DD[( |T)HH:MI:SS[.F…]]</c>, nothing around it: the year as an astronomical year (SYYYY −Y is −Y; four
     /// digits, Oracle's first year being −4712, so nothing overflows) and the time of day in ticks (at most 9 fractional
-    /// digits, 7 kept). Anything else is left to <see cref="DateTime"/>.
+    /// digits, rounded to the 100 ns tick). Anything else is left to <see cref="DateTime"/>.
     /// </summary>
     static bool TryLabel(string text, out long astronomicalYear, out int month, out int day, out long time)
     {
@@ -224,17 +226,14 @@ public static class KeyComparers
     }
 
     /// <summary>
-    /// The label's instant. Labels 1582-10-05…14 have days of their own between Oracle's 1582-10-04 and 1582-10-15
-    /// (<see cref="TryTicks"/>); an offset that carries a label across the switch skips them, as Oracle's own day after
-    /// 1582-10-04 is 1582-10-15 (1582-10-15 02:00 +05:00 is 1582-10-04 21:00 UTC). A label inside them (another engine's
-    /// proleptic date) is shifted as it is.
+    /// The label's instant: the label's number minus the offset. Across the 1582 switch this is the proleptic arithmetic
+    /// SQL Server and PostgreSQL use (labels 1582-10-05…14 are days of their own); Oracle, whose day after 1582-10-04 is
+    /// 1582-10-15, orders an offset key within hours of the switch differently, and such a compare stops as out of order
+    /// rather than pair rows wrongly (Core cannot tell the engines' calendars apart here; OPEN-ITEMS).
     /// </summary>
     static bool Shift(long local, int offsetMinutes, out long ticks)
     {
-        const long Gap = 10 * TimeSpan.TicksPerDay;
         ticks = local - offsetMinutes * TimeSpan.TicksPerMinute;
-        if (local >= GregorianStartTicks && ticks < GregorianStartTicks) ticks -= Gap;
-        else if (local < GregorianStartTicks - Gap && ticks >= GregorianStartTicks - Gap) ticks += Gap;
         return true;
     }
 

@@ -429,6 +429,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Next: a WE8MSWIN1252 (and an EXTENDED) PDB or container in a CI job or a manual run; if users need such keys, order
   them by their AL32UTF8 bytes through the same TO_CHAR pieces where the national conversion is lossless, or refuse them
   up front.
+- **2026-12-09 · Oracle · a TIMESTAMP WITH TIME ZONE key within hours of 1582-10-15 stops the compare.** Core maps date
+  labels the same way for every engine (`KeyComparers.TryInstantTicks`): an offset is plain label arithmetic, as SQL
+  Server's and PostgreSQL's proleptic dates need (labels 1582-10-05…14 are days there). Oracle's day after 1582-10-04 is
+  1582-10-15, so an Oracle key such as `1582-10-15 02:00 +05:00` (1582-10-04 21:00 UTC to Oracle) sorts on the server
+  before `1582-10-04 22:00 +00:00` while the merge puts it after: the compare stops as out of order, it never pairs rows
+  wrongly. Not fixed because Core's key normalising does not know which engine's calendar a side uses; the round-1 skip
+  of Oracle's ten days broke SQL Server instead (review of the Oracle follow-ups). Next, if a user needs it: let a
+  dialect name its calendar (Oracle: Julian before 1582-10-15) and pass it to `KeyComparers.Normalize` per side, with
+  `DataCompareTests` cases for both calendars.
 
 ## Verification not yet run
 

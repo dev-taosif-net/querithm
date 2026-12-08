@@ -220,7 +220,7 @@ public sealed class OracleCompareTests
     [IntegrationFact]
     public async Task Long_NVARCHAR2_keys_with_characters_above_U_FFFF_line_up_from_tables_and_queries()
     {
-        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt"];
+        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt", "q_fu_pc_src", "q_fu_pc_tgt"];
         await using (var c = await OpenAsync())
         {
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
@@ -253,6 +253,14 @@ public sealed class OracleCompareTests
                 CREATE TABLE q_fu_lc_tgt (k VARCHAR2(1000 CHAR) PRIMARY KEY, v NUMBER);
                 INSERT INTO q_fu_lc_src SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
                 INSERT INTO q_fu_lc_tgt SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                CREATE TABLE q_fu_pc_src (k NCHAR(10) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_pc_tgt (k NCHAR(10) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_pc_src VALUES (N'ab', 1);
+                INSERT INTO q_fu_pc_src VALUES (N'ab' || UNISTR('\0009'), 1);
+                INSERT INTO q_fu_pc_src VALUES (N'a', 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'ab', 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'ab' || UNISTR('\0009'), 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'a', 2);
                 COMMIT;
                 """);
         }
@@ -280,7 +288,7 @@ public sealed class OracleCompareTests
             // VARCHAR2(4000) keys sharing their first 2,500 bytes.
             var lv = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lv_src"), Target = Table(h, "q_fu_lv_tgt") })).CompareId);
             Assert.Null(lv.Error);
-            // ... and keys of a letter and 1,100 combining marks (2,201 bytes, one "complete character" to SUBSTRC) that
+            // ... and keys of a letter and 1,100 combining marks (2,202 bytes with the last character, one "complete character" to SUBSTRC) that
             // differ only in their last character.
             Assert.Equal((0, 1, 0, 5), (lv.SourceOnly, lv.TargetOnly, lv.Different, lv.Identical));
 
@@ -294,7 +302,16 @@ public sealed class OracleCompareTests
             Assert.Null(lc.Error);
             Assert.Equal((0, 0, 0, 3), (lc.SourceOnly, lc.TargetOnly, lc.Different, lc.Identical));
 
-            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
+            // NCHAR keys compare without their padding on both sides: 'ab' before 'ab' + TAB, as the merge orders them
+            // (TO_CHAR kept the blanks, so the server put 'ab' + TAB first and the merge stopped).
+            var pc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_pc_src"), Target = Table(h, "q_fu_pc_tgt") })).CompareId);
+            Assert.Null(pc.Error);
+            Assert.Equal((0, 0, 1, 2), (pc.SourceOnly, pc.TargetOnly, pc.Different, pc.Identical));
+
+            // A fresh table compare to sync from: the compares above replaced the first one (a tab keeps only the latest few).
+            var fresh = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") });
+            Assert.Null((await WaitAsync(h, fresh.CompareId)).Error);
+            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = fresh.CompareId, Insert = true, Update = true, Delete = true });
             Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
             var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") })).CompareId);
             Assert.Null(again.Error);
