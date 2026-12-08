@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Querithm.Contract;
+using Querithm.Core;
 using Querithm.Providers.ClickHouse;
 using Querithm.Tests.Fakes;
 using Querithm.Tests.Integration;
@@ -509,6 +510,65 @@ public class ClickHouseFailureTests
         var deps = await provider.Metadata.GetDependenciesAsync(c, new ObjectRef { Schema = "db", Name = "t", Kind = ObjectKind.Table }, CancellationToken.None);
         var d = Assert.Single(deps);
         Assert.Equal((DependencyDirection.UsedBy, "other", "hidden_mv", "materialized view"), (d.Direction, d.Object.Schema, d.Object.Name, d.Note));
+    }
+
+    /// <summary>Lead review 2: more view / dictionary definitions than the cap: the list is refused with the reason, never cut silently.</summary>
+    [Fact]
+    public async Task Dependencies_beyond_the_definitions_cap_are_refused_not_cut()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = (req, s, ct) =>
+            req.Sql.Contains("'usedBy' AS direction", StringComparison.Ordinal)
+                ? FakeClickHouseServer.WriteRowsAsync(s, [("direction", "String"), ("dep_db", "String"), ("dep_name", "String"), ("dep_engine", "String")], [], ct: ct)
+                : FakeClickHouseServer.WriteRowsAsync(s, [("database", "String"), ("name", "String"), ("engine", "String"), ("create_table_query", "String")],
+                    [.. Enumerable.Range(0, 3).Select(i => new[] { FakeClickHouseServer.Str("db"), FakeClickHouseServer.Str($"v{i}"), FakeClickHouseServer.Str("View"), FakeClickHouseServer.Str($"CREATE VIEW db.v{i} AS SELECT * FROM db.t") })], ct: ct);
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        var metadata = (ClickHouseMetadata)provider.Metadata;
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => metadata.GetDependenciesAsync(c, new ObjectRef { Schema = "db", Name = "t", Kind = ObjectKind.Table }, 2, CancellationToken.None));
+        Assert.Contains("More than 2 view and dictionary definitions", ex.Message);
+        Assert.Equal(3, (await metadata.GetDependenciesAsync(c, new ObjectRef { Schema = "db", Name = "t", Kind = ObjectKind.Table }, 3, CancellationToken.None)).Length);
+    }
+
+    /// <summary>
+    /// Lead review 2: the server's catalog cannot be read for what uses the renamed table (here a refused grant): the rename is
+    /// refused with the reason, never previewed as if nothing used it. Through the RPC surface against the fake server.
+    /// </summary>
+    [Fact]
+    public async Task A_rename_whose_dependents_cannot_be_read_is_refused()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (req, s, ct) =>
+        {
+            var sql = req.Sql;
+            if (sql.Contains("'usedBy' AS direction", StringComparison.Ordinal))
+            {
+                await FakeClickHouseServer.WriteErrorAsync(s, 497, "ACCESS_DENIED", "u: Not enough privileges. To execute this query, it's necessary to have the grant SHOW TABLES ON *.*", ct);
+                return;
+            }
+            if (sql.StartsWith("SELECT currentDatabase()", StringComparison.Ordinal))
+                await FakeClickHouseServer.WriteRowsAsync(s, [("db", "String")], [[FakeClickHouseServer.Str("db")]], ct: ct);
+            else if (sql.Contains("cityHash64(create_table_query", StringComparison.Ordinal))
+                await FakeClickHouseServer.WriteRowsAsync(s, [("database", "String"), ("name", "String"), ("engine", "String"), ("marker", "Int64")],
+                    [[FakeClickHouseServer.Str("db"), FakeClickHouseServer.Str("t"), FakeClickHouseServer.Str("MergeTree"), FakeClickHouseServer.I64(7)]], ct: ct);
+            else if (sql.Contains("FROM system.columns", StringComparison.Ordinal))
+                await FakeClickHouseServer.WriteRowsAsync(s,
+                    [("table", "String"), ("position", "UInt64"), ("name", "String"), ("type", "String"), ("default_kind", "String"), ("default_expression", "String"), ("comment", "String"), ("is_in_sorting_key", "UInt8"), ("is_in_primary_key", "UInt8")],
+                    [[FakeClickHouseServer.Str("t"), FakeClickHouseServer.U64(1), FakeClickHouseServer.Str("a"), FakeClickHouseServer.Str("UInt64"), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), [0], [0]]], ct: ct);
+            else
+                await FakeClickHouseServer.WriteRowsAsync(s, [("x", "String")], [], ct: ct);
+        };
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(ProfileOf(server), "pw");
+        var profileId = h.Services.Sessions.All.Single().Profile.Id;
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = profileId, Database = "db", SessionId = sid, Full = true });
+        await h.Services.Metadata.WaitAsync(profileId, "db");
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Database = "db", Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "db", Name = "t" }, NewName = "t2",
+        }));
+        Assert.Equal("refactorUnsupported", ex.Code);
+        Assert.Contains("could not be read from the server's catalog", ex.Message);
     }
 
     static ClickHouseTimeoutException? FindTimeout(Exception? e)

@@ -66,8 +66,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// (ALTER_OF_COLUMN_IS_FORBIDDEN); the snapshot lists those keys as the "PRIMARY KEY" / "ORDER BY" indexes that are no row key.
     /// </param>
     /// <param name="DictionariesUnchecked">
-    /// Phase D5 (ClickHouse): dictionaries are listed as tables and their definitions are not scanned, so the preview says what
-    /// the server does with them (a table a dictionary loads from cannot be renamed; a renamed column fails its next load).
+    /// Phase D5 (ClickHouse): a dictionary's attribute cannot be renamed in place. Dictionaries that load from the renamed table
+    /// are found from their definitions (<see cref="IMetadataProvider.GetDependenciesAsync"/>) and checked with the finder
+    /// (lead review 2): a table one loads from, and a column one reads, refuse the rename with what to do instead.
     /// </param>
     /// <param name="MaterializedViewDependents">
     /// Phase D5 (ClickHouse, measured): a materialized view that reads a renamed table or column stops receiving rows without
@@ -499,8 +500,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
 
     /// <summary>
     /// ClickHouse (D5): the views and dictionaries that use the renamed table (see <see cref="RenameRules.MaterializedViewDependents"/>):
-    /// materialized, live and window views in another database (or not visible) refuse the rename; plain views and dictionaries
-    /// get review lines; review lines for the ones of this database a column rename finds no hit in.
+    /// materialized, live and window views in another database, materialized views the snapshot does not hold yet, and
+    /// dictionaries that load the table or read the column refuse the rename with what to do; plain views elsewhere get review
+    /// lines, as do the ones of this database a column rename finds no hit in.
     /// </summary>
     async Task<List<string>> MaterializedViewDependentsAsync(ScanResult r, RefactorTarget t, string newName, CancellationToken ct)
     {
@@ -522,23 +524,61 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // and stops receiving rows without an error, so the rename is refused (review round 3).
         var elsewhere = users.Where(x => x.Note is MaterializedViewNote or "live view" or "window view" && !r.Names.Equals(x.Object.Schema, t.Schema))
             .Select(x => $"{x.Object.Schema}.{x.Object.Name}").Distinct().ToList();
-        // Verification review: a materialized view the catalog lists in this database that this user's snapshot does not hold
-        // cannot be rewritten either.
-        var unseen = users.Where(x => x.Note == MaterializedViewNote && r.Names.Equals(x.Object.Schema, t.Schema)
-                && !r.Snapshot.Objects.Any(o => r.Names.Equals(o.Schema, x.Object.Schema) && r.Names.Equals(o.Name, x.Object.Name)))
-            .Select(x => $"{x.Object.Schema}.{x.Object.Name}");
-        elsewhere = [.. elsewhere.Concat(unseen).Distinct()];
         // Reads it (a materialized, live or window view fed by its inserts) or writes into it (TO): either way the view keeps
         // the old name, and the way to fix it depends on which (verification review: not always MODIFY QUERY).
         if (elsewhere.Count > 0)
+        {
+            var one = elsewhere.Count == 1;
             throw new QuerithmException("refactorUnsupported",
-                $"{string.Join(", ", elsewhere)} {(elsewhere.Count == 1 ? "uses" : "use")} {t.Schema}.{t.Name} and {(elsewhere.Count == 1 ? "is" : "are")} not changed by the script (another database, or not visible to this user): a materialized, live or window view keeps the old name, so it stops receiving rows without an error, or the inserts it writes fail. Rename by hand: after the rename, change its query (ALTER TABLE … MODIFY QUERY) if it reads the table, or create it again if it writes into it (TO) or is a live or window view.");
-        foreach (var d in users.Where(x => x.Note is not (MaterializedViewNote or "live view" or "window view") && !r.Names.Equals(x.Object.Schema, t.Schema)))
-            list.Add(d.Note == "dictionary"
-                ? t.Kind == RefactorKind.Column
-                    ? $"The dictionary {d.Object.Schema}.{d.Object.Name} in another database loads from {t.Schema}.{t.Name}: the script does not change it; if it loads {t.Column}, its next load fails (it keeps the rows it has), so check its source."
-                    : $"The dictionary {d.Object.Schema}.{d.Object.Name} in another database loads from {t.Schema}.{t.Name}: {ProfileRules.EngineName(r.Session.Provider.Engine)} refuses to rename a table a dictionary loads from, so the script stops at the rename before it changes anything; change or drop the dictionary first."
-                : $"The view {d.Object.Schema}.{d.Object.Name} in another database reads {t.Schema}.{t.Name}: the script does not change it (it fails with an unknown {(t.Kind == RefactorKind.Column ? "column" : "table")} until created again), so change it.");
+                $"{string.Join(", ", elsewhere)} in another database {(one ? "uses" : "use")} {t.Schema}.{t.Name}, and the script changes only the definitions of {r.Database}: a materialized, live or window view keeps the old name, so it stops receiving rows without an error, or the inserts it writes fail. Rename by hand: after the rename, change {(one ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) where {(one ? "it reads" : "one reads")} the table, or create {(one ? "it" : "it")} again where {(one ? "it writes" : "one writes")} into it (TO) or is a live or window view.");
+        }
+        // Verification review / lead review 2: a materialized view the server lists in this database that the snapshot does not
+        // hold (most likely created after the last refresh) cannot be rewritten either.
+        var unseen = users.Where(x => x.Note == MaterializedViewNote && r.Names.Equals(x.Object.Schema, t.Schema)
+                && !r.Snapshot.Objects.Any(o => r.Names.Equals(o.Schema, x.Object.Schema) && r.Names.Equals(o.Name, x.Object.Name)))
+            .Select(x => $"{x.Object.Schema}.{x.Object.Name}").Distinct().ToList();
+        if (unseen.Count > 0)
+        {
+            var one = unseen.Count == 1;
+            throw new QuerithmException("refactorUnsupported",
+                $"The server lists {string.Join(", ", unseen)} as {(one ? "a materialized view that uses" : "materialized views that use")} {t.Schema}.{t.Name}, but Querithm's copy of {r.Database}'s objects does not hold {(one ? "it" : "them")} yet (created since the last refresh, or not visible to this user), so the script could not change {(one ? "it" : "them")}. Refresh the database in the explorer and preview the rename again.");
+        }
+        // Lead review 2: dictionaries are checked, not only mentioned. A table (or view) a dictionary loads from cannot be
+        // renamed (ClickHouse refuses, HAVE_DEPENDENT_OBJECTS); a column a dictionary reads fails its next load, and a dictionary
+        // attribute cannot be renamed in place, so both are refused with what to do instead.
+        var dictionaries = users.Where(x => x.Note == "dictionary").Select(x => x.Object).ToList();
+        if (dictionaries.Count > 0 && t.Kind is RefactorKind.Table or RefactorKind.View)
+        {
+            var one = dictionaries.Count == 1;
+            throw new QuerithmException("refactorUnsupported",
+                $"{(one ? "The dictionary" : "The dictionaries")} {string.Join(", ", dictionaries.Select(o => $"{o.Schema}.{o.Name}"))} {(one ? "loads" : "load")} from {t.Schema}.{t.Name}, and {ProfileRules.EngineName(r.Session.Provider.Engine)} refuses to rename a table a dictionary loads from. Point {(one ? "it" : "them")} at the new name first (CREATE OR REPLACE DICTIONARY with SOURCE … TABLE the new name), or drop {(one ? "it" : "them")}, then rename.");
+        }
+        if (dictionaries.Count > 0 && t.Kind == RefactorKind.Column)
+        {
+            var reads = new List<string>();
+            var rt = new RefTarget(RefKind.Column, t.Schema, t.Name, t.Column);
+            foreach (var o in dictionaries)
+            {
+                string? def;
+                try { def = await objects.OnConnectionAsync(r.Session.Id, r.Database, c => r.Session.Provider.Metadata.GetDefinitionAsync(c, o, ct), ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException and not QuerithmException)
+                {
+                    throw new QuerithmException("refactorUnsupported", $"The definition of the dictionary {o.Schema}.{o.Name}, which loads from {t.Schema}.{t.Name}, could not be read, so the rename cannot be checked: {Logging.LogScrubber.Scrub(ex.Message)}");
+                }
+                // A definition this user cannot read, or one that names the column where the finder does not follow it (a
+                // SOURCE(… QUERY '…') string), is taken as one that reads it: refused, never waved on.
+                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names)).Hits.Count > 0 || RefText.ContainsWord(def, t.Column!))
+                    reads.Add($"{o.Schema}.{o.Name}");
+            }
+            if (reads.Count > 0)
+            {
+                var one = reads.Count == 1;
+                throw new QuerithmException("refactorUnsupported",
+                    $"{(one ? "The dictionary" : "The dictionaries")} {string.Join(", ", reads)} {(one ? "loads" : "load")} {t.Column} from {t.Schema}.{t.Name}: after the rename {(one ? "its" : "their")} next load fails, and {ProfileRules.EngineName(r.Session.Provider.Engine)} cannot rename a dictionary attribute in place. Rename by hand: rename the column, then create {(one ? "the dictionary" : "each dictionary")} again (CREATE OR REPLACE DICTIONARY) with a source query that reads the new name AS the attribute's name.");
+            }
+        }
+        foreach (var d in users.Where(x => x.Note is null && !r.Names.Equals(x.Object.Schema, t.Schema)))
+            list.Add($"The view {d.Object.Schema}.{d.Object.Name} in another database reads {t.Schema}.{t.Name}: the script does not change it (it fails with an unknown {(t.Kind == RefactorKind.Column ? "column" : "table")} until created again), so change it.");
         // What the definitions cannot show (review rounds 2–3): a view this user cannot see, or one whose text names the table
         // in a way the token reader does not follow (a table function, a string).
         list.Add($"Views in other databases are found from their definitions; one this user cannot see, or one that names {t.Schema}.{t.Name} in a way the reader does not follow, keeps the old name, so check them.");
@@ -551,7 +591,6 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => r.Names.Equals(o.Schema, t.Schema) && !named.Contains((o.Schema, o.Name))))
             list.Add($"The materialized view {o.Schema}.{o.Name} reads {t.Schema}.{t.Name} but does not name {t.Column}: if it selects *, it writes {newName} instead of {t.Column} after the rename (a column {t.Column} it writes to is then left empty), so check it.");
-        // Same-database dictionaries have their own line below (DictionariesUnchecked).
         foreach (var d in users.Where(x => x.Note is null or "live view" or "window view" && r.Names.Equals(x.Object.Schema, t.Schema) && !named.Contains((x.Object.Schema, x.Object.Name))))
             list.Add($"The {d.Note ?? "view"} {d.Object.Schema}.{d.Object.Name} reads {t.Schema}.{t.Name} but does not name {t.Column}: if it selects *, its column {t.Column} is named {newName} after the rename, so check what reads it.");
         return list;
@@ -685,12 +724,6 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names), warnings);
         if (rules.ForeignKeysBlockRename && t.Kind is RefactorKind.Table or RefactorKind.Column) ForeignKeyBlocks(r, t, warnings);
         warnings.AddRange(dependentWarnings);
-        if (rules.DictionariesUnchecked && t.Kind is RefactorKind.Table or RefactorKind.Column
-            && r.Snapshot.Objects.Count(o => o.Note == "dictionary" && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))) is var dictionaries and > 0
-            && !r.Snapshot.Objects.Any(o => o.Note == "dictionary" && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name) && t.Kind == RefactorKind.Table))
-            warnings.Add(t.Kind == RefactorKind.Column
-                ? $"{dictionaries} dictionar{(dictionaries == 1 ? "y is" : "ies are")} not checked: one that loads {t.Column} from {t.Schema}.{t.Name} fails at its next load after the rename (it keeps the rows it loaded before), so check them."
-                : $"{dictionaries} dictionar{(dictionaries == 1 ? "y is" : "ies are")} not checked: {ProfileRules.EngineName(engine)} refuses to rename a table a dictionary loads from, and the script then stops at the rename before it changes anything.");
         foreach (var (o, _, sb) in dropOrder.Where(x => x.SchemaBound))
             Step(MigrationPhase.DropModules, d.DropModule(new ModelModule { Schema = o.Schema, Name = o.Name, Kind = ModuleKindOf(o.Kind) }), $"drop schema-bound {o.Schema}.{o.Name} (recreated below)");
         if (t.Kind == RefactorKind.Column)

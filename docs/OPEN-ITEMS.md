@@ -448,18 +448,14 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Next: probe the grant at open (`ClickHouseProvider.OpenAsync`) and add "the server may still run it" to the cancel /
   timeout message for such a user, with a fixture test on `querithm_ro`
   (`ClickHouseIntegrationTests.A_read_only_user_with_a_command_timeout_runs_and_a_long_query_stops_at_the_timeout`).
-- **2026-12-09 · ClickHouse · rename checks left for later (review of the lead-review work).** Not tested on the fixture:
-  live / window views in another database (experimental view types; refused by `RefactorService.MaterializedViewDependentsAsync`)
-  and the column-rename line for a dictionary elsewhere. The definitions read is capped at 20,000 rows
-  (`ClickHouseMetadata.GetDependenciesAsync`, the object's own row first) and does not say when it cuts: a writer in another
-  database beyond the cap would not refuse the rename. Next: a fixture case with `allow_experimental_live_view`, and a note
-  in the preview when the cap is reached. Also without a test (final review, 2026-12-09): the refusal of a same-database
-  materialized view the snapshot does not hold (likely one created after the last refresh: its text says "not visible" and
-  does not suggest a refresh; it always says "its" for several views), the column-rename line for same-database live /
-  window views, the identity limit at a timeout of 0, and the `ClientSecret` header suffix. Next: fake-server or fixture
-  cases for each and the wording fixes in `RefactorService.MaterializedViewDependentsAsync`.
-## Verification not yet run
-
+- **2026-12-09 · ClickHouse · rename checks left for later.** Not tested on the pinned image: live / window views (in another
+  database they refuse the rename, in this one they get a review line; both are experimental types needing
+  `allow_experimental_live_view` / `allow_experimental_window_view`, which the test user's profile does not enable). Not
+  followed by the token reader: Distributed / Buffer / Merge engine arguments (a review line names such tables), `joinGet`
+  on Join tables and lambda parameters; a dictionary's `SOURCE(… QUERY '…')` is followed for dependencies, and for a column
+  rename any dictionary whose definition names the column refuses it. Partition-key columns are refused only by the
+  server, at the first statement, before anything changes. Next: fixture cases once the image enables the experimental
+  view types, and `is_in_partition_key` in the snapshot.
 - **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar` (at d903027): 7,226
   passed, 3 failed — the `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
   base commit 85f79c0 here (the socket path passes the 108-character Unix-socket limit under the deep worktree path). The

@@ -280,7 +280,16 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     /// tables, a materialized view's TO target, a dictionary's ClickHouse source, a dictGet's dictionary (lead review of D5).
     /// Definitions are fetched only when they can name the object (a server-side substring test), then decided on tokens.
     /// </summary>
-    public async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
+    public Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) =>
+        GetDependenciesAsync(connection, obj, MaxDefinitions, ct);
+
+    /// <summary>
+    /// The most view / dictionary definitions read for one object's dependencies. Beyond it the list would be incomplete,
+    /// so it is refused with the reason instead (lead review 2: a cut never passes silently; a rename then refuses).
+    /// </summary>
+    internal const int MaxDefinitions = 20_000;
+
+    internal async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, int maxDefinitions, CancellationToken ct)
     {
         await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         var found = new Dictionary<(DependencyDirection, string, string), (ObjectKind Kind, string? Note)>();
@@ -315,12 +324,15 @@ public sealed class ClickHouseMetadata : IMetadataProvider
                 WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary')
                   AND ((database = {db:String} AND name = {name:String}) OR position(create_table_query, {name:String}) > 0)
                 ORDER BY (database = {db:String} AND name = {name:String}) DESC
-                LIMIT 20000
+                LIMIT {cap:UInt32}
                 """;
             Bind(cmd, obj);
+            cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "cap", Value = (uint)maxDefinitions + 1, ClickHouseType = "UInt32" });
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
+                if (definitions.Count == maxDefinitions)
+                    throw new InvalidOperationException($"More than {maxDefinitions:N0} view and dictionary definitions on this server contain the name {obj.Name}, so the list of what uses {obj.Schema}.{obj.Name} would be incomplete and is not given.");
                 engines[(r.GetString(0), r.GetString(1))] = r.GetString(2);
                 definitions.Add((r.GetString(0), r.GetString(1), r.GetString(3)));
             }
