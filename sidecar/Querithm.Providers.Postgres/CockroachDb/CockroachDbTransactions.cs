@@ -37,6 +37,23 @@ public sealed class CockroachDbTransactions : SqlTransactionControl
     protected override string RollbackToSavepointSql(string name) => $"ROLLBACK TO SAVEPOINT {name}";
     protected override string? ReleaseSavepointSql(string name) => $"RELEASE SAVEPOINT {name}";
 
+    /// <summary>
+    /// A COMMIT answered with 40003 (result is ambiguous) may or may not have committed: it becomes
+    /// <see cref="CommitOutcomeUnknownException"/>, so a grid apply or an import reports the outcome as unknown rather than
+    /// "nothing was written" (which a refused COMMIT means). Nothing is sent again.
+    /// </summary>
+    public override async Task CommitAsync(DbConnection connection, CancellationToken ct)
+    {
+        try
+        {
+            await base.CommitAsync(connection, ct).ConfigureAwait(false);
+        }
+        catch (PostgresException ex) when (ex.SqlState == CockroachDbErrors.AmbiguousResult)
+        {
+            throw new CommitOutcomeUnknownException($"{CockroachDbErrors.AmbiguousExplanation} ({ex.MessageText})", ex);
+        }
+    }
+
     public override async Task<TxState> StateAsync(DbConnection connection, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();

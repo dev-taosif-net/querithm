@@ -36,8 +36,8 @@ public sealed class CockroachDbProvider : IDbProvider
     public IObjectScripter Scripter { get; } = new CockroachDbScripter();
     public ITraceProvider? Trace => null;
     public IDebugProvider? Debugger => null;
-    public IDataEditDialect DataEdit => _pg.DataEdit;
-    public IImportDialect Import => _pg.Import;
+    public IDataEditDialect DataEdit { get; } = new CockroachDbDataEdit();
+    public IImportDialect Import { get; } = new CockroachDbImport();
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
     public IReferenceFinder? References { get; } = new Querithm.Intelligence.PgSql.CockroachDbReferenceFinder();
@@ -53,10 +53,10 @@ public sealed class CockroachDbProvider : IDbProvider
         Feature.Transactions => null,
         // A pool per database, as on PostgreSQL: the tab's database list switches it (USE / SET database are refused).
         Feature.ChangeDatabase => null,
-        Feature.DataEdit =>
-            "Editing results is not available for CockroachDB yet: CockroachDB has no xmin row version, and its own one (crdb_internal_mvcc_timestamp) is not yet proven for conflict checks in Querithm.",
-        Feature.Import =>
-            "Import is not available for CockroachDB yet: DDL in a transaction commits it on CockroachDB, so the all-or-nothing import Querithm promises is not yet proven there.",
+        // Grid edit: keys from the primary key, crdb_internal_mvcc_timestamp as the row version (CockroachDbDataEdit).
+        Feature.DataEdit => null,
+        // Import into a table: batched INSERTs, no DDL inside the load (CockroachDbImport).
+        Feature.Import => null,
         Feature.SchemaCompare or Feature.SchemaCompareApply =>
             "Schema compare is not available for CockroachDB yet: its catalog (column families, hash-sharded and partial indexes, regions) needs its own compare rules.",
         Feature.DataCompare or Feature.DataCompareApply =>
@@ -154,10 +154,21 @@ public sealed class CockroachDbProvider : IDbProvider
         return new ConnectionStringAffinity(distinctive, pg.Conventional);
     }
 
+    /// <summary>
+    /// As on PostgreSQL (RowDescription names each column's table and attnum), with CockroachDB's ids: user tables have
+    /// descriptor ids from 100 (measured v26.2: 106, 108, …) and its virtual catalogs ids near 2^32, so a table the snapshot
+    /// does not hold yet is called stale in that range rather than from PostgreSQL's 16384.
+    /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        _pg.ResultOrigins(columns, batchText, resultInBatch, snapshot, scope);
+        PostgresProvider.Origins(columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId);
 
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => FeatureRefusal(Feature.DataEdit);
+    /// <summary>CockroachDB's first user descriptor id, and where its virtual catalog tables' ids begin (v26.2).</summary>
+    const uint FirstUserId = 100, FirstVirtualId = 4_000_000_000;
+
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => _pg.ResultEditRefusal(batchText, resultInBatch, snapshot);
+
+    /// <summary>A 40003 (result is ambiguous) from a COMMIT or from a statement that committed on its own.</summary>
+    public bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException || ex is PostgresException { SqlState: CockroachDbErrors.AmbiguousResult };
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) =>
         throw new NotSupportedException("CockroachDB connections stay in one database here; Core opens a pool per database.");

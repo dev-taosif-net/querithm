@@ -1165,6 +1165,32 @@ async function cockroachMetrics() {
       record("8.crdb", Math.max(0, median(sw) - median(rt)), { switchMedianMs: Math.round(median(sw) * 10) / 10, roundTripMedianMs: Math.round(median(rt) * 10) / 10 });
     }
 
+    // #20.crdb / #23.crdb (lead review of D6: grid edit and import): the #20 and #23 shapes in the fixture database's public
+    // schema; a DDL's catalog refresh is awaited untimed (the snapshot must hold the table before the edit or the import).
+    {
+      const has = async (name) => (await call("meta.snapshot", { profileId: admin.id, database: COCKROACH.db })).objects.some((o) => o.schema === "public" && o.name === name && o.columns?.length);
+      const waitFor = async (name, present) => {
+        for (let i = 0; i < 300; i++) {
+          if ((await has(name)) === present) return;
+          if (i % 20 === 0) await call("meta.refresh", { profileId: admin.id, database: COCKROACH.db });
+          await sleep(100);
+        }
+        throw new Error(`cockroach bench: ${name} ${present ? "never reached" : "never left"} the snapshot`);
+      };
+      const edit = await previewPatchMetric(sc, runOn, adminSession, {
+        engine: "cockroachDb", refresh: () => waitFor("q_bench_edit", true), select: "SELECT id, v, n FROM public.q_bench_edit ORDER BY id",
+        setup: ["DROP TABLE IF EXISTS public.q_bench_edit", "CREATE TABLE public.q_bench_edit (id INT8 PRIMARY KEY, v STRING, n INT8)",
+          "INSERT INTO public.q_bench_edit SELECT i, 'x', 1 FROM generate_series(1, 100) AS g(i)"],
+      });
+      record("20.crdb", edit.ms, { samples: edit.samples });
+      await runOn(adminSession, "DROP TABLE public.q_bench_edit");
+      const imp = await importMetric(sc, runOn, adminSession, {
+        engine: "cockroachDb", schema: "public", csv: writeImportCsv(mkdtempSync(path.join(os.tmpdir(), "qbench-crdb-"))),
+        dropped: (name) => waitFor(name, false), created: (name) => waitFor(name, true),
+      });
+      record("23.crdb", imp.ms, { rows: imp.rows, samples: imp.samples });
+    }
+
     // #9.crdb / #10.crdb / #5.crdb on 600 tables × 15 columns and 150 views in the qbench database.
     await runOn(adminSession, "DROP DATABASE IF EXISTS qbench CASCADE; CREATE DATABASE qbench");
     const profile = await profileOf("Bench CockroachDB", "qbench");

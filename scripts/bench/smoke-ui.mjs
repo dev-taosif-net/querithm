@@ -119,10 +119,21 @@ function oracleNow(sql) {
     { input: `SET HEADING OFF FEEDBACK OFF PAGESIZE 0\n${sql};\nEXIT\n`, encoding: "utf8", timeout: 60_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
   return (r.stdout ?? "").trim();
 }
+/** A value read on the CockroachDB fixture itself (the cockroach CLI in its container), as an outside check. */
+function cockroachNow(sql) {
+  const r = spawnSync("docker", ["exec", "-i", "querithm-fixture-cockroach-1", "bash", "-c", '/cockroach/cockroach sql --url="$(cat /cockroach/server.url)" -d querithm --format=tsv'],
+    { input: `${sql};\n`, encoding: "utf8", timeout: 60_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
+  return (r.stdout ?? "").trim().split("\n").slice(1).join("\n").trim();
+}
 const background = [];
 let browser;
 try {
   await sleep(3000);
+  // vite preview can take longer than that on a loaded machine: wait until it answers (bounded), so the first page load
+  // does not meet a refused connection.
+  for (let t = Date.now(); Date.now() - t < 30_000 && preview.exitCode === null; await sleep(250)) {
+    if (await fetch(`http://127.0.0.1:${uiPort}/`).then((r) => r.ok, () => false)) break;
+  }
   // A busy port must fail the run, not silently test whatever server already listens there.
   if (preview.exitCode !== null || bridge.exitCode !== null) throw new Error(`port ${uiPort} or ${bridgePort} is in use; set QUERITHM_UI_PORT / QUERITHM_BRIDGE_PORT`);
   const chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
@@ -289,7 +300,7 @@ try {
   // Phase D6 (--cockroach): the hidden engine with the dev setting on (the bridge gets QUERITHM_DEV_ENGINES=cockroachDb), on
   // the fixture's single secure node alone: the picker offers CockroachDB → a profile made in the dialog (TLS Require, the
   // default) → a query to the grid → Cancel of a pg_sleep → the session runs the next statement → the explorer lists the
-  // new table → the estimated plan opens from the text plan → grid edit is refused with the reason.
+  // new table → the estimated plan opens from the text plan → a grid edit is applied and read back on the server.
   if (cockroachOnly) {
     console.log("[step] CockroachDB profile, query, cancel, explorer, plan");
     const editorText = (sql) => page.evaluate((s) => window.__bench.setEditorText?.(s), sql);
@@ -400,16 +411,43 @@ try {
         .catch(async () => errors.push(`cockroach: the estimated plan did not show a scan: ${(await messagesText()).slice(-300)}`));
       await shot("40d-cockroach-plan");
 
-      // Grid edit is refused with the reason (not proven on CockroachDB yet).
+      // Grid edit (lead review of D6): the result is editable by its primary key with crdb_internal_mvcc_timestamp as the
+      // row version; one cell is changed and applied, and the server holds the new value.
+      console.log("[step] CockroachDB grid edit");
       await typeSql("SELECT id, name FROM public.smoke_crdb_t ORDER BY id");
       await page.keyboard.press("F5");
       await page.waitForFunction(() => /\b2 rows\b/.test(document.body.innerText), { timeout: 20_000 })
         .catch(async () => errors.push(`cockroach: the grid did not show 2 rows: ${(await messagesText()).slice(0, 300)}`));
-      await sleep(1500);
-      const editTitle = await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? document.querySelector("[data-q-edit-toggle]")?.getAttribute("aria-label") ?? "");
-      if (await page.evaluate(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"))) errors.push("cockroach: grid edit is offered although CockroachDB refuses it");
-      else if (editTitle && !editTitle.includes("CockroachDB")) errors.push(`cockroach: the grid edit refusal does not name CockroachDB: ${editTitle}`);
-      await shot("40e-cockroach-edit-refused");
+      await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
+        .catch(async () => errors.push(`cockroach: the grid Edit button did not appear (the result should be editable): ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
+      await page.evaluate(() => document.querySelector("[data-q-edit-toggle]:not([aria-disabled])")?.click());
+      await page.waitForFunction(() => document.body.innerText.includes("Type or double-click to edit"), { timeout: 5_000 }).catch(() => errors.push("cockroach: grid edit bar did not appear"));
+      await sleep(500);
+      const crdbGrid = await page.evaluate(() => {
+        const c = document.querySelector("[data-q-grid-edit] canvas")?.getBoundingClientRect();
+        return c ? { x: c.left, y: c.top } : null;
+      });
+      if (crdbGrid) {
+        const at = await cursorToColumn(page, crdbGrid, "name"); // name of the first row
+        if (at) errors.push(`cockroach: ${at}`);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+          .catch(() => errors.push("cockroach: grid cell editor did not open"));
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type("uno");
+        await sleep(200);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.body.innerText.includes("1 changed"), { timeout: 5_000 }).catch(() => errors.push("cockroach: grid edit was not staged"));
+        await shot("40e-cockroach-staged");
+        await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Apply")?.click());
+        await sleep(500);
+        await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Apply changes")?.click());
+        let applied = "";
+        for (let i = 0; i < 50 && (applied = cockroachNow("SELECT name FROM public.smoke_crdb_t WHERE id = 1")) !== "uno"; i++) await sleep(200);
+        if (applied !== "uno") errors.push(`cockroach: the applied edit did not reach the server (name = ${applied}): ${await openDialogText()}`);
+        await shot("40f-cockroach-applied");
+      } else errors.push("cockroach: editable grid canvas not found");
+      await closeDialogs();
       await typeSql("DROP TABLE IF EXISTS public.smoke_crdb_t");
       await page.keyboard.press("F5");
       await sleep(1500);

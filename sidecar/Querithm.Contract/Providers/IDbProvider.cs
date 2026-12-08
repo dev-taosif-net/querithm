@@ -170,6 +170,13 @@ public interface IDbProvider
     string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;
 
     /// <summary>
+    /// Phase D6: the error says the server could not tell whether the write took effect — a COMMIT, or a statement that
+    /// committed on its own (CockroachDB's 40003, result is ambiguous). An import or grid apply then reports the outcome as
+    /// unknown, never as "nothing was written", and sends nothing again. Default: only <see cref="CommitOutcomeUnknownException"/>.
+    /// </summary>
+    bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException;
+
+    /// <summary>
     /// Creates and opens a physical connection. <paramref name="file"/> is the injected grant of a file profile (Phase
     /// D0c): the provider opens exactly that path in exactly that mode and never creates a file; Core checks the file's
     /// identity before and after. Server providers ignore it.

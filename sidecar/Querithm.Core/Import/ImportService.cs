@@ -364,7 +364,18 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
             // interrupted statement rolled it back) sent nothing; one cut short — a lost connection, a cancel — may have
             // committed or not, so a retry could load the rows twice: the outcome is unknown, as for a grid Apply.
             var gone = ex is NoTransactionOpenException;
-            if (tx.InCommit && !gone && !(ex is DbException && !cancelled && ctx.Connection.IsOpen))
+            if (!cancelled && session.Provider.OutcomeUnknown(ex))
+            {
+                // The server said it could not tell whether the write took effect (CockroachDB 40003): unknown, as a COMMIT
+                // cut short, with the server's own explanation.
+                errorCode = "outcomeUnknown";
+                var why = ex is CommitOutcomeUnknownException ? ex.Message : session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+                error = single
+                    ? $"{why} Whether the import's {rows.LoadedRows:N0} row(s) were written to {target.Schema}.{target.Table} is unknown. Check the table before you import this file again."
+                    : $"{why} {rows.CommittedRows:N0} row(s) are committed, and whether the batch after them was written is unknown. Check {target.Schema}.{target.Table} before you resume.";
+                log.LogWarning("Import {JobId}: the server could not tell whether the write took effect; the outcome is unknown", jobId);
+            }
+            else if (tx.InCommit && !gone && !(ex is DbException && !cancelled && ctx.Connection.IsOpen))
             {
                 errorCode = "outcomeUnknown";
                 cancelled = false;

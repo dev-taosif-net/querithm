@@ -94,7 +94,7 @@ public class CockroachDbTests
     }
 
     /// <summary>The features proven on the fixture (each with its integration tests); every other one is refused.</summary>
-    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References];
+    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References, Feature.DataEdit, Feature.Import];
 
     [Theory]
     [MemberData(nameof(Features))]
@@ -115,9 +115,16 @@ public class CockroachDbTests
     }
 
     [Fact]
-    public void Grid_edit_of_a_result_is_refused_with_the_data_edit_reason_and_no_debugger_trace_or_monitor_is_offered()
+    public void Grid_edit_refuses_shapes_as_PostgreSQL_does_and_no_debugger_trace_or_monitor_is_offered()
     {
-        Assert.Equal(_crdb.FeatureRefusal(Feature.DataEdit), _crdb.ResultEditRefusal("SELECT * FROM t", 0, null));
+        Assert.Null(_crdb.ResultEditRefusal("SELECT * FROM t", 0, null));
+        Assert.Equal(new Querithm.Providers.Postgres.PostgresProvider().ResultEditRefusal("SELECT * FROM t UNION SELECT * FROM t", 0, null), _crdb.ResultEditRefusal("SELECT * FROM t UNION SELECT * FROM t", 0, null));
+        Assert.NotNull(_crdb.ResultEditRefusal("SELECT * FROM t UNION SELECT * FROM t", 0, null));
+        Assert.Equal(("mvcc", "crdb_internal_mvcc_timestamp"), _crdb.DataEdit.Token(new SnapObject { Id = 1, Schema = "s", Name = "t", Kind = ObjectKind.Table }));
+        Assert.Equal("t.crdb_internal_mvcc_timestamp::STRING", _crdb.DataEdit.TokenText("t", "crdb_internal_mvcc_timestamp"));
+        Assert.Equal("crdb_internal_mvcc_timestamp = $3::DECIMAL", _crdb.DataEdit.TokenMatch("", "crdb_internal_mvcc_timestamp", "$3"));
+        Assert.False(_crdb.DataEdit.Comparable("geometry"));
+        Assert.True(_crdb.DataEdit.Comparable("numeric(12,2)"));
         Assert.Null(_crdb.Debugger);
         Assert.Null(_crdb.Trace);
         Assert.Null(_crdb.Activity);

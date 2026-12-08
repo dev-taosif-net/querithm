@@ -43,9 +43,10 @@ public sealed class ImportOutcomeTests : IDisposable
     sealed class ServerError(string message) : DbException(message);
 
     async Task<ImportProgressEvent> ImportAsync(string engine, Func<FakeDbCommand, Exception?> onTx, ImportRunOptions? options = null, int rows = 3,
-        Func<ITransactionControl, ITransactionControl>? transactions = null)
+        Func<ITransactionControl, ITransactionControl>? transactions = null, Func<Exception, bool>? outcomeUnknown = null)
     {
         await using var h = new TestHostWithFake();
+        h.Provider.OutcomeUnknownImpl = outcomeUnknown;
         h.Provider.DataEditImpl = engine == "pg" ? new PostgresDataEdit() : new SqlServerDataEdit();
         h.Provider.ImportImpl = new GenericImport(engine == "pg" ? new PostgresImport() : new SqlServerImport());
         if (engine == "pg") h.Provider.Transactions = new FakePgTransactions();
@@ -129,6 +130,34 @@ public sealed class ImportOutcomeTests : IDisposable
         Assert.False(done.Cancelled);
         Assert.Contains("nothing was written", done.Error);
         Assert.Equal(0, done.RowsLoaded);
+    }
+
+    // Phase D6: CockroachDB answers a COMMIT whose outcome it could not learn with 40003 on a working connection. That is
+    // no refusal: the rows may be stored, so the import reports the outcome as unknown with the server's explanation.
+    [Fact]
+    public async Task CockroachDB_an_ambiguous_commit_reports_the_outcome_unknown_not_an_ordinary_failure()
+    {
+        var done = await ImportAsync("pg", cmd => cmd.CommandText.Trim() == "COMMIT" ? new Npgsql.PostgresException("result is ambiguous", "ERROR", "ERROR", "40003") : null,
+            transactions: _ => Querithm.Providers.Postgres.CockroachDb.CockroachDbTransactions.Instance);
+        Assert.Equal("outcomeUnknown", done.ErrorCode);
+        Assert.StartsWith(Querithm.Providers.Postgres.CockroachDb.CockroachDbErrors.AmbiguousExplanation, done.Error);
+        Assert.True(done.Error!.Contains("Whether the import's 3 row(s) were written", StringComparison.Ordinal), done.Error);
+        Assert.DoesNotContain("connection failed", done.Error);
+    }
+
+    // In batches mode each INSERT commits on its own: a 40003 there leaves that batch's outcome unknown, the ones before it committed.
+    [Fact]
+    public async Task CockroachDB_an_ambiguous_batch_reports_what_committed_and_that_the_next_batch_is_unknown()
+    {
+        var inserts = 0;
+        var done = await ImportAsync("pg", cmd =>
+            cmd.CommandText.Contains("INSERT INTO", StringComparison.Ordinal) && ++inserts == 2 ? new Npgsql.PostgresException("result is ambiguous", "ERROR", "ERROR", "40003") : null,
+            new ImportRunOptions { TransactionMode = ImportTransactionMode.Batches, CommitEvery = 1 }, rows: 1200,
+            transactions: _ => Querithm.Providers.Postgres.CockroachDb.CockroachDbTransactions.Instance,
+            outcomeUnknown: ex => new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider().OutcomeUnknown(ex));
+        Assert.Equal("outcomeUnknown", done.ErrorCode);
+        Assert.Contains("whether the batch after them was written is unknown", done.Error);
+        Assert.True(done.CommittedRows is > 0, $"committed {done.CommittedRows}");
     }
 
     [Fact]
