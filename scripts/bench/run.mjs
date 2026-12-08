@@ -154,6 +154,9 @@ const TARGETS = {
   "9.crdb": ["CockroachDB: metadata snapshot load from SQLite (600 tables, 150 views)", "ms", 80],
   "10.crdb": ["CockroachDB: incremental refresh with 10 changed objects (one fnv64a marker query)", "ms", 2000],
   "5.crdb": ["CockroachDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
+  "20.crdb": ["CockroachDB: grid edits, DML preview for 100 staged cells (mvcc tokens read untimed)", "ms", 15],
+  "23.crdb": ["CockroachDB: import 100k × 10 CSV into a new table (multi-row INSERTs, median of 3)", "ms", 2000],
+  "21.crdb": ["CockroachDB: schema compare of the bench database with itself (600 tables, 150 views)", "ms", 2000],
   "11cold.mysql": ["MySQL: execute → first batch on a cold pool connection (TCP, TLS, login, identity read, SELECT 1, median)", "ms", 300],
   "8.mysql": ["MySQL: database switch on an existing connection (COM_INIT_DB, median)", "ms", 20],
   "15.mysql": ["MySQL: cancel latency (KILL QUERY on a side connection)", "ms", 500],
@@ -821,7 +824,11 @@ async function previewPatchMetric({ call, until }, run, sessionId, { engine, set
   if (selDone.state !== "done" || !rs) throw new Error(`#20.${engine} select ${selDone.state}: ${selDone.error?.message ?? "no result set"}`);
   if (!rs.edit?.editable) throw new Error(`#20.${engine}: the result is read-only: ${JSON.stringify(rs.edit)}`);
   const v = (t) => ({ isNull: false, useDefault: false, text: t });
-  const updates = Array.from({ length: 100 }, (_, i) => ({ rowIndex: i, key: [v(String(i + 1))], changes: { v: v(`y${i}`) }, original: { v: v("x") }, token: null }));
+  // An engine with a row version (CockroachDB's mvcc timestamp) needs each row's token, read untimed as the grid does.
+  const tokens = rs.edit.tokenKind
+    ? (await call("data.rowTokens", { sessionId, executionId: sel.executionId, resultIndex: 0, keys: Array.from({ length: 100 }, (_, i) => [v(String(i + 1))]) })).tokens
+    : [];
+  const updates = Array.from({ length: 100 }, (_, i) => ({ rowIndex: i, key: [v(String(i + 1))], changes: { v: v(`y${i}`) }, original: { v: v("x") }, token: tokens[i] ?? null }));
   const samples = [];
   for (let i = 0; i < RUNS + 2; i++) {
     const t0 = performance.now();
@@ -1177,9 +1184,12 @@ async function cockroachMetrics() {
         }
         throw new Error(`cockroach bench: ${name} ${present ? "never reached" : "never left"} the snapshot`);
       };
+      // A table left by an earlier run must leave the snapshot first: its old id would satisfy the wait below.
+      await runOn(adminSession, "DROP TABLE IF EXISTS public.q_bench_edit");
+      await waitFor("q_bench_edit", false);
       const edit = await previewPatchMetric(sc, runOn, adminSession, {
         engine: "cockroachDb", refresh: () => waitFor("q_bench_edit", true), select: "SELECT id, v, n FROM public.q_bench_edit ORDER BY id",
-        setup: ["DROP TABLE IF EXISTS public.q_bench_edit", "CREATE TABLE public.q_bench_edit (id INT8 PRIMARY KEY, v STRING, n INT8)",
+        setup: ["CREATE TABLE public.q_bench_edit (id INT8 PRIMARY KEY, v STRING, n INT8)",
           "INSERT INTO public.q_bench_edit SELECT i, 'x', 1 FROM generate_series(1, 100) AS g(i)"],
       });
       record("20.crdb", edit.ms, { samples: edit.samples });
