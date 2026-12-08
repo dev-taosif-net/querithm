@@ -248,7 +248,7 @@ export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorMo
         {pg && <span className="text-muted">pg_stat_statements reports no CPU time.</span>}
         {source === "digests" && <span className="text-muted">Statement digests report no CPU time.</span>}
         {source === "sqlStats" && <span className="text-muted">Cursors in the shared pool (V$SQLSTATS): a statement aged out of it is no longer counted.</span>}
-        {source === "stmtSummary" && <span className="text-muted">TiDB's statement summary starts again every 30 minutes; CPU is counted only where Top SQL is on.</span>}
+        {source === "stmtSummary" && <span className="text-muted">TiDB's statement summary starts again every tidb_stmt_summary_refresh_interval (30 minutes by default).</span>}
       </div>
       <VirtualTable rows={rows} columns={cols} rowKey={(q) => `${q.queryHash}|${q.database}`} onRowClick={(q) => { const t = q.textId ? model.texts.get(q.textId) : undefined; if (t) onOpenText(t); }} testId="top-table" />
     </PaneFrame>

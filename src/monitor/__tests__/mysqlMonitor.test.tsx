@@ -50,7 +50,7 @@ describe("MySQL activity monitor tables", () => {
     render(<TopQueriesPane model={model()} engine="tiDb" onOpenText={() => {}} />);
     expect(screen.getByRole("option", { name: "CPU" })).toBeTruthy(); // where Top SQL is on; the order starts on duration
     expect(screen.getByRole("option", { name: "keys scanned" })).toBeTruthy();
-    expect(screen.getByText(/statement summary starts again every 30 minutes/)).toBeTruthy();
+    expect(screen.getByText(/statement summary starts again every tidb_stmt_summary_refresh_interval/)).toBeTruthy();
     expect(rpc).toHaveBeenCalledWith("monitor.setTopQueries", expect.objectContaining({ orderBy: "duration" }));
     cleanup();
     const { container } = render(<OverviewStrip model={model()} engine="tiDb" />);
