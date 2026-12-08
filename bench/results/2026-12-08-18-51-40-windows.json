@@ -1,0 +1,177 @@
+{
+  "date": "2026-12-08T18:51:40.379Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.sqlite": {
+      "metric": "SQLite: execute → first batch on a new tab's own connection (open + hardening + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 5.62,
+      "pass": true,
+      "samples": [
+        225.2,
+        5.9,
+        3,
+        5.6,
+        5.3,
+        5.7,
+        6.1,
+        6.2,
+        5.6,
+        5.6,
+        6.7,
+        5.7,
+        5,
+        5.6,
+        5.1
+      ]
+    },
+    "9.sqlite": {
+      "metric": "SQLite: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 20.52,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        77.17250000000058,
+        17.306800000000294,
+        17.740499999999884,
+        24.605499999999665,
+        20.520300000000134
+      ]
+    },
+    "10.sqlite": {
+      "metric": "SQLite: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 13.91,
+      "pass": true,
+      "samples": [
+        13.909999999999854,
+        14.537999999998647,
+        9.677100000000792,
+        23.071500000001834,
+        9.741699999998673
+      ]
+    },
+    "15.sqlite": {
+      "metric": "SQLite: cancel latency (sqlite3_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 1.91,
+      "pass": true,
+      "samples": [
+        6.461599999998725,
+        1.931800000002113,
+        1.912400000001071,
+        1.6549999999988358,
+        1.7134000000005472
+      ]
+    },
+    "5.sqlite": {
+      "metric": "SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 23.51,
+      "pass": true,
+      "p95": 23.508600000001024,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.sqlite": {
+      "metric": "SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 31.36,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        31.4,
+        44.6,
+        38.3,
+        26.9,
+        30,
+        56.1,
+        21.8
+      ]
+    },
+    "20.sqlite": {
+      "metric": "SQLite: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 5.12,
+      "pass": true,
+      "samples": [
+        36.35959999999977,
+        4.783200000001671,
+        34.70839999999953,
+        19.425300000002608,
+        5.124499999998079,
+        3.867600000001403,
+        4.877799999998388
+      ]
+    },
+    "23.sqlite": {
+      "metric": "SQLite: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 559.26,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        964,
+        559,
+        440
+      ]
+    },
+    "21.sqlite": {
+      "metric": "SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 249.88,
+      "pass": true,
+      "objects": 952,
+      "samples": [
+        318,
+        250,
+        240
+      ]
+    },
+    "22.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)",
+      "unit": "ms",
+      "target": 1500,
+      "value": 745.3,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 8,
+      "memoryGatePass": true,
+      "samples": [
+        1015,
+        745,
+        695
+      ]
+    },
+    "22b.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 keyed on a text column no index serves (key proven by its rows, sorted twice)",
+      "unit": "ms",
+      "target": 3000,
+      "value": 852.61,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 29,
+      "memoryGatePass": true,
+      "samples": [
+        1185,
+        806,
+        853
+      ]
+    }
+  }
+}

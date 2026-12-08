@@ -22,10 +22,11 @@ public sealed class SqliteHost : IAsyncDisposable
     public RpcServer Rpc { get; }
     public string Dir { get; }
 
-    public SqliteHost()
+    /// <param name="others">Providers in place of SQL Server and PostgreSQL (a fake engine for cross-engine compares).</param>
+    public SqliteHost(params Querithm.Contract.Providers.IDbProvider[] others)
     {
         Dir = Directory.CreateTempSubdirectory("qsqlite-").FullName;
-        var registry = new ProviderRegistry([new SqlServerProvider(), new PostgresProvider(), new SqliteProvider()]);
+        var registry = new ProviderRegistry(others.Length > 0 ? [.. others, new SqliteProvider()] : [new SqlServerProvider(), new PostgresProvider(), new SqliteProvider()]);
         Services = Services.Create(LocalStore.InMemory(), Frames, Notifier, NullLoggerFactory.Instance, registry, Path.Combine(Dir, "appdata"));
         Rpc = new RpcServer(Services, () => { });
     }
@@ -47,14 +48,16 @@ public sealed class SqliteHost : IAsyncDisposable
     public static FileGrant Grant(string path, FileAccessMode mode = FileAccessMode.ReadOnly, string id = "g1") =>
         new() { GrantId = id, Path = path, Mode = mode, Identity = FileIdentity.Of(path)! };
 
-    public async Task<(Profile Profile, string SessionId)> OpenFileAsync(string path, FileAccessMode mode = FileAccessMode.ReadOnly, EnvironmentKind env = EnvironmentKind.Dev)
+    /// <summary>A profile for the file and a tab session on it; a second file in the same test needs a grant id of its own.</summary>
+    public async Task<(Profile Profile, string SessionId)> OpenFileAsync(string path, FileAccessMode mode = FileAccessMode.ReadOnly, EnvironmentKind env = EnvironmentKind.Dev,
+        string grantId = "g1")
     {
         var p = await Rpc.ProfileSave(new Profile
         {
             Id = "", Name = Path.GetFileName(path), Engine = Engine.Sqlite, Auth = AuthKind.None, Location = LocationKind.File,
-            File = new FileLocation { GrantId = "g1", DisplayName = Path.GetFileName(path) }, Environment = env,
+            File = new FileLocation { GrantId = grantId, DisplayName = Path.GetFileName(path) }, Environment = env,
         });
-        var s = await Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = Grant(path, mode) });
+        var s = await Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = Grant(path, mode, grantId) });
         return (p, s.SessionId);
     }
 

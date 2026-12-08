@@ -281,24 +281,18 @@ public class SqliteIntegrationTests
     }
 
     [Fact]
-    public async Task Features_SQLite_lacks_say_why_and_the_sidecar_refuses_them()
+    public async Task Features_SQLite_lacks_say_why_and_compare_is_available()
     {
         await using var h = new SqliteHost();
         var path = h.NewDatabase(setup: "CREATE TABLE t (id INTEGER PRIMARY KEY, v);");
         var (_, sid) = await h.OpenFileAsync(path);
         var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid });
-        foreach (var (name, info) in new[] { ("schema compare", caps.SchemaCompare), ("data compare", caps.DataCompare), ("monitor", caps.Monitor) })
-        {
-            Assert.False(info.Available, name);
-            Assert.Contains("SQLite", info.Reason);
-        }
+        Assert.False(caps.Monitor.Available);
+        Assert.Contains("SQLite", caps.Monitor.Reason);
         Assert.True(caps.References.Available); // completion Phase 2 slice 1b: Find usages and Rename
-        // The UI hides these, but the sidecar is what refuses: a crafted call gets the same reason.
-        var side = new DataCompareSide { SessionId = sid, Table = "t" };
-        var dc = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.DataCompareStart(new DataCompareParams { Source = side, Target = side }));
-        Assert.Equal(("unsupported", caps.DataCompare.Reason), (dc.Code, dc.Message));
-        var sc = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.SchemaCompareRun(new SchemaCompareParams { Source = new CompareSide { SessionId = sid }, Target = new CompareSide { SessionId = sid } }));
-        Assert.Equal(("unsupported", caps.SchemaCompare.Reason), (sc.Code, sc.Message));
+        // Phase D1: schema and data compare (SqliteSchemaCompareTests, SqliteDataCompareTests).
+        Assert.True(caps.SchemaCompare.Available);
+        Assert.True(caps.DataCompare.Available);
     }
 
     [Theory]

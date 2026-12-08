@@ -49,7 +49,7 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
     return profiles.find((p) => p.id === live?.profileId)?.engine ?? knownEngine(result?.source.engine);
   }, [source, target, profiles, result]);
 
-  // SQLite and DuckDB have no schema compare: the sidecar's reason, before anything runs (it refuses a call as well).
+  // An engine without schema compare (DuckDB): the sidecar's reason, before anything runs (it refuses a call as well).
   const refusal = useConnections((s) => [source, target].map((x) => (x.kind === "live" ? capabilityRefusal(s.servers, x.profileId, "schemaCompare") : undefined)).find(Boolean));
 
   useEffect(() => {

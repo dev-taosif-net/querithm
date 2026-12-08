@@ -395,6 +395,61 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## SQLite compare (Phase D1)
+
+- **2026-12-09 · PostgreSQL · a saved schema file whose text holds a string ending in a backslash is refused.** A
+  default, check, index predicate or routine body such as `split_part(path, '\'::text, 1)` reads as an open string on a
+  server with `standard_conforming_strings = off`, and Npgsql splits commands the same way, so the file check refuses
+  it (`PostgresSchemaCompare.ExpressionRefusal`, "a string is left open when strings are read with backslash escapes")
+  even when the file came from an ordinary server. Fail-closed on purpose (on such a target the text means something
+  else). Next: when the script is generated, rewrite a plain `'…'` literal holding `\` as `E'…'` with its backslashes
+  doubled, on tokens (it reads the same in both modes), then accept such parts; test with the `split_part` default.
+
+- **2026-12-09 · Oracle · a column default or check condition read from the server that ends in a line comment would
+  break a live compare's script.** Pre-existing; found by the D1 review (round 9). `DATA_DEFAULT` / `SEARCH_CONDITION`
+  go into `MODIFY (c DEFAULT … )` / `CHECK (…)` on one line, so a trailing `-- …` would take in what follows (not checked
+  on a server: Oracle may not keep such a comment). Modules and index statements of every engine now put their
+  terminator on a line of its own after a line comment (fixed in this change), and a saved file's expression part that
+  ends in one is refused. Next: on the Oracle fixture, create a column default and a check ending in a comment and see
+  what `ALL_TAB_COLUMNS` / `ALL_CONSTRAINTS` return; if the comment stays, end such a part with a line break.
+
+- **2026-12-09 · Compare (all engines) · review findings of the D1 follow-ups judged real but left as minor.** Each is
+  a missed optimisation, a narrow false refusal or a benign race; none loses data or bypasses a guard.
+  (1) `SqlServerSchemaCompare.ExpressionRefusal` parses with ScriptDom's SQL Server 2022 parser: a saved file with newer
+  T-SQL syntax is refused. (2) `SchemaFileChecks` refuses a SQLite collation whose name holds punctuation (a custom
+  `"en-US"`), though SQLite's script quotes it. (3) `classMark` (`src/compare/dataCompare.ts`) marks the text `Infinity`
+  or `1e999` as number-like. (4) A real column named `<key>__class` collides with the diff's hidden class sibling (the
+  D0f query-result convention has the same edge). (5) SQLite adds columns in place only to tables without table
+  constraints: `ALTER TABLE … ADD COLUMN` appends after them, so the stored text would differ from the source's (rebuilt
+  instead, by design). (6) `DataCompareService`: a source read waiting on a stuck target's read-ahead is closed by the
+  escalation too (a reconnect, not a fault); on Oracle `CancelUnread` may make the next rollback fail, so the pool
+  discards the connection after a failed or cancelled compare; the escalation's `Pool.DiscardAsync` runs fire-and-forget
+  (it catches its own errors today); `State.Stop`'s `Cts.Cancel` may run beside the run's `Cts.Dispose` (benign in .NET's
+  implementation). (7) A SQLite text key against a SQL Server key or a CHAR / NCHAR key is trimmed in the merge
+  (`KeyComparers`, padded keys) while SQLite orders it untrimmed: keys `'a'` and `'a '` stop the compare as a repeated
+  key, and `'ab\t'` before `'ab '` as an order the compare cannot reproduce — never a wrong pairing (the SQLite form of
+  the "trims VARCHAR2 keys only in the merge" entry). Next: take them with the next compare change; for (6), a test
+  that a cancelled Oracle compare's connection goes back to the pool would show whether the discard happens; for (7),
+  refuse such a key pair up front when a SQLite key holds trailing spaces or control characters. (8) An Oracle PL/SQL unit in a
+  hand-made saved file that ends in `/ -- x` gets a second `/` and compiles with an error (no run-on: the appended `/`
+  ends it); refuse a unit whose last line holds a `/` with other text.
+
+- **2026-12-09 · PostgreSQL · a routine with a SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14+) cannot run from
+  the editor or a schema-compare migration.** `PgSplitter` splits it at each ';' inside the body, and Npgsql's own SQL
+  parser splits a command at them again (v10.0.3, `SqlQueryParser`), so the server gets an open body (syntax error).
+  Pre-existing; found in the D1 review. A saved schema file holding one now opens and compares
+  (`PostgresSchemaCompare.ModuleIsOneStatement`). Keeping such bodies whole in the splitter was tried and reverted: a
+  `CASE` used as a label (`SELECT 1 AS case`) or a missing `END` hid every later statement, a DROP included, from the
+  destructive classifier. Next: recognise the body fail-closed (END that closes it found, else split as now), send such
+  a statement unsplit (`NpgsqlBatch`, or `EnableSqlRewriting` off for it), and add an integration test that creates and
+  calls one on the PostgreSQL fixture; keep `PgSqlTests.Begin_atomic_hides_no_statement_from_the_classifier` green.
+
+- **2026-12-08 · DuckDB · `SignInMatrixFileEnginesTests.A_revoked_grant_closes_the_session_and_the_next_open_is_refused(DuckDb)` flaked once.**
+  In a 515-test run on a loaded machine it failed with "A tab on this file has an open transaction or a running query"
+  (a helper read still on the connection when the grant was revoked); it passed 3 of 3 runs alone. No DuckDB code
+  changed. Next: run it in a loop on a quiet machine; if it fails, wait for the session's helper reads in the test (or in
+  the revoke path) before checking the open-transaction rule.
+
 ## Oracle follow-ups
 
 - **2026-12-08 · Oracle · sign-in other than a password (wallet, OS, token, proxy) not offered.** Moved here from
@@ -449,6 +504,23 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Verification not yet run
 
+- **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only
+  on a busy Windows machine.** Other sessions' test hosts, ~38 `dotnet` processes and the Docker fixture held the CPU.
+  - On a quiet machine (2026-12-09): Vitest passed 8,550 / 8,550; `dotnet test sidecar` passed 7,039 and failed only the three
+    `PentestConnStrInjectionTests` socket cases (this worktree's socket path is over the 108-character limit).
+  - In the last full runs, on a loaded machine: Vitest failed 2–8 tests by "Test timed out in 5000ms" or a worker that
+    did not start (`ResultsPanel`, `webviewPortability`, `ProfileEditor.oracle`, `profileEditor.ssh-paste`, `lexer`,
+    `Dialogs`, `navigation`, `schemaCompare`). Every one of those files then passed alone (13 files, 470 tests).
+  - `dotnet test sidecar` (7,109 passed) failed the three socket cases above. It also failed wall-clock gates:
+    `ModuleParameterDefaultsTimingTests`, `CompletionCacheTimingTests` (median 1,122 ms against 300), and
+    `LargeDocumentBuildTests` (sqlite, duckdb, mysql, oracle). Two more timed out:
+    `DataCompareTests.A_cancelled_read_the_server_never_stops…` and `PinnedReadTests.A_read_stopped_by_its_deadline…`
+    (pg). Those two passed 3 of 3 alone.
+  - The UI smoke (`node scripts/bench/smoke-ui.mjs out/`, ports 1562/1563) passed every step on 2026-12-09, the SQL Server
+    deadlock monitor included (it failed on the busy machine the day before).
+  - Next: on a quiet machine (or CI), run the full `pnpm test` again. Run the socket cases from a checkout with a
+    short path, or move their sockets under the temp directory (a test-only change).
+
 - **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
   the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
   `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
@@ -472,6 +544,7 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
   on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
   Oracle follow-ups branch; any failure that repeats there is real.
+
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

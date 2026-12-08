@@ -60,3 +60,20 @@ describe("data compare: diff grid", () => {
     expect(rs.raw(0, 1)).toBe(2); // view row 0 is the source-only row
   });
 });
+
+describe("classMark (Phase D1, SQLite values)", () => {
+  it("marks text that reads like a number or a blob, and nothing else", async () => {
+    const { classMark } = await import("../dataCompare");
+    const TEXT = 3, INTEGER = 1, REAL = 2, BLOB = 4;
+    expect(classMark(TEXT, "7")).toBe("‹text›");
+    expect(classMark(TEXT, " -1.5e3 ")).toBe("‹text›");
+    expect(classMark(TEXT, "0x0A")).toBe("‹text›");
+    expect(classMark(TEXT, "seven")).toBeNull();
+    expect(classMark(TEXT, "")).toBeNull();
+    expect(classMark(INTEGER, "7")).toBeNull();
+    expect(classMark(REAL, "7.0")).toBeNull();
+    expect(classMark(BLOB, "0x0A")).toBeNull();
+    expect(classMark(null, "7")).toBeNull(); // not a dynamic column
+    expect(classMark(TEXT, null)).toBeNull();
+  });
+});

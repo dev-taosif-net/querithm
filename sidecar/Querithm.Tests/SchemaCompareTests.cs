@@ -354,6 +354,37 @@ public class SchemaCompareTests
     }
 
     [Fact]
+    public void A_trigger_of_a_dropped_table_is_dropped_with_it_on_postgresql()
+    {
+        // Phase D1 (Core, every engine): created again after the drop, the trigger would fail on the missing table.
+        var x = Table("public", "x", Col("id", "integer", false));
+        var trg = new ModelModule
+        {
+            Schema = "public", Name = "t_x", Table = "x", Kind = ModuleKind.Trigger, References = [new ModelRef("public", "x")],
+            Definition = "CREATE TRIGGER t_x BEFORE INSERT ON public.x FOR EACH ROW EXECUTE FUNCTION f();",
+        };
+        var c = SchemaComparer.Compare(Model("pg", [Table("public", "keep", Col("id", "integer", false))]),
+            Model("pg", [Table("public", "keep", Col("id", "integer", false)), x], [trg]), new PostgresSchemaCompare());
+        var m = new MigrationScriptBuilder(c).Build([Item(c, CompareObjectKind.Table, "x").Key], [], true, "-- test");
+        Assert.DoesNotContain("CREATE TRIGGER", m.Sql);
+        Assert.Contains("public.t_x uses a table that is dropped: it is dropped too.", m.Warnings);
+        Assert.Contains("DROP TABLE", m.Sql);
+    }
+
+    [Fact]
+    public void A_schema_bound_view_of_a_dropped_table_is_dropped_with_it_on_sql_server()
+    {
+        var x = Table("dbo", "x", Col("id", "int", false));
+        var v = View("mssql", "v", "SELECT id FROM dbo.x", schemaBound: true, new ModelRef("dbo", "x"));
+        var c = SchemaComparer.Compare(Model("mssql", [Table("dbo", "keep", Col("id", "int", false))]),
+            Model("mssql", [Table("dbo", "keep", Col("id", "int", false)), x], [v]), new SqlServerSchemaCompare());
+        var m = new MigrationScriptBuilder(c).Build([Item(c, CompareObjectKind.Table, "x").Key], [], true, "-- test");
+        Assert.DoesNotContain("CREATE OR ALTER VIEW", m.Sql);
+        Assert.DoesNotContain("CREATE VIEW", m.Sql);
+        Assert.Contains("dbo.v uses a table that is dropped: it is dropped too.", m.Warnings);
+    }
+
+    [Fact]
     public void Postgres_replace_rules()
     {
         var d = new PostgresSchemaCompare();

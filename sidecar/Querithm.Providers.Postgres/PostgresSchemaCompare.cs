@@ -302,6 +302,75 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         return text.Length >= 2 * tag.Length && text.EndsWith(tag, StringComparison.Ordinal) ? text[tag.Length..^tag.Length] : null;
     }
 
+    public IReadOnlyList<string> CodeTokens(string text) => PgTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
+
+    /// <summary>
+    /// CREATE [OR REPLACE] FUNCTION / PROCEDURE … BEGIN ATOMIC … END [;], as pg_get_functiondef writes a SQL-standard body:
+    /// the header, BEGIN ATOMIC at depth 0 with a statement after it, and END as the last word. Fails closed: anything
+    /// else is the classifier's to split. A statement hidden between BEGIN ATOMIC and the last END is not hidden where it
+    /// matters: the run splits the module at each ';' (PgSplitter, and Npgsql again), so each piece is classified and
+    /// guarded, and the first piece fails before it — a body's statements each end in ';', so a body that is not empty is
+    /// still open in the first piece (a syntax error). An empty body (BEGIN ATOMIC END) would close it there, so it is
+    /// refused: it is one batch anyway, and never needs this. The first piece is read with the splitter itself, which also
+    /// splits before a statement keyword without a ';': BEGIN ATOMIC and a body token must be in it, so a header that is
+    /// already a whole function (RETURN 1, AS '…') with statements after it is refused.
+    /// </summary>
+    public bool ModuleIsOneStatement(string script) =>
+        OneRoutine(script, standardStrings: true) && (!script.Contains('\\') || OneRoutine(script, standardStrings: false));
+
+    /// <summary>
+    /// A server (or role, or database) with standard_conforming_strings = off reads '\' as an open string, and Npgsql splits
+    /// a command the way the server reads it: text from a saved file that holds a backslash must also pass in that reading
+    /// (review round 7: <c>RETURN '\' BEGIN ATOMIC SELECT 1 '; INSERT …; --'</c> is one function and a string in the standard
+    /// reading, a function and an INSERT in the other). A module is one statement there too (or one SQL-standard body);
+    /// an expression has no ';' token, closes only the brackets it opened and has no ',' outside them (an argument list
+    /// excepted), as the shared check asks of the standard reading.
+    /// </summary>
+    public string? ExpressionRefusal(string text, ExpressionPart part)
+    {
+        if (!text.Contains('\\')) return null;
+        var tokens = PgTokenizer.Tokenize(text, standardStrings: false);
+        // Every token closed at the end in this reading too: a '\' that opens a string here would take in what the
+        // script puts after it (review round 8).
+        // A module or index is a statement ending in its own ';' (probed on the next line); a part sits mid-line.
+        var statement = part is ExpressionPart.Module or ExpressionPart.Index;
+        if (PgTokenizer.Tokenize(text + (statement ? "\n;" : " ;"), standardStrings: false).LastOrDefault(t => !t.IsTrivia) is not { Text: ";" }
+            || statement && tokens.LastOrDefault(t => !t.IsTrivia) is not { Text: ";" })
+            return "a string is left open when strings are read with backslash escapes";
+        if (part is ExpressionPart.Module or ExpressionPart.Index)
+            return PgTokenizer.Statements(tokens).Count(st => st.Any(t => !t.IsTrivia)) <= 1 || part == ExpressionPart.Module && OneRoutine(text, standardStrings: false)
+                ? null : "more than one statement when strings are read with backslash escapes";
+        var code = tokens.Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
+        var depth = 0;
+        foreach (var t in code)
+        {
+            if (t is "(" or "[") depth++;
+            else if (t is ")" or "]" && --depth < 0) return "not one expression when strings are read with backslash escapes";
+            else if (t == ";" || t == "," && depth == 0 && part != ExpressionPart.Signature) return "not one expression when strings are read with backslash escapes";
+        }
+        return depth == 0 ? null : "not one expression when strings are read with backslash escapes";
+    }
+
+    bool OneRoutine(string script, bool standardStrings)
+    {
+        var code = PgTokenizer.Tokenize(script, standardStrings).Where(t => !t.IsTrivia).ToList();
+        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
+        if (code.Count < 6 || !code[0].Is("CREATE") || !code[^1].Is("END")) return false;
+        var at = code[1].Is("OR") && code[2].Is("REPLACE") ? 3 : 1;
+        if (!code[at].Is("FUNCTION") && !code[at].Is("PROCEDURE")) return false;
+        // The first statement as the run will split it: it must hold the body's BEGIN ATOMIC and a token of the body.
+        var first = PgTokenizer.Statements(PgTokenizer.Tokenize(script, standardStrings)).FirstOrDefault()?.Where(t => !t.IsTrivia).ToList() ?? [];
+        var depth = 0;
+        for (var i = 0; i + 1 < first.Count; i++)
+        {
+            if (first[i].Text == "(") depth++;
+            else if (first[i].Text == ")" && --depth < 0) return false;
+            else if (depth == 0 && first[i].Is("BEGIN") && first[i + 1].Is("ATOMIC"))
+                return i + 2 < first.Count && !first[i + 2].Is("END") && first[i + 2].Text != ";";
+        }
+        return false;
+    }
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);
@@ -459,7 +528,19 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public string DropConstraint(ModelTable t, string name) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP CONSTRAINT {Q(name)};";
     public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {c.Expression};";
 
-    public string CreateIndex(ModelTable t, ModelIndex i) => (i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).TrimEnd(';') + ";";
+    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim(), ";");
+
+    /// <summary>
+    /// <paramref name="sql"/> ended by <paramref name="terminator"/>, on a line of its own when the text ends in a line
+    /// comment (the comment would take it in, and the step would run on into the next: D1 review round 11).
+    /// </summary>
+    static string Terminated(string sql, string terminator)
+    {
+        var tokens = PgTokenizer.Tokenize(sql);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == terminator) return sql;
+        var last = tokens.LastOrDefault();
+        return sql + (last.Kind == PgTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n" : "") + terminator;
+    }
     public string DropIndex(ModelTable t, ModelIndex i) => $"DROP INDEX {N(t.Schema, i.Name)};";
 
     public string AddFk(ModelTable t, ModelFk f) =>
@@ -475,7 +556,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
             var first = PgTokenizer.Tokenize(def).FirstOrDefault(t => !t.IsTrivia);
             if (first.Is("CREATE")) def = def[..(first.Offset + first.Length)] + " OR REPLACE" + def[(first.Offset + first.Length)..];
         }
-        return def;
+        // The statement ends in its own ';' (the reader writes one; a saved file may not).
+        return Terminated(def, ";");
     }
 
     /// <summary>

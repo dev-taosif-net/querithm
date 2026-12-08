@@ -20,6 +20,15 @@ public static class KeyComparers
         _ => k.ToString(),
     };
 
+    /// <summary>
+    /// Phase D1: a key pair the compare can match: one family, or a <see cref="ValueKind.Dynamic"/> side (SQLite) against a
+    /// type some storage class fits (each value's class is checked in the read's snapshot before the merge).
+    /// </summary>
+    public static bool KeyKindsMatch(ValueKind a, ValueKind b) =>
+        a == ValueKind.Dynamic || b == ValueKind.Dynamic
+            ? StorageValue.Fits(a == ValueKind.Dynamic ? b : a).Length > 0
+            : Family(a) == Family(b);
+
     /// <summary>Unicode code point order (UTF-16 ordinal differs above U+FFFF: surrogates sort before U+E000).</summary>
     public static int CodePoints(string a, string b)
     {
@@ -282,11 +291,16 @@ public static class KeyComparers
     /// </summary>
     static bool TryNumber(string s, out ExactNumber v) => ExactNumber.TryParse(s, out v);
 
-    /// <summary>A key part normalised once per row, so the merge compares values, not text.</summary>
-    public static IComparable Normalize(ValueKind kind, string text, bool padded, string column)
+    /// <summary>
+    /// A key part normalised once per row, so the merge compares values, not text. <paramref name="partner"/> is the other
+    /// side's kind of this key column: a <see cref="ValueKind.Dynamic"/> value meets a typed partner as that type.
+    /// </summary>
+    public static IComparable Normalize(ValueKind kind, string text, bool padded, string column, ValueKind partner = ValueKind.Dynamic)
     {
         switch (kind)
         {
+            case ValueKind.Dynamic:
+                return NormalizeDynamic(text, padded, column, partner);
             case ValueKind.Text or ValueKind.PaddedText:
                 return new CodePointString(padded || kind == ValueKind.PaddedText ? text.TrimEnd(' ') : text);
             case ValueKind.Integer or ValueKind.Decimal:
@@ -312,6 +326,59 @@ public static class KeyComparers
         }
     }
 
+    /// <summary>
+    /// Phase D1: a <see cref="StorageValue"/> key. Against another dynamic side: SQLite's own order under BINARY — numbers
+    /// (integer and real together, by value) before text (code point) before blobs (bytes). Against a typed side: the value
+    /// must be of a class that type fits, and is then that type's key.
+    /// </summary>
+    static IComparable NormalizeDynamic(string encoded, bool padded, string column, ValueKind partner)
+    {
+        if (!StorageValue.TryDecode(encoded, out var c, out var text)) throw Bad(column, encoded, "a SQLite value");
+        if (partner != ValueKind.Dynamic)
+        {
+            if (!StorageValue.Fits(partner).Contains(c))
+                throw new QuerithmException("compareKey",
+                    $"Key column {column}: a SQLite {c.ToString().ToLowerInvariant()} value ('{Short(text)}') cannot match the other side's {KindName(partner)} key.");
+            return Normalize(partner, c == StorageClass.Real ? Infinity(text) : text, padded, column);
+        }
+        return c switch
+        {
+            StorageClass.Integer => new DynamicKey(0, TryNumber(text, out var i) ? i : throw Bad(column, text, "an integer")),
+            StorageClass.Real => new DynamicKey(0, RealKey(text) ?? throw Bad(column, text, "a real")),
+            StorageClass.Text => new DynamicKey(1, new CodePointString(text)),
+            _ => new DynamicKey(2, new CodePointString(Hex(text))),
+        };
+    }
+
+    /// <summary>A real's round-trip text as an exact number (it then orders exactly against integers), or an infinity.</summary>
+    static IComparable? RealKey(string text) => text switch
+    {
+        "Inf" => double.PositiveInfinity,
+        "-Inf" => double.NegativeInfinity,
+        _ => TryNumber(text, out var n) ? n : null,
+    };
+
+    /// <summary>A kind as a user reads it in a message.</summary>
+    public static string KindName(ValueKind k) => k switch
+    {
+        ValueKind.Text => "text",
+        ValueKind.PaddedText => "fixed-length text",
+        ValueKind.Integer => "integer",
+        ValueKind.Decimal => "decimal",
+        ValueKind.Float => "floating-point",
+        ValueKind.Bool => "boolean",
+        ValueKind.Guid => "GUID",
+        ValueKind.Date => "date",
+        ValueKind.DateTime => "date and time",
+        ValueKind.DateTimeOffset => "date and time with offset",
+        ValueKind.Time => "time",
+        ValueKind.Binary => "binary",
+        ValueKind.Dynamic => "SQLite",
+        _ => "unordered",
+    };
+
+    static string Short(string text) => text.Length > 40 ? text[..40] + "…" : text;
+
     static QuerithmException Bad(string column, string text, string what) =>
         new("compareKey", $"Key column {column}: '{(text.Length > 40 ? text[..40] + "…" : text)}' is not {what}.");
 
@@ -325,7 +392,7 @@ public static class KeyComparers
         return 0;
     }
 
-    static int Compare(IComparable x, IComparable y)
+    internal static int Compare(IComparable x, IComparable y)
     {
         if (x.GetType() == y.GetType()) return x.CompareTo(y);
         // Mixed numeric representations of one family (exact vs double).
@@ -338,6 +405,8 @@ public static class KeyComparers
     public static bool ValuesEqual(ValueKind ks, ValueKind kt, string? a, string? b, DataCompareOptions o)
     {
         if (a == null || b == null) return a == null && b == null;
+        // A dynamic (SQLite) value carries its class tag: its text equals a typed value's only once decoded.
+        if (ks == ValueKind.Dynamic || kt == ValueKind.Dynamic) return (ks == kt && a == b) || DynamicEqual(ks, kt, a, b, o);
         if (a == b) return true;
         var fs = Family(ks);
         var ft = Family(kt);
@@ -367,6 +436,64 @@ public static class KeyComparers
         if (o.TrimCharPadding && (ks == ValueKind.PaddedText || kt == ValueKind.PaddedText)) { a = a.TrimEnd(' '); b = b.TrimEnd(' '); }
         return string.Equals(a, b, o.IgnoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Phase D1: a <see cref="StorageValue"/> on either side. Two SQLite values are equal as SQLite's IS (BINARY) sees them:
+    /// numbers by value (an integer and a real of one value are equal; reals within the float tolerance), text by its
+    /// characters, blobs by their bytes, and values of different classes never. Against a typed value, the SQLite value
+    /// is that of its class's kind; a blob and a non-binary value are never equal.
+    /// </summary>
+    static bool DynamicEqual(ValueKind ks, ValueKind kt, string a, string b, DataCompareOptions o)
+    {
+        StorageClass? ca = null, cb = null;
+        if (ks == ValueKind.Dynamic) { if (!StorageValue.TryDecode(a, out var x, out a)) return false; ca = x; ks = StorageValue.KindOf(x); }
+        if (kt == ValueKind.Dynamic) { if (!StorageValue.TryDecode(b, out var y, out b)) return false; cb = y; kt = StorageValue.KindOf(y); }
+        if (ca != null && cb != null && Family(ks) != Family(kt)) return false;
+        // Against a typed column, a value of a class that type fits is that type's value (SQLite keeps dates and times as
+        // text): '2024-01-05 10:00:00' equals SQL Server's 2024-01-05 10:00:00.000, as it does as a key.
+        if (ca != null && cb == null && StorageValue.Fits(kt).Contains(ca.Value)) ks = kt;
+        else if (cb != null && ca == null && StorageValue.Fits(ks).Contains(cb.Value)) kt = ks;
+        if ((ks == ValueKind.Binary) != (kt == ValueKind.Binary)) return false;
+        // SQLite prints the infinities Inf / -Inf; .NET (and PostgreSQL) read Infinity.
+        if (ca == StorageClass.Real) a = Infinity(a);
+        if (cb == StorageClass.Real) b = Infinity(b);
+        return ValuesEqual(ks, kt, a, b, o);
+    }
+
+    static string Infinity(string real) => real switch { "Inf" => "Infinity", "-Inf" => "-Infinity", _ => real };
+
+    /// <summary>
+    /// Phase D1: the storage class (and its text) a typed value of another engine is written as into a dynamic (SQLite)
+    /// column: integers that fit 64 bits as integers, other numbers as reals while they keep every digit (15), booleans as
+    /// 1 / 0, binary as a blob, and everything else (or a number too long for a real) as text.
+    /// </summary>
+    public static (StorageClass Class, string Text) StorageClassFor(ValueKind kind, string text)
+    {
+        var t = text.Trim();
+        switch (kind)
+        {
+            case ValueKind.Integer or ValueKind.Decimal or ValueKind.Float:
+                if (long.TryParse(t, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l)) return (StorageClass.Integer, l.ToString(CultureInfo.InvariantCulture));
+                if (kind == ValueKind.Float && double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out var f))
+                    return (StorageClass.Real, double.IsPositiveInfinity(f) ? "Inf" : double.IsNegativeInfinity(f) ? "-Inf" : f.ToString("R", CultureInfo.InvariantCulture));
+                if (t.Count(char.IsAsciiDigit) <= 15 && double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && double.IsFinite(d))
+                    return (StorageClass.Real, d.ToString("R", CultureInfo.InvariantCulture));
+                return (StorageClass.Text, text);
+            case ValueKind.Bool:
+                return TryBool(t, out var b) ? (StorageClass.Integer, b ? "1" : "0") : (StorageClass.Text, text);
+            case ValueKind.Binary:
+                return (StorageClass.Blob, "0x" + Hex(t));
+            default:
+                return (StorageClass.Text, text);
+        }
+    }
+}
+
+/// <summary>Phase D1: a SQLite key part ordered by its storage class's rank first (numbers, text, blobs), then by value.</summary>
+public readonly record struct DynamicKey(int Rank, IComparable Value) : IComparable
+{
+    public int CompareTo(object? obj) => obj is DynamicKey o ? Rank != o.Rank ? Rank.CompareTo(o.Rank) : KeyComparers.Compare(Value, o.Value) : 1;
+    public override string ToString() => Value.ToString() ?? "";
 }
 
 /// <summary>

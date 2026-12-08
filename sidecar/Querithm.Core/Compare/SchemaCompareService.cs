@@ -95,7 +95,11 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
             }
             if (model == null || model.Format != SchemaModel.CurrentFormat)
                 throw new QuerithmException("compareFile", $"{name} is not a schema file this version of Querithm can read.");
-            var dialect = providers.All.FirstOrDefault(p => p.Engine == model.Engine)?.SchemaCompare;
+            var provider = providers.All.FirstOrDefault(p => p.Engine == model.Engine);
+            var dialect = provider?.SchemaCompare;
+            // Untrusted input (§3): its text goes into a migration script, so each part is checked on the engine's tokens.
+            if (provider != null && dialect != null && SchemaFileChecks.Refusal(model, dialect, provider.Language) is { } why)
+                throw new QuerithmException("compareFile", $"{name} cannot be used: {why}.");
             return new Loaded(model, new CompareSideInfo
             {
                 Label = $"{name} ({model.Database})", Engine = model.Engine, ServerVersion = model.ServerVersion, CapturedAt = model.CapturedAt, Live = false,

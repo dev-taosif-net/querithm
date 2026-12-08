@@ -9,8 +9,8 @@ namespace Querithm.Providers.Sqlite;
 
 /// <summary>
 /// SQLite (Phase D1): a granted database file (read-only unless the user allowed writes in the shell's dialog) or an
-/// in-memory database, one connection per tab (session-owned, D0d), hardened before any user SQL. Ships hidden behind the
-/// dev setting until its release gates pass.
+/// in-memory database, one connection per tab (session-owned, D0d), hardened before any user SQL. Schema and data compare
+/// (D1): <see cref="SqliteSchemaCompare"/> and <see cref="SqliteDataCompare"/>.
 /// </summary>
 public sealed class SqliteProvider : IDbProvider
 {
@@ -30,10 +30,11 @@ public sealed class SqliteProvider : IDbProvider
     public IDebugProvider? Debugger => null;
     public IDataEditDialect DataEdit { get; } = new SqliteDataEdit();
     public IImportDialect Import { get; } = new SqliteImport();
-    public ISchemaCompareDialect? SchemaCompare => null;
-    public IDataCompareDialect? DataCompare => null;
+    /// <summary>Phase D1: compare between granted files; a migration or sync script writes only where its tab's grant allows writes.</summary>
+    public ISchemaCompareDialect? SchemaCompare { get; } = new SqliteSchemaCompare();
+    public IDataCompareDialect? DataCompare { get; } = new SqliteDataCompare();
     public IReferenceFinder? References => SqliteCompletion.References;
-    /// <summary>Completion Phase 2 slice 1b: no schema compare, but the DDL a rename script needs.</summary>
+    /// <summary>Completion Phase 2 slice 1b: the DDL a rename script needs (BEGIN … COMMIT, no foreign-key guard: renames rewrite references themselves).</summary>
     public IRenameScripts? RenameScripts { get; } = new SqliteRenameScripts();
     public IActivityProvider? Activity => null;
     public ITransactionControl Transactions { get; } = new SqliteTransactions();
@@ -54,8 +55,8 @@ public sealed class SqliteProvider : IDbProvider
         Feature.Transactions => null,
         Feature.DataEdit => null,
         Feature.Import => null,
-        Feature.SchemaCompare or Feature.SchemaCompareApply => "Schema compare is not available for SQLite yet.",
-        Feature.DataCompare or Feature.DataCompareApply => "Data compare is not available for SQLite yet.",
+        Feature.SchemaCompare or Feature.SchemaCompareApply => null,
+        Feature.DataCompare or Feature.DataCompareApply => null,
         Feature.References => null,
         Feature.Monitor => "A SQLite database is a file on this computer: there is no server activity to monitor.",
         _ => "Not available for SQLite.",

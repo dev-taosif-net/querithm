@@ -1,3 +1,4 @@
+using System.Data;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core;
@@ -440,6 +441,172 @@ public class DataCompareTests
         Assert.True(done.Cancelled);
         Assert.Contains((Querithm.Core.FrameKind.EndOfExecution, start.ExecutionId), frames.Written);
         Assert.Equal(0, notifier.Of<DataCompareProgressEvent>().Count(e => e.CompareId == start.CompareId && e.Done && !e.Cancelled));
+    }
+
+    /// <summary>
+    /// A fake SQL Server compare over tables s (source) and t (target) of one session; <paramref name="read"/> answers each
+    /// side's ORDER BY read (the source's text names [s]).
+    /// </summary>
+    static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, Fakes.FakeDbProvider Provider, DataCompareStart Start, string Sid)> StartFakeCompare(
+        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read)
+    {
+        var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit(), CloseAbortsCommand = true };
+        provider.Handler = (cmd, ct) => cmd.CommandText.Contains("ORDER BY") ? read(cmd, cmd.CommandText.Contains("[s]"), ct) : Task.FromResult(Fakes.FakeResult.None);
+        var notifier = new CapturingNotifier();
+        var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), new StalledBatches(), notifier,
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
+        services.DataCompare.StopGrace = TimeSpan.FromMilliseconds(100);
+        var profile = services.Profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
+        services.Metadata.Store.ApplyRefresh(profile.Id, "db", true,
+            [new ObjectStamp(1, "dbo", "s", ObjectKind.Table, 1, null), new ObjectStamp(2, "dbo", "t", ObjectKind.Table, 1, null)], [],
+            new MetadataBundle(
+            [
+                new ColumnRow(1, 1, "id", "int", null, null, null, false, false, false, null), new ColumnRow(1, 2, "v", "nvarchar", 50, null, null, true, false, false, null),
+                new ColumnRow(2, 1, "id", "int", null, null, null, false, false, false, null), new ColumnRow(2, 2, "v", "nvarchar", 50, null, null, true, false, false, null),
+            ], [], [], []), "16");
+        services.Metadata.Cache.Invalidate(profile.Id, "db");
+        var sid = services.Sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Secret = "x", Database = "db" }).SessionId;
+        var start = await services.DataCompare.StartAsync(new DataCompareParams
+        {
+            Source = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "s" },
+            Target = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "t" },
+            Key = ["id"],
+        }, CancellationToken.None);
+        return (services, notifier, provider, start, sid);
+    }
+
+    static async Task<DataCompareProgressEvent> CompareDone(CapturingNotifier notifier, string compareId, TimeSpan within)
+    {
+        var end = DateTime.UtcNow + TestTime.Of(within);
+        DataCompareProgressEvent? done;
+        while ((done = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == compareId && e.Done)) == null)
+        {
+            Assert.True(DateTime.UtcNow < end, "the compare did not end");
+            await Task.Delay(10);
+        }
+        return done;
+    }
+
+    static Fakes.FakeResult Table(IEnumerable<object?[]> rows) => new([Fakes.FakeResult.Table([("c0", typeof(string)), ("c1", typeof(string))], rows.ToArray())]);
+
+    [Fact]
+    public async Task A_cancelled_read_the_server_never_stops_has_its_connection_closed_after_the_grace_and_ends_cancelled()
+    {
+        // Phase D1 review: SQL Server may never acknowledge a cancel. The escalation closes the stuck read's pool connection
+        // StopGrace after the cancel (the read ignores its token here), the run ends Cancelled (its execution too: the
+        // cancelled state was lost once), and the closed connection is discarded, not handed to the next borrower.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Fakes.FakeDbConnection? stuck = null;
+        var (services, notifier, provider, start, sid) = await StartFakeCompare(async (cmd, source, _) =>
+        {
+            if (!source) return Table([]);
+            stuck = cmd.Fake;
+            entered.TrySetResult();
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10); // the token is ignored: no acknowledgement
+            throw new InvalidOperationException("The connection was closed.");
+        });
+        await using var _ = services;
+        await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        Assert.True(services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId }).Cancelled);
+        var done = await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10));
+
+        Assert.True(done.Cancelled);
+        Assert.Null(done.Error);
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(5)), $"took {sw.Elapsed}");
+        Assert.NotEqual(ConnectionState.Open, stuck!.State);
+        Assert.Equal(ExecState.Cancelled, services.Executions.Find(start.ExecutionId)!.State);
+        // The pool never hands the closed connection out again: a new compare reads on open connections only.
+        var used = new System.Collections.Concurrent.ConcurrentBag<Fakes.FakeDbConnection>();
+        provider.Handler = (cmd, ct) =>
+        {
+            used.Add(cmd.Fake);
+            return Task.FromResult(cmd.CommandText.Contains("ORDER BY") ? Table([]) : Fakes.FakeResult.None);
+        };
+        var again = await services.DataCompare.StartAsync(new DataCompareParams
+        {
+            Source = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "s" },
+            Target = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "t" },
+            Key = ["id"],
+        }, CancellationToken.None);
+        Assert.False((await CompareDone(notifier, again.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        Assert.DoesNotContain(stuck, used);
+    }
+
+    [Fact]
+    public async Task A_cancelled_read_that_stops_on_its_token_keeps_its_connection_open()
+    {
+        // The escalation only acts on a read still running StopGrace after the cancel (PostgreSQL, MySQL, Oracle stop at once).
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (services, notifier, provider, start, _) = await StartFakeCompare(async (cmd, source, ct) =>
+        {
+            if (!source) return Table([]);
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return Fakes.FakeResult.None;
+        });
+        await using var _ = services;
+        await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        await Task.Delay(300); // past the grace
+        Assert.All(provider.Opened, c => Assert.Equal(ConnectionState.Open, c.State));
+        Assert.Equal(ExecState.Cancelled, services.Executions.Find(start.ExecutionId)!.State);
+    }
+
+    [Fact]
+    public async Task Closing_the_compare_s_result_stream_never_waits_for_a_driver_cancel_that_blocks()
+    {
+        // SqlClient's cancel on the read's token can block until the server answers. query.close cancels the compare's
+        // execution on the RPC thread: the compare's own token must not run the drivers' cancels there (it was linked to
+        // the execution's, so the close waited as long as the driver did).
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (services, notifier, _, start, _) = await StartFakeCompare(async (cmd, source, ct) =>
+        {
+            if (!source) return Table([]);
+            using var blocking = ct.Register(() => Thread.Sleep(3000)); // the driver's cancel, blocking its caller
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return Fakes.FakeResult.None;
+        });
+        await using var _ = services;
+        await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        services.Executions.Close(start.ExecutionId);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"query.close waited {sw.ElapsedMilliseconds} ms");
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+    }
+
+    [Fact]
+    public async Task A_target_read_error_reaches_the_compare_through_the_read_ahead()
+    {
+        // The target is read ahead on a task of its own: its failure must end the compare with that error, not hang it.
+        var (services, notifier, _, start, _) = await StartFakeCompare((cmd, source, _) => source
+            ? Task.FromResult(Table(Enumerable.Range(1, 100).Select(i => new object?[] { i.ToString(), "v" })))
+            : throw new InvalidOperationException("target read failed"));
+        await using var _ = services;
+        var done = await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10));
+        Assert.False(done.Cancelled);
+        Assert.Contains("target read failed", done.Error);
+        Assert.Equal(ExecState.Failed, services.Executions.Find(start.ExecutionId)!.State);
+    }
+
+    [Fact]
+    public async Task A_merge_that_ends_early_stops_the_target_read_ahead_and_returns_both_connections()
+    {
+        // The source's keys go out of order at its third row while the target's reader is parked on a full read-ahead
+        // queue (5,000 rows, the queue holds 1,000): the compare fails, the target's reader is stopped and awaited, and
+        // both pool connections are back before the compare reports its end.
+        var (services, notifier, _, start, sid) = await StartFakeCompare((cmd, source, _) => Task.FromResult(source
+            ? Table([["1", "v"], ["3", "v"], ["2", "v"]])
+            : Table(Enumerable.Range(1, 5_000).Select(i => new object?[] { i.ToString(), "v" }))));
+        await using var _ = services;
+        var done = await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10));
+        Assert.Contains("order", done.Error);
+        var pool = services.Sessions.PoolFor(services.Sessions.Get(sid));
+        Assert.Equal(pool.Total, pool.IdleCount);
     }
 
     [Fact]

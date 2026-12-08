@@ -705,8 +705,10 @@ export interface ResultGridHandle {
 export type CellTone = "changed" | "added" | "removed" | "muted" | null;
 
 export function ResultGrid({
-  rs, executionId, viewKey = "primary", handleRef, staging, onStaged, onApply, tone, onStatsChange, onViewCell, engine = DEFAULT_ENGINE, visibleColumns,
+  rs, executionId, viewKey = "primary", handleRef, staging, onStaged, onApply, tone, annotate, onStatsChange, onViewCell, engine = DEFAULT_ENGINE, visibleColumns,
 }: {
+  /** Text drawn after a cell's value (a data compare marks a SQLite text that reads like a number); never copied. */
+  annotate?: (row: number, col: number) => string | null;
   engine?: Engine;
   viewKey?: string;
   rs: ArrowResultSet; executionId: string; handleRef?: MutableRefObject<ResultGridHandle | null>; staging?: GridStaging;
@@ -874,10 +876,11 @@ export function ResultGrid({
       }
       const truncated = c.flagField != null && rs.isTruncated(row, col);
       const display = text.length > 300 ? `${text.slice(0, 300)}…` : text;
+      const note = annotate ? annotate(row, col) : null;
       return {
         kind: GridCellKind.Text,
         data: text,
-        displayData: truncated ? `${display} ⋯` : display.replace(/\r?\n/g, " ⏎ "),
+        displayData: (truncated ? `${display} ⋯` : display.replace(/\r?\n/g, " ⏎ ")) + (note ? ` ${note}` : ""),
         allowOverlay: true,
         readonly: true,
         contentAlign: c.kind === "number" || (c.classField != null && isNumberClass(rs.storageClass(row, col))) ? "right" : undefined,
@@ -887,7 +890,7 @@ export function ResultGrid({
     },
     // version re-binds the callback so Glide re-reads cells after batches arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, version, muted, nullColor, staging, stagedCell, tone, colors],
+    [rs, version, muted, nullColor, staging, stagedCell, tone, annotate, colors],
   );
 
   /** Left accent bar on staged cells and a strike line through deleted rows (Glide themes have neither). */

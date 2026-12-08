@@ -37,7 +37,7 @@ public sealed class CompareCounts
 /// </summary>
 public static class DataComparer
 {
-    sealed class Side(IAsyncEnumerator<string?[]> rows, ValueKind[] kinds, string role, ComparePlan plan)
+    sealed class Side(IAsyncEnumerator<string?[]> rows, ValueKind[] kinds, ValueKind[] partner, string role, ComparePlan plan)
     {
         IComparable[]? _last;
         public string?[]? Row;
@@ -52,16 +52,16 @@ public static class DataComparer
             {
                 var text = row[i] ?? throw new QuerithmException("compareKey",
                     $"Key column {plan.KeyNames[i]} is NULL in a {role} row: rows with a NULL key cannot be matched. Pick other key columns.");
-                key[i] = KeyComparers.Normalize(kinds[i], text, plan.PaddedKeys, plan.KeyNames[i]);
+                key[i] = KeyComparers.Normalize(kinds[i], text, plan.PaddedKeys, plan.KeyNames[i], partner[i]);
             }
             if (_last != null)
             {
                 var c = KeyComparers.CompareKeys(_last, key);
                 if (c == 0)
-                    throw new QuerithmException("compareKey", $"The key ({string.Join(", ", plan.KeyNames)}) is not unique in the {role}: {Describe(row, plan.KeyCount)} appears twice.");
+                    throw new QuerithmException("compareKey", $"The key ({string.Join(", ", plan.KeyNames)}) is not unique in the {role}: {Describe(row, plan.KeyCount, kinds)} appears twice.");
                 if (c > 0)
                     throw new QuerithmException("compareOrder",
-                        $"The {role} returned keys in an order the compare cannot reproduce (at {Describe(row, plan.KeyCount)}): its text order differs, e.g. trailing spaces or characters below space in keys.");
+                        $"The {role} returned keys in an order the compare cannot reproduce (at {Describe(row, plan.KeyCount, kinds)}): its text order differs, e.g. trailing spaces or characters below space in keys.");
             }
             _last = key;
             Row = row;
@@ -70,13 +70,14 @@ public static class DataComparer
         }
     }
 
-    static string Describe(string?[] row, int keys) => "(" + string.Join(", ", row.Take(keys).Select(v => v ?? "NULL")) + ")";
+    static string Describe(string?[] row, int keys, ValueKind[] kinds) =>
+        "(" + string.Join(", ", row.Take(keys).Select((v, i) => (kinds[i] == ValueKind.Dynamic ? StorageValue.Display(v) : v) ?? "NULL")) + ")";
 
     public static async Task MergeAsync(IAsyncEnumerator<string?[]> source, IAsyncEnumerator<string?[]> target, ComparePlan plan, CompareCounts counts,
         Func<DiffRow, ValueTask> onDiff, CancellationToken ct)
     {
-        var s = new Side(source, plan.SourceKeyKinds, "source", plan);
-        var t = new Side(target, plan.TargetKeyKinds, "target", plan);
+        var s = new Side(source, plan.SourceKeyKinds, plan.TargetKeyKinds, "source", plan);
+        var t = new Side(target, plan.TargetKeyKinds, plan.SourceKeyKinds, "target", plan);
         var hasS = await s.NextAsync().ConfigureAwait(false);
         var hasT = await t.NextAsync().ConfigureAwait(false);
         var maskBytes = (plan.ValueNames.Length + 7) / 8;
@@ -109,7 +110,12 @@ public static class DataComparer
                 var a = s.Row![k];
                 var b = t.Row![k];
                 // Oracle keeps '' as NULL: with it on either side the two are one value.
-                if (plan.EmptyIsNull) { if (a == "") a = null; if (b == "") b = null; }
+                if (plan.EmptyIsNull)
+                {
+                    // A SQLite empty text arrives tagged ("t").
+                    if (a == "" || (a == "t" && plan.SourceKinds[i] == ValueKind.Dynamic)) a = null;
+                    if (b == "" || (b == "t" && plan.TargetKinds[i] == ValueKind.Dynamic)) b = null;
+                }
                 if (KeyComparers.ValuesEqual(plan.SourceKinds[i], plan.TargetKinds[i], a, b, plan.Options)) continue;
                 mask ??= new byte[maskBytes];
                 mask[i >> 3] |= (byte)(1 << (i & 7));
