@@ -50,7 +50,9 @@ public sealed class CockroachDbLanguageService : IDialectService
                 var at = start;
                 for (var level = 0; at >= 0 && at < outer.Count && level < 4; at = Inner(outer, at), level++)
                 {
-                    // USE / SET database only where a statement starts: `WITH a AS (use int)` is a column, not a switch.
+                    // USE / SET database only where a statement starts: `WITH a AS (use int)` is a column, not a switch. CockroachDB
+                    // refuses them as a statement source (measured v26.2.13: `[USE x]` and `[EXPLAIN ANALYZE SET database = x]` are
+                    // errors, a CTE `AS (SET …)` returns no columns); set_config anywhere is read above.
                     if (start == 0 && SwitchesByStatement(outer, at)) refusal ??= DatabaseSwitchRefusal;
                     if (W(outer, at, "TRUNCATE") || W(outer, at, "IMPORT") || W(outer, at, "RESTORE") || W(outer, at, "REFRESH")
                         || (W(outer, at, "REASSIGN") && W(outer, at + 1, "OWNED")))

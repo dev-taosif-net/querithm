@@ -246,6 +246,12 @@ public sealed class PgCompletionRules
     public static readonly PgCompletionRules Postgres = CreatePostgres("pg", "public", []);
 
     /// <summary>
+    /// CockroachDB (Phase D6): PostgreSQL's rules with CockroachDB's statement forms kept whole (<see cref="PgSplitter"/>'s
+    /// cockroach mode), so completion reads the statement Execute runs; its own document cache key.
+    /// </summary>
+    public static readonly PgCompletionRules Cockroach = CreatePostgres("crdb", "public", [], cockroach: true);
+
+    /// <summary>
     /// One instance per search path a script sets (<c>SET search_path = sales, public</c>; completion audit M6), bounded
     /// like the other dialects' (audit M13): the schema is read while it is typed.
     /// </summary>
@@ -255,19 +261,26 @@ public sealed class PgCompletionRules
         return CreatePostgres("pg:" + path, parts[0], parts[1..]);
     }, StringComparer.Ordinal);
 
-    /// <summary>PostgreSQL's rules with <paramref name="schema"/> first on the search path, then <paramref name="rest"/>.</summary>
-    public static PgCompletionRules PostgresFor(string schema, IReadOnlyList<string> rest) =>
-        rest.Count == 0 && schema == "public" ? Postgres : PostgresBySearchPath.Get(string.Join('\u0001', [schema, .. rest]));
-
-    static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest) => new()
+    static readonly RulesCache<string> CockroachBySearchPath = new(path =>
     {
-        Id = id, DocumentKey = "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = FoldAsciiLower, DefaultSchema = schema, SearchPath = rest,
+        var parts = path.Split('\u0001');
+        return CreatePostgres("crdb:" + path, parts[0], parts[1..], cockroach: true);
+    }, StringComparer.Ordinal);
+
+    /// <summary>PostgreSQL's rules with <paramref name="schema"/> first on the search path, then <paramref name="rest"/>.</summary>
+    public static PgCompletionRules PostgresFor(string schema, IReadOnlyList<string> rest, bool cockroach = false) =>
+        rest.Count == 0 && schema == "public" ? (cockroach ? Cockroach : Postgres)
+        : (cockroach ? CockroachBySearchPath : PostgresBySearchPath).Get(string.Join('\u0001', [schema, .. rest]));
+
+    static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest, bool cockroach = false) => new()
+    {
+        Id = id, DocumentKey = cockroach ? "crdb" : "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = FoldAsciiLower, DefaultSchema = schema, SearchPath = rest,
         // Phase 1 item 6: pg_catalog's functions (signature help) and pg_catalog / information_schema relations.
         BuiltinRoutines = PgCatalogRoutines, SystemRelations = PgCatalogRelations, UnqualifiedSystemSchemas = PgUnqualified,
         IsReserved = w => PgSplitter.Reserved.Contains(w),
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
-        DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens),
+        DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
         RecursiveForwardReference = true,
         BuiltinTypes =
         [

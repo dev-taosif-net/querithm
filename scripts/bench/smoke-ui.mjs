@@ -122,7 +122,7 @@ function oracleNow(sql) {
 /** A value read on the CockroachDB fixture itself (the cockroach CLI in its container), as an outside check. */
 function cockroachNow(sql) {
   const r = spawnSync("docker", ["exec", "-i", "querithm-fixture-cockroach-1", "bash", "-c", '/cockroach/cockroach sql --url="$(cat /cockroach/server.url)" -d querithm --format=tsv'],
-    { input: `${sql};\n`, encoding: "utf8", timeout: 60_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
+    { input: `${sql};\n`, encoding: "utf8", timeout: 10_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
   return (r.stdout ?? "").trim().split("\n").slice(1).join("\n").trim();
 }
 const background = [];

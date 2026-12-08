@@ -122,7 +122,7 @@ export const CONT = 0, START = 1, SEMI = 2, GO = 3;
 
 /** CockroachDB control statements whose ids may come from a SELECT (see Splitter.controlOnly). */
 const CONTROL_VERBS = new Set(["CANCEL", "PAUSE", "RESUME", "DROP", "SHOW"]);
-const CONTROL_WORDS = new Set(["JOBS", "SESSIONS", "QUERIES", "SCHEDULES", "IF", "EXISTS", "FOR", "WHEN", "COMPLETE"]);
+const CONTROL_WORDS = new Set(["ALL", "JOBS", "SESSIONS", "QUERIES", "SCHEDULES", "IF", "EXISTS", "FOR", "WHEN", "COMPLETE"]);
 
 export class Splitter {
   private readonly tsql: boolean;

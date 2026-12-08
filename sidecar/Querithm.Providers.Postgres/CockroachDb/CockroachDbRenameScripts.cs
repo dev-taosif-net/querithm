@@ -4,8 +4,8 @@ using Querithm.Contract.Providers;
 namespace Querithm.Providers.Postgres.CockroachDb;
 
 /// <summary>
-/// The statements of a CockroachDB rename script (Phase D6). CockroachDB has no schema compare in Querithm yet, so this is
-/// its own DDL dialect for renames. A rename script on CockroachDB is one <c>ALTER … RENAME</c> and nothing else: views
+/// The statements of a CockroachDB rename script (Phase D6), apart from schema compare's dialect because a rename script
+/// on CockroachDB is one <c>ALTER … RENAME</c> and nothing else: views
 /// and routines that read the target block the rename (the finder's <c>BlocksRename</c>, refused before any script) and
 /// triggers, foreign keys and sequence defaults follow it by id (measured v26.2.13). DDL commits an open transaction
 /// there (<c>autocommit_before_ddl</c>), so the script has no BEGIN / COMMIT: the single statement is all or nothing.

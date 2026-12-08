@@ -15,7 +15,8 @@ namespace Querithm.Providers.Postgres.CockroachDb;
 /// text are left to PostgreSQL's rules) are refused as keys by <see cref="ValueKind.Unordered"/>.</item>
 /// </list>
 /// CockroachDB has no <c>OVERRIDING SYSTEM VALUE</c>: a sync script cannot insert into a GENERATED ALWAYS identity
-/// column (the server refuses the insert and the script's transaction rolls back).
+/// column (the server refuses the insert and the script's transaction rolls back). A custom query runs as a derived table,
+/// where CockroachDB refuses AS OF SYSTEM TIME (a syntax error there, measured), so the hint does not offer it.
 /// </summary>
 public sealed class CockroachDbDataCompare : IDataCompareDialect
 {
@@ -37,7 +38,7 @@ public sealed class CockroachDbDataCompare : IDataCompareDialect
     public (string Prefix, string Body) DerivedQuery(string sql) => _pg.DerivedQuery(sql);
 
     public string IsolationHint =>
-        "Rows that change while the compare reads show up as differences: compare a quiet copy, or read both sides at one time with AS OF SYSTEM TIME in a custom query.";
+        "Rows that change while the compare reads show up as differences: compare a quiet copy.";
 
     public (string On, string Off)? IdentityInsert(string table) => null;
     public string? InsertOverriding => null;

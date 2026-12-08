@@ -77,7 +77,7 @@ sealed class PgSplitter
     bool _controlOnly;
 
     static readonly HashSet<string> ControlVerbs = Set("CANCEL PAUSE RESUME DROP SHOW");
-    static readonly HashSet<string> ControlWords = Set("JOBS SESSIONS QUERIES SCHEDULES IF EXISTS FOR WHEN COMPLETE");
+    static readonly HashSet<string> ControlWords = Set("ALL JOBS SESSIONS QUERIES SCHEDULES IF EXISTS FOR WHEN COMPLETE");
 
     PgSplitter(List<PgToken> tokens, bool cockroach)
     {

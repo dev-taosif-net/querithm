@@ -492,6 +492,7 @@ public class CockroachDbTests
     [InlineData("CANCEL QUERIES IF EXISTS SELECT query_id FROM [SHOW CLUSTER QUERIES]")]
     [InlineData("RESUME JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
     [InlineData("SHOW JOBS WHEN COMPLETE SELECT job_id FROM [SHOW JOBS]")]
+    [InlineData("PAUSE ALL JOBS FOR SCHEDULES\nSELECT id FROM [SHOW SCHEDULES]")]
     [InlineData("ALTER TABLE t EXPERIMENTAL_RELOCATE LEASE SELECT 1, 1")]
     [InlineData("ALTER TABLE t RELOCATE VOTERS SELECT ARRAY[1, 2, 3], 1")]
     [InlineData("SELECT * FROM [SHOW PUBLIC CLUSTER SETTINGS]")]
@@ -645,6 +646,37 @@ public class CockroachDbTests
         Assert.Contains(notes, n => n.Contains("column families") && n.Contains("cp.fam"));
         Assert.Contains(notes, n => n.Contains("LOCALITY") && n.Contains("r.t"));
         Assert.Empty(CockroachDbSchemaCompare.Notes([], []));
+    }
+
+    [Fact]
+    public void A_primary_key_on_hidden_columns_is_left_out_or_kept_by_its_visible_columns()
+    {
+        ModelTable T(string name, params string[] key) => new()
+        {
+            Schema = "app", Name = name, Columns = [new ModelColumn { Name = "id", Type = "bigint" }, new ModelColumn { Name = "v", Type = "bigint" }],
+            PrimaryKey = new ModelKey { Name = name + "_pkey", Columns = key },
+        };
+        var model = new SchemaModel
+        {
+            Engine = Engine.CockroachDb, ServerVersion = "13.0.0", MajorVersion = 13, Database = "querithm", CapturedAt = 0, Schemas = ["app"], Extensions = [],
+            Tables = [T("nopk", "rowid"), T("hpk", "crdb_internal_id_shard_4", "id"), T("plain", "id")], Modules = [], Sequences = [], Types = [],
+        };
+        var adapted = CockroachDbSchemaCompare.Adapt(model, []);
+        Assert.Null(adapted.Tables.Single(t => t.Name == "nopk").PrimaryKey);
+        Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "hpk").PrimaryKey!.Columns);
+        Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "plain").PrimaryKey!.Columns);
+        Assert.Contains(adapted.NotCompared, n => n.Contains("hash-sharded primary key") && n.Contains("app.hpk"));
+        Assert.DoesNotContain(adapted.NotCompared, n => n.Contains("nopk"));
+    }
+
+    [Fact]
+    public void Completion_reads_CockroachDB_statements_as_Execute_splits_them()
+    {
+        const string sql = "SELECT 1\nUPSERT INTO t (id) SELECT 2\nSELECT 3";
+        var tokens = PgTokenizer.Tokenize(sql);
+        Assert.Equal(3, Querithm.Intelligence.PgSql.Completion.PgCompletionRules.Cockroach.Statements(sql, tokens).Count);
+        Assert.Equal(PgTokenizer.Statements(tokens).Count, Querithm.Intelligence.PgSql.Completion.PgCompletionRules.Postgres.Statements(sql, tokens).Count);
+        Assert.Equal("crdb", Querithm.Intelligence.PgSql.Completion.PgCompletionRules.Cockroach.DocumentKey);
     }
 
     [Fact]

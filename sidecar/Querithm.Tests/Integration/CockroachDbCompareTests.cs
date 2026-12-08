@@ -32,6 +32,8 @@ public class CockroachDbCompareTests
         CREATE VIEW v_big AS SELECT id, email FROM customer WHERE score > 10;
         CREATE VIEW v_big2 AS SELECT id FROM v_big;
         CREATE FUNCTION f_double(x INT8) RETURNS INT8 LANGUAGE SQL AS $$ SELECT x + x $$;
+        CREATE TABLE nopk (v INT8);
+        CREATE TABLE hpk (id INT8 PRIMARY KEY USING HASH WITH (bucket_count = 4), v INT8);
         """;
 
     const string Target = """
@@ -68,6 +70,10 @@ public class CockroachDbCompareTests
             Assert.Equal(CompareClass.Different, Item("v_big").Class);
             Assert.Equal(CompareClass.SourceOnly, Item("f_double").Class);
             Assert.Contains(cmp.Notes, n => n.Contains("column families") && n.Contains("fam"));
+            // Review of D6: keys on hidden columns (the implicit rowid, a hash-sharded key's shard column) are not columns
+            // the script could name.
+            Assert.Contains(cmp.Notes, n => n.Contains("hash-sharded primary key") && n.Contains("hpk"));
+            Assert.Equal(CompareClass.SourceOnly, Item("nopk").Class);
 
             var migration = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = cmp.Items.Select(i => i.Key).ToArray(), IncludeDataLoss = true });
             Assert.False(migration.Transactional);

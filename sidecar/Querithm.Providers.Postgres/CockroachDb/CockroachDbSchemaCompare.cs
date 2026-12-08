@@ -44,12 +44,24 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     internal static SchemaModel Adapt(SchemaModel model, IReadOnlyList<string> tableNotes)
     {
         var db = model.Database;
+        var shardedKeys = new List<string>();
         var tables = model.Tables.Select(t =>
         {
             // A constraint on a hidden column is CockroachDB's own (a hash-sharded index's shard check): the index creates it.
             var visible = t.Columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+            // A primary key on hidden columns: the implicit rowid of a table declared without one (CockroachDB makes it
+            // again for a table created without a key), or a hash-sharded key's shard column before its own columns
+            // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}).
+            var pk = t.PrimaryKey;
+            if (pk != null && !pk.Columns.All(visible.Contains))
+            {
+                var kept = pk.Columns.Where(visible.Contains).ToArray();
+                if (kept.Length > 0) shardedKeys.Add($"{t.Schema}.{t.Name}");
+                pk = kept.Length == 0 ? null : pk with { Columns = kept };
+            }
             return t with
             {
+                PrimaryKey = pk,
                 Checks = t.Checks.Where(c => c.Columns.All(visible.Contains)).ToArray(),
                 Uniques = t.Uniques.Where(u => u.Columns.All(visible.Contains)).ToArray(),
                 Indexes = t.Indexes.Select(i => i with { Definition = i.Definition == null ? null : StripDatabase(i.Definition, db) }).ToArray(),
@@ -57,7 +69,11 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
         }).ToArray();
         var modules = model.Modules.Select(m => m with { Definition = m.Definition == null ? null : StripDatabase(m.Definition, db) }).ToList();
         modules = WithReferences(modules, tables, model.Sequences);
-        return model with { Tables = tables, Modules = modules.ToArray(), NotCompared = [.. model.NotCompared, .. tableNotes] };
+        var keyNotes = shardedKeys.Count == 0 ? [] : new[]
+        {
+            $"{shardedKeys.Count} table(s) with a hash-sharded primary key ({string.Join(", ", shardedKeys.Take(5))}{(shardedKeys.Count > 5 ? ", …" : "")}): the key is compared by its columns, and a table the script creates gets it without USING HASH",
+        };
+        return model with { Tables = tables, Modules = modules.ToArray(), NotCompared = [.. model.NotCompared, .. tableNotes, .. keyNotes] };
     }
 
     /// <summary>

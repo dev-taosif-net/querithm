@@ -193,21 +193,20 @@ public sealed class CockroachDbMetadata : IMetadataProvider
         "SELECT c.oid::INT8, s.estimated_row_count FROM [SHOW TABLES] AS s"
         + " JOIN pg_catalog.pg_namespace AS n ON n.nspname = s.schema_name"
         + " JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = s.table_name"
-        + " WHERE c.oid = ANY(@ids::OID[]) AND s.type IN ('table', 'materialized view')";
+        + " WHERE s.type IN ('table', 'materialized view')";
 
     public Task<RowCount[]> GetRowCountsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) =>
         CockroachDbErrors.ReadAsync(async t =>
         {
+            // One read of SHOW TABLES for the whole database (it lists every table anyway), matched to the ids asked for.
+            var wanted = objectIds.ToHashSet();
             var list = new List<RowCount>();
-            foreach (var chunk in objectIds.Chunk(500))
-            {
-                await using var cmd = (NpgsqlCommand)c.CreateCommand();
-                cmd.CommandText = RowCountsSql;
-                cmd.Parameters.AddWithValue("ids", chunk.ToArray());
-                await using var r = await cmd.ExecuteReaderAsync(t).ConfigureAwait(false);
-                while (await r.ReadAsync(t).ConfigureAwait(false))
+            await using var cmd = (NpgsqlCommand)c.CreateCommand();
+            cmd.CommandText = RowCountsSql;
+            await using var r = await cmd.ExecuteReaderAsync(t).ConfigureAwait(false);
+            while (await r.ReadAsync(t).ConfigureAwait(false))
+                if (wanted.Contains(r.GetInt64(0)))
                     list.Add(new RowCount { ObjectId = r.GetInt64(0), Rows = r.IsDBNull(1) ? null : r.GetInt64(1), Estimated = true });
-            }
             return list.ToArray();
         }, ct);
 
