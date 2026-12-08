@@ -8,7 +8,7 @@ import { useTabs } from "../store/tabs";
 import { useUi } from "../store/ui";
 import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
-import { activateTab, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, runQuery, workspaceHooks } from "./actions";
+import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, runQuery, workspaceHooks } from "./actions";
 import { shell } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
@@ -739,15 +739,38 @@ async function useProd(profileId: string, secret: string) {
   await sleep(300);
 }
 
-/** Starts n long queries on separate tabs/sessions (metric 14). */
+/** Starts n long queries on separate tabs/sessions (metric 14); returns their tabs for stopConcurrent. */
 async function startConcurrent(n = 5, seconds = 60) {
   const active = useTabs.getState().activeId;
+  const ids: string[] = [];
   for (let i = 0; i < n; i++) {
     const id = newQueryTab({ profileId: fixtureProfile, text: `WAITFOR DELAY '00:${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}';`, activate: false });
+    ids.push(id);
     void runQuery(id);
   }
   if (active) activateTab(active);
   await sleep(500);
+  return ids;
+}
+
+/**
+ * Cancels and closes metric 14's queries once it is measured. Left running, they kept a stream open for their 60 s, and
+ * while any stream is open the result budget clears no shown run: #13budget, measured within that minute, released 1 of
+ * its 4 results (CI 2026-12-07/08, `streaming` in resultHoldings named these five runs).
+ */
+async function stopConcurrent(ids: string[]) {
+  await Promise.all(ids.map((id) => cancelQuery(id)));
+  const deadline = Date.now() + 15_000;
+  const running = () => ids.some((id) => {
+    const ex = useTabs.getState().tabs[id]?.activeExecutionId;
+    return !!ex && !!executionData.get(ex) && !executionData.get(ex)!.streamEnded;
+  });
+  while (running() && Date.now() < deadline) await sleep(100);
+  // A tab whose run did not end would ask before closing (a dialog nobody answers here): leave it.
+  for (const id of ids) {
+    const ex = useTabs.getState().tabs[id]?.activeExecutionId;
+    if (!ex || executionData.get(ex)?.streamEnded !== false) await closeTab(id);
+  }
 }
 
 let fixtureDb = "";
@@ -1061,6 +1084,7 @@ export function installBench() {
     bigResult,
     resultBudget,
     resultHoldings,
+    stopConcurrent,
     closeTabs: async (ids: string[]) => {
       for (const id of ids) await closeTab(id);
     },

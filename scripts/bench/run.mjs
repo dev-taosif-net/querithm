@@ -1644,8 +1644,10 @@ async function uiMetrics() {
     record("37mounted", lay.mounted, { sets: lay.sets });
     record("37memory", lay.memoryDeltaBytes == null ? NaN : lay.memoryDeltaBytes / 1024 / 1024);
     const frames = await page.evaluate(async () => {
-      await window.__bench.startConcurrent(5, 60);
-      return window.__bench.frameDrops(15_000);
+      const ids = await window.__bench.startConcurrent(5, 60);
+      try { return await window.__bench.frameDrops(15_000); }
+      // Ended here, not after their 60 s: an open stream keeps the result budget from clearing anything (#13budget).
+      finally { await window.__bench.stopConcurrent(ids); }
     });
     record(14, frames.filter((f) => f > 32).length, { frames: frames.length, worstMs: Math.max(...frames) });
     const flood = await page.evaluate(() => window.__bench.messageFlood(100_000, 2000));

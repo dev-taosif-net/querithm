@@ -154,6 +154,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   about 66,000 JOINs, UNION ALL rows of a seed script, EXCEPTs or INTERSECTs; about 33,000 LEFT / RIGHT / FULL OUTER or
   CROSS JOINs) is now refused for analysis (750,000 before): on Production it then asks for the destructive-run
   confirmation, and editor help is off for it. Next: one line in the next `docs/release-notes/` under Production safety.
+- **2026-12-08 · UI · one long query keeps the result budget from clearing any shown result.** `enforceResultBudget`
+  (`src/app/actions.ts` ~901) clears no shown run while any stream is open, whatever its size: a 60 s `WAITFOR` in one
+  tab with no rows held four hidden 1M-row results (1.2 GB against 512 MB) in CI's #13budget. The bench now stops its
+  own long queries first (`stopConcurrent`), but a user with a long-running query in one tab and big results in others
+  keeps them all until it ends. Next: count only streams that already hold rows (or more than a few MB) as "still
+  streaming"; a `resultBudget.test.ts` case with a running empty stream.
 ## Busy feedback
 
 - **2026-12-07 · All engines · a COMMIT or ROLLBACK that never answers has no Cancel** (decided, not built). Script as,
