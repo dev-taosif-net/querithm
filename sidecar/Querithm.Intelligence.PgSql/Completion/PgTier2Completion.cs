@@ -45,7 +45,7 @@ public static class PgTier2Completion
     static SchemaSnapshot? Snapshot(ISchemaSource source, string? profileId, string? database)
     {
         try { return source.Get(profileId, database); }
-        catch { return null; }
+        catch (Exception e) when (e is not OperationCanceledException) { Report(e); return null; }
     }
 
     static readonly SchemaSnapshot NoSnapshot = new() { ProfileId = "", Database = "", Objects = [], Fks = [] };
@@ -153,7 +153,10 @@ public static class PgTier2Completion
             var q = chain[0];
             // An unaliased name that is no relation (FROM sales.| while typing) leaves the schema reading below.
             var names = PgCompletionRules.Current.Names;
-            if ((visible.FirstOrDefault(s => names.Equals(s.Label, q) && !s.InsertTarget) ?? visible.FirstOrDefault(s => names.Equals(s.Label, q))) is { } src &&
+            // A FROM item's label (table name or alias) compares as table names do (MySQL lower_case_table_names = 0: `ORDERS.`
+            // is not `orders`, Gemini review 2026-12-08).
+            var labels = PgCompletionRules.Current.RelationNames;
+            if ((visible.FirstOrDefault(s => labels.Equals(s.Label, q) && !s.InsertTarget) ?? visible.FirstOrDefault(s => labels.Equals(s.Label, q))) is { } src &&
                 !(src is { Kind: SourceKind.Relation, Alias: null } && !r.IsRelation(src.Schema, src.Name, scope, src.Offset)))
             {
                 foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}");
@@ -180,16 +183,25 @@ public static class PgTier2Completion
             // A table INSERT / UPDATE / DELETE / MERGE writes is never a system view (INSERT INTO information_schema.|),
             // as T-SQL leaves them out (review 2026-12-03).
             var dml = WriteTarget(ctx.Before, ctx.Before.Count - 2 * chain.Count - 1);
-            if (r.Schema is { } s && s.Schemas.Contains(q))
-                foreach (var o in s.Snapshot.Objects.Concat(dml ? [] : PgCompletionRules.Current.SystemRelations)
-                             .Where(o => names.Equals(o.Schema, q) && !(dml && PgSchema.IsSystem(o)) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer)))
+            // lower_case_table_names = 0 (MySQL): `Shop.` lists the database spelled exactly so, `INFORMATION_SCHEMA.` in any
+            // case as the server reads it (review 2026-12-08).
+            var rules = PgCompletionRules.Current;
+            if (r.Schema is { } s && (s.Schemas.Contains(q) || rules.CaseInsensitiveSchemas.Contains(q)))
+                foreach (var o in s.Snapshot.Objects.Concat(dml ? [] : rules.SystemRelations)
+                             .Where(o => rules.SchemaNames(o.Schema).Equals(o.Schema, q)
+                                         && !(dml && PgSchema.IsSystem(o)) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer)))
                     items.Add(o.Name, Kind(o), o.ReturnType ?? (PgSchema.IsSystem(o) ? "system " + KindText(o) : KindText(o)), s.IsRowset(o) || o.Kind == ObjectKind.Tvf ? "1" : "3",
                         PgIdent.Quote(o.Name) + (PgSchema.IsSystem(o) && o.Kind == ObjectKind.Tvf ? "()" : ""));
             return;
         }
         if (chain.Count == 2)
+        {
+            // `app.emp.| FROM app.emp@remote`: the remote table, whose columns are unknown (Gemini review 2026-12-08).
+            var rel = PgCompletionRules.Current.RelationNames;
+            if (visible.Any(s => s.Remote && rel.Equals(s.Name, chain[1]) && (s.Schema == null || rel.Equals(s.Schema, chain[0])))) return;
             foreach (var c in r.Relation(chain[0], chain[1], scope, ctx.WordStart) ?? [])
                 items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{chain[0]}.{chain[1]}.{c.Name}");
+        }
     }
 
     static CompletionKind Kind(SnapObject o) => o.Kind switch
@@ -247,7 +259,7 @@ public static class PgTier2Completion
             var bare = rules.Unqualified(o.Schema);
             var label = bare ? o.Name : $"{o.Schema}.{o.Name}";
             var insert = bare ? PgIdent.Quote(o.Name) : $"{PgIdent.Quote(o.Schema)}.{PgIdent.Quote(o.Name)}";
-            items.Add(label, Kind(o), KindText(o), rules.Names.Equals(o.Schema, rules.DefaultSchema) ? "2" : "3", insert);
+            items.Add(label, Kind(o), KindText(o), rules.RelationNames.Equals(o.Schema, rules.DefaultSchema) ? "2" : "3", insert);
         }
         // System relations reached unqualified (pg_catalog, Oracle V$ / ALL_ / USER_): once two letters are typed, and only
         // those the typed letters start — hundreds of them would bury the user's own tables (item 6).

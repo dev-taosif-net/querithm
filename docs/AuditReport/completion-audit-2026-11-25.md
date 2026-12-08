@@ -14,7 +14,7 @@ Status labels used below:
 - **Read** — the code path was traced end to end and the defect follows from the code.
 - **Suspected** — traced, but the outcome depends on engine behaviour not run here (needs an integration test).
 
-## Status (updated 2026-12-02: Phase 0 and Phase 1 done except the items marked open)
+## Status (updated 2026-12-08: every finding fixed except the two marked open; Phase 2 is the roadmap left)
 
 | Finding | State | Verified by |
 |---|---|---|
@@ -69,7 +69,18 @@ Status labels used below:
 | Phase 1 item 8 smart insertion | Done (2026-12-02), tier 1, every engine: column picker (multi-select with types: select list, GROUP BY, ORDER BY, INSERT column list; command palette), INSERT and UPDATE expansions one column a line with type / NOT NULL / default comments, the VALUES position hint (the current column in bold), expanding every `*` of a script, CASE and OVER snippets, alias patterns (Settings) | `smartInsertion.test.ts` (every engine), `ColumnPickerDialog.test.tsx`, `commands.test.ts` |
 | Cross-database objects, linked-server names (item 4 rest, T-SQL low item) | Done (2026-12-02): `OtherDb.schema.|` lists that database's objects (its snapshot, loaded on first use) in tier 1 as in tier 2; MySQL `otherdb.|` its tables; a linked server's `Srv.Db.dbo.|` no longer resolves against this server | `searchPath.test.ts`, `SearchPathCompletionTests` |
 | Corpus size (Phase 1 exit) | Done: tier 2 corpus 102–114 cases per engine (651 cases in all), tier 1 corpus about 120 per engine (723) | `Tier2CorpusTests.Every_engine_has_at_least_100_cases`, `corpus.test.ts` |
-| The other low items (T-SQL alias / temp-table labels unquoted, de-duplication by label across kinds, usage-score decay, `lang.forget` and text-keyed caches, temp tables leaking across batches; DuckDB `* EXCLUDE / REPLACE` and `COLUMNS()`, SQLite `json_each`, PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, unlogged tier-2 exceptions; SQL Server index columns split on `,`; the same-named function and table collision in tier 1) | Open: not part of a Phase 1 item; carried to Phase 2 | — |
+| T-SQL low items: alias / temp-table / cursor labels unquoted, de-duplication by label across kinds (a `Year` column hid `YEAR()`), temp tables created in a procedure body leaking past GO, `lang.forget` leaving a closed tab's declaration parses in the shared cache, greedy camel hump (`oid` missed `OrderItemId`, every tier-2 engine) | Fixed (2026-12-08): labels through `Quote`; one item per name and kind family (as the webview merges); a module's temp tables count only inside it; the closed document's own parses dropped on forget (an open tab's stay); tier 1's backtracking matcher in `CompletionFilter` | `TSqlCompletionAuditTests`, `MemoryAuditLanguageTests`, `CompletionFilterTests` (each failed before) |
+| Usage-score decay | Fixed (2026-12-08): a stored decayed score (store v16, `completion_usage.score`), each use decays it and adds 1; the webview decays on to the moment it ranks | `CompletionUsageTests`, `StoreMigrationTests`, `usage.test.ts` |
+| Oracle `emp@remote` resolved to the local table | Fixed (2026-12-08) in both tiers: the link marks the reference remote (no columns), the alias after it is still read | `Tier2LowItemsTests`, `auditRegressions.test.ts` |
+| DuckDB `* EXCLUDE / REPLACE / RENAME`, `COLUMNS()` | Fixed (2026-12-08): tier 2 expands the star and applies the modifiers, `COLUMNS(*)` and `COLUMNS('regex')` (column names matched as DuckDB does, §16); tier 1 applies EXCLUDE / RENAME to a CTE's or derived table's star | `Tier2LowItemsTests`, `auditRegressions.test.ts` |
+| SQLite `json_each` / `json_tree` one made-up column | Fixed (2026-12-08): their eight columns | `Tier2LowItemsTests` |
+| PostgreSQL folded non-ASCII letters | Fixed (2026-12-08): A–Z only, in tier 2, find usages, `SET search_path` and tier 1 | `Tier2LowItemsTests`, `engines.test.ts` |
+| MySQL `lower_case_table_names` / ANSI_QUOTES ignored | Fixed in tier 2 (2026-12-08): each refresh reads them (`SchemaSnapshot.NameRules`, store v16); tier 2 lexes and compares by them. **Open in tier 1** (its lexer keeps the default reading; never a wrong insertion, §16; [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)) | `Tier2LowItemsTests`, `Integration/MySqlCaseTests` (MySQL 8.4 with lower_case_table_names 0 and 1) |
+| Unlogged tier-2 exceptions | Fixed: the resolver's (Phase 1) and the snapshot read's (2026-12-08) go to `PgTier2Completion.OnError` | `Tier2LowItemsTests` |
+| SQL Server index columns joined and split on `,` | Fixed (2026-12-08): one row per key column, grouped in C# | `SqlServerMetadataAuditIntegrationTests` (a `[a,b]` column; run on a SQL Server 2022 container) |
+| Same-named function and table in tier 1 (`schemaIndex.ts`) | Fixed (2026-12-08): a qualified lookup of one kind finds it beside an object of another | `schemaIndex.test.ts` |
+| M7 GO splitting quadratic | Fixed (2026-11-25, the scan resumes); regression test added 2026-12-08: 4× the GOs must cost under 10× the time (the old scan read 45.6× for 8×, 14.7 s at 16,000 GOs) | `GoBatchScaleTests` |
+| M24 snapshot as JSON over IPC | Measured (2026-12-08, §14 #9c): 10,000 tables × 30 columns and 3,000 FKs are 34.6 MiB of JSON, serialized in a median 172 ms. **Open**: the redesign is Phase 2 item 7 (large-schema mode) | `SnapshotPayloadTests` |
 
 ### Review of the Phase 0 changes (2026-11-25, second pass)
 
@@ -367,5 +378,6 @@ Record each run in `bench/results/`. A regression of more than 20 % fails the ch
   `engineRestarted`).
 - Exit criteria: §14 #4 p95 1.71–3.45 ms on 5,000 tables (≤ 5 ms); #5b p95 55.5–62.4 ms (≤ 150 ms); #5c p95 at most
   11.3 ms on a quiet machine (≤ 50 ms; a busy one read 61 ms once, so it runs in the `timing` collection); a superseded
-  request stops in a median 0.08–0.23 ms (≤ 50 ms). M25 has no regression test: it stays open.
+  request stops in a median 0.08–0.23 ms (≤ 50 ms). M25 had no regression test then; it was fixed with one on 2026-12-02
+  (status table).
 

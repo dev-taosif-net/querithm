@@ -57,6 +57,11 @@ public sealed record CompletionUsage
     public long Uses { get; init; }
     /// <summary>Unix milliseconds.</summary>
     public long LastUsedAt { get; init; }
+    /// <summary>
+    /// The ranking weight at <see cref="LastUsedAt"/>: each use halved the previous one per two weeks since it, then added
+    /// 1. The webview decays it further up to the moment it ranks.
+    /// </summary>
+    public double Score { get; init; }
 }
 
 public sealed record CompletionItem

@@ -53,18 +53,23 @@ public static class MySqlCompletion
     static readonly HashSet<string> Modifiers = new(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>One instance per lexer mode and database, bounded (audit M13): a USE typed in the script grows a letter at a time.</summary>
-    static readonly RulesCache<(MySqlLexMode, string)> Cache = new(Create);
+    static readonly RulesCache<(MySqlLexMode, string, bool)> Cache = new(Create);
 
     internal static int CachedRules => Cache.Count;
 
     /// <summary>Rules with <paramref name="database"/> as the default schema (one instance each: it caches its snapshot index).</summary>
-    public static PgCompletionRules RulesFor(MySqlLexMode mode, string database) => Cache.Get((mode, database));
+    /// <param name="exactNames">lower_case_table_names = 0: table and database names compare case-sensitively.</param>
+    public static PgCompletionRules RulesFor(MySqlLexMode mode, string database, bool exactNames = false) => Cache.Get((mode, database, exactNames));
 
     static readonly IReadOnlyList<Contract.SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("mysql");
 
-    static PgCompletionRules Create((MySqlLexMode, string) k) => new()
+    /// <summary>The one database the server reads in any case under lower_case_table_names = 0.</summary>
+    static readonly IReadOnlySet<string> InformationSchema = new HashSet<string>(["information_schema"], StringComparer.OrdinalIgnoreCase);
+
+    static PgCompletionRules Create((MySqlLexMode, string, bool) k) => new()
     {
-        Id = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}:{k.Item2}",
+        Id = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}{(k.Item3 ? ":cs" : "")}:{k.Item2}",
+        ExactRelationNames = k.Item3, CaseInsensitiveSchemas = InformationSchema,
         DocumentKey = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}",
         Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = k.Item2,
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,

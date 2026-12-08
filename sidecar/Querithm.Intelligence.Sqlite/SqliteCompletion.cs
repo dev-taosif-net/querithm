@@ -67,6 +67,19 @@ public static class SqliteCompletion
         return result;
     }
 
+    /// <summary>
+    /// The columns json_each and json_tree return as a row source (sqlite.org/json1.html; the hidden json and root
+    /// arguments left out, as tier 1 does). Before (completion audit, low item) they had none, so FROM json_each(x) j
+    /// gave the one made-up column a scalar function gets.
+    /// </summary>
+    static readonly SnapColumn[] JsonTableColumns =
+    [
+        new() { Name = "key", Type = "ANY", Nullable = true }, new() { Name = "value", Type = "ANY", Nullable = true },
+        new() { Name = "type", Type = "TEXT" }, new() { Name = "atom", Type = "ANY", Nullable = true },
+        new() { Name = "id", Type = "INTEGER" }, new() { Name = "parent", Type = "INTEGER", Nullable = true },
+        new() { Name = "fullkey", Type = "TEXT" }, new() { Name = "path", Type = "TEXT" },
+    ];
+
     static SnapObject F(string name, string description, params string[] parameters) => new()
     {
         Schema = "", Name = name, Kind = ObjectKind.Func, ReturnType = description,
@@ -189,8 +202,8 @@ public static class SqliteCompletion
         F("json_quote", "X as a JSON value.", "X"),
         F("json_group_array", "A JSON array of the group's values.", "value"),
         F("json_group_object", "A JSON object of the group's name / value pairs.", "name", "value"),
-        F("json_each", "One row per element of the top-level array or object of X (at path P).", "X", "[P]"),
-        F("json_tree", "One row per element of X (at path P), recursively.", "X", "[P]"),
+        F("json_each", "One row per element of the top-level array or object of X (at path P).", "X", "[P]") with { Columns = JsonTableColumns },
+        F("json_tree", "One row per element of X (at path P), recursively.", "X", "[P]") with { Columns = JsonTableColumns },
     ];
 
     public static readonly PgCompletionRules Rules = new()

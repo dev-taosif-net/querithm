@@ -867,13 +867,28 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         };
     }
 
+    /// <summary>
+    /// How the connected server reads names, as its last refresh read them (<see cref="SchemaSnapshot.NameRules"/>):
+    /// sql_mode ANSI_QUOTES makes "x" a name, lower_case_table_names = 0 makes table names case-sensitive. Before
+    /// (completion audit, low item) completion always read the default sql_mode and compared names ignoring case. Without
+    /// a snapshot (or before its first refresh) the defaults stay.
+    /// </summary>
+    (MySqlLexMode Mode, bool ExactNames) ServerReading(ISchemaSource schema, string? profileId, string? database)
+    {
+        NameRules? rules = null;
+        try { rules = schema.Get(profileId, database)?.NameRules; }
+        catch (Exception e) when (e is not OperationCanceledException) { /* the defaults; PgTier2Completion reports a failing read */ }
+        return rules is null ? (_mode, false) : (_mode with { AnsiQuotes = rules.AnsiQuotes }, rules.TableNamesCaseSensitive);
+    }
+
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct)
     {
         // A request already superseded does no work; the USE scan below stops on the token too.
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode, p.Database) ?? p.Database;
-        using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(_mode, database ?? ""));
+        var (mode, exact) = ServerReading(schema, p.ProfileId, p.Database);
+        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), mode, p.Database) ?? p.Database;
+        using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(mode, database ?? "", exact));
         return PgTier2Completion.Complete(p with { Database = database }, schema, ct);
     }
 
@@ -881,8 +896,9 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     {
         ct.ThrowIfCancellationRequested();
         using var cancel = Tier2Cancellation.Use(ct);
-        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), _mode, p.Database) ?? p.Database;
-        using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(_mode, database ?? ""));
+        var (mode, exact) = ServerReading(schema, p.ProfileId, p.Database);
+        var database = MySqlCompletion.DatabaseAt(p.DocId, p.Text ?? "", Math.Clamp(p.Offset, 0, (p.Text ?? "").Length), mode, p.Database) ?? p.Database;
+        using var _ = PgCompletionRules.Use(MySqlCompletion.RulesFor(mode, database ?? "", exact));
         return PgTier2Completion.Signature(p with { Database = database }, schema, ct);
     }
 

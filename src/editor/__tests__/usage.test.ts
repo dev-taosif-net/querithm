@@ -25,6 +25,68 @@ describe("completion usage", () => {
     expect(U.usageScores("p", "other", now)).not.toBe(s); // per database
   });
 
+  it("an old favourite used once more adds one use, not its whole lifetime count (audit low item)", async () => {
+    const now = 400 * DAY;
+    rpc.mockResolvedValue([
+      // 50 uses a year ago: the sidecar's score has decayed to next to nothing since.
+      { item: "old", uses: 50, lastUsedAt: now - 365 * DAY, score: 50 },
+      { item: "lately", uses: 2, lastUsedAt: now - DAY, score: 2 },
+    ]);
+    U.usageScores("p", "db", now);
+    await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0));
+    U.recordUsage("old", "p", "db", now);
+    const s = U.usageScores("p", "db", now);
+    // Before: 10 x 51 uses at full weight = 510 against 19 for the item used twice yesterday.
+    expect(s.get("old")).toBe(10);
+    expect(s.get("lately")!).toBeGreaterThan(s.get("old")!);
+    expect(U.decayed(4, 0, U.HALF_LIFE_MS)).toBe(2);
+  });
+
+  it("uses batched while the list is loading are written after it, never counted twice (Gemini review)", async () => {
+    const now = 100 * DAY;
+    let release!: (v: unknown) => void;
+    const calls: string[] = [];
+    rpc.mockImplementation((method: string) => {
+      calls.push(method);
+      if (method === "lang.usage.list") return new Promise((r) => { release = r; });
+      return Promise.resolve();
+    });
+    U.recordUsage("orders", "p", "db", now); // starts the list, which is still in flight
+    const flushed = U.flushUsage();
+    await Promise.resolve(); await Promise.resolve();
+    expect(calls).toEqual(["lang.usage.list"]); // the write waits for the list
+    release([{ item: "orders", uses: 3, lastUsedAt: now, score: 3 }]);
+    await flushed;
+    expect(calls).toEqual(["lang.usage.list", "lang.usage.record"]);
+    // 3 stored + 1 counted here, once.
+    expect(U.usageScores("p", "db", now).get("orders")).toBe(40);
+  });
+
+  it("scores decay on in a tab left open: built again after an hour (Gemini review)", async () => {
+    const now = 100 * DAY;
+    rpc.mockResolvedValue([{ item: "orders", uses: 4, lastUsedAt: now, score: 4 }]);
+    U.usageScores("p", "db", now);
+    await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0));
+    expect(U.usageScores("p", "db", now).get("orders")).toBe(40);
+    expect(U.usageScores("p", "db", now + 14 * DAY).get("orders")).toBe(20);
+  });
+
+  it("a score that is not a finite number reads as the count", async () => {
+    const now = 100 * DAY;
+    rpc.mockResolvedValue([{ item: "orders", uses: 2, lastUsedAt: now, score: Number.NaN }]);
+    U.usageScores("p", "db", now);
+    await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0));
+    expect(U.usageScores("p", "db", now).get("orders")).toBe(20);
+  });
+
+  it("a row from an older sidecar without a score ranks by its count", async () => {
+    const now = 100 * DAY;
+    rpc.mockResolvedValue([{ item: "orders", uses: 3, lastUsedAt: now }]);
+    U.usageScores("p", "db", now);
+    await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0));
+    expect(U.usageScores("p", "db", now).get("orders")).toBe(30);
+  });
+
   it("counts an accepted item at once and writes uses in one batch", async () => {
     vi.useFakeTimers();
     rpc.mockResolvedValue([]);

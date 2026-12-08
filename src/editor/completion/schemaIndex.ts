@@ -69,7 +69,10 @@ export function findObject(
   const n = name.toLowerCase();
   if (schema !== undefined && schema !== "") {
     const o = idx.byQualified.get(`${schema.toLowerCase()}.${n}`);
-    return o && kinds.has(o.kind) ? o : undefined;
+    if (o && kinds.has(o.kind)) return o;
+    // byQualified keeps one object per schema.name: a function and a table of the same name (PostgreSQL, MySQL allow
+    // both) left only the later one, so `public.foo` as a table resolved to nothing (completion audit, low item).
+    return idx.byName.get(n)?.find((x) => kinds.has(x.kind) && eq(x.schema, schema));
   }
   const list = idx.byName.get(n);
   if (!list) return undefined;
@@ -105,7 +108,7 @@ export function reachedUnqualified(idx: SchemaIndex, o: SnapObject): boolean {
 
 /** Resolve a table reference from the scanner to a snapshot object (real tables/views/TVFs only). */
 export function resolveTable(idx: SchemaIndex | null, t: TableInScope): SnapObject | undefined {
-  if (!idx || t.isCte || t.isDerived) return undefined;
+  if (!idx || t.isCte || t.isDerived || t.remote) return undefined;
   if (t.database && !eq(t.database, idx.database)) return undefined;
   // D4 S12: where the server folds unquoted names (Oracle upper, PostgreSQL lower), the object stored under exactly the
   // name the server would look up wins over another that differs only in case, and a quoted name is that object or none.

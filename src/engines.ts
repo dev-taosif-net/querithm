@@ -51,7 +51,8 @@ export interface DialectTraits {
 export function foldIdentifier(name: string, quoted: boolean, dialect: Dialect): string {
   if (quoted) return name;
   const fold = DIALECTS[dialect].identifierFold;
-  return fold === "lower" ? name.toLowerCase() : fold === "upper" ? name.toUpperCase() : name;
+  // PostgreSQL lowers A–Z only (downcase_identifier on a UTF-8 server): `Äpfel` stays `Äpfel` (completion audit, low item).
+  return fold === "lower" ? name.replace(/[A-Z]+/g, (s) => s.toLowerCase()) : fold === "upper" ? name.toUpperCase() : name;
 }
 
 const bracket = (name: string) => `[${name.replace(/]/g, "]]")}]`;

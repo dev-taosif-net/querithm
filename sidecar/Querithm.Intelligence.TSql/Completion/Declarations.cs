@@ -6,7 +6,7 @@ namespace Querithm.Intelligence.TSql.Completion;
 /// <summary>
 /// Builds the <see cref="Env"/> for a cursor: module parameters, DECLAREd variables / table variables / cursors from the
 /// current batch above the cursor, and temp tables (CREATE TABLE #t, SELECT ... INTO #t) from anywhere above it — temp
-/// tables outlive their batch within a session. Each declaration statement is parsed on its own (cached by text).
+/// tables outlive their batch within a session, except a local #t a module creates, which ends with the module. Each declaration statement is parsed on its own (cached by text).
 /// </summary>
 static class Declarations
 {
@@ -17,7 +17,8 @@ static class Declarations
         var resolver = new Resolver(env);
         // Batches that are a module (CREATE PROCEDURE … AS …): their statements run when the module runs, so a table they
         // create, alter or drop counts only inside that module (review 2026-12-02: a procedure's DROP TABLE hid the table
-        // from the rest of the script). Temp tables keep counting from anywhere, as before.
+        // from the rest of the script). A temp table it creates is dropped when the module ends, so it counts only inside
+        // that module too (completion audit, low item); a temp table created at the top level counts in later batches.
         var modules = new HashSet<int>();
         for (var s = 0; s < doc.Segs.Count; s++)
         {
@@ -45,9 +46,10 @@ static class Declarations
                 }
                 if (seg.Kind != SegKind.Statement) continue;
                 if (seg.Kw == "DECLARE") { if (sameBatch) AddDeclare(doc, seg, env); }
+                // A global ##table outlives the module that created it (only a local #table is dropped when it ends).
+                else if (modules.Contains(seg.Batch) && !sameBatch && !CreatesGlobalTemp(doc, seg)) continue;
                 else if (seg.Kw == "CREATE" && doc.Kw(seg.First + 1) == "TABLE" && seg.First + 2 <= seg.Last && doc.Text[doc.Toks[seg.First + 2].Start] == '#') AddCreateTemp(doc, seg, env);
                 else if (seg.IntoTemp && seg.Kw is "SELECT" or "WITH") AddSelectInto(doc, seg, env, resolver);
-                else if (modules.Contains(seg.Batch) && !sameBatch) continue;
                 else if (seg.Kw == "CREATE" && doc.Kw(seg.First + 1) == "TABLE") AddCreateTable(doc, seg, env);
                 else if (seg.IntoTable && seg.Kw is "SELECT" or "WITH") AddSelectIntoTable(doc, seg, env, resolver);
                 else if (seg.Kw == "ALTER" && doc.Kw(seg.First + 1) == "TABLE") AddAlterTable(doc, seg, env);
@@ -59,6 +61,16 @@ static class Declarations
             }
         }
         return env;
+    }
+
+    /// <summary>CREATE TABLE ##g or SELECT … INTO ##g: a global temp table, which outlives the module that makes it.</summary>
+    static bool CreatesGlobalTemp(DocModel doc, Segment seg)
+    {
+        bool Global(int k) => k <= seg.Last && doc.Toks[k].Start + 1 < doc.Text.Length && doc.Text[doc.Toks[k].Start] == '#' && doc.Text[doc.Toks[k].Start + 1] == '#';
+        if (seg.Kw == "CREATE" && doc.Kw(seg.First + 1) == "TABLE") return Global(seg.First + 2);
+        if (!seg.IntoTemp || seg.Kw is not ("SELECT" or "WITH")) return false;
+        for (var k = seg.First; k < seg.Last; k++) if (doc.Kw(k) == "INTO") return Global(k + 1);
+        return false;
     }
 
     public static string SegText(DocModel doc, Segment seg) => doc.Text.Substring(seg.StartOffset, seg.EndOffset - seg.StartOffset);
@@ -80,7 +92,7 @@ static class Declarations
         foreach (var suffix in suffixes)
         {
             var full = text + suffix;
-            var parsed = StatementParser.Parse(full);
+            var parsed = StatementParser.Parse(full, doc);
             if (!parsed.Ok) continue;
             switch (parsed.First)
             {
@@ -186,7 +198,7 @@ static class Declarations
 
     static void AddDeclare(DocModel doc, Segment seg, Env env)
     {
-        var parsed = StatementParser.Parse(SegText(doc, seg));
+        var parsed = StatementParser.Parse(SegText(doc, seg), doc);
         if (parsed.Ok)
         {
             switch (parsed.First)
@@ -298,7 +310,7 @@ static class Declarations
     static void AddCreateTemp(DocModel doc, Segment seg, Env env)
     {
         var name = SqlLexer.Ident(doc.Text, doc.Toks[seg.First + 2]);
-        var parsed = StatementParser.Parse(SegText(doc, seg));
+        var parsed = StatementParser.Parse(SegText(doc, seg), doc);
         if (parsed.Ok && parsed.First is CreateTableStatement ct)
         {
             var cols = Columns(ct.Definition);
@@ -347,7 +359,7 @@ static class Declarations
         var open = n.After;
         IReadOnlyList<Col> Load()
         {
-            var parsed = StatementParser.Parse(SegText(doc, seg));
+            var parsed = StatementParser.Parse(SegText(doc, seg), doc);
             if (parsed.Ok && parsed.First is CreateTableStatement ct) return Columns(ct.Definition);
             return open <= seg.Last && doc.IsP(open, '(') ? TokenColumnDefs(doc, open, seg.Last) : [];
         }
@@ -375,7 +387,7 @@ static class Declarations
             var key = env.CreateKey(n.Schema, n.Name);
             env.ScriptTables[key] = new TableDecl(n.Name, false, () =>
             {
-                var parsed = StatementParser.Parse(SegText(doc, seg));
+                var parsed = StatementParser.Parse(SegText(doc, seg), doc);
                 return parsed.Ok && parsed.First is SelectStatement { Into: not null } sel ? resolver.Projection(sel.QueryExpression, CteScope.Of(sel)) : [];
             });
             env.Altered.Remove(key);
@@ -391,7 +403,7 @@ static class Declarations
         if (!env.Altered.TryGetValue(key, out var changes)) env.Altered[key] = changes = [];
         changes.Add(() =>
         {
-            var parsed = StatementParser.Parse(SegText(doc, seg));
+            var parsed = StatementParser.Parse(SegText(doc, seg), doc);
             return parsed.Ok ? parsed.First switch
             {
                 AlterTableAddTableElementStatement add => Columns(add.Definition).Select(c => (true, c)).ToList(),
@@ -420,7 +432,7 @@ static class Declarations
 
     static void AddSelectInto(DocModel doc, Segment seg, Env env, Resolver resolver)
     {
-        var parsed = StatementParser.Parse(SegText(doc, seg));
+        var parsed = StatementParser.Parse(SegText(doc, seg), doc);
         if (!parsed.Ok || parsed.First is not SelectStatement { Into: { } into } sel) return;
         var name = into.BaseIdentifier.Value;
         var ctes = CteScope.Of(sel);

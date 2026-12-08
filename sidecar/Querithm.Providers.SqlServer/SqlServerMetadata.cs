@@ -195,20 +195,40 @@ public sealed class SqlServerMetadata : IMetadataProvider
             }
             await using (var cmd = c.CreateCommand())
             {
+                // One row per key column, grouped here: the columns were joined with ',' and split again, so a column whose
+                // name holds a comma (`[a,b]`) became two columns (completion audit, low item).
                 cmd.CommandText = $"""
-                    SELECT i.object_id, i.name, i.is_unique, i.is_primary_key,
-                           STUFF((SELECT ',' + col.name FROM sys.index_columns ic JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id
-                                  WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
-                                  ORDER BY ic.key_ordinal FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, ''),
+                    SELECT i.object_id, i.name, i.is_unique, i.is_primary_key, col.name,
                            -- Never a grid row key: filtered (WHERE …), disabled (enforces nothing) or hypothetical.
-                           CAST(CASE WHEN i.has_filter = 1 OR i.is_disabled = 1 OR i.is_hypothetical = 1 THEN 1 ELSE 0 END AS bit)
+                           CAST(CASE WHEN i.has_filter = 1 OR i.is_disabled = 1 OR i.is_hypothetical = 1 THEN 1 ELSE 0 END AS bit),
+                           i.index_id
                     FROM sys.indexes i
+                    -- A partitioned rowstore index lists its partitioning column with key_ordinal 0 when it is not in the key
+                    -- (Gemini review 2026-12-08); a columnstore index lists every column with key_ordinal 0, kept.
+                    LEFT JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+                         AND NOT (ic.key_ordinal = 0 AND ic.partition_ordinal > 0 AND i.type IN (1, 2))
+                    LEFT JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id
                     WHERE i.object_id IN ({ids}) AND i.name IS NOT NULL AND i.type > 0
+                    ORDER BY i.object_id, i.index_id, ic.key_ordinal, ic.index_column_id
                     """;
                 await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+                var byIndex = new Dictionary<(int Obj, int Index), (string Name, bool Unique, bool Primary, bool NotAKey, List<string> Cols)>();
+                var order = new List<(int, int)>();
                 while (await r.ReadAsync(ct).ConfigureAwait(false))
-                    indexes.Add(new IndexRow(r.GetInt32(0), r.GetString(1), r.GetBoolean(2), r.GetBoolean(3),
-                        r.IsDBNull(4) ? [] : r.GetString(4).Split(',', StringSplitOptions.RemoveEmptyEntries), NotAKey: r.GetBoolean(5)));
+                {
+                    var key = (r.GetInt32(0), r.GetInt32(6));
+                    if (!byIndex.TryGetValue(key, out var ix))
+                    {
+                        byIndex[key] = ix = (r.GetString(1), r.GetBoolean(2), r.GetBoolean(3), r.GetBoolean(5), []);
+                        order.Add(key);
+                    }
+                    if (!r.IsDBNull(4)) ix.Cols.Add(r.GetString(4));
+                }
+                foreach (var key in order)
+                {
+                    var ix = byIndex[key];
+                    indexes.Add(new IndexRow(key.Item1, ix.Name, ix.Unique, ix.Primary, [.. ix.Cols], NotAKey: ix.NotAKey));
+                }
             }
             await using (var cmd = c.CreateCommand())
             {

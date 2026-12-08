@@ -75,6 +75,31 @@ public sealed class MySqlMetadata : IMetadataProvider
         return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? throw new InvalidOperationException("No database is selected for this connection.");
     }
 
+    /// <summary>
+    /// How this server reads names (completion audit, low item): sql_mode ANSI_QUOTES ("x" is a name) and
+    /// lower_case_table_names = 0 (table and database names are case-sensitive). The session's sql_mode is the global one
+    /// unless the user changes it in a tab, which completion cannot see. sql_mode is a comma-separated list of mode names
+    /// (the ANSI combination mode is expanded by the server), split as a value, not as SQL.
+    /// </summary>
+    public async Task<NameRules?> NameRulesAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT @@SESSION.sql_mode, @@lower_case_table_names";
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return null;
+        // A binary collation can hand a value back as bytes (some MariaDB builds): both read as text, never "System.Byte[]";
+        // a value that is not a number reads as the default (names ignore case), as when nothing was read.
+        static string Text(DbDataReader r, int i) => r.IsDBNull(i) ? "" : r.GetValue(i) is byte[] raw ? System.Text.Encoding.UTF8.GetString(raw)
+            : Convert.ToString(r.GetValue(i), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        var mode = Text(r, 0);
+        var caseSensitive = long.TryParse(Text(r, 1).Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var lctn) && lctn == 0;
+        return new NameRules
+        {
+            AnsiQuotes = mode.Split(',', StringSplitOptions.TrimEntries).Contains("ANSI_QUOTES", StringComparer.OrdinalIgnoreCase),
+            TableNamesCaseSensitive = caseSensitive,
+        };
+    }
+
     public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
     {
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);

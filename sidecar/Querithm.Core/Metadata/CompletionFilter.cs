@@ -14,17 +14,32 @@ public static class CompletionFilter
     /// <summary>Tier 1's cap (complete.ts MAX_ITEMS): the editor shows no more, and asks again as the word grows.</summary>
     public const int MaxItems = 500;
 
-    public static CompletionItem[] Apply(CompletionItem[] items, string text, int offset)
+    /// <param name="ct">The request's token (a newer request, the tier-2 deadline): checked every 256 items.</param>
+    public static CompletionItem[] Apply(CompletionItem[] items, string text, int offset, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var prefix = WordBefore(text, offset);
-        IEnumerable<CompletionItem> kept = prefix.Length == 0 ? items : items.Where(i => i.Kind == CompletionKind.Snippet || Matches(prefix, i.Label));
+        var seen = 0;
+        bool Keep(CompletionItem i)
+        {
+            if ((++seen & 255) == 0) ct.ThrowIfCancellationRequested();
+            return i.Kind == CompletionKind.Snippet || Matches(prefix, i.Label);
+        }
+        IEnumerable<CompletionItem> kept = prefix.Length == 0 ? items : items.Where(Keep);
         if (prefix.Length == 0 && items.Length <= MaxItems) return Documented(items);
         var list = kept as CompletionItem[] ?? kept.ToArray();
         if (list.Length <= MaxItems) return Documented(list);
         // The cut keeps the best matches first, as tier 1 ranks them (prefix > camel hump > substring), then sort order:
         // by sort text alone, 500 substring matches could push out the one name that starts with the word (audit M3).
-        return Documented(list.OrderBy(i => Tier(prefix, i)).ThenBy(i => i.SortText ?? "￿", StringComparer.Ordinal).ThenBy(i => i.Label, StringComparer.OrdinalIgnoreCase)
-            .Take(MaxItems).ToArray());
+        // Each item's tier once, checking the token as for the match (Gemini review 2026-12-08: the sort was not cancellable).
+        var tiers = new int[list.Length];
+        for (var i = 0; i < list.Length; i++)
+        {
+            if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+            tiers[i] = Tier(prefix, list[i]);
+        }
+        return Documented(Enumerable.Range(0, list.Length).OrderBy(i => tiers[i]).ThenBy(i => list[i].SortText ?? "￿", StringComparer.Ordinal)
+            .ThenBy(i => list[i].Label, StringComparer.OrdinalIgnoreCase).Take(MaxItems).Select(i => list[i]).ToArray());
     }
 
     /// <summary>The kept items with the documentation their service deferred (<see cref="DeferredDocs"/>, audit M4) built.</summary>
@@ -50,7 +65,7 @@ public static class CompletionFilter
         var dot = bare.LastIndexOf('.');
         var last = dot >= 0 ? bare[(dot + 1)..] : bare;
         if (last.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || bare.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return 0;
-        if (Hump(prefix, last) || Hump(prefix, bare)) return 1;
+        if (Hump(prefix, last) || (dot >= 0 && Hump(prefix, bare))) return 1;
         return bare.Contains(prefix, StringComparison.OrdinalIgnoreCase) ? 2 : 3;
     }
 
@@ -71,7 +86,7 @@ public static class CompletionFilter
         if (bare.Contains(prefix, StringComparison.OrdinalIgnoreCase)) return true;
         var dot = bare.LastIndexOf('.');
         var last = dot >= 0 ? bare[(dot + 1)..] : bare;
-        return Hump(prefix, last) || Hump(prefix, bare);
+        return Hump(prefix, last) || (dot >= 0 && Hump(prefix, bare)); // without a dot, last is bare
     }
 
     static string Unquote(string label)
@@ -82,22 +97,66 @@ public static class CompletionFilter
         return new string(buf[..n]);
     }
 
-    /// <summary>Camel / underscore hump match (`oi` → OrderItems, `cId` → CustomerId); the first character must match.</summary>
+    /// <summary>
+    /// Camel / underscore hump match (`oi` → OrderItems, `cId` → CustomerId, `oid` → OrderItemId); the first character
+    /// must match. Tier 1's matcher (rank.ts humpMatch): each typed character continues the run just matched or starts at
+    /// a later hump, trying every choice. The audit's greedy version took `i` at Item and then missed `d`. Solved bottom-up
+    /// in O(word × name) with two rows and no recursion (review 2026-12-08: the recursive port was O(word × name²) and
+    /// recursed per character; names come from the server, untrusted). A word past 256 characters or a name past 1,024
+    /// is matched by substring only.
+    /// </summary>
     static bool Hump(string prefix, string cand)
     {
-        if (prefix.Length == 0) return true;
-        if (cand.Length < prefix.Length || char.ToLowerInvariant(prefix[0]) != char.ToLowerInvariant(cand[0])) return false;
-        // Greedy: each typed character continues the run just matched or starts at a hump (an upper-case letter after a
-        // lower-case one, or a letter / digit after a separator). Tier 1 backtracks; substring matching covers the rest.
-        var pi = 1;
-        var last = 0;
-        for (var ci = 1; ci < cand.Length && pi < prefix.Length; ci++)
+        var p = prefix.Length;
+        var c = cand.Length;
+        if (p == 0) return true;
+        if (p > 256 || c > 1024 || c < p || Lower(prefix[0]) != Lower(cand[0])) return false;
+        if (p == 1) return true;
+        // next[ci]: the word from position pi + 1 matches the name from ci; cur the same for pi.
+        Span<bool> next = c + 2 <= 512 ? stackalloc bool[c + 2] : new bool[c + 2];
+        Span<bool> cur = c + 2 <= 512 ? stackalloc bool[c + 2] : new bool[c + 2];
+        Span<bool> hump = c <= 512 ? stackalloc bool[c] : new bool[c];
+        for (var k = 0; k < c; k++) hump[k] = IsHumpStart(cand, k);
+        next.Fill(true); // pi == p: the whole word matched
+        for (var pi = p - 1; pi >= 1; pi--)
         {
-            var c = cand[ci];
-            var prev = cand[ci - 1];
-            var hump = (char.IsUpper(c) && !char.IsUpper(prev)) || (char.IsLetterOrDigit(c) && !char.IsLetterOrDigit(prev));
-            if (char.ToLowerInvariant(c) == char.ToLowerInvariant(prefix[pi]) && (hump || last == ci - 1)) { pi++; last = ci; }
+            var pc = Lower(prefix[pi]);
+            var literal = !IsAlnum(pc);
+            cur[c] = false;
+            cur[c + 1] = false;
+            // any: some h after ci starts a hump (or is the separator typed) and the rest of the word matches after it.
+            var any = false;
+            for (var ci = c - 1; ci >= 0; ci--)
+            {
+                cur[ci] = (Lower(cand[ci]) == pc && next[ci + 1]) || any;
+                if (((hump[ci] && Lower(cand[ci]) == pc) || (literal && cand[ci] == pc)) && next[ci + 1]) any = true;
+            }
+            var t = next;
+            next = cur;
+            cur = t;
         }
-        return pi == prefix.Length;
+        return next[1];
+    }
+
+    // Character classes as rank.ts reads them (ASCII case; any character past 127 counts as a letter), except that a
+    // non-ASCII letter still matches its other case, as the filter did before (review 2026-12-08: `äk` → ÄpfelKiste).
+    static bool IsUpperAscii(char c) => c is >= 'A' and <= 'Z';
+    static bool IsLowerAscii(char c) => c is >= 'a' and <= 'z';
+    static bool IsDigitAscii(char c) => c is >= '0' and <= '9';
+    static bool IsAlnum(char c) => IsUpperAscii(c) || IsLowerAscii(c) || IsDigitAscii(c) || c > 127;
+    static char Lower(char c) => IsUpperAscii(c) ? (char)(c + 32) : c > 127 ? char.ToLowerInvariant(c) : c;
+
+    /// <summary>rank.ts humpStarts: an upper-case letter after a lower-case letter or digit, the last capital of an
+    /// acronym before lower case (XMLParser → P), a letter / digit after a separator, the start of a digit run.</summary>
+    static bool IsHumpStart(string s, int i)
+    {
+        if (i == 0) return true;
+        var c = s[i];
+        var p = s[i - 1];
+        if (!IsAlnum(c)) return false;
+        if (!IsAlnum(p)) return true;
+        if (IsUpperAscii(c) && (IsLowerAscii(p) || IsDigitAscii(p))) return true;
+        if (IsUpperAscii(c) && IsUpperAscii(p) && i + 1 < s.Length && IsLowerAscii(s[i + 1])) return true;
+        return IsDigitAscii(c) && !IsDigitAscii(p);
     }
 }

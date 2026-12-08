@@ -25,6 +25,11 @@ sealed class Source
     /// <summary>AS x(a int, b text): a set-returning function's column definition list.</summary>
     public List<Col>? ColumnDefs { get; set; }
     public bool InsertTarget { get; init; }
+    /// <summary>
+    /// A table over an Oracle database link (`emp@remote`): another database's object, so its columns are unknown — never
+    /// the local table of the same name.
+    /// </summary>
+    public bool Remote { get; init; }
     /// <summary>LATERAL (…): a derived table or function that sees the FROM items before it.</summary>
     public bool Lateral { get; init; }
     /// <summary>A derived table's closing parenthesis (int.MaxValue while it is still open).</summary>
@@ -387,7 +392,12 @@ static class PgScopeBuilder
                 after = match[after] + 1;
                 if (after + 1 < s.Count && s[after].Is("WITH") && s[after + 1].Is("ORDINALITY")) after += 2;
             }
-            else src = new Source { Kind = SourceKind.Relation, Schema = schema, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End, InsertTarget = insert };
+            else
+            {
+                var remote = after < s.Count && s[after].IsDbLink;
+                if (remote) after++;
+                src = new Source { Kind = SourceKind.Relation, Schema = schema, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End, InsertTarget = insert, Remote = remote };
+            }
         }
         else return j;
 

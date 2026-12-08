@@ -147,6 +147,22 @@ public sealed record SchemaSnapshot
     /// was not read; completion then uses the engine's default (dbo, public).
     /// </summary>
     public string[]? SearchPath { get; init; }
+    /// <summary>
+    /// How the server reads names, as the last refresh read it (MySQL / MariaDB; null elsewhere, or not read): completion
+    /// tier 2 lexes and compares by it (completion audit, low item).
+    /// </summary>
+    public NameRules? NameRules { get; init; }
+}
+
+/// <summary>
+/// MySQL / MariaDB settings that change how names are read: <see cref="AnsiQuotes"/> (sql_mode ANSI_QUOTES: "x" is a
+/// name, not a string) and <see cref="TableNamesCaseSensitive"/> (lower_case_table_names = 0: `Sales` and `sales` are
+/// two tables; database names too).
+/// </summary>
+public sealed record NameRules
+{
+    public bool AnsiQuotes { get; init; }
+    public bool TableNamesCaseSensitive { get; init; }
 }
 
 public sealed record ObjectsParams

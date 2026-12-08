@@ -285,7 +285,12 @@ export function objectForItem(idx: SchemaIndex, kind: CompletionKind, label: str
   if (!want) return undefined;
   const lower = label.toLowerCase();
   const q = idx.byQualified.get(lower);
-  if (q) return q.kind === want ? q : undefined;
+  if (q) {
+    if (q.kind === want) return q;
+    // Another kind under the same schema.name (a function beside a table): the one of this item's kind, if any. Found by
+    // the hit's own schema and name, never by splitting the label (a name may hold a dot; Gemini review 2026-12-08).
+    return idx.byName.get(q.name.toLowerCase())?.find((o) => o.kind === want && o.schema.toLowerCase() === q.schema.toLowerCase());
+  }
   if (want === "func") return undefined;
   return idx.byName.get(lower)?.find((o) => o.kind === want && isDefaultSchema(idx, o.schema));
 }
@@ -914,11 +919,16 @@ class Builder {
       if (!t.columns?.length && t.starSources?.length) {
         const seen = new Set<string>();
         const cols: ColInfo[] = [];
+        const drop = new Set((t.starMods?.exclude ?? []).map((n) => n.toLowerCase()));
+        const rename = new Map((t.starMods?.rename ?? []).map(([a, b]) => [a.toLowerCase(), b]));
         for (const src of t.starSources) {
           for (const c of this.columnsOf(src).cols) {
-            if (seen.has(c.name.toLowerCase())) continue;
-            seen.add(c.name.toLowerCase());
-            cols.push(c);
+            const key = c.name.toLowerCase();
+            if (seen.has(key) || drop.has(key)) continue;
+            seen.add(key);
+            // A renamed column is a name the query wrote: inserted as written, without the source's column details.
+            const to = rename.get(key);
+            cols.push(to === undefined ? c : { name: to, fromSource: true });
           }
         }
         return { cols, display: t.name };

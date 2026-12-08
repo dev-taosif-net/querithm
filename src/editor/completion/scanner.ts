@@ -2,7 +2,7 @@
 // Work per call: one cached/incremental token stream, a backward boundary search from the cursor, a forward
 // statement split over the enclosing statement only, and one analysis pass over that statement.
 import type { Dialect } from "../../ipc/contract";
-import type { Clause, CursorContext, SchemaIndex, TableInScope } from "./types";
+import type { Clause, CursorContext, SchemaIndex, StarMods, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
 import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
 import {
@@ -778,6 +778,10 @@ class Analyzer {
   readonly cteAt: number[] = [];
   /** CTE name (lower case) → the "(" of its body, for a body whose select list is `*`. */
   private readonly cteStar = new Map<string, number>();
+  /** The "(" of a CTE body or derived table whose `*` has DuckDB modifiers → what they drop and rename. */
+  private readonly starMods = new Map<number, StarMods>();
+  /** Set by projection: the modifiers of the `*` that made it return undefined (DuckDB), else undefined. */
+  private projStarMods: StarMods | undefined;
   readonly refs: Ref[] = [];
   /** Every named reference parseRef read, in order; a PIVOT's source stays here after it leaves `refs`. */
   readonly named: Ref[] = [];
@@ -864,14 +868,82 @@ class Analyzer {
     }
     items.push([itemStart, i]);
     const cols: string[] = [];
+    this.projStarMods = undefined;
     for (const [x, y] of items) {
       if (this.skip >= x && this.skip < y) continue;
+      // DuckDB `* EXCLUDE (a)`, `t.* RENAME (a AS b)`, `* REPLACE (expr AS a)`: the star's columns, changed by the
+      // modifiers (completion audit, low item: the item read as no column at all). One the reader cannot follow: none.
+      if (this.dialect === "duckDb") {
+        const mods = this.starModifiers(x, y);
+        if (mods === null) return [];
+        if (mods) {
+          // The modifiers apply to every star source alike: with another star item beside this one (`a.* EXCLUDE (id),
+          // b.*`), they would drop b's columns too, so the list is left to tier 2, which reads each item (review 2026-12-08).
+          if (items.some(([u, v]) => u !== x && (this.starModifiers(u, v) !== undefined || this.isStarItem(u, v)))) return [];
+          this.projStarMods = mods;
+          return undefined;
+        }
+      }
       this.itemQuoted = false;
       const nm = this.itemName(x, y);
       if (nm === "*") return undefined;
       if (nm) { cols.push(nm); if (this.itemQuoted) quoted?.push(nm); }
     }
     return cols;
+  }
+
+  /**
+   * DuckDB star modifiers of the item [x, y): undefined when it is no star with modifiers, null when it is one this
+   * reader cannot follow, else what EXCLUDE drops and RENAME renames (REPLACE keeps the names).
+   */
+  private starModifiers(x: number, y: number): StarMods | null | undefined {
+    const T = this.T;
+    let k = x;
+    while (k < y && (isNameTok(T[k]) || isPunct(T[k], "."))) k++;
+    if (!(k < y && isOp(T[k], "*") && (k === x || isPunct(T[k - 1], ".")))) return undefined;
+    k++;
+    if (k >= y) return undefined; // a plain star
+    const mods: StarMods = { exclude: [], rename: [] };
+    while (k < y) {
+      const word = W(T[k]);
+      // The modifier's argument must be inside the item [x, y): never the token after it (Gemini review 2026-12-08).
+      if ((word !== "EXCLUDE" && word !== "REPLACE" && word !== "RENAME") || k + 1 >= y) return null;
+      const entries: [number, number][] = [];
+      if (isPunct(T[k + 1], "(")) {
+        const m = this.match(k + 1);
+        if (m < 0 || m >= y) return null;
+        let start = k + 2;
+        for (let z = k + 2; z <= m; z++) {
+          if (isPunct(T[z], "(")) { const mm = this.match(z); if (mm < 0) return null; z = mm; continue; }
+          if (z === m || isPunct(T[z], ",")) { if (z > start) entries.push([start, z]); start = z + 1; }
+        }
+        if (entries.length === 0) return null; // `EXCLUDE ()` is no DuckDB syntax
+        k = m + 1;
+      } else if (word === "EXCLUDE" && isNameTok(T[k + 1])) {
+        let end = k + 2;
+        while (end + 1 < y && isPunct(T[end], ".") && isNameTok(T[end + 1])) end += 2;
+        entries.push([k + 1, end]);
+        k = end;
+      } else return null;
+      for (const [a, b] of entries) {
+        const last = T[b - 1];
+        if (!isNameTok(last)) return null;
+        if (word === "EXCLUDE") mods.exclude.push(last.value);
+        else if (word === "RENAME") {
+          // `old AS new` or `t.old AS new` (qualified as EXCLUDE may be).
+          if (b - a < 3 || W(T[b - 2]) !== "AS" || !isNameTok(T[b - 3])) return null;
+          for (let z = a; z < b - 3; z += 2) if (!isNameTok(T[z]) || !isPunct(T[z + 1], ".")) return null;
+          mods.rename.push([T[b - 3].value, last.value]);
+        } else if (b - a < 3 || W(T[b - 2]) !== "AS") return null;
+      }
+    }
+    return mods;
+  }
+
+  /** A plain `*` or `t.*` select item. */
+  private isStarItem(x: number, y: number): boolean {
+    const T = this.T;
+    return y > x && isOp(T[y - 1], "*") && (y - 1 === x || isPunct(T[y - 2], "."));
   }
 
   /** Set by itemName: the name it returned was a quoted identifier token. */
@@ -1026,7 +1098,10 @@ class Analyzer {
           if (isPunct(T[x], "(")) { const mm = this.match(x); if (mm < 0) break; x = mm; continue; }
           if (W(T[x]) === "SELECT") {
             cols = this.projection(x, e, qcols);
-            if (!cols) this.cteStar.set(name.toLowerCase(), i);
+            if (!cols) {
+              this.cteStar.set(name.toLowerCase(), i);
+              if (this.projStarMods) this.starMods.set(i, this.projStarMods);
+            }
             break;
           }
         }
@@ -1194,7 +1269,8 @@ class Analyzer {
       if (m < 0) return undefined;
       let cols: string[] | undefined;
       const qcols: string[] = [];
-      if (inner === "SELECT") cols = this.projection(j + 1, m, qcols);
+      let starMods: StarMods | undefined;
+      if (inner === "SELECT") { cols = this.projection(j + 1, m, qcols); starMods = this.projStarMods; }
       else if (inner === "WITH") {
         for (let x = j + 2; x < m; x++) {
           if (isPunct(T[x], "(")) { const mm = this.match(x); if (mm < 0) break; x = mm; continue; }
@@ -1213,7 +1289,10 @@ class Analyzer {
       const quotedCols = al.cols ? al.qcols : qcols;
       if (quotedCols?.length) ref.quotedColumns = quotedCols;
       if (al.aliasQuoted) { ref.aliasQuoted = true; ref.quoted = true; }
-      if (inner === "SELECT" && !cols && !al.cols) ref.starOpen = j;
+      if (inner === "SELECT" && !cols && !al.cols) {
+        ref.starOpen = j;
+        if (starMods) this.starMods.set(j, starMods);
+      }
       ref.derivedOpen = j;
       ref.derivedClose = m;
       this.tagScope(ref);
@@ -1241,6 +1320,14 @@ class Analyzer {
       return undefined; // not a name, or the chain ends with '.'
     }
     let n = last + 1;
+    // Oracle `emp@remote[.domain]`: another database's object, never the local table of the same name; the alias after
+    // the link is still read (completion audit, low item: the link ended the reference and the alias was lost).
+    let remote = false;
+    if (this.dialect === "oracle" && isOp(T[n], "@") && n < this.b && isNameTok(T[n + 1])) {
+      n += 2;
+      while (n < this.b && isPunct(T[n], ".") && isNameTok(T[n + 1])) n += 2;
+      remote = true;
+    }
     let call = false;
     if (!noCall && isPunct(T[n], "(") && n <= this.b) {
       const m = this.match(n);
@@ -1274,6 +1361,7 @@ class Analyzer {
     if (parts.length >= 2 && quoted[parts.length - 2]) ref.schemaQuoted = true;
     ref.partAt = partAt;
     if (call) ref.call = true;
+    if (remote) ref.remote = true;
     this.tagScope(ref);
     this.refs.push(ref);
     this.named.push(ref);
@@ -1493,6 +1581,7 @@ class Analyzer {
       if (r.quoted) t.quoted = true;
       if (r.schemaQuoted) t.schemaQuoted = true;
       if (r.aliasQuoted) t.aliasQuoted = true;
+      if (r.remote) t.remote = true;
       // `SELECT *` in a derived table or CTE body: its columns are those of the tables that query reads.
       const star = r.starOpen ?? (r.isCte && !r.columns ? this.cteStar.get(r.name.toLowerCase()) : undefined);
       if (star !== undefined) {
@@ -1503,9 +1592,12 @@ class Analyzer {
           if (x.columns) { s.columns = x.columns; if (x.quotedColumns) s.quotedColumns = x.quotedColumns; }
           if (x.quoted) s.quoted = true;
           if (x.schemaQuoted) s.schemaQuoted = true;
+          if (x.remote) s.remote = true;
           return s;
         });
         if (sources.length) t.starSources = sources;
+        const mods = this.starMods.get(star);
+        if (mods) t.starMods = mods;
       }
       out.push(t);
     }

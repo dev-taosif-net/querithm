@@ -34,8 +34,12 @@ public static class OracleCompletion
         OracleTokenKind.Word => PgTokenKind.Word, OracleTokenKind.QuotedIdent => PgTokenKind.QuotedIdent, OracleTokenKind.String => PgTokenKind.String,
         OracleTokenKind.Number => PgTokenKind.Number, OracleTokenKind.Operator => PgTokenKind.Operator, OracleTokenKind.Punct => PgTokenKind.Punct,
         OracleTokenKind.Bind => PgTokenKind.Param,
-        // A hint and a database link (@name after a name) are not code completion can help with.
-        OracleTokenKind.Comment or OracleTokenKind.Hint or OracleTokenKind.DbLink => PgTokenKind.Comment,
+        // A database link (@name right after a name) stays in the code as an operator token spelled "@link", so the FROM
+        // reader marks the table before it remote (Tok.IsDbLink): dropped as trivia, `emp@remote e` read as the local EMP
+        // (completion audit, low item). No PostgreSQL operator holds a letter, so nothing else reads as one.
+        OracleTokenKind.DbLink => PgTokenKind.Operator,
+        // A hint is not code completion can help with.
+        OracleTokenKind.Comment or OracleTokenKind.Hint => PgTokenKind.Comment,
         _ => PgTokenKind.Whitespace,
     }, t.Offset, t.Length, t.Line, t.Text);
 

@@ -6,6 +6,8 @@ export type Clause =
   | "select" | "from" | "join" | "on" | "where" | "groupBy" | "having" | "orderBy" | "exec" | "execArgs"
   | "insertInto" | "insertColumns" | "values" | "update" | "set" | "delete" | "declare" | "use" | "unknown";
 
+export interface StarMods { exclude: string[]; rename: [string, string][] }
+
 export interface TableInScope {
   name: string;
   schema?: string;
@@ -29,8 +31,12 @@ export interface TableInScope {
   aliasQuoted?: boolean;
   /** A derived table or CTE whose select list is `*`: the tables its query reads (their columns are its columns). */
   starSources?: TableInScope[];
+  /** DuckDB modifiers of that `*`: the columns EXCLUDE drops, and RENAME's old → new names. */
+  starMods?: StarMods;
   /** How deeply nested the query level that names it is (0: the statement's own); an inner name hides an outer one. */
   depth?: number;
+  /** Oracle `name@link`: an object of another database, whose columns are unknown; never resolved locally. */
+  remote?: boolean;
 }
 
 export interface CursorContext {
@@ -102,7 +108,7 @@ export interface SchemaIndex {
   objects: SnapObject[];
   /** lowercase name → objects with that name (any schema). */
   byName: Map<string, SnapObject[]>;
-  /** lowercase "schema.name" → object. */
+  /** lowercase "schema.name" → object; one per key, so a same-named object of another kind is found through byName. */
   byQualified: Map<string, SnapObject>;
   byId: Map<number, SnapObject>;
   /** Distinct schema names present in the snapshot. */

@@ -302,7 +302,7 @@ public class AuditFollowUpTsqlTests
     {
         var bad = DeferredDocs.Defer(new CompletionItem { Label = "bad", Kind = CompletionKind.Table }, () => throw new InvalidOperationException("boom"));
         var good = DeferredDocs.Defer(new CompletionItem { Label = "good", Kind = CompletionKind.Table }, () => "doc");
-        var items = CompletionFilter.Apply([bad, good], "", 0);
+        var items = CompletionFilter.Apply([bad, good], "", 0, CancellationToken.None);
         Assert.Null(items.Single(i => i.Label == "bad").Documentation);
         Assert.Equal("doc", items.Single(i => i.Label == "good").Documentation);
     }

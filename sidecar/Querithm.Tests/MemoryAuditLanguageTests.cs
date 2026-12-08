@@ -274,6 +274,61 @@ public class MemoryAuditLanguageTests
         Assert.DoesNotContain(StatementParser.CachedTexts, t => t.Contains(variable, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Completion audit low item ("lang.forget misses text-keyed caches"): with another T-SQL tab open, the closed tab's
+    /// declarations stayed in the shared cache until a later sweep or eviction. Now they go at once; the open tab's stay,
+    /// and so does a declaration both tabs hold.
+    /// </summary>
+    [Fact]
+    public void Forgetting_one_of_two_documents_drops_only_its_own_statement_parses()
+    {
+        DocModel.ClearCache();
+        StatementParser.ClearCache();
+        var service = new TSqlLanguageService();
+        var schema = new FakeSchema(FakeSchema.SalesDb(), "SalesDB");
+        string Complete(string id, string decls)
+        {
+            var text = decls + "\nSELECT  FROM dbo.Orders";
+            service.Complete(new CompleteParams { DocId = id, Text = text, Offset = text.Length - "FROM dbo.Orders".Length - 1, Dialect = Dialect.Tsql, ProfileId = "p", Database = "SalesDB" },
+                schema, CancellationToken.None);
+            return text;
+        }
+        var closed = "closed-" + Unique();
+        var open = "open-" + Unique();
+        var mine = "@mine_" + Unique();
+        var theirs = "@theirs_" + Unique();
+        var shared = "@shared_" + Unique();
+        var proc = "p_" + Unique();
+        Complete(closed, $"CREATE PROCEDURE dbo.{proc} @a int AS\nDECLARE {mine} int;\nDECLARE {shared} int;");
+        Complete(open, $"DECLARE {theirs} int;\nDECLARE {shared} int;");
+        Assert.Contains(StatementParser.CachedTexts, t => t.Contains(mine, StringComparison.Ordinal));
+        Assert.Contains(StatementParser.CachedTexts, t => t.Contains(proc, StringComparison.Ordinal));
+
+        service.Forget(closed);
+
+        Assert.DoesNotContain(StatementParser.CachedTexts, t => t.Contains(mine, StringComparison.Ordinal));
+        Assert.DoesNotContain(StatementParser.CachedTexts, t => t.Contains(proc, StringComparison.Ordinal)); // the header, with its repair suffix
+        Assert.Contains(StatementParser.CachedTexts, t => t.Contains(theirs, StringComparison.Ordinal));
+        Assert.Contains(StatementParser.CachedTexts, t => t.Contains(shared, StringComparison.Ordinal));
+        service.Forget(open);
+    }
+
+    [Fact]
+    public void A_request_still_running_on_a_closed_document_leaves_nothing_in_the_shared_cache()
+    {
+        // Gemini review 2026-12-08: a parse after lang.forget entered the cache with no document left to release it.
+        DocModel.ClearCache();
+        StatementParser.ClearCache();
+        var id = "late-" + Unique();
+        var text = $"DECLARE @late_{Unique()} int;" + ((char)10).ToString() + "SELECT 1";
+        var model = DocModel.Get(text, id);
+        Assert.Same(model, DocModel.Forget(id));
+        var declaration = Declarations.SegText(model, model.Segs.First(s => s.Kind == SegKind.Statement));
+        Assert.True(StatementParser.Parse(declaration, model).Ok);
+        Assert.DoesNotContain(StatementParser.CachedTexts, t => t == declaration);
+        Assert.Null(model.ParsedTexts);
+    }
+
     [Fact]
     public void A_sweep_drops_only_statement_parses_unused_past_their_stale_time()
     {

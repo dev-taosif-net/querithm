@@ -135,6 +135,13 @@ describe("Oracle (Phase D4, hidden engine)", () => {
     expect(foldIdentifier("Emp", true, "pg")).toBe("Emp");
     for (const d of ["tsql", "sqlite", "mySql", "duckDb"] as const) expect(foldIdentifier("Emp", false, d)).toBe("Emp");
   });
+
+  it("PostgreSQL lowers A–Z only: a non-ASCII letter keeps its case (audit low item)", () => {
+    // Before: `Äpfel` folded to `äpfel`, a name the catalog does not hold.
+    expect(foldIdentifier("Äpfel", false, "pg")).toBe("Äpfel");
+    expect(foldIdentifier("ÄPFEL_Kiste", false, "pg")).toBe("Äpfel_kiste");
+    expect(foldIdentifier("ÉcoleNum", false, "pg")).toBe("Écolenum");
+  });
 });
 
 describe("naming the engines Querithm works with", () => {

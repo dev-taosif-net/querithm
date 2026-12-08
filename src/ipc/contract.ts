@@ -275,6 +275,7 @@ export interface CompletionUsage {
   item: string;
   uses: number;
   lastUsedAt: number;
+  score: number;
 }
 export interface DataCompareOptions {
   floatEpsilon: number;
@@ -1134,6 +1135,10 @@ export interface MonitorTopQueriesParams {
   orderBy: string;
   sinceStart: boolean;
 }
+export interface NameRules {
+  ansiQuotes: boolean;
+  tableNamesCaseSensitive: boolean;
+}
 export interface ObjectDetails {
   columns: SnapColumn[];
   params: SnapParam[];
@@ -1540,6 +1545,7 @@ export interface SchemaSnapshot {
   sessionId?: string | null;
   notes?: string[] | null;
   searchPath?: string[] | null;
+  nameRules?: NameRules | null;
 }
 export interface ScriptArgument {
   name: string;

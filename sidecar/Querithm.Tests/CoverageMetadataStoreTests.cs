@@ -127,4 +127,16 @@ public class MetadataStoreSearchAndDetailsTests
         Assert.Equal("16.0", row.ServerVersion);
         Assert.Equal(1234, row.RefreshedAt);
     }
+
+    [Fact]
+    public void How_the_server_reads_names_round_trips_and_stays_null_when_not_read()
+    {
+        var store = new MetadataStore(LocalStore.InMemory());
+        store.ApplyRefresh("p", "db", true, [], [], new MetadataBundle([], [], [], []), "8.4");
+        Assert.Null(store.GetSnapshotRow("p", "db")!.NameRules);
+        Assert.Null(store.Load("p", "db").NameRules);
+        store.ApplyRefresh("p", "db", true, [], [], new MetadataBundle([], [], [], []), "8.4", nameRules: new NameRules { AnsiQuotes = true, TableNamesCaseSensitive = false });
+        Assert.Equal(new NameRules { AnsiQuotes = true, TableNamesCaseSensitive = false }, store.GetSnapshotRow("p", "db")!.NameRules);
+        Assert.Equal(new NameRules { AnsiQuotes = true, TableNamesCaseSensitive = false }, store.Load("p", "db").NameRules);
+    }
 }

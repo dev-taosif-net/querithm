@@ -302,13 +302,22 @@ public sealed class CompletionUsageStore(LocalStore store)
         if (items.Count == 0) return;
         var now = Now();
         using var c = store.Open();
-        using var tx = c.BeginTransaction();
+        // BEGIN IMMEDIATE, stated: each item is read, then written, so the write lock is taken first (a deferred read
+        // could not upgrade past another writer; Gemini review 2026-12-08). Microsoft.Data.Sqlite's default is the same.
+        using var tx = c.BeginTransaction(deferred: false);
         foreach (var item in items.Distinct(StringComparer.Ordinal))
         {
+            // The previous score, decayed to now, plus this use (completion audit: before, uses × decay since the last
+            // use let one new use give back the whole lifetime count).
+            double previous = 0;
+            using (var read = c.Cmd("SELECT coalesce(score, uses), last_used_at FROM completion_usage WHERE profile_id = $p AND database = $d AND item = $i;",
+                       tx, ("$p", profileId), ("$d", database), ("$i", item)))
+            using (var r = read.ExecuteReader())
+                if (r.Read()) previous = Decayed(r.GetDouble(0), r.GetInt64(1), now);
             c.Cmd("""
-                INSERT INTO completion_usage (profile_id, database, item, uses, last_used_at) VALUES ($p, $d, $i, 1, $t)
-                ON CONFLICT (profile_id, database, item) DO UPDATE SET uses = uses + 1, last_used_at = $t;
-                """, tx, ("$p", profileId), ("$d", database), ("$i", item), ("$t", now)).ExecuteNonQuery();
+                INSERT INTO completion_usage (profile_id, database, item, uses, last_used_at, score) VALUES ($p, $d, $i, 1, $t, $s)
+                ON CONFLICT (profile_id, database, item) DO UPDATE SET uses = uses + 1, last_used_at = $t, score = $s;
+                """, tx, ("$p", profileId), ("$d", database), ("$i", item), ("$t", now), ("$s", previous + 1)).ExecuteNonQuery();
         }
         c.Cmd("""
             DELETE FROM completion_usage WHERE profile_id = $p AND database = $d AND item NOT IN (
@@ -317,14 +326,23 @@ public sealed class CompletionUsageStore(LocalStore store)
         tx.Commit();
     }
 
+    /// <summary>
+    /// The ranking's half-life: a score halves every two weeks without a use. The webview decays the listed score with
+    /// the same constant (src/editor/usage.ts HALF_LIFE_MS) up to the moment it ranks.
+    /// </summary>
+    public const long HalfLifeMs = 14L * 24 * 3600 * 1000;
+
+    /// <summary><paramref name="score"/> as it stood at <paramref name="at"/>, decayed to <paramref name="now"/>.</summary>
+    public static double Decayed(double score, long at, long now) => score * Math.Pow(0.5, Math.Max(0, now - at) / (double)HalfLifeMs);
+
     public CompletionUsage[] List(string profileId, string database)
     {
         using var c = store.Open();
-        using var cmd = c.Cmd("SELECT item, uses, last_used_at FROM completion_usage WHERE profile_id = $p AND database = $d ORDER BY last_used_at DESC LIMIT $max;",
+        using var cmd = c.Cmd("SELECT item, uses, last_used_at, coalesce(score, uses) FROM completion_usage WHERE profile_id = $p AND database = $d ORDER BY last_used_at DESC LIMIT $max;",
             null, ("$p", profileId), ("$d", database), ("$max", (long)MaxPerDatabase));
         using var r = cmd.ExecuteReader();
         var list = new List<CompletionUsage>();
-        while (r.Read()) list.Add(new CompletionUsage { Item = r.GetString(0), Uses = r.GetInt64(1), LastUsedAt = r.GetInt64(2) });
+        while (r.Read()) list.Add(new CompletionUsage { Item = r.GetString(0), Uses = r.GetInt64(1), LastUsedAt = r.GetInt64(2), Score = r.GetDouble(3) });
         return [.. list];
     }
 }

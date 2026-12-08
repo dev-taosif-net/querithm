@@ -604,7 +604,7 @@ public sealed class PgLanguageService : IDialectService
                 if (t.Is("DEFAULT")) { schemas.Clear(); break; }
                 // Each entry as the server reads it (review 2026-12-03): a word folds to lower case, a quoted name keeps its
                 // case and its commas (an unclosed one too), and a string ('Sales, "Hr"') holds entries of either kind.
-                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, t.Text.ToLowerInvariant());
+                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, PgCompletionRules.FoldAsciiLower(t.Text));
                 else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, PgIdent.UnquoteDoubleQuoted(t.Text));
                 else if (t.Kind == PgTokenKind.String && t.Text.Length >= 2 && t.Text[0] == '\'' && t.Text[^1] == '\'')
                     foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"))) AddSchema(schemas, part);
@@ -645,7 +645,7 @@ public sealed class PgLanguageService : IDialectService
             else
             {
                 while (i < s.Length && s[i] != ',') sb.Append(s[i++]);
-                yield return sb.ToString().Trim().ToLowerInvariant();
+                yield return PgCompletionRules.FoldAsciiLower(sb.ToString().Trim());
             }
         }
     }

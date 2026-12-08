@@ -16,7 +16,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
     readonly record struct Tok(PgTokenKind Kind, int Offset, int Length, string Text, bool Body, bool Plpgsql)
     {
         public bool IsIdent => Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent;
-        public string Name => Kind == PgTokenKind.QuotedIdent && Text.Length >= 2 ? Text[1..^1].Replace("\"\"", "\"") : Text.ToLowerInvariant();
+        public string Name => Kind == PgTokenKind.QuotedIdent && Text.Length >= 2 ? Text[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(Text);
         public bool Is(string word) => Kind == PgTokenKind.Word && string.Equals(Text, word, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -325,10 +325,13 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var t = toks[i];
         var inner = t.Text.Length >= 2 ? t.Text[1..^1] : "";
         var dot = inner.LastIndexOf('.');
-        var schema = dot > 0 ? inner[..dot].Trim('"') : null;
-        var name = (dot > 0 ? inner[(dot + 1)..] : inner).Trim('"');
+        // As nextval reads its text: a "quoted" part keeps its case, an unquoted one folds (Gemini review 2026-12-08: the
+        // schema was always folded, the name never).
+        static string Part(string p) => p.Length >= 2 && p[0] == '"' && p[^1] == '"' ? p[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(p);
+        var schema = dot > 0 ? Part(inner[..dot]) : null;
+        var name = Part(dot > 0 ? inner[(dot + 1)..] : inner);
         var nameAt = dot > 0 ? dot + 1 : 0;
-        if (!string.Equals(name, target.Name, StringComparison.Ordinal) || Resolve(schema?.ToLowerInvariant(), name, ctx) != target.Schema) return null;
+        if (!string.Equals(name, target.Name, StringComparison.Ordinal) || Resolve(schema, name, ctx) != target.Schema) return null;
         return new RefHit(t.Offset + 1 + nameAt, (dot > 0 ? inner[(dot + 1)..] : inner).Length, RefConfidence.Exact);
     }
 

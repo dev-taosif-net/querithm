@@ -256,8 +256,28 @@ public static class TSqlCompletion
 sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolver, StmtAst? ast, int extra)
 {
     readonly List<CompletionItem> items = [];
-    readonly HashSet<string> labels = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// One item per name and kind family, as the webview merges (providers.ts mergeKey): a column `Year` and the function
+    /// YEAR() both stay (completion audit, low item), while a name offered twice as a relation is listed once.
+    /// </summary>
+    readonly HashSet<(int Family, string Label)> labels = new(LabelKey.Instance);
     SchemaScope Schema => env.Schema;
+
+    internal static int Family(CompletionKind kind) => kind switch
+    {
+        CompletionKind.Table or CompletionKind.View or CompletionKind.Cte or CompletionKind.TempTable or CompletionKind.Synonym
+            or CompletionKind.TableFunction => -1,
+        CompletionKind.Proc or CompletionKind.Func => -2,
+        _ => (int)kind,
+    };
+
+    /// <summary>(family, label) with the label ignoring case: no key string built per item (10,000 objects per request).</summary>
+    sealed class LabelKey : IEqualityComparer<(int Family, string Label)>
+    {
+        public static readonly LabelKey Instance = new();
+        public bool Equals((int Family, string Label) x, (int Family, string Label) y) => x.Family == y.Family && StringComparer.OrdinalIgnoreCase.Equals(x.Label, y.Label);
+        public int GetHashCode((int Family, string Label) k) => HashCode.Combine(k.Family, StringComparer.OrdinalIgnoreCase.GetHashCode(k.Label));
+    }
 
     /// <param name="lazyDoc">
     /// Documentation built only if the item is kept (<see cref="DeferredDocs"/>): an object's column preview or a function's
@@ -266,7 +286,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     void Add(string label, CompletionKind kind, string? detail, string sortGroup, string? insert = null, bool snippet = false, string? doc = null, string? sortKey = null,
         Func<string?>? lazyDoc = null)
     {
-        if (!labels.Add(label)) return;
+        if (!labels.Add((Family(kind), label))) return;
         var item = new CompletionItem
         {
             Label = label, Kind = kind, Detail = detail, InsertText = insert, IsSnippet = snippet, Documentation = doc,
@@ -502,7 +522,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             foreach (var c in s.Columns)
                 Add($"{Quote(s.Exposed)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"));
         foreach (var s in sc.Inner.Concat(sc.Outer))
-            if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4");
+            if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
             foreach (var o in idx.Snapshot.Objects)
                 if (o.Kind == ObjectKind.Func)
@@ -619,7 +639,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         }
         if (cteList.Count == 0) foreach (var n in TokenCteNames()) Add(Quote(n), CompletionKind.Cte, "CTE", "0");
         foreach (var t in env.Tables.Values)
-            Add(t.Name, CompletionKind.TempTable, (t.IsVariable ? "table variable (" : "temp table (") + Preview(t.Columns) + ")", "1");
+            Add(t.Name, CompletionKind.TempTable, (t.IsVariable ? "table variable (" : "temp table (") + Preview(t.Columns) + ")", "1", insert: Inserted(t.Name));
         // The tables the script created above the cursor (completion audit M6).
         foreach (var (key, t) in env.ScriptTables)
             if (t != null)
@@ -790,7 +810,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
 
     void Cursors()
     {
-        foreach (var c in env.Cursors) Add(c, CompletionKind.Cursor, "cursor", "0");
+        foreach (var c in env.Cursors) Add(c, CompletionKind.Cursor, "cursor", "0", insert: Inserted(c));
         foreach (var v in env.Vars.Values) if (string.Equals(v.Type, "cursor", StringComparison.OrdinalIgnoreCase)) Add(v.Name, CompletionKind.Cursor, "cursor variable", "1");
     }
 
@@ -861,6 +881,13 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         var ok = (char.IsLetter(name[0]) || name[0] is '_' or '#' or '@') && name.All(ch => char.IsLetterOrDigit(ch) || ch is '_' or '#' or '@' or '$');
         return ok && !IsReserved(name) ? name : "[" + name.Replace("]", "]]") + "]";
     }
+
+    /// <summary>
+    /// The insert text of a name labelled as written (aliases, temp tables, cursors): its bracketed form when it needs one,
+    /// else null (the label). Tier 1 labels these the same way, bare, and the webview merges by label (completion audit,
+    /// low item: a bare `order` alias was inserted unbracketed).
+    /// </summary>
+    static string? Inserted(string name) => Quote(name) is var q && q != name ? q : null;
 
     static readonly ThreadLocal<TSqlParser> QuoteParsers = new(TSqlParsing.NewParser);
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> ReservedCache = new(StringComparer.OrdinalIgnoreCase);

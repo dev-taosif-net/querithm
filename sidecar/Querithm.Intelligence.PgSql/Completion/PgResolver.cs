@@ -67,7 +67,8 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
     /// </summary>
     bool Names(ScriptTable t, string? schemaName, string name)
     {
-        var names = doc.Rules.Names;
+        // The request's rules, not the cached document's: lower_case_table_names = 0 keeps `Sales` and `sales` apart.
+        var names = PgCompletionRules.Current.RelationNames;
         if (!names.Equals(t.Name, name) || !Applies(t)) return false;
         if (schemaName == null) return t.Schema == null || t.Temporary || PgCompletionRules.Current.Unqualified(t.Schema);
         // Qualified: a temp table never stands for sales.t (review 2026-12-02); pg_temp.t reaches here unqualified.
@@ -89,7 +90,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
     /// (review 2026-12-02: CREATE TEMP TABLE t; CREATE TABLE t; then pg_temp.t found nothing).
     /// </summary>
     ScriptTable? TempDefined(string name) =>
-        doc.ScriptTablesNamed(name).LastOrDefault(t => t.Offset < cursor && Applies(t) && doc.Rules.Names.Equals(t.Name, name)
+        doc.ScriptTablesNamed(name).LastOrDefault(t => t.Offset < cursor && Applies(t) && PgCompletionRules.Current.RelationNames.Equals(t.Name, name)
             && (t.Change == TableChange.Create && t.Temporary || t.Change == TableChange.Drop && t.Schema == null));
 
     /// <summary>The script's last CREATE TABLE or DROP TABLE of this table before the cursor; null when it has neither.</summary>
@@ -100,7 +101,8 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
     public IEnumerable<ScriptTable> ScriptRelations => doc.ScriptTables
         .Where(t => t.Change is TableChange.Create or TableChange.Drop && t.Offset < cursor && Applies(t))
         // The default schema spelled out is the bare name: CREATE TABLE public.t …; DROP TABLE t drops it (review 2026-12-03).
-        .GroupBy(t => (t.Schema != null && doc.Rules.Names.Equals(t.Schema, doc.Rules.DefaultSchema) ? null : t.Schema, t.Name), new SchemaNameComparer(doc.Rules.Names))
+        .GroupBy(t => (t.Schema != null && PgCompletionRules.Current.RelationNames.Equals(t.Schema, PgCompletionRules.Current.DefaultSchema) ? null : t.Schema, t.Name),
+            new SchemaNameComparer(PgCompletionRules.Current.RelationNames))
         .Select(g => g.Last()).Where(t => t.Change == TableChange.Create);
 
     sealed class SchemaNameComparer(StringComparer names) : IEqualityComparer<(string? Schema, string Name)>
@@ -149,6 +151,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         {
             SourceKind.Derived => GuardedMemo(src, scope, () => Projection(src.Query!, scope)),
             SourceKind.Function => src.ColumnDefs ?? FunctionColumns(src),
+            _ when src.Remote => [],
             _ => Relation(src.Schema, src.Name, scope, src.Offset) ?? [],
         };
         if (src.ColumnAliases is { Length: > 0 } names)
@@ -353,20 +356,154 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         foreach (var item in PgScopeBuilder.Split(q, start, end))
         {
             if (item.Count == 0) continue;
-            if (item.Count == 1 && item[0].IsP("*"))
+            if (StarColumns(item, scope) is { } star)
             {
-                foreach (var src in scope.VisibleAt(item[0].Offset).Where(s => !s.InsertTarget)) cols.AddRange(Columns(src, scope));
-                continue;
-            }
-            if (item.Count == 3 && item[0].IsIdent && item[1].Text == ".*" || item.Count >= 2 && item[^1].IsP(".*"))
-            {
-                var label = item[0].Name;
-                if (scope.VisibleAt(item[0].Offset).FirstOrDefault(s => doc.Rules.Names.Equals(s.Label, label)) is { } src) cols.AddRange(Columns(src, scope));
+                cols.AddRange(star);
                 continue;
             }
             if (Item(item, scope) is { } c) cols.Add(c);
         }
         return cols;
+    }
+
+    /// <summary>
+    /// A select-list item that stands for many columns, or null: `*`, `t.*` (also `s.t.*`), and DuckDB's star modifiers
+    /// and COLUMNS expression — `* EXCLUDE (a, b)`, `* REPLACE (expr AS a)`, `* RENAME (a AS b)`, `COLUMNS(*)`,
+    /// `COLUMNS('regex')` (completion audit, low item: they gave no columns, or one made-up column named COLUMNS, to a CTE
+    /// or derived table read from outside). A form it cannot read (a COLUMNS lambda, an unknown modifier) gives none: an
+    /// offered name the result does not have would be a wrong insertion.
+    /// </summary>
+    List<Col>? StarColumns(List<Tok> item, Scope scope, int depth = 0)
+    {
+        var duck = PgCompletionRules.Current.StarExpressions;
+        if (duck && item.Count >= 3 && item[0].Is("COLUMNS") && item[1].IsP("(") && PgScopeBuilder.Matches(item)[1] == item.Count - 1)
+            return depth >= MaxColumnsNesting ? [] : ColumnsExpression(item.GetRange(2, item.Count - 3), scope, depth + 1);
+        // The star: `*` first, or `.*` (one operator token, or '.' then '*') after a name chain.
+        int k;
+        List<Col> all;
+        if (item[0].IsP("*"))
+        {
+            k = 1;
+            all = [];
+            foreach (var src in scope.VisibleAt(item[0].Offset).Where(s => !s.InsertTarget)) all.AddRange(Columns(src, scope));
+        }
+        else
+        {
+            var i = 0;
+            while (i < item.Count && (item[i].IsIdent || item[i].IsP("."))) i++;
+            int after;
+            if (i > 0 && i < item.Count && item[i].IsP(".*")) after = i + 1;
+            else if (i > 1 && item[i - 1].IsP(".") && i < item.Count && item[i].IsP("*")) { after = i + 1; i--; }
+            // Another form (PostgreSQL `(t).*`, `(f(x)).*`): the caller's Item gives its one unnamed placeholder, which is
+            // never offered but holds its place in an alias list `AS d(a, b)` (review 2026-12-08).
+            else return null;
+            if (!item[i - 1].IsIdent) return null;
+            var label = item[i - 1].Name;
+            k = after;
+            all = scope.VisibleAt(item[0].Offset).FirstOrDefault(s => doc.Rules.Names.Equals(s.Label, label)) is { } src ? Columns(src, scope) : [];
+        }
+        return k == item.Count ? all : duck ? StarModifiers(all, item, k, scope) ?? [] : null;
+    }
+
+    /// <summary>EXCLUDE / REPLACE / RENAME after a star, in order; null when a token is not one of them.</summary>
+    List<Col>? StarModifiers(List<Col> cols, List<Tok> item, int k, Scope scope)
+    {
+        var names = doc.Rules.Names;
+        var match = PgScopeBuilder.Matches(item);
+        while (k < item.Count)
+        {
+            var word = item[k];
+            if (!(word.Is("EXCLUDE") || word.Is("REPLACE") || word.Is("RENAME")) || k + 1 >= item.Count) return null;
+            List<List<Tok>> entries;
+            if (item[k + 1].IsP("("))
+            {
+                var close = match[k + 1];
+                if (close <= k + 1 || close >= item.Count) return null;
+                entries = PgScopeBuilder.Split(item, k + 2, close).Where(e => e.Count > 0).ToList();
+                if (entries.Count == 0) return null; // `EXCLUDE ()` is no DuckDB syntax
+                k = close + 1;
+            }
+            else if (word.Is("EXCLUDE") && item[k + 1].IsIdent)
+            {
+                var end = k + 1;
+                while (end + 2 < item.Count && item[end + 1].IsP(".") && item[end + 2].IsIdent) end += 2;
+                entries = [item.GetRange(k + 1, end - k)];
+                k = end + 1;
+            }
+            else return null;
+            foreach (var e in entries)
+            {
+                if (word.Is("EXCLUDE"))
+                {
+                    if (!e[^1].IsIdent) return null;
+                    var name = e[^1].Name;
+                    cols = cols.Where(c => !names.Equals(c.Name, name)).ToList();
+                    continue;
+                }
+                // REPLACE (expr AS name), RENAME (old AS new): the name after AS.
+                if (e.Count < 3 || !e[^2].Is("AS") || !e[^1].IsIdent) return null;
+                var target = e[^1].Name;
+                if (word.Is("REPLACE"))
+                {
+                    var type = Expr(e[..^2], scope, 0).Type;
+                    cols = cols.Select(c => names.Equals(c.Name, target) ? c with { Type = type } : c).ToList();
+                }
+                else
+                {
+                    // `old AS new` or `t.old AS new` (qualified as EXCLUDE may be).
+                    if (!e[^3].IsIdent || PgScopeBuilder.Chain(e, 0) is not { } oldChain || oldChain[^1] != e.Count - 3) return null;
+                    var old = e[^3].Name;
+                    cols = cols.Select(c => names.Equals(c.Name, old) ? c with { Name = target } : c).ToList();
+                }
+            }
+        }
+        return cols;
+    }
+
+    /// <summary>
+    /// DuckDB COLUMNS(…): `*` (with its modifiers) or a string, a regular expression the column names are matched
+    /// against as DuckDB does (a match anywhere in the name). The pattern is the user's: read with the non-backtracking
+    /// engine under a time limit, and one it cannot read gives no columns. Anything else (a lambda, a list) gives none.
+    /// </summary>
+    /// <summary>COLUMNS(COLUMNS(…)) deeper than this gives no columns: each level recursed once, so a few thousand
+    /// levels in a document overflowed the stack and ended the sidecar (review 2026-12-08).</summary>
+    const int MaxColumnsNesting = 8;
+
+    List<Col>? ColumnsExpression(List<Tok> args, Scope scope, int depth)
+    {
+        if (args.Count == 0) return [];
+        // A star in any spelling (`*`, `t.*`, `t . *`, with modifiers) or a nested COLUMNS: StarColumns reads it; anything
+        // else but one string (a lambda, a list) gives none (Gemini review 2026-12-08: `t . *` gave none).
+        if (args.Count != 1 || args[0].Kind != PgTokenKind.String || args[0].Text.Length < 2) return StarColumns(args, scope, depth) ?? [];
+        var pattern = args[0].Text[1..^1].Replace("''", "'");
+        if (ColumnPattern(pattern) is not { } re) return [];
+        var all = new List<Col>();
+        foreach (var src in scope.VisibleAt(args[0].Offset).Where(s => !s.InsertTarget)) all.AddRange(Columns(src, scope));
+        try { return all.Where(c => re.IsMatch(c.Name)).ToList(); }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { return []; }
+    }
+
+    /// <summary>
+    /// COLUMNS patterns, built once each (one per keystroke otherwise; the build is not cancellable): at most 64 kept, the
+    /// cache emptied when full. Null for a pattern the non-backtracking engine cannot read (invalid, a backreference or a
+    /// lookaround) or longer than 1,000 characters.
+    /// </summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Text.RegularExpressions.Regex?> ColumnPatterns = new(StringComparer.Ordinal);
+
+    static System.Text.RegularExpressions.Regex? ColumnPattern(string pattern)
+    {
+        if (pattern.Length > 1_000) return null;
+        if (ColumnPatterns.TryGetValue(pattern, out var hit)) return hit;
+        System.Text.RegularExpressions.Regex? re;
+        try
+        {
+            re = new System.Text.RegularExpressions.Regex(pattern,
+                System.Text.RegularExpressions.RegexOptions.NonBacktracking | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException) { re = null; }
+        if (ColumnPatterns.Count >= 64) ColumnPatterns.Clear();
+        ColumnPatterns[pattern] = re;
+        return re;
     }
 
     static readonly HashSet<string> NotAliasWords = new(["END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "AND", "OR", "NOT", "IS", "THEN", "ELSE"], StringComparer.OrdinalIgnoreCase);

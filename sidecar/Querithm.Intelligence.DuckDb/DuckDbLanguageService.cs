@@ -402,7 +402,7 @@ public sealed class DuckDbLanguageService : IDialectService
 
     static PgCompletionRules CreateRules(string s) => new()
     {
-        Id = "duckdb:" + s.ToLowerInvariant(), DocumentKey = "duckdb", Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = s,
+        Id = "duckdb:" + s.ToLowerInvariant(), DocumentKey = "duckdb", StarExpressions = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = s,
         IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false, Tokenize = DuckDbTokenizer.Tokenize, Statements = (_, tokens) => DuckDbTokenizer.Split(tokens),
         SameInPart = DuckDbTokenizer.SameInPart,
         // FROM t, (SELECT t.x) s and JOIN (SELECT t.x …) d both run: DuckDB's derived tables see the items before them.

@@ -340,6 +340,33 @@ public class StoreMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_v15_file_gains_the_usage_score_seeded_from_its_counts()
+    {
+        // Completion audit low item: a decayed score replaces lifetime count x decay; existing rows rank as before.
+        var path = Path.Combine(_dir, "v15.db");
+        _ = new LocalStore(path);
+        Exec(path, """
+            ALTER TABLE completion_usage DROP COLUMN score;
+            ALTER TABLE schema_snapshot DROP COLUMN ansi_quotes;
+            ALTER TABLE schema_snapshot DROP COLUMN table_names_case_sensitive;
+            INSERT INTO completion_usage (profile_id, database, item, uses, last_used_at) VALUES ('p', 'db', 'orders', 7, 1000);
+            PRAGMA user_version = 15;
+            """);
+        SqliteConnection.ClearAllPools();
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.True(HasColumn(path, "completion_usage", "score"));
+        Assert.True(HasColumn(path, "schema_snapshot", "ansi_quotes"));
+        Assert.True(HasColumn(path, "schema_snapshot", "table_names_case_sensitive"));
+        var listed = Assert.Single(new CompletionUsageStore(store).List("p", "db"));
+        Assert.Equal(7, listed.Uses);
+        Assert.Equal(7.0, listed.Score);
+        // A row an older build writes afterwards (no score) reads as its count.
+        Exec(path, "INSERT INTO completion_usage (profile_id, database, item, uses, last_used_at) VALUES ('p', 'db', 'old', 3, 2000);");
+        Assert.Equal(3.0, new CompletionUsageStore(store).List("p", "db").Single(u => u.Item == "old").Score);
+    }
+
+    [Fact]
     public void A_v9_file_gains_the_row_address_column_and_its_Oracle_snapshots_are_read_again_in_full()
     {
         // D4 S10: obj.row_address (heap / iot / moves) for the grid's ROWID fallback key. The table markers now cover row

@@ -300,7 +300,7 @@ public sealed class MetadataService
         var snap = cached with
         {
             Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion, Error = Scrubbed(row?.Error), Notes = row?.Notes,
-            SearchPath = row?.SearchPath ?? cached.SearchPath,
+            SearchPath = row?.SearchPath ?? cached.SearchPath, NameRules = row?.NameRules ?? cached.NameRules,
         };
         var stale = snap.Status == SnapshotStatus.Empty
                     || !_refreshedThisLaunch.ContainsKey(Key(p.ProfileId, p.Database))
@@ -591,6 +591,14 @@ public sealed class MetadataService
                 searchPath = mainStore.GetSnapshotRow(p.ProfileId, mainDb)?.SearchPath;
                 _log.LogInformation("Metadata refresh {Profile}/{Db}: the search path could not be read: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
             }
+            // How the server reads names (MySQL / MariaDB: ANSI_QUOTES, lower_case_table_names): the same failure rule.
+            NameRules? nameRules = null;
+            try { nameRules = await provider.Metadata.NameRulesAsync(db, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                nameRules = mainStore.GetSnapshotRow(p.ProfileId, mainDb)?.NameRules;
+                _log.LogInformation("Metadata refresh {Profile}/{Db}: how the server reads names could not be read: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
+            }
             var version = provider.ServerVersion(db);
             if (lease != null) { await lease.DisposeAsync().ConfigureAwait(false); lease = null; }
             if (dedicated != null) { await dedicated.DisposeAsync().ConfigureAwait(false); dedicated = null; }
@@ -603,7 +611,7 @@ public sealed class MetadataService
             {
                 // The profile's connection was re-pointed while this read the old one: nothing it read is kept.
                 if (!inMemory && GenerationOf(p.ProfileId) != generation) { Superseded(p); return; }
-                mainStore.ApplyRefresh(p.ProfileId, mainDb, p.Full, mainChanged, mainRemoved, Only(details, mainChanged), version, notes, searchPath);
+                mainStore.ApplyRefresh(p.ProfileId, mainDb, p.Full, mainChanged, mainRemoved, Only(details, mainChanged), version, notes, searchPath, nameRules);
                 // A tab of this file deferred its refresh while this one ran (DDL inside its transaction): the snapshot stays
                 // Stale until that refresh runs, instead of this one calling it Fresh.
                 // A pooled tab's transaction holds DDL of this database (H11): the same, until its COMMIT or ROLLBACK reads it.

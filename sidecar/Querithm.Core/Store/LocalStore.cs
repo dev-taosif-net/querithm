@@ -217,7 +217,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 15;
+    public const int Version = 16;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -373,6 +373,24 @@ public sealed class LocalStore
                 c.Cmd("ALTER TABLE idx ADD COLUMN from_constraint INTEGER;", tx).ExecuteNonQuery();
             if (HasTable(c, tx, "schema_snapshot") && HasTable(c, tx, "profile"))
                 c.Cmd("UPDATE schema_snapshot SET status = 'empty' WHERE status <> 'error' AND profile_id IN (SELECT id FROM profile WHERE lower(engine) = 'duckdb');", tx).ExecuteNonQuery();
+        }),
+        // Completion audit low item: the ranking weighed the lifetime count by the time since the last use, so one new use
+        // gave back a year of weight. A decayed score is kept instead (CompletionUsageStore.Record). Additive and
+        // downgrade-safe (§8): an older build never names the column and keeps counting uses; a NULL score reads as uses.
+        // Existing rows start at their count, so the ranking right after the upgrade is the one before it.
+        // Also how a MySQL / MariaDB server reads names (sql_mode ANSI_QUOTES, lower_case_table_names), read with each
+        // refresh (SchemaSnapshot.NameRules); NULL until the next refresh, read then as the defaults completion used before.
+        (16, (_, c, tx) =>
+        {
+            if (HasTable(c, tx, "completion_usage") && !HasColumn(c, tx, "completion_usage", "score"))
+            {
+                c.Cmd("ALTER TABLE completion_usage ADD COLUMN score REAL;", tx).ExecuteNonQuery();
+                c.Cmd("UPDATE completion_usage SET score = uses;", tx).ExecuteNonQuery();
+            }
+            if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "ansi_quotes"))
+                c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN ansi_quotes INTEGER;", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "table_names_case_sensitive"))
+                c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN table_names_case_sensitive INTEGER;", tx).ExecuteNonQuery();
         }),
     ];
 

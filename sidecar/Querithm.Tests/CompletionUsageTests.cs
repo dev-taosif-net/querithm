@@ -27,6 +27,33 @@ public class CompletionUsageTests
         Assert.Equal(["x"], usage.List("p", "other").Select(u => u.Item));
     }
 
+    /// <summary>
+    /// Completion audit low item: the score was lifetime count x decay since the last use, so one new use of an item used
+    /// 50 times a year ago gave it back 50 times the weight of an item first used today. Now each use decays the old
+    /// score first and adds 1.
+    /// </summary>
+    [Fact]
+    public void One_new_use_of_an_old_favourite_adds_one_not_its_lifetime_count()
+    {
+        var usage = new CompletionUsageStore(LocalStore.InMemory());
+        var t = 0L;
+        usage.Now = () => t;
+        for (var i = 0; i < 50; i++) usage.Record("p", "db", ["old"]);
+        Assert.Equal(50.0, usage.List("p", "db").Single().Score, 6);
+        t = 365L * 24 * 3600 * 1000;
+        usage.Record("p", "db", ["old", "new"]);
+        usage.Record("p", "db", ["new"]);
+        var list = usage.List("p", "db");
+        var old = list.Single(u => u.Item == "old");
+        var fresh = list.Single(u => u.Item == "new");
+        Assert.Equal(51, old.Uses);
+        // 50 halved 26 times is next to nothing: the old item weighs one use, the new one two.
+        Assert.InRange(old.Score, 1.0, 1.001);
+        Assert.Equal(2.0, fresh.Score, 6);
+        // Two weeks later the scores have halved.
+        Assert.Equal(1.0, CompletionUsageStore.Decayed(fresh.Score, fresh.LastUsedAt, t + CompletionUsageStore.HalfLifeMs), 6);
+    }
+
     [Fact]
     public void Keeps_at_most_the_bound_dropping_the_least_recently_used()
     {

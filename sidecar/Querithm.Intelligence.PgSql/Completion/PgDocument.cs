@@ -13,6 +13,8 @@ readonly record struct Tok(PgTokenKind Kind, int Offset, int Length, string Text
     public string Name => Kind == PgTokenKind.QuotedIdent ? PgIdent.Unquote(Text) : PgCompletionRules.Current.FoldsUnquoted ? PgCompletionRules.Current.Fold(Text) : Text;
     public bool Is(string word) => Kind == PgTokenKind.Word && string.Equals(Text, word, StringComparison.OrdinalIgnoreCase);
     public bool IsP(string p) => Kind is PgTokenKind.Punct or PgTokenKind.Operator && Text == p;
+    /// <summary>Oracle's database link after an object name (`emp@remote`), as OracleCompletion.ToPg passes it on.</summary>
+    public bool IsDbLink => Kind == PgTokenKind.Operator && Text.Length > 1 && Text[0] == '@' && (char.IsLetter(Text[1]) || Text[1] is '"' or '_');
 }
 
 /// <summary>Identifier quoting the way the dialect reads names back (PostgreSQL: reserved words and anything not lower case get quotes).</summary>
@@ -705,7 +707,8 @@ sealed class PgSchema
         {
             Snapshot = s, ByName = byName, ById = byId,
             Schemas = s.Objects.Concat(PgCompletionRules.Current.SystemRelations)
-                .Where(o => o.Kind is not (ObjectKind.DbLink or ObjectKind.ForeignServer) && !string.IsNullOrEmpty(o.Schema)).Select(o => o.Schema).ToHashSet(names),
+                .Where(o => o.Kind is not (ObjectKind.DbLink or ObjectKind.ForeignServer) && !string.IsNullOrEmpty(o.Schema)).Select(o => o.Schema)
+                .ToHashSet(PgCompletionRules.Current.RelationNames),
             Names = names, DefaultSchema = PgCompletionRules.Current.DefaultSchema, SearchPath = PgCompletionRules.Current.SearchPath,
         };
     });
@@ -729,10 +732,15 @@ sealed class PgSchema
         // So is one in the default schema itself (MySQL USE information_schema; … FROM TABLES, review 2026-12-03).
         var hits = list.Where(kind).Where(o => schema != null || !IsSystem(o) || PgCompletionRules.Current.UnqualifiedSystemSchemas.Contains(o.Schema)
                                                || PgCompletionRules.Current.Unqualified(o.Schema)).ToList();
-        if (schema != null) return hits.FirstOrDefault(o => Names.Equals(o.Schema, schema));
+        // lower_case_table_names = 0 (MySQL): `Sales` and `sales` are two tables, in two databases if their names differ by
+        // case (completion audit, low item). The server's own exceptions hold (information_schema in any case, review 2026-12-08).
+        var rules = PgCompletionRules.Current;
+        if (rules.ExactRelationNames) hits = hits.Where(o => !IsRelation(o) || rules.SchemaNames(o.Schema).Equals(o.Name, name)).ToList();
+        bool SameSchema(SnapObject o, string s) => IsRelation(o) ? rules.SchemaNames(o.Schema).Equals(o.Schema, s) : Names.Equals(o.Schema, s);
+        if (schema != null) return hits.FirstOrDefault(o => SameSchema(o, schema));
         if (hits.Count > 1 && hits.Any(o => !IsSystem(o))) hits = hits.Where(o => !IsSystem(o)).ToList();
-        return hits.FirstOrDefault(o => Names.Equals(o.Schema, DefaultSchema))
-               ?? SearchPath.Select(p => hits.FirstOrDefault(o => Names.Equals(o.Schema, p))).FirstOrDefault(o => o != null)
+        return hits.FirstOrDefault(o => SameSchema(o, DefaultSchema))
+               ?? SearchPath.Select(p => hits.FirstOrDefault(o => SameSchema(o, p))).FirstOrDefault(o => o != null)
                ?? (hits.Count == 1 ? hits[0] : hits.FirstOrDefault(o => o.Schema != "pg_catalog"));
     }
 

@@ -10,6 +10,7 @@ namespace Querithm.Tests;
 public class TSqlCompletionAuditTests
 {
     static readonly FakeSchema Sales = new(FakeSchema.SalesDb(), "SalesDB");
+    static readonly string NL = ((char)10).ToString();
 
     static string[] Labels(string sql)
     {
@@ -147,5 +148,59 @@ public class TSqlCompletionAuditTests
     public void Still_the_querys_own_order_by_offers_select_list_aliases()
     {
         Has(Labels("SELECT TotalAmount AS amt FROM dbo.Orders ORDER BY |"), "amt", "TotalAmount");
+    }
+
+    // Low items (carried from Phase 1, fixed 2026-12-08).
+
+    [Fact]
+    public void Alias_temp_table_and_cursor_labels_are_bracketed_when_they_must_be()
+    {
+        static CompletionItem Item(string sql, string label)
+        {
+            var at = sql.IndexOf('|');
+            var items = TSqlCompletion.Complete(new CompleteParams
+            {
+                DocId = "audit-" + Guid.NewGuid(), Text = sql.Remove(at, 1), Offset = at, Dialect = Dialect.Tsql, ProfileId = "p1", Database = "SalesDB",
+            }, Sales, CancellationToken.None);
+            return Assert.Single(items, i => i.Label == label);
+        }
+        // Before: the bare names were inserted (`order.`, `#my t`, `my cur`), which do not parse. The label stays as
+        // written, as tier 1 labels them (the webview merges the two lists by label); the insert text is bracketed.
+        Assert.Equal("[order]", Item("SELECT | FROM dbo.Orders AS [order]", "order").InsertText);
+        Assert.Equal("[#my t]", Item("CREATE TABLE [#my t] (Id int)\nSELECT * FROM |", "#my t").InsertText);
+        Assert.Equal("[my cur]", Item("DECLARE [my cur] CURSOR FOR SELECT 1\nOPEN |", "my cur").InsertText);
+        // Plain names insert their label.
+        Assert.Null(Item("SELECT | FROM dbo.Orders AS o", "o").InsertText);
+        Assert.Null(Item("CREATE TABLE #w (Id int)\nSELECT * FROM |", "#w").InsertText);
+    }
+
+    [Fact]
+    public void A_column_named_like_a_builtin_does_not_hide_the_function()
+    {
+        var at = "CREATE TABLE #t (Year int)\nSELECT | FROM #t".IndexOf('|');
+        var items = TSqlCompletion.Complete(new CompleteParams
+        {
+            DocId = "audit-" + Guid.NewGuid(), Text = "CREATE TABLE #t (Year int)\nSELECT  FROM #t", Offset = at, Dialect = Dialect.Tsql, ProfileId = "p1", Database = "SalesDB",
+        }, Sales, CancellationToken.None);
+        // Before: labels were de-duplicated across kinds, so the column `Year` dropped YEAR().
+        Assert.Contains(items, i => i.Label == "Year" && i.Kind == CompletionKind.Column);
+        Assert.Contains(items, i => i.Label == "YEAR" && i.Kind == CompletionKind.Func);
+        // One entry per name and kind family still: the temp table is offered once.
+        Assert.Single(Labels("CREATE TABLE #t (Id int)\nSELECT * FROM |"), l => l == "#t");
+    }
+
+    [Fact]
+    public void A_temp_table_created_in_a_procedure_body_does_not_reach_later_batches()
+    {
+        const string proc = "CREATE PROCEDURE dbo.p AS\nCREATE TABLE #inner (Id int)\nSELECT * INTO #copied FROM dbo.Orders\nSELECT * FROM |";
+        // Inside the procedure: both still count.
+        Has(Labels(proc), "#inner", "#copied");
+        // After GO the procedure has ended and dropped them (before: both were offered).
+        Lacks(Labels(proc.Replace("SELECT * FROM |", "GO\nSELECT * FROM |")), "#inner", "#copied");
+        // A global ##table outlives the procedure that created it (review 2026-12-08).
+        Has(Labels("CREATE PROCEDURE dbo.p AS" + NL + "CREATE TABLE ##shared (Id int)" + NL + "GO" + NL + "SELECT * FROM |"), "##shared");
+        Has(Labels("CREATE PROCEDURE dbo.p AS" + NL + "SELECT * INTO ##copied FROM dbo.Orders" + NL + "GO" + NL + "SELECT * FROM |"), "##copied");
+        // A top-level temp table still counts in a later batch.
+        Has(Labels("CREATE TABLE #top (Id int)\nGO\nSELECT * FROM |"), "#top");
     }
 }

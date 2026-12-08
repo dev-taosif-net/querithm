@@ -88,4 +88,51 @@ public sealed class MySqlCaseTests
         });
         Assert.True(r.Ok, r.Error);
     }
+
+    /// <summary>
+    /// Completion audit low item: completion read every server with the default sql_mode and compared table names ignoring
+    /// case. A refresh now reads how the server reads names; tier 2 lexes and compares by it.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_refresh_reads_how_the_server_reads_names_and_completion_follows_it()
+    {
+        foreach (var (product, caseSensitive) in new[] { ("mysql", true), ("mysql-lctn", false) })
+        {
+            await ExecAsync(product, """
+                DROP TABLE IF EXISTS q_nr_orders;
+                CREATE TABLE q_nr_orders (id INT PRIMARY KEY, nr_status VARCHAR(5));
+                """);
+            var (h, p, sid) = await OpenAsync(product);
+            await using var _ = h;
+            var snap = await SnapshotAsync(h, p, sid, Db(product), s => s.Objects.Any(o => o.Name == "q_nr_orders") && s.NameRules != null);
+            Assert.NotNull(snap.NameRules);
+            Assert.Equal(caseSensitive, snap.NameRules!.TableNamesCaseSensitive);
+            Assert.False(snap.NameRules.AnsiQuotes);
+            // The table typed in another case: found only where the server folds names.
+            const string text = "SELECT o. FROM Q_NR_ORDERS o";
+            var items = await h.Rpc.LangComplete(new CompleteParams
+            {
+                DocId = "nr-" + Guid.NewGuid(), Text = text, Offset = "SELECT o.".Length, Dialect = Dialect.MySql, ProfileId = p.Id, Database = Db(product), SessionId = sid,
+            });
+            Assert.Equal(!caseSensitive, items.Any(i => i.Label == "nr_status"));
+        }
+    }
+
+    [IntegrationFact]
+    public async Task Ansi_quotes_in_the_sessions_sql_mode_is_read()
+    {
+        await EnsureDatabaseAsync("mysql");
+        await using var c = new MySqlConnection($"Server=127.0.0.1;Port={Port("mysql")};User ID=root;Password={TestHost.MySqlPassword};SslMode=Required;Pooling=False;Database={Db("mysql")}");
+        await c.OpenAsync();
+        var metadata = new Querithm.Providers.MySql.MySqlMetadata();
+        Assert.False((await metadata.NameRulesAsync(c, CancellationToken.None))!.AnsiQuotes);
+        await using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SET SESSION sql_mode = 'ANSI'"; // a combination mode: the server lists ANSI_QUOTES in it
+            await cmd.ExecuteNonQueryAsync();
+        }
+        var rules = await metadata.NameRulesAsync(c, CancellationToken.None);
+        Assert.True(rules!.AnsiQuotes);
+        Assert.True(rules.TableNamesCaseSensitive);
+    }
 }

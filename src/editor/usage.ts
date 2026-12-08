@@ -1,12 +1,23 @@
 // Completion usage ranking (§9 "then usage count"): accepted items per (profile, database), kept by the sidecar in store.db
-// (lang.usage.*) so the ranking survives a restart. Ranked by uses, halved every two weeks since the last use, so what was
-// used lately and often comes first. Names are user data: they stay on this device and are never logged.
+// (lang.usage.*) so the ranking survives a restart. Each use adds 1 to a score that halves every two weeks, so what was
+// used lately and often comes first, and one new use of an old favourite adds 1, not its whole lifetime count back
+// (completion audit, low item). Names are user data: they stay on this device and are never logged.
 import { rpc } from "../ipc/client";
 
-interface Entry { uses: number; last: number }
-interface Db { items: Map<string, Entry>; loaded: boolean; loading?: Promise<void>; scores?: Map<string, number> }
+/** The decayed score as it stood at `last` (the sidecar keeps the same: CompletionUsageStore.Record). */
+interface Entry { score: number; last: number }
+interface Db { items: Map<string, Entry>; loaded: boolean; loading?: Promise<void>; scores?: Map<string, number>; scoresAt?: number }
 
-const HALF_LIFE_MS = 14 * 24 * 3600 * 1000;
+/** Scores are decayed to the moment they are built; a tab open for days builds them again at least hourly. */
+const SCORES_TTL_MS = 3600 * 1000;
+
+/** As the sidecar's CompletionUsageStore.HalfLifeMs. */
+export const HALF_LIFE_MS = 14 * 24 * 3600 * 1000;
+
+/** `score` as it stood at `at`, decayed to `now`. */
+export function decayed(score: number, at: number, now: number): number {
+  return score * Math.pow(0.5, Math.max(0, now - at) / HALF_LIFE_MS);
+}
 const FLUSH_MS = 1500;
 const MAX_PER_CALL = 64;
 
@@ -32,8 +43,11 @@ function db(profileId: string, database: string): Db {
       .then((list) => {
         for (const u of list) {
           const prev = target.items.get(u.item);
-          // Uses recorded in this session before the list arrived are kept on top.
-          target.items.set(u.item, { uses: u.uses + (prev?.uses ?? 0), last: Math.max(u.lastUsedAt, prev?.last ?? 0) });
+          // A row an older sidecar listed has no score: its count stands in, as the store's migration does.
+          const stored = Number.isFinite(u.score) && u.score > 0 ? u.score : u.uses;
+          // Uses recorded in this session before the list arrived are kept on top, both decayed to the later stamp.
+          const last = Math.max(u.lastUsedAt, prev?.last ?? 0);
+          target.items.set(u.item, { score: decayed(stored, u.lastUsedAt, last) + (prev ? decayed(prev.score, prev.last, last) : 0), last });
         }
         target.scores = undefined;
       })
@@ -47,9 +61,10 @@ function db(profileId: string, database: string): Db {
 export function usageScores(profileId: string | undefined, database: string | undefined, now = Date.now()): Map<string, number> {
   if (!profileId || !database) return session;
   const d = db(profileId, database);
-  if (!d.scores) {
+  if (!d.scores || d.scoresAt === undefined || Math.abs(now - d.scoresAt) >= SCORES_TTL_MS) {
+    d.scoresAt = now;
     const s = new Map<string, number>();
-    for (const [item, e] of d.items) s.set(item, Math.max(1, Math.round(10 * e.uses * Math.pow(0.5, Math.max(0, now - e.last) / HALF_LIFE_MS))));
+    for (const [item, e] of d.items) s.set(item, Math.max(1, Math.round(10 * decayed(e.score, e.last, now))));
     d.scores = s;
   }
   return d.scores;
@@ -65,7 +80,7 @@ export function recordUsage(item: string, profileId?: string, database?: string,
   }
   const d = db(profileId, database);
   const e = d.items.get(k);
-  d.items.set(k, { uses: (e?.uses ?? 0) + 1, last: now });
+  d.items.set(k, { score: (e ? decayed(e.score, e.last, now) : 0) + 1, last: now });
   d.scores = undefined;
   const pk = keyOf(profileId, database);
   let p = pending.get(pk);
@@ -82,6 +97,9 @@ export async function flushUsage() {
   const batches = [...pending.values()];
   pending.clear();
   for (const b of batches) {
+    // Written only once this database's list has arrived: written before, the list would hold these uses and the merge
+    // with the ones counted here would add them twice (Gemini review 2026-12-08).
+    await dbs.get(keyOf(b.profileId, b.database))?.loading;
     const items = [...b.items];
     for (let i = 0; i < items.length; i += MAX_PER_CALL) {
       try { await rpc("lang.usage.record", { profileId: b.profileId, database: b.database, items: items.slice(i, i + MAX_PER_CALL) }); } catch { /* best effort */ }

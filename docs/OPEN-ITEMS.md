@@ -27,10 +27,52 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   `pnpm bench` (§14 #10 for the parameter-defaults change, the engine pass) and `QUERITHM_IT=1` were not run; the new §14
   #10e row was measured in-process only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #10e, #5f). Next: `pnpm bench -- --engine`
   with the fixture up; #10 must stay within 20 % of its last `bench/results/` run.
-- **2026-12-02 · Several engines · low items carried to Phase 2** (T-SQL alias / temp-table labels, label de-duplication
-  across kinds, usage-score decay, text-keyed caches, DuckDB `* EXCLUDE / REPLACE` and `COLUMNS()`, SQLite `json_each`,
-  PG non-ASCII folding, MySQL `lower_case_table_names` / ANSI_QUOTES, SQL Server index columns split on `,`, …).
-  List and detail: [completion-audit-2026-11-25.md](AuditReport/completion-audit-2026-11-25.md) status table.
+- **2026-12-08 · MySQL / MariaDB · tier 1 reads `"x"` as a string under ANSI_QUOTES.** Tier 2 now lexes and compares
+  names by the server's sql_mode and lower_case_table_names (`SchemaSnapshot.NameRules`), tier 1 does not: its lexer
+  (`src/editor/completion/lexer.ts` `LEXING.mySql.doubleQuoteStrings`) is chosen by dialect alone and shared by
+  highlighting, signature help and statement splitting (about 30 callers of `getStream` / `tokenize`). Effect: under
+  ANSI_QUOTES no tier-1 list inside a `"name"` (tier 2 fills it), never a wrong insertion (tier 1 inserts backticks);
+  lower_case_table_names = 0 is also not applied in tier 1. Also: a `SET sql_mode` typed in a tab is not seen by either
+  tier (the refresh reads the global one). Detail: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "MySQL name reading in
+  completion". Next: a per-snapshot lexer variant (`getStream(text, dialect, { ansiQuotes })` with its own cache key),
+  tested with `"o".|` under ANSI in `auditRegressions.test.ts`.
+- **2026-12-08 · Oracle · tier 1 still reads `emp@remote` as the local EMP in two places.** Completion now marks a table
+  over a database link remote in both tiers (no columns, alias kept), but tier 1's INSERT column list
+  (`INSERT INTO emp@remote (|`: `complete.ts` `insertTargetObject`, `columnPicker.ts`) and the hover / go-to-definition
+  of an unaliased `emp@remote` (`sqlText.ts` falls back to `findObject` by name) still use the local table. Found by the
+  2026-12-08 review; pre-existing. Next: pass `remote` through `InsertInfo` and the hover's reference, a case each in
+  `auditRegressions.test.ts`.
+- **2026-12-08 · Several engines · nits left by the completion low-items review (round cap reached).** (1) MySQL tier 2
+  reads ANSI_QUOTES from the refresh but not NO_BACKSLASH_ESCAPES: on such a server `'C:\'` still lexes with backslash
+  escapes in completion (pre-existing; `MySqlCatalog.NameRulesAsync`, one more `NameRules` flag). (2) `DocModel.ParsedTexts`
+  keeps the cache keys it recorded alive after the shared parse cache evicts them, outside `StatementParser.MaxCachedChars`
+  (bounded by each open document's declaration text; not measured). (3) DuckDB tier 1: `SELECT y_expr AS y, * EXCLUDE (x)`
+  in a CTE gives only the star's columns (`y` lost; same as a plain `y, *`, which tier 2 covers). (4) `CompletionFilter`:
+  a label without a dot runs the hump match twice (`last` is `bare`), and the over-500 sort (`Tier`) is not cancellable;
+  bounded by the tier-2 deadline, not measured. (5) `ParseCache.Remove` removes by value, so a closed tab whose recorded
+  instance was swept and re-parsed by another tab drops that tab's entry (a cache miss only). (6) DuckDB `COLUMNS(E'…')`
+  or a dollar-quoted pattern is read as the raw text between the outer quotes. (7) `CREATE TABLE [##g]` (bracketed) in a
+  procedure is not seen as global after GO (as before). (8) PostgreSQL `(t).*` in a derived table or CTE counts as one
+  unnamed column (never offered): the real expansion has one per field, so with an alias list some columns are left out
+  (`PgResolver.StarColumns`; expand `(label).*` through the source), and `CteColumns` keeps only the listed names while a
+  derived table keeps the rest (pre-existing). Next: a case each in `Tier2LowItemsTests` /
+  `MemoryAuditLanguageTests` / `CompletionFilterTests` / `auditRegressions.test.ts`.
+- **2026-12-08 · Several engines · nits left by the review of the Gemini follow-up fixes.** (1) MySQL
+  lower_case_table_names = 0: `t.*` and a column's type still find a FROM item's label ignoring case
+  (`PgResolver.StarColumns`, the type lookup), so `O.*` over `orders o` still lists columns (over-offering only). (2)
+  Oracle: an unaliased `emp@remote` hides `app.emp.|` of a local `APP.EMP` in the same FROM (`PgTier2Completion.Qualified`:
+  the remote item has no schema). (3) T-SQL: a request that checks `DocModel.IsForgotten` just before lang.forget sets it
+  can still leave one parse in the shared cache until a sweep. (4) `src/editor/usage.ts` `flushUsage` waits for the
+  database's `lang.usage.list` without a time limit: a list that never answers holds that flush's later writes, and
+  uses batched at quit while a list is in flight are not written. (5) Tests: the cancelled empty-prefix case in
+  `CompletionFilterTests` passes on the up-front check, not the sort's; no SQL Server case for a clustered or
+  columnstore index keeping its columns. (6) MySQL lower_case_table_names = 0: only information_schema is read in any case (`MySqlCompletion` `CaseInsensitiveSchemas`), measured on MySQL 8.4, not on MariaDB 11.8; no test pins `sys.VERSION` (unknown) or lower-case `information_schema.tables`. Pre-existing: `PgReferenceFinder.Sequence` splits `nextval('"a.b"')` at the
+  quoted dot; `usage.ts` `forgetUsage` matches profile ids by prefix (`a` drops `ab`). Next: a case each.
+- **2026-12-08 · All engines · M24: the schema snapshot crosses IPC as JSON.** Measured (§14 #9c, `SnapshotPayloadTests`):
+  10,000 tables × 30 columns are 34.6 MiB of JSON, serialized in a median 172 ms in the sidecar; the webview's parse and
+  the > 300-change full reload (`src/store/snapshots.ts`) are not measured. The fix is completion Phase 2 item 7
+  (large-schema mode, [completion-phase2.md](plans/completion-phase2.md#order)). Next: a #9c target with the webview's
+  parse measured, then columns on demand or a columnar snapshot.
 - **2026-12-06 · PostgreSQL · Phase 2 slice 1a (scoped Find usages / Rename): §14 #24 not benched on the fixture.**
   24.mysql (9.8 ms) and 24.oracle (16.6–47.6 ms; HEAD 22.4–36.3 ms in alternating runs, so no change) passed on
   2026-12-06, but #24 runs in the SQL Server + PostgreSQL engine pass, whose SQL Server fixture port 14333 was held by
@@ -334,6 +376,13 @@ this machine has no Rust toolchain.
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
 ## Verification not yet run
+
+- **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
+  change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
+  1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both
+  engines and on MySQL (0 regressions), tier 1 #4b 3.48 ms. Not run: `--oracle`, and the SQL Server / PostgreSQL engine
+  pass and UI metrics (port 14333 held by another project's container). Next: `pnpm bench -- --sqlite` and `--duckdb` on a
+  quiet machine against HEAD's numbers from the same session; if #23 still moves, profile the import with `dotnet-trace`.
 
 - **2026-12-07 · Sidecar (tests) · gate failures seen while seven branches were built and tested at once (one entry
   for what six of them wrote down, merged into `dev` on 2026-12-08).** None of these tests' code was changed by those branches.

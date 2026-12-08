@@ -62,6 +62,25 @@ sealed class DocModel
     public required List<Segment> Segs { get; init; }
     internal required SqlLexer.Result Lexed { get; init; }
 
+    /// <summary>
+    /// The texts this version of the document asked <see cref="StatementParser"/> to parse through its shared cache
+    /// (declarations, module headers): what lang.forget may drop with it when no open document asked for them too.
+    /// </summary>
+    internal ConcurrentDictionary<string, byte>? ParsedTexts => Volatile.Read(ref _parsedTexts);
+    ConcurrentDictionary<string, byte>? _parsedTexts;
+
+    /// <summary>Created on the first record (a model is built per keystroke): keys are the cache's instances, by reference.</summary>
+    internal void RecordParse(string cachedKey)
+    {
+        var set = Volatile.Read(ref _parsedTexts);
+        if (set == null)
+        {
+            Interlocked.CompareExchange(ref _parsedTexts, new ConcurrentDictionary<string, byte>(ReferenceEqualityComparer.Instance), null);
+            set = _parsedTexts!;
+        }
+        set.TryAdd(cachedKey, 0);
+    }
+
     static readonly ConcurrentDictionary<string, DocModel> ByDoc = new();
 
     public static DocModel Get(string text, string? docId)
@@ -83,7 +102,19 @@ sealed class DocModel
     internal const int MaxDocuments = 256;
 
     /// <summary>A closed tab or deleted notebook cell (lang.forget).</summary>
-    public static void Forget(string docId) => ByDoc.TryRemove(docId, out _);
+    public static DocModel? Forget(string docId)
+    {
+        if (!ByDoc.TryRemove(docId, out var gone)) return null;
+        gone._forgotten = true;
+        return gone;
+    }
+
+    /// <summary>Set by lang.forget: a request still running on this model parses without the shared cache.</summary>
+    internal bool IsForgotten => _forgotten;
+    volatile bool _forgotten;
+
+    /// <summary>The models still cached, one per open document (lang.forget checks them before dropping shared parses).</summary>
+    internal static IEnumerable<DocModel> Cached => ByDoc.Values;
 
     internal static bool IsCached(string docId) => ByDoc.ContainsKey(docId);
 

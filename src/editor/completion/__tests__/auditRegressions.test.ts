@@ -134,3 +134,59 @@ describe("H6 still: a select list's star is no operator", () => {
     expect(has(items, "p.title"), labels(items)).toBe(true);
   });
 });
+
+describe("Oracle: a table over a database link is not the local table (audit low item)", () => {
+  // Before: `emp@remote` stopped the reference at `@`, so ORDERS resolved locally and the alias `o` was lost.
+  it("the remote table's alias offers no local columns", () => {
+    const items = run("SELECT o.| FROM orders@remote o", "oracle");
+    expect(has(items, "ORDER_ID"), labels(items)).toBe(false);
+    expect(has(items, "TOTAL"), labels(items)).toBe(false);
+  });
+  it("a link with a domain, and an unqualified list beside a local table", () => {
+    expect(has(run("SELECT o.| FROM app.orders@remote.example.com o", "oracle"), "ORDER_ID")).toBe(false);
+    const items = run("SELECT | FROM orders@remote o, posts p", "oracle");
+    expect(has(items, "p.TITLE") || has(items, "TITLE"), labels(items)).toBe(true);
+    expect(has(items, "o.ORDER_ID") || has(items, "ORDER_ID"), labels(items)).toBe(false);
+  });
+  it("still: the local table resolves", () => {
+    expect(has(run("SELECT o.| FROM orders o", "oracle"), "ORDER_ID")).toBe(true);
+  });
+  it("scan keeps the alias after the link and marks the reference remote", () => {
+    const text = "SELECT o.x FROM orders@remote o WHERE ";
+    const s = scan(text, text.length, "oracle");
+    const ref = s.tablesInScope.find((t) => t.name.toUpperCase() === "ORDERS");
+    expect(ref?.alias).toBe("o");
+    expect(ref?.remote).toBe(true);
+  });
+});
+
+describe("DuckDB: star modifiers in a CTE or derived table (audit low item)", () => {
+  // Before: `* EXCLUDE (…)` read as no column at all, so the CTE offered nothing.
+  const cases: [string, string[], string[]][] = [
+    ["WITH x AS (SELECT * EXCLUDE (status) FROM orders) SELECT x.| FROM x", ["order_id", "customer_id", "total"], ["status"]],
+    ["WITH x AS (SELECT * EXCLUDE status FROM orders) SELECT x.| FROM x", ["order_id", "total"], ["status"]],
+    ["WITH x AS (SELECT o.* EXCLUDE (o.status, total) FROM orders o) SELECT x.| FROM x", ["order_id", "customer_id"], ["status", "total"]],
+    ["WITH x AS (SELECT * REPLACE (upper(status) AS status) FROM orders) SELECT x.| FROM x", ["order_id", "status", "total"], []],
+    ["WITH x AS (SELECT * RENAME (status AS state) FROM orders) SELECT x.| FROM x", ["order_id", "state", "total"], ["status"]],
+    ["SELECT d.| FROM (SELECT * EXCLUDE (order_id) REPLACE (total * 2 AS total) FROM orders) d", ["customer_id", "status", "total"], ["order_id"]],
+    // Two star items: the modifiers of one never drop the other's columns (tier 2 lists that case).
+    ["WITH x AS (SELECT o.* EXCLUDE (status), p.* FROM orders o, posts p) SELECT x.| FROM x", [], ["status", "title"]],
+    // Gemini review 2026-12-08: a qualified RENAME reads; an empty EXCLUDE () and a modifier with nothing after it read as none.
+    ["WITH x AS (SELECT o.* RENAME (o.status AS state) FROM orders o) SELECT x.| FROM x", ["order_id", "state"], ["status"]],
+    ["WITH x AS (SELECT * EXCLUDE () FROM orders) SELECT x.| FROM x", [], ["status", "order_id"]],
+    ["WITH x AS (SELECT * EXCLUDE FROM orders) SELECT x.| FROM x", [], ["status", "order_id"]],
+    // A form the reader cannot follow gives no column rather than a wrong one.
+    ["WITH x AS (SELECT * EXCLUDE (status) FOO (bar) FROM orders) SELECT x.| FROM x", [], ["status", "order_id"]],
+  ];
+  for (const [sql, must, mustNot] of cases) {
+    it(sql, () => {
+      const items = run(sql, "duckDb");
+      for (const m of must) expect(has(items, m), `${m} in ${labels(items)}`).toBe(true);
+      for (const m of mustNot) expect(has(items, m), `${m} in ${labels(items)}`).toBe(false);
+    });
+  }
+  it("still: a plain star gives every column", () => {
+    const items = run("WITH x AS (SELECT * FROM orders) SELECT x.| FROM x", "duckDb");
+    for (const m of ["order_id", "customer_id", "total", "status"]) expect(has(items, m), labels(items)).toBe(true);
+  });
+});

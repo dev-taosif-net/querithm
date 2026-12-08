@@ -294,7 +294,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
         // RPC boundary (§13 rule 7): the document id keys the parse caches and the text is parsed on every request.
         CheckDocument(p.DocId, p.Text, p.Offset);
         CheckNames(p.ProfileId, p.Database, p.SessionId, p.Schema);
-        return Latest(_completing, p.DocId, ct => CompletionFilter.Apply(For(p.Dialect).Complete(p, For(p.SessionId), ct), p.Text, p.Offset));
+        return Latest(_completing, p.DocId, ct => CompletionFilter.Apply(For(p.Dialect).Complete(p, For(p.SessionId), ct), p.Text, p.Offset, ct));
     }
 
     /// <summary>The largest document completion parses (16 million UTF-16 characters, beyond any script an editor tab holds).</summary>

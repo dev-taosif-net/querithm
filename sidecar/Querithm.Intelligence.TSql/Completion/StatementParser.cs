@@ -48,6 +48,37 @@ static class StatementParser
         else Cache.SweepStale();
     }
 
+    /// <summary>
+    /// lang.forget of one document while others stay open (completion audit, low item: the closed document's
+    /// declarations stayed until a later sweep or eviction). Drops the cached parses <paramref name="gone"/> asked for
+    /// (<see cref="DocModel.ParsedTexts"/>) unless an open document's model asked for the same text. Reference lookups only:
+    /// it runs on the RPC dispatcher when a tab closes (review 2026-12-08: searching every open document's text for each
+    /// key could scan gigabytes). A text another tab holds but has not asked for since its last edit may go: that tab
+    /// parses it again on its next request, a miss and never a wrong answer.
+    /// </summary>
+    internal static int ReleaseDocument(DocModel gone, IEnumerable<DocModel> open)
+    {
+        if (gone.ParsedTexts is not { IsEmpty: false } mine) return 0;
+        var others = open.Where(m => !ReferenceEquals(m, gone) && m.ParsedTexts is { IsEmpty: false }).Select(m => m.ParsedTexts!).ToList();
+        var drop = mine.Keys.Where(k => !others.Any(o => o.ContainsKey(k))).ToList();
+        return Cache.Remove(drop);
+    }
+
+    /// <summary>
+    /// Parses through the shared cache on behalf of <paramref name="owner"/>, which records the cache's own instance of
+    /// the text when the cache holds it (review 2026-12-08: never a copy, nor a text the cache refused, so the record costs
+    /// no text memory and is compared by reference).
+    /// </summary>
+    public static Parsed Parse(string text, DocModel owner)
+    {
+        // A request still running on a closed tab (Gemini review 2026-12-08): its parses would enter the cache after
+        // lang.forget released the tab's, and nothing would release them before a sweep.
+        if (owner.IsForgotten) return Parse(text, cache: null);
+        var parsed = Parse(text, Cache);
+        if (text.Length <= MaxCachedText && Cache.Stored(text) is { } key) owner.RecordParse(key);
+        return parsed;
+    }
+
     public static Parsed Parse(string text, bool cache = true) => Parse(text, cache ? Cache : null);
 
     internal static Parsed Parse(string text, ParseCache? cache)
@@ -79,9 +110,11 @@ static class StatementParser
 /// </summary>
 sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan staleAfter, Func<long> clockMs)
 {
-    sealed class Entry(StatementParser.Parsed parsed, int chars, long now)
+    sealed class Entry(StatementParser.Parsed parsed, int chars, long now, string key)
     {
         public readonly StatementParser.Parsed Parsed = parsed;
+        /// <summary>The text as stored: documents record this instance, so lang.forget compares references (O(1)).</summary>
+        public readonly string Key = key;
         public readonly int Chars = chars;
         public long LastUsed = now;
     }
@@ -100,6 +133,9 @@ sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan sta
     public IEnumerable<string> Texts => _entries.Keys;
     public long Chars => Interlocked.Read(ref _chars);
     public int Count => _entries.Count;
+
+    /// <summary>The stored instance of <paramref name="text"/>, or null when the cache does not hold it.</summary>
+    public string? Stored(string text) => _entries.TryGetValue(text, out var e) ? e.Key : null;
 
     public bool TryGet(string text, out StatementParser.Parsed parsed)
     {
@@ -137,7 +173,7 @@ sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan sta
                 _nextSweep = oldest == long.MaxValue ? long.MinValue : oldest + stale + 1;
                 if (!Fits(text.Length)) return;
             }
-            if (_entries.TryAdd(text, new Entry(parsed, text.Length, now))) Interlocked.Add(ref _chars, text.Length);
+            if (_entries.TryAdd(text, new Entry(parsed, text.Length, now, text))) Interlocked.Add(ref _chars, text.Length);
         }
     }
 
@@ -150,6 +186,23 @@ sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan sta
         {
             foreach (var (key, e) in _entries)
                 if (Volatile.Read(ref e.LastUsed) < cutoff && _entries.TryRemove(key, out _))
+                {
+                    Interlocked.Add(ref _chars, -e.Chars);
+                    removed++;
+                }
+            _nextSweep = long.MinValue;
+        }
+        return removed;
+    }
+
+    /// <summary>Drops the entries of these texts; returns how many went.</summary>
+    public int Remove(IEnumerable<string> texts)
+    {
+        var removed = 0;
+        lock (_gate)
+        {
+            foreach (var key in texts)
+                if (_entries.TryRemove(key, out var e))
                 {
                     Interlocked.Add(ref _chars, -e.Chars);
                     removed++;

@@ -24,10 +24,12 @@ public sealed class TSqlLanguageService : IDialectService
     public void Forget(string docId)
     {
         TSqlParsing.Forget(docId);
-        Completion.DocModel.Forget(docId);
+        var gone = Completion.DocModel.Forget(docId);
         ChunkedDiagnostics.Forget(docId);
-        // The statement parses completion cached are shared by every document: they go with the last one.
+        // The statement parses completion cached are shared by every document: they go with the last one; before that,
+        // the closed document's own (those no open document holds) go now, the rest once stale.
         var last = Completion.DocModel.CachedDocuments == 0;
+        if (!last && gone != null) Completion.StatementParser.ReleaseDocument(gone, Completion.DocModel.Cached);
         Completion.StatementParser.Release(lastDocument: last);
         // P4: and so do the parses by text alone, once no document holds a parse either.
         if (last) TSqlParsing.ReleaseUnheld();

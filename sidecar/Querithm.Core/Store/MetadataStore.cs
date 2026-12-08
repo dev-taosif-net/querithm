@@ -5,7 +5,8 @@ using Querithm.Contract.Providers;
 
 namespace Querithm.Core.Store;
 
-public sealed record SnapshotRow(SnapshotStatus Status, long? RefreshedAt, string? ServerVersion, string? Error, string[]? Notes = null, string[]? SearchPath = null);
+public sealed record SnapshotRow(SnapshotStatus Status, long? RefreshedAt, string? ServerVersion, string? Error, string[]? Notes = null, string[]? SearchPath = null,
+    NameRules? NameRules = null);
 
 /// <summary>obj/col/param/fk/idx tables (§8). Autocomplete and the explorer read only from here.</summary>
 public sealed class MetadataStore(LocalStore store)
@@ -13,10 +14,12 @@ public sealed class MetadataStore(LocalStore store)
     public SnapshotRow? GetSnapshotRow(string profileId, string database)
     {
         using var c = store.Open();
-        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes, search_path FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
+        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes, search_path, ansi_quotes, table_names_case_sensitive FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
             ("$p", profileId), ("$d", database));
         using var r = cmd.ExecuteReader();
-        return r.Read() ? new SnapshotRow(EnumText.Parse(r.Str(0), SnapshotStatus.Empty), r.Long(1), r.Str(2), r.Str(3), NotesOf(r.Str(4)), NotesOf(r.Str(5))) : null;
+        if (!r.Read()) return null;
+        var rules = r.Long(6) is { } aq && r.Long(7) is { } cs ? new NameRules { AnsiQuotes = aq != 0, TableNamesCaseSensitive = cs != 0 } : null;
+        return new SnapshotRow(EnumText.Parse(r.Str(0), SnapshotStatus.Empty), r.Long(1), r.Str(2), r.Str(3), NotesOf(r.Str(4)), NotesOf(r.Str(5)), rules);
     }
 
     public void SetStatus(string profileId, string database, SnapshotStatus status, string? error = null, string? serverVersion = null, long? refreshedAt = null)
@@ -72,7 +75,7 @@ public sealed class MetadataStore(LocalStore store)
     /// <summary>Writes one refresh in one transaction (§8 step 4).</summary>
     /// <param name="notes">What the provider could not read this time (<see cref="IMetadataProvider.Notes"/>); replaces the last refresh's.</param>
     public void ApplyRefresh(string profileId, string database, bool full, IReadOnlyList<ObjectStamp> changed, IReadOnlyCollection<long> removed,
-        MetadataBundle details, string serverVersion, IReadOnlyList<string>? notes = null, IReadOnlyList<string>? searchPath = null)
+        MetadataBundle details, string serverVersion, IReadOnlyList<string>? notes = null, IReadOnlyList<string>? searchPath = null, NameRules? nameRules = null)
     {
         using var c = store.Open();
         using var tx = c.BeginTransaction();
@@ -172,11 +175,14 @@ public sealed class MetadataStore(LocalStore store)
             }
         }
         c.Cmd("""
-            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes, search_path) VALUES ($p,$d,$t,$v,'fresh',NULL,$n,$sp)
-            ON CONFLICT(profile_id, database) DO UPDATE SET refreshed_at=$t, server_version=$v, status='fresh', error=NULL, notes=$n, search_path=$sp
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes, search_path, ansi_quotes, table_names_case_sensitive)
+            VALUES ($p,$d,$t,$v,'fresh',NULL,$n,$sp,$aq,$cs)
+            ON CONFLICT(profile_id, database) DO UPDATE SET refreshed_at=$t, server_version=$v, status='fresh', error=NULL, notes=$n, search_path=$sp,
+              ansi_quotes=$aq, table_names_case_sensitive=$cs
             """, tx, ("$p", profileId), ("$d", database), ("$t", Time.NowMs()), ("$v", serverVersion),
             ("$n", notes is { Count: > 0 } ? JsonSerializer.Serialize(notes.ToArray(), StoreJsonContext.Default.StringArray) : null),
-            ("$sp", SearchPathJson(searchPath))).ExecuteNonQuery();
+            ("$sp", SearchPathJson(searchPath)),
+            ("$aq", nameRules is null ? null : nameRules.AnsiQuotes ? 1L : 0L), ("$cs", nameRules is null ? null : nameRules.TableNamesCaseSensitive ? 1L : 0L)).ExecuteNonQuery();
         tx.Commit();
     }
 
@@ -308,6 +314,7 @@ public sealed class MetadataStore(LocalStore store)
             Error = row?.Error,
             Notes = row?.Notes,
             SearchPath = row?.SearchPath,
+            NameRules = row?.NameRules,
             Objects = objects.ToArray(),
             Fks = fks.ToArray(),
         };

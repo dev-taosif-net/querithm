@@ -135,6 +135,36 @@ public sealed class PgCompletionRules
     public Func<string, string> Fold { get; init; } = s => s.ToLowerInvariant();
 
     /// <summary>
+    /// Tables, views and their schemas compare exactly, whatever <see cref="Names"/> says (MySQL / MariaDB with
+    /// lower_case_table_names = 0, where columns and routines still ignore case).
+    /// </summary>
+    public bool ExactRelationNames { get; init; }
+
+    /// <summary>
+    /// How tables, views, their schemas (MySQL databases) and the labels of FROM items compare: exactly under
+    /// <see cref="ExactRelationNames"/>, else by <see cref="Names"/> (Gemini review 2026-12-08: only Find honoured it).
+    /// </summary>
+    public StringComparer RelationNames => ExactRelationNames ? StringComparer.Ordinal : Names;
+
+    /// <summary>DuckDB's select list: `* EXCLUDE / REPLACE / RENAME (…)` and `COLUMNS(…)` stand for columns (PgResolver.StarColumns).</summary>
+    public bool StarExpressions { get; init; }
+
+    /// <summary>
+    /// PostgreSQL's folding of an unquoted name (downcase_identifier): A–Z only. `Äpfel` stays `Äpfel` on a UTF-8 server,
+    /// where ToLowerInvariant gave `äpfel`, a name the catalog does not hold (completion audit, low item).
+    /// </summary>
+    public static string FoldAsciiLower(string s)
+    {
+        var i = 0;
+        while (i < s.Length && !char.IsAsciiLetterUpper(s[i])) i++;
+        if (i == s.Length) return s;
+        return string.Create(s.Length, s, static (span, src) =>
+        {
+            for (var k = 0; k < src.Length; k++) span[k] = char.IsAsciiLetterUpper(src[k]) ? (char)(src[k] | 0x20) : src[k];
+        });
+    }
+
+    /// <summary>
     /// Schemas whose objects an unqualified name also reaches after <see cref="DefaultSchema"/>, in order, and which are
     /// never written as a qualifier (Oracle: PUBLIC, the public synonyms). Their objects are labelled without a schema.
     /// </summary>
@@ -158,7 +188,17 @@ public sealed class PgCompletionRules
     /// <c>USE MAIN</c> every tab's rules had DefaultSchema "MAIN", and an ordinal test qualified and demoted every table of
     /// "main" (code audit 2026-11-25, M12).
     /// </remarks>
-    public bool Unqualified(string schema) => Names.Equals(schema, DefaultSchema) || SearchPath.Contains(schema, Names);
+    public bool Unqualified(string schema) => SchemaNames(schema).Equals(schema, DefaultSchema) || SearchPath.Contains(schema, SchemaNames(schema));
+
+    /// <summary>
+    /// Schemas whose name, and whose tables' names, the server reads in any case even under
+    /// <see cref="ExactRelationNames"/> (MySQL: information_schema; performance_schema and sys stay case-sensitive, measured
+    /// on MySQL 8.4 with lower_case_table_names = 0, review 2026-12-08).
+    /// </summary>
+    public IReadOnlySet<string> CaseInsensitiveSchemas { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>How a relation in <paramref name="schema"/>, and the schema itself, compare: <see cref="RelationNames"/> but for <see cref="CaseInsensitiveSchemas"/>.</summary>
+    public StringComparer SchemaNames(string schema) => ExactRelationNames && !CaseInsensitiveSchemas.Contains(schema) ? StringComparer.Ordinal : Names;
 
     /// <summary>
     /// What the document cache keys a document by: the tokenization, not the schema (code audit 2026-11-25, L7). Rules that
@@ -221,7 +261,7 @@ public sealed class PgCompletionRules
 
     static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest) => new()
     {
-        Id = id, DocumentKey = "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = schema, SearchPath = rest,
+        Id = id, DocumentKey = "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = FoldAsciiLower, DefaultSchema = schema, SearchPath = rest,
         // Phase 1 item 6: pg_catalog's functions (signature help) and pg_catalog / information_schema relations.
         BuiltinRoutines = PgCatalogRoutines, SystemRelations = PgCatalogRelations, UnqualifiedSystemSchemas = PgUnqualified,
         IsReserved = w => PgSplitter.Reserved.Contains(w),

@@ -134,7 +134,7 @@ public class AuditFollowUpSessionTests
     {
         var item = DeferredDocs.Defer(new CompletionItem { Label = "t", Kind = CompletionKind.Table }, () => "doc");
         CompletionItem[] items = [item];
-        var kept = CompletionFilter.Apply(items, "", 0);
+        var kept = CompletionFilter.Apply(items, "", 0, CancellationToken.None);
         Assert.Same(item, items[0]);
         Assert.Equal("doc", kept[0].Documentation);
     }

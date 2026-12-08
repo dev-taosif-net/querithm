@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { SchemaSnapshot, SnapObject } from "../../../ipc/contract";
 import { ALL_KINDS, buildSchemaIndex, findObject, isDefaultSchema, resolveTable } from "../schemaIndex";
 import type { TableInScope } from "../types";
+import { objectForItem } from "../complete";
 import { CUSTOMERS, IDX, ORDERS, PG_IDX, PROC, PRODUCTS, TVF } from "./fixture";
 
 const obj = (id: number, schema: string, name: string, kind: SnapObject["kind"] = "table"): SnapObject => ({ id, schema, name, kind });
@@ -33,6 +34,23 @@ describe("schemaIndex: build", () => {
     expect(idx.byName.get("orders")?.map((o) => o.id)).toEqual([1, 2]);
     expect(idx.byQualified.get("sales.orders")?.id).toBe(2);
     expect(idx.byId.get(1)?.schema).toBe("dbo");
+  });
+  it("a function and a table of the same schema.name both resolve, each by its kind (audit low item)", () => {
+    // Before: byQualified kept the later one, so `public.foo` as a table resolved to nothing beside a function foo.
+    for (const order of [[obj(1, "public", "foo"), obj(2, "public", "foo", "func")], [obj(2, "public", "foo", "func"), obj(1, "public", "foo")]]) {
+      const idx = buildSchemaIndex(snap(order), "pg", []);
+      expect(findObject(idx, "foo", "public")?.id).toBe(1);
+      expect(findObject(idx, "foo", "public", new Set(["func"]))?.id).toBe(2);
+      expect(resolveTable(idx, ref("foo", { schema: "public" }))?.id).toBe(1);
+      expect(objectForItem(idx, "table", "public.foo")?.id).toBe(1);
+      expect(objectForItem(idx, "func", "public.foo")?.id).toBe(2);
+    }
+  });
+  it("a same-named object of another kind is found when the name itself holds a dot (Gemini review)", () => {
+    // `public."a.b"`: the label `public.a.b` must not be split at its last dot.
+    const idx = buildSchemaIndex(snap([obj(1, "public", "a.b"), obj(2, "public", "a.b", "func")]), "pg", []);
+    expect(objectForItem(idx, "func", "public.a.b")?.id).toBe(2);
+    expect(objectForItem(idx, "table", "public.a.b")?.id).toBe(1);
   });
   it("a later duplicate schema.name replaces the earlier one in byQualified", () => {
     const idx = buildSchemaIndex(snap([obj(1, "dbo", "T"), obj(2, "DBO", "t")]), "tsql", []);

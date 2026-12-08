@@ -134,8 +134,16 @@ public class SqlServerMetadataAuditIntegrationTests
         await Ok(h, sid, """
             IF OBJECT_ID('dbo.q_p1_get') IS NOT NULL DROP PROCEDURE dbo.q_p1_get;
             IF OBJECT_ID('dbo.q_p1_orders') IS NOT NULL DROP TABLE dbo.q_p1_orders;
-            CREATE TABLE dbo.q_p1_orders (id int CONSTRAINT q_p1_orders_pk PRIMARY KEY, code nvarchar(10) NOT NULL, amount decimal(12,2));
+            CREATE TABLE dbo.q_p1_orders (id int CONSTRAINT q_p1_orders_pk PRIMARY KEY, code nvarchar(10) NOT NULL, amount decimal(12,2), [a,b] int);
             CREATE UNIQUE INDEX q_p1_orders_code ON dbo.q_p1_orders (code);
+            CREATE INDEX q_p1_orders_comma ON dbo.q_p1_orders (amount DESC, [a,b]) INCLUDE (code);
+            IF OBJECT_ID('dbo.q_p1_parts') IS NOT NULL DROP TABLE dbo.q_p1_parts;
+            IF EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = 'q_p1_ps') DROP PARTITION SCHEME q_p1_ps;
+            IF EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = 'q_p1_pf') DROP PARTITION FUNCTION q_p1_pf;
+            CREATE PARTITION FUNCTION q_p1_pf (int) AS RANGE LEFT FOR VALUES (100);
+            CREATE PARTITION SCHEME q_p1_ps AS PARTITION q_p1_pf ALL TO ([PRIMARY]);
+            CREATE TABLE dbo.q_p1_parts (id int NOT NULL, code nvarchar(10) NOT NULL) ON q_p1_ps (id);
+            CREATE INDEX q_p1_parts_code ON dbo.q_p1_parts (code) ON q_p1_ps (id);
             EXEC sys.sp_addextendedproperty N'MS_Description', N'One row per order', N'SCHEMA', N'dbo', N'TABLE', N'q_p1_orders';
             EXEC sys.sp_addextendedproperty N'MS_Description', N'Gross', N'SCHEMA', N'dbo', N'TABLE', N'q_p1_orders', N'COLUMN', N'amount';
             """);
@@ -155,6 +163,11 @@ public class SqlServerMetadataAuditIntegrationTests
         Assert.Null(orders.Columns!.Single(c => c.Name == "code").Comment);
         Assert.Equal("q_p1_orders_pk", orders.Indexes![0].Name);
         Assert.Contains(orders.Indexes, i => i.Name == "q_p1_orders_code" && i.IsUnique && i.Columns.SequenceEqual(["code"]));
+        // Completion audit low item: the key columns were joined with ',' and split again, so `a,b` became two columns.
+        Assert.Equal(["amount", "a,b"], orders.Indexes!.Single(i => i.Name == "q_p1_orders_comma").Columns);
+        // Gemini review 2026-12-08: a partitioned index lists its partitioning column (key_ordinal 0) beside its key.
+        var parts = snap.Objects.Single(o => o.Name == "q_p1_parts");
+        Assert.Equal(["code"], parts.Indexes!.Single(i => i.Name == "q_p1_parts_code").Columns);
         var proc = snap.Objects.Single(o => o.Name == "q_p1_get");
         Assert.Equal("Reads orders", proc.Comment);
         Assert.Equal(

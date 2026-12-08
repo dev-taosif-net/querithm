@@ -13,7 +13,7 @@ This report now lists only what is still open: the findings that were fixed and 
 
 Fixed 2026-12-07 (branch `claude/fix-catalogs-tokenizer-37a027`): M7's performance part (item 1), M12 (d)'s niladic part
 (item 3), M13 (g) (item 2), the rest of L-e (item 4) and the domain bullet of item 5 (its server run is still open, see
-there).
+there). Also fixed 2026-12-07, on `dev`: item 5's `pickColumnsIn` and session-view notes bullets.
 
 ## Open items
 
@@ -50,15 +50,17 @@ there).
 
 5. **Found by the self-review, in earlier Phase 1 code (not part of the fix pass).**
    - `src/editor/editorActions.ts` `pickColumnsIn`: run from the command palette with the caret touching a word, the
-     picked columns replace that whole word (`SELECT * FROM orders|` → `SELECT * FROM a, b`). The completion path is fine.
-     Replace the word only on the completion path, or only when it is a column-name prefix; otherwise insert at the caret.
+     picked columns replaced that whole word (`SELECT * FROM orders|` → `SELECT * FROM a, b`). **Fixed 2026-12-07
+     (`22e9a40`):** only the completion path replaces the word; the palette inserts at the caret. The caret inside or
+     right before a word is still open ([OPEN-ITEMS.md](../OPEN-ITEMS.md), "UI · review nits left from the
+     UI-correctness fixes" (2)).
    - `sidecar/Querithm.Providers.Postgres/PostgresPlans.cs` `ScriptTypeAsync` (domain). **Fixed 2026-12-07:** a NOT VALID
      CHECK (read as `CHECK (` + `pg_get_expr(conbin, 0)` + `)`) follows the CREATE as `ALTER DOMAIN … ADD CONSTRAINT …
      NOT VALID`; a PostgreSQL 17+ NOT NULL row keeps its name. Unit tests `PgDomainScriptTests`; the integration case in
      `PgMetadataDepthIntegrationTests` was written but not run (no Docker; the PG 17 path needs `postgres17`).
-   - `src/store/snapshots.ts` (`notes: e.notes ?? null`, both update paths): a session view's own `meta.updated` carries no
-     notes, so it clears the view's notes. The search path already keeps its value in that case (`pathOf`); notes need
-     the same.
+   - `src/store/snapshots.ts` (`notes: e.notes ?? null`, both update paths): a session view's own `meta.updated` carried no
+     notes, so it cleared the view's notes. **Fixed 2026-12-07 (`6db940f`):** `notesOf` keeps the view's notes when the
+     event carries none, as `pathOf` does for the search path.
 
 6. **Not run in the fix pass.** `node scripts/bench/smoke-ui.mjs out/`, `pnpm bench`, and the integration suites of SQL
    Server, MySQL / MariaDB and Oracle (only PostgreSQL's metadata-depth tests ran, 4 of 4). Timing tests that failed

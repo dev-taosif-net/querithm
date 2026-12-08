@@ -140,11 +140,11 @@ public class Tier2AuditTests
             .Append(new CompletionItem { Label = "dbo.OpenRequests", Kind = CompletionKind.Table, SortText = "1_zz" }) // camel hump "OR"
             .ToArray();
         var text = "SELECT * FROM Orders";
-        var kept = CompletionFilter.Apply(items, text, text.Length);
+        var kept = CompletionFilter.Apply(items, text, text.Length, CancellationToken.None);
         Assert.Equal(CompletionFilter.MaxItems, kept.Length);
         Assert.Contains(kept, i => i.Label == "dbo.Orders");
         Assert.Equal("dbo.Orders", kept[0].Label); // prefix first, then the rest in sort order
-        var hump = CompletionFilter.Apply(items, "SELECT * FROM OR", "SELECT * FROM OR".Length);
+        var hump = CompletionFilter.Apply(items, "SELECT * FROM OR", "SELECT * FROM OR".Length, CancellationToken.None);
         Assert.Contains(hump, i => i.Label == "dbo.OpenRequests");
     }
 
@@ -157,7 +157,7 @@ public class Tier2AuditTests
         var items = Enumerable.Range(0, 2000)
             .Select(i => DeferredDocs.Defer(new CompletionItem { Label = $"t{i:D4}", Kind = CompletionKind.Table, SortText = $"2{i:D4}" }, () => { built++; return "cols"; }))
             .ToArray();
-        var kept = CompletionFilter.Apply(items, "SELECT * FROM t", "SELECT * FROM t".Length);
+        var kept = CompletionFilter.Apply(items, "SELECT * FROM t", "SELECT * FROM t".Length, CancellationToken.None);
         Assert.Equal(CompletionFilter.MaxItems, kept.Length);
         Assert.Equal(CompletionFilter.MaxItems, built);
         Assert.All(kept, i => Assert.Equal("cols", i.Documentation));
@@ -176,7 +176,7 @@ public class Tier2AuditTests
         var raw = new TSqlLanguageService().Complete(new CompleteParams { DocId = "m4", Text = text, Offset = text.Length, Dialect = Dialect.Tsql, ProfileId = "p", Database = "shop" },
             new FakeSchema(snap, "shop"), CancellationToken.None);
         Assert.All(raw.Where(i => i.Kind == CompletionKind.Table), i => Assert.Null(i.Documentation)); // nothing built before the filter
-        var kept = CompletionFilter.Apply(raw, text, text.Length);
+        var kept = CompletionFilter.Apply(raw, text, text.Length, CancellationToken.None);
         var t = Assert.Single(kept, i => i.Label == "Table0123");
         Assert.Contains("col0", t.Documentation);
     }

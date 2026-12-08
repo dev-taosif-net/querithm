@@ -15,7 +15,7 @@ public class CompletionFilterTests(ITestOutputHelper output)
     public void Keeps_prefix_hump_and_substring_matches_of_the_word_being_typed()
     {
         CompletionItem[] items = [I("Orders"), I("OrderItems"), I("tblMenu"), I("Customers"), I("[Order Details]"), I("sales.Products"), I("(all columns)", CompletionKind.Snippet)];
-        string[] Labels(string text) => CompletionFilter.Apply(items, text, text.Length).Select(i => i.Label).ToArray();
+        string[] Labels(string text) => CompletionFilter.Apply(items, text, text.Length, CancellationToken.None).Select(i => i.Label).ToArray();
         Assert.Equal(["Orders", "OrderItems", "[Order Details]", "(all columns)"], Labels("SELECT * FROM ord"));
         Assert.Contains("OrderItems", Labels("SELECT * FROM oi"));      // camel hump
         Assert.Contains("tblMenu", Labels("SELECT * FROM menu"));      // substring
@@ -24,11 +24,53 @@ public class CompletionFilterTests(ITestOutputHelper output)
         Assert.Equal(items.Length, Labels("SELECT * FROM ").Length);     // nothing typed: everything (under the cap)
     }
 
+    /// <summary>
+    /// Completion audit low item: the greedy matcher took `i` at Item and then missed `d`, so `oid` dropped OrderItemId
+    /// (no substring either). Tier 1's backtracking matcher (rank.ts humpMatch) gives the expected answers below.
+    /// </summary>
+    [Theory]
+    [InlineData("oid", "OrderItemId", true)]
+    [InlineData("oi", "OrderItems", true)]
+    [InlineData("cId", "CustomerId", true)]
+    [InlineData("usp_gco", "usp_GetCustomerOrders", true)]
+    [InlineData("xp", "XMLParser", true)]
+    [InlineData("oc", "order_customer_id", true)]
+    [InlineData("ocd", "order_customer_id", false)]
+    [InlineData("od", "OrderItemId", false)]
+    [InlineData("io", "OrderItemId", false)]
+    public void Camel_hump_backtracks_like_tier_1(string prefix, string label, bool expected)
+    {
+        var text = "SELECT * FROM " + prefix;
+        Assert.Equal(expected, CompletionFilter.Apply([I(label)], text, text.Length, CancellationToken.None).Length == 1);
+    }
+
+    /// <summary>
+    /// Review 2026-12-08: the recursive matcher was O(word × name²); server names full of humps made one request take
+    /// seconds (100 names of 999 characters: 6.8 s) with nothing to stop it. Now O(word × name), and the filter stops on the
+    /// request's token.
+    /// </summary>
+    [Fact]
+    public void Hostile_names_full_of_humps_are_filtered_quickly_and_a_cancelled_filter_stops()
+    {
+        var name = string.Concat(Enumerable.Repeat("aB", 500));
+        var items = Enumerable.Range(0, 1_000).Select(i => I(name + i)).ToArray();
+        const string text = "SELECT * FROM abbz";
+        var sw = Stopwatch.StartNew();
+        var kept = CompletionFilter.Apply(items, text, text.Length, CancellationToken.None);
+        Assert.Empty(kept);
+        Assert.True(sw.ElapsedMilliseconds < 2_000, $"{sw.ElapsedMilliseconds} ms");
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => CompletionFilter.Apply(items, text, text.Length, cancelled.Token));
+        // Nothing typed yet (`FROM |`) on a large schema: before (Gemini review 2026-12-08) the sort ran without a check.
+        Assert.Throws<OperationCanceledException>(() => CompletionFilter.Apply(items, "SELECT * FROM ", 14, cancelled.Token));
+    }
+
     [Fact]
     public void Caps_the_answer_at_tier_1s_limit_in_rank_order()
     {
         var items = Enumerable.Range(0, 2000).Select(n => I($"t{n:D4}", sort: $"2{n:D4}")).Reverse().ToArray();
-        var kept = CompletionFilter.Apply(items, "SELECT * FROM t", 15);
+        var kept = CompletionFilter.Apply(items, "SELECT * FROM t", 15, CancellationToken.None);
         Assert.Equal(CompletionFilter.MaxItems, kept.Length);
         Assert.Equal("t0000", kept[0].Label);
         Assert.Equal($"t{CompletionFilter.MaxItems - 1:D4}", kept[^1].Label);
@@ -50,7 +92,7 @@ public class CompletionFilterTests(ITestOutputHelper output)
         CompletionItem[] Raw() => TSqlCompletion.Complete(new CompleteParams { DocId = "m10k", Text = text, Offset = text.Length, Dialect = Dialect.Tsql, ProfileId = "p1", Database = "SalesDB" }, schema, CancellationToken.None);
         Raw(); // warm-up
         var raw = Raw();
-        var filtered = CompletionFilter.Apply(raw, text, text.Length);
+        var filtered = CompletionFilter.Apply(raw, text, text.Length, CancellationToken.None);
         var rawBytes = JsonSerializer.SerializeToUtf8Bytes(raw).Length;
         var filteredBytes = JsonSerializer.SerializeToUtf8Bytes(filtered).Length;
         double P95(bool filter)
@@ -60,7 +102,7 @@ public class CompletionFilterTests(ITestOutputHelper output)
             {
                 var sw = Stopwatch.StartNew();
                 var r = Raw();
-                if (filter) r = CompletionFilter.Apply(r, text, text.Length);
+                if (filter) r = CompletionFilter.Apply(r, text, text.Length, CancellationToken.None);
                 JsonSerializer.SerializeToUtf8Bytes(r);
                 times.Add(sw.Elapsed.TotalMilliseconds);
             }

@@ -138,6 +138,12 @@ public interface IMetadataProvider
     /// (<see cref="SchemaSnapshot.SearchPath"/>), or null where the engine has no per-login setting. Read with every refresh.
     /// </summary>
     Task<string[]?> SearchPathAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<string[]?>(null);
+
+    /// <summary>
+    /// How the server reads names on this connection (<see cref="SchemaSnapshot.NameRules"/>), or null where the engine
+    /// has no such setting. Read with every refresh, next to <see cref="SearchPathAsync"/>.
+    /// </summary>
+    Task<NameRules?> NameRulesAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<NameRules?>(null);
 }
 
 /// <summary>

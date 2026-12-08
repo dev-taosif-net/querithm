@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS schema_snapshot (
   error TEXT,
   notes TEXT,                                                             -- JSON array: what the last refresh could not read (v7)
   search_path TEXT,                                                       -- JSON array: where unqualified names resolve for the login (v14)
+  ansi_quotes INTEGER, table_names_case_sensitive INTEGER,                -- MySQL / MariaDB name reading, NULL when not read (v16)
   PRIMARY KEY (profile_id, database)
 );
 
@@ -100,9 +101,11 @@ CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value_json TEXT);
 
 -- Completion usage (v11): how often and how lately an editor item was accepted, per database, to rank completion.
 -- User data (object names): local only, never logged; deleted with its profile; at most 2,000 rows per database.
+-- score (v16): the decayed weight at last_used_at; each use halves it per half-life since the last one, then adds 1.
+-- NULL in a row an older build wrote: read as uses.
 CREATE TABLE IF NOT EXISTS completion_usage (
   profile_id TEXT NOT NULL, database TEXT NOT NULL, item TEXT NOT NULL,
-  uses INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+  uses INTEGER NOT NULL, last_used_at INTEGER NOT NULL, score REAL,
   PRIMARY KEY (profile_id, database, item)
 );
 
