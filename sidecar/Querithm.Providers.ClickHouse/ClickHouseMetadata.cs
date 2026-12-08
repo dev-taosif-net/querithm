@@ -54,6 +54,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
 
     static async Task<string> DatabaseAsync(DbConnection c, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(c, ct);
         await using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT currentDatabase()";
         return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? throw new InvalidOperationException("No database is selected for this connection.");
@@ -66,6 +67,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
 
     public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = StampQuery;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -82,6 +84,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
 
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         var database = await DatabaseAsync(connection, ct).ConfigureAwait(false);
         var wanted = objectIds.ToHashSet();
         var columns = new List<ColumnRow>();
@@ -180,6 +183,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     /// <summary>The CREATE statement as the server stores it (SHOW CREATE's text).</summary>
     public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = (ClickHouseCommand)connection.CreateCommand();
         cmd.CommandText = "SELECT create_table_query FROM system.tables WHERE database = {db:String} AND name = {name:String}";
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "db", Value = obj.Schema, ClickHouseType = "String" });
@@ -189,6 +193,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
 
     public async Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         var wanted = objectIds.ToHashSet();
         var list = new List<(long, string?)>();
         await using var cmd = connection.CreateCommand();
@@ -203,18 +208,20 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     }
 
     /// <summary>
-    /// What a view or materialized view reads and what a materialized view writes to, from the catalog's own lists
-    /// (<c>system.tables.dependencies_*</c> and the views' <c>as_select</c> is not parsed).
+    /// The materialized views that read a table, and the tables a materialized view reads, from the catalog's own list
+    /// (<c>system.tables.dependencies_*</c>: a source table lists the materialized views that read it — measured on the
+    /// fixture). Ordinary views and a materialized view's TO target are not recorded there, so they are not listed.
     /// </summary>
     public async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = (ClickHouseCommand)connection.CreateCommand();
         cmd.CommandText = """
-            SELECT 'uses' AS direction, d.1 AS db, d.2 AS name FROM system.tables
-              ARRAY JOIN arrayZip(dependencies_database, dependencies_table) AS d
-              WHERE database = {db:String} AND name = {name:String}
+            SELECT 'usedBy' AS direction, d.1 AS dep_db, d.2 AS dep_name FROM system.tables AS s
+              ARRAY JOIN arrayZip(s.dependencies_database, s.dependencies_table) AS d
+              WHERE s.database = {db:String} AND s.name = {name:String}
             UNION ALL
-            SELECT 'usedBy', t.database, t.name FROM system.tables AS t
+            SELECT 'uses', t.database, t.name FROM system.tables AS t
               WHERE has(arrayZip(t.dependencies_database, t.dependencies_table), ({db:String}, {name:String}))
             """;
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "db", Value = obj.Schema, ClickHouseType = "String" });
@@ -242,6 +249,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     /// <summary>Row counts the server keeps for MergeTree and Memory tables (<c>total_rows</c>): exact, no scan.</summary>
     public async Task<RowCount[]> GetRowCountsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         var wanted = objectIds.ToHashSet();
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT database, name, total_rows FROM system.tables WHERE database = currentDatabase()";
@@ -270,6 +278,8 @@ public sealed class ClickHouseScripter(ClickHouseMetadata metadata) : IObjectScr
                 {
                     var definition = await metadata.GetDefinitionAsync(connection, obj, ct).ConfigureAwait(false) ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} is not in the catalog any more.");
                     if (obj.Kind != ObjectKind.View) throw new NotSupportedException("Script as ALTER is available for views; change a ClickHouse table with ALTER TABLE … statements.");
+                    if (ClickHouseTokenizer.Tokenize(definition).Where(t => !t.IsTrivia).Skip(1).FirstOrDefault().Is("MATERIALIZED"))
+                        throw new NotSupportedException("Script as ALTER is not available for a materialized view: change its query with ALTER TABLE … MODIFY QUERY.");
                     return metadata.ToEditableScript(definition, null!) + ";";
                 }
             case ScriptKind.Drop:

@@ -169,7 +169,8 @@ if (args is ["--self-test"])
     var clickhouseOk = false;
     try
     {
-        var problem = await Querithm.Providers.ClickHouse.ClickHouseSelfTest.RunAsync(CancellationToken.None);
+        using var selfTestLimit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var problem = await Querithm.Providers.ClickHouse.ClickHouseSelfTest.RunAsync(selfTestLimit.Token);
         var chLanguage = new Querithm.Providers.ClickHouse.ClickHouseProvider().Language;
         var chClassified = chLanguage.Classify("SELECT 1; DROP TABLE t").Destructive.Length > 0 && chLanguage.Classify("SET max_threads = 1").Refusal != null;
         if (problem != null) Console.Error.WriteLine($"clickhouse values: {problem}");

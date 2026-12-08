@@ -114,6 +114,17 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     }
 
     /// <summary>
+    /// The driver reads a response body with a synchronous <c>Read()</c> that no token reaches once the headers have come:
+    /// the provider's own reads (metadata, plans, the open query, a kill) hold this while they read, so their token ends a
+    /// read the server stopped sending by cutting the connection's sockets.
+    /// </summary>
+    public CancellationTokenRegistration CutOnCancel(CancellationToken ct) => ct.Register(static c => ((ClickHouseHttpConnection)c!).AbortStreams(), this);
+
+    /// <summary><see cref="CutOnCancel(CancellationToken)"/> for a connection that may be another driver's (then nothing).</summary>
+    internal static CancellationTokenRegistration CutOnCancel(System.Data.Common.DbConnection connection, CancellationToken ct) =>
+        connection is ClickHouseHttpConnection c ? c.CutOnCancel(ct) : default;
+
+    /// <summary>
     /// <c>KILL QUERY WHERE query_id = …</c> on a request of its own: stops exactly the statement Querithm started under that
     /// id (never another of the user's), bounded by <paramref name="limit"/>. ASYNC: the server acknowledges at once and the
     /// statement ends at its next check; ending the read here never waits for that.
@@ -121,6 +132,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     public async Task<bool> KillQueryAsync(string queryId, TimeSpan limit)
     {
         using var cts = new CancellationTokenSource(limit);
+        await using var cut = CutOnCancel(cts.Token);
         await using var cmd = CreateCommand();
         cmd.CommandTimeout = 0;
         cmd.CommandText = "KILL QUERY WHERE query_id = {qid:String} ASYNC";

@@ -29,6 +29,7 @@ public sealed class ClickHousePlans : IPlanProvider
     public async Task<PlanResult> GetPlanAsync(DbConnection c, string sql, PlanMode mode, CancellationToken ct)
     {
         if (mode == PlanMode.Actual) throw new NotSupportedException(NoActualPlan);
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(c, ct);
         var statements = new JsonArray();
         foreach (var st in ClickHouseTokenizer.Split(ClickHouseTokenizer.Tokenize(sql)))
         {

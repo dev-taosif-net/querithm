@@ -31,7 +31,7 @@ internal static class ClickHouseConnections
 
     public static CertificateRule RuleOf(Profile p) =>
         !UsesTls(p) ? CertificateRule.None
-        : p.TrustCert || p.TlsMode is TlsMode.Require or TlsMode.Mandatory ? CertificateRule.None
+        : p.TlsMode is TlsMode.Require ? CertificateRule.None
         : p.TlsMode == TlsMode.VerifyCa ? CertificateRule.Chain
         : CertificateRule.ChainAndName;
 

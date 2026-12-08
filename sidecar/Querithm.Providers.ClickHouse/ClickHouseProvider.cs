@@ -85,6 +85,8 @@ public sealed class ClickHouseProvider : IDbProvider
     {
         if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A ClickHouse profile connects to a server.";
         if (p.Auth is not (AuthKind.Password or AuthKind.Sql)) return "ClickHouse signs in with a user name and password.";
+        if (p.TlsMode == TlsMode.Mandatory || p.TrustCert)
+            return "For ClickHouse, encryption without checking the certificate is the Require mode: choose it under Encryption (Mandatory and Trust server certificate are SQL Server settings).";
         if (p.TlsMode is TlsMode.Prefer or TlsMode.Optional)
             return "ClickHouse serves HTTPS and HTTP on different ports, so there is no \"prefer TLS\": choose Verify full (the default), Verify CA, Require or Disable.";
         // macOS cannot say which process opened a loopback connection, so the SSH forward admits only the connections made while
@@ -177,6 +179,7 @@ public sealed class ClickHouseProvider : IDbProvider
             cmd.QueryId = "querithm-open-" + Guid.NewGuid().ToString("N");
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, (profile.TimeoutS ?? 15) * 2)));
+            await using var cut = c.CutOnCancel(limit.Token);
             try
             {
                 await using var r = await cmd.ExecuteReaderAsync(limit.Token).ConfigureAwait(false);
@@ -190,7 +193,7 @@ public sealed class ClickHouseProvider : IDbProvider
             {
                 throw new ClickHouseTlsException(reason, ex);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or HttpRequestException && limit.IsCancellationRequested && !ct.IsCancellationRequested)
             {
                 throw new TimeoutException($"The server did not answer within {Math.Max(5, (profile.TimeoutS ?? 15) * 2)} s.");
             }
@@ -215,6 +218,7 @@ public sealed class ClickHouseProvider : IDbProvider
     /// <summary>A database that exists becomes the connection's (sent with every request); another is refused with the server's reason.</summary>
     public async Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = (ClickHouseCommand)connection.CreateCommand();
         cmd.CommandText = "SELECT count() FROM system.databases WHERE name = {db:String}";
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "db", Value = database, ClickHouseType = "String" });
@@ -376,6 +380,7 @@ public sealed class ClickHouseProvider : IDbProvider
 
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT name FROM system.databases ORDER BY name";
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -390,6 +395,7 @@ public sealed class ClickHouseProvider : IDbProvider
 
     public async Task ValidateAsync(DbConnection connection, CancellationToken ct)
     {
+        await using var cut = ClickHouseHttpConnection.CutOnCancel(connection, ct);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT 1";
         await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
@@ -397,6 +403,9 @@ public sealed class ClickHouseProvider : IDbProvider
 
     /// <summary>How long the server-side KILL QUERY may take before it is given up (the read here has ended already).</summary>
     internal static readonly TimeSpan KillLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>The commands Cancel already sent a KILL QUERY for.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Killed = new();
 
     /// <summary>The KILL QUERY requests Cancel sent and that have not ended yet (tests wait on them).</summary>
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> PendingKills = new();
@@ -413,6 +422,8 @@ public sealed class ClickHouseProvider : IDbProvider
         try { command.Cancel(); } catch (ObjectDisposedException) { /* the command ended */ }
         connection?.AbortStreams();
         if (connection == null || string.IsNullOrEmpty(queryId)) return;
+        // Core calls Cancel twice for one user cancel (directly, then through the run's token): one KILL is enough.
+        if (!Killed.TryAdd(command, true)) return;
         ClickHouseHttpConnection sibling;
         try { sibling = connection.Sibling(); }
         catch (ObjectDisposedException) { return; }

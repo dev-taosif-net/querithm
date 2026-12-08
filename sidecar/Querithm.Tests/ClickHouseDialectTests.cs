@@ -132,6 +132,8 @@ public class ClickHouseDialectTests
     [InlineData("SYSTEM SHUTDOWN", "system")]
     [InlineData("CREATE OR REPLACE TABLE t (a Int32) ENGINE = Memory", "alter")]
     [InlineData("WITH x AS (SELECT 1) DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("REPLACE TABLE t (a Int32) ENGINE = MergeTree ORDER BY a AS SELECT 1", "alter")]
+    [InlineData("REPLACE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(NULL()) LAYOUT(FLAT()) LIFETIME(0)", "alter")]
     public void Destructive_statements_are_found(string sql, string rule)
     {
         var c = Lang.Classify(sql);
@@ -152,6 +154,7 @@ public class ClickHouseDialectTests
 
     [Theory]
     [InlineData("CREATE TABLE t (a Int32) ENGINE = Memory", true)]
+    [InlineData("REPLACE TABLE t (a Int32) ENGINE = Memory", true)]
     [InlineData("ALTER TABLE t ADD COLUMN b Int32", true)]
     [InlineData("SELECT 1", false)]
     [InlineData("INSERT INTO t VALUES (1)", false)]
@@ -204,6 +207,14 @@ public class ClickHouseDialectTests
     [InlineData("CREATE NAMED COLLECTION c AS password = 'Secr3t!pw'", "Secr3t!pw")]
     [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(MYSQL(host 'h' user 'u' password 'Secr3t!pw' db 'x' table 't')) LAYOUT(FLAT()) LIFETIME(0)", "Secr3t!pw")]
     [InlineData("CREATE TABLE t ENGINE = MySQL('h:3306', 'db', 't', 'user', $$Secr3t!pw$$)", "Secr3t!pw")]
+    // Review round 1: every sign-in method of one statement (24.9+), Azure connection strings, the redis table function, URIs.
+    [InlineData("CREATE USER u IDENTIFIED WITH plaintext_password BY 'first!pw', bcrypt_password BY 'Secr3t!pw'", "Secr3t!pw")]
+    [InlineData("CREATE USER u IDENTIFIED WITH plaintext_password BY 'Secr3t!pw', sha256_hash BY 'abc'", "Secr3t!pw")]
+    [InlineData("ALTER USER u ADD IDENTIFIED WITH ssh_key BY KEY 'AAAASecr3tKey' TYPE 'ssh-ed25519'", "AAAASecr3tKey")]
+    [InlineData("SELECT * FROM azureBlobStorage('DefaultEndpointsProtocol=https;AccountName=a;AccountKey=Secr3tKey==;EndpointSuffix=x', 'c', 'p')", "Secr3tKey==")]
+    [InlineData("SELECT * FROM redis('h:6379', 'k', 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("SELECT * FROM url('http://user:Secr3t!pw@h/data.csv', CSV)", "Secr3t!pw")]
+    [InlineData("SELECT * FROM mongodb('mongodb://user:Secr3t!pw@h:27017/db', 'coll', 'a String')", "Secr3t!pw")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);
@@ -307,6 +318,15 @@ public class ClickHouseDialectTests
         Assert.Null(Provider.Import.Loader);
         Assert.Equal(ClickHousePlans.NoActualPlan, Provider.Plans.Refusal("SELECT 1", PlanMode.Actual));
         Assert.Null(Provider.Plans.Refusal("SELECT 1", PlanMode.Estimated));
+    }
+
+    [Fact]
+    public void Unchecked_tls_is_only_the_require_mode_the_dialog_offers()
+    {
+        Assert.Contains("Require mode", Provider.ValidateProfile(P(TlsMode.Mandatory)));
+        Assert.Contains("Require mode", Provider.ValidateProfile(P() with { TrustCert = true }));
+        Assert.Null(Provider.ValidateProfile(P(TlsMode.Require)));
+        Assert.Null(Provider.ValidateProfile(P(TlsMode.Strict)));
     }
 
     [Theory]

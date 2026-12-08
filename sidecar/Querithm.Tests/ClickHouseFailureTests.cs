@@ -137,6 +137,52 @@ public class ClickHouseFailureTests
         Assert.Equal(queryId, await killed.Task);
     }
 
+    /// <summary>
+    /// Review round 1: the provider's own reads (metadata, plans, database list) end when their token fires, also once the
+    /// server has sent the headers and stopped: the driver's synchronous Read() sees no token, so the sockets are cut.
+    /// </summary>
+    [Fact]
+    public async Task A_metadata_read_the_server_stopped_sending_ends_when_its_token_fires()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (_, s, ct) =>
+        {
+            await FakeClickHouseServer.WriteHeadersAsync(s, ct);
+            await s.WriteAsync(FakeClickHouseServer.Header(("database", "String"), ("name", "String"), ("engine", "String"), ("marker", "Int64")), ct);
+            await s.FlushAsync(ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<Exception>(() => provider.Metadata.GetStampsAsync(c, cts.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"the read took {sw.Elapsed} to end");
+    }
+
+    [Fact]
+    public async Task One_user_cancel_sends_one_kill()
+    {
+        await using var server = new FakeClickHouseServer();
+        var kills = 0;
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal)) Interlocked.Increment(ref kills);
+            else await StartRowsAsync(s, ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT stall";
+        provider.PrepareCommand(cmd);
+        await using var r = await cmd.ExecuteReaderAsync();
+        provider.Cancel(cmd);
+        provider.Cancel(cmd); // Core calls it twice for one cancel
+        await Task.Delay(1000);
+        Assert.Equal(1, Volatile.Read(ref kills));
+    }
+
     [Fact]
     public async Task Close_cuts_a_read_blocked_on_a_server_that_stopped_sending()
     {

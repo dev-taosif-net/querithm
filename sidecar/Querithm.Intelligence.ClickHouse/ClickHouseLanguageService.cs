@@ -33,20 +33,40 @@ public sealed class ClickHouseLanguageService : IDialectService
         SecretArguments = new Dictionary<string, int[]>
         {
             // mysql / postgresql / mongodb('host:port', 'db', 'table', 'user', 'password', …): the user too (harmless to mask).
-            ["MYSQL"] = [3, 4], ["POSTGRESQL"] = [3, 4], ["MATERIALIZEDPOSTGRESQL"] = [3, 4], ["MONGODB"] = [3, 4], ["REDIS"] = [2, 3],
+            // redis: the engine form Redis('host:port', db_index, 'password') and the table function redis('host:port', 'key',
+            // 'structure', db_index, 'password').
+            ["MYSQL"] = [3, 4], ["POSTGRESQL"] = [3, 4], ["MATERIALIZEDPOSTGRESQL"] = [3, 4], ["MONGODB"] = [3, 4], ["REDIS"] = [2, 3, 4],
             // remote('addresses', db, table | 'db.table', 'user', 'password'): position 3 is the user or the password.
             ["REMOTE"] = [3, 4], ["REMOTESECURE"] = [3, 4],
             // s3 / gcs / oss / cosn('url', 'access_key_id', 'secret_access_key', …).
             ["S3"] = [1, 2], ["S3CLUSTER"] = [2, 3], ["GCS"] = [1, 2], ["OSS"] = [1, 2], ["COSN"] = [1, 2],
-            // azureBlobStorage('connection string' | 'url', 'container', 'path', 'account_name', 'account_key', …).
-            ["AZUREBLOBSTORAGE"] = [4], ["AZUREBLOBSTORAGECLUSTER"] = [5],
+            // azureBlobStorage('connection string' | 'url', 'container', 'path', 'account_name', 'account_key', …): an Azure
+            // connection string carries AccountKey / SharedAccessSignature, so the first argument is masked whatever it holds.
+            ["AZUREBLOBSTORAGE"] = [0, 4], ["AZUREBLOBSTORAGECLUSTER"] = [1, 5],
         },
         ConnectionArguments = new Dictionary<string, int[]>
         {
-            ["ODBC"] = [0], ["JDBC"] = [0], ["AZUREBLOBSTORAGE"] = [0], ["AZUREBLOBSTORAGECLUSTER"] = [1],
+            // A URI with user:password@ (url, mongodb's connection-string form).
+            ["ODBC"] = [0], ["JDBC"] = [0], ["URL"] = [0], ["MONGODB"] = [0],
         },
-        Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION"],
+        Extra = AuthMethodSecret,
+        Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "HASH"],
     };
+
+    /// <summary>
+    /// <c>IDENTIFIED WITH plaintext_password BY 'a', bcrypt_password BY 'b'</c> (several sign-in methods, 24.9+) and
+    /// <c>ssh_key BY KEY 'k'</c>: the literal after BY (or BY KEY) that follows a method name — every one, not only the first
+    /// the shared IDENTIFIED rule reaches before a comma.
+    /// </summary>
+    static int AuthMethodSecret(IReadOnlyList<RedactToken> t, int i)
+    {
+        if (t[i].Kind != RedactTokenKind.String || i < 2) return -1;
+        var by = t[i - 1].Is("KEY") && i >= 3 ? i - 2 : i - 1;
+        if (!t[by].Is("BY") || by < 1 || t[by - 1].Kind != RedactTokenKind.Word) return -1;
+        var method = t[by - 1].Name.ToUpperInvariant();
+        return method.EndsWith("_PASSWORD", StringComparison.Ordinal) || method.EndsWith("_HASH", StringComparison.Ordinal) || method == "SSH_KEY" || method == "PASSWORD"
+            ? i : -1;
+    }
 
     public Redaction RedactSecrets(string text) =>
         SecretRedaction.MayContainSecrets(text, SecretSyntax)
@@ -110,7 +130,7 @@ public sealed class ClickHouseLanguageService : IDialectService
     }
 
     /// <summary>Words that start a DDL statement (the snapshot is read again after a run that has one).</summary>
-    static readonly HashSet<string> DdlVerbs = Set("CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE", "ATTACH", "DETACH", "EXCHANGE", "UNDROP", "GRANT", "REVOKE");
+    static readonly HashSet<string> DdlVerbs = Set("CREATE", "REPLACE", "ALTER", "DROP", "RENAME", "TRUNCATE", "ATTACH", "DETACH", "EXCHANGE", "UNDROP", "GRANT", "REVOKE");
 
     static void Statement(List<PgToken> code, string excerpt, List<DestructiveFinding> findings, ref bool ddl, ref bool begins, ref bool ends)
     {
@@ -130,6 +150,8 @@ public sealed class ClickHouseLanguageService : IDialectService
         else if (verb.Is("EXCHANGE")) Add("alter", "EXCHANGE swaps two tables or dictionaries: each name then holds the other's data.");
         else if (verb.Is("RENAME")) Add("alter", "RENAME changes the name queries and views use to reach the object.");
         else if (verb.Is("ALTER")) Add(Mutation(code, verbAt) ?? "alter", AlterDescription(code, verbAt));
+        else if (verb.Is("REPLACE") && code.Count > verbAt + 1 && (code[verbAt + 1].Is("TABLE") || code[verbAt + 1].Is("DICTIONARY") || code[verbAt + 1].Is("TEMPORARY")))
+            Add("alter", $"REPLACE {Word(code, verbAt + 1)} replaces an existing object and every row it holds.");
         else if (verb.Is("CREATE") && code.Count > verbAt + 2 && code[verbAt + 1].Is("OR") && code[verbAt + 2].Is("REPLACE"))
             Add("alter", "CREATE OR REPLACE replaces an existing object (a table's rows with it).");
         else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "DEDUPLICATE")) Add("deduplicate", "OPTIMIZE … DEDUPLICATE removes rows it finds duplicated; they cannot be brought back.");

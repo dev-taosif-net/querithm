@@ -31,7 +31,7 @@ namespace Querithm.Providers.ClickHouse;
 /// </summary>
 internal static class ClickHouseValues
 {
-    /// <summary>The type without the wrappers that change nothing for the value (Nullable, LowCardinality, SimpleAggregateFunction).</summary>
+    /// <summary>The type without the wrappers that change nothing for the value (Nullable, LowCardinality).</summary>
     public static string Bare(string type)
     {
         var t = type.Trim();

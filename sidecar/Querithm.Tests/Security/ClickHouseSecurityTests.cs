@@ -132,8 +132,9 @@ public sealed class ClickHouseSecurityTests
         var p = new Profile { Id = "p", Name = "ch", Engine = Engine.ClickHouse, Host = "ch.example.com", Auth = AuthKind.Password, Username = "u" };
         var e = ClickHouseConnections.EndpointOf(p);
         Assert.Equal(("https", 8443, CertificateRule.ChainAndName), (e.Scheme, e.Port, e.Rule));
-        // Trust server certificate is an explicit downgrade, never a default.
-        Assert.Equal(CertificateRule.None, ClickHouseConnections.EndpointOf(p with { TrustCert = true }).Rule);
+        // Encrypting without the check is only the Require mode, an explicit downgrade; Trust server certificate is refused.
+        Assert.Equal(CertificateRule.None, ClickHouseConnections.EndpointOf(p with { TlsMode = TlsMode.Require }).Rule);
+        Assert.NotNull(new ClickHouseProvider().ValidateProfile(p with { TrustCert = true }));
     }
 
     [Theory]
