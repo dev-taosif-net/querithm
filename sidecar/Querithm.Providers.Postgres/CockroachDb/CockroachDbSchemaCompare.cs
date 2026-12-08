@@ -54,10 +54,10 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}). Only CockroachDB's own columns: a key on a user's
             // NOT VISIBLE column is kept as it is (the model has no hidden columns, so a script naming it fails visibly).
             var pk = t.PrimaryKey;
-            if (pk != null && !pk.Columns.All(visible.Contains) && pk.Columns.Where(c => !visible.Contains(c)).All(CockroachOwnColumn))
+            if (pk != null && pk.Columns.Any(c => !visible.Contains(c) && CockroachOwnColumn(c)))
             {
-                var kept = pk.Columns.Where(visible.Contains).ToArray();
-                if (kept.Length > 0) shardedKeys.Add($"{t.Schema}.{t.Name}");
+                var kept = pk.Columns.Where(c => visible.Contains(c) || !CockroachOwnColumn(c)).ToArray();
+                if (pk.Columns.Any(c => !visible.Contains(c) && c.StartsWith("crdb_internal_", StringComparison.Ordinal))) shardedKeys.Add($"{t.Schema}.{t.Name}");
                 pk = kept.Length == 0 ? null : pk with { Columns = kept };
             }
             return t with
@@ -79,10 +79,12 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
 
     /// <summary>
     /// A hidden column CockroachDB makes itself: the implicit <c>rowid</c> (<c>rowid_1</c> … when a column already has the
-    /// name) or a hash-sharded index's <c>crdb_internal_…_shard_N</c> (measured v26.2.13).
+    /// name), a hash-sharded index's <c>crdb_internal_…_shard_N</c> (measured v26.2.13), or a REGIONAL BY ROW table's
+    /// <c>crdb_region</c> (the LOCALITY note says a created table gets the database's default). Matched by name: a user's
+    /// own hidden column of one of these names counts too (rare; see OPEN-ITEMS).
     /// </summary>
     internal static bool CockroachOwnColumn(string name) =>
-        name == "rowid" || (name.StartsWith("rowid_", StringComparison.Ordinal) && name[6..].All(char.IsAsciiDigit) && name.Length > 6)
+        name is "rowid" or "crdb_region" || (name.Length > 6 && name.StartsWith("rowid_", StringComparison.Ordinal) && name[6..].All(char.IsAsciiDigit))
         || (name.StartsWith("crdb_internal_", StringComparison.Ordinal) && name.Contains("_shard_", StringComparison.Ordinal));
 
     /// <summary>

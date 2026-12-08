@@ -659,12 +659,19 @@ public class CockroachDbTests
         var model = new SchemaModel
         {
             Engine = Engine.CockroachDb, ServerVersion = "13.0.0", MajorVersion = 13, Database = "querithm", CapturedAt = 0, Schemas = ["app"], Extensions = [],
-            Tables = [T("nopk", "rowid"), T("hpk", "crdb_internal_id_shard_4", "id"), T("plain", "id"), T("userhidden", "tenant", "id")], Modules = [], Sequences = [], Types = [],
+            Tables = [T("nopk", "rowid"), T("hpk", "crdb_internal_id_shard_4", "id"), T("plain", "id"), T("userhidden", "tenant", "id"), T("mixed", "crdb_internal_tenant_shard_4", "tenant", "id"), T("regional", "crdb_region", "id"), T("rowid2", "rowid_1")], Modules = [], Sequences = [], Types = [],
         };
         var adapted = CockroachDbSchemaCompare.Adapt(model, []);
         // A user's NOT VISIBLE key column is no column of CockroachDB's own: the key stays as read (review round 2).
         Assert.Equal(["tenant", "id"], adapted.Tables.Single(t => t.Name == "userhidden").PrimaryKey!.Columns);
         Assert.DoesNotContain(adapted.NotCompared, n => n.Contains("userhidden"));
+        // Review round 3: only CockroachDB's own columns leave a key that mixes them with a user's hidden one; a REGIONAL BY
+        // ROW key loses its crdb_region (the LOCALITY note's promise), a renamed implicit key (rowid_1) goes like rowid.
+        Assert.Equal(["tenant", "id"], adapted.Tables.Single(t => t.Name == "mixed").PrimaryKey!.Columns);
+        Assert.Contains(adapted.NotCompared, n => n.Contains("app.mixed"));
+        Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "regional").PrimaryKey!.Columns);
+        Assert.DoesNotContain(adapted.NotCompared, n => n.Contains("hash-sharded") && n.Contains("app.regional"));
+        Assert.Null(adapted.Tables.Single(t => t.Name == "rowid2").PrimaryKey);
         Assert.Null(adapted.Tables.Single(t => t.Name == "nopk").PrimaryKey);
         Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "hpk").PrimaryKey!.Columns);
         Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "plain").PrimaryKey!.Columns);
