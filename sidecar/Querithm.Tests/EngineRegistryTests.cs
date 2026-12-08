@@ -39,9 +39,10 @@ public class EngineRegistryTests
         Assert.Equal(stillHidden, ProviderRegistry.HiddenEngines([Engine.Pg], setting));
 
     [Fact]
-    public void The_shipped_build_exposes_every_engine_and_the_flag_still_hides_one_named_behind_it()
+    public void The_shipped_build_exposes_every_engine_but_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
     {
-        Assert.Empty(EngineSetup.BehindFlag); // Oracle left it on 2026-11-15 (D4 S13-a)
+        // Oracle left the flag on 2026-11-15 (D4 S13-a); CockroachDB (Phase D6) ships behind it.
+        Assert.Equal([Engine.CockroachDb], EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -49,8 +50,8 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Empty(registry.Hidden);
-            Assert.Equal(Enum.GetValues<Engine>().Length, registry.All.Count());
+            Assert.Equal(Engine.CockroachDb, Assert.Single(registry.Hidden).Engine);
+            Assert.Equal(Enum.GetValues<Engine>().Length - 1, registry.All.Count());
             Assert.NotNull(registry.TryGet(Engine.Oracle));
             Assert.NotNull(registry.ForDialect(Dialect.Oracle));
             // The mechanism stays for the next engine: one named behind the flag is hidden until the dev setting exposes it.
@@ -76,7 +77,7 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            Assert.All(engines, e => Assert.True(e.Exposed, $"{e.Engine} hidden"));
+            Assert.All(engines, e => Assert.Equal(e.Engine != Engine.CockroachDb, e.Exposed));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile

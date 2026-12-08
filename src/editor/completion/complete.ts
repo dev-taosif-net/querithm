@@ -11,7 +11,7 @@ import {
   afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
-import { DIALECTS, foldIdentifier, knownDialect } from "../../engines";
+import { DIALECTS, foldIdentifier, knownDialect, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
@@ -26,14 +26,14 @@ const SOURCE_NAME = /^[\p{L}_#@][\p{L}\p{N}_$#@]*$/u;
 
 /** Keywords that can be the last word of a statement (`... IS NULL`, `ORDER BY x DESC`, `CASE ... END`). */
 /** Qualifiers that name the row a DML statement writes (lower case). Oracle and MySQL have none outside triggers. */
-const PSEUDO_TABLES: Record<Dialect, Set<string>> = {
+const PSEUDO_TABLES: Record<Dialect, Set<string>> = pgFamily({
   tsql: new Set(["inserted", "deleted"]),
   pg: new Set(["excluded"]),
   sqlite: new Set(["excluded"]),
   duckDb: new Set(["excluded"]),
   mySql: new Set(),
   oracle: new Set(),
-};
+});
 
 const STATEMENT_END_WORDS =new Set(["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "DEFAULT", "ONLY", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_USER"]);
 
@@ -149,7 +149,7 @@ interface CompletionRules {
   namedArguments: "arrow" | "assign" | null;
 }
 
-const RULES: Record<Dialect, CompletionRules> = {
+const RULES: Record<Dialect, CompletionRules> = pgFamily({
   tsql: {
     plainName: /^[A-Za-z_#@][A-Za-z0-9_@#$]*$/,
     qualifyScalarFunctions: true,
@@ -189,7 +189,7 @@ const RULES: Record<Dialect, CompletionRules> = {
     call: null,
     namedArguments: "arrow",
   },
-};
+});
 /** Tier-1 completion items for the cursor in `req` (§9). Never throws. */
 export function complete(req: CompletionRequest): CompletionResult {
   const dialect: Dialect = knownDialect(req?.dialect);
@@ -218,7 +218,7 @@ export function complete(req: CompletionRequest): CompletionResult {
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
-const OPEN_QUOTES: Record<Dialect, string> = { tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"' };
+const OPEN_QUOTES: Record<Dialect, string> = pgFamily({ tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"' });
 const CLOSE_QUOTE: Record<string, string> = { "[": "]", '"': '"', "`": "`" };
 
 /**

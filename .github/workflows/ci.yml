@@ -118,7 +118,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
-      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle ps)
+      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite; the hidden engine's).
+      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach ps)
       - run: node scripts/bench/gen-schema.mjs --apply   # waits until SQL Server and PostgreSQL take queries (no healthchecks)
       - run: node scripts/fixture/load-testdb.mjs   # querithm_test for PostgresTestDbIntegrationTests
       # Before the tests: W10 runs the trimmed release sidecar's --self-test (wait dictionary under trimming).
@@ -131,6 +132,9 @@ jobs:
       - if: ${{ !cancelled() }}
         name: UI smoke, Oracle workflow (hidden engine exposed)
         run: node scripts/bench/smoke-ui.mjs smoke-screens-oracle --oracle --no-build
+      - if: ${{ !cancelled() }}
+        name: UI smoke, CockroachDB workflow (hidden engine, exposed by the dev setting)
+        run: node scripts/bench/smoke-ui.mjs smoke-screens-cockroach --cockroach --no-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

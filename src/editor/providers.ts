@@ -823,7 +823,9 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
   switch (dialect) {
-    case "pg": return formatLocally(text, "postgresql");
+    case "pg":
+    case "cockroachDb":
+      return formatLocally(text, "postgresql");
     case "sqlite": return formatLocally(text, "sqlite");
     case "mySql": return formatLocally(text, "mysql");
     case "duckDb": return formatLocally(text, "duckdb");

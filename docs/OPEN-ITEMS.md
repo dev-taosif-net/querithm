@@ -395,6 +395,58 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## CockroachDB (Phase D6, hidden engine)
+
+- **2026-12-08 · CockroachDB · exposing the engine is an owner decision.** It ships behind the dev setting
+  (`EngineSetup.BehindFlag`, `ENGINES.cockroachDb.hidden`); the supported and refused features, with reasons and test
+  evidence, are in [ARCHITECTURE.md](ARCHITECTURE.md) §16 "CockroachDB …" rows. Before exposing: the items below that
+  the owner wants first, CI `release-smoke` on every RID with the self-test's `cockroachdb ok` line, installer sizes
+  (metric 17: no new package or assembly, so no change is expected), release notes, the README engine list and the
+  CLAUDE.md active-engine line. Next: the owner's go-ahead; then `EngineSetup.BehindFlag = []`, `hidden: false` in
+  `src/engines.ts`, and `EngineRegistryTests` / `engines.test.ts` updated to expect it exposed.
+- **2026-12-08 · CockroachDB · grid edit refused.** No `xmin`; CockroachDB's own row version
+  (`crdb_internal_mvcc_timestamp`, a DECIMAL readable without `allow_unsafe_internals`, measured v26.2) is not yet proven
+  as `IDataEditDialect`'s token (`sidecar/Querithm.Providers.Postgres/CockroachDb/CockroachDbProvider.cs`
+  `FeatureRefusal(DataEdit)`; the result origins already come from the PostgreSQL protocol). Next: a
+  `CockroachDbDataEdit` on PostgreSQL's with that token, then the grid-edit integration cases PostgreSQL has (update,
+  insert with `unique_rowid()` / `gen_random_uuid()` keys, delete, a concurrent change reported as a conflict, a table
+  with only the hidden `rowid` read-only) on the fixture, and the UI smoke's grid step.
+- **2026-12-08 · CockroachDB · import refused.** DDL in a transaction commits it (`autocommit_before_ddl`), so the
+  all-or-nothing import (create table + COPY in one transaction) is not proven; `COPY … FROM STDIN (FORMAT csv)` itself
+  is supported by CockroachDB. Next: import into an existing table only, in one transaction, with the ImportIntegration
+  cases (bad row rejected, cancel mid-COPY, partial failure rolled back) on the fixture; new-table import with the CREATE
+  committed first and said so.
+- **2026-12-08 · CockroachDB · schema and data compare refused.** Its catalog has column families, hash-sharded and
+  partial indexes, regions and `rowid` keys that PostgreSQL's compare rules do not know. Next: a read-only schema diff
+  from `SHOW CREATE` per object first; data compare once keys and one consistent snapshot (`AS OF SYSTEM TIME`) on both
+  sides are proven.
+- **2026-12-08 · CockroachDB · find usages and rename refused; dependencies partial.** `pg_depend` is empty (v26.2), so
+  which views and routines use an object is unknown; `meta.dependencies` lists only triggers. Next: read view and routine
+  definitions on tokens (as SQLite's finder does) to find references; add RenameRules for `Engine.CockroachDb` (ALTER …
+  RENAME exists) with `RefactorService` tests on the fixture.
+- **2026-12-08 · CockroachDB · activity monitor refused; no session identity.** `crdb_internal` (sessions, locks,
+  statement statistics) is closed to ordinary sessions from v26, and the `pg_stat_*` views are empty. Next: check what
+  `SHOW SESSIONS` / `SHOW STATEMENTS` / `SHOW CLUSTER SESSIONS` give a VIEWACTIVITY user without unsafe internals, and
+  build `IActivityProvider` on them; `GetSpidAsync` then maps `SHOW session_id`.
+- **2026-12-08 · CockroachDB · row counts unknown.** `pg_class.reltuples` is always NULL; `meta.rowCounts` reports
+  unknown (`CockroachDbMetadata.GetRowCountsAsync`). Next: the latest table statistics' row count (`SHOW STATISTICS FOR
+  TABLE` is per table; find a one-query source that needs no unsafe internals), measured on the #9.crdb schema.
+- **2026-12-08 · CockroachDB · sign-in by password only.** Client certificates (`sslcert` / `sslkey`) and JWT / OIDC are
+  listed as unavailable in the profile editor (`AUTH_UNAVAILABLE.cockroachDb`). Next: client certificates through the OS
+  keyring (the key is a secret, §13 rule 1), with a TLS integration case on the fixture's generated client certificate.
+- **2026-12-08 · CockroachDB · a PostgreSQL profile pointed at CockroachDB is unchanged.** It connects as before and
+  its catalog reads fail on `xmin`; the CockroachDB provider refuses the opposite case. Owner decision with exposing the
+  engine: whether the PostgreSQL provider should then refuse CockroachDB with "use a CockroachDB profile"
+  (`PostgresProvider.OpenAsync`; one `version()` read per open, as CockroachDB's).
+- **2026-12-08 · CockroachDB · the multi-node tests do not run in CI.** CI's integration job starts the single node
+  (`--profile cockroach`) and runs `CockroachDbIntegrationTests` and the UI smoke's `--cockroach` mode (both also passed
+  locally on 2026-12-08, CI not yet run); the three-node `CockroachDbMultiNodeTests` (`QUERITHM_IT_CRDB_MULTI=1`, ~3 × 128 MB
+  cache) ran locally only. Next: decide with the owner whether CI should run them (time and RAM on the runner); verify with
+  `node scripts/bench/docker/cockroach-multi.mjs up`, then the filter `CockroachDbMultiNode`, then `down`.
+- **2026-12-08 · CockroachDB · review findings left open (nits, judged not worth the diff now).** (1) The shared `PgSplitter` now starts a statement at `UPSERT INTO` for PostgreSQL text too, so a PostgreSQL `SELECT f(x) upsert INTO t2 …` (an alias without AS) splits before `upsert`, as the same pattern already does for `insert`; next: thread the dialect into `PgTokenizer.Statements` and keep the rule CockroachDB-only, with a `PgSplitter` test. (2) `CockroachDbLanguageService.Classify` tokenizes and splits the text once more after PostgreSQL's classifier, and `CockroachDbPlans.Refusal` classifies the plan text again: not measured on a 10k-line script; next: measure with the #3 / #4 fixture (`pnpm bench`) and pass the PostgreSQL classifier's statements through if it costs. (3) A Unix-socket host keeps its case in endpoint keys only for `Engine.Pg` (`RpcServer` endpoint key, `src/connections/auth.ts`), so a CockroachDB socket path differing in case shares a saved secret. (4) A pasted `Kerberos Service Name` turns a CockroachDB profile to Kerberos, which `ValidateProfile` then refuses with its reason. (5) `PostgresProvider.ResultOrigins` flags a table missing from the snapshot only above OID 16384, and CockroachDB's descriptor ids are small, so a result from a table created after the last refresh is never called stale (edit is refused anyway). (6) The bulk `GetDefinitionsAsync` (schema compare and rename only, both refused) still calls `pg_get_viewdef`, about 120 ms a view on CockroachDB. Next for each: a fix with a `CockroachDbTests` case when the feature it touches is exposed.
+- **2026-12-08 · CockroachDB · the review loop's third round was the last; its fixes were not reviewed again.** `/review-fix` ran three rounds (cap). Round 3's fixes — PREPARE / EXPLAIN wrappers read by the CockroachDB classifier, the CANCEL / PAUSE / RESUME / DROP … SELECT and CLUSTER splitting rules in both splitters, REFRESH counted as DDL, LDAP and webhook-header redaction — have tests and passed them, but no fresh reviewer read them. Next: one review round on those hunks (`CockroachDbLanguageService.cs`, `CockroachDbRedaction.cs`, `PgSplitter.cs`, `scanner.ts` `isBoundary`) before the engine is exposed.
+- **2026-12-08 · CockroachDB · bench measured on a busy machine; #11b.crdb missed.** `pnpm bench -- --cockroach` (`bench/results/2026-12-08-17-54-33-windows.json`) ran while other sessions built and tested on the same machine: #11b.crdb 357 ms against ≤ 300 ms (269 ms and 919 ms in two earlier runs that day), the rest within target (#15 42.9 ms, #8 0 ms, #9 16.2 ms, #10 596 ms, #5 23.5 ms). Each cold open reads `version()` once for the product check (one round trip). Next: re-run on a quiet machine; if #11b still misses, profile the open with `dotnet-trace` (TLS handshake, SCRAM, the product read) before changing it; the 20 % regression rule applies from that run. The marker query itself is 1.5 s server time on the #9 schema on that machine ([ARCHITECTURE.md](ARCHITECTURE.md) §16 "CockroachDB catalog markers"); CockroachDB builds its virtual `pg_catalog` tables per read, which a narrower read might avoid.
+
 ## Verification not yet run
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items

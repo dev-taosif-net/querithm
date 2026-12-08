@@ -12,13 +12,13 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { runCommentInEditor } from "./commentMenu";
 import type { CommentMode } from "./smartComment";
 import type { Dialect } from "../ipc/contract";
-import { dialectForLanguage } from "../engines";
+import { dialectForLanguage, pgFamily } from "../engines";
 
 /**
  * The statement that prints a variable's value to Messages; null where the dialect has no PRINT for `@variables`
  * (PostgreSQL and SQLite have none; MySQL's user variables are read with SELECT, which would add a result set).
  */
-const PRINT_VARIABLE: Record<Dialect, ((name: string) => string) | null> = {
+const PRINT_VARIABLE: Record<Dialect, ((name: string) => string) | null> = pgFamily<((name: string) => string) | null>({
   tsql: (name) => `PRINT CONCAT(N'${name} = ', CONVERT(nvarchar(max), ${name}));`,
   pg: null,
   sqlite: null,
@@ -26,7 +26,7 @@ const PRINT_VARIABLE: Record<Dialect, ((name: string) => string) | null> = {
   duckDb: null,
   // DBMS_OUTPUT needs SET SERVEROUTPUT (D4 owner decision O5, S04); nothing is offered until then.
   oracle: null,
-};
+});
 
 export async function goToDefinition(tabId: string) {
   const ed = editorForTab(tabId);

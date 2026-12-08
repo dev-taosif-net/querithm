@@ -164,7 +164,25 @@ if (args is ["--self-test"])
         Console.Error.WriteLine(oracleTraits.Unavailable is { } why ? $"oracle platform unavailable: {why}" : "oracle platform supported");
     }
     catch (Exception ex) { Console.Error.WriteLine($"oracle platform self-test error: {ex.GetType().Name}: {ex.Message}"); oracleOk = false; }
-    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && arrowOk && duckdbOk && oracleOk ? 0 : 1;
+    // Phase D6 (hidden): CockroachDB on the PostgreSQL transport, as trimmed — its connection defaults (TLS on, no cleartext
+    // password), its classifier (a cluster-wide statement is destructive, a database switch refused), its text plan reader
+    // and its storage-credential redaction.
+    var cockroachOk = false;
+    try
+    {
+        var crdb = new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider();
+        var cp = new Profile { Id = "self-test", Name = "self-test", Engine = Engine.CockroachDb, Host = "db.invalid", Auth = AuthKind.Password, Username = "u" };
+        var cb = new Npgsql.NpgsqlConnectionStringBuilder(crdb.BuildConnectionString(cp, "x", null));
+        var classified = crdb.Language.Classify("SELECT 1;\nBACKUP INTO 'nodelocal://1/b'") is { Refusal: null, Destructive.Length: > 0 }
+                         && crdb.Language.Classify("USE bank").Refusal != null;
+        var plan = crdb.Plans.Parse("• scan\n  estimated row count: 3\n  table: t@t_pkey\n");
+        cockroachOk = cb.Port == 26257 && cb.Database == "defaultdb" && cb.SslMode == Npgsql.SslMode.Require && !string.IsNullOrEmpty(cb.RequireAuth)
+                      && classified && plan.Statements[0].Root is { Operator: "scan", EstRows: 3 }
+                      && !crdb.Language.RedactSecrets("BACKUP INTO 's3://b?AWS_SECRET_ACCESS_KEY=k1'").Text.Contains("k1", StringComparison.Ordinal);
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"cockroachdb self-test error: {ex.GetType().Name}: {ex.Message}"); }
+    Console.Error.WriteLine($"cockroachdb {(cockroachOk ? "ok" : "FAILED")}");
+    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && arrowOk && duckdbOk && oracleOk && cockroachOk ? 0 : 1;
 }
 
 var dataDir = Environment.GetEnvironmentVariable("QUERITHM_DATA_DIR") ?? Paths.DefaultDataDir();

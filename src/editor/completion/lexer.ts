@@ -2,6 +2,7 @@
 // Never throws: unterminated strings/comments/identifiers become tokens flagged `open`.
 import type { Dialect } from "../../ipc/contract";
 import { reservedWords } from "./keywords";
+import { pgFamily } from "../../engines";
 
 export type TokenKind =
   | "keyword" | "ident" | "qident" | "variable" | "param" | "string" | "number" | "comment" | "operator" | "punct" | "go";
@@ -118,7 +119,7 @@ interface LexRules {
   oracle: boolean;
 }
 
-const LEXING: Record<Dialect, LexRules> = {
+const LEXING: Record<Dialect, LexRules> = pgFamily({
   tsql: {
     tsql: true, ops: OPS_T, prefixes: "Nn", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false, brackets: true,
     backticks: false, dollar: null, at: "variable", colonParams: false, questionParams: false, hashComments: false,
@@ -154,7 +155,7 @@ const LEXING: Record<Dialect, LexRules> = {
     brackets: false, backticks: false, dollar: null, at: null, colonParams: true, questionParams: false, hashComments: false,
     dashNeedsSpace: false, nestedComments: false, hexLiterals: false, go: false, dollarStart: false, oracle: true,
   },
-};
+});
 
 interface SyncState {
   min: number;

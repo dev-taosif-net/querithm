@@ -44,6 +44,9 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   // Phase D4 placeholder (hidden engine; grid edit refused in the sidecar): Oracle's DATE holds a time of day, and
   // BINARY_FLOAT / BINARY_DOUBLE take NaN and Infinity. S10 sets the rest with the grid-edit tests.
   oracle: { nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false },
+  // Phase D6 (hidden engine; grid edit refused in the sidecar): PostgreSQL's input rules — DECIMAL and FLOAT take NaN
+  // and Infinity, BYTES reads \x hex, no money type.
+  cockroachDb: { nanInfinity: true, moneyIsNumber: false, timestampIsDateTime: true, byteaHex: true, anyValue: false },
 };
 
 const INT_RANGES: Record<string, [bigint, bigint]> = {

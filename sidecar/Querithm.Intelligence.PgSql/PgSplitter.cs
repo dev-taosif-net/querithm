@@ -61,6 +61,8 @@ sealed class PgSplitter
     bool _insertPending;
     bool _withPending;
     bool _explainPending;
+    /// <summary>Depth-0 words of the current statement seen so far (Observe).</summary>
+    int _words;
 
     PgSplitter(List<PgToken> tokens) => _t = tokens;
 
@@ -105,6 +107,7 @@ sealed class PgSplitter
     {
         _started = _schemaElements = _insertPending = _withPending = _explainPending = false;
         _kind = _verb = _object = "";
+        _words = 0;
     }
 
     static string U(PgToken? t) => t is { Kind: PgTokenKind.Word } w ? w.Text.ToUpperInvariant() : "";
@@ -126,13 +129,14 @@ sealed class PgSplitter
     void Observe(int i)
     {
         var u = U(_t[i]);
+        _words++;
         if (!_started)
         {
             _started = true;
             _kind = u;
             switch (u)
             {
-                case "INSERT": _insertPending = true; break;
+                case "INSERT" or "UPSERT": _insertPending = true; break;
                 case "WITH": _withPending = true; break;
                 case "EXPLAIN": _explainPending = true; break;
                 case "CREATE" or "ALTER":
@@ -183,12 +187,31 @@ sealed class PgSplitter
                 if (Continuation.Contains(pw) || (Reserved.Contains(pw) && !Terminal.Contains(pw))) return false;
                 break;
         }
+        // CockroachDB (Phase D6, the same splitter): SET / RESET / SHOW CLUSTER SETTING and SHOW CREATE … (also inside
+        // `[SHOW CREATE t]`) are one statement. PostgreSQL has neither form. Only when that word opens the statement (or
+        // the bracket): a name `show` before a CREATE on the next line still ends its statement (review of D6).
+        var pu = U(prev);
+        var pp = Near(i, -1, 2);
+        // …or the statement a PREPARE … AS / EXPLAIN [ANALYZE] [(…)] holds opens with it.
+        var opener = (_words == 1 && pu == _kind) || pp is { Kind: PgTokenKind.Punct, Text: "[" }
+                     || (_kind == "PREPARE" && U(pp) == "AS")
+                     || (_kind == "EXPLAIN" && (U(pp) is "EXPLAIN" or "ANALYZE" or "ANALYSE" or "VERBOSE" || pp is { Kind: PgTokenKind.Punct, Text: ")" }));
+        if (opener && ((u == "CLUSTER" && pu is "SET" or "RESET" or "SHOW") || (u == "CREATE" && pu == "SHOW"))) return false;
+        // SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER v, and ALTER TABLE … [UN]SPLIT AT SELECT … (CockroachDB).
+        if (u == "CLUSTER" && (pu == "VIRTUAL" || (_kind == "SHOW" && U(Near(i, 1, 1)) is "SETTING" or "SETTINGS"))) return false;
+        if (u == "SELECT" && pu == "AT" && U(Near(i, -1, 2)) is "SPLIT" or "UNSPLIT") return false;
+        // CANCEL | PAUSE | RESUME | DROP JOBS / SESSIONS / QUERIES / SCHEDULES SELECT … takes its ids from the query (CockroachDB).
+        // Only as the whole statement so far (`DROP TABLE jobs` then a SELECT on the next line is still two statements).
+        if (u == "SELECT" && _kind is "CANCEL" or "PAUSE" or "RESUME" or "DROP" && pu is "JOBS" or "SESSIONS" or "QUERIES" or "SCHEDULES"
+            && (_words == 2 || (_words == 4 && _kind == "PAUSE" && U(Near(i, -1, 2)) == "FOR" && U(Near(i, -1, 3)) == "JOBS"))) return false;
         var n1 = Near(i, 1, 1);
         var n2 = Near(i, 1, 2);
         var w1 = U(n1);
         switch (u)
         {
             case "SELECT": return !Pending;
+            // CockroachDB's UPSERT INTO (not a PostgreSQL statement): starts one as INSERT INTO does.
+            case "UPSERT": return w1 == "INTO" && !Pending;
             case "WITH": return IsCte(i) && !Pending && _kind is not ("CREATE" or "ALTER" or "GRANT" or "REVOKE");
             case "INSERT": return w1 == "INTO" && !Pending && Effective != "MERGE";
             case "DELETE": return w1 == "FROM" && !Pending && Effective != "MERGE";

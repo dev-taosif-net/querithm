@@ -10,6 +10,17 @@ namespace Querithm.Providers.Postgres;
 /// <summary>Catalog metadata for PostgreSQL (§8). xmin is the change marker since PostgreSQL has no modify date.</summary>
 public sealed class PostgresMetadata : IMetadataProvider
 {
+    /// <summary>
+    /// CockroachDB's catalog (Phase D6, read through <see cref="CockroachDb.CockroachDbMetadata"/>): the same detail
+    /// queries, but hidden columns (the implicit <c>rowid</c> key) are left out, and routine arguments are read with every
+    /// array present (CockroachDB's multi-array unnest returns no rows when one of them is NULL; PostgreSQL pads it).
+    /// </summary>
+    readonly bool _cockroach;
+
+    public PostgresMetadata() { }
+
+    internal PostgresMetadata(bool cockroach) => _cockroach = cockroach;
+
     const string SystemSchemas = "n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'";
 
     /// <summary>
@@ -255,12 +266,12 @@ public sealed class PostgresMetadata : IMetadataProvider
             var ids = chunk.ToArray();
             await using (var cmd = (NpgsqlCommand)c.CreateCommand())
             {
-                cmd.CommandText = """
+                cmd.CommandText = $"""
                     SELECT a.attrelid::bigint, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
                            a.attidentity <> '' OR COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') LIKE 'nextval(%',
                            a.attgenerated <> '', pg_get_expr(ad.adbin, ad.adrelid)
                     FROM pg_attribute a LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-                    WHERE a.attrelid = ANY(@ids::oid[]) AND a.attnum > 0 AND NOT a.attisdropped
+                    WHERE a.attrelid = ANY(@ids::oid[]) AND a.attnum > 0 AND NOT a.attisdropped{(_cockroach ? " AND NOT a.attishidden" : "")}
                     ORDER BY a.attrelid, a.attnum
                     """;
                 cmd.Parameters.AddWithValue("ids", ids);
@@ -272,11 +283,13 @@ public sealed class PostgresMetadata : IMetadataProvider
             await using (var cmd = (NpgsqlCommand)c.CreateCommand())
             {
                 // Arguments of functions/procedures; OUT/TABLE arguments of set-returning functions become columns.
-                cmd.CommandText = """
+                cmd.CommandText = $"""
                     SELECT p.oid::bigint, a.ord::int, COALESCE(a.name, ''), format_type(a.typ, NULL), COALESCE(a.mode::text, 'i'),
                            (a.ord > p.pronargs - p.pronargdefaults) AND COALESCE(a.mode::text, 'i') IN ('i','b','v'), p.proretset
                     FROM pg_proc p,
-                         LATERAL unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[]), p.proargnames, p.proargmodes)
+                         LATERAL unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[]), {(_cockroach
+                             ? "COALESCE(p.proargnames, ARRAY[]::text[]), COALESCE(p.proargmodes::text[], ARRAY[]::text[])"
+                             : "p.proargnames, p.proargmodes")})
                                  WITH ORDINALITY AS a(typ, name, mode, ord)
                     WHERE p.oid = ANY(@ids::oid[])
                     ORDER BY p.oid, a.ord

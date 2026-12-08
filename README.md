@@ -85,7 +85,8 @@ images). Afterwards `QUERITHM_OFFLINE=1 pnpm build` builds with no network. Taur
 ```
 src-tauri/   Rust shell: window, keyring, sidecar supervision, IPC relay (no SQL)
 src/         React webview: editor, completion (tier 1), results, explorer, plans, trace, debugger
-sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB), intelligence
+sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB; CockroachDB
+             built in, hidden behind the dev setting until it is released), intelligence
 scripts/     build, contract generation, dev bridge, bench, notices
 docs/        Architecture spec, release notes, audits and plans/ (the open backlog)
 ```

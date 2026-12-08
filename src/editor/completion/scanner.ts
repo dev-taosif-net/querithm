@@ -9,7 +9,7 @@ import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
   functionVerbs, reservedWords, statementKeywords,
 } from "./keywords";
-import { DIALECTS, foldIdentifier, knownDialect } from "../../engines";
+import { DIALECTS, foldIdentifier, knownDialect, pgFamily } from "../../engines";
 
 export { tokenize };
 export type { Token, TokenKind } from "./lexer";
@@ -20,7 +20,7 @@ export type { Token, TokenKind } from "./lexer";
  * ending in `;`, table hints). SQLite has no procedural code and MySQL scripts end statements with `;`: both take the
  * T-SQL rules, whose extra cases (hints, `@x =` arguments) never match their text.
  */
-const PG_RULES: Record<Dialect, boolean> = { tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false };
+const PG_RULES: Record<Dialect, boolean> = pgFamily({ tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false });
 
 // ---------------------------------------------------------------------------------------------
 // Token helpers
@@ -67,14 +67,14 @@ const NEVER_ALIAS = new Set([
  * starts a hierarchical query, while `FROM orders start` names the alias start in PostgreSQL. With one list for every
  * dialect, PostgreSQL lost such aliases.
  */
-const DIALECT_NEVER_ALIAS: Record<Dialect, ReadonlySet<string>> = {
+const DIALECT_NEVER_ALIAS: Record<Dialect, ReadonlySet<string>> = pgFamily({
   tsql: new Set(["APPLY", "PIVOT", "UNPIVOT", "OUTPUT", "OPTION"]),
   oracle: new Set(["CONNECT", "START", "MINUS", "APPLY", "PIVOT", "UNPIVOT", "PARTITION"]),
   duckDb: new Set(["POSITIONAL", "ASOF", "ANTI", "SEMI", "QUALIFY", "PIVOT", "UNPIVOT"]),
   mySql: new Set(["PARTITION"]),
   pg: new Set(),
   sqlite: new Set(),
-};
+});
 
 /**
  * Words that start a clause after a FROM item, after AS or not, only before one of these tokens ("(" a parenthesis),
@@ -99,7 +99,7 @@ function clauseBefore(T: Token[], x: number, dialect: Dialect): boolean {
 const INSERT_MODIFIERS = new Set(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "ABORT", "FAIL", "ROLLBACK"]);
 
 /** Engines whose GROUP BY may name a select-list alias. */
-const GROUP_BY_ALIASES: Record<Dialect, boolean> = { tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true };
+const GROUP_BY_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true });
 
 const TABLE_CLAUSES = new Set<Clause>(["from", "join", "update", "insertInto", "delete"]);
 const PROC_WORDS = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]);
@@ -140,6 +140,8 @@ export class Splitter {
   private alterTable = false;
   /** The index of the ALTER TABLE target's last token: an action follows it or a ',' (-1 when unknown). */
   private alterTarget = -1;
+  /** The index of the statement's first token (-1: none yet). */
+  private first = -1;
   /** The dialect is T-SQL itself (`tsql` above means T-SQL's splitting rules, which every non-PostgreSQL dialect uses). */
   private readonly sqlServer: boolean;
   private merge = false;
@@ -170,19 +172,22 @@ export class Splitter {
     this.header = this.ddl = this.merge = this.alterTable = false;
     this.alterTarget = -1;
     this.forceAfter = -1;
+    this.first = -1;
   }
 
   private begin(i: number, neutral: boolean): void {
     this.reset();
     this.started = true;
     this.forceNext = false;
+    this.first = i;
     if (neutral) return;
     const T = this.T;
     const u = W(T[i]);
     this.kind = u;
     switch (u) {
       // MySQL / SQLite `REPLACE INTO t …` is an insert: its SELECT or SET continues it.
-      case "INSERT": case "REPLACE": this.insertPending = true; break;
+      // CockroachDB's UPSERT INTO t … (Phase D6) is an insert too.
+      case "INSERT": case "REPLACE": case "UPSERT": this.insertPending = true; break;
       case "UPDATE": this.updateSetPending = true; break;
       case "WITH": this.withPending = true; break;
       case "EXPLAIN": this.explainPending = true; break;
@@ -290,6 +295,23 @@ export class Splitter {
     const prev = T[i - 1];
     const pu = W(prev);
     if (isPunct(prev, ",")) return false;
+    // SHOW CREATE … (MySQL / MariaDB, CockroachDB) and SET / RESET / SHOW CLUSTER SETTING (CockroachDB) are one statement:
+    // no engine starts one with CREATE or CLUSTER right after those words when they open the statement or a `[SHOW …]`
+    // (Phase D6; MySQL's SHOW CREATE split before too). A name `show` before a CREATE on the next line is no opener.
+    // `[` lexes as an operator outside T-SQL. Also the statement a PREPARE … AS / EXPLAIN [ANALYZE] [(…)] holds.
+    const pp = W(T[i - 2]);
+    const opener = i - 1 === this.first || T[i - 2]?.value === "["
+      || (this.kind === "PREPARE" && pp === "AS")
+      || (this.kind === "EXPLAIN" && (pp === "EXPLAIN" || pp === "ANALYZE" || pp === "ANALYSE" || pp === "VERBOSE" || isPunct(T[i - 2], ")")));
+    if (opener && ((u === "CREATE" && pu === "SHOW") || (u === "CLUSTER" && (pu === "SET" || pu === "RESET" || pu === "SHOW")))) return false;
+    // SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER v, and ALTER TABLE … [UN]SPLIT AT SELECT … (CockroachDB).
+    const nextWord = W(T[i + 1]);
+    if (u === "CLUSTER" && (pu === "VIRTUAL" || (this.kind === "SHOW" && (nextWord === "SETTING" || nextWord === "SETTINGS")))) return false;
+    if (u === "SELECT" && pu === "AT" && (W(T[i - 2]) === "SPLIT" || W(T[i - 2]) === "UNSPLIT")) return false;
+    // CANCEL | PAUSE | RESUME | DROP JOBS / SESSIONS / QUERIES / SCHEDULES SELECT … takes its ids from the query (CockroachDB).
+    // Only as the whole statement so far (`DROP TABLE jobs` then a SELECT on the next line is still two statements).
+    if (u === "SELECT" && ["CANCEL", "PAUSE", "RESUME", "DROP"].includes(this.kind) && ["JOBS", "SESSIONS", "QUERIES", "SCHEDULES"].includes(pu)
+      && (i - 2 === this.first || (this.kind === "PAUSE" && i - 4 === this.first && W(T[i - 2]) === "FOR" && W(T[i - 3]) === "JOBS"))) return false;
     // `… OR ⏎UPDATE t`, `… IN ⏎DELETE …`: an operand slot left open, as after WHERE (H12) — not CREATE OR ALTER /
     // REPLACE (T-SQL, PostgreSQL) or FOR … IN SELECT / EXECUTE (PL/pgSQL), which go on.
     if (CONTINUATION_PREV.has(pu) && !this.slotVerbAfter(i, u, pu)) return false;
@@ -314,7 +336,7 @@ export class Splitter {
       case "FROM": case "PIVOT": case "UNPIVOT": return false;
       case "EXEC": case "EXECUTE": return !this.insertPending;
       case "WITH": return !this.header && this.kind !== "CREATE" && this.kind !== "ALTER" && isCtePattern(T, i);
-      case "INSERT": case "UPDATE": case "DELETE": case "MERGE":
+      case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "UPSERT":
         if (this.withPending || this.explainPending) return false;
         if (pu === "ON" && FK_ACTION.has(nu)) return false;
         if (u === "UPDATE" && pu === "KEY") return false; // MySQL INSERT … ON DUPLICATE KEY UPDATE
@@ -434,6 +456,8 @@ function isAnchorAt(T: Token[], j: number): boolean {
   // MySQL `SELECT IF(…)`, `= TRUNCATE(x, 2)`, `t.create`: a function or a name, not a statement to restart at.
   if (isOperandAt(T, j)) return false;
   const u = T[j].upper;
+  // SHOW CREATE … and SET / RESET / SHOW CLUSTER SETTING: the statement began at the word before (Splitter.isBoundary).
+  if ((u === "CREATE" && pu === "SHOW") || (u === "CLUSTER" && (pu === "SET" || pu === "RESET" || pu === "SHOW"))) return false;
   // `TRUNCATE (` is MySQL's function (no TRUNCATE statement has a parenthesis next), and `THEN IF (` / `ELSE IF (` may
   // be MySQL's IF() in a CASE: the restart point moves back further, which is always safe (M16: the split began at the
   // function, and the statement lost its FROM).

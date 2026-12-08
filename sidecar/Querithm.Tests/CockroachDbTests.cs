@@ -1,0 +1,519 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Core;
+using Querithm.Core.Metadata;
+using Querithm.Core.Sessions;
+using Querithm.Core.Store;
+using Querithm.Host;
+using Querithm.Intelligence.PgSql;
+using Querithm.Providers.Postgres.CockroachDb;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Phase D6: CockroachDB as a hidden engine of its own (Engine / Dialect CockroachDb) over the PostgreSQL transport. No
+/// server is needed here; CockroachDbIntegrationTests runs the same rules against the pinned fixture.
+/// </summary>
+public class CockroachDbTests
+{
+    readonly CockroachDbProvider _crdb = new();
+
+    static (Services Services, RpcServer Rpc, string Dir) Host(string? devEngines)
+    {
+        var dir = Directory.CreateTempSubdirectory("qcrdb-").FullName;
+        var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, devEngines));
+        var services = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance, registry, dir);
+        return (services, new RpcServer(services, () => { }), dir);
+    }
+
+    [Fact]
+    public void The_wire_and_store_spelling_is_cockroachDb_for_engine_and_dialect()
+    {
+        Assert.Equal("cockroachDb", EnumText.Of(Engine.CockroachDb));
+        Assert.Equal("cockroachDb", EnumText.Of(Dialect.CockroachDb));
+        Assert.True(EnumText.TryParse<Engine>("cockroachDb", out var e) && e == Engine.CockroachDb);
+        Assert.Equal("\"cockroachDb\"", System.Text.Json.JsonSerializer.Serialize(Engine.CockroachDb, Json.CreateRpc()));
+        // Appended at the end: no existing member moved (stored numbers and the generated unions keep their order).
+        Assert.Equal(Engine.CockroachDb, Enum.GetValues<Engine>()[^1]);
+        Assert.Equal(Dialect.CockroachDb, Enum.GetValues<Dialect>()[^1]);
+    }
+
+    [Fact]
+    public async Task The_shipped_build_lists_CockroachDB_hidden_and_never_saves_or_reads_its_profiles()
+    {
+        Assert.Contains(Engine.CockroachDb, EngineSetup.BehindFlag);
+        var (services, rpc, dir) = Host(null);
+        await using (services)
+        {
+            var info = (await rpc.Engines()).Single(e => e.Engine == Engine.CockroachDb);
+            Assert.False(info.Exposed);
+            Assert.Equal((Dialect.CockroachDb, 26257, "defaultdb", "public", AuthKind.Password), (info.Dialect, info.DefaultPort, info.DefaultDatabase, info.DefaultSchema, info.DefaultAuth));
+            Assert.Null(services.Sessions.Providers.TryGet(Engine.CockroachDb));
+            Assert.Null(services.Sessions.Providers.ForDialect(Dialect.CockroachDb));
+            var profile = new Profile { Id = "", Name = "crdb", Engine = Engine.CockroachDb, Host = "db.example.test", Auth = AuthKind.Password, Username = "app" };
+            Assert.Equal("invalidProfile", (await Assert.ThrowsAsync<QuerithmException>(() => rpc.ProfileSave(profile))).Code);
+            // A CockroachDB connection string is read by PostgreSQL's rules while CockroachDB is hidden, never as CockroachDB.
+            var basis = new Profile { Id = "", Name = "", Engine = Engine.Mssql, Auth = AuthKind.Sql };
+            var r = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Host=db.example.test;Port=26257;Database=defaultdb;Username=app" });
+            Assert.Equal(Engine.Pg, r.Profile.Engine);
+        }
+        Directory.Delete(dir, true);
+    }
+
+    [Fact]
+    public async Task The_dev_setting_exposes_CockroachDB_with_its_own_dialect_provider_and_connection_strings()
+    {
+        var (services, rpc, dir) = Host("cockroachDb");
+        await using (services)
+        {
+            Assert.True((await rpc.Engines()).Single(e => e.Engine == Engine.CockroachDb).Exposed);
+            Assert.IsType<CockroachDbProvider>(services.Sessions.Providers.ForDialect(Dialect.CockroachDb));
+            Assert.IsType<CockroachDbLanguageService>(services.Sessions.Providers.Get(Engine.CockroachDb).Language);
+            var saved = await rpc.ProfileSave(new Profile { Id = "", Name = "crdb", Engine = Engine.CockroachDb, Host = "db.example.test", Auth = AuthKind.Password, Username = "app" });
+            Assert.Null(Assert.Single(await rpc.ProfileList(), p => p.Id == saved.Id).Unsupported);
+            // CockroachDB's default port says CockroachDB; PostgreSQL's still says PostgreSQL.
+            var basis = new Profile { Id = "", Name = "", Engine = Engine.Mssql, Auth = AuthKind.Sql };
+            var crdb = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Host=h;Port=26257;Database=defaultdb;Username=app" });
+            Assert.Equal(Engine.CockroachDb, crdb.Profile.Engine);
+            var pg = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Host=h;Port=5432;Database=postgres;Username=app" });
+            Assert.Equal(Engine.Pg, pg.Profile.Engine);
+        }
+        Directory.Delete(dir, true);
+    }
+
+    public static TheoryData<Feature> Features
+    {
+        get
+        {
+            var data = new TheoryData<Feature>();
+            foreach (var f in Enum.GetValues<Feature>()) data.Add(f);
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Features))]
+    public void Every_feature_not_proven_on_the_fixture_refuses_with_a_reason_that_names_CockroachDB(Feature feature)
+    {
+        var info = FeatureGuard.Info(_crdb, feature);
+        if (feature is Feature.Transactions or Feature.ChangeDatabase)
+        {
+            Assert.Null(_crdb.FeatureRefusal(feature));
+            Assert.True(info.Available);
+            return;
+        }
+        Assert.False(info.Available);
+        Assert.Contains("CockroachDB", info.Reason);
+        var ex = Assert.Throws<QuerithmException>(() => FeatureGuard.Require(_crdb, feature));
+        Assert.Equal("unsupported", ex.Code);
+        Assert.Equal(info.Reason, ex.Message);
+    }
+
+    [Fact]
+    public void Grid_edit_of_a_result_is_refused_with_the_data_edit_reason_and_no_debugger_trace_or_monitor_is_offered()
+    {
+        Assert.Equal(_crdb.FeatureRefusal(Feature.DataEdit), _crdb.ResultEditRefusal("SELECT * FROM t", 0, null));
+        Assert.Null(_crdb.Debugger);
+        Assert.Null(_crdb.Trace);
+        Assert.Null(_crdb.Activity);
+        Assert.Null(_crdb.SchemaCompare);
+        Assert.Null(_crdb.References);
+    }
+
+    [Theory]
+    [InlineData(AuthKind.Password, LocationKind.Server, true)]
+    [InlineData(AuthKind.Sql, LocationKind.Server, true)]
+    [InlineData(AuthKind.Kerberos, LocationKind.Server, false)]
+    [InlineData(AuthKind.EntraToken, LocationKind.Server, false)]
+    [InlineData(AuthKind.None, LocationKind.Server, false)]
+    [InlineData(AuthKind.Password, LocationKind.File, false)]
+    public void A_profile_signs_in_with_a_password_on_a_server(AuthKind auth, LocationKind location, bool ok)
+    {
+        var refusal = _crdb.ValidateProfile(new Profile { Id = "x", Name = "n", Engine = Engine.CockroachDb, Host = "h", Auth = auth, Location = location });
+        Assert.Equal(ok, refusal == null);
+    }
+
+    [Fact]
+    public void The_connection_string_takes_CockroachDB_defaults_TLS_on_and_no_cleartext_password()
+    {
+        var b = new NpgsqlConnectionStringBuilder(_crdb.BuildConnectionString(
+            new Profile { Id = "x", Name = "n", Engine = Engine.CockroachDb, Host = "db.example.test", Auth = AuthKind.Password, Username = "app" }, "pw", null));
+        Assert.Equal((26257, "defaultdb", SslMode.Require, false), (b.Port, b.Database, b.SslMode, b.Pooling));
+        Assert.DoesNotContain("Password", b.RequireAuth ?? "", StringComparison.Ordinal);
+        Assert.Equal("pw", b.Password);
+        // A profile's own port and database win; TLS is weakened only when the profile says so.
+        var own = new NpgsqlConnectionStringBuilder(_crdb.BuildConnectionString(
+            new Profile { Id = "x", Name = "n", Engine = Engine.CockroachDb, Host = "h", Port = 26000, DatabaseDefault = "bank", Auth = AuthKind.Password, TlsMode = TlsMode.VerifyFull }, null, "other"));
+        Assert.Equal((26000, "other", SslMode.VerifyFull), (own.Port, own.Database, own.SslMode));
+        // SSH: one TCP host, CockroachDB's port by default; Verify full keeps the real host name for the certificate.
+        Assert.Equal(("h", 26257, (string?)null), _crdb.TunnelTarget(new Profile { Id = "x", Name = "n", Engine = Engine.CockroachDb, Host = "h", Auth = AuthKind.Password }));
+        var (routed, _) = _crdb.RouteThrough(new Profile { Id = "x", Name = "n", Engine = Engine.CockroachDb, Host = "cockroach", Auth = AuthKind.Password, TlsMode = TlsMode.VerifyFull }, "127.0.0.1", 40001);
+        Assert.Equal(("127.0.0.1", 40001, "cockroach"), (routed.Host, routed.Port, routed.Options?["tunnelTlsHost"]));
+    }
+
+    [Theory]
+    [InlineData("CockroachDB CCL v26.2.13 (x86_64-pc-linux-gnu, built 2026/12/03 00:26:40, go1.25.13)", true, "26.2.13", 26)]
+    [InlineData("CockroachDB OSS v23.1.0 (aarch64)", true, "23.1.0", 23)]
+    [InlineData("PostgreSQL 16.4 on x86_64-pc-linux-gnu", false, null, null)]
+    [InlineData(null, false, null, null)]
+    public void Product_detection_reads_version_and_refuses_PostgreSQL(string? text, bool crdb, string? version, int? major)
+    {
+        Assert.Equal((crdb, version), CockroachDbProvider.ParseVersion(text));
+        Assert.Equal(major, CockroachDbProvider.Major(version));
+    }
+
+    static PostgresException Pg(string sqlState, string text = "restart transaction: TransactionRetryWithProtoRefreshError") =>
+        new(text, "ERROR", "ERROR", sqlState);
+
+    [Fact]
+    public void A_retry_error_and_an_ambiguous_commit_say_what_happened_and_that_nothing_is_run_again()
+    {
+        var retry = Assert.Single(_crdb.TranslateException(Pg("40001"))).Message;
+        Assert.StartsWith(CockroachDbErrors.RetryExplanation, retry);
+        Assert.Contains("40001: restart transaction", retry);
+        Assert.Contains("does not run it again", retry);
+        var ambiguous = Assert.Single(_crdb.TranslateException(Pg("40003", "result is ambiguous"))).Message;
+        Assert.StartsWith(CockroachDbErrors.AmbiguousExplanation, ambiguous);
+        Assert.Contains("may or may not have been saved", ambiguous);
+        var other = Assert.Single(_crdb.TranslateException(Pg("23505", "duplicate key value"))).Message;
+        Assert.Equal("23505: duplicate key value", other);
+        Assert.Equal(CockroachDbProvider.NotCockroachRefusal,
+            Assert.Single(_crdb.TranslateException(new CockroachDbProvider.NotCockroachDbException(CockroachDbProvider.NotCockroachRefusal))).Message);
+    }
+
+    [Fact]
+    public async Task A_read_of_Querithm_s_own_is_retried_on_40001_only_and_at_most_three_times()
+    {
+        var calls = 0;
+        Assert.Equal(7, await CockroachDbErrors.ReadAsync(_ => ++calls < 3 ? throw Pg("40001") : Task.FromResult(7), CancellationToken.None, _ => TimeSpan.Zero));
+        Assert.Equal(3, calls);
+        calls = 0;
+        await Assert.ThrowsAsync<PostgresException>(() => CockroachDbErrors.ReadAsync<int>(_ => { calls++; throw Pg("40001"); }, CancellationToken.None, _ => TimeSpan.Zero));
+        Assert.Equal(CockroachDbErrors.MaxReadAttempts, calls);
+        // An ambiguous result, or any other error, is never run again.
+        foreach (var state in new[] { "40003", "42501", "57014" })
+        {
+            calls = 0;
+            await Assert.ThrowsAsync<PostgresException>(() => CockroachDbErrors.ReadAsync<int>(_ => { calls++; throw Pg(state); }, CancellationToken.None, _ => TimeSpan.Zero));
+            Assert.Equal(1, calls);
+        }
+    }
+
+    [Theory]
+    [InlineData("NoTxn", TxState.None)]
+    [InlineData("Open", TxState.Open)]
+    [InlineData("Aborted", TxState.Open)]
+    [InlineData("CommitWait", TxState.Open)]
+    [InlineData("Something new", TxState.Unknown)]
+    [InlineData(null, TxState.Unknown)]
+    public void Transaction_state_comes_from_the_transaction_status_setting(string? status, TxState state) =>
+        Assert.Equal(state, CockroachDbTransactions.Parse(status));
+
+    [Fact]
+    public void DDL_commits_an_open_transaction_on_CockroachDB()
+    {
+        var t = CockroachDbTransactions.Instance.Traits;
+        Assert.True(t.DdlCommitsImplicitly);
+        Assert.True(t.Savepoints && t.ReleaseSavepoint && t.FailedStatementAbortsTransaction);
+    }
+
+    // ---- text plans ----
+
+    internal const string EstimatedPlan = """
+        distribution: local
+        vectorized: true
+
+        • top-k
+        │ columns: (id, count)
+        │ estimated row count: 1
+        │ k: 5
+        │
+        └── • group (streaming)
+            │ columns: (id, count_rows)
+            │ estimated row count: 1
+            │
+            └── • lookup join (inner)
+                │ columns: (pid, id, name)
+                │ estimated row count: 1
+                │ table: p@p_pkey
+                │ equality cols are key
+                │
+                └── • scan
+                      columns: (pid)
+                      estimated row count: 1,000 (100% of the table; stats collected 1 minute ago)
+                      table: c@c_pid_idx
+                      spans: FULL SCAN
+        """;
+
+    internal const string ActualPlan = """
+        planning time: 1ms
+        execution time: 2ms
+        distribution: local
+        vectorized: true
+        kv cpu time: 476µs
+        sql cpu time: 271µs
+        isolation level: serializable
+
+        • union all
+        │ sql nodes: n1
+        │ execution time: 6µs
+        │ actual row count: 250
+        │ estimated row count: 2
+        │
+        ├── • scan
+        │     actual row count: 125
+        │     estimated row count: 1 (missing stats)
+        │     table: p@p_pkey
+        │     spans: [/1 - /9]
+        │
+        └── • scan
+              execution time: 1.5ms
+              actual row count: 125
+              estimated row count: 100
+              table: c@c_pkey
+              spans: FULL SCAN
+        """;
+
+    [Fact]
+    public void An_estimated_text_plan_becomes_the_operator_tree_with_rows_objects_and_warnings()
+    {
+        var st = CockroachDbPlans.ParseOne(EstimatedPlan, "SELECT …");
+        var root = st.Root!;
+        Assert.Equal("top-k", root.Operator);
+        Assert.Equal(1, root.EstRows);
+        var group = Assert.Single(root.Children);
+        Assert.Equal("group (streaming)", group.PhysicalOp);
+        var join = Assert.Single(group.Children);
+        Assert.Equal(("lookup join (inner)", "p@p_pkey"), (join.Operator, join.ObjectName));
+        Assert.Equal("equality cols are key", join.Properties["flags"]);
+        var scan = Assert.Single(join.Children);
+        Assert.Equal((1000d, "c@c_pid_idx"), (scan.EstRows, scan.ObjectName));
+        Assert.Contains(scan.Warnings, w => w.Kind == "fullScan");
+        Assert.Empty(scan.Children);
+        Assert.Contains("distribution: local", st.Warnings);
+        Assert.Null(st.ElapsedMs);
+        Assert.Equal(new[] { "0", "1", "2", "3" }, new[] { root.Id, group.Id, join.Id, scan.Id });
+    }
+
+    [Fact]
+    public void An_actual_text_plan_carries_actual_rows_times_and_misestimates()
+    {
+        var st = CockroachDbPlans.ParseOne(ActualPlan, null);
+        Assert.Equal(2, st.ElapsedMs);
+        Assert.Equal(0.747, st.CpuMs!.Value, 3);
+        var root = st.Root!;
+        Assert.Equal((250d, 2d, 0.006), (root.ActualRows!.Value, root.EstRows, Math.Round(root.ElapsedMs!.Value, 3)));
+        Assert.Contains(root.Warnings, w => w.Kind == "cardinality");
+        Assert.Equal(2, root.Children.Length);
+        Assert.Contains(root.Children[0].Warnings, w => w.Kind == "missingStats");
+        Assert.Equal(1.5, root.Children[1].ElapsedMs);
+        Assert.Contains(root.Children[1].Warnings, w => w.Kind == "fullScan");
+    }
+
+    [Theory]
+    [InlineData("146µs", 0.146)]
+    [InlineData("2ms", 2.0)]
+    [InlineData("1.5s", 1500.0)]
+    [InlineData("1m2s", 62000.0)]
+    [InlineData("12ns", 0.000012)]
+    [InlineData("soon", null)]
+    [InlineData("", null)]
+    public void Durations_read_CockroachDB_s_units(string text, double? ms)
+    {
+        var v = CockroachDbPlans.Duration(text);
+        if (ms == null) Assert.Null(v);
+        else Assert.Equal(ms.Value, v!.Value, 9);
+    }
+
+    [Fact]
+    public void Plan_text_opened_from_a_cell_is_parsed_and_junk_or_a_too_deep_tree_is_refused()
+    {
+        var dir = Directory.CreateTempSubdirectory("qcrdb-plan-").FullName;
+        try
+        {
+            var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "cockroachDb"));
+            var two = EstimatedPlan + CockroachDbPlans.StatementSeparator + ActualPlan;
+            var parsed = PlanParsing.Parse(registry, new PlanParseParams { Engine = Engine.CockroachDb, Raw = two });
+            Assert.Equal(("crdb-text", 2), (parsed.Format, parsed.Plan.Statements.Length));
+            Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => PlanParsing.Parse(registry, new PlanParseParams { Engine = Engine.CockroachDb, Raw = "not a plan" })).Code);
+            var deep = string.Concat(Enumerable.Range(0, CockroachDbPlans.MaxDepth + 2).Select(i => new string(' ', i * 4) + "• render\n"));
+            Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => PlanParsing.Parse(registry, new PlanParseParams { Engine = Engine.CockroachDb, Raw = deep })).Code);
+            // A bullet inside a property value is not an operator; two roots are not one plan.
+            Assert.Equal("filter", CockroachDbPlans.ParseOne("• filter\n│ filter: name = '•'\n", null).Root!.Operator);
+            Assert.Throws<FormatException>(() => CockroachDbPlans.ParseOne("• scan\n• scan\n", null));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE t (id INT8 PRIMARY KEY)")]
+    [InlineData("TRUNCATE t")]
+    [InlineData("ALTER TABLE t ADD COLUMN v INT8")]
+    [InlineData("SELECT 1; DROP TABLE t")]
+    [InlineData("IMPORT INTO t CSV DATA ('nodelocal://1/x.csv')")]
+    public void An_actual_plan_of_DDL_is_refused_since_CockroachDB_commits_the_transaction_first(string sql)
+    {
+        Assert.Equal(CockroachDbPlans.DdlActualPlanRefusal, _crdb.Plans.Refusal(sql, PlanMode.Actual));
+        Assert.Null(_crdb.Plans.Refusal(sql, PlanMode.Estimated));
+    }
+
+    [Fact]
+    public void An_actual_plan_of_a_query_or_DML_is_allowed() =>
+        Assert.Null(_crdb.Plans.Refusal("DELETE FROM t WHERE id = 1; SELECT * FROM t", PlanMode.Actual));
+
+    // ---- the CockroachDB dialect ----
+
+    [Theory]
+    [InlineData("SET CLUSTER SETTING sql.defaults.distsql = off", "crdbClusterSetting")]
+    [InlineData("reset cluster setting kv.rangefeed.enabled", "crdbClusterSetting")]
+    [InlineData("BACKUP DATABASE bank INTO 'nodelocal://1/backups'", "crdbExport")]
+    [InlineData("EXPORT INTO CSV 'nodelocal://1/x' FROM SELECT * FROM t", "crdbExport")]
+    [InlineData("CREATE CHANGEFEED FOR TABLE t INTO 'kafka://h:9092'", "crdbExport")]
+    [InlineData("EXPERIMENTAL CHANGEFEED FOR t", "crdbExport")]
+    [InlineData("CREATE SCHEDULE s FOR BACKUP INTO 'nodelocal://1/b' RECURRING '@daily'", "crdbExport")]
+    [InlineData("CREATE EXTERNAL CONNECTION c AS 'nodelocal://1/x'", "crdbExport")]
+    [InlineData("RESTORE DATABASE bank FROM LATEST IN 'nodelocal://1/backups'", "crdbRestore")]
+    [InlineData("IMPORT INTO t (a, b) CSV DATA ('nodelocal://1/x.csv')", "crdbImport")]
+    [InlineData("CANCEL JOB 12345", "crdbControl")]
+    [InlineData("CANCEL SESSIONS SELECT session_id FROM [SHOW SESSIONS]", "crdbControl")]
+    [InlineData("PAUSE JOBS FOR SCHEDULES SELECT 1", "crdbControl")]
+    [InlineData("SELECT 1;\nRESUME JOB 7", "crdbControl")]
+    [InlineData("PREPARE q AS SET CLUSTER SETTING sql.defaults.distsql = off", "crdbClusterSetting")]
+    [InlineData("EXPLAIN ANALYZE SET CLUSTER SETTING sql.defaults.distsql = off", "crdbClusterSetting")]
+    [InlineData("PREPARE b AS BACKUP INTO 's3://b/x'", "crdbExport")]
+    [InlineData("EXPLAIN ANALYZE (VERBOSE) CANCEL JOB 1", "crdbControl")]
+    [InlineData("TRUNCATE t", "truncate")]
+    [InlineData("DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("DROP TABLE t", "drop")]
+    public void CockroachDB_statements_the_guard_must_stop_are_findings(string sql, string rule)
+    {
+        var c = _crdb.Language.Classify(sql);
+        Assert.Contains(rule, c.Destructive.Select(f => f.Rule));
+        Assert.Null(c.Refusal);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM t AS OF SYSTEM TIME '-10s'")]
+    [InlineData("UPSERT INTO t (id, v) VALUES (1, 'a')")]
+    [InlineData("SHOW CLUSTER SETTING diagnostics.reporting.enabled")]
+    [InlineData("SELECT 'BACKUP DATABASE x' AS s")]
+    [InlineData("SET search_path = app, public")]
+    [InlineData("SHOW JOBS")]
+    public void Reads_and_ordinary_writes_carry_no_CockroachDB_finding(string sql)
+    {
+        var c = _crdb.Language.Classify(sql);
+        Assert.DoesNotContain(c.Destructive, f => f.Rule.StartsWith("crdb", StringComparison.Ordinal));
+        Assert.Null(c.Refusal);
+    }
+
+    [Theory]
+    [InlineData("USE bank")]
+    [InlineData("use \"Bank\";")]
+    [InlineData("SET database = bank")]
+    [InlineData("set DATABASE to bank")]
+    [InlineData("SET SESSION database = bank")]
+    [InlineData("SET LOCAL \"database\" = bank")]
+    [InlineData("RESET database")]
+    [InlineData("SELECT 1; USE bank; SELECT 2")]
+    [InlineData("SELECT set_config('database', 'bank', false)")]
+    [InlineData("SELECT pg_catalog.set_config('DATABASE', 'bank', true)")]
+    [InlineData("SELECT \"set_config\"(E'database', 'bank', false)")]
+    [InlineData("SELECT set_config(lower('DATABASE'), 'bank', false)")]
+    [InlineData("PREPARE p AS USE bank; EXECUTE p")]
+    [InlineData("PREPARE p (STRING) AS SET database = bank")]
+    [InlineData("EXPLAIN ANALYZE SET database = bank")]
+    [InlineData("SELECT set_config(e'\\x64atabase', 'bank', false)")]
+    [InlineData("SELECT set_config(U&'d\\0061tabase', 'bank', false)")]
+    [InlineData("DO $$ BEGIN PERFORM set_config('database', 'bank', false); END $$")]
+    [InlineData("CREATE FUNCTION sw() RETURNS STRING LANGUAGE SQL AS $f$ SELECT set_config('database', 'bank', false) $f$")]
+    [InlineData("CREATE FUNCTION sw() RETURNS STRING LANGUAGE SQL AS 'SELECT set_config(''database'', ''bank'', false)'")]
+    public void Switching_the_connection_s_database_is_refused_with_the_reason(string sql)
+    {
+        var c = _crdb.Language.Classify(sql);
+        Assert.Equal(CockroachDbLanguageService.DatabaseSwitchRefusal, c.Refusal);
+    }
+
+    [Theory]
+    [InlineData("SELECT 'USE bank'")]
+    [InlineData("-- USE bank\nSELECT 1")]
+    [InlineData("SELECT database FROM t")]
+    [InlineData("SHOW database")]
+    [InlineData("SELECT set_config('application_name', 'x', false)")]
+    [InlineData("SELECT current_setting('database')")]
+    [InlineData("DO $$ BEGIN PERFORM set_config('application_name', 'x', false); END $$")]
+    public void Database_switch_words_in_text_comments_or_reads_are_not_refused(string sql) =>
+        Assert.Null(_crdb.Language.Classify(sql).Refusal);
+
+    [Theory]
+    [InlineData("TRUNCATE t")]
+    [InlineData("IMPORT INTO t CSV DATA ('x')")]
+    [InlineData("RESTORE TABLE t FROM LATEST IN 'x'")]
+    [InlineData("CREATE TABLE t (id INT8)")]
+    [InlineData("REFRESH MATERIALIZED VIEW mv")]
+    public void Statements_CockroachDB_runs_as_schema_changes_count_as_DDL(string sql) =>
+        Assert.True(_crdb.Language.Classify(sql).HasDdl);
+
+    [Theory]
+    [InlineData("SET CLUSTER SETTING sql.defaults.distsql = off")]
+    [InlineData("RESET CLUSTER SETTING kv.rangefeed.enabled")]
+    [InlineData("SHOW CLUSTER SETTING diagnostics.reporting.enabled")]
+    [InlineData("SHOW CREATE TABLE app.users")]
+    [InlineData("SELECT create_statement FROM [SHOW CREATE app.users]")]
+    [InlineData("SHOW PUBLIC CLUSTER SETTINGS")]
+    [InlineData("SHOW ALL CLUSTER SETTINGS")]
+    [InlineData("SHOW CLUSTER SETTING sql.defaults.distsql FOR VIRTUAL CLUSTER app")]
+    [InlineData("ALTER TABLE t SPLIT AT SELECT generate_series(1, 10)")]
+    [InlineData("ALTER TABLE t UNSPLIT AT SELECT 5")]
+    [InlineData("CANCEL SESSIONS SELECT session_id FROM [SHOW SESSIONS] WHERE user_name = 'x'")]
+    [InlineData("CANCEL QUERIES SELECT query_id FROM [SHOW CLUSTER QUERIES]")]
+    [InlineData("PAUSE JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
+    [InlineData("RESUME JOBS SELECT job_id FROM [SHOW JOBS] WHERE status = 'paused'")]
+    [InlineData("DROP SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
+    public void CockroachDB_statement_forms_with_a_statement_word_inside_stay_one_statement(string sql) =>
+        Assert.Single(_crdb.Language.Classify(sql).Batches);
+
+    [Theory]
+    [InlineData("SELECT * FROM show\nCREATE TABLE t (id INT8 PRIMARY KEY)")]
+    [InlineData("SELECT * FROM app.show\nCREATE TABLE t (id INT8 PRIMARY KEY)")]
+    [InlineData("SELECT x AS set\nCLUSTER t")]
+    [InlineData("DROP TABLE jobs\nSELECT 1")]
+    [InlineData("SET work_mem = '1GB'\nCLUSTER settings")]
+    public void A_name_show_or_set_before_a_statement_on_the_next_line_still_ends_its_statement(string sql)
+    {
+        // Review of D6: the SHOW CREATE / SET CLUSTER rule holds only when that word opens the statement (PostgreSQL's
+        // reading, the same splitter).
+        Assert.Equal(2, new PgLanguageService().Classify(sql).Batches.Length);
+        Assert.Equal(2, _crdb.Language.Classify(sql).Batches.Length);
+    }
+
+    [Fact]
+    public void UPSERT_INTO_starts_a_statement_and_its_SELECT_belongs_to_it()
+    {
+        const string sql = "SELECT 1\nUPSERT INTO t (id, v) SELECT id, v FROM s\nSELECT 2";
+        var batches = _crdb.Language.Classify(sql).Batches;
+        Assert.Equal(new[] { "SELECT 1", "UPSERT INTO t (id, v) SELECT id, v FROM s", "SELECT 2" }, batches.Select(b => sql.Substring(b.StartOffset, b.Length)));
+    }
+
+    [Fact]
+    public void The_dialect_reads_statements_and_batches_as_PostgreSQL_does()
+    {
+        const string sql = "SELECT 1;\nINSERT INTO t VALUES ($$a;b$$);\nSELECT E'x\\'y'";
+        var crdb = _crdb.Language.Classify(sql);
+        var pg = new PgLanguageService().Classify(sql);
+        Assert.Equal(pg.Batches.Select(b => (b.StartOffset, b.Length)), crdb.Batches.Select(b => (b.StartOffset, b.Length)));
+        Assert.Equal(3, crdb.Batches.Length);
+    }
+
+    [Fact]
+    public void Catalog_markers_are_one_query_that_never_reads_xmin_or_crdb_internal()
+    {
+        var sql = CockroachDbMetadata.StampsSql;
+        Assert.Contains("fnv64a(", sql);
+        Assert.DoesNotContain("xmin", sql);
+        Assert.DoesNotContain("hashtextextended", sql);
+        Assert.DoesNotContain("crdb_internal.", sql);
+        Assert.Contains("'crdb_internal'", sql); // only as a schema the snapshot leaves out
+    }
+}

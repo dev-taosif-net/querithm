@@ -82,6 +82,12 @@ const FIELDS: Record<Engine, EngineFields> = {
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
     aliases: "oracle ora plsql pl/sql",
   },
+  // Phase D6 (hidden engine): libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
+  cockroachDb: {
+    connectionStringExample: "Host=localhost;Port=26257;Database=defaultdb;Username=app;Password=…  or  postgresql://…",
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    aliases: "cockroachdb cockroach crdb",
+  },
 };
 
 /** Where an engine's databases live: the sidecar's answer when it gave one, else the engine table's. */
@@ -97,6 +103,10 @@ function locationsOf(info: readonly EngineInfo[] | null, engine: Engine): Locati
  */
 export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[]> = {
   mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [],
+  cockroachDb: [
+    { label: "Client certificate", reason: "not available yet: sign in with a user name and password." },
+    { label: "Single sign-on (JWT / OIDC)", reason: "not available yet: sign in with a user name and password." },
+  ],
   oracle: [
     { label: "Oracle wallet", reason: "not available yet: give the CA file under Encryption for TCPS, and sign in with a password." },
     { label: "OS authentication (/)", reason: "not available yet: sign in as the database user with its password." },
@@ -130,6 +140,7 @@ const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   mySql: [{ id: "password", label: "Password" }],
   duckDb: [{ id: "none", label: "None (a database on this computer)" }],
   oracle: [{ id: "password", label: "Password" }],
+  cockroachDb: [{ id: "password", label: "Password / SCRAM" }],
 };
 
 const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
@@ -148,6 +159,13 @@ const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
   ],
   sqlite: [],
   duckDb: [],
+  // The PostgreSQL transport's modes (Npgsql SSL Mode); a secure cluster refuses connections without TLS.
+  cockroachDb: [
+    { id: "default", label: "Require (default)" },
+    { id: "verifyFull", label: "Verify full (cluster CA + host name)" },
+    { id: "verifyCa", label: "Verify CA" },
+    { id: "disable", label: "Disable — insecure clusters only, not recommended" },
+  ],
   // The sidecar's OracleConnectionStrings.TransportFor: TCPS always checks the chain; Oracle has no opportunistic TLS.
   oracle: [
     { id: "default", label: "TCPS — Verify full (certificate and server name, default)" },
@@ -252,7 +270,7 @@ export function transportSummary(p: Pick<Profile, "engine" | "tlsMode" | "trustC
   if ((f.trustServerCertificate && p.trustCert && m !== "strict") || f.certNotChecked.includes(m)) return { text: "Encrypted · certificate not checked", tone: "warn", risk: "unchecked" };
   // PostgreSQL's default (Require) encrypts without checking the certificate, as MySQL's Require does: not a warning on
   // its own (it is the engine's default, §13.2), but a Production profile is asked about it like the others.
-  if (knownEngine(p.engine) === "pg" && (m === "default" || m === "require")) return { text: "Encrypted (Require) · certificate not checked", tone: "muted", risk: "unchecked" };
+  if ((knownEngine(p.engine) === "pg" || knownEngine(p.engine) === "cockroachDb") && (m === "default" || m === "require")) return { text: "Encrypted (Require) · certificate not checked", tone: "muted", risk: "unchecked" };
   return { text: "Encrypted · certificate checked", tone: "ok", risk: null };
 }
 
@@ -810,7 +828,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
       ? { trustCert: true }
       : action === "switchMandatoryTrust"
         ? { tlsMode: "mandatory", trustCert: true }
-        : { tlsMode: knownEngine(p.engine) === "pg" ? "default" : "require" };
+        : { tlsMode: knownEngine(p.engine) === "pg" || knownEngine(p.engine) === "cockroachDb" ? "default" : "require" };
     const nextP: Profile = { ...p, ...patch };
     // The user just explicitly confirmed trusting this certificate (including on Production): record that
     // acknowledgement for this exact transport so Save / Save & Connect doesn't stop them a second time.
@@ -1762,7 +1780,7 @@ function SshSection({ id, open, onToggle, ssh, onChange, secret, onSecret, saved
 }
 
 /** Bundled engine logos; null draws Querithm's own engine mark (EngineLogo) instead. */
-const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null };
+const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null, cockroachDb: null };
 
 function EngineMark({ engine, logo, size }: { engine: Engine; logo: string | null; size: number }) {
   return logo ? <img src={logo} alt="" style={{ width: size, height: size }} className="shrink-0" draggable={false} /> : <EngineLogo engine={engine} size={size} decorative />;

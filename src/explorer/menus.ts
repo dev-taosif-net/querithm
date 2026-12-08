@@ -42,6 +42,7 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   duckDb: () => "SELECT",
   // D4 S11: an anonymous block calling the routine with named arguments (OUT values and ref cursors come back as results).
   oracle: () => "EXECUTE",
+  cockroachDb: (kind) => (kind === "proc" ? "CALL" : "SELECT"),
 };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
@@ -57,6 +58,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
     : kind === "sequence" || kind === "type" ? "Rename on DuckDB covers tables, views and columns"
     : undefined,
   oracle: () => undefined,
+  // Phase D6: the sidecar refuses find usages and rename on CockroachDB (it does not report what uses an object).
+  cockroachDb: () => "Rename is not available for CockroachDB yet",
 };
 
 /**
@@ -80,6 +83,8 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   duckDb: { always: "DuckDB has no triggers" },
   // D4 S11: ALTER TRIGGER … ENABLE / DISABLE, on a table's or a view's trigger alike.
   oracle: {},
+  // ALTER TABLE … ENABLE / DISABLE TRIGGER, as on PostgreSQL (measured v26.2).
+  cockroachDb: { onView: "ALTER TABLE does not accept views" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,

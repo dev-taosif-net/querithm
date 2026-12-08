@@ -75,6 +75,7 @@ export function columnName(name: string, engine: Engine | undefined) {
   switch (dialect) {
     case "tsql": return DIALECTS.tsql.quote(name);
     case "pg":
+    case "cockroachDb":
     case "sqlite":
     case "mySql":
     case "duckDb":

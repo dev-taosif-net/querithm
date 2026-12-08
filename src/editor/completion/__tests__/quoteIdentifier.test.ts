@@ -8,13 +8,13 @@ vi.mock("../../../ipc/client", () => ({ rpc: vi.fn(), onNotify: () => () => {}, 
 vi.mock("../../../app/actions", () => ({}));
 vi.mock("../../../app/tabActions", () => ({}));
 vi.mock("../../../editor/editors", () => ({}));
-import { DIALECT_LIST, DIALECTS } from "../../../engines";
+import { DIALECT_LIST, DIALECTS, pgFamily } from "../../../engines";
 import { quoteIdentifier } from "../quoteIdentifier";
 import { quoteIdent } from "../../../erd/erdLayout";
 import { localRenameText } from "../../../refactor/refactor";
 import { columnName, qualified } from "../../../explorer/objectActions";
 
-const PINNED: Record<Dialect, [name: string, sql: string][]> = {
+const PINNED: Record<Dialect, [name: string, sql: string][]> = pgFamily({
   tsql: [
     ["Orders", "Orders"],
     ["order_lines", "order_lines"],
@@ -83,7 +83,7 @@ const PINNED: Record<Dialect, [name: string, sql: string][]> = {
     ['we"ird', '"we""ird"'],
     ["1ST", '"1ST"'],
   ],
-};
+});
 
 describe("quoteIdentifier (the per-dialect table)", () => {
   it.each(DIALECT_LIST)("%s: plain names stay, the rest are delimited with the closing delimiter doubled", (d) => {

@@ -30,6 +30,7 @@ export const ENV_WORDS: Record<EnvironmentKind, readonly string[]> = {
 export const ENGINE_TERMS: Record<Engine, string[]> = {
   mssql: ["mssql", "sql server", "sqlserver", "t-sql", "tsql"],
   pg: ["pg", "postgres", "postgresql", "psql"],
+  cockroachDb: ["cockroachdb", "cockroach", "crdb"],
   sqlite: ["sqlite", "sqlite3"],
   mySql: ["mysql", "mariadb", "my sql"],
   duckDb: ["duckdb", "duck db", "duck"],

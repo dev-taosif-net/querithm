@@ -2,11 +2,7 @@
 // the helpers keep today's SQL Server / PostgreSQL decisions, and SQLite / MySQL get their own.
 import { describe, expect, it } from "vitest";
 import { DialectValues, EngineValues, type Dialect, type Engine } from "../ipc/contract";
-import {
-  actualPlanWithRun, assertNever, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf,
-  dialectOfLanguage, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect,
-  knownEngine, languageOf, LOCAL_ENGINES, SERVER_ENGINES, type DialectTraits, type EngineTraits,
-} from "../engines";
+import { actualPlanWithRun, assertNever, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, dialectForLanguage, dialectOf, dialectOfLanguage, DIALECTS, type DialectTraits, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, type EngineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect, knownEngine, languageOf, LOCAL_ENGINES, pgFamily, SERVER_ENGINES } from "../engines";
 
 // One name per trait: a trait added to the interfaces without a test fails `satisfies` below.
 const ENGINE_TRAITS = {
@@ -14,7 +10,7 @@ const ENGINE_TRAITS = {
   defaultPort: "number|null", defaultAuth: "string", defaultUser: "string|null", defaultDatabase: "string|null", statisticsIo: "boolean",
   statisticsTime: "boolean", actualPlan: "string", actualPlanConfirm: "string|null", actualPlanRun: "string|null", trace: "boolean", debugger: "boolean",
   synonyms: "boolean", packages: "boolean", foreignServers: "boolean", dbLinks: "boolean", serverObjects: "boolean", linkedServersLabel: "string|null", triggerFunctions: "boolean",
-  procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object",
+  procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object", hidden: "boolean",
 } satisfies Record<keyof EngineTraits, string>;
 
 const DIALECT_TRAITS = {
@@ -75,7 +71,7 @@ describe("engine table", () => {
       label: "SQLite", shortLabel: "SQLite", listLabel: "SQLite", badge: "SL", dialect: "sqlite", language: "sqlite", defaultSchema: "main", defaultPort: null,
       defaultAuth: "none", defaultUser: null, defaultDatabase: "main", statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: false, linkedServersLabel: null,
-      triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"],
+      triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"], hidden: false,
     });
   });
 
@@ -84,7 +80,7 @@ describe("engine table", () => {
       label: "MySQL / MariaDB", shortLabel: "MySQL", listLabel: "MySQL / MariaDB", badge: "MY", dialect: "mySql", language: "mysql", defaultSchema: null, defaultPort: 3306,
       defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
-      triggerFunctions: false, procedures: true, monitor: false, serverOutput: false, locations: ["server"],
+      triggerFunctions: false, procedures: true, monitor: false, serverOutput: false, locations: ["server"], hidden: false,
     });
   });
 });
@@ -97,7 +93,7 @@ describe("Oracle (Phase D4, hidden engine)", () => {
       statisticsTime: false, actualPlan: "explainAnalyze", actualPlanConfirm: ENGINES.oracle.actualPlanConfirm, actualPlanRun: "Run for the actual plan",
       trace: false, debugger: false, synonyms: false, packages: true, foreignServers: false, dbLinks: true, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: true,
-      locations: ["server"],
+      locations: ["server"], hidden: false,
     });
     // D4 S09: actual plans run the statement (GATHER_PLAN_STATISTICS) and are rolled back; DDL is refused, since Oracle commits it.
     expect(ENGINES.oracle.actualPlanConfirm).toContain("DDL is refused");
@@ -148,8 +144,9 @@ describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
     expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    expect([...ENGINES_BY_PLACE].sort()).toEqual([...ENGINE_LIST].sort());
-    for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e));
+    // A hidden engine (CockroachDB, Phase D6) is in neither list until it is exposed.
+    expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
+    for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e) && !ENGINES[e].hidden);
   });
 
   it("joins list labels without a serial comma, with and / or", () => {
@@ -201,14 +198,14 @@ describe("dialect table", () => {
 });
 
 describe("identifier quoting table", () => {
-  const cases: Record<Dialect, [name: string, quoted: string][]> = {
+  const cases: Record<Dialect, [name: string, quoted: string][]> = pgFamily({
     tsql: [["Orders", "[Orders]"], ["Odd]Name", "[Odd]]Name]"], ["a]]b", "[a]]]]b]"], ["]", "[]]]"], ['say "hi"', '[say "hi"]'], ["", "[]"]],
     pg: [["orders", '"orders"'], ['we"ird', '"we""ird"'], ['a""b', '"a""""b"'], ['"', '""""'], ["x]y", '"x]y"'], ["", '""']],
     sqlite: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["a`b", '"a`b"'], ["", '""']],
     mySql: [["Orders", "`Orders`"], ["we`ird", "`we``ird`"], ["``", "``````"], ['say "hi"', '`say "hi"`'], ["x]y", "`x]y`"], ["", "``"]],
     duckDb: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["{a}", '"{a}"'], ["", '""']],
     oracle: [["ORDERS", '"ORDERS"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["", '""']],
-  };
+  });
   it.each(DIALECT_LIST)("%s delimits and doubles its closing delimiter", (d) => {
     for (const [name, quoted] of cases[d]) expect(DIALECTS[d].quote(name)).toBe(quoted);
   });
@@ -326,5 +323,41 @@ describe("helpers", () => {
 
   it("assertNever throws for a value the switch did not handle", () => {
     expect(() => assertNever("duckdb" as never)).toThrow(/duckdb/);
+  });
+});
+
+// Phase D6: CockroachDB, a hidden engine of its own on PostgreSQL's lexical language.
+describe("CockroachDB", () => {
+  it("is a server engine with CockroachDB's defaults, its own dialect and Monaco language, and hidden", () => {
+    expect(ENGINES.cockroachDb).toMatchObject({
+      label: "CockroachDB", shortLabel: "CockroachDB", dialect: "cockroachDb", language: "cockroachdb", defaultSchema: "public", defaultPort: 26257,
+      defaultAuth: "password", defaultDatabase: "defaultdb", actualPlan: "explainAnalyze", trace: false, debugger: false, monitor: false,
+      triggerFunctions: true, procedures: true, locations: ["server"], hidden: true,
+    });
+    expect(ENGINES.cockroachDb.actualPlanConfirm).toContain("DDL and TRUNCATE are refused");
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cockroachDb"]);
+    expect(dialectOf("cockroachDb")).toBe("cockroachDb");
+    expect(languageOf("cockroachDb")).toBe("cockroachdb");
+    expect(dialectForLanguage("cockroachdb")).toBe("cockroachDb");
+  });
+
+  it("stays out of the fixed lists of the engines Querithm works with while hidden", () => {
+    expect(SERVER_ENGINES).not.toContain("cockroachDb");
+    expect(ENGINES_BY_PLACE).not.toContain("cockroachDb");
+    expect(engineNames(ENGINES_BY_PLACE)).not.toContain("CockroachDB");
+  });
+
+  it("reads names and strings as PostgreSQL does, without E'' (standard_conforming_strings is always on)", () => {
+    const d = DIALECTS.cockroachDb;
+    expect(d).toMatchObject({ defaultSchema: "public", identifierFold: "lower", useStatement: false, dollarQuotedBodies: true, loginSchema: false });
+    expect(d.quote('Mixed"Name')).toBe('"Mixed""Name"');
+    expect(d.stringLiteral("a\b'c")).toBe("'a\b''c'");
+    expect(foldIdentifier("Users", false, "cockroachDb")).toBe("users");
+  });
+
+  it("pgFamily gives CockroachDB PostgreSQL's entry unless a table lists its own", () => {
+    const t = pgFamily({ tsql: 1, pg: 2, sqlite: 3, mySql: 4, duckDb: 5, oracle: 6 });
+    expect(t.cockroachDb).toBe(2);
+    expect(Object.keys(t).sort()).toEqual([...DialectValues].sort());
   });
 });

@@ -55,6 +55,23 @@ export function foldIdentifier(name: string, quoted: boolean, dialect: Dialect):
   return fold === "lower" ? name.replace(/[A-Z]+/g, (s) => s.toLowerCase()) : fold === "upper" ? name.toUpperCase() : name;
 }
 
+/**
+ * A per-dialect table whose CockroachDB entry is PostgreSQL's (Phase D6): CockroachDB speaks PostgreSQL's lexical language
+ * and most of its syntax, so a table with nothing CockroachDB-specific takes the `pg` entry by construction instead of a
+ * copy. A table where CockroachDB differs lists `cockroachDb` itself.
+ */
+export function pgFamily<T>(table: Omit<Record<Dialect, T>, "cockroachDb">): Record<Dialect, T> {
+  return { ...table, cockroachDb: table.pg } as Record<Dialect, T>;
+}
+
+/**
+ * The dialect whose grammar rules a dialect reads where completion and the editor test a dialect by name: CockroachDB
+ * reads PostgreSQL's (Phase D6), every other dialect its own.
+ */
+export function grammarDialect(d: Dialect): Exclude<Dialect, "cockroachDb"> {
+  return d === "cockroachDb" ? "pg" : d;
+}
+
 const bracket = (name: string) => `[${name.replace(/]/g, "]]")}]`;
 const doubleQuote = (name: string) => `"${name.replace(/"/g, '""')}"`;
 const backtick = (name: string) => `\`${name.replace(/`/g, "``")}\``;
@@ -152,6 +169,22 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: true,
   },
+  // Phase D6 (hidden engine): PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
+  // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
+  // standard_conforming_strings is always on, so a backslash is literal and needs no E'' string.
+  cockroachDb: {
+    label: "CockroachDB SQL",
+    language: "cockroachdb",
+    defaultSchema: "public",
+    quote: doubleQuote,
+    regularIdentifier: /^[a-z_][a-z0-9_$]*$/,
+    identifierFold: "lower",
+    stringLiteral: singleQuoted,
+    useStatement: false,
+    serverDiagnostics: false,
+    dollarQuotedBodies: true,
+    loginSchema: false,
+  },
 };
 
 export interface EngineTraits {
@@ -226,6 +259,12 @@ export interface EngineTraits {
    * `system.engines` says the same; this is the fallback when it cannot be asked.
    */
   locations: LocationKind[];
+  /**
+   * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
+   * exposes it, and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer, settings hints)
+   * leave it out. Exposing an engine is an owner decision; it then drops this flag.
+   */
+  hidden: boolean;
 }
 
 export const ENGINES: Record<Engine, EngineTraits> = {
@@ -259,6 +298,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   pg: {
     label: "PostgreSQL",
@@ -291,6 +331,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   sqlite: {
     label: "SQLite",
@@ -322,6 +363,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   mySql: {
     label: "MySQL / MariaDB",
@@ -353,6 +395,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   duckDb: {
     label: "DuckDB",
@@ -386,6 +429,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   // Phase D4, hidden engine (the picker offers only what the sidecar exposes). Since S06 the editor, profile dialog and
   // Messages know it, since S09 plans, since S11 procedures (Execute), compare and rename, since S12 the activity monitor
@@ -427,6 +471,43 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: true,
     locations: ["server"],
+    hidden: false,
+  },
+  // Phase D6, hidden engine. Execution, explorer, scripting, completion and estimated / actual text plans; editing, import,
+  // compare, rename and the monitor are refused by the sidecar with the reason until each is proven (ARCHITECTURE §16 D6).
+  cockroachDb: {
+    label: "CockroachDB",
+    shortLabel: "CockroachDB",
+    listLabel: "CockroachDB",
+    badge: "CR",
+    dialect: "cockroachDb",
+    language: DIALECTS.cockroachDb.language,
+    defaultSchema: DIALECTS.cockroachDb.defaultSchema,
+    defaultPort: 26257,
+    defaultAuth: "password",
+    defaultUser: "root",
+    defaultDatabase: "defaultdb",
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "explainAnalyze",
+    actualPlanConfirm:
+      "EXPLAIN ANALYZE executes the statement. Querithm runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay. DDL and TRUNCATE are refused (CockroachDB commits the transaction before them), and sequence values it draws are not undone.",
+    actualPlanRun: "Run EXPLAIN ANALYZE",
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    // Triggers run a trigger function, which Modify opens, as on PostgreSQL.
+    triggerFunctions: true,
+    procedures: true,
+    monitor: false,
+    serverOutput: false,
+    locations: ["server"],
+    hidden: true,
   },
 };
 
@@ -434,10 +515,10 @@ export const ENGINES: Record<Engine, EngineTraits> = {
 export const ENGINE_LIST = Object.keys(ENGINES) as Engine[];
 export const DIALECT_LIST = Object.keys(DIALECTS) as Dialect[];
 
-/** Engines whose databases live on a server, in display order. */
-export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => ENGINES[e].locations.includes("server"));
-/** Engines whose databases live on this computer (a file, or memory), in display order. */
-export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on a server, in display order (a hidden engine left out). */
+export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].locations.includes("server"));
+/** Engines whose databases live on this computer (a file, or memory), in display order (a hidden engine left out). */
+export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && !ENGINES[e].locations.includes("server"));
 /**
  * Every engine Querithm works with, servers first: the one list the welcome screen, the empty Explorer and the product
  * description name, so a new engine shows up in all of them at once.

@@ -191,7 +191,7 @@ export const useConnections = create<ConnStore>((set, get) => {
                 ? { trustCert: true }
                 : choice === "switchMandatoryTrust"
                   ? { tlsMode: "mandatory", trustCert: true }
-                  : { tlsMode: latest.engine === "pg" ? "default" : "require" };
+                  : { tlsMode: latest.engine === "pg" || latest.engine === "cockroachDb" ? "default" : "require" };
               try {
                 // Never pass an opt-out one-time sshSecret/secret to save(): save() would persist it into the OS keyring (§13.1).
                 // Keep sshSecret in memory for the retry below.
