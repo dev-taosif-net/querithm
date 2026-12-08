@@ -61,11 +61,34 @@ public static class KeyComparers
     public static bool TryTicks(string s, out long ticks)
     {
         ticks = 0;
-        if (TryLabel(s, out var year, out var month, out var day, out var time)) return FromLabel(year, month, day, time, out ticks);
+        if (TryLabel(s, out var year, out var month, out var day, out var time))
+        {
+            // 23:59:59.99999995 rounds to the next day: the next day of the label's own calendar (Oracle's 1582-10-04 is
+            // followed by 1582-10-15), not the next number.
+            if (time >= TimeSpan.TicksPerDay)
+            {
+                if (!NextDay(ref year, ref month, ref day)) return false;
+                time -= TimeSpan.TicksPerDay;
+            }
+            return FromLabel(year, month, day, time, out ticks);
+        }
         return TryDateTime(s, out var dt) && FromLabel(dt.Year, dt.Month, dt.Day, dt.TimeOfDay.Ticks, out ticks);
     }
 
     static readonly long GregorianStartTicks = new DateTime(1582, 10, 15).Ticks;
+
+    static bool NextDay(ref long year, ref int month, ref int day)
+    {
+        if (year == 1582 && month == 10 && day == 4) { day = 15; return true; }
+        var gregorian = year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)));
+        var last = gregorian ? (year > 9999 ? 31 : DateTime.DaysInMonth((int)year, month)) : JulianDaysIn(year, month);
+        if (day < last) { day++; return true; }
+        day = 1;
+        if (month < 12) { month++; return true; }
+        month = 1;
+        year++; // astronomical years, as TryLabel gives them: Oracle's day count has a year 0 between −0001 and 0001
+        return year <= 9999;
+    }
 
     static bool FromLabel(long astronomicalYear, int month, int day, long time, out long ticks)
     {

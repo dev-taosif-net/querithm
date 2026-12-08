@@ -46,15 +46,17 @@ public sealed class OracleDataCompare : IDataCompareDialect
 
     /// <summary>
     /// The text key's BINARY order, whole. NLSSORT's BINARY key keeps only the first 1,999 bytes of a value (2,000 with its
-    /// closing zero byte; 32,766 under MAX_STRING_SIZE = EXTENDED — measured on the fixture), so values that share a longer
-    /// prefix would tie: a key that can be longer is ordered by <c>SUBSTRC</c> pieces of whole characters short enough for
-    /// it (<see cref="PieceChars"/>), one ORDER BY item each, a missing piece (a shorter value) first. NCHAR / NVARCHAR2 are
-    /// stored in UTF-16 (AL16UTF16, or Oracle's UTF8, which is CESU-8), whose BINARY order puts a character above U+FFFF
-    /// before U+E000–U+FFFF: where the database character set is AL32UTF8 they are converted to it first (TO_CHAR,
-    /// lossless there) and so ordered by code point like every other engine's keys; elsewhere, or with the character set
-    /// unknown, they keep their own order (a conversion could lose characters), and <see cref="KeyOrderCaveat"/> says so.
-    /// An unknown declared length (a custom query's column) counts as the longest the type allows. The result may be several
-    /// comma-separated ORDER BY items.
+    /// closing zero byte under MAX_STRING_SIZE = STANDARD, measured on the fixture; EXTENDED allows 32,767, so 32,766 is
+    /// assumed there), so values that share a longer prefix would tie: a key that can be longer is ordered by
+    /// <c>SUBSTR4</c> pieces of whole code points (never half a surrogate pair, unlike <c>SUBSTR</c>; and unlike
+    /// <c>SUBSTRC</c>, which keeps combining marks with their letter, a piece's bytes are bounded), one ORDER BY item each,
+    /// a missing piece (a shorter value) first. NCHAR / NVARCHAR2 are stored in UTF-16 (AL16UTF16, or Oracle's UTF8, which
+    /// is CESU-8), whose BINARY order puts a character above U+FFFF before U+E000–U+FFFF: where the database character set
+    /// is AL32UTF8 they are converted to it first (TO_CHAR, lossless there) and so ordered by code point like every other
+    /// engine's keys; elsewhere, or with the character set unknown, they keep their own order (a conversion could lose
+    /// characters), and <see cref="KeyOrderCaveat"/> says so. A length counts bytes only where the type says BYTE (the
+    /// catalog always says BYTE or CHAR; a custom query's column says neither), and an unknown one counts as the longest the
+    /// type allows. The result may be several comma-separated ORDER BY items.
     /// </summary>
     public string OrderExpression(string columnExpr, ValueKind kind, string? columnType, DbConnection connection)
     {
@@ -64,26 +66,37 @@ public sealed class OracleDataCompare : IDataCompareDialect
         var maxString = cs?.MaxStringBytes ?? 4000;
         var national = t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar;
         var convert = national && cs?.Database == "AL32UTF8";
-        // The value's longest form in bytes as NLSSORT sees it: UTF-16 or AL32UTF8 (at most 4 bytes for one character,
-        // 2 UTF-16 units) for national text, the database character set (at most 4 bytes a character) for the rest.
-        int longestBytes;
-        if (national) longestBytes = (t.Length is > 0 ? t.Length.Value : (t.Kind == OracleValueKind.NChar ? 1000 : maxString / 2)) * (convert ? 3 : 2);
-        else if (t.Length is not > 0) longestBytes = t.Kind == OracleValueKind.Char ? 2000 : maxString;
-        else longestBytes = t.CharSemantics ? t.Length.Value * 4 : t.Length.Value;
+        // Bytes one code point can take in the bytes NLSSORT sees: AL32UTF8 and AL16UTF16 4, Oracle's UTF8 (CESU-8) 6 (a
+        // character above U+FFFF), and 6 where the character set is not known.
+        var charset = convert ? "AL32UTF8" : national ? cs?.National : cs?.Database;
+        var perCodePoint = charset is null or "UTF8" ? 6 : 4;
+        var hasLength = t.Length is > 0 && columnType?.Contains('(') == true;
+        var bytes = columnType?.Contains("BYTE", StringComparison.OrdinalIgnoreCase) == true && !national;
+        // At most this many code points: the declared length counts characters, UTF-16 units or bytes, each at least one.
+        var codePoints = hasLength ? t.Length!.Value : national ? (t.Kind == OracleValueKind.NChar ? 1000 : maxString / 2) : t.Kind == OracleValueKind.Char ? 2000 : maxString;
+        // A stored value never holds more bytes than a VARCHAR2 can; only the AL32UTF8 form of UTF-16 text may.
+        var longestBytes = bytes ? codePoints : convert ? codePoints * 3L : Math.Min((long)codePoints * perCodePoint, maxString); // UTF-16: 3 AL32UTF8 bytes a unit at most
         string Key(string expr) => $"NLSSORT({(convert ? $"TO_CHAR({expr})" : expr)}, 'NLS_SORT=BINARY')";
-        if (longestBytes <= SortKeyBytes(maxString)) return Key(columnExpr);
-        var piece = PieceChars(maxString);
-        var longestChars = national ? longestBytes / (convert ? 3 : 2) : t.CharSemantics || t.Length is not > 0 ? longestBytes / (t.CharSemantics ? 4 : 1) : t.Length!.Value;
-        var pieces = (longestChars + piece - 1) / piece;
-        return string.Join(", ", Enumerable.Range(0, pieces).Select(i =>
-            Key(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"SUBSTRC({columnExpr}, {i * piece + 1}, {piece})")) + " NULLS FIRST"));
+        var keyBytes = SortKeyBytes(maxString);
+        if (longestBytes <= keyBytes) return Key(columnExpr);
+        var piece = keyBytes / perCodePoint;
+        var pieces = (codePoints + piece - 1) / piece;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string Piece(int i) => Key(string.Create(inv, $"SUBSTR4({columnExpr}, {i * piece + 1}, {piece})"));
+        // First the value's own key (its first piece where TO_CHAR of the whole value could fail), then the later pieces
+        // only for a value long enough to need them: a shorter one pays a LENGTHB, not a SUBSTR4 and an NLSSORT per piece
+        // (200,000 keys of 100 bytes in a VARCHAR2(4000), sorted on the fixture: 0.73–0.84 s one item, 0.85–1.14 s this,
+        // 1.31–1.95 s every piece for every row). A later piece past a value's end is NULL, and NULL comes first: a value
+        // that is a prefix of another sorts before it.
+        var head = convert ? Piece(0) : Key(columnExpr);
+        // More than the head can hold: past the first piece's code points for converted text (each at least 2 bytes in
+        // AL16UTF16, 1 in Oracle's UTF8), past the key's bytes otherwise.
+        var guard = string.Create(inv, $"LENGTHB({columnExpr}) > {(!convert ? keyBytes : cs?.National == "AL16UTF16" ? 2 * piece : piece)}");
+        return string.Join(", ", new[] { head }.Concat(Enumerable.Range(1, pieces - 1).Select(i => $"CASE WHEN {guard} THEN {Piece(i)} END NULLS FIRST")));
     }
 
     /// <summary>The bytes of a value NLSSORT's BINARY key keeps: 1,999 under MAX_STRING_SIZE = STANDARD, 32,766 under EXTENDED.</summary>
     internal static int SortKeyBytes(int maxStringBytes) => maxStringBytes > 4000 ? 32766 : 1999;
-
-    /// <summary>Whole characters (at most 4 bytes each) that always fit <see cref="SortKeyBytes"/>: 499, or 8,191 under EXTENDED.</summary>
-    internal static int PieceChars(int maxStringBytes) => SortKeyBytes(maxStringBytes) / 4;
 
     /// <summary>Database character sets whose byte order is code-point order (Latin-1's bytes are its code points).</summary>
     static bool BytesInCodePointOrder(string charset) => charset is "AL32UTF8" or "US7ASCII" or "WE8ISO8859P1";

@@ -111,6 +111,15 @@ public class DataCompareTests
         Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:59.99999999", out var carried));
         Assert.True(KeyComparers.TryTicks("2024-01-01 10:01:00", out var next));
         Assert.Equal(next, carried);
+        // A carry into the next day steps through Oracle's calendar: the day after 1582-10-04 is 1582-10-15.
+        Assert.True(KeyComparers.TryTicks("1582-10-04 23:59:59.99999995", out var beforeSwitch));
+        Assert.True(KeyComparers.TryTicks("1582-10-15", out var switchDay));
+        Assert.Equal(switchDay, beforeSwitch);
+        Assert.Equal((long)KeyComparers.Normalize(ValueKind.DateTimeOffset, "1582-10-15 05:00:00 +00:00", false, "ts"),
+            (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, "1582-10-04 23:59:59.99999995 -05:00", false, "ts"));
+        Assert.True(KeyComparers.TryTicks("-0004-12-31 23:59:59.99999995", out var yearEnd));
+        Assert.True(KeyComparers.TryTicks("-0003-01-01", out var newYear));
+        Assert.Equal(newYear, yearEnd);
         Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:05", out var modern));
         Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:06", out var second));
         Assert.Equal(TimeSpan.TicksPerSecond, second - modern);

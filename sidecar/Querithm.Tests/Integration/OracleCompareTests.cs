@@ -220,7 +220,7 @@ public sealed class OracleCompareTests
     [IntegrationFact]
     public async Task Long_NVARCHAR2_keys_with_characters_above_U_FFFF_line_up_from_tables_and_queries()
     {
-        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt"];
+        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt"];
         await using (var c = await OpenAsync())
         {
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
@@ -247,6 +247,12 @@ public sealed class OracleCompareTests
                 CREATE TABLE q_fu_lv_tgt (k VARCHAR2(4000) PRIMARY KEY, v NUMBER);
                 INSERT INTO q_fu_lv_src SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
                 INSERT INTO q_fu_lv_tgt SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b', 'd'));
+                INSERT INTO q_fu_lv_src SELECT 'a' || RPAD(UNISTR('\0301'), 1100, UNISTR('\0301')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('Y', 'X'));
+                INSERT INTO q_fu_lv_tgt SELECT 'a' || RPAD(UNISTR('\0301'), 1100, UNISTR('\0301')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('Y', 'X'));
+                CREATE TABLE q_fu_lc_src (k VARCHAR2(1000 CHAR) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_lc_tgt (k VARCHAR2(1000 CHAR) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_lc_src SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lc_tgt SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
                 COMMIT;
                 """);
         }
@@ -274,7 +280,19 @@ public sealed class OracleCompareTests
             // VARCHAR2(4000) keys sharing their first 2,500 bytes.
             var lv = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lv_src"), Target = Table(h, "q_fu_lv_tgt") })).CompareId);
             Assert.Null(lv.Error);
-            Assert.Equal((0, 1, 0, 3), (lv.SourceOnly, lv.TargetOnly, lv.Different, lv.Identical));
+            // ... and keys of a letter and 1,100 combining marks (2,201 bytes, one "complete character" to SUBSTRC) that
+            // differ only in their last character.
+            Assert.Equal((0, 1, 0, 5), (lv.SourceOnly, lv.TargetOnly, lv.Different, lv.Identical));
+
+            // VARCHAR2(1000 CHAR) keys of 700 € (2,100 bytes) through custom queries, whose column type says no CHAR.
+            var lc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams
+            {
+                Source = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lc_src" },
+                Target = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lc_tgt" },
+                Key = ["K"],
+            })).CompareId);
+            Assert.Null(lc.Error);
+            Assert.Equal((0, 0, 0, 3), (lc.SourceOnly, lc.TargetOnly, lc.Different, lc.Identical));
 
             var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
             Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);

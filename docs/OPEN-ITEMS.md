@@ -432,6 +432,14 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Verification not yet run
 
+- **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
+  the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
+  `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
+  The long-key ORDER BY was measured with sqlplus on the fixture (ARCHITECTURE §16 "Oracle data compare": 0.73–0.84 s
+  one item, 0.85–1.14 s guarded pieces, 200,000 rows); #22.oracle keys on NUMBER, so its SQL is unchanged. Not run
+  because the bench's UI and engine metrics need a quiet machine and five sessions shared this one. Next: `pnpm bench --
+  --oracle` on a quiet machine after the merge; #11cold.oracle and #22.oracle must stay within 20 % of the last
+  `bench/results/` run.
 - **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
   sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
   tested. Rerun alone: the completion timing tests passed except
