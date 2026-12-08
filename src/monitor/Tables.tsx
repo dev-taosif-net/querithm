@@ -197,20 +197,21 @@ export function IoPane({ model }: { model: MonitorModel }) {
 /**
  * Where top queries come from: pg_stat_statements (shared blocks and I/O time, no CPU time) on PostgreSQL; SQL Server's
  * statistics report CPU and logical reads; MySQL's statement digests report rows examined (in the logical-reads field) and
- * no CPU time; Oracle's V$SQLSTATS reports CPU, buffer gets (in the logical-reads field) and user I/O wait, by SQL_ID.
+ * no CPU time; Oracle's V$SQLSTATS reports CPU, buffer gets (in the logical-reads field) and user I/O wait, by SQL_ID;
+ * ClickHouse's system.query_log reports CPU and rows read (in the logical-reads field), by normalized query hash.
  */
-type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats";
+type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats" | "queryLog";
 const TOP_QUERY_SOURCE: Record<Engine, TopQuerySource> = {
-  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats", clickHouse: "statistics",
+  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats", clickHouse: "queryLog",
 };
-const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets" };
-const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID" };
+const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets", queryLog: "rows read" };
+const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID", queryLog: "Normalized hash" };
 
 export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorModel; engine: Engine; onOpenText: (text: string) => void }) {
   useTopics(model, ["top", "texts", "status", "connection"]);
   const source = TOP_QUERY_SOURCE[engine];
   const pg = source === "pgStatStatements";
-  const cpu = source === "statistics" || source === "sqlStats";
+  const cpu = source === "statistics" || source === "sqlStats" || source === "queryLog";
   const io = pg || source === "sqlStats";
   const [order, setOrder] = useState(cpu ? "cpu" : "duration");
   const [since, setSince] = useState(false);
@@ -246,6 +247,7 @@ export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorMo
         {pg && <span className="text-muted">pg_stat_statements reports no CPU time.</span>}
         {source === "digests" && <span className="text-muted">Statement digests report no CPU time.</span>}
         {source === "sqlStats" && <span className="text-muted">Cursors in the shared pool (V$SQLSTATS): a statement aged out of it is no longer counted.</span>}
+        {source === "queryLog" && <span className="text-muted">Queries finished since the monitor started (system.query_log, written every few seconds).</span>}
       </div>
       <VirtualTable rows={rows} columns={cols} rowKey={(q) => `${q.queryHash}|${q.database}`} onRowClick={(q) => { const t = q.textId ? model.texts.get(q.textId) : undefined; if (t) onOpenText(t); }} testId="top-table" />
     </PaneFrame>

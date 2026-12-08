@@ -22,12 +22,17 @@ export function riskLabel(p: KillPreview | null): string {
 
 /**
  * How the server names the session: Oracle tells a reused SID apart by its SERIAL# (the first part of the sidecar's
- * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; other engines by the id alone.
+ * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; ClickHouse by the query id a KILL QUERY names
+ * (after the start in the sidecar's "start:query id" identity; the number is derived from it); other engines by the id alone.
  */
 export function sessionLabel(engine: Engine | undefined, key: SessionKey): string {
   if (engine === "oracle") {
     const serial = key.instance.split(":")[0];
     if (/^\d+$/.test(serial)) return `${key.id}, serial# ${serial}`;
+  }
+  if (engine === "clickHouse") {
+    const colon = key.instance.indexOf(":");
+    if (colon > 0 && colon < key.instance.length - 1) return `${key.id} (query ${key.instance.slice(colon + 1)})`;
   }
   return String(key.id);
 }
@@ -90,8 +95,8 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
   }
   return (
     <Modal
-      title={terminate ? `Terminate session ${sessionLabel(engine, row.key)}?` : `Cancel the running query of session ${sessionLabel(engine, row.key)}?`}
-      subtitle={terminate ? "The session ends; the server rolls back its open transaction." : "Only the running statement is cancelled; the session stays connected."}
+      title={terminate ? `Terminate session ${sessionLabel(engine, row.key)}?` : engine === "clickHouse" ? `Cancel query ${sessionLabel(engine, row.key)}?` : `Cancel the running query of session ${sessionLabel(engine, row.key)}?`}
+      subtitle={terminate ? "The session ends; the server rolls back its open transaction." : engine === "clickHouse" ? "Only this query is stopped; nothing else runs in its name." : "Only the running statement is cancelled; the session stays connected."}
       danger
       width={620}
       onClose={onClose}

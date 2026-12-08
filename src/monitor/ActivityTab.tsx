@@ -10,7 +10,7 @@ import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
 import { toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
-import { MonitorModel, COLUMNS, DEFAULT_COLUMNS } from "./model";
+import { MonitorModel, COLUMNS, DEFAULT_COLUMNS, columnTitle } from "./model";
 import { useTopics } from "./useModel";
 import { registerModel, goToSession } from "./monitorActions";
 import { SessionsPane } from "./SessionsPane";
@@ -100,7 +100,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
       </div>
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 flex flex-col">
-          {pane === "sessions" && <SessionsView model={model} columns={columns} setColumns={setColumns} actions={actions} onRestart={restart} />}
+          {pane === "sessions" && <SessionsView model={model} engine={engine} columns={columns} setColumns={setColumns} actions={actions} onRestart={restart} />}
           {pane === "blocking" && <PaneGate model={model} pane="sessions" onRestart={restart}><BlockingTree model={model} actions={actions} /></PaneGate>}
           {pane === "locks" && <LocksPane model={model} />}
           {pane === "waits" && <WaitsPane model={model} engine={engine} />}
@@ -165,8 +165,8 @@ function Header({ model, profileName, onRestart }: { model: MonitorModel; profil
   );
 }
 
-function SessionsView({ model, columns, setColumns, actions, onRestart }: {
-  model: MonitorModel; columns: string[]; setColumns: (c: string[]) => void;
+function SessionsView({ model, engine, columns, setColumns, actions, onRestart }: {
+  model: MonitorModel; engine: Engine; columns: string[]; setColumns: (c: string[]) => void;
   actions: { detail: (r: ActivityRow) => void; diagnose: (r: ActivityRow) => void; kill: (r: ActivityRow, m: KillMode) => void }; onRestart: () => void;
 }) {
   useTopics(model, ["status", "connection", "selection"]);
@@ -195,14 +195,14 @@ function SessionsView({ model, columns, setColumns, actions, onRestart }: {
               {COLUMNS.map((c) => (
                 <label key={c.id} className="flex items-center gap-1.5 py-0.5">
                   <input type="checkbox" checked={columns.includes(c.id)} onChange={(e) => setColumns(e.target.checked ? COLUMNS.filter((x) => columns.includes(x.id) || x.id === c.id).map((x) => x.id) : columns.filter((x) => x !== c.id))} />
-                  {c.title}
+                  {columnTitle(c, engine)}
                 </label>
               ))}
             </div>
           )}
         </div>
         <span className="flex-1" />
-        <span className="text-muted">{row ? `session ${row.key.id}` : "select a session"}</span>
+        <span className="text-muted">{row ? `${engine === "clickHouse" ? "query" : "session"} ${row.key.id}` : engine === "clickHouse" ? "select a query" : "select a session"}</span>
         <button className="q-btn" disabled={!row} onClick={() => row && actions.detail(row)}>Detail</button>
         <button className="q-btn" disabled={!row} onClick={() => row && actions.diagnose(row)}>Why is it slow?</button>
         {term.goToSession ? (
@@ -215,7 +215,7 @@ function SessionsView({ model, columns, setColumns, actions, onRestart }: {
           </>
         )}
       </div>
-      {view.kind === "empty" ? <PaneStateBody view={view} /> : <SessionsPane model={model} columns={columns} />}
+      {view.kind === "empty" ? <PaneStateBody view={view} /> : <SessionsPane model={model} columns={columns} engine={engine} />}
     </div>
   );
 }

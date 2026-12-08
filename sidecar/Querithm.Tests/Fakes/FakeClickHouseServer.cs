@@ -29,7 +29,13 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// <summary>The open query gets its headers and then nothing more.</summary>
     public bool StallOpenAfterHeaders { get; set; }
 
-    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+    /// <summary>Every request is refused as a failed sign-in (516), as after a password change: HTTP signs in on every request.</summary>
+    public bool RejectSignIn { get; set; }
+
+    /// <summary>The identity read (ClickHouseActivity.IdentityAsync) is answered with this server error code instead.</summary>
+    public int? IdentityError { get; set; }
+
+    public int Port =>((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Sockets the server holds open now (a stalled response keeps its socket until the client closes it).</summary>
     public int OpenSockets => _clients.Count(c => c.Connected);
@@ -64,6 +70,11 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                 var request = await ReadRequestAsync(stream, _stop.Token);
                 if (request == null) return;
                 Requests.Enqueue(request);
+                if (RejectSignIn)
+                {
+                    await WriteErrorAsync(stream, 516, "AUTHENTICATION_FAILED", "u: Authentication failed: password is incorrect, or there is no user with such name", _stop.Token);
+                    return;
+                }
                 if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal) && StallOpen) await Task.Delay(Timeout.Infinite, _stop.Token);
                 if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal) && StallOpenAfterHeaders)
                 {
@@ -71,10 +82,23 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                     await stream.FlushAsync(_stop.Token);
                     await Task.Delay(Timeout.Infinite, _stop.Token);
                 }
-                if (request.Sql.StartsWith("SELECT version()", StringComparison.Ordinal))
+                if (request.Sql.StartsWith("SELECT version(), currentDatabase()", StringComparison.Ordinal))
                 {
                     await WriteRowsAsync(stream, [("v", "String"), ("db", "String"), ("tz", "String"), ("ro", "Int64")],
                         [[Str("26.8.58.3"), Str(request.Database ?? "default"), Str("UTC"), I64(0)]], keepAlive: true);
+                    continue;
+                }
+                // The activity provider's identity read on every physical open (ClickHouseActivity.IdentityAsync): the query id the
+                // request ran under and the server clock.
+                if (request.Sql.StartsWith("SELECT queryID(), toUnixTimestamp64Milli(now64(3))", StringComparison.Ordinal) && IdentityError is { } refused)
+                {
+                    await WriteErrorAsync(stream, refused, "REFUSED", "the identity read is refused", _stop.Token);
+                    return;
+                }
+                if (request.Sql.StartsWith("SELECT queryID(), toUnixTimestamp64Milli(now64(3))", StringComparison.Ordinal))
+                {
+                    await WriteRowsAsync(stream, [("q", "String"), ("t", "Int64")],
+                        [[Str(request.QueryId ?? "00000000-0000-0000-0000-000000000000"), I64(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())]], keepAlive: true);
                     continue;
                 }
                 if (Respond != null)
@@ -187,6 +211,24 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
 
     public static byte[] U64(ulong v) => BitConverter.GetBytes(v);
     public static byte[] I64(long v) => BitConverter.GetBytes(v);
+    public static byte[] U16(ushort v) => BitConverter.GetBytes(v);
+    public static byte[] U8(byte v) => [v];
+    public static byte[] F64(double v) => BitConverter.GetBytes(v);
+    public static byte[] U32(uint v) => BitConverter.GetBytes(v);
+
+    /// <summary>A Nullable(T) cell: the null flag, then the value (none when null).</summary>
+    public static byte[] Nullable(byte[]? value) => value == null ? [1] : [0, .. value];
+
+    /// <summary>A server error as ClickHouse sends it over HTTP: a 500 (403 for access) with the code in a header and the message as the body.</summary>
+    public static async Task WriteErrorAsync(Stream s, int code, string name, string message, CancellationToken ct = default)
+    {
+        var body = Encoding.UTF8.GetBytes($"Code: {code}. DB::Exception: {message}. ({name}) (version 26.8.58.3 (official build))\n");
+        var status = code == 497 ? "403 Forbidden" : "500 Internal Server Error";
+        var headers = $"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=UTF-8\r\nX-ClickHouse-Exception-Code: {code}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+        await s.WriteAsync(Encoding.ASCII.GetBytes(headers), ct);
+        await s.WriteAsync(body, ct);
+        await s.FlushAsync(ct);
+    }
 
     public static byte[] Str(string v)
     {

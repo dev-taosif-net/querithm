@@ -321,9 +321,11 @@ public class ClickHouseDialectTests
     [Fact]
     public void Every_unavailable_feature_is_refused_with_a_reason()
     {
-        foreach (var f in Enum.GetValues<Feature>().Where(f => f != Feature.ChangeDatabase))
+        // The activity monitor is offered (its panes without data degrade with their own reasons: ClickHouseActivityTests).
+        foreach (var f in Enum.GetValues<Feature>().Where(f => f is not (Feature.ChangeDatabase or Feature.Monitor)))
             Assert.False(string.IsNullOrWhiteSpace(Provider.FeatureRefusal(f)), f.ToString());
         Assert.Null(Provider.FeatureRefusal(Feature.ChangeDatabase));
+        Assert.Null(Provider.FeatureRefusal(Feature.Monitor));
         Assert.Contains("sorting key", Provider.FeatureRefusal(Feature.DataEdit));
         Assert.Contains("block by block", Provider.FeatureRefusal(Feature.Import));
     }

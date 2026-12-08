@@ -49,7 +49,7 @@ public sealed class ClickHouseProvider : IDbProvider
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
     public IReferenceFinder? References => null;
-    public IActivityProvider? Activity => null;
+    public IActivityProvider? Activity { get; } = new ClickHouseActivity();
     public ITransactionControl Transactions => ClickHouseUnavailable.Instance;
 
     public EngineTraits Traits { get; } = new()
@@ -66,7 +66,6 @@ public sealed class ClickHouseProvider : IDbProvider
     public const string SchemaCompareReason = "Schema compare is not available for ClickHouse yet.";
     public const string DataCompareReason = "Data compare is not available for ClickHouse yet: a table's sorting key does not make a row unique, so rows cannot be paired safely.";
     public const string ReferencesReason = "Find usages and rename are not available for ClickHouse yet.";
-    public const string MonitorReason = "The activity monitor is not available for ClickHouse yet.";
 
     public string? FeatureRefusal(Feature feature) => feature switch
     {
@@ -77,7 +76,7 @@ public sealed class ClickHouseProvider : IDbProvider
         Feature.SchemaCompare or Feature.SchemaCompareApply => SchemaCompareReason,
         Feature.DataCompare or Feature.DataCompareApply => DataCompareReason,
         Feature.References => ReferencesReason,
-        Feature.Monitor => MonitorReason,
+        Feature.Monitor => null,
         _ => "Not available for ClickHouse.",
     };
 

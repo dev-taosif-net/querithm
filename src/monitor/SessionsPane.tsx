@@ -4,11 +4,11 @@ import { useThemeKey } from "../app/tabStyle";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DataEditor, GridCellKind, CompactSelection, type DataEditorRef, type GridCell, type GridColumn, type GridSelection, type Item } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
-import type { ActivityRow } from "../ipc/contract";
+import type { ActivityRow, Engine } from "../ipc/contract";
 import { drawFitted, gridTheme } from "../results/ResultGrid";
 import { useGridFont } from "../results/gridScale";
 import { installFontWheel } from "../app/fontWheel";
-import { COLUMNS, DEFAULT_COLUMNS, SESSIONS_DESIGN_ADVANCE, changedCells, querithmLabel, type Column, type MonitorModel } from "./model";
+import { COLUMNS, DEFAULT_COLUMNS, SESSIONS_DESIGN_ADVANCE, changedCells, columnTitle, querithmLabel, type Column, type MonitorModel } from "./model";
 import { keyOf, waitColorVar } from "./format";
 import { useTopics } from "./useModel";
 import { tabTitleForSession } from "./monitorActions";
@@ -22,9 +22,11 @@ export interface SessionsPaneProps {
   model: MonitorModel;
   columns?: string[];
   onOpenDetail?: (row: ActivityRow) => void;
+  /** The monitored engine: some columns carry its own title (ClickHouse: Query, Memory, Rows read). */
+  engine?: Engine;
 }
 
-export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneProps) {
+export function SessionsPane({ model, columns = DEFAULT_COLUMNS, engine }: SessionsPaneProps) {
   const ref = useRef<DataEditorRef>(null);
   const cols = useMemo<Column[]>(() => columns.map((id) => COLUMNS.find((c) => c.id === id)!).filter(Boolean), [columns]);
   const [rowCount, setRowCount] = useState(model.rows.length);
@@ -68,9 +70,9 @@ export function SessionsPane({ model, columns = DEFAULT_COLUMNS }: SessionsPaneP
   }, [model, cols, syncSelection]);
 
   const gridColumns = useMemo<GridColumn[]>(
-    () => cols.map((c) => ({ id: c.id, title: c.title + (model.sort?.column === c.id ? (model.sort.desc ? " ▼" : " ▲") : ""), width: Math.round(c.width * widthScale) })),
+    () => cols.map((c) => ({ id: c.id, title: columnTitle(c, engine) + (model.sort?.column === c.id ? (model.sort.desc ? " ▼" : " ▲") : ""), width: Math.round(c.width * widthScale) })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cols, sortTag, widthScale],
+    [cols, sortTag, widthScale, engine],
   );
 
   const getCellContent = useCallback(

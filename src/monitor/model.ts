@@ -1,7 +1,7 @@
 // One activity monitor's data in the webview. Snapshots land here, outside React: panes subscribe to topics and the
 // sessions grid repaints only the cells that changed (no tab-level re-render per tick — plan B1a, U1).
 import type {
-  ActivityRow, BlockingInfo, DeadlockEvent, DeadlocksResult, IoDelta, LockRow, MetricSample, MonitorCapabilities, MonitorConnectionState, MonitorPane,
+  ActivityRow, BlockingInfo, DeadlockEvent, DeadlocksResult, Engine, IoDelta, LockRow, MetricSample, MonitorCapabilities, MonitorConnectionState, MonitorPane,
   MonitorSnapshot, PaneStatus, RollbackProgress, TopQueryRow, WaitCoverage, WaitDelta,
 } from "../ipc/contract";
 import { TextCache, type FetchTexts } from "./textCache";
@@ -16,7 +16,12 @@ export interface Column {
   /** Sort value: numbers sort numerically, strings by locale; nulls last. */
   value: (r: ActivityRow) => number | string | null | undefined;
   display: (r: ActivityRow, m: MonitorModel) => string;
+  /** The title where an engine reports something else in this field (ClickHouse: memory in use, not a memory grant). */
+  titles?: Partial<Record<Engine, string>>;
 }
+
+/** A column's title for the monitored engine. */
+export const columnTitle = (c: Column, engine?: Engine): string => (engine && c.titles?.[engine]) ?? c.title;
 
 const textOf = (r: ActivityRow, m: MonitorModel) => {
   if (r.textId) {
@@ -34,7 +39,8 @@ const blockers = (r: ActivityRow) => (r.blockedByNote ? `${r.blockedByNote}` : r
 export const SESSIONS_DESIGN_ADVANCE = 7.2;
 
 export const COLUMNS: Column[] = [
-  { id: "spid", title: "Session", width: 70, value: (r) => r.key.id, display: (r) => String(r.key.id) },
+  // ClickHouse: a row is one running query (HTTP keeps no session); its number is derived from the query id.
+  { id: "spid", title: "Session", width: 70, value: (r) => r.key.id, display: (r) => String(r.key.id), titles: { clickHouse: "Query" } },
   { id: "login", title: "Login", width: 110, value: (r) => r.login, display: (r) => escapeForDisplay(text(r.login)) },
   { id: "database", title: "Database", width: 110, value: (r) => r.database, display: (r) => escapeForDisplay(text(r.database)) },
   { id: "status", title: "Status", width: 110, value: (r) => r.status, display: (r) => (r.rollingBack ? `rolling back${r.rollbackPercent != null ? ` ${Math.round(r.rollbackPercent)}%` : ""}` : r.status) },
@@ -42,7 +48,7 @@ export const COLUMNS: Column[] = [
   { id: "blockedBy", title: "Blocked by", width: 90, value: (r) => r.blockedBy[0] ?? (r.blockedByNote ? -1 : null), display: (r) => blockers(r) || DASH },
   { id: "elapsed", title: "Elapsed", width: 90, value: (r) => r.elapsedMs, display: (r) => ms(r.elapsedMs) },
   { id: "cpu", title: "CPU", width: 80, value: (r) => r.cpuMs, display: (r) => (r.cpuMs == null ? DASH : ms(r.cpuMs)) },
-  { id: "reads", title: "Reads", width: 90, value: (r) => r.reads, display: (r) => num(r.reads) },
+  { id: "reads", title: "Reads", width: 90, value: (r) => r.reads, display: (r) => num(r.reads), titles: { clickHouse: "Rows read" } },
   { id: "text", title: "Text", width: 420, value: (r) => r.textId ?? r.textNote, display: textOf },
   { id: "host", title: "Host", width: 110, value: (r) => r.host, display: (r) => escapeForDisplay(text(r.host)) },
   { id: "program", title: "Program", width: 140, value: (r) => r.program, display: (r) => escapeForDisplay(text(r.program)) },
@@ -51,14 +57,14 @@ export const COLUMNS: Column[] = [
   { id: "tx", title: "Transaction", width: 90, value: (r) => r.txElapsedMs, display: (r) => ms(r.txElapsedMs) },
   { id: "idle", title: "Idle for", width: 90, value: (r) => r.stateChangeMs, display: (r) => ms(r.stateChangeMs) },
   { id: "openTx", title: "Open tx", width: 70, value: (r) => r.openTx, display: (r) => num(r.openTx) },
-  { id: "writes", title: "Writes", width: 80, value: (r) => r.writes, display: (r) => num(r.writes) },
+  { id: "writes", title: "Writes", width: 80, value: (r) => r.writes, display: (r) => num(r.writes), titles: { clickHouse: "Rows written" } },
   { id: "logicalReads", title: "Logical reads", width: 100, value: (r) => r.logicalReads, display: (r) => num(r.logicalReads) },
   { id: "rows", title: "Rows", width: 80, value: (r) => r.rowCount, display: (r) => num(r.rowCount) },
   { id: "percent", title: "% done", width: 70, value: (r) => r.percentComplete, display: (r) => (r.percentComplete == null ? DASH : `${r.percentComplete.toFixed(1)}%`) },
   { id: "tempdb", title: "tempdb", width: 80, value: (r) => r.tempdbKb, display: (r) => kb(r.tempdbKb) },
-  { id: "memory", title: "Memory grant", width: 100, value: (r) => r.grantedMemoryKb, display: (r) => kb(r.grantedMemoryKb) },
+  { id: "memory", title: "Memory grant", width: 100, value: (r) => r.grantedMemoryKb, display: (r) => kb(r.grantedMemoryKb), titles: { clickHouse: "Memory" } },
   { id: "dop", title: "DOP", width: 50, value: (r) => r.dop, display: (r) => num(r.dop) },
-  { id: "queryHash", title: "Query hash", width: 150, value: (r) => r.queryHash, display: (r) => text(r.queryHash) },
+  { id: "queryHash", title: "Query hash", width: 150, value: (r) => r.queryHash, display: (r) => text(r.queryHash), titles: { clickHouse: "Normalized hash" } },
   { id: "querithm", title: "Querithm", width: 140, value: (r) => r.querithmKind, display: (r) => querithmLabel(r) },
 ];
 
