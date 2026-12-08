@@ -135,8 +135,40 @@ public sealed class CockroachDbMetadata : IMetadataProvider
     public Task<string?> GetDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct) =>
         CockroachDbErrors.ReadAsync(t => _pg.GetDefinitionAsync(c, obj, t), ct);
 
+    /// <summary>
+    /// The text find usages reads (and caches): a view's from <c>pg_views</c> / <c>pg_matviews</c> rather than
+    /// <c>pg_get_viewdef</c> (about 120 ms a call on CockroachDB, measured v26.2), a routine's from
+    /// <c>pg_get_functiondef</c>, a trigger's from <c>pg_get_triggerdef</c>. CockroachDB writes the names in them as
+    /// database.schema.name. <c>crdb_internal.create_statements</c> is closed to ordinary sessions from v26.
+    /// </summary>
+    internal const string DefinitionsSql = """
+        SELECT p.oid::INT8, pg_get_functiondef(p.oid) FROM pg_proc p WHERE p.oid = ANY(@ids::OID[]) AND p.prokind IN ('f','p')
+        UNION ALL
+        SELECT c.oid::INT8, 'CREATE OR REPLACE VIEW ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' AS' || chr(10) || v.definition
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_views v ON v.schemaname = n.nspname AND v.viewname = c.relname
+        WHERE c.oid = ANY(@ids::OID[]) AND c.relkind = 'v'
+        UNION ALL
+        SELECT c.oid::INT8, 'CREATE MATERIALIZED VIEW ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' AS' || chr(10) || m.definition
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_matviews m ON m.schemaname = n.nspname AND m.matviewname = c.relname
+        WHERE c.oid = ANY(@ids::OID[]) AND c.relkind = 'm'
+        UNION ALL
+        SELECT t.oid::INT8, pg_get_triggerdef(t.oid, true) || ';' FROM pg_trigger t WHERE t.oid = ANY(@ids::OID[]) AND NOT t.tgisinternal
+        """;
+
     public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) =>
-        CockroachDbErrors.ReadAsync(t => _pg.GetDefinitionsAsync(c, objectIds, t), ct);
+        CockroachDbErrors.ReadAsync<IReadOnlyList<(long Id, string? Definition)>>(async t =>
+        {
+            var list = new List<(long, string?)>();
+            foreach (var chunk in objectIds.Chunk(500))
+            {
+                await using var cmd = (NpgsqlCommand)c.CreateCommand();
+                cmd.CommandText = DefinitionsSql;
+                cmd.Parameters.AddWithValue("ids", chunk.ToArray());
+                await using var r = await cmd.ExecuteReaderAsync(t).ConfigureAwait(false);
+                while (await r.ReadAsync(t).ConfigureAwait(false)) list.Add((r.GetInt64(0), r.IsDBNull(1) ? null : r.GetString(1)));
+            }
+            return list;
+        }, ct);
 
     /// <summary>
     /// What pg_trigger and pg_rewrite show: a trigger's table and function, a table's triggers. CockroachDB leaves

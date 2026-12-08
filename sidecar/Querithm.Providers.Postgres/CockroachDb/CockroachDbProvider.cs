@@ -40,7 +40,8 @@ public sealed class CockroachDbProvider : IDbProvider
     public IImportDialect Import => _pg.Import;
     public ISchemaCompareDialect? SchemaCompare => null;
     public IDataCompareDialect? DataCompare => null;
-    public IReferenceFinder? References => null;
+    public IReferenceFinder? References { get; } = new Querithm.Intelligence.PgSql.CockroachDbReferenceFinder();
+    public IRenameScripts? RenameScripts { get; } = new CockroachDbRenameScripts();
     public IActivityProvider? Activity => null;
 
     /// <summary>
@@ -60,8 +61,8 @@ public sealed class CockroachDbProvider : IDbProvider
             "Schema compare is not available for CockroachDB yet: its catalog (column families, hash-sharded and partial indexes, regions) needs its own compare rules.",
         Feature.DataCompare or Feature.DataCompareApply =>
             "Data compare is not available for CockroachDB yet: keyed reads in one consistent snapshot on both sides are not yet proven on CockroachDB.",
-        Feature.References =>
-            "Find usages and rename are not available for CockroachDB yet: CockroachDB does not report which views and routines use an object (pg_depend is empty).",
+        // Find usages reads view and routine text (pg_depend is empty there); a rename is refused while one reads the target.
+        Feature.References => null,
         Feature.Monitor =>
             "The activity monitor is not available for CockroachDB: its session and lock views (crdb_internal) are closed to ordinary sessions from v26, and the PostgreSQL views it would read are empty there.",
         _ => "Not available for CockroachDB yet.",

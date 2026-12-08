@@ -93,12 +93,15 @@ public class CockroachDbTests
         }
     }
 
+    /// <summary>The features proven on the fixture (each with its integration tests); every other one is refused.</summary>
+    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References];
+
     [Theory]
     [MemberData(nameof(Features))]
     public void Every_feature_not_proven_on_the_fixture_refuses_with_a_reason_that_names_CockroachDB(Feature feature)
     {
         var info = FeatureGuard.Info(_crdb, feature);
-        if (feature is Feature.Transactions or Feature.ChangeDatabase)
+        if (Proven.Contains(feature))
         {
             Assert.Null(_crdb.FeatureRefusal(feature));
             Assert.True(info.Available);
@@ -119,7 +122,6 @@ public class CockroachDbTests
         Assert.Null(_crdb.Trace);
         Assert.Null(_crdb.Activity);
         Assert.Null(_crdb.SchemaCompare);
-        Assert.Null(_crdb.References);
     }
 
     [Theory]
@@ -557,5 +559,61 @@ public class CockroachDbTests
         Assert.DoesNotContain("hashtextextended", sql);
         Assert.DoesNotContain("crdb_internal.", sql);
         Assert.Contains("'crdb_internal'", sql); // only as a schema the snapshot leaves out
+    }
+
+    // Find usages and rename (lead review of D6): CockroachDB writes view and routine text with database.schema.name;
+    // views and routines block a rename (measured v26.2: 2BP01 / 0A000), triggers follow it.
+    static readonly Contract.Providers.RefContext RefCtx = new()
+    {
+        DefaultSchema = "public",
+        Columns = (s, t) => s == "app" && t == "item" ? ["id", "qty"] : null,
+        SchemasOf = n => n is "item" ? ["app"] : [],
+    };
+
+    [Fact]
+    public void Usages_in_CockroachDB_view_text_with_database_schema_name_are_exact()
+    {
+        var f = _crdb.References!;
+        const string view = "CREATE OR REPLACE VIEW app.v AS\nSELECT id, qty FROM querithm.app.item WHERE querithm.app.item.qty > 1";
+        var table = f.Find(view, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "app", "item"), RefCtx);
+        Assert.Equal(2, table.Hits.Count(h => h.Confidence == Contract.Providers.RefConfidence.Exact));
+        var column = f.Find(view, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Column, "app", "item", "qty"), RefCtx);
+        Assert.Equal(2, column.Hits.Count);
+    }
+
+    [Theory]
+    [InlineData(ObjectKind.View, true, false)]
+    [InlineData(ObjectKind.Func, true, false)]
+    [InlineData(ObjectKind.Proc, true, false)]
+    [InlineData(ObjectKind.Trigger, false, true)]
+    public void Views_and_routines_block_a_rename_and_triggers_follow_it(ObjectKind kind, bool blocks, bool tracked)
+    {
+        var f = _crdb.References!;
+        Assert.Equal(blocks, f.BlocksRename("CREATE VIEW v AS SELECT 1", kind));
+        Assert.Equal(tracked, f.ServerTracked("CREATE VIEW v AS SELECT 1", kind));
+        Assert.False(((Contract.Providers.IReferenceFinder)new PgReferenceFinder()).BlocksRename("CREATE VIEW v AS SELECT 1", kind)); // PostgreSQL: unchanged
+    }
+
+    [Fact]
+    public void A_rename_script_is_one_ALTER_without_a_transaction_and_rewrites_no_module()
+    {
+        var d = _crdb.RenameScripts!;
+        Assert.False(d.TransactionalDdl);
+        Assert.Equal("ALTER TABLE \"app\".\"item\" RENAME TO \"Item 2\";", d.RenameObject(Contract.Providers.RefKind.Table, "app", "item", "Item 2"));
+        Assert.Equal("ALTER FUNCTION \"app\".\"f\" RENAME TO \"g\";", d.RenameObject(Contract.Providers.RefKind.Function, "app", "f", "g"));
+        var sql = d.Wrap([new Contract.Providers.MigrationStep(Contract.Providers.MigrationPhase.Tables, "ALTER TABLE a RENAME TO b;", "rename")], "-- header");
+        Assert.DoesNotContain("BEGIN", sql);
+        Assert.DoesNotContain("COMMIT", sql);
+        Assert.Throws<InvalidOperationException>(() => d.CreateModule(new Contract.Providers.ModelModule { Schema = "app", Name = "v", Kind = Contract.Providers.ModuleKind.View, Definition = "x" }, 26));
+    }
+
+    [Fact]
+    public void Definitions_and_row_counts_are_read_without_closed_internals_or_pg_get_viewdef()
+    {
+        Assert.DoesNotContain("pg_get_viewdef", CockroachDbMetadata.DefinitionsSql);
+        Assert.DoesNotContain("crdb_internal", CockroachDbMetadata.DefinitionsSql);
+        Assert.Contains("pg_views", CockroachDbMetadata.DefinitionsSql);
+        Assert.Contains("[SHOW TABLES]", CockroachDbMetadata.RowCountsSql);
+        Assert.DoesNotContain("reltuples", CockroachDbMetadata.RowCountsSql);
     }
 }
