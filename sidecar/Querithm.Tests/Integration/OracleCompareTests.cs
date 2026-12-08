@@ -220,7 +220,7 @@ public sealed class OracleCompareTests
     [IntegrationFact]
     public async Task Long_NVARCHAR2_keys_with_characters_above_U_FFFF_line_up_from_tables_and_queries()
     {
-        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt", "q_fu_pc_src", "q_fu_pc_tgt"];
+        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt", "q_fu_pc_src", "q_fu_pc_tgt", "q_fu_bc_src", "q_fu_bc_tgt"];
         await using (var c = await OpenAsync())
         {
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
@@ -261,6 +261,12 @@ public sealed class OracleCompareTests
                 INSERT INTO q_fu_pc_tgt VALUES (N'ab', 1);
                 INSERT INTO q_fu_pc_tgt VALUES (N'ab' || UNISTR('\0009'), 1);
                 INSERT INTO q_fu_pc_tgt VALUES (N'a', 2);
+                CREATE TABLE q_fu_bc_src (k CHAR(3) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_bc_tgt (k CHAR(3) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_bc_src VALUES ('   ', 1);
+                INSERT INTO q_fu_bc_src VALUES (CHR(9) || 'x', 1);
+                INSERT INTO q_fu_bc_tgt VALUES ('   ', 1);
+                INSERT INTO q_fu_bc_tgt VALUES (CHR(9) || 'x', 2);
                 COMMIT;
                 """);
         }
@@ -307,6 +313,11 @@ public sealed class OracleCompareTests
             var pc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_pc_src"), Target = Table(h, "q_fu_pc_tgt") })).CompareId);
             Assert.Null(pc.Error);
             Assert.Equal((0, 0, 1, 2), (pc.SourceOnly, pc.TargetOnly, pc.Different, pc.Identical));
+            // An all-blank CHAR key is empty text to the merge, so the server sorts it first too (NLSSORT alone kept its
+            // blanks and put it after CHR(9) || 'x').
+            var bc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bc_src"), Target = Table(h, "q_fu_bc_tgt") })).CompareId);
+            Assert.Null(bc.Error);
+            Assert.Equal((0, 0, 1, 1), (bc.SourceOnly, bc.TargetOnly, bc.Different, bc.Identical));
 
             // A fresh table compare to sync from: the compares above replaced the first one (a tab keeps only the latest few).
             var fresh = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") });

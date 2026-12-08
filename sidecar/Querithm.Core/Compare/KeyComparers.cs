@@ -65,11 +65,16 @@ public static class KeyComparers
         {
             // 23:59:59.99999995 rounds to the next day: the next day of the label's own calendar (Oracle's 1582-10-04 is
             // followed by 1582-10-15), not the next number.
-            // Past 9999-12-31 (an "end of time" 23:59:59.999999999) the number simply runs on: one tick after the last day.
-            if (time >= TimeSpan.TicksPerDay && !(year == 9999 && month == 12 && day == 31))
+            if (time >= TimeSpan.TicksPerDay)
             {
-                if (!NextDay(ref year, ref month, ref day)) return false;
-                time -= TimeSpan.TicksPerDay;
+                // An "end of time" 9999-12-31 23:59:59.999999999 has no next day: the last tick, as SQL Server's
+                // datetime2(7) holds that value (9999-12-31 23:59:59.9999999).
+                if (year == 9999 && month == 12 && day == 31) time = TimeSpan.TicksPerDay - 1;
+                else
+                {
+                    if (!NextDay(ref year, ref month, ref day)) return false;
+                    time -= TimeSpan.TicksPerDay;
+                }
             }
             return FromLabel(year, month, day, time, out ticks);
         }

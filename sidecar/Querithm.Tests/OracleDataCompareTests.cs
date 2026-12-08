@@ -57,11 +57,13 @@ public sealed class OracleDataCompareTests
         OracleCharsets.Set(cp1252, "WE8MSWIN1252", "AL16UTF16");
         using var unknown = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
         Assert.Equal("NLSSORT(\"NAME\", 'NLS_SORT=BINARY')", D.OrderExpression("\"NAME\"", ValueKind.Text, "VARCHAR2(40 CHAR)", utf8));
-        Assert.Equal("NLSSORT(\"C\", 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(3)", cp1252));
+        Assert.Equal("NLSSORT(RTRIM(\"C\", ' '), 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(3)", cp1252));
         Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", utf8));
         // CHAR / NCHAR compare without their trailing blanks, as the merge does: TO_CHAR and SUBSTR4 keep them, so RTRIM.
         Assert.Equal("NLSSORT(TO_CHAR(RTRIM(\"N\", ' ')), 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"N\"", ValueKind.PaddedText, "NCHAR(3)", utf8));
         Assert.Contains("SUBSTR4(RTRIM(\"C\", ' '), 500, 499)", D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(2000)", utf8));
+        Assert.StartsWith("NLSSORT(RTRIM(\"C\", ' '), 'NLS_SORT=BINARY') NULLS FIRST, CASE WHEN LENGTHB(RTRIM(\"C\", ' ')) > 1999 THEN",
+            D.OrderExpression("\"C\"", ValueKind.PaddedText, "CHAR(2000)", utf8)); // NLSSORT keeps an all-blank CHAR's blanks: trimmed first
         // A UTF8 (CESU-8) national character set beside an AL32UTF8 database: one ASCII code point is one byte there.
         using var utf8National = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
         OracleCharsets.Set(utf8National, "AL32UTF8", "UTF8");

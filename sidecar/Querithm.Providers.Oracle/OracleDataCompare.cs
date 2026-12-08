@@ -74,19 +74,21 @@ public sealed class OracleDataCompare : IDataCompareDialect
         var bytes = columnType?.Contains("BYTE", StringComparison.OrdinalIgnoreCase) == true && !national;
         // At most this many code points: the declared length counts characters, UTF-16 units or bytes, each at least one.
         // Unknown: the longest the type holds — CHAR / NCHAR 2,000 bytes, the rest a VARCHAR2's; in UTF-16 2 bytes a unit.
-        var unitBytes = national && cs?.National != "UTF8" ? 2 : 1;
+        var unitBytes = national && cs?.National == "AL16UTF16" ? 2 : 1; // unknown: the more characters, UTF8's
         var codePoints = hasLength ? t.Length!.Value : (t.Kind is OracleValueKind.Char or OracleValueKind.NChar ? 2000 : maxString) / unitBytes;
         // A stored value never holds more bytes than a VARCHAR2 can; only the AL32UTF8 form of UTF-16 text may.
         var longestBytes = bytes ? codePoints : convert ? codePoints * 3L : Math.Min((long)codePoints * perCodePoint, maxString); // UTF-16: 3 AL32UTF8 bytes a unit at most
         string Key(string expr) => $"NLSSORT({(convert ? $"TO_CHAR({expr})" : expr)}, 'NLS_SORT=BINARY')";
-        // CHAR / NCHAR: the merge compares without trailing blanks, so the server does too. NLSSORT strips them from a CHAR
-        // itself (measured), but TO_CHAR and SUBSTR4 return VARCHAR2 with the blanks kept: 'ab' and 'ab' || CHR(9) would
-        // sort apart. An all-blank value trims to NULL, the smallest, as the merge's empty text is.
+        // CHAR / NCHAR: the merge compares without trailing blanks, so the server does too, in every form. NLSSORT strips a
+        // CHAR's blanks itself except from an all-blank value (measured: '   ' keeps them and sorted after CHR(9) || 'x'),
+        // and TO_CHAR and SUBSTR4 return VARCHAR2 with them kept ('ab' || CHR(9) sorted before 'ab'). An all-blank value
+        // trims to NULL, the smallest, as the merge's empty text is. The guard measures the trimmed value, so a padded
+        // CHAR(2000) value pays for pieces only when it is long.
         var padded = kind == ValueKind.PaddedText;
         var source = padded ? $"RTRIM({columnExpr}, ' ')" : columnExpr;
         var nulls = padded ? " NULLS FIRST" : "";
         var keyBytes = SortKeyBytes(maxString);
-        if (longestBytes <= keyBytes) return Key(convert ? source : columnExpr) + nulls;
+        if (longestBytes <= keyBytes) return Key(source) + nulls;
         var piece = keyBytes / perCodePoint;
         var pieces = (codePoints + piece - 1) / piece;
         var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -96,10 +98,10 @@ public sealed class OracleDataCompare : IDataCompareDialect
         // (200,000 keys of 100 bytes in a VARCHAR2(4000), sorted on the fixture: 0.73–0.84 s one item, 0.85–1.14 s this,
         // 1.31–1.95 s every piece for every row). A later piece past a value's end is NULL, and NULL comes first: a value
         // that is a prefix of another sorts before it.
-        var head = (convert ? Piece(0) : Key(columnExpr)) + nulls;
+        var head = (convert ? Piece(0) : Key(source)) + nulls;
         // More than the head can hold: past the first piece's code points for converted text (each at least 2 bytes in
         // AL16UTF16, 1 in Oracle's UTF8), past the key's bytes otherwise.
-        var guard = string.Create(inv, $"LENGTHB({columnExpr}) > {(!convert ? keyBytes : cs?.National == "AL16UTF16" ? 2 * piece : piece)}");
+        var guard = string.Create(inv, $"LENGTHB({source}) > {(!convert ? keyBytes : cs?.National == "AL16UTF16" ? 2 * piece : piece)}");
         return string.Join(", ", new[] { head }.Concat(Enumerable.Range(1, pieces - 1).Select(i => $"CASE WHEN {guard} THEN {Piece(i)} END NULLS FIRST")));
     }
 
