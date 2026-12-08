@@ -12,7 +12,12 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
 {
     readonly ConcurrentDictionary<string, Capabilities> _caps = new();
 
-    async Task<T> WithConnectionAsync<T>(Session s, Func<PhysicalConnection, Task<T>> work, CancellationToken ct, string? database = null, bool lockHeld = false)
+    /// <summary>
+    /// Runs <paramref name="work"/> on a connection of the session. The work gets the token for its driver calls
+    /// (<see cref="DriverToken"/>): on TiDB a cancel or deadline stops its statement through the provider first, so the
+    /// tab's pinned connection — and the transaction open on it — is kept (Phase D7).
+    /// </summary>
+    async Task<T> WithConnectionAsync<T>(Session s, Func<PhysicalConnection, CancellationToken, Task<T>> work, CancellationToken ct, string? database = null, bool lockHeld = false)
     {
         if (s.SessionOwned)
         {
@@ -20,7 +25,8 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal))
                 throw new QuerithmException("unsupported", "This connection reaches one database; open the other one in a tab of its own.");
             await using var lease = await sessions.LeaseAsync(s, ct, lockHeld).ConfigureAwait(false);
-            return await sessions.PinnedReadAsync(s, lease.Conn, () => work(lease.Conn), ct).ConfigureAwait(false);
+            using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
+            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.Run(work(lease.Conn, leased.Token)), ct).ConfigureAwait(false);
         }
         if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal) && s.Pinned == null)
         {
@@ -30,16 +36,18 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             try
             {
                 using var stuck = CloseIfStuck(c, s.Provider, ct);
-                return await work(c).ConfigureAwait(false);
+                using var other = DriverToken.For(s.Provider, c.Db, ct);
+                return await other.Run(work(c, other.Token)).ConfigureAwait(false);
             }
             finally { await pool.ReturnAsync(c).ConfigureAwait(false); }
         }
         var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
         try
         {
-            if (!borrowed) return await sessions.PinnedReadAsync(s, conn, () => work(conn), ct).ConfigureAwait(false); // the user's transaction lives there
+            using var driver = DriverToken.For(s.Provider, conn.Db, ct);
+            if (!borrowed) return await sessions.PinnedReadAsync(s, conn, () => driver.Run(work(conn, driver.Token)), ct).ConfigureAwait(false); // the user's transaction lives there
             using var stuck = CloseIfStuck(conn, s.Provider, ct);
-            return await work(conn).ConfigureAwait(false);
+            return await driver.Run(work(conn, driver.Token)).ConfigureAwait(false);
         }
         finally { await sessions.ReleaseAsync(s, conn, borrowed).ConfigureAwait(false); }
     }
@@ -76,12 +84,16 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
     }
 
     /// <summary>Runs <paramref name="work"/> on a connection of the session, on <paramref name="database"/> when it is another one.</summary>
-    public Task<T> OnConnectionAsync<T>(string sessionId, string? database, Func<System.Data.Common.DbConnection, Task<T>> work, CancellationToken ct)
+    public Task<T> OnConnectionAsync<T>(string sessionId, string? database, Func<System.Data.Common.DbConnection, Task<T>> work, CancellationToken ct) =>
+        OnConnectionAsync(sessionId, database, (c, _) => work(c), ct);
+
+    /// <summary>The same, with the token for the work's driver calls (see <see cref="WithConnectionAsync{T}"/>).</summary>
+    public Task<T> OnConnectionAsync<T>(string sessionId, string? database, Func<System.Data.Common.DbConnection, CancellationToken, Task<T>> work, CancellationToken ct)
     {
         var s = sessions.Get(sessionId);
         if (database != null && s.Pinned != null && !s.SessionOwned && !string.Equals(database, s.Database, StringComparison.Ordinal))
             throw new QuerithmException("txOpen", "The session has an open transaction on another database. Commit or roll it back first.");
-        return WithConnectionAsync(s, c => work(c.Db), ct, database);
+        return WithConnectionAsync(s, (c, dct) => work(c.Db, dct), ct, database);
     }
 
     public static string Hash(string definition)
@@ -94,7 +106,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
     public async Task<DefinitionResult> DefinitionAsync(DefinitionParams p, CancellationToken ct)
     {
         var s = sessions.Get(p.SessionId);
-        var def = await WithConnectionAsync(s, c => s.Provider.Metadata.GetDefinitionAsync(c.Db, p.Object, ct), ct, p.Object.Database).ConfigureAwait(false)
+        var def = await WithConnectionAsync(s, (c, dct) => s.Provider.Metadata.GetDefinitionAsync(c.Db, p.Object, dct), ct, p.Object.Database).ConfigureAwait(false)
                   ?? throw new QuerithmException("noDefinition", $"No definition is available for {p.Object.Schema}.{p.Object.Name}: it may be encrypted, not visible to this login (VIEW DEFINITION), or not a module.");
         if (p.Object.ObjectId is { } oid && (p.Object.Database ?? s.Database) is { } db)
             metadata.Store.CacheDefinition(s.Profile.Id, db, oid, def);
@@ -113,7 +125,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
     public async Task<Dependency[]> DependenciesAsync(DefinitionParams p, CancellationToken ct)
     {
         var s = sessions.Get(p.SessionId);
-        return await WithConnectionAsync(s, c => s.Provider.Metadata.GetDependenciesAsync(c.Db, p.Object, ct), ct, p.Object.Database).ConfigureAwait(false);
+        return await WithConnectionAsync(s, (c, dct) => s.Provider.Metadata.GetDependenciesAsync(c.Db, p.Object, dct), ct, p.Object.Database).ConfigureAwait(false);
     }
 
     public async Task<SqlText> ScriptAsync(ScriptParams p, CancellationToken ct)
@@ -128,9 +140,9 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         string sql;
         try
         {
-            sql = await WithConnectionAsync(s, c => p.Arguments is { } a
-                ? s.Provider.Scripter.ScriptExecuteAsync(c.Db, p.Object, a, ct)
-                : s.Provider.Scripter.ScriptAsync(c.Db, p.Object, p.Kind, p.WithBody, ct), ct, p.Object.Database).ConfigureAwait(false);
+            sql = await WithConnectionAsync(s, (c, dct) => p.Arguments is { } a
+                ? s.Provider.Scripter.ScriptExecuteAsync(c.Db, p.Object, a, dct)
+                : s.Provider.Scripter.ScriptAsync(c.Db, p.Object, p.Kind, p.WithBody, dct), ct, p.Object.Database).ConfigureAwait(false);
         }
         catch (ArgumentException ex) when (p.Arguments != null)
         {
@@ -146,13 +158,13 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         MetadataService.CheckIds(p.ObjectIds, p.SessionId, p.Database);
         var s = sessions.Get(p.SessionId);
         if (p.ObjectIds.Length == 0) return [];
-        return await WithConnectionAsync(s, c => s.Provider.Metadata.GetRowCountsAsync(c.Db, p.ObjectIds, ct), ct, p.Database).ConfigureAwait(false);
+        return await WithConnectionAsync(s, (c, dct) => s.Provider.Metadata.GetRowCountsAsync(c.Db, p.ObjectIds, dct), ct, p.Database).ConfigureAwait(false);
     }
 
     public async Task<DatabaseInfo[]> DatabasesAsync(SessionRef p, CancellationToken ct)
     {
         var s = sessions.Get(p.SessionId);
-        return await WithConnectionAsync(s, c => s.Provider.ListDatabasesAsync(c.Db, ct), ct).ConfigureAwait(false);
+        return await WithConnectionAsync(s, (c, dct) => s.Provider.ListDatabasesAsync(c.Db, dct), ct).ConfigureAwait(false);
     }
 
     public const int MaxLinkedNameLength = 256;
@@ -190,7 +202,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         var provider = RequireLinkedServers(s);
         try
         {
-            return await WithConnectionAsync(s, c => work(provider, c.Db), ct).ConfigureAwait(false);
+            return await WithConnectionAsync(s, (c, _) => work(provider, c.Db), ct).ConfigureAwait(false);
         }
         catch (NotSupportedException ex)
         {
@@ -254,11 +266,11 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         // edit, disconnect, a changed file grant) reads them again (Phase D0a).
         var key = $"{s.Profile.Id}|{s.Database}|{sessions.CredentialEpoch(s.Profile.Id)}";
         if (_caps.TryGetValue(key, out var cached)) return cached;
-        var caps = await WithConnectionAsync(s, async c =>
+        var caps = await WithConnectionAsync(s, async (c, dct) =>
         {
-            var basic = await s.Provider.GetCapabilitiesAsync(c.Db, ct).ConfigureAwait(false);
-            if (s.Provider.Trace is { } trace) basic = basic with { Trace = await trace.CheckAsync(c.Db, ct).ConfigureAwait(false) };
-            if (s.Provider.Debugger is { } dbg) basic = basic with { Debugger = await dbg.CheckAsync(c.Db, ct).ConfigureAwait(false) };
+            var basic = await s.Provider.GetCapabilitiesAsync(c.Db, dct).ConfigureAwait(false);
+            if (s.Provider.Trace is { } trace) basic = basic with { Trace = await trace.CheckAsync(c.Db, dct).ConfigureAwait(false) };
+            if (s.Provider.Debugger is { } dbg) basic = basic with { Debugger = await dbg.CheckAsync(c.Db, dct).ConfigureAwait(false) };
             return FeatureGuard.Apply(s.Provider, basic with { Product = basic.Product ?? s.Provider.Product(c.Db) });
         }, ct).ConfigureAwait(false);
         _caps[key] = caps;

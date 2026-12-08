@@ -255,6 +255,19 @@ public sealed class TiDbProviderRulesTests
         Assert.Contains("8.5 and later", TiDbProvider.ServerRefusal("8.0.11-TiDB-vX"));
     }
 
+    /// <summary>Releases before the pinned 8.5 LTS (no fixture runs them) are refused at connect, with the version said.</summary>
+    [Theory]
+    [InlineData("8.0.11-TiDB-v8.4.0", "8.4.0")]
+    [InlineData("8.0.11-TiDB-v8.1.2", "8.1.2")]
+    [InlineData("8.0.11-TiDB-v7.5.6", "7.5.6")]
+    [InlineData("8.0.11-TiDB-v7.1.0", "7.1.0")]
+    [InlineData("5.7.25-TiDB-v6.5.12", "6.5.12")]
+    [InlineData("5.7.25-TiDB-v5.4.3", "5.4.3")]
+    public void A_release_before_the_supported_one_is_refused_with_its_version(string raw, string version)
+    {
+        Assert.Equal($"This TiDB server is version {version}; Querithm works with TiDB 8.5 and later.", TiDbProvider.ServerRefusal(raw));
+    }
+
     [Fact]
     public void The_driver_gets_no_command_timeout_and_core_cancels_through_the_provider()
     {
@@ -274,11 +287,12 @@ public sealed class TiDbProviderRulesTests
     [Fact]
     public void Features_tidb_lacks_are_refused_with_the_reason()
     {
-        foreach (var f in new[] { Feature.ChangeDatabase, Feature.Transactions, Feature.DataEdit, Feature.Import, Feature.References }) Assert.Null(P.FeatureRefusal(f));
-        foreach (var f in new[] { Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply })
-            Assert.Equal(TiDbProvider.CompareRefusal, P.FeatureRefusal(f));
-        Assert.Equal(TiDbProvider.MonitorRefusal, P.FeatureRefusal(Feature.Monitor));
-        Assert.Null(P.Activity);
+        foreach (var f in new[] { Feature.ChangeDatabase, Feature.Transactions, Feature.DataEdit, Feature.Import, Feature.References,
+                     Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply }) Assert.Null(P.FeatureRefusal(f));
+        Assert.IsType<TiDbSchemaCompare>(P.SchemaCompare);
+        Assert.IsType<TiDbDataCompare>(P.DataCompare);
+        Assert.Null(P.FeatureRefusal(Feature.Monitor));
+        Assert.IsType<TiDbActivity>(P.Activity);
         Assert.Null(P.LinkedServers);
         Assert.IsType<TiDbLanguageService>(P.Language);
         Assert.IsType<TiDbPlans>(P.Plans);
@@ -327,6 +341,9 @@ public sealed class TiDbProviderRulesTests
         Assert.Equal("Duplicate entry", Assert.Single(P.TranslateException(MySqlExceptionFor(1062, "Duplicate entry"), "INSERT")).Message);
         Assert.True(P.IsCancelError(MySqlExceptionFor(1317, "Query execution was interrupted")));
         Assert.False(P.IsCancelError(MySqlExceptionFor(3024, "maximum statement execution time exceeded")));
+        // A stop inside TiDB's memory tables (information_schema) is said in the user's terms too.
+        Assert.Contains("max_execution_time", Assert.Single(P.TranslateException(MySqlExceptionFor(1105, "context canceled"), "SELECT 1")).Message);
+        Assert.Equal("other", Assert.Single(P.TranslateException(MySqlExceptionFor(1105, "other"), "SELECT 1")).Message);
     }
 
     /// <summary>MySqlConnector raises these itself; its constructors are internal (as MySqlTransactionStateTests builds them).</summary>
@@ -339,5 +356,196 @@ public sealed class TiDbProviderRulesTests
             .OrderBy(c => c.GetParameters().Length).First();
         var args = ctor.GetParameters().Select((p, i) => i == 0 ? (MySqlErrorCode)number : p.ParameterType == typeof(string) ? (object)message : null).ToArray();
         return (MySqlException)ctor.Invoke(args);
+    }
+}
+
+/// <summary>Phase D7 TiDB compare rules (TiDbCompare.cs); the scripts against the pinned server are in Integration/TiDbCompareTests.</summary>
+public sealed class TiDbCompareRulesTests
+{
+    static readonly TiDbSchemaCompare Sc = new();
+    static readonly ISchemaCompareDialect D = Sc;
+
+    [Theory]
+    [InlineData("PK_AUTO_RANDOM_BITS=5", "auto_random(5)", 0)]
+    [InlineData("PK_AUTO_RANDOM_BITS=4, RANGE BITS=54", "auto_random(4, 54)", 0)]
+    [InlineData("SHARD_BITS=4", null, 4)]
+    [InlineData("NOT_SHARDED(PK_IS_HANDLE)", null, 0)]
+    [InlineData("NOT_SHARDED", null, 0)]
+    [InlineData(null, null, 0)]
+    public void The_sharding_info_tidb_reports_becomes_auto_random_or_shard_bits(string? info, string? autoRandom, int shard) =>
+        Assert.Equal((autoRandom, shard), TiDbSchemaCompare.Sharding(info));
+
+    [Fact]
+    public void Table_options_are_written_and_read_back_on_tokens()
+    {
+        var text = TiDbSchemaCompare.OptionsText("utf8mb4_bin", 4, "p`1");
+        Assert.Equal("COLLATE=utf8mb4_bin SHARD_ROW_ID_BITS=4 PLACEMENT POLICY=`p``1`", text);
+        Assert.Equal(("utf8mb4_bin", 4, "p`1"), TiDbSchemaCompare.ReadOptions(text));
+        Assert.Null(TiDbSchemaCompare.OptionsText(null, 0, null));
+        Assert.Equal(((string?)null, 0, (string?)null), TiDbSchemaCompare.ReadOptions(null));
+    }
+
+    static ModelTable T(string? options, ModelKey? pk = null) => new()
+    {
+        Schema = "db", Name = "t", Columns = [new ModelColumn { Name = "id", Type = "bigint" }], PrimaryKey = pk, Options = options,
+    };
+
+    [Fact]
+    public void Only_the_options_that_changed_are_altered_and_a_removed_one_goes_back_to_its_default()
+    {
+        Assert.Equal("ALTER TABLE `db`.`t` SHARD_ROW_ID_BITS=3;", D.AlterTableOptions(T("COLLATE=utf8mb4_bin"), T("COLLATE=utf8mb4_bin SHARD_ROW_ID_BITS=3")));
+        Assert.Equal("ALTER TABLE `db`.`t` SHARD_ROW_ID_BITS=0 PLACEMENT POLICY=DEFAULT;",
+            D.AlterTableOptions(T("COLLATE=utf8mb4_bin SHARD_ROW_ID_BITS=3 PLACEMENT POLICY=`p`"), T("COLLATE=utf8mb4_bin")));
+        Assert.Equal("ALTER TABLE `db`.`t` COLLATE=utf8mb4_general_ci;", D.AlterTableOptions(T("COLLATE=utf8mb4_bin"), T("COLLATE=utf8mb4_general_ci")));
+        Assert.Null(D.AlterTableOptions(T("COLLATE=utf8mb4_bin"), T("COLLATE=utf8mb4_bin")));
+        // MySQL's compare has no options: none are scripted there.
+        Assert.Null(((ISchemaCompareDialect)new MySqlSchemaCompare()).AlterTableOptions(T("COLLATE=a"), T("COLLATE=b")));
+    }
+
+    [Fact]
+    public void A_new_table_carries_its_key_kind_auto_random_and_options()
+    {
+        var t = new ModelTable
+        {
+            Schema = "db", Name = "t", Options = "COLLATE=utf8mb4_bin SHARD_ROW_ID_BITS=4",
+            Columns = [new ModelColumn { Name = "id", Type = "bigint", Identity = "auto_random(4, 54)" }, new ModelColumn { Name = "n", Type = "int", Nullable = true }],
+            PrimaryKey = new ModelKey { Name = "PRIMARY", Columns = ["id"], Kind = "CLUSTERED" },
+        };
+        var sql = D.CreateTable(t);
+        Assert.Contains("`id` bigint NOT NULL AUTO_RANDOM(4, 54)", sql);
+        Assert.Contains("PRIMARY KEY (`id`) CLUSTERED", sql);
+        Assert.EndsWith(") COLLATE=utf8mb4_bin SHARD_ROW_ID_BITS=4;", sql);
+        // Options from a saved model file are written again from their tokens, never pasted.
+        Assert.EndsWith(") SHARD_ROW_ID_BITS=4;", D.CreateTable(t with { Options = "SHARD_ROW_ID_BITS=4; DROP TABLE x" }));
+        Assert.EndsWith("\n);", D.CreateTable(t with { Options = "COLLATE=`x; DROP TABLE t; --`" })); // a collation must be a name
+        Assert.Null(D.AlterTableOptions(T("COLLATE=utf8mb4_bin"), T("COLLATE=`x; DROP TABLE t`")));
+        // A key kind or an AUTO_RANDOM that is not the reader's own shape is not written either.
+        var odd = t with
+        {
+            Columns = [new ModelColumn { Name = "id", Type = "bigint", Identity = "auto_random(5); DROP TABLE x" }],
+            PrimaryKey = t.PrimaryKey with { Kind = "CLUSTERED; DROP TABLE x" },
+        };
+        Assert.DoesNotContain("DROP TABLE x", D.CreateTable(odd));
+        Assert.Equal("ALTER TABLE `db`.`t` ADD PRIMARY KEY (`id`) NONCLUSTERED;", D.AddKey(t, new ModelKey { Name = "PRIMARY", Columns = ["id"], Kind = "NONCLUSTERED" }, true));
+        // MySQL's model has neither: its DDL is unchanged.
+        var mysql = new MySqlSchemaCompare().CreateTable(t with { Options = null, PrimaryKey = t.PrimaryKey with { Kind = null }, Columns = [new ModelColumn { Name = "id", Type = "int", Identity = "auto_increment" }] });
+        Assert.Contains("PRIMARY KEY (`id`)\n);", mysql);
+        Assert.Contains("AUTO_INCREMENT", mysql);
+    }
+
+    [Fact]
+    public void What_tidb_cannot_change_in_place_is_refused_with_the_reason()
+    {
+        var clustered = new ModelKey { Name = "PRIMARY", Columns = ["k"], Kind = "CLUSTERED" };
+        var nonclustered = clustered with { Kind = "NONCLUSTERED" };
+        Assert.Contains("cannot drop a clustered primary key", D.KeyChangeRefusal(clustered, nonclustered));
+        Assert.Contains("only as NONCLUSTERED", D.KeyChangeRefusal(nonclustered, clustered));
+        Assert.Contains("only as NONCLUSTERED", D.KeyChangeRefusal(null, clustered));
+        Assert.Null(D.KeyChangeRefusal(nonclustered, nonclustered with { Columns = ["k", "v"] }));
+        Assert.Null(D.KeyChangeRefusal(null, nonclustered));
+        var plain = new ModelColumn { Name = "id", Type = "bigint" };
+        Assert.Contains("AUTO_RANDOM", D.AlterColumnRefusal(plain, plain with { Identity = "auto_random(5)" }));
+        Assert.Contains("AUTO_RANDOM", D.AlterColumnRefusal(plain with { Identity = "auto_random(5)" }, plain with { Identity = "auto_random(4)" }));
+        Assert.Null(D.AlterColumnRefusal(plain, plain with { Type = "int" }));
+    }
+
+    [Fact]
+    public void Not_enforced_checks_are_read_from_show_create_table_on_tokens()
+    {
+        const string create = """
+            CREATE TABLE `d` (
+              `id` int NOT NULL,
+              `n` int DEFAULT NULL,
+              PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,
+              CONSTRAINT `ck_n` CHECK ((`n` > 0)) /*!80016 NOT ENFORCED */,
+              CONSTRAINT `ck_m` CHECK ((`n` < 100)),
+              CONSTRAINT `ck_s` CHECK ((`n` <> 'NOT ENFORCED'))
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+            """;
+        Assert.Equal(["ck_n"], TiDbSchemaCompare.NotEnforcedChecks(create));
+    }
+
+    [Fact]
+    public void Data_compare_pads_text_keys_like_utf8mb4_bin_and_the_sync_allows_auto_random_ids_for_itself()
+    {
+        IDataCompareDialect d = new TiDbDataCompare();
+        Assert.True(d.PadsTrailingSpaces);
+        Assert.False(((IDataCompareDialect)new MySqlDataCompare()).PadsTrailingSpaces);
+        Assert.StartsWith("SET SESSION allow_auto_random_explicit_insert = ON;", d.SyncTransaction.Begin);
+        Assert.EndsWith("SET SESSION allow_auto_random_explicit_insert = OFF;", d.SyncTransaction.Commit);
+        Assert.Contains("tidb_mem_quota_query", d.SyncNote);
+        Assert.Null(((IDataCompareDialect)new MySqlDataCompare()).SyncNote);
+        Assert.True(d.SnapshotTooOld(TiDbProviderRulesTests.MySqlExceptionFor(1146, "Table 'db.t' doesn't exist")));
+        Assert.True(d.SnapshotTooOld(TiDbProviderRulesTests.MySqlExceptionFor(1105, "cannot set read timestamp to a future time, readTS: 1")));
+        Assert.False(d.SnapshotTooOld(TiDbProviderRulesTests.MySqlExceptionFor(1105, "other")));
+    }
+}
+
+/// <summary>Phase D7 TiDB activity monitor rules (TiDbActivity.cs); the same against the pinned server is in Integration/TiDbMonitorTests.</summary>
+public sealed class TiDbMonitorRulesTests
+{
+    static readonly TiDbActivity A = new();
+
+    [Theory]
+    [InlineData("172.19.0.12:10080", true)]
+    [InlineData("tidb-1.cluster.local:10080", true)]
+    [InlineData("[::1]:10080", true)]
+    [InlineData("", false)]
+    [InlineData("a b:1", false)]
+    [InlineData("x';KILL 1;--", false)]
+    public void A_session_instance_is_a_tidb_servers_address(string instance, bool valid) => Assert.Equal(valid, A.IsValidInstance(instance));
+
+    [Fact]
+    public void A_cancel_names_the_running_statement_by_its_64_hex_digest()
+    {
+        Assert.True(A.IsValidStatementStart("573e4adca7ce1a5fbbae7607ccc46ab44675c7c49056c7245e95e120e2e07feb"));
+        Assert.False(A.IsValidStatementStart("573e4adc"));
+        Assert.False(A.IsValidStatementStart(new string('g', 64)));
+        Assert.Equal((Lock: "Lock", Other: "Other"), (A.WaitCategory(TiDbActivity.LockWait), A.WaitCategory("anything")));
+    }
+
+    [Fact]
+    public void Panes_tidb_lacks_are_degraded_with_the_reason_and_kills_of_others_need_super()
+    {
+        var full = TiDbActivity.Capabilities(new TiDbActivity.Probe("8.5.8", Process: true, KillOthers: true, Login: "root@%", StatementSummary: true));
+        Assert.Equal("TiDB 8.5.8", full.ServerVersion);
+        Assert.True(full.CanTerminate && full.CanCancelRequest && full.AllSessionsVisible);
+        Assert.Null(full.TerminateReason);
+        foreach (var pane in new[] { MonitorPane.Waits, MonitorPane.Io, MonitorPane.Deadlocks })
+            Assert.False(string.IsNullOrEmpty(full.Panes.Single(p => p.Pane == pane && !p.Available).Reason));
+        Assert.True(full.Panes.Single(p => p.Pane == MonitorPane.TopQueries).Available);
+        var limited = TiDbActivity.Capabilities(new TiDbActivity.Probe("8.5.8", Process: false, KillOthers: false, Login: "app@%", StatementSummary: false));
+        Assert.Contains("PROCESS", limited.SessionsReason);
+        Assert.Contains("SUPER or CONNECTION_ADMIN", limited.TerminateReason);
+        Assert.Contains("tidb_enable_stmt_summary", limited.Panes.Single(p => p.Pane == MonitorPane.TopQueries && !p.Available).Reason);
+    }
+
+    [Fact]
+    public void The_kill_is_prepared_on_the_server_from_the_row_that_still_matches()
+    {
+        var cancel = TiDbActivitySession.GuardedKill("QUERY", statement: true);
+        Assert.Contains("KILL TIDB QUERY", cancel);
+        Assert.Contains("p.ID = @id AND p.INSTANCE = @inst AND p.COMMAND <> 'Sleep' AND p.DIGEST = @dg", cancel);
+        Assert.Contains("IFNULL(@q_kill, 'DO 0')", cancel);
+        Assert.DoesNotContain("@dg", TiDbActivitySession.GuardedKill("CONNECTION", statement: false));
+    }
+
+    [Theory]
+    [InlineData("""{"db_id":2,"db_name":"q_d7_tidb","table_id":98,"table_name":"mon_it","handle_type":"int","handle_value":"1"}""", "q_d7_tidb", "mon_it")]
+    [InlineData("""{"db_name":"d","table_name":"t","index_name":"ix","index_values":["1"]}""", "d", "t.ix")]
+    [InlineData("7480000000000000625F728000000000000001", null, null)]
+    [InlineData("{not json", null, null)]
+    [InlineData(null, null, null)]
+    public void A_lock_key_is_named_by_the_table_tidb_decoded_it_to(string? keyInfo, string? db, string? obj) =>
+        Assert.Equal((db, obj), TiDbActivitySession.KeyObject(keyInfo));
+
+    [Fact]
+    public void Core_takes_tidbs_session_ids_past_two_to_the_31()
+    {
+        var rules = Querithm.Core.Monitoring.MonitorRules.For(Engine.TiDb);
+        Assert.True(rules.MaxSessionId > int.MaxValue);
+        Assert.Equal(9_007_199_254_740_991L, rules.MaxSessionId); // what a JavaScript number holds exactly
+        Assert.True(rules.CancelNeedsStatementStart);
+        Assert.Equal("lock:", rules.LockWaitPrefix);
     }
 }

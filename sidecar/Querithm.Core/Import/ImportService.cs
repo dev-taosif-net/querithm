@@ -333,7 +333,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         {
             JobId = jobId, Phase = "loading", RowsProcessed = src.Row, RowsLoaded = loaded, BytesProcessed = src.BytesRead, TotalBytes = src.TotalBytes, Rejected = rejected,
             ElapsedMs = sw.Elapsed.TotalMilliseconds,
-        }));
+        }), ctx.Ct);
         string? error = null;
         string? errorCode = null;
         var cancelled = false;
@@ -341,14 +341,21 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         var tx = !single ? new BulkTransaction(BulkTxMode.Batches, Math.Max(1, options.CommitEvery ?? 10_000)) : inTx ? new BulkTransaction(BulkTxMode.Caller) : new BulkTransaction(BulkTxMode.Own);
         var control = session.Provider.Transactions;
         var savepointSet = false;
+        // The load's driver token (TiDB: a cancel stops the running batch through the provider first); a cancel between
+        // batches ends it when the loader asks for the next row (MappedRows). Disposed before the savepoint's release.
+        using var driver = ctx.DriverScope();
         try
         {
             if (tx.Mode == BulkTxMode.Caller)
             {
-                await control.SavepointAsync(db, Savepoint, ctx.Ct).ConfigureAwait(false);
+                await control.SavepointAsync(db, Savepoint, driver.Token).ConfigureAwait(false);
                 savepointSet = true;
             }
-            await loader.LoadAsync(db, target, rows, options, tx, session.Profile.CommandTimeoutS, ctx.Ct).ConfigureAwait(false);
+            // TiDB: no driver timeout (its timeout cancel breaks the connection, the tab's own in a transaction); a cancel or
+            // the run's end stops the load instead. Every other engine keeps the profile's timeout as before.
+            var timeoutS = session.Provider.Traits.CancelsOnlyThroughProvider ? 0 : session.Profile.CommandTimeoutS;
+            await loader.LoadAsync(db, target, rows, options, tx, timeoutS, driver.Token).ConfigureAwait(false);
+            driver.Dispose();
             if (tx.Mode == BulkTxMode.Caller)
             {
                 // Every row is in: a cancel now is too late to change anything, so the release has the cleanup bound instead.
@@ -358,6 +365,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         }
         catch (Exception ex)
         {
+            driver.Dispose(); // waits for a stop in flight: none reaches the undo below (review 2026-12-09)
             cancelled = ctx.Ct.IsCancellationRequested || ex is OperationCanceledException;
             // A COMMIT of the loader's own that the server refused on a working connection wrote nothing (that batch, in
             // batches mode); one that found its transaction already gone (SQLite / DuckDB check before sending: an
@@ -458,7 +466,8 @@ sealed class RejectLimitException(string message) : Exception(message);
 /// File rows mapped to the target columns, with the reject log and progress counters. A whitespace-only cell is NULL
 /// for the columns <paramref name="blankIsNull"/> marks (non-character types), as the profile counted it.
 /// </summary>
-sealed class MappedRows(IRowSource src, List<int> sources, bool[] blankIsNull, int maxRejects, string rejectPath, string[] fileColumns, Action<long, long> progress) : IBulkRows
+sealed class MappedRows(IRowSource src, List<int> sources, bool[] blankIsNull, int maxRejects, string rejectPath, string[] fileColumns, Action<long, long> progress,
+    CancellationToken stop = default) : IBulkRows
 {
     readonly string?[] _current = new string?[sources.Count];
     string?[]? _raw;
@@ -474,6 +483,9 @@ sealed class MappedRows(IRowSource src, List<int> sources, bool[] blankIsNull, i
 
     public bool Read()
     {
+        // A cancel between batches: the loader stops here, before the next row is sent (on TiDB the run's stop reaches only a
+        // statement the server is running).
+        stop.ThrowIfCancellationRequested();
         _raw = src.Next();
         if (_raw == null) return false;
         for (var i = 0; i < sources.Count; i++)

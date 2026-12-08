@@ -108,6 +108,17 @@ describe("buildJsonView", () => {
     expect(ok('{"text": "x", "rows": []}').jsonPlan).toBeNull();
     expect(ok('[{"text": "x", "rows": [[1, 0, "SCAN t"]]}]').explainPlan).toBe(false);
   });
+
+  it("names TiDB's plan forms (D7): the sidecar's plan table and EXPLAIN FORMAT='tidb_json'", () => {
+    const table = '[{"text": "SELECT 1", "columns": ["id", "estRows", "task", "access object", "operator info"], "rows": [["Projection_3", "1.00", "root", "", "1->Column#1"]]}]';
+    expect(ok(table).jsonPlan).toBe("tidbPlan");
+    // Three columns per row is still TiDB's when the columns are named (SQLite's form has none).
+    expect(ok('[{"text": "x", "columns": ["a", "b", "c"], "rows": [[1, 0, "x"]]}]').jsonPlan).toBe("tidbPlan");
+    const tidbJson = '[{"id": "TableReader_6", "estRows": "3333.33", "taskType": "root", "operatorInfo": "data:TableRangeScan_5", "subOperators": [{"id": "TableRangeScan_5", "estRows": "3333.33", "taskType": "cop[tikv]"}]}]';
+    expect(ok(tidbJson).jsonPlan).toBe("tidbPlan");
+    expect(ok('[{"id": "x", "estRows": 3}]').jsonPlan).toBeNull();
+    expect(ok('[{"id": "x"}]').jsonPlan).toBeNull();
+  });
 });
 
 describe("folds and search over formatted lines", () => {

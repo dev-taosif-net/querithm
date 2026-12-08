@@ -436,7 +436,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
   // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
   // MySQL's dialect: the editor's lang.* calls go to MySQL's service; the run's guard, plans, history redaction and the
   // row-limit stop use TiDB's reading in the sidecar (its /*T! comments as code). No stored routines, triggers or events;
-  // actual plans are EXPLAIN ANALYZE of SELECT / TABLE only, in a transaction rolled back; no monitor or compare yet.
+  // actual plans are EXPLAIN ANALYZE of SELECT / TABLE only, in a transaction rolled back. Completion adds TiDB's own
+  // statements and functions (engine words in completion/keywords.ts); the monitor reads TiDB's cluster tables.
   tiDb: {
     label: "TiDB",
     shortLabel: "TiDB",
@@ -465,7 +466,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     linkedServersLabel: null,
     triggerFunctions: false,
     procedures: false,
-    monitor: false,
+    monitor: true,
     serverOutput: false,
     locations: ["server"],
     hidden: true,

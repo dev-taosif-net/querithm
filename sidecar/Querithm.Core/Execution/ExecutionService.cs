@@ -156,12 +156,21 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
 }
 
 /// <summary>A Querithm-generated write running inside an execution (grid patch, import, sync): its connection and message sink.</summary>
-public sealed class ToolContext(Execution exec, Session session, PhysicalConnection conn, Action<Severity, string> message, ILogger? log = null)
+public sealed class ToolContext(Execution exec, Session session, PhysicalConnection conn, Action<Severity, string> message, ILogger? log = null,
+    TimeSpan? driverCancelDelay = null)
 {
     public Execution Execution { get; } = exec;
     public Session Session { get; } = session;
     public PhysicalConnection Connection { get; } = conn;
+    /// <summary>The run's cancel: check this one to tell a cancel from a failure.</summary>
     public CancellationToken Ct => Execution.Cts.Token;
+    /// <summary>
+    /// The token for the tool's driver calls on <see cref="Connection"/> while its statements run (Phase D7,
+    /// <see cref="DriverToken"/>): the run's own, except where the driver's cancel breaks the connection (TiDB), where a
+    /// cancel stops the statement through the provider first. Dispose it before the commit or undo that follows.
+    /// </summary>
+    public DriverToken DriverScope(bool stopThroughProvider = true) =>
+        DriverToken.For(Session.Provider, Connection.Db, Ct, driverCancelDelay, stopThroughProvider);
     public void Message(Severity severity, string text) => message(severity, text);
 
     /// <summary>
@@ -174,7 +183,11 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
         if (Session.Pinned != Connection || Session.TxState == TxState.None) return false;
         if (Session.TxState == TxState.Open) return true;
         TxState state;
-        try { state = await Session.Provider.Transactions.StateAsync(Connection.Db, Ct).ConfigureAwait(false); }
+        try
+        {
+            using var driver = DriverScope();
+            state = await driver.Run(Session.Provider.Transactions.StateAsync(Connection.Db, driver.Token)).ConfigureAwait(false);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && !Ct.IsCancellationRequested) { state = TxState.Unknown; }
         return state switch
         {
@@ -372,10 +385,14 @@ public sealed class ExecutionService : IAsyncDisposable
         var tx = ctx.Session.Provider.Transactions;
         var actual = p.Mode == PlanMode.Actual;
         var savepoint = actual && ctx.Session.TxState != TxState.None;
+        // Driver calls until the undo below (TiDB: a cancel stops them through the provider); disposed before the undo, which
+        // a cancel must not reach. Each step checks the run's own cancel first: a stop that finds nothing running is lost.
+        using var driver = ctx.DriverScope();
+        var dct = driver.Token;
         if (actual && ctx.Session.TxState == TxState.Unknown)
         {
             // Read it on the connection: a BEGIN inside an open transaction would end the user's, a savepoint outside one fails.
-            try { savepoint = await tx.StateAsync(db, ctx.Ct).ConfigureAwait(false) != TxState.None; }
+            try { savepoint = await tx.StateAsync(db, dct).ConfigureAwait(false) != TxState.None; }
             catch (Exception ex) when (ex is not OperationCanceledException) { savepoint = true; }
         }
         string Fail(string text)
@@ -394,19 +411,20 @@ public sealed class ExecutionService : IAsyncDisposable
             {
                 // The transaction opened while the run waited in the queue: the same refusal as at the request.
                 if (savepoint && !tx.Traits.Savepoints) return Fail(NoSavepoints(ctx.Session));
+                ctx.Ct.ThrowIfCancellationRequested();
                 try
                 {
                     if (savepoint)
                     {
                         // Set only once it exists: a rollback to a savepoint that was never made fails (on PostgreSQL it
                         // would abort the user's transaction); one cut short and left behind holds nothing.
-                        await tx.SavepointAsync(db, PlanSavepoint, ctx.Ct).ConfigureAwait(false);
+                        await tx.SavepointAsync(db, PlanSavepoint, dct).ConfigureAwait(false);
                         undo = true;
                     }
                     else
                     {
                         undo = true; // a BEGIN cut short may still have opened one; the rollback is a no-op when it did not
-                        await tx.BeginAsync(db, ctx.Ct).ConfigureAwait(false);
+                        await tx.BeginAsync(db, dct).ConfigureAwait(false);
                     }
                 }
                 catch (Exception ex) when (!ctx.Ct.IsCancellationRequested && ex is not OperationCanceledException)
@@ -418,7 +436,10 @@ public sealed class ExecutionService : IAsyncDisposable
             }
             try
             {
-                result = await plans.GetPlanAsync(db, p.Sql, p.Mode, ctx.Ct).ConfigureAwait(false);
+                ctx.Ct.ThrowIfCancellationRequested();
+                // A cancel the provider's KILL carried out may end the analysed statement as a result, not an error (TiDB):
+                // still cancelled (Run), and rolled back below.
+                result = await driver.Run(plans.GetPlanAsync(db, p.Sql, p.Mode, dct)).ConfigureAwait(false);
             }
             catch (Exception ex) when (!ctx.Ct.IsCancellationRequested && ex is not OperationCanceledException)
             {
@@ -431,6 +452,7 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         finally
         {
+            driver.Dispose();
             if (undo) await UndoPlanAsync(ctx, savepoint).ConfigureAwait(false);
         }
         FlushMessages(ctx.Execution);
@@ -1357,7 +1379,7 @@ public sealed class ExecutionService : IAsyncDisposable
             (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             exec.Hold(conn);
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
-                new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log);
+                new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log, DriverCancelDelay);
             var result = await body(ctx).ConfigureAwait(false);
             (affected, error) = outcome(result);
             exec.State = error == null ? ExecState.Done : ExecState.Failed;

@@ -90,6 +90,33 @@ public sealed class TiDbClusterTests
         Assert.Null((await Run(h, sid, "SELECT 1 AS one")).Done.Error);
     }
 
+    /// <summary>The cluster's second TiDB server: its session is listed under that server's address and a kill reaches it.</summary>
+    [IntegrationFact("QUERITHM_IT_TIDB_CLUSTER")]
+    public async Task Monitor_a_session_on_another_tidb_server_is_listed_with_its_instance_and_terminated_through_global_kill()
+    {
+        await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
+        await using var rig = new TiDbMonitorTests.Rig(First);
+        await rig.InitAsync();
+        var here = await rig.ForeignAsync(First);
+        var there = await rig.ForeignAsync(Second);
+        var (hereId, thereId) = (await TiDbMonitorTests.IdAsync(here), await TiDbMonitorTests.IdAsync(there));
+        var m = await rig.H.Rpc.MonitorStart(new MonitorStartParams { ProfileId = rig.P.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions] });
+        var snap = await rig.WaitSnapshotAsync(m.MonitorId, s => s.Sessions?.Any(r => r.Key.Id == thereId) == true && s.Sessions.Any(r => r.Key.Id == hereId));
+        var a = snap.Sessions!.Single(r => r.Key.Id == hereId);
+        var b = snap.Sessions!.Single(r => r.Key.Id == thereId);
+        Assert.NotEqual(a.Key.Instance, b.Key.Instance);
+        // The other server's session with this server's address is not that session: nothing is sent.
+        var wrong = await rig.H.Rpc.MonitorKill(new MonitorKillParams { MonitorId = m.MonitorId, Target = b.Key with { Instance = a.Key.Instance }, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true });
+        Assert.NotEqual(KillOutcome.Done, wrong.Outcome);
+        Assert.Equal(1L, Convert.ToInt64(await new MySqlCommand("SELECT 1", there).ExecuteScalarAsync()));
+        var done = await rig.H.Rpc.MonitorKill(new MonitorKillParams { MonitorId = m.MonitorId, Target = b.Key, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true });
+        Assert.Equal(KillOutcome.Done, done.Outcome);
+        await Assert.ThrowsAnyAsync<Exception>(async () =>
+        {
+            for (var i = 0; i < 50; i++) { await new MySqlCommand("SELECT 1", there).ExecuteScalarAsync(); await Task.Delay(100); }
+        });
+        await rig.H.Rpc.MonitorStop(new MonitorRef { MonitorId = m.MonitorId });
+    }
     /// <summary>
     /// Measured on 8.5.8 with TiKV stopped: a read waiting in TiDB's region retries takes the KILL at once (Cancel 82 ms);
     /// a COMMIT, which Querithm does not cancel, fails on its own with 9005 when TiDB's commit retries run out (81 s). Before

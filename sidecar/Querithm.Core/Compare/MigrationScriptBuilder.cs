@@ -346,6 +346,12 @@ public sealed class MigrationScriptBuilder
         {
             dropPk = t.PrimaryKey;
             addPk = s.PrimaryKey;
+            // Phase D7: a key the engine cannot change in place (TiDB's clustered keys) stays, with the reason.
+            if (_d.KeyChangeRefusal(dropPk, addPk) is { } why)
+            {
+                _warnings.Add($"{name}: {why}.");
+                dropPk = addPk = null;
+            }
         }
         var uniquesOut = d.Uniques.Removed.Concat(d.Uniques.Changed.Select(x => x.From)).Concat(d.Uniques.Same.Where(x => Touches(x.From.Columns)).Select(x => x.From)).ToList();
         var uniquesIn = d.Uniques.Added.Concat(d.Uniques.Changed.Select(x => x.To)).Concat(d.Uniques.Same.Where(x => Touches(x.From.Columns)).Select(x => x.To)).ToList();
@@ -402,6 +408,7 @@ public sealed class MigrationScriptBuilder
             Step(MigrationPhase.Tables, _d.AddColumn(t, c), $"add column {name}.{c.Name}");
         }
         foreach (var c in defaultsBack) Step(MigrationPhase.Tables, _d.AddDefault(t, c), $"set default of {name}.{c.Name}");
+        if (d.Options != null) Step(MigrationPhase.Tables, _d.AlterTableOptions(t, s), $"change table options of {name}");
 
         if (addPk != null) Step(MigrationPhase.Keys, _d.AddKey(s, addPk, true), $"add primary key {addPk.Name} on {name}");
         foreach (var u in uniquesIn) Step(MigrationPhase.Keys, _d.AddKey(s, u, false), $"add unique key {u.Name} on {name}");

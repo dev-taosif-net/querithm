@@ -68,7 +68,7 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
         var db = database ?? s.Database ?? throw QuerithmException.Invalid("Choose a database to compare.");
         try
         {
-            return await objects.OnConnectionAsync(sessionId, db, c => dialect.ReadModelAsync(c, ct), ct).ConfigureAwait(false);
+            return await objects.OnConnectionAsync(sessionId, db, (c, dct) => dialect.ReadModelAsync(c, dct), ct).ConfigureAwait(false);
         }
         catch (NotSupportedException ex)
         {

@@ -15,7 +15,8 @@ namespace Querithm.Intelligence.MySql;
 /// unqualified name may be a local variable or parameter, so such column hits are only "possible"; PREPARE … FROM marks
 /// dynamic SQL.
 /// </summary>
-public sealed partial class MySqlReferenceFinder : IReferenceFinder
+/// <param name="mode">How text is lexed; TiDB's (Phase D7) reads its <c>/*T! … */</c> comments as the code the server runs.</param>
+public sealed partial class MySqlReferenceFinder(MySqlLexMode? mode = null) : IReferenceFinder
 {
     static readonly StringComparer Cols = StringComparer.OrdinalIgnoreCase;
 
@@ -27,11 +28,11 @@ public sealed partial class MySqlReferenceFinder : IReferenceFinder
     }
 
     /// <summary>Non-trivia tokens; those after the first BEGIN of a CREATE PROCEDURE / FUNCTION / TRIGGER are a stored-program body.</summary>
-    static List<Tok> Flatten(string text)
+    List<Tok> Flatten(string text)
     {
         // Straight from the tokenizer's list, without a filtered copy and LINQ over it (Phase 2 slice 1a: paid back to keep
         // the scoped search as cheap as the flat one, measured on 550 views).
-        var raw = MySqlTokenizer.Tokenize(text);
+        var raw = MySqlTokenizer.Tokenize(text, mode);
         var code = 0;
         var create = false;
         var routine = false;

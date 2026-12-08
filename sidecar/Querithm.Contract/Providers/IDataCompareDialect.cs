@@ -59,6 +59,9 @@ public interface IDataCompareDialect
     /// <summary>The sync script's transaction: begin (with any session settings) and commit.</summary>
     (string Begin, string Commit) SyncTransaction { get; }
 
+    /// <summary>Phase D7: a line the sync script's header adds about the engine's transaction limits (TiDB's memory quota), or null.</summary>
+    string? SyncNote => null;
+
     /// <summary>
     /// Phase D4 S11: the engine stores an empty string as NULL (Oracle), so a compare with it on either side counts '' and
     /// NULL as one value — the difference could never be synced away.

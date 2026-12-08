@@ -574,7 +574,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // The catalog model and the DDL around a column rename come from schema compare (SQL Server only, ColumnRenameNeedsModel).
         var sc = rules.ColumnRenameNeedsModel ? r.Session.Provider.SchemaCompare : null;
         var model = sc != null && (t.Kind == RefactorKind.Column || ordered)
-            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, c => sc.ReadModelAsync(c, ct), ct).ConfigureAwait(false)
+            ? await objects.OnConnectionAsync(r.Session.Id, r.Database, (c, dct) => sc.ReadModelAsync(c, dct), ct).ConfigureAwait(false)
             : null;
         var (dropOrder, createOrder) = ordered ? Ordered(r, rewritten, model!, warnings) : (rewritten, rewritten);
         if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)

@@ -136,9 +136,8 @@ public sealed class TiDbIntegrationTests
         Assert.Equal(NamespaceModel.Databases, caps.Namespaces);
         Assert.True(caps.DataEdit.Available && caps.Import.Available && caps.Transactions.Available && caps.ChangeDatabase.Available);
         Assert.True(caps.EstimatedPlan.Available && caps.ActualPlan.Available);
-        Assert.Equal(TiDbProvider.CompareRefusal, caps.SchemaCompare.Reason);
-        Assert.Equal(TiDbProvider.CompareRefusal, caps.DataCompare.Reason);
-        Assert.Equal(TiDbProvider.MonitorRefusal, caps.Monitor.Reason);
+        Assert.True(caps.SchemaCompare.Available && caps.DataCompare.Available);
+        Assert.True(caps.Monitor.Available);
         Assert.False(caps.Trace.Available || caps.Debugger.Available);
         Assert.Equal(8, caps.MajorVersion);
         // The system databases TiDB adds are listed as system ones.
@@ -254,6 +253,60 @@ public sealed class TiDbIntegrationTests
 
     // ------------------------------------------------------------------ cancel, timeouts, row limit
 
+    /// <summary>
+    /// Item 4 of the D7 follow-ups (§16 "TiDB cancel"): outside a user batch the driver's own cancel would close the tab's
+    /// connection and the transaction open on it; Core's DriverToken stops the statement through the provider's KILL first.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Cancelling_an_actual_plan_inside_a_transaction_keeps_the_connection_and_the_transaction()
+    {
+        var (h, _, sid) = await OpenAsync();
+        await using var _ = h;
+        await Run(h, sid, "DROP TABLE IF EXISTS t_pc; CREATE TABLE t_pc (id INT PRIMARY KEY)");
+        await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+        Assert.Null((await Run(h, sid, "INSERT INTO t_pc VALUES (1)")).Done.Error);
+        var spid = (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).Spid;
+        var r = await h.Rpc.PlanGet(new PlanParams { SessionId = sid, Sql = "SELECT SLEEP(20)", Mode = PlanMode.Actual, ConfirmedRun = true });
+        await Task.Delay(800);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+        Assert.Equal(ExecState.Cancelled, (await h.Notifier.WaitDone(r.ExecutionId!)).State);
+        // The KILL ended it, not the driver's delayed cancel (4 s), which would have closed the connection.
+        Assert.True(sw.ElapsedMilliseconds < 3000, $"cancel took {sw.ElapsedMilliseconds} ms");
+        Assert.Equal(TxState.Open, await TxOf(h, sid));
+        Assert.Equal(spid, (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).Spid);
+        var (inTx, b, _) = await Run(h, sid, "SELECT COUNT(*) AS n FROM t_pc");
+        Assert.Null(inTx.Error);
+        Assert.Equal("1", Text(b.Single(), "n")); // the transaction's own row is still there
+        await h.Rpc.TxRollback(new SessionRef { SessionId = sid });
+        Assert.Equal(0L, Convert.ToInt64(await ScalarAsync("SELECT COUNT(*) FROM t_pc")));
+    }
+
+    [IntegrationFact]
+    public async Task A_read_on_the_tabs_pinned_connection_stopped_by_its_deadline_keeps_the_transaction()
+    {
+        var (h, _, sid) = await OpenAsync();
+        await using var _ = h;
+        await Run(h, sid, "DROP TABLE IF EXISTS t_rc; CREATE TABLE t_rc (id INT PRIMARY KEY)");
+        await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+        Assert.Null((await Run(h, sid, "INSERT INTO t_rc VALUES (1)")).Done.Error);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        // What a definition, script or row-count read does on the tab's connection, here a read that takes too long.
+        await Assert.ThrowsAnyAsync<Exception>(() => h.Services.Objects.OnConnectionAsync(sid, null, async (c, dct) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT SLEEP(20)";
+            return await cmd.ExecuteScalarAsync(dct);
+        }, deadline.Token));
+        Assert.True(sw.ElapsedMilliseconds < 3500, $"the read ended after {sw.ElapsedMilliseconds} ms");
+        Assert.Equal(TxState.Open, await TxOf(h, sid));
+        var (inTx, b, _) = await Run(h, sid, "SELECT COUNT(*) AS n FROM t_rc");
+        Assert.Null(inTx.Error);
+        Assert.Equal("1", Text(b.Single(), "n"));
+        await h.Rpc.TxRollback(new SessionRef { SessionId = sid });
+    }
+
     [IntegrationFact]
     public async Task Cancel_kills_the_query_and_the_connection_and_its_transaction_stay()
     {
@@ -329,7 +382,8 @@ public sealed class TiDbIntegrationTests
         var (h, _, sid) = await OpenAsync(ProfileFor(commandTimeoutS: 1));
         await using var _ = h;
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var (done, _, _) = await Run(h, sid, "SELECT COUNT(*) FROM information_schema.COLUMNS a, information_schema.COLUMNS b, information_schema.COLUMNS c");
+        // A computed read (not information_schema: a stop inside TiDB's memory tables says "context canceled", explained too).
+        var (done, _, _) = await Run(h, sid, "SET SESSION cte_max_recursion_depth = 100000000; WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000000) SELECT COUNT(*) FROM c");
         Assert.True(sw.ElapsedMilliseconds < 10_000, $"took {sw.ElapsedMilliseconds} ms");
         Assert.NotNull(done.Error);
         Assert.Contains("max_execution_time", done.Error.Message);
@@ -666,23 +720,6 @@ public sealed class TiDbIntegrationTests
             await Task.Delay(25);
         }
         throw new TimeoutException("The import did not finish.");
-    }
-
-    // ------------------------------------------------------------------ compare and monitor stay refused
-
-    [IntegrationFact]
-    public async Task Compare_and_the_monitor_are_refused_with_the_reason()
-    {
-        var (h, p, sid) = await OpenAsync();
-        await using var _ = h;
-        var compare = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.SchemaCompareRun(new SchemaCompareParams
-        {
-            Source = new CompareSide { SessionId = sid, Database = Db }, Target = new CompareSide { SessionId = sid, Database = Db },
-        }));
-        Assert.Contains("compare are not available for TiDB", compare.Message);
-        var monitor = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id }));
-        Assert.Contains("not available", monitor.Message);
-        Assert.Equal(TiDbProvider.MonitorRefusal, (await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid })).Monitor.Reason);
     }
 }
 

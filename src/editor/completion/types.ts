@@ -1,5 +1,5 @@
 // Tier-1 completion contract (§9). Synchronous, in the webview, from the cached SchemaSnapshot. Never throws.
-import type { CompletionKind, Dialect, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
+import type { CompletionKind, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
 import type { Special } from "./breadth";
 
 export type Clause =
@@ -164,6 +164,8 @@ export interface CompletionRequest {
   text: string;
   offset: number;
   dialect: Dialect;
+  /** Phase D7: the tab's engine where it adds words to its dialect's (TiDB on MySQL's). */
+  engine?: Engine;
   schema: SchemaIndex | null;
   /** Usage counts by lowercase label (procs recently used, accepted items). */
   usage?: Map<string, number>;

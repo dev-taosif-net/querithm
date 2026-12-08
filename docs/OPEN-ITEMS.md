@@ -398,28 +398,13 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 ## TiDB (Phase D7, hidden engine)
 
 Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
-`--profile tidb-cluster` (local, `QUERITHM_IT_TIDB_CLUSTER=1`).
+`--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
 
 - **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
   it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
   118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the
   smoke's default-run check that the picker does not offer it (`smoke-ui.mjs`, flip it). Next: the owner's go, then
   `BehindFlag => []` with `EngineRegistryTests` updated as for Oracle (commit a14d09b).
-- **2026-12-08 · TiDB · schema and data compare refused.** `TiDbProvider.CompareRefusal`: MySQL's compare
-  (`MySqlSchemaCompare`, model `Engine = MySql`) is not validated against TiDB's DDL (clustered keys, AUTO_RANDOM,
-  placement rules, multi-schema change) nor its online schema changes. Next: run `MySqlSchemaCompareTests` /
-  `MySqlCompareTests` shapes against the TiDB fixture with a TiDB-tagged model; expose `Feature.SchemaCompare` /
-  `DataCompare` only when those pass, apply last.
-- **2026-12-08 · TiDB · activity monitor refused.** `TiDbProvider.MonitorRefusal`; TiDB has no performance_schema threads.
-  Next: a `TiDbActivity` over `information_schema.CLUSTER_PROCESSLIST` (instance + id identity), `DATA_LOCK_WAITS`,
-  `STATEMENTS_SUMMARY`, kills by `KILL <id>` (global kill) re-checked on the server, with `MonitorRules.For(TiDb)`;
-  verify on both fixtures (two servers: a session on the other server).
-- **2026-12-08 · TiDB · non-batch cancels close the connection.** Only the user batch path gives the driver a delayed
-  token (`CancelsOnlyThroughProvider`); a cancelled token on metadata, compare, import, plan or transaction calls still
-  runs MySqlConnector's cancel, whose `SELECT SLEEP(0) INTO @var` cleanup TiDB rejects, so that connection is closed
-  (the run ends; the error says the connection was lost). Next: route those cancels through `IDbProvider.Cancel` too
-  (one helper in Core for driver calls with a token), with a `CancelRecoveryTests` case per path; or a MySqlConnector
-  change upstream (skip the cleanup on TiDB).
 - **2026-12-08 · TiDB · an undetermined commit is not reproduced.** Error code 2 ("execution result undetermined") is
   explained (`TiDbErrors.Explain`, unit test) but no fixture test makes TiDB return it: stopping TiKV before COMMIT gives
   9005 after 81 s with nothing applied. Next: on the cluster fixture, cut TiKV's network (`docker network disconnect`)
@@ -429,15 +414,11 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   plans fail (no `FORMAT=JSON`), and the guard does not read `/*T!` comments. Next, when TiDB is exposed: have
   `MySqlProvider.OpenAsync` refuse a server whose version names TiDB with "use a TiDB connection" (as the TiDB profile
   refuses MySQL), with an integration test on the fixture.
-- **2026-12-08 · TiDB · not yet covered by a TiDB test:** rename / find usages scripts (MySQL's rules, `RefactorService`),
-  completion of TiDB-only keywords and functions (none are offered: `BATCH`, `FLASHBACK`, `SPLIT`, `TIDB_*()`), and
-  "Open as plan" for a TiDB plan table in a result cell (`openAsPlan.ts` detects MySQL's JSON only). Next: a
-  `TiDbIntegrationTests` rename case like `MySqlRefactorTests`; TiDB words in the MySQL keyword lists behind the dialect;
-  a `tidbTable` plan format in `openAsPlan.ts`.
-- **2026-12-08 · TiDB · versions before 8.5 are refused, untested.** `TiDbProvider.Minimum` = 8.5 (the pinned LTS);
-  7.5 LTS lacks nothing Querithm uses that is known (savepoints 6.2, global kill 6.1, `verbose` plans), but no fixture
-  runs it. Owner decision whether to support older LTS releases. Next: pin `pingcap/tidb:v7.5.x` as a second profile and
-  run `TiDbIntegrationTests` against it before lowering `Minimum`.
+- **2026-12-09 · TiDB · releases before 8.5 are refused** (owner decision whether to support them). `TiDbProvider.Minimum` =
+  8.5, the pinned LTS; the refusal is unit-tested on faked version strings (`A_release_before_the_supported_one_is_refused…`,
+  6.5–8.4). 7.5 LTS lacks nothing Querithm is known to use (savepoints 6.2, global kill 6.1, `verbose` plans), but no
+  fixture runs it. Next, if the owner wants older releases: pin `pingcap/tidb:v7.5.x` as a second profile, run the TiDB
+  integration suites against it, then lower `Minimum`.
 - **2026-12-08 · All engines · gate runs of the D7 branch on a shared machine (four other sessions building and testing).**
   Failed in the full runs, passed alone and unrelated to the change: MariaDB `MySqlEditImportTests` (2) and
   `MySqlCompareTests` (2) waiting 15 s for a metadata refresh (15/15 alone); Vitest `Dialogs.test.tsx`,
@@ -450,13 +431,41 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   mysql / pg, `MonitorTests.B10`, `ModuleParameterDefaultsTimingTests`, `LargeDocumentBuildTests` ×4,
   `CompletionCacheTimingTests`). Not run locally: the default `smoke-ui.mjs` run (its new check that the picker does not
   offer TiDB) — the `--tidb` run passed. Next: re-run `pnpm test` and both smoke runs on a quiet machine or in CI; none
-  may fail there.
-- **2026-12-08 · TiDB · cluster tests run locally only.** `TiDbClusterTests` (global kill across servers, ids past 2^31,
-  TiKV stopped) need about 2 GB RAM and stop / start the TiKV container; CI runs the single server only. Next: decide
-  whether CI gets a nightly job with `--profile tidb-cluster` and `QUERITHM_IT_TIDB_CLUSTER=1`.
+  may fail there. 2026-12-09 (follow-ups): the seven MariaDB cases of `MySqlEditImportTests` / `MySqlCompareTests` run
+  together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
+  ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
+  `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
+- **2026-12-09 · TiDB · the monitor does not read deadlocks.** TiDB keeps recent deadlocks in
+  `information_schema.CLUSTER_DEADLOCKS` (keys, the transactions and their statements); `TiDbActivity` degrades the
+  Deadlocks pane with that reason (`TiDbActivity.Capabilities`). Next: map its rows to `DeadlockEvent` (one event per
+  DEADLOCK_ID and server), with a fixture test that makes two pessimistic transactions deadlock.
+- **2026-12-09 · TiDB · a run's KILL can still land on the grid save's undo or commit** (review round 2, before D7's
+  change the connection broke instead). `ExecutionService.RequestCancel` stops `Execution.CurrentCommand` through
+  `TiDbProvider.Cancel` (a side-connection handshake, up to 3 s + 3 s) and nothing waits for it: if the UPDATE ends first,
+  `DataEditorService.RunPatchAsync`'s ROLLBACK TO SAVEPOINT or COMMIT may be what the KILL stops, so the undo falls back
+  to a whole ROLLBACK, or the commit's outcome is reported unknown. Next: let the undo / commit wait for a stop in flight
+  (track the stop's task on the execution), with a CancelRecoveryTests case holding the fake's stop.
+- **2026-12-09 · TiDB · smaller cancel leftovers (review round 2).** (a) The KILL runs synchronously in the cancel
+  callback (`DriverToken`, and the batch path's registration since D7): `Cts.Cancel()` can block up to 6 s on a
+  side-connection handshake. (b) After a read on the tab's pinned connection was stopped, `PinnedReadAsync`'s state re-read
+  can meet the KILL and report the transaction state as unknown though nothing changed. (c) The own-tab blocking banner's
+  read on TiDB keeps a 5 s driver command timeout (`TiDbActivity.BlockedByAsync`), whose cancel closes that pool connection
+  (it is dropped on return). Next: send the stop off the cancelling thread; end the DriverToken before the state re-read; a
+  `MAX_EXECUTION_TIME` hint instead of the banner's command timeout.
+- **2026-12-09 · TiDB · a cancel between the statements of a multi-statement read is not seen until the next 4 s.**
+  `DriverToken` (Core) stops a tab's read through TiDB's KILL, which does nothing when no statement runs at that moment (TiDB
+  keeps no pending kill). Grid saves check the run's cancel before each statement and imports before each batch; plans check
+  it once before the provider's plan call. Work that issues several statements inside provider code with only the driver
+  token (a plan of several statements, `TiDbPlans.GetPlanAsync`; a schema-compare model read: one query batch, then one SHOW
+  CREATE per routine, trigger or checked table; Script as) goes on until the driver's own cancel 4 s later, which closes the
+  connection — the tab's open transaction with it, as before D7's fix. Not reproduced on the fixture. Next: give the dialects
+  the caller's token as well (or a `DriverToken` they check between statements), with a CancelRecoveryTests case.
 
 ## Verification not yet run
 
+- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
+  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
+  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

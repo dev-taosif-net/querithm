@@ -730,7 +730,9 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             header.Append($"-- {msg}\n");
             notes.Add(msg);
         }
-        header.Append("-- One transaction: if any statement fails, nothing is changed.\n\n");
+        header.Append("-- One transaction: if any statement fails, nothing is changed.\n");
+        if (t.Compare.SyncNote is { } syncNote) header.Append($"-- {CommentText.Safe(syncNote)}\n");
+        header.Append('\n');
         CheckSize(header.Length + (statements == 0 ? "-- Nothing to change.\n".Length : begin.Length + commit.Length + 2));
         var sql = statements == 0 ? header + "-- Nothing to change.\n" : $"{header}{begin}\n{body}{commit}\n";
         return new DataSyncSqlResult { Sql = sql, Statements = statements, Rows = rows, Notes = notes.ToArray() };

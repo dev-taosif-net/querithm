@@ -37,8 +37,13 @@ public sealed class TiDbProvider : MySqlProvider
     public override IMetadataProvider Metadata { get; } = new TiDbMetadata();
     public override ITransactionControl Transactions { get; } = new TiDbTransactions();
     public override IImportDialect Import { get; } = new MySqlImport(new TiDbTransactions());
-    /// <summary>TiDB has no performance_schema threads; its sessions are in CLUSTER_PROCESSLIST, not read yet (Monitor refused).</summary>
-    public override IActivityProvider? Activity => null;
+    /// <summary>MySQL's compare with TiDB's catalog and DDL rules (TiDbCompare.cs says which).</summary>
+    public override ISchemaCompareDialect? SchemaCompare { get; } = new TiDbSchemaCompare();
+    public override IDataCompareDialect? DataCompare { get; } = new TiDbDataCompare();
+    /// <summary>MySQL's finder reading TiDB's executable comments as code: a use inside <c>/*T! … */</c> runs, so it is found and renamed.</summary>
+    public override IReferenceFinder? References { get; } = new MySqlReferenceFinder(TiDbLanguageService.TiDbMode);
+    /// <summary>TiDB has no performance_schema threads: its sessions, transactions and lock waits are its own tables (TiDbActivity).</summary>
+    public override IActivityProvider? Activity { get; } = new TiDbActivity();
     /// <summary>TiDB has no mysql.servers (FEDERATED does not exist).</summary>
     public override ILinkedServerProvider? LinkedServers => null;
 
@@ -55,15 +60,13 @@ public sealed class TiDbProvider : MySqlProvider
         CancelsOnlyThroughProvider = true,
     };
 
-    public const string CompareRefusal = "Schema and data compare are not available for TiDB yet: Querithm's MySQL compare has not been checked against TiDB's DDL (clustered primary keys, AUTO_RANDOM, placement rules) and its online schema changes.";
-    public const string MonitorRefusal = "The activity monitor does not read TiDB yet: TiDB has no performance_schema threads, and its sessions, locks and statement summaries are in its own tables (CLUSTER_PROCESSLIST, DATA_LOCK_WAITS, STATEMENTS_SUMMARY), which Querithm does not read.";
 
     public override string? FeatureRefusal(Feature feature) => feature switch
     {
         Feature.ChangeDatabase or Feature.Transactions => null,
         Feature.DataEdit or Feature.Import or Feature.References => null,
-        Feature.SchemaCompare or Feature.SchemaCompareApply or Feature.DataCompare or Feature.DataCompareApply => CompareRefusal,
-        Feature.Monitor => MonitorRefusal,
+        Feature.SchemaCompare or Feature.SchemaCompareApply or Feature.DataCompare or Feature.DataCompareApply => null,
+        Feature.Monitor => null,
         _ => "Not available for TiDB.",
     };
 
@@ -212,7 +215,7 @@ public sealed class TiDbProvider : MySqlProvider
             return [new ProviderMessage(Severity.Error,
                 "The statement was cancelled, and the connection was closed doing it (the driver's cancel ends with a statement TiDB cannot run). A transaction open on it was rolled back.", Number: 1317)];
         var messages = base.TranslateException(ex, commandText);
-        if (ex is not MySqlException m || TiDbErrors.Explain(m.Number) is not { } why) return messages;
+        if (ex is not MySqlException m || (TiDbErrors.Explain(m.Number) ?? TiDbErrors.ExplainText(m.Number, m.Message)) is not { } why) return messages;
         return [.. messages.Select((x, i) => i == 0 ? x with { Message = $"{x.Message} — {why}" } : x)];
     }
 
@@ -268,6 +271,15 @@ public static class TiDbErrors
             "The TiDB cluster's storage (PD / TiKV) did not answer in time. The statement was not applied; run it again when the cluster is healthy.",
         _ => null,
     };
+
+    /// <summary>
+    /// What TiDB says by message only (code 1105, "unknown"): a statement stopped while it read TiDB's own memory tables
+    /// (information_schema) ends with "context canceled" instead of 3024 or 1317 (measured on 8.5.8 with max_execution_time).
+    /// </summary>
+    public static string? ExplainText(int number, string message) =>
+        number == 1105 && message.Trim().Equals("context canceled", StringComparison.OrdinalIgnoreCase)
+            ? "TiDB stopped the statement before it finished: it ran past max_execution_time (the connection's command timeout), or it was cancelled. Nothing else changed."
+            : null;
 }
 
 /// <summary>
@@ -285,7 +297,12 @@ public sealed class TiDbTransactions : SqlTransactionControl
     };
 
     protected override string BeginSql => "START TRANSACTION";
-    protected override string? BeginReadOnlySql => "START TRANSACTION READ ONLY";
+    /// <summary>
+    /// TiDB refuses plain <c>START TRANSACTION READ ONLY</c> ("function READ ONLY has only noop implementation", measured on
+    /// 8.5.8); a stale read as of now is its read-only transaction: one snapshot, and any write in it fails on the server.
+    /// NOW(6), not NOW(): a table created earlier in the same second is visible (measured).
+    /// </summary>
+    protected override string? BeginReadOnlySql => "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW(6)";
     protected override string CommitSql => "COMMIT";
     protected override string RollbackSql => "ROLLBACK";
     protected override string SavepointSql(string name) => $"SAVEPOINT {name}";

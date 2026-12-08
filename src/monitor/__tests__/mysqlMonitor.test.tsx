@@ -46,6 +46,18 @@ describe("MySQL activity monitor tables", () => {
     expect(screen.queryByText("Statement digests report no CPU time.")).toBeNull();
   });
 
+  it("TiDB (D7): keys scanned by digest, duration order, and its session counts in the overview", () => {
+    render(<TopQueriesPane model={model()} engine="tiDb" onOpenText={() => {}} />);
+    expect(screen.getByRole("option", { name: "CPU" })).toBeTruthy(); // where Top SQL is on; the order starts on duration
+    expect(screen.getByRole("option", { name: "keys scanned" })).toBeTruthy();
+    expect(screen.getByText(/statement summary starts again every 30 minutes/)).toBeTruthy();
+    expect(rpc).toHaveBeenCalledWith("monitor.setTopQueries", expect.objectContaining({ orderBy: "duration" }));
+    cleanup();
+    const { container } = render(<OverviewStrip model={model()} engine="tiDb" />);
+    for (const label of ["Active", "Connections", "Idle in tx"]) expect(container.textContent).toContain(label);
+    expect(container.textContent).not.toContain("Cache hit");
+  });
+
   it("the overview shows MySQL's own metrics", () => {
     const { container } = render(<OverviewStrip model={model()} engine="mySql" />);
     for (const label of ["Queries/s", "Cache hit", "Active", "Idle in tx", "Connections", "Deadlocks"]) expect(container.textContent).toContain(label);
