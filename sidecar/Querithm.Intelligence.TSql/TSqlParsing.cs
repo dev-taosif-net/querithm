@@ -74,8 +74,11 @@ public static class TSqlParsing
     /// nested IFs stays within the stack too. A statement's chain ends at its <c>;</c> or at the next statement verb outside
     /// parentheses (INSERT, UPDATE, DECLARE, EXEC …; not SELECT, which UNION chains), a batch's IFs at GO: a script of
     /// many short statements is not refused for its total size (completion audit 2026-11-25 review).
+    /// 2026-12-08: lowered from 750,000. Walking a parsed chain (a TSqlFragmentVisitor) takes more stack than parsing it,
+    /// and on Linux (CI's ubuntu-24.04) the walk overflowed the deep stack after about 668,000 chained ORs inside 9,990
+    /// parentheses, which ended the test host; 400,000 leaves about 40 % below that.
     /// </summary>
-    public const int MaxChainOperators = 750_000;
+    public const int MaxChainOperators = 400_000;
 
     /// <summary>Chain terms one IF or WHILE counts for (see <see cref="MaxChainOperators"/>).</summary>
     public const int ControlFlowWeight = 4;
