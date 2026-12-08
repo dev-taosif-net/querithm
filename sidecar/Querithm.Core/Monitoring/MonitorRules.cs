@@ -22,7 +22,9 @@ public sealed record MonitorRules(
     /// <summary>Wait types read "Class:Event" (PostgreSQL wait_event_type:wait_event), so the class drives the diagnosis.</summary>
     bool WaitTypeHasClass,
     /// <summary>Rows carry wait types: without them (ClickHouse) no finding may say a session is "on CPU" for want of a wait.</summary>
-    bool ReportsWaits = true)
+    bool ReportsWaits = true,
+    /// <summary>A row is one running query, not a session (ClickHouse over HTTP): findings say "query", and its reads are rows read.</summary>
+    bool RowsAreQueries = false)
 {
     public static MonitorRules For(Engine engine) => engine switch
     {
@@ -43,7 +45,7 @@ public sealed record MonitorRules(
         // query id; the query is what a cancel names, so there is no separate statement start. It reports no wait types: the
         // lock prefix is one no wait type can start with. Nothing can be terminated.
         Engine.ClickHouse => new(MaxSessionId: int.MaxValue, CancelNeedsStatementStart: false, LockWaitPrefix: "\0", WaitsSampledPerTick: false,
-            ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false, ReportsWaits: false),
+            ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false, ReportsWaits: false, RowsAreQueries: true),
         _ => throw new QuerithmException("unsupported", $"The activity monitor has no rules for {Sessions.ProfileRules.EngineName(engine)}."),
     };
 }

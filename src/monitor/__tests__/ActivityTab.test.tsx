@@ -497,6 +497,43 @@ describe("SidePanel detail (S4)", () => {
   });
 });
 
+describe("ClickHouse wording (D5): a row is one running query, not a session", () => {
+  it("the header counts queries and those being cancelled; other engines keep sessions and idle with open tx", async () => {
+    useProfiles.setState({ profiles: [{ id: "p1", name: "Logs", engine: "clickHouse", environment: "dev" } as never] });
+    const { unmount } = render(<ActivityTab tool={tool} />);
+    await ready();
+    push(snap([row(1), row(2, { status: "cancelling" }), row(3)]));
+    expect(screen.getByTestId("monitor-counts").textContent).toBe("3 queries · 2 running · 1 being cancelled");
+    expect(screen.getByTestId("monitor-header").textContent).not.toContain("idle with open tx");
+    expect(screen.getByTestId("monitor-header").textContent).not.toContain("sessions");
+    unmount();
+    useProfiles.setState({ profiles: [{ id: "p1", name: "Prod Billing", engine: "mssql", environment: "prod" } as never] });
+    render(<ActivityTab tool={tool} />);
+    await ready();
+    push(snap([row(1), row(2, { status: "sleeping", openTx: 1 })]));
+    expect(screen.getByTestId("monitor-counts").textContent).toBe("2 sessions · 1 running · 0 blocked · 1 idle with open tx · 0 head blockers");
+  });
+
+  it("the detail opens its text as Query N.sql and says when the query finished; SQL Server keeps Session N", async () => {
+    const { newQueryTab } = await import("../../app/actions");
+    rpc.mockImplementation(async () => ({ key: { id: 1, instance: "i1" }, text: "SELECT sleep(3)", planReason: "none" }));
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(snap([row(1), row(2)])); });
+    const { unmount } = render(<SidePanel model={m} view={{ kind: "detail", row: row(1) }} engine="clickHouse" profileId="p1" onClose={() => {}} />);
+    await screen.findByTestId("detail-text");
+    expect(screen.getByTestId("side-panel").textContent).toContain("query 1");
+    fireEvent.click(screen.getByText("Open in new tab"));
+    expect(newQueryTab).toHaveBeenLastCalledWith({ profileId: "p1", text: "SELECT sleep(3)", title: "Query 1.sql" });
+    act(() => { m.apply(snap([row(2)])); });
+    expect(screen.getByTestId("side-ended").textContent).toContain("Query 1 has finished");
+    unmount();
+    render(<SidePanel model={m} view={{ kind: "detail", row: row(2) }} engine="mssql" profileId="p1" onClose={() => {}} />);
+    await screen.findByTestId("detail-text");
+    fireEvent.click(screen.getByText("Open in new tab"));
+    expect(newQueryTab).toHaveBeenLastCalledWith({ profileId: "p1", text: "SELECT sleep(3)", title: "Session 2.sql" });
+  });
+});
+
 describe("ActivityTab lifecycle (L3)", () => {
   it("closing the tab stops its monitor", async () => {
     const { unmount } = render(<ActivityTab tool={tool} />);

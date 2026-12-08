@@ -168,18 +168,32 @@ public sealed class ClickHouseActivity : IActivityProvider
     /// <summary>Whether this user may read a system table: yes, refused (no grant), or the table does not exist.</summary>
     public enum Access { Yes, Denied, Missing }
 
-    /// <summary>Raw probe values; <see cref="Capabilities"/> turns them into panes and reasons (pure, unit-tested).</summary>
-    public sealed record Probe(string Version, string? Login, Access Processes, Access Metrics, Access Events, Access QueryLog, bool LogQueries, long ServerNowS);
+    /// <summary>
+    /// Raw probe values; <see cref="Capabilities"/> turns them into panes and reasons (pure, unit-tested).
+    /// <paramref name="Unsupported"/> is set when the server lacks a function the monitor's reads use: the monitor then refuses to start.
+    /// </summary>
+    public sealed record Probe(string Version, string? Login, Access Processes, Access Metrics, Access Events, Access QueryLog, bool LogQueries, long ServerNowS,
+        string? Unsupported = null);
 
     public async Task<IActivitySession> ProbeAsync(DbConnection connection, CancellationToken ct)
     {
         // The monitor's own identity comes from this same read (the query id it ran under, as the server reports it).
-        var (version, login, logQueries, now, selfId, selfMs) = await ReadAsync(connection, ProbeServerSql, null, async (r, t) =>
+        (string, string?, bool, long, string, long) probe;
+        try
+        {
+            probe = await ReadAsync(connection, ProbeServerSql, null, async (r, t) =>
             {
                 if (!await r.ReadAsync(t).ConfigureAwait(false)) throw new InvalidOperationException("The server did not answer the monitor's probe.");
                 return (r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture) != 0,
                     Convert.ToInt64(r.GetValue(3), CultureInfo.InvariantCulture), r.GetString(4), Convert.ToInt64(r.GetValue(5), CultureInfo.InvariantCulture));
             }, ct).ConfigureAwait(false);
+        }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownFunction)
+        {
+            // A read that names a function the server does not have fails the same way on every retry: refuse instead.
+            return await UnsupportedAsync(connection, ex, ct).ConfigureAwait(false);
+        }
+        var (version, login, logQueries, now, selfId, selfMs) = probe;
         var p = new Probe(ClickHouseProvider.CleanVersion(version), login,
             await AccessAsync(connection, "processes", ct).ConfigureAwait(false),
             await AccessAsync(connection, "metrics", ct).ConfigureAwait(false),
@@ -191,6 +205,50 @@ public sealed class ClickHouseActivity : IActivityProvider
 
     internal const string ProbeServerSql =
         "SELECT version(), currentUser(), toUInt8(getSetting('log_queries')), toInt64(toUnixTimestamp(now())), queryID(), toUnixTimestamp64Milli(now64(3))";
+
+    /// <summary>UNKNOWN_FUNCTION: the server has no function of that name (an older release, or one a proxy refuses).</summary>
+    internal const int UnknownFunction = 46;
+
+    internal const string VersionSql = "SELECT version()";
+    internal const string QueryIdSql = "SELECT queryID()";
+
+    /// <summary>
+    /// The probe named a function this server does not have. Two short reads say which release it is and whether
+    /// <c>queryID()</c> is the one missing (the function an older server lacks); the session they return refuses to start,
+    /// so the monitor stops with the reason instead of retrying a read that cannot succeed. Nothing else is read.
+    /// </summary>
+    async Task<IActivitySession> UnsupportedAsync(DbConnection connection, ClickHouseServerException probeError, CancellationToken ct)
+    {
+        // The release only names the server in the reason: a read the server refuses must not turn the refusal into a retry.
+        var version = "";
+        try
+        {
+            version = await ReadAsync(connection, VersionSql, null, async (r, t) =>
+                await r.ReadAsync(t).ConfigureAwait(false) && !r.IsDBNull(0) ? r.GetString(0) : "", ct).ConfigureAwait(false);
+        }
+        catch (ClickHouseServerException ex) when (!SignInRejected(ex)) { }
+        var hasQueryId = true;
+        try { await ReadAsync(connection, QueryIdSql, null, async (r, t) => await r.ReadAsync(t).ConfigureAwait(false), ct).ConfigureAwait(false); }
+        catch (ClickHouseServerException ex) when (ex.ErrorCode == UnknownFunction) { hasQueryId = false; }
+        // Any other refusal leaves it unknown: the reason then quotes the probe's own error, which names the missing function.
+        catch (ClickHouseServerException ex) when (!SignInRejected(ex)) { }
+        var clean = ClickHouseProvider.CleanVersion(version);
+        var p = new Probe(clean, null, Access.Missing, Access.Missing, Access.Missing, Access.Missing, false, DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            hasQueryId ? MissingFunctionReason(Named(version), ServerText(probeError)) : NoQueryIdReason(Named(version)));
+        return new ClickHouseActivitySession(p, Capabilities(p), KeyOf(NewQueryId(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+    }
+
+    internal static string NoQueryIdReason(string version) =>
+        $"The activity monitor needs the queryID() function to leave its own reads out of the list, and this ClickHouse server{Release(version)} does not have it " +
+        "(an older release, or a proxy in front of the server refuses it). Query tabs still work.";
+
+    internal static string MissingFunctionReason(string version, string serverText) =>
+        $"The activity monitor cannot run on this ClickHouse server{Release(version)}: it lacks a function the monitor's reads use ({serverText}). Query tabs still work.";
+
+    static string Release(string version) => string.IsNullOrEmpty(version) ? "" : $" ({version})";
+
+    /// <summary>The release as the reason names it: none when the server did not say (never "unknown" in a sentence).</summary>
+    static string Named(string rawVersion) => ClickHouseProvider.CleanVersion(rawVersion) is var v && v != "unknown" ? v : "";
 
     /// <summary>The system tables the monitor reads: constants of this class, never text from outside.</summary>
     static readonly Dictionary<string, string> ProbeSql = new(StringComparer.Ordinal)
@@ -287,11 +345,11 @@ public sealed class ClickHouseActivity : IActivityProvider
         _ => TopQueriesSource,
     };
 
-    /// <summary>The monitor does not start when this user may read none of the tables it uses.</summary>
+    /// <summary>The monitor does not start on a server without a function its reads use, or when this user may read none of the tables it uses.</summary>
     public static string? StartRefusal(Probe p) =>
-        p is { Processes: not Access.Yes, Metrics: not Access.Yes, Events: not Access.Yes, QueryLog: not Access.Yes }
+        p.Unsupported ?? (p is { Processes: not Access.Yes, Metrics: not Access.Yes, Events: not Access.Yes, QueryLog: not Access.Yes }
             ? $"This ClickHouse user may read none of the system tables the activity monitor uses: grant it {Grant("processes")}, {Grant("metrics")}, {Grant("events")} and {Grant("query_log")}."
-            : null;
+            : null);
 
     // ---- own-tab blocking banner ----
 
