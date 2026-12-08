@@ -61,11 +61,19 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// macros out and the preview names them, with their rewritten text, for the user to create again.
     /// </param>
     /// <param name="CaseOnlyRename">False where the engine refuses a new name that differs from the old one in case only (SQLite 3.53, measured).</param>
+    /// <param name="KeyColumnsBlockRename">
+    /// Phase D5 (ClickHouse 26.8, measured): a column of a table's sorting or primary key cannot be renamed
+    /// (ALTER_OF_COLUMN_IS_FORBIDDEN); the snapshot lists those keys as the "PRIMARY KEY" / "ORDER BY" indexes that are no row key.
+    /// </param>
+    /// <param name="DictionariesUnchecked">
+    /// Phase D5 (ClickHouse): dictionaries are listed as tables and their definitions are not scanned, so the preview says what
+    /// the server does with them (a table a dictionary loads from cannot be renamed; a renamed column fails its next load).
+    /// </param>
     sealed record RenameRules(
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
         bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
         bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
-        bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true);
+        bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false);
 
     static RenameRules RulesFor(Engine e) => e switch
     {
@@ -91,6 +99,13 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // break on a rename, so they are created again (CREATE OR REPLACE) in dependency order; macros overload.
         Engine.DuckDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: true, RelationsShareNamespace: true, CreateOrderFromText: true, ForeignKeysBlockRename: true, TableColumnsOnly: true, RoutinesLeftAsTheyAre: true),
+        // ClickHouse (D5, measured on 26.8): RENAME TABLE renames tables, views, materialized views and dictionaries in one name
+        // space per database and rewrites the object's own header; views and materialized views keep the old name in their
+        // stored query (the server qualifies bare names with the database when they are created), so views are created again
+        // in dependency order and materialized views take ALTER … MODIFY QUERY; a view's columns cannot be renamed.
+        Engine.ClickHouse => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
+            RoutineOverloads: false, RelationsShareNamespace: true, CreateOrderFromText: true, TableColumnsOnly: true, KeyColumnsBlockRename: true,
+            DictionariesUnchecked: true),
         _ => throw new QuerithmException("refactorUnsupported", $"Rename is not available for {ProfileRules.EngineName(e)} yet."),
     };
 
@@ -482,6 +497,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if (rules.TableColumnsOnly && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.Any(o => o.Kind == ObjectKind.View && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
             throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.");
+        if (rules.DictionariesUnchecked && t.Kind == RefactorKind.Column
+            && r.Snapshot.Objects.Any(o => o.Note == "dictionary" && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
+            throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename an attribute of a dictionary: create the dictionary again with the new name (Script as → Create).");
+        if (rules.KeyColumnsBlockRename && t.Kind == RefactorKind.Column
+            && r.Snapshot.Objects.FirstOrDefault(o => o.Kind == ObjectKind.Table && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) is { } keyed
+            && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
+            throw new QuerithmException("refactorUnsupported",
+                $"{t.Column} is in the {(key.Name == "ORDER BY" ? "sorting" : "primary")} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting, primary or partition key.");
         if (!rules.CaseOnlyRename && t.Kind == RefactorKind.Table && r.Names.Equals(oldName, newName))
             throw new QuerithmException("refactorConflict", $"{ProfileRules.EngineName(engine)} compares names without case, so it refuses a new name that differs only in case: rename to another name and back.");
         if (Conflict(r, t, oldName, newName, engine) is { } clash) throw new QuerithmException("refactorConflict", clash);
@@ -524,6 +547,10 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         foreach (var g in r.Found.Where(f => f.Object != null).GroupBy(f => f.Object!.Id))
         {
             var o = g.First().Object!;
+            // A dependent the engine cannot carry through a rename (ClickHouse: a materialized view writing into the renamed
+            // table, a live view): refused with the reason before any script; find usages still lists it.
+            if (r.Finder.RenameRefusal(r.Definitions[o.Id], $"{o.Schema}.{o.Name}", new RefTarget(Map(t.Kind), t.Schema, t.Name, t.Column), g.Select(f => f.Hit).ToList()) is { } refusal)
+                throw new QuerithmException("refactorUnsupported", refusal);
             // A left-out routine has no checkboxes: its exact hits are applied to the text shown, whatever include / exclude say.
             var mine = LeftOut(o) ? g.Where(f => f.Hit.Confidence == RefConfidence.Exact).ToList() : g.Where(Accepted).ToList();
             // PostgreSQL renames a routine or view by ALTER … RENAME; its own header needs no rewrite.
@@ -579,6 +606,12 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)
             createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names), warnings);
         if (rules.ForeignKeysBlockRename && t.Kind is RefactorKind.Table or RefactorKind.Column) ForeignKeyBlocks(r, t, warnings);
+        if (rules.DictionariesUnchecked && t.Kind is RefactorKind.Table or RefactorKind.Column
+            && r.Snapshot.Objects.Count(o => o.Note == "dictionary" && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))) is var dictionaries and > 0
+            && !r.Snapshot.Objects.Any(o => o.Note == "dictionary" && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name) && t.Kind == RefactorKind.Table))
+            warnings.Add(t.Kind == RefactorKind.Column
+                ? $"{dictionaries} dictionar{(dictionaries == 1 ? "y is" : "ies are")} not checked: one that loads {t.Column} from {t.Schema}.{t.Name} fails at its next load after the rename (it keeps the rows it loaded before), so check them."
+                : $"{dictionaries} dictionar{(dictionaries == 1 ? "y is" : "ies are")} not checked: {ProfileRules.EngineName(engine)} refuses to rename a table a dictionary loads from, and the script then stops at the rename before it changes anything.");
         foreach (var (o, _, sb) in dropOrder.Where(x => x.SchemaBound))
             Step(MigrationPhase.DropModules, d.DropModule(new ModelModule { Schema = o.Schema, Name = o.Name, Kind = ModuleKindOf(o.Kind) }), $"drop schema-bound {o.Schema}.{o.Name} (recreated below)");
         if (t.Kind == RefactorKind.Column)

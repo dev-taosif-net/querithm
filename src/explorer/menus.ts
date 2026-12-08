@@ -59,17 +59,20 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
     : kind === "sequence" || kind === "type" ? "Rename on DuckDB covers tables, views and columns"
     : undefined,
   oracle: () => undefined,
-  // Phase D5: the sidecar refuses rename (no reference finder yet) with the same reason.
-  clickHouse: () => "Find usages and rename are not available for ClickHouse yet",
+  // Phase D5: tables, views, materialized views and dictionaries (RENAME TABLE). What a rename cannot carry through (a
+  // materialized view writing into the table, a live view) depends on the dependents, so the sidecar refuses it with the reason.
+  clickHouse: () => undefined,
 };
 
 /**
  * Why the engine cannot rename a column of an object of this kind (the sidecar refuses with the same reason). SQLite and
- * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b).
+ * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so does ClickHouse (Phase D5).
  */
 export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
   sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   duckDb: (kind) => (kind === "view" ? "DuckDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  // Phase D5: ClickHouse refuses ALTER … RENAME COLUMN on a view (measured); materialized views are views here.
+  clickHouse: (kind) => (kind === "view" ? "ClickHouse cannot rename a column of a view; name it with AS in the view's definition" : undefined),
 };
 
 /**
