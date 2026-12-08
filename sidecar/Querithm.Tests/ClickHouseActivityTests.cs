@@ -484,6 +484,11 @@ public class ClickHouseActivityTests
         var r = KillGuard.Check(ctx)!;
         Assert.Equal((KillOutcome.NoRunningQuery, "noRunningQuery"), (r.Outcome, r.Code));
         Assert.Equal("The query is already being cancelled; nothing was sent.", r.Message);
+        // Lead review 2: the guard names a ClickHouse row a query; other engines keep "session".
+        var gone = new KillGuard.Context(new MonitorKillParams { MonitorId = "m", Target = KeyOf("other", 2), Mode = KillMode.CancelRequest, ConfirmedKill = true },
+            EnvironmentKind.Dev, true, new Dictionary<SessionKey, ActivityRow> { [row.Key] = row }, KeyOf("self", 1), new ConnectionRegistry(), caps, new HashSet<SessionKey>());
+        Assert.Equal("The session ended or its ID was reused; nothing was sent.", KillGuard.Check(gone)!.Message);
+        Assert.Equal("The query finished or its ID was reused; nothing was sent.", KillGuard.Check(gone with { RowsAreQueries = true })!.Message);
         // A session that runs nothing keeps its wording.
         var idle = row with { Status = "sleeping" };
         var idleCtx = ctx with { Latest = new Dictionary<SessionKey, ActivityRow> { [idle.Key] = idle } };

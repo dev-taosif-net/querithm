@@ -427,13 +427,14 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   identity read per physical open (bounded at 15 s since review round 2), the monitor's 4–5 reads per tick and its `query_log` reads on a busy server, and the
   rename path. The `system.functions` read was measured once (318 ms, under load). Next: `pnpm bench -- --clickhouse` ids for
   them.
-- **2026-12-09 · ClickHouse · monitor: replicas and old servers.** It sees only the replica that received the request (no
-  `clusterAllReplicas` / `KILL QUERY ON CLUSTER`), and a server without `queryID()` fails the monitor's probe with a raw
-  error and endless back-off (`ClickHouseActivity.ProbeServerSql`, `SessionsSql`; query tabs are not affected). Wording
-  left from the session model: Diagnoser evidence says "reads" for rows read, `KillGuard.cs:88` says "not running a query"
-  for a row already cancelling, the header counts "sessions" and "idle with open tx", the detail tab is "Session N.sql",
-  and the `MetricValue.Unit` doc comment (`Querithm.Contract/Monitor.cs`) does not list the new `bytes` unit. Next: map a
-  missing `queryID()` to a start refusal with a fake-server test, then the wording.
+- **2026-12-09 · ClickHouse · monitor: replicas.** It sees only the replica that received the request (no
+  `clusterAllReplicas` / `KILL QUERY ON CLUSTER`): a query on another replica behind the same address is not listed and
+  its cancel reports "no longer running on the server this request reached" (`ClickHouseActivity.cs`, `WhyNotAsync`).
+  Next: read `clusterAllReplicas('<cluster>', system.processes)` when the profile names a cluster, kill with
+  `ON CLUSTER`, and test against a two-replica fixture.
+- **2026-12-09 · ClickHouse · monitor: a missing function is detected only by error code 46.** A proxy that refuses
+  `queryID()` with another code still gets the reconnect back-off (`ClickHouseActivity.ProbeAsync`). Unknown whether real
+  proxies (chproxy) answer with 46. Next: check chproxy's answer for a refused function and map it if it is distinct.
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.

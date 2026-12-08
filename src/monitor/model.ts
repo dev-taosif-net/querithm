@@ -238,7 +238,8 @@ export class MonitorModel {
     const f = this.filters;
     let rows = [...this.byKey.values()].filter((r) => {
       if (f.hideSystem && !r.isUserSession && !r.querithmKind) return false;
-      if (f.hideIdle && !isRunning(r) && !isSleepingWithTx(r) && r.blockedBy.length === 0 && !this.isBlocker(r)) return false;
+      // A query being cancelled (ClickHouse) is not idle: the header counts it as "being cancelled" (lead review 2).
+      if (f.hideIdle && !isRunning(r) && r.status !== "cancelling" && !isSleepingWithTx(r) && r.blockedBy.length === 0 && !this.isBlocker(r)) return false;
       if (f.database && r.database !== f.database) return false;
       if (f.login && !(r.login ?? "").toLowerCase().includes(f.login.toLowerCase())) return false;
       if (f.program && !(r.program ?? "").toLowerCase().includes(f.program.toLowerCase())) return false;

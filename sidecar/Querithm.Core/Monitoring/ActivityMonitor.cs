@@ -1106,7 +1106,8 @@ public sealed class ActivityMonitor : IAsyncDisposable
             connected = _connection == MonitorConnectionState.Connected && session != null && scheduler != null;
             rolling = [.. _terminated.Keys];
         }
-        var refusal = KillGuard.Check(new KillGuard.Context(p, env, connected, _latest, session?.Self, _sessions.Registry, session?.Capabilities, rolling));
+        var refusal = KillGuard.Check(new KillGuard.Context(p, env, connected, _latest, session?.Self, _sessions.Registry, session?.Capabilities, rolling,
+            MonitorRules.For(Provider.Engine).RowsAreQueries));
         if (refusal != null) return refusal;
         // A Querithm connection reconnected mid-run and is not identified again yet: its new session would pass as foreign (K7).
         if (_sessions.Registry.HasReconnected())

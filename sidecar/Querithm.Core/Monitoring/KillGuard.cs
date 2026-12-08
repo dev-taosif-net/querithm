@@ -43,7 +43,9 @@ public static class KillGuard
         SessionKey? Self,
         ConnectionRegistry Registry,
         MonitorCapabilities? Capabilities,
-        IReadOnlySet<SessionKey> RollingBack);
+        IReadOnlySet<SessionKey> RollingBack,
+        // Lead review 2 (ClickHouse): a row is a running query, not a session (MonitorRules.RowsAreQueries).
+        bool RowsAreQueries = false);
 
     static KillResult Refuse(string code, string message, GuardReason? guard = null) =>
         new() { Outcome = KillOutcome.Refused, Code = code, Message = message, Guard = guard };
@@ -60,12 +62,13 @@ public static class KillGuard
         if (c.Environment == EnvironmentKind.Prod && !p.ConfirmedProd)
             return Refuse("prod", "This is a production server: confirm the kill for production.", GuardReason.ProdWrite);
         if (target.Id < 0) return Refuse("notASession", "Not a session: SQL Server reports a transaction or latch, not a session, as the blocker.");
-        if (string.IsNullOrEmpty(target.Instance)) return Refuse("identityHidden", "The session's start time is hidden, so its identity cannot be re-checked on the server.");
+        var what = c.RowsAreQueries ? "query" : "session";
+        if (string.IsNullOrEmpty(target.Instance)) return Refuse("identityHidden", $"The {what}'s start time is hidden, so its identity cannot be re-checked on the server.");
         if (c.Latest == null || !c.Latest.TryGetValue(target, out var row))
-            return Refuse("notInSnapshot", "The session ended or its ID was reused; nothing was sent.");
+            return Refuse("notInSnapshot", c.RowsAreQueries ? "The query finished or its ID was reused; nothing was sent." : "The session ended or its ID was reused; nothing was sent.");
         if (c.Self is { } self && self == target) return Refuse("ownMonitor", "This is the monitor's own connection.");
-        if (row.IdentityHidden != null) return Refuse("identityHidden", $"The session's identity is hidden ({row.IdentityHidden}); it cannot be cancelled or terminated from here.");
-        if (!row.IsUserSession) return Refuse("systemSession", "This is a system session; it cannot be cancelled or terminated.");
+        if (row.IdentityHidden != null) return Refuse("identityHidden", $"The {what}'s identity is hidden ({row.IdentityHidden}); it cannot be cancelled{(c.RowsAreQueries ? "" : " or terminated")} from here.");
+        if (!row.IsUserSession) return Refuse("systemSession", c.RowsAreQueries ? "This is a system query; it cannot be cancelled." : "This is a system session; it cannot be cancelled or terminated.");
         // Read at kill time, never from the snapshot: a connection registered after the dialog opened is still refused (K8).
         if (c.Registry.Find(target) is { } hit)
             return Refuse("querithmConnection", hit.Kind is ConnectionRegistry.Kinds.Monitor ? "This is the monitor's own connection." : QuerithmConnectionMessage);

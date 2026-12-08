@@ -277,6 +277,13 @@ describe("blocking tree", () => {
 });
 
 describe("hide idle (B1a)", () => {
+  it("keeps a query being cancelled (ClickHouse status cancelling, lead review 2)", () => {
+    const m = new MonitorModel("m", noFetch);
+    m.apply(snap(1, [row(1, { status: "cancelling" }), row(2, { status: "sleeping" }), row(3)]));
+    m.setFilters({ hideIdle: true });
+    expect(m.rows.map((r) => r.key.id)).toEqual([1, 3]);
+  });
+
   it("keeps blockers using one pass over the rows per view, not one pass per row", () => {
     const m = new MonitorModel("m", noFetch);
     const rows = [row(1, { status: "sleeping" }), row(2, { blockedBy: [1] }), ...Array.from({ length: 2_000 }, (_, i) => row(100 + i, { status: "sleeping" }))];

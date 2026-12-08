@@ -76,6 +76,19 @@ describe("ClickHouse activity monitor (D5)", () => {
     expect(screen.getByText("Cancel query 1834729384 (query querithm-0123456789abcdef0123456789abcdef)?")).toBeTruthy();
   });
 
+  it("the kill dialog says query, not session, for a ClickHouse row; other engines keep session (lead review 2)", () => {
+    render(<KillDialog model={model()} row={row()} mode="cancelRequest" prod={true} engine="clickHouse" onClose={() => {}} />);
+    expect(screen.getByText("Query")).toBeTruthy();
+    expect(screen.queryByText("Session")).toBeNull();
+    expect(screen.getByText(/I checked that this is the right query\./)).toBeTruthy();
+    expect(screen.getByText(/type the query's id \(1834729384\) to confirm/)).toBeTruthy();
+    cleanup();
+    render(<KillDialog model={model()} row={row()} mode="cancelRequest" prod={true} engine="mySql" onClose={() => {}} />);
+    expect(screen.getByText("Session")).toBeTruthy();
+    expect(screen.getByText(/I checked that this is the right session\./)).toBeTruthy();
+    expect(screen.getByText(/type the session id \(1834729384\) to confirm/)).toBeTruthy();
+  });
+
   it("columns say what ClickHouse reports in them; other engines keep their titles", () => {
     const col = (id: string) => COLUMNS.find((c) => c.id === id)!;
     expect(columnTitle(col("memory"), "clickHouse")).toBe("Memory");
