@@ -44,7 +44,7 @@ public sealed class CockroachDbPlans : IPlanProvider
     public async Task<PlanResult> GetPlanAsync(DbConnection c, string sql, PlanMode mode, CancellationToken ct)
     {
         if (Refusal(sql, mode) is { } refusal) throw new NotSupportedException(refusal);
-        var statements = PgTokenizer.Statements(PgTokenizer.Tokenize(sql))
+        var statements = PgTokenizer.Statements(PgTokenizer.Tokenize(sql), cockroach: true)
             .Select(st => st.Where(t => !t.IsTrivia).ToList())
             .Where(st => st.Count > 0)
             .Select(st => sql[st[0].Offset..(st[^1].Offset + st[^1].Length)])

@@ -23,7 +23,7 @@ namespace Querithm.Intelligence.PgSql;
 /// </summary>
 public sealed class CockroachDbLanguageService : IDialectService
 {
-    readonly PgLanguageService _pg = new();
+    readonly PgLanguageService _pg = new(cockroach: true);
 
     public const string DatabaseSwitchRefusal =
         "This statement switches the connection to another database. Querithm keeps a separate set of connections for each CockroachDB database, so a switched connection would run other statements in the wrong database: choose the database in the tab's database list instead of USE, SET database or set_config('database', …).";
@@ -34,25 +34,28 @@ public sealed class CockroachDbLanguageService : IDialectService
         var findings = new List<DestructiveFinding>();
         string? refusal = null;
         var ddl = false;
-        foreach (var stmt in PgTokenizer.Statements(PgTokenizer.Tokenize(text)))
+        foreach (var stmt in PgTokenizer.Statements(PgTokenizer.Tokenize(text), cockroach: true))
         {
             var outer = stmt.Where(t => !t.IsTrivia).ToList();
             if (outer.Count == 0) continue;
+            // set_config anywhere in the statement, read once over all of it (bodies included).
+            if (SetsDatabaseConfig(outer, 0)) refusal ??= DatabaseSwitchRefusal;
             // The statement itself, every statement source it holds (a CTE body `AS (…)` / `AS MATERIALIZED (…)`, and `[…]`:
             // CockroachDB runs `WITH b AS (BACKUP …) SELECT …`, measured v26.2), and then the statement a PREPARE … AS or an
             // EXPLAIN [ANALYZE] holds (CockroachDB prepares USE, SET, SET CLUSTER SETTING, BACKUP …, and EXPLAIN ANALYZE runs
-            // them; measured), a few levels deep.
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // them; measured), a few levels deep. Each is read from its first words only, by offset: no copies.
+            var seen = new HashSet<(string, string)>();
             foreach (var start in StatementStarts(outer))
             {
-                List<PgToken>? words = start;
-                for (var level = 0; words is { Count: > 0 } && level < 4; words = Inner(words), level++)
+                var at = start;
+                for (var level = 0; at >= 0 && at < outer.Count && level < 4; at = Inner(outer, at), level++)
                 {
-                    if (SwitchesDatabase(words)) refusal ??= DatabaseSwitchRefusal;
-                    if (W(words, 0, "TRUNCATE") || W(words, 0, "IMPORT") || W(words, 0, "RESTORE") || W(words, 0, "REFRESH")
-                        || (W(words, 0, "REASSIGN") && W(words, 1, "OWNED")))
+                    // USE / SET database only where a statement starts: `WITH a AS (use int)` is a column, not a switch.
+                    if (start == 0 && SwitchesByStatement(outer, at)) refusal ??= DatabaseSwitchRefusal;
+                    if (W(outer, at, "TRUNCATE") || W(outer, at, "IMPORT") || W(outer, at, "RESTORE") || W(outer, at, "REFRESH")
+                        || (W(outer, at, "REASSIGN") && W(outer, at + 1, "OWNED")))
                         ddl = true;
-                    if (Finding(words) is { } f && seen.Add(f.Rule))
+                    if (Finding(outer, at) is { } f && seen.Add((f.Rule, f.Description)))
                         findings.Add(new DestructiveFinding { Rule = f.Rule, Statement = Snippet(text, outer), Line = outer[0].Line, Column = 1, Description = f.Description });
                 }
             }
@@ -64,39 +67,39 @@ public sealed class CockroachDbLanguageService : IDialectService
         };
     }
 
-    static bool W(List<PgToken> words, int i, string word) => i < words.Count && words[i].Is(word);
+    static bool W(List<PgToken> words, int i, string word) => i >= 0 && i < words.Count && words[i].Is(word);
 
-    /// <summary>The statement, then each statement source inside it: after <c>[</c>, and after <c>AS (</c> / <c>MATERIALIZED (</c>.</summary>
-    internal static IEnumerable<List<PgToken>> StatementStarts(List<PgToken> words)
+    /// <summary>Where the statement starts (0), then each statement source inside it: after <c>[</c>, and after <c>AS (</c> / <c>MATERIALIZED (</c>.</summary>
+    internal static IEnumerable<int> StatementStarts(List<PgToken> words)
     {
-        yield return words;
+        yield return 0;
         for (var k = 0; k + 1 < words.Count; k++)
         {
             var source = words[k].Text == "["
                          || (words[k].Text == "(" && k > 0 && (words[k - 1].Is("AS") || words[k - 1].Is("MATERIALIZED")));
-            if (source) yield return words.GetRange(k + 1, words.Count - k - 1);
+            if (source) yield return k + 1;
         }
     }
 
     /// <summary>
-    /// The statement held by <c>PREPARE name [(types)] AS stmt</c> or <c>EXPLAIN [ANALYZE | ANALYSE] [VERBOSE] [(options)]
-    /// stmt</c>; null for any other statement.
+    /// Where the statement held by <c>PREPARE name [(types)] AS stmt</c> or <c>EXPLAIN [ANALYZE | ANALYSE] [VERBOSE]
+    /// [(options)] stmt</c> starting at <paramref name="at"/> starts; -1 for any other statement.
     /// </summary>
-    internal static List<PgToken>? Inner(List<PgToken> words)
+    internal static int Inner(List<PgToken> words, int at)
     {
-        if (W(words, 0, "PREPARE"))
+        if (W(words, at, "PREPARE"))
         {
             var depth = 0;
-            for (var k = 1; k < words.Count; k++)
+            for (var k = at + 1; k < words.Count; k++)
             {
-                if (words[k].Text == "(") depth++;
-                else if (words[k].Text == ")") depth--;
-                else if (depth == 0 && words[k].Is("AS")) return words.GetRange(k + 1, words.Count - k - 1);
+                if (words[k].Text is "(" or "[") depth++;
+                else if (words[k].Text is ")" or "]") { if (--depth < 0) return -1; }
+                else if (depth == 0 && words[k].Is("AS")) return k + 1;
             }
-            return null;
+            return -1;
         }
-        if (!W(words, 0, "EXPLAIN")) return null;
-        var i = 1;
+        if (!W(words, at, "EXPLAIN")) return -1;
+        var i = at + 1;
         while (W(words, i, "ANALYZE") || W(words, i, "ANALYSE") || W(words, i, "VERBOSE")) i++;
         if (i < words.Count && words[i].Text == "(")
         {
@@ -107,7 +110,7 @@ public sealed class CockroachDbLanguageService : IDialectService
                 else if (words[i].Text == ")" && --depth == 0) { i++; break; }
             }
         }
-        return i < words.Count ? words.GetRange(i, words.Count - i) : null;
+        return i < words.Count ? i : -1;
     }
 
     /// <summary>
@@ -116,7 +119,7 @@ public sealed class CockroachDbLanguageService : IDialectService
     /// <c>'database'</c> or anything but one plain literal (computed, or an E'' / U&amp;'' string with escapes: fail closed).
     /// CockroachDB's set_config switches the session's database as SET does (measured v26.2).
     /// </summary>
-    internal static bool SwitchesDatabase(List<PgToken> words) => SetsDatabaseConfig(words, 0) || SwitchesByStatement(words);
+    internal static bool SwitchesDatabase(List<PgToken> words) => SetsDatabaseConfig(words, 0) || SwitchesByStatement(words, 0);
 
     /// <summary>How deep bodies inside bodies are read; deeper text is read as a switch (fail closed).</summary>
     const int MaxBodyDepth = 4;
@@ -130,6 +133,9 @@ public sealed class CockroachDbLanguageService : IDialectService
             // A body (dollar-quoted, or single-quoted in a DO / CREATE FUNCTION) may call set_config when it runs.
             if (t.Kind == PgTokenKind.DollarString || (routine && t.Kind == PgTokenKind.String))
             {
+                // E'…' with a backslash and U&'…' can spell set_config in escapes the body reading below does not undo: fail closed.
+                if (t.Kind == PgTokenKind.String && !t.Text.StartsWith('\'') && (t.Text.Contains('\\') || t.Text.StartsWith("U&", StringComparison.OrdinalIgnoreCase)))
+                    return true;
                 // Adjacent literals are one value (`'SELECT set_con'⏎'fig(…)'`): their bodies are read joined.
                 var body = BodyText(t);
                 while (t.Kind == PgTokenKind.String && k + 1 < words.Count && words[k + 1].Kind == PgTokenKind.String) body += BodyText(words[++k]);
@@ -161,11 +167,11 @@ public sealed class CockroachDbLanguageService : IDialectService
         return LiteralBody(s).Replace("''", "'");
     }
 
-    static bool SwitchesByStatement(List<PgToken> words)
+    static bool SwitchesByStatement(List<PgToken> words, int at)
     {
-        if (W(words, 0, "USE")) return true;
-        var i = W(words, 0, "SET") || W(words, 0, "RESET") ? 1 : -1;
-        if (i < 0) return false;
+        if (W(words, at, "USE")) return true;
+        if (!W(words, at, "SET") && !W(words, at, "RESET")) return false;
+        var i = at + 1;
         if (W(words, i, "SESSION") || W(words, i, "LOCAL")) i++;
         return W(words, i, "database") || (i < words.Count && words[i].Kind == PgTokenKind.QuotedIdent && string.Equals(words[i].Text, "\"database\"", StringComparison.OrdinalIgnoreCase));
     }
@@ -181,24 +187,25 @@ public sealed class CockroachDbLanguageService : IDialectService
         return open >= 0 && literal.Length >= open + 2 ? literal[(open + 1)..^1] : literal;
     }
 
-    internal static (string Rule, string Description)? Finding(List<PgToken> words)
+    internal static (string Rule, string Description)? Finding(List<PgToken> words, int at)
     {
-        if ((W(words, 0, "SET") || W(words, 0, "RESET")) && W(words, 1, "CLUSTER") && W(words, 2, "SETTING"))
+        bool At(int i, string word) => W(words, at + i, word);
+        if ((At(0, "SET") || At(0, "RESET")) && At(1, "CLUSTER") && At(2, "SETTING"))
             return ("crdbClusterSetting", "SET CLUSTER SETTING changes a setting for every node and session of the cluster.");
-        if (W(words, 0, "BACKUP") || W(words, 0, "EXPORT")
-            || (W(words, 0, "CREATE") && (W(words, 1, "CHANGEFEED") || W(words, 1, "SCHEDULE") || (W(words, 1, "EXTERNAL") && W(words, 2, "CONNECTION"))))
-            || (W(words, 0, "EXPERIMENTAL") && W(words, 1, "CHANGEFEED")))
-            return ("crdbExport", $"{Lead(words)} copies data out of the cluster to storage outside it.");
-        if (W(words, 0, "RESTORE"))
+        if (At(0, "BACKUP") || At(0, "EXPORT")
+            || (At(0, "CREATE") && (At(1, "CHANGEFEED") || At(1, "SCHEDULE") || (At(1, "EXTERNAL") && At(2, "CONNECTION"))))
+            || (At(0, "EXPERIMENTAL") && At(1, "CHANGEFEED")))
+            return ("crdbExport", $"{Lead(words, at)} copies data out of the cluster to storage outside it.");
+        if (At(0, "RESTORE"))
             return ("crdbRestore", "RESTORE writes tables or whole databases from a backup.");
-        if (W(words, 0, "IMPORT"))
+        if (At(0, "IMPORT"))
             return ("crdbImport", "IMPORT loads rows from files outside the database and takes the table offline while it runs.");
-        if (W(words, 0, "CANCEL") || W(words, 0, "PAUSE") || W(words, 0, "RESUME"))
-            return ("crdbControl", $"{Lead(words)} stops or changes work that other sessions or background jobs are doing.");
+        if (At(0, "CANCEL") || At(0, "PAUSE") || At(0, "RESUME"))
+            return ("crdbControl", $"{Lead(words, at)} stops or changes work that other sessions or background jobs are doing.");
         return null;
     }
 
-    static string Lead(List<PgToken> words) => string.Join(' ', words.Take(2).Select(w => w.Text.ToUpperInvariant()));
+    static string Lead(List<PgToken> words, int at) => string.Join(' ', words.Skip(at).Take(2).Select(w => w.Text.ToUpperInvariant()));
 
     static string Snippet(string text, List<PgToken> words)
     {

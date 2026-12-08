@@ -30,7 +30,7 @@ public static class CockroachDbRedaction
         // enterprise.license (SET CLUSTER SETTING enterprise.license = '…') is a license key; a changefeed's
         // webhook_auth_header carries a bearer token.
         SecretNames = new HashSet<string>(PgRedaction.Rules.SecretNames) { "LICENSE", "WEBHOOK_AUTH_HEADER", "TLS_KEY", "CLIENT_KEY", "SSLKEY", "PRIVATE_KEY" },
-        Triggers = [.. PgRedaction.Rules.Triggers, "://", "LICENSE", "WEBHOOK_AUTH_HEADER", "LDAPBIND", "KEY"],
+        Triggers = [.. PgRedaction.Rules.Triggers, "://", "LICENSE", "WEBHOOK_AUTH_HEADER", "LDAPBIND", "_KEY", "SSLKEY"],
         ConnectionArguments = PgRedaction.Rules.ConnectionArguments,
         SecretArguments = PgRedaction.Rules.SecretArguments,
         Extra = CockroachExtra,

@@ -122,7 +122,7 @@ export const CONT = 0, START = 1, SEMI = 2, GO = 3;
 
 /** CockroachDB control statements whose ids may come from a SELECT (see Splitter.controlOnly). */
 const CONTROL_VERBS = new Set(["CANCEL", "PAUSE", "RESUME", "DROP", "SHOW"]);
-const CONTROL_WORDS = new Set(["JOBS", "JOB", "SESSIONS", "SESSION", "QUERIES", "QUERY", "SCHEDULES", "SCHEDULE", "IF", "EXISTS", "FOR", "WHEN", "COMPLETE"]);
+const CONTROL_WORDS = new Set(["JOBS", "SESSIONS", "QUERIES", "SCHEDULES", "IF", "EXISTS", "FOR", "WHEN", "COMPLETE"]);
 
 export class Splitter {
   private readonly tsql: boolean;
@@ -153,6 +153,10 @@ export class Splitter {
    */
   private controlOnly = false;
   private controlBefore = false;
+  /** CockroachDB's own statement forms (Phase D6) are read only for its text: other dialects split as before. */
+  private readonly crdb: boolean;
+  /** SHOW CREATE … is one statement (MySQL / MariaDB, CockroachDB). */
+  private readonly showCreate: boolean;
   /** The dialect is T-SQL itself (`tsql` above means T-SQL's splitting rules, which every non-PostgreSQL dialect uses). */
   private readonly sqlServer: boolean;
   private merge = false;
@@ -172,6 +176,8 @@ export class Splitter {
     this.fnVerbs = functionVerbs(dialect);
     this.insertSet = dialect === "mySql";
     this.reserved = reservedWords(dialect);
+    this.crdb = dialect === "cockroachDb";
+    this.showCreate = this.crdb || dialect === "mySql";
   }
 
   private reset(): void {
@@ -192,7 +198,7 @@ export class Splitter {
     this.started = true;
     this.forceNext = false;
     this.first = i;
-    this.controlOnly = CONTROL_VERBS.has(W(this.T[i]));
+    this.controlOnly = this.crdb && CONTROL_VERBS.has(W(this.T[i]));
     if (neutral) return;
     const T = this.T;
     const u = W(T[i]);
@@ -200,7 +206,8 @@ export class Splitter {
     switch (u) {
       // MySQL / SQLite `REPLACE INTO t …` is an insert: its SELECT or SET continues it.
       // CockroachDB's UPSERT INTO t … (Phase D6) is an insert too.
-      case "INSERT": case "REPLACE": case "UPSERT": this.insertPending = true; break;
+      case "INSERT": case "REPLACE": this.insertPending = true; break;
+      case "UPSERT": if (this.crdb) this.insertPending = true; break;
       case "UPDATE": this.updateSetPending = true; break;
       case "WITH": this.withPending = true; break;
       case "EXPLAIN": this.explainPending = true; break;
@@ -258,12 +265,14 @@ export class Splitter {
     const T = this.T;
     const t = T[i];
     if (t.kind === "punct") {
+      this.controlOnly = false; // CockroachDB: an id list or a group after the control words
       if (t.value === "(") this.depth++;
       else if (t.value === ")") this.depth = Math.max(0, this.depth - 1);
       return CONT;
     }
     const u = W(t);
-    if (!u) return CONT;
+    if (!u) { this.controlOnly = false; return CONT; } // an id literal, an operator
+
     if (u === "CASE") { this.caseDepth++; return CONT; }
     if (u === "END" && this.caseDepth > 0) { this.caseDepth--; return CONT; }
     // CASE … ELSE … END: that ELSE is the expression's, never T-SQL / PL/pgSQL / MySQL IF … ELSE starting a statement.
@@ -287,11 +296,13 @@ export class Splitter {
         if (isCtePattern(T, i)) this.withPending = true;
         break;
     }
-    if (u === "SELECT" || u === "INSERT" || u === "UPSERT" || u === "UPDATE" || u === "DELETE" || u === "MERGE") {
+    // CockroachDB's UPSERT INTO is the main verb after WITH / EXPLAIN as INSERT is (not a CTE named upsert: INTO follows).
+    const upsert = this.crdb && u === "UPSERT" && W(T[i + 1]) === "INTO";
+    if (u === "SELECT" || u === "INSERT" || upsert || u === "UPDATE" || u === "DELETE" || u === "MERGE") {
       this.explainPending = false;
       if (this.withPending) {
         this.withPending = false;
-        if (u === "INSERT") this.insertPending = true;
+        if (u === "INSERT" || upsert) this.insertPending = true;
         else if (u === "UPDATE") this.updateSetPending = true;
         else if (u === "MERGE") this.merge = true;
       }
@@ -318,18 +329,18 @@ export class Splitter {
     const opener = i - 1 === this.first || T[i - 2]?.value === "["
       || ((this.kind === "PREPARE" || this.kind === "EXPLAIN")
         && (pp === "AS" || pp === "EXPLAIN" || pp === "ANALYZE" || pp === "ANALYSE" || pp === "VERBOSE" || isPunct(T[i - 2], ")")));
-    if (opener && ((u === "CREATE" && pu === "SHOW") || (u === "CLUSTER" && (pu === "SET" || pu === "RESET" || pu === "SHOW")))) return false;
+    if (opener && ((this.showCreate && u === "CREATE" && pu === "SHOW") || (this.crdb && u === "CLUSTER" && (pu === "SET" || pu === "RESET" || pu === "SHOW")))) return false;
     // SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER v, and ALTER TABLE … [UN]SPLIT AT SELECT … (CockroachDB).
     const nextWord = W(T[i + 1]);
-    if (u === "CLUSTER" && (pu === "VIRTUAL" || ((this.kind === "SHOW" || pp === "SHOW") && (nextWord === "SETTING" || nextWord === "SETTINGS")))) return false;
-    if (u === "SELECT" && pu === "AT" && (W(T[i - 2]) === "SPLIT" || W(T[i - 2]) === "UNSPLIT")) return false;
+    if (this.crdb && u === "CLUSTER" && (pu === "VIRTUAL" || ((this.kind === "SHOW" || pp === "SHOW") && (nextWord === "SETTING" || nextWord === "SETTINGS")))) return false;
+    if (this.crdb && u === "SELECT" && pu === "AT" && (W(T[i - 2]) === "SPLIT" || W(T[i - 2]) === "UNSPLIT")) return false;
     // CANCEL | PAUSE | RESUME | DROP | SHOW JOBS / SESSIONS / QUERIES / SCHEDULES [IF EXISTS | FOR SCHEDULES | WHEN COMPLETE]
     // SELECT … takes its ids from the query (CockroachDB); only while every word so far is one of those (`DROP TABLE jobs`
     // then a SELECT on the next line is still two statements).
     if (u === "SELECT" && this.controlBefore && i - this.first >= 2) return false;
     if (u === "IF" && this.controlBefore && W(T[i + 1]) === "EXISTS") return false; // CANCEL QUERIES IF EXISTS …
     // ALTER TABLE t [EXPERIMENTAL_]RELOCATE [LEASE | VOTERS | NONVOTERS] SELECT … (CockroachDB).
-    if (u === "SELECT" && this.kind === "ALTER" && (pu === "RELOCATE" || pu === "EXPERIMENTAL_RELOCATE"
+    if (this.crdb && u === "SELECT" && this.kind === "ALTER" && (pu === "RELOCATE" || pu === "EXPERIMENTAL_RELOCATE"
       || ((pu === "LEASE" || pu === "VOTERS" || pu === "NONVOTERS") && (pp === "RELOCATE" || pp === "EXPERIMENTAL_RELOCATE")))) return false;
     // `… OR ⏎UPDATE t`, `… IN ⏎DELETE …`: an operand slot left open, as after WHERE (H12) — not CREATE OR ALTER /
     // REPLACE (T-SQL, PostgreSQL) or FOR … IN SELECT / EXECUTE (PL/pgSQL), which go on.
@@ -356,7 +367,7 @@ export class Splitter {
       case "EXEC": case "EXECUTE": return !this.insertPending;
       case "WITH": return !this.header && this.kind !== "CREATE" && this.kind !== "ALTER" && isCtePattern(T, i);
       case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "UPSERT":
-        if (u === "UPSERT" && nu !== "INTO") return false; // as the sidecar's splitter: UPSERT INTO starts one
+        if (u === "UPSERT" && (!this.crdb || nu !== "INTO")) return false; // as the sidecar's splitter: CockroachDB's UPSERT INTO starts one
         if (this.withPending || this.explainPending) return false;
         if (pu === "ON" && FK_ACTION.has(nu)) return false;
         if (u === "UPDATE" && pu === "KEY") return false; // MySQL INSERT … ON DUPLICATE KEY UPDATE

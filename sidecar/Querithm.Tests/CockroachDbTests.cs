@@ -433,6 +433,8 @@ public class CockroachDbTests
     [InlineData("DO $$ BEGIN PERFORM set_config('database', 'bank', false); END $$")]
     [InlineData("CREATE FUNCTION sw() RETURNS STRING LANGUAGE SQL AS $f$ SELECT set_config('database', 'bank', false) $f$")]
     [InlineData("CREATE FUNCTION sw() RETURNS STRING LANGUAGE SQL AS 'SELECT set_config(''database'', ''bank'', false)'")]
+    [InlineData("DO E'BEGIN PERFORM set\\x5fconfig(''database'', ''bank'', false); END'")]
+    [InlineData("WITH a AS (SELECT 1) SELECT * FROM a; PREPARE q AS USE bank")]
     public void Switching_the_connection_s_database_is_refused_with_the_reason(string sql)
     {
         var c = _crdb.Language.Classify(sql);
@@ -447,6 +449,8 @@ public class CockroachDbTests
     [InlineData("SELECT set_config('application_name', 'x', false)")]
     [InlineData("SELECT current_setting('database')")]
     [InlineData("DO $$ BEGIN PERFORM set_config('application_name', 'x', false); END $$")]
+    [InlineData("SELECT * FROM f() AS (use INT8)")]
+    [InlineData("SELECT * FROM [SELECT 1 AS use]")]
     public void Database_switch_words_in_text_comments_or_reads_are_not_refused(string sql) =>
         Assert.Null(_crdb.Language.Classify(sql).Refusal);
 
@@ -493,7 +497,6 @@ public class CockroachDbTests
     [InlineData("SELECT x AS set\nCLUSTER t")]
     [InlineData("DROP TABLE jobs\nSELECT 1")]
     [InlineData("SET work_mem = '1GB'\nCLUSTER settings")]
-    [InlineData("SELECT 1\nEXPLAIN UPSERT INTO t VALUES (1)")]
     public void A_name_show_or_set_before_a_statement_on_the_next_line_still_ends_its_statement(string sql)
     {
         // Review of D6: the SHOW CREATE / SET CLUSTER rule holds only when that word opens the statement (PostgreSQL's
@@ -509,6 +512,31 @@ public class CockroachDbTests
         var batches = _crdb.Language.Classify(sql).Batches;
         Assert.Equal(new[] { "SELECT 1", "UPSERT INTO t (id, v) SELECT id, v FROM s", "SELECT 2" }, batches.Select(b => sql.Substring(b.StartOffset, b.Length)));
     }
+
+    // Lead review of D6 (regression): the shared splitter split PostgreSQL text at `upsert INTO` too. CockroachDB's own
+    // forms are read only for CockroachDB text now; PostgreSQL splits as it did before D6.
+    [Theory]
+    [InlineData("SELECT f(x) upsert INTO t2 FROM s", 1)]
+    [InlineData("SELECT f(x) upsert\nINTO t2 FROM s", 1)]
+    [InlineData("WITH upsert AS (UPDATE t SET v = 1 RETURNING *) INSERT INTO t2 SELECT * FROM upsert", 1)]
+    [InlineData("SET x.y = 1\nCLUSTER t", 2)]
+    [InlineData("SHOW search_path\nCLUSTER t", 2)]
+    [InlineData("ALTER TABLE t SPLIT AT SELECT 1", 2)]
+    public void PostgreSQL_text_splits_as_before_CockroachDB(string sql, int statements)
+    {
+        Assert.Equal(statements, new PgLanguageService().Classify(sql).Batches.Length);
+        Assert.Equal(statements, PgTokenizer.Statements(PgTokenizer.Tokenize(sql)).Count);
+    }
+
+    [Theory]
+    [InlineData("WITH upsert AS (UPDATE t SET v = 1 RETURNING *) INSERT INTO t2 SELECT * FROM upsert", 1)]
+    [InlineData("WITH s AS (SELECT 1 AS id) UPSERT INTO t (id) SELECT id FROM s", 1)]
+    [InlineData("CANCEL JOB 123\nSELECT 2", 2)]
+    [InlineData("CANCEL JOBS (SELECT 1)\nSELECT 2", 2)]
+    [InlineData("PAUSE JOB 1\nSELECT 2", 2)]
+    [InlineData("SELECT 1\nEXPLAIN UPSERT INTO t VALUES (1)", 2)]
+    public void CockroachDB_control_and_upsert_forms_end_where_they_end(string sql, int statements) =>
+        Assert.Equal(statements, _crdb.Language.Classify(sql).Batches.Length);
 
     [Fact]
     public void The_dialect_reads_statements_and_batches_as_PostgreSQL_does()

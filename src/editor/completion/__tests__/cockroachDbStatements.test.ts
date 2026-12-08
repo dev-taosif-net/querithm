@@ -51,6 +51,28 @@ describe("CockroachDB statement bounds", () => {
     expect(at("DROP TABLE jobs\nSELECT 1", "1", d)).toBe("SELECT 1");
   });
 
+  // Lead review of D6 (regression): CockroachDB's own forms are read only for CockroachDB text; PostgreSQL splits as before.
+  it.each([
+    ["SELECT f(x) upsert INTO t2 FROM s", "t2"],
+    ["SELECT f(x) upsert\nINTO t2 FROM s", "t2"],
+    ["WITH upsert AS (UPDATE t SET v = 1 RETURNING *) INSERT INTO t2 SELECT * FROM upsert", "t2"],
+  ])("pg: %s is one statement", (sql, marker) => {
+    expect(at(sql, marker, "pg")).toBe(sql);
+  });
+
+  it.each([
+    ["CANCEL JOB 123\nSELECT 2", "SELECT 2"],
+    ["CANCEL JOBS (SELECT 1)\nSELECT 2", "2"],
+    ["PAUSE JOB 1\nSELECT 2", "2"],
+  ])("%s: the SELECT on the next line is its own statement", (sql, marker) => {
+    expect(at(sql, marker)).toBe("SELECT 2");
+  });
+
+  it("a CTE with UPSERT INTO is one statement", () => {
+    const sql = "WITH s AS (SELECT 1 AS id) UPSERT INTO t (id) SELECT id FROM s";
+    expect(at(sql, "id FROM")).toBe(sql);
+  });
+
   it("MySQL's SHOW CREATE TABLE is one statement too", () => {
     expect(at("SHOW CREATE TABLE shop.orders", "orders", "mySql")).toBe("SHOW CREATE TABLE shop.orders");
   });
