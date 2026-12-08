@@ -102,6 +102,7 @@ export const ISOLATION_LEVELS: Record<Dialect, Word[]> = {
   oracle: words("READ_SP_COMMITTED SERIALIZABLE", "isolation level"),
   sqlite: [],
   duckDb: [],
+  clickHouse: [],
 };
 
 /** PostgreSQL `SET |` / `SHOW |` / `RESET |`: the settings a session may change. */
@@ -201,6 +202,7 @@ HOUR_MICROSECOND HOUR_SECOND HOUR_MINUTE DAY_MICROSECOND DAY_SECOND DAY_MINUTE D
   duckDb: words(`year month day hour minute second millisecond microsecond quarter week dayofweek dayofyear isodow isoyear
 yearweek epoch century decade millennium era julian timezone timezone_hour timezone_minute`, "field"),
   sqlite: [],
+  clickHouse: words("YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND", "field"),
 };
 
 /** `INTERVAL n |` / `INTERVAL '1' |` units per dialect; MySQL's also for TIMESTAMPADD / TIMESTAMPDIFF's first argument. */
@@ -211,6 +213,7 @@ export const INTERVAL_UNITS: Record<Dialect, Word[]> = {
   oracle: words("YEAR MONTH DAY HOUR MINUTE SECOND YEAR_SP_TO_SP_MONTH DAY_SP_TO_SP_SECOND", "interval unit"),
   duckDb: words("YEAR YEARS MONTH MONTHS DAY DAYS HOUR HOURS MINUTE MINUTES SECOND SECONDS MILLISECOND MILLISECONDS MICROSECOND MICROSECONDS WEEK WEEKS QUARTER QUARTERS DECADE CENTURY MILLENNIUM", "interval unit"),
   sqlite: [],
+  clickHouse: words("NANOSECOND MICROSECOND MILLISECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR", "interval unit"),
 };
 
 export const MYSQL_TIMESTAMP_UNITS = words("MICROSECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR", "unit");
@@ -223,6 +226,7 @@ export const STRING_DATEPARTS: Record<Dialect, Word[]> = {
   mySql: [],
   oracle: [],
   sqlite: [],
+  clickHouse: words("nanosecond microsecond millisecond second minute hour day week month quarter year", "date part"),
 };
 
 // ---------------------------------------------------------------------------------------------- collations
@@ -246,6 +250,7 @@ latin1_bin ascii_general_ci binary`, "collation"),
   sqlite: words("BINARY NOCASE RTRIM", "collation"),
   duckDb: [...words("binary nocase noaccent nfc", "collation"), { label: "nocase.noaccent", detail: "collation", insert: '"nocase.noaccent"' }],
   oracle: words("BINARY BINARY_CI BINARY_AI USING_NLS_COMP USING_NLS_SORT USING_NLS_SORT_CI USING_NLS_SORT_AI GENERIC_M GENERIC_M_CI GENERIC_M_AI", "collation"),
+  clickHouse: [],
 };
 
 // ---------------------------------------------------------------------------------------------- CONVERT styles
@@ -270,6 +275,7 @@ export const ALTER_TABLE_ACTIONS: Record<Dialect, Word[]> = {
   sqlite: words("ADD_SP_COLUMN DROP_SP_COLUMN RENAME_SP_COLUMN RENAME_SP_TO", "ALTER TABLE"),
   duckDb: words("ADD_SP_COLUMN ALTER_SP_COLUMN DROP_SP_COLUMN RENAME_SP_COLUMN RENAME_SP_TO ADD_SP_PRIMARY_SP_KEY", "ALTER TABLE"),
   oracle: words("ADD MODIFY DROP_SP_COLUMN DROP_SP_CONSTRAINT ADD_SP_CONSTRAINT RENAME_SP_COLUMN RENAME_SP_TO RENAME_SP_CONSTRAINT ENABLE_SP_CONSTRAINT DISABLE_SP_CONSTRAINT SET_SP_UNUSED_SP_COLUMN DROP_SP_UNUSED_SP_COLUMNS MOVE SHRINK_SP_SPACE", "ALTER TABLE"),
+  clickHouse: words("ADD_SP_COLUMN DROP_SP_COLUMN MODIFY_SP_COLUMN RENAME_SP_COLUMN COMMENT_SP_COLUMN ADD_SP_INDEX DROP_SP_INDEX MODIFY_SP_ORDER_SP_BY MODIFY_SP_TTL UPDATE DELETE_SP_WHERE DROP_SP_PARTITION DETACH_SP_PARTITION ATTACH_SP_PARTITION FREEZE MODIFY_SP_SETTING", "ALTER TABLE"),
 };
 
 /** `ALTER TABLE t ADD |`. */
@@ -280,6 +286,7 @@ export const ADD_WORDS: Record<Dialect, Word[]> = {
   sqlite: words("COLUMN", "ALTER TABLE ADD"),
   duckDb: words("COLUMN PRIMARY_SP_KEY", "ALTER TABLE ADD"),
   oracle: words("CONSTRAINT PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK PARTITION", "ALTER TABLE ADD"),
+  clickHouse: words("COLUMN INDEX PROJECTION CONSTRAINT", "ALTER TABLE ADD"),
 };
 
 /** `ALTER TABLE t DROP |`. */
@@ -290,6 +297,7 @@ export const DROP_WORDS: Record<Dialect, Word[]> = {
   sqlite: words("COLUMN", "ALTER TABLE DROP"),
   duckDb: words("COLUMN", "ALTER TABLE DROP"),
   oracle: words("COLUMN CONSTRAINT PRIMARY_SP_KEY UNIQUE PARTITION UNUSED_SP_COLUMNS", "ALTER TABLE DROP"),
+  clickHouse: words("COLUMN INDEX PROJECTION CONSTRAINT PARTITION", "ALTER TABLE DROP"),
 };
 
 /** `ADD CONSTRAINT name |`. */
@@ -300,6 +308,7 @@ export const CONSTRAINT_KINDS: Record<Dialect, Word[]> = {
   sqlite: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
   duckDb: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
   oracle: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
+  clickHouse: words("CHECK ASSUME", "constraint"),
 };
 
 /** PostgreSQL / DuckDB `ALTER TABLE t ALTER COLUMN c |`. */

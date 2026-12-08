@@ -1,0 +1,177 @@
+using System.Diagnostics;
+using Querithm.Contract;
+using Querithm.Providers.ClickHouse;
+using Querithm.Tests.Fakes;
+using Querithm.Tests.Integration;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Phase D5 failure paths against <see cref="FakeClickHouseServer"/> (no Docker): a connection dropped part-way through a
+/// row, a response that stops sending, a KILL QUERY the server never acknowledges, Close under a blocked read. Each ends
+/// the run with a clear reason and leaves the session usable. The real server's error sent after rows started is covered
+/// by ClickHouseIntegrationTests.An_error_after_rows_started_fails_the_run_with_the_servers_message.
+/// </summary>
+public class ClickHouseFailureTests
+{
+    static Profile ProfileOf(FakeClickHouseServer server) => new()
+    {
+        Id = "", Name = "ch-fake", Engine = Engine.ClickHouse, Host = "127.0.0.1", Port = server.Port, Auth = AuthKind.Password, Username = "u",
+        DatabaseDefault = "db", TlsMode = TlsMode.Disable, TimeoutS = 5,
+    };
+
+    /// <summary>Headers, the header row and one whole UInt64 row: the run is streaming when the script goes on.</summary>
+    static async Task StartRowsAsync(Stream s, CancellationToken ct)
+    {
+        await FakeClickHouseServer.WriteHeadersAsync(s, ct);
+        await s.WriteAsync(FakeClickHouseServer.Header(("n", "UInt64")), ct);
+        await s.WriteAsync(FakeClickHouseServer.U64(1), ct);
+        await s.FlushAsync(ct);
+    }
+
+    [Fact]
+    public async Task A_connection_dropped_part_way_through_a_row_fails_the_run_with_the_reason_and_the_session_runs_on()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (req, s, ct) =>
+        {
+            if (!req.Sql.Contains("dropped", StringComparison.Ordinal)) { await FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct); return; }
+            await StartRowsAsync(s, ct);
+            await s.WriteAsync(new byte[] { 2, 0, 0 }, ct); // three bytes of an eight-byte value, then the connection goes
+            await s.FlushAsync(ct);
+        };
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(ProfileOf(server), "pw");
+        var run = await h.RunAsync(sid, "SELECT dropped", timeoutMs: 15_000);
+        Assert.Equal(ExecState.Failed, run.Done.State);
+        Assert.False(string.IsNullOrEmpty(run.Done.Error?.Message), run.Why);
+        var next = await h.RunAsync(sid, "SELECT 1 AS one", timeoutMs: 15_000);
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+    }
+
+    [Fact]
+    public async Task Cancel_ends_a_read_the_server_stopped_answering_even_when_it_never_acknowledges_the_kill()
+    {
+        await using var server = new FakeClickHouseServer();
+        var stalled = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var killed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal))
+            {
+                killed.TrySetResult(req.Query.GetValueOrDefault("param_qid"));
+                await Task.Delay(Timeout.Infinite, ct); // never acknowledged
+                return;
+            }
+            if (!req.Sql.Contains("stall", StringComparison.Ordinal)) { await FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct); return; }
+            await StartRowsAsync(s, ct);
+            stalled.TrySetResult(req.QueryId);
+            await Task.Delay(Timeout.Infinite, ct); // stops sending, never ends the response
+        };
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(ProfileOf(server), "pw");
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT stall" });
+        var queryId = await stalled.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        Assert.StartsWith("querithm-", queryId);
+        var sw = Stopwatch.StartNew();
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+        var done = await h.Notifier.WaitDone(r.ExecutionId!, 15_000);
+        Assert.Equal(ExecState.Cancelled, done.State);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), $"cancel took {sw.Elapsed}");
+        // The server was asked to stop exactly that statement, by its query id.
+        var kill = await Task.WhenAny(killed.Task, Task.Delay(TestTime.Of(TimeSpan.FromSeconds(10))));
+        Assert.True(kill == killed.Task, "no KILL QUERY reached the server; it saw: " + string.Join(" | ", server.Requests.Select(q => q.Sql[..Math.Min(40, q.Sql.Length)])));
+        Assert.Equal(queryId, await killed.Task);
+        var next = await h.RunAsync(sid, "SELECT 1 AS one", timeoutMs: 15_000);
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+    }
+
+    [Fact]
+    public async Task The_kill_goes_out_on_a_connection_of_its_own_with_the_statements_query_id()
+    {
+        await using var server = new FakeClickHouseServer();
+        var killed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal)) killed.TrySetResult(req.Query.GetValueOrDefault("param_qid"));
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        await using var sibling = c.Sibling();
+        var kill = sibling.KillQueryAsync("querithm-abc", TimeSpan.FromSeconds(2));
+        Assert.Equal("querithm-abc", await killed.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        // The server never answers: the kill gives up within its limit instead of waiting for ever.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => kill.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task Cancel_on_the_provider_cuts_the_read_and_sends_the_kill()
+    {
+        await using var server = new FakeClickHouseServer();
+        var killed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal)) killed.TrySetResult(req.Query.GetValueOrDefault("param_qid"));
+            else await StartRowsAsync(s, ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT stall";
+        provider.PrepareCommand(cmd);
+        var queryId = ((ClickHouse.Driver.ADO.ClickHouseCommand)cmd).QueryId;
+        await using var r = await cmd.ExecuteReaderAsync();
+        Assert.True(r.Read());
+        var read = Task.Run(() => r.Read());
+        provider.Cancel(cmd);
+        await Assert.ThrowsAnyAsync<Exception>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
+        var pending = ClickHouseProvider.PendingKills.Keys.ToList();
+        var first = await Task.WhenAny(killed.Task, Task.Delay(5000));
+        if (first != killed.Task)
+        {
+            var why = string.Join(" | ", pending.Select(t => $"{t.Status} {t.Exception?.GetBaseException().GetType().Name}: {t.Exception?.GetBaseException().Message}"));
+            Assert.Fail($"no kill; pending={pending.Count}: {why}; server saw: " + string.Join(" | ", server.Requests.Select(q => q.Sql[..Math.Min(30, q.Sql.Length)])));
+        }
+        Assert.Equal(queryId, await killed.Task);
+    }
+
+    [Fact]
+    public async Task Close_cuts_a_read_blocked_on_a_server_that_stopped_sending()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (_, s, ct) =>
+        {
+            await StartRowsAsync(s, ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT stall";
+        provider.PrepareCommand(cmd);
+        await using var r = await cmd.ExecuteReaderAsync();
+        Assert.True(r.Read());
+        var read = Task.Run(() => r.Read());
+        await Task.Delay(200);
+        Assert.False(read.IsCompleted);
+        var sw = Stopwatch.StartNew();
+        c.Close();
+        await Assert.ThrowsAnyAsync<Exception>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Close took {sw.Elapsed} to end the read");
+    }
+
+    [Fact]
+    public async Task A_server_that_never_answers_the_open_ends_within_the_connect_limit()
+    {
+        await using var server = new FakeClickHouseServer { StallOpen = true };
+        var provider = new ClickHouseProvider();
+        var p = ProfileOf(server) with { TimeoutS = 1 };
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(p, "pw", null, null, CancellationToken.None));
+        // TimeoutS 1: the open query is bounded at max(5 s, 2 × the connect timeout).
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"open took {sw.Elapsed}");
+        Assert.IsType<TimeoutException>(ex);
+    }
+}

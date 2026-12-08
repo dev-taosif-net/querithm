@@ -44,6 +44,14 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   // Phase D4 placeholder (hidden engine; grid edit refused in the sidecar): Oracle's DATE holds a time of day, and
   // BINARY_FLOAT / BINARY_DOUBLE take NaN and Infinity. S10 sets the rest with the grid-edit tests.
   oracle: { nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false },
+  // Phase D5 (grid edit refused in the sidecar: a sorting key is no row key): unsigned and 128/256-bit integers, nan / inf.
+  clickHouse: {
+    nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false,
+    intRanges: {
+      int8: [-128n, 127n], int16: [-32768n, 32767n], int32: [-2147483648n, 2147483647n], int64: [-(1n << 63n), (1n << 63n) - 1n], int128: I128,
+      uint8: [0n, 255n], uint16: [0n, 65535n], uint32: [0n, 4294967295n], uint64: [0n, (1n << 64n) - 1n], uint128: [0n, (1n << 128n) - 1n],
+    },
+  },
 };
 
 const INT_RANGES: Record<string, [bigint, bigint]> = {

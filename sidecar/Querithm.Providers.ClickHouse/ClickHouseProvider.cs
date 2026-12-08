@@ -341,8 +341,16 @@ public sealed class ClickHouseProvider : IDbProvider
     /// <summary>Every statement Querithm sends runs under a query id of its own, the handle Cancel stops it by on the server.</summary>
     public void PrepareCommand(DbCommand command)
     {
-        if (command is ClickHouseCommand c && string.IsNullOrEmpty(c.QueryId)) c.QueryId = NewQueryId();
+        if (command is not ClickHouseCommand c) return;
+        if (string.IsNullOrEmpty(c.QueryId)) c.QueryId = NewQueryId();
+        QueryIds.AddOrUpdate(command, c.QueryId);
     }
+
+    /// <summary>
+    /// The query id each command was sent under, as Querithm chose it: the driver replaces the command's own with what the
+    /// response's X-ClickHouse-Query-Id header says, which a proxy may drop (then none at all).
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, string> QueryIds = new();
 
     internal static string NewQueryId() => "querithm-" + Guid.NewGuid().ToString("N");
 
@@ -396,17 +404,22 @@ public sealed class ClickHouseProvider : IDbProvider
     /// <summary>
     /// Cancel ends the run here at once — the command's request is cancelled and the connection's sockets are cut, so a read
     /// blocked on a server that stopped sending ends with an I/O error — and stops the statement on the server by its query id
-    /// (<c>KILL QUERY … ASYNC</c> on a new socket, bounded by <see cref="KillLimit"/>), never another statement.
+    /// (<c>KILL QUERY … ASYNC</c> on a connection of its own, bounded by <see cref="KillLimit"/>), never another statement.
     /// </summary>
     public void Cancel(DbCommand command)
     {
-        var c = command as ClickHouseCommand;
         var connection = command.Connection as ClickHouseHttpConnection;
-        var queryId = c?.QueryId;
+        var queryId = QueryIds.TryGetValue(command, out var sent) ? sent : (command as ClickHouseCommand)?.QueryId;
         try { command.Cancel(); } catch (ObjectDisposedException) { /* the command ended */ }
         connection?.AbortStreams();
         if (connection == null || string.IsNullOrEmpty(queryId)) return;
-        var kill = Task.Run(() => connection.KillQueryAsync(queryId, KillLimit));
+        ClickHouseHttpConnection sibling;
+        try { sibling = connection.Sibling(); }
+        catch (ObjectDisposedException) { return; }
+        var kill = Task.Run(async () =>
+        {
+            await using (sibling) return await sibling.KillQueryAsync(queryId, KillLimit).ConfigureAwait(false);
+        });
         PendingKills[kill] = 0;
         _ = kill.ContinueWith(t => { _ = t.Exception; PendingKills.TryRemove(t, out _); }, TaskScheduler.Default);
     }

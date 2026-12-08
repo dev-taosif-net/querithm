@@ -208,6 +208,7 @@ describe("identifier quoting table", () => {
     mySql: [["Orders", "`Orders`"], ["we`ird", "`we``ird`"], ["``", "``````"], ['say "hi"', '`say "hi"`'], ["x]y", "`x]y`"], ["", "``"]],
     duckDb: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["{a}", '"{a}"'], ["", '""']],
     oracle: [["ORDERS", '"ORDERS"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["", '""']],
+    clickHouse: [["Orders", "`Orders`"], ["we`ird", "`we\\`ird`"], ["a\\b", "`a\\\\b`"], ['say "hi"', '`say "hi"`'], ["", "``"]],
   };
   it.each(DIALECT_LIST)("%s delimits and doubles its closing delimiter", (d) => {
     for (const [name, quoted] of cases[d]) expect(DIALECTS[d].quote(name)).toBe(quoted);

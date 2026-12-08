@@ -26,10 +26,15 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     readonly ConcurrentDictionary<Stream, byte> _streams = new();
     int _disposed;
 
-    ClickHouseHttpConnection(ClickHouseClientSettings settings, HttpClient http, Endpoint endpoint) : base(settings)
+    readonly ClickHouseClientSettings _settings;
+    readonly int _connectTimeoutS;
+
+    ClickHouseHttpConnection(ClickHouseClientSettings settings, HttpClient http, Endpoint endpoint, ClickHouseClientSettings original, int connectTimeoutS) : base(settings)
     {
         _http = http;
         Endpoint = endpoint;
+        _settings = original;
+        _connectTimeoutS = connectTimeoutS;
     }
 
     /// <summary>Where the sockets go and what TLS checks, as <see cref="ClickHouseConnections.Create"/> decided it.</summary>
@@ -49,7 +54,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
 
     public override string ServerVersion => Version;
 
-    internal static ClickHouseHttpConnection Create(ClickHouseClientSettings settings, Endpoint endpoint, int connectTimeoutS)
+    internal static ClickHouseHttpConnection Create(ClickHouseClientSettings settings, Endpoint endpoint, int connectTimeoutS, Func<Stream>? transport = null)
     {
         ClickHouseHttpConnection? connection = null;
         var handler = new SocketsHttpHandler
@@ -61,7 +66,8 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(20),
             ConnectTimeout = TimeSpan.FromSeconds(connectTimeoutS is > 0 ? connectTimeoutS : 15),
             // The connect callback below dials; nothing else may.
-            ConnectCallback = (ctx, ct) => connection!.ConnectAsync(ctx, ct),
+            // The self-test's in-memory transport, or a socket.
+            ConnectCallback = transport != null ? (_, _) => ValueTask.FromResult(transport()) : (ctx, ct) => connection!.ConnectAsync(ctx, ct),
         };
         handler.SslOptions = new SslClientAuthenticationOptions
         {
@@ -70,7 +76,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
         };
         var http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
-        connection = new ClickHouseHttpConnection(new ClickHouseClientSettings(settings) { HttpClient = http }, http, endpoint);
+        connection = new ClickHouseHttpConnection(new ClickHouseClientSettings(settings) { HttpClient = http }, http, endpoint, settings, connectTimeoutS);
         return connection;
     }
 
@@ -116,6 +122,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     {
         using var cts = new CancellationTokenSource(limit);
         await using var cmd = CreateCommand();
+        cmd.CommandTimeout = 0;
         cmd.CommandText = "KILL QUERY WHERE query_id = {qid:String} ASYNC";
         cmd.QueryId = "querithm-kill-" + Guid.NewGuid().ToString("N");
         cmd.Parameters.Add(new ClickHouseDbParameter { ParameterName = "qid", Value = queryId, ClickHouseType = "String" });
@@ -123,6 +130,20 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         var found = false;
         while (r.Read()) found = true;
         return found;
+    }
+
+    /// <summary>
+    /// A connection of its own with the same server, user and database (a new HTTP client): what Cancel sends the KILL QUERY on,
+    /// so the kill does not depend on this connection, which Core may close right after the cancel.
+    /// </summary>
+    public ClickHouseHttpConnection Sibling()
+    {
+        var sibling = Create(_settings, Endpoint, _connectTimeoutS);
+        sibling.Version = Version;
+        sibling.ServerTimeZone = ServerTimeZone;
+        sibling.ReadOnlyLevel = ReadOnlyLevel;
+        if (!string.IsNullOrEmpty(Database)) sibling.ChangeDatabase(Database);
+        return sibling;
     }
 
     /// <summary>Close also ends a response still being read (§7 step 4: the last resort when a cancel was never acknowledged).</summary>

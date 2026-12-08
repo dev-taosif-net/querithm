@@ -20,7 +20,7 @@ export type { Token, TokenKind } from "./lexer";
  * ending in `;`, table hints). SQLite has no procedural code and MySQL scripts end statements with `;`: both take the
  * T-SQL rules, whose extra cases (hints, `@x =` arguments) never match their text.
  */
-const PG_RULES: Record<Dialect, boolean> = { tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false };
+const PG_RULES: Record<Dialect, boolean> = { tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false, clickHouse: false };
 
 // ---------------------------------------------------------------------------------------------
 // Token helpers
@@ -74,6 +74,7 @@ const DIALECT_NEVER_ALIAS: Record<Dialect, ReadonlySet<string>> = {
   mySql: new Set(["PARTITION"]),
   pg: new Set(),
   sqlite: new Set(),
+  clickHouse: new Set(["FINAL", "SAMPLE", "PREWHERE", "ARRAY", "GLOBAL", "ANY", "ASOF", "SEMI", "ANTI", "SETTINGS", "FORMAT", "QUALIFY"]),
 };
 
 /**
@@ -99,7 +100,7 @@ function clauseBefore(T: Token[], x: number, dialect: Dialect): boolean {
 const INSERT_MODIFIERS = new Set(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "ABORT", "FAIL", "ROLLBACK"]);
 
 /** Engines whose GROUP BY may name a select-list alias. */
-const GROUP_BY_ALIASES: Record<Dialect, boolean> = { tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true };
+const GROUP_BY_ALIASES: Record<Dialect, boolean> = { tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true, clickHouse: true };
 
 const TABLE_CLAUSES = new Set<Clause>(["from", "join", "update", "insertInto", "delete"]);
 const PROC_WORDS = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]);

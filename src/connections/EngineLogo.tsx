@@ -82,6 +82,15 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
           <path d="M7 8h4M7 12h10M13 16h4M11 8v4M13 12v4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       );
+    case "clickHouse":
+      // Our own mark (not ClickHouse's logo): column bars of a columnar store.
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
+          {!decorative && <title>{name}</title>}
+          <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" fill={mono ? "currentColor" : "#d0a600"} />
+          <path d="M8 7v10M11 7v10M14 7v10M17 10v4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
     default:
       return assertNever(shown);
   }

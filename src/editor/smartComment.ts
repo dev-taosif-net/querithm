@@ -79,6 +79,7 @@ const DIALECT_LABEL: Record<Dialect, string> = {
   oracle: "Oracle",
   sqlite: "SQLite",
   duckDb: "DuckDB",
+  clickHouse: "ClickHouse",
 };
 
 function supportsNestedBlockComments(d: Dialect): boolean {

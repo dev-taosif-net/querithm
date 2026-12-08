@@ -53,6 +53,7 @@ describe("local rename", () => {
     mySql: [["order", "`order`"], ["key", "`key`"], ["Unsigned", "`Unsigned`"], ["orders", "orders"]],
     duckDb: [["order", '"order"'], ["qualify", '"qualify"'], ["pivot", '"pivot"'], ["orders", "orders"]],
     oracle: [["ORDER", '"ORDER"'], ["LEVEL", '"LEVEL"'], ["order", '"order"'], ["ORDERS", "ORDERS"]],
+    clickHouse: [["order", "`order`"], ["Final", "`Final`"], ["settings", "`settings`"], ["orders", "orders"]],
   };
 
   it.each(DIALECT_LIST)("%s: a reserved word as the new name is delimited the dialect's way, any case", (d) => {

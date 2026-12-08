@@ -83,6 +83,17 @@ const PINNED: Record<Dialect, [name: string, sql: string][]> = {
     ['we"ird', '"we""ird"'],
     ["1ST", '"1ST"'],
   ],
+  // ClickHouse (Phase D5): case-sensitive names kept as written; backticks with a backslash before ` and \.
+  clickHouse: [
+    ["Orders", "Orders"],
+    ["order_lines$2", "order_lines$2"],
+    ["order", "`order`"],
+    ["final", "`final`"],
+    ["my table", "`my table`"],
+    ["we`ird", "`we\\`ird`"],
+    ["back\\slash", "`back\\\\slash`"],
+    ["1st", "`1st`"],
+  ],
 };
 
 describe("quoteIdentifier (the per-dialect table)", () => {

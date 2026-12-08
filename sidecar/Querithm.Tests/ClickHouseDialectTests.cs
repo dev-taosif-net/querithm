@@ -1,0 +1,458 @@
+using System.Net.Security;
+using System.Numerics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using ClickHouse.Driver.Numerics;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.ClickHouse;
+using Querithm.Intelligence.PgSql;
+using Querithm.Providers.ClickHouse;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Phase D5 unit tests: the ClickHouse tokenizer (the lexer rules measured on the fixture), the classifier's destructive
+/// findings and hard refusals, secret redaction, value literals, and the provider's rules (TLS, tunnels, refusals, errors).
+/// </summary>
+public class ClickHouseDialectTests
+{
+    static readonly ClickHouseLanguageService Lang = new();
+
+    static List<PgToken> Code(string sql) => ClickHouseTokenizer.Tokenize(sql).Where(t => !t.IsTrivia).ToList();
+
+    // ---- tokenizer ----
+
+    [Theory]
+    [InlineData("SELECT 1 # comment\n", 2)]
+    [InlineData("SELECT 1 #!shebang\n", 2)]
+    [InlineData("SELECT 1 -- c\rWHERE", 3)]
+    [InlineData("SELECT /* a /* nested */ b */ 2", 2)]
+    public void Comments_are_trivia_as_the_server_reads_them(string sql, int codeTokens) => Assert.Equal(codeTokens, Code(sql).Count);
+
+    [Fact]
+    public void A_hash_without_a_space_is_not_a_comment()
+    {
+        var code = Code("SELECT 1 #x");
+        Assert.Contains(code, t => t.Text == "#");
+        Assert.Contains(code, t => t.Text == "x");
+    }
+
+    [Theory]
+    [InlineData("SELECT 'a\\'b; DROP' AS x", "'a\\'b; DROP'")]
+    [InlineData("SELECT 'c''d;' AS x", "'c''d;'")]
+    [InlineData("SELECT $$it's; x$$ AS x", "$$it's; x$$")]
+    [InlineData("SELECT $tag$a$$b;$tag$ AS x", "$tag$a$$b;$tag$")]
+    public void Strings_and_heredocs_hold_their_semicolons(string sql, string literal)
+    {
+        var code = Code(sql);
+        Assert.Contains(code, t => t.Kind is PgTokenKind.String or PgTokenKind.DollarString && t.Text == literal);
+        Assert.Single(ClickHouseTokenizer.Split(ClickHouseTokenizer.Tokenize(sql)));
+    }
+
+    [Theory]
+    [InlineData("`a\\`b`", "a`b")]
+    [InlineData("`a``b`", "a`b")]
+    [InlineData("\"c\\\"d\"", "c\"d")]
+    [InlineData("\"c\"\"d\"", "c\"d")]
+    [InlineData("`back\\\\slash`", "back\\slash")]
+    public void Quoted_names_unescape_backslashes_and_doubled_quotes(string token, string name)
+    {
+        var t = Assert.Single(Code(token));
+        Assert.Equal(PgTokenKind.QuotedIdent, t.Kind);
+        Assert.Equal(name, ClickHouseTokenizer.Unquote(t));
+    }
+
+    [Theory]
+    [InlineData("a`b")]
+    [InlineData("back\\slash")]
+    [InlineData("we\"ird `x` \\ ;")]
+    [InlineData("")]
+    public void Quote_reads_back_as_the_same_name(string name)
+    {
+        var t = Assert.Single(Code(ClickHouseTokenizer.Quote(name)));
+        Assert.Equal(name, ClickHouseTokenizer.Unquote(t));
+    }
+
+    [Fact]
+    public void A_dollar_without_a_closing_tag_starts_a_name()
+    {
+        var code = Code("SELECT $1, a$b");
+        Assert.Contains(code, t => t is { Kind: PgTokenKind.Word, Text: "$1" });
+        Assert.Contains(code, t => t is { Kind: PgTokenKind.Word, Text: "a$b" });
+    }
+
+    [Fact]
+    public void A_query_parameter_is_one_token_even_with_a_quoted_time_zone()
+    {
+        var code = Code("SELECT {d:DateTime64(3, 'UTC')} + {n : UInt8}");
+        Assert.Equal(["{d:DateTime64(3, 'UTC')}", "{n : UInt8}"], code.Where(t => t.Kind == PgTokenKind.Param).Select(t => t.Text));
+    }
+
+    /// <summary>The Unicode spaces the 26.8 server skips (measured one by one): a WHERE after one is a WHERE, not part of a name.</summary>
+    [Theory]
+    [InlineData(0x0085)] [InlineData(0x00A0)] [InlineData(0x180E)] [InlineData(0x2000)] [InlineData(0x2009)] [InlineData(0x200D)]
+    [InlineData(0x2028)] [InlineData(0x2029)] [InlineData(0x202F)] [InlineData(0x205F)] [InlineData(0x2060)] [InlineData(0x3000)] [InlineData(0xFEFF)]
+    public void The_servers_unicode_spaces_separate_words(int codepoint)
+    {
+        var sql = "DELETE FROM t" + (char)codepoint + "WHERE x = 1";
+        Assert.Contains(Code(sql), t => t.Is("WHERE"));
+        Assert.Empty(Lang.Classify(sql).Destructive);
+    }
+
+    /// <summary>The characters the server does not skip (measured: U+1680, U+00AD give "Unrecognized token"): not whitespace here either.</summary>
+    [Theory]
+    [InlineData(0x1680)] [InlineData(0x00AD)]
+    public void Other_unicode_characters_are_not_spaces(int codepoint) => Assert.False(ClickHouseTokenizer.IsSpace((char)codepoint));
+
+    [Fact]
+    public void Statements_split_on_semicolons_outside_brackets()
+    {
+        var statements = ClickHouseTokenizer.Split(ClickHouseTokenizer.Tokenize("SELECT [1;2]; SELECT (1;2);\nSELECT 3"));
+        Assert.Equal(3, statements.Count);
+    }
+
+    // ---- classifier ----
+
+    [Theory]
+    [InlineData("DROP TABLE t", "drop")]
+    [InlineData("DROP DATABASE d", "drop")]
+    [InlineData("TRUNCATE TABLE t", "truncate")]
+    [InlineData("DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("DELETE FROM t WHERE", "deleteWithoutWhere")]
+    [InlineData("UPDATE t SET a = 1", "updateWithoutWhere")]
+    [InlineData("ALTER TABLE t DELETE WHERE 1", "mutationDelete")]
+    [InlineData("ALTER TABLE t UPDATE a = 1 WHERE b = 2", "mutationUpdate")]
+    [InlineData("ALTER TABLE t DROP PARTITION 202401", "alter")]
+    [InlineData("DETACH TABLE t PERMANENTLY", "detach")]
+    [InlineData("EXCHANGE TABLES a AND b", "alter")]
+    [InlineData("RENAME TABLE a TO b", "alter")]
+    [InlineData("OPTIMIZE TABLE t FINAL DEDUPLICATE", "deduplicate")]
+    [InlineData("KILL QUERY WHERE user = 'x'", "kill")]
+    [InlineData("SYSTEM SHUTDOWN", "system")]
+    [InlineData("CREATE OR REPLACE TABLE t (a Int32) ENGINE = Memory", "alter")]
+    [InlineData("WITH x AS (SELECT 1) DELETE FROM t", "deleteWithoutWhere")]
+    public void Destructive_statements_are_found(string sql, string rule)
+    {
+        var c = Lang.Classify(sql);
+        Assert.Contains(c.Destructive, f => f.Rule == rule);
+        Assert.Null(c.Refusal);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM t WHERE a = 1")]
+    [InlineData("DELETE FROM t WHERE a = 1")]
+    [InlineData("INSERT INTO t SELECT * FROM s")]
+    [InlineData("OPTIMIZE TABLE t FINAL")]
+    [InlineData("EXPLAIN SELECT * FROM t")]
+    [InlineData("SELECT 'DROP TABLE t' AS s")]
+    [InlineData("SELECT 1 /* DROP TABLE t */")]
+    [InlineData("SHOW CREATE TABLE t")]
+    public void Reads_and_guarded_writes_are_not_destructive(string sql) => Assert.Empty(Lang.Classify(sql).Destructive);
+
+    [Theory]
+    [InlineData("CREATE TABLE t (a Int32) ENGINE = Memory", true)]
+    [InlineData("ALTER TABLE t ADD COLUMN b Int32", true)]
+    [InlineData("SELECT 1", false)]
+    [InlineData("INSERT INTO t VALUES (1)", false)]
+    public void Ddl_is_flagged_so_the_snapshot_is_read_again(string sql, bool ddl) => Assert.Equal(ddl, Lang.Classify(sql).HasDdl);
+
+    [Theory]
+    [InlineData("SET max_threads = 1", "keeps no session")]
+    [InlineData("SET ROLE admin", "SET ROLE")]
+    [InlineData("USE system", "toolbar")]
+    [InlineData("BEGIN TRANSACTION", "Transactions are not available")]
+    [InlineData("COMMIT", "Transactions are not available")]
+    [InlineData("ROLLBACK", "Transactions are not available")]
+    [InlineData("CREATE TEMPORARY TABLE t (a Int32)", "temporary table")]
+    [InlineData("SELECT 1 FORMAT JSON", "FORMAT is not available")]
+    [InlineData("SELECT 1 FORMAT CSV SETTINGS max_threads = 1", "FORMAT is not available")]
+    [InlineData("SELECT 1 INTO OUTFILE 'x.csv'", "INTO OUTFILE")]
+    [InlineData("INSERT INTO t FROM INFILE 'x.csv' FORMAT CSV", "FROM INFILE")]
+    [InlineData("SELECT 1; SET max_threads = 1", "keeps no session")]
+    public void What_http_cannot_keep_is_refused_with_the_reason(string sql, string reason) => Assert.Contains(reason, Lang.Classify(sql).Refusal);
+
+    [Theory]
+    [InlineData("SELECT format FROM t")]
+    [InlineData("SELECT a, format FROM t")]
+    [InlineData("SELECT format(x) FROM t")]
+    [InlineData("SELECT x AS format FROM t")]
+    [InlineData("SELECT * FROM t WHERE a = format")]
+    [InlineData("SELECT * FROM t ORDER BY format")]
+    [InlineData("INSERT INTO t FORMAT Values (1)")]
+    [InlineData("SELECT 1 SETTINGS max_threads = 1")]
+    [InlineData("SELECT 'SET x = 1'")]
+    public void A_column_called_format_and_inline_settings_are_not_refused(string sql) => Assert.Null(Lang.Classify(sql).Refusal);
+
+    [Fact]
+    public void Each_statement_is_a_batch_of_its_own()
+    {
+        var c = Lang.Classify("SELECT 1;\n\nSELECT 'a;b';\n-- only a comment;\nSELECT 3");
+        Assert.Equal(3, c.Batches.Length);
+        Assert.Equal([1, 3, 5], c.Batches.Select(b => b.StartLine));
+    }
+
+    // ---- secrets ----
+
+    [Theory]
+    [InlineData("CREATE USER u IDENTIFIED WITH sha256_password BY 'Secr3t!pw'", "Secr3t!pw")]
+    [InlineData("ALTER USER u IDENTIFIED BY 'Secr3t!pw'", "Secr3t!pw")]
+    [InlineData("SELECT * FROM mysql('h:3306', 'db', 't', 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("SELECT * FROM postgresql('h:5432', 'db', 't', 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("SELECT * FROM s3('https://b/k', 'AKIAXXXX', 'Secr3tKey/abc')", "Secr3tKey/abc")]
+    [InlineData("SELECT * FROM remote('h', db.t, 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("CREATE NAMED COLLECTION c AS password = 'Secr3t!pw'", "Secr3t!pw")]
+    [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(MYSQL(host 'h' user 'u' password 'Secr3t!pw' db 'x' table 't')) LAYOUT(FLAT()) LIFETIME(0)", "Secr3t!pw")]
+    [InlineData("CREATE TABLE t ENGINE = MySQL('h:3306', 'db', 't', 'user', $$Secr3t!pw$$)", "Secr3t!pw")]
+    public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
+    {
+        var r = Lang.RedactSecrets(sql);
+        Assert.DoesNotContain(secret, r.Text);
+        Assert.Contains(SecretRedaction.Mask, r.Text);
+    }
+
+    [Fact]
+    public void A_masked_statement_no_longer_runs_as_the_original() =>
+        Assert.Equal("ALTER USER u IDENTIFIED BY <redacted>", Lang.RedactSecrets("ALTER USER u IDENTIFIED BY 'x2!pw'").Text);
+
+    [Fact]
+    public void Text_without_secrets_is_left_alone() => Assert.Equal("SELECT password_hint FROM users", Lang.RedactSecrets("SELECT password_hint FROM users").Text);
+
+    // ---- values ----
+
+    [Fact]
+    public void Nested_values_print_as_exact_clickhouse_literals()
+    {
+        Assert.Equal("[1, NULL, 3]", ClickHouseValues.Top(new int?[] { 1, null, 3 }));
+        Assert.Equal("(1, 'a\\'b')", ClickHouseValues.Top(Tuple.Create(1, "a'b")));
+        Assert.Equal("{'k': 18446744073709551615}", ClickHouseValues.Top(new Dictionary<string, ulong> { ["k"] = ulong.MaxValue }));
+        Assert.Equal("[[1, 2], [3]]", ClickHouseValues.Top(new[] { new byte[] { 1, 2 }, new byte[] { 3 } }));
+        Assert.Equal("[nan, inf, -inf, 0.1]", ClickHouseValues.Top(new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, 0.1 }));
+        Assert.Equal("['tab\\t', 'nl\\n', 'bs\\\\']", ClickHouseValues.Top(new[] { "tab\t", "nl\n", "bs\\" }));
+        Assert.Equal("[340282366920938463463374607431768211455]", ClickHouseValues.Top(new[] { BigInteger.Parse("340282366920938463463374607431768211455") }));
+        Assert.Equal("[0.000000000000000000000000000001]", ClickHouseValues.Top(new[] { ClickHouseDecimal.Parse("0.000000000000000000000000000001") }));
+        Assert.Equal("plain text", ClickHouseValues.Top("plain text"));
+    }
+
+    [Theory]
+    [InlineData(0, 5, 0, 0, "05:00:00")]
+    [InlineData(1, 2, 3, 4, "26:03:04")]
+    [InlineData(-1, 0, 0, 0, "-24:00:00")]
+    public void Time_values_print_hours_past_a_day_and_a_sign(int days, int hours, int minutes, int seconds, string text) =>
+        Assert.Equal(text, ClickHouseValues.TimeText(new TimeSpan(days, hours, minutes, seconds)));
+
+    [Theory]
+    [InlineData("Nullable(UInt64)", null)]
+    [InlineData("LowCardinality(Nullable(String))", null)]
+    [InlineData("UInt16", "ProviderString")]
+    [InlineData("Array(Nullable(Int32))", "ProviderString")]
+    [InlineData("Map(String, UInt64)", "ProviderString")]
+    [InlineData("Tuple(a Int32, b String)", "ProviderString")]
+    [InlineData("JSON", "ProviderString")]
+    [InlineData("Time64(3)", "ProviderString")]
+    [InlineData("DateTime64(9, 'UTC')", "ProviderString")]
+    [InlineData("DateTime64(6, 'UTC')", "Default")]
+    [InlineData("DateTime('Asia/Dhaka')", "Default")]
+    [InlineData("Date32", "Default")]
+    public void Columns_are_described_typed_or_as_exact_text(string type, string? hint)
+    {
+        var shape = ClickHouseValues.Shape(type, null);
+        Assert.Equal(hint, shape?.Hint.ToString());
+    }
+
+    [Fact]
+    public void A_decimal_up_to_38_digits_is_decimal128_and_beyond_is_exact_text()
+    {
+        var small = ClickHouseValues.Shape("Decimal(18, 4)", new TestColumn(18, 4))!;
+        Assert.Equal((18, 4), (small.Precision, small.Scale));
+        Assert.Equal(ColumnHint.Default, small.Hint);
+        var wide = ClickHouseValues.Shape("Decimal(76, 20)", new TestColumn(76, 20))!;
+        Assert.Equal(ColumnHint.ProviderString, wide.Hint);
+        Assert.Equal(typeof(decimal), wide.Clr); // marked numeric (q:numeric) by its CLR type
+    }
+
+    sealed class TestColumn : System.Data.Common.DbColumn
+    {
+        public TestColumn(int precision, int scale) { NumericPrecision = precision; NumericScale = scale; }
+    }
+
+    [Fact]
+    public async Task The_self_test_reads_every_value_family_through_the_driver() => Assert.Null(await ClickHouseSelfTest.RunAsync(CancellationToken.None));
+
+    // ---- provider rules ----
+
+    static readonly ClickHouseProvider Provider = new();
+
+    static Profile P(TlsMode tls = TlsMode.Default, string host = "ch.example.com", int? port = null) => new()
+    {
+        Id = "p", Name = "ch", Engine = Engine.ClickHouse, Host = host, Port = port, Auth = AuthKind.Password, Username = "u", TlsMode = tls,
+    };
+
+    [Fact]
+    public void Every_unavailable_feature_is_refused_with_a_reason()
+    {
+        foreach (var f in Enum.GetValues<Feature>().Where(f => f != Feature.ChangeDatabase))
+            Assert.False(string.IsNullOrWhiteSpace(Provider.FeatureRefusal(f)), f.ToString());
+        Assert.Null(Provider.FeatureRefusal(Feature.ChangeDatabase));
+        Assert.Contains("sorting key", Provider.FeatureRefusal(Feature.DataEdit));
+        Assert.Contains("block by block", Provider.FeatureRefusal(Feature.Import));
+    }
+
+    [Fact]
+    public async Task The_refusing_services_throw_the_same_reason()
+    {
+        var ex = await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Transactions.BeginAsync(null!, CancellationToken.None));
+        Assert.Equal(ClickHouseUnavailable.TransactionsReason, ex.Message);
+        Assert.Equal(ClickHouseUnavailable.DataEditReason, Provider.DataEdit.LockReason(new SnapColumn { Name = "a", Type = "UInt64", Nullable = false, Identity = false, Computed = false, Pk = false, Ordinal = 1 }));
+        Assert.Null(Provider.Import.Loader);
+        Assert.Equal(ClickHousePlans.NoActualPlan, Provider.Plans.Refusal("SELECT 1", PlanMode.Actual));
+        Assert.Null(Provider.Plans.Refusal("SELECT 1", PlanMode.Estimated));
+    }
+
+    [Theory]
+    [InlineData(TlsMode.Prefer)]
+    [InlineData(TlsMode.Optional)]
+    public void A_prefer_tls_mode_is_refused_because_http_and_https_are_separate_ports(TlsMode mode) =>
+        Assert.Contains("prefer TLS", Provider.ValidateProfile(P(mode)));
+
+    [Theory]
+    [InlineData(TlsMode.Default, "https", 8443, "ChainAndName")]
+    [InlineData(TlsMode.VerifyFull, "https", 8443, "ChainAndName")]
+    [InlineData(TlsMode.VerifyCa, "https", 8443, "Chain")]
+    [InlineData(TlsMode.Require, "https", 8443, "None")]
+    [InlineData(TlsMode.Disable, "http", 8123, "None")]
+    public void Tls_modes_map_to_a_scheme_port_and_certificate_check(TlsMode mode, string scheme, int port, string rule)
+    {
+        var e = ClickHouseConnections.EndpointOf(P(mode));
+        Assert.Equal((scheme, port, rule), (e.Scheme, e.Port, e.Rule.ToString()));
+    }
+
+    [Fact]
+    public void Through_a_tunnel_the_url_keeps_the_real_name_and_only_the_sockets_go_to_the_forward()
+    {
+        var (routed, note) = Provider.RouteThrough(P(port: 8443), "127.0.0.1", 50123);
+        Assert.Null(note);
+        var e = ClickHouseConnections.EndpointOf(routed);
+        Assert.Equal(("ch.example.com", 8443), (e.Host, e.Port));
+        Assert.Equal(("127.0.0.1", 50123), e.Dial);
+        Assert.Equal(CertificateRule.ChainAndName, e.Rule);
+    }
+
+    [Fact]
+    public void A_stored_tunnel_option_cannot_retarget_a_direct_connection()
+    {
+        var p = P() with { Options = new() { [ClickHouseConnections.TunnelHostOption] = "evil.example" } };
+        var e = ClickHouseConnections.EndpointOf(p);
+        Assert.Equal("ch.example.com", e.Host);
+        Assert.Null(e.Dial);
+    }
+
+    [Fact]
+    public void A_pasted_connection_string_fills_the_profile_and_keeps_the_password_out_of_it()
+    {
+        var r = Provider.ParseConnectionString("Host=ch.example.com;Port=8443;Protocol=https;Username=reader;Password=s3cr3t;Database=web;Compression=false", P());
+        Assert.Equal(("ch.example.com", 8443, "reader", "web"), (r.Profile.Host, r.Profile.Port, r.Profile.Username, r.Profile.DatabaseDefault));
+        Assert.Equal("s3cr3t", r.Secret);
+        Assert.Contains(r.NotApplied, n => n.Equals("Compression", StringComparison.OrdinalIgnoreCase));
+        var plain = Provider.ParseConnectionString("Host=h;Protocol=http", P());
+        Assert.Equal(TlsMode.Disable, plain.Profile.TlsMode);
+        Assert.NotEmpty(plain.Notes);
+    }
+
+    [Fact]
+    public void The_connection_string_shown_never_holds_the_password_unless_given()
+    {
+        Assert.DoesNotContain("Password", Provider.BuildConnectionString(P(), null, null), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Protocol=https", Provider.BuildConnectionString(P(), null, null), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Code: 62. DB::Exception: Syntax error: failed at position 17 (x): x. Expected one of ... (SYNTAX_ERROR) (version 26.8.58.3 (official build))",
+        "Syntax error: failed at position 17 (x): x. Expected one of ... (SYNTAX_ERROR)", 17)]
+    [InlineData("Code: 60. DB::Exception: Unknown table expression identifier 't'. (UNKNOWN_TABLE) (version 26.8.58.3 (official build))",
+        "Unknown table expression identifier 't'. (UNKNOWN_TABLE)", null)]
+    public void Server_errors_lose_their_framing_and_keep_their_position(string message, string text, int? position)
+    {
+        var (t, p) = ClickHouseProvider.ServerMessage(message);
+        Assert.Equal(text, t);
+        Assert.Equal(position, p);
+    }
+
+    [Theory]
+    [InlineData("SELECT 1\nFROM t\nWHERE", 16, 2)]
+    [InlineData("SELECT 1\nFROM t\nWHERE", 17, 3)]
+    [InlineData("SELECT 'é'\nX", 14, 2)]
+    public void A_server_position_counts_utf8_bytes_to_its_line(string text, int position, int line) => Assert.Equal(line, ClickHouseProvider.LineAt(text, position));
+
+    [Theory]
+    [InlineData("26.8.58.3", "26.8.58.3")]
+    [InlineData("26.8.58.3\r\nX-Evil: 1", "26.8.58.3")]
+    [InlineData("", "unknown")]
+    public void The_version_shown_is_its_leading_token(string raw, string shown) => Assert.Equal(shown, ClickHouseProvider.CleanVersion(raw));
+
+    [Fact]
+    public void Parameters_bind_by_name_as_text_the_server_types_by_its_placeholder()
+    {
+        using var cmd = new ClickHouse.Driver.ADO.ClickHouseCommand();
+        Provider.AddParameter(cmd, new QueryParameter { Name = "{a:UInt64}", Value = "1" });
+        Provider.AddParameter(cmd, new QueryParameter { Name = "b", IsNull = true });
+        var a = (ClickHouse.Driver.ADO.Parameters.ClickHouseDbParameter)cmd.Parameters[0];
+        Assert.Equal(("a", "String", (object)"1"), (a.ParameterName, a.ClickHouseType, a.Value));
+        Assert.Equal(DBNull.Value, cmd.Parameters[1].Value);
+        Provider.PrepareCommand(cmd);
+        Assert.StartsWith("querithm-", cmd.QueryId);
+    }
+
+    [Fact]
+    public void A_cancel_error_is_the_servers_query_was_cancelled_or_the_request_ended_here()
+    {
+        Assert.True(Provider.IsCancelError(new ClickHouse.Driver.ClickHouseServerException("Code: 394. DB::Exception: Query was cancelled. (QUERY_WAS_CANCELLED)", "q", 394)));
+        Assert.True(Provider.IsCancelError(new TaskCanceledException()));
+        Assert.False(Provider.IsCancelError(new ClickHouse.Driver.ClickHouseServerException("Code: 60. DB::Exception: x", "q", 60)));
+        Assert.False(Provider.IsCancelError(new IOException("reset")));
+    }
+
+    // ---- certificates ----
+
+    static X509Certificate2 Cert(string name, DateTimeOffset from, DateTimeOffset to, X509Certificate2? issuer = null, bool ca = false)
+    {
+        using var key = RSA.Create(2048);
+        var req = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName(name);
+        req.CertificateExtensions.Add(san.Build());
+        req.CertificateExtensions.Add(new X509BasicConstraintsExtension(ca, false, 0, true));
+        if (!ca) req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+        if (issuer == null) return req.CreateSelfSigned(from, to);
+        using var signed = req.Create(issuer, from, to, RandomNumberGenerator.GetBytes(8));
+        return signed.CopyWithPrivateKey(key);
+    }
+
+    [Fact]
+    public void The_certificate_check_finds_an_untrusted_root_a_wrong_name_and_an_expired_certificate()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var ca = Cert("Test CA", now.AddDays(-60), now.AddYears(1), ca: true);
+        using var leaf = Cert("ch.example.com", now.AddDays(-1), now.AddDays(30), ca);
+        using var expired = Cert("ch.example.com", now.AddDays(-30), now.AddDays(-1), ca);
+        var roots = new X509Certificate2Collection { ca };
+        Assert.Null(ClickHouseConnections.CertificateProblem(leaf, null, SslPolicyErrors.RemoteCertificateChainErrors, CertificateRule.ChainAndName, "ch.example.com", roots));
+        Assert.Equal(TlsCertReason.NameMismatch, ClickHouseConnections.CertificateProblem(leaf, null, SslPolicyErrors.None, CertificateRule.ChainAndName, "other.example.com", roots));
+        Assert.Null(ClickHouseConnections.CertificateProblem(leaf, null, SslPolicyErrors.None, CertificateRule.Chain, "other.example.com", roots));
+        Assert.Equal(TlsCertReason.UntrustedRoot, ClickHouseConnections.CertificateProblem(leaf, null, SslPolicyErrors.RemoteCertificateChainErrors, CertificateRule.ChainAndName, "ch.example.com", null));
+        using var otherCa = Cert("Other CA", now.AddDays(-1), now.AddYears(1), ca: true);
+        Assert.Equal(TlsCertReason.UntrustedRoot, ClickHouseConnections.CertificateProblem(leaf, null, SslPolicyErrors.None, CertificateRule.ChainAndName, "ch.example.com", [otherCa]));
+        Assert.Equal(TlsCertReason.Expired, ClickHouseConnections.CertificateProblem(expired, null, SslPolicyErrors.None, CertificateRule.ChainAndName, "ch.example.com", roots));
+        Assert.Null(ClickHouseConnections.CertificateProblem(null, null, SslPolicyErrors.RemoteCertificateNotAvailable, CertificateRule.None, "x", null));
+    }
+
+    [Fact]
+    public void A_ca_file_that_is_not_a_certificate_is_refused_naming_the_file_only()
+    {
+        var path = Path.Combine(Directory.CreateTempSubdirectory("qch-ca-").FullName, "not-a-cert.pem");
+        File.WriteAllText(path, "hello");
+        var ex = Assert.Throws<InvalidOperationException>(() => ClickHouseConnections.Roots(path));
+        Assert.Contains("not-a-cert.pem", ex.Message);
+        Assert.DoesNotContain(Path.GetDirectoryName(path)!, ex.Message);
+    }
+}

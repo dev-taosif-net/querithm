@@ -510,7 +510,7 @@ function TxSwitchDialog({ d }: { d: Extract<Dialog, { kind: "txSwitch" }> }) {
  * for there (the sidecar would not use it: S04).
  */
 const UNTYPED_PARAMS: Record<Dialect, string | null> = {
-  tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null,
+  tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null, clickHouse: null,
   oracle: "Each value is bound as text (VARCHAR2); Oracle converts it to the type of the column or expression it meets. A trigger's :NEW and :OLD are never asked for.",
 };
 
@@ -696,6 +696,7 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
       }
       case "sqlite":
       case "duckDb":
+      case "clickHouse":
         return null;
       // D4 S11: the sidecar builds Oracle's block (see `go`): it alone knows which outputs are IN OUT and each type's literals.
       case "oracle":

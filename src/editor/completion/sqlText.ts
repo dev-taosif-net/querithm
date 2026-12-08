@@ -14,7 +14,7 @@ import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
 const norm = knownDialect;
 /** The prefixes that mark a variable or parameter name under the cursor (hover shows it as one). */
-const VARIABLE_PREFIXES: Record<Dialect, string[]> = { tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"] };
+const VARIABLE_PREFIXES: Record<Dialect, string[]> = { tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"], clickHouse: [] };
 const eq = (a: string | undefined, b: string | undefined): boolean => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 /** Offsets of the statement around `offset` (for "execute current statement"); empty range at offset if none. */
@@ -165,6 +165,8 @@ export function undeclaredParameters(text: string, dialect: Dialect): string[] {
       case "mySql": return [];
       case "duckDb": return duckDbParams(T);
       case "oracle": return oracleBinds(text);
+      // Phase D5: {name:Type} placeholders are not offered in the run dialog yet (the sidecar binds them when given).
+      case "clickHouse": return [];
       default: return assertNever(d);
     }
   } catch {

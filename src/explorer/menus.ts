@@ -42,6 +42,8 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   duckDb: () => "SELECT",
   // D4 S11: an anonymous block calling the routine with named arguments (OUT values and ref cursors come back as results).
   oracle: () => "EXECUTE",
+  // Phase D5: no stored routines.
+  clickHouse: null,
 };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
@@ -57,6 +59,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
     : kind === "sequence" || kind === "type" ? "Rename on DuckDB covers tables, views and columns"
     : undefined,
   oracle: () => undefined,
+  // Phase D5: the sidecar refuses rename (no reference finder yet) with the same reason.
+  clickHouse: () => "Find usages and rename are not available for ClickHouse yet",
 };
 
 /**
@@ -80,6 +84,7 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   duckDb: { always: "DuckDB has no triggers" },
   // D4 S11: ALTER TRIGGER … ENABLE / DISABLE, on a table's or a view's trigger alike.
   oracle: {},
+  clickHouse: { always: "ClickHouse has no triggers" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,
