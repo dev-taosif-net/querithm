@@ -510,6 +510,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if (elsewhere.Count > 0)
             throw new QuerithmException("refactorUnsupported",
                 $"{string.Join(", ", elsewhere)} in another database {(elsewhere.Count == 1 ? "reads" : "read")} {t.Schema}.{t.Name}: only the definitions of {r.Database} are checked, and a materialized view that reads the old name stops receiving rows without an error. Rename by hand: change {(elsewhere.Count == 1 ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) right after the rename.");
+        // Views of other databases are read only when the catalog lists them as readers: one that writes into the table (TO)
+        // or a plain view is not listed (review round 2).
+        list.Add($"Views and materialized views in other databases are not checked: one that writes into {t.Schema}.{t.Name} (TO) or reads it as a plain view keeps the old name, so check them.");
+        // Tables whose engine names another table: Distributed, Merge, Buffer, Join (ClickHouseMetadata notes them).
+        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is { } n
+            && (n.Contains("Distributed", StringComparison.Ordinal) || n.Contains("(Merge)", StringComparison.Ordinal) || n is "buffer table" or "join table")).ToList();
+        if (engines.Count > 0)
+            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a table whose engine names another table (Distributed, Merge, Buffer, Join) is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
         if (t.Kind != RefactorKind.Column) return list;
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => !named.Contains((o.Schema, o.Name))))
@@ -541,7 +549,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             && r.Snapshot.Objects.FirstOrDefault(o => o.Kind == ObjectKind.Table && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) is { } keyed
             && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
             throw new QuerithmException("refactorUnsupported",
-                $"{t.Column} is in the {(key.Name == "ORDER BY" ? "sorting" : "primary")} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting, primary or partition key.");
+                $"{t.Column} is in the {(key.Name == "ORDER BY" ? "sorting" : "primary")} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting or primary key (nor of its partition key, which the server refuses when the script runs, before it changes anything).");
         if (!rules.CaseOnlyRename && t.Kind == RefactorKind.Table && r.Names.Equals(oldName, newName))
             throw new QuerithmException("refactorConflict", $"{ProfileRules.EngineName(engine)} compares names without case, so it refuses a new name that differs only in case: rename to another name and back.");
         if (Conflict(r, t, oldName, newName, engine) is { } clash) throw new QuerithmException("refactorConflict", clash);
