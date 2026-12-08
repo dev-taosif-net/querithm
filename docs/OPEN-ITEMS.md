@@ -438,6 +438,14 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   of Oracle's ten days broke SQL Server instead (review of the Oracle follow-ups). Next, if a user needs it: let a
   dialect name its calendar (Oracle: Julian before 1582-10-15) and pass it to `KeyComparers.Normalize` per side, with
   `DataCompareTests` cases for both calendars.
+- **2026-12-09 · Oracle vs SQL Server · data compare trims VARCHAR2 keys only in the merge.** Pre-existing, found by the
+  Oracle follow-ups review: when SQL Server is either side, `ComparePlan.PaddedKeys` makes the merge trim trailing
+  blanks from every text key (sidecar/Querithm.Core/Compare/DataComparer.cs:55), but Oracle orders a VARCHAR2 key
+  untrimmed (`OracleDataCompare.OrderExpression` trims CHAR / NCHAR only). An Oracle VARCHAR2 key `' '`, or `'ab '`
+  beside `'ab' || CHR(9)`, arrives in an order the merge refuses: the compare stops as out of order (its message names
+  trailing spaces), it never pairs rows wrongly. Next: give `OrderExpression` the plan's padding (or let Core ask the
+  dialect for a trimmed order when the other side pads) and wrap VARCHAR2 keys in `RTRIM(col, ' ')` then, with an
+  Oracle-vs-SQL Server case in `DataCompareIntegrationTests`.
 
 ## Verification not yet run
 

@@ -69,6 +69,10 @@ public sealed class OracleDataCompareTests
         OracleCharsets.Set(utf8National, "AL32UTF8", "UTF8");
         Assert.Contains("CASE WHEN LENGTHB(\"N\") > 499 THEN", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", utf8National));
         Assert.Equal(9, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8National))); // unknown: 4,000 one-byte characters
+        // A national character set the connection did not read counts as UTF8 (the more characters): 4,000, 9 items.
+        using var nationalUnknown = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
+        OracleCharsets.Set(nationalUnknown, "AL32UTF8", null);
+        Assert.Equal(9, Pieces(D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", nationalUnknown)));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", cp1252));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", unknown));
         Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)", utf8));
