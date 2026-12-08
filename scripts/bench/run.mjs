@@ -135,6 +135,10 @@ const TARGETS = {
   "15.clickhouse": ["ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)", "ms", 500],
   "9.clickhouse": ["ClickHouse: full metadata refresh of 600 tables × 15 columns", "ms", 3000],
   "9b.clickhouse": ["ClickHouse: metadata refresh after 1 of those 600 tables changed (details read for that table only)", "ms", 2000],
+  // Lead review 2: the reads the monitor, the function list and every physical open add.
+  "11cold.clickhouse": ["ClickHouse: execute → first batch on a new session's cold connection (open with its kill-grant probe, the identity read, SELECT 1; median)", "ms", 300],
+  "9f.clickhouse": ["ClickHouse: the system.functions read (first full refresh of a small database in a new sidecar minus the second; median)", "ms", 1000],
+  "16m.clickhouse": ["ClickHouse: monitor.start → first snapshot with rows (probe, then processes, metrics and events; median)", "ms", 1000],
   // D4 S06: the editor on an Oracle tab (oracle language, Oracle lexer rules, the app user's snapshot).
   "3.oracle": ["Oracle: typing latency in a 12k-line PL/SQL package body (p95)", "ms", 16],
   "4.oracle": ["Oracle: tier-1 completion latency in a 12k-line PL/SQL package body (p95)", "ms", 5],
@@ -1430,15 +1434,77 @@ async function clickhouseMetrics() {
     } finally {
       await run(`DROP DATABASE IF EXISTS ${BENCH_DB} SYNC`);
     }
+    // #11cold.clickhouse: a new session's first statement on its own cold connection (lead review 2: the open now probes the
+    // kill grant, and every physical open reads its identity).
+    const cold = [];
+    for (let i = 0; i < 15; i++) {
+      const p = await profileOf(`Bench ClickHouse cold ${i}`, CLICKHOUSE.db);
+      const { sessionId: s } = await call("session.open", { profileId: p.id, secret: CLICKHOUSE.password });
+      const before = new Set(frames.keys());
+      const t0 = performance.now();
+      const ex = await call("query.execute", { sessionId: s, sql: "SELECT 1", options: { noHistory: true } });
+      const done = await until((m, q) => m === "query.done" && q.executionId === ex.executionId, 60_000, "clickhouse cold", true);
+      if (done.error) throw new Error(`#11cold.clickhouse: ${done.error.message}`);
+      let f;
+      for (let w = 0; w < 100 && !(f = [...frames.entries()].find(([k, v]) => !before.has(k) && v.firstAt)?.[1]); w++) await sleep(10);
+      if (!f) throw new Error("#11cold.clickhouse: no batch frame");
+      cold.push(f.firstAt - t0);
+      await call("session.close", { sessionId: s, force: true });
+      await call("profile.delete", { profileId: p.id });
+    }
+    record("11cold.clickhouse", median(cold), { samples: cold.map((x) => Math.round(x * 10) / 10) });
+
+    // #16m.clickhouse: the monitor's probe and first tick (system.processes, metrics, events), from monitor.start.
+    const firstTick = [];
+    for (let i = 0; i < RUNS; i++) {
+      const t0 = performance.now();
+      const { monitorId } = await call("monitor.start", { profileId: admin.id, intervalMs: 1000 });
+      await until((m, q) => m === "monitor.snapshot" && q.monitorId === monitorId && Array.isArray(q.sessions), 30_000, "clickhouse monitor");
+      firstTick.push(performance.now() - t0);
+      await call("monitor.stop", { monitorId });
+    }
+    record("16m.clickhouse", median(firstTick), { samples: firstTick.map((x) => Math.round(x)) });
   } catch (e) {
     console.log(`  clickhouse metrics failed: ${e.message}`);
-    for (const k of ["3.clickhouse", "15.clickhouse", "9.clickhouse", "9b.clickhouse"])
+    for (const k of ["3.clickhouse", "15.clickhouse", "9.clickhouse", "9b.clickhouse", "11cold.clickhouse", "16m.clickhouse"])
       if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
     failures++;
   } finally {
     await call("session.close", { sessionId, force: true }).catch(() => {});
     await call("profile.delete", { profileId: admin.id }).catch(() => {});
     sc.kill();
+  }
+  // #9f.clickhouse: the system.functions read happens once per server version per sidecar, in the first refresh, so each
+  // sample is a new sidecar: its first full refresh of a small database minus its second.
+  try {
+    const reads = [];
+    const firsts = [];
+    for (let i = 0; i < RUNS; i++) {
+      const fresh = await startSidecar({ QUERITHM_DEV_ENGINES: "clickhouse" });
+      try {
+        const p = await fresh.call("profile.save", { id: "", name: "Bench ClickHouse functions", engine: "clickHouse", host: CLICKHOUSE.host, port: CLICKHOUSE.port, auth: "password", username: CLICKHOUSE.user, environment: "dev", tlsMode: "disable", databaseDefault: CLICKHOUSE.db });
+        const refresh = async () => {
+          const done = fresh.until((m, q) => m === "meta.updated" && q.profileId === p.id && q.status === "fresh" && q.full, 120_000, "clickhouse functions refresh");
+          const t0 = performance.now();
+          await fresh.call("meta.refresh", { profileId: p.id, database: CLICKHOUSE.db, full: true });
+          await done;
+          return performance.now() - t0;
+        };
+        const t0 = performance.now();
+        await fresh.call("session.open", { profileId: p.id, secret: CLICKHOUSE.password });
+        const first = (performance.now() - t0) + await refresh();
+        const second = await refresh();
+        firsts.push(first);
+        reads.push(first - second);
+      } finally {
+        fresh.kill();
+      }
+    }
+    record("9f.clickhouse", median(reads), { samples: reads.map((x) => Math.round(x)), firstRefreshSamples: firsts.map((x) => Math.round(x)) });
+  } catch (e) {
+    console.log(`  clickhouse function-list metric failed: ${e.message}`);
+    results["9f.clickhouse"] = { metric: TARGETS["9f.clickhouse"][0], unit: TARGETS["9f.clickhouse"][1], target: TARGETS["9f.clickhouse"][2], value: null, error: String(e?.message ?? e), pass: false };
+    failures++;
   }
   return failures;
 }
