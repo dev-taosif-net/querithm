@@ -69,12 +69,21 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         get
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            var exact = _exact ??= new ClickHouseConnection(new ClickHouseClientSettings(_settings) { HttpClient = _http, ReadStringsAsByteArrays = true });
+            // Lead review 2: JSON travels as its text (output_format_binary_write_json_as_string, which the driver sends), so a
+            // nanosecond time in a typed path keeps every digit; a readonly = 1 user may send no setting, so its JSON results run
+            // again as toString instead (ClickHouseQueryCommand).
+            var exact = _exact ??= new ClickHouseConnection(new ClickHouseClientSettings(_settings)
+            {
+                HttpClient = _http, ReadStringsAsByteArrays = true, JsonReadMode = ExactJsonAsText ? JsonReadMode.String : JsonReadMode.Binary,
+            });
             // The database is a per-request setting: the user's USE-like switch (ChangeDatabaseAsync) is followed here.
             if (!string.Equals(exact.Database, Database, StringComparison.Ordinal) && !string.IsNullOrEmpty(Database)) exact.ChangeDatabase(Database);
             return exact;
         }
     }
+
+    /// <summary>The exact twin reads JSON as text (a user who may send settings); otherwise JSON columns run again as text.</summary>
+    internal bool ExactJsonAsText => ReadOnlyLevel != 1;
 
     /// <summary>Commands made through <see cref="System.Data.Common.DbConnection.CreateCommand"/> (Core's) can read results exactly.</summary>
     protected override System.Data.Common.DbCommand CreateDbCommand() => new ClickHouseQueryCommand(this);

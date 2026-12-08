@@ -100,7 +100,7 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         string[] names, types;
         try
         {
-            wide = ClickHouseValues.BeyondTicks(reader);
+            wide = ClickHouseValues.NeedsText(reader, Owner.ExactJsonAsText);
             if (wide.Count == 0) return reader;
             names = new string[reader.FieldCount];
             types = new string[reader.FieldCount];

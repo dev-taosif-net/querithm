@@ -215,6 +215,38 @@ public sealed class ClickHouseIntegrationTests
         Assert.Equal("2026-12-08 01:02:03.1234567 +00:00", Text(b, "d7"));
     }
 
+    /// <summary>
+    /// Lead review 2: a nanosecond time held in a Dynamic value or a typed JSON path keeps every digit. JSON travels as its
+    /// text (the server's output_format_binary_write_json_as_string) for a user who may send settings, and runs again as
+    /// toString for a readonly = 1 user; a Dynamic column runs again as toString (the header cannot say what it holds).
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData(TestClickHouse.Admin)]
+    [InlineData(TestClickHouse.ReadOnly)]
+    public async Task Nanosecond_times_inside_dynamic_and_json_values_keep_every_digit(string user)
+    {
+        await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_ns_dyn SYNC");
+        await TestClickHouse.ExecAsync("CREATE TABLE querithm.ch_ns_dyn (id UInt8, j JSON(t DateTime64(9, 'UTC')), d Dynamic, a Array(Dynamic)) ENGINE = MergeTree ORDER BY id");
+        await TestClickHouse.ExecAsync("""
+            INSERT INTO querithm.ch_ns_dyn SELECT 1, '{"t":"2026-12-08 01:02:03.123456789","n":5}',
+                   toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC')::Dynamic, [toDateTime64('2026-12-08 01:02:03.987654321', 9, 'UTC')::Dynamic, 7::Dynamic]
+            """);
+        await TestClickHouse.ExecAsync("""INSERT INTO querithm.ch_ns_dyn SELECT 2, '{"t":"2026-12-08 01:02:03.000000001"}', 42::Dynamic, [8::Dynamic]""");
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http(user));
+        var run = await h.RunAsync(sid, "SELECT id, j, d, a FROM querithm.ch_ns_dyn ORDER BY id");
+        Assert.True(run.Done.State == ExecState.Done, run.Why);
+        var b = Assert.Single(run.Batches).Batch;
+        var cols = run.Sets.Single().Schema.ToDictionary(c => c.Name);
+        Assert.Contains("2026-12-08 01:02:03.123456789", Text(b, "j", 0));
+        Assert.Contains("2026-12-08 01:02:03.000000001", Text(b, "j", 1));
+        Assert.Equal("2026-12-08 01:02:03.123456789", Text(b, "d", 0));
+        Assert.Equal("42", Text(b, "d", 1));
+        Assert.Contains("2026-12-08 01:02:03.987654321", Text(b, "a", 0));
+        Assert.Equal("Dynamic", cols["d"].TypeName);
+        Assert.StartsWith("JSON", cols["j"].TypeName, StringComparison.OrdinalIgnoreCase);
+    }
+
     [IntegrationFact]
     public async Task A_nanosecond_time_in_a_statement_that_cannot_be_wrapped_is_refused_with_how_to_see_it()
     {

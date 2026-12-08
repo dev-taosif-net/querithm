@@ -434,11 +434,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   for a row already cancelling, the header counts "sessions" and "idle with open tx", the detail tab is "Session N.sql",
   and the `MetricValue.Unit` doc comment (`Querithm.Contract/Monitor.cs`) does not list the new `bytes` unit. Next: map a
   missing `queryID()` to a start refusal with a fake-server test, then the wording.
-- **2026-12-09 · ClickHouse · nanosecond times inside `Dynamic` / `JSON` show 7 digits.** The re-run that keeps every
-  digit of a DateTime64(8–9) is triggered by the result header (`ClickHouseValues.BeyondTicks`); a value stored in a
-  `Dynamic` column or a typed `JSON` path has a header of `Dynamic` / `JSON`, and the driver reads it as 100 ns ticks. Next:
-  run such columns again as `toString` too when the header names `Dynamic` or `JSON` (costs a second run for every such
-  result), or a per-value marker, with a fixture test.
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.

@@ -110,6 +110,31 @@ internal static class ClickHouseValues
 
     internal static void RememberTypes(DbDataReader reader, string[] types) => OriginalTypes.AddOrUpdate(reader, types);
 
+    /// <summary>
+    /// The ordinals a result must run again with as text: a DateTime64 / Time64 with more than 7 fraction digits at any depth,
+    /// a Dynamic at any depth (it may hold one, and the header cannot say), and a JSON / Object at any depth unless JSON
+    /// already travels as text (<paramref name="jsonAsText"/>). Lead review 2: measured cost in §16 "ClickHouse DateTime64(8–9)".
+    /// </summary>
+    internal static List<int> NeedsText(DbDataReader reader, bool jsonAsText)
+    {
+        var list = new List<int>();
+        for (var i = 0; i < reader.FieldCount; i++)
+            if (NeedsText(TypeNode(reader.GetDataTypeName(i)), jsonAsText)) list.Add(i);
+        return list;
+    }
+
+    static bool NeedsText(SyntaxTreeNode node, bool jsonAsText)
+    {
+        var head = NodeHead(node);
+        if (head == "Dynamic") return true;
+        if (!jsonAsText && (head.Equals("JSON", StringComparison.OrdinalIgnoreCase) || head.Equals("Object", StringComparison.OrdinalIgnoreCase))) return true;
+        if (BeyondTicks(node)) return true;
+        if (head is not ("Nullable" or "LowCardinality" or "Array" or "Map" or "Tuple" or "Nested" or "Variant" or "SimpleAggregateFunction")) return false;
+        foreach (var c in node.ChildNodes)
+            if (NeedsText(c, jsonAsText)) return true;
+        return false;
+    }
+
     /// <summary>The ordinals whose type holds a DateTime64 or Time64 with more than 7 fraction digits, at any depth.</summary>
     internal static List<int> BeyondTicks(DbDataReader reader)
     {
@@ -258,6 +283,9 @@ internal static class ClickHouseValues
     {
         null or DBNull => "",
         string s => s,
+        // JSON read as text (lead review 2) arrives as bytes on the exact connection; the server writes valid UTF-8.
+        byte[] b when type != null && NodeHead(Plain(type)) is var h && (h.Equals("JSON", StringComparison.OrdinalIgnoreCase) || h.Equals("Object", StringComparison.OrdinalIgnoreCase)) =>
+            Utf8.IsValid(b) ? Encoding.UTF8.GetString(b) : QuoteBytes(b),
         JsonNode j => j.ToJsonString(),
         TimeSpan t => TimeText(t),
         IPAddress ip => ip.ToString(),
