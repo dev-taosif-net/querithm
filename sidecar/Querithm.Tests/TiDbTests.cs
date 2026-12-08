@@ -286,6 +286,22 @@ public sealed class TiDbProviderRulesTests
     }
 
     [Fact]
+    public void One_kill_per_command_and_a_failed_kill_can_be_sent_again()
+    {
+        using var cmd = new MySqlCommand();
+        var sent = 0;
+        // Core reaches Cancel twice for one Cancel: one KILL.
+        TiDbProvider.OncePerCommand(cmd, () => sent++);
+        TiDbProvider.OncePerCommand(cmd, () => sent++);
+        Assert.Equal(1, sent);
+        // A KILL whose side connection failed is not counted: the next Cancel sends one.
+        using var other = new MySqlCommand();
+        Assert.Throws<TimeoutException>(() => TiDbProvider.OncePerCommand(other, () => throw new TimeoutException("connect")));
+        TiDbProvider.OncePerCommand(other, () => sent++);
+        Assert.Equal(2, sent);
+    }
+
+    [Fact]
     public void A_pasted_connection_string_is_read_as_a_tidb_profile()
     {
         var basis = new Profile { Id = "", Name = "", Engine = Engine.TiDb, Auth = AuthKind.Password };

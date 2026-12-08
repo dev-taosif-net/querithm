@@ -802,6 +802,8 @@ public sealed class ExecutionService : IAsyncDisposable
         var driverCt = late?.Token ?? ct;
         try
         {
+            // Cancelled before anything runs: no KILL to send (it would reach an idle connection or the run's cleanup).
+            if (late != null) ct.ThrowIfCancellationRequested();
             await using var reg = ct.Register(() => { try { session.Provider.Cancel(cmd); } catch { /* best effort */ } });
             // Registered after reg: a token runs its callbacks last-registered first, so the driver's delay starts at the
             // user's Cancel, not after the provider's (blocking) cancel returned.

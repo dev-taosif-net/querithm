@@ -160,7 +160,26 @@ public sealed class TiDbProvider : MySqlProvider
         // At most one KILL per command: Core reaches Cancel twice for one Cancel (the token's registration and its direct
         // call), and a second KILL, a side-connection handshake later, would stop whatever the connection runs by then —
         // the run's cleanup or the tab's next statement (review 2026-12-08).
+        OncePerCommand(command, () => SendKill(c));
+    }
+
+    /// <summary>
+    /// Runs <paramref name="send"/> for the first cancel of <paramref name="command"/> only; a send that throws unmarks the
+    /// command, so a later Cancel (the user's, after the row limit's stop failed to connect) tries again (review 2026-12-08).
+    /// </summary>
+    internal static void OncePerCommand(DbCommand command, Action send)
+    {
         if (!Killed.TryAdd(command, KillSent)) return;
+        try { send(); }
+        catch
+        {
+            Killed.Remove(command);
+            throw;
+        }
+    }
+
+    static void SendKill(MySqlConnection c)
+    {
         var id = ConnectionIdOf(c);
         var b = new MySqlConnectionStringBuilder(c.ConnectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3 };
         b.Remove("Password"); // CloneWith takes this connection's own

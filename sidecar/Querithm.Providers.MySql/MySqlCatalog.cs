@@ -153,7 +153,7 @@ public class MySqlMetadata : IMetadataProvider
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);
         var wanted = objectIds.ToHashSet();
         var names = NamesOf(schema, objectIds);
-        // No table or view among the wanted (only routines): the relation reads have nothing to find.
+        // An empty name set (no table or view among the wanted ids): the relation reads have nothing to find.
         var relations = names is not { Count: 0 };
         var columns = new List<ColumnRow>();
         if (relations)
@@ -238,7 +238,7 @@ public class MySqlMetadata : IMetadataProvider
         var comments = new List<ObjectNote>();
         await using (var cmd = connection.CreateCommand())
         {
-            // Without relations the first part names an impossible table (no parameters): only routines' comments are read.
+            // With an empty name set the first part matches nothing (no parameters): only routines' comments are read.
             cmd.CommandText = $"""
                 SELECT TABLE_NAME, 'rel', TABLE_COMMENT FROM information_schema.TABLES
                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''{(relations ? NameFilter(cmd, names) : " AND 1 = 0")}

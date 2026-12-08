@@ -44,7 +44,8 @@ public sealed class TiDbMetadata : MySqlMetadata
     public override async Task<IReadOnlyList<Contract.Providers.ObjectStamp>> GetStampsAsync(System.Data.Common.DbConnection connection, CancellationToken ct)
     {
         var stamps = await base.GetStampsAsync(connection, ct).ConfigureAwait(false);
-        if (_names.Count + stamps.Count > MaxNames) _names.Clear();
+        // Re-reading a database overwrites its own keys, so only many databases grow the map past the cap.
+        if (_names.Count > MaxNames) _names.Clear();
         foreach (var s in stamps)
             if (s.Kind is Contract.ObjectKind.Table or Contract.ObjectKind.View) _names[s.Id] = (s.Schema, s.Name);
         return stamps;
