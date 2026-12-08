@@ -11,23 +11,25 @@ namespace Querithm.Providers.ClickHouse;
 /// older one gives names alone. Only the server's own functions are read (origin = 'System' where the column exists): SQL
 /// user-defined functions change without a version change. Bounded: <see cref="Limit"/> for the whole read, at most
 /// <see cref="ClickHouseBuiltins.MaxFunctions"/> rows, each text cut on the server. A failure (no access, a timeout, an
-/// unreadable row) is remembered for a while and completion goes without built-ins; it never fails the refresh.
+/// unreadable row) is remembered for a while and completion goes without built-ins; the refresh logs it and never fails on it.
 /// </summary>
 public static class ClickHouseFunctions
 {
-    /// <summary>How long the read may take (26.8 fixture: see the §14 note).</summary>
+    /// <summary>How long the read may take (measured on the 26.8 fixture: about 0.25 s to read, 0.3 s with the parse).</summary>
     public static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
 
     static readonly string[] DocColumns = ["syntax", "arguments", "returned_value", "description"];
 
     /// <summary>
     /// Reads them for <paramref name="serverVersion"/> unless they are cached or a recent read failed, within
-    /// <paramref name="limit"/> (default <see cref="Limit"/>). Throws only <see cref="OperationCanceledException"/>, when
+    /// <paramref name="limit"/> (default <see cref="Limit"/>). A failed read is remembered and thrown as <see cref="InvalidOperationException"/>
+    /// (the refresh logs it and goes on); <see cref="OperationCanceledException"/> when
     /// <paramref name="ct"/> is cancelled.
     /// </summary>
     public static async Task EnsureAsync(DbConnection connection, string? serverVersion, CancellationToken ct, TimeSpan? limit = null)
     {
-        if (string.IsNullOrEmpty(serverVersion) || !ClickHouseBuiltins.Wanted(serverVersion, DateTime.UtcNow)) return;
+        // A version the driver did not report ("ClickHouse "): servers that differ would share one list.
+        if (string.IsNullOrEmpty(serverVersion) || !serverVersion.Any(char.IsAsciiDigit) || !ClickHouseBuiltins.Wanted(serverVersion, DateTime.UtcNow)) return;
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bounded.CancelAfter(limit ?? Limit);
         try
@@ -40,10 +42,12 @@ public static class ClickHouseFunctions
             // The cancel cut the sockets: whatever the driver threw then is the cancel.
             throw new OperationCanceledException("Cancelled.", ex, ct);
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            // No access to system.functions, the limit, a row the driver cannot read: completion goes without built-ins.
+            // No access to system.functions, the limit, a row the driver cannot read: completion goes without built-ins, the
+            // next refreshes do not ask again for a while, and the refresh logs why (it does not fail).
             ClickHouseBuiltins.Failed(serverVersion, DateTime.UtcNow);
+            throw new InvalidOperationException($"The server's functions could not be read for completion: {(bounded.IsCancellationRequested ? $"no answer within {(limit ?? Limit).TotalSeconds:0} s" : ex.Message)}", ex);
         }
     }
 

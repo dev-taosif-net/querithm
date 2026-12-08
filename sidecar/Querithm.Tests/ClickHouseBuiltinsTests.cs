@@ -162,13 +162,26 @@ public class ClickHouseBuiltinsTests
     }
 
     [Fact]
+    public async Task A_server_version_without_a_number_is_never_read_or_cached()
+    {
+        await using var server = new FakeClickHouseServer();
+        await using var c = await new ClickHouseProvider().OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        var asked = server.Requests.Count;
+        await ClickHouseFunctions.EnsureAsync(c, "ClickHouse ", CancellationToken.None);
+        Assert.Equal(asked, server.Requests.Count);
+        Assert.Null(ClickHouseBuiltins.For("ClickHouse "));
+    }
+
+    [Fact]
     public async Task A_refused_read_leaves_completion_without_built_ins_and_is_not_repeated_at_once()
     {
         await using var server = new FakeClickHouseServer();
         server.Respond = (_, s, ct) => ErrorAsync(s, ct);
         await using var c = await new ClickHouseProvider().OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
         var v = Version();
-        await ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None); // no exception
+        // Thrown for the refresh to log (it catches it); remembered.
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None));
+        Assert.Contains("Not enough privileges", ex.Message);
         Assert.Null(ClickHouseBuiltins.For(v));
         var asked = server.Requests.Count;
         await ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None);
@@ -183,7 +196,8 @@ public class ClickHouseBuiltinsTests
         await using var c = await new ClickHouseProvider().OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
         var v = Version();
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        await ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None, TimeSpan.FromSeconds(1)).WaitAsync(TimeSpan.FromSeconds(15));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None, TimeSpan.FromSeconds(1)).WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Contains("no answer within 1 s", ex.Message);
         Assert.InRange(sw.Elapsed.TotalSeconds, 0.5, 10);
         Assert.Null(ClickHouseBuiltins.For(v));
         Assert.False(ClickHouseBuiltins.Wanted(v, DateTime.UtcNow));

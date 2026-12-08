@@ -23,6 +23,8 @@ public sealed class ClickHouseCreateHeader
     public required IReadOnlyList<int> Name { get; init; }
     /// <summary>A materialized or window view's TO target chain, or null.</summary>
     public IReadOnlyList<int>? To { get; init; }
+    /// <summary>A refreshable view's DEPENDS ON names (each a chain): the views it refreshes after.</summary>
+    public IReadOnlyList<IReadOnlyList<int>> DependsOn { get; init; } = [];
     /// <summary>The column list after the TO target: the target's columns the view writes, by name ('(' and ')').</summary>
     public (int Open, int Close)? ToColumns { get; init; }
     /// <summary>The object's own column list ('(' and ')'): a view's output columns, a dictionary's attributes.</summary>
@@ -79,16 +81,36 @@ public sealed class ClickHouseCreateHeader
         // ON CLUSTER name | 'name'
         if (j + 2 < end && c[j].Is("ON") && c[j + 1].Is("CLUSTER")) j += 3;
         List<int>? to = null;
+        var dependsOn = new List<List<int>>();
         (int, int)? toColumns = null, columns = null;
-        if (kind is ClickHouseCreateKind.MaterializedView or ClickHouseCreateKind.WindowView && j + 1 < end && c[j].Is("TO") && Ident(c[j + 1]))
+        if (kind is ClickHouseCreateKind.MaterializedView or ClickHouseCreateKind.WindowView)
         {
-            to = Chain(c, j + 1, end);
-            j = to[^1] + 1;
-            if (P(c, j, "("))
+            // A refreshable view stores REFRESH EVERY … [DEPENDS ON a, b] [APPEND] before TO (measured on 26.8): TO is the first
+            // one at this level before the column list or AS.
+            for (var k = j; k + 1 < end; k++)
             {
-                var close = Close(c, j, end);
-                toColumns = (j, close);
-                j = close + 1;
+                if (P(c, k, "(") || c[k].Is("AS") || c[k].Is("ENGINE")) break;
+                if (c[k].Is("DEPENDS") && c[k + 1].Is("ON"))
+                {
+                    for (var m = k + 2; m < end && Ident(c[m]); )
+                    {
+                        var dep = Chain(c, m, end);
+                        dependsOn.Add(dep);
+                        if (!P(c, dep[^1] + 1, ",")) { k = dep[^1]; break; }
+                        m = dep[^1] + 2;
+                    }
+                    continue;
+                }
+                if (!c[k].Is("TO") || !Ident(c[k + 1])) continue;
+                to = Chain(c, k + 1, end);
+                j = to[^1] + 1;
+                if (P(c, j, "("))
+                {
+                    var close = Close(c, j, end);
+                    toColumns = (j, close);
+                    j = close + 1;
+                }
+                break;
             }
         }
         if (toColumns == null && P(c, j, "("))
@@ -116,7 +138,7 @@ public sealed class ClickHouseCreateHeader
         }
         return new ClickHouseCreateHeader
         {
-            Kind = kind, Start = start, End = end, KindWord = kindWord, Name = name, To = to, ToColumns = toColumns, Columns = columns, As = @as,
+            Kind = kind, Start = start, End = end, KindWord = kindWord, Name = name, To = to, ToColumns = toColumns, Columns = columns, As = @as, DependsOn = dependsOn,
         };
     }
 

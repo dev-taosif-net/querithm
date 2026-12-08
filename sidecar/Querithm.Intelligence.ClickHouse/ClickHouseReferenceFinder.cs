@@ -42,6 +42,8 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         "dictGetUInt8OrDefault", "dictGetUInt16OrDefault", "dictGetUInt32OrDefault", "dictGetUInt64OrDefault", "dictGetInt8OrDefault", "dictGetInt16OrDefault",
         "dictGetInt32OrDefault", "dictGetInt64OrDefault", "dictGetFloat32OrDefault", "dictGetFloat64OrDefault", "dictGetDateOrDefault",
         "dictGetDateTimeOrDefault", "dictGetUUIDOrDefault", "dictGetIPv4OrDefault", "dictGetIPv6OrDefault", "joinGet", "joinGetOrNull",
+        // The table function: FROM dictionary('db.d').
+        "dictionary",
     };
 
     const string NoDatabaseReason = "the dictionary's SOURCE names no DB: which database the server reads the table in is not written in the definition";
@@ -224,6 +226,10 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                 }
                 continue;
             }
+            // A refreshable view's DEPENDS ON names other views (it refreshes after them).
+            if (target.Kind is RefKind.Table or RefKind.View)
+                foreach (var dep in h.DependsOn)
+                    if (dep.Count <= 2 && Resolve(c, dep, ctx) is var (depSchema, depName) && IsTable(target, depSchema, depName)) Hit(dep[^1], RefConfidence.Exact);
             if (h.To is not { } to) continue;
             var (toSchema, toName) = Resolve(c, to, ctx);
             if (target.Kind is RefKind.Table or RefKind.View && IsTable(target, toSchema, toName)) Hit(to[^1], RefConfidence.Exact);
@@ -251,6 +257,11 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
             {
                 var (schema, name) = Resolve(c, h.Name, ctx);
                 return new RefTarget(h.Kind == ClickHouseCreateKind.Dictionary ? RefKind.Table : RefKind.View, schema, name);
+            }
+            if (h.DependsOn.FirstOrDefault(dep => dep[^1] == at) is { } dependsOn)
+            {
+                var (schema, name) = Resolve(c, dependsOn, ctx);
+                return new RefTarget(RefKind.View, schema, name);
             }
             if (h.To is { } to && to[^1] == at)
             {
@@ -305,6 +316,9 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         if (original.Length > 0 && original[0] == '\'')
         {
             var (schema, _) = Split(ClickHouseTokenizer.UnquoteText(original));
+            // The server splits the string at its first dot: a new name with one cannot stand alone there.
+            if (schema == null && newName.Contains('.'))
+                throw new ArgumentException("A name with a dot cannot be written in a dictionary name given as a string without its database (dictGet('db.name', …)): qualify it first.");
             return ClickHouseTokenizer.Literal(schema == null ? newName : schema + "." + newName);
         }
         return _base.Rename(original, newName);
@@ -328,6 +342,8 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
     /// </summary>
     public string? RenameRefusal(string definition, string label, RefTarget target, IReadOnlyList<RefHit> hits)
     {
+        // The object's own name in its header is renamed by the server (RENAME TABLE renames a live view too).
+        hits = hits.Where(x => !x.Definition).ToList();
         if (hits.Count == 0) return null;
         var d = Read(definition);
         if (d.Headers.FirstOrDefault() is not { } h) return null;
@@ -335,7 +351,11 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         bool Within(int from, int to) => hits.Any(x => x.Offset >= c[from].Offset && x.Offset < c[to].Offset + c[to].Length);
         if (h.Kind is ClickHouseCreateKind.LiveView or ClickHouseCreateKind.WindowView)
             return $"{label} is a {(h.Kind == ClickHouseCreateKind.LiveView ? "live" : "window")} view, which reads the old name: ClickHouse cannot change its query in place, and creating it again would lose what it holds. Rename by hand: drop it, rename, and create it again for the new name.";
-        if (h.Kind != ClickHouseCreateKind.MaterializedView || h.To is not { } to) return null;
+        if (h.Kind != ClickHouseCreateKind.MaterializedView) return null;
+        foreach (var dep in h.DependsOn)
+            if (target.Kind != RefKind.Column && Within(dep[0], dep[^1]))
+                return $"The refreshable materialized view {label} refreshes after {string.Join('.', dep.Select(k => Name(c[k])))} (DEPENDS ON): ALTER … MODIFY QUERY does not change that. Rename by hand: change its DEPENDS ON (ALTER TABLE … MODIFY REFRESH) after the rename.";
+        if (h.To is not { } to) return null;
         var toName = string.Join('.', to.Select(k => Name(c[k])));
         if (target.Kind != RefKind.Column && Within(to[0], to[^1]))
             return $"The materialized view {label} writes into {toName} (TO {toName}): after a rename it would keep writing to the old name, and inserts into the table it reads would fail. ClickHouse cannot point a materialized view at another table in place (ALTER … MODIFY QUERY changes only its SELECT). Rename by hand: create the view again with TO the new name, then rename.";

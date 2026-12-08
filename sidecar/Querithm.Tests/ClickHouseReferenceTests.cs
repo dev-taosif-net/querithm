@@ -120,6 +120,24 @@ public class ClickHouseReferenceTests
         Assert.Equal([(At(MvInner, "SELECT id", 0, 7), RefConfidence.Exact)], Hits(MvInner, Column("src", "id")));
     }
 
+    /// <summary>Review round 1: a refreshable view stores REFRESH … [DEPENDS ON …] before TO (measured on 26.8).</summary>
+    [Fact]
+    public void A_refreshable_materialized_views_TO_table_and_DEPENDS_ON_are_references()
+    {
+        const string rmv = "CREATE MATERIALIZED VIEW db.rmv REFRESH EVERY 1 HOUR DEPENDS ON db.mv TO db.tgt (`id` UInt64, `a` String) DEFINER = querithm SQL SECURITY DEFINER AS SELECT id, a FROM db.src";
+        Assert.Equal([(At(rmv, "db.tgt", 0, 3), RefConfidence.Exact)], Hits(rmv, Table("tgt")));
+        Assert.Equal([(At(rmv, "`a`"), RefConfidence.Exact)], Hits(rmv, Column("tgt", "a")));
+        Assert.Equal([(At(rmv, "id, a", 0, 4), RefConfidence.Exact)], Hits(rmv, Column("src", "a")));
+        var dep = new RefTarget(RefKind.View, "db", "mv");
+        Assert.Equal([(At(rmv, "db.mv", 0, 3), RefConfidence.Exact)], Hits(rmv, dep));
+        Assert.Equal(dep, F.TargetAt(rmv, At(rmv, "db.mv", 0, 4), Ctx()));
+        Assert.Contains("writes into db.tgt", F.RenameRefusal(rmv, "db.rmv", Table("tgt"), F.Find(rmv, Table("tgt"), Ctx()).Hits));
+        Assert.Contains("DEPENDS ON", F.RenameRefusal(rmv, "db.rmv", dep, F.Find(rmv, dep, Ctx()).Hits));
+        Assert.Null(F.RenameRefusal(rmv, "db.rmv", Table("src"), F.Find(rmv, Table("src"), Ctx()).Hits));
+        Assert.Equal("ALTER TABLE db.rmv MODIFY QUERY\nSELECT id, a FROM db.src2;",
+            D.CreateModule(new ModelModule { Schema = "db", Name = "rmv", Kind = ModuleKind.View, Definition = rmv.Replace("db.src", "db.src2") }, 26));
+    }
+
     [Fact]
     public void A_dictionary_reads_its_source_table_from_string_arguments()
     {
@@ -143,8 +161,8 @@ public class ClickHouseReferenceTests
     [Fact]
     public void DictGet_names_a_dictionary_in_a_string_or_as_an_identifier()
     {
-        const string sql = "SELECT dictGet('db.d', 'a', id), dictGetOrDefault(db.d, 'a', id, ''), dictHas('d', id), dictGet('other.d', 'a', id), 'd' FROM db.src";
-        Assert.Equal([(At(sql, "'db.d'"), RefConfidence.Exact), (At(sql, "db.d,", 0, 3), RefConfidence.Exact), (At(sql, "'d', id"), RefConfidence.Exact)],
+        const string sql = "SELECT dictGet('db.d', 'a', id), dictGetOrDefault(db.d, 'a', id, ''), dictHas('d', id), dictGet('other.d', 'a', id), 'd' FROM db.src, dictionary('db.d')";
+        Assert.Equal([(At(sql, "'db.d'"), RefConfidence.Exact), (At(sql, "db.d,", 0, 3), RefConfidence.Exact), (At(sql, "'d', id"), RefConfidence.Exact), (At(sql, "'db.d'", 1), RefConfidence.Exact)],
             Hits(sql, Table("d")));
         // A column of the same name as the dictionary is not its identifier argument.
         Assert.Empty(Hits(sql, Column("src", "d")));
@@ -184,6 +202,9 @@ public class ClickHouseReferenceTests
         Assert.Equal("'db.d2'", F.Rename("'db.d'", "d2"));
         Assert.Equal("'two words'", F.Rename("'src'", "two words"));
         Assert.Equal("'o\\'k'", F.Rename("'src'", "o'k"));
+        // The server splits a string at its first dot: a dotted new name needs the database part (review round 1).
+        Assert.Equal("'db.a.b'", F.Rename("'db.d'", "a.b"));
+        Assert.Throws<ArgumentException>(() => F.Rename("'d'", "a.b"));
         Assert.Throws<ArgumentException>(() => F.Rename("a", "x\0"));
         Assert.False(F.ServerTracked(View, ObjectKind.View));
     }
@@ -201,6 +222,9 @@ public class ClickHouseReferenceTests
         Assert.Null(F.RenameRefusal(Mv, "db.mv", Column("src", "a"), HitsOf(Mv, Column("src", "a"))));
         Assert.Null(F.RenameRefusal(View, "db.v", Table("src"), HitsOf(View, Table("src"))));
         const string live = "CREATE LIVE VIEW db.lv AS SELECT count() FROM db.src";
+        // Renaming the live view itself: its own header is the server's to rename (review round 1).
+        Assert.Null(F.RenameRefusal(live, "db.lv", new RefTarget(RefKind.View, "db", "lv"), HitsOf(live, new RefTarget(RefKind.View, "db", "lv"))));
+        Assert.Null(F.RenameRefusal(Mv, "db.mv", new RefTarget(RefKind.View, "db", "mv"), HitsOf(Mv, new RefTarget(RefKind.View, "db", "mv"))));
         Assert.Contains("live view", F.RenameRefusal(live, "db.lv", Table("src"), HitsOf(live, Table("src"))));
         Assert.Null(F.RenameRefusal(live, "db.lv", Table("tgt"), []));
     }

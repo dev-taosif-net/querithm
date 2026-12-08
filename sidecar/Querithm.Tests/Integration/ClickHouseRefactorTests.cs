@@ -144,6 +144,48 @@ public sealed class ClickHouseRefactorTests
         Assert.Equal(1, await CountAsync($"SELECT count() FROM system.tables WHERE database = '{r.Db}' AND name = 'tgt'"));
     }
 
+    /// <summary>Review round 1: materialized views the catalog lists as readers, in another database or without a hit.</summary>
+    [IntegrationFact]
+    public async Task Materialized_views_the_catalog_lists_as_readers_are_never_left_behind_silently()
+    {
+        await using var r = await SetupAsync(
+            "CREATE TABLE {db}.wide (id UInt64, a String, b Int32) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW {db}.smv TO {db}.wide AS SELECT * FROM {db}.src");
+        // A view that selects * names no column: the column rename says so.
+        var preview = await r.PreviewAsync(r.Column("src", "a"), "a2");
+        Assert.Contains(preview.Warnings, w => w.Contains($"{r.Db}.smv", StringComparison.Ordinal) && w.Contains("selects *", StringComparison.Ordinal));
+        Assert.DoesNotContain(preview.Warnings, w => w.Contains($"{r.Db}.mv ", StringComparison.Ordinal)); // mv names a: it is rewritten
+
+        // One in another database is never scanned: refused, nothing changes.
+        var other = r.Db + "_x";
+        await TestClickHouse.ExecAsync($"CREATE DATABASE {other}");
+        try
+        {
+            await TestClickHouse.ExecAsync($"CREATE MATERIALIZED VIEW {other}.xmv ENGINE = Memory AS SELECT id FROM {r.Db}.src");
+            var ex = await Assert.ThrowsAsync<QuerithmException>(() => r.PreviewAsync(r.Table("src"), "src2"));
+            Assert.Equal("refactorUnsupported", ex.Code);
+            Assert.Contains($"{other}.xmv in another database", ex.Message);
+        }
+        finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
+    }
+
+    [IntegrationFact]
+    public async Task Renaming_the_source_of_a_refreshable_materialized_view_changes_its_query()
+    {
+        await using var r = await SetupAsync(
+            "CREATE TABLE {db}.rt (id UInt64, a String) ENGINE = MergeTree ORDER BY id",
+            "CREATE MATERIALIZED VIEW {db}.rmv REFRESH EVERY 1 HOUR TO {db}.rt AS SELECT id, a FROM {db}.src");
+        var preview = await r.PreviewAsync(r.Table("src"), "src2");
+        Assert.Contains($"ALTER TABLE {r.Db}.rmv MODIFY QUERY", preview.Sql);
+        await r.RunAsync(preview.Sql);
+        Assert.Contains($"FROM {r.Db}.src2", (string)(await TestClickHouse.ScalarAsync($"SELECT create_table_query FROM system.tables WHERE database = '{r.Db}' AND name = 'rmv'"))!);
+        // Its TO table cannot follow a rename in place: refused (the view is found in its REFRESH … TO header).
+        await r.H.Rpc.MetaRefresh(new RefreshParams { ProfileId = r.ProfileId, Database = r.Db, SessionId = r.Sid, Full = true });
+        await r.H.Services.Metadata.WaitAsync(r.ProfileId, r.Db);
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => r.PreviewAsync(r.Table("rt"), "rt2"));
+        Assert.Contains("writes into", ex.Message);
+    }
+
     [IntegrationFact]
     public async Task Renaming_a_dictionary_rewrites_dictGet_in_a_view_and_a_table_it_loads_from_is_refused_by_the_server()
     {

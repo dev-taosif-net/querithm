@@ -57,7 +57,11 @@ public static class ClickHouseBuiltins
     }
 
     /// <summary>A read that failed: not tried again for <see cref="RetryAfter"/>.</summary>
-    public static void Failed(string serverVersion, DateTime utcNow) => FailedAt[serverVersion] = utcNow;
+    public static void Failed(string serverVersion, DateTime utcNow)
+    {
+        if (FailedAt.Count >= 4 * MaxVersions) FailedAt.Clear(); // bounded: at worst a version is asked again sooner
+        FailedAt[serverVersion] = utcNow;
+    }
 
     /// <summary>Tests: forgets every version.</summary>
     internal static void Reset()
