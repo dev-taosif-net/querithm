@@ -223,6 +223,9 @@ public class ClickHouseDialectTests
     [InlineData("CREATE TABLE f ENGINE = ArrowFlight('h:8815', 'ds', 'user', 'Secr3t!pw')", "Secr3t!pw")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Authorization' = 'Bearer Secr3tTok'))", "Bearer Secr3tTok")]
     [InlineData("CREATE NAMED COLLECTION c AS url = 'https://u:Secr3t!pw@h/x'", "Secr3t!pw")]
+    // Review round 3: the dictionary header form and the *Cluster functions.
+    [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(HTTP(url 'https://h/d' format 'TSV' headers(header(name 'Authorization' value 'Bearer Secr3tTok')))) LAYOUT(FLAT()) LIFETIME(0)", "Bearer Secr3tTok")]
+    [InlineData("SELECT * FROM icebergS3Cluster('c', 'https://b/t', 'AKIAX', 'Secr3tKey/abc')", "Secr3tKey/abc")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);
@@ -233,6 +236,14 @@ public class ClickHouseDialectTests
     [Fact]
     public void A_masked_statement_no_longer_runs_as_the_original() =>
         Assert.Equal("ALTER USER u IDENTIFIED BY <redacted>", Lang.RedactSecrets("ALTER USER u IDENTIFIED BY 'x2!pw'").Text);
+
+    /// <summary>Review round 3: URLs and keys that hold no credential stay as typed (history re-runs them).</summary>
+    [Theory]
+    [InlineData("SELECT * FROM hits WHERE URL = 'https://x.com/@user'")]
+    [InlineData("SELECT * FROM hits WHERE URL = 'https://h/?email=a@b.com'")]
+    [InlineData("SELECT * FROM hits WHERE URL LIKE 'https://%/reset-password%'")]
+    [InlineData("SELECT * FROM t WHERE map['monkey'] = 'x'")]
+    public void Urls_and_values_without_credentials_are_kept(string sql) => Assert.Equal(sql, Lang.RedactSecrets(sql).Text);
 
     [Fact]
     public void Text_without_secrets_is_left_alone() => Assert.Equal("SELECT password_hint FROM users", Lang.RedactSecrets("SELECT password_hint FROM users").Text);

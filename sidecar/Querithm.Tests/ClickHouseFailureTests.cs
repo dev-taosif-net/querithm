@@ -165,8 +165,10 @@ public class ClickHouseFailureTests
     public async Task A_plan_cancelled_while_its_estimate_is_read_throws_instead_of_returning()
     {
         await using var server = new FakeClickHouseServer();
+        var estimating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         server.Respond = async (req, s, ct) =>
         {
+            if (req.Sql.StartsWith("EXPLAIN ESTIMATE", StringComparison.Ordinal)) estimating.TrySetResult();
             if (req.Sql.StartsWith("EXPLAIN json", StringComparison.Ordinal))
             {
                 await FakeClickHouseServer.WriteRowsAsync(s, [("explain", "String")], [[FakeClickHouseServer.Str("[{\"Plan\": {\"Node Type\": \"ReadFromStorage\"}}]")]], ct: ct);
@@ -179,8 +181,13 @@ public class ClickHouseFailureTests
         };
         var provider = new ClickHouseProvider();
         await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
-        await Assert.ThrowsAnyAsync<Exception>(() => provider.Plans.GetPlanAsync(c, "SELECT 1", PlanMode.Estimated, cts.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+        using var cts = new CancellationTokenSource();
+        var plan = provider.Plans.GetPlanAsync(c, "SELECT 1", PlanMode.Estimated, cts.Token);
+        await estimating.Task.WaitAsync(TimeSpan.FromSeconds(10)); // the estimate is being read when the cancel comes
+        await Task.Delay(200);
+        cts.Cancel();
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => plan.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsNotType<TimeoutException>(ex);
     }
 
     /// <summary>Review round 2: an open whose server sends the headers and then stops ends within its limit as a timeout.</summary>
@@ -193,6 +200,24 @@ public class ClickHouseFailureTests
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(ProfileOf(server) with { TimeoutS = 1 }, "pw", null, null, CancellationToken.None));
         Assert.IsType<TimeoutException>(ex);
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"open took {sw.Elapsed}");
+    }
+
+    /// <summary>Review round 3: the pool's probe reports a cut read as the cancel it is (the pool then keeps the connection).</summary>
+    [Fact]
+    public async Task A_probe_cancelled_during_its_read_is_a_cancel_not_a_broken_connection()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (_, s, ct) =>
+        {
+            await FakeClickHouseServer.WriteHeadersAsync(s, ct);
+            await s.WriteAsync(FakeClickHouseServer.Header(("1", "UInt8")), ct);
+            await s.FlushAsync(ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => provider.ValidateAsync(c, cts.Token).WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]

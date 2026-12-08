@@ -1,12 +1,15 @@
 {
   "rid": "linux-x64",
-  "count": 30,
+  "count": 33,
   "warnings": [
     "<nuget>/azure.core/1.50.0/lib/net8.0/Azure.Core.dll : warning IL2104: Assembly 'Azure.Core' produced trim warnings. For more information see https://aka.ms/il2104",
+    "<nuget>/clickhouse.driver/1.7.0/lib/net10.0/ClickHouse.Driver.Tcp.dll : warning IL2104: Assembly 'ClickHouse.Driver.Tcp' produced trim warnings. For more information see https://aka.ms/il2104",
+    "<nuget>/clickhouse.driver/1.7.0/lib/net10.0/ClickHouse.Driver.dll : warning IL2104: Assembly 'ClickHouse.Driver' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/duckdb.net.data.full/1.5.6.1/lib/net10.0/DuckDB.NET.Data.dll : warning IL2104: Assembly 'DuckDB.NET.Data' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/messagepack.annotations/2.5.307/lib/netstandard2.0/MessagePack.Annotations.dll : warning IL2104: Assembly 'MessagePack.Annotations' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/messagepack/2.5.307/lib/net6.0/MessagePack.dll : warning IL2104: Assembly 'MessagePack' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/microsoft.data.sqlclient/6.1.7/runtimes/unix/lib/net9.0/Microsoft.Data.SqlClient.dll : warning IL2104: Assembly 'Microsoft.Data.SqlClient' produced trim warnings. For more information see https://aka.ms/il2104",
+    "<nuget>/microsoft.io.recyclablememorystream/3.0.1/lib/net6.0/Microsoft.IO.RecyclableMemoryStream.dll : warning IL2104: Assembly 'Microsoft.IO.RecyclableMemoryStream' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/microsoft.sqlserver.sqlmanagementobjects/181.37.1/lib/net10.0/Microsoft.SqlServer.ConnectionInfo.dll : warning IL2104: Assembly 'Microsoft.SqlServer.ConnectionInfo' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/microsoft.sqlserver.sqlmanagementobjects/181.37.1/lib/net10.0/Microsoft.SqlServer.Dmf.dll : warning IL2104: Assembly 'Microsoft.SqlServer.Dmf' produced trim warnings. For more information see https://aka.ms/il2104",
     "<nuget>/microsoft.sqlserver.sqlmanagementobjects/181.37.1/lib/net10.0/Microsoft.SqlServer.Management.HadrData.dll : warning IL2104: Assembly 'Microsoft.SqlServer.Management.HadrData' produced trim warnings. For more information see https://aka.ms/il2104",

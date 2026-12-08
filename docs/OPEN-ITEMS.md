@@ -434,11 +434,45 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · a `readonly = 1` user with a command timeout is refused on every query.** The timeout is
   sent as `max_execution_time`, a setting such a user may not change (the error now says to clear the timeout). Next:
   for `ReadOnlyLevel == 1`, leave the setting out and bound the run with Querithm's own timer, with a fixture test.
+- **2026-12-08 · ClickHouse · dependencies list only materialized views.** `system.tables.dependencies_*` records the
+  materialized views that read a table; ordinary views and a materialized view's TO target are not recorded there, so
+  View dependencies does not list them (`ClickHouseMetadata.GetDependenciesAsync`). Next: read `as_select` /
+  `create_table_query` of views on `ClickHouseTokenizer` tokens (or `system.tables.loading_dependencies_*` where filled),
+  with a fixture test for a view and a TO target.
+- **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
+  lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only.
+  Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
+  tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
+  key form), and a timing of `RedactSecrets` on the 1 MB document.
+- **2026-12-08 · ClickHouse · catalog reads read the whole database.** `GetDetailsAsync` reads every column, skipping
+  index and comment of the session's database and filters by the wanted ids here (as MySQL does); a refresh after one
+  table changed still reads them all (9.clickhouse: 1,496 ms for 600 × 15). Next: filter by name with an
+  `Array(String)` parameter, measured on the same shape.
+- **2026-12-08 · ClickHouse · an unreachable server may read as a cancel or a query timeout.** When the TCP connect
+  times out (`SocketsHttpHandler.ConnectTimeout` = the profile's connect timeout), .NET raises a `TaskCanceledException`
+  that neither the caller's token nor the open's limit caused: the open leaves as a bare cancel, the pool's probe does
+  not drop the connection, and a run whose server went away can show the query-timeout text (found by review round 3,
+  reasoned from .NET's handler, not reproduced). Next: map a cancel whose inner exception is a `TimeoutException` (or
+  whose token is neither ours) to "could not reach the server", with a test that dials a blackholed address.
+- **2026-12-08 · ClickHouse · `/review-fix` stopped at its 3-round cap.** Round 3's findings (dictionary header form,
+  `*Cluster` secret positions, URI / header over-masking, two weak tests) were fixed and tested, but no fourth review ran
+  on those fixes. Next: a review of `ClickHouseLanguageService.AuthMethodSecret` / `UriWithCredentials` /
+  `CredentialHeader` and the round-3 tests.
 - **2026-12-08 · ClickHouse · §14 numbers come from an opt-in xUnit measurement, not `pnpm bench`.**
   `ClickHouseMeasureTests` (QUERITHM_IT=1 QUERITHM_PERF=1) measured metrics 3 / 9 / 15 once on the dev machine. Next: a
   `--clickhouse` engine in `scripts/bench/run.mjs` so CI's bench records them and the 20 % regression rule applies.
 
 ## Verification not yet run
+
+- **2026-12-08 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar`: 7,079 passed, 16
+  failed; the ClickHouse, registry, architecture and security failures were fixed and pass (re-run). Left: 9 timing tests
+  (`LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` sqlite / duckdb / mysql / oracle,
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency`, `CompletionCacheTimingTests.Declarations_past_the_cache_budget…`
+  and others) and `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
+  base commit 85f79c0 in this worktree (the socket path passes the 108-character Unix-socket limit under the deep
+  worktree path; timings under other sessions' load). Next: run them on a quiet machine from a short checkout path.
+  The `--clickhouse` UI smoke and the bench were not run locally (CI runs the smoke). Vitest: the full run under load
+  failed 53 tests, all but `webviewPortability.test.ts` (5 s limit, listed above) pass when their files run alone.
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →

@@ -48,6 +48,9 @@ public sealed class ClickHouseLanguageService : IDialectService
             ["AZUREQUEUE"] = [0, 4], ["ICEBERGAZURE"] = [0, 4], ["DELTALAKEAZURE"] = [0, 4],
             // ArrowFlight('host:port', 'dataset', 'user', 'password'); YTsaurus('url', 'path', 'oauth_token').
             ["ARROWFLIGHT"] = [2, 3], ["YTSAURUS"] = [2],
+            // The *Cluster forms take the cluster name first.
+            ["ICEBERGS3CLUSTER"] = [2, 3], ["ICEBERGCLUSTER"] = [2, 3], ["DELTALAKECLUSTER"] = [2, 3], ["HUDICLUSTER"] = [2, 3], ["GCSCLUSTER"] = [2, 3],
+            ["ICEBERGAZURECLUSTER"] = [1, 5], ["DELTALAKEAZURECLUSTER"] = [1, 5],
         },
         ConnectionArguments = new Dictionary<string, int[]>
         {
@@ -56,7 +59,7 @@ public sealed class ClickHouseLanguageService : IDialectService
         },
         Extra = AuthMethodSecret,
         Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "_HASH",
-            "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "AUTHORIZATION", "://"],
+            "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "AUTHORIZATION", "COOKIE", "://"],
     };
 
     /// <summary>
@@ -68,18 +71,38 @@ public sealed class ClickHouseLanguageService : IDialectService
     {
         if (t[i].Kind != RedactTokenKind.String) return -1;
         // A URI that carries user:password@ wherever it stands (a dictionary SOURCE(HTTP(url '…')), a named collection).
-        if (t[i].Text.Contains("://", StringComparison.Ordinal) && SecretRedaction.HoldsCredential(t[i].Text)) return i;
-        // headers('Authorization' = 'Bearer …'): a header value after a header name that names a credential.
-        if (i >= 2 && t[i - 1].IsP("=") && t[i - 2].Kind == RedactTokenKind.String
-            && (t[i - 2].Text.Contains("AUTHORIZATION", StringComparison.OrdinalIgnoreCase) || t[i - 2].Text.Contains("TOKEN", StringComparison.OrdinalIgnoreCase)
-                || t[i - 2].Text.Contains("KEY", StringComparison.OrdinalIgnoreCase) || t[i - 2].Text.Contains("SECRET", StringComparison.OrdinalIgnoreCase)))
-            return i;
+        if (UriWithCredentials(t[i].Text)) return i;
+        // headers('Authorization' = 'Bearer …') and SOURCE(HTTP(… headers(header(name 'Authorization' value '…')))): a header
+        // value after a header name that names a credential.
+        if (i >= 2 && t[i - 1].IsP("=") && t[i - 2].Kind == RedactTokenKind.String && CredentialHeader(t[i - 2].Text)) return i;
+        if (i >= 3 && t[i - 1].Is("VALUE") && t[i - 2].Kind == RedactTokenKind.String && t[i - 3].Is("NAME") && CredentialHeader(t[i - 2].Text)) return i;
         if (i < 2) return -1;
         var by = t[i - 1].Is("KEY") && i >= 3 ? i - 2 : i - 1;
         if (!t[by].Is("BY") || by < 1 || t[by - 1].Kind != RedactTokenKind.Word) return -1;
         var method = t[by - 1].Name.ToUpperInvariant();
         return method.EndsWith("_PASSWORD", StringComparison.Ordinal) || method.EndsWith("_HASH", StringComparison.Ordinal) || method == "SSH_KEY" || method == "PASSWORD"
             ? i : -1;
+    }
+
+    /// <summary>A literal holding scheme://user:password@host — the user part between "://" and the first "/" holds ':' and '@'.</summary>
+    internal static bool UriWithCredentials(string literal)
+    {
+        var at = literal.IndexOf("://", StringComparison.Ordinal);
+        if (at < 0) return false;
+        var rest = literal[(at + 3)..];
+        var slash = rest.IndexOfAny(['/', '?', '#']);
+        var authority = slash < 0 ? rest : rest[..slash];
+        var userEnd = authority.LastIndexOf('@');
+        return userEnd > 0 && authority[..userEnd].Contains(':');
+    }
+
+    /// <summary>A header name that carries a credential: Authorization, Cookie, or one ending in Key / Token / Secret (X-Api-Key).</summary>
+    internal static bool CredentialHeader(string literal)
+    {
+        var name = literal.Trim('\'', '"', '`', ' ').ToUpperInvariant();
+        return name is "AUTHORIZATION" or "PROXY-AUTHORIZATION" or "COOKIE"
+            || name.EndsWith("-KEY", StringComparison.Ordinal) || name.EndsWith("_KEY", StringComparison.Ordinal) || name.EndsWith("APIKEY", StringComparison.Ordinal)
+            || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal);
     }
 
     public Redaction RedactSecrets(string text) =>
