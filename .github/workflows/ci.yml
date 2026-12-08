@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch: # run on any branch from the Actions tab (e.g. the release smoke before a tag)
+    inputs:
+      cockroach_multi:
+        description: "Also run the CockroachDB three-node tests (Phase D6; a new cluster each run, removed after)"
+        type: boolean
+        default: false
 
 # Least privilege for GITHUB_TOKEN; actions are pinned to commit SHAs (tags can be moved).
 permissions:
@@ -143,6 +148,26 @@ jobs:
             bench/results/
             smoke-screens/
             smoke-screens-oracle/
+
+  # Phase D6: the CockroachDB three-node cluster (40001 across gateways, node loss, cluster-wide sessions) is opt-in: it is
+  # created for the run and removed after it, never kept (without a license key a multi-node cluster is throttled after 7
+  # days; the owner chose no key), and it costs about 1.5 GB of RAM next to the main fixture, so it runs on its own runner
+  # only when asked from the Actions tab (Run workflow → "Also run the CockroachDB three-node tests").
+  cockroach-multi:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cockroach_multi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 24 }
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      - run: node scripts/bench/docker/cockroach-multi.mjs up
+      - run: QUERITHM_IT=1 QUERITHM_IT_CRDB_MULTI=1 dotnet test sidecar --filter "FullyQualifiedName~CockroachDbMultiNode"
+      - if: always()
+        run: node scripts/bench/docker/cockroach-multi.mjs down
 
   audit:
     runs-on: ubuntu-24.04
