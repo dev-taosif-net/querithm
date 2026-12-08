@@ -412,17 +412,38 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   dropped connection leaves the client unable to tell how much. Next: an idempotent design — one insert per file with an
   `insert_deduplication_token` per block on a table with `non_replicated_deduplication_window` (or a Replicated engine),
   so a retry after an ambiguous failure stores nothing twice — proved with a kill-the-connection test before enabling it.
-- **2026-12-08 · ClickHouse · schema compare, find usages / rename, activity monitor not implemented.** Each refuses with
-  its reason. Next, one at a time: `system.processes` / `system.query_log` for the monitor (kill by query id), a
-  ClickHouse `ISchemaCompareDialect`, a reference finder on `ClickHouseTokenizer` tokens.
-- **2026-12-08 · ClickHouse · no bundled function catalog.** Tier-2 completion has no built-in routines for signature help
-  (no `Data/clickhouse.json`; tier 1 lists a fixed set of common functions). Next: a `SystemCatalogGenerator` case reading
-  `system.functions` on the fixture, then a signature-help test.
+- **2026-12-08 · ClickHouse · schema compare refused.** DDL has no transaction, a column type change is a background
+  mutation, and an engine or key change means creating the table again and copying its data, so an apply script cannot
+  fail safely ([ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a compare that only shows the
+  difference (an `ISchemaCompareDialect` whose apply stays refused), with a fixture test.
+- **2026-12-09 · ClickHouse · rename does not scan dictionary definitions or other databases.** The snapshot lists
+  dictionaries as tables and `GetDefinitionsAsync` fetches only view engines; writers and plain views in other databases
+  are a review line only. Also unresolved: Distributed / Buffer / Merge engine arguments, `joinGet` on Join tables, a
+  dictionary's `SOURCE(… QUERY '…')`, lambda parameters, and partition-key columns (the server refuses them at step 1,
+  before anything changes). Next: fetch dictionary definitions and other databases' materialized-view headers
+  (`ClickHouseCreateHeader`), each with a `ClickHouseRefactorTests` case; a fake-server case for the "catalog unreadable"
+  refusal, which has no automated test yet.
+- **2026-12-09 · ClickHouse · monitor and function-list costs not in `pnpm bench`.** Unmeasured against §14: the extra
+  identity read per physical open, the monitor's 4–5 reads per tick and its `query_log` reads on a busy server, and the
+  rename path. The `system.functions` read was measured once (318 ms, under load). Next: `pnpm bench -- --clickhouse` ids for
+  them.
+- **2026-12-09 · ClickHouse · monitor: replicas and old servers.** It sees only the replica that received the request (no
+  `clusterAllReplicas` / `KILL QUERY ON CLUSTER`), and a server without `queryID()` fails the monitor's probe with a raw
+  error and endless back-off (`ClickHouseActivity.ProbeServerSql`, `SessionsSql`; query tabs are not affected). Wording
+  left from the session model: Diagnoser evidence says "reads" for rows read, `KillGuard.cs:88` says "not running a query"
+  for a row already cancelling, the header counts "sessions" and "idle with open tx", the detail tab is "Session N.sql",
+  and the `MetricValue.Unit` doc comment (`Querithm.Contract/Monitor.cs`) does not list the new `bytes` unit. Next: map a
+  missing `queryID()` to a start refusal with a fake-server test, then the wording.
+- **2026-12-09 · ClickHouse · nanosecond times inside `Dynamic` / `JSON` show 7 digits.** The re-run that keeps every
+  digit of a DateTime64(8–9) is triggered by the result header (`ClickHouseValues.BeyondTicks`); a value stored in a
+  `Dynamic` column or a typed `JSON` path has a header of `Dynamic` / `JSON`, and the driver reads it as 100 ns ticks. Next:
+  run such columns again as `toString` too when the header names `Dynamic` or `JSON` (costs a second run for every such
+  result), or a per-value marker, with a fixture test.
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
 - **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
-  lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only.
+  lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only. Under-masking (review 2026-12-09): a URI password holding an unencoded `/`, `?` or `#` (the authority ends there), and credentials in a URL's query string (`?api_key=…`), reach history unmasked.
   Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
   tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
   key form), and a timing of `RedactSecrets` on the 1 MB document.

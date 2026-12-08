@@ -96,13 +96,17 @@ public sealed class ClickHouseLanguageService : IDialectService
         return userEnd > 0 && authority[..userEnd].Contains(':');
     }
 
-    /// <summary>A header name that carries a credential: Authorization, Cookie, or one ending in Key / Token / Secret (X-Api-Key).</summary>
+    /// <summary>
+    /// A header name that carries a credential: Authorization, Cookie, one ending in Key / Token / Secret (X-Api-Key,
+    /// client_secret), or one naming a password (X-Auth-Password).
+    /// </summary>
     internal static bool CredentialHeader(string literal)
     {
         var name = literal.Trim('\'', '"', '`', ' ').ToUpperInvariant();
         return name is "AUTHORIZATION" or "PROXY-AUTHORIZATION" or "COOKIE"
             || name.EndsWith("-KEY", StringComparison.Ordinal) || name.EndsWith("_KEY", StringComparison.Ordinal) || name.EndsWith("APIKEY", StringComparison.Ordinal)
-            || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal);
+            || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal)
+            || name.EndsWith("_SECRET", StringComparison.Ordinal) || name.Contains("PASSWORD", StringComparison.Ordinal) || name.Contains("PASSWD", StringComparison.Ordinal);
     }
 
     public Redaction RedactSecrets(string text) =>

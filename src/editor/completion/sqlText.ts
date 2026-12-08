@@ -248,10 +248,6 @@ function sqliteParams(T: Token[]): string[] {
 }
 
 /**
- * DuckDB binds by position (`?` in order as ?1, ?2…; `$1`, `$2`) or by name (`$name`, compared case-insensitively); the
- * sidecar binds names starting with ? or a digit by position, in this order.
- */
-/**
  * ClickHouse `{name:Type}` placeholders on tokens: `{`, a name, `:`, the type's tokens up to the `}` that closes at the
  * same depth (types nest: `{d:DateTime64(3, 'UTC')}`). A map literal `{'k': 1}` starts with a string, so it is no
  * placeholder; a brace that never closes is still being typed.
@@ -262,7 +258,8 @@ function clickHouseParams(text: string, T: Token[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (let i = 0; i + 3 < T.length; i++) {
-    if (!is(T[i], "{") || !isNameTok(T[i + 1]) || !is(T[i + 2], ":")) continue;
+    // A word between { and : is always a parameter name, reserved or not ({from:DateTime}, {limit:UInt32}).
+    if (!is(T[i], "{") || !(isNameTok(T[i + 1]) || T[i + 1].kind === "keyword") || !is(T[i + 2], ":")) continue;
     let depth = 0;
     let close = -1;
     for (let k = i + 3; k < T.length; k++) {
@@ -272,7 +269,7 @@ function clickHouseParams(text: string, T: Token[]): string[] {
       else if (is(T[k], "}") && depth === 0) { close = k; break; }
     }
     if (close < 0 || close === i + 3) continue;
-    const name = T[i + 1].value;
+    const name = text.slice(T[i + 1].start, T[i + 1].end);
     if (!seen.has(name)) {
       seen.add(name);
       out.push(text.slice(T[i].start, T[close].end));
@@ -282,6 +279,10 @@ function clickHouseParams(text: string, T: Token[]): string[] {
   return out;
 }
 
+/**
+ * DuckDB binds by position (`?` in order as ?1, ?2…; `$1`, `$2`) or by name (`$name`, compared case-insensitively); the
+ * sidecar binds names starting with ? or a digit by position, in this order.
+ */
 function duckDbParams(T: Token[]): string[] {
   let question = 0;
   const nums = new Set<number>();

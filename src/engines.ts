@@ -487,7 +487,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     linkedServersLabel: null,
     triggerFunctions: false,
     procedures: false,
-    monitor: false,
+    // Phase D5: running queries (system.processes), top queries (system.query_log) and metrics; cancel by query id.
+    monitor: true,
     serverOutput: false,
     locations: ["server"],
     hidden: true,

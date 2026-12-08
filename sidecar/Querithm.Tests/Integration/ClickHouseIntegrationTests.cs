@@ -39,7 +39,7 @@ public sealed class ClickHouseIntegrationTests
         foreach (var (cap, reason) in new[]
                  {
                      (caps.Transactions, "Transactions are not available"), (caps.DataEdit, "sorting key"), (caps.Import, "block by block"),
-                     (caps.SchemaCompare, "Schema compare"), (caps.DataCompare, "Data compare"), (caps.Monitor, "activity monitor"),
+                     (caps.SchemaCompare, "Schema compare"), (caps.DataCompare, "Data compare"),
                  })
         {
             Assert.False(cap.Available);
@@ -47,6 +47,7 @@ public sealed class ClickHouseIntegrationTests
         }
         Assert.True(caps.ChangeDatabase.Available);
         Assert.True(caps.References.Available); // find usages and rename (D5)
+        Assert.True(caps.Monitor.Available); // the panes ClickHouse has no data for degrade with their reasons (ClickHouseMonitorTests)
     }
 
     [IntegrationFact]

@@ -135,6 +135,12 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         }
         var stream = new TrackedStream(new NetworkStream(socket, ownsSocket: true), s => _streams.TryRemove(s, out _));
         _streams[stream] = 0;
+        if (Volatile.Read(ref _timeoutS) is > 0 and var timedOut)
+        {
+            // The command's timeout fired while this socket connected: its request must not reach the server.
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw new ClickHouseTimeoutException(timedOut);
+        }
         return stream;
     }
 
@@ -148,8 +154,15 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     /// <see cref="AbortStreams()"/> because a command ran past its timeout (<paramref name="timeoutS"/>): a read on a cut
     /// socket then ends with <see cref="ClickHouseTimeoutException"/>, which says so, instead of an I/O error.
     /// </summary>
+    int _timeoutS;
+
+    /// <summary>A new command starts: a timeout an earlier one left on this connection no longer applies.</summary>
+    internal void ClearTimeout() => Volatile.Write(ref _timeoutS, 0);
+
     internal void AbortStreams(int? timeoutS)
     {
+        // Review round 1: a socket still connecting when the timer fired is not in the list yet; it ends at its connect.
+        if (timeoutS is { } t0) Volatile.Write(ref _timeoutS, t0);
         foreach (var s in _streams.Keys)
         {
             if (timeoutS is { } t && s is TrackedStream tracked) tracked.TimeoutS = t;

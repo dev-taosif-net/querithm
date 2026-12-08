@@ -461,7 +461,9 @@ public sealed class ActivityMonitor : IAsyncDisposable
         try { result = await session.TickAsync(conn, req, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            // A sign-in rejected mid-run (ClickHouse signs in on every HTTP request): reconnect, where a rejected sign-in stops
+            // the monitor instead of failing one every tick with the same secret.
+            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             FailTick(req, ex is OperationCanceledException ? "The monitor query timed out (5 s); the server may be busy." : Describe(ex));
             return;
         }
@@ -792,7 +794,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             lock (_state) Fail(MonitorPane.TopQueries, JobFailure(ex));
         }
     }

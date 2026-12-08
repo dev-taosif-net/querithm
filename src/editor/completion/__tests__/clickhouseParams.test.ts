@@ -19,6 +19,11 @@ describe("ClickHouse {name:Type} placeholders", () => {
     expect(undeclaredParameters("SELECT {x:UInt8", "clickHouse")).toEqual([]);
   });
 
+  it("are asked for when their name is a reserved word (review round 1)", () => {
+    expect(undeclaredParameters("SELECT * FROM t WHERE ts BETWEEN {from:DateTime} AND {to:DateTime} LIMIT {limit:UInt32} OFFSET {offset:UInt32}", "clickHouse"))
+      .toEqual(["{from:DateTime}", "{to:DateTime}", "{limit:UInt32}", "{offset:UInt32}"]);
+  });
+
   it("other dialects do not read braces as parameters", () => {
     expect(undeclaredParameters("SELECT {a:UInt64}", "mySql")).toEqual([]);
   });

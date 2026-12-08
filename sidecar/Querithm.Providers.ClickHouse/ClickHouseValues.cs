@@ -45,8 +45,28 @@ internal static class ClickHouseValues
         {
             if (Unwrap(t, "Nullable(") is { } a) { t = a; continue; }
             if (Unwrap(t, "LowCardinality(") is { } b) { t = b; continue; }
+            // Review round 1: SimpleAggregateFunction(f, T) holds a T (AggregatingMergeTree columns).
+            if (Unwrap(t, "SimpleAggregateFunction(") is { } c && LastArgument(c) is { } inner) { t = inner; continue; }
             return t;
         }
+    }
+
+    /// <summary>The text after the last top-level comma of an argument list (<c>groupArrayArray(10), Array(String)</c> → Array(String)).</summary>
+    static string? LastArgument(string args)
+    {
+        var depth = 0;
+        var quoted = false;
+        var cut = -1;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var c = args[i];
+            if (quoted) { if (c == '\\') i++; else if (c == '\'') quoted = false; continue; }
+            if (c == '\'') quoted = true;
+            else if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (c == ',' && depth == 0) cut = i;
+        }
+        return cut < 0 ? null : args[(cut + 1)..].Trim();
     }
 
     static string? Unwrap(string t, string prefix) =>
@@ -135,8 +155,13 @@ internal static class ClickHouseValues
 
     static SyntaxTreeNode Plain(SyntaxTreeNode node)
     {
-        while (NodeHead(node) is "Nullable" or "LowCardinality" && node.ChildNodes.Count == 1) node = node.ChildNodes[0];
-        return node;
+        while (true)
+        {
+            var head = NodeHead(node);
+            if (head is "Nullable" or "LowCardinality" && node.ChildNodes.Count == 1) node = node.ChildNodes[0];
+            else if (head == "SimpleAggregateFunction" && node.ChildNodes.Count >= 2) node = node.ChildNodes[^1];
+            else return node;
+        }
     }
 
     static bool IsStringType(SyntaxTreeNode node) => NodeHead(Plain(node)) is "String" or "FixedString";

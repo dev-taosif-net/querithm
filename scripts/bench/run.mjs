@@ -1339,10 +1339,6 @@ END;
 }
 
 /**
- * Phase D2 per-engine metrics for MySQL 8.4 (exposed with QUERITHM_DEV_ENGINES), on the Docker fixture. The fixture's
- * certificate is self-signed, so the profiles take the explicit Required downgrade, as the integration tests do.
- */
-/**
  * Phase D5 (lead review): ClickHouse's §14 ids through the RPC surface on the fixture (QUERITHM_DEV_ENGINES=clickhouse):
  * #3 first batch of a 1M-row SELECT (the whole read beside it), #15 cancel of a running sum, #9 a full refresh of 600 × 15
  * and #9b an ordinary refresh after one of them changed. The bench database is made and dropped here.
@@ -1385,7 +1381,11 @@ async function clickhouseMetrics() {
       const t0 = performance.now();
       await call("query.cancel", { executionId: ex.executionId });
       const d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "clickhouse cancel", true);
-      if (d.state !== "cancelled") throw new Error(`#15.clickhouse: state ${d.state}`);
+      if (d.state !== "cancelled") {
+        // Leave nothing running on the fixture: the 10^11-row sum would go on after the bench stops.
+        await run("KILL QUERY WHERE query = 'SELECT sum(cityHash64(number)) FROM numbers(100000000000)' SYNC").catch(() => {});
+        throw new Error(`#15.clickhouse: state ${d.state}`);
+      }
       cancel.push(Math.round((performance.now() - t0) * 10) / 10);
     }
     record("15.clickhouse", median(cancel), { samples: cancel });
@@ -1438,6 +1438,10 @@ async function clickhouseMetrics() {
   return failures;
 }
 
+/**
+ * Phase D2 per-engine metrics for MySQL 8.4 (exposed with QUERITHM_DEV_ENGINES), on the Docker fixture. The fixture's
+ * certificate is self-signed, so the profiles take the explicit Required downgrade, as the integration tests do.
+ */
 async function mysqlMetrics() {
   console.log("mysql metrics");
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "mySql" });

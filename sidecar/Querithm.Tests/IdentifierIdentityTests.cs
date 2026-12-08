@@ -90,6 +90,7 @@ public class IdentifierIdentityTests
         Assert.NotNull(MonitorRules.For(Engine.Mssql));
         Assert.NotNull(MonitorRules.For(Engine.Pg));
         Assert.True(MonitorRules.For(Engine.Oracle).CancelNeedsStatementStart); // D4 S12: CANCEL SQL names the execution
+        Assert.False(MonitorRules.For(Engine.ClickHouse).CancelNeedsStatementStart); // D5: the row is the query a cancel names
         Assert.False(WaitDictionary.Default.Info(unknown, "LCK_M_X").Known); // never another engine's descriptions
         Assert.True(WaitDictionary.Default.Info(Engine.Mssql, "LCK_M_X").Known);
     }

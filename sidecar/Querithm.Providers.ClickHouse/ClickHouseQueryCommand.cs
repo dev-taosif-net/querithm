@@ -33,6 +33,7 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     int _timeoutS;
     Timer? _timer;
     volatile bool _timedOut;
+    volatile bool _disposed;
 
     /// <summary>
     /// The command timeout is Querithm's own timer (lead review of D5): the driver turns a non-zero timeout into the
@@ -47,6 +48,8 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
 
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken ct)
     {
+        // A new statement on this connection: a timeout an earlier command left there is not this one's.
+        Owner.ClearTimeout();
         if (_timeoutS > 0 && _timer == null) _timer = new Timer(static s => ((ClickHouseQueryCommand)s!).TimedOut(), this, TimeSpan.FromSeconds(_timeoutS), Timeout.InfiniteTimeSpan);
         try
         {
@@ -60,6 +63,8 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
 
     void TimedOut()
     {
+        // Review round 1: a callback that starts after the command was disposed must not cut the next statement's sockets.
+        if (_disposed) return;
         _timedOut = true;
         Owner.AbortStreams(_timeoutS);
         if (ClickHouseProvider.QueryIdOf(this) is { Length: > 0 } id) ClickHouseProvider.SendKill(Owner, id);
@@ -67,7 +72,13 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _timer?.Dispose();
+        if (disposing)
+        {
+            _disposed = true;
+            _timer?.Dispose();
+            // The connection's next statement (a provider read, the next run) is not this one's timeout.
+            if (_timedOut) Owner.ClearTimeout();
+        }
         base.Dispose(disposing);
     }
 
@@ -100,6 +111,8 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         await reader.DisposeAsync().ConfigureAwait(false);
         if (!string.IsNullOrEmpty(first)) ClickHouseProvider.SendKill(Owner, first);
         ct.ThrowIfCancellationRequested();
+        // Review round 1: the timer may have fired between the two runs (it cut nothing and killed the first id): no second run.
+        if (_timedOut) throw new ClickHouseTimeoutException(_timeoutS);
         var text = CommandText;
         var wrapped = Wrap(text, names, wide) ?? throw new NotSupportedException(Refusal(names, types, wide));
         CommandText = wrapped;
@@ -108,6 +121,13 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         try
         {
             var again = await OnExactAsync(behavior, ct).ConfigureAwait(false);
+            if (_timedOut)
+            {
+                // It fired while the second run opened: that run's id was not known to the kill, so it is stopped here.
+                await again.DisposeAsync().ConfigureAwait(false);
+                if (ClickHouseProvider.QueryIdOf(this) is { Length: > 0 } id) ClickHouseProvider.SendKill(Owner, id);
+                throw new ClickHouseTimeoutException(_timeoutS);
+            }
             ClickHouseValues.RememberTypes(again, types);
             return again;
         }
@@ -162,6 +182,6 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     {
         var i = wide[0];
         var name = string.IsNullOrEmpty(names[i]) ? $"column {i + 1}" : names[i];
-        return $"Column {name} is {types[i]}: the ClickHouse driver reads only 7 fraction digits of such a value, and this statement cannot be run again with the column as text (it is not a SELECT, or two result columns share a name). Select toString({name}) to see every digit.";
+        return $"Column {name} is {types[i]}: the ClickHouse driver reads only 7 fraction digits of such a value, and this statement cannot be run again with the column as text (it is not a SELECT, or two result columns share a name). Select toString({(string.IsNullOrEmpty(names[i]) ? "column" : ClickHouseTokenizer.Quote(names[i]))}) to see every digit.";
     }
 }

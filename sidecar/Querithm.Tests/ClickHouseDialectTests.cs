@@ -226,6 +226,9 @@ public class ClickHouseDialectTests
     // Review round 3: the dictionary header form and the *Cluster functions.
     [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(HTTP(url 'https://h/d' format 'TSV' headers(header(name 'Authorization' value 'Bearer Secr3tTok')))) LAYOUT(FLAT()) LIFETIME(0)", "Bearer Secr3tTok")]
     [InlineData("SELECT * FROM icebergS3Cluster('c', 'https://b/t', 'AKIAX', 'Secr3tKey/abc')", "Secr3tKey/abc")]
+    // Review round 1 (lead review): header names ending in _SECRET or naming a password.
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('client_secret' = 'Secr3tVal'))", "Secr3tVal")]
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Auth-Password' = 'Secr3t!pw'))", "Secr3t!pw")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);
@@ -278,6 +281,10 @@ public class ClickHouseDialectTests
     [InlineData("FixedString(3)", "Dynamic")]
     [InlineData("Variant(String, UInt64)", "Dynamic")]
     [InlineData("Dynamic", "Dynamic")]
+    [InlineData("SimpleAggregateFunction(any, String)", "Dynamic")]
+    [InlineData("SimpleAggregateFunction(anyLast, Nullable(String))", "Dynamic")]
+    [InlineData("SimpleAggregateFunction(groupArrayArray(10), Array(String))", "ProviderString")]
+    [InlineData("SimpleAggregateFunction(sum, UInt64)", null)]
     [InlineData("Enum8('a' = 1)", null)]
     [InlineData("UInt16", "ProviderString")]
     [InlineData("Array(Nullable(Int32))", "ProviderString")]
@@ -332,6 +339,8 @@ public class ClickHouseDialectTests
     {
         Assert.Equal("['\\xFF', 'x']", ClickHouseValues.Top(new[] { new byte[] { 0xFF }, "x"u8.ToArray() }, ClickHouseValues.TypeNode("Array(String)")));
         Assert.Equal("[1, 255]", ClickHouseValues.Top(new byte[] { 1, 255 }, ClickHouseValues.TypeNode("Array(UInt8)")));
+        // Review round 1: a SimpleAggregateFunction holds its last argument's type (AggregatingMergeTree columns).
+        Assert.Equal("['\\xFF', 'x']", ClickHouseValues.Top(new[] { new byte[] { 0xFF }, "x"u8.ToArray() }, ClickHouseValues.TypeNode("SimpleAggregateFunction(groupArrayArray(10), Array(String))")));
         var map = new Dictionary<byte[], byte[]> { [[0xFE]] = "v"u8.ToArray() };
         Assert.Equal("{'\\xFE': 'v'}", ClickHouseValues.Top(map, ClickHouseValues.TypeNode("Map(LowCardinality(String), Nullable(String))")));
         Assert.Equal("('\\xFF', 1)", ClickHouseValues.Top(Tuple.Create(new byte[] { 0xFF }, (byte)1), ClickHouseValues.TypeNode("Tuple(a String, b UInt8)")));
@@ -451,13 +460,16 @@ public class ClickHouseDialectTests
     [Fact]
     public void Every_unavailable_feature_is_refused_with_a_reason()
     {
-        // Find usages and rename are available (D5): what a rename cannot carry through is refused per dependent, with the reason.
-        foreach (var f in Enum.GetValues<Feature>().Where(f => f is not (Feature.ChangeDatabase or Feature.References)))
+        // Find usages, rename (what a rename cannot carry through is refused per dependent) and the activity monitor (its panes
+        // without data degrade with their own reasons: ClickHouseActivityTests) are offered.
+        foreach (var f in Enum.GetValues<Feature>().Where(f => f is not (Feature.ChangeDatabase or Feature.References or Feature.Monitor)))
             Assert.False(string.IsNullOrWhiteSpace(Provider.FeatureRefusal(f)), f.ToString());
         Assert.Null(Provider.FeatureRefusal(Feature.ChangeDatabase));
         Assert.Null(Provider.FeatureRefusal(Feature.References));
+        Assert.Null(Provider.FeatureRefusal(Feature.Monitor));
         Assert.NotNull(Provider.References);
         Assert.NotNull(Provider.RenameScripts);
+        Assert.NotNull(Provider.Activity);
         Assert.Contains("sorting key", Provider.FeatureRefusal(Feature.DataEdit));
         Assert.Contains("block by block", Provider.FeatureRefusal(Feature.Import));
     }

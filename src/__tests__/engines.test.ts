@@ -214,7 +214,7 @@ describe("ClickHouse (Phase D5, hidden engine)", () => {
     expect(DIALECTS.clickHouse).toMatchObject({ label: "ClickHouse SQL", defaultSchema: null, identifierFold: "exact", useStatement: false, serverDiagnostics: false });
     expect(foldIdentifier("Orders", false, "clickHouse")).toBe("Orders");
     expect(DIALECTS.clickHouse.stringLiteral("it's a \\ path")).toBe("'it\\'s a \\\\ path'");
-    expect(ENGINES.clickHouse).toMatchObject({ defaultPort: 8443, defaultAuth: "password", actualPlan: "none", procedures: false, monitor: false, locations: ["server"] });
+    expect(ENGINES.clickHouse).toMatchObject({ defaultPort: 8443, defaultAuth: "password", actualPlan: "none", procedures: false, monitor: true, locations: ["server"] });
   });
 });
 

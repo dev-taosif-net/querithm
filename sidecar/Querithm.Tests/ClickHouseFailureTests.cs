@@ -366,6 +366,41 @@ public class ClickHouseFailureTests
         Assert.True(next.Done.State == ExecState.Done, next.Why);
     }
 
+    /// <summary>
+    /// Review round 1: a socket that was still connecting when the command's timeout fired is not cut by it (it was in no
+    /// list yet): it ends at its connect with the timeout, so its request never reaches the server; the command that left the
+    /// timeout is disposed and the connection's next statement runs.
+    /// </summary>
+    [Fact]
+    public async Task A_socket_connecting_when_the_timeout_fires_sends_nothing_and_the_next_statement_runs()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = (_, s, ct) => FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct);
+        var provider = new ClickHouseProvider();
+        await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        c.AbortStreams(1); // the timer fired; no socket is open now
+        var before = server.Requests.Count;
+        await using (var cmd = c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT 1";
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => cmd.ExecuteReaderAsync());
+            Assert.NotNull(FindTimeout(ex));
+        }
+        Assert.Equal(before, server.Requests.Count);
+        c.ClearTimeout(); // what the timed-out command's Dispose does
+        await using var next = ((System.Data.Common.DbConnection)c).CreateCommand();
+        next.CommandText = "SELECT 1";
+        await using var r = await next.ExecuteReaderAsync();
+        Assert.True(await r.ReadAsync());
+    }
+
+    static ClickHouseTimeoutException? FindTimeout(Exception? e)
+    {
+        for (; e != null; e = e.InnerException)
+            if (e is ClickHouseTimeoutException t) return t;
+        return null;
+    }
+
     [Fact]
     public async Task A_server_that_never_answers_the_open_ends_within_the_connect_limit()
     {
