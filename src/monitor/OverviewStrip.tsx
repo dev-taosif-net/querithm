@@ -20,7 +20,7 @@ const ORDER: Record<Engine, string[]> = {
   duckDb: [],
   // D4 S12: V$SYSSTAT rates (execute count, commits + rollbacks, logical vs physical reads), V$SESSION counts, V$SYSMETRIC CPU.
   oracle: ["cpu", "queries", "tps", "cacheHit", "activeConnections", "idleInTx"],
-  // Phase D6: no activity monitor for CockroachDB yet (the sidecar says why).
+  // Phase D6: CockroachDB's node metrics are closed to SQL sessions, so the metrics pane is degraded (the sidecar says why).
   cockroachDb: [],
 };
 

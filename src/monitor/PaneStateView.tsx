@@ -85,10 +85,13 @@ export function PaneNotice({ model, pane }: { model: MonitorModel; pane: Monitor
   // Deadlocks are history read on demand: pausing stops new ones arriving, it does not make the list stale.
   const at = model.pausedAt ? new Date(model.pausedAt).toLocaleTimeString() : "now";
   if (model.paused) items.push({ key: "p", cls: "text-warn", text: pane === "deadlocks" ? `Paused at ${at} — new deadlocks are not read until you resume.` : `Paused at ${at} — data is dimmed and not refreshed.` });
-  if (st?.state === "truncated") items.push({ key: "t", cls: "text-warn", text: truncatedText(pane, st.total ?? 0) });
+  // Truncated by the cap: "first N of total". Truncated for another reason (a CockroachDB node that did not answer, total
+  // within the cap): the reason says why, in the warning's place.
+  if (st?.state === "truncated" && (st.total ?? 0) > capOf(pane)) items.push({ key: "t", cls: "text-warn", text: truncatedText(pane, st.total ?? 0) });
+  else if (st?.state === "truncated") items.push({ key: "t", cls: "text-warn", text: st.reason ?? "Not every row could be read." });
   if (st?.state === "resetDetected") items.push({ key: "r", cls: "text-warn", text: "Counter reset detected (server restart or statistics cleared): this interval is not shown." });
   if (st?.state === "error") items.push({ key: "e", cls: "text-err", text: `${st.reason ?? "error"}${st.retryInMs != null ? ` — retrying in ${Math.ceil(st.retryInMs / 1000)} s` : ""}` });
-  if ((st?.state === "ok" || st?.state === "truncated") && st.reason) items.push({ key: "n", cls: "text-muted", text: st.reason });
+  if ((st?.state === "ok" || (st?.state === "truncated" && (st.total ?? 0) > capOf(pane))) && st.reason) items.push({ key: "n", cls: "text-muted", text: st.reason });
   if (items.length === 0) return null;
   return (
     <div className="px-3 py-1 border-b border-line text-[11px] space-y-0.5 bg-panel-2 select-text" data-pane-notice>

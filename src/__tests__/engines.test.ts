@@ -331,7 +331,7 @@ describe("CockroachDB", () => {
   it("is a server engine with CockroachDB's defaults, its own dialect and Monaco language, and hidden", () => {
     expect(ENGINES.cockroachDb).toMatchObject({
       label: "CockroachDB", shortLabel: "CockroachDB", dialect: "cockroachDb", language: "cockroachdb", defaultSchema: "public", defaultPort: 26257,
-      defaultAuth: "password", defaultDatabase: "defaultdb", actualPlan: "explainAnalyze", trace: false, debugger: false, monitor: false,
+      defaultAuth: "password", defaultDatabase: "defaultdb", actualPlan: "explainAnalyze", trace: false, debugger: false, monitor: true,
       triggerFunctions: true, procedures: true, locations: ["server"], hidden: true,
     });
     expect(ENGINES.cockroachDb.actualPlanConfirm).toContain("DDL and TRUNCATE are refused");

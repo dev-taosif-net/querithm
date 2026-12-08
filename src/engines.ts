@@ -474,7 +474,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     hidden: false,
   },
   // Phase D6, hidden engine. Execution, explorer, scripting, completion and estimated / actual text plans; editing, import,
-  // compare, rename and the monitor are refused by the sidecar with the reason until each is proven (ARCHITECTURE §16 D6).
+  // compare, rename and the monitor work as proven on the fixture; trace and the debugger are off (ARCHITECTURE §16 D6).
   cockroachDb: {
     label: "CockroachDB",
     shortLabel: "CockroachDB",
@@ -504,7 +504,9 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     // Triggers run a trigger function, which Modify opens, as on PostgreSQL.
     triggerFunctions: true,
     procedures: true,
-    monitor: false,
+    // The activity monitor reads CockroachDB's cluster-wide session, query, transaction and lock views; waits, metrics,
+    // I/O and deadlocks have no source there and say why (the sidecar's capabilities).
+    monitor: true,
     serverOutput: false,
     locations: ["server"],
     hidden: true,

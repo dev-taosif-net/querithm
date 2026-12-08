@@ -94,7 +94,7 @@ public class CockroachDbTests
     }
 
     /// <summary>The features proven on the fixture (each with its integration tests); every other one is refused.</summary>
-    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References, Feature.DataEdit, Feature.Import, Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply];
+    static readonly HashSet<Feature> Proven = [Feature.Transactions, Feature.ChangeDatabase, Feature.References, Feature.DataEdit, Feature.Import, Feature.SchemaCompare, Feature.SchemaCompareApply, Feature.DataCompare, Feature.DataCompareApply, Feature.Monitor];
 
     [Theory]
     [MemberData(nameof(Features))]
@@ -115,7 +115,7 @@ public class CockroachDbTests
     }
 
     [Fact]
-    public void Grid_edit_refuses_shapes_as_PostgreSQL_does_and_no_debugger_trace_or_monitor_is_offered()
+    public void Grid_edit_refuses_shapes_as_PostgreSQL_does_and_no_debugger_or_trace_is_offered()
     {
         Assert.Null(_crdb.ResultEditRefusal("SELECT * FROM t", 0, null));
         Assert.Equal(new Querithm.Providers.Postgres.PostgresProvider().ResultEditRefusal("SELECT * FROM t UNION SELECT * FROM t", 0, null), _crdb.ResultEditRefusal("SELECT * FROM t UNION SELECT * FROM t", 0, null));
@@ -127,7 +127,7 @@ public class CockroachDbTests
         Assert.True(_crdb.DataEdit.Comparable("numeric(12,2)"));
         Assert.Null(_crdb.Debugger);
         Assert.Null(_crdb.Trace);
-        Assert.Null(_crdb.Activity);
+        Assert.IsType<CockroachDbActivity>(_crdb.Activity);
     }
 
     [Theory]

@@ -197,15 +197,16 @@ export function IoPane({ model }: { model: MonitorModel }) {
 /**
  * Where top queries come from: pg_stat_statements (shared blocks and I/O time, no CPU time) on PostgreSQL; SQL Server's
  * statistics report CPU and logical reads; MySQL's statement digests report rows examined (in the logical-reads field) and
- * no CPU time; Oracle's V$SQLSTATS reports CPU, buffer gets (in the logical-reads field) and user I/O wait, by SQL_ID.
+ * no CPU time; Oracle's V$SQLSTATS reports CPU, buffer gets (in the logical-reads field) and user I/O wait, by SQL_ID;
+ * CockroachDB's statement statistics report rows read (in the logical-reads field) per fingerprint and no CPU time (sampled there).
  */
-type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats";
+type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats" | "stmtStats";
 const TOP_QUERY_SOURCE: Record<Engine, TopQuerySource> = {
   mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats",
-  cockroachDb: "statistics", // no monitor yet (Phase D6)
+  cockroachDb: "stmtStats",
 };
-const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets" };
-const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID" };
+const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets", stmtStats: "rows read" };
+const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID", stmtStats: "Fingerprint" };
 
 export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorModel; engine: Engine; onOpenText: (text: string) => void }) {
   useTopics(model, ["top", "texts", "status", "connection"]);
@@ -247,6 +248,7 @@ export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorMo
         {pg && <span className="text-muted">pg_stat_statements reports no CPU time.</span>}
         {source === "digests" && <span className="text-muted">Statement digests report no CPU time.</span>}
         {source === "sqlStats" && <span className="text-muted">Cursors in the shared pool (V$SQLSTATS): a statement aged out of it is no longer counted.</span>}
+        {source === "stmtStats" && <span className="text-muted">CockroachDB's statement statistics, all nodes together; CPU time is sampled there, so it is not shown.</span>}
       </div>
       <VirtualTable rows={rows} columns={cols} rowKey={(q) => `${q.queryHash}|${q.database}`} onRowClick={(q) => { const t = q.textId ? model.texts.get(q.textId) : undefined; if (t) onOpenText(t); }} testId="top-table" />
     </PaneFrame>

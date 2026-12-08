@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Providers.Postgres.CockroachDb;
 
 namespace Querithm.Tests.Integration;
@@ -21,6 +22,70 @@ public class CockroachDbMultiNodeTests
     {
         var created = DateTimeOffset.Parse(TestCockroach.Docker("inspect", "-f", "{{.Created}}", Container(1)).Trim(), System.Globalization.CultureInfo.InvariantCulture);
         Assert.True(DateTimeOffset.UtcNow - created < TimeSpan.FromDays(6), "The multi-node cluster is 6 days old or more: recreate it (cockroach-multi.mjs up).");
+    }
+
+    /// <summary>
+    /// The activity monitor connected to one node sees a session whose gateway is another node (cluster_sessions is
+    /// cluster-wide), cancels its running query by the query id it showed, and ends the session, both across nodes. (The
+    /// container numbers are not node ids: those follow the order the nodes joined in.)
+    /// </summary>
+    [IntegrationFact("QUERITHM_IT_CRDB_MULTI")]
+    public async Task The_monitor_on_one_node_lists_cancels_and_ends_a_session_on_another()
+    {
+        FreshEnough();
+        var provider = new CockroachDbProvider();
+        var activity = new CockroachDbActivity();
+        Task<System.Data.Common.DbConnection> Open(int node) => provider.OpenAsync(
+            TestCockroach.Profile(name: $"crdb n{node}", tls: TlsMode.Disable, user: "root", port: Ports[node - 1], database: "defaultdb"), "", "defaultdb", null, CancellationToken.None);
+        static async Task Exec(System.Data.Common.DbConnection c, string sql, int timeoutS = 30, CancellationToken ct = default)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandTimeout = timeoutS;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await using var mon = await Open(1);
+        var victim = await Open(2);
+        Task? running = null;
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            await Exec(mon, activity.MonitorSessionSetupSql);
+            var session = await activity.ProbeAsync(mon, CancellationToken.None);
+            Assert.Null(session.StartRefusal);
+            Assert.True(session.Capabilities.AllSessionsVisible);
+            await Exec(victim, "SET application_name = 'qm-remote'");
+            var key = await activity.IdentityAsync(victim, CancellationToken.None);
+            running = Exec(victim, "SELECT pg_sleep(60)", 90, stop.Token);
+            ActivityRow? row = null;
+            for (var deadline = DateTime.UtcNow.AddSeconds(15); DateTime.UtcNow < deadline && row?.StatementStart == null; await Task.Delay(200))
+            {
+                var tick = await session.TickAsync(mon, new TickRequest(true, false, false, false, 1_000), CancellationToken.None);
+                row = tick.Sessions!.Value!.FirstOrDefault(r => r.Key == key);
+            }
+            Assert.NotNull(row?.StatementStart);
+            Assert.Equal(("qm-remote", "active"), (row.Program, row.Status));
+            var own = (await session.TickAsync(mon, new TickRequest(true, false, false, false, 1_000), CancellationToken.None)).Sessions!.Value!.Single(r => r.Key == session.Self);
+            Assert.StartsWith("node ", row.BackendType);
+            Assert.StartsWith("node ", own.BackendType);
+            Assert.NotEqual(own.BackendType, row.BackendType); // another gateway
+
+            var cancelled = await session.CancelRequestAsync(mon, key, row.StatementStart, CancellationToken.None);
+            Assert.True(cancelled.Outcome == KillOutcome.Done, cancelled.Message);
+            var ex = await Assert.ThrowsAsync<Npgsql.PostgresException>(() => running);
+            Assert.Equal("57014", ex.SqlState);
+            await Exec(victim, "SELECT 1"); // the session stays
+
+            var ended = await session.TerminateSessionAsync(mon, key, CancellationToken.None);
+            Assert.True(ended.Outcome == KillOutcome.Done, ended.Message);
+            await Assert.ThrowsAnyAsync<Exception>(() => Exec(victim, "SELECT 1"));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            if (running != null) try { await running; } catch { /* cancelled */ }
+            await victim.DisposeAsync();
+        }
     }
 
     static async Task<string> OpenAsync(TestHost h, int node, string database = "defaultdb")

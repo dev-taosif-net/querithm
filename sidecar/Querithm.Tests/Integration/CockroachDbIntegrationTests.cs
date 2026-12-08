@@ -38,9 +38,7 @@ public class CockroachDbIntegrationTests
         var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid });
         Assert.Equal((26, "CockroachDB"), (caps.MajorVersion, caps.EngineEdition));
         Assert.True(caps.EstimatedPlan.Available && caps.ActualPlan.Available && caps.Transactions.Available);
-        Assert.False(caps.Monitor.Available);
-        Assert.True(caps.References.Available && caps.DataEdit.Available && caps.Import.Available && caps.SchemaCompare.Available && caps.DataCompare.Available);
-        Assert.Contains("CockroachDB", caps.Monitor.Reason);
+        Assert.True(caps.References.Available && caps.DataEdit.Available && caps.Import.Available && caps.SchemaCompare.Available && caps.DataCompare.Available && caps.Monitor.Available);
         var dbs = await h.Rpc.MetaDatabases(new SessionRef { SessionId = sid });
         Assert.Contains(dbs, d => d.Name == "querithm" && !d.IsSystem);
         Assert.Contains(dbs, d => d.Name == "system" && d.IsSystem);

@@ -42,7 +42,7 @@ public sealed class CockroachDbProvider : IDbProvider
     public IDataCompareDialect? DataCompare { get; } = new CockroachDbDataCompare();
     public IReferenceFinder? References { get; } = new Querithm.Intelligence.PgSql.CockroachDbReferenceFinder();
     public IRenameScripts? RenameScripts { get; } = new CockroachDbRenameScripts();
-    public IActivityProvider? Activity => null;
+    public IActivityProvider? Activity { get; } = new CockroachDbActivity();
 
     /// <summary>
     /// Features not yet proven against the pinned fixture are refused with the reason (CLAUDE.md §2), in the sidecar as well
@@ -62,8 +62,8 @@ public sealed class CockroachDbProvider : IDbProvider
         Feature.SchemaCompare or Feature.SchemaCompareApply or Feature.DataCompare or Feature.DataCompareApply => null,
         // Find usages reads view and routine text (pg_depend is empty there); a rename is refused while one reads the target.
         Feature.References => null,
-        Feature.Monitor =>
-            "The activity monitor is not available for CockroachDB: its session and lock views (crdb_internal) are closed to ordinary sessions from v26, and the PostgreSQL views it would read are empty there.",
+        // The cluster-wide session, query, transaction and lock views (CockroachDbActivity); waits, metrics, I/O and deadlocks degrade.
+        Feature.Monitor => null,
         _ => "Not available for CockroachDB yet.",
     };
 
@@ -177,8 +177,8 @@ public sealed class CockroachDbProvider : IDbProvider
     public string ServerVersion(DbConnection connection) => $"CockroachDB {Product(connection).Version}".TrimEnd();
 
     /// <summary>
-    /// No session identity (§16 D6): Npgsql's process id is CockroachDB's cancel key, not a session id, and the session
-    /// views that would map one (crdb_internal) are closed from v26; nothing reads a CockroachDB session id yet (no monitor).
+    /// No numeric session id (§16 D6): CockroachDB's session id is 128 bits (32 hex characters), so the monitor reads it
+    /// itself (<see cref="CockroachDbActivity.IdentityAsync"/>, <c>current_setting('session_id')</c>) and keys on it.
     /// </summary>
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(null);
 

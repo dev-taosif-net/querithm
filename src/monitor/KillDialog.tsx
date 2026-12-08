@@ -22,13 +22,15 @@ export function riskLabel(p: KillPreview | null): string {
 
 /**
  * How the server names the session: Oracle tells a reused SID apart by its SERIAL# (the first part of the sidecar's
- * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; other engines by the id alone.
+ * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; CockroachDB by its 32-hex session id (the
+ * shown id is derived from it, and CANCEL SESSION names it); other engines by the id alone.
  */
 export function sessionLabel(engine: Engine | undefined, key: SessionKey): string {
   if (engine === "oracle") {
     const serial = key.instance.split(":")[0];
     if (/^\d+$/.test(serial)) return `${key.id}, serial# ${serial}`;
   }
+  if (engine === "cockroachDb" && /^[0-9a-f]{32}$/.test(key.instance)) return `${key.id} (session ${key.instance})`;
   return String(key.id);
 }
 
