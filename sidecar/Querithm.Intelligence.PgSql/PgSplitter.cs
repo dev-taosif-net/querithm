@@ -63,6 +63,14 @@ sealed class PgSplitter
     bool _explainPending;
     /// <summary>Depth-0 words of the current statement seen so far (Observe).</summary>
     int _words;
+    /// <summary>
+    /// CockroachDB: every depth-0 word so far is a job / session / query control word (`CANCEL QUERIES IF EXISTS`,
+    /// `RESUME JOBS FOR SCHEDULES`, `SHOW JOBS WHEN COMPLETE`), so a SELECT next gives the statement its ids.
+    /// </summary>
+    bool _controlOnly;
+
+    static readonly HashSet<string> ControlVerbs = Set("CANCEL PAUSE RESUME DROP SHOW");
+    static readonly HashSet<string> ControlWords = Set("JOBS JOB SESSIONS SESSION QUERIES QUERY SCHEDULES SCHEDULE IF EXISTS FOR WHEN COMPLETE");
 
     PgSplitter(List<PgToken> tokens) => _t = tokens;
 
@@ -108,6 +116,7 @@ sealed class PgSplitter
         _started = _schemaElements = _insertPending = _withPending = _explainPending = false;
         _kind = _verb = _object = "";
         _words = 0;
+        _controlOnly = false;
     }
 
     static string U(PgToken? t) => t is { Kind: PgTokenKind.Word } w ? w.Text.ToUpperInvariant() : "";
@@ -130,6 +139,8 @@ sealed class PgSplitter
     {
         var u = U(_t[i]);
         _words++;
+        if (!_started) _controlOnly = ControlVerbs.Contains(u);
+        else if (!ControlWords.Contains(u)) _controlOnly = false;
         if (!_started)
         {
             _started = true;
@@ -153,11 +164,11 @@ sealed class PgSplitter
             case "SELECT" or "VALUES" or "TABLE": _insertPending = false; break;
             case "WITH" when IsCte(i): _withPending = true; break;
         }
-        if (u is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "VALUES" or "TABLE" or "EXECUTE" && (_withPending || _explainPending))
+        if (u is "SELECT" or "INSERT" or "UPSERT" or "UPDATE" or "DELETE" or "MERGE" or "VALUES" or "TABLE" or "EXECUTE" && (_withPending || _explainPending))
         {
             _withPending = _explainPending = false;
             if (_verb == "") _verb = u;
-            if (u == "INSERT") _insertPending = true;
+            if (u is "INSERT" or "UPSERT") _insertPending = true;
         }
     }
 
@@ -194,16 +205,19 @@ sealed class PgSplitter
         var pp = Near(i, -1, 2);
         // …or the statement a PREPARE … AS / EXPLAIN [ANALYZE] [(…)] holds opens with it.
         var opener = (_words == 1 && pu == _kind) || pp is { Kind: PgTokenKind.Punct, Text: "[" }
-                     || (_kind == "PREPARE" && U(pp) == "AS")
-                     || (_kind == "EXPLAIN" && (U(pp) is "EXPLAIN" or "ANALYZE" or "ANALYSE" or "VERBOSE" || pp is { Kind: PgTokenKind.Punct, Text: ")" }));
+                     || (_kind is "PREPARE" or "EXPLAIN" && (U(pp) is "AS" or "EXPLAIN" or "ANALYZE" or "ANALYSE" or "VERBOSE" || pp is { Kind: PgTokenKind.Punct, Text: ")" }));
         if (opener && ((u == "CLUSTER" && pu is "SET" or "RESET" or "SHOW") || (u == "CREATE" && pu == "SHOW"))) return false;
         // SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER v, and ALTER TABLE … [UN]SPLIT AT SELECT … (CockroachDB).
-        if (u == "CLUSTER" && (pu == "VIRTUAL" || (_kind == "SHOW" && U(Near(i, 1, 1)) is "SETTING" or "SETTINGS"))) return false;
+        if (u == "CLUSTER" && (pu == "VIRTUAL" || ((_kind == "SHOW" || U(pp) == "SHOW") && U(Near(i, 1, 1)) is "SETTING" or "SETTINGS"))) return false;
         if (u == "SELECT" && pu == "AT" && U(Near(i, -1, 2)) is "SPLIT" or "UNSPLIT") return false;
-        // CANCEL | PAUSE | RESUME | DROP JOBS / SESSIONS / QUERIES / SCHEDULES SELECT … takes its ids from the query (CockroachDB).
-        // Only as the whole statement so far (`DROP TABLE jobs` then a SELECT on the next line is still two statements).
-        if (u == "SELECT" && _kind is "CANCEL" or "PAUSE" or "RESUME" or "DROP" && pu is "JOBS" or "SESSIONS" or "QUERIES" or "SCHEDULES"
-            && (_words == 2 || (_words == 4 && _kind == "PAUSE" && U(Near(i, -1, 2)) == "FOR" && U(Near(i, -1, 3)) == "JOBS"))) return false;
+        // CANCEL | PAUSE | RESUME | DROP | SHOW JOBS / SESSIONS / QUERIES / SCHEDULES [IF EXISTS | FOR SCHEDULES | WHEN COMPLETE]
+        // SELECT … takes its ids from the query (CockroachDB); only while every word so far is one of those (`DROP TABLE jobs`
+        // then a SELECT on the next line is still two statements).
+        if (u == "SELECT" && _controlOnly && _words >= 2) return false;
+        // ALTER TABLE t [EXPERIMENTAL_]RELOCATE [LEASE | VOTERS | NONVOTERS] SELECT … (CockroachDB).
+        if (u == "SELECT" && _kind == "ALTER"
+            && (pu is "RELOCATE" or "EXPERIMENTAL_RELOCATE" || (pu is "LEASE" or "VOTERS" or "NONVOTERS" && U(pp) is "RELOCATE" or "EXPERIMENTAL_RELOCATE")))
+            return false;
         var n1 = Near(i, 1, 1);
         var n2 = Near(i, 1, 2);
         var w1 = U(n1);
@@ -230,7 +244,7 @@ sealed class PgSplitter
             case "COMMENT": return w1 == "ON";
             case "BEGIN" or "COMMIT" or "ROLLBACK" or "ABORT": return Ends(n1) || Transaction.Contains(w1) || IsStarterWord(w1);
             case "START": return w1 == "TRANSACTION";
-            case "EXPLAIN": return Paren(n1) || w1 is "ANALYZE" or "ANALYSE" or "VERBOSE" or "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "WITH" or "VALUES" or "TABLE" or "EXECUTE" or "CREATE" or "DECLARE";
+            case "EXPLAIN": return Paren(n1) || w1 is "ANALYZE" or "ANALYSE" or "VERBOSE" or "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "WITH" or "VALUES" or "TABLE" or "EXECUTE" or "CREATE" or "DECLARE" or "UPSERT";
             case "VACUUM": return Ends(n1) || Paren(n1) || NameIsh(n1) || w1 is "FULL" or "FREEZE" or "VERBOSE" or "ANALYZE";
             case "ANALYZE": return _kind is not ("EXPLAIN" or "VACUUM") && (Ends(n1) || Paren(n1) || NameIsh(n1) || w1 == "VERBOSE");
             case "COPY": return NameIsh(n1) || Paren(n1);

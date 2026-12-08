@@ -120,6 +120,10 @@ const FUNC_KEYWORDS = new Set([
 
 export const CONT = 0, START = 1, SEMI = 2, GO = 3;
 
+/** CockroachDB control statements whose ids may come from a SELECT (see Splitter.controlOnly). */
+const CONTROL_VERBS = new Set(["CANCEL", "PAUSE", "RESUME", "DROP", "SHOW"]);
+const CONTROL_WORDS = new Set(["JOBS", "JOB", "SESSIONS", "SESSION", "QUERIES", "QUERY", "SCHEDULES", "SCHEDULE", "IF", "EXISTS", "FOR", "WHEN", "COMPLETE"]);
+
 export class Splitter {
   private readonly tsql: boolean;
   private readonly stmt: Set<string>;
@@ -142,6 +146,13 @@ export class Splitter {
   private alterTarget = -1;
   /** The index of the statement's first token (-1: none yet). */
   private first = -1;
+  /**
+   * CockroachDB: every word so far is a job / session / query control word (`CANCEL QUERIES IF EXISTS`, `RESUME JOBS FOR
+   * SCHEDULES`, `SHOW JOBS WHEN COMPLETE`), so a SELECT next gives the statement its ids. `controlBefore`: as it stood
+   * before the word being read.
+   */
+  private controlOnly = false;
+  private controlBefore = false;
   /** The dialect is T-SQL itself (`tsql` above means T-SQL's splitting rules, which every non-PostgreSQL dialect uses). */
   private readonly sqlServer: boolean;
   private merge = false;
@@ -173,6 +184,7 @@ export class Splitter {
     this.alterTarget = -1;
     this.forceAfter = -1;
     this.first = -1;
+    this.controlOnly = this.controlBefore = false;
   }
 
   private begin(i: number, neutral: boolean): void {
@@ -180,6 +192,7 @@ export class Splitter {
     this.started = true;
     this.forceNext = false;
     this.first = i;
+    this.controlOnly = CONTROL_VERBS.has(W(this.T[i]));
     if (neutral) return;
     const T = this.T;
     const u = W(T[i]);
@@ -263,6 +276,8 @@ export class Splitter {
       return CONT;
     }
     if (!this.tsql && (u === "THEN" || u === "LOOP") && this.caseDepth === 0) { this.forceNext = true; return CONT; }
+    this.controlBefore = this.controlOnly;
+    if (!CONTROL_WORDS.has(u)) this.controlOnly = false;
     if (this.isBoundary(i, u)) { this.begin(i, false); return START; }
     switch (u) {
       case "SELECT": case "EXEC": case "EXECUTE": case "VALUES":
@@ -272,7 +287,7 @@ export class Splitter {
         if (isCtePattern(T, i)) this.withPending = true;
         break;
     }
-    if (u === "SELECT" || u === "INSERT" || u === "UPDATE" || u === "DELETE" || u === "MERGE") {
+    if (u === "SELECT" || u === "INSERT" || u === "UPSERT" || u === "UPDATE" || u === "DELETE" || u === "MERGE") {
       this.explainPending = false;
       if (this.withPending) {
         this.withPending = false;
@@ -301,17 +316,21 @@ export class Splitter {
     // `[` lexes as an operator outside T-SQL. Also the statement a PREPARE … AS / EXPLAIN [ANALYZE] [(…)] holds.
     const pp = W(T[i - 2]);
     const opener = i - 1 === this.first || T[i - 2]?.value === "["
-      || (this.kind === "PREPARE" && pp === "AS")
-      || (this.kind === "EXPLAIN" && (pp === "EXPLAIN" || pp === "ANALYZE" || pp === "ANALYSE" || pp === "VERBOSE" || isPunct(T[i - 2], ")")));
+      || ((this.kind === "PREPARE" || this.kind === "EXPLAIN")
+        && (pp === "AS" || pp === "EXPLAIN" || pp === "ANALYZE" || pp === "ANALYSE" || pp === "VERBOSE" || isPunct(T[i - 2], ")")));
     if (opener && ((u === "CREATE" && pu === "SHOW") || (u === "CLUSTER" && (pu === "SET" || pu === "RESET" || pu === "SHOW")))) return false;
     // SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER v, and ALTER TABLE … [UN]SPLIT AT SELECT … (CockroachDB).
     const nextWord = W(T[i + 1]);
-    if (u === "CLUSTER" && (pu === "VIRTUAL" || (this.kind === "SHOW" && (nextWord === "SETTING" || nextWord === "SETTINGS")))) return false;
+    if (u === "CLUSTER" && (pu === "VIRTUAL" || ((this.kind === "SHOW" || pp === "SHOW") && (nextWord === "SETTING" || nextWord === "SETTINGS")))) return false;
     if (u === "SELECT" && pu === "AT" && (W(T[i - 2]) === "SPLIT" || W(T[i - 2]) === "UNSPLIT")) return false;
-    // CANCEL | PAUSE | RESUME | DROP JOBS / SESSIONS / QUERIES / SCHEDULES SELECT … takes its ids from the query (CockroachDB).
-    // Only as the whole statement so far (`DROP TABLE jobs` then a SELECT on the next line is still two statements).
-    if (u === "SELECT" && ["CANCEL", "PAUSE", "RESUME", "DROP"].includes(this.kind) && ["JOBS", "SESSIONS", "QUERIES", "SCHEDULES"].includes(pu)
-      && (i - 2 === this.first || (this.kind === "PAUSE" && i - 4 === this.first && W(T[i - 2]) === "FOR" && W(T[i - 3]) === "JOBS"))) return false;
+    // CANCEL | PAUSE | RESUME | DROP | SHOW JOBS / SESSIONS / QUERIES / SCHEDULES [IF EXISTS | FOR SCHEDULES | WHEN COMPLETE]
+    // SELECT … takes its ids from the query (CockroachDB); only while every word so far is one of those (`DROP TABLE jobs`
+    // then a SELECT on the next line is still two statements).
+    if (u === "SELECT" && this.controlBefore && i - this.first >= 2) return false;
+    if (u === "IF" && this.controlBefore && W(T[i + 1]) === "EXISTS") return false; // CANCEL QUERIES IF EXISTS …
+    // ALTER TABLE t [EXPERIMENTAL_]RELOCATE [LEASE | VOTERS | NONVOTERS] SELECT … (CockroachDB).
+    if (u === "SELECT" && this.kind === "ALTER" && (pu === "RELOCATE" || pu === "EXPERIMENTAL_RELOCATE"
+      || ((pu === "LEASE" || pu === "VOTERS" || pu === "NONVOTERS") && (pp === "RELOCATE" || pp === "EXPERIMENTAL_RELOCATE")))) return false;
     // `… OR ⏎UPDATE t`, `… IN ⏎DELETE …`: an operand slot left open, as after WHERE (H12) — not CREATE OR ALTER /
     // REPLACE (T-SQL, PostgreSQL) or FOR … IN SELECT / EXECUTE (PL/pgSQL), which go on.
     if (CONTINUATION_PREV.has(pu) && !this.slotVerbAfter(i, u, pu)) return false;
@@ -337,6 +356,7 @@ export class Splitter {
       case "EXEC": case "EXECUTE": return !this.insertPending;
       case "WITH": return !this.header && this.kind !== "CREATE" && this.kind !== "ALTER" && isCtePattern(T, i);
       case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "UPSERT":
+        if (u === "UPSERT" && nu !== "INTO") return false; // as the sidecar's splitter: UPSERT INTO starts one
         if (this.withPending || this.explainPending) return false;
         if (pu === "ON" && FK_ACTION.has(nu)) return false;
         if (u === "UPDATE" && pu === "KEY") return false; // MySQL INSERT … ON DUPLICATE KEY UPDATE
@@ -462,6 +482,8 @@ function isAnchorAt(T: Token[], j: number): boolean {
   // be MySQL's IF() in a CASE: the restart point moves back further, which is always safe (M16: the split began at the
   // function, and the statement lost its FROM).
   if (isPunct(T[j + 1], "(") && (u === "TRUNCATE" || (u === "IF" && (pu === "THEN" || pu === "ELSE")))) return false;
+  // CockroachDB `CANCEL QUERIES IF EXISTS SELECT …`: the statement began before (moving the restart back is always safe).
+  if ((u === "IF" || u === "SELECT") && CONTROL_WORDS.has(pu)) return false;
   if (u === "IF") return !OBJECT_KIND_WORDS.has(pu);
   return true;
 }

@@ -22,6 +22,10 @@ describe("CockroachDB statement bounds", () => {
     ["CANCEL SESSIONS SELECT session_id FROM [SHOW SESSIONS]", "session_id"],
     ["PAUSE JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]", "id FROM"],
     ["ALTER TABLE t SPLIT AT SELECT generate_series(1, 10)", "generate"],
+    ["CANCEL QUERIES IF EXISTS SELECT query_id FROM [SHOW CLUSTER QUERIES]", "query_id"],
+    ["RESUME JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]", "id FROM"],
+    ["ALTER TABLE t EXPERIMENTAL_RELOCATE LEASE SELECT 1, 1", "1, 1"],
+    ["SELECT * FROM [SHOW PUBLIC CLUSTER SETTINGS]", "SETTINGS"],
   ])("%s is one statement", (sql, marker) => {
     expect(at(sql, marker)).toBe(sql);
   });

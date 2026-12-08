@@ -114,6 +114,12 @@ public sealed class CockroachDbSecurityTests
     [InlineData("SET CLUSTER SETTING enterprise.license = 'fake-crdb-license-11'", "fake-crdb-license-11")]
     [InlineData("SET CLUSTER SETTING server.host_based_authentication.configuration = 'host all all all ldap ldapserver=ldap.example.test ldapbindpasswd=fake-crdb-ldap-12'", "fake-crdb-ldap-12")]
     [InlineData("CREATE CHANGEFEED FOR t INTO 'webhook-https://h.example.test/x' WITH webhook_auth_header = 'Bearer fake-crdb-token-13'", "fake-crdb-token-13")]
+    [InlineData("SET CLUSTER SETTING enterprise.license TO 'fake-crdb-license-14'", "fake-crdb-license-14")]
+    [InlineData("SET CLUSTER SETTING \"enterprise.license\" = 'fake-crdb-license-15'", "fake-crdb-license-15")]
+    [InlineData("SET CLUSTER SETTING server.oidc_authentication.client_secret TO 'fake-crdb-oidc-16'", "fake-crdb-oidc-16")]
+    [InlineData("SET CLUSTER SETTING server.ldap_authentication.client.tls_key = 'fake-crdb-tlskey-17'", "fake-crdb-tlskey-17")]
+    [InlineData("CREATE EXTERNAL CONNECTION c AS 'postgresql://h:26257/?sslinline=true&sslkey=fake-crdb-sslkey-18'", "fake-crdb-sslkey-18")]
+    [InlineData("RESTORE FROM LATEST IN 'azure-blob://c/b?AZURE_ACCOUNT_NAME=a&AZURE%5FACCOUNT%5FKEY=fake-crdb-az-19'", "fake-crdb-az-19")]
     public void Passwords_passphrases_and_storage_credentials_are_redacted(string sql, string secret)
     {
         var r = new CockroachDbProvider().Language.RedactSecrets(sql);

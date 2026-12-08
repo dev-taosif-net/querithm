@@ -384,6 +384,9 @@ public class CockroachDbTests
     [InlineData("EXPLAIN ANALYZE SET CLUSTER SETTING sql.defaults.distsql = off", "crdbClusterSetting")]
     [InlineData("PREPARE b AS BACKUP INTO 's3://b/x'", "crdbExport")]
     [InlineData("EXPLAIN ANALYZE (VERBOSE) CANCEL JOB 1", "crdbControl")]
+    [InlineData("WITH b AS (BACKUP DATABASE d INTO 'nodelocal://1/b') SELECT * FROM b", "crdbExport")]
+    [InlineData("WITH r AS MATERIALIZED (RESTORE DATABASE d FROM LATEST IN 'nodelocal://1/b') SELECT * FROM r", "crdbRestore")]
+    [InlineData("SELECT * FROM [IMPORT INTO t CSV DATA ('nodelocal://1/x.csv')]", "crdbImport")]
     [InlineData("TRUNCATE t", "truncate")]
     [InlineData("DELETE FROM t", "deleteWithoutWhere")]
     [InlineData("DROP TABLE t", "drop")]
@@ -422,6 +425,7 @@ public class CockroachDbTests
     [InlineData("SELECT \"set_config\"(E'database', 'bank', false)")]
     [InlineData("SELECT set_config(lower('DATABASE'), 'bank', false)")]
     [InlineData("PREPARE p AS USE bank; EXECUTE p")]
+    [InlineData("CREATE FUNCTION sw() RETURNS STRING LANGUAGE SQL AS 'SELECT set_con'\n'fig(''database'', ''bank'', false)'")]
     [InlineData("PREPARE p (STRING) AS SET database = bank")]
     [InlineData("EXPLAIN ANALYZE SET database = bank")]
     [InlineData("SELECT set_config(e'\\x64atabase', 'bank', false)")]
@@ -452,6 +456,8 @@ public class CockroachDbTests
     [InlineData("RESTORE TABLE t FROM LATEST IN 'x'")]
     [InlineData("CREATE TABLE t (id INT8)")]
     [InlineData("REFRESH MATERIALIZED VIEW mv")]
+    [InlineData("REASSIGN OWNED BY a TO b")]
+    [InlineData("WITH r AS (RESTORE TABLE t FROM LATEST IN 'x') SELECT * FROM r")]
     public void Statements_CockroachDB_runs_as_schema_changes_count_as_DDL(string sql) =>
         Assert.True(_crdb.Language.Classify(sql).HasDdl);
 
@@ -471,6 +477,13 @@ public class CockroachDbTests
     [InlineData("PAUSE JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
     [InlineData("RESUME JOBS SELECT job_id FROM [SHOW JOBS] WHERE status = 'paused'")]
     [InlineData("DROP SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
+    [InlineData("CANCEL QUERIES IF EXISTS SELECT query_id FROM [SHOW CLUSTER QUERIES]")]
+    [InlineData("RESUME JOBS FOR SCHEDULES SELECT id FROM [SHOW SCHEDULES]")]
+    [InlineData("SHOW JOBS WHEN COMPLETE SELECT job_id FROM [SHOW JOBS]")]
+    [InlineData("ALTER TABLE t EXPERIMENTAL_RELOCATE LEASE SELECT 1, 1")]
+    [InlineData("ALTER TABLE t RELOCATE VOTERS SELECT ARRAY[1, 2, 3], 1")]
+    [InlineData("SELECT * FROM [SHOW PUBLIC CLUSTER SETTINGS]")]
+    [InlineData("PREPARE p AS EXPLAIN SET CLUSTER SETTING sql.defaults.distsql = off")]
     public void CockroachDB_statement_forms_with_a_statement_word_inside_stay_one_statement(string sql) =>
         Assert.Single(_crdb.Language.Classify(sql).Batches);
 
@@ -480,6 +493,7 @@ public class CockroachDbTests
     [InlineData("SELECT x AS set\nCLUSTER t")]
     [InlineData("DROP TABLE jobs\nSELECT 1")]
     [InlineData("SET work_mem = '1GB'\nCLUSTER settings")]
+    [InlineData("SELECT 1\nEXPLAIN UPSERT INTO t VALUES (1)")]
     public void A_name_show_or_set_before_a_statement_on_the_next_line_still_ends_its_statement(string sql)
     {
         // Review of D6: the SHOW CREATE / SET CLUSTER rule holds only when that word opens the statement (PostgreSQL's

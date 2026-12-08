@@ -38,15 +38,23 @@ public sealed class CockroachDbLanguageService : IDialectService
         {
             var outer = stmt.Where(t => !t.IsTrivia).ToList();
             if (outer.Count == 0) continue;
-            // The statement itself, then the one a PREPARE … AS or an EXPLAIN [ANALYZE] holds (CockroachDB prepares USE, SET,
-            // SET CLUSTER SETTING, BACKUP …, and EXPLAIN ANALYZE runs them; measured v26.2), a few levels deep.
-            List<PgToken>? words = outer;
-            for (var level = 0; words is { Count: > 0 } && level < 4; words = Inner(words), level++)
+            // The statement itself, every statement source it holds (a CTE body `AS (…)` / `AS MATERIALIZED (…)`, and `[…]`:
+            // CockroachDB runs `WITH b AS (BACKUP …) SELECT …`, measured v26.2), and then the statement a PREPARE … AS or an
+            // EXPLAIN [ANALYZE] holds (CockroachDB prepares USE, SET, SET CLUSTER SETTING, BACKUP …, and EXPLAIN ANALYZE runs
+            // them; measured), a few levels deep.
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var start in StatementStarts(outer))
             {
-                if (SwitchesDatabase(words)) refusal ??= DatabaseSwitchRefusal;
-                if (W(words, 0, "TRUNCATE") || W(words, 0, "IMPORT") || W(words, 0, "RESTORE") || W(words, 0, "REFRESH")) ddl = true;
-                if (Finding(words) is { } f)
-                    findings.Add(new DestructiveFinding { Rule = f.Rule, Statement = Snippet(text, outer), Line = outer[0].Line, Column = 1, Description = f.Description });
+                List<PgToken>? words = start;
+                for (var level = 0; words is { Count: > 0 } && level < 4; words = Inner(words), level++)
+                {
+                    if (SwitchesDatabase(words)) refusal ??= DatabaseSwitchRefusal;
+                    if (W(words, 0, "TRUNCATE") || W(words, 0, "IMPORT") || W(words, 0, "RESTORE") || W(words, 0, "REFRESH")
+                        || (W(words, 0, "REASSIGN") && W(words, 1, "OWNED")))
+                        ddl = true;
+                    if (Finding(words) is { } f && seen.Add(f.Rule))
+                        findings.Add(new DestructiveFinding { Rule = f.Rule, Statement = Snippet(text, outer), Line = outer[0].Line, Column = 1, Description = f.Description });
+                }
             }
         }
         if (findings.Count == 0 && refusal == null && !ddl) return classification;
@@ -57,6 +65,18 @@ public sealed class CockroachDbLanguageService : IDialectService
     }
 
     static bool W(List<PgToken> words, int i, string word) => i < words.Count && words[i].Is(word);
+
+    /// <summary>The statement, then each statement source inside it: after <c>[</c>, and after <c>AS (</c> / <c>MATERIALIZED (</c>.</summary>
+    internal static IEnumerable<List<PgToken>> StatementStarts(List<PgToken> words)
+    {
+        yield return words;
+        for (var k = 0; k + 1 < words.Count; k++)
+        {
+            var source = words[k].Text == "["
+                         || (words[k].Text == "(" && k > 0 && (words[k - 1].Is("AS") || words[k - 1].Is("MATERIALIZED")));
+            if (source) yield return words.GetRange(k + 1, words.Count - k - 1);
+        }
+    }
 
     /// <summary>
     /// The statement held by <c>PREPARE name [(types)] AS stmt</c> or <c>EXPLAIN [ANALYZE | ANALYSE] [VERBOSE] [(options)]
@@ -110,7 +130,9 @@ public sealed class CockroachDbLanguageService : IDialectService
             // A body (dollar-quoted, or single-quoted in a DO / CREATE FUNCTION) may call set_config when it runs.
             if (t.Kind == PgTokenKind.DollarString || (routine && t.Kind == PgTokenKind.String))
             {
+                // Adjacent literals are one value (`'SELECT set_con'⏎'fig(…)'`): their bodies are read joined.
                 var body = BodyText(t);
+                while (t.Kind == PgTokenKind.String && k + 1 < words.Count && words[k + 1].Kind == PgTokenKind.String) body += BodyText(words[++k]);
                 if (body.Contains("set_config", StringComparison.OrdinalIgnoreCase))
                 {
                     if (depth >= MaxBodyDepth) return true;
