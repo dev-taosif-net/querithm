@@ -469,7 +469,9 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
     /// <summary>The statement's ';', on a line of its own after a trailing line comment (D1 review round 11).</summary>
     static string Terminated(string sql)
     {
-        var last = SqliteTokenizer.Tokenize(sql).LastOrDefault();
+        var tokens = SqliteTokenizer.Tokenize(sql);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).IsP(";")) return sql; // '…; -- c': already ended
+        var last = tokens.LastOrDefault();
         return sql + (last.Kind == SqliteTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 

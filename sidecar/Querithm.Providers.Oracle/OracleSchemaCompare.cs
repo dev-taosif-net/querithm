@@ -626,7 +626,8 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var tokens = OracleTokenizer.Tokenize(def);
         if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
         var last = tokens.LastOrDefault();
-        return def + (last.Kind == OracleTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
+        // A '--+' hint is a line comment too (review round 12).
+        return def + (last.Kind is OracleTokenKind.Comment or OracleTokenKind.Hint && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

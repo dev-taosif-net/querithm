@@ -430,7 +430,9 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   key, and `'ab\t'` before `'ab '` as an order the compare cannot reproduce — never a wrong pairing (the SQLite form of
   the "trims VARCHAR2 keys only in the merge" entry). Next: take them with the next compare change; for (6), a test
   that a cancelled Oracle compare's connection goes back to the pool would show whether the discard happens; for (7),
-  refuse such a key pair up front when a SQLite key holds trailing spaces or control characters.
+  refuse such a key pair up front when a SQLite key holds trailing spaces or control characters. (8) An Oracle PL/SQL unit in a
+  hand-made saved file that ends in `/ -- x` gets a second `/` and compiles with an error (no run-on: the appended `/`
+  ends it); refuse a unit whose last line holds a `/` with other text.
 
 - **2026-12-09 · PostgreSQL · a routine with a SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14+) cannot run from
   the editor or a schema-compare migration.** `PgSplitter` splits it at each ';' inside the body, and Npgsql's own SQL

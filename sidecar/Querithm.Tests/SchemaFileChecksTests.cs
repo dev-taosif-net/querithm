@@ -348,6 +348,7 @@ public class SchemaFileChecksTests
     [InlineData("mysql", "INDEX `ix` (`c`) -- x", "-- x\n;")]
     [InlineData("mysql", "INDEX `ix` (`c`) # x", "# x\n;")]
     [InlineData("sqlite", "CREATE INDEX ix ON t (c) -- x", "-- x\n;")]
+    [InlineData("sqlite", "CREATE INDEX ix ON t (c); -- x", "(c); -- x")] // already ended: no second ';'
     [InlineData("pg", "CREATE INDEX ix ON s.t (c);", "(c);")]
     public void An_index_ending_in_a_line_comment_ends_on_a_line_of_its_own(string engine, string definition, string end)
     {
@@ -359,6 +360,7 @@ public class SchemaFileChecksTests
     [Theory]
     [InlineData("mysql", ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS a -- x", "-- x\n;")]
     [InlineData("oracle", ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS a FROM dual -- x", "-- x\n;")]
+    [InlineData("oracle", ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS a FROM dual --+ x", "--+ x\n;")] // a hint is a line comment too
     [InlineData("mysql", ModuleKind.Procedure, "CREATE PROCEDURE m() BEGIN SELECT 1; END -- x", "-- x\n$$\nDELIMITER ;")]
     [InlineData("pg", ModuleKind.View, "CREATE VIEW s.m AS SELECT 1 -- x", "-- x\n;")]
     public void A_module_ending_in_a_line_comment_ends_on_a_line_of_its_own(string engine, ModuleKind kind, string definition, string end)
