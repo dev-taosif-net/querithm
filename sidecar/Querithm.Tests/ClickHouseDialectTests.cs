@@ -231,6 +231,7 @@ public class ClickHouseDialectTests
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Auth-Password' = 'Secr3t!pw'))", "Secr3t!pw")]
     // Review round 3: bare credential header names.
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Token' = 'Secr3tTok'))", "Secr3tTok")]
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('AccessToken' = 'Secr3tTok'))", "Secr3tTok")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Passphrase' = 'Secr3tPhrase'))", "Secr3tPhrase")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Client-Credentials' = 'Secr3tCred'))", "Secr3tCred")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)

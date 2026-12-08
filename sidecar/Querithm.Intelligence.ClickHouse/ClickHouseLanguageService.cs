@@ -109,7 +109,9 @@ public sealed class ClickHouseLanguageService : IDialectService
             || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal)
             || name.EndsWith("_SECRET", StringComparison.Ordinal) || name.Contains("PASSWORD", StringComparison.Ordinal) || name.Contains("PASSWD", StringComparison.Ordinal)
             || name.Contains("PASSPHRASE", StringComparison.Ordinal) || name.EndsWith("-CREDENTIAL", StringComparison.Ordinal) || name.EndsWith("_CREDENTIAL", StringComparison.Ordinal)
-            || name.EndsWith("-CREDENTIALS", StringComparison.Ordinal) || name.EndsWith("_CREDENTIALS", StringComparison.Ordinal);
+            || name.EndsWith("-CREDENTIALS", StringComparison.Ordinal) || name.EndsWith("_CREDENTIALS", StringComparison.Ordinal)
+            // AccessToken, X-AuthToken, ClientSecret: a suffix without a separator (verification review; history only).
+            || name.EndsWith("TOKEN", StringComparison.Ordinal) || name.EndsWith("SECRET", StringComparison.Ordinal);
     }
 
     public Redaction RedactSecrets(string text) =>

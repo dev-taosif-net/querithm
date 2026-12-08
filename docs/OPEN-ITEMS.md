@@ -453,22 +453,22 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Next: probe the grant at open (`ClickHouseProvider.OpenAsync`) and add "the server may still run it" to the cancel /
   timeout message for such a user, with a fixture test on `querithm_ro`
   (`ClickHouseIntegrationTests.A_read_only_user_with_a_command_timeout_runs_and_a_long_query_stops_at_the_timeout`).
-- **2026-12-08 · ClickHouse · `/review-fix` stopped at its 3-round cap.** Round 3's findings (dictionary header form,
-  `*Cluster` secret positions, URI / header over-masking, two weak tests) were fixed and tested, but no fourth review ran
-  on those fixes. Next: a review of `ClickHouseLanguageService.AuthMethodSecret` / `UriWithCredentials` /
-  `CredentialHeader` and the round-3 tests.
+- **2026-12-09 · ClickHouse · rename checks left for later (review of the lead-review work).** Not tested on the fixture:
+  live / window views in another database (experimental view types; refused by `RefactorService.MaterializedViewDependentsAsync`)
+  and the column-rename line for a dictionary elsewhere. The definitions read is capped at 20,000 rows
+  (`ClickHouseMetadata.GetDependenciesAsync`, the object's own row first) and does not say when it cuts: a writer in another
+  database beyond the cap would not refuse the rename. Next: a fixture case with `allow_experimental_live_view`, and a note
+  in the preview when the cap is reached.
 ## Verification not yet run
 
-- **2026-12-08 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar`: 7,079 passed, 16
-  failed; the ClickHouse, registry, architecture and security failures were fixed and pass (re-run). Left: 9 timing tests
-  (`LargeDocumentBuildTests.A_document_read_slower_than_the_deadline…` sqlite / duckdb / mysql / oracle,
-  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency`, `CompletionCacheTimingTests.Declarations_past_the_cache_budget…`
-  and others) and `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
-  base commit 85f79c0 in this worktree (the socket path passes the 108-character Unix-socket limit under the deep
-  worktree path; timings under other sessions' load). Next: run them on a quiet machine from a short checkout path.
-  The `--clickhouse` UI smoke was not run locally (CI runs it); `pnpm bench -- --clickhouse` ran (2026-12-09). Vitest: the full run under load
-  failed 53 tests, all but `webviewPortability.test.ts` (5 s limit, listed above) pass when their files run alone.
-
+- **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar` (at d903027): 7,226
+  passed, 3 failed — the `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
+  base commit 85f79c0 here (the socket path passes the 108-character Unix-socket limit under the deep worktree path). The
+  ClickHouse, refactor and architecture filter with the fixture (`QUERITHM_IT=1`): 407 passed, 2 skipped at the last commit.
+  SQL Server / PostgreSQL integration suites (monitor, refactor) were not run: their fixtures were not up. Vitest: 8,592
+  passed, 2 failed under load (`webviewPortability`, `ProfileEditor.oracle`), both passing when run alone. The `--clickhouse`
+  UI smoke was not run locally (CI runs it); `pnpm bench -- --clickhouse` ran. Next: rerun the gate on a quiet machine from
+  a short checkout path after merging.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

@@ -491,6 +491,26 @@ public class ClickHouseFailureTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(9), $"the identity read took {sw.Elapsed}");
     }
 
+    /// <summary>
+    /// Review round 3: the catalog lists a dependent whose engine this user cannot see (or that is gone by the join): it is
+    /// taken as the materialized view it most likely is, so a rename that would leave it behind is refused.
+    /// </summary>
+    [Fact]
+    public async Task A_catalog_dependent_whose_engine_is_unseen_is_noted_as_a_materialized_view()
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = (req, s, ct) =>
+            req.Sql.Contains("'usedBy' AS direction", StringComparison.Ordinal)
+                ? FakeClickHouseServer.WriteRowsAsync(s, [("direction", "String"), ("dep_db", "String"), ("dep_name", "String"), ("dep_engine", "String")],
+                    [[FakeClickHouseServer.Str("usedBy"), FakeClickHouseServer.Str("other"), FakeClickHouseServer.Str("hidden_mv"), FakeClickHouseServer.Str("")]], ct: ct)
+                : FakeClickHouseServer.WriteRowsAsync(s, [("database", "String"), ("name", "String"), ("engine", "String"), ("create_table_query", "String")], [], ct: ct);
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        var deps = await provider.Metadata.GetDependenciesAsync(c, new ObjectRef { Schema = "db", Name = "t", Kind = ObjectKind.Table }, CancellationToken.None);
+        var d = Assert.Single(deps);
+        Assert.Equal((DependencyDirection.UsedBy, "other", "hidden_mv", "materialized view"), (d.Direction, d.Object.Schema, d.Object.Name, d.Note));
+    }
+
     static ClickHouseTimeoutException? FindTimeout(Exception? e)
     {
         for (; e != null; e = e.InnerException)

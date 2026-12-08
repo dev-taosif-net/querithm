@@ -59,7 +59,7 @@ public sealed class ClickHouseActivity : IActivityProvider
         var sent = ClickHouseProvider.NewQueryId();
         // Review rounds 2–3: a limit of its own (it runs on every physical open, after the open's own bounded read), the same
         // as the open's read: max(5 s, twice the profile's connect timeout).
-        var limitS = connection is ClickHouseHttpConnection ch ? Math.Max(5, ch.ConnectTimeoutS * 2) : (int)IdentityLimit.TotalSeconds;
+        var limitS = connection is ClickHouseHttpConnection ch ? Math.Max(5, ch.ProfileTimeoutS * 2) : (int)IdentityLimit.TotalSeconds;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(TimeSpan.FromSeconds(limitS));
         try

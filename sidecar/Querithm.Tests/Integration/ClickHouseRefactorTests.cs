@@ -168,7 +168,8 @@ public sealed class ClickHouseRefactorTests
             await TestClickHouse.ExecAsync($"CREATE MATERIALIZED VIEW {other}.xmv ENGINE = Memory AS SELECT id FROM {r.Db}.src");
             var ex = await Assert.ThrowsAsync<QuerithmException>(() => r.PreviewAsync(r.Table("src"), "src2"));
             Assert.Equal("refactorUnsupported", ex.Code);
-            Assert.Contains($"{other}.xmv in another database", ex.Message);
+            Assert.Contains($"{other}.xmv uses {r.Db}.src", ex.Message);
+            Assert.Contains("another database", ex.Message);
         }
         finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
     }
