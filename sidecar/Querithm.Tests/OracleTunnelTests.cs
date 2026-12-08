@@ -339,6 +339,49 @@ public sealed class OracleTunnelTests : IDisposable
         Assert.Equal(("127.0.0.1", 1), OracleErrors.NoListenerAt("ORA-50232: Network Transport: TCP transport address connect failure for  host 127.0.0.1 port 1. (CONNECTION_ID=x)"));
     }
 
+    // ---- a redirect followed outside the tunnel (the open path against the fixture: OracleTunnelRedirectTests) ----
+
+    [Fact]
+    public async Task The_forward_check_sees_a_new_established_connection_and_not_one_that_closed()
+    {
+        using var forward = new TcpListener(IPAddress.Loopback, 0);
+        forward.Start();
+        var port = ((IPEndPoint)forward.LocalEndpoint).Port;
+        var before = OracleTunnelPeer.Before(port);
+        Assert.Empty(before);
+        using (var client = new TcpClient())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            using var accepted = await forward.AcceptTcpClientAsync();
+            var listed = OracleTunnelPeer.OnForward(port);
+            Assert.Contains(((IPEndPoint)client.Client.LocalEndPoint!).Port, listed);
+            Assert.True(OracleTunnelPeer.StayedOnForward(before, port));
+            Assert.False(OracleTunnelPeer.StayedOnForward(listed, port)); // nothing new since that listing
+        }
+        // The client closed its end (what the driver does after a redirect): no longer an established connection.
+        Assert.False(OracleTunnelPeer.StayedOnForward(before, port));
+    }
+
+    [Fact]
+    public void A_connection_listing_the_computer_refuses_fails_the_open_with_the_reason()
+    {
+        OracleTunnelPeer.ListSeam.Value = _ => throw new System.Net.NetworkInformation.NetworkInformationException(5);
+        try
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() => OracleTunnelPeer.Before(1));
+            Assert.Contains("could not check that the Oracle connection runs through the SSH tunnel", ex.Message);
+        }
+        finally { OracleTunnelPeer.ListSeam.Value = null; }
+    }
+
+    [Fact]
+    public void A_bypassed_tunnel_names_the_listener_and_what_to_do() =>
+        Assert.Equal(
+            "The Oracle listener at scan.example.test:1521 sent the connection on to another address (a RAC SCAN listener, a shared-server dispatcher or a REDIRECT), " +
+            "and the driver reached it directly, outside the SSH tunnel. Querithm closed that connection. " +
+            "Connect to a node's own listener and service (not the SCAN name), or connect without the SSH tunnel.",
+            OracleErrors.TunnelBypassed("scan.example.test", 1521));
+
     // ---- lost connections, timeouts ----
 
     [Theory]

@@ -254,11 +254,16 @@ public sealed class OracleProvider : IDbProvider
         var c = new OracleConnection(BuildChecked(profile, secret, certDn));
         try
         {
+            // Listed after Querithm's own TLS check (its connection to the forward has closed), just before the driver dials.
+            var onForward = tunnel != null ? OracleTunnelPeer.Before(profile.Port!.Value) : null;
             try { await c.OpenAsync(ct).ConfigureAwait(false); }
             catch (Exception ex) when (tunnel is { } t && OracleErrors.RedirectRefusal(ex, profile.Port!.Value, t.Host, t.Port) is { } redirect)
             {
                 throw new InvalidOperationException(redirect, ex);
             }
+            // A redirect the driver followed to an address it reaches directly opens outside the tunnel: refused, closed.
+            if (tunnel is { } via && !OracleTunnelPeer.StayedOnForward(onForward!, profile.Port!.Value))
+                throw new InvalidOperationException(OracleErrors.TunnelBypassed(via.Host, via.Port));
             var product = await ReadProductAsync(c, ct).ConfigureAwait(false);
             if (MajorOf(c.ServerVersion) is { } major && major < MinimumMajor)
                 throw new NotSupportedException($"This server runs Oracle {product.Version}. Querithm connects to Oracle {MinimumMajor}c or later.");
