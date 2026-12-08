@@ -635,8 +635,8 @@ async function frameDrops(durationMs = 10_000) {
  * view open, until the run ends. Before M13 each message was its own notification and a copy of the whole log.
  */
 async function messageFlood(count = 100_000, afterMs = 0) {
-  // Its own fixture tab: the active one can be one of metric 14's 60 s queries (a tab added inactive may still be
-  // activated by Dockview), and a busy tab runs nothing.
+  // Its own fixture tab: metric 14's 60 s queries are stopped and closed before this (stopConcurrent), but one that
+  // did not settle stays open and may be the active tab (Dockview), and a busy tab runs nothing.
   if (!fixtureProfile) throw new Error("fixture profile not set up");
   const tabId = newQueryTab({ profileId: fixtureProfile, database: fixtureDb, text: "" });
   await sleep(300);
@@ -758,19 +758,23 @@ async function startConcurrent(n = 5, seconds = 60) {
  * while any stream is open the result budget clears no shown run: #13budget, measured within that minute, released 1 of
  * its 4 results (CI 2026-12-07/08, `streaming` in resultHoldings named these five runs).
  */
-async function stopConcurrent(ids: string[]) {
+async function stopConcurrent(ids: string[]): Promise<string[]> {
   await Promise.all(ids.map((id) => cancelQuery(id)));
+  // Settled = closeTab asks nothing: not busy (cleared by query.done, which can land a few ms after the stream's end
+  // frame), the run's view ended, its stream ended, and no transaction (or an unknown one) to commit or roll back.
+  const settled = (id: string) => {
+    const t = useTabs.getState().tabs[id];
+    if (!t) return true;
+    const ex = t.activeExecutionId;
+    const state = ex ? useExecutions.getState().views[ex]?.state : undefined;
+    return !t.busy && (!t.sessionId || t.txState === "none") && (!ex || ((state === "done" || state === "failed" || state === "cancelled") && executionData.get(ex)?.streamEnded !== false));
+  };
   const deadline = Date.now() + 15_000;
-  const running = () => ids.some((id) => {
-    const ex = useTabs.getState().tabs[id]?.activeExecutionId;
-    return !!ex && !!executionData.get(ex) && !executionData.get(ex)!.streamEnded;
-  });
-  while (running() && Date.now() < deadline) await sleep(100);
-  // A tab whose run did not end would ask before closing (a dialog nobody answers here): leave it.
-  for (const id of ids) {
-    const ex = useTabs.getState().tabs[id]?.activeExecutionId;
-    if (!ex || executionData.get(ex)?.streamEnded !== false) await closeTab(id);
-  }
+  while (ids.some((id) => !settled(id)) && Date.now() < deadline) await sleep(100);
+  // A tab that did not settle would ask before closing (a dialog nobody answers here): leave it, and say which.
+  const left = ids.filter((id) => !settled(id));
+  for (const id of ids) if (!left.includes(id)) await closeTab(id);
+  return left;
 }
 
 let fixtureDb = "";
