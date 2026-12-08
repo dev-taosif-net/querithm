@@ -18,8 +18,18 @@ public class CockroachDbCompareTests
 {
     static async Task Ok(TestHost h, string sid, string sql)
     {
-        var r = await h.RunAsync(sid, sql);
+        var r = await RunLongAsync(h, sid, sql);
         Assert.True(r.Done.State == ExecState.Done, $"{sql}\n{string.Join("\n", h.Messages(r.ExecutionId))}\n{r.Done.Error?.Message}");
+    }
+
+    /// <summary>
+    /// DDL on CockroachDB waits for its schema-change jobs (a CREATE INDEX … USING HASH, a backfill): a setup or migration
+    /// script of several takes longer than TestHost.RunAsync's 30 s on a busy machine.
+    /// </summary>
+    static async Task<(QueryDoneEvent Done, string ExecutionId)> RunLongAsync(TestHost h, string sid, string sql)
+    {
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql });
+        return (await h.Notifier.WaitDone(r.ExecutionId!, 300_000), r.ExecutionId!);
     }
 
     const string Source = """
@@ -82,7 +92,7 @@ public class CockroachDbCompareTests
             Assert.DoesNotContain("BEGIN;", code);
             Assert.DoesNotContain(src, code); // statements name the target's objects, never the source database
             Assert.Contains("USING HASH", code);
-            var run = await h.RunAsync(t, migration.Sql);
+            var run = await RunLongAsync(h, t, migration.Sql);
             Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{migration.Sql}");
 
             var again = await Compare();

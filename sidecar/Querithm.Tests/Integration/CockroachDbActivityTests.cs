@@ -225,7 +225,14 @@ public sealed class CockroachDbActivityTests
                 while (true)
                 {
                     var read = await session.TopQueriesAsync(mon, CancellationToken.None);
-                    var texts = await session.TopQueryTextsAsync(mon, [.. read.Value!.Entries.Select(e => e.TextKey).Distinct()], CancellationToken.None);
+                    if (read.Value == null)
+                    {
+                        // A pane without rows (an error or a degraded read) says why; the test reports it rather than failing on null.
+                        Assert.True(DateTime.UtcNow <= deadline, $"top queries: {read.State} {read.Reason}");
+                        await Task.Delay(250);
+                        continue;
+                    }
+                    var texts = await session.TopQueryTextsAsync(mon, [.. read.Value.Entries.Select(e => e.TextKey).Distinct()], CancellationToken.None);
                     var mine = read.Value.Entries.Where(e => texts.GetValueOrDefault(e.TextKey)?.Text?.StartsWith($"SELECT count(*) FROM {s}.tq", StringComparison.Ordinal) == true).ToList();
                     if (mine.Sum(e => e.Execs) >= atLeast || DateTime.UtcNow > deadline) return (read, mine);
                     await Task.Delay(250);
