@@ -433,7 +433,10 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             // Only the side the merge named ("The source returned keys …"): the other side's server is not the cause.
             if (ex is QuerithmException { Code: "compareOrder" } && caveats.Where(c => ex.Message.StartsWith($"The {c.Role} ", StringComparison.Ordinal)).Select(c => c.Text).Distinct().ToList() is { Count: > 0 } why)
                 st.Error += " " + string.Join(" ", why);
-            log.LogInformation("Data compare {Id} failed: {Message}", st.Id, st.Error);
+            // The tab's message may name a key's values (a repeated or out-of-order key); user data stays out of the log
+            // (CLAUDE.md §3): only why, as a code, and the key's column names.
+            log.LogInformation("Data compare {Id} failed: {Reason}, key {Key}", st.Id, ex is QuerithmException q ? q.Code : ex.GetType().Name,
+                string.Join(", ", st.Key.Select(k => k.Source)));
         }
         finally
         {

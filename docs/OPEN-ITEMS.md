@@ -418,36 +418,17 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
   source (e.g. `V$SQL_PLAN_MONITOR`).
 
-- **2026-12-08 · Oracle · data compare on other character sets tested without a server; long NVARCHAR2 keys; dates the
-  key reader still refuses.** On a database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1, and for NCHAR /
-  NVARCHAR2 keys outside AL32UTF8 or declared longer than 1,333 characters (or with no known length: a custom query's
-  column whose size the driver does not give), text keys keep Oracle's BINARY order, and the merge's out-of-order stop
-  names the reason (`IDataCompareDialect.KeyOrderCaveat`); unit-tested (`OracleDataCompareTests`,
-  `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`) but never
-  run against a non-AL32UTF8 database (the Free fixture is AL32UTF8 only), and no fixture test keys a custom query on an
-  NVARCHAR2 column. Such keys with characters that sort differently still cannot be compared: an `NVARCHAR2(2000)` key
-  holding characters above U+FFFF and in U+E000–U+FFFF stops the compare. The 1,333 limit assumes MAX_STRING_SIZE =
-  STANDARD (EXTENDED allows 32,767 bytes). Next: order such keys by their AL32UTF8 bytes (`UTL_I18N.STRING_TO_RAW` or
-  `CONVERT`, within the RAW limits) or take the limit from MAX_STRING_SIZE, with a fixture test for an `NVARCHAR2(2000)`
-  key holding characters above U+FFFF. Also open: a TIMESTAMP WITH TIME ZONE key before year 1
-  (`KeyComparers.TryOffset`) and an AD Julian-only leap day before 1582 such as 1500-02-29 (pre-existing: `DateTime`
-  cannot read it) still stop the compare as not a date/time; `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes,
-  which over-counts non-ASCII names in a single-byte database. Next: a WE8MSWIN1252 PDB or container in a CI job (or a
-  manual run) for the compare message and the name limit; AD Julian days and BC offsets in `KeyComparers` with
-  `DataCompareTests` cases if a user needs them.
-- **2026-12-08 · SQL Server · a server redirect through an SSH tunnel not checked.** Found while fixing the Oracle case
-  (`OracleTunnelPeer`): SqlClient follows a routing redirect by itself (an availability group listener's read-only
-  routing, Azure SQL's Redirect connection policy to ports 11000–11999), dialling the new address directly, outside the
-  tunnel, and Querithm neither refuses nor names it. Not reproduced: the fixture has no AG or Azure redirect. Next:
-  decide whether SQL Server profiles through a tunnel force `ApplicationIntent=ReadWrite` and refuse a routed open (the
-  same before/after listing of the forward's connections, moved to Core if two engines need it), with a test against a
-  fake TDS server answering LOGIN7 with a routing ENVCHANGE.
-- **2026-12-08 · All engines · data compare puts key values in its error, which reaches the log.** Pre-existing, found
-  by the Oracle follow-ups review: `DataComparer` names the offending key in its "not unique" / "out of order" /
-  NULL-key messages (`Describe(row, …)`), and `DataCompareService.RunAsync` logs `st.Error` at Information level, so
-  user data (key values) reaches the sidecar log, against CLAUDE.md §3 "User Data is Sensitive". Next: log the error
-  code and the key's column names only, keep the value in the message the tab shows; a `DataCompareTests` case that the
-  logged text holds no key value.
+- **2026-12-08 · Oracle · data compare on a database character set other than AL32UTF8 tested without a server.** On
+  such a database (other than US7ASCII / WE8ISO8859P1) VARCHAR2 / CHAR keys, and NCHAR / NVARCHAR2 keys anywhere but
+  AL32UTF8, keep Oracle's BINARY order, and the merge's out-of-order stop names the character set
+  (`IDataCompareDialect.KeyOrderCaveat`): such keys with characters that sort differently still cannot be compared.
+  Unit-tested only (`OracleDataCompareTests`,
+  `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`): the Free
+  image is AL32UTF8 only. MAX_STRING_SIZE = EXTENDED (8,191-character pieces) is likewise tested only as SQL text.
+  `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes, which over-counts non-ASCII names in a single-byte database.
+  Next: a WE8MSWIN1252 (and an EXTENDED) PDB or container in a CI job or a manual run; if users need such keys, order
+  them by their AL32UTF8 bytes through the same TO_CHAR pieces where the national conversion is lossless, or refuse them
+  up front.
 
 ## Verification not yet run
 

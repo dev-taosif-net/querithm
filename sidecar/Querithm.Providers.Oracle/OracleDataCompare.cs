@@ -46,26 +46,35 @@ public sealed class OracleDataCompare : IDataCompareDialect
 
     /// <summary>
     /// NCHAR / NVARCHAR2 are stored in UTF-16 (AL16UTF16, or Oracle's UTF8, which is CESU-8): their BINARY order puts a
-    /// character above U+FFFF before U+E000–U+FFFF. Where the database character set is AL32UTF8 they are converted to it
-    /// first (lossless there) and sort by code point like every other engine's keys; elsewhere, or with the character set
+    /// character above U+FFFF before U+E000–U+FFFF. Where the database character set is AL32UTF8 they are ordered by their
+    /// AL32UTF8 bytes instead — code-point order, like every other engine's keys — converted with TO_CHAR in pieces of
+    /// whole characters that TO_CHAR can return (<see cref="ChunkChars"/>): one piece when the declared length fits, else
+    /// <c>SUBSTRC</c> pieces in order, a missing piece (a shorter value) first. Elsewhere, or with the character set
     /// unknown, they keep their own order (a conversion could lose characters), and <see cref="KeyOrderCaveat"/> says so.
+    /// The result may be several comma-separated ORDER BY items.
     /// </summary>
-    public string OrderExpression(string columnExpr, ValueKind kind, string? columnType, DbConnection connection) =>
-        kind is ValueKind.Text or ValueKind.PaddedText && ConvertsLosslessly(OracleColumnType.Parse(columnType), connection)
-            ? $"NLSSORT(TO_CHAR({columnExpr}), 'NLS_SORT=BINARY')"
-            : OrderExpression(columnExpr, kind);
+    public string OrderExpression(string columnExpr, ValueKind kind, string? columnType, DbConnection connection)
+    {
+        var t = OracleColumnType.Parse(columnType);
+        if (kind is not (ValueKind.Text or ValueKind.PaddedText) || t.Kind is not (OracleValueKind.NChar or OracleValueKind.NVarChar)
+            || OracleCharsets.Of(connection) is not { Database: "AL32UTF8" } cs)
+            return OrderExpression(columnExpr, kind);
+        var chunk = ChunkChars(cs.MaxStringBytes);
+        var length = t.Length is > 0 ? t.Length.Value : MaxNationalChars(t.Kind, cs.MaxStringBytes);
+        if (length <= chunk) return $"NLSSORT(TO_CHAR({columnExpr}), 'NLS_SORT=BINARY')";
+        var pieces = (length + chunk - 1) / chunk;
+        return string.Join(", ", Enumerable.Range(0, pieces).Select(i => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"NLSSORT(TO_CHAR(SUBSTRC({columnExpr}, {i * chunk + 1}, {chunk})), 'NLS_SORT=BINARY') NULLS FIRST")));
+    }
 
     /// <summary>
-    /// Longest NCHAR / NVARCHAR2 (in characters) TO_CHAR converts under MAX_STRING_SIZE = STANDARD: at most 3 bytes per
-    /// character in AL32UTF8 (a character above U+FFFF is two UTF-16 units, 4 bytes), and a VARCHAR2 of 4,000 bytes.
-    /// Longer values fail with ORA-01401 (measured on the fixture with 1,400 × U+20AC).
+    /// Whole characters TO_CHAR always returns in one VARCHAR2: at most 4 AL32UTF8 bytes each, in 4,000 bytes
+    /// (MAX_STRING_SIZE = STANDARD; more is ORA-01401, measured on the fixture) or 32,767 (EXTENDED).
     /// </summary>
-    internal const int NationalToCharLimit = 4000 / 3;
+    internal static int ChunkChars(int maxStringBytes) => maxStringBytes / 4;
 
-    /// <summary>An NCHAR / NVARCHAR2 column TO_CHAR converts whole and losslessly: an AL32UTF8 database and a declared length within the limit.</summary>
-    static bool ConvertsLosslessly(OracleColumnType t, DbConnection connection) =>
-        t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar && OracleCharsets.Of(connection)?.Database == "AL32UTF8"
-        && t.Length is > 0 and <= NationalToCharLimit;
+    /// <summary>The longest NCHAR / NVARCHAR2 a column can be declared, in UTF-16 units, when its declared length is unknown.</summary>
+    static int MaxNationalChars(OracleValueKind kind, int maxStringBytes) => kind == OracleValueKind.NChar ? 1000 : maxStringBytes / 2;
 
     /// <summary>Database character sets whose byte order is code-point order (Latin-1's bytes are its code points).</summary>
     static bool BytesInCodePointOrder(string charset) => charset is "AL32UTF8" or "US7ASCII" or "WE8ISO8859P1";
@@ -82,12 +91,9 @@ public sealed class OracleDataCompare : IDataCompareDialect
         if (t.Kind is not (OracleValueKind.Char or OracleValueKind.VarChar or OracleValueKind.NChar or OracleValueKind.NVarChar)) return null;
         if (OracleCharsets.Of(connection) is not { } cs) return null;
         var national = t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar;
-        if (national ? ConvertsLosslessly(t, connection) : BytesInCodePointOrder(cs.Database)) return null;
-        var why = cs.Database == "AL32UTF8"
-            ? $"its declared length is unknown or over {NationalToCharLimit.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} characters"
-            : $"the database character set is {cs.Database}, not AL32UTF8";
+        if (national ? cs.Database == "AL32UTF8" : BytesInCodePointOrder(cs.Database)) return null;
         return national
-            ? $"Oracle sorts {t.Name} text in UTF-16 order, which puts characters above U+FFFF before U+E000–U+FFFF ({why}). " +
+            ? $"Oracle sorts {t.Name} text in UTF-16 order, which puts characters above U+FFFF before U+E000–U+FFFF (the database character set is {cs.Database}, not AL32UTF8). " +
               "Choose another key column, or compare queries that key on a number or a date."
             : $"Oracle sorts {t.Name} text by the bytes of the database character set {cs.Database}, which is not character order for every character " +
               "(only AL32UTF8, US7ASCII and WE8ISO8859P1 are). Choose another key column, or compare queries that key on a number or a date.";
@@ -196,12 +202,13 @@ public sealed class OracleDataCompare : IDataCompareDialect
 /// </summary>
 internal static class OracleCharsets
 {
-    internal sealed record Sets(string Database, string? National);
+    /// <param name="MaxStringBytes">The longest VARCHAR2 a SQL expression returns: 4,000 (MAX_STRING_SIZE = STANDARD) or 32,767 (EXTENDED).</param>
+    internal sealed record Sets(string Database, string? National, int MaxStringBytes = 4000);
 
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, Sets> Known = new();
 
-    internal static void Set(DbConnection c, string database, string? national) =>
-        Known.AddOrUpdate(c, new Sets(database.Trim().ToUpperInvariant(), national?.Trim().ToUpperInvariant()));
+    internal static void Set(DbConnection c, string database, string? national, int maxStringBytes = 4000) =>
+        Known.AddOrUpdate(c, new Sets(database.Trim().ToUpperInvariant(), national?.Trim().ToUpperInvariant(), maxStringBytes > 4000 ? 32767 : 4000));
 
     internal static Sets? Of(DbConnection c) => Known.TryGetValue(c, out var s) ? s : null;
 }

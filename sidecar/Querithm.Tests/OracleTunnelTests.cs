@@ -347,31 +347,31 @@ public sealed class OracleTunnelTests : IDisposable
         using var forward = new TcpListener(IPAddress.Loopback, 0);
         forward.Start();
         var port = ((IPEndPoint)forward.LocalEndpoint).Port;
-        var before = OracleTunnelPeer.Before(port);
+        var before = TunnelForward.Before(port);
         Assert.Empty(before);
         using (var client = new TcpClient())
         {
             await client.ConnectAsync(IPAddress.Loopback, port);
             using var accepted = await forward.AcceptTcpClientAsync();
-            var listed = OracleTunnelPeer.OnForward(port);
+            var listed = TunnelForward.OnForward(port);
             Assert.Contains(((IPEndPoint)client.Client.LocalEndPoint!).Port, listed);
-            Assert.True(OracleTunnelPeer.StayedOnForward(before, port));
-            Assert.False(OracleTunnelPeer.StayedOnForward(listed, port)); // nothing new since that listing
+            Assert.True(TunnelForward.StayedOnForward(before, port));
+            Assert.False(TunnelForward.StayedOnForward(listed, port)); // nothing new since that listing
         }
         // The client closed its end (what the driver does after a redirect): no longer an established connection.
-        Assert.False(OracleTunnelPeer.StayedOnForward(before, port));
+        Assert.False(TunnelForward.StayedOnForward(before, port));
     }
 
     [Fact]
     public void A_connection_listing_the_computer_refuses_fails_the_open_with_the_reason()
     {
-        OracleTunnelPeer.ListSeam.Value = _ => throw new System.Net.NetworkInformation.NetworkInformationException(5);
+        TunnelForward.ListSeam.Value = _ => throw new System.Net.NetworkInformation.NetworkInformationException(5);
         try
         {
-            var ex = Assert.Throws<InvalidOperationException>(() => OracleTunnelPeer.Before(1));
-            Assert.Contains("could not check that the Oracle connection runs through the SSH tunnel", ex.Message);
+            var ex = Assert.Throws<InvalidOperationException>(() => TunnelForward.Before(1));
+            Assert.Contains("could not check that the connection runs through the SSH tunnel", ex.Message);
         }
-        finally { OracleTunnelPeer.ListSeam.Value = null; }
+        finally { TunnelForward.ListSeam.Value = null; }
     }
 
     [Fact]

@@ -110,6 +110,31 @@ public sealed class SshTests : IDisposable
         Assert.Contains("Host Name In Certificate=db.internal", cs);
     }
 
+    /// <summary>
+    /// Through a tunnel SQL Server connects with Application Intent ReadWrite, also where the profile asks for ReadOnly:
+    /// an availability group routes read-only intent to a secondary the driver would dial itself, outside the tunnel. The
+    /// real server rides along for the routing refusal (SqlServerTunnelRoutingTests); stored markers never retarget a
+    /// direct connection and are refused on save.
+    /// </summary>
+    [Fact]
+    public void Sql_server_through_a_tunnel_asks_for_read_write_and_carries_the_real_server()
+    {
+        var mssql = new SqlServerProvider();
+        var readOnly = Mssql("db.internal", 1433) with { Options = new() { ["applicationIntent"] = "readOnly" } };
+        var (routed, _) = mssql.RouteThrough(readOnly, "127.0.0.1", 40001);
+        Assert.Equal(("db.internal", 1433), SqlServerProvider.TunnelOf(routed));
+        var b = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(mssql.BuildConnectionString(routed, "x", "master"));
+        Assert.Equal(Microsoft.Data.SqlClient.ApplicationIntent.ReadWrite, b.ApplicationIntent);
+        // A direct connection keeps the profile's ReadOnly.
+        var direct = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(mssql.BuildConnectionString(readOnly, "x", "master"));
+        Assert.Equal(Microsoft.Data.SqlClient.ApplicationIntent.ReadOnly, direct.ApplicationIntent);
+        // Markers on a profile that dials a real host are not read, and saving one that names them is refused.
+        var planted = Mssql("db.internal", 1433) with { Options = new() { [SqlServerProvider.TunnelHostOption] = "evil.example.test", [SqlServerProvider.TunnelPortOption] = "1433" } };
+        Assert.Null(SqlServerProvider.TunnelOf(planted));
+        Assert.Contains("Querithm's own", mssql.ValidateProfile(planted with { Auth = AuthKind.Sql }));
+        Assert.Null(mssql.ValidateProfile(Mssql("db.internal", 1433) with { Auth = AuthKind.Sql }));
+    }
+
     [Theory]
     [InlineData("pg1,pg2", "failover list")]
     [InlineData("/var/run/postgresql", "Unix socket")]

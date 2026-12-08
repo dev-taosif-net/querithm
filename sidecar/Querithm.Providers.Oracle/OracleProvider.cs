@@ -255,14 +255,14 @@ public sealed class OracleProvider : IDbProvider
         try
         {
             // Listed after Querithm's own TLS check (its connection to the forward has closed), just before the driver dials.
-            var onForward = tunnel != null ? OracleTunnelPeer.Before(profile.Port!.Value) : null;
+            var onForward = tunnel != null ? TunnelForward.Before(profile.Port!.Value) : null;
             try { await c.OpenAsync(ct).ConfigureAwait(false); }
             catch (Exception ex) when (tunnel is { } t && OracleErrors.RedirectRefusal(ex, profile.Port!.Value, t.Host, t.Port) is { } redirect)
             {
                 throw new InvalidOperationException(redirect, ex);
             }
             // A redirect the driver followed to an address it reaches directly opens outside the tunnel: refused, closed.
-            if (tunnel is { } via && !OracleTunnelPeer.StayedOnForward(onForward!, profile.Port!.Value))
+            if (tunnel is { } via && !TunnelForward.StayedOnForward(onForward!, profile.Port!.Value))
                 throw new InvalidOperationException(OracleErrors.TunnelBypassed(via.Host, via.Port));
             var product = await ReadProductAsync(c, ct).ConfigureAwait(false);
             if (VersionRefusal(c.ServerVersion, product.Version) is { } tooOld) throw new NotSupportedException(tooOld);
@@ -300,7 +300,8 @@ public sealed class OracleProvider : IDbProvider
         cmd.CommandText = """
             SELECT PRODUCT, VERSION_FULL, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'),
               (SELECT value FROM NLS_DATABASE_PARAMETERS WHERE parameter = 'NLS_CHARACTERSET'),
-              (SELECT value FROM NLS_DATABASE_PARAMETERS WHERE parameter = 'NLS_NCHAR_CHARACTERSET')
+              (SELECT value FROM NLS_DATABASE_PARAMETERS WHERE parameter = 'NLS_NCHAR_CHARACTERSET'),
+              LENGTHB(RPAD('x', 4001, 'x'))
             FROM PRODUCT_COMPONENT_VERSION WHERE PRODUCT LIKE 'Oracle%' FETCH FIRST 1 ROWS ONLY
             """;
         try
@@ -309,7 +310,10 @@ public sealed class OracleProvider : IDbProvider
             if (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 OracleSessionSchema.Set(c, r.IsDBNull(2) ? null : r.GetString(2));
-                if (!r.IsDBNull(3)) OracleCharsets.Set(c, r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4));
+                // MAX_STRING_SIZE without V$PARAMETER (not every login may read it): a 4,001-byte RPAD comes back whole only
+                // under EXTENDED; STANDARD cuts it to 4,000.
+                if (!r.IsDBNull(3))
+                    OracleCharsets.Set(c, r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? 4000 : Convert.ToInt32(r.GetValue(5), CultureInfo.InvariantCulture));
                 var name = Printable(r.IsDBNull(0) ? null : r.GetString(0));
                 var version = CleanVersion(r.IsDBNull(1) ? c.ServerVersion : r.GetString(1));
                 return new ProductInfo { Name = string.IsNullOrEmpty(name) ? "Oracle" : name, Version = version };

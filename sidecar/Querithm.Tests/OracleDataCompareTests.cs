@@ -63,12 +63,20 @@ public sealed class OracleDataCompareTests
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", cp1252));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", unknown));
         Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)", utf8));
-        // TO_CHAR of an NVARCHAR2 longer than 4,000 AL32UTF8 bytes fails (ORA-01401): only lengths that always fit, else as it is.
-        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, $"NVARCHAR2({OracleDataCompare.NationalToCharLimit})", utf8));
-        Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, $"NVARCHAR2({OracleDataCompare.NationalToCharLimit + 1})", utf8));
-        Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8));
-        Assert.Contains("over 1,333 characters", D.KeyOrderCaveat(utf8, "NVARCHAR2(2000)"));
-        Assert.Null(D.KeyOrderCaveat(utf8, "NVARCHAR2(1333)"));
+        // TO_CHAR returns at most 4,000 bytes (MAX_STRING_SIZE = STANDARD; more is ORA-01401): a longer declared key is
+        // ordered by pieces of 1,000 whole characters (4 bytes each at most), a missing piece (a shorter value) first.
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(1000)", utf8));
+        Assert.Equal(
+            "NLSSORT(TO_CHAR(SUBSTRC(\"N\", 1, 1000)), 'NLS_SORT=BINARY') NULLS FIRST, NLSSORT(TO_CHAR(SUBSTRC(\"N\", 1001, 1000)), 'NLS_SORT=BINARY') NULLS FIRST",
+            D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", utf8));
+        Assert.Equal(2, D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8).Split("NULLS FIRST").Length - 1); // unknown: the type's longest, 2,000
+        Assert.Null(D.KeyOrderCaveat(utf8, "NVARCHAR2(2000)"));
+        // MAX_STRING_SIZE = EXTENDED: 32,767 bytes, pieces of 8,191 characters; an unknown NVARCHAR2 is up to 16,383.
+        using var extended = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
+        OracleCharsets.Set(extended, "AL32UTF8", "AL16UTF16", 32767);
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(2000)", extended));
+        Assert.Contains("SUBSTRC(\"N\", 8192, 8191)", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(16383)", extended));
+        Assert.Equal(3, D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", extended).Split("NULLS FIRST").Length - 1);
     }
 
     /// <summary>

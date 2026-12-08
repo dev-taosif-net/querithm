@@ -127,7 +127,7 @@ internal static class OracleErrors
 
     /// <summary>
     /// The listener's redirect sent the driver to an address this computer reaches directly: the open succeeded, but its
-    /// session runs outside the SSH tunnel (<see cref="OracleTunnelPeer"/>). Querithm closes that connection.
+    /// session runs outside the SSH tunnel (<see cref="TunnelForward"/>). Querithm closes that connection.
     /// </summary>
     internal static string TunnelBypassed(string serverHost, int serverPort) =>
         $"The Oracle listener at {serverHost}:{serverPort} sent the connection on to another address (a RAC SCAN listener, a shared-server dispatcher or a REDIRECT), " +
