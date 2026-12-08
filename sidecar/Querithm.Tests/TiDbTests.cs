@@ -40,6 +40,21 @@ public sealed class TiDbLanguageTests
     }
 
     [Theory]
+    // Review 2026-12-08: TiDB's own statements in the readings of other sql_modes — under NO_BACKSLASH_ESCAPES the quote
+    // ends at the backslash, under ANSI_QUOTES "x\" is a name, and what follows runs.
+    [InlineData(@"SELECT 'x\'; FLASHBACK CLUSTER TO TIMESTAMP '2026-12-01 00:00:00'; -- '", "flashback")]
+    [InlineData(@"SELECT ""x\""; SHUTDOWN; -- """, "shutdown")]
+    [InlineData(@"SELECT 'x\'; BATCH ON id LIMIT 10 DELETE FROM t; -- '", "nonTransactional")]
+    public void TiDbs_own_statements_count_in_every_sql_mode_reading(string sql, string rule) => Assert.Contains(rule, Rules(sql));
+
+    [Fact]
+    public void A_storage_url_another_sql_mode_reveals_is_masked_too()
+    {
+        var r = Ti.RedactSecrets(@"SELECT 'a\'; BACKUP DATABASE * TO 's3://b/p?secret-access-key=zz9secret'; -- '");
+        Assert.DoesNotContain("zz9secret", r.Text);
+    }
+
+    [Theory]
     [InlineData("SELECT * FROM t WHERE id = 1")]
     [InlineData("BATCH ON id LIMIT 1000 DRY RUN DELETE FROM t")] // a dry run only prints the statements
     [InlineData("FLASHBACK TABLE t TO t_restored")] // brings a dropped table back

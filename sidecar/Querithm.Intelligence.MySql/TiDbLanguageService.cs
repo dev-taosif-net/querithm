@@ -47,14 +47,29 @@ public sealed class TiDbLanguageService : IDialectService
             ends |= other.EndsTransaction;
             foreach (var f in other.Destructive) Add(f, " (Read with TiDB's /*T! … */ comments as comments: a server without the feature they name skips them.)");
         }
-        foreach (var mode in new[] { TiDbMode, MySqlLexMode.Default })
+        foreach (var mode in Readings(text))
         {
-            if (mode != TiDbMode && !HasTiDbComment(text)) break;
             foreach (var f in TiDbFindings(text, mode)) Add(f);
             if (TiDbDdl(text, mode)) ddl = true;
             refusal ??= UnsupportedObject(text, mode);
         }
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
+    }
+
+    /// <summary>
+    /// Every reading the TiDB-only rules check: TiDB's (its comments as code) in each sql_mode reading MySQL's classifier
+    /// reads (ANSI_QUOTES, NO_BACKSLASH_ESCAPES, gated versions: <see cref="MySqlLanguageService.ModesToRead"/>), and the same
+    /// with TiDB's comments as comments when the text has one. A statement only some reading sees still counts (review
+    /// 2026-12-08: <c>SELECT 'x'; FLASHBACK CLUSTER …; -- '</c> under NO_BACKSLASH_ESCAPES).
+    /// </summary>
+    internal static IEnumerable<MySqlLexMode> Readings(string text)
+    {
+        var seen = new HashSet<MySqlLexMode>();
+        foreach (var m in MySqlLanguageService.ModesToRead(text, TiDbMode))
+            if (seen.Add(m)) yield return m;
+        if (!HasTiDbComment(text)) yield break;
+        foreach (var m in MySqlLanguageService.ModesToRead(text, MySqlLexMode.Default))
+            if (seen.Add(m)) yield return m;
     }
 
     /// <summary>Whether a <c>/*T!</c> comment opens anywhere in the text, read on TiDB's tokens.</summary>
@@ -188,7 +203,7 @@ public sealed class TiDbLanguageService : IDialectService
               || text.Contains("IMPORT", StringComparison.OrdinalIgnoreCase) || text.Contains("LOAD", StringComparison.OrdinalIgnoreCase)))
             return new Redaction(text, []); // exact shortcut: none of the verbs, nothing to mask
         var spans = new SortedDictionary<int, int>();
-        foreach (var mode in new[] { TiDbMode, MySqlLexMode.Default })
+        foreach (var mode in Readings(text))
             foreach (var code in Statements(text, mode))
             {
                 var verb = code[0].Text.ToUpperInvariant();

@@ -103,7 +103,7 @@ public class MySqlMetadata : IMetadataProvider
         };
     }
 
-    public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
+    public virtual async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
     {
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);
         await using var cmd = connection.CreateCommand();
@@ -125,17 +125,44 @@ public class MySqlMetadata : IMetadataProvider
         return list;
     }
 
+    /// <summary>
+    /// The table and view names <paramref name="objectIds"/> stand for, when the detail reads should ask for those tables
+    /// only; null reads the whole database and keeps the wanted ids (MySQL: one query each is its cheapest read). Phase D7:
+    /// TiDB builds each row of an information_schema table separately (~1 s per read of 750 objects, 20 ms for 10 named).
+    /// </summary>
+    protected virtual IReadOnlyCollection<string>? NamesOf(string schema, IReadOnlyList<long> objectIds) => null;
+
+    /// <summary>" AND TABLE_NAME IN (@n0, …)" with its parameters, or "" without names; values are parameters, never text.</summary>
+    static string NameFilter(DbCommand cmd, IReadOnlyCollection<string>? names, string column = "TABLE_NAME")
+    {
+        if (names == null) return "";
+        var marks = new List<string>(names.Count);
+        foreach (var n in names)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = "@n" + marks.Count.ToString(CultureInfo.InvariantCulture);
+            p.Value = n;
+            cmd.Parameters.Add(p);
+            marks.Add(p.ParameterName);
+        }
+        return $" AND {column} IN ({string.Join(", ", marks)})";
+    }
+
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);
         var wanted = objectIds.ToHashSet();
+        var names = NamesOf(schema, objectIds);
+        // No table or view among the wanted (only routines): the relation reads have nothing to find.
+        var relations = names is not { Count: 0 };
         var columns = new List<ColumnRow>();
+        if (relations)
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
+            cmd.CommandText = $"""
                 SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
                        IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT
-                FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION
+                FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE(){NameFilter(cmd, names)} ORDER BY TABLE_NAME, ORDINAL_POSITION
                 """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -152,9 +179,10 @@ public class MySqlMetadata : IMetadataProvider
             }
         }
         var indexes = new List<IndexRow>();
+        if (relations)
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
+            cmd.CommandText = $"SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE(){NameFilter(cmd, names)} ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             var rows = new List<(long Id, string Index, bool Unique, string Column)>();
             while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -167,11 +195,12 @@ public class MySqlMetadata : IMetadataProvider
                     NotAKey: g.Any(x => x.Column == "(expression)"))); // a functional key part is never a grid row key
         }
         var fks = new List<FkRow>();
+        if (relations)
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
+            cmd.CommandText = $"""
                 SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
-                FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL
+                FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL{NameFilter(cmd, names)}
                 ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION
                 """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -209,9 +238,10 @@ public class MySqlMetadata : IMetadataProvider
         var comments = new List<ObjectNote>();
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
+            // Without relations the first part names an impossible table (no parameters): only routines' comments are read.
+            cmd.CommandText = $"""
                 SELECT TABLE_NAME, 'rel', TABLE_COMMENT FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''{(relations ? NameFilter(cmd, names) : " AND 1 = 0")}
                 UNION ALL
                 SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT FROM information_schema.ROUTINES
                  WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_COMMENT IS NOT NULL AND ROUTINE_COMMENT <> ''

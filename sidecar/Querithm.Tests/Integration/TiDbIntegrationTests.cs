@@ -61,6 +61,8 @@ public sealed class TiDbIntegrationTests
         await c.OpenAsync();
         await using var cmd = c.CreateCommand();
         cmd.CommandText = sql;
+        // Setup statements, not cancelled: the driver's timeout path would break a TiDB connection (§16 "TiDB cancel").
+        cmd.CommandTimeout = 300;
         await cmd.ExecuteNonQueryAsync();
     }
 
@@ -282,6 +284,27 @@ public sealed class TiDbIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task A_run_queued_behind_a_cancelled_one_is_not_killed_by_its_cancel()
+    {
+        // Review 2026-12-08: Core reaches the provider's Cancel twice for one Cancel; a second KILL, one handshake later,
+        // stopped whatever ran next on the connection. One KILL per command: the queued run completes.
+        var (h, _, sid) = await OpenAsync();
+        await using var _ = h;
+        for (var i = 0; i < 5; i++)
+        {
+            var first = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT SLEEP(30)" });
+            await Task.Delay(300);
+            var queued = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT SLEEP(1) AS s, 42 AS x" });
+            await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = first.ExecutionId! });
+            Assert.Equal(ExecState.Cancelled, (await h.Notifier.WaitDone(first.ExecutionId!)).State);
+            var done = await h.Notifier.WaitDone(queued.ExecutionId!);
+            Assert.True(done.State == ExecState.Done, $"round {i}: {done.State} {done.Error?.Message}");
+            var b = h.Frames.For(queued.ExecutionId!).Where(f => f.Kind == 0x02).Select(f => TestHost.ReadBatch(f.Payload)).Single();
+            Assert.Equal(("0", "42"), (Text(b, "s"), Text(b, "x")));
+        }
+    }
+
+    [IntegrationFact]
     public async Task Cancel_stops_a_statement_that_computes_and_the_next_run_is_not_hit_by_it()
     {
         var (h, _, sid) = await OpenAsync();
@@ -323,7 +346,7 @@ public sealed class TiDbIntegrationTests
         var (h, p, sid) = await OpenAsync();
         await using var _ = h;
         await Run(h, sid, "DROP TABLE IF EXISTS rl; CREATE TABLE rl (id INT PRIMARY KEY, pad VARCHAR(100))");
-        await ExecAsync("SET SESSION cte_max_recursion_depth = 300000; INSERT INTO rl WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 200000) SELECT n, REPEAT('x', 100) FROM s",
+        await ExecAsync("SET SESSION cte_max_recursion_depth = 300000; INSERT INTO rl WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 100000) SELECT n, REPEAT('x', 100) FROM s",
             database: Db);
         await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = Db, SessionId = sid, Full = true });
         await WaitSnapshotAsync(h, p, sid, s => s.Objects.Any(o => o.Name == "rl"));
@@ -535,6 +558,17 @@ public sealed class TiDbIntegrationTests
         Assert.Null(child.NoRollbackEngine);
         var details = await meta.GetDetailsAsync(c, stamps.Select(s => s.Id).ToList(), default);
         Assert.Contains(details.Indexes, i => i.ObjectId == child.Id && i.Primary);
+        // The stamp read taught the metadata each table's name, so the detail reads ask for the wanted tables only; a
+        // metadata that never read stamps reads the whole database. Both give the same rows.
+        var mine = stamps.Where(s => s.Name.StartsWith("m_")).Select(s => s.Id).ToList();
+        var narrowed = await meta.GetDetailsAsync(c, mine, default);
+        var whole = await ((MySqlMetadata)new TiDbProvider().Metadata).GetDetailsAsync(c, mine, default);
+        static string Shape(Querithm.Contract.Providers.MetadataBundle b) => string.Join("|",
+            b.Columns.OrderBy(x => x.ObjectId).ThenBy(x => x.Ordinal).Select(x => $"{x.ObjectId}.{x.Name}:{x.TypeName}:{x.Comment}")
+                .Concat(b.Indexes.OrderBy(x => x.ObjectId).ThenBy(x => x.Name).Select(x => $"{x.ObjectId}.{x.Name}"))
+                .Concat(b.Fks.OrderBy(x => x.Name).Select(x => $"{x.Parent}>{x.Referenced}")));
+        Assert.Equal(Shape(whole), Shape(narrowed));
+        Assert.Contains(narrowed.Columns, x => x.Comment == "the name");
         Assert.Contains(details.Fks, f => f.Parent == child.Id && f.Referenced == stamps.Single(s => s.Name == "m_parent").Id);
         static IEnumerable<(long, long)> Mine(IEnumerable<Querithm.Contract.Providers.ObjectStamp> all) => all.Where(s => s.Name.StartsWith("m_")).OrderBy(s => s.Id).Select(s => (s.Id, s.Marker));
         Assert.Equal(Mine(stamps), Mine(await meta.GetStampsAsync(c, default)));

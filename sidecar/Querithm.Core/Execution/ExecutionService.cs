@@ -799,11 +799,16 @@ public sealed class ExecutionService : IAsyncDisposable
         // a token that fires only DriverCancelDelay after the user's: Cancel goes through the provider alone, and the driver's
         // cancel is the last resort for a statement that did not stop by then (the connection is then lost, as reported).
         using var late = session.Provider.Traits.CancelsOnlyThroughProvider ? new CancellationTokenSource() : null;
-        await using var lateReg = late != null ? ct.Register(() => { try { late.CancelAfter(DriverCancelDelay); } catch (ObjectDisposedException) { } }) : default;
         var driverCt = late?.Token ?? ct;
         try
         {
             await using var reg = ct.Register(() => { try { session.Provider.Cancel(cmd); } catch { /* best effort */ } });
+            // Registered after reg: a token runs its callbacks last-registered first, so the driver's delay starts at the
+            // user's Cancel, not after the provider's (blocking) cancel returned.
+            await using var lateReg = late != null ? ct.Register(() => { try { late.CancelAfter(DriverCancelDelay); } catch (ObjectDisposedException) { } }) : default;
+            // A Cancel that came before reg existed found no command to stop: with a driver token that fires late, the
+            // statement must not start at all (review 2026-12-08).
+            if (late != null) ct.ThrowIfCancellationRequested();
             await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, driverCt).ConfigureAwait(false);
             exec.State = ExecState.Streaming;
             do

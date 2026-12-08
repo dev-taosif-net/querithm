@@ -157,6 +157,10 @@ public sealed class TiDbProvider : MySqlProvider
     public override void Cancel(DbCommand command)
     {
         if (command.Connection is not MySqlConnection c || c.State != ConnectionState.Open) return;
+        // At most one KILL per command: Core reaches Cancel twice for one Cancel (the token's registration and its direct
+        // call), and a second KILL, a side-connection handshake later, would stop whatever the connection runs by then —
+        // the run's cleanup or the tab's next statement (review 2026-12-08).
+        if (!Killed.TryAdd(command, KillSent)) return;
         var id = ConnectionIdOf(c);
         var b = new MySqlConnectionStringBuilder(c.ConnectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3 };
         b.Remove("Password"); // CloneWith takes this connection's own
@@ -168,6 +172,10 @@ public sealed class TiDbProvider : MySqlProvider
         kill.CommandTimeout = 3;
         kill.ExecuteNonQuery();
     }
+
+    /// <summary>The commands a KILL was sent for (see <see cref="Cancel"/>); weak, so a finished command is not kept.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Killed = new();
+    static readonly object KillSent = new();
 
     /// <summary>KILL QUERY ends a statement with 1317; max_execution_time with 3024.</summary>
     public override bool IsCancelError(Exception error) =>

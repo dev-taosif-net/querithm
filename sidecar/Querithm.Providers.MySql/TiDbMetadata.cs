@@ -31,4 +31,37 @@ public sealed class TiDbMetadata : MySqlMetadata
         """;
 
     protected override string StampSql => TiDbStampQuery;
+
+    /// <summary>
+    /// Each table and view id the stamp reads saw, with its schema and name, so the detail reads can name the tables they
+    /// want (<see cref="NamesOf"/>). Ids are stable hashes of (schema, kind, name), so an entry never goes stale; the map is
+    /// cleared past <see cref="MaxNames"/> (a later detail read of an id no longer in it reads the whole database).
+    /// </summary>
+    readonly System.Collections.Concurrent.ConcurrentDictionary<long, (string Schema, string Name)> _names = new();
+
+    internal const int MaxNames = 200_000;
+
+    public override async Task<IReadOnlyList<Contract.Providers.ObjectStamp>> GetStampsAsync(System.Data.Common.DbConnection connection, CancellationToken ct)
+    {
+        var stamps = await base.GetStampsAsync(connection, ct).ConfigureAwait(false);
+        if (_names.Count + stamps.Count > MaxNames) _names.Clear();
+        foreach (var s in stamps)
+            if (s.Kind is Contract.ObjectKind.Table or Contract.ObjectKind.View) _names[s.Id] = (s.Schema, s.Name);
+        return stamps;
+    }
+
+    /// <summary>
+    /// Measured on 8.5.8 with 750 objects: COLUMNS for the whole database ~1 s, for 10 named tables ~20 ms (#10.tidb, §14).
+    /// Every wanted id must be a known table or view of this schema; otherwise the whole database is read, as MySQL does.
+    /// </summary>
+    protected override IReadOnlyCollection<string>? NamesOf(string schema, IReadOnlyList<long> objectIds)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in objectIds)
+        {
+            if (!_names.TryGetValue(id, out var n) || !string.Equals(n.Schema, schema, StringComparison.Ordinal)) return null;
+            names.Add(n.Name);
+        }
+        return names;
+    }
 }
