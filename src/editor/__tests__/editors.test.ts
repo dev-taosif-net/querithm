@@ -407,3 +407,65 @@ describe("editor font", () => {
     }
   });
 });
+
+// Last in the file on purpose: the binding is once per module (detailsBound) and stays subscribed to the settings.
+describe("the suggest list's details pane follows the suggestDetails setting", () => {
+  it("a storage that refuses the write fails no editor, and the next editor binds; labels follow every change", async () => {
+    const { SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY } = await import("../monacoInternals");
+    const { FakeEditor } = await import("./fakeMonaco");
+    const values = new Map<string, boolean>();
+    const listeners = new Set<() => void>();
+    let refuse = true;
+    const storage = {
+      getBoolean: (k: string, _s: number, f: boolean) => values.get(k) ?? f,
+      store: (k: string, v: boolean) => {
+        if (refuse) throw new Error("storage disposed");
+        if (values.get(k) === v) return;
+        values.set(k, v);
+        listeners.forEach((l) => l());
+      },
+      onDidChangeValue: () => (l: () => void) => (listeners.add(l), { dispose: () => listeners.delete(l) }),
+    };
+    // What the real editor has and the fake lacks: the storage lookup, first-focus event, suggest widget and context keys.
+    const labelKeys = new Map<unknown, boolean>();
+    const focusCbs = new Map<unknown, () => void>();
+    const proto = FakeEditor.prototype as unknown as Record<string, unknown>;
+    proto.invokeWithinContext = (fn: (a: { get(): unknown }) => unknown) => fn({ get: () => storage });
+    proto.onDidFocusEditorText = function (this: unknown, cb: () => void) { focusCbs.set(this, cb); return { dispose: () => {} }; };
+    proto.getContribution = () => ({ widget: { value: {} } });
+    proto.createContextKey = function (this: unknown, k: string, d: boolean) {
+      expect(k).toBe(SUGGEST_DETAILS_VISIBLE_KEY);
+      labelKeys.set(this, d);
+      return { set: (v: boolean) => labelKeys.set(this, v) };
+    };
+    const before = useSettings.getState().suggestDetails;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      useSettings.setState({ suggestDetails: true });
+      const first = ed.attachEditor("gdetails1", document.createElement("div"), tid(), false) as any;
+      expect(first).toBeTruthy(); // the editor is made although the binding failed
+      expect(errors).toHaveBeenCalled();
+      refuse = false;
+      const second = ed.attachEditor("gdetails2", document.createElement("div"), tid(), false) as any;
+      expect(values.get(SUGGEST_DETAILS_KEY)).toBe(true);
+      // The label is set at the editor's first focus, to the storage's state.
+      expect(labelKeys.has(second)).toBe(false);
+      focusCbs.get(second)!();
+      expect(labelKeys.get(second)).toBe(true);
+      useSettings.setState({ suggestDetails: false }); // the saved value arriving, or the Settings page
+      expect(values.get(SUGGEST_DETAILS_KEY)).toBe(false);
+      expect(labelKeys.get(second)).toBe(false);
+      storage.store(SUGGEST_DETAILS_KEY, true); // Ctrl+Space in the open list
+      expect(useSettings.getState().suggestDetails).toBe(true);
+      expect(labelKeys.get(second)).toBe(true);
+      focusCbs.get(first)!(); // an editor made before the binding follows too
+      expect(labelKeys.get(first)).toBe(true);
+      ed.disposeGroupEditor("gdetails1");
+      ed.disposeGroupEditor("gdetails2");
+    } finally {
+      errors.mockRestore();
+      for (const k of ["invokeWithinContext", "onDidFocusEditorText", "getContribution", "createContextKey"]) delete proto[k];
+      useSettings.setState({ suggestDetails: before });
+    }
+  });
+});

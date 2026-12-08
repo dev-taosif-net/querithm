@@ -13,7 +13,9 @@ export function oneLine(s: string): string {
  * links, images, HTML, entities, strikethrough or table cells are backslash-escaped.
  */
 export function mdText(s: string): string {
-  return oneLine(s).replace(/[\\`*_[\]()<>|~&!]/g, (c) => `\\${c}`);
+  // `:` and `@` and the dot of `www.` too: Monaco's marked turns a bare `https://…`, `www.…` or `a@b.c` into a link (GFM
+  // autolinks) unless the text is broken there; an escaped character shows as itself.
+  return oneLine(s).replace(/[\\`*_[\]()<>|~&!:@]/g, (c) => `\\${c}`).replace(/(www)\./gi, "$1\\.");
 }
 
 /** Inline code: the fence is one backtick longer than any run in the text, so the text cannot close it. */
@@ -25,9 +27,17 @@ export function mdCode(s: string): string {
   return `${fence}${pad}${text}${pad}${fence}`;
 }
 
-/** A table cell: like mdCode or mdText, with the pipe escaped (GFM splits cells on it even inside code). */
+/**
+ * A table cell: like mdCode or mdText, with every pipe escaped (GFM splits cells on it even inside code). The table
+ * parser (marked's splitCells) counts the backslashes before a pipe and keeps it in the cell only when they are odd, so
+ * a pipe after an even run (none, or the two of a code type such as `a\\|[x](u)`) gets one more; an odd run is already
+ * escaped (mdText escapes every backslash and pipe, so there the run is always odd). Display only: marked turns `\|`
+ * back into `|` after splitting, so a code type with an odd run before a pipe shows one backslash fewer (it never splits).
+ */
 export function mdCell(s: string, code = false): string {
-  return (code ? mdCode(s) : mdText(s)).replace(/(?<!\\)\|/g, "\\|");
+  // The lookbehind starts a match only at the beginning of a backslash run: without it a long run with no pipe after it
+  // is scanned again from each of its backslashes (quadratic; a 20,000-backslash SQLite column name took over a second).
+  return (code ? mdCode(s) : mdText(s)).replace(/(?<!\\)(\\*)\|/g, (m, run: string) => (run.length % 2 ? m : `${run}\\|`));
 }
 
 /** A fenced code block: the fence is longer than any backtick run in the content, so a line of backticks cannot end it. */
@@ -105,12 +115,13 @@ export function columnsTable(columns: readonly SnapColumn[], max = 25): string[]
   return out;
 }
 
-/** One column: its qualified name, type and flags, the row it references (a foreign key) and its default. */
+/**
+ * One column: its qualified name, then a one-row columnsTable (the same coloured name, type and nullability cells as a
+ * table's hover; a key column bold with 🔑), the row it references (a foreign key), its default and its description
+ * (in full, below the table, rather than cut to a table cell).
+ */
 export function columnLines(qualified: string, c: SnapColumn, references?: string): string[] {
-  const lines = [
-    `**${mdText(qualified)}**`,
-    `${mdCode(c.type)} ${c.nullable ? "NULL" : "NOT NULL"}${c.pk ? " · PK" : ""}${c.identity ? " · IDENTITY" : ""}${c.computed ? " · computed" : ""}`,
-  ];
+  const lines = [`**${mdText(qualified)}** · *column*`, ...columnsTable([{ ...c, comment: undefined }])];
   if (references) lines.push(`references ${mdCode(references)}`);
   if (c.default) lines.push(`default ${mdCode(c.default)}`);
   lines.push(...commentLine(c.comment));

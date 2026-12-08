@@ -5,6 +5,31 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Completion and metadata
 
+- **2026-12-08 · All engines · suggest details pane open by default: what is left.** (1) Its render cost is measured
+  by a scratch script only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #4e: +5–6 ms median per arrow move, +2–6 ms per
+  keystroke while the list is open), with no target and no `pnpm bench` metric. Next: a UI bench metric (the same
+  keydown → next frame, pane on vs off) and a target; if it misses, profile the details render in the Performance panel
+  (marked + DOM for a 15-row table). (2) Screen readers: with the pane open, Monaco's list item label
+  (`suggestWidget.js` `getAriaLabel`) appends the focused item's raw documentation, so a table reads as
+  "| Column | Type | Nullability | |:---|…"; before, only after Ctrl+Space. Users can turn the setting off. Next: a
+  plain-text documentation for the aria label (e.g. when Monaco's `accessibilitySupport` is on, give the item a short
+  text doc), tested in `providers.test.ts`. (3) `pnpm bench -- --tier1` ran on a busy machine: #4b read 118.8 / 28.9 ms
+  once, then an A/B of three alternating rounds gave HEAD 7.40–9.97 ms and the change 7.92–8.57 ms (no difference; the
+  baseline is 3.48 ms); those result files were kept out of `bench/results/`. Next: re-run `pnpm bench -- --tier1` on a
+  quiet machine; #4b must stay within 20 % of 3.48 ms. (4) Column hover is tested on SQL Server and PostgreSQL only (the
+  code is shared; completion's column table is tested on every engine). Next: a hover case per engine in
+  `providers.test.ts`. (5) Turning the setting off on the Settings page writes Monaco's storage only: a suggest list
+  already open keeps its pane until the next list (found by the review, nit; `editors.ts` `bindDetailsOnce`). Next: hide
+  it through the open editor's `toggleSuggestionDetails` when `suggestWidgetVisible`, with an `editors.test.ts` case.
+  (6) Gate runs that day, on a machine about 2× slower than the morning's bench: `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms`
+  failed in the full run (pg) and again alone (mysql) — the varying-engine flake listed under "Verification not yet run";
+  `webviewPortability.test.ts` timed out at 5 s alone and passed with a longer limit (its test took 5.5 s). No .NET code
+  changed. Next: both on a quiet machine. (7) Pre-existing, found by the review: `mdCode` and `mdFence`
+  (`src/editor/hoverMarkdown.ts`) find the longest backtick run with `Math.max(0, ...matches)`, which throws `RangeError:
+  Maximum call stack size exceeded` at about 150,000 separate runs (a SQLite or DuckDB name or type has no length cap),
+  so that hover or details pane fails. Next: a loop instead of the spread, with a `hoverMarkdown.test.ts` case of
+  "`a".repeat(150_000).
+
 - **2026-12-07 · PostgreSQL · `pg.json` entries added by hand, generator not run.** `array_cat` and `starts_with` were
   written into `sidecar/Querithm.Intelligence.Catalog/Data/pg.json` as the changed `SystemCatalogGenerator.Pg` would
   write them (its description filter now keeps `DocumentedOperatorFunctions`); the PostgreSQL generator needs the Docker

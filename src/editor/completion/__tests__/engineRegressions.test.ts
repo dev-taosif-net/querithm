@@ -220,6 +220,8 @@ describe("completion: descriptions and the details pane", () => {
       // Markdown: `_` is escaped in names.
       expect(fk.documentation).toContain(`**${DEFAULT_SCHEMA[d]}.${N(d, "orders")}.${N(d, "customer_id")}**`.replace(/_/g, "\\_"));
       expect(fk.documentation).toContain("references `");
+      // The same coloured table as a table's hover, one row: name, type, nullability.
+      expect(fk.documentation).toMatch(/\| Column \| Type \| Nullability \|\n\|:---\|:---\|:---\|\n\| [^|\n]+ \| `int` \| \*null\* \|/);
       const tbl = run("SELECT * FROM cust|", d).find((i) => i.label === N(d, "customers") && i.kind === "table")!;
       expect(tbl.detail).toContain("2 cols");
       expect(tbl.documentation).toContain("| Column | Type | Nullability |");
@@ -281,6 +283,19 @@ describe("completion: an object's name is shown once, its schema on the right (e
       for (const i of items) expect(i.documentation, i.label).toContain("| Column | Type | Nullability |");
     });
   }
+  it("a column past the first rows builds its one-row table only when Monaco shows its details", () => {
+    const columns = Array.from({ length: 80 }, (_, k) => col(`c${k}`, k + 1, k === 0));
+    const idx = buildSchemaIndex({
+      profileId: "p", database: "app", status: "fresh", fks: [],
+      objects: [{ id: 1, schema: "dbo", name: "wide", kind: "table", columns }],
+    }, "tsql", ["app"]);
+    const items = complete({ text: "SELECT w. FROM dbo.wide w", offset: 9, dialect: "tsql", schema: idx }).items.filter((i) => i.kind === "column");
+    expect(items).toHaveLength(80);
+    expect(items.slice(0, 40).every((i) => i.documentation?.includes("| Column | Type | Nullability |"))).toBe(true);
+    const late = items.slice(60);
+    expect(late.every((i) => i.documentation === undefined && typeof i.resolveDocumentation === "function")).toBe(true);
+    expect(late.every((i) => i.resolveDocumentation!().includes(`| ${i.label} | \`int\` |`))).toBe(true);
+  });
   it("with more objects than the list keeps (500), each kept item still has its details pane (built after the cut)", () => {
     const objects: SnapObject[] = Array.from({ length: 700 }, (_, k) => ({ id: k + 1, schema: k % 2 ? "sales" : "dbo", name: `t${k}`, kind: "table" as const, columns: [col("id", 1, true)] }));
     const idx = buildSchemaIndex({ profileId: "p", database: "app", status: "fresh", objects, fks: [] }, "tsql", ["app"]);

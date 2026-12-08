@@ -3,7 +3,7 @@
 import { applyMonacoTheme, initMonaco, isMonacoReady, monaco } from "./monaco";
 import { semanticWanted, setPaletteChangeHook } from "./themeState";
 import { setSemanticEnabled } from "./semanticTokens";
-import { clearSemanticTokens } from "./monacoInternals";
+import { bindSuggestDetails, clearSemanticTokens, detailsVisibleKey, suggestDetailsStorage } from "./monacoInternals";
 import { useSettings } from "../store/settings";
 import { createOverflowHost, pruneOverflowHost } from "./overflowHost";
 import { installTextDrop } from "./textDrop";
@@ -322,8 +322,79 @@ function createEntry(): EditorEntry {
   // After the new view is in place: what the views before it left in the overflow host goes (pruneOverflowHost).
   editor.onDidChangeModel(() => pruneOverflowHost(overflow));
   installTextDrop(editor, host);
+  bindDetailsOnce(editor);
   editorCreated.forEach((l) => l(editor));
   return { editor, host, overflow, offWheel };
+}
+
+let detailsBound = false;
+/**
+ * The suggest list's details pane (a table's columns and types, as the hover shows them) follows the suggestDetails
+ * setting, and Ctrl+Space in the list changes the setting. Bound once, at the first query editor: Monaco's storage is
+ * one service for every editor, and only made once an editor exists (reading it earlier would start all of Monaco's
+ * services at app start).
+ */
+function bindDetailsOnce(editor: monaco.editor.ICodeEditor) {
+  if (detailsBound) return;
+  const storage = suggestDetailsStorage(editor);
+  if (!storage) return;
+  let binding: ReturnType<typeof bindSuggestDetails>;
+  try {
+    binding = bindSuggestDetails(
+      storage,
+      () => useSettings.getState().suggestDetails,
+      // Any change Monaco makes counts as the user's choice: Ctrl+Space, the status bar's Show More / Show Less, and
+      // Ctrl+/ (toggleExplainMode), which opens a hidden pane first.
+      (shown) => {
+        if (useSettings.getState().suggestDetails !== shown) useSettings.getState().set({ suggestDetails: shown });
+      },
+      (shown) => labels.forEach((set) => set(shown)),
+    );
+  } catch (e) {
+    // Monaco's storage refused the write: the pane keeps Monaco's default (hidden until Ctrl+Space); tried again at the
+    // next editor. Never fails the editor being made.
+    console.error("binding the suggest details pane failed", e);
+    return;
+  }
+  detailsBound = true;
+  // The saved value arrives after the first editor on a cold start; a change on the Settings page applies at once.
+  useSettings.subscribe((s, prev) => {
+    if (s.suggestDetails === prev.suggestDetails) return;
+    try {
+      binding.apply();
+    } catch (e) {
+      console.error("applying the suggest details setting failed", e);
+    }
+  });
+  // Every editor's "Show More / Show Less" label (query tabs, notebook cells, dialogs): the storage is shared, the label
+  // is per editor.
+  const shown = () => binding.shown();
+  for (const e of monaco.editor.getEditors()) followDetailsLabel(e, shown);
+  if (typeof monaco.editor.onDidCreateEditor === "function") monaco.editor.onDidCreateEditor((e) => followDetailsLabel(e, shown));
+}
+
+/** Label setters of the editors whose suggest widget exists (detailsVisibleKey), dropped when the editor goes. */
+const labels = new Map<monaco.editor.ICodeEditor, (shown: boolean) => void>();
+/**
+ * At the editor's first text focus (before it can show a list; not at creation, so no editor's widget is made at
+ * start-up), its suggest widget is made and its label key set to the storage's state; later changes go to every label.
+ */
+function followDetailsLabel(editor: monaco.editor.ICodeEditor, shown: () => boolean) {
+  if (typeof editor.onDidFocusEditorText !== "function") return;
+  const attach = () => {
+    if (labels.has(editor)) return true;
+    const set = detailsVisibleKey(editor);
+    if (!set) return false; // tried again at the next focus
+    set(shown());
+    labels.set(editor, set);
+    editor.onDidDispose(() => labels.delete(editor));
+    return true;
+  };
+  // An editor that has the focus already (the binding came with a later editor) is not waited for.
+  if (editor.hasTextFocus?.() && attach()) return;
+  const sub = editor.onDidFocusEditorText(() => {
+    if (attach()) sub.dispose();
+  });
 }
 
 export function editorForTab(tabId: string): monaco.editor.IStandaloneCodeEditor | undefined {

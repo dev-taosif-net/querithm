@@ -681,16 +681,16 @@ describe("hover provider", () => {
     const text = "select o.OrderId, o.Status from dbo.Orders o";
     const m = doc("tsql", text);
     const h = hover("tsql")(m, pos(m, text.indexOf("OrderId") + 2));
-    expect(md(h)).toContain("**dbo.Orders.OrderId**");
-    expect(md(h)).toContain("`bigint` NOT NULL · PK · IDENTITY");
+    expect(md(h)).toContain("**dbo.Orders.OrderId** · *column*");
+    expect(md(h)).toContain("| **🔑 OrderId** | `bigint` | not null · identity |");
     const h2 = hover("tsql")(m, pos(m, text.indexOf("Status") + 2));
-    expect(md(h2)).toContain("`nvarchar(20)` NULL");
+    expect(md(h2)).toContain("| Status | `nvarchar(20)` | *null* |");
   });
 
   it("shows column details for PostgreSQL", () => {
     const text = "select o.created_at from public.orders o";
     const m = doc("pg", text);
-    expect(md(hover("pgsql")(m, pos(m, text.indexOf("created_at") + 2)))).toContain("`timestamptz` NOT NULL");
+    expect(md(hover("pgsql")(m, pos(m, text.indexOf("created_at") + 2)))).toContain("| created\\_at | `timestamptz` | not null |");
   });
 
   it("lists a table's columns and a procedure's parameters", () => {

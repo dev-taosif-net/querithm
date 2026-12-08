@@ -30,9 +30,52 @@ describe("descriptions, indexes, enum values and parameter defaults (completion 
 
   it("shows a description as one italic, escaped line that cannot start a heading, a list or a link", () => {
     expect(commentLine("One row per order")).toEqual(["*One row per order*"]);
-    expect(commentLine("# Title\n- item [x](https://evil.example)")).toEqual(["*# Title - item \\[x\\]\\(https://evil.example\\)*"]);
+    expect(commentLine("# Title\n- item [x](https://evil.example)")).toEqual(["*# Title - item \\[x\\]\\(https\\://evil.example\\)*"]);
     expect(commentLine("  ")).toEqual([]);
     expect(commentLine(undefined)).toEqual([]);
+  });
+
+  it("a pipe in a cell stays in the cell whatever backslashes come before it (marked counts them: odd = escaped)", () => {
+    expect(mdCell(String.raw`a|b`, true)).toBe(String.raw`${"`"}a\|b${"`"}`); // none: one is added
+    expect(mdCell(String.raw`a\|b`, true)).toBe(String.raw`${"`"}a\|b${"`"}`); // an odd run is already escaped
+    expect(mdCell(String.raw`a\\|b`, true)).toBe(String.raw`${"`"}a\\\|b${"`"}`); // an even run gets one more
+    expect(mdCell(String.raw`a\|b`)).toBe(String.raw`a\\\|b`); // text: the backslash and the pipe are escaped by mdText
+  });
+
+  describe("rendered by Monaco's own markdown parser (L10)", async () => {
+    const { marked } = await import("monaco-editor/esm/vs/base/common/marked/marked.js");
+
+    it("a server type cannot split a column row into a link (two backslashes before the pipe)", () => {
+      const hostile = { ...col("c"), type: String.raw`a\\|[x](https://evil.example) b` };
+      const html = marked.parse(columnLines("dbo.t.c", hostile).join("\n\n"));
+      expect(html).not.toContain("<a ");
+      // The type stays one code cell and the nullability cell is still the last (marked cuts a split row to 3 cells).
+      const cells = [...html.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+      expect(cells).toHaveLength(3);
+      expect(cells[1]).toMatch(/^<code>[^<]*<\/code>$/);
+      expect(cells[2]).toBe("<em>null</em>");
+    });
+
+    it("a long backslash run in a name or type is escaped in linear time (a SQLite name has no length cap)", () => {
+      const run = "\\".repeat(200_000);
+      const t = performance.now();
+      mdCell(`${run}x`);
+      mdCell(`${run}x`, true);
+      // Before the lookbehind: about 1.2 s at 20,000 backslashes and 286 s for these two calls (quadratic); with it the
+      // two calls took 17–35 ms (2026-12-08, node 26, mostly mdText's per-character escaping). The limit leaves CI room.
+      expect(performance.now() - t).toBeLessThan(2000);
+    });
+
+    it("a bare URL, www. name or e-mail address in a name or description is not made a link, and reads as written", () => {
+      const named = { ...col("https://evil.example/x"), comment: "see www.evil.example or mail a@evil.example" };
+      const html = marked.parse(columnLines("dbo.www.evil.example.c", named).join("\n\n"));
+      expect(html).not.toContain("<a ");
+      expect(html).toContain("dbo.www.evil.example.c");
+      expect(html).toContain("https://evil.example/x");
+      expect(html).toContain("see www.evil.example or mail a@evil.example");
+      const header = marked.parse(objectHeader({ schema: "https://e.x", name: "t", kind: "table" }));
+      expect(header).not.toContain("<a ");
+    });
   });
 
   it("adds a Description column only when a shown column has one, cut and with pipes escaped", () => {
@@ -43,6 +86,20 @@ describe("descriptions, indexes, enum values and parameter defaults (completion 
     expect(t).toContain("| b | `int` | *null* |  |");
     expect(t).toContain("| c | `int` | *null* | a\\|b |");
     expect(columnLines("dbo.t.c", col("c", "Gross"))).toContain("*Gross*");
+  });
+
+  it("shows one column as a one-row table, like a table's hover, with its key, reference, default and description", () => {
+    const key = { ...col("intId", "x".repeat(100)), type: "bigint", nullable: false, identity: true, pk: true, default: "(0)" };
+    const lines = columnLines("saas.Org.intId", key, "saas.Account(intId)");
+    expect(lines).toEqual([
+      "**saas.Org.intId** · *column*",
+      "| Column | Type | Nullability |\n|:---|:---|:---|\n| **🔑 intId** | `bigint` | not null · identity |",
+      "references `saas.Account(intId)`",
+      "default `(0)`",
+      `*${"x".repeat(100)}*`, // in full below the table, not cut into a Description cell
+    ]);
+    // A server name cannot add a cell or markup to the row.
+    expect(columnLines("dbo.t.a|b", { ...col("a|b"), computed: true })[1]).toContain("| a\\|b | `int` | *null* · computed |");
   });
 
   it("lists an enum's values, a domain's base type and a table's indexes", () => {

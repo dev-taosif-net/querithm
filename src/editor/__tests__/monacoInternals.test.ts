@@ -1,6 +1,36 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { SUGGEST_VISIBLE_KEY, clearSemanticTokens, suggestWidgetVisible } from "../monacoInternals";
+import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
+import {
+  SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens, detailsVisibleKey,
+  suggestDetailsStorage, suggestWidgetVisible,
+  type DetailsStorage,
+} from "../monacoInternals";
+
+/** Monaco's storage as far as the details binding uses it: values per key, a change event per key (scope 0 only). */
+function fakeStorage(initial?: boolean) {
+  const values = new Map<string, boolean>();
+  if (initial !== undefined) values.set(SUGGEST_DETAILS_KEY, initial);
+  const listeners = new Set<() => void>();
+  const stores: unknown[][] = [];
+  const storage: DetailsStorage = {
+    getBoolean: (k, scope, fallback) => (scope === 0 ? values.get(k) ?? fallback : fallback),
+    store: (k, v, scope, target) => {
+      stores.push([k, v, scope, target]);
+      if (values.get(k) === v) return; // Monaco fires no change for an equal value
+      values.set(k, v);
+      listeners.forEach((l) => l());
+    },
+    onDidChangeValue: (scope, key) => (l) => {
+      const own = () => scope === 0 && key === SUGGEST_DETAILS_KEY && l();
+      listeners.add(own);
+      return { dispose: () => listeners.delete(own) };
+    },
+  };
+  /** What the suggest widget does on Ctrl+Space: store the flipped value with the same scope and target. */
+  const toggle = () => storage.store(SUGGEST_DETAILS_KEY, !storage.getBoolean(SUGGEST_DETAILS_KEY, 0, false), 0, 0);
+  return { storage, values, stores, toggle, listeners };
+}
 
 const editor = (svc: unknown) => ({ _contextKeyService: svc }) as never;
 
@@ -49,5 +79,119 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
     // Monaco's own viewport pass drops tokens with the same call when semantic colouring is off.
     const viewport = readFileSync(new URL("editor/contrib/semanticTokens/browser/viewportSemanticTokens.js", root), "utf8");
     expect(viewport).toContain("model.tokenization.setSemanticTokens(null, false);");
+  });
+
+  describe("the suggest list's details pane (expandSuggestionDocs)", () => {
+    it("opens the pane on Monaco's own default (hidden) when the setting is on", () => {
+      const f = fakeStorage();
+      bindSuggestDetails(f.storage, () => true, () => {});
+      expect(f.values.get(SUGGEST_DETAILS_KEY)).toBe(true);
+      // StorageScope.PROFILE and StorageTarget.USER, as suggestWidget.js stores it.
+      expect(f.stores).toEqual([[SUGGEST_DETAILS_KEY, true, 0, 0]]);
+    });
+
+    it("leaves it hidden, writing nothing, when the setting is off", () => {
+      const f = fakeStorage();
+      bindSuggestDetails(f.storage, () => false, () => {});
+      expect(f.stores).toEqual([]);
+    });
+
+    it("reports a Ctrl+Space in the list, but not its own writes, and follows a later change of the setting", () => {
+      const f = fakeStorage();
+      let wanted = true;
+      const toggled: boolean[] = [];
+      const b = bindSuggestDetails(f.storage, () => wanted, (shown) => toggled.push(shown));
+      expect(toggled).toEqual([]); // the first write was its own
+      f.toggle();
+      expect(toggled).toEqual([false]);
+      f.toggle();
+      expect(toggled).toEqual([false, true]);
+      wanted = false; // e.g. the saved setting arrives, or the Settings page switch
+      b.apply();
+      expect(f.values.get(SUGGEST_DETAILS_KEY)).toBe(false);
+      expect(toggled).toEqual([false, true]);
+      b.dispose();
+      expect(f.listeners.size).toBe(0);
+      f.toggle();
+      expect(toggled).toEqual([false, true]);
+    });
+
+    it("tells onChanged about every change after the binding, its own writes and Ctrl+Space alike", () => {
+      const f = fakeStorage();
+      const changed: boolean[] = [];
+      const b = bindSuggestDetails(f.storage, () => true, () => {}, (shown) => changed.push(shown));
+      expect(changed).toEqual([]); // the first write is before any editor's label exists: they read shown()
+      f.toggle();
+      b.apply();
+      expect(changed).toEqual([false, true]);
+      expect(b.shown()).toBe(true);
+      b.dispose();
+    });
+
+    it("sets the Show More / Show Less key only after the editor's suggest widget is made", () => {
+      const order: string[] = [];
+      const keys: Array<[string, unknown]> = [];
+      const editor = {
+        getContribution: (id: string) => (id === "editor.contrib.suggestController"
+          ? { widget: { get value() { order.push("widget"); return {}; } } }
+          : null),
+        createContextKey: (k: string, d: unknown) => (order.push("key"), keys.push([k, d]), { set: (v: unknown) => keys.push([k, v]) }),
+      } as never;
+      const set = detailsVisibleKey(editor)!;
+      set(true);
+      expect(order).toEqual(["widget", "key"]);
+      expect(keys).toEqual([[SUGGEST_DETAILS_VISIBLE_KEY, false], [SUGGEST_DETAILS_VISIBLE_KEY, true]]);
+    });
+
+    it("gives no label setter when the internals are not there or throw", () => {
+      expect(detailsVisibleKey({ getContribution: () => null, createContextKey: () => ({}) } as never)).toBeUndefined();
+      expect(detailsVisibleKey({ getContribution: () => ({ widget: { value: {} } }) } as never)).toBeUndefined();
+      expect(detailsVisibleKey({ getContribution: () => { throw new Error("disposed"); } } as never)).toBeUndefined();
+    });
+
+    it("clears the own-write flag when Monaco's store throws, so a later Ctrl+Space is still reported", () => {
+      const f = fakeStorage();
+      const store = f.storage.store;
+      f.storage.store = () => { throw new Error("disposed"); };
+      const toggled: boolean[] = [];
+      expect(() => bindSuggestDetails(f.storage, () => true, (shown) => toggled.push(shown))).toThrow("disposed");
+      f.storage.store = store;
+      const b = bindSuggestDetails(f.storage, () => false, (shown) => toggled.push(shown));
+      f.toggle();
+      expect(toggled).toEqual([true]);
+      b.dispose();
+    });
+
+    it("finds the editor's storage service by Monaco's own id, or nothing when the internals are not there", () => {
+      const f = fakeStorage();
+      const asked: unknown[] = [];
+      const editorWith = (svc: unknown) => ({ invokeWithinContext: (fn: (a: { get(id: unknown): unknown }) => unknown) => fn({ get: (id) => (asked.push(id), svc) }) }) as never;
+      expect(suggestDetailsStorage(editorWith(f.storage))).toBe(f.storage);
+      expect(asked).toEqual([IStorageService]);
+      expect(suggestDetailsStorage(editorWith({ getBoolean: () => false }))).toBeUndefined();
+      expect(suggestDetailsStorage({} as never)).toBeUndefined();
+      expect(suggestDetailsStorage({ invokeWithinContext: () => { throw new Error("disposed"); } } as never)).toBeUndefined();
+    });
+
+    it("the bundled Monaco still reads the key with that scope, and has invokeWithinContext (a rename fails here first)", () => {
+      const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+      const widget = readFileSync(new URL("editor/contrib/suggest/browser/suggestWidget.js", root), "utf8");
+      expect(widget).toContain(`this._storageService.getBoolean('${SUGGEST_DETAILS_KEY}', 0 /* StorageScope.PROFILE */, false)`);
+      expect(widget).toContain(`this._storageService.store('${SUGGEST_DETAILS_KEY}', value, 0 /* StorageScope.PROFILE */, 0 /* StorageTarget.USER */)`);
+      const editor = readFileSync(new URL("editor/browser/widget/codeEditor/codeEditorWidget.js", root), "utf8");
+      expect(editor).toContain("invokeWithinContext(fn) {");
+      // The label key: bound (and reset) in the widget's constructor, set only by its own toggle; the widget is lazy.
+      expect(widget).toContain("this._ctxSuggestWidgetDetailsVisible = SuggestContext.DetailsVisible.bindTo(_contextKeyService);");
+      const suggest = readFileSync(new URL("editor/contrib/suggest/browser/suggest.js", root), "utf8");
+      expect(suggest).toContain(`DetailsVisible: new RawContextKey('${SUGGEST_DETAILS_VISIBLE_KEY}', false`);
+      const ctrl = readFileSync(new URL("editor/contrib/suggest/browser/suggestController.js", root), "utf8");
+      expect(ctrl).toContain("static { this.ID = 'editor.contrib.suggestController'; }");
+      expect(ctrl).toContain("this.widget = this._toDispose.add(new WindowIdleValue(");
+      const standalone = readFileSync(new URL("editor/standalone/browser/standaloneCodeEditor.js", root), "utf8");
+      expect(standalone).toContain("createContextKey(key, defaultValue) {");
+      const storage = readFileSync(new URL("platform/storage/common/storage.js", root), "utf8");
+      expect(storage).toContain("export const IStorageService = createDecorator('storageService');");
+      expect(storage).toContain("onDidChangeValue(scope, key, disposable) {");
+    });
   });
 });

@@ -1,0 +1,13 @@
+// Monaco modules read for a value rather than for their side effects; Monaco ships no typings for its esm/vs paths.
+
+// The storage service's id, which the editor's instantiation service looks the service up by
+// (monacoInternals.ts suggestDetailsStorage).
+declare module "monaco-editor/esm/vs/platform/storage/common/storage.js" {
+  export const IStorageService: unknown;
+}
+
+// Monaco's own markdown parser, which renders hover and suggest details: hoverMarkdown.test.ts renders through it to
+// check that a server name cannot split a table cell into a link.
+declare module "monaco-editor/esm/vs/base/common/marked/marked.js" {
+  export const marked: { parse(markdown: string): string };
+}

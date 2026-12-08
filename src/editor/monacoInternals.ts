@@ -4,8 +4,10 @@
 // (providers.ts) needs it to merge late sidecar items into an open list, so this reads the editor's scoped context key
 // service (`CodeEditorWidget._contextKeyService`, key `suggestWidgetVisible`). A Monaco upgrade that renames either
 // makes this answer false — completion still works, late tier-2 items then wait for the next trigger — and
-// __tests__/monacoInternals.test.ts fails on the bundled sources first, so the upgrade sees it.
+// __tests__/monacoInternals.test.ts fails on the bundled sources first, so the upgrade sees it. Also the suggest
+// widget's "Show More" state (bindSuggestDetails, below).
 import type * as monaco from "monaco-editor";
+import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 
 /** The suggest widget's context key (`historyNavigationVisible` in Monaco's sources). */
 export const SUGGEST_VISIBLE_KEY = "suggestWidgetVisible";
@@ -33,5 +35,97 @@ export function clearSemanticTokens(model: monaco.editor.ITextModel): void {
     if (typeof part?.setSemanticTokens === "function") part.setSemanticTokens(null, false);
   } catch {
     /* a disposed model: nothing to clear */
+  }
+}
+
+/**
+ * The suggest widget's "Show More" key: whether the details pane (an item's documentation: a table's columns, a column's
+ * type) shows beside the list. Monaco reads it from its storage service on every render (suggestWidget.js
+ * `_isDetailsVisible`), default false, and Ctrl+Space in the list flips it; the standalone storage is in memory, so the
+ * choice is lost at quit.
+ */
+export const SUGGEST_DETAILS_KEY = "expandSuggestionDocs";
+/** StorageScope.PROFILE and StorageTarget.USER, the scope and target suggestWidget.js reads and writes the key with. */
+const PROFILE_SCOPE = 0;
+const USER_TARGET = 0;
+
+/** The part of Monaco's IStorageService the details binding uses. */
+export interface DetailsStorage {
+  getBoolean(key: string, scope: number, fallbackValue: boolean): boolean;
+  store(key: string, value: boolean, scope: number, target: number): void;
+  onDidChangeValue(scope: number, key: string, disposable: undefined): (listener: () => void) => { dispose(): void };
+}
+
+/**
+ * The editor's storage service (the one its suggest widget reads), through the editor's instantiation service
+ * (`CodeEditorWidget.invokeWithinContext`, not in the public typings). Undefined when Monaco's internals are not what
+ * this build expects: the pane then keeps Monaco's own default (hidden until Ctrl+Space).
+ */
+export function suggestDetailsStorage(editor: monaco.editor.ICodeEditor): DetailsStorage | undefined {
+  try {
+    const invoke = (editor as unknown as { invokeWithinContext?(fn: (a: { get(id: unknown): unknown }) => unknown): unknown }).invokeWithinContext;
+    if (typeof invoke !== "function") return undefined;
+    const s = invoke.call(editor, (a) => a.get(IStorageService)) as Partial<DetailsStorage> | undefined;
+    return typeof s?.getBoolean === "function" && typeof s.store === "function" && typeof s.onDidChangeValue === "function"
+      ? (s as DetailsStorage)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Keeps the suggest details pane in step with a setting: `apply` writes the wanted state into Monaco's storage (now and
+ * whenever the setting changes), and a Ctrl+Space in the list reports the new state through `onToggled`, so the choice
+ * outlives the session; writes of its own are not reported there. `onChanged` hears every later change, its own writes
+ * too (the editors' "Show More / Show Less" labels follow it: detailsVisibleKey; a label made later reads `shown`).
+ */
+export function bindSuggestDetails(
+  storage: DetailsStorage, wanted: () => boolean, onToggled: (shown: boolean) => void, onChanged: (shown: boolean) => void = () => {},
+) {
+  let writing = false;
+  const apply = () => {
+    const want = wanted();
+    if (storage.getBoolean(SUGGEST_DETAILS_KEY, PROFILE_SCOPE, false) === want) return;
+    writing = true;
+    try {
+      storage.store(SUGGEST_DETAILS_KEY, want, PROFILE_SCOPE, USER_TARGET);
+    } finally {
+      writing = false;
+    }
+  };
+  apply();
+  const shown = () => storage.getBoolean(SUGGEST_DETAILS_KEY, PROFILE_SCOPE, false);
+  const sub = storage.onDidChangeValue(PROFILE_SCOPE, SUGGEST_DETAILS_KEY, undefined)(() => {
+    const now = shown();
+    onChanged(now);
+    if (!writing) onToggled(now);
+  });
+  return { apply, shown, dispose: () => sub.dispose() };
+}
+
+/**
+ * The context key behind the suggest status bar's "Show More" / "Show Less" label (suggest.js
+ * `SuggestContext.DetailsVisible`). Monaco sets it only in its own toggle (suggestWidget.js `toggleDetails`), never
+ * from storage, so a pane opened through the storage key would still be labelled "Show More".
+ */
+export const SUGGEST_DETAILS_VISIBLE_KEY = "suggestWidgetDetailsVisible";
+
+/**
+ * A setter for an editor's details-visible key. The editor's suggest widget is made first (`SuggestController.widget`,
+ * a WindowIdleValue that Monaco fills at the next idle moment anyway): its constructor binds the same key and resets it
+ * to false, which would undo a value set before it. Undefined when Monaco's internals are not what this build expects;
+ * the label then keeps Monaco's own behaviour.
+ */
+export function detailsVisibleKey(editor: monaco.editor.ICodeEditor): ((shown: boolean) => void) | undefined {
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as { widget?: { value?: unknown } } | null;
+    // createContextKey is on StandaloneCodeEditor (standaloneCodeEditor.js), which a diff editor's inner editors are too.
+    const make = (editor as Partial<monaco.editor.IStandaloneCodeEditor>).createContextKey;
+    if (!ctrl?.widget?.value || typeof make !== "function") return undefined;
+    const key = make.call(editor, SUGGEST_DETAILS_VISIBLE_KEY, false) as monaco.editor.IContextKey<boolean>;
+    return (shown) => key.set(shown);
+  } catch {
+    return undefined;
   }
 }

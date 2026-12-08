@@ -207,6 +207,11 @@ export const settingDefs: SettingDef[] = [
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "tier-2", "ast", "completion"],
   },
   {
+    id: "suggestDetails", keys: ["suggestDetails"], page: "editor", group: "IntelliSense", label: "Show details beside suggestions",
+    description: "The suggestion list shows the highlighted table's columns, types and keys, or a column's type, next to it. Ctrl+Space in the list turns this on or off.",
+    control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "details", "columns", "documentation", "show more"],
+  },
+  {
     id: "autoAlias", keys: ["autoAlias"], page: "editor", group: "IntelliSense", label: "Add an alias when completing a table",
     description: "Completing a table after FROM or JOIN adds a short alias, as in Orders ord.",
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "alias", "completion"],

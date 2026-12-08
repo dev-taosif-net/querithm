@@ -104,6 +104,9 @@ function objKeys(o: SnapObject): { name: string; qualified: string } {
  */
 const EAGER_DOCS = 50;
 
+/** A column item's details pane (its one-row table), built only when finalize or Monaco asks for it. */
+const columnDoc = (qualified: string, col: SnapColumn, references: string | undefined) => () => columnLines(qualified, col, references).join("\n\n");
+
 /**
  * Whether a name needs delimiters, per dialect: depends on the name and the dialect only, and is asked for every
  * candidate on every keystroke (about 1.3 ms of a `FROM |` on 5,000 tables, 2026-11-25 profile). Bounded: cleared at 50,000.
@@ -983,8 +986,9 @@ class Builder {
       const cand: Cand = {
         label, kind: "column", group, match: prefixWith ? [name, label] : [name],
         detail: c.col ? columnDetail(c.col, refName(fk)) : `${kindNote}column`,
-        // Markdown, rendered untrusted: server names escaped (L10).
-        documentation: c.col ? columnLines(`${display}.${name}`, c.col, fk).join("\n\n") : `**${mdText(`${display}.${name}`)}**`,
+        // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
+        // only for the rows the list shows first (EAGER_DOCS); the rest when Monaco shows their details, like an object's.
+        ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
         usageKeys: [name.toLowerCase(), label.toLowerCase()],
       };
       if (prefixWith) cand.filterText = name;

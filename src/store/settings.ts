@@ -69,6 +69,11 @@ export interface Settings {
   aliasMask: string;
   /** Ask the sidecar for tier-2 (AST) completions. */
   tier2: boolean;
+  /**
+   * The suggestion list shows the highlighted item's details beside it (a table's columns, a column's type) without
+   * Ctrl+Space first; Ctrl+Space in the list turns it off or on and changes this setting too (monacoInternals.ts).
+   */
+  suggestDetails: boolean;
   autosave: boolean;
   /** Command id → shortcut ("Ctrl+Shift+Enter"). Overrides the defaults (§12 Keyboard model). */
   keybindings: Record<string, string>;
@@ -202,6 +207,7 @@ export const defaultSettings: Settings = {
   autoAlias: true,
   aliasMask: "",
   tier2: true,
+  suggestDetails: true,
   autosave: true,
   keybindings: {},
   reducedDecorations: false,

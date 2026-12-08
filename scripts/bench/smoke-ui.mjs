@@ -1217,6 +1217,16 @@ try {
   await shot("04-completion");
   const suggestions = await page.evaluate(() => [...document.querySelectorAll(".suggest-widget .monaco-list-row")].map((r) => r.getAttribute("aria-label")).slice(0, 8));
   console.log("suggestions", suggestions);
+  // The details pane shows beside the list without Ctrl+Space (suggestDetails, on by default): the highlighted column as
+  // a one-row table, like a table's hover.
+  const details = await page.waitForFunction(() => {
+    const d = document.querySelector(".suggest-details-container .suggest-details");
+    const visible = d && getComputedStyle(d).display !== "none" && d.getBoundingClientRect().width > 0;
+    return visible && d.querySelector(".docs table") ? d.querySelector(".docs")?.textContent ?? "" : false;
+  }, { timeout: 5_000 }).then((h) => h.jsonValue(), () => null);
+  if (!details) errors.push("the completion details pane did not show a column table without Ctrl+Space");
+  else if (!/Column\s*Type\s*Nullability/.test(details)) errors.push(`the completion details pane has no column table: ${details.slice(0, 200)}`);
+  await shot("04b-completion-details");
   await page.keyboard.press("Escape");
   // Estimated plan.
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
