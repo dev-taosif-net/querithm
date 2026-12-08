@@ -395,8 +395,83 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## Oracle follow-ups
+
+- **2026-12-08 · Oracle · sign-in other than a password (wallet, OS, token, proxy) not offered.** Moved here from
+  docs/plans/oracle-follow-ups.md; the decision and its preconditions are in [ARCHITECTURE.md](ARCHITECTURE.md) §16
+  ("Oracle sign-in other than a password"). Open because no user has asked for it, and each one adds a credential
+  outside the keyring or a file the sidecar would read. Next, only if picked up: an explicit credential and file-access
+  design (wallet / token file location and reads through picked-file tokens, §13 rules 1 and 6; how
+  `OracleConnectionStrings.Parse` treats pasted `WALLET_LOCATION` / `TOKEN_AUTH` / `PROXY_USER`; how TLS verification
+  and Verify full through a tunnel apply), then tests for the allowed credential path and a refusal with a reason for
+  every unsupported combination before the option appears in the profile dialog.
+
+- **2026-12-08 · Oracle · fresh-instance failures not reproduced.** D4 S13 saw, on the first run after the Oracle
+  fixture started, an unknown assertion fail in
+  `OracleMonitorTests.A_running_statement_is_cancelled_by_its_execution_and_its_session_stays` (the rig now reports it
+  instead of hanging) and the first actual plan refused as aged out. Rechecked 2026-12-08: `OracleMonitorTests` +
+  `OraclePlanIntegrationTests` 14/14 three times, each right after `ALTER SYSTEM FLUSH SHARED_POOL`; a freshly started
+  instance was not tried (the shared fixture cannot be restarted while other sessions use it, and a second Oracle does
+  not fit the Docker VM's memory). The actual plan now reads its run statistics up to 4 times in all, 250 ms apart, before refusing
+  (`OraclePlans.ReadStatisticsAsync`, never re-running the statement). Next: on CI's fresh fixture (or `docker compose
+  -p querithm-fixture … up -d oracle` on a fresh volume), run both classes first thing; if the monitor test fails, copy
+  its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
+  source (e.g. `V$SQL_PLAN_MONITOR`).
+
+- **2026-12-08 · Oracle · data compare on a database character set other than AL32UTF8 tested without a server.** On
+  such a database (other than US7ASCII / WE8ISO8859P1) VARCHAR2 / CHAR keys, and NCHAR / NVARCHAR2 keys anywhere but
+  AL32UTF8, keep Oracle's BINARY order, and the merge's out-of-order stop names the character set
+  (`IDataCompareDialect.KeyOrderCaveat`): such keys with characters that sort differently still cannot be compared.
+  Unit-tested only (`OracleDataCompareTests`,
+  `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`): the Free
+  image is AL32UTF8 only. MAX_STRING_SIZE = EXTENDED (8,191-character pieces) is likewise tested only as SQL text.
+  `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes, which over-counts non-ASCII names in a single-byte database.
+  Next: a WE8MSWIN1252 (and an EXTENDED) PDB or container in a CI job or a manual run; if users need such keys, order
+  them by their AL32UTF8 bytes through the same TO_CHAR pieces where the national conversion is lossless, or refuse them
+  up front.
+- **2026-12-09 · Oracle · a TIMESTAMP WITH TIME ZONE key within hours of 1582-10-15 stops the compare.** Core maps date
+  labels the same way for every engine (`KeyComparers.TryInstantTicks`, `Shift` at sidecar/Querithm.Core/Compare/KeyComparers.cs:239): an offset is plain label arithmetic, as SQL
+  Server's and PostgreSQL's proleptic dates need (labels 1582-10-05…14 are days there). Oracle's day after 1582-10-04 is
+  1582-10-15, so an Oracle key such as `1582-10-15 02:00 +05:00` (1582-10-04 21:00 UTC to Oracle) sorts on the server
+  before `1582-10-04 22:00 +00:00` while the merge puts it after: the compare stops as out of order, it never pairs rows
+  wrongly. Not fixed because Core's key normalising does not know which engine's calendar a side uses; the round-1 skip
+  of Oracle's ten days broke SQL Server instead (review of the Oracle follow-ups). Next, if a user needs it: let a
+  dialect name its calendar (Oracle: Julian before 1582-10-15) and pass it to `KeyComparers.Normalize` per side, with
+  `DataCompareTests` cases for both calendars.
+- **2026-12-09 · Oracle vs SQL Server · data compare trims VARCHAR2 keys only in the merge.** Pre-existing, found by the
+  Oracle follow-ups review: when SQL Server is either side, `ComparePlan.PaddedKeys` makes the merge trim trailing
+  blanks from every text key (sidecar/Querithm.Core/Compare/DataComparer.cs:55), but Oracle orders a VARCHAR2 key
+  untrimmed (`OracleDataCompare.OrderExpression` trims CHAR / NCHAR only). An Oracle VARCHAR2 key `' '`, or `'ab '`
+  beside `'ab' || CHR(9)`, arrives in an order the merge refuses: the compare stops as out of order (its message names
+  trailing spaces), it never pairs rows wrongly. Next: give `OrderExpression` the plan's padding (or let Core ask the
+  dialect for a trimmed order when the other side pads) and wrap VARCHAR2 keys in `RTRIM(col, ' ')` then, with an
+  Oracle-vs-SQL Server case in `DataCompareIntegrationTests`.
+
 ## Verification not yet run
 
+- **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
+  the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
+  `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
+  The long-key ORDER BY was measured with sqlplus on the fixture (ARCHITECTURE §16 "Oracle data compare": 0.73–0.84 s
+  one item, 0.85–1.14 s guarded pieces, 200,000 rows); #22.oracle keys on NUMBER, so its SQL is unchanged. Not run
+  because the bench's UI and engine metrics need a quiet machine and five sessions shared this one. Next: `pnpm bench --
+  --oracle` on a quiet machine after the merge; #11cold.oracle and #22.oracle must stay within 20 % of the last
+  `bench/results/` run.
+- **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
+  sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
+  tested. Rerun alone: the completion timing tests passed except
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (a latency budget); the three
+  `Security.PentestConnStrInjectionTests` socket-host cases fail because the test's Unix socket path under this
+  worktree's `bin` folder is longer than 108 characters ("invalid length for use with domain sockets"; the PostgreSQL
+  ones time out the same way). No completion, tier-2 or connection-string code changed on the branch. Next: run `dotnet
+  test sidecar` from the main checkout (shorter path) on a quiet machine after the merge into `dev`; any of these
+  failing there is real. Also consider a shorter temp directory for those socket tests so deep worktrees can run them.
+- **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
+  Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
+  `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
+  alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
+  on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
+  Oracle follow-ups branch; any failure that repeats there is real.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

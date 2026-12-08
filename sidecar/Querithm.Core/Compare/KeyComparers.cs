@@ -49,6 +49,143 @@ public static class KeyComparers
         DateTime.TryParseExact(s.Trim(), TimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v) ||
         DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v);
 
+    /// <summary>
+    /// A date/time label as a number that orders labels by value: <c>[-]YYYY-MM-DD[ HH:MI:SS[.F…]]</c> (Oracle's SYYYY: −1 is
+    /// 1 BC, up to 9 fractional digits, 100 ns kept) or anything <see cref="DateTime"/> reads. Days are counted as Oracle
+    /// counts them (measured on the 23ai fixture): before 1582-10-15 in the Julian calendar — every fourth year a leap year,
+    /// so 1500-02-29 and −0100-02-29 are days of their own — with SYYYY −Y as the astronomical year −Y (a year 0 lies
+    /// between −0001 and 0001), and from 1582-10-15 on in the Gregorian one. The two meet without a gap: a label another
+    /// engine may hold for 1582-10-05…14 (proleptic Gregorian) gets a day of its own just before 1582-10-15, so no two
+    /// labels share a value. The number is only compared (keys, the time tolerance of values), never shown.
+    /// </summary>
+    public static bool TryTicks(string s, out long ticks)
+    {
+        ticks = 0;
+        if (TryLabel(s, out var year, out var month, out var day, out var time))
+        {
+            // 23:59:59.99999995 rounds to the next day: the next day of the label's own calendar (Oracle's 1582-10-04 is
+            // followed by 1582-10-15), not the next number.
+            if (time >= TimeSpan.TicksPerDay)
+            {
+                // An "end of time" 9999-12-31 23:59:59.999999999 has no next day: the last tick, as SQL Server's
+                // datetime2(7) holds that value (9999-12-31 23:59:59.9999999).
+                if (year == 9999 && month == 12 && day == 31) time = TimeSpan.TicksPerDay - 1;
+                else
+                {
+                    if (!NextDay(ref year, ref month, ref day)) return false;
+                    time -= TimeSpan.TicksPerDay;
+                }
+            }
+            return FromLabel(year, month, day, time, out ticks);
+        }
+        return TryDateTime(s, out var dt) && FromLabel(dt.Year, dt.Month, dt.Day, dt.TimeOfDay.Ticks, out ticks);
+    }
+
+    static readonly long GregorianStartTicks = new DateTime(1582, 10, 15).Ticks;
+
+    static bool NextDay(ref long year, ref int month, ref int day)
+    {
+        if (year == 1582 && month == 10 && day == 4) { day = 15; return true; }
+        var gregorian = year > 1582 || (year == 1582 && (month > 10 || (month == 10 && day >= 15)));
+        var last = gregorian ? DateTime.DaysInMonth((int)year, month) : JulianDaysIn(year, month);
+        if (day > last) return false; // no such day (2023-02-29)
+        if (day < last) { day++; return true; }
+        day = 1;
+        if (month < 12) { month++; return true; }
+        month = 1;
+        year++; // astronomical years, as TryLabel gives them: Oracle's day count has a year 0 between −0001 and 0001
+        return true;
+    }
+
+    static bool FromLabel(long astronomicalYear, int month, int day, long time, out long ticks)
+    {
+        ticks = 0;
+        if (astronomicalYear > 1582 || (astronomicalYear == 1582 && (month > 10 || (month == 10 && day >= 15))))
+        {
+            if (astronomicalYear > 9999 || day > DateTime.DaysInMonth((int)astronomicalYear, month)) return false;
+            ticks = new DateTime((int)astronomicalYear, month, day).Ticks + time;
+            return true;
+        }
+        if (day > JulianDaysIn(astronomicalYear, month)) return false;
+        ticks = GregorianStartTicks + (JulianDays(astronomicalYear, month, day) - JulianDays(1582, 10, 15)) * TimeSpan.TicksPerDay + time;
+        return true;
+    }
+
+    /// <summary>
+    /// <c>[-]YYYY-MM-DD[( |T)HH:MI:SS[.F…]]</c>, nothing around it: the year as an astronomical year (SYYYY −Y is −Y; four
+    /// digits, Oracle's first year being −4712, so nothing overflows) and the time of day in ticks (at most 9 fractional
+    /// digits, rounded to the 100 ns tick). Anything else is left to <see cref="DateTime"/>.
+    /// </summary>
+    static bool TryLabel(string text, out long astronomicalYear, out int month, out int day, out long time)
+    {
+        astronomicalYear = 0;
+        month = day = 0;
+        time = 0;
+        var s = text.Trim();
+        var i = s.Length > 0 && s[0] == '-' ? 1 : 0;
+        long year = 0;
+        var yearDigits = 0;
+        while (i < s.Length && char.IsAsciiDigit(s[i]) && yearDigits < 5) { year = year * 10 + (s[i] - '0'); i++; yearDigits++; }
+        if (yearDigits != 4 || year == 0) return false;
+        int Two(ref int at, char before)
+        {
+            if (at + 3 > s.Length || s[at] != before || !char.IsAsciiDigit(s[at + 1]) || !char.IsAsciiDigit(s[at + 2])) return -1;
+            var v = (s[at + 1] - '0') * 10 + (s[at + 2] - '0');
+            at += 3;
+            return v;
+        }
+        month = Two(ref i, '-');
+        day = Two(ref i, '-');
+        if (month is < 1 or > 12 || day is < 1 or > 31) return false;
+        int hour = 0, minute = 0, second = 0;
+        long fraction = 0;
+        if (i < s.Length)
+        {
+            if (s[i] is not (' ' or 'T')) return false;
+            var at = i;
+            hour = Two(ref at, s[i]);
+            minute = Two(ref at, ':');
+            second = Two(ref at, ':');
+            if (hour is < 0 or > 23 || minute is < 0 or > 59 || second is < 0 or > 59) return false;
+            if (at < s.Length)
+            {
+                if (s[at] != '.') return false;
+                var digits = 0;
+                long nanos = 0;
+                for (at++; at < s.Length; at++, digits++)
+                {
+                    if (!char.IsAsciiDigit(s[at]) || digits >= 9) return false;
+                    nanos = nanos * 10 + (s[at] - '0');
+                }
+                if (digits == 0) return false;
+                for (var d = digits; d < 9; d++) nanos *= 10;
+                // Ticks are 100 ns: rounded, as DateTime reads 8 or 9 digits and as SQL Server's datetime2(7) stores them
+                // (an Oracle TIMESTAMP(9) value synced there comes back rounded); a carry into the next second adds up.
+                fraction = (nanos + 50) / 100;
+            }
+        }
+        astronomicalYear = s[0] == '-' ? -year : year;
+        time = ((hour * 60L + minute) * 60 + second) * TimeSpan.TicksPerSecond + fraction;
+        return true;
+    }
+
+    static int JulianDaysIn(long astronomicalYear, int month) => month switch
+    {
+        2 => ((astronomicalYear % 4) + 4) % 4 == 0 ? 29 : 28,
+        4 or 6 or 9 or 11 => 30,
+        _ => 31,
+    };
+
+    /// <summary>Days of a Julian calendar date from 1 March of the astronomical year 0 (a four-year cycle of 1,461 days).</summary>
+    static long JulianDays(long astronomicalYear, int month, int day)
+    {
+        var y = month <= 2 ? astronomicalYear - 1 : astronomicalYear;
+        var era = (y >= 0 ? y : y - 3) / 4;
+        var yoe = y - era * 4;
+        var doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        return era * 1461 + yoe * 365 + doy;
+    }
+
     /// <summary>"… +00:00" (SQL Server 121) and "…+00" / "…+05:30" (PostgreSQL) to an instant.</summary>
     public static bool TryOffset(string s, out DateTimeOffset v)
     {
@@ -59,6 +196,67 @@ public static class KeyComparers
         if (DateTimeOffset.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v)) return true;
         if (TryDateTime(s, out var dt)) { v = new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)); return true; }
         return false;
+    }
+
+    /// <summary>
+    /// A date/time with a numeric offset as its instant, in <see cref="TryTicks"/>' numbers (so a year before 1 or a Julian
+    /// leap day reads too): the label minus the offset — "… +05:30" (Oracle's TZR, SQL Server 121), "…+05:30" / "…+05"
+    /// (PostgreSQL), "Z", "UTC" or "GMT". Without an offset the label is taken as UTC. Null with the reason when the text
+    /// names a time zone region (Oracle's "Europe/Paris"): its offset on that day is not in the text.
+    /// </summary>
+    internal static bool TryInstantTicks(string s, out long ticks, out string? why)
+    {
+        ticks = 0;
+        why = null;
+        var t = s.Trim();
+        var space = t.LastIndexOf(' ');
+        if (space > 0 && t.IndexOf(' ') != space)
+        {
+            // "label time tail": the tail is an offset or a region.
+            var (label, tail) = (t[..space], t[(space + 1)..]);
+            if (OffsetMinutes(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, out ticks);
+            if (tail.Any(char.IsAsciiLetter) && tail is not ("BC" or "AD") && TryTicks(label, out _))
+            {
+                why = $"its time zone is a region ({(tail.Length > 40 ? tail[..40] + "…" : tail)}), whose offset on that day the text does not give: key on SYS_EXTRACT_UTC(column) in a custom query";
+                return false;
+            }
+        }
+        // "label+05:30" with no space before the offset (PostgreSQL).
+        var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
+        if (sign > 10 && OffsetMinutes(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
+        if (t.EndsWith('Z') && TryTicks(t[..^1], out var z)) { ticks = z; return true; }
+        if (TryTicks(t, out var utc)) { ticks = utc; return true; }
+        if (TryOffset(t, out var o)) return FromLabel(o.UtcDateTime.Year, o.UtcDateTime.Month, o.UtcDateTime.Day, o.UtcDateTime.TimeOfDay.Ticks, out ticks);
+        return false;
+    }
+
+    /// <summary>
+    /// The label's instant: the label's number minus the offset. Across the 1582 switch this is the proleptic arithmetic
+    /// SQL Server and PostgreSQL use (labels 1582-10-05…14 are days of their own); Oracle, whose day after 1582-10-04 is
+    /// 1582-10-15, orders an offset key within hours of the switch differently, and such a compare stops as out of order
+    /// rather than pair rows wrongly (Core cannot tell the engines' calendars apart here; OPEN-ITEMS).
+    /// </summary>
+    static bool Shift(long local, int offsetMinutes, out long ticks)
+    {
+        ticks = local - offsetMinutes * TimeSpan.TicksPerMinute;
+        return true;
+    }
+
+    /// <summary>"+HH:MM", "-HH:MM", "+HHMM", "+HH", "Z", "UTC", "GMT" as minutes east of UTC; null for anything else.</summary>
+    static int? OffsetMinutes(string tail)
+    {
+        if (tail is "Z" or "UTC" or "GMT" or "+00:00" or "-00:00") return 0;
+        if (tail.Length < 3 || tail[0] is not ('+' or '-') || !char.IsAsciiDigit(tail[1]) || !char.IsAsciiDigit(tail[2])) return null;
+        var hours = (tail[1] - '0') * 10 + (tail[2] - '0');
+        var rest = tail[3..];
+        if (rest.StartsWith(':')) rest = rest[1..];
+        int minutes;
+        if (rest.Length == 0) minutes = 0;
+        else if (rest.Length == 2 && char.IsAsciiDigit(rest[0]) && char.IsAsciiDigit(rest[1])) minutes = (rest[0] - '0') * 10 + (rest[1] - '0');
+        else return null;
+        if (hours > 18 || minutes > 59) return null;
+        var total = hours * 60 + minutes;
+        return tail[0] == '-' ? -total : total;
     }
 
     static bool TryBool(string s, out bool v)
@@ -100,9 +298,11 @@ public static class KeyComparers
             case ValueKind.Guid:
                 return Guid.TryParse(text, out var g) ? new CodePointString(g.ToString("D")) : throw Bad(column, text, "a GUID");
             case ValueKind.Date or ValueKind.DateTime:
-                return TryDateTime(text, out var dt) ? dt.Ticks : throw Bad(column, text, "a date/time");
+                return TryTicks(text, out var dt) ? dt : throw Bad(column, text, "a date/time");
             case ValueKind.DateTimeOffset:
-                return TryOffset(text, out var o) ? o.UtcTicks : throw Bad(column, text, "a date/time with offset");
+                return TryInstantTicks(text, out var o, out var why) ? o
+                    : why != null ? throw new QuerithmException("compareKey", $"Key column {column} cannot be compared: {why}.")
+                    : throw Bad(column, text, "a date/time with offset");
             case ValueKind.Time:
                 return TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out var ts) ? ts.Ticks : throw Bad(column, text, "a time");
             case ValueKind.Binary:
@@ -158,9 +358,9 @@ public static class KeyComparers
             return Guid.TryParse(a, out var p) && Guid.TryParse(b, out var q) ? p == q : string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         if (ks == ValueKind.Binary || kt == ValueKind.Binary) return Hex(a) == Hex(b);
         if (ks == ValueKind.DateTimeOffset || kt == ValueKind.DateTimeOffset)
-            return TryOffset(a, out var p) && TryOffset(b, out var q) && Math.Abs((p.UtcDateTime - q.UtcDateTime).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryInstantTicks(a, out var p, out _) && TryInstantTicks(b, out var q, out _) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (fs == "datetime" && ft == "datetime")
-            return TryDateTime(a, out var p) && TryDateTime(b, out var q) && Math.Abs((p - q).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryTicks(a, out var p) && TryTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (ks == ValueKind.Time && kt == ValueKind.Time)
             return TimeSpan.TryParse(a, CultureInfo.InvariantCulture, out var p) && TimeSpan.TryParse(b, CultureInfo.InvariantCulture, out var q) &&
                    Math.Abs((p - q).TotalMilliseconds) <= o.TimeToleranceMs;

@@ -319,6 +319,24 @@ public sealed class OracleProviderTests : IDisposable
         Assert.True(OracleProvider.MajorOf("18.4.0.0.0") < OracleProvider.MinimumMajor);
     }
 
+    /// <summary>
+    /// A server before 19c is refused at open with the version it runs and the one Querithm needs (the fixture runs 23ai,
+    /// so the decision is tested here; the open disposes the connection on any refusal), and the tab shows that text.
+    /// </summary>
+    [Theory]
+    [InlineData("18.4.0.0.0", "18.4.0.0.0", "This server runs Oracle 18.4.0.0.0. Querithm connects to Oracle 19c or later.")]
+    [InlineData("12.2.0.1.0", "12.2.0.1.0", "This server runs Oracle 12.2.0.1.0. Querithm connects to Oracle 19c or later.")]
+    [InlineData("11.2.0.4.0", "11.2.0.4.0", "This server runs Oracle 11.2.0.4.0. Querithm connects to Oracle 19c or later.")]
+    [InlineData("19.3.0.0.0", "19.3.0.0.0", null)]
+    [InlineData("23.26.0.0.0", "23.26.0.0.0", null)]
+    [InlineData(null, "unknown", null)]
+    [InlineData("garbage", "unknown", null)]
+    public void A_server_before_19c_is_refused_with_its_version(string? serverVersion, string shown, string? refusal)
+    {
+        Assert.Equal(refusal, OracleProvider.VersionRefusal(serverVersion, shown));
+        if (refusal != null) Assert.Equal(refusal, Assert.Single(_oracle.TranslateException(new NotSupportedException(refusal))).Message);
+    }
+
     // ---- databases, features, identity ----
 
     [Fact]

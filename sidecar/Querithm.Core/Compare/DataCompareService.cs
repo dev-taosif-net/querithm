@@ -182,14 +182,19 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         return (conn, () => pool.ReturnAsync(conn));
     }
 
-    async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, string sql, Func<DbDataReader, CancellationToken, Task<T>> read, CancellationToken ct)
+    Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, string sql, Func<DbDataReader, CancellationToken, Task<T>> read, CancellationToken ct) =>
+        ReadAsync(s, db, d, _ => sql, read, ct);
+
+    /// <param name="sqlFor">The SELECT for the connection the read borrowed (a dialect may order keys by what that server is).</param>
+    async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, Func<DbConnection, string> sqlFor, Func<DbDataReader, CancellationToken, Task<T>> read,
+        CancellationToken ct)
     {
         var (conn, release) = await BorrowForReadAsync(s, db, ct).ConfigureAwait(false);
         var tx = new ReadTransaction();
         try
         {
             await using var cmd = conn.Db.CreateCommand();
-            cmd.CommandText = sql;
+            cmd.CommandText = sqlFor(conn.Db);
             cmd.CommandTimeout = 0;
             await using var r = await ExecuteSnapshotReadAsync(s.Provider, conn.Db, d, cmd, tx, ct).ConfigureAwait(false);
             return await read(r, ct).ConfigureAwait(false);
@@ -336,14 +341,14 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     }
 
     /// <summary>SELECT of one side: every column as the grid's text form, ordered by the key in the compare's order.</summary>
-    static string SelectSql(Resolved r, ColumnPair[] key, ColumnPair[] values, bool source)
+    static string SelectSql(Resolved r, ColumnPair[] key, ColumnPair[] values, bool source, DbConnection connection)
     {
         var q = r.Edit;
         string Expr(string col) => r.Table != null ? q.Quote(col) : $"q.{q.Quote(col)}";
         string Name(ColumnPair c) => source ? c.Source : c.Target;
         string Type(string col) => r.Columns.First(c => string.Equals(c.Name, col, StringComparison.OrdinalIgnoreCase)).Type;
         var list = key.Concat(values).Select((c, i) => $"{q.ValueText(Expr(Name(c)), Type(Name(c)))} AS {q.Quote($"c{i}")}");
-        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), r.Compare.KindOf(Type(Name(c)))));
+        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), r.Compare.KindOf(Type(Name(c))), Type(Name(c)), connection));
         var (prefix, body) = r.Table != null ? ("", "") : r.Compare.DerivedQuery(r.Query!);
         var from = r.Table != null ? $"{q.Quote(r.Schema!)}.{q.Quote(r.Table)}" : $"(\n{body}\n) q";
         return $"{prefix}SELECT {string.Join(", ", list)} FROM {from} ORDER BY {string.Join(", ", order)}";
@@ -373,14 +378,19 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             pendingBytes = 0;
         }
         var state = ExecState.Done;
+        var caveats = new System.Collections.Concurrent.ConcurrentQueue<(string Role, string Text)>();
+        // A side's SELECT for the connection it borrowed, noting what that server may sort differently from the merge.
+        Func<DbConnection, string> Select(Resolved r, bool source) => db =>
+        {
+            foreach (var c in KeyOrderCaveats(r, st.Key, source, db)) caveats.Enqueue((source ? "source" : "target", c));
+            return SelectSql(r, st.Key, st.Columns, source, db);
+        };
         try
         {
             await executions.StreamFrameAsync(st.Exec, FrameKind.Schema, ResultSetEncoder.ToIpc(schema, null), ct).ConfigureAwait(false);
-            var srcSql = SelectSql(st.Source, st.Key, st.Columns, true);
-            var tgtSql = SelectSql(st.Target, st.Key, st.Columns, false);
             // Both readers stay open while the merge pulls from them: two connections, each streaming in key order.
-            var targetRows = Channel(st.Target, tgtSql, ct);
-            await ReadAsync(st.Source.Session, st.Source.Database, st.Source.Compare, srcSql, async (r, c) =>
+            var targetRows = Channel(st.Target, Select(st.Target, false), ct);
+            await ReadAsync(st.Source.Session, st.Source.Database, st.Source.Compare, Select(st.Source, true), async (r, c) =>
             {
                 await using var tgt = targetRows.GetAsyncEnumerator(c);
                 await using var src = Rows(r, c).GetAsyncEnumerator(c);
@@ -419,7 +429,14 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         {
             state = ExecState.Failed;
             st.Error = ex is QuerithmException ? ex.Message : $"{(ex is DbException ? "The server said: " : "")}{Logging.LogScrubber.Scrub(ex.Message)}";
-            log.LogInformation("Data compare {Id} failed: {Message}", st.Id, st.Error);
+            // Keys out of order where a side's server is known to sort some text differently: say why.
+            // Only the side the merge named ("The source returned keys …"): the other side's server is not the cause.
+            if (ex is QuerithmException { Code: "compareOrder" } && caveats.Where(c => ex.Message.StartsWith($"The {c.Role} ", StringComparison.Ordinal)).Select(c => c.Text).Distinct().ToList() is { Count: > 0 } why)
+                st.Error += " " + string.Join(" ", why);
+            // The tab's message may name a key's values (a repeated or out-of-order key); user data stays out of the log
+            // (CLAUDE.md §3): only why, as a code, and the key's column names.
+            log.LogInformation("Data compare {Id} failed: {Reason}, key {Key}", st.Id, ex is QuerithmException q ? q.Code : ex.GetType().Name,
+                string.Join(", ", st.Key.Select(k => k.Source)));
         }
         finally
         {
@@ -441,14 +458,14 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     }
 
     /// <summary>The target side as a lazily started stream (it opens its reader when the merge first asks for a row).</summary>
-    async IAsyncEnumerable<string?[]> Channel(Resolved r, string sql, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    async IAsyncEnumerable<string?[]> Channel(Resolved r, Func<DbConnection, string> sqlFor, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         var (conn, release) = await BorrowForReadAsync(r.Session, r.Database, ct).ConfigureAwait(false);
         var tx = new ReadTransaction();
         try
         {
             await using var cmd = conn.Db.CreateCommand();
-            cmd.CommandText = sql;
+            cmd.CommandText = sqlFor(conn.Db);
             cmd.CommandTimeout = 0;
             await using var reader = await ExecuteSnapshotReadAsync(r.Session.Provider, conn.Db, r.Compare, cmd, tx, ct).ConfigureAwait(false);
             await foreach (var row in Rows(reader, ct).ConfigureAwait(false)) yield return row;
@@ -457,6 +474,20 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         {
             await EndReadAsync(r.Session.Provider, conn.Db, tx).ConfigureAwait(false);
             await release().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// What a key column's server may sort differently from the compare's order on this connection
+    /// (<see cref="IDataCompareDialect.KeyOrderCaveat"/>), named with the column and side; null when nothing is known.
+    /// </summary>
+    static IEnumerable<string> KeyOrderCaveats(Resolved r, ColumnPair[] key, bool source, DbConnection db)
+    {
+        foreach (var k in key)
+        {
+            var name = source ? k.Source : k.Target;
+            var type = r.Columns.First(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)).Type;
+            if (r.Compare.KeyOrderCaveat(db, type) is { } why) yield return $"{name} in the {(source ? "source" : "target")}: {why}";
         }
     }
 

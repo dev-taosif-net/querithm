@@ -46,6 +46,127 @@ public class DataCompareTests
         Assert.True(a.CompareTo(b) < 0);
     }
 
+    /// <summary>
+    /// Oracle prints a year before 1 signed (SYYYY). Such a DATE / TIMESTAMP key orders by value before every AD one;
+    /// before, it was "not a date/time" and the compare stopped midway. Days follow Oracle as measured on the 23ai fixture:
+    /// Julian leap years, SYYYY −Y as the astronomical year −Y (−0004-02-29 exists, −0001-02-29 is ORA-01839), and 367 days
+    /// from −0001-12-31 to 0001-01-01.
+    /// </summary>
+    [Fact]
+    public void BC_dates_order_by_value_before_AD_ones_and_compare_within_the_tolerance()
+    {
+        string[] chronological =
+        [
+            "-4712-01-01 00:00:00", "-0100-03-04 05:06:07", "-0100-03-04 05:06:07.25", "-0004-02-29 00:00:00", "-0004-03-01 00:00:00",
+            "-0001-12-31 23:59:59.999999999", "0001-01-01 00:00:00", "0100-03-04 05:06:07", "2026-01-02 03:04:05.123456",
+        ];
+        var keys = chronological.Select(t => KeyComparers.Normalize(ValueKind.DateTime, t, false, "d")).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, $"{chronological[i - 1]} < {chronological[i]}");
+        Assert.Equal(0, KeyComparers.CompareKeys([KeyComparers.Normalize(ValueKind.DateTime, "-0100-03-04 05:06:07.250", false, "d")], [keys[2]]));
+        Assert.True(KeyComparers.TryTicks("-0004-02-29", out var leap));
+        Assert.True(KeyComparers.TryTicks("-0004-03-01", out var march));
+        Assert.Equal(TimeSpan.TicksPerDay, march - leap);
+        Assert.True(KeyComparers.TryTicks("0001-01-01", out var ad1));
+        Assert.True(KeyComparers.TryTicks("-0001-12-31 00:00:00", out var bc1));
+        Assert.Equal(367 * TimeSpan.TicksPerDay, ad1 - bc1); // Oracle: TO_DATE('0001-01-01') - TO_DATE('-0001-12-31') = 367
+        // Julian, not Gregorian: −0100 has a 29 February the Gregorian calendar lacks. Before, it read as 1 March and the
+        // two keys collided.
+        Assert.True(KeyComparers.TryTicks("-0100-02-29", out var julianLeap));
+        Assert.True(KeyComparers.TryTicks("-0100-03-01", out var julianMarch));
+        Assert.Equal(TimeSpan.TicksPerDay, julianMarch - julianLeap);
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-02-29", "-0100-03-01", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07.000000001", "-0100-03-04 05:06:07.000000009", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07", "0100-03-04 05:06:07", O));
+        foreach (var bad in new[] { "-0000-01-01", "-0100-13-01", "-0100-03-04 25:00:00", "-0100-03-04x", "-01-03-04", "-0100-03-04 05:06:07.", "-0100-03-04 05:06:07.1234567890",
+                     "-0001-02-29", "-0005-02-29", "-0101-02-29", "-0100-04-31", "-99999-01-01", "-012345-01-01" })
+            Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, bad, false, "d")).Code);
+    }
+
+    /// <summary>
+    /// Oracle dates before 1582-10-15 are Julian: 1500-02-29 is a day of its own (before, DateTime refused it and the
+    /// compare stopped midway). Labels keep their order across the switch to the Gregorian calendar, and no two labels meet:
+    /// 1582-10-04 is the day before 1582-10-15, and 1582-10-05…14 (dates another engine may hold) fall between them.
+    /// </summary>
+    [Fact]
+    public void AD_Julian_leap_days_before_1582_order_by_value_and_labels_never_meet()
+    {
+        string[] chronological =
+        [
+            "1500-02-28 23:59:59", "1500-02-29", "1500-02-29 12:00:00", "1500-03-01", "1582-10-04 23:00:00", "1582-10-05", "1582-10-14",
+            "1582-10-15", "1600-02-29", "1700-02-28", "2026-01-02 03:04:05.123456789",
+        ];
+        var keys = chronological.Select(t => KeyComparers.Normalize(ValueKind.DateTime, t, false, "d")).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, $"{chronological[i - 1]} < {chronological[i]}");
+        Assert.True(KeyComparers.TryTicks("1582-10-04", out var lastJulian));
+        Assert.True(KeyComparers.TryTicks("1582-10-15", out var firstGregorian));
+        Assert.True(firstGregorian > lastJulian);
+        // Past 7 fractional digits the 100 ns tick is rounded, as DateTime reads it and as SQL Server's datetime2(7) stores
+        // an Oracle TIMESTAMP(9) value synced to it (truncating made the two differ on every compare after a sync).
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.123456789", out var nine));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.1234568", out var seven));
+        Assert.Equal(seven, nine);
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.12345674", out var down));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:00.1234567", out var sevenDown));
+        Assert.Equal(sevenDown, down);
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:00:59.99999999", out var carried));
+        Assert.True(KeyComparers.TryTicks("2024-01-01 10:01:00", out var next));
+        Assert.Equal(next, carried);
+        // A carry into the next day steps through Oracle's calendar: the day after 1582-10-04 is 1582-10-15.
+        Assert.True(KeyComparers.TryTicks("1582-10-04 23:59:59.99999995", out var beforeSwitch));
+        Assert.True(KeyComparers.TryTicks("1582-10-15", out var switchDay));
+        Assert.Equal(switchDay, beforeSwitch);
+        Assert.Equal((long)KeyComparers.Normalize(ValueKind.DateTimeOffset, "1582-10-15 05:00:00 +00:00", false, "ts"),
+            (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, "1582-10-04 23:59:59.99999995 -05:00", false, "ts"));
+        Assert.True(KeyComparers.TryTicks("-0004-12-31 23:59:59.99999995", out var yearEnd));
+        Assert.True(KeyComparers.TryTicks("-0003-01-01", out var newYear));
+        Assert.Equal(newYear, yearEnd);
+        Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:05", out var modern));
+        Assert.True(KeyComparers.TryTicks("2026-01-02 03:04:06", out var second));
+        Assert.Equal(TimeSpan.TicksPerSecond, second - modern);
+        Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, "1700-02-29", false, "d")).Code); // Gregorian: no leap day
+        Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, "1500-02-30", false, "d")).Code);
+    }
+
+    /// <summary>
+    /// A TIMESTAMP WITH TIME ZONE key before year 1 (Oracle's "SYYYY-MM-DD HH24:MI:SS.FF TZR") is an instant like any
+    /// other: its offset applied, ordered with AD ones (before, "not a date/time with offset" midway). A region name gives
+    /// no offset for that day: refused with that reason.
+    /// </summary>
+    [Fact]
+    public void Offset_keys_before_year_1_and_Julian_dates_are_instants_and_a_region_is_refused_with_the_reason()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts");
+        Assert.Equal(K("-0100-03-04 05:06:07.250000000 +05:00"), K("-0100-03-04 00:06:07.250000000 +00:00"));
+        Assert.Equal(K("-0100-03-04 05:06:07 +05:00"), K("-0100-03-04 00:06:07 UTC"));
+        Assert.True(K("-0100-03-04 05:06:07 +05:00") < K("0001-01-01 00:00:00 +00:00"));
+        Assert.Equal(K("1500-02-29 10:00:00 +02:00"), K("1500-02-29 08:00:00 +00:00"));
+        Assert.Equal(K("2026-10-21 12:00:00.0000000 +02:00"), K("2026-10-21 10:00:00+00"));
+        Assert.Equal(K("2026-10-21 12:00:00-02"), K("2026-10-21 14:00:00Z"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "-0100-03-04 05:06:07 +05:00", "-0100-03-04 00:06:07 +00:00", O));
+        // Across the 1582 switch an offset is plain label arithmetic, as SQL Server and PostgreSQL order their proleptic
+        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Oracle, whose day after 1582-10-04 is
+        // 1582-10-15, orders such a key differently; that compare stops as out of order: OPEN-ITEMS.)
+        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-14 21:00:00 +00:00"));
+        Assert.True(K("1582-10-15 02:00:00 +05:00") > K("1582-10-10 00:00:00 +00:00"));
+        // An "end of time" 9999-12-31 23:59:59.999999999 rounds to the last tick there is, not to a year 10000 nobody can read.
+        Assert.True(K("9999-12-31 23:59:59.999999999 +00:00") > K("9999-12-31 23:59:59.9999990 +00:00"));
+        Assert.True(KeyComparers.TryTicks("9999-12-31 23:59:59.999999999", out var endOfTime));
+        Assert.True(KeyComparers.TryTicks("9999-12-31 23:59:59.9999999", out var lastTick));
+        Assert.Equal(lastTick, endOfTime); // the last tick, as SQL Server's datetime2(7) stores it
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "9999-12-31 23:59:59.999999999", "9999-12-31 23:59:59.9999999", O));
+        Assert.False(KeyComparers.TryTicks("2023-02-29 23:59:59.99999995", out _)); // no such day, whatever the carry
+        // Without an offset the label is UTC, on every computer (before, this computer's own time zone).
+        Assert.Equal(K("2024-01-01 10:00:00 +00:00"), K("2024-01-01 10:00:00"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTime, "2024-01-01 10:00:00 +00:00", "2024-01-01 10:00:00", O));
+        // PostgreSQL's era suffix is not a time zone region.
+        var era = Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTimeOffset, "0044-03-15 10:00:00+00 BC", false, "ts"));
+        Assert.DoesNotContain("region", era.Message);
+        var region = Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTimeOffset, "-0100-03-04 05:06:07.000000 EUROPE/PARIS", false, "ts"));
+        Assert.Equal("compareKey", region.Code);
+        Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Message);
+        Assert.Contains("SYS_EXTRACT_UTC", region.Message);
+    }
+
     [Fact]
     public void Numbers_dates_and_offsets_order_by_value()
     {
@@ -408,7 +529,7 @@ public class DataCompareTests
 
     /// <summary>A fake SQL Server with tables dbo.s and dbo.t (id int, v nvarchar) whose ordered reads return the rows given.</summary>
     internal static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, string Sid)> FakeCompareAsync(IFrameSink frames, object?[][] source, object?[][] target,
-        Action<Fakes.FakeDbProvider>? setup = null)
+        Action<Fakes.FakeDbProvider>? setup = null, Microsoft.Extensions.Logging.ILoggerFactory? logs = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit() };
         provider.Handler = (cmd, ct) =>
@@ -420,7 +541,7 @@ public class DataCompareTests
         setup?.Invoke(provider);
         var notifier = new CapturingNotifier();
         var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), frames, notifier,
-            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
+            logs ?? Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
         var profile = services.Profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
         services.Metadata.Store.ApplyRefresh(profile.Id, "db", true,
             [new ObjectStamp(1, "dbo", "s", ObjectKind.Table, 1, null), new ObjectStamp(2, "dbo", "t", ObjectKind.Table, 1, null)], [],
@@ -434,7 +555,8 @@ public class DataCompareTests
         return (services, notifier, sid);
     }
 
-    internal static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid)
+    internal static async Task<(DataCompareStart Start, DataCompareProgressEvent Done)> CompareAsync(Querithm.Host.Services services, CapturingNotifier notifier, string sid,
+        bool expectError = false)
     {
         var start = await services.DataCompare.StartAsync(new DataCompareParams
         {
@@ -449,7 +571,7 @@ public class DataCompareTests
             Assert.True(DateTime.UtcNow < end, "the compare did not finish");
             await Task.Delay(10);
         }
-        Assert.Null(done.Error);
+        if (!expectError) Assert.Null(done.Error);
         return (start, done);
     }
 
@@ -577,6 +699,89 @@ public class DataCompareTests
         public bool QueryTypesFromProvider => inner.QueryTypesFromProvider;
         public bool SnapshotTooOld(Exception ex) => ex is SnapshotError;
         public TimeSpan SnapshotRetryDelay => TimeSpan.Zero;
+    }
+
+    /// <summary>Every logger of the sidecar writes into one list (CLAUDE.md §3: what may reach the log file).</summary>
+    sealed class CapturingLoggerFactory : Microsoft.Extensions.Logging.ILoggerFactory
+    {
+        public MonitorServiceTests.CapturingLogger Logger { get; } = new();
+        public Microsoft.Extensions.Logging.ILogger CreateLogger(string categoryName) => Logger;
+        public void AddProvider(Microsoft.Extensions.Logging.ILoggerProvider provider) { }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// A compare that stops on a key value (repeated, out of order, not a number) shows the value in the tab's message, but
+    /// the log line says only the reason's code and the key's column names: key values are user data (CLAUDE.md §3), and
+    /// before, the whole message — values included — was logged at Information level.
+    /// </summary>
+    [Theory]
+    [InlineData("4242424242", "4242424242", "is not unique")]
+    [InlineData("9191919191", "1717171717", "order the compare cannot reproduce")]
+    [InlineData("SECRET-KEY-42", "SECRET-KEY-43", "is not a number")]
+    public async Task A_compare_stopped_by_a_key_value_shows_it_in_the_tab_and_never_logs_it(string first, string second, string reason)
+    {
+        var logs = new CapturingLoggerFactory();
+        var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), [[first, "a"], [second, "b"]], Rows(1, 2), logs: logs);
+        await using var _ = services;
+        var (_, done) = await CompareAsync(services, notifier, sid, expectError: true);
+        Assert.Contains(reason, done.Error);
+        Assert.True(done.Error!.Contains(first) || done.Error.Contains(second), done.Error); // the tab still names the row
+        var logged = string.Join("\n", logs.Logger.Lines);
+        Assert.Contains("failed", logged);
+        Assert.Contains("id", logged); // the key's column name
+        Assert.DoesNotContain(first, logged);
+        Assert.DoesNotContain(second, logged);
+    }
+
+    /// <summary>SQL Server's dialect whose server may sort the key differently from the compare (as Oracle on WE8MSWIN1252).</summary>
+    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string?> Asked { get; } = new();
+        public ValueKind KindOf(string? columnType) => inner.KindOf(columnType);
+        public string OrderExpression(string columnExpr, ValueKind kind) => inner.OrderExpression(columnExpr, kind);
+        public bool PadsTrailingSpaces => inner.PadsTrailingSpaces;
+        public string? QueryRefusal(string sql) => inner.QueryRefusal(sql);
+        public (string Prefix, string Body) DerivedQuery(string sql) => inner.DerivedQuery(sql);
+        public string IsolationHint => inner.IsolationHint;
+        public (string On, string Off)? IdentityInsert(string table) => inner.IdentityInsert(table);
+        public string? InsertOverriding => inner.InsertOverriding;
+        public int InsertBatch => inner.InsertBatch;
+        public (string Begin, string Commit) SyncTransaction => inner.SyncTransaction;
+        public string? KeyOrderCaveat(System.Data.Common.DbConnection connection, string? columnType)
+        {
+            Asked.Enqueue(columnType);
+            return why;
+        }
+    }
+
+    /// <summary>
+    /// A server that may sort a key differently from the compare does not stop a compare whose keys arrive in order (plain
+    /// keys sort alike either way); when they do arrive out of order, the merge's message names why.
+    /// </summary>
+    [Fact]
+    public async Task Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before()
+    {
+        KeyOrderCaveatDialect? dialect = null;
+        const string Why = "Oracle sorts VARCHAR2 text by the bytes of the database character set WE8MSWIN1252.";
+        var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2), Rows(2, 2), p =>
+            p.DataCompareImpl = dialect = new KeyOrderCaveatDialect(p.DataCompareImpl!, Why));
+        await using (services)
+        {
+            var (_, done) = await CompareAsync(services, notifier, sid);
+            Assert.Equal((1, 0, 2), (done.SourceOnly, done.TargetOnly, done.Identical));
+            Assert.Contains("int", dialect!.Asked); // asked on each reading connection
+        }
+
+        var (s2, n2, sid2) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2).Reverse().ToArray(), Rows(2, 2), p =>
+            p.DataCompareImpl = new KeyOrderCaveatDialect(p.DataCompareImpl!, Why));
+        await using (s2)
+        {
+            var (_, failed) = await CompareAsync(s2, n2, sid2, expectError: true);
+            Assert.Contains("returned keys in an order the compare cannot reproduce", failed.Error);
+            Assert.Contains("id in the source: " + Why, failed.Error);
+            Assert.DoesNotContain("id in the target", failed.Error); // only the side that arrived out of order
+        }
     }
 
     [Theory]
