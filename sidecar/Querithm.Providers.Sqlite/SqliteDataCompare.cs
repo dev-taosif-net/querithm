@@ -98,6 +98,11 @@ public sealed class SqliteDataCompare : IDataCompareDialect
         var keys = request.KeyColumns;
         var notNull = new bool[keys.Count];
         var folding = new string?[keys.Count];
+        // Columns that can hold numbers (no affinity, INTEGER, NUMERIC or REAL; a query's always): a real of 2^53 or more is
+        // read as round-trip text that does not order exactly against integers (beside them, or on the other side), so it
+        // is looked for. A rowid alias holds integers only; a TEXT column holds no numbers.
+        var mixable = Enumerable.Repeat(request.Table == null, keys.Count).ToArray();
+        var numbers = new KeyNumbers[keys.Count];
         var unique = false;
         string from;
         var prefix = "";
@@ -122,6 +127,9 @@ public sealed class SqliteDataCompare : IDataCompareDialect
                 notNull[i] = Convert.ToInt64(col[2], CultureInfo.InvariantCulture) == 1 || SqliteNames.Comparer.Equals(r(col, 0), alias)
                              || (withoutRowid && Convert.ToInt64(col[3], CultureInfo.InvariantCulture) > 0);
                 if (shape?.Find(keys[i])?.Collation is { } coll && !string.Equals(coll, "BINARY", StringComparison.OrdinalIgnoreCase)) folding[i] = coll;
+                var isAlias = SqliteNames.Comparer.Equals(r(col, 0), alias);
+                mixable[i] = !isAlias && SqliteTypes.AffinityOf(r(col, 1)) is SqliteAffinity.Blob or SqliteAffinity.Integer or SqliteAffinity.Numeric or SqliteAffinity.Real;
+                if (isAlias) numbers[i] = new KeyNumbers(true, false);
             }
             unique = alias != null && keys.Contains(alias, SqliteNames.Comparer);
             // A unique index without WHERE over key columns only (no expression) proves the key unique, whatever its collation:
@@ -147,13 +155,14 @@ public sealed class SqliteDataCompare : IDataCompareDialect
         // One scan for what the catalog cannot tell: NULLs in a nullable key column, the classes each key column holds, text
         // in a column that folds it (or in a UTF-16 file).
         StorageClass[][]? classes = null;
-        var scan = Enumerable.Range(0, keys.Count).Where(i => !notNull[i] || request.WantClasses || folding[i] != null || utf16).ToList();
+        var scan = Enumerable.Range(0, keys.Count).Where(i => !notNull[i] || request.WantClasses[i] || folding[i] != null || utf16 || mixable[i]).ToList();
         if (scan.Count > 0)
         {
             var list = scan.SelectMany(i => new[]
             {
                 $"max({exprs[i]} IS NULL)", $"max(typeof({exprs[i]}) = 'integer')", $"max(typeof({exprs[i]}) = 'real')",
                 $"max(typeof({exprs[i]}) = 'text')", $"max(typeof({exprs[i]}) = 'blob')",
+                $"max(typeof({exprs[i]}) = 'real' AND abs({exprs[i]}) >= 9007199254740992.0)",
             });
             var row = (await RowsAsync(connection, $"{prefix}SELECT {string.Join(", ", list)} FROM {from}", ct).ConfigureAwait(false))[0];
             bool Has(int at) => row[at] != null && Convert.ToInt64(row[at], CultureInfo.InvariantCulture) == 1;
@@ -161,12 +170,16 @@ public sealed class SqliteDataCompare : IDataCompareDialect
             for (var n = 0; n < scan.Count; n++)
             {
                 var i = scan[n];
-                var at = n * 5;
+                var at = n * 6;
                 if (Has(at)) return new KeyProof($"{keys[i]} is NULL in some rows, and a row with a NULL key cannot be matched. Choose key columns that are never NULL.");
                 if (folding[i] != null && Has(at + 3))
                     return new KeyProof($"{keys[i]} compares text with the {folding[i]} collation, under which different text can be one key; the compare matches keys by their exact text.");
                 if (utf16 && Has(at + 3))
                     return new KeyProof($"{keys[i]} holds text, and this file stores text as {encoding}, which SQLite orders by its bytes rather than by character; choose a numeric or blob key.");
+                // A real of 2^53 or more beside integers (or against a typed number) has no exact order in its text form.
+                if (Has(at + 5) && (Has(at + 1) || request.WantClasses[i]))
+                    return new KeyProof(BigReals(keys[i], Has(at + 1) ? "integers" : "the other side's exact numbers"));
+                numbers[i] = new KeyNumbers(Has(at + 1), Has(at + 5));
                 classes[i] = new[] { StorageClass.Integer, StorageClass.Real, StorageClass.Text, StorageClass.Blob }.Where((_, k) => Has(at + 1 + k)).ToArray();
             }
             for (var i = 0; i < keys.Count; i++) classes[i] ??= [];
@@ -180,10 +193,14 @@ public sealed class SqliteDataCompare : IDataCompareDialect
             if (repeats.Count > 0)
                 return new KeyProof($"({string.Join(", ", keys)}) repeats in some rows, so it does not identify one row. Choose a primary key, a unique index, or columns whose values never repeat.");
         }
-        return new KeyProof(null, classes);
+        return new KeyProof(null, classes, Numbers: numbers);
 
         static string r(object?[] row, int i) => Convert.ToString(row[i], CultureInfo.InvariantCulture) ?? "";
     }
+
+    /// <summary>Why a key column whose reals of 2^53 or more meet <paramref name="beside"/> cannot be compared exactly.</summary>
+    static string BigReals(string key, string beside) =>
+        $"{key} holds reals of 2^53 (9,007,199,254,740,992) or more beside {beside}: their order against them cannot be read exactly. Choose another key.";
 
     static async Task<List<object?[]>> RowsAsync(DbConnection c, string sql, CancellationToken ct, params (string Name, string Value)[] args)
     {

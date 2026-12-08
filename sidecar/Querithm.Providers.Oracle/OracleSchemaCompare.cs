@@ -425,6 +425,8 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
             _ => t.Text,
         }).ToList();
 
+    public IReadOnlyList<string> CodeTokens(string text) => OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);

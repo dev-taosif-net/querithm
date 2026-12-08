@@ -112,14 +112,18 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
         string[] PkOf(string table) => colsByTable.TryGetValue(table, out var rows)
             ? rows.Where(r => L(r[6]) > 0).OrderBy(r => L(r[6])).Select(r => S(r[2])).ToArray() : [];
 
+        var relations = names.Concat(entries.Where(e => e.Type == "view").Select(e => e.Name)).ToList();
         var model = new List<ModelTable>();
         foreach (var e in tables)
         {
             ct.ThrowIfCancellationRequested();
-            var shape = e.Sql != null ? SqliteTableShape.Parse(e.Sql) : null;
             var rows = colsByTable.GetValueOrDefault(e.Name) ?? [];
             var indexes = idxByTable.GetValueOrDefault(e.Name) ?? [];
             var colNames = rows.Select(r => S(r[2])).ToArray();
+            // Double-quoted literals in single quotes, so a compare folds the case of names only (never of literals).
+            var known = colNames.Concat(relations).ToList();
+            var sql = e.Sql != null ? SqliteTableShape.Literalize(e.Sql, known) : null;
+            var shape = sql != null ? SqliteTableShape.Parse(sql) : null;
             var pkRows = rows.Where(r => L(r[6]) > 0).OrderBy(r => L(r[6])).ToList();
             // A rowid alias: one INTEGER key column of a rowid table with no index of its own (INTEGER PRIMARY KEY DESC has one).
             var alias = pkRows.Count == 1 && string.Equals(S(pkRows[0][3]), "INTEGER", StringComparison.OrdinalIgnoreCase) && shape?.WithoutRowid != true
@@ -133,7 +137,8 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
                 var computed = hidden is 2 or 3 ? part?.Generated ?? "" : null;
                 return new ModelColumn
                 {
-                    Name = name, Type = CanonicalType(S(r[3])), Nullable = L(r[4]) == 0, Default = r[5] as string, Collation = collation,
+                    Name = name, Type = CanonicalType(S(r[3])), Nullable = L(r[4]) == 0,
+                    Default = r[5] is string dflt ? SqliteTableShape.Literalize(dflt, known, expression: true) : null, Collation = collation,
                     Computed = computed, Persisted = hidden == 3, Uses = computed != null ? SqliteTableShape.Names(computed, colNames) : null,
                     Identity = SqliteNames.Comparer.Equals(name, alias) ? shape?.AutoIncrement == true ? "rowid alias, autoincrement" : "rowid alias" : null,
                 };
@@ -153,13 +158,19 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
                 switch (S(ix[3]))
                 {
                     case "u":
-                        uniques.Add(new ModelKey { Name = ixName, SystemNamed = true, Columns = colList, Descending = desc.Any(x => x) ? desc : null });
+                        // Named as written (CONSTRAINT name), else by its columns: the autoindex name says nothing.
+                        var written = shape?.Uniques.FirstOrDefault(u => u.Columns.Length == colList.Length && u.Columns.All(x => colList.Contains(x, SqliteNames.Comparer)));
+                        uniques.Add(new ModelKey
+                        {
+                            Name = written?.Name ?? $"UNIQUE ({string.Join(", ", colList)})", SystemNamed = written?.Name == null, Columns = colList,
+                            Descending = desc.Any(x => x) ? desc : null,
+                        });
                         break;
-                    case "c" when indexSql.TryGetValue(ixName, out var sql):
+                    case "c" when indexSql.TryGetValue(ixName, out var ixSql):
                         modelIndexes.Add(new ModelIndex
                         {
                             Name = ixName, Unique = L(ix[2]) == 1, Columns = colList, Descending = desc.Any(x => x) ? desc : null,
-                            Filter = L(ix[4]) == 1 ? IndexWhere(sql) : null, Definition = IndexDefinition(sql, ixName, e.Name, L(ix[2]) == 1),
+                            Filter = L(ix[4]) == 1 ? IndexWhere(ixSql) : null, Definition = IndexDefinition(ixSql, ixName, e.Name, L(ix[2]) == 1),
                         });
                         break;
                 }
@@ -170,10 +181,15 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
                 var parent = S(list[0][3]);
                 var to = list.Select(r => r[5] as string).ToArray();
                 var refCols = to.All(x => x != null) ? to.Select(x => x!).ToArray() : PkOf(parent);
+                var fkCols = list.Select(r => S(r[4])).ToArray();
+                // Named as written (CONSTRAINT name), else by its columns and parent (pragma ids shift as keys are added).
+                var written = shape?.ForeignKeys.FirstOrDefault(f => SqliteNames.Comparer.Equals(f.Parent, parent)
+                    && f.Columns.Length == fkCols.Length && f.Columns.Zip(fkCols).All(p => SqliteNames.Comparer.Equals(p.First, p.Second)));
                 return new ModelFk
                 {
-                    Name = $"fk_{g.Key.ToString(CultureInfo.InvariantCulture)}", SystemNamed = true, Columns = list.Select(r => S(r[4])).ToArray(),
+                    Name = written?.Name ?? $"({string.Join(", ", fkCols)}) → {parent}", SystemNamed = written?.Name == null, Columns = fkCols,
                     RefSchema = "main", RefTable = parent, RefColumns = refCols, OnUpdate = S(list[0][6]), OnDelete = S(list[0][7]),
+                    Deferrable = written?.Deferrable == true,
                 };
             }).ToArray();
             var checks = (shape?.Checks ?? []).Select((x, i) => new ModelCheck
@@ -183,11 +199,10 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
             model.Add(new ModelTable
             {
                 Schema = "main", Name = e.Name, Columns = cols, PrimaryKey = pk, Uniques = uniques.ToArray(), Checks = checks,
-                Indexes = modelIndexes.ToArray(), Fks = fks, Definition = e.Sql,
+                Indexes = modelIndexes.ToArray(), Fks = fks, Definition = sql,
             });
         }
 
-        var relations = names.Concat(entries.Where(e => e.Type == "view").Select(e => e.Name)).ToList();
         var modules = entries.Where(e => e.Type is "view" or "trigger" && e.Sql != null).Select(e => new ModelModule
         {
             Schema = "main", Name = e.Name, Kind = e.Type == "view" ? ModuleKind.View : ModuleKind.Trigger, Definition = e.Sql,
@@ -244,6 +259,37 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
         return null;
     }
 
+    /// <summary>
+    /// What differs in two CREATE TABLEs that the parts compared do not show: table options, column order, a column's
+    /// clauses (conflict clauses, DEFAULT forms, …) and table constraints as written. Empty when nothing is named.
+    /// </summary>
+    public IReadOnlyList<string> DescribeDefinitionChange(ModelTable from, ModelTable to)
+    {
+        if (from.Definition == null || to.Definition == null) return [];
+        var a = SqliteTableShape.Parse(from.Definition);
+        var b = SqliteTableShape.Parse(to.Definition);
+        if (a == null || b == null) return [];
+        var lines = new List<string>();
+        static string Options(SqliteTableShape s) =>
+            string.Join(", ", new[] { s.WithoutRowid ? "WITHOUT ROWID" : null, s.Strict ? "STRICT" : null, s.AutoIncrement ? "AUTOINCREMENT" : null }.Where(x => x != null)) is { Length: > 0 } o ? o : "none";
+        if (Options(a) != Options(b)) lines.Add($"options: {Options(a)} → {Options(b)}");
+        var orderA = a.Columns.Select(c => c.Name).ToList();
+        var orderB = b.Columns.Select(c => c.Name).ToList();
+        if (orderA.Count == orderB.Count && orderA.All(n => orderB.Contains(n, SqliteNames.Comparer)) && !orderA.SequenceEqual(orderB, SqliteNames.Comparer))
+            lines.Add($"column order: {string.Join(", ", orderA)} → {string.Join(", ", orderB)}");
+        foreach (var cb in b.Columns)
+            if (a.Find(cb.Name) is { } ca && Clauses(ca.Text) != Clauses(cb.Text))
+                lines.Add($"column {cb.Name}: {ca.Text.Trim()} → {cb.Text.Trim()}");
+        var ka = a.TableConstraints.Select(NormalizeBody).ToList();
+        var kb = b.TableConstraints.Select(NormalizeBody).ToList();
+        lines.AddRange(a.TableConstraints.Where((_, i) => !kb.Contains(ka[i])).Select(x => $"− constraint {x.Trim()}"));
+        lines.AddRange(b.TableConstraints.Where((_, i) => !ka.Contains(kb[i])).Select(x => $"+ constraint {x.Trim()}"));
+        return lines;
+
+        // A column's definition without its name, on tokens.
+        string Clauses(string text) => string.Join(' ', Canonical(text).Skip(1));
+    }
+
     // ------------------------------------------------------------------------------------------------ text
 
     /// <summary>
@@ -283,6 +329,8 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
     }
 
     public string NormalizeBody(string definition) => string.Join(' ', Canonical(definition));
+
+    public IReadOnlyList<string> CodeTokens(string text) => SqliteTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
 
     public string NormalizeExpression(string expression)
     {
@@ -424,6 +472,40 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
 
     // ------------------------------------------------------------------------------------------------ rebuild
 
+    /// <summary>
+    /// ALTER TABLE … ADD COLUMN, as written in the source, for columns the source has after all of the target's, in order,
+    /// when SQLite allows it (sqlite.org/lang_altertable.html §5: no PRIMARY KEY, UNIQUE or REFERENCES, not a stored
+    /// generated column, a NOT NULL column needs a constant non-NULL default, no CURRENT_* or parenthesized default) and
+    /// when the result is the source's CREATE TABLE: the target's text with those definitions appended compares equal to
+    /// it on tokens (options and every other clause included). Else null: the table is rebuilt.
+    /// </summary>
+    public IReadOnlyList<string>? AddColumnsInPlace(ModelTable from, ModelTable to, IReadOnlyList<ModelColumn> added)
+    {
+        if (from.Definition == null || to.Definition == null) return null;
+        // The column text goes into the script as written: both definitions must be one CREATE TABLE, as for a rebuild.
+        Checked(from.Definition, "TABLE", from.Name);
+        Checked(to.Definition, "TABLE", to.Name);
+        var a = SqliteTableShape.Parse(from.Definition);
+        var b = SqliteTableShape.Parse(to.Definition);
+        if (a == null || b == null || a.ColumnListEnd < 0 || b.Columns.Count != a.Columns.Count + added.Count) return null;
+        for (var i = 0; i < a.Columns.Count; i++)
+            if (!SqliteNames.Comparer.Equals(a.Columns[i].Name, b.Columns[i].Name)) return null;
+        var appended = b.Columns.Skip(a.Columns.Count).ToList();
+        if (!appended.Select(c => c.Name).SequenceEqual(added.Select(c => c.Name), SqliteNames.Comparer)) return null;
+        foreach (var c in appended)
+        {
+            var code = SqliteTokenizer.Tokenize(c.Text).Where(t => !t.IsTrivia).ToList();
+            if (code.Any(t => t.Is("PRIMARY") || t.Is("UNIQUE") || t.Is("REFERENCES") || t.Is("CHECK")) || (c.Generated != null && c.Stored)) return null;
+            var dflt = code.FindIndex(t => t.Is("DEFAULT"));
+            if (dflt >= 0 && dflt + 1 < code.Count && (code[dflt + 1].IsP("(") || code[dflt + 1].Is("CURRENT_TIME") || code[dflt + 1].Is("CURRENT_DATE") || code[dflt + 1].Is("CURRENT_TIMESTAMP"))) return null;
+            var notNull = code.Where((t, i) => t.Is("NOT") && i + 1 < code.Count && code[i + 1].Is("NULL")).Any();
+            if (notNull && c.Generated == null && (dflt < 0 || (dflt + 1 < code.Count && code[dflt + 1].Is("NULL")))) return null;
+        }
+        var expected = from.Definition[..a.ColumnListEnd] + string.Concat(appended.Select(c => ", " + c.Text)) + from.Definition[a.ColumnListEnd..];
+        if (NormalizeBody(WithoutHeader(expected)) != NormalizeBody(WithoutHeader(to.Definition))) return null;
+        return appended.Select(c => $"ALTER TABLE {N(from.Schema, from.Name)} ADD COLUMN {c.Text.Trim()};").ToList();
+    }
+
     public IReadOnlyList<string> RebuildTable(ModelTable from, ModelTable to, IReadOnlyList<(string From, string To)> copy, ISet<string> takenNames)
     {
         var temp = $"_querithm_new_{to.Name}";
@@ -470,7 +552,12 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
     /// </summary>
     public const string GuardTable = "_querithm_fk_guard";
 
-    public string? RebuildGuard => $"CREATE TEMP TABLE IF NOT EXISTS {Q(GuardTable)} (x);\nPRAGMA foreign_keys = OFF;";
+    /// <summary>
+    /// First BEGIN / ROLLBACK, which fails at once ("cannot start a transaction within a transaction") when the tab has
+    /// a transaction open — where the PRAGMA would do nothing and the mark would outlive the script — so nothing of the
+    /// script runs there; then the mark and foreign keys off.
+    /// </summary>
+    public string? RebuildGuard => $"BEGIN;\nROLLBACK;\nCREATE TEMP TABLE IF NOT EXISTS {Q(GuardTable)} (x);\nPRAGMA foreign_keys = OFF;";
 
     /// <summary>
     /// One temporary row per table with its count of foreign keys that do not match, taken when the transaction starts
@@ -524,7 +611,8 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
         var sb = new StringBuilder(header.TrimEnd()).Append('\n');
         if (before.Count > 0)
             sb.Append("-- Foreign keys are off while it runs and checked before it commits. If a statement fails, nothing is committed:\n")
-              .Append("-- roll back the transaction it leaves open; Querithm turns foreign keys back on once no transaction is open.\n");
+              .Append("-- roll back the transaction it leaves open; Querithm turns foreign keys back on once no transaction is open.\n")
+              .Append("-- Run it with no transaction open in this tab: its first statement stops it otherwise.\n");
         sb.Append('\n');
         foreach (var s in before) sb.Append("-- ").Append(CommentText.Safe(s.Comment)).Append('\n').Append(s.Sql.TrimEnd()).Append("\n\n");
         sb.Append("BEGIN IMMEDIATE;\n\n");

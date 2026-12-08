@@ -121,6 +121,14 @@ public sealed class SqliteDataCompareTests
         // The grid shows each value as SQLite prints it, without the class it carries in the compare.
         var two = diffs.Single(d => d["id"] == "2");
         Assert.Equal(("7", "7"), (two["v"], two["v__target"]));
+        // Each dynamic column carries the cells' storage classes in a hidden sibling, as a query result does (D0f):
+        // the grid tells the integer 7 from the text '7'.
+        var batch = p.H.Frames.For(start.ExecutionId).Where(f => f.Kind == 0x02).Select(f => TestHost.ReadBatch(f.Payload)).First();
+        var row = Enumerable.Range(0, batch.Length).Single(r => (batch.Column(batch.Schema.GetFieldIndex("id")) as StringArray)!.GetString(r) == "2");
+        byte ClassOf(string field) => (batch.Column(batch.Schema.GetFieldIndex(field)) as UInt8Array)!.GetValue(row)!.Value;
+        Assert.Equal(((byte)StorageClass.Integer, (byte)StorageClass.Text), (ClassOf("v__class"), ClassOf("v__target__class")));
+        Assert.Equal("class", batch.Schema.GetFieldByName("v__class").Metadata["q:hidden"]);
+        Assert.Equal("1", batch.Schema.GetFieldByName("v").Metadata["q:dynamic"]);
         Assert.Equal("0xFF", diffs.Single(d => d["id"] == "3")["b__target"]);
 
         await SyncAsync(p, start.CompareId);
@@ -225,6 +233,61 @@ public sealed class SqliteDataCompareTests
         Assert.Equal(9223372036854775807L, Scalar(p.TargetPath, "SELECT k FROM t WHERE v = 'g'"));
         Assert.Equal("blob", Scalar(p.TargetPath, "SELECT typeof(k) FROM t WHERE v = 'f'"));
         await AssertIdenticalAsync(p);
+    }
+
+    [Fact]
+    public async Task A_real_key_beyond_2_to_the_53_beside_integers_is_refused_and_smaller_reals_are_not()
+    {
+        // 1234567890123456768.0 (a real) and 1234567890123456800 (an integer) are two keys to SQLite, one in round-trip text.
+        const string Table = "CREATE TABLE t (k PRIMARY KEY NOT NULL, v) WITHOUT ROWID;";
+        await using var p = await OpenAsync(Table + "INSERT INTO t VALUES (1234567890123456768.0, 'real'), (1, 'int');",
+            Table + "INSERT INTO t VALUES (1234567890123456800, 'int'), (1, 'int');");
+        var (start, done) = await CompareAsync(p);
+        Assert.Equal("The source's key cannot match rows exactly: k holds reals of 2^53 (9,007,199,254,740,992) or more beside integers: their order against them cannot be read exactly. Choose another key.", done.Error);
+        Assert.Empty(Diffs(p.H, start.ExecutionId));
+        await using var q = await OpenAsync(Table + "INSERT INTO t VALUES (9007199254740991.0, 'real'), (1, 'int');", Table + "INSERT INTO t VALUES (1, 'int');");
+        var (_, ok) = await CompareAsync(q);
+        Assert.Null(ok.Error);
+        Assert.Equal((1L, 1L), (ok.Identical, ok.SourceOnly));
+    }
+
+    [Fact]
+    public async Task Integers_on_one_side_and_reals_beyond_2_to_the_53_on_the_other_are_refused()
+    {
+        // Each side alone is one class (no mix to refuse), but the merge would order the source's reals against the
+        // target's integers: the second proof checks the pair before any row is compared.
+        const string Table = "CREATE TABLE t (k PRIMARY KEY NOT NULL, v) WITHOUT ROWID;";
+        await using var p = await OpenAsync(Table + "INSERT INTO t VALUES (1234567890123456768.0, 'real');",
+            Table + "INSERT INTO t VALUES (1234567890123456800, 'int');");
+        var (start, done) = await CompareAsync(p);
+        Assert.Equal("The key cannot match rows exactly: key column k holds reals of 2^53 (9,007,199,254,740,992) or more on one side and integers on the other: their order against them cannot be read exactly. Choose another key.", done.Error);
+        Assert.Empty(Diffs(p.H, start.ExecutionId));
+        // A rowid alias holds integers without a scan: against big reals it is refused the same way.
+        await using var q = await OpenAsync("CREATE TABLE t (k INTEGER PRIMARY KEY, v);INSERT INTO t VALUES (5, 'int');",
+            Table + "INSERT INTO t VALUES (1234567890123456768.0, 'real');");
+        var (_, alias) = await CompareAsync(q);
+        Assert.Contains("on one side and integers on the other", alias.Error);
+        // Reals on both sides order exactly against each other.
+        await using var r = await OpenAsync(Table + "INSERT INTO t VALUES (1234567890123456768.0, 'a');", Table + "INSERT INTO t VALUES (1234567890123456768.0, 'b');");
+        var (_, reals) = await CompareAsync(r);
+        Assert.Null(reals.Error);
+        Assert.Equal(1L, reals.Different);
+    }
+
+    [Fact]
+    public async Task Columns_that_differ_only_in_case_pair_with_their_own_name()
+    {
+        // SQLite folds ASCII only: "été" and "Été" are two columns, and each compares with its namesake.
+        const string Table = "CREATE TABLE t (id INTEGER PRIMARY KEY, \"été\" TEXT, \"Été\" TEXT);";
+        await using var p = await OpenAsync(Table + "INSERT INTO t VALUES (1, 'a', 'B');", Table + "INSERT INTO t VALUES (1, 'a', 'b');");
+        var (start, done) = await CompareAsync(p);
+        Assert.Null(done.Error);
+        Assert.Equal(["été", "Été"], start.Columns.Select(c => c.Target));
+        Assert.Equal(1L, done.Different);
+        var sync = await p.H.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId });
+        Assert.Contains("SET \"Été\" = 'B'", sync.Sql);
+        Assert.Null((await p.H.RunAsync(p.Target, sync.Sql)).Done.Error);
+        Assert.Equal(("a", "B"), ((string)Scalar(p.TargetPath, "SELECT \"été\" FROM t")!, (string)Scalar(p.TargetPath, "SELECT \"Été\" FROM t")!));
     }
 
     [Fact]

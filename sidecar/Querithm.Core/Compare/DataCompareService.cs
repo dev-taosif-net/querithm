@@ -38,10 +38,18 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         public Execution.Execution Exec { get; } = exec;
         /// <summary>
         /// dataCompare.cancel, or the stream's execution cancelled: query.close when the tab goes (its reader stopped, so a
-        /// producer still writing would hold the data plane, H3) and the sidecar shutting down.
+        /// producer still writing would hold the data plane, H3) and the sidecar shutting down. Not linked to the
+        /// execution's token: a link would run the drivers' cancels on the thread that cancels the execution (query.close's
+        /// RPC thread), which SqlClient can hold until the server answers; <see cref="OnExecCancel"/> stops it off-thread.
         /// </summary>
-        public CancellationTokenSource Cts { get; } = CancellationTokenSource.CreateLinkedTokenSource(exec.Cts.Token);
+        public CancellationTokenSource Cts { get; } = new();
         public CompareCounts Counts { get; } = new();
+        /// <summary>Each side's key proof (source, target): the second to arrive checks the pair (SQLite ↔ SQLite numbers).</summary>
+        public readonly KeyProof?[] Proofs = new KeyProof?[2];
+        /// <summary>The pool connections this compare's reads hold right now (the stop's escalation closes them).</summary>
+        public ConcurrentDictionary<PhysicalConnection, ReadEntry> Reads { get; } = new();
+        /// <summary>Starts the escalation when the compare's execution is cancelled (query.close); disposed when the run ends.</summary>
+        public CancellationTokenRegistration OnExecCancel;
         public List<DiffRow> Diffs { get; } = [];
         /// <summary>Estimated managed bytes of <see cref="Diffs"/> (L21).</summary>
         public long KeptBytes;
@@ -55,13 +63,15 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
 
         /// <summary>
         /// Cancel that never throws: the run disposes <see cref="Cts"/> when it ends, so a cancel or an eviction that comes
-        /// after it finds nothing left to stop.
+        /// after it finds nothing left to stop. The token's callbacks are the drivers' cancels, and a driver may block in its
+        /// cancel until the server answers (SqlClient held the dataCompare.cancel RPC 73 s on the fixture, Phase D1 review):
+        /// they run on a pool thread, so the RPC and a closing tab never wait for the server.
         /// </summary>
-        public void Stop()
+        public void Stop() => _ = Task.Run(() =>
         {
             try { Cts.Cancel(); }
             catch (ObjectDisposedException) { /* the run already ended */ }
-        }
+        });
     }
 
     readonly ConcurrentDictionary<string, State> _compares = new();
@@ -203,10 +213,12 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     }
 
     async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, string sql, Func<DbDataReader, CancellationToken, Task<T>> read, CancellationToken ct,
-        Func<DbConnection, CancellationToken, Task>? prove = null, Action<PhysicalConnection>? opened = null)
+        Func<DbConnection, CancellationToken, Task>? prove = null, Action<PhysicalConnection>? opened = null, ConcurrentDictionary<PhysicalConnection, ReadEntry>? reads = null)
     {
         var (conn, release) = await BorrowForReadAsync(s, db, ct).ConfigureAwait(false);
         opened?.Invoke(conn);
+        var entry = new ReadEntry(s);
+        reads?.TryAdd(conn, entry);
         var tx = new ReadTransaction();
         try
         {
@@ -217,16 +229,89 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             cmd.CommandTimeout = s.Provider.Traits.FixedCommandTimeoutS ?? 0;
             // Cancel reaches the driver the way a query's does (SQLite ignores the token inside a statement: sqlite3_interrupt
             // stops the key proof's scan or the ORDER BY's sort, connection-wide).
-            await using var stop = ct.Register(() => { try { s.Provider.Cancel(cmd); } catch { /* best effort: the token stops the read too */ } });
+            // Only on a tab's own connection: the server drivers cancel on the token passed to the read themselves, and a
+            // second cancel of theirs sent alongside it slowed SQL Server's stop (Phase D1 review).
+            await using var stop = s.SessionOwned ? ct.Register(() => { try { s.Provider.Cancel(cmd); } catch { /* best effort: the token stops the read too */ } }) : default;
             await using var r = await ExecuteSnapshotReadAsync(s.Provider, conn.Db, d, cmd, tx, ct, prove).ConfigureAwait(false);
-            return await read(r, ct).ConfigureAwait(false);
+            try
+            {
+                return await read(r, ct).ConfigureAwait(false);
+            }
+            catch (Exception) when (!s.SessionOwned)
+            {
+                CancelUnread(s.Provider, cmd);
+                throw;
+            }
         }
         finally
         {
-            await EndReadAsync(s.Provider, conn.Db, tx).ConfigureAwait(false);
-            // The pool reads the state: a read transaction that did not end is never handed to the next borrower.
-            await release().ConfigureAwait(false);
+            // The rollback stays in the escalation's reach (on SQL Server it waits on a cancel the server has not answered);
+            // the connection leaves it only right before it goes back (if the escalation closed it, the pool discards it).
+            if (!entry.Taken) await EndReadAsync(s.Provider, conn.Db, tx).ConfigureAwait(false);
+            var mine = entry.End();
+            reads?.TryRemove(conn, out _);
+            // The pool reads the state: a read transaction that did not end is never handed to the next borrower. A
+            // connection the escalation took is its to discard (its Close may still be running).
+            if (mine) await release().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>How long a cancelled read may take to stop before its pool connection is closed under it. Settable for tests.</summary>
+    internal TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>A read's connection while it reads: 0 reading, 1 released by the read, 2 closed by the escalation.</summary>
+    internal sealed class ReadEntry(Session session)
+    {
+        public Session Session { get; } = session;
+        public int State;
+
+        /// <summary>
+        /// The read's end: true when the read may release its connection (state 1); false when the escalation took it
+        /// (state 2), which then discards it once its Close returns: the read never returns it to the pool and never waits
+        /// for it (SqlClient's Close drains the rows the server already sent; a read that waited for it held a cancelled SQL
+        /// Server compare past 90 s on the fixture). What the read still does to it beside that Close (its reader's
+        /// dispose; a rollback that started before the escalation took it) fails harmlessly and is caught.
+        /// </summary>
+        public bool End() => Interlocked.CompareExchange(ref State, 1, 0) != 2;
+
+        /// <summary>The escalation took the connection: its rollback would only run beside the Close, so it is skipped.</summary>
+        public bool Taken => Volatile.Read(ref State) == 2;
+    }
+
+    /// <summary>
+    /// The escalation a query's cancel has (§7 step 4): a stopped compare whose read is still on its pool connection
+    /// <see cref="StopGrace"/> later has that connection closed where closing aborts the driver's command, so the read fails
+    /// and the pool discards the connection. It runs on its own timer, not on the read's token: SqlClient's cancel, which
+    /// runs first on that token, blocked for over a minute on a sorting read on the fixture (Phase D1 review). Never a
+    /// tab's own connection (session-owned: SQLite stops by sqlite3_interrupt).
+    /// </summary>
+    void Escalate(State st)
+    {
+        var grace = StopGrace;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(grace).ConfigureAwait(false);
+            foreach (var (conn, e) in st.Reads)
+            {
+                if (e.Session.SessionOwned || !e.Session.Provider.CloseAbortsCommand) continue;
+                if (Interlocked.CompareExchange(ref e.State, 2, 0) != 0) continue; // released meanwhile: it may be someone else's now
+                log.LogInformation("Data compare {Id}: a read did not stop within {Seconds:0} s of the cancel; its connection is closed", st.Id, grace.TotalSeconds);
+                // Each on its own task: one Close that blocks (SqlClient drains) does not hold the others. The escalation
+                // owns the connection now: it discards it (frees its pool slot) once the Close has returned.
+                _ = Task.Run(async () =>
+                {
+                    try { conn.Db.Close(); } catch { /* the read fails either way */ }
+                    await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
+                });
+            }
+        });
+    }
+
+    /// <summary>Stops a compare's run and starts its escalation.</summary>
+    void StopRun(State st)
+    {
+        st.Stop();
+        Escalate(st);
     }
 
     /// <summary>Whether a side's read has its read-only transaction open (its cleanup rolls it back).</summary>
@@ -257,6 +342,18 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                 // The key is proven again in the new snapshot: the SELECT must read the one it was proven in.
                 if (prove != null) await prove(db, c).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A server read that ends before its last row (cancelled, failed, or left by the merge): the reader's Dispose would
+    /// read and drop every row the server still sends — SqlClient drained a 50M-row result for minutes when the run was
+    /// cancelled while the source's reader sat idle (the merge waiting on the target), so no cancel on the token reached a
+    /// command in progress, and the escalation's Close waited behind that drain. The command is cancelled first, on the
+    /// reading thread, so the Dispose ends at the server's acknowledgement.
+    /// </summary>
+    static void CancelUnread(IDbProvider provider, DbCommand cmd)
+    {
+        try { provider.Cancel(cmd); } catch { /* best effort: the Dispose (and the escalation) still end the read */ }
     }
 
     static async Task EndReadAsync(IDbProvider provider, DbConnection db, ReadTransaction tx)
@@ -301,8 +398,16 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         if (options.MaxDiffRows is < 1 or > 1_000_000) throw QuerithmException.Invalid("Keep between 1 and 1,000,000 differences.");
         var notes = new List<string>();
 
-        // Column pairs: given (each name must exist on its side), else same names (case-insensitive across engines).
-        static int Find(Resolved r, string name) => r.Columns.ToList().FindIndex(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+        // Column pairs: given (each name must exist on its side), else same names. A name matches its column exactly; a
+        // different case matches only when one column has it (across engines that fold differently), never the wrong one
+        // of two ("Name" and "name" on PostgreSQL, "été" and "Été" on SQLite).
+        static int Find(Resolved r, string name)
+        {
+            var exact = r.Columns.ToList().FindIndex(c => string.Equals(c.Name, name, StringComparison.Ordinal));
+            if (exact >= 0) return exact;
+            var folded = r.Columns.Select((c, i) => (c, i)).Where(x => string.Equals(x.c.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            return folded.Count == 1 ? folded[0].i : -1;
+        }
         ColumnPair[] pairs;
         if (p.Columns is { Length: > 0 } given)
         {
@@ -315,9 +420,24 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         }
         else
         {
-            pairs = src.Columns.Where(c => Find(tgt, c.Name) >= 0).Select(c => new ColumnPair { Source = c.Name, Target = tgt.Columns[Find(tgt, c.Name)].Name }).ToArray();
-            var onlySource = src.Columns.Where(c => Find(tgt, c.Name) < 0).Select(c => c.Name).ToList();
-            var onlyTarget = tgt.Columns.Where(c => Find(src, c.Name) < 0).Select(c => c.Name).ToList();
+            // Exact names first; then a name that differs only in case, where exactly one unpaired column on each side has it.
+            var auto = new List<ColumnPair>();
+            var freeTarget = tgt.Columns.Select(c => c.Name).ToList();
+            var freeSource = new List<string>();
+            foreach (var c in src.Columns)
+                if (freeTarget.FirstOrDefault(t => string.Equals(t, c.Name, StringComparison.Ordinal)) is { } same) { auto.Add(new ColumnPair { Source = c.Name, Target = same }); freeTarget.Remove(same); }
+                else freeSource.Add(c.Name);
+            foreach (var name in freeSource.ToList())
+            {
+                var t = freeTarget.Where(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (t.Count != 1 || freeSource.Count(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)) != 1) continue;
+                auto.Add(new ColumnPair { Source = name, Target = t[0] });
+                freeTarget.Remove(t[0]);
+                freeSource.Remove(name);
+            }
+            pairs = src.Columns.Select(c => auto.FirstOrDefault(x => x.Source == c.Name)).Where(x => x != null).Select(x => x!).ToArray();
+            var onlySource = freeSource;
+            var onlyTarget = freeTarget;
             if (onlySource.Count > 0) notes.Add($"Only in the source, not compared: {string.Join(", ", onlySource)}.");
             if (onlyTarget.Count > 0) notes.Add($"Only in the target, not compared: {string.Join(", ", onlyTarget)}.");
         }
@@ -327,10 +447,10 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         string[] keySource;
         if (p.Key is { Length: > 0 } k) keySource = k;
         else if (src.Columns.Where(c => c.Pk).Select(c => c.Name).ToArray() is { Length: > 0 } spk) keySource = spk;
-        else if (tgt.Columns.Where(c => c.Pk).Select(c => pairs.FirstOrDefault(x => string.Equals(x.Target, c.Name, StringComparison.OrdinalIgnoreCase))?.Source).ToArray() is { Length: > 0 } tpk && tpk.All(x => x != null))
+        else if (tgt.Columns.Where(c => c.Pk).Select(c => pairs.FirstOrDefault(x => string.Equals(x.Target, c.Name, StringComparison.Ordinal))?.Source).ToArray() is { Length: > 0 } tpk && tpk.All(x => x != null))
             keySource = tpk!;
         else throw new QuerithmException("compareKey", "Choose the key columns: neither side has a primary key to match rows by.");
-        var keyPairs = keySource.Select(name => pairs.FirstOrDefault(x => string.Equals(x.Source, name, StringComparison.OrdinalIgnoreCase))
+        var keyPairs = keySource.Select(name => (Find(src, name) is var at && at >= 0 ? pairs.FirstOrDefault(x => x.Source == src.Columns[at].Name) : null)
                                                 ?? throw QuerithmException.Invalid($"Key column {name} is not compared on both sides.")).ToArray();
         string TypeOf(Resolved r, string name) => r.Columns[Find(r, name)].Type;
         // Values a side's engine cannot compare (Oracle LOBs, XMLTYPE, objects): never a key, left out with the reason.
@@ -365,6 +485,9 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         if (plan.EmptyIsNull) notes.Add("An empty string and NULL count as one value: Oracle stores '' as NULL.");
         var exec = executions.OpenStream("-- data compare");
         var state = new State(Ulid.New().ToString(), src, tgt, keyPairs, valuePairs, plan, exec);
+        // A closed result stream (query.close) or the sidecar's shutdown cancels the execution's token: the run stops the
+        // way dataCompare.cancel stops it (off the canceller's thread) and its escalation starts.
+        state.OnExecCancel = exec.Cts.Token.Register(() => StopRun(state));
         Hook();
         _compares[state.Id] = state;
         foreach (var old in _compares.Values.OrderByDescending(x => x.At).Skip(Keep).ToList()) Evict(old);
@@ -380,7 +503,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         var q = r.Edit;
         string Expr(string col) => r.Table != null ? q.Quote(col) : $"q.{q.Quote(col)}";
         string Name(ColumnPair c) => source ? c.Source : c.Target;
-        string Type(string col) => r.Columns.First(c => string.Equals(c.Name, col, StringComparison.OrdinalIgnoreCase)).Type;
+        string Type(string col) => r.Columns.First(c => string.Equals(c.Name, col, StringComparison.Ordinal)).Type;
         // Phase D1: a dynamic column (SQLite) is read with its storage class, so the merge and the sync script keep it.
         string Value(string col) => r.Compare.KindOf(Type(col)) == ValueKind.Dynamic ? r.Compare.TaggedValueText(Expr(col)) : q.ValueText(Expr(col), Type(col));
         var list = key.Concat(values).Select((c, i) => $"{Value(Name(c))} AS {q.Quote($"c{i}")}");
@@ -424,11 +547,13 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             // before any difference is shown.
             PhysicalConnection? sourceConn = null;
             var oneTab = st.Source.Session == st.Target.Session && st.Source.Session.SessionOwned;
-            var targetRows = Channel(st.Target, tgtSql, ct, (c, t) => ProveAsync(st, false, c, t), oneTab ? () => sourceConn : null);
+            var targetRows = Channel(st.Target, tgtSql, ct, (c, t) => ProveAsync(st, false, c, t), oneTab ? () => sourceConn : null, st.Reads);
+            // Two connections read at once; one tab's single connection is never used from two threads (it reads in turn).
+            if (!oneTab) targetRows = ReadAhead(targetRows, ct);
             await ReadAsync(st.Source.Session, st.Source.Database, st.Source.Compare, srcSql, async (r, c) =>
             {
                 await using var tgt = targetRows.GetAsyncEnumerator(c);
-                await using var src = Rows(r, c).GetAsyncEnumerator(c);
+                await using var src = Rows(r, st.Source.Session.SessionOwned, c).GetAsyncEnumerator(c);
                 await DataComparer.MergeAsync(src, tgt, st.Plan, st.Counts, async d =>
                 {
                     var size = KeptFootprint(d);
@@ -453,7 +578,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                     if (now - lastProgress >= 250) { lastProgress = now; Progress(false); }
                 }, c).ConfigureAwait(false);
                 return true;
-            }, ct, (c, t) => ProveAsync(st, true, c, t), c => sourceConn = c).ConfigureAwait(false);
+            }, ct, (c, t) => ProveAsync(st, true, c, t), c => sourceConn = c, st.Reads).ConfigureAwait(false);
             await Flush().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -482,6 +607,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             }
             finally
             {
+                st.OnExecCancel.Dispose();
                 // H11: the linked source is registered on the execution's token until disposed; nothing reads it after the run.
                 st.Cts.Dispose();
             }
@@ -500,13 +626,27 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         var mine = source ? st.Plan.SourceKeyKinds : st.Plan.TargetKeyKinds;
         var partner = source ? st.Plan.TargetKeyKinds : st.Plan.SourceKeyKinds;
         var columns = st.Key.Select(k => source ? k.Source : k.Target).ToArray();
-        var wantClasses = mine.Where((k, i) => k == ValueKind.Dynamic && partner[i] != ValueKind.Dynamic).Any();
+        var wantClasses = mine.Select((k, i) => k == ValueKind.Dynamic && partner[i] != ValueKind.Dynamic).ToArray();
         var (prefix, body) = r.Table != null ? ((string?)null, (string?)null) : r.Compare.DerivedQuery(r.Query!);
         var proof = await r.Compare.ProveKeyAsync(c, new KeyProofRequest(r.Schema, r.Table, prefix, body, columns, wantClasses), ct).ConfigureAwait(false);
         if (proof == null) return;
         var role = source ? "source" : "target";
         if (proof.Refusal != null) throw new QuerithmException("compareKey", $"The {role}'s key cannot match rows exactly: {proof.Refusal}");
-        if (!wantClasses) return;
+        // Two dynamic columns: integers on one side and reals of 2^53 or more on the other order inexactly against each
+        // other, as they would on one side. The proofs run in each side's own read; the second one checks the pair.
+        KeyProof? other;
+        lock (st.Proofs)
+        {
+            st.Proofs[source ? 0 : 1] = proof;
+            other = st.Proofs[source ? 1 : 0];
+        }
+        if (other?.Numbers is { } theirs && proof.Numbers is { } ours)
+            for (var i = 0; i < columns.Length; i++)
+                if (mine[i] == ValueKind.Dynamic && partner[i] == ValueKind.Dynamic && i < theirs.Count && i < ours.Count
+                    && (ours[i].BigReals && theirs[i].Integers || ours[i].Integers && theirs[i].BigReals))
+                    throw new QuerithmException("compareKey",
+                        $"The key cannot match rows exactly: key column {columns[i]} holds reals of 2^53 (9,007,199,254,740,992) or more on one side and integers on the other: their order against them cannot be read exactly. Choose another key.");
+        if (!wantClasses.Any(w => w)) return;
         var classes = proof.Classes ?? throw new InvalidOperationException("The key proof did not report the storage classes it was asked for.");
         for (var i = 0; i < columns.Length; i++)
         {
@@ -520,37 +660,96 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
 
     /// <summary>The target side as a lazily started stream (it opens its reader when the merge first asks for a row).</summary>
     async IAsyncEnumerable<string?[]> Channel(Resolved r, string sql, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct,
-        Func<DbConnection, CancellationToken, Task>? prove = null, Func<PhysicalConnection?>? shared = null)
+        Func<DbConnection, CancellationToken, Task>? prove = null, Func<PhysicalConnection?>? shared = null, ConcurrentDictionary<PhysicalConnection, ReadEntry>? reads = null)
     {
         // Phase D1: the source's connection when both sides are one tab's (it stays the source's to release).
-        var (conn, release) = shared?.Invoke() is { } one
+        var one = shared?.Invoke();
+        var (conn, release) = one != null
             ? (one, () => Task.CompletedTask)
             : await BorrowForReadAsync(r.Session, r.Database, ct, target: true).ConfigureAwait(false);
+        var entry = new ReadEntry(r.Session);
+        if (one == null) reads?.TryAdd(conn, entry);
         var tx = new ReadTransaction();
         try
         {
             await using var cmd = conn.Db.CreateCommand();
             cmd.CommandText = sql;
             cmd.CommandTimeout = r.Session.Provider.Traits.FixedCommandTimeoutS ?? 0;
-            await using var stop = ct.Register(() => { try { r.Session.Provider.Cancel(cmd); } catch { /* best effort: the token stops the read too */ } });
+            await using var stop = r.Session.SessionOwned ? ct.Register(() => { try { r.Session.Provider.Cancel(cmd); } catch { /* best effort: the token stops the read too */ } }) : default;
             await using var reader = await ExecuteSnapshotReadAsync(r.Session.Provider, conn.Db, r.Compare, cmd, tx, ct, prove).ConfigureAwait(false);
-            await foreach (var row in Rows(reader, ct).ConfigureAwait(false)) yield return row;
+            var read = false;
+            try
+            {
+                await foreach (var row in Rows(reader, r.Session.SessionOwned, ct).ConfigureAwait(false)) yield return row;
+                read = true;
+            }
+            finally
+            {
+                // The merge ended before this side's last row (done with the other side, failed or cancelled).
+                if (!read && !r.Session.SessionOwned) CancelUnread(r.Session.Provider, cmd);
+            }
         }
         finally
         {
-            await EndReadAsync(r.Session.Provider, conn.Db, tx).ConfigureAwait(false);
-            await release().ConfigureAwait(false);
+            if (!entry.Taken) await EndReadAsync(r.Session.Provider, conn.Db, tx).ConfigureAwait(false);
+            var mine = entry.End();
+            if (one == null) reads?.TryRemove(conn, out _);
+            if (mine) await release().ConfigureAwait(false); // else the escalation discards it
         }
     }
 
-    static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    /// <param name="inProcess">
+    /// The reader is a file engine's (session-owned: SQLite), whose values are in memory once the row is read: NULL is
+    /// checked synchronously (IsDBNullAsync per value was a fifth of the read's CPU in the #22.sqlite profile). A server's
+    /// reader is asked asynchronously: with SequentialAccess a value may still be on the network.
+    /// </param>
+    static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, bool inProcess, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         var n = r.FieldCount;
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var row = new string?[n];
-            for (var i = 0; i < n; i++) row[i] = await r.IsDBNullAsync(i, ct).ConfigureAwait(false) ? null : r.GetString(i);
+            if (inProcess)
+                for (var i = 0; i < n; i++) row[i] = r.IsDBNull(i) ? null : r.GetString(i);
+            else
+                for (var i = 0; i < n; i++) row[i] = await r.IsDBNullAsync(i, ct).ConfigureAwait(false) ? null : r.GetString(i);
             yield return row;
+        }
+    }
+
+    /// <summary>
+    /// The target's rows read ahead on a task of their own into a bounded queue, so the two sides' reads run at once while
+    /// the merge consumes them (the merge pulled both through one flow: the two reads never overlapped). A read error or
+    /// the key proof's refusal reaches the merge at its next row; ending the merge early stops and awaits the reader, so
+    /// its connection is released before the source's read ends.
+    /// </summary>
+    static async IAsyncEnumerable<string?[]> ReadAhead(IAsyncEnumerable<string?[]> rows, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        var queue = System.Threading.Channels.Channel.CreateBounded<string?[]>(new System.Threading.Channels.BoundedChannelOptions(BatchRows)
+        {
+            SingleReader = true, SingleWriter = true, FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait,
+        });
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var producer = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (var row in rows.WithCancellation(stop.Token).ConfigureAwait(false))
+                    await queue.Writer.WriteAsync(row, stop.Token).ConfigureAwait(false);
+                queue.Writer.TryComplete();
+            }
+            catch (Exception ex) { queue.Writer.TryComplete(ex); }
+        });
+        try
+        {
+            while (await queue.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                while (queue.Reader.TryRead(out var row)) yield return row;
+        }
+        finally
+        {
+            // The merge ended (done, failed or cancelled): the reader stops, and its cleanup (rollback, release) finishes here.
+            await stop.CancelAsync().ConfigureAwait(false);
+            await producer.ConfigureAwait(false);
         }
     }
 
@@ -561,7 +760,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     /// <summary>diff (≠ + −), hidden _diff_kind (u8) and _diff_mask (bitmap over compared columns), keys, then each column as source / target.</summary>
     static Schema DiffSchema(State st)
     {
-        string TypeOf(Resolved r, string name) => r.Columns.First(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)).Type;
+        string TypeOf(Resolved r, string name) => r.Columns.First(c => string.Equals(c.Name, name, StringComparison.Ordinal)).Type;
         var fields = new List<Field>
         {
             new("diff", StringType.Default, false, Meta(("q:typeName", "diff"), ("q:ordinal", "0"))),
@@ -569,13 +768,22 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             new("_diff_mask", BinaryType.Default, false, Meta(("q:hidden", "1"))),
         };
         var ordinal = 1;
-        foreach (var k in st.Key)
-            fields.Add(new Field(k.Source, StringType.Default, true, Meta(("q:typeName", TypeOf(st.Source, k.Source)), ("q:ordinal", (ordinal++).ToString()), ("q:pk", "1"), ("q:diffKey", "1"))));
+        // Phase D1: a dynamic (SQLite) column carries each cell's storage class in a hidden "<name>__class" sibling, as a
+        // query result's does (D0f), so the grid tells 7 from '7'.
+        void Add(string name, bool dynamic, params (string Key, string Value)[] meta)
+        {
+            fields.Add(new Field(name, StringType.Default, true, Meta(dynamic ? [.. meta, ("q:dynamic", "1")] : meta)));
+            if (dynamic) fields.Add(new Field($"{name}__class", UInt8Type.Default, false, Meta(("q:hidden", "class"), ("q:of", name))));
+        }
+        var p = st.Plan;
+        for (var k = 0; k < st.Key.Length; k++)
+            Add(st.Key[k].Source, p.SourceKeyKinds[k] == ValueKind.Dynamic || p.TargetKeyKinds[k] == ValueKind.Dynamic,
+                ("q:typeName", TypeOf(st.Source, st.Key[k].Source)), ("q:ordinal", (ordinal++).ToString()), ("q:pk", "1"), ("q:diffKey", "1"));
         for (var i = 0; i < st.Columns.Length; i++)
         {
             var c = st.Columns[i];
-            fields.Add(new Field(c.Source, StringType.Default, true, Meta(("q:typeName", TypeOf(st.Source, c.Source)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "source"))));
-            fields.Add(new Field($"{c.Source}__target", StringType.Default, true, Meta(("q:typeName", TypeOf(st.Target, c.Target)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "target"))));
+            Add(c.Source, p.SourceKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Source, c.Source)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "source"));
+            Add($"{c.Source}__target", p.TargetKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Target, c.Target)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "target"));
         }
         return new Schema(fields, null);
     }
@@ -587,10 +795,17 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         var mask = new BinaryArray.Builder();
         var keys = st.Key.Select(_ => new StringArray.Builder()).ToArray();
         var values = st.Columns.Select(_ => (new StringArray.Builder(), new StringArray.Builder())).ToArray();
+        var p = st.Plan;
+        // The class siblings of dynamic columns (DiffSchema): keys, then each value column's source and target.
+        var keyClass = st.Key.Select((_, k) => p.SourceKeyKinds[k] == ValueKind.Dynamic || p.TargetKeyKinds[k] == ValueKind.Dynamic ? new UInt8Array.Builder() : null).ToArray();
+        var valueClass = st.Columns.Select((_, i) => (p.SourceKinds[i] == ValueKind.Dynamic ? new UInt8Array.Builder() : null, p.TargetKinds[i] == ValueKind.Dynamic ? new UInt8Array.Builder() : null)).ToArray();
+        // A typed side's value (the other side of a SQLite key) gets the class its kind gives it, as the merge compares it.
+        static byte Class(string? v, ValueKind kind) => v == null ? (byte)StorageClass.Null
+            : kind == ValueKind.Dynamic ? (StorageValue.TryDecode(v, out var c, out _) ? (byte)c : (byte)StorageClass.Text)
+            : (byte)KeyComparers.StorageClassFor(kind, v).Class;
         void Add(StringArray.Builder b, string? v) { if (v == null) b.AppendNull(); else b.Append(v); }
         // A dynamic (SQLite) value is shown without its storage-class tag, as the grid shows it.
         static string? Shown(string? v, ValueKind kind) => kind == ValueKind.Dynamic ? StorageValue.Display(v) : v;
-        var p = st.Plan;
         foreach (var d in rows)
         {
             kindText.Append(d.Kind switch { DiffKind.Different => "≠", DiffKind.SourceOnly => "+ source", _ => "− target" });
@@ -598,16 +813,32 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             mask.Append(d.Mask.AsSpan());
             var keyRow = d.Source ?? d.Target!;
             var keyKinds = d.Source != null ? p.SourceKeyKinds : p.TargetKeyKinds;
-            for (var i = 0; i < keys.Length; i++) Add(keys[i], Shown(keyRow[i], keyKinds[i]));
+            for (var i = 0; i < keys.Length; i++)
+            {
+                Add(keys[i], Shown(keyRow[i], keyKinds[i]));
+                keyClass[i]?.Append(Class(keyRow[i], keyKinds[i]));
+            }
             for (var i = 0; i < values.Length; i++)
             {
                 Add(values[i].Item1, Shown(d.Source?[st.Key.Length + i], p.SourceKinds[i]));
                 Add(values[i].Item2, Shown(d.Target?[st.Key.Length + i], p.TargetKinds[i]));
+                valueClass[i].Item1?.Append(Class(d.Source?[st.Key.Length + i], p.SourceKinds[i]));
+                valueClass[i].Item2?.Append(Class(d.Target?[st.Key.Length + i], p.TargetKinds[i]));
             }
         }
         var arrays = new List<IArrowArray> { kindText.Build(), kind.Build(), mask.Build() };
-        arrays.AddRange(keys.Select(k => (IArrowArray)k.Build()));
-        foreach (var (s, t) in values) { arrays.Add(s.Build()); arrays.Add(t.Build()); }
+        for (var i = 0; i < keys.Length; i++)
+        {
+            arrays.Add(keys[i].Build());
+            if (keyClass[i] is { } kc) arrays.Add(kc.Build());
+        }
+        for (var i = 0; i < values.Length; i++)
+        {
+            arrays.Add(values[i].Item1.Build());
+            if (valueClass[i].Item1 is { } sc) arrays.Add(sc.Build());
+            arrays.Add(values[i].Item2.Build());
+            if (valueClass[i].Item2 is { } tc) arrays.Add(tc.Build());
+        }
         return new RecordBatch(schema, arrays, rows.Count);
     }
 
@@ -647,7 +878,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     void Evict(State st)
     {
         _compares.TryRemove(st.Id, out _);
-        st.Stop();
+        StopRun(st);
     }
 
     /// <summary>Drops the finished compares idle past <see cref="IdleLimit"/> (the sweeper's tick; tests call it).</summary>
@@ -673,7 +904,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     {
         var st = Get(p.CompareId);
         if (st.Done) return new CancelResult { Cancelled = false };
-        st.Stop();
+        StopRun(st);
         return new CancelResult { Cancelled = true };
     }
 
@@ -688,7 +919,8 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         if (t.Table == null) throw new QuerithmException("compareTarget", "The target is a query: a sync script needs a table to write to.");
         var e = t.Edit;
         var table = $"{e.Quote(t.Schema!)}.{e.Quote(t.Table)}";
-        var col = t.Columns.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
+        // Pairs hold each column's own name: looked up exactly (two columns can differ only in case).
+        var col = t.Columns.ToDictionary(c => c.Name, StringComparer.Ordinal);
         var notes = new List<string>();
         bool Writable(string name, bool insert)
         {
@@ -767,7 +999,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             }
         if (p.Update)
         {
-            var skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var skipped = new HashSet<string>(StringComparer.Ordinal);
             foreach (var d in kept.Where(d => d.Kind == DiffKind.Different))
             {
                 var hasSet = false;

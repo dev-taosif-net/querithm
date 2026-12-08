@@ -337,6 +337,26 @@ public sealed class MySqlSchemaCompare : ISchemaCompareDialect
         return list;
     }
 
+    public IReadOnlyList<string> CodeTokens(string text) => MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
+
+    /// <summary>
+    /// A client DELIMITER line inside an expression from a saved file would change where every later statement of the
+    /// script ends (the classifier drops it as a client command, so the shared check cannot see it). A module's script
+    /// holds its own DELIMITER lines by design.
+    /// </summary>
+    public string? ExpressionRefusal(string text, ExpressionPart part)
+    {
+        if (part is ExpressionPart.Module or ExpressionPart.Index) return null;
+        // The text's first line goes on the script's line (after DEFAULT, CHECK …): only a later line can start with it.
+        var line = 1;
+        foreach (var t in MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia))
+        {
+            if (t.Is("DELIMITER") && t.Line > line) return "a DELIMITER line";
+            line = t.Line;
+        }
+        return null;
+    }
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);

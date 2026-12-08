@@ -92,16 +92,22 @@ public static class StorageValue
 
 /// <summary>
 /// Phase D1: what one side's read must prove about its key in its own snapshot, before its first row: the table (or the
-/// custom query's body) and the key columns, and whether the storage classes each key column holds are wanted (the
-/// other side is a typed engine).
+/// custom query's body) and the key columns, and for each column whether the storage classes it holds are wanted (the
+/// other side's column is a typed engine's).
 /// </summary>
-public sealed record KeyProofRequest(string? Schema, string? Table, string? QueryPrefix, string? QueryBody, IReadOnlyList<string> KeyColumns, bool WantClasses);
+public sealed record KeyProofRequest(string? Schema, string? Table, string? QueryPrefix, string? QueryBody, IReadOnlyList<string> KeyColumns, IReadOnlyList<bool> WantClasses);
+
+/// <summary>
+/// Phase D1: whether a dynamic key column holds integers, and reals of 2^53 or more (whose order against integers the
+/// compare cannot read exactly), in the proof's snapshot: the two sides of a SQLite ↔ SQLite compare are checked together.
+/// </summary>
+public readonly record struct KeyNumbers(bool Integers, bool BigReals);
 
 /// <summary>
 /// The proof's outcome: a refusal (why the key does not identify rows exactly), else the storage classes each key column
 /// holds in this snapshot (when asked for), and how the uniqueness was proven (shown with the result).
 /// </summary>
-public sealed record KeyProof(string? Refusal, IReadOnlyList<StorageClass[]>? Classes = null, string? Note = null);
+public sealed record KeyProof(string? Refusal, IReadOnlyList<StorageClass[]>? Classes = null, string? Note = null, IReadOnlyList<KeyNumbers>? Numbers = null);
 
 /// <summary>
 /// A provider's data-compare rules: every engine orders keys in an order the compare reproduces in .NET —

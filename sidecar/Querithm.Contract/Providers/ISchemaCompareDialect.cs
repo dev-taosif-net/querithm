@@ -184,6 +184,14 @@ public enum MigrationPhase
 public sealed record MigrationStep(MigrationPhase Phase, string Sql, string Comment);
 
 /// <summary>
+/// What a piece of text from a saved schema file stands for (it is checked before it goes into a script): a column or
+/// sequence type, an expression (default, computed), a check, an index filter, a type's definition (SQL Server: what
+/// follows CREATE TYPE name), a routine's argument list (PostgreSQL), an index or key kind (SQL Server: CLUSTERED …), a
+/// module's script as the migration holds it, or a CREATE INDEX statement as the migration holds it.
+/// </summary>
+public enum ExpressionPart { Type, Expression, Check, Filter, TypeDefinition, Signature, Kind, Module, Index }
+
+/// <summary>
 /// The statements a rename script is made of (refactor.previewRename): the rename itself, the modules that are rewritten,
 /// and the wrapper. Part of every <see cref="ISchemaCompareDialect"/>; on its own where an engine has no schema compare.
 /// </summary>
@@ -304,6 +312,38 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// </summary>
     IReadOnlyList<string> RebuildTable(ModelTable from, ModelTable to, IReadOnlyList<(string From, string To)> copy, ISet<string> takenNames) =>
         throw new NotSupportedException("This engine alters tables in place.");
+
+    /// <summary>
+    /// Phase D1: the statements that add <paramref name="added"/> to <paramref name="from"/> in place (SQLite's ALTER TABLE
+    /// … ADD COLUMN) when that gives exactly <paramref name="to"/>, else null (the table is rebuilt).
+    /// </summary>
+    IReadOnlyList<string>? AddColumnsInPlace(ModelTable from, ModelTable to, IReadOnlyList<ModelColumn> added) => null;
+
+    /// <summary>
+    /// Why a piece of text read from a saved schema file is not one <paramref name="part"/> on this engine's own parser,
+    /// beyond the shared check (no ';' token, one batch), or null. SQL Server needs no ';' between statements, so it
+    /// parses the text in a one-statement probe.
+    /// </summary>
+    string? ExpressionRefusal(string text, ExpressionPart part) => null;
+
+    /// <summary>
+    /// The text's tokens without whitespace and comments, each as written (a string literal or quoted name keeps its
+    /// quotes, so it never reads as punctuation), on this engine's own lexer: the saved-file checks read these.
+    /// </summary>
+    IReadOnlyList<string> CodeTokens(string text);
+
+    /// <summary>
+    /// A saved module's script that the engine's classifier splits but that is one statement of the engine's own (a
+    /// PostgreSQL 14+ SQL-standard body, BEGIN ATOMIC … END, whose ';' the classifier splits at). Only the saved-file check
+    /// asks; the editor and the migration's run still split it, so each piece is classified and guarded on its own.
+    /// </summary>
+    bool ModuleIsOneStatement(string script) => false;
+
+    /// <summary>
+    /// Phase D1: what makes two tables' <see cref="ModelTable.Definition"/>s differ beyond the parts compared (options,
+    /// column order, clauses, constraints as written), one line each; empty when the dialect cannot say.
+    /// </summary>
+    IReadOnlyList<string> DescribeDefinitionChange(ModelTable from, ModelTable to) => [];
 
     /// <summary>
     /// Runs before the transaction of a script that rebuilds or drops tables (SQLite: foreign keys off, so dropping a

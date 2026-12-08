@@ -122,6 +122,7 @@ const TARGETS = {
   "23.sqlite": ["SQLite: import 100k × 10 CSV into a new table (median of 3)", "ms", 2000],
   "21.sqlite": ["SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)", "ms", 2000],
   "22.sqlite": ["SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)", "ms", 1500],
+  "22b.sqlite": ["SQLite: data compare 100k × 10 keyed on a text column no index serves (key proven by its rows, sorted twice)", "ms", 3000],
   // Completion Phase 2 slice 1b: find usages on the 600-table fixture (150 views, 200 triggers), as #24.oracle.
   "24.sqlite": ["SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)", "ms", 120],
   // Phase D2: MySQL 8.4 (the fixture's mysql84, TLS required), hidden behind the dev setting like SQLite.
@@ -1026,6 +1027,46 @@ async function sqliteMetrics() {
       }
       if (rows !== 1000) throw new Error(`#22.sqlite: ${rows} differences, not 1,000`);
       record("22.sqlite", median(runs), { differences: rows, memoryDeltaMb: Math.round(peak), memoryGatePass: peak <= 64, samples: runs.map((x) => Math.round(x)) });
+    }
+
+    // #22b.sqlite (Phase D1 review): the same rows keyed on code, a text column no index serves: the key proof's GROUP BY
+    // and the read's ORDER BY each sort the table (temp_store = MEMORY keeps the sorter in the sidecar). Time and memory.
+    {
+      for (const sql of [
+        "DROP TABLE IF EXISTS q_bench_dc_c; DROP TABLE IF EXISTS q_bench_dc_d;",
+        "CREATE TABLE q_bench_dc_c (code TEXT NOT NULL, id INTEGER, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_c SELECT code, id, name, qty, price, ok, born, at, note, ratio FROM q_bench_dc_a;",
+        "CREATE TABLE q_bench_dc_d (code TEXT NOT NULL, id INTEGER, name TEXT, qty INTEGER, price REAL, ok INTEGER, born TEXT, at TEXT, note TEXT, ratio REAL);",
+        "INSERT INTO q_bench_dc_d SELECT code, id, name, qty, price, ok, born, at, note, ratio FROM q_bench_dc_b;",
+      ]) {
+        const d = await run(sessionId, sql);
+        if (d.error) throw new Error(`#22b.sqlite setup: ${d.error.message}`);
+      }
+      for (const s of [{ id: profile.id, sessionId }, { id: second.profile.id, sessionId: second.sessionId }]) {
+        const done = until((m, p) => m === "meta.updated" && p.profileId === s.id && p.status === "fresh", 120_000, "sqlite #22b refresh");
+        await call("meta.refresh", { profileId: s.id, database: "main", sessionId: s.sessionId, full: true });
+        await done;
+      }
+      const runs = [];
+      let peak = 0;
+      let rows = 0;
+      for (let i = 0; i < 3; i++) {
+        const before = rssMb(sc.child.pid);
+        const timer = setInterval(() => { peak = Math.max(peak, rssMb(sc.child.pid) - before); }, 20);
+        const t0 = performance.now();
+        const st = await call("dataCompare.start", {
+          source: { sessionId, database: "main", schema: "main", table: "q_bench_dc_c" },
+          target: { sessionId: second.sessionId, database: "main", schema: "main", table: "q_bench_dc_d" }, key: ["code"],
+        });
+        const done = await until((m, p) => m === "dataCompare.progress" && p.compareId === st.compareId && p.done, 120_000, "sqlite data compare #22b", true);
+        runs.push(performance.now() - t0);
+        clearInterval(timer);
+        if (done.error) throw new Error(`#22b.sqlite: ${done.error}`);
+        rows = done.different;
+        await call("query.close", { executionId: st.executionId }).catch(() => {});
+      }
+      if (rows !== 1000) throw new Error(`#22b.sqlite: ${rows} differences, not 1,000`);
+      record("22b.sqlite", median(runs), { differences: rows, memoryDeltaMb: Math.round(peak), memoryGatePass: peak <= 64, samples: runs.map((x) => Math.round(x)) });
     }
   } finally {
     sc.kill();

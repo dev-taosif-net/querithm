@@ -323,7 +323,8 @@ public static class SchemaComparer
             diff.DefinitionChanged = true;
             if (!tags.Contains(DiffTag.Columns) && !tags.Contains(DiffTag.Constraints))
             {
-                changes.Add("definition: constraints, options or column order differ");
+                var described = d.DescribeDefinitionChange(t, s);
+                changes.AddRange(described.Count > 0 ? described : ["definition: constraints, options or column order differ"]);
                 tags.Add(DiffTag.Options);
             }
         }

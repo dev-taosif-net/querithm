@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Core;
 using Querithm.Providers.Sqlite;
 
 namespace Querithm.Tests.FileEngines;
@@ -130,10 +131,53 @@ public sealed class SqliteSchemaCompareTests
             "CREATE TABLE a (x INTEGER, y TEXT) STRICT; CREATE TABLE b (x INTEGER, y TEXT); CREATE TABLE c (k TEXT PRIMARY KEY, v) WITHOUT ROWID; CREATE TABLE d (x INTEGER CHECK (x > 0));",
             "CREATE TABLE a (x INTEGER, y TEXT); CREATE TABLE b (y TEXT, x INTEGER); CREATE TABLE c (k TEXT PRIMARY KEY, v); CREATE TABLE d (x INTEGER CHECK (x >= 0));");
         var r = await CompareAsync(p);
-        Assert.Contains("definition: constraints, options or column order differ", Item(r, CompareObjectKind.Table, "a").Changes);
-        Assert.Contains("definition: constraints, options or column order differ", Item(r, CompareObjectKind.Table, "b").Changes);
+        // What only the CREATE TABLE shows is named: the options, the column order (target → source).
+        Assert.Equal(["options: none → STRICT"], Item(r, CompareObjectKind.Table, "a").Changes);
+        Assert.Equal(["column order: y, x → x, y"], Item(r, CompareObjectKind.Table, "b").Changes);
         Assert.Equal(CompareClass.Different, Item(r, CompareObjectKind.Table, "c").Class);
         Assert.Contains(DiffTag.Constraints, Item(r, CompareObjectKind.Table, "d").Tags);
+    }
+
+    [Fact]
+    public async Task Double_quoted_literals_keep_their_case_while_quoted_names_fold_theirs()
+    {
+        // DEFAULT "abc" names nothing, so SQLite stores a string: 'abc' and 'ABC' are two defaults. "COL" names column col.
+        // (The bundled SQLite refuses double-quoted strings in expressions; DEFAULT takes one by its grammar.)
+        await using var p = await OpenAsync(
+            "CREATE TABLE t (Col INTEGER, s TEXT DEFAULT \"abc\"); CREATE TABLE u (col INTEGER, CHECK (\"COL\" > 0));",
+            "CREATE TABLE t (col INTEGER, s TEXT DEFAULT \"ABC\"); CREATE TABLE u (col INTEGER, CHECK (\"col\" > 0));");
+        var r = await CompareAsync(p);
+        var t = Item(r, CompareObjectKind.Table, "t");
+        Assert.Equal(CompareClass.Different, t.Class);
+        Assert.Contains("column s: default: 'ABC' → 'abc'", t.Changes);
+        Assert.Equal(CompareClass.Identical, Item(r, CompareObjectKind.Table, "u").Class);
+        var m = await MigrationAsync(p, r);
+        Assert.Null((await RunAsync(p, m.Sql)).Error);
+        Assert.Equal("'abc'", Scalar(p.TargetPath, "SELECT dflt_value FROM pragma_table_info('t') WHERE name = 's'"));
+        await AssertIdenticalAsync(p);
+    }
+
+    [Fact]
+    public async Task Unique_check_and_foreign_key_changes_are_named_like_the_other_engines()
+    {
+        await using var p = await OpenAsync(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);" +
+            "CREATE TABLE t (a, b, c REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED, CONSTRAINT uq_ab UNIQUE (a, b), CONSTRAINT fk_b FOREIGN KEY (b) REFERENCES p(id));" +
+            "CREATE TABLE v (c, UNIQUE (c) ON CONFLICT REPLACE);",
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);" +
+            "CREATE TABLE t (a, b, c REFERENCES p(id), CONSTRAINT fk_b FOREIGN KEY (b) REFERENCES p(id) ON DELETE CASCADE);" +
+            "CREATE TABLE v (c, UNIQUE (c));");
+        var r = await CompareAsync(p);
+        var t = Item(r, CompareObjectKind.Table, "t");
+        Assert.Contains("+ unique key uq_ab", t.Changes);
+        Assert.Contains("~ foreign key fk_b", t.Changes);         // ON DELETE CASCADE removed
+        // An unnamed key is matched by its shape, so a change to it reads as one key out and one in (as on every engine).
+        Assert.Contains("+ foreign key (c) → p", t.Changes);       // now DEFERRABLE INITIALLY DEFERRED
+        Assert.Contains("− foreign key (c) → p", t.Changes);
+        Assert.Equal(["− constraint UNIQUE (c)", "+ constraint UNIQUE (c) ON CONFLICT REPLACE"], Item(r, CompareObjectKind.Table, "v").Changes);
+        var m = await MigrationAsync(p, r);
+        Assert.Null((await RunAsync(p, m.Sql)).Error);
+        await AssertIdenticalAsync(p);
     }
 
     [Fact]
@@ -287,7 +331,7 @@ public sealed class SqliteSchemaCompareTests
             "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id)); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1);");
         var m = await MigrationAsync(p, await CompareAsync(p), dataLoss: true);
         Assert.Contains("DROP TABLE \"main\".\"p\";", m.Sql);
-        Assert.Contains(m.Warnings, w => w.StartsWith("Foreign key fk_0 on main.c references main.p, which is dropped", StringComparison.Ordinal));
+        Assert.Contains(m.Warnings, w => w.StartsWith("Foreign key (pid) → p on main.c references main.p, which is dropped", StringComparison.Ordinal));
         var done = await RunAsync(p, m.Sql);
         Assert.NotNull(done.Error);
         Assert.Contains("this migration leaves a foreign key that no longer matches", done.Error!.Message);
@@ -317,7 +361,7 @@ public sealed class SqliteSchemaCompareTests
     {
         // Run from BEGIN on (foreign keys still on), the rebuild's DROP TABLE p would delete c's rows through the cascade.
         await using var p = await OpenAsync(
-            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT, w TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);",
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT, w TEXT CHECK (w <> '')); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);",
             "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);" +
             "INSERT INTO p VALUES (1, 'a'); INSERT INTO c VALUES (10, 1);");
         var m = await MigrationAsync(p, await CompareAsync(p));
@@ -336,7 +380,7 @@ public sealed class SqliteSchemaCompareTests
     public async Task The_guard_run_line_by_line_still_ends_with_foreign_keys_on()
     {
         await using var p = await OpenAsync(
-            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT, w TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);",
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT, w TEXT CHECK (w <> '')); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);",
             "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);" +
             "INSERT INTO p VALUES (1, 'a'); INSERT INTO c VALUES (10, 1);");
         var m = await MigrationAsync(p, await CompareAsync(p));
@@ -359,6 +403,102 @@ public sealed class SqliteSchemaCompareTests
         Assert.Null((await RunAsync(p, m.Sql)).Error);
         Assert.Equal(6L, Long(p.TargetPath, "SELECT sum(c) FROM t"));
         await AssertIdenticalAsync(p);
+    }
+
+    [Fact]
+    public async Task A_migration_run_inside_the_tabs_open_transaction_stops_before_its_guard_and_leaves_nothing()
+    {
+        await using var p = await OpenAsync(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT, w TEXT CHECK (w <> '')); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id));",
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id)); INSERT INTO p VALUES (1, 'a');");
+        var m = await MigrationAsync(p, await CompareAsync(p));
+        Assert.Null((await RunAsync(p, "BEGIN; INSERT INTO p VALUES (2, 'b');")).Error);
+        var done = await RunAsync(p, m.Sql);
+        Assert.Contains("cannot start a transaction within a transaction", done.Error!.Message);
+        // Nothing of the guard ran: no mark, foreign keys still on, the user's transaction still open with its row.
+        Assert.Equal(TxState.Open, (await p.H.Rpc.SessionStateGet(new SessionRef { SessionId = p.Target })).TxState);
+        Assert.NotNull((await RunAsync(p, "INSERT INTO c VALUES (1, 99)")).Error);
+        await p.H.Rpc.TxCommit(new SessionRef { SessionId = p.Target });
+        Assert.Equal(2, Long(p.TargetPath, "SELECT count(*) FROM p"));
+        // Later the user turns foreign keys off on purpose: no leftover mark turns them back on.
+        Assert.Null((await RunAsync(p, "PRAGMA foreign_keys = OFF;")).Error);
+        Assert.Null((await RunAsync(p, "INSERT INTO c VALUES (2, 99)")).Error);
+    }
+
+    [Fact]
+    public async Task A_child_whose_key_names_a_non_unique_parent_column_is_left_out_of_the_check_with_a_warning()
+    {
+        // SQLite cannot check c's key (p.code has no unique key): "foreign key mismatch" would fail the whole script.
+        const string Parent = "CREATE TABLE c (id INTEGER PRIMARY KEY, pcode REFERENCES p(code));";
+        await using var p = await OpenAsync("CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT, extra TEXT CHECK (extra <> ''));" + Parent,
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT);" + Parent + "INSERT INTO p VALUES (1, 'a');");
+        var m = await MigrationAsync(p, await CompareAsync(p));
+        Assert.Contains(m.Warnings, w => w.StartsWith("Foreign key (pcode) → p on main.c references main.p (code), which has no unique key on those columns", StringComparison.Ordinal));
+        Assert.DoesNotContain("pragma_foreign_key_check('c'", m.Sql);
+        Assert.Null((await RunAsync(p, m.Sql)).Error);
+        await AssertIdenticalAsync(p);
+    }
+
+    [Fact]
+    public async Task Cancel_inside_a_rebuild_leaves_the_file_as_it_was_and_foreign_keys_on()
+    {
+        // A rebuild of 500,000 rows whose new CHECK costs tens of microseconds a row (it reads v, so SQLite cannot compute it
+        // once): the copy runs for many seconds, so the
+        // cancel lands in it, where SQLite rolls the transaction back by itself.
+        await using var p = await OpenAsync(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT CHECK (v <> '' AND length(replace(hex(zeroblob(4000 + length(v))), '0', 'ab')) > 0));" +
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);",
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE c (id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE);" +
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 500000) INSERT INTO p SELECT i, 'v' || i FROM k;" +
+            "INSERT INTO c VALUES (1, 1), (2, 2);");
+        var m = await MigrationAsync(p, await CompareAsync(p));
+        Assert.Contains("_querithm_new_p", m.Sql);
+        var run = await p.H.Rpc.QueryExecute(new QueryExecuteParams { SessionId = p.Target, Sql = m.Sql });
+        await Task.Delay(600);
+        await p.H.Rpc.QueryCancel(new ExecutionRef { ExecutionId = run.ExecutionId! });
+        var done = await p.H.Notifier.WaitDone(run.ExecutionId!);
+        Assert.NotEqual(ExecState.Done, done.State);
+        // Whatever statement the cancel stopped, ending the transaction (if SQLite left one) restores everything.
+        if ((await p.H.Rpc.SessionStateGet(new SessionRef { SessionId = p.Target })).TxState != TxState.None)
+            await p.H.Rpc.TxRollback(new SessionRef { SessionId = p.Target });
+        Assert.Equal(500000, Long(p.TargetPath, "SELECT count(*) FROM p"));
+        Assert.Equal(2, Long(p.TargetPath, "SELECT count(*) FROM c"));
+        Assert.Equal(0, Long(p.TargetPath, "SELECT count(*) FROM sqlite_schema WHERE name LIKE '_querithm%'"));
+        Assert.DoesNotContain("CHECK", (string)Scalar(p.TargetPath, "SELECT sql FROM sqlite_schema WHERE name = 'p'")!);
+        Assert.NotNull((await RunAsync(p, "INSERT INTO c VALUES (3, 9999999)")).Error); // foreign keys on again (no such parent)
+    }
+
+    [Fact]
+    public async Task Appended_columns_sqlite_can_add_in_place_are_added_without_a_rebuild()
+    {
+        await using var p = await OpenAsync(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT DEFAULT 'x', c INTEGER NOT NULL DEFAULT 0, d AS (a * 2) VIRTUAL); CREATE VIEW tv AS SELECT * FROM t;",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER); CREATE VIEW tv AS SELECT * FROM t; INSERT INTO t VALUES (5, 1), (9, 2);");
+        var m = await MigrationAsync(p, await CompareAsync(p));
+        Assert.Contains("ALTER TABLE \"main\".\"t\" ADD COLUMN b TEXT DEFAULT 'x';", m.Sql);
+        Assert.Contains("ALTER TABLE \"main\".\"t\" ADD COLUMN c INTEGER NOT NULL DEFAULT 0;", m.Sql);
+        Assert.Contains("ALTER TABLE \"main\".\"t\" ADD COLUMN d AS (a * 2) VIRTUAL;", m.Sql);
+        Assert.DoesNotContain("_querithm_new_", m.Sql);
+        Assert.DoesNotContain("foreign_keys", m.Sql);
+        Assert.DoesNotContain("DROP VIEW", m.Sql); // nothing that reads the table is touched
+        Assert.Null((await RunAsync(p, m.Sql)).Error);
+        Assert.Equal(4L, Long(p.TargetPath, "SELECT d FROM t WHERE id = 9"));
+        await AssertIdenticalAsync(p);
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE t (a, n INTEGER NOT NULL)", "CREATE TABLE t (a)")]                    // NOT NULL without a default
+    [InlineData("CREATE TABLE t (a, n DEFAULT (1 + 1))", "CREATE TABLE t (a)")]                     // a parenthesized default
+    [InlineData("CREATE TABLE t (a, n TEXT DEFAULT CURRENT_TIMESTAMP)", "CREATE TABLE t (a)")]      // CURRENT_* default
+    [InlineData("CREATE TABLE t (a, n AS (a) STORED)", "CREATE TABLE t (a)")]                       // a stored generated column
+    [InlineData("CREATE TABLE t (n, a)", "CREATE TABLE t (a)")]                                     // not appended after the existing columns
+    [InlineData("CREATE TABLE t (a ANY, n ANY) STRICT", "CREATE TABLE t (a ANY)")]                  // the table options change too
+    public async Task Columns_sqlite_cannot_add_in_place_are_a_rebuild(string source, string target)
+    {
+        await using var p = await OpenAsync(source + ";", target + ";");
+        var m = await MigrationAsync(p, await CompareAsync(p));
+        Assert.Contains("_querithm_new_t", m.Sql);
+        Assert.DoesNotContain("ADD COLUMN", m.Sql);
     }
 
     [Fact]
@@ -451,6 +591,15 @@ public sealed class SqliteSchemaCompareTests
             Source = new CompareSide { FileToken = "x", FilePath = picked }, Target = new CompareSide { SessionId = p.Target, Database = "main" },
         });
         Assert.Equal(CompareClass.Different, Item(r, CompareObjectKind.Table, "t").Class);
+
+        // The same file with a second statement slipped into a definition is refused when it is read (untrusted input, §3).
+        var tampered = Path.Combine(p.H.Dir, "tampered.qschema.json");
+        File.WriteAllText(tampered, model.Replace("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)", "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT); DROP TABLE t"));
+        var refused = await Assert.ThrowsAsync<QuerithmException>(() => p.H.Rpc.SchemaCompareRun(new SchemaCompareParams
+        {
+            Source = new CompareSide { FileToken = "x", FilePath = tampered }, Target = new CompareSide { SessionId = p.Target, Database = "main" },
+        }));
+        Assert.Equal(("compareFile", "tampered.qschema.json cannot be used: the definition of table main.t is more than one statement."), (refused.Code, refused.Message));
     }
 
     // ------------------------------------------------------------------ dialect units

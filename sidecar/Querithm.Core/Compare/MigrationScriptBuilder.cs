@@ -109,7 +109,19 @@ public sealed class MigrationScriptBuilder
             var tableRenames = renames.Where(r => r.TableKey == i.Key).ToList();
             if (_d.RebuildsTables && NeedsRebuild(p.Table!))
             {
-                if (PlanRebuild((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched) is { } rebuild) plans.Add(rebuild);
+                // Columns appended where the engine adds them in place (SQLite ADD COLUMN): no copy of the rows.
+                var diff = p.Table!;
+                if (OnlyAddsColumns(diff) && tableRenames.Count == 0
+                    && _d.AddColumnsInPlace((ModelTable)p.Target!, (ModelTable)p.Source!, diff.Added) is { } adds)
+                {
+                    var t = (ModelTable)p.Target!;
+                    // (A NOT NULL column without a constant default is never added in place: SQLite refuses it, so it is rebuilt.)
+                    var inPlace = new TablePlan((ModelTable)p.Source!, t, diff);
+                    for (var k = 0; k < adds.Count; k++) inPlace.Steps.Add((MigrationPhase.Tables, adds[k], $"add column {Name(t.Schema, t.Name)}.{diff.Added[k].Name}"));
+                    plans.Add(inPlace);
+                    continue;
+                }
+                if (PlanRebuild((ModelTable)p.Source!, (ModelTable)p.Target!, diff, tableRenames, includeDataLoss, touched) is { } rebuild) plans.Add(rebuild);
                 continue;
             }
             plans.Add(Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched));
@@ -453,6 +465,10 @@ public sealed class MigrationScriptBuilder
 
     // ---------------------------------------------------------------------------------------------- rebuilds (Phase D1)
 
+    /// <summary>Only columns were added (no index, key, check or foreign key change with them).</summary>
+    static bool OnlyAddsColumns(TableDiff d) =>
+        d.Added.Count > 0 && d.Dropped.Count + d.Altered.Count == 0 && d.PrimaryKey == null && !d.Uniques.Any && !d.Checks.Any && !d.Fks.Any && !d.Indexes.Any;
+
     /// <summary>Anything but its indexes changed: where ALTER TABLE cannot change it in place (SQLite), the table is rebuilt.</summary>
     static bool NeedsRebuild(TableDiff d) =>
         d.Added.Count + d.Dropped.Count + d.Altered.Count > 0 || d.PrimaryKey != null || d.Uniques.Any || d.Checks.Any || d.Fks.Any || d.DefinitionChanged;
@@ -518,6 +534,37 @@ public sealed class MigrationScriptBuilder
         foreach (var t in _c.Source.Tables.Where(x => created.Contains(TableId(x)) && x.Fks.Length > 0)) Add(t.Name);
         foreach (var t in _c.Target.Tables.Where(x => !droppedTables.Contains(TableId(x))))
             if (t.Fks.Any(f => changed.Contains(TableId(f.RefSchema, f.RefTable)))) Add(t.Name);
+
+        // SQLite refuses to check a foreign key whose parent columns have no unique key ("foreign key mismatch", an error
+        // rather than a count): such a table is left out of the check, and the script says which and why.
+        ModelTable? Final(string schema, string name)
+        {
+            var id = TableId(schema, name);
+            if (droppedTables.Contains(id)) return null;
+            var rebuilt = _rebuilt.Any(r => _names.Equals(TableId(r), id));
+            return (created.Contains(id) || rebuilt ? _c.Source.Tables : _c.Target.Tables).FirstOrDefault(x => _names.Equals(TableId(x), id))
+                   ?? _c.Target.Tables.FirstOrDefault(x => _names.Equals(TableId(x), id));
+        }
+        bool UniqueOn(ModelTable p, string[] cols)
+        {
+            bool Same(string[] keyCols) => keyCols.Length == cols.Length && keyCols.All(k => cols.Contains(k, _names));
+            return (p.PrimaryKey != null && Same(p.PrimaryKey.Columns)) || p.Uniques.Any(u => Same(u.Columns))
+                   || p.Indexes.Any(i => i.Unique && i.Filter == null && Same(i.Columns));
+        }
+        foreach (var name in check.ToList())
+        {
+            var child = Final("main", name) ?? Final(_c.Target.Tables.FirstOrDefault(x => _names.Equals(x.Name, name))?.Schema ?? "", name);
+            if (child == null) continue;
+            foreach (var fk in child.Fks)
+            {
+                if (Final(fk.RefSchema, fk.RefTable) is not { } parent || UniqueOn(parent, fk.RefColumns)) continue;
+                _warnings.Add($"Foreign key {fk.Name} on {Name(child.Schema, child.Name)} references {Name(fk.RefSchema, fk.RefTable)}" +
+                              $" ({string.Join(", ", fk.RefColumns)}), which has no unique key on those columns: SQLite cannot check it" +
+                              $" (\"foreign key mismatch\"), so {Name(child.Schema, child.Name)} is left out of the check before COMMIT, and writes to it fail while foreign keys are on.");
+                check.RemoveAll(x => _names.Equals(x, name));
+                break;
+            }
+        }
         return check;
     }
 
