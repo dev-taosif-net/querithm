@@ -74,7 +74,13 @@ public static class KillGuard
         if (p.Mode == KillMode.CancelRequest)
         {
             if (c.Capabilities is { CanCancelRequest: false } caps) return Refuse("unsupported", caps.CancelReason ?? "Cancelling a single request is not supported.");
-            if (!IsRunning(row)) return new KillResult { Outcome = KillOutcome.NoRunningQuery, Code = "noRunningQuery", Message = "The session is not running a query; nothing was sent." };
+            if (!IsRunning(row))
+                return new KillResult
+                {
+                    Outcome = KillOutcome.NoRunningQuery, Code = "noRunningQuery",
+                    // A ClickHouse row is the query itself; "cancelling" is one the server was already asked to stop.
+                    Message = row.Status == Cancelling ? "The query is already being cancelled; nothing was sent." : "The session is not running a query; nothing was sent.",
+                };
             if (p.ExpectedStatementStart != row.StatementStart)
                 return new KillResult { Outcome = KillOutcome.StatementFinished, Code = "statementFinished", Message = "The statement already finished (a newer one is running); nothing was sent." };
         }
@@ -84,6 +90,9 @@ public static class KillGuard
             return Refuse("permission", other);
         return null;
     }
+
+    /// <summary>The status of a ClickHouse query the server was already asked to stop (system.processes is_cancelled).</summary>
+    public const string Cancelling = "cancelling";
 
     static bool IsRunning(ActivityRow row) => row.StatementStart != null || row.Status is "active" or "running" or "runnable" or "suspended";
 

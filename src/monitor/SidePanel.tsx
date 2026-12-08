@@ -19,6 +19,7 @@ export function SidePanel({ model, view, engine, profileId, onClose }: { model: 
   // Tied to the exact session: once it leaves the snapshot, what the panel shows is history and says so.
   useTopics(model, ["rows"]);
   const ended = model.byKey.size > 0 && !model.byKey.has(keyOf(view.row.key));
+  const query = ROWS_ARE_QUERIES[engine];
   return (
     <div className="shrink-0 border-l border-line bg-panel flex flex-col min-h-0 relative" style={{ width }} data-testid="side-panel">
       <div
@@ -34,18 +35,21 @@ export function SidePanel({ model, view, engine, profileId, onClose }: { model: 
       <div className="h-[30px] px-2 border-b border-line flex items-center gap-1 text-[11px]">
         <button className={`px-2 h-full ${tab === "detail" ? "text-fg font-semibold border-b-2 border-accent" : "text-muted"}`} onClick={() => setTab("detail")}>Detail</button>
         <button className={`px-2 h-full ${tab === "diagnose" ? "text-fg font-semibold border-b-2 border-accent" : "text-muted"}`} onClick={() => setTab("diagnose")}>Why is it slow?</button>
-        <span className="flex-1 text-right text-muted truncate">session {view.row.key.id}</span>
+        <span className="flex-1 text-right text-muted truncate">{query ? "query" : "session"} {view.row.key.id}</span>
         <button className="q-icon-btn w-5 h-5" onClick={onClose} aria-label="Close panel">×</button>
       </div>
       {ended && (
         <div className="px-3 py-1.5 text-[11px] text-warn bg-warn/(--q-warn-row-alpha) border-b border-line border-l-2 border-l-warn" data-testid="side-ended">
-          Session {view.row.key.id} has ended; this is what it showed when you opened it.
+          {query ? `Query ${view.row.key.id} has finished` : `Session ${view.row.key.id} has ended`}; this is what it showed when you opened it.
         </div>
       )}
       {tab === "detail" ? <Detail model={model} row={view.row} engine={engine} profileId={profileId} /> : <DiagnosisView model={model} row={view.row} />}
     </div>
   );
 }
+
+/** A row is one running query, not a session (ClickHouse over HTTP keeps no session). */
+const ROWS_ARE_QUERIES: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, clickHouse: true };
 
 /** The session's text can be opened in a new tab behind EXPLAIN (PostgreSQL, MySQL, ClickHouse); SQL Server's detail carries its live or cached plan. */
 const EXPLAIN_TEXT: Record<Engine, boolean> = { mssql: false, pg: true, sqlite: false, mySql: true, duckDb: false, oracle: false, clickHouse: true };
@@ -72,7 +76,7 @@ function Detail({ model, row, engine, profileId }: { model: MonitorModel; row: A
           {d.textNote && <span className="text-warn">{escapeForDisplay(d.textNote)}</span>}
         </div>
         <div className="flex gap-1.5">
-          <button className="q-btn" disabled={!t} onClick={() => newQueryTab({ profileId, text: t, title: `Session ${row.key.id}.sql` })}>Open in new tab</button>
+          <button className="q-btn" disabled={!t} onClick={() => newQueryTab({ profileId, text: t, title: `${ROWS_ARE_QUERIES[engine] ? "Query" : "Session"} ${row.key.id}.sql` })}>Open in new tab</button>
           {EXPLAIN_TEXT[engine] && t && (
             <button className="q-btn" title="Opens a new tab with EXPLAIN in front of the text; nothing runs until you run it." onClick={() => newQueryTab({ profileId, text: `EXPLAIN\n${t}`, title: `Explain ${row.key.id}.sql` })}>
               EXPLAIN this text in a new tab

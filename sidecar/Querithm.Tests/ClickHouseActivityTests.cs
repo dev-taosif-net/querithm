@@ -349,6 +349,84 @@ public class ClickHouseActivityTests
     }
 
     [Fact]
+    public async Task A_server_without_queryID_refuses_the_monitor_with_the_reason_and_is_not_asked_again_while_query_tabs_still_connect()
+    {
+        await using var server = new F { UnknownFunction = "queryID" }; // an older release: UNKNOWN_FUNCTION (46)
+        var script = new Script { Version = "21.3.20.1" };
+        server.Respond = script.Respond;
+        // A query tab's connection is not refused: its identity read falls back to the query id Querithm sent.
+        await using (var tab = await new ClickHouseProvider().OpenAsync(ProfileOf(server), "pw", null, null, Ct))
+            Assert.NotEqual("", (await Activity.IdentityAsync(tab, Ct)).Instance);
+
+        await using var h = new Integration.TestClickHouse.Host();
+        var p = await h.Rpc.ProfileSave(ProfileOf(server));
+        await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "pw" });
+        var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions, MonitorPane.Metrics] });
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        MonitorStoppedEvent? stopped = null;
+        while (stopped == null && DateTime.UtcNow < deadline)
+        {
+            stopped = h.Notifier.Of<MonitorStoppedEvent>().FirstOrDefault(s => s.MonitorId == m.MonitorId);
+            await Task.Delay(100, Ct);
+        }
+        Assert.NotNull(stopped);
+        Assert.Equal(NoQueryIdReason("21.3.20.1"), stopped!.Reason);
+        Assert.Contains("queryID()", stopped.Reason);
+        Assert.Contains("Query tabs still work", stopped.Reason);
+        // Refused, not retried: the request count settles, the probe ran once, and no pane was read.
+        var after = server.Requests.Count;
+        await Task.Delay(2_500, Ct);
+        Assert.Equal(after, server.Requests.Count);
+        Assert.Single(server.Requests, r => r.Sql == ProbeServerSql);
+        Assert.DoesNotContain(server.Requests, r => r.Sql.StartsWith("SELECT query_id,", StringComparison.Ordinal) || r.Sql.Contains("system.metrics", StringComparison.Ordinal));
+        Assert.DoesNotContain(h.Notifier.Of<MonitorSnapshot>(), s => s.MonitorId == m.MonitorId && s.Connection == MonitorConnectionState.Reconnecting);
+    }
+
+    [Fact]
+    public async Task The_probe_names_queryID_when_it_is_the_missing_function_and_quotes_the_server_for_any_other()
+    {
+        // currentUser: a function only the probe uses (the open itself calls getSetting, so a server without that never gets here).
+        foreach (var missing in new[] { "queryID", "currentUser" })
+        {
+            var (server, _, conn, session) = await MonitorAsync(s => s.Version = "21.3.20.1", missing);
+            await using (server)
+            await using (conn)
+            {
+                if (missing == "queryID") Assert.Equal(NoQueryIdReason("21.3.20.1"), session.StartRefusal);
+                else
+                {
+                    Assert.StartsWith("The activity monitor cannot run on this ClickHouse server (21.3.20.1): it lacks a function", session.StartRefusal);
+                    Assert.Contains("Unknown function currentUser", session.StartRefusal);
+                    Assert.DoesNotContain("queryID", session.StartRefusal);
+                }
+                Assert.Equal("ClickHouse 21.3.20.1", session.Capabilities.ServerVersion);
+                // Only the probe and the two reads that explain it: no table is probed.
+                Assert.DoesNotContain(server.Requests, r => r.Sql.StartsWith("SELECT 1 FROM system.", StringComparison.Ordinal));
+            }
+        }
+        // The release only names the server: a refused version() read still refuses the monitor (no retry), without it.
+        var (s3, _, c3, noVersion) = await MonitorAsync(s => s.VersionError = 497, "queryID");
+        await using (s3)
+        await using (c3)
+            Assert.Equal(NoQueryIdReason(""), noVersion.StartRefusal);
+        Assert.Contains("this ClickHouse server does not have it", NoQueryIdReason(""));
+        // A queryID() read that fails another way still refuses, quoting the probe's own error.
+        var (s4, _, c4, unclear) = await MonitorAsync(s => { s.Version = "21.3.20.1"; s.QueryIdError = 241; }, "currentUser");
+        await using (s4)
+        await using (c4)
+            Assert.Contains("Unknown function currentUser", unclear.StartRefusal);
+        // Any other server error on the probe is not a refusal: the monitor retries it as a connection failure.
+        var (s2, script, c2, _) = await MonitorAsync();
+        await using (s2)
+        await using (c2)
+        {
+            script.Override = (_, s, ct) => F.WriteErrorAsync(s, 241, "MEMORY_LIMIT_EXCEEDED", "Memory limit (total) exceeded", ct);
+            var ex = await Assert.ThrowsAsync<ClickHouseServerException>(() => Activity.ProbeAsync(c2, Ct));
+            Assert.Equal(241, ex.ErrorCode);
+        }
+    }
+
+    [Fact]
     public void The_reset_marker_holds_through_a_second_of_clock_jitter_and_moves_on_a_restart()
     {
         Assert.Equal(1_000L, ClickHouseActivitySession.StableStart(null, 1_000));
@@ -380,6 +458,38 @@ public class ClickHouseActivityTests
         Assert.Contains("reports no wait types", f.Message);
         Assert.DoesNotContain("running on CPU", f.Message);
         Assert.Contains("running on CPU", Assert.Single(Diagnoser.Run(rows[0].Key, rows[0], rows, null, null, null, Engine.MySql, WaitDictionary.Default).Findings).Message);
+    }
+
+    [Fact]
+    public void Why_is_it_slow_speaks_of_a_query_and_its_rows_read_for_clickhouse_and_other_engines_keep_their_words()
+    {
+        var (rows, _, _) = ClickHouseActivitySession.Map([Row(readRows: 1_500)], new Dictionary<string, long>());
+        var ch = Diagnoser.Run(rows[0].Key, rows[0], rows, null, null, null, Engine.ClickHouse, WaitDictionary.Default);
+        Assert.Contains("1,500 rows read", ch.Evidence);
+        Assert.DoesNotContain("1,500 reads", ch.Evidence);
+        var my = Diagnoser.Run(rows[0].Key, rows[0], rows, null, null, null, Engine.MySql, WaitDictionary.Default);
+        Assert.Contains("1,500 reads", my.Evidence);
+        Assert.Equal("The query finished.", Assert.Single(Diagnoser.Run(rows[0].Key, null, [], null, null, null, Engine.ClickHouse, WaitDictionary.Default).Findings).Message);
+        Assert.Equal("The session ended.", Assert.Single(Diagnoser.Run(rows[0].Key, null, [], null, null, null, Engine.Pg, WaitDictionary.Default).Findings).Message);
+    }
+
+    [Fact]
+    public void A_cancel_of_a_query_already_being_cancelled_says_so_and_sends_nothing()
+    {
+        var (rows, _, _) = ClickHouseActivitySession.Map([Row(cancelled: true)], new Dictionary<string, long>());
+        var row = rows[0];
+        var caps = Capabilities(P());
+        var ctx = new KillGuard.Context(new MonitorKillParams { MonitorId = "m", Target = row.Key, Mode = KillMode.CancelRequest, ConfirmedKill = true },
+            EnvironmentKind.Dev, true, new Dictionary<SessionKey, ActivityRow> { [row.Key] = row }, KeyOf("self", 1), new ConnectionRegistry(), caps, new HashSet<SessionKey>());
+        var r = KillGuard.Check(ctx)!;
+        Assert.Equal((KillOutcome.NoRunningQuery, "noRunningQuery"), (r.Outcome, r.Code));
+        Assert.Equal("The query is already being cancelled; nothing was sent.", r.Message);
+        // A session that runs nothing keeps its wording.
+        var idle = row with { Status = "sleeping" };
+        var idleCtx = ctx with { Latest = new Dictionary<SessionKey, ActivityRow> { [idle.Key] = idle } };
+        Assert.Equal("The session is not running a query; nothing was sent.", KillGuard.Check(idleCtx)!.Message);
+        // The running query itself is allowed.
+        Assert.Null(KillGuard.Check(ctx with { Latest = new Dictionary<SessionKey, ActivityRow> { [row.Key] = row with { Status = "running" } } }));
     }
 
     [Fact]
@@ -452,14 +562,21 @@ public class ClickHouseActivityTests
         public int RunningAfterKill { get; set; }
         public Func<F.Request, Stream, CancellationToken, Task>? Override { get; set; }
         public ConcurrentQueue<F.Request> Kills { get; } = new();
+        public string Version { get; set; } = "26.8.58.3";
+        public int? VersionError { get; set; }
+        public int? QueryIdError { get; set; }
 
         public async Task Respond(F.Request req, Stream s, CancellationToken ct)
         {
             if (Override != null) { await Override(req, s, ct); return; }
             var sql = req.Sql;
-            if (sql.StartsWith("SELECT version(), currentUser()", StringComparison.Ordinal))
+            if (sql == VersionSql && VersionError is { } code) await F.WriteErrorAsync(s, code, "REFUSED", "version() is refused", ct);
+            else if (sql == VersionSql) await F.WriteRowsAsync(s, [("v", "String")], [[F.Str(Version)]], ct: ct);
+            else if (sql == QueryIdSql && QueryIdError is { } qe) await F.WriteErrorAsync(s, qe, "MEMORY_LIMIT_EXCEEDED", "Memory limit (total) exceeded", ct);
+            else if (sql == QueryIdSql) await F.WriteRowsAsync(s, [("q", "String")], [[F.Str(req.QueryId ?? "")]], ct: ct);
+            else if (sql.StartsWith("SELECT version(), currentUser()", StringComparison.Ordinal))
                 await F.WriteRowsAsync(s, [("v", "String"), ("u", "String"), ("lq", "UInt8"), ("now", "Int64"), ("q", "String"), ("ms", "Int64")],
-                    [[F.Str("26.8.58.3"), F.Str("mon"), F.U8(1), F.I64(1_796_756_853), F.Str(req.QueryId ?? ""), F.I64(1_796_756_853_123)]], ct: ct);
+                    [[F.Str(Version), F.Str("mon"), F.U8(1), F.I64(1_796_756_853), F.Str(req.QueryId ?? ""), F.I64(1_796_756_853_123)]], ct: ct);
             else if (sql.StartsWith("SELECT 1 FROM system.", StringComparison.Ordinal))
             {
                 var table = sql["SELECT 1 FROM system.".Length..].Split(' ')[0];
@@ -484,9 +601,9 @@ public class ClickHouseActivityTests
         }
     }
 
-    async Task<(F Server, Script Script, ClickHouseHttpConnection Conn, IActivitySession Session)> MonitorAsync(Action<Script>? setup = null)
+    async Task<(F Server, Script Script, ClickHouseHttpConnection Conn, IActivitySession Session)> MonitorAsync(Action<Script>? setup = null, string? unknownFunction = null)
     {
-        var server = new F();
+        var server = new F { UnknownFunction = unknownFunction };
         var script = new Script();
         setup?.Invoke(script);
         server.Respond = script.Respond;

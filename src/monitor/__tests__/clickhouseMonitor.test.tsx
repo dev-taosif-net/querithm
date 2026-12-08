@@ -89,7 +89,9 @@ describe("ClickHouse activity monitor (D5)", () => {
   it("a running query can be cancelled; terminate says there is no session to end", () => {
     expect(killAvailability(row(), caps(), "cancelRequest", true).enabled).toBe(true);
     expect(killAvailability(row(), caps(), "terminateSession", true)).toEqual({ enabled: false, reason: terminateReason });
-    expect(killAvailability(row({ status: "cancelling" }), caps(), "cancelRequest", true)).toEqual({ enabled: false, reason: "No running query." });
+    expect(killAvailability(row({ status: "cancelling" }), caps(), "cancelRequest", true)).toEqual({ enabled: false, reason: "Already being cancelled." });
+    // A session that runs nothing keeps its reason.
+    expect(killAvailability(row({ status: "sleeping" }), caps(), "cancelRequest", true)).toEqual({ enabled: false, reason: "No running query." });
     const hidden = row({ key: { id: 5, instance: "" }, identityHidden: "its query id (80 characters) is longer than 50" });
     expect(killAvailability(hidden, caps(), "cancelRequest", true).enabled).toBe(false);
   });

@@ -81,6 +81,10 @@ public sealed class ClickHouseMonitorTests
         Assert.False(caps.CanTerminate);
         foreach (var pane in new[] { MonitorPane.Locks, MonitorPane.Waits, MonitorPane.Deadlocks })
             await SnapshotAsync(h, m.MonitorId, s => s.Status.Any(x => x.Pane == pane && x.State == PaneState.Degraded && !string.IsNullOrEmpty(x.Reason)));
+        // "Why is it slow?" counts what ClickHouse reports, rows read, never "reads" (a session's I/O count elsewhere).
+        var diagnosis = await h.Rpc.MonitorDiagnose(new MonitorSessionParams { MonitorId = m.MonitorId, Key = row.Key });
+        Assert.Contains(diagnosis.Evidence, e => e.EndsWith(" rows read", StringComparison.Ordinal));
+        Assert.DoesNotContain(diagnosis.Evidence, e => e.EndsWith(" reads", StringComparison.Ordinal));
 
         // Terminate: refused with the reason, nothing sent; the query runs on.
         var term = await h.Rpc.MonitorKill(new MonitorKillParams { MonitorId = m.MonitorId, Target = row.Key, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true });

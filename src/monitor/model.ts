@@ -91,6 +91,8 @@ export interface Counts {
   blocked: number;
   sleepingWithTx: number;
   headBlockers: number;
+  /** ClickHouse queries the server was already asked to stop. */
+  cancelling: number;
 }
 
 const METRIC_WINDOW_MS = 5 * 60_000;
@@ -295,13 +297,14 @@ export class MonitorModel {
   }
 
   counts(): Counts {
-    let running = 0, blocked = 0, sleepingWithTx = 0;
+    let running = 0, blocked = 0, sleepingWithTx = 0, cancelling = 0;
     for (const r of this.byKey.values()) {
       if (isRunning(r)) running++;
       if (r.blockedBy.length > 0 || r.blockedByNote) blocked++;
       if (isSleepingWithTx(r)) sleepingWithTx++;
+      if (r.status === "cancelling") cancelling++;
     }
-    return { total: this.byKey.size, running, blocked, sleepingWithTx, headBlockers: this.blocking?.headBlockers.length ?? 0 };
+    return { total: this.byKey.size, running, blocked, sleepingWithTx, headBlockers: this.blocking?.headBlockers.length ?? 0, cancelling };
   }
 
   /**

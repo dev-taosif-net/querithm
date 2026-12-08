@@ -139,7 +139,7 @@ describe("snapshot model", () => {
     m.apply(snap(1, [row(1, { status: "sleeping", openTx: 1 }), row(2, { blockedBy: [1] }), row(3)], {
       blocking: { headBlockers: [1], cycles: [], placeholders: [], blockedCount: 1 },
     }));
-    expect(m.counts()).toEqual({ total: 3, running: 2, blocked: 1, sleepingWithTx: 1, headBlockers: 1 });
+    expect(m.counts()).toEqual({ total: 3, running: 2, blocked: 1, sleepingWithTx: 1, headBlockers: 1, cancelling: 0 });
   });
 
   it("U6: wait colours are theme tokens defined for both themes", async () => {

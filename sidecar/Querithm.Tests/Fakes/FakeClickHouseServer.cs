@@ -41,6 +41,12 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// <summary>The identity read gets no answer (review round 3: its own time limit).</summary>
     public bool StallIdentity { get; set; }
 
+    /// <summary>
+    /// A server without this function (an older release): every statement that calls it, the identity read included, is
+    /// answered with UNKNOWN_FUNCTION (46) as the server words it.
+    /// </summary>
+    public string? UnknownFunction { get; set; }
+
     public int Port =>((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Sockets the server holds open now (a stalled response keeps its socket until the client closes it).</summary>
@@ -101,6 +107,11 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                     await WriteRowsAsync(stream, [("v", "String"), ("db", "String"), ("tz", "String"), ("ro", "Int64")],
                         [[Str("26.8.58.3"), Str(request.Database ?? "default"), Str("UTC"), I64(0)]], keepAlive: true);
                     continue;
+                }
+                if (UnknownFunction is { } missing && request.Sql.Contains(missing + "(", StringComparison.Ordinal))
+                {
+                    await WriteErrorAsync(stream, 46, "UNKNOWN_FUNCTION", $"Unknown function {missing}: While processing {missing}()", _stop.Token);
+                    return;
                 }
                 // The activity provider's identity read on every physical open (ClickHouseActivity.IdentityAsync): the query id the
                 // request ran under and the server clock.

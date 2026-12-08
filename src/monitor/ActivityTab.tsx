@@ -88,7 +88,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
   if (!model) return <PaneStateBody view={{ kind: "loading" }} />;
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="activity-tab">
-      <Header model={model} profileName={profile?.name ?? "server"} onRestart={restart} />
+      <Header model={model} profileName={profile?.name ?? "server"} engine={engine} onRestart={restart} />
       <OverviewStrip model={model} engine={engine} />
       <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[11.5px] shrink-0" role="tablist">
         {PANES.map((p) => (
@@ -129,7 +129,7 @@ function PaneGate({ model, pane, children, onRestart }: { model: MonitorModel; p
   );
 }
 
-function Header({ model, profileName, onRestart }: { model: MonitorModel; profileName: string; onRestart: () => void }) {
+function Header({ model, profileName, engine, onRestart }: { model: MonitorModel; profileName: string; engine: Engine; onRestart: () => void }) {
   useTopics(model, ["connection", "counts"]);
   const c = model.counts();
   const [interval, setIntervalMs] = useState(2_000);
@@ -140,7 +140,12 @@ function Header({ model, profileName, onRestart }: { model: MonitorModel; profil
       <span className="text-muted !shrink min-w-0 truncate" title="Connections this monitor holds: 1 while running, +1 while a kill runs on its own connection.">
         monitor: {model.connectionCount} connection{model.connectionCount === 1 ? "" : "s"}, 2 during a kill
       </span>
-      <span className="text-muted !shrink min-w-0 truncate">{c.total} sessions · {c.running} running · <span className={c.blocked ? "text-err" : ""}>{c.blocked} blocked</span> · {c.sleepingWithTx} idle with open tx · {c.headBlockers} head blockers</span>
+      {engine === "clickHouse" ? (
+        // A ClickHouse row is one running query: HTTP keeps no session, transaction or lock, so nothing is idle or blocked.
+        <span className="text-muted !shrink min-w-0 truncate" data-testid="monitor-counts">{c.total} queries · {c.running} running · {c.cancelling} being cancelled</span>
+      ) : (
+        <span className="text-muted !shrink min-w-0 truncate" data-testid="monitor-counts">{c.total} sessions · {c.running} running · <span className={c.blocked ? "text-err" : ""}>{c.blocked} blocked</span> · {c.sleepingWithTx} idle with open tx · {c.headBlockers} head blockers</span>
+      )}
       <span className="flex-1 !shrink" />
       {model.stopped ? (
         <span className="text-err !shrink min-w-0 flex items-center gap-1"><span className="truncate" title={model.stopped}>Monitor stopped: {model.stopped}</span><button className="q-btn ml-1 shrink-0" onClick={onRestart}>Restart</button></span>
