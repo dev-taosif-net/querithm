@@ -51,9 +51,10 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             var visible = t.Columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
             // A primary key on hidden columns: the implicit rowid of a table declared without one (CockroachDB makes it
             // again for a table created without a key), or a hash-sharded key's shard column before its own columns
-            // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}).
+            // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}). Only CockroachDB's own columns: a key on a user's
+            // NOT VISIBLE column is kept as it is (the model has no hidden columns, so a script naming it fails visibly).
             var pk = t.PrimaryKey;
-            if (pk != null && !pk.Columns.All(visible.Contains))
+            if (pk != null && !pk.Columns.All(visible.Contains) && pk.Columns.Where(c => !visible.Contains(c)).All(CockroachOwnColumn))
             {
                 var kept = pk.Columns.Where(visible.Contains).ToArray();
                 if (kept.Length > 0) shardedKeys.Add($"{t.Schema}.{t.Name}");
@@ -69,12 +70,20 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
         }).ToArray();
         var modules = model.Modules.Select(m => m with { Definition = m.Definition == null ? null : StripDatabase(m.Definition, db) }).ToList();
         modules = WithReferences(modules, tables, model.Sequences);
-        var keyNotes = shardedKeys.Count == 0 ? [] : new[]
+        var keyNotes = shardedKeys.Count == 0 ? Array.Empty<string>() : new[]
         {
-            $"{shardedKeys.Count} table(s) with a hash-sharded primary key ({string.Join(", ", shardedKeys.Take(5))}{(shardedKeys.Count > 5 ? ", …" : "")}): the key is compared by its columns, and a table the script creates gets it without USING HASH",
+            $"{shardedKeys.Count} table(s) with a hash-sharded primary key ({string.Join(", ", shardedKeys.Take(5))}{(shardedKeys.Count > 5 ? ", …" : "")}): the key is compared by its columns, and a key the script creates or changes has no USING HASH",
         };
         return model with { Tables = tables, Modules = modules.ToArray(), NotCompared = [.. model.NotCompared, .. tableNotes, .. keyNotes] };
     }
+
+    /// <summary>
+    /// A hidden column CockroachDB makes itself: the implicit <c>rowid</c> (<c>rowid_1</c> … when a column already has the
+    /// name) or a hash-sharded index's <c>crdb_internal_…_shard_N</c> (measured v26.2.13).
+    /// </summary>
+    internal static bool CockroachOwnColumn(string name) =>
+        name == "rowid" || (name.StartsWith("rowid_", StringComparison.Ordinal) && name[6..].All(char.IsAsciiDigit) && name.Length > 6)
+        || (name.StartsWith("crdb_internal_", StringComparison.Ordinal) && name.Contains("_shard_", StringComparison.Ordinal));
 
     /// <summary>
     /// <paramref name="sql"/> with <c>db.schema.name</c> written <c>schema.name</c> where <c>db</c> is

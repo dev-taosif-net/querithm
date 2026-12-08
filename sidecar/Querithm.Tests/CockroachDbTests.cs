@@ -659,9 +659,12 @@ public class CockroachDbTests
         var model = new SchemaModel
         {
             Engine = Engine.CockroachDb, ServerVersion = "13.0.0", MajorVersion = 13, Database = "querithm", CapturedAt = 0, Schemas = ["app"], Extensions = [],
-            Tables = [T("nopk", "rowid"), T("hpk", "crdb_internal_id_shard_4", "id"), T("plain", "id")], Modules = [], Sequences = [], Types = [],
+            Tables = [T("nopk", "rowid"), T("hpk", "crdb_internal_id_shard_4", "id"), T("plain", "id"), T("userhidden", "tenant", "id")], Modules = [], Sequences = [], Types = [],
         };
         var adapted = CockroachDbSchemaCompare.Adapt(model, []);
+        // A user's NOT VISIBLE key column is no column of CockroachDB's own: the key stays as read (review round 2).
+        Assert.Equal(["tenant", "id"], adapted.Tables.Single(t => t.Name == "userhidden").PrimaryKey!.Columns);
+        Assert.DoesNotContain(adapted.NotCompared, n => n.Contains("userhidden"));
         Assert.Null(adapted.Tables.Single(t => t.Name == "nopk").PrimaryKey);
         Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "hpk").PrimaryKey!.Columns);
         Assert.Equal(["id"], adapted.Tables.Single(t => t.Name == "plain").PrimaryKey!.Columns);
