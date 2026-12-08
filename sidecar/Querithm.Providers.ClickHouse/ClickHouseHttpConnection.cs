@@ -86,7 +86,8 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             // Below the server's keep_alive_timeout (30 s by default), so an idle socket is dropped here before the server
             // closes it under a new request.
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(20),
-            ConnectTimeout = TimeSpan.FromSeconds(connectTimeoutS is > 0 ? connectTimeoutS : 15),
+            // The connect timeout is the connect callback's own (ConnectAsync): the handler's ends a connect with a bare
+            // TaskCanceledException, which read as a cancel or a query timeout (lead review of D5).
             // The connect callback below dials; nothing else may.
             // The self-test's in-memory transport, or a socket.
             ConnectCallback = transport != null ? (_, _) => ValueTask.FromResult(transport()) : (ctx, ct) => connection!.ConnectAsync(ctx, ct),
@@ -111,9 +112,21 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var (host, port) = Endpoint.Dial ?? (ctx.DnsEndPoint.Host, ctx.DnsEndPoint.Port);
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        var limitS = _connectTimeoutS is > 0 ? _connectTimeoutS : 15;
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(limitS));
         try
         {
-            await socket.ConnectAsync(new DnsEndPoint(host, port), ct).ConfigureAwait(false);
+            await socket.ConnectAsync(new DnsEndPoint(host, port), limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            socket.Dispose();
+            // The connect phase failed (refused, no route, unknown name, or no answer within the connect timeout): said as
+            // such, never as the caller's cancel. The handler wraps it in an HttpRequestException (ConnectionError).
+            throw new ClickHouseConnectException(ex is OperationCanceledException
+                ? $"{host}:{port} did not answer within the connect timeout ({limitS} s)."
+                : $"{host}:{port}: {(ex as SocketException)?.SocketErrorCode.ToString() ?? ex.Message}.", ex);
         }
         catch
         {
@@ -129,10 +142,19 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     /// Closes every socket open now, so a read blocked on a response ends at once with an I/O error. New requests open new
     /// sockets. Used by Cancel (the server-side KILL QUERY then runs on a socket of its own) and by Close.
     /// </summary>
-    public void AbortStreams()
+    public void AbortStreams() => AbortStreams(null);
+
+    /// <summary>
+    /// <see cref="AbortStreams()"/> because a command ran past its timeout (<paramref name="timeoutS"/>): a read on a cut
+    /// socket then ends with <see cref="ClickHouseTimeoutException"/>, which says so, instead of an I/O error.
+    /// </summary>
+    internal void AbortStreams(int? timeoutS)
     {
         foreach (var s in _streams.Keys)
+        {
+            if (timeoutS is { } t && s is TrackedStream tracked) tracked.TimeoutS = t;
             try { s.Dispose(); } catch { /* already closed */ }
+        }
     }
 
     /// <summary>
@@ -202,6 +224,12 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     /// <summary>A socket stream that tells its connection when it closes.</summary>
     sealed class TrackedStream(Stream inner, Action<Stream> closed) : Stream
     {
+        /// <summary>Set when the socket was cut for a command timeout: reads then throw <see cref="ClickHouseTimeoutException"/>.</summary>
+        int _timeoutS;
+        public int TimeoutS { get => Volatile.Read(ref _timeoutS); set => Volatile.Write(ref _timeoutS, value); }
+
+        Exception Why(Exception e) => TimeoutS is > 0 and var t ? new ClickHouseTimeoutException(t, e) : e;
+
         int _closed;
         public override bool CanRead => inner.CanRead;
         public override bool CanSeek => false;
@@ -210,10 +238,25 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Flush() => inner.Flush();
         public override Task FlushAsync(CancellationToken ct) => inner.FlushAsync(ct);
-        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
-        public override int Read(Span<byte> buffer) => inner.Read(buffer);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => inner.ReadAsync(buffer, ct);
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => inner.ReadAsync(buffer, offset, count, ct);
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try { return inner.Read(buffer, offset, count); }
+            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            try { return inner.Read(buffer); }
+            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            try { return await inner.ReadAsync(buffer, ct).ConfigureAwait(false); }
+            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
         public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
         public override void Write(ReadOnlySpan<byte> buffer) => inner.Write(buffer);
         public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => inner.WriteAsync(buffer, ct);
@@ -262,3 +305,14 @@ internal sealed record Endpoint(string Scheme, string Host, int Port, (string Ho
 
 /// <summary>What the TLS handshake checks: nothing (Require, a warned downgrade), the chain (Verify CA), or chain and name.</summary>
 internal enum CertificateRule { None, Chain, ChainAndName }
+
+/// <summary>The TCP connect to the server failed (refused, unreachable, or no answer within the connect timeout).</summary>
+public sealed class ClickHouseConnectException(string message, Exception inner) : IOException(message, inner);
+
+/// <summary>
+/// The statement ran past the profile's command timeout: Querithm cut its read and killed it on the server. An
+/// <see cref="OperationCanceledException"/>, so Core names the query timeout (lead review of D5: the timeout is not the
+/// <c>max_execution_time</c> setting, which a readonly = 1 user may not send).
+/// </summary>
+public sealed class ClickHouseTimeoutException(int timeoutS, Exception? inner = null)
+    : OperationCanceledException($"The statement ran longer than the query timeout ({timeoutS} s) and was stopped. Raise the timeout in the connection's settings, or set it to 0 for none.", inner);

@@ -392,9 +392,56 @@ public sealed class ClickHouseIntegrationTests
         var write = await h.RunAsync(sid, "CREATE TABLE querithm.ro_try (a Int32) ENGINE = Memory");
         Assert.Equal(ExecState.Failed, write.Done.State);
         Assert.True(write.Done.Error?.Number is 164 or 497, write.Why);
-        // The command timeout becomes max_execution_time, a setting readonly = 1 may not change: said plainly.
         var timed = await h.RunAsync(sid, "SELECT 1 AS one");
         Assert.True(timed.Done.State == ExecState.Done, timed.Why);
+    }
+
+    /// <summary>
+    /// Lead review: a readonly = 1 user with a command timeout runs its queries (the timeout is Querithm's timer, not the
+    /// max_execution_time setting such a user may not send), and a query past the timeout is cut and killed on the server.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_read_only_user_with_a_command_timeout_runs_and_a_long_query_stops_at_the_timeout()
+    {
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http(TestClickHouse.ReadOnly) with { CommandTimeoutS = 2 });
+        var quick = await h.RunAsync(sid, "SELECT currentUser() AS u");
+        Assert.True(quick.Done.State == ExecState.Done, quick.Why);
+        const string heavy = "SELECT count() FROM numbers(100000000000) WHERE cityHash64(number) = 0 /* ro-timeout */";
+        var sw = Stopwatch.StartNew();
+        var slow = await h.RunAsync(sid, heavy, timeoutMs: 30_000);
+        Assert.Equal(ExecState.Failed, slow.Done.State);
+        Assert.Contains("ran longer than the query timeout (2 s)", slow.Done.Error?.Message);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"the timeout took {sw.Elapsed}");
+        var after = await h.RunAsync(sid, "SELECT 1 AS one");
+        Assert.True(after.Done.State == ExecState.Done, after.Why);
+        // querithm_ro has no SELECT on system.processes, which KILL QUERY needs: the server refuses its kill (§16), so the
+        // statement is stopped here by the admin.
+        await TestClickHouse.ExecAsync("KILL QUERY WHERE query LIKE '%/* ro-timeout */' AND user = 'querithm_ro' SYNC");
+    }
+
+    /// <summary>A read-only user allowed to see its processes: the kill that follows the timeout stops the query on the server.</summary>
+    [IntegrationFact]
+    public async Task A_read_only_user_that_may_kill_has_its_timed_out_query_stopped_on_the_server()
+    {
+        var password = "Ro-" + Guid.NewGuid().ToString("N"); // made for this run only
+        await TestClickHouse.ExecAsync("DROP USER IF EXISTS qch_ro_kill");
+        await TestClickHouse.ExecAsync($"CREATE USER qch_ro_kill IDENTIFIED WITH sha256_password BY '{password}' SETTINGS readonly = 1");
+        await TestClickHouse.ExecAsync("GRANT SELECT ON querithm.*, SELECT ON system.processes, KILL QUERY ON *.* TO qch_ro_kill");
+        try
+        {
+            await using var h = new TestClickHouse.Host();
+            var sid = await h.OpenAsync(TestClickHouse.Http() with { Username = "qch_ro_kill", CommandTimeoutS = 2 }, password);
+            const string heavy = "SELECT count() FROM numbers(100000000000) WHERE cityHash64(number) = 0 /* ro-kill */";
+            var slow = await h.RunAsync(sid, heavy, timeoutMs: 30_000);
+            Assert.Equal(ExecState.Failed, slow.Done.State);
+            Assert.Contains("ran longer than the query timeout (2 s)", slow.Done.Error?.Message);
+            await WaitGoneAsync(heavy);
+        }
+        finally
+        {
+            await TestClickHouse.ExecAsync("DROP USER IF EXISTS qch_ro_kill");
+        }
     }
 
     // ---- metadata, script and plans ----

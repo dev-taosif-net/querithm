@@ -424,9 +424,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
-- **2026-12-08 · ClickHouse · a `readonly = 1` user with a command timeout is refused on every query.** The timeout is
-  sent as `max_execution_time`, a setting such a user may not change (the error now says to clear the timeout). Next:
-  for `ReadOnlyLevel == 1`, leave the setting out and bound the run with Querithm's own timer, with a fixture test.
 - **2026-12-08 · ClickHouse · dependencies list only materialized views.** `system.tables.dependencies_*` records the
   materialized views that read a table; ordinary views and a materialized view's TO target are not recorded there, so
   View dependencies does not list them (`ClickHouseMetadata.GetDependenciesAsync`). Next: read `as_select` /
@@ -441,12 +438,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   index and comment of the session's database and filters by the wanted ids here (as MySQL does); a refresh after one
   table changed still reads them all (9.clickhouse: 1,496 ms for 600 × 15). Next: filter by name with an
   `Array(String)` parameter, measured on the same shape.
-- **2026-12-08 · ClickHouse · an unreachable server may read as a cancel or a query timeout.** When the TCP connect
-  times out (`SocketsHttpHandler.ConnectTimeout` = the profile's connect timeout), .NET raises a `TaskCanceledException`
-  that neither the caller's token nor the open's limit caused: the open leaves as a bare cancel, the pool's probe does
-  not drop the connection, and a run whose server went away can show the query-timeout text (found by review round 3,
-  reasoned from .NET's handler, not reproduced). Next: map a cancel whose inner exception is a `TimeoutException` (or
-  whose token is neither ours) to "could not reach the server", with a test that dials a blackholed address.
+- **2026-12-09 · ClickHouse · a user without `SELECT ON system.processes` cannot kill its statement.** `KILL QUERY` needs
+  that grant (measured on 26.8: `querithm_ro` gets 497 ACCESS_DENIED). Cancel and the command timeout still end the run in
+  Querithm at once, but the statement runs on the server until it ends or its next write fails, and the user is not told.
+  Next: probe the grant at open (`ClickHouseProvider.OpenAsync`) and add "the server may still run it" to the cancel /
+  timeout message for such a user, with a fixture test on `querithm_ro`
+  (`ClickHouseIntegrationTests.A_read_only_user_with_a_command_timeout_runs_and_a_long_query_stops_at_the_timeout`).
 - **2026-12-08 · ClickHouse · `/review-fix` stopped at its 3-round cap.** Round 3's findings (dictionary header form,
   `*Cluster` secret positions, URI / header over-masking, two weak tests) were fixed and tested, but no fourth review ran
   on those fixes. Next: a review of `ClickHouseLanguageService.AuthMethodSecret` / `UriWithCredentials` /

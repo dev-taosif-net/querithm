@@ -270,6 +270,102 @@ public class ClickHouseFailureTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Close took {sw.Elapsed} to end the read");
     }
 
+    // ---- lead review: an unreachable server and the command timeout ----
+
+    static int ClosedPort()
+    {
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        var port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+
+    [Fact]
+    public async Task An_open_on_a_closed_port_says_the_server_could_not_be_reached()
+    {
+        var provider = new ClickHouseProvider();
+        var p = new Profile
+        {
+            Id = "", Name = "ch-closed", Engine = Engine.ClickHouse, Host = "127.0.0.1", Port = ClosedPort(), Auth = AuthKind.Password, Username = "u",
+            TlsMode = TlsMode.Disable, TimeoutS = 2,
+        };
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(p, "pw", null, null, CancellationToken.None));
+        Assert.IsNotAssignableFrom<OperationCanceledException>(ex);
+        Assert.IsNotType<TimeoutException>(ex);
+        Assert.StartsWith("Could not reach the ClickHouse server", provider.TranslateException(ex).Single().Message);
+    }
+
+    /// <summary>A connect that never completes (a dropped SYN) ends at the profile's connect timeout as "could not reach", not as a cancel.</summary>
+    [Fact]
+    public async Task A_connect_that_never_completes_ends_at_the_connect_timeout_as_could_not_reach()
+    {
+        var provider = new ClickHouseProvider();
+        // RFC 5737 TEST-NET-1: never answers (dropped on the way, or refused at once by a host with no route).
+        var p = new Profile
+        {
+            Id = "", Name = "ch-blackhole", Engine = Engine.ClickHouse, Host = "192.0.2.1", Port = 8123, Auth = AuthKind.Password, Username = "u",
+            TlsMode = TlsMode.Disable, TimeoutS = 1,
+        };
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(p, "pw", null, null, CancellationToken.None));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"open took {sw.Elapsed}");
+        Assert.IsNotAssignableFrom<OperationCanceledException>(ex);
+        var message = provider.TranslateException(ex).Single().Message;
+        Assert.StartsWith("Could not reach the ClickHouse server", message);
+    }
+
+    /// <summary>The server went away after the open: the run says so, never "cancelled" or "ran longer than the query timeout".</summary>
+    [Fact]
+    public async Task A_run_whose_server_went_away_says_it_could_not_be_reached()
+    {
+        var server = new FakeClickHouseServer();
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(ProfileOf(server) with { CommandTimeoutS = 30 }, "pw");
+        await server.DisposeAsync();
+        var run = await h.RunAsync(sid, "SELECT 1 AS one", timeoutMs: 15_000);
+        Assert.Equal(ExecState.Failed, run.Done.State);
+        Assert.StartsWith("Could not reach the ClickHouse server", run.Done.Error?.Message);
+    }
+
+    /// <summary>
+    /// The command timeout is Querithm's own timer, not the max_execution_time setting a readonly = 1 user may not send: when
+    /// it fires the read is cut, the statement is killed on the server, and the run says it ran past the timeout.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]  // rows started, then the server stopped sending
+    [InlineData(false)] // nothing came back before the timeout
+    public async Task The_command_timeout_cuts_the_run_kills_it_and_sends_no_setting(bool rowsStarted)
+    {
+        await using var server = new FakeClickHouseServer();
+        var killed = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? stalledId = null;
+        server.Respond = async (req, s, ct) =>
+        {
+            if (req.Sql.StartsWith("KILL QUERY", StringComparison.Ordinal))
+            {
+                killed.TrySetResult(req.Query.GetValueOrDefault("param_qid"));
+                await FakeClickHouseServer.WriteRowsAsync(s, [("kill_status", "String")], [], ct: ct);
+                return;
+            }
+            if (!req.Sql.Contains("stall", StringComparison.Ordinal)) { await FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct); return; }
+            stalledId = req.QueryId;
+            if (rowsStarted) await StartRowsAsync(s, ct);
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(ProfileOf(server) with { CommandTimeoutS = 1 }, "pw");
+        var sw = Stopwatch.StartNew();
+        var run = await h.RunAsync(sid, "SELECT stall", timeoutMs: 15_000);
+        Assert.Equal(ExecState.Failed, run.Done.State);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(6), $"the timeout took {sw.Elapsed}");
+        Assert.Contains("ran longer than the query timeout (1 s)", run.Done.Error?.Message);
+        Assert.Equal(stalledId, await killed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.DoesNotContain(server.Requests, r => r.Query.ContainsKey("max_execution_time"));
+        var next = await h.RunAsync(sid, "SELECT 1 AS one", timeoutMs: 15_000);
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+    }
+
     [Fact]
     public async Task A_server_that_never_answers_the_open_ends_within_the_connect_limit()
     {

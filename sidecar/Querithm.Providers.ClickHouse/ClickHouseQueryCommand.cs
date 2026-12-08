@@ -30,7 +30,48 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     /// <summary>Set by <see cref="ClickHouseProvider.PrepareCommand"/> for a statement whose rows the user sees.</summary>
     public bool ExactResults { get; set; }
 
+    int _timeoutS;
+    Timer? _timer;
+    volatile bool _timedOut;
+
+    /// <summary>
+    /// The command timeout is Querithm's own timer (lead review of D5): the driver turns a non-zero timeout into the
+    /// <c>max_execution_time</c> setting, which a readonly = 1 user may not send (every query failed), so the driver sees none.
+    /// When the timer fires the read is cut (<see cref="ClickHouseTimeoutException"/>) and the statement is killed on the server.
+    /// </summary>
+    public override int CommandTimeout
+    {
+        get => 0;
+        set => _timeoutS = Math.Max(0, value);
+    }
+
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken ct)
+    {
+        if (_timeoutS > 0 && _timer == null) _timer = new Timer(static s => ((ClickHouseQueryCommand)s!).TimedOut(), this, TimeSpan.FromSeconds(_timeoutS), Timeout.InfiniteTimeSpan);
+        try
+        {
+            return await RunAsync(behavior, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (_timedOut && e is not ClickHouseTimeoutException)
+        {
+            throw new ClickHouseTimeoutException(_timeoutS, e);
+        }
+    }
+
+    void TimedOut()
+    {
+        _timedOut = true;
+        Owner.AbortStreams(_timeoutS);
+        if (ClickHouseProvider.QueryIdOf(this) is { Length: > 0 } id) ClickHouseProvider.SendKill(Owner, id);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _timer?.Dispose();
+        base.Dispose(disposing);
+    }
+
+    async Task<DbDataReader> RunAsync(CommandBehavior behavior, CancellationToken ct)
     {
         if (!ExactResults) return await base.ExecuteDbDataReaderAsync(behavior, ct).ConfigureAwait(false);
         var reader = await OnExactAsync(behavior, ct).ConfigureAwait(false);
@@ -55,7 +96,7 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         }
         // Closing the response before reading a row ends the first run here; the server is told to stop it at once (it would
         // otherwise go on until a write fails), on a request of its own.
-        var first = QueryId;
+        var first = ClickHouseProvider.QueryIdOf(this);
         await reader.DisposeAsync().ConfigureAwait(false);
         if (!string.IsNullOrEmpty(first)) ClickHouseProvider.SendKill(Owner, first);
         ct.ThrowIfCancellationRequested();

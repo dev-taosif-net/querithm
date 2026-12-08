@@ -252,6 +252,13 @@ public sealed class ClickHouseProvider : IDbProvider
         };
     }
 
+    static T? Find<T>(Exception? ex) where T : Exception
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is T t) return t;
+        return null;
+    }
+
     static ClickHouseTlsException? FindTls(Exception? ex)
     {
         for (var e = ex; e != null; e = e.InnerException)
@@ -272,12 +279,14 @@ public sealed class ClickHouseProvider : IDbProvider
             {
                 394 => "The statement was cancelled.",
                 159 => $"The statement ran longer than the command timeout and was stopped by the server. ({text})",
-                164 => $"This ClickHouse user is read-only (readonly = 1): it may only read, and may change no setting — a command timeout in the connection profile is sent as one (max_execution_time), so clear it for this user. ({text})",
+                164 => $"This ClickHouse user is read-only (readonly = 1): it may only read, and may change no setting. ({text})",
                 516 => $"Sign-in failed: check the user name and password. ({text})",
                 _ => text,
             };
             return [new ProviderMessage(Severity.Error, text, Line: line, Number: server.ErrorCode)];
         }
+        if (Find<ClickHouseTimeoutException>(ex) is { } timeout) return [new ProviderMessage(Severity.Error, timeout.Message)];
+        if (Find<ClickHouseConnectException>(ex) is { } connect) return [new ProviderMessage(Severity.Error, "Could not reach the ClickHouse server: " + connect.Message)];
         var message = ex switch
         {
             ArgumentException a when a.Message.StartsWith("Unknown type", StringComparison.Ordinal) =>
@@ -357,6 +366,9 @@ public sealed class ClickHouseProvider : IDbProvider
         if (command is ClickHouseQueryCommand q) q.ExactResults = true;
         QueryIds.AddOrUpdate(command, c.QueryId);
     }
+
+    /// <summary>The query id Querithm sent the command under (the driver replaces its QueryId with the response's).</summary>
+    internal static string? QueryIdOf(DbCommand command) => QueryIds.TryGetValue(command, out var id) ? id : (command as ClickHouseCommand)?.QueryId;
 
     /// <summary>The command runs again under a new query id (<see cref="ClickHouseQueryCommand"/>): Cancel kills that one.</summary>
     internal static void Track(ClickHouseCommand command)
