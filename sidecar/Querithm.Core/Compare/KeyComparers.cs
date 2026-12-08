@@ -51,9 +51,10 @@ public static class KeyComparers
 
     /// <summary>
     /// A date/time as ticks from 0001-01-01 (DateTime's): one <see cref="DateTime"/> can read, or a year before 1 in
-    /// Oracle's signed form (<c>-YYYY-MM-DD[ HH:MI:SS[.F…]]</c>, SYYYY, where −1 is 1 BC: there is no year 0) as negative
-    /// ticks counted in Oracle's Julian calendar (with Oracle's year 0) back from 0001-01-01 — so BC keys sort before AD ones, by value, as the
-    /// server orders them. (AD dates before 1582 are DateTime's proleptic Gregorian days: the same order, but a Julian
+    /// Oracle's signed form (<c>-YYYY-MM-DD[ HH:MI:SS[.F…]]</c>, SYYYY: −1 is 1 BC and no year 0 is ever printed) as
+    /// negative ticks back from 0001-01-01, counted as Oracle's date arithmetic counts them (Julian leap years and a year 0
+    /// between −0001 and 0001) — so BC keys sort before AD ones, by value, as the server orders them. Oracle's −4712 alone
+    /// has no 29 February: its first two months sit one day early here, which keeps their order. (AD dates before 1582 are DateTime's proleptic Gregorian days: the same order, but a Julian
     /// leap day such as 1500-02-29 is not read; OPEN-ITEMS.)
     /// </summary>
     public static bool TryTicks(string s, out long ticks)

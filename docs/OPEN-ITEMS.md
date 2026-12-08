@@ -418,20 +418,23 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
   source (e.g. `V$SQL_PLAN_MONITOR`).
 
-- **2026-12-08 · Oracle · data compare on other character sets tested without a server; dates the key reader still
-  refuses.** On a database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1 (and for NCHAR / NVARCHAR2 keys
-  outside AL32UTF8) text keys keep Oracle's BINARY order, and the merge's out-of-order stop now names the character set
-  (`IDataCompareDialect.KeyOrderCaveat`); unit-tested (`OracleDataCompareTests`,
+- **2026-12-08 · Oracle · data compare on other character sets tested without a server; long NVARCHAR2 keys; dates the
+  key reader still refuses.** On a database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1, and for NCHAR /
+  NVARCHAR2 keys outside AL32UTF8 or declared longer than 1,333 characters (or with no known length: a custom query's
+  column whose size the driver does not give), text keys keep Oracle's BINARY order, and the merge's out-of-order stop
+  names the reason (`IDataCompareDialect.KeyOrderCaveat`); unit-tested (`OracleDataCompareTests`,
   `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`) but never
-  run against such a database: the Free fixture is AL32UTF8 only. Such keys with characters that sort differently still
-  cannot be compared; ordering them by their AL32UTF8 bytes (`UTL_I18N.STRING_TO_RAW` or `CONVERT`, within the 2,000 /
-  4,000-byte limits) is the next step if users need it. Also open: a TIMESTAMP WITH TIME ZONE key before year 1
+  run against a non-AL32UTF8 database (the Free fixture is AL32UTF8 only), and no fixture test keys a custom query on an
+  NVARCHAR2 column. Such keys with characters that sort differently still cannot be compared: an `NVARCHAR2(2000)` key
+  holding characters above U+FFFF and in U+E000–U+FFFF stops the compare. The 1,333 limit assumes MAX_STRING_SIZE =
+  STANDARD (EXTENDED allows 32,767 bytes). Next: order such keys by their AL32UTF8 bytes (`UTL_I18N.STRING_TO_RAW` or
+  `CONVERT`, within the RAW limits) or take the limit from MAX_STRING_SIZE, with a fixture test for an `NVARCHAR2(2000)`
+  key holding characters above U+FFFF. Also open: a TIMESTAMP WITH TIME ZONE key before year 1
   (`KeyComparers.TryOffset`) and an AD Julian-only leap day before 1582 such as 1500-02-29 (pre-existing: `DateTime`
   cannot read it) still stop the compare as not a date/time; `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes,
   which over-counts non-ASCII names in a single-byte database. Next: a WE8MSWIN1252 PDB or container in a CI job (or a
   manual run) for the compare message and the name limit; AD Julian days and BC offsets in `KeyComparers` with
   `DataCompareTests` cases if a user needs them.
-
 - **2026-12-08 · SQL Server · a server redirect through an SSH tunnel not checked.** Found while fixing the Oracle case
   (`OracleTunnelPeer`): SqlClient follows a routing redirect by itself (an availability group listener's read-only
   routing, Azure SQL's Redirect connection policy to ports 11000–11999), dialling the new address directly, outside the
@@ -448,6 +451,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Verification not yet run
 
+- **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
+  sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
+  tested. Rerun alone: the completion timing tests passed except
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (a latency budget); the three
+  `Security.PentestConnStrInjectionTests` socket-host cases fail because the test's Unix socket path under this
+  worktree's `bin` folder is longer than 108 characters ("invalid length for use with domain sockets"; the PostgreSQL
+  ones time out the same way). No completion, tier-2 or connection-string code changed on the branch. Next: run `dotnet
+  test sidecar` from the main checkout (shorter path) on a quiet machine after the merge into `dev`; any of these
+  failing there is real. Also consider a shorter temp directory for those socket tests so deep worktrees can run them.
 - **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
   Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
   `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
