@@ -504,7 +504,13 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var list = new List<string>();
         if (t.Kind is not (RefactorKind.Table or RefactorKind.View or RefactorKind.Column)) return list;
         var target = new ObjectRef { ProfileId = r.Session.Profile.Id, Database = r.Database, Schema = t.Schema, Name = t.Name, Kind = ObjectKind.Table };
-        var deps = await objects.OnConnectionAsync(r.Session.Id, r.Database, c => r.Session.Provider.Metadata.GetDependenciesAsync(c, target, ct), ct).ConfigureAwait(false);
+        Dependency[] deps;
+        try { deps = await objects.OnConnectionAsync(r.Session.Id, r.Database, c => r.Session.Provider.Metadata.GetDependenciesAsync(c, target, ct), ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException and not QuerithmException)
+        {
+            // Without the list a view elsewhere could stop receiving rows unseen: no script (review round 3).
+            throw new QuerithmException("refactorUnsupported", $"The views that read {t.Schema}.{t.Name} could not be read from the server's catalog, so the rename cannot be checked: {Logging.LogScrubber.Scrub(ex.Message)}");
+        }
         var readers = deps.Where(x => x.Direction == DependencyDirection.UsedBy).Select(x => x.Object).ToList();
         var elsewhere = readers.Where(o => !r.Names.Equals(o.Schema, t.Schema)).Select(o => $"{o.Schema}.{o.Name}").Distinct().ToList();
         if (elsewhere.Count > 0)
@@ -513,11 +519,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // Views of other databases are read only when the catalog lists them as readers: one that writes into the table (TO)
         // or a plain view is not listed (review round 2).
         list.Add($"Views and materialized views in other databases are not checked: one that writes into {t.Schema}.{t.Name} (TO) or reads it as a plain view keeps the old name, so check them.");
-        // Tables whose engine names another table: Distributed, Merge, Buffer, Join (ClickHouseMetadata notes them).
-        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is { } n
-            && (n.Contains("Distributed", StringComparison.Ordinal) || n.Contains("(Merge)", StringComparison.Ordinal) || n is "buffer table" or "join table")).ToList();
+        // Tables whose engine names another table: Distributed, Merge, Buffer (ClickHouseMetadata notes them).
+        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is "external table (Distributed)" or "external table (Merge)" or "buffer table"
+            && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))).ToList();
         if (engines.Count > 0)
-            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a table whose engine names another table (Distributed, Merge, Buffer, Join) is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
+            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a table whose engine names another table (Distributed, Merge, Buffer) is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
         if (t.Kind != RefactorKind.Column) return list;
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => !named.Contains((o.Schema, o.Name))))
