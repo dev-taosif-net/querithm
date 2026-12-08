@@ -165,7 +165,9 @@ public sealed class TiDbProvider : MySqlProvider
 
     /// <summary>
     /// Runs <paramref name="send"/> for the first cancel of <paramref name="command"/> only; a send that throws unmarks the
-    /// command, so a later Cancel (the user's, after the row limit's stop failed to connect) tries again (review 2026-12-08).
+    /// command, so a Cancel that comes after the failure returned (the user's, after the row limit's stop failed to connect)
+    /// tries again. A Cancel that arrives while the failing send is still in flight is not repeated: the delayed driver
+    /// token still ends the run (review 2026-12-08).
     /// </summary>
     internal static void OncePerCommand(DbCommand command, Action send)
     {

@@ -438,6 +438,19 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   7.5 LTS lacks nothing Querithm uses that is known (savepoints 6.2, global kill 6.1, `verbose` plans), but no fixture
   runs it. Owner decision whether to support older LTS releases. Next: pin `pingcap/tidb:v7.5.x` as a second profile and
   run `TiDbIntegrationTests` against it before lowering `Minimum`.
+- **2026-12-08 · All engines · gate runs of the D7 branch on a shared machine (four other sessions building and testing).**
+  Failed in the full runs, passed alone and unrelated to the change: MariaDB `MySqlEditImportTests` (2) and
+  `MySqlCompareTests` (2) waiting 15 s for a metadata refresh (15/15 alone); Vitest `Dialogs.test.tsx`,
+  `pentest.shell-keyring.test.tsx`, `ResultsPanel.layouts.test.tsx`, `FontSettingsPage.test.tsx`,
+  `ProfileEditor.oracle.test.tsx` and `lexer.test.ts` M4 (all pass alone). Failed alone too, wall-clock gates on code
+  the branch does not touch: `semanticProviderPerf.test.ts` (26 ms vs 12), `perf.test.ts` #4b tier 1 for pg / duckDb /
+  oracle (15.1–16.6 ms vs 15), `webviewPortability.test.ts` (5 s timeout) — the same machine-load flakes listed under
+  "Verification not yet run". `dotnet test sidecar` (6,975 passed): the three Unix-socket tests whose path is too long in
+  this deep worktree (listed above) and ten wall-clock gates (`Tier2CompletionTests` 12k lines, `Tier2CancellationTests`
+  mysql / pg, `MonitorTests.B10`, `ModuleParameterDefaultsTimingTests`, `LargeDocumentBuildTests` ×4,
+  `CompletionCacheTimingTests`). Not run locally: the default `smoke-ui.mjs` run (its new check that the picker does not
+  offer TiDB) — the `--tidb` run passed. Next: re-run `pnpm test` and both smoke runs on a quiet machine or in CI; none
+  may fail there.
 - **2026-12-08 · TiDB · cluster tests run locally only.** `TiDbClusterTests` (global kill across servers, ids past 2^31,
   TiKV stopped) need about 2 GB RAM and stop / start the TiKV container; CI runs the single server only. Next: decide
   whether CI gets a nightly job with `--profile tidb-cluster` and `QUERITHM_IT_TIDB_CLUSTER=1`.
