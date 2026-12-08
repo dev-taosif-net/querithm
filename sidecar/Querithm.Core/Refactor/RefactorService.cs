@@ -530,7 +530,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         {
             var one = elsewhere.Count == 1;
             throw new QuerithmException("refactorUnsupported",
-                $"{string.Join(", ", elsewhere)} in another database {(one ? "uses" : "use")} {t.Schema}.{t.Name}, and the script changes only the definitions of {r.Database}: a materialized, live or window view keeps the old name, so it stops receiving rows without an error, or the inserts it writes fail. Rename by hand: after the rename, change {(one ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) where {(one ? "it reads" : "one reads")} the table, or create {(one ? "it" : "it")} again where {(one ? "it writes" : "one writes")} into it (TO) or is a live or window view.");
+                $"{string.Join(", ", elsewhere)} in another database {(one ? "uses" : "use")} {t.Schema}.{t.Name}, and the script changes only the definitions of {r.Database}: a materialized, live or window view keeps the old name, so it stops receiving rows without an error, or the inserts it writes fail. Rename by hand: after the rename, change {(one ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) where {(one ? "it reads" : "one reads")} the table, or create it again where {(one ? "it writes" : "one writes")} into it (TO) or is a live or window view.");
         }
         // Verification review / lead review 2: a materialized view the server lists in this database that the snapshot does not
         // hold (most likely created after the last refresh) cannot be rewritten either.
@@ -565,9 +565,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                 {
                     throw new QuerithmException("refactorUnsupported", $"The definition of the dictionary {o.Schema}.{o.Name}, which loads from {t.Schema}.{t.Name}, could not be read, so the rename cannot be checked: {Logging.LogScrubber.Scrub(ex.Message)}");
                 }
-                // A definition this user cannot read, or one that names the column where the finder does not follow it (a
-                // SOURCE(… QUERY '…') string), is taken as one that reads it: refused, never waved on.
-                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names)).Hits.Count > 0 || RefText.ContainsWord(def, t.Column!))
+                // A definition this user cannot read is taken as one that reads it: refused, never waved on. The finder reads the
+                // attributes and a SOURCE(… QUERY '…') string on tokens (review: no raw word match here).
+                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names)).Hits.Count > 0)
                     reads.Add($"{o.Schema}.{o.Name}");
             }
             if (reads.Count > 0)

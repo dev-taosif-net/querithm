@@ -61,6 +61,10 @@ public sealed class ClickHouseMeasureTests
         }
         var dynRerun = await Timed(sid, "SELECT number::Dynamic AS d FROM numbers(1000000)");
         var dynOnce = await Timed(sid, "SELECT toString(number::Dynamic) AS d FROM numbers(1000000)");
+        // Review: a query that blocks before its first block (ORDER BY over 10^8 rows) does all its work in the first run too.
+        var dynBlockRerun = await Timed(sid, "SELECT number::Dynamic AS d FROM numbers(100000000) ORDER BY number DESC LIMIT 10");
+        var dynBlockOnce = await Timed(sid, "SELECT toString(number::Dynamic) AS d FROM numbers(100000000) ORDER BY number DESC LIMIT 10");
+        Line(FormattableString.Invariant($"ns.dynamic.blocking ORDER BY over 10^8 rows: run again as text: whole {dynBlockRerun.Whole:0} ms; written as toString (one run): whole {dynBlockOnce.Whole:0} ms"));
         Line(FormattableString.Invariant($"ns.dynamic 1M rows: run again as text: first {dynRerun.First:0} ms, whole {dynRerun.Whole:0} ms; written as toString (one run): first {dynOnce.First:0} ms, whole {dynOnce.Whole:0} ms"));
         const string json = "SELECT concat('{\"n\":', toString(number), ',\"t\":\"2026-12-08 01:02:03.123456789\"}')::JSON(t DateTime64(9, 'UTC')) AS j FROM numbers(200000)";
         var jsonText = await Timed(sid, json);

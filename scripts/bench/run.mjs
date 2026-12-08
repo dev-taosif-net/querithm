@@ -138,7 +138,7 @@ const TARGETS = {
   // Lead review 2: the reads the monitor, the function list and every physical open add.
   "11cold.clickhouse": ["ClickHouse: execute → first batch on a new session's cold connection (open with its kill-grant probe, the identity read, SELECT 1; median)", "ms", 300],
   "9f.clickhouse": ["ClickHouse: the system.functions read (first full refresh of a small database in a new sidecar minus the second; median)", "ms", 1000],
-  "16m.clickhouse": ["ClickHouse: monitor.start → first snapshot with rows (probe, then processes, metrics and events; median)", "ms", 1000],
+  "16m.clickhouse": ["ClickHouse: monitor.start → first snapshot with the sessions pane read (probe, then processes, metrics and events; median)", "ms", 1000],
   // D4 S06: the editor on an Oracle tab (oracle language, Oracle lexer rules, the app user's snapshot).
   "3.oracle": ["Oracle: typing latency in a 12k-line PL/SQL package body (p95)", "ms", 16],
   "4.oracle": ["Oracle: tier-1 completion latency in a 12k-line PL/SQL package body (p95)", "ms", 5],
@@ -1459,7 +1459,8 @@ async function clickhouseMetrics() {
     for (let i = 0; i < RUNS; i++) {
       const t0 = performance.now();
       const { monitorId } = await call("monitor.start", { profileId: admin.id, intervalMs: 1000 });
-      await until((m, q) => m === "monitor.snapshot" && q.monitorId === monitorId && Array.isArray(q.sessions), 30_000, "clickhouse monitor");
+      // replay: a snapshot that arrives before monitor.start's reply still counts.
+      await until((m, q) => m === "monitor.snapshot" && q.monitorId === monitorId && Array.isArray(q.sessions), 30_000, "clickhouse monitor", true);
       firstTick.push(performance.now() - t0);
       await call("monitor.stop", { monitorId });
     }

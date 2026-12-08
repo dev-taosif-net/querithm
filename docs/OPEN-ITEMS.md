@@ -431,6 +431,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-09 · ClickHouse · monitor: a missing function is detected only by error code 46.** A proxy that refuses
   `queryID()` with another code still gets the reconnect back-off (`ClickHouseActivity.ProbeAsync`). Unknown whether real
   proxies (chproxy) answer with 46. Next: check chproxy's answer for a refused function and map it if it is distinct.
+- **2026-12-09 · ClickHouse · a Dynamic result that blocks runs twice.** Keeping nanoseconds exact runs a result with a
+  `Dynamic` column (or JSON for a readonly = 1 user) again as text once its header arrives; a query that finishes before its
+  first block (`ORDER BY`, `GROUP BY`, top-N) has then done all its work twice: 1,434 ms against 553 ms for `ORDER BY` over
+  10^8 rows (`ClickHouseMeasureTests`, fixture). Next: a pre-flight `DESCRIBE (…)` for statements that are not streamed (one
+  round trip, no execution) when a measured share of real results hold `Dynamic`, or a per-profile choice, measured on the
+  same shapes.
 - **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
   forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
   connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.

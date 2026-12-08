@@ -232,6 +232,8 @@ public sealed class ClickHouseIntegrationTests
                    toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC')::Dynamic, [toDateTime64('2026-12-08 01:02:03.987654321', 9, 'UTC')::Dynamic, 7::Dynamic]
             """);
         await TestClickHouse.ExecAsync("""INSERT INTO querithm.ch_ns_dyn SELECT 2, '{"t":"2026-12-08 01:02:03.000000001"}', 42::Dynamic, [8::Dynamic]""");
+        // Review: a NULL in a Dynamic stays NULL (toString would make it '').
+        await TestClickHouse.ExecAsync("""INSERT INTO querithm.ch_ns_dyn SELECT 3, '{"t":"2026-12-08 01:02:03.5"}', NULL, [9::Dynamic]""");
         await using var h = new TestClickHouse.Host();
         var sid = await h.OpenAsync(TestClickHouse.Http(user));
         var run = await h.RunAsync(sid, "SELECT id, j, d, a FROM querithm.ch_ns_dyn ORDER BY id");
@@ -242,6 +244,11 @@ public sealed class ClickHouseIntegrationTests
         Assert.Contains("2026-12-08 01:02:03.000000001", Text(b, "j", 1));
         Assert.Equal("2026-12-08 01:02:03.123456789", Text(b, "d", 0));
         Assert.Equal("42", Text(b, "d", 1));
+        Assert.True(Col(b, "d").IsNull(2));
+        // Review: a FROM-first statement is wrapped too (it was refused).
+        var fromFirst = await h.RunAsync(sid, "FROM querithm.ch_ns_dyn SELECT d ORDER BY id");
+        Assert.True(fromFirst.Done.State == ExecState.Done, fromFirst.Why);
+        Assert.Equal("2026-12-08 01:02:03.123456789", Text(Assert.Single(fromFirst.Batches).Batch, "d", 0));
         Assert.Contains("2026-12-08 01:02:03.987654321", Text(b, "a", 0));
         Assert.Equal("Dynamic", cols["d"].TypeName);
         Assert.StartsWith("JSON", cols["j"].TypeName, StringComparison.OrdinalIgnoreCase);

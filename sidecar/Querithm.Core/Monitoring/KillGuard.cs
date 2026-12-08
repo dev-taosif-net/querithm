@@ -63,7 +63,10 @@ public static class KillGuard
             return Refuse("prod", "This is a production server: confirm the kill for production.", GuardReason.ProdWrite);
         if (target.Id < 0) return Refuse("notASession", "Not a session: SQL Server reports a transaction or latch, not a session, as the blocker.");
         var what = c.RowsAreQueries ? "query" : "session";
-        if (string.IsNullOrEmpty(target.Instance)) return Refuse("identityHidden", $"The {what}'s start time is hidden, so its identity cannot be re-checked on the server.");
+        if (string.IsNullOrEmpty(target.Instance))
+            return Refuse("identityHidden", c.RowsAreQueries
+                ? "The query's id cannot be named in a kill (longer than 50 characters, or not printable), so its identity cannot be re-checked on the server."
+                : "The session's start time is hidden, so its identity cannot be re-checked on the server.");
         if (c.Latest == null || !c.Latest.TryGetValue(target, out var row))
             return Refuse("notInSnapshot", c.RowsAreQueries ? "The query finished or its ID was reused; nothing was sent." : "The session ended or its ID was reused; nothing was sent.");
         if (c.Self is { } self && self == target) return Refuse("ownMonitor", "This is the monitor's own connection.");

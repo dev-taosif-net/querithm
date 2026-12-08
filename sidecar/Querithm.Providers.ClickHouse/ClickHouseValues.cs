@@ -144,7 +144,7 @@ internal static class ClickHouseValues
         return list;
     }
 
-    static bool BeyondTicks(SyntaxTreeNode node)
+    internal static bool BeyondTicks(SyntaxTreeNode node)
     {
         var head = NodeHead(node);
         if (head is "DateTime64" or "Time64" && node.ChildNodes.Count > 0
@@ -283,9 +283,6 @@ internal static class ClickHouseValues
     {
         null or DBNull => "",
         string s => s,
-        // JSON read as text (lead review 2) arrives as bytes on the exact connection; the server writes valid UTF-8.
-        byte[] b when type != null && NodeHead(Plain(type)) is var h && (h.Equals("JSON", StringComparison.OrdinalIgnoreCase) || h.Equals("Object", StringComparison.OrdinalIgnoreCase)) =>
-            Utf8.IsValid(b) ? Encoding.UTF8.GetString(b) : QuoteBytes(b),
         JsonNode j => j.ToJsonString(),
         TimeSpan t => TimeText(t),
         IPAddress ip => ip.ToString(),

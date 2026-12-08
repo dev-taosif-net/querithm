@@ -230,7 +230,9 @@ public sealed class ClickHouseProvider : IDbProvider
             return true;
         }
         catch (ClickHouseServerException ex) when (ex.ErrorCode is 497 or 164) { return false; } // ACCESS_DENIED, READONLY
-        catch (ClickHouseServerException) { return null; } // the probe itself was refused otherwise: unknown, never claimed
+        // Advisory only (review): any other answer — another server error, a proxy, an I/O error — leaves it unknown and never
+        // fails the open; the caller's cancel and the open's limit still end it as before.
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
     }
 
     /// <summary>The version's leading token only ("26.8.58.3"): it is shown in the status bar.</summary>
@@ -457,6 +459,7 @@ public sealed class ClickHouseProvider : IDbProvider
 
     /// <summary>The commands Cancel already sent a KILL QUERY for.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Killed = new();
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Noted = new();
 
     /// <summary>The KILL QUERY requests Cancel sent and that have not ended yet (tests wait on them).</summary>
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> PendingKills = new();
@@ -473,7 +476,8 @@ public sealed class ClickHouseProvider : IDbProvider
         var queryId = QueryIds.TryGetValue(command, out var sent) ? sent : (command as ClickHouseCommand)?.QueryId;
         try { command.Cancel(); } catch (ObjectDisposedException) { /* the command ended */ }
         connection?.AbortStreams();
-        if (connection != null && !Killed.TryGetValue(command, out _)) connection.NoteStop();
+        // Once per command (review: Core calls Cancel twice, and a command without a query id never reaches the kill table).
+        if (connection != null && Noted.TryAdd(command, true)) connection.NoteStop();
         if (connection == null || string.IsNullOrEmpty(queryId)) return;
         // Core calls Cancel twice for one user cancel (directly, then through the run's token): one KILL is enough.
         if (!Killed.TryAdd(command, true)) return;

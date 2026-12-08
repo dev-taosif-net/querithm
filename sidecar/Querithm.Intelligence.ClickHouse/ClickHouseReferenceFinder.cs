@@ -114,24 +114,37 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
 
     static bool IsTable(RefTarget t, string schema, string name) => N.Equals(t.Name, name) && N.Equals(t.Schema, schema);
 
-    /// <summary>A dictionary's SOURCE(CLICKHOUSE(TABLE … DB …)): the value tokens, -1 where not given.</summary>
-    static (int Table, int Db) Source(List<PgToken> c, ClickHouseCreateHeader h)
+    /// <summary>A dictionary's SOURCE(CLICKHOUSE(TABLE … DB … | QUERY '…')): the value tokens, -1 where not given.</summary>
+    static (int Table, int Db) Source(List<PgToken> c, ClickHouseCreateHeader h) => SourceParts(c, h) is var (t, d, _) ? (t, d) : (-1, -1);
+
+    static (int Table, int Db, int Query) SourceParts(List<PgToken> c, ClickHouseCreateHeader h)
     {
         for (var k = h.Start; k + 3 < h.End; k++)
         {
             if (!(c[k].Is("SOURCE") && P(c, k + 1, "(") && c[k + 2].Is("CLICKHOUSE") && P(c, k + 3, "("))) continue;
             var close = ClickHouseCreateHeader.Close(c, k + 3, h.End);
-            int table = -1, db = -1;
+            int table = -1, db = -1, query = -1;
             for (var m = k + 4; m + 1 < close; m++)
             {
                 if (c[m].Kind != PgTokenKind.Word || !(c[m + 1].Kind == PgTokenKind.String || Ident(c[m + 1]))) continue;
                 if (c[m].Is("TABLE")) table = m + 1;
                 else if (c[m].Is("DB")) db = m + 1;
+                else if (c[m].Is("QUERY") && c[m + 1].Kind == PgTokenKind.String) query = m + 1;
                 m++;
             }
-            return (table, db);
+            return (table, db, query);
         }
-        return (-1, -1);
+        return (-1, -1, -1);
+    }
+
+    const string SourceQueryReason = "the dictionary loads with its own source query, which names it: after the rename its next load fails";
+
+    /// <summary>Whether a dictionary's source query (a string) names <paramref name="name"/> as a name, on its own tokens.</summary>
+    static bool QueryNames(PgToken query, string name)
+    {
+        foreach (var t in ClickHouseTokenizer.Tokenize(ClickHouseTokenizer.UnquoteText(query.Text)))
+            if (Ident(t) && N.Equals(Name(t), name)) return true;
+        return false;
     }
 
     static string Value(PgToken t) => t.Kind == PgTokenKind.String ? ClickHouseTokenizer.UnquoteText(t.Text) : Name(t);
@@ -224,6 +237,11 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                     foreach (var a in attributes)
                         if (N.Equals(Name(c[a]), target.Column)) Hit(a, RefConfidence.Possible, AttributeReason);
                 }
+                // Lead review 2: a dictionary that loads with SOURCE(CLICKHOUSE(QUERY '…')) names its table and columns inside
+                // that string: read on the string's own tokens, a possible hit (which table each name belongs to is not resolved).
+                else if (SourceParts(c, h).Query is var q and >= 0 && (target.Kind == RefKind.Column ? QueryNames(c[q], target.Column!) && QueryNames(c[q], target.Name)
+                                                                     : target.Kind is RefKind.Table or RefKind.View && QueryNames(c[q], target.Name)))
+                    Hit(q, RefConfidence.Possible, SourceQueryReason);
                 continue;
             }
             // A refreshable view's DEPENDS ON names other views (it refreshes after them).

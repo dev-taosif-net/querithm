@@ -125,7 +125,7 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         // Review round 1: the timer may have fired between the two runs (it cut nothing and killed the first id): no second run.
         if (_timedOut) throw new ClickHouseTimeoutException(_timeoutS);
         var text = CommandText;
-        var wrapped = Wrap(text, names, wide) ?? throw new NotSupportedException(Refusal(names, types, wide));
+        var wrapped = Wrap(text, names, wide, types) ?? throw new NotSupportedException(Refusal(names, types, wide));
         CommandText = wrapped;
         QueryId = ClickHouseProvider.NewQueryId();
         ClickHouseProvider.Track(this);
@@ -168,12 +168,13 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     /// non-empty (SELECT * over it would be ambiguous). A trailing semicolon is dropped; the statement's own SETTINGS stay
     /// inside the subquery, its comments on their own lines.
     /// </summary>
-    internal static string? Wrap(string statement, IReadOnlyList<string> names, IReadOnlyList<int> ordinals)
+    internal static string? Wrap(string statement, IReadOnlyList<string> names, IReadOnlyList<int> ordinals, IReadOnlyList<string>? types = null)
     {
         var code = ClickHouseTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
         if (code.Count == 0) return null;
         var first = code[0];
-        if (!(first.Kind == PgTokenKind.Word && (first.Is("SELECT") || first.Is("WITH")) || first.Text == "(")) return null;
+        // SELECT, WITH, a parenthesised query, or ClickHouse's FROM-first form (FROM t SELECT …).
+        if (!(first.Kind == PgTokenKind.Word && (first.Is("SELECT") || first.Is("WITH") || first.Is("FROM")) || first.Text == "(")) return null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var n in names)
             if (string.IsNullOrEmpty(n) || !seen.Add(n)) return null;
@@ -184,7 +185,11 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         {
             if (k > 0) sb.Append(", ");
             var q = ClickHouseTokenizer.Quote(names[ordinals[k]]);
-            sb.Append("toString(").Append(q).Append(") AS ").Append(q);
+            // A top-level Dynamic / Variant: toString(NULL) is '' there, so it is cast to Nullable(String) and NULL stays NULL
+            // (review, measured on 26.8); the digits are kept either way.
+            var head = types != null && ordinals[k] < types.Count ? ClickHouseValues.Head(ClickHouseValues.Bare(types[ordinals[k]])) : "";
+            if (head is "Dynamic" or "Variant") sb.Append("CAST(").Append(q).Append(", 'Nullable(String)') AS ").Append(q);
+            else sb.Append("toString(").Append(q).Append(") AS ").Append(q);
         }
         return sb.Append(") FROM (\n").Append(body).Append("\n)").ToString();
     }
@@ -193,6 +198,11 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
     {
         var i = wide[0];
         var name = string.IsNullOrEmpty(names[i]) ? $"column {i + 1}" : names[i];
-        return $"Column {name} is {types[i]}: the ClickHouse driver reads only 7 fraction digits of such a value, and this statement cannot be run again with the column as text (it is not a SELECT, or two result columns share a name). Select toString({(string.IsNullOrEmpty(names[i]) ? "column" : ClickHouseTokenizer.Quote(names[i]))}) to see every digit.";
+        var hint = $"toString({(string.IsNullOrEmpty(names[i]) ? "column" : ClickHouseTokenizer.Quote(names[i]))})";
+        const string why = "this statement cannot be run again with the column as text (it is not a SELECT, or two result columns share a name)";
+        // Review: the reason is the column's own: digits the driver cannot read, or a value whose type the header does not say.
+        return ClickHouseValues.BeyondTicks(ClickHouseValues.TypeNode(types[i]))
+            ? $"Column {name} is {types[i]}: the ClickHouse driver reads only 7 fraction digits of such a value, and {why}. Select {hint} to see every digit."
+            : $"Column {name} is {types[i]}: a value it holds may be a time with more than 7 fraction digits, which the ClickHouse driver cannot read, and {why}. Select {hint} to see it exactly.";
     }
 }

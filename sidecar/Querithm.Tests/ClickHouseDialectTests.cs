@@ -406,10 +406,20 @@ public class ClickHouseDialectTests
     [InlineData("WITH 1 AS x SELECT now64(9) AS t, x;  ", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\nWITH 1 AS x SELECT now64(9) AS t, x\n)")]
     [InlineData("(SELECT now64(9) AS t) -- note", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n(SELECT now64(9) AS t) -- note\n)")]
     [InlineData("/* c */ select now64(9) AS t SETTINGS max_threads = 1", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n/* c */ select now64(9) AS t SETTINGS max_threads = 1\n)")]
+    [InlineData("FROM t SELECT now64(9) AS t", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\nFROM t SELECT now64(9) AS t\n)")]
     [InlineData("SHOW TABLES", null)]
     [InlineData("INSERT INTO t SELECT now64(9)", null)]
     public void A_result_with_nanosecond_times_runs_again_wrapped_only_when_it_is_a_query(string statement, string? expected) =>
         Assert.Equal(expected?.Replace("\\n", "\n"), ClickHouseQueryCommand.Wrap(statement, ["t"], [0]));
+
+    [Fact]
+    public void A_top_level_dynamic_or_variant_runs_again_as_nullable_text_so_null_stays_null()
+    {
+        Assert.Equal("SELECT * REPLACE (CAST(`d`, 'Nullable(String)') AS `d`, toString(`a`) AS `a`) FROM (\nSELECT d, a\n)",
+            ClickHouseQueryCommand.Wrap("SELECT d, a", ["d", "a"], [0, 1], ["Dynamic", "Array(Dynamic)"]));
+        Assert.Equal("SELECT * REPLACE (CAST(`v`, 'Nullable(String)') AS `v`) FROM (\nSELECT v\n)",
+            ClickHouseQueryCommand.Wrap("SELECT v", ["v"], [0], ["Variant(DateTime64(9), String)"]));
+    }
 
     [Fact]
     public void A_result_whose_column_names_repeat_or_are_empty_is_not_wrapped()
