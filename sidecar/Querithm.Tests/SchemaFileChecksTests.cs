@@ -333,6 +333,31 @@ public class SchemaFileChecksTests
     public void A_collation_must_end_with_its_quoted_name_closed() =>
         Assert.Equal("the collation of column c of table s.t is not a name", Check("pg", Model([Table(new ModelColumn { Name = "c", Type = "text", Collation = "\"C" })])));
 
+    // Review round 9: a whole statement whose last line is a comment is real (sys.sql_modules keeps it; SQLite keeps one
+    // after a table's options); the script ends such a statement on the next line (GO, or ';' on a line of its own).
+    [Theory]
+    [InlineData("mssql", ModuleKind.Procedure, "CREATE PROCEDURE dbo.m AS BEGIN SELECT 1; END -- m")]
+    [InlineData("sqlite", ModuleKind.View, "CREATE VIEW m AS SELECT 1 -- m")]
+    public void A_module_whose_last_line_is_a_comment_is_accepted(string engine, ModuleKind kind, string definition) =>
+        Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
+
+    [Fact]
+    public void A_module_left_open_at_its_end_is_still_refused() =>
+        Assert.StartsWith("the definition of procedure s.m is not one CREATE PROCEDURE",
+            Check("mssql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Procedure, Definition = "CREATE PROCEDURE dbo.m AS SELECT 1 /* open" }])));
+
+    [Fact]
+    public void A_sqlite_table_whose_definition_ends_in_a_comment_ends_its_statement_on_a_line_of_its_own()
+    {
+        var table = new ModelTable
+        {
+            Schema = "main", Name = "t", Columns = [new ModelColumn { Name = "a", Type = "INTEGER" }],
+            Definition = "CREATE TABLE t(a INTEGER PRIMARY KEY) STRICT -- note",
+        };
+        Assert.Null(Check("sqlite", new SchemaModel { Database = "main", Schemas = ["main"], Tables = [table], Modules = [] }));
+        Assert.EndsWith("STRICT -- note\n;", new SqliteSchemaCompare().CreateTable(table));
+    }
+
     [Fact]
     public void A_sql_server_identity_seed_beyond_decimal_is_a_number() =>
         Assert.Null(Check("mssql", Model([Table(new ModelColumn { Name = "c", Type = "decimal(38,0)", Identity = "99999999999999999999999999999999999999,1" })])));

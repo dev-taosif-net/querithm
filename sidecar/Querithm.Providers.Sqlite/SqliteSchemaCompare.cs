@@ -416,7 +416,12 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
         // rather than written from parts that are not checked.
         if (t.Definition == null) throw new InvalidOperationException($"Table {t.Name} has no CREATE TABLE in the schema model, so it is not put in a script.");
         Checked(t.Definition, "TABLE", t.Name);
-        return $"CREATE TABLE {qualifiedName} {WithoutHeader(t.Definition).Trim().TrimEnd(';').TrimEnd()};";
+        var body = WithoutHeader(t.Definition).Trim().TrimEnd(';').TrimEnd();
+        // SQLite keeps a comment after the table's options (… STRICT -- note): the ';' goes on a line of its own, or the
+        // comment would take it in and the next step would run on in this statement (D1 review round 9).
+        var last = SqliteTokenizer.Tokenize(body).LastOrDefault();
+        var lineComment = last.Kind == SqliteTokenKind.Comment && last.Text.StartsWith("--", StringComparison.Ordinal);
+        return $"CREATE TABLE {qualifiedName} {body}{(lineComment ? "\n" : "")};";
     }
 
     static string ColumnDef(ModelColumn c)

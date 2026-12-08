@@ -67,7 +67,7 @@ public static class SchemaFileChecks
             // A table's own CREATE TABLE (SQLite): one statement of that kind, whatever the splitter makes of the rest (a
             // trigger-like BEGIN would hide a ';' from it).
             if (Statement(t.Definition, $"the definition of {at}") is { } why) return why;
-            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition))) return $"the definition of {at} is not one CREATE TABLE";
+            if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true))) return $"the definition of {at} is not one CREATE TABLE";
             foreach (var c in t.Columns)
             {
                 var col = $"column {c.Name} of {at}";
@@ -89,7 +89,7 @@ public static class SchemaFileChecks
                 try { sql = d.CreateIndex(t, i); }
                 catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException) { continue; } // refused when scripted
                 if (Statement(sql, $"the statement of {ix}") is { } many) return many;
-                if (!IndexStatement(d.CodeTokens(sql)) || !ClosedAtEnd(d, sql)) return $"the statement of {ix} is not one CREATE INDEX";
+                if (!IndexStatement(d.CodeTokens(sql)) || !ClosedAtEnd(d, sql, statement: true)) return $"the statement of {ix} is not one CREATE INDEX";
                 if (d.ExpressionRefusal(sql, ExpressionPart.Index) is { } ixWhy) return $"the statement of {ix} is not one CREATE INDEX ({ixWhy})";
             }
             foreach (var f in t.Fks)
@@ -107,7 +107,7 @@ public static class SchemaFileChecks
             if (Statement(script, $"the definition of {what}") is { } bad && !d.ModuleIsOneStatement(script)) return bad;
             // The header: the saved text, or the script the dialect made of it (SQL Server turns a saved ALTER into CREATE OR ALTER).
             var kind = Words(x.Kind).ToUpperInvariant().Split(' ');
-            if (!Header(d.CodeTokens(x.Definition), kind) && !Header(d.CodeTokens(script), kind) || !ClosedAtEnd(d, script))
+            if (!Header(d.CodeTokens(x.Definition), kind) && !Header(d.CodeTokens(script), kind) || !ClosedAtEnd(d, script, statement: true))
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)}";
             if (d.ExpressionRefusal(script, ExpressionPart.Module) is { } moduleWhy)
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)} ({moduleWhy})";
@@ -124,10 +124,14 @@ public static class SchemaFileChecks
     /// <summary>
     /// The text ends with every token closed: no string, quoted name, dollar quote or comment left open to swallow what the
     /// script puts after it (review round 8: two defaults of one CREATE TABLE, each one string alone, made a GRANT between
-    /// them). A ';' put after the text must come out as the last code token: an open token or a trailing line comment
-    /// takes it in.
+    /// them). A ';' put after the text must come out as the last code token: an open token takes it in. A part that goes
+    /// in the middle of a line (an expression, a name) is probed on its own line, so a trailing line comment fails too; a
+    /// whole statement (a module, an index, a table's definition) on the next line, as each engine's script ends a
+    /// statement whose text ends in a comment (SQL Server's GO, SQLite's ';' on a line of its own): a module saved with a
+    /// last-line comment is a real one (review round 9).
     /// </summary>
-    static bool ClosedAtEnd(ISchemaCompareDialect d, string text) => d.CodeTokens(text + " ;") is { Count: > 0 } code && code[^1] == ";";
+    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false) =>
+        d.CodeTokens(text + (statement ? "\n;" : " ;")) is { Count: > 0 } code && code[^1] == ";";
 
     /// <summary>A collation is a name: words, quoted names and dots only.</summary>
     static string? Name(ISchemaCompareDialect d, string? text, string what)

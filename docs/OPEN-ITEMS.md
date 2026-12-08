@@ -405,6 +405,17 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   else). Next: when the script is generated, rewrite a plain `'…'` literal holding `\` as `E'…'` with its backslashes
   doubled, on tokens (it reads the same in both modes), then accept such parts; test with the `split_part` default.
 
+- **2026-12-09 · MySQL, Oracle · a module whose text ends in a line comment breaks the migration script.** Pre-existing;
+  found by the D1 review (round 9). MySQL's `CreateModule` writes `{def}$$` on the body's last line
+  (`MySqlSchemaCompare.cs`), so a routine or trigger body ending in `-- …` or `# …` takes the `$$` into the comment and
+  the statement runs on into the next step (a syntax error; MySQL has no transactional DDL, so earlier steps stay).
+  Oracle's `OracleMetadata.ViewDefinition` writes `…;` after `ALL_VIEWS.TEXT`, and a `DATA_DEFAULT` /
+  `SEARCH_CONDITION` ending in a comment would do the same inside `MODIFY (…)` (not checked on a server). SQL Server
+  (`GO` on its own line), PostgreSQL (deparsed text) and SQLite (fixed in this change for CREATE TABLE; views already
+  did it) are not affected. The saved-file check does not refuse these: it probes a statement with its terminator on
+  the next line. Next: write `\n$$` / `\n;` after a trailing line comment, as `SqliteRenameScripts.CreateModule` does,
+  with a test per engine.
+
 - **2026-12-09 · Compare (all engines) · review findings of the D1 follow-ups judged real but left as minor.** Each is
   a missed optimisation, a narrow false refusal or a benign race; none loses data or bypasses a guard.
   (1) `SqlServerSchemaCompare.ExpressionRefusal` parses with ScriptDom's SQL Server 2022 parser: a saved file with newer
@@ -417,8 +428,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   escalation too (a reconnect, not a fault); on Oracle `CancelUnread` may make the next rollback fail, so the pool
   discards the connection after a failed or cancelled compare; the escalation's `Pool.DiscardAsync` runs fire-and-forget
   (it catches its own errors today); `State.Stop`'s `Cts.Cancel` may run beside the run's `Cts.Dispose` (benign in .NET's
-  implementation). Next: take them with the next compare change; for (6), a test that a cancelled Oracle compare's
-  connection goes back to the pool would show whether the discard happens.
+  implementation). (7) A SQLite text key against a SQL Server key or a CHAR / NCHAR key is trimmed in the merge
+  (`KeyComparers`, padded keys) while SQLite orders it untrimmed: keys `'a'` and `'a '` stop the compare as a repeated
+  key, and `'ab\t'` before `'ab '` as an order the compare cannot reproduce — never a wrong pairing (the SQLite form of
+  the "trims VARCHAR2 keys only in the merge" entry). Next: take them with the next compare change; for (6), a test
+  that a cancelled Oracle compare's connection goes back to the pool would show whether the discard happens; for (7),
+  refuse such a key pair up front when a SQLite key holds trailing spaces or control characters.
 
 - **2026-12-09 · PostgreSQL · a routine with a SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14+) cannot run from
   the editor or a schema-compare migration.** `PgSplitter` splits it at each ';' inside the body, and Npgsql's own SQL
