@@ -459,7 +459,8 @@ public sealed class ClickHouseProvider : IDbProvider
 
     /// <summary>The commands Cancel already sent a KILL QUERY for.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Killed = new();
-    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Noted = new();
+    /// <summary>The commands whose run was told it may still run on the server (once per command: cancel, the timer).</summary>
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Noted = new();
 
     /// <summary>The KILL QUERY requests Cancel sent and that have not ended yet (tests wait on them).</summary>
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> PendingKills = new();

@@ -63,6 +63,9 @@ public static class KillGuard
             return Refuse("prod", "This is a production server: confirm the kill for production.", GuardReason.ProdWrite);
         if (target.Id < 0) return Refuse("notASession", "Not a session: SQL Server reports a transaction or latch, not a session, as the blocker.");
         var what = c.RowsAreQueries ? "query" : "session";
+        // A ClickHouse row whose identity the provider hid says why (a shared query id and start), not a generic reason.
+        if (string.IsNullOrEmpty(target.Instance) && c.RowsAreQueries && c.Latest != null && c.Latest.TryGetValue(target, out var hidden) && hidden.IdentityHidden != null)
+            return Refuse("identityHidden", $"The query's identity is hidden ({hidden.IdentityHidden}); it cannot be cancelled from here.");
         if (string.IsNullOrEmpty(target.Instance))
             return Refuse("identityHidden", c.RowsAreQueries
                 ? "The query's id cannot be named in a kill (longer than 50 characters, or not printable), so its identity cannot be re-checked on the server."

@@ -29,6 +29,35 @@ public class ClickHouseReferenceTests
         SchemasOf = n => n is "src" or "tgt" or "T" or "t" or "d" or "v" or "mv" ? ["db"] : [],
     };
 
+    // ---- review of lead review 2: every place a dictionary reads a column, on tokens ----
+
+    [Theory]
+    // A QUERY source and an attribute of that name (the query selects *).
+    [InlineData("CREATE DICTIONARY db.d (k UInt64, a String) PRIMARY KEY k SOURCE(CLICKHOUSE(QUERY 'SELECT * FROM db.src')) LAYOUT(FLAT()) LIFETIME(0)", "a", true)]
+    // An attribute's EXPRESSION reads it.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64, x2 Float64 EXPRESSION b * 2) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "b", true)]
+    // UPDATE_FIELD and WHERE strings name it.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db' UPDATE_FIELD 'a')) LAYOUT(FLAT()) LIFETIME(0)", "a", true)]
+    [InlineData("CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db' WHERE 'b > 0')) LAYOUT(FLAT()) LIFETIME(0)", "b", true)]
+    // Names that are SOURCE keys or another column's are not the column.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'h' USER 'u' TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "b", false)]
+    // A dictionary that loads another table never reads it.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'tgt' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "a", false)]
+    public void A_dictionary_reads_a_source_column_wherever_it_names_it(string sql, string column, bool reads) =>
+        Assert.Equal(reads, Hits(sql, Column("src", column)).Count > 0);
+
+    [Fact]
+    public void A_dictionary_query_names_its_table_and_its_text_is_never_rewritten()
+    {
+        const string sql = "CREATE DICTIONARY db.d (k UInt64, a String) PRIMARY KEY k SOURCE(CLICKHOUSE(QUERY 'SELECT k, a FROM db.src')) LAYOUT(FLAT()) LIFETIME(0)";
+        var hit = Assert.Single(F.Find(sql, Table("src"), Ctx()).Hits);
+        Assert.Equal(RefConfidence.Possible, hit.Confidence);
+        var original = sql.Substring(hit.Offset, hit.Length);
+        Assert.StartsWith("'SELECT", original);
+        Assert.Throws<ArgumentException>(() => F.Rename(original, "src2"));
+        Assert.Equal("'db.d2'", F.Rename("'db.d'", "d2")); // a name in a string is still renamed
+    }
+
     static RefTarget Table(string table) => new(RefKind.Table, "db", table);
     static RefTarget Column(string table, string column) => new(RefKind.Column, "db", table, column);
 

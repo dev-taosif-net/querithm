@@ -115,9 +115,10 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
     static bool IsTable(RefTarget t, string schema, string name) => N.Equals(t.Name, name) && N.Equals(t.Schema, schema);
 
     /// <summary>A dictionary's SOURCE(CLICKHOUSE(TABLE … DB … | QUERY '…')): the value tokens, -1 where not given.</summary>
-    static (int Table, int Db) Source(List<PgToken> c, ClickHouseCreateHeader h) => SourceParts(c, h) is var (t, d, _) ? (t, d) : (-1, -1);
+    static (int Table, int Db) Source(List<PgToken> c, ClickHouseCreateHeader h) => SourceParts(c, h) is var (t, d, _, _, _) ? (t, d) : (-1, -1);
 
-    static (int Table, int Db, int Query) SourceParts(List<PgToken> c, ClickHouseCreateHeader h)
+    /// <summary>The SOURCE(CLICKHOUSE(…)) value tokens (-1 where not given) and the token range of its arguments.</summary>
+    static (int Table, int Db, int Query, int From, int To) SourceParts(List<PgToken> c, ClickHouseCreateHeader h)
     {
         for (var k = h.Start; k + 3 < h.End; k++)
         {
@@ -132,9 +133,9 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                 else if (c[m].Is("QUERY") && c[m + 1].Kind == PgTokenKind.String) query = m + 1;
                 m++;
             }
-            return (table, db, query);
+            return (table, db, query, k, close);
         }
-        return (-1, -1, -1);
+        return (-1, -1, -1, -1, -1);
     }
 
     const string SourceQueryReason = "the dictionary loads with its own source query, which names it: after the rename its next load fails";
@@ -216,32 +217,30 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
             if (h.Kind == ClickHouseCreateKind.Dictionary)
             {
                 var source = SourceTable(c, h, ctx);
-                var (table, _) = Source(c, h);
+                var (table, _, query, sourceFrom, sourceTo) = SourceParts(c, h);
+                // Lead review 2: a SOURCE(… QUERY '…') string names the table it loads from on its own tokens (which table each
+                // name belongs to is not resolved: a possible hit).
+                var queryReads = query >= 0 && QueryNames(c[query], target.Name);
                 if (target.Kind is RefKind.Table or RefKind.View)
                 {
                     if (IsTable(target, ownSchema, ownName)) Hit(h.Name[^1], RefConfidence.Exact, null, definition: true);
                     if (source is { } s && IsTable(target, s.Schema, s.Name))
                         Hit(table, s.Exact ? RefConfidence.Exact : RefConfidence.Possible, s.Exact ? null : NoDatabaseReason);
+                    else if (queryReads) Hit(query, RefConfidence.Possible, SourceQueryReason);
                 }
-                else if (target.Kind == RefKind.Column && source is { } s && IsTable(target, s.Schema, s.Name))
+                else if (target.Kind == RefKind.Column && (source is { } s && IsTable(target, s.Schema, s.Name) || queryReads))
                 {
-                    var attributes = h.Columns is { } cols ? ClickHouseCreateHeader.ColumnNames(c, cols) : [];
-                    // PRIMARY KEY a, b names attributes too.
-                    for (var k = h.Columns?.Close ?? h.Name[^1]; k + 2 < h.End; k++)
-                        if (c[k].Is("PRIMARY") && c[k + 1].Is("KEY"))
-                            for (var m = k + 2; m < h.End && Ident(c[m]); m += 2)
-                            {
-                                attributes.Add(m);
-                                if (!P(c, m + 1, ",")) break;
-                            }
-                    foreach (var a in attributes)
-                        if (N.Equals(Name(c[a]), target.Column)) Hit(a, RefConfidence.Possible, AttributeReason);
+                    // Review of lead review 2: every place the dictionary can read the column, on tokens. Outside SOURCE(…): its
+                    // attributes, their EXPRESSION / DEFAULT expressions and the PRIMARY KEY (names compared exactly, as the
+                    // server does). Inside SOURCE(…): only its strings (QUERY, UPDATE_FIELD, WHERE …), each on its own tokens; its
+                    // words are parameter keys and the table's own name.
+                    for (var k = h.Name[^1] + 1; k < h.End; k++)
+                    {
+                        var inSource = sourceFrom >= 0 && k > sourceFrom && k < sourceTo;
+                        if (!inSource && Ident(c[k]) && N.Equals(Name(c[k]), target.Column)) Hit(k, RefConfidence.Possible, AttributeReason);
+                        else if (inSource && c[k].Kind == PgTokenKind.String && QueryNames(c[k], target.Column!)) Hit(k, RefConfidence.Possible, SourceQueryReason);
+                    }
                 }
-                // Lead review 2: a dictionary that loads with SOURCE(CLICKHOUSE(QUERY '…')) names its table and columns inside
-                // that string: read on the string's own tokens, a possible hit (which table each name belongs to is not resolved).
-                else if (SourceParts(c, h).Query is var q and >= 0 && (target.Kind == RefKind.Column ? QueryNames(c[q], target.Column!) && QueryNames(c[q], target.Name)
-                                                                     : target.Kind is RefKind.Table or RefKind.View && QueryNames(c[q], target.Name)))
-                    Hit(q, RefConfidence.Possible, SourceQueryReason);
                 continue;
             }
             // A refreshable view's DEPENDS ON names other views (it refreshes after them).
@@ -333,7 +332,13 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         if (newName.Contains('\0')) throw new ArgumentException("A name cannot contain a NUL character.");
         if (original.Length > 0 && original[0] == '\'')
         {
-            var (schema, _) = Split(ClickHouseTokenizer.UnquoteText(original));
+            var text = ClickHouseTokenizer.UnquoteText(original);
+            // A dictionary's source query or condition is not a name: it is never rewritten here (review of lead review 2:
+            // writing the new name over it would change what the dictionary loads).
+            foreach (var ch in text)
+                if (!(char.IsLetterOrDigit(ch) || ch is '_' or '.' or '$'))
+                    throw new ArgumentException("A name inside a dictionary's source query or condition is not rewritten here: change the dictionary's SOURCE by hand.");
+            var (schema, _) = Split(text);
             // The server splits the string at its first dot: a new name with one cannot stand alone there.
             if (schema == null && newName.Contains('.'))
                 throw new ArgumentException("A name with a dot cannot be written in a dictionary name given as a string without its database (dictGet('db.name', …)): qualify it first.");

@@ -489,6 +489,11 @@ public class ClickHouseActivityTests
             EnvironmentKind.Dev, true, new Dictionary<SessionKey, ActivityRow> { [row.Key] = row }, KeyOf("self", 1), new ConnectionRegistry(), caps, new HashSet<SessionKey>());
         Assert.Equal("The session ended or its ID was reused; nothing was sent.", KillGuard.Check(gone)!.Message);
         Assert.Equal("The query finished or its ID was reused; nothing was sent.", KillGuard.Check(gone with { RowsAreQueries = true })!.Message);
+        // Review: a row whose identity the provider hid (a shared query id and start) says why.
+        var shared = row with { Key = new SessionKey { Id = row.Key.Id, Instance = "" }, IdentityHidden = "another running query has the same query id and start" };
+        var hiddenCtx = new KillGuard.Context(new MonitorKillParams { MonitorId = "m", Target = shared.Key, Mode = KillMode.CancelRequest, ConfirmedKill = true },
+            EnvironmentKind.Dev, true, new Dictionary<SessionKey, ActivityRow> { [shared.Key] = shared }, KeyOf("self", 1), new ConnectionRegistry(), caps, new HashSet<SessionKey>(), RowsAreQueries: true);
+        Assert.Contains("another running query has the same query id", KillGuard.Check(hiddenCtx)!.Message);
         // A session that runs nothing keeps its wording.
         var idle = row with { Status = "sleeping" };
         var idleCtx = ctx with { Latest = new Dictionary<SessionKey, ActivityRow> { [idle.Key] = idle } };
