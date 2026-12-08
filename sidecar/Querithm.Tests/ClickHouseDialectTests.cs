@@ -229,6 +229,10 @@ public class ClickHouseDialectTests
     // Review round 1 (lead review): header names ending in _SECRET or naming a password.
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('client_secret' = 'Secr3tVal'))", "Secr3tVal")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Auth-Password' = 'Secr3t!pw'))", "Secr3t!pw")]
+    // Review round 3: bare credential header names.
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Token' = 'Secr3tTok'))", "Secr3tTok")]
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Passphrase' = 'Secr3tPhrase'))", "Secr3tPhrase")]
+    [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Client-Credentials' = 'Secr3tCred'))", "Secr3tCred")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);
@@ -414,6 +418,14 @@ public class ClickHouseDialectTests
         Assert.Equal("SELECT * REPLACE (toString(`we``ird`) AS `we``ird`) FROM (\nSELECT 1\n)".Replace("\\n", "\n").Replace("``", "\\`"),
             ClickHouseQueryCommand.Wrap("SELECT 1", ["we`ird"], [0]));
     }
+
+    [Theory]
+    [InlineData("SimpleAggregateFunction(anyLast, Nullable(String))", true)]
+    [InlineData("SimpleAggregateFunction(any, String)", false)]
+    [InlineData("LowCardinality(Nullable(String))", true)]
+    [InlineData("Nullable(UInt8)", true)]
+    [InlineData("SimpleAggregateFunction(groupArrayArray(10), Array(Nullable(String)))", false)]
+    public void Nullability_is_read_through_the_wrappers(string type, bool nullable) => Assert.Equal(nullable, ClickHouseMetadata.IsNullable(type));
 
     // ---- definitions read on tokens (View dependencies) ----
 

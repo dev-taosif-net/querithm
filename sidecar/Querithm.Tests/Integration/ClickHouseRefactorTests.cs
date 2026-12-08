@@ -157,7 +157,7 @@ public sealed class ClickHouseRefactorTests
         Assert.Contains(preview.Warnings, w => w.Contains($"{r.Db}.smv", StringComparison.Ordinal) && w.Contains("selects *", StringComparison.Ordinal));
         Assert.DoesNotContain(preview.Warnings, w => w.Contains($"{r.Db}.mv ", StringComparison.Ordinal)); // mv names a: it is rewritten
         // Review round 2: what is not checked is said (other databases' views, tables whose engine names another table).
-        Assert.Contains(preview.Warnings, w => w.StartsWith("Views and materialized views in other databases are not checked", StringComparison.Ordinal));
+        Assert.Contains(preview.Warnings, w => w.StartsWith("Views in other databases are found from their definitions", StringComparison.Ordinal));
         Assert.Contains(preview.Warnings, w => w.Contains($"{r.Db}.buf", StringComparison.Ordinal) && w.Contains("Buffer", StringComparison.Ordinal));
 
         // One in another database is never scanned: refused, nothing changes.
@@ -189,8 +189,12 @@ public sealed class ClickHouseRefactorTests
         try
         {
             await TestClickHouse.ExecAsync($"CREATE VIEW {other}.pv AS SELECT id FROM {r.Db}.src");
+            // Review round 3: a dictionary elsewhere that loads from the table: the server refuses the rename, and the preview says so.
+            await TestClickHouse.ExecAsync($"CREATE DICTIONARY {other}.pd (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB '{r.Db}' USER '{TestClickHouse.Admin}' PASSWORD '{TestClickHouse.Password()}')) LAYOUT(FLAT()) LIFETIME(0)");
             var table = await r.PreviewAsync(r.Table("src"), "src2");
             Assert.Contains(table.Warnings, w => w.StartsWith($"The view {other}.pv in another database reads {r.Db}.src", StringComparison.Ordinal));
+            Assert.Contains(table.Warnings, w => w.StartsWith($"The dictionary {other}.pd in another database loads from {r.Db}.src", StringComparison.Ordinal)
+                && w.Contains("refuses to rename a table a dictionary loads from", StringComparison.Ordinal));
         }
         finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
     }

@@ -499,6 +499,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// <see cref="RenameRules.MaterializedViewDependents"/>): refused when one is in another database; review lines for the ones
     /// of this database a column rename finds no hit in.
     /// </summary>
+    /// <summary>The note a provider gives a materialized view dependent (ClickHouse's <c>ClickHouseMetadata.MaterializedViewNote</c>).</summary>
+    const string MaterializedViewNote = "materialized view";
+
     async Task<List<string>> MaterializedViewDependentsAsync(ScanResult r, RefactorTarget t, string newName, CancellationToken ct)
     {
         var list = new List<string>();
@@ -514,18 +517,23 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // The provider notes what each dependent is (review round 2: views and dictionaries found from their definitions are
         // listed beside the catalog's materialized views, and only a materialized view stops receiving rows without an error).
         var users = deps.Where(x => x.Direction == DependencyDirection.UsedBy).ToList();
-        var readers = users.Where(x => x.Note == "materialized view").Select(x => x.Object).ToList();
-        var elsewhere = readers.Where(o => !r.Names.Equals(o.Schema, t.Schema)).Select(o => $"{o.Schema}.{o.Name}").Distinct().ToList();
+        var readers = users.Where(x => x.Note == MaterializedViewNote).Select(x => x.Object).ToList();
+        // Fed by inserts into the source (materialized, live and window views): one in another database keeps the old name
+        // and stops receiving rows without an error, so the rename is refused (review round 3).
+        var elsewhere = users.Where(x => x.Note is MaterializedViewNote or "live view" or "window view" && !r.Names.Equals(x.Object.Schema, t.Schema))
+            .Select(x => $"{x.Object.Schema}.{x.Object.Name}").Distinct().ToList();
         if (elsewhere.Count > 0)
             throw new QuerithmException("refactorUnsupported",
-                $"The materialized view{(elsewhere.Count == 1 ? "" : "s")} {string.Join(", ", elsewhere)} in another database {(elsewhere.Count == 1 ? "uses" : "use")} {t.Schema}.{t.Name}: only the definitions of {r.Database} are changed by the script, and a materialized view that names the old name stops receiving rows without an error. Rename by hand: change {(elsewhere.Count == 1 ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) right after the rename.");
-        foreach (var d in users.Where(x => x.Note != "materialized view" && !r.Names.Equals(x.Object.Schema, t.Schema)))
+                $"{string.Join(", ", elsewhere)} in another database {(elsewhere.Count == 1 ? "is" : "are")} fed by inserts into {t.Schema}.{t.Name}: only the definitions of {r.Database} are changed by the script, and a materialized view that names the old name stops receiving rows without an error. Rename by hand: change {(elsewhere.Count == 1 ? "its" : "their")} query (ALTER TABLE … MODIFY QUERY) right after the rename.");
+        foreach (var d in users.Where(x => x.Note is not (MaterializedViewNote or "live view" or "window view") && !r.Names.Equals(x.Object.Schema, t.Schema)))
             list.Add(d.Note == "dictionary"
-                ? $"The dictionary {d.Object.Schema}.{d.Object.Name} in another database loads from {t.Schema}.{t.Name}: the script does not change it (its next load fails and it keeps the rows it has), so change its source."
-                : $"The {d.Note ?? "view"} {d.Object.Schema}.{d.Object.Name} in another database reads {t.Schema}.{t.Name}: the script does not change it (it fails with an unknown {(t.Kind == RefactorKind.Column ? "column" : "table")} until created again), so change it.");
-        // Views of other databases are read only when the catalog lists them as readers: one that writes into the table (TO)
-        // or a plain view is not listed (review round 2).
-        list.Add($"Views and materialized views in other databases are not checked: one that writes into {t.Schema}.{t.Name} (TO) or reads it as a plain view keeps the old name, so check them.");
+                ? t.Kind == RefactorKind.Column
+                    ? $"The dictionary {d.Object.Schema}.{d.Object.Name} in another database loads {t.Column} from {t.Schema}.{t.Name}: the script does not change it (its next load fails and it keeps the rows it has), so change its source."
+                    : $"The dictionary {d.Object.Schema}.{d.Object.Name} in another database loads from {t.Schema}.{t.Name}: {ProfileRules.EngineName(r.Session.Provider.Engine)} refuses to rename a table a dictionary loads from, so the script stops at the rename before it changes anything; change or drop the dictionary first."
+                : $"The view {d.Object.Schema}.{d.Object.Name} in another database reads {t.Schema}.{t.Name}: the script does not change it (it fails with an unknown {(t.Kind == RefactorKind.Column ? "column" : "table")} until created again), so change it.");
+        // What the definitions cannot show (review rounds 2–3): a view this user cannot see, or one whose text names the table
+        // in a way the token reader does not follow (a table function, a string).
+        list.Add($"Views in other databases are found from their definitions; one this user cannot see, or one that names {t.Schema}.{t.Name} in a way the reader does not follow, keeps the old name, so check them.");
         // Tables whose engine names another table: Distributed, Merge, Buffer (ClickHouseMetadata notes them).
         var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is "external table (Distributed)" or "external table (Merge)" or "buffer table"
             && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))).ToList();
@@ -535,10 +543,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => r.Names.Equals(o.Schema, t.Schema) && !named.Contains((o.Schema, o.Name))))
             list.Add($"The materialized view {o.Schema}.{o.Name} reads {t.Schema}.{t.Name} but does not name {t.Column}: if it selects *, it writes {newName} instead of {t.Column} after the rename (a column {t.Column} it writes to is then left empty), so check it.");
-        foreach (var d in users.Where(x => x.Note != "materialized view" && r.Names.Equals(x.Object.Schema, t.Schema) && !named.Contains((x.Object.Schema, x.Object.Name))))
-            list.Add(d.Note == "dictionary"
-                ? $"The dictionary {d.Object.Schema}.{d.Object.Name} loads from {t.Schema}.{t.Name}: after the rename its next load fails while it reads {t.Column} (it keeps the rows it has), so change its source or attributes."
-                : $"The {d.Note ?? "view"} {d.Object.Schema}.{d.Object.Name} reads {t.Schema}.{t.Name} but does not name {t.Column}: if it selects *, its column {t.Column} is named {newName} after the rename, so check what reads it.");
+        // Same-database dictionaries have their own line below (DictionariesUnchecked).
+        foreach (var d in users.Where(x => x.Note is null && r.Names.Equals(x.Object.Schema, t.Schema) && !named.Contains((x.Object.Schema, x.Object.Name))))
+            list.Add($"The view {d.Object.Schema}.{d.Object.Name} reads {t.Schema}.{t.Name} but does not name {t.Column}: if it selects *, its column {t.Column} is named {newName} after the rename, so check what reads it.");
         return list;
     }
 

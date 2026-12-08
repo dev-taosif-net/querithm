@@ -435,16 +435,21 @@ public class ClickHouseFailureTests
         while (!(kills.Contains(first) && kills.Contains(second)) && deadline.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
         Assert.Contains(first, kills);
         Assert.Contains(second, kills);
-        // Disposing the timed-out command clears the connection's timeout: the next statement runs.
+        // Disposing the timed-out command clears the connection's timeout: the next statement runs. It is the driver's own
+        // command (the typed CreateCommand), which clears nothing itself, as the provider's catalog reads are.
         cmd.Dispose();
         server.Respond = (_, s, ct) => FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct);
-        await using var next = ((System.Data.Common.DbConnection)c).CreateCommand();
+        await using var next = c.CreateCommand();
         next.CommandText = "SELECT 1";
         await using var r = await next.ExecuteReaderAsync();
         Assert.True(await r.ReadAsync());
     }
 
-    /// <summary>Review round 2: a command disposed before its timer fires cuts nothing and kills nothing later.</summary>
+    /// <summary>
+    /// Review round 2: a command disposed before its timer fires cuts nothing and kills nothing later (Timer.Dispose stops a
+    /// timer that has not fired; the lock in ClickHouseQueryCommand covers a callback already running, which a test cannot
+    /// time).
+    /// </summary>
     [Fact]
     public async Task A_command_disposed_before_its_timeout_leaves_the_connection_alone()
     {
@@ -471,6 +476,19 @@ public class ClickHouseFailureTests
         next.CommandText = "SELECT 1";
         await using var again = await next.ExecuteReaderAsync();
         Assert.True(await again.ReadAsync());
+    }
+
+    /// <summary>Review round 3: the identity read on every physical open has a limit of its own: a server that stalls it fails the open.</summary>
+    [Fact]
+    public async Task An_identity_read_the_server_never_answers_ends_at_its_limit()
+    {
+        await using var server = new FakeClickHouseServer { StallIdentity = true };
+        var provider = new ClickHouseProvider();
+        await using var c = await provider.OpenAsync(ProfileOf(server) with { TimeoutS = 1 }, "pw", null, null, CancellationToken.None);
+        var sw = Stopwatch.StartNew();
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => provider.Activity!.IdentityAsync(c, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Contains("identity read within 5 s", ex.Message);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(9), $"the identity read took {sw.Elapsed}");
     }
 
     static ClickHouseTimeoutException? FindTimeout(Exception? e)

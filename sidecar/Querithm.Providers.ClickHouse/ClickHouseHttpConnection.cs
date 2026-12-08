@@ -37,6 +37,9 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         _connectTimeoutS = connectTimeoutS;
     }
 
+    /// <summary>The profile's connect timeout in seconds (15 when it has none): the bound of a connect and of the open's reads.</summary>
+    internal int ConnectTimeoutS => _connectTimeoutS is > 0 ? _connectTimeoutS : 15;
+
     /// <summary>Where the sockets go and what TLS checks, as <see cref="ClickHouseConnections.Create"/> decided it.</summary>
     internal Endpoint Endpoint { get; }
 

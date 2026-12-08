@@ -57,9 +57,11 @@ public sealed class ClickHouseActivity : IActivityProvider
     public async Task<SessionKey> IdentityAsync(DbConnection connection, CancellationToken ct)
     {
         var sent = ClickHouseProvider.NewQueryId();
-        // Review round 2: a limit of its own (it runs on every physical open, after the open's own bounded read).
+        // Review rounds 2–3: a limit of its own (it runs on every physical open, after the open's own bounded read), the same
+        // as the open's read: max(5 s, twice the profile's connect timeout).
+        var limitS = connection is ClickHouseHttpConnection ch ? Math.Max(5, ch.ConnectTimeoutS * 2) : (int)IdentityLimit.TotalSeconds;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        limit.CancelAfter(IdentityLimit);
+        limit.CancelAfter(TimeSpan.FromSeconds(limitS));
         try
         {
             var (queryId, startMs) = await ReadAsync(connection, IdentitySql, null, async (r, t) =>
@@ -75,11 +77,12 @@ public sealed class ClickHouseActivity : IActivityProvider
         }
         catch (Exception ex) when (limit.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            throw new TimeoutException($"The server did not answer the identity read within {IdentityLimit.TotalSeconds:0} s.", ex);
+            throw new TimeoutException($"The server did not answer the identity read within {limitS} s.", ex);
         }
     }
 
-    internal static readonly TimeSpan IdentityLimit = TimeSpan.FromSeconds(15);
+    /// <summary>The limit for a connection that is not Querithm's own (a test's): the default connect timeout's open limit.</summary>
+    internal static readonly TimeSpan IdentityLimit = TimeSpan.FromSeconds(30);
 
     internal const string IdentitySql = "SELECT queryID(), toUnixTimestamp64Milli(now64(3))";
 

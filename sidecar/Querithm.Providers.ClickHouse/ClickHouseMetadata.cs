@@ -40,10 +40,13 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         "Distributed", "Merge", "GCS", "OSS", "COSN", "TimeSeries", "YTsaurus", "ArrowFlight",
     };
 
+    /// <summary>The note of a materialized view (the explorer shows it; the rename check reads it from <see cref="Dependency.Note"/>).</summary>
+    public const string MaterializedViewNote = "materialized view";
+
     internal static (ObjectKind Kind, string? Note) KindOf(string engine) => engine switch
     {
         "View" => (ObjectKind.View, null),
-        "MaterializedView" => (ObjectKind.View, "materialized view"),
+        "MaterializedView" => (ObjectKind.View, MaterializedViewNote),
         "LiveView" => (ObjectKind.View, "live view"),
         "WindowView" => (ObjectKind.View, "window view"),
         "Dictionary" => (ObjectKind.Table, "dictionary"),
@@ -201,7 +204,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         return [.. names];
     }
 
-    /// <summary>Nullable(T) and LowCardinality(Nullable(T)) hold NULL; every other type does not.</summary>
+    /// <summary>Nullable(T), LowCardinality(Nullable(T)) and SimpleAggregateFunction(f, Nullable(T)) hold NULL; every other type does not.</summary>
     internal static bool IsNullable(string type)
     {
         var t = type.Trim();
@@ -295,7 +298,13 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             Bind(cmd, obj);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
-                found.TryAdd((r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy, r.GetString(1), r.GetString(2)), KindOf(r.GetString(3)));
+            {
+                // Review round 3: the catalog's list holds only insert-fed views; one whose engine this user cannot see (or that
+                // is gone by the join) is taken as the materialized view it most likely is, so a rename is refused, not waved on.
+                var engine = r.GetString(3);
+                found.TryAdd((r.GetString(0) == "uses" ? DependencyDirection.Uses : DependencyDirection.UsedBy, r.GetString(1), r.GetString(2)),
+                    engine.Length == 0 && r.GetString(0) == "usedBy" ? (ObjectKind.View, MaterializedViewNote) : KindOf(engine));
+            }
         }
         var engines = new Dictionary<(string, string), string>();
         var definitions = new List<(string Database, string Name, string Definition)>();
@@ -305,6 +314,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
                 SELECT database, name, engine, create_table_query FROM system.tables
                 WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary')
                   AND ((database = {db:String} AND name = {name:String}) OR position(create_table_query, {name:String}) > 0)
+                ORDER BY (database = {db:String} AND name = {name:String}) DESC
                 LIMIT 20000
                 """;
             Bind(cmd, obj);

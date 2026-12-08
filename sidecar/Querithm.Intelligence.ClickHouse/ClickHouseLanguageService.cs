@@ -97,8 +97,9 @@ public sealed class ClickHouseLanguageService : IDialectService
     }
 
     /// <summary>
-    /// A header name that carries a credential: Authorization, Cookie, one ending in Key / Token / Secret (X-Api-Key,
-    /// client_secret), or one naming a password (X-Auth-Password).
+    /// A header name that carries a credential: Authorization, Cookie, Token, Secret, Passphrase, Credential(s), ApiKey, one
+    /// ending in Key / Token / Secret / Credential(s) (X-Api-Key, client_secret), or one naming a password or passphrase
+    /// (X-Auth-Password). Over-masking a non-secret header's value touches history only.
     /// </summary>
     internal static bool CredentialHeader(string literal)
     {
@@ -107,7 +108,8 @@ public sealed class ClickHouseLanguageService : IDialectService
             || name.EndsWith("-KEY", StringComparison.Ordinal) || name.EndsWith("_KEY", StringComparison.Ordinal) || name.EndsWith("APIKEY", StringComparison.Ordinal)
             || name.EndsWith("-TOKEN", StringComparison.Ordinal) || name.EndsWith("_TOKEN", StringComparison.Ordinal) || name.EndsWith("-SECRET", StringComparison.Ordinal)
             || name.EndsWith("_SECRET", StringComparison.Ordinal) || name.Contains("PASSWORD", StringComparison.Ordinal) || name.Contains("PASSWD", StringComparison.Ordinal)
-            || name.Contains("PASSPHRASE", StringComparison.Ordinal) || name.EndsWith("-CREDENTIAL", StringComparison.Ordinal) || name.EndsWith("_CREDENTIAL", StringComparison.Ordinal);
+            || name.Contains("PASSPHRASE", StringComparison.Ordinal) || name.EndsWith("-CREDENTIAL", StringComparison.Ordinal) || name.EndsWith("_CREDENTIAL", StringComparison.Ordinal)
+            || name.EndsWith("-CREDENTIALS", StringComparison.Ordinal) || name.EndsWith("_CREDENTIALS", StringComparison.Ordinal);
     }
 
     public Redaction RedactSecrets(string text) =>

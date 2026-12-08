@@ -35,6 +35,9 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// <summary>The identity read (ClickHouseActivity.IdentityAsync) is answered with this server error code instead.</summary>
     public int? IdentityError { get; set; }
 
+    /// <summary>The identity read gets no answer (review round 3: its own time limit).</summary>
+    public bool StallIdentity { get; set; }
+
     public int Port =>((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Sockets the server holds open now (a stalled response keeps its socket until the client closes it).</summary>
@@ -90,6 +93,11 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                 }
                 // The activity provider's identity read on every physical open (ClickHouseActivity.IdentityAsync): the query id the
                 // request ran under and the server clock.
+                if (request.Sql.StartsWith("SELECT queryID(), toUnixTimestamp64Milli(now64(3))", StringComparison.Ordinal) && StallIdentity)
+                {
+                    await Task.Delay(Timeout.Infinite, _stop.Token);
+                    return;
+                }
                 if (request.Sql.StartsWith("SELECT queryID(), toUnixTimestamp64Milli(now64(3))", StringComparison.Ordinal) && IdentityError is { } refused)
                 {
                     await WriteErrorAsync(stream, refused, "REFUSED", "the identity read is refused", _stop.Token);
