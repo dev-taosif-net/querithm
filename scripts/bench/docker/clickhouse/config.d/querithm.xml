@@ -1,0 +1,25 @@
+<!-- ClickHouse fixture (Phase D5): HTTPS on 8443 with the certificate tls-entry.sh makes, and a small memory footprint
+     (the fixture shares a developer machine with the other engines). Development only. -->
+<clickhouse>
+    <https_port>8443</https_port>
+    <openSSL>
+        <server>
+            <certificateFile>/var/lib/clickhouse/querithm-tls/server.crt</certificateFile>
+            <privateKeyFile>/var/lib/clickhouse/querithm-tls/server.key</privateKeyFile>
+            <verificationMode>none</verificationMode>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <cacheSessions>true</cacheSessions>
+            <disableProtocols>sslv2,sslv3,tlsv1,tlsv1_1</disableProtocols>
+            <preferServerCiphers>true</preferServerCiphers>
+        </server>
+    </openSSL>
+    <max_server_memory_usage>1610612736</max_server_memory_usage>
+    <mark_cache_size>67108864</mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+    <!-- The fixture's logs stay small: no query_thread_log / trace_log growth. -->
+    <trace_log remove="1"/>
+    <text_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <latency_log remove="1"/>
+</clickhouse>

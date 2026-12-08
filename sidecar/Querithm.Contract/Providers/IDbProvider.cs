@@ -347,13 +347,16 @@ public enum ColumnHint
 /// dispatches on <see cref="Clr"/> alone (a DateTime is a timestamp, whatever the type name says) and shows
 /// <see cref="TypeName"/>. <see cref="OpenText"/> / <see cref="OpenBinary"/> stream a large value in chunks (checked for
 /// cancel between them) instead of the reader's whole-value default; <see cref="TimestampMicros"/> reads a timestamp as
-/// microseconds since 1970-01-01 (dates outside DateTime's range, such as Oracle's BC dates).
+/// microseconds since 1970-01-01 (dates outside DateTime's range, such as Oracle's BC dates); <see cref="ReadOffset"/> reads a
+/// DateTimeOffset column through the driver's own accessor.
 /// </summary>
 public sealed record ColumnShape(Type Clr, string TypeName, ColumnHint Hint = ColumnHint.Default, int? Precision = null, int? Scale = null)
 {
     public Func<DbDataReader, int, TextReader>? OpenText { get; init; }
     public Func<DbDataReader, int, Stream>? OpenBinary { get; init; }
     public Func<DbDataReader, int, long>? TimestampMicros { get; init; }
+    /// <summary>Phase D5: reads a <see cref="DateTimeOffset"/> column where the driver's <c>GetFieldValue&lt;DateTimeOffset&gt;</c> does not (ClickHouse.Driver).</summary>
+    public Func<DbDataReader, int, DateTimeOffset>? ReadOffset { get; init; }
 }
 
 /// <summary>A dynamically typed value's storage class, sent per cell in the <c>&lt;col&gt;__class</c> sibling (Phase D0f).</summary>

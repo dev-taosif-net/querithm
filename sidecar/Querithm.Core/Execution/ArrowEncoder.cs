@@ -380,6 +380,7 @@ abstract class ColumnEncoder(int ordinal)
                 : new ProviderStringEncoder(ordinal, provider);
         if (clr == typeof(DateTime) && shape.TimestampMicros is { } micros) return new MicrosTimestampEncoder(ordinal, micros);
         if (clr == typeof(DateTime)) return new TimestampEncoder(ordinal, null);
+        if (clr == typeof(DateTimeOffset)) return new DateTimeOffsetEncoder(ordinal, shape.ReadOffset);
         if (clr == typeof(string))
             return new TextEncoder(ordinal, shape.Hint == ColumnHint.LargeText, cells, resultIndex, shape.OpenText == null ? r => r.GetString(ordinal) : null, ct, shape.OpenText);
         if (clr == typeof(byte[])) return new BinaryEncoder(ordinal, cells, resultIndex, ct, shape.OpenBinary);
@@ -562,7 +563,7 @@ sealed class MicrosTimestampEncoder(int ordinal, Func<DbDataReader, int, long> r
     }
 }
 
-sealed class DateTimeOffsetEncoder(int ordinal) : ColumnEncoder(ordinal)
+sealed class DateTimeOffsetEncoder(int ordinal, Func<DbDataReader, int, DateTimeOffset>? read = null) : ColumnEncoder(ordinal)
 {
     readonly TimestampType _type = new(TimeUnit.Microsecond, "UTC");
     TimestampArray.Builder? _b;
@@ -576,7 +577,7 @@ sealed class DateTimeOffsetEncoder(int ordinal) : ColumnEncoder(ordinal)
         if (r.IsDBNull(Ordinal)) { _b.AppendNull(); _off.AppendNull(); }
         else
         {
-            var v = r.GetFieldValue<DateTimeOffset>(Ordinal);
+            var v = read?.Invoke(r, Ordinal) ?? r.GetFieldValue<DateTimeOffset>(Ordinal);
             _b.Append(v.ToUniversalTime());
             _off.Append((short)v.Offset.TotalMinutes);
         }

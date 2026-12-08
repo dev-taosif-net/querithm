@@ -42,6 +42,8 @@ export function fixturePassword(engine, text) {
     case "ssh": return composeValue("ssh", "SSH_PASSWORD", text);
     // Phase D4: Oracle Free's least-privileged test user (the admin password stays inside the fixture's setup).
     case "oracle": return composeValue("oracle", "QUERITHM_APP_PASSWORD", text);
+    // Phase D5: ClickHouse's admin user (querithm).
+    case "clickhouse": return composeValue("clickhouse", "CLICKHOUSE_PASSWORD", text);
     default: throw new Error(`no fixture password for ${engine}`);
   }
 }

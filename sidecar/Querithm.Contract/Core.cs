@@ -3,14 +3,14 @@ namespace Querithm.Contract;
 /// <summary>Contract version; system.ping returns it and the webview refuses to run on a mismatch (§5).</summary>
 public static class ContractInfo
 {
-    public const string Version = "1.26.0";
+    public const string Version = "1.27.0";
 }
 
 /// <summary>Members are appended as providers land (Phase D); existing spellings never change ("mssql", "pg").</summary>
-public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle }
+public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle, ClickHouse }
 
 /// <summary>Every engine has a dialect of its own (Phase D0a): language calls route by dialect to exactly one provider.</summary>
-public enum Dialect { Tsql, Pg, Sqlite, MySql, DuckDb, Oracle }
+public enum Dialect { Tsql, Pg, Sqlite, MySql, DuckDb, Oracle, ClickHouse }
 
 public enum EnvironmentKind { Dev, Staging, Prod, Local, Test }
 

@@ -1,0 +1,243 @@
+using System.Collections;
+using System.Data.Common;
+using System.Globalization;
+using System.Net;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json.Nodes;
+using ClickHouse.Driver.Numerics;
+using Querithm.Contract.Providers;
+
+namespace Querithm.Providers.ClickHouse;
+
+/// <summary>
+/// ClickHouse values → Arrow (Phase D5, §5 type mapping). The driver reads RowBinary into CLR values; where those or the
+/// default mapping would lose something, the column is described here (<see cref="IDbProvider.DescribeColumns"/>):
+/// <list type="bullet">
+/// <item>Int8–Int64, Float32 / Float64 / BFloat16, Bool, UInt8, UInt32 (as Int64): Arrow's own types. UInt16, UInt64, Int128 /
+/// UInt128 / Int256 / UInt256: exact text marked numeric (<c>q:numeric</c>), as MySQL's unsigned BIGINT.</item>
+/// <item>Decimal(P, S): Decimal128(P, S) up to 38 digits (read exactly through the driver's ClickHouseDecimal); beyond, exact
+/// text marked numeric.</item>
+/// <item>DateTime / DateTime64(0–6): the instant as Timestamp(µs, UTC) with the offset of the column's time zone at that instant
+/// (a ClickHouse DateTime is an instant). DateTime64(7–9): exact text with the offset; the driver reads 100 ns ticks, so
+/// digits 8 and 9 are not available (§16 "ClickHouse DateTime64(8–9)").</item>
+/// <item>Date / Date32: Date32. Time / Time64: text as ClickHouse prints it (hours past 24, a sign).</item>
+/// <item>String, FixedString, Enum, UUID, IPv4 / IPv6: text.</item>
+/// <item>Array, Tuple, Map, Nested, Variant, Dynamic, JSON and the geo types: one text cell in ClickHouse's own literal syntax
+/// (<c>[1, NULL, 3]</c>, <c>(1, 'a')</c>, <c>{'k': 1}</c>), every element as exact as a top-level value; Querithm's Arrow
+/// frames have no nested types, so this is the lossless fallback.</item>
+/// </list>
+/// </summary>
+internal static class ClickHouseValues
+{
+    /// <summary>The type without the wrappers that change nothing for the value (Nullable, LowCardinality, SimpleAggregateFunction).</summary>
+    public static string Bare(string type)
+    {
+        var t = type.Trim();
+        while (true)
+        {
+            if (Unwrap(t, "Nullable(") is { } a) { t = a; continue; }
+            if (Unwrap(t, "LowCardinality(") is { } b) { t = b; continue; }
+            return t;
+        }
+    }
+
+    static string? Unwrap(string t, string prefix) =>
+        t.StartsWith(prefix, StringComparison.Ordinal) && t.EndsWith(')') ? t[prefix.Length..^1].Trim() : null;
+
+    /// <summary>The name before its arguments: "DateTime64" for "DateTime64(3, 'UTC')".</summary>
+    public static string Head(string bare)
+    {
+        var p = bare.IndexOf('(');
+        return (p < 0 ? bare : bare[..p]).Trim();
+    }
+
+    /// <summary>A DateTime64's precision (its first argument), or null.</summary>
+    static int? Precision(string bare)
+    {
+        var open = bare.IndexOf('(');
+        if (open < 0) return null;
+        var end = bare.IndexOfAny([',', ')'], open);
+        return end > open && int.TryParse(bare.AsSpan(open + 1, end - open - 1).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var p) ? p : null;
+    }
+
+    public static IReadOnlyList<ColumnShape?> Describe(DbDataReader reader)
+    {
+        IReadOnlyList<DbColumn>? schema = null;
+        try { schema = reader.GetColumnSchema(); } catch (NotSupportedException) { /* no schema: names only */ }
+        var shapes = new ColumnShape?[reader.FieldCount];
+        for (var i = 0; i < reader.FieldCount; i++)
+        {
+            var type = reader.GetDataTypeName(i);
+            shapes[i] = Shape(type, schema != null && i < schema.Count ? schema[i] : null);
+        }
+        return shapes;
+    }
+
+    internal static ColumnShape? Shape(string type, DbColumn? column)
+    {
+        var bare = Bare(type);
+        var head = Head(bare);
+        switch (head)
+        {
+            case "Int8" or "Int16" or "Int32" or "Int64" or "UInt8" or "UInt32" or "Float32" or "Float64" or "BFloat16" or "Bool" or "String" or "UUID"
+                or "FixedString" or "Enum8" or "Enum16" or "IPv4" or "IPv6" or "UInt64" or "Int128" or "UInt128" or "Int256" or "UInt256":
+                return null; // the default mapping is exact (wide integers: exact text marked numeric)
+            case "UInt16":
+                return new ColumnShape(typeof(ushort), type, ColumnHint.ProviderString);
+            case "Date" or "Date32":
+                return new ColumnShape(typeof(DateOnly), type);
+            case "DateTime" or "DateTime32":
+                return new ColumnShape(typeof(DateTimeOffset), type) { ReadOffset = Offset };
+            case "DateTime64":
+                return Precision(bare) is <= 6 ? new ColumnShape(typeof(DateTimeOffset), type) { ReadOffset = Offset } : new ColumnShape(typeof(string), type, ColumnHint.ProviderString);
+            case "Decimal" or "Decimal32" or "Decimal64" or "Decimal128" or "Decimal256":
+                {
+                    var p = column?.NumericPrecision;
+                    var s = column?.NumericScale;
+                    return p is > 0 and <= 38 && s is >= 0 && s <= p
+                        ? new ColumnShape(typeof(decimal), type, Precision: p, Scale: s)
+                        : new ColumnShape(typeof(decimal), type, ColumnHint.ProviderString);
+                }
+            default:
+                // Nested, semi-structured, geo, Time, Nothing and anything newer: ClickHouse literal text.
+                return new ColumnShape(typeof(string), type, ColumnHint.ProviderString);
+        }
+    }
+
+    /// <summary>The instant and its zone's offset, through the driver's own accessor (its GetFieldValue&lt;DateTimeOffset&gt; casts and fails).</summary>
+    static DateTimeOffset Offset(DbDataReader reader, int ordinal) =>
+        reader is global::ClickHouse.Driver.ADO.Readers.ClickHouseDataReader ch ? ch.GetDateTimeOffset(ordinal) : reader.GetFieldValue<DateTimeOffset>(ordinal);
+
+    /// <summary>The value of a column <see cref="Shape"/> sent as text (or a decimal beyond System.Decimal), exact.</summary>
+    public static string? Text(DbDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal)) return null;
+        var bare = Bare(reader.GetDataTypeName(ordinal));
+        if (Head(bare) == "DateTime64")
+        {
+            var v = Offset(reader, ordinal);
+            return DateTimeText(v, Math.Min(Precision(bare) ?? 7, 7));
+        }
+        return Top(reader.GetValue(ordinal));
+    }
+
+    /// <summary>A top-level cell: a string as itself (not quoted), anything else as its literal.</summary>
+    internal static string Top(object? value) => value switch
+    {
+        null or DBNull => "",
+        string s => s,
+        JsonNode j => j.ToJsonString(),
+        TimeSpan t => TimeText(t),
+        IPAddress ip => ip.ToString(),
+        Guid g => g.ToString("D"),
+        _ => Literal(value, 0),
+    };
+
+    const int MaxDepth = 64;
+
+    /// <summary>ClickHouse's literal for a value at any depth, exact: strings quoted and escaped, numbers in invariant round-trip form.</summary>
+    internal static string Literal(object? value, int depth)
+    {
+        if (depth > MaxDepth) return "…";
+        switch (value)
+        {
+            case null or DBNull: return "NULL";
+            case string s: return Quote(s);
+            case bool b: return b ? "true" : "false";
+            case float f: return Real(f);
+            case double d: return Real(d);
+            case ClickHouseDecimal cd: return cd.ToString(CultureInfo.InvariantCulture);
+            case decimal m: return m.ToString(CultureInfo.InvariantCulture);
+            case BigInteger bi: return bi.ToString(CultureInfo.InvariantCulture);
+            case DateTimeOffset dto: return "'" + DateTimeText(dto, 7) + "'";
+            case DateTime dt: return "'" + dt.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture).TrimEnd('.') + "'";
+            case DateOnly d: return "'" + d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "'";
+            case TimeSpan ts: return "'" + TimeText(ts) + "'";
+            case Guid g: return "'" + g.ToString("D") + "'";
+            case IPAddress ip: return "'" + ip + "'";
+            case JsonNode j: return j.ToJsonString();
+            case byte[] bytes: return "[" + string.Join(", ", bytes.Select(b => b.ToString(CultureInfo.InvariantCulture))) + "]"; // Array(UInt8)
+            case IDictionary map:
+                {
+                    var sb = new StringBuilder("{");
+                    var first = true;
+                    foreach (DictionaryEntry e in map)
+                    {
+                        if (!first) sb.Append(", ");
+                        first = false;
+                        sb.Append(Literal(e.Key, depth + 1)).Append(": ").Append(Literal(e.Value, depth + 1));
+                    }
+                    return sb.Append('}').ToString();
+                }
+            case ITuple tuple:
+                {
+                    var items = new string[tuple.Length];
+                    for (var i = 0; i < tuple.Length; i++) items[i] = Literal(tuple[i], depth + 1);
+                    return "(" + string.Join(", ", items) + ")";
+                }
+            case IEnumerable list:
+                {
+                    var sb = new StringBuilder("[");
+                    var first = true;
+                    foreach (var item in list)
+                    {
+                        if (!first) sb.Append(", ");
+                        first = false;
+                        sb.Append(Literal(item, depth + 1));
+                    }
+                    return sb.Append(']').ToString();
+                }
+            case IFormattable f: return f.ToString(null, CultureInfo.InvariantCulture);
+            default: return Quote(value.ToString() ?? "");
+        }
+    }
+
+    static string Real(double d) =>
+        double.IsNaN(d) ? "nan" : double.IsPositiveInfinity(d) ? "inf" : double.IsNegativeInfinity(d) ? "-inf" : d.ToString("R", CultureInfo.InvariantCulture);
+
+    static string Real(float f) =>
+        float.IsNaN(f) ? "nan" : float.IsPositiveInfinity(f) ? "inf" : float.IsNegativeInfinity(f) ? "-inf" : f.ToString("R", CultureInfo.InvariantCulture);
+
+    /// <summary>A string literal: quotes and backslashes escaped, control characters as ClickHouse writes them.</summary>
+    internal static string Quote(string s)
+    {
+        var sb = new StringBuilder(s.Length + 2).Append('\'');
+        foreach (var c in s)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append(@"\\"); break;
+                case '\'': sb.Append(@"\'"); break;
+                case '\n': sb.Append(@"\n"); break;
+                case '\r': sb.Append(@"\r"); break;
+                case '\t': sb.Append(@"\t"); break;
+                case '\0': sb.Append(@"\0"); break;
+                default:
+                    if (c < ' ') sb.Append(@"\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        return sb.Append('\'').ToString();
+    }
+
+    /// <summary>"2026-12-08 01:02:03.1234567 +06:00": <paramref name="digits"/> fraction digits (0–7) and the zone's offset.</summary>
+    internal static string DateTimeText(DateTimeOffset v, int digits)
+    {
+        var fraction = digits <= 0 ? "" : "." + new string('f', Math.Min(digits, 7));
+        return v.ToString("yyyy-MM-dd HH:mm:ss" + fraction, CultureInfo.InvariantCulture) + " " + v.ToString("zzz", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>A Time / Time64 as ClickHouse prints it: [-]H:MM:SS[.fffffff], hours not wrapped at 24.</summary>
+    internal static string TimeText(TimeSpan t)
+    {
+        var neg = t < TimeSpan.Zero;
+        var a = neg ? t.Negate() : t;
+        var text = $"{(long)a.TotalHours:00}:{a.Minutes:00}:{a.Seconds:00}";
+        var ticks = a.Ticks % TimeSpan.TicksPerSecond;
+        if (ticks != 0) text += "." + ticks.ToString("0000000", CultureInfo.InvariantCulture).TrimEnd('0');
+        return (neg ? "-" : "") + text;
+    }
+}

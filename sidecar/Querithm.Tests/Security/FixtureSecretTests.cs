@@ -40,7 +40,7 @@ public class FixtureSecretTests
     [Fact]
     public void The_fixture_credentials_are_found_in_the_fixture_files()
     {
-        foreach (var engine in new[] { "mssql", "pg", "mysql", "ssh" })
+        foreach (var engine in new[] { "mssql", "pg", "mysql", "ssh", "clickhouse", "clickhouse-ro" })
             Assert.True(FixtureSecrets.Password(engine).Length >= 6, $"no {engine} password in compose.yml");
         Assert.True(FixtureSecrets.SshKeyPassphrase.Length >= 6, "no passphrase in ssh/test_rsa_pass.passphrase");
     }
@@ -58,6 +58,8 @@ public class FixtureSecretTests
             ["MYSQL_ROOT_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "mysql84", "MYSQL_ROOT_PASSWORD"),
             ["MARIADB_ROOT_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "mariadb118", "MARIADB_ROOT_PASSWORD"),
             ["SSH_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "ssh", "SSH_PASSWORD"),
+            ["CLICKHOUSE_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "clickhouse", "CLICKHOUSE_PASSWORD"),
+            ["QUERITHM_RO_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "clickhouse", "QUERITHM_RO_PASSWORD"),
             ["ssh key passphrase"] = FixtureSecrets.SshKeyPassphrase,
         };
         string[] skipDirs = ["bin", "obj", "node_modules", "target", "dist", "out", ".git", "results", "gen"];
