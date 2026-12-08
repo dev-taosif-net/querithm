@@ -423,10 +423,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   before anything changes). Next: fetch dictionary definitions and other databases' materialized-view headers
   (`ClickHouseCreateHeader`), each with a `ClickHouseRefactorTests` case; a fake-server case for the "catalog unreadable"
   refusal, which has no automated test yet.
-- **2026-12-09 · ClickHouse · monitor and function-list costs not in `pnpm bench`.** Unmeasured against §14: the extra
-  identity read per physical open (bounded at 15 s since review round 2), the monitor's 4–5 reads per tick and its `query_log` reads on a busy server, and the
-  rename path. The `system.functions` read was measured once (318 ms, under load). Next: `pnpm bench -- --clickhouse` ids for
-  them.
 - **2026-12-09 · ClickHouse · monitor: replicas.** It sees only the replica that received the request (no
   `clusterAllReplicas` / `KILL QUERY ON CLUSTER`): a query on another replica behind the same address is not listed and
   its cancel reports "no longer running on the server this request reached" (`ClickHouseActivity.cs`, `WhyNotAsync`).
