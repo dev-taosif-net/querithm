@@ -350,8 +350,11 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   `wordSpanAt` read the same region (both call `sqlRegionAtOffset` today). A `"…"` / `` `…` `` name left unclosed is
   told from a closed one by a guess, as the text alone cannot always tell (`"ord, "AS"x"` and `"col"AS"alias"` lex
   alike): it ends in a comma, `(` or a space, or a plain name and the same quote are glued to it. So a real name ending
-  in one of those falls back to the caret, and an unclosed one before a keyword-named qualified column with the line's
-  quotes paired (`"ord|, t."select" -- "`) is still read as closed. Oracle `:"…"` binds lex as one parameter, so an
+  in one of those falls back to the caret, and an unclosed one whose leftover quote comes after something else (`.`,
+  `+`, `=`, `||` …) and before a reserved word, with the line's quotes paired, is still read as closed
+  (`"ord|, t."date" -- "` on Oracle, `"ord|, a+"from" -- "`; reserved words include common column names: Oracle `date`,
+  `level`, `type`, `user`, `size`, `comment`; `user` on SQL Server and PostgreSQL; `key` on SQL Server, MySQL, SQLite).
+  9dfe30c caught these through any glued name, at the price of splitting `"col"AS"alias"`. Oracle `:"…"` binds lex as one parameter, so an
   unclosed one is not seen at all (pre-existing). Next: a space
   on both sides when both touch, and after any token that ends at the caret; skip a following `(` / `.` glued to the
   name; cases in `sqlText.test.ts`. The completion provider's own `closesOwnName` (`src/editor/providers.ts`) still
