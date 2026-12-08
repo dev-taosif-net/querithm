@@ -395,6 +395,47 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## Oracle follow-ups
+
+- **2026-12-08 · Oracle · sign-in other than a password (wallet, OS, token, proxy) not offered.** Moved here from
+  docs/plans/oracle-follow-ups.md; the decision and its preconditions are in [ARCHITECTURE.md](ARCHITECTURE.md) §16
+  ("Oracle sign-in other than a password"). Open because no user has asked for it, and each one adds a credential
+  outside the keyring or a file the sidecar would read. Next, only if picked up: an explicit credential and file-access
+  design (wallet / token file location and reads through picked-file tokens, §13 rules 1 and 6; how
+  `OracleConnectionStrings.Parse` treats pasted `WALLET_LOCATION` / `TOKEN_AUTH` / `PROXY_USER`; how TLS verification
+  and Verify full through a tunnel apply), then tests for the allowed credential path and a refusal with a reason for
+  every unsupported combination before the option appears in the profile dialog.
+
+- **2026-12-08 · Oracle · fresh-instance failures not reproduced.** D4 S13 saw, on the first run after the Oracle
+  fixture started, an unknown assertion fail in
+  `OracleMonitorTests.A_running_statement_is_cancelled_by_its_execution_and_its_session_stays` (the rig now reports it
+  instead of hanging) and the first actual plan refused as aged out. Rechecked 2026-12-08: `OracleMonitorTests` +
+  `OraclePlanIntegrationTests` 14/14 three times, each right after `ALTER SYSTEM FLUSH SHARED_POOL`; a freshly started
+  instance was not tried (the shared fixture cannot be restarted while other sessions use it, and a second Oracle does
+  not fit the Docker VM's memory). The actual plan now reads its run statistics again up to 4 × 250 ms before refusing
+  (`OraclePlans.ReadStatisticsAsync`, never re-running the statement). Next: on CI's fresh fixture (or `docker compose
+  -p querithm-fixture … up -d oracle` on a fresh volume), run both classes first thing; if the monitor test fails, copy
+  its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
+  source (e.g. `V$SQL_PLAN_MONITOR`).
+
+- **2026-12-08 · Oracle · data compare on other character sets tested without a server.** The refusal of text keys whose
+  BINARY order is not character order (database character set other than AL32UTF8 / US7ASCII / WE8ISO8859P1; NCHAR /
+  NVARCHAR2 keys outside AL32UTF8) is unit-tested (`OracleDataCompareTests`,
+  `DataCompareTests.A_key_the_server_cannot_read_in_the_compares_order_stops_it_before_any_row_is_read`) but never ran
+  against such a database: the Free fixture is AL32UTF8 only. Also open: a TIMESTAMP WITH TIME ZONE key before year 1 is
+  still refused midway as "not a date/time with offset" (`KeyComparers.TryOffset`), and `OracleIdentifiers.MaxBytes`
+  counts a name's UTF-8 bytes, which over-counts non-ASCII names in a single-byte database. Next: a WE8MSWIN1252 PDB or
+  container in a CI job (or a manual run) for the compare refusal and the name limit; BC offsets in `TryOffset` with a
+  `DataCompareTests` case if a user needs them.
+
+- **2026-12-08 · SQL Server · a server redirect through an SSH tunnel not checked.** Found while fixing the Oracle case
+  (`OracleTunnelPeer`): SqlClient follows a routing redirect by itself (an availability group listener's read-only
+  routing, Azure SQL's Redirect connection policy to ports 11000–11999), dialling the new address directly, outside the
+  tunnel, and Querithm neither refuses nor names it. Not reproduced: the fixture has no AG or Azure redirect. Next:
+  decide whether SQL Server profiles through a tunnel force `ApplicationIntent=ReadWrite` and refuse a routed open (the
+  same before/after listing of the forward's connections, moved to Core if two engines need it), with a test against a
+  fake TDS server answering LOGIN7 with a routing ENVCHANGE.
+
 ## Verification not yet run
 
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
