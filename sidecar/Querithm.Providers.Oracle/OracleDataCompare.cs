@@ -51,10 +51,21 @@ public sealed class OracleDataCompare : IDataCompareDialect
     /// unknown, they keep their own order (a conversion could lose characters), and <see cref="KeyOrderCaveat"/> says so.
     /// </summary>
     public string OrderExpression(string columnExpr, ValueKind kind, string? columnType, DbConnection connection) =>
-        kind is ValueKind.Text or ValueKind.PaddedText && OracleColumnType.Parse(columnType).Kind is OracleValueKind.NChar or OracleValueKind.NVarChar
-            && OracleCharsets.Of(connection)?.Database == "AL32UTF8"
+        kind is ValueKind.Text or ValueKind.PaddedText && ConvertsLosslessly(OracleColumnType.Parse(columnType), connection)
             ? $"NLSSORT(TO_CHAR({columnExpr}), 'NLS_SORT=BINARY')"
             : OrderExpression(columnExpr, kind);
+
+    /// <summary>
+    /// Longest NCHAR / NVARCHAR2 (in characters) TO_CHAR converts under MAX_STRING_SIZE = STANDARD: at most 3 bytes per
+    /// character in AL32UTF8 (a character above U+FFFF is two UTF-16 units, 4 bytes), and a VARCHAR2 of 4,000 bytes.
+    /// Longer values fail with ORA-01401 (measured on the fixture with 1,400 × U+20AC).
+    /// </summary>
+    internal const int NationalToCharLimit = 4000 / 3;
+
+    /// <summary>An NCHAR / NVARCHAR2 column TO_CHAR converts whole and losslessly: an AL32UTF8 database and a declared length within the limit.</summary>
+    static bool ConvertsLosslessly(OracleColumnType t, DbConnection connection) =>
+        t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar && OracleCharsets.Of(connection)?.Database == "AL32UTF8"
+        && t.Length is > 0 and <= NationalToCharLimit;
 
     /// <summary>Database character sets whose byte order is code-point order (Latin-1's bytes are its code points).</summary>
     static bool BytesInCodePointOrder(string charset) => charset is "AL32UTF8" or "US7ASCII" or "WE8ISO8859P1";
@@ -71,9 +82,12 @@ public sealed class OracleDataCompare : IDataCompareDialect
         if (t.Kind is not (OracleValueKind.Char or OracleValueKind.VarChar or OracleValueKind.NChar or OracleValueKind.NVarChar)) return null;
         if (OracleCharsets.Of(connection) is not { } cs) return null;
         var national = t.Kind is OracleValueKind.NChar or OracleValueKind.NVarChar;
-        if (national ? cs.Database == "AL32UTF8" : BytesInCodePointOrder(cs.Database)) return null;
+        if (national ? ConvertsLosslessly(t, connection) : BytesInCodePointOrder(cs.Database)) return null;
+        var why = cs.Database == "AL32UTF8"
+            ? $"its declared length is unknown or over {NationalToCharLimit.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} characters"
+            : $"the database character set is {cs.Database}, not AL32UTF8";
         return national
-            ? $"Oracle sorts {t.Name} text in UTF-16 order, which puts characters above U+FFFF before U+E000–U+FFFF (the database character set is {cs.Database}, not AL32UTF8). " +
+            ? $"Oracle sorts {t.Name} text in UTF-16 order, which puts characters above U+FFFF before U+E000–U+FFFF ({why}). " +
               "Choose another key column, or compare queries that key on a number or a date."
             : $"Oracle sorts {t.Name} text by the bytes of the database character set {cs.Database}, which is not character order for every character " +
               "(only AL32UTF8, US7ASCII and WE8ISO8859P1 are). Choose another key column, or compare queries that key on a number or a date.";

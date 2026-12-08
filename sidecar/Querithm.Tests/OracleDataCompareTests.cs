@@ -63,6 +63,12 @@ public sealed class OracleDataCompareTests
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", cp1252));
         Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2(40)", unknown));
         Assert.Equal("\"ID\"", D.OrderExpression("\"ID\"", ValueKind.Integer, "NUMBER(10)", utf8));
+        // TO_CHAR of an NVARCHAR2 longer than 4,000 AL32UTF8 bytes fails (ORA-01401): only lengths that always fit, else as it is.
+        Assert.Equal("NLSSORT(TO_CHAR(\"N\"), 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, $"NVARCHAR2({OracleDataCompare.NationalToCharLimit})", utf8));
+        Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, $"NVARCHAR2({OracleDataCompare.NationalToCharLimit + 1})", utf8));
+        Assert.Equal("NLSSORT(\"N\", 'NLS_SORT=BINARY')", D.OrderExpression("\"N\"", ValueKind.Text, "NVARCHAR2", utf8));
+        Assert.Contains("over 1,333 characters", D.KeyOrderCaveat(utf8, "NVARCHAR2(2000)"));
+        Assert.Null(D.KeyOrderCaveat(utf8, "NVARCHAR2(1333)"));
     }
 
     /// <summary>

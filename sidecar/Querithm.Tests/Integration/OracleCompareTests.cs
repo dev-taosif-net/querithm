@@ -151,12 +151,16 @@ public sealed class OracleCompareTests
                 INSERT INTO q_fu_bck_src VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
                 INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
                 INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0001-12-31', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0001-12-31 23:59:59', 'SYYYY-MM-DD HH24:MI:SS'), 3);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0004-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0004-02-29 01:02:03.5', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 6);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0100-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0100-03-01', 'SYYYY-MM-DD'), 7);
                 INSERT INTO q_fu_bck_src VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
                 INSERT INTO q_fu_bck_src VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
                 INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
                 INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 20);
                 INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
                 INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0004-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0004-02-29 01:02:03.5', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 6);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0100-03-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0100-03-01', 'SYYYY-MM-DD'), 7);
                 INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
                 CREATE TABLE q_fu_nk_src (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
                 CREATE TABLE q_fu_nk_tgt (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
@@ -178,14 +182,15 @@ public sealed class OracleCompareTests
             var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") });
             var done = await WaitAsync(h, start.CompareId);
             Assert.Null(done.Error);
-            // -0001-12-31 only in the source, 0100-03-04 (AD) only in the target, -0100-03-04 differs in v.
-            Assert.Equal((1, 1, 1, 3), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+            // -0001-12-31 and the Julian leap day -0100-02-29 only in the source, 0100-03-04 (AD) and -0100-03-01 only in the
+            // target (the leap day is a key of its own), -0100-03-04 differs in v; -0004-02-29 (a BC leap day) is identical.
+            Assert.Equal((2, 2, 1, 4), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
             var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
             Assert.Contains("TO_DATE('-0001-12-31 00:00:00', 'SYYYY-MM-DD HH24:MI:SS')", sync.Sql);
             Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
             var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") })).CompareId);
             Assert.Null(again.Error);
-            Assert.Equal((0, 5), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+            Assert.Equal((0, 7), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
 
             var n = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_nk_src"), Target = Table(h, "q_fu_nk_tgt") });
             var nd = await WaitAsync(h, n.CompareId);

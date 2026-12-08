@@ -439,6 +439,12 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   decide whether SQL Server profiles through a tunnel force `ApplicationIntent=ReadWrite` and refuse a routed open (the
   same before/after listing of the forward's connections, moved to Core if two engines need it), with a test against a
   fake TDS server answering LOGIN7 with a routing ENVCHANGE.
+- **2026-12-08 · All engines · data compare puts key values in its error, which reaches the log.** Pre-existing, found
+  by the Oracle follow-ups review: `DataComparer` names the offending key in its "not unique" / "out of order" /
+  NULL-key messages (`Describe(row, …)`), and `DataCompareService.RunAsync` logs `st.Error` at Information level, so
+  user data (key values) reaches the sidecar log, against CLAUDE.md §3 "User Data is Sensitive". Next: log the error
+  code and the key's column names only, keep the value in the message the tab shows; a `DataCompareTests` case that the
+  logged text holds no key value.
 
 ## Verification not yet run
 

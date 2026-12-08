@@ -378,11 +378,11 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             pendingBytes = 0;
         }
         var state = ExecState.Done;
-        var caveats = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var caveats = new System.Collections.Concurrent.ConcurrentQueue<(string Role, string Text)>();
         // A side's SELECT for the connection it borrowed, noting what that server may sort differently from the merge.
         Func<DbConnection, string> Select(Resolved r, bool source) => db =>
         {
-            foreach (var c in KeyOrderCaveats(r, st.Key, source, db)) caveats.Enqueue(c);
+            foreach (var c in KeyOrderCaveats(r, st.Key, source, db)) caveats.Enqueue((source ? "source" : "target", c));
             return SelectSql(r, st.Key, st.Columns, source, db);
         };
         try
@@ -430,7 +430,9 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             state = ExecState.Failed;
             st.Error = ex is QuerithmException ? ex.Message : $"{(ex is DbException ? "The server said: " : "")}{Logging.LogScrubber.Scrub(ex.Message)}";
             // Keys out of order where a side's server is known to sort some text differently: say why.
-            if (ex is QuerithmException { Code: "compareOrder" } && !caveats.IsEmpty) st.Error += " " + string.Join(" ", caveats.Distinct());
+            // Only the side the merge named ("The source returned keys …"): the other side's server is not the cause.
+            if (ex is QuerithmException { Code: "compareOrder" } && caveats.Where(c => ex.Message.StartsWith($"The {c.Role} ", StringComparison.Ordinal)).Select(c => c.Text).Distinct().ToList() is { Count: > 0 } why)
+                st.Error += " " + string.Join(" ", why);
             log.LogInformation("Data compare {Id} failed: {Message}", st.Id, st.Error);
         }
         finally

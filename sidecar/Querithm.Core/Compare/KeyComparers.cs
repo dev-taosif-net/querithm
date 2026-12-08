@@ -52,7 +52,7 @@ public static class KeyComparers
     /// <summary>
     /// A date/time as ticks from 0001-01-01 (DateTime's): one <see cref="DateTime"/> can read, or a year before 1 in
     /// Oracle's signed form (<c>-YYYY-MM-DD[ HH:MI:SS[.F…]]</c>, SYYYY, where −1 is 1 BC: there is no year 0) as negative
-    /// ticks counted in Oracle's Julian calendar back from 0001-01-01 — so BC keys sort before AD ones, by value, as the
+    /// ticks counted in Oracle's Julian calendar (with Oracle's year 0) back from 0001-01-01 — so BC keys sort before AD ones, by value, as the
     /// server orders them. (AD dates before 1582 are DateTime's proleptic Gregorian days: the same order, but a Julian
     /// leap day such as 1500-02-29 is not read; OPEN-ITEMS.)
     /// </summary>
@@ -106,9 +106,10 @@ public static class KeyComparers
                 for (var d = Math.Min(digits, 7); d < 7; d++) fraction *= 10;
             }
         }
-        // Astronomical year: Oracle's −1 (1 BC) is year 0. Oracle dates before 1582 are Julian (every fourth year a leap
-        // year, 1 BC included): days are counted in that calendar, so 29 February of −0101 is a day of its own.
-        var y = 1 - year;
+        // Oracle dates before 1582 are Julian (every fourth year a leap year) and its SYYYY −Y counts as the astronomical
+        // year −Y: −0004 has a 29 February, −0001 has none, and 0001-01-01 is 367 days after −0001-12-31 (a year 0 lies
+        // between; measured on the 23ai fixture). Days are counted that way, so −0100-02-29 is a day of its own.
+        var y = -year;
         if (day > JulianDaysIn(y, month)) return false;
         ticks = (JulianDays(y, month, day) - JulianDays(1, 1, 1)) * TimeSpan.TicksPerDay
                 + ((hour * 60L + minute) * 60 + second) * TimeSpan.TicksPerSecond + fraction;

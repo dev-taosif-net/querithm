@@ -47,37 +47,38 @@ public class DataCompareTests
     }
 
     /// <summary>
-    /// Oracle prints a year before 1 signed (SYYYY: −1 is 1 BC, there is no year 0). Such a DATE / TIMESTAMP key orders by
-    /// value before every AD one; before, it was "not a date/time" and the compare stopped midway.
+    /// Oracle prints a year before 1 signed (SYYYY). Such a DATE / TIMESTAMP key orders by value before every AD one;
+    /// before, it was "not a date/time" and the compare stopped midway. Days follow Oracle as measured on the 23ai fixture:
+    /// Julian leap years, SYYYY −Y as the astronomical year −Y (−0004-02-29 exists, −0001-02-29 is ORA-01839), and 367 days
+    /// from −0001-12-31 to 0001-01-01.
     /// </summary>
     [Fact]
     public void BC_dates_order_by_value_before_AD_ones_and_compare_within_the_tolerance()
     {
         string[] chronological =
         [
-            "-4712-01-01 00:00:00", "-0100-03-04 05:06:07", "-0100-03-04 05:06:07.25", "-0005-02-29 00:00:00", "-0001-12-31 23:59:59.999999999",
-            "0001-01-01 00:00:00", "0100-03-04 05:06:07", "2026-01-02 03:04:05.123456",
+            "-4712-01-01 00:00:00", "-0100-03-04 05:06:07", "-0100-03-04 05:06:07.25", "-0004-02-29 00:00:00", "-0004-03-01 00:00:00",
+            "-0001-12-31 23:59:59.999999999", "0001-01-01 00:00:00", "0100-03-04 05:06:07", "2026-01-02 03:04:05.123456",
         ];
         var keys = chronological.Select(t => KeyComparers.Normalize(ValueKind.DateTime, t, false, "d")).ToList();
         for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, $"{chronological[i - 1]} < {chronological[i]}");
         Assert.Equal(0, KeyComparers.CompareKeys([KeyComparers.Normalize(ValueKind.DateTime, "-0100-03-04 05:06:07.250", false, "d")], [keys[2]]));
-        // 1 BC is the astronomical year 0, a leap year: its 29 February exists and is one day before 1 March.
-        Assert.True(KeyComparers.TryTicks("-0001-02-29", out var leap));
-        Assert.True(KeyComparers.TryTicks("-0001-03-01", out var march));
+        Assert.True(KeyComparers.TryTicks("-0004-02-29", out var leap));
+        Assert.True(KeyComparers.TryTicks("-0004-03-01", out var march));
         Assert.Equal(TimeSpan.TicksPerDay, march - leap);
         Assert.True(KeyComparers.TryTicks("0001-01-01", out var ad1));
         Assert.True(KeyComparers.TryTicks("-0001-12-31 00:00:00", out var bc1));
-        Assert.Equal(TimeSpan.TicksPerDay, ad1 - bc1);
-        // Oracle's BC dates are Julian: every fourth year has a 29 February, also where the Gregorian calendar has none
-        // (−0101 is astronomical −100). Before, it was read as 1 March and the two keys collided.
-        Assert.True(KeyComparers.TryTicks("-0101-02-29", out var julianLeap));
-        Assert.True(KeyComparers.TryTicks("-0101-03-01", out var julianMarch));
+        Assert.Equal(367 * TimeSpan.TicksPerDay, ad1 - bc1); // Oracle: TO_DATE('0001-01-01') - TO_DATE('-0001-12-31') = 367
+        // Julian, not Gregorian: −0100 has a 29 February the Gregorian calendar lacks. Before, it read as 1 March and the
+        // two keys collided.
+        Assert.True(KeyComparers.TryTicks("-0100-02-29", out var julianLeap));
+        Assert.True(KeyComparers.TryTicks("-0100-03-01", out var julianMarch));
         Assert.Equal(TimeSpan.TicksPerDay, julianMarch - julianLeap);
-        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0101-02-29", "-0101-03-01", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-02-29", "-0100-03-01", O));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07.000000001", "-0100-03-04 05:06:07.000000009", O));
         Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "-0100-03-04 05:06:07", "0100-03-04 05:06:07", O));
         foreach (var bad in new[] { "-0000-01-01", "-0100-13-01", "-0100-03-04 25:00:00", "-0100-03-04x", "-01-03-04", "-0100-03-04 05:06:07.", "-0100-03-04 05:06:07.1234567890",
-                     "-0102-02-29", "-0100-04-31", "-99999-01-01", "-012345-01-01" })
+                     "-0001-02-29", "-0005-02-29", "-0101-02-29", "-0100-04-31", "-99999-01-01", "-012345-01-01" })
             Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.DateTime, bad, false, "d")).Code);
     }
 
@@ -661,6 +662,7 @@ public class DataCompareTests
             var (_, failed) = await CompareAsync(s2, n2, sid2, expectError: true);
             Assert.Contains("returned keys in an order the compare cannot reproduce", failed.Error);
             Assert.Contains("id in the source: " + Why, failed.Error);
+            Assert.DoesNotContain("id in the target", failed.Error); // only the side that arrived out of order
         }
     }
 
