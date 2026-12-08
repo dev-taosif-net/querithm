@@ -507,6 +507,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
 `--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
 
+- **2026-12-09 · Compare · a saved schema file's table options are not checked on load (nit, review of the TiDB merge).**
+  `SchemaFileChecks.Refusal` checks every part of a `.qschema.json` but `ModelTable.Options` (added by D7 alongside D1's
+  checks). TiDB rebuilds its options from tokens, so nothing reaches a script; but a hand-edited SQLite or MySQL file with
+  `Options` shows a "table options" difference whose script step is empty. Next: refuse `Options` on dialects that do not
+  write it and check TiDB's form (collation name, quoted policy, integer shard bits), with `SchemaFileChecksTests` cases.
+- **2026-12-09 · TiDB · a saved schema file's AUTO_RANDOM bounds are not checked.** `auto_random(n[, m])` is accepted with any 1–3 digit numbers (the same rule as `MySqlSchemaCompare.IsAutoRandom`),
+  so `auto_random(0)` or `(999, 999)` reaches the script and TiDB refuses it when run (shard bits 1–15, range 32–64). A
+  broken script, not an injected one; next: the same bounds in both places.
+
 - **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
   it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
   118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the

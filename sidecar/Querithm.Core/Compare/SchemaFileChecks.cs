@@ -1,4 +1,5 @@
 using System.Globalization;
+using Querithm.Contract;
 using Querithm.Contract.Providers;
 
 namespace Querithm.Core.Compare;
@@ -15,7 +16,7 @@ namespace Querithm.Core.Compare;
 /// <item>A module, as the script will hold it, is one batch and one CREATE of its kind (the kind word in the header,
 /// only header words before it); an index statement likewise is one CREATE … INDEX (MySQL: ALTER TABLE … ADD a key).</item>
 /// <item>A foreign key action is one of the five SQL actions; an identity is the engine's own form (words, a sign,
-/// numbers and a comma: "1,1", "always", "by default on null", "auto_increment").</item>
+/// numbers and a comma: "1,1", "always", "by default on null", "auto_increment"; TiDB's "auto_random(n[, m])").</item>
 /// </list>
 /// </summary>
 public static class SchemaFileChecks
@@ -55,9 +56,18 @@ public static class SchemaFileChecks
         {
             if (string.IsNullOrEmpty(text)) return null;
             var code = d.CodeTokens(text);
-            return code.All(t => IdentityWords.Contains(t) || t is "," or "-" || ExactNumber.TryParse(t, out _))
+            // SQL Server and Oracle write the identity as it is: like an expression, it must not end inside a comment that
+            // would take in the script text after it; and text with no code token is no identity.
+            if (code.Count == 0 || !ClosedAtEnd(d, text)) return $"{what} is not an identity";
+            return code.All(t => IdentityWords.Contains(t) || t is "," or "-" || ExactNumber.TryParse(t, out _)) || m.Engine == Engine.TiDb && AutoRandom(text, code)
                 ? null : $"{what} is not an identity";
         }
+        // TiDB's AUTO_RANDOM key column, exactly as its model reader writes it and MySqlSchemaCompare.IsAutoRandom reads
+        // it back: "auto_random(n)" or "auto_random(n, m)". Any other spelling would be scripted as AUTO_INCREMENT.
+        static bool AutoRandom(string text, IReadOnlyList<string> code) =>
+            code.Count is 4 or 6 && code[0] == "auto_random" && code[1] == "(" && code[^1] == ")" && Digits(code[2])
+            && (code.Count == 4 ? text == $"auto_random({code[2]})" : code[3] == "," && Digits(code[4]) && text == $"auto_random({code[2]}, {code[4]})");
+        static bool Digits(string t) => t.Length is > 0 and <= 3 && t.All(char.IsAsciiDigit);
         string? Statement(string? text, string what) =>
             string.IsNullOrEmpty(text) || language.Classify(text).Batches.Length <= 1 ? null : $"{what} is more than one statement";
 
