@@ -273,7 +273,12 @@ public class ClickHouseDialectTests
 
     [Theory]
     [InlineData("Nullable(UInt64)", null)]
-    [InlineData("LowCardinality(Nullable(String))", null)]
+    [InlineData("LowCardinality(Nullable(String))", "Dynamic")]
+    [InlineData("String", "Dynamic")]
+    [InlineData("FixedString(3)", "Dynamic")]
+    [InlineData("Variant(String, UInt64)", "Dynamic")]
+    [InlineData("Dynamic", "Dynamic")]
+    [InlineData("Enum8('a' = 1)", null)]
     [InlineData("UInt16", "ProviderString")]
     [InlineData("Array(Nullable(Int32))", "ProviderString")]
     [InlineData("Map(String, UInt64)", "ProviderString")]
@@ -299,6 +304,106 @@ public class ClickHouseDialectTests
         var wide = ClickHouseValues.Shape("Decimal(76, 20)", new TestColumn(76, 20))!;
         Assert.Equal(ColumnHint.ProviderString, wide.Hint);
         Assert.Equal(typeof(decimal), wide.Clr); // marked numeric (q:numeric) by its CLR type
+    }
+
+    // ---- exact values (lead review: no silent data loss) ----
+
+    [Fact]
+    public void A_string_is_text_when_its_bytes_are_utf8_and_a_blob_when_not()
+    {
+        Assert.Equal("héllo", ClickHouseValues.DynamicValue("héllo"u8.ToArray(), ClickHouseValues.TypeNode("String")));
+        Assert.Equal(new byte[] { 0xFF, 0x41 }, ClickHouseValues.DynamicValue(new byte[] { 0xFF, 0x41 }, ClickHouseValues.TypeNode("String")));
+        // A Variant that can hold only Array(UInt8) has no String: its bytes are the array.
+        Assert.Equal("[1, 255]", ClickHouseValues.DynamicValue(new byte[] { 1, 255 }, ClickHouseValues.TypeNode("Variant(Array(UInt8), UInt64)")));
+        Assert.Equal(7UL, ClickHouseValues.DynamicValue(7UL, ClickHouseValues.TypeNode("Variant(String, UInt64)")));
+        Assert.Null(ClickHouseValues.DynamicValue(DBNull.Value, ClickHouseValues.TypeNode("Dynamic")));
+    }
+
+    [Theory]
+    [InlineData(new byte[] { 0x61, 0xFF, 0x62 }, "'a\\xFFb'")]
+    [InlineData(new byte[] { 0xC3, 0xA9 }, "'é'")]
+    [InlineData(new byte[] { 0xC3 }, "'\\xC3'")] // a cut sequence: the byte, not U+FFFD
+    [InlineData(new byte[] { 0xF0, 0x9F, 0x98, 0x80, 0x27, 0x5C }, "'😀\\'\\\\'")]
+    [InlineData(new byte[] { 0x0A, 0x01 }, "'\\n\\x01'")]
+    public void A_strings_bytes_are_quoted_losslessly(byte[] bytes, string expected) => Assert.Equal(expected, ClickHouseValues.QuoteBytes(bytes));
+
+    [Fact]
+    public void Nested_strings_read_as_bytes_are_quoted_by_their_type_and_byte_arrays_stay_numbers()
+    {
+        Assert.Equal("['\\xFF', 'x']", ClickHouseValues.Top(new[] { new byte[] { 0xFF }, "x"u8.ToArray() }, ClickHouseValues.TypeNode("Array(String)")));
+        Assert.Equal("[1, 255]", ClickHouseValues.Top(new byte[] { 1, 255 }, ClickHouseValues.TypeNode("Array(UInt8)")));
+        var map = new Dictionary<byte[], byte[]> { [[0xFE]] = "v"u8.ToArray() };
+        Assert.Equal("{'\\xFE': 'v'}", ClickHouseValues.Top(map, ClickHouseValues.TypeNode("Map(LowCardinality(String), Nullable(String))")));
+        Assert.Equal("('\\xFF', 1)", ClickHouseValues.Top(Tuple.Create(new byte[] { 0xFF }, (byte)1), ClickHouseValues.TypeNode("Tuple(a String, b UInt8)")));
+        Assert.Equal("[['a'], [NULL]]", ClickHouseValues.Top(new byte[]?[][] { ["a"u8.ToArray()], [null] }, ClickHouseValues.TypeNode("Array(Array(Nullable(String)))")));
+    }
+
+    [Theory]
+    [InlineData("DateTime64(9, 'UTC')", true)]
+    [InlineData("Nullable(DateTime64(8))", true)]
+    [InlineData("Array(Tuple(a DateTime64(9), b String))", true)]
+    [InlineData("Map(String, Time64(9))", true)]
+    [InlineData("DateTime64(7, 'UTC')", false)]
+    [InlineData("Enum8('DateTime64(9)' = 1)", false)]
+    [InlineData("String", false)]
+    public void A_type_with_more_than_seven_fraction_digits_is_found_at_any_depth(string type, bool beyond)
+    {
+        var reader = new System.Data.DataTable { Columns = { new System.Data.DataColumn("c") } }.CreateDataReader();
+        Assert.Equal(beyond, ClickHouseValues.BeyondTicks(new TypedReader(reader, type)).Count == 1);
+    }
+
+    sealed class TypedReader(System.Data.Common.DbDataReader inner, string type) : System.Data.Common.DbDataReader
+    {
+        public override string GetDataTypeName(int ordinal) => type;
+        public override int FieldCount => inner.FieldCount;
+        public override string GetName(int ordinal) => inner.GetName(ordinal);
+        public override object this[int ordinal] => inner[ordinal];
+        public override object this[string name] => inner[name];
+        public override int RecordsAffected => 0;
+        public override bool HasRows => false;
+        public override bool IsClosed => false;
+        public override int Depth => 0;
+        public override bool GetBoolean(int ordinal) => throw new NotSupportedException();
+        public override byte GetByte(int ordinal) => throw new NotSupportedException();
+        public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override char GetChar(int ordinal) => throw new NotSupportedException();
+        public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length) => throw new NotSupportedException();
+        public override DateTime GetDateTime(int ordinal) => throw new NotSupportedException();
+        public override decimal GetDecimal(int ordinal) => throw new NotSupportedException();
+        public override double GetDouble(int ordinal) => throw new NotSupportedException();
+        public override Type GetFieldType(int ordinal) => typeof(string);
+        public override float GetFloat(int ordinal) => throw new NotSupportedException();
+        public override Guid GetGuid(int ordinal) => throw new NotSupportedException();
+        public override short GetInt16(int ordinal) => throw new NotSupportedException();
+        public override int GetInt32(int ordinal) => throw new NotSupportedException();
+        public override long GetInt64(int ordinal) => throw new NotSupportedException();
+        public override int GetOrdinal(string name) => 0;
+        public override string GetString(int ordinal) => throw new NotSupportedException();
+        public override object GetValue(int ordinal) => throw new NotSupportedException();
+        public override int GetValues(object[] values) => 0;
+        public override bool IsDBNull(int ordinal) => true;
+        public override bool NextResult() => false;
+        public override bool Read() => false;
+        public override System.Collections.IEnumerator GetEnumerator() => throw new NotSupportedException();
+    }
+
+    [Theory]
+    [InlineData("SELECT now64(9) AS t", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\nSELECT now64(9) AS t\n)")]
+    [InlineData("WITH 1 AS x SELECT now64(9) AS t, x;  ", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\nWITH 1 AS x SELECT now64(9) AS t, x\n)")]
+    [InlineData("(SELECT now64(9) AS t) -- note", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n(SELECT now64(9) AS t) -- note\n)")]
+    [InlineData("/* c */ select now64(9) AS t SETTINGS max_threads = 1", "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n/* c */ select now64(9) AS t SETTINGS max_threads = 1\n)")]
+    [InlineData("SHOW TABLES", null)]
+    [InlineData("INSERT INTO t SELECT now64(9)", null)]
+    public void A_result_with_nanosecond_times_runs_again_wrapped_only_when_it_is_a_query(string statement, string? expected) =>
+        Assert.Equal(expected?.Replace("\\n", "\n"), ClickHouseQueryCommand.Wrap(statement, ["t"], [0]));
+
+    [Fact]
+    public void A_result_whose_column_names_repeat_or_are_empty_is_not_wrapped()
+    {
+        Assert.Null(ClickHouseQueryCommand.Wrap("SELECT 1", ["a", "a"], [0]));
+        Assert.Null(ClickHouseQueryCommand.Wrap("SELECT 1", [""], [0]));
+        Assert.Equal("SELECT * REPLACE (toString(`we``ird`) AS `we``ird`) FROM (\nSELECT 1\n)".Replace("\\n", "\n").Replace("``", "\\`"),
+            ClickHouseQueryCommand.Wrap("SELECT 1", ["we`ird"], [0]));
     }
 
     sealed class TestColumn : System.Data.Common.DbColumn

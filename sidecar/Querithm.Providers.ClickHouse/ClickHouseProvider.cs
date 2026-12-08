@@ -353,7 +353,15 @@ public sealed class ClickHouseProvider : IDbProvider
     {
         if (command is not ClickHouseCommand c) return;
         if (string.IsNullOrEmpty(c.QueryId)) c.QueryId = NewQueryId();
+        // A statement whose rows the user sees: String as bytes, DateTime64(8–9) as ClickHouse's own text (lead review of D5).
+        if (command is ClickHouseQueryCommand q) q.ExactResults = true;
         QueryIds.AddOrUpdate(command, c.QueryId);
+    }
+
+    /// <summary>The command runs again under a new query id (<see cref="ClickHouseQueryCommand"/>): Cancel kills that one.</summary>
+    internal static void Track(ClickHouseCommand command)
+    {
+        if (!string.IsNullOrEmpty(command.QueryId)) QueryIds.AddOrUpdate(command, command.QueryId);
     }
 
     /// <summary>
@@ -425,13 +433,20 @@ public sealed class ClickHouseProvider : IDbProvider
     /// </summary>
     public void Cancel(DbCommand command)
     {
-        var connection = command.Connection as ClickHouseHttpConnection;
+        // While a prepared command runs on its exact twin, Connection is the twin: the sockets to cut are the owner's.
+        var connection = (command as ClickHouseQueryCommand)?.Owner ?? command.Connection as ClickHouseHttpConnection;
         var queryId = QueryIds.TryGetValue(command, out var sent) ? sent : (command as ClickHouseCommand)?.QueryId;
         try { command.Cancel(); } catch (ObjectDisposedException) { /* the command ended */ }
         connection?.AbortStreams();
         if (connection == null || string.IsNullOrEmpty(queryId)) return;
         // Core calls Cancel twice for one user cancel (directly, then through the run's token): one KILL is enough.
         if (!Killed.TryAdd(command, true)) return;
+        SendKill(connection, queryId);
+    }
+
+    /// <summary><c>KILL QUERY</c> for <paramref name="queryId"/> on a sibling connection, in the background, bounded by <see cref="KillLimit"/>.</summary>
+    internal static void SendKill(ClickHouseHttpConnection connection, string queryId)
+    {
         ClickHouseHttpConnection sibling;
         try { sibling = connection.Sibling(); }
         catch (ObjectDisposedException) { return; }

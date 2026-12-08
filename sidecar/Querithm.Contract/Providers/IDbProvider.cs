@@ -357,6 +357,11 @@ public sealed record ColumnShape(Type Clr, string TypeName, ColumnHint Hint = Co
     public Func<DbDataReader, int, long>? TimestampMicros { get; init; }
     /// <summary>Phase D5: reads a <see cref="DateTimeOffset"/> column where the driver's <c>GetFieldValue&lt;DateTimeOffset&gt;</c> does not (ClickHouse.Driver).</summary>
     public Func<DbDataReader, int, DateTimeOffset>? ReadOffset { get; init; }
+    /// <summary>
+    /// Lead review of D5: a <see cref="ColumnHint.Dynamic"/> column's value as the provider reads it (instead of
+    /// <c>GetValue</c>): ClickHouse reads String as bytes and returns text for UTF-8 and the bytes (a blob) otherwise.
+    /// </summary>
+    public Func<DbDataReader, int, object?>? ReadDynamic { get; init; }
 }
 
 /// <summary>A dynamically typed value's storage class, sent per cell in the <c>&lt;col&gt;__class</c> sibling (Phase D0f).</summary>

@@ -6,7 +6,9 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.Unicode;
 using ClickHouse.Driver.Numerics;
+using ClickHouse.Driver.Types.Grammar;
 using Querithm.Contract.Providers;
 
 namespace Querithm.Providers.ClickHouse;
@@ -20,10 +22,14 @@ namespace Querithm.Providers.ClickHouse;
 /// <item>Decimal(P, S): Decimal128(P, S) up to 38 digits (read exactly through the driver's ClickHouseDecimal); beyond, exact
 /// text marked numeric.</item>
 /// <item>DateTime / DateTime64(0–6): the instant as Timestamp(µs, UTC) with the offset of the column's time zone at that instant
-/// (a ClickHouse DateTime is an instant). DateTime64(7–9): exact text with the offset; the driver reads 100 ns ticks, so
-/// digits 8 and 9 are not available (§16 "ClickHouse DateTime64(8–9)").</item>
+/// (a ClickHouse DateTime is an instant). DateTime64(7): exact text with the offset. DateTime64 / Time64 with 8–9 digits,
+/// at any depth: the driver reads 100 ns ticks, so the statement runs again with such a column as ClickHouse's own text
+/// (<see cref="ClickHouseQueryCommand"/>, §16 "ClickHouse DateTime64(8–9)").</item>
 /// <item>Date / Date32: Date32. Time / Time64: text as ClickHouse prints it (hours past 24, a sign).</item>
-/// <item>String, FixedString, Enum, UUID, IPv4 / IPv6: text.</item>
+/// <item>String, FixedString: a String is bytes. Results the user sees read them as bytes (<see cref="ClickHouseHttpConnection.Exact"/>)
+/// into a dynamic column: text when they are UTF-8, a blob (hex, storage class 4) when not. Inside an array, map or tuple the
+/// literal writes a byte that is not UTF-8 as <c>\xHH</c>, as ClickHouse does. Variant / Dynamic: a dynamic column too.</item>
+/// <item>Enum, UUID, IPv4 / IPv6: text.</item>
 /// <item>Array, Tuple, Map, Nested, Variant, Dynamic, JSON and the geo types: one text cell in ClickHouse's own literal syntax
 /// (<c>[1, NULL, 3]</c>, <c>(1, 'a')</c>, <c>{'k': 1}</c>), every element as exact as a top-level value; Querithm's Arrow
 /// frames have no nested types, so this is the lossless fallback.</item>
@@ -66,14 +72,106 @@ internal static class ClickHouseValues
     {
         IReadOnlyList<DbColumn>? schema = null;
         try { schema = reader.GetColumnSchema(); } catch (NotSupportedException) { /* no schema: names only */ }
+        OriginalTypes.TryGetValue(reader, out var original);
         var shapes = new ColumnShape?[reader.FieldCount];
         for (var i = 0; i < reader.FieldCount; i++)
         {
             var type = reader.GetDataTypeName(i);
-            shapes[i] = Shape(type, schema != null && i < schema.Count ? schema[i] : null);
+            var shape = Shape(type, schema != null && i < schema.Count ? schema[i] : null);
+            // A column run again as text still says what it is: DateTime64(9, 'UTC'), not String.
+            if (shape != null && original != null && i < original.Length && original[i] != type) shape = shape with { TypeName = original[i] };
+            shapes[i] = shape;
         }
         return shapes;
     }
+
+    /// <summary>The types the first response named, for a result that ran again with some columns as text.</summary>
+    static readonly ConditionalWeakTable<DbDataReader, string[]> OriginalTypes = new();
+
+    internal static void RememberTypes(DbDataReader reader, string[] types) => OriginalTypes.AddOrUpdate(reader, types);
+
+    /// <summary>The ordinals whose type holds a DateTime64 or Time64 with more than 7 fraction digits, at any depth.</summary>
+    internal static List<int> BeyondTicks(DbDataReader reader)
+    {
+        var list = new List<int>();
+        for (var i = 0; i < reader.FieldCount; i++)
+            if (BeyondTicks(TypeNode(reader.GetDataTypeName(i)))) list.Add(i);
+        return list;
+    }
+
+    static bool BeyondTicks(SyntaxTreeNode node)
+    {
+        var head = NodeHead(node);
+        if (head is "DateTime64" or "Time64" && node.ChildNodes.Count > 0
+            && int.TryParse(node.ChildNodes[0].Value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p > 7)
+            return true;
+        // Enum labels and time zones are arguments, not types: only these heads have type children.
+        if (head is not ("Nullable" or "LowCardinality" or "Array" or "Map" or "Tuple" or "Nested" or "Variant" or "SimpleAggregateFunction")) return false;
+        foreach (var c in node.ChildNodes)
+            if (BeyondTicks(c)) return true;
+        return false;
+    }
+
+    // ---- type trees (the driver's own type grammar), cached per type text ----
+
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SyntaxTreeNode> Trees = new(StringComparer.Ordinal);
+
+    internal static SyntaxTreeNode TypeNode(string type)
+    {
+        if (Trees.TryGetValue(type, out var node)) return node;
+        try { node = Parser.Parse(type); }
+        catch (Exception) { node = new SyntaxTreeNode { Value = type }; } // an unparsable type: read without a type
+        if (Trees.Count > 4096) Trees.Clear();
+        return Trees[type] = node;
+    }
+
+    /// <summary>"Array" for <c>Array(…)</c>; the type of a named tuple element (<c>a String</c> → String).</summary>
+    static string NodeHead(SyntaxTreeNode node)
+    {
+        var v = node.Value.Trim();
+        var space = v.LastIndexOf(' ');
+        return space < 0 ? v : v[(space + 1)..];
+    }
+
+    static SyntaxTreeNode Plain(SyntaxTreeNode node)
+    {
+        while (NodeHead(node) is "Nullable" or "LowCardinality" && node.ChildNodes.Count == 1) node = node.ChildNodes[0];
+        return node;
+    }
+
+    static bool IsStringType(SyntaxTreeNode node) => NodeHead(Plain(node)) is "String" or "FixedString";
+
+    static bool IsByteArray(SyntaxTreeNode node)
+    {
+        var p = Plain(node);
+        return NodeHead(p) == "Array" && p.ChildNodes.Count == 1 && NodeHead(Plain(p.ChildNodes[0])) == "UInt8";
+    }
+
+    /// <summary>A String cell: text when its bytes are UTF-8, the bytes themselves (a blob) when not.</summary>
+    internal static object? StringValue(DbDataReader reader, int ordinal) => Bytes(reader.GetValue(ordinal));
+
+    static object? Bytes(object? value) => value switch
+    {
+        byte[] b => Utf8.IsValid(b) ? Encoding.UTF8.GetString(b) : b,
+        DBNull => null,
+        _ => value,
+    };
+
+    /// <summary>
+    /// A Variant / Dynamic cell: numbers keep their storage class, a String's bytes are text or a blob, anything else is its
+    /// literal. The driver returns both a String and an Array(UInt8) as bytes: a Variant says which it can be; in a Dynamic,
+    /// bytes are read as a String (§16).
+    /// </summary>
+    internal static object? DynamicValue(object? value, SyntaxTreeNode node) => value switch
+    {
+        null or DBNull => null,
+        byte[] b when Plain(node) is var p && NodeHead(p) == "Variant" && IsByteArrayText(p) => Literal(b, ByteArrayNode, 0),
+        byte[] b => Bytes(b),
+        long or int or short or sbyte or byte or ulong or uint or ushort or double or float or decimal or string => value,
+        _ => Top(value, node),
+    };
+
+    static readonly SyntaxTreeNode ByteArrayNode = Parser.Parse("Array(UInt8)");
 
     internal static ColumnShape? Shape(string type, DbColumn? column)
     {
@@ -81,9 +179,16 @@ internal static class ClickHouseValues
         var head = Head(bare);
         switch (head)
         {
-            case "Int8" or "Int16" or "Int32" or "Int64" or "UInt8" or "UInt32" or "Float32" or "Float64" or "BFloat16" or "Bool" or "String" or "UUID"
-                or "FixedString" or "Enum8" or "Enum16" or "IPv4" or "IPv6" or "UInt64" or "Int128" or "UInt128" or "Int256" or "UInt256":
+            case "Int8" or "Int16" or "Int32" or "Int64" or "UInt8" or "UInt32" or "Float32" or "Float64" or "BFloat16" or "Bool" or "UUID"
+                or "Enum8" or "Enum16" or "IPv4" or "IPv6" or "UInt64" or "Int128" or "UInt128" or "Int256" or "UInt256":
                 return null; // the default mapping is exact (wide integers: exact text marked numeric)
+            case "String" or "FixedString":
+                return new ColumnShape(typeof(string), type, ColumnHint.Dynamic) { ReadDynamic = StringValue };
+            case "Variant" or "Dynamic":
+                {
+                    var node = TypeNode(bare);
+                    return new ColumnShape(typeof(string), type, ColumnHint.Dynamic) { ReadDynamic = (r, i) => DynamicValue(r.GetValue(i), node) };
+                }
             case "UInt16":
                 return new ColumnShape(typeof(ushort), type, ColumnHint.ProviderString);
             case "Date" or "Date32":
@@ -120,11 +225,11 @@ internal static class ClickHouseValues
             var v = Offset(reader, ordinal);
             return DateTimeText(v, Math.Min(Precision(bare) ?? 7, 7));
         }
-        return Top(reader.GetValue(ordinal));
+        return Top(reader.GetValue(ordinal), TypeNode(bare));
     }
 
-    /// <summary>A top-level cell: a string as itself (not quoted), anything else as its literal.</summary>
-    internal static string Top(object? value) => value switch
+    /// <summary>A top-level cell: a string as itself (not quoted), anything else as its literal, read by its type.</summary>
+    internal static string Top(object? value, SyntaxTreeNode? type = null) => value switch
     {
         null or DBNull => "",
         string s => s,
@@ -132,8 +237,71 @@ internal static class ClickHouseValues
         TimeSpan t => TimeText(t),
         IPAddress ip => ip.ToString(),
         Guid g => g.ToString("D"),
-        _ => Literal(value, 0),
+        _ => type != null ? Literal(value, type, 0) : Literal(value, 0),
     };
+
+    /// <summary>
+    /// The literal of a value read by its ClickHouse type: a String read as bytes is quoted with <c>\xHH</c> for every byte
+    /// that is not UTF-8 (never as the numbers of an Array(UInt8), which the driver also returns as bytes).
+    /// </summary>
+    internal static string Literal(object? value, SyntaxTreeNode type, int depth)
+    {
+        if (depth > MaxDepth) return "…";
+        var node = Plain(type);
+        var head = NodeHead(node);
+        switch (head)
+        {
+            case "String" or "FixedString" when value is byte[] b:
+                return QuoteBytes(b);
+            case "Array" when node.ChildNodes.Count == 1 && value is IEnumerable list and not string:
+                return Join("[", list, _ => node.ChildNodes[0], "]", depth);
+            case "Nested" when value is IEnumerable rows and not string:
+                {
+                    var row = new SyntaxTreeNode { Value = "Tuple" };
+                    foreach (var c in node.ChildNodes) row.ChildNodes.Add(c);
+                    return Join("[", rows, _ => row, "]", depth);
+                }
+            case "Map" when node.ChildNodes.Count == 2 && value is IDictionary map:
+                {
+                    var sb = new StringBuilder("{");
+                    var first = true;
+                    foreach (DictionaryEntry e in map)
+                    {
+                        if (!first) sb.Append(", ");
+                        first = false;
+                        sb.Append(Literal(e.Key, node.ChildNodes[0], depth + 1)).Append(": ").Append(Literal(e.Value, node.ChildNodes[1], depth + 1));
+                    }
+                    return sb.Append('}').ToString();
+                }
+            case "Tuple" when value is ITuple tuple:
+                {
+                    var items = new string[tuple.Length];
+                    for (var i = 0; i < tuple.Length; i++)
+                        items[i] = i < node.ChildNodes.Count ? Literal(tuple[i], node.ChildNodes[i], depth + 1) : Literal(tuple[i], depth + 1);
+                    return "(" + string.Join(", ", items) + ")";
+                }
+            case "Variant" or "Dynamic" when value is byte[] b:
+                return head == "Variant" && IsByteArrayText(node) ? Literal(b, ByteArrayNode, depth) : QuoteBytes(b);
+            default:
+                return Literal(value, depth);
+        }
+    }
+
+    /// <summary>A Variant that can hold only Array(UInt8), not a String: its bytes were written as the array's literal.</summary>
+    static bool IsByteArrayText(SyntaxTreeNode variant) => variant.ChildNodes.Any(IsByteArray) && !variant.ChildNodes.Any(IsStringType);
+
+    static string Join(string open, IEnumerable items, Func<object?, SyntaxTreeNode> typeOf, string close, int depth)
+    {
+        var sb = new StringBuilder(open);
+        var first = true;
+        foreach (var item in items)
+        {
+            if (!first) sb.Append(", ");
+            first = false;
+            sb.Append(Literal(item, typeOf(item), depth + 1));
+        }
+        return sb.Append(close).ToString();
+    }
 
     const int MaxDepth = 64;
 
@@ -204,23 +372,48 @@ internal static class ClickHouseValues
     internal static string Quote(string s)
     {
         var sb = new StringBuilder(s.Length + 2).Append('\'');
-        foreach (var c in s)
+        foreach (var c in s) Escape(sb, c);
+        return sb.Append('\'').ToString();
+    }
+
+    /// <summary>A String's bytes as a literal: UTF-8 sequences as their characters, every other byte as <c>\xHH</c> (lossless).</summary>
+    internal static string QuoteBytes(byte[] bytes)
+    {
+        var sb = new StringBuilder(bytes.Length + 2).Append('\'');
+        var span = bytes.AsSpan();
+        Span<char> pair = stackalloc char[2];
+        while (!span.IsEmpty)
         {
-            switch (c)
+            if (Rune.DecodeFromUtf8(span, out var rune, out var used) == System.Buffers.OperationStatus.Done)
             {
-                case '\\': sb.Append(@"\\"); break;
-                case '\'': sb.Append(@"\'"); break;
-                case '\n': sb.Append(@"\n"); break;
-                case '\r': sb.Append(@"\r"); break;
-                case '\t': sb.Append(@"\t"); break;
-                case '\0': sb.Append(@"\0"); break;
-                default:
-                    if (c < ' ') sb.Append(@"\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
-                    else sb.Append(c);
-                    break;
+                if (rune.IsBmp) Escape(sb, (char)rune.Value);
+                else sb.Append(pair[..rune.EncodeToUtf16(pair)]);
+                span = span[used..];
+            }
+            else
+            {
+                sb.Append(@"\x").Append(span[0].ToString("X2", CultureInfo.InvariantCulture));
+                span = span[1..];
             }
         }
         return sb.Append('\'').ToString();
+    }
+
+    static void Escape(StringBuilder sb, char c)
+    {
+        switch (c)
+        {
+            case '\\': sb.Append(@"\\"); break;
+            case '\'': sb.Append(@"\'"); break;
+            case '\n': sb.Append(@"\n"); break;
+            case '\r': sb.Append(@"\r"); break;
+            case '\t': sb.Append(@"\t"); break;
+            case '\0': sb.Append(@"\0"); break;
+            default:
+                if (c < ' ') sb.Append(@"\x").Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
+                else sb.Append(c);
+                break;
+        }
     }
 
     /// <summary>"2026-12-08 01:02:03.1234567 +06:00": <paramref name="digits"/> fraction digits (0–7) and the zone's offset.</summary>

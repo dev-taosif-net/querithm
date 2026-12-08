@@ -372,7 +372,7 @@ abstract class ColumnEncoder(int ordinal)
         switch (shape.Hint)
         {
             case ColumnHint.ProviderString or ColumnHint.ProviderBytes: return new ProviderStringEncoder(ordinal, provider);
-            case ColumnHint.Dynamic: return new DynamicEncoder(ordinal, cells, resultIndex);
+            case ColumnHint.Dynamic: return new DynamicEncoder(ordinal, cells, resultIndex, shape.ReadDynamic);
         }
         if (clr == typeof(decimal))
             return shape.Precision is > 0 and <= 38 && shape.Scale is >= 0 && shape.Scale <= shape.Precision
@@ -796,7 +796,7 @@ sealed class ProviderStringEncoder(int ordinal, IDbProvider provider) : ColumnEn
 /// — plus the class of each cell. Text and hex over the 1 MB limit are truncated, flagged, and kept for query.cell. The
 /// schema never changes after the first row, whatever later rows hold.
 /// </summary>
-sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultIndex) : ColumnEncoder(ordinal)
+sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultIndex, Func<DbDataReader, int, object?>? read = null) : ColumnEncoder(ordinal)
 {
     StringArray.Builder _b = new();
     UInt8Array.Builder _c = new();
@@ -822,7 +822,7 @@ sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultInd
 
     public override void Append(DbDataReader r, long rowIndex)
     {
-        var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : r.GetValue(Ordinal));
+        var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : read != null ? read(r, Ordinal) : r.GetValue(Ordinal));
         _c.Append((byte)cls);
         if (text == null) { _b.AppendNull(); _f.Append(false); Bytes += 2; return; }
         if (text.Length > ResultSetEncoder.TextLimitChars)

@@ -1,0 +1,126 @@
+using System.Data;
+using System.Data.Common;
+using System.Text;
+using ClickHouse.Driver.ADO;
+using Querithm.Intelligence.ClickHouse;
+using Querithm.Intelligence.PgSql;
+
+namespace Querithm.Providers.ClickHouse;
+
+/// <summary>
+/// The command Core runs a user's statement with (lead review of D5: no silent data loss). Once the provider prepares it
+/// (<see cref="ClickHouseProvider.PrepareCommand"/>) its result is read exactly:
+/// <list type="bullet">
+/// <item>on <see cref="ClickHouseHttpConnection.Exact"/> (same sockets, String read as bytes), so a String that is not UTF-8
+/// keeps its bytes (<see cref="ClickHouseValues"/> sends text when the bytes are UTF-8 and a blob otherwise);</item>
+/// <item>when the result's header names a DateTime64 or Time64 with 8 or 9 fraction digits anywhere in a column's type (the
+/// driver turns those into 100 ns ticks before any accessor, measured on ClickHouse.Driver 1.7.0), the first response is
+/// closed before any row is read and the statement runs again as <c>SELECT * REPLACE (toString(`c`) AS `c`) FROM (…)</c>:
+/// ClickHouse prints those columns itself, every digit, and the column keeps its type name. A statement that cannot be
+/// wrapped (not a SELECT / WITH, or two result columns of one name) is refused with how to see the value, never shown with
+/// seven digits.</item>
+/// </list>
+/// The provider's own reads (metadata, plans, kill) are not prepared and read String as text on the owner connection.
+/// </summary>
+internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : ClickHouseCommand(owner)
+{
+    /// <summary>The Querithm connection (whose sockets Cancel cuts) while the command runs on <see cref="ClickHouseHttpConnection.Exact"/>.</summary>
+    public ClickHouseHttpConnection Owner { get; } = owner;
+
+    /// <summary>Set by <see cref="ClickHouseProvider.PrepareCommand"/> for a statement whose rows the user sees.</summary>
+    public bool ExactResults { get; set; }
+
+    protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken ct)
+    {
+        if (!ExactResults) return await base.ExecuteDbDataReaderAsync(behavior, ct).ConfigureAwait(false);
+        var reader = await OnExactAsync(behavior, ct).ConfigureAwait(false);
+        List<int> wide;
+        string[] names, types;
+        try
+        {
+            wide = ClickHouseValues.BeyondTicks(reader);
+            if (wide.Count == 0) return reader;
+            names = new string[reader.FieldCount];
+            types = new string[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++)
+            {
+                names[i] = reader.GetName(i);
+                types[i] = reader.GetDataTypeName(i);
+            }
+        }
+        catch
+        {
+            await reader.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        // Closing the response before reading a row ends the first run here; the server is told to stop it at once (it would
+        // otherwise go on until a write fails), on a request of its own.
+        var first = QueryId;
+        await reader.DisposeAsync().ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(first)) ClickHouseProvider.SendKill(Owner, first);
+        ct.ThrowIfCancellationRequested();
+        var text = CommandText;
+        var wrapped = Wrap(text, names, wide) ?? throw new NotSupportedException(Refusal(names, types, wide));
+        CommandText = wrapped;
+        QueryId = ClickHouseProvider.NewQueryId();
+        ClickHouseProvider.Track(this);
+        try
+        {
+            var again = await OnExactAsync(behavior, ct).ConfigureAwait(false);
+            ClickHouseValues.RememberTypes(again, types);
+            return again;
+        }
+        finally
+        {
+            CommandText = text;
+        }
+    }
+
+    /// <summary>Runs on the exact connection; the command's connection is the owner again before Core sees it.</summary>
+    async Task<DbDataReader> OnExactAsync(CommandBehavior behavior, CancellationToken ct)
+    {
+        Connection = Owner.Exact;
+        try
+        {
+            return await base.ExecuteDbDataReaderAsync(behavior, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            Connection = Owner;
+        }
+    }
+
+    /// <summary>
+    /// <c>SELECT * REPLACE (toString(`a`) AS `a`, …) FROM (\n statement \n)</c>, or null when the statement is not a query
+    /// (on tokens: its first word is SELECT or WITH, or it opens with a parenthesis) or its column names are not unique and
+    /// non-empty (SELECT * over it would be ambiguous). A trailing semicolon is dropped; the statement's own SETTINGS stay
+    /// inside the subquery, its comments on their own lines.
+    /// </summary>
+    internal static string? Wrap(string statement, IReadOnlyList<string> names, IReadOnlyList<int> ordinals)
+    {
+        var code = ClickHouseTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
+        if (code.Count == 0) return null;
+        var first = code[0];
+        if (!(first.Kind == PgTokenKind.Word && (first.Is("SELECT") || first.Is("WITH")) || first.Text == "(")) return null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var n in names)
+            if (string.IsNullOrEmpty(n) || !seen.Add(n)) return null;
+        var end = code[^1].Text == ";" ? code[^1].Offset : statement.Length;
+        var body = statement[..end];
+        var sb = new StringBuilder("SELECT * REPLACE (");
+        for (var k = 0; k < ordinals.Count; k++)
+        {
+            if (k > 0) sb.Append(", ");
+            var q = ClickHouseTokenizer.Quote(names[ordinals[k]]);
+            sb.Append("toString(").Append(q).Append(") AS ").Append(q);
+        }
+        return sb.Append(") FROM (\n").Append(body).Append("\n)").ToString();
+    }
+
+    static string Refusal(string[] names, string[] types, List<int> wide)
+    {
+        var i = wide[0];
+        var name = string.IsNullOrEmpty(names[i]) ? $"column {i + 1}" : names[i];
+        return $"Column {name} is {types[i]}: the ClickHouse driver reads only 7 fraction digits of such a value, and this statement cannot be run again with the column as text (it is not a SELECT, or two result columns share a name). Select toString({name}) to see every digit.";
+    }
+}

@@ -418,13 +418,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-08 · ClickHouse · no bundled function catalog.** Tier-2 completion has no built-in routines for signature help
   (no `Data/clickhouse.json`; tier 1 lists a fixed set of common functions). Next: a `SystemCatalogGenerator` case reading
   `system.functions` on the fixture, then a signature-help test.
-- **2026-12-08 · ClickHouse · `DateTime64(8–9)` shows 7 fraction digits.** ClickHouse.Driver 1.7.0 turns the raw value
-  into 100 ns ticks before any accessor (§16 "ClickHouse DateTime64(8–9)"). Next: ask upstream for a raw-ticks accessor
-  (or read such a column with `toString` in a wrapping query, which needs a parse of the user's statement); test with
-  `toDateTime64('…123456789', 9)`.
-- **2026-12-08 · ClickHouse · String values that are not valid UTF-8 lose their bytes.** The driver decodes String as
-  UTF-8 text (invalid bytes become U+FFFD). Next: `ReadStringsAsByteArrays` and a per-value check (text when valid, the
-  ClickHouse `\xHH` literal otherwise), with a `unhex('ff')` case in `ClickHouseIntegrationTests`.
 - **2026-12-08 · ClickHouse · run dialog does not offer `{name:Type}` placeholders.** The sidecar binds them
   (`ClickHouseProvider.AddParameter`, tested), but the webview's `undeclaredParameters` returns none for ClickHouse.
   Next: find `{name:Type}` in the webview lexer and ask for the values, with a `sqlText.test.ts` case.

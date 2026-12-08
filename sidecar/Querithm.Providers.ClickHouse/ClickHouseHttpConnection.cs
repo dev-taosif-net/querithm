@@ -54,6 +54,28 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
 
     public override string ServerVersion => Version;
 
+    ClickHouseConnection? _exact;
+
+    /// <summary>
+    /// Lead review of D5: the same server, user and HTTP client (so the same sockets, which <see cref="AbortStreams"/> cuts),
+    /// with String read as bytes. Results shown to the user run on it (<see cref="ClickHouseQueryCommand"/>): a String that is
+    /// not UTF-8 is kept byte for byte. The provider's own reads stay on this connection, which reads String as text.
+    /// </summary>
+    internal ClickHouseConnection Exact
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            var exact = _exact ??= new ClickHouseConnection(new ClickHouseClientSettings(_settings) { HttpClient = _http, ReadStringsAsByteArrays = true });
+            // The database is a per-request setting: the user's USE-like switch (ChangeDatabaseAsync) is followed here.
+            if (!string.Equals(exact.Database, Database, StringComparison.Ordinal) && !string.IsNullOrEmpty(Database)) exact.ChangeDatabase(Database);
+            return exact;
+        }
+    }
+
+    /// <summary>Commands made through <see cref="System.Data.Common.DbConnection.CreateCommand"/> (Core's) can read results exactly.</summary>
+    protected override System.Data.Common.DbCommand CreateDbCommand() => new ClickHouseQueryCommand(this);
+
     internal static ClickHouseHttpConnection Create(ClickHouseClientSettings settings, Endpoint endpoint, int connectTimeoutS, Func<Stream>? transport = null)
     {
         ClickHouseHttpConnection? connection = null;
@@ -171,6 +193,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             AbortStreams();
+            _exact?.Dispose();
             _http.Dispose();
         }
         base.Dispose(disposing);

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Apache.Arrow;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Providers.ClickHouse;
 
@@ -138,8 +139,8 @@ public sealed class ClickHouseIntegrationTests
         Assert.Equal("timestamp[us,UTC]", cols["dt64_6"].ArrowType);
         Assert.Equal(new DateTimeOffset(2026, 12, 8, 1, 2, 3, TimeSpan.Zero).AddTicks(1234560), ((TimestampArray)Col(b, "dt64_6")).GetTimestamp(0));
         Assert.Equal("2026-12-08 01:02:03.1234567 +00:00", Text(b, "dt64_7"));
-        // The driver reads 100 ns ticks: digits 8 and 9 are not available (§16).
-        Assert.Equal("2026-12-08 01:02:03.1234567 +00:00", Text(b, "dt64_9"));
+        // The driver reads 100 ns ticks, so the result ran again with this column as ClickHouse's text: every digit (§16).
+        Assert.Equal("2026-12-08 01:02:03.123456789", Text(b, "dt64_9"));
         // DateTime is an instant: 06:00 in Dhaka is 00:00 UTC, and the zone's offset travels beside it.
         Assert.Equal(new DateTimeOffset(2026, 12, 8, 0, 0, 0, TimeSpan.Zero), ((TimestampArray)Col(b, "dt_zone")).GetTimestamp(0));
         Assert.NotNull(cols["dt_zone"].OffsetColumn);
@@ -165,6 +166,64 @@ public sealed class ClickHouseIntegrationTests
         Assert.Equal(0.1f, ((FloatArray)Col(b, "f32")).GetValue(0));
         Assert.Equal("{\"a\":1}", Text(b, "js"));
         Assert.Equal("(1.5, 2.5)", Text(b, "pt"));
+    }
+
+    /// <summary>
+    /// Lead review: no silent data loss. A String is bytes: a value that is not UTF-8 arrives as a blob (hex, storage class 4)
+    /// and one that is arrives as text; inside an array, map or tuple its bytes are written as <c>\xHH</c> in the literal. A
+    /// DateTime64(8–9) / Time64(8–9) keeps every digit (the driver reads 100 ns ticks, so such a result runs again with those
+    /// columns as ClickHouse's own text), and its column still says its type.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Strings_that_are_not_utf8_and_nanosecond_times_arrive_exactly()
+    {
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http());
+        var run = await h.RunAsync(sid, """
+            SELECT unhex('ff41') AS bad, 'héllo' AS ok, CAST(unhex('c3') AS Nullable(String)) AS nbad, CAST(NULL AS Nullable(String)) AS nul,
+                   toFixedString(unhex('ff'), 2) AS fbad, toLowCardinality(unhex('fe')) AS lcbad,
+                   [unhex('ff'), 'x']::Array(String) AS arr, map(unhex('fe'), 'v') AS mp, tuple(unhex('ff'), 1) AS tup, [1, 255]::Array(UInt8) AS u8,
+                   toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC') AS d9, toDateTime64('2026-12-08 01:02:03.12345678', 8, 'Asia/Dhaka') AS d8,
+                   [toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC')] AS a9, CAST(NULL AS Nullable(DateTime64(9, 'UTC'))) AS n9,
+                   toDateTime64('2026-12-08 01:02:03.1234567', 7, 'UTC') AS d7
+            """);
+        Assert.True(run.Done.State == ExecState.Done, run.Why);
+        var b = Assert.Single(run.Batches).Batch;
+        var cols = run.Sets.Single().Schema.ToDictionary(c => c.Name);
+        byte Class(string name) => ((UInt8Array)Col(b, cols[name].ClassColumn!)).GetValue(0)!.Value;
+        Assert.Equal("ff41", Text(b, "bad"));
+        Assert.Equal((byte)StorageClass.Blob, Class("bad"));
+        Assert.Equal("héllo", Text(b, "ok"));
+        Assert.Equal((byte)StorageClass.Text, Class("ok"));
+        Assert.Equal("c3", Text(b, "nbad"));
+        Assert.Equal((byte)StorageClass.Blob, Class("nbad"));
+        Assert.True(Col(b, "nul").IsNull(0));
+        Assert.Equal("ff00", Text(b, "fbad"));
+        Assert.Equal("fe", Text(b, "lcbad"));
+        Assert.Equal("['\\xFF', 'x']", Text(b, "arr"));
+        Assert.Equal("{'\\xFE': 'v'}", Text(b, "mp"));
+        Assert.Equal("('\\xFF', 1)", Text(b, "tup"));
+        Assert.Equal("[1, 255]", Text(b, "u8"));
+        Assert.Equal("2026-12-08 01:02:03.123456789", Text(b, "d9"));
+        Assert.Equal("DateTime64(9, 'UTC')", cols["d9"].TypeName);
+        Assert.Equal("2026-12-08 01:02:03.12345678", Text(b, "d8"));
+        Assert.Equal("['2026-12-08 01:02:03.123456789']", Text(b, "a9"));
+        Assert.True(Col(b, "n9").IsNull(0));
+        // Seven digits are exact through the driver: that column is not run again as text.
+        Assert.Equal("2026-12-08 01:02:03.1234567 +00:00", Text(b, "d7"));
+    }
+
+    [IntegrationFact]
+    public async Task A_nanosecond_time_in_a_statement_that_cannot_be_wrapped_is_refused_with_how_to_see_it()
+    {
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http());
+        // Two result columns of one name (the same unnamed expression twice): SELECT * over it is ambiguous, so the run is
+        // refused rather than shown with 7 digits.
+        var run = await h.RunAsync(sid, "SELECT toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC'), toDateTime64('2026-12-08 01:02:03.123456789', 9, 'UTC')");
+        Assert.Equal(ExecState.Failed, run.Done.State);
+        Assert.Contains("toString(", run.Done.Error?.Message);
+        Assert.Contains("9", run.Done.Error?.Message);
     }
 
     [IntegrationFact]
@@ -235,6 +294,27 @@ public sealed class ClickHouseIntegrationTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"cancel took {sw.Elapsed}");
         await WaitGoneAsync(heavy);
         var next = await h.RunAsync(sid, "SELECT 1 AS one");
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+    }
+
+    /// <summary>A result run again for its nanosecond column runs under a new query id: Cancel kills that one, at once.</summary>
+    [IntegrationFact]
+    public async Task Cancel_of_a_result_run_again_as_text_kills_the_second_query()
+    {
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http());
+        const string endless = "SELECT now64(9) AS t, number FROM system.numbers";
+        const string wrapped = "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n" + endless + "\n)";
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = endless });
+        await WaitRunningAsync(wrapped);
+        await WaitGoneAsync(endless, 3_000); // the first run, closed before its first row, is killed on the server
+        var sw = Stopwatch.StartNew();
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+        var done = await h.Notifier.WaitDone(r.ExecutionId!, 30_000);
+        Assert.Equal(ExecState.Cancelled, done.State);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"cancel took {sw.Elapsed}");
+        await WaitGoneAsync(wrapped);
+        var next = await h.RunAsync(sid, "SELECT 'x' AS one");
         Assert.True(next.Done.State == ExecState.Done, next.Why);
     }
 
