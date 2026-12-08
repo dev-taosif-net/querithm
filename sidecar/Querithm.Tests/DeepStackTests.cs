@@ -223,8 +223,9 @@ public class DeepStackTests
             "SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, joins).Select(i => $" INNER MERGE JOIN dbo.t t{i} ON 1=1"));
         Assert.Null(TSqlParsing.TooDeep(Lex(MergeJoins(edge))));
         Assert.Contains("too many", TSqlParsing.TooDeep(Lex(MergeJoins(edge + 1))));
-        // A MERGE statement after a SELECT still starts a new one.
-        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(edge) + ";" + Environment.NewLine + "MERGE dbo.t AS x USING dbo.t AS y ON 1=1 WHEN MATCHED THEN DELETE;"), TSqlParsing.MaxNesting, TSqlParsing.MaxChainOperators));
+        // A MERGE statement after a SELECT (no ';' between them) still starts a new count: its own JOIN would go past the
+        // limit otherwise.
+        Assert.Null(TSqlParsing.TooDeep(Lex(JoinChain(edge) + Environment.NewLine + "MERGE dbo.t AS x USING dbo.t AS y JOIN dbo.t z ON 1=1 ON 1=1 WHEN MATCHED THEN DELETE;")));
     }
 
     [Fact]

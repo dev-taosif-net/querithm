@@ -275,7 +275,7 @@ public static class TSqlParsing
                 return $"This script nests parentheses, CASE, BEGIN … END and NOT more than {maxNesting:N0} levels deep, too deep to analyse.";
             if (chain + controlWeight * control > maxChain)
                 return fromItemWeight > 1
-                    ? $"This script has a statement with too many operators to analyse: more than {maxChain:N0}, where OR, AND and + count 1, an IF {controlWeight} and a JOIN, APPLY or UNION {fromItemWeight} (about {maxChain / fromItemWeight:N0} JOINs or UNION ALL rows)."
+                    ? $"This script has a statement with too many operators to analyse: more than {maxChain:N0}, where OR, AND and + count 1, an IF {controlWeight}, a JOIN, APPLY or UNION {fromItemWeight} and an OUTER or CROSS JOIN {2 * fromItemWeight} (about {maxChain / fromItemWeight:N0} JOINs or UNION ALL rows)."
                     : $"This script has a statement with more than {maxChain:N0} operators (OR, AND, +, UNION, JOIN, IF and similar), too many to analyse.";
         }
         return null;
