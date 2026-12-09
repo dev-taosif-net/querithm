@@ -280,8 +280,8 @@ export interface EngineTraits {
   /**
    * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
    * exposes it (`system.engines`), and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer,
-   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today: CockroachDB
-   * (Phase D6) and TiDB (Phase D7).
+   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today: ClickHouse
+   * (Phase D5), CockroachDB (Phase D6) and TiDB (Phase D7).
    */
   hidden: boolean;
 }

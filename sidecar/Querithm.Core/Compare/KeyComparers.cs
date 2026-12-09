@@ -54,9 +54,13 @@ public static class KeyComparers
         "yyyy-MM-dd HH:mm:ss.FFFFFFF", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-ddTHH:mm:ss.FFFFFFF", "yyyy-MM-dd",
     ];
 
+    /// <summary>
+    /// A date/time as its label; a text with "Z" or an offset as its UTC time, never this computer's local time (QA
+    /// 2026-12-09: SQLite's ISO text with "Z" keyed differently on each machine).
+    /// </summary>
     public static bool TryDateTime(string s, out DateTime v) =>
         DateTime.TryParseExact(s.Trim(), TimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v) ||
-        DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out v);
+        DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out v);
 
     /// <summary>
     /// A date/time label as a number that orders labels by value: <c>[-]YYYY-MM-DD[ HH:MI:SS[.F…]]</c> (Oracle's SYYYY: −1 is
@@ -223,7 +227,7 @@ public static class KeyComparers
         {
             // "label time tail": the tail is an offset or a region.
             var (label, tail) = (t[..space], t[(space + 1)..]);
-            if (OffsetMinutes(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, out ticks);
+            if (OffsetSeconds(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, out ticks);
             if (tail.Any(char.IsAsciiLetter) && tail is not ("BC" or "AD") && TryTicks(label, out _))
             {
                 why = $"its time zone is a region ({(tail.Length > 40 ? tail[..40] + "…" : tail)}), whose offset on that day the text does not give: key on SYS_EXTRACT_UTC(column) in a custom query";
@@ -232,7 +236,7 @@ public static class KeyComparers
         }
         // "label+05:30" with no space before the offset (PostgreSQL).
         var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
-        if (sign > 10 && OffsetMinutes(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
+        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
         if (t.EndsWith('Z') && TryTicks(t[..^1], out var z)) { ticks = z; return true; }
         if (TryTicks(t, out var utc)) { ticks = utc; return true; }
         if (TryOffset(t, out var o)) return FromLabel(o.UtcDateTime.Year, o.UtcDateTime.Month, o.UtcDateTime.Day, o.UtcDateTime.TimeOfDay.Ticks, out ticks);
@@ -245,26 +249,37 @@ public static class KeyComparers
     /// 1582-10-15, orders an offset key within hours of the switch differently, and such a compare stops as out of order
     /// rather than pair rows wrongly (Core cannot tell the engines' calendars apart here; OPEN-ITEMS).
     /// </summary>
-    static bool Shift(long local, int offsetMinutes, out long ticks)
+    static bool Shift(long local, int offsetSeconds, out long ticks)
     {
-        ticks = local - offsetMinutes * TimeSpan.TicksPerMinute;
+        ticks = local - offsetSeconds * TimeSpan.TicksPerSecond;
         return true;
     }
 
-    /// <summary>"+HH:MM", "-HH:MM", "+HHMM", "+HH", "Z", "UTC", "GMT" as minutes east of UTC; null for anything else.</summary>
-    static int? OffsetMinutes(string tail)
+    /// <summary>
+    /// "+HH:MM", "-HH:MM", "+HHMM", "+HH", "+HH:MM:SS" / "+HHMMSS" (PostgreSQL's local mean time offsets of old dates, as
+    /// "1800-01-01 00:00:00+00:53:28", QA 2026-12-09), "Z", "UTC", "GMT" as seconds east of UTC; null for anything else.
+    /// </summary>
+    internal static int? OffsetSeconds(string tail)
     {
         if (tail is "Z" or "UTC" or "GMT" or "+00:00" or "-00:00") return 0;
         if (tail.Length < 3 || tail[0] is not ('+' or '-') || !char.IsAsciiDigit(tail[1]) || !char.IsAsciiDigit(tail[2])) return null;
         var hours = (tail[1] - '0') * 10 + (tail[2] - '0');
         var rest = tail[3..];
-        if (rest.StartsWith(':')) rest = rest[1..];
-        int minutes;
-        if (rest.Length == 0) minutes = 0;
-        else if (rest.Length == 2 && char.IsAsciiDigit(rest[0]) && char.IsAsciiDigit(rest[1])) minutes = (rest[0] - '0') * 10 + (rest[1] - '0');
-        else return null;
-        if (hours > 18 || minutes > 59) return null;
-        var total = hours * 60 + minutes;
+        var colons = rest.StartsWith(':');
+        int Two(ref string r)
+        {
+            // One form throughout: "+05:30:28" or "+053028", never "+05:3028".
+            if (colons != r.StartsWith(':')) return -1;
+            if (colons) r = r[1..];
+            if (r.Length < 2 || !char.IsAsciiDigit(r[0]) || !char.IsAsciiDigit(r[1])) return -1;
+            var n = (r[0] - '0') * 10 + (r[1] - '0');
+            r = r[2..];
+            return n;
+        }
+        var minutes = rest.Length == 0 ? 0 : Two(ref rest);
+        var seconds = rest.Length == 0 ? 0 : Two(ref rest);
+        if (minutes < 0 || seconds < 0 || rest.Length != 0 || hours > 18 || minutes > 59 || seconds > 59) return null;
+        var total = (hours * 60 + minutes) * 60 + seconds;
         return tail[0] == '-' ? -total : total;
     }
 

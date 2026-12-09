@@ -291,6 +291,12 @@ public class PgLanguageServiceTests
     [InlineData("EXPLAIN ANALYZE VERBOSE UPDATE orders SET x = 1", "updateWithoutWhere")]
     [InlineData("EXPLAIN (ANALYZE, BUFFERS) DELETE FROM orders", "deleteWithoutWhere")]
     [InlineData("explain (format json, analyze true) delete from orders", "deleteWithoutWhere")]
+    [InlineData("EXPLAIN (\"analyze\") DELETE FROM orders", "deleteWithoutWhere")] // review round 4 of the QA: a quoted option
+    [InlineData("EXPLAIN (U&\"analyze\") DELETE FROM orders", "deleteWithoutWhere")] // review round 5: a Unicode-escaped name
+    // Review round 5 (pre-existing): a parenthesized query with a data-modifying CTE runs it.
+    [InlineData("(WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d)", "deleteWithoutWhere")]
+    [InlineData("((WITH d AS (UPDATE orders SET x = 1 RETURNING 1) SELECT 1))", "updateWithoutWhere")]
+    [InlineData("EXPLAIN ANALYZE (WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d)", "deleteWithoutWhere")]
     [InlineData("EXPLAIN ANALYZE WITH d AS (DELETE FROM orders RETURNING *) SELECT 1", "deleteWithoutWhere")]
     [InlineData("DO LANGUAGE plpgsql $body$ BEGIN IF true THEN DROP TABLE t; END IF; END $body$", "drop")]
     [InlineData("DO 'BEGIN TRUNCATE t; END'", "truncate")]
@@ -302,6 +308,21 @@ public class PgLanguageServiceTests
         Assert.Equal(rule, Assert.Single(Pg.Classify(sql).Destructive).Rule);
     }
 
+    // Review round 6: any depth of parentheses is unwrapped in one pass — no "unparsed" finding for a harmless query
+    // (PostgreSQL runs 65 layers), the CTE inside still read.
+    [Fact]
+    public void Deeply_parenthesized_queries_are_read_from_inside()
+    {
+        Assert.Empty(Pg.Classify(new string('(', 200) + "SELECT 1" + new string(')', 200)).Destructive);
+        var deep = Pg.Classify(new string('(', 200) + "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d" + new string(')', 200));
+        Assert.Equal("deleteWithoutWhere", Assert.Single(deep.Destructive).Rule);
+    }
+
+    // Review round 5 of the QA: U&"\0061nalyze" is ANALYZE to PostgreSQL (the backslash also gives the text a second reading).
+    [Fact]
+    public void A_unicode_escaped_explain_option_counts_as_analyze() =>
+        Assert.Contains(Pg.Classify("EXPLAIN (U&\"\\0061nalyze\") DELETE FROM orders").Destructive, f => f.Rule == "deleteWithoutWhere");
+
     [Theory]
     [InlineData("WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT * FROM d")]
     [InlineData("WITH d (a, b) AS (SELECT 1, 2) SELECT * FROM d")]
@@ -310,6 +331,13 @@ public class PgLanguageServiceTests
     [InlineData("EXPLAIN (ANALYZE false) DELETE FROM orders")]
     [InlineData("EXPLAIN (ANALYZE off, COSTS) DELETE FROM orders")]
     [InlineData("EXPLAIN ANALYZE DELETE FROM orders WHERE id = 1")]
+    [InlineData("EXPLAIN ANALYZE (SELECT 1)")] // a parenthesized query after ANALYZE is the statement, not options
+    // Review round 6: parenthesized queries that change nothing, and malformed ones.
+    [InlineData("(SELECT 1) UNION ALL (SELECT 2)")]
+    [InlineData("(WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT * FROM d)")]
+    [InlineData("(TABLE orders)")]
+    [InlineData("(")]
+    [InlineData("()")]
     [InlineData("DO $$ BEGIN DELETE FROM orders WHERE id = 1; INSERT INTO t VALUES (1); END $$")]
     [InlineData("DO $$ DECLARE r record; BEGIN SELECT * INTO r FROM t FOR UPDATE; END $$")]
     [InlineData("DO $$ BEGIN CREATE TABLE t (id int REFERENCES u ON DELETE CASCADE ON UPDATE CASCADE); END $$")]

@@ -459,8 +459,46 @@ public class CockroachDbTests
     [InlineData("DO $$ BEGIN PERFORM set_config('application_name', 'x', false); END $$")]
     [InlineData("SELECT * FROM f() AS (use INT8)")]
     [InlineData("SELECT * FROM [SELECT 1 AS use]")]
+    // Review of the QA fix: array subscripts and literals are not statement sources.
+    [InlineData("SELECT a[use] FROM t")]
+    [InlineData("SELECT ARRAY[use, b] FROM t")]
+    [InlineData("SELECT ARRAY[set, reset] FROM t")]
+    [InlineData("SELECT a[use + 1] FROM t")]
     public void Database_switch_words_in_text_comments_or_reads_are_not_refused(string sql) =>
         Assert.Null(_crdb.Language.Classify(sql).Refusal);
+
+    // Review of the QA fix: a statement source read whole is not read a second time from the outer statement.
+    [Theory]
+    [InlineData("SELECT * FROM [WITH x AS (BACKUP INTO 'nodelocal://1/b') SELECT 1]", "crdbExport")]
+    [InlineData("SELECT * FROM [DELETE FROM t RETURNING 1]", "deleteWithoutWhere")]
+    public void A_finding_inside_a_statement_source_is_listed_once(string sql, string rule) =>
+        Assert.Single(_crdb.Language.Classify(sql).Destructive, f => f.Rule == rule);
+
+    [Theory]
+    [InlineData("SELECT ARRAY[1, 2], a[i], a[i + 1], ARRAY['x'], a[1:2], ARRAY[c::INT8] FROM t")]
+    [InlineData("SELECT a[delete - 1], a[update * 2] FROM t")]
+    [InlineData("SELECT ARRAY[update IS NULL], ARRAY[delete AND x] FROM t")]
+    [InlineData("SELECT ARRAY[update, set] FROM (SELECT 1 AS update, 2 AS set) AS s")] // review round 5: two columns
+    // Review round 3: a source whose statement has a WHERE, or no WHERE to need, is one batch and no finding.
+    [InlineData("SELECT * FROM [UPDATE t SET a = 1 WHERE id = 5 RETURNING a]")]
+    [InlineData("SELECT * FROM [INSERT INTO t SELECT * FROM s RETURNING id]")]
+    [InlineData("SELECT * FROM [UPSERT INTO t SELECT * FROM s RETURNING id]")]
+    [InlineData("SELECT * FROM [INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2 RETURNING id]")]
+    public void Array_literals_and_subscripts_are_no_findings(string sql)
+    {
+        var c = _crdb.Language.Classify(sql);
+        Assert.Empty(c.Destructive);
+        Assert.Single(c.Batches); // a statement source's own SET, SELECT or UPDATE does not split the statement
+    }
+
+    // Review round 3: ';' still ends a statement inside an unclosed '[', so a statement after it is never hidden in one batch.
+    [Fact]
+    public void A_semicolon_ends_the_statement_even_inside_an_unclosed_bracket()
+    {
+        var c = _crdb.Language.Classify("SELECT a[1 FROM t; DROP TABLE t");
+        Assert.Equal(2, c.Batches.Length);
+        Assert.Contains(c.Destructive, f => f.Rule == "drop");
+    }
 
     [Theory]
     [InlineData("TRUNCATE t")]
@@ -587,6 +625,30 @@ public class CockroachDbTests
         var column = f.Find(view, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Column, "app", "item", "qty"), RefCtx);
         Assert.Equal(2, column.Hits.Count);
     }
+
+    // QA 2026-12-09: UPSERT INTO names its target and columns as INSERT INTO does.
+    [Fact]
+    public void Usages_in_an_UPSERT_are_found()
+    {
+        var f = _crdb.References!;
+        const string sql = "UPSERT INTO app.item (id, qty) VALUES (1, 2)";
+        var table = f.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "app", "item"), RefCtx);
+        Assert.Contains(table.Hits, h => h.Offset == sql.IndexOf("item", StringComparison.Ordinal) && h.Confidence == Contract.Providers.RefConfidence.Exact);
+        var column = f.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Column, "app", "item", "qty"), RefCtx);
+        Assert.Contains(column.Hits, h => h.Offset == sql.IndexOf("qty", StringComparison.Ordinal));
+        const string cte = "WITH n AS (SELECT 1 AS id) UPSERT INTO app.item (id) SELECT id FROM n";
+        Assert.Contains(f.Find(cte, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "app", "item"), RefCtx).Hits,
+            h => h.Offset == cte.IndexOf("item", StringComparison.Ordinal));
+    }
+
+    // Review round 2: a column or alias named upsert before INTO (PL/pgSQL's SELECT … INTO) names no insert target.
+    [Theory]
+    [InlineData("SELECT qty AS upsert INTO item FROM app.v")]
+    [InlineData("SELECT qty upsert INTO item FROM app.v")]
+    [InlineData("SELECT upsert INTO item FROM app.v")]
+    public void A_column_named_upsert_names_no_insert_target(string sql) =>
+        Assert.DoesNotContain(_crdb.References!.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "app", "item"), RefCtx).Hits,
+            h => h.Offset == sql.IndexOf("item", StringComparison.Ordinal) && h.Confidence == Contract.Providers.RefConfidence.Exact);
 
     [Theory]
     [InlineData(ObjectKind.View, true, false)]

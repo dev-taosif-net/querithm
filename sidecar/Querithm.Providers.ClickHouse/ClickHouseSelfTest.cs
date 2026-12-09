@@ -87,7 +87,7 @@ public static class ClickHouseSelfTest
     }
 
     /// <summary>One HTTP exchange in memory: what the client writes is dropped, reads return the canned answer.</summary>
-    sealed class CannedStream(byte[] answer) : Stream
+    internal sealed class CannedStream(byte[] answer) : Stream
     {
         int _at;
         public override bool CanRead => true;

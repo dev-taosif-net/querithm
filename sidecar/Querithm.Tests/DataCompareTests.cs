@@ -144,6 +144,13 @@ public class DataCompareTests
         Assert.Equal(K("2026-10-21 12:00:00.0000000 +02:00"), K("2026-10-21 10:00:00+00"));
         Assert.Equal(K("2026-10-21 12:00:00-02"), K("2026-10-21 14:00:00Z"));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "-0100-03-04 05:06:07 +05:00", "-0100-03-04 00:06:07 +00:00", O));
+        // QA 2026-12-09: PostgreSQL's local mean time offsets of old dates carry seconds.
+        Assert.Equal(K("1800-01-01 00:00:00+00:53:28"), K("1799-12-31 23:06:32 +00:00"));
+        Assert.Equal(K("1800-01-01 00:00:00 +005328"), K("1799-12-31 23:06:32Z"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "1800-01-01 00:00:00+00:53:28", "1799-12-31 23:06:32 +00:00", O));
+        Assert.Null(KeyComparers.OffsetSeconds("+05:3028")); // one form throughout
+        Assert.Equal(19_800, KeyComparers.OffsetSeconds("+0530"));
+        Assert.Equal(-3_208, KeyComparers.OffsetSeconds("-00:53:28"));
         // Across the 1582 switch an offset is plain label arithmetic, as SQL Server and PostgreSQL order their proleptic
         // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Oracle, whose day after 1582-10-04 is
         // 1582-10-15, orders such a key differently; that compare stops as out of order: OPEN-ITEMS.)

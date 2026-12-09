@@ -27,8 +27,15 @@ public sealed class TiDbLanguageTests
     // Statements only TiDB has.
     [InlineData("BATCH ON id LIMIT 1000 DELETE FROM t WHERE created < '2020-01-01'", "nonTransactional")]
     [InlineData("BATCH LIMIT 100 DELETE FROM t", "deleteWithoutWhere")]
+    // QA 2026-12-09: DRY is not reserved, so a shard column named dry is no dry run.
+    [InlineData("BATCH ON dry LIMIT 1000 DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("BATCH ON t.dry LIMIT 1000 UPDATE t SET a = 1", "updateWithoutWhere")]
+    [InlineData("BATCH ON `dry` LIMIT 1000 DELETE FROM t", "nonTransactional")]
     [InlineData("FLASHBACK CLUSTER TO TIMESTAMP '2026-12-01 00:00:00'", "flashback")]
     [InlineData("RESTORE DATABASE * FROM 'local:///backup'", "restore")]
+    // QA 2026-12-09: data copied out of the cluster, and a setting changed on every node.
+    [InlineData("BACKUP DATABASE * TO 's3://b/p'", "backup")]
+    [InlineData("SET CONFIG tikv `split.qps-threshold` = 1000", "clusterConfig")]
     [InlineData("IMPORT INTO t FROM '/data/t.csv'", "import")]
     [InlineData("ADMIN CANCEL DDL JOBS 42", "admin")]
     [InlineData("ADMIN CLEANUP INDEX t ix", "admin")]
@@ -54,9 +61,26 @@ public sealed class TiDbLanguageTests
         Assert.DoesNotContain("zz9secret", r.Text);
     }
 
+    // QA 2026-12-09: global sort's storage URL is set with SET, not a storage verb; its keys must not reach history.
+    [Theory]
+    [InlineData("SET GLOBAL tidb_cloud_storage_uri = 's3://b/p?access-key=AKfake9&secret-access-key=SKfake9'", "SKfake9")]
+    [InlineData("SET @@global.tidb_cloud_storage_uri = 'gcs://b/p?credentials-file=/k.json&access-key=AKfake8'", "AKfake8")]
+    [InlineData("SELECT 'https://u:pwfake7@h/x'", "pwfake7")]
+    public void A_credential_url_in_any_statement_is_masked(string sql, string secret)
+    {
+        var r = Ti.RedactSecrets(sql);
+        Assert.DoesNotContain(secret, r.Text);
+        Assert.Contains(r.Secrets, s => s.Contains(secret));
+    }
+
+    [Fact]
+    public void A_url_without_a_credential_outside_storage_statements_is_kept() =>
+        Assert.Equal("SELECT 'https://example.invalid/x?page=2'", Ti.RedactSecrets("SELECT 'https://example.invalid/x?page=2'").Text);
+
     [Theory]
     [InlineData("SELECT * FROM t WHERE id = 1")]
     [InlineData("BATCH ON id LIMIT 1000 DRY RUN DELETE FROM t")] // a dry run only prints the statements
+    [InlineData("BATCH ON dry LIMIT 1000 DRY RUN QUERY DELETE FROM t")]
     [InlineData("FLASHBACK TABLE t TO t_restored")] // brings a dropped table back
     [InlineData("ADMIN SHOW DDL JOBS")]
     [InlineData("ADMIN CHECK TABLE t")]

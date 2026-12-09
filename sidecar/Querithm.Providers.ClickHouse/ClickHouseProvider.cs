@@ -375,11 +375,26 @@ public sealed class ClickHouseProvider : IDbProvider
         var name = parameter.Name.Trim().TrimStart('{', '@', ':', '$').TrimEnd('}');
         var colon = name.IndexOf(':');
         if (colon >= 0) name = name[..colon];
+        name = name.Trim();
+        // The driver writes the name into the request URL as param_<name> without encoding it, and the server runs a URL
+        // query= ahead of the body: anything but a plain identifier could add a statement or a setting the guard never read
+        // (QA 2026-12-09). ClickHouse's own placeholder names are identifiers.
+        if (!IsPlainIdentifier(name))
+            throw new ArgumentException($"Parameter name \"{(name.Length > 40 ? name[..40] + "…" : name)}\" is not valid for ClickHouse: use letters, digits and _ only, starting with a letter or _.");
         command.Parameters.Add(new ClickHouseDbParameter
         {
-            ParameterName = name.Trim(), Value = parameter.IsNull ? DBNull.Value : (object?)parameter.Value ?? DBNull.Value,
+            ParameterName = name, Value = parameter.IsNull ? DBNull.Value : (object?)parameter.Value ?? DBNull.Value,
             ClickHouseType = parameter.IsNull ? "Nullable(Nothing)" : "String",
         });
+    }
+
+    /// <summary>ASCII letters, digits and _, not starting with a digit (what a <c>{name:Type}</c> placeholder may be called).</summary>
+    internal static bool IsPlainIdentifier(string name)
+    {
+        if (name.Length == 0 || name.Length > 256 || char.IsAsciiDigit(name[0])) return false;
+        foreach (var c in name)
+            if (!char.IsAsciiLetterOrDigit(c) && c != '_') return false;
+        return true;
     }
 
     /// <summary>Every statement Querithm sends runs under a query id of its own, the handle Cancel stops it by on the server.</summary>

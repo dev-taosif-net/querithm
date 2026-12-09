@@ -54,6 +54,30 @@ public sealed class CockroachDbSecurityTests
     [InlineData("DELETE FROM t", "deleteWithoutWhere")]
     [InlineData("SELECT 1;\nDROP DATABASE bank CASCADE", "drop")]
     [InlineData("EXPLAIN ANALYZE DELETE FROM t", "deleteWithoutWhere")]
+    // QA 2026-12-09 (pre-existing): CockroachDB's options after ANALYZE.
+    [InlineData("EXPLAIN ANALYZE (VERBOSE) DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("EXPLAIN ANALYZE (DEBUG, REDACT) UPDATE t SET a = 1", "updateWithoutWhere")]
+    // Review round 4: a quoted option name; a table named like an expression word inside a source.
+    [InlineData("EXPLAIN ANALYZE (\"debug\") DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE between SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE [460 AS t] SET a = 1 RETURNING a]", "updateWithoutWhere")] // a numeric table reference
+    [InlineData("(WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)", "deleteWithoutWhere")] // a parenthesized query
+    // Review round 5: CockroachDB upper-cases option names, so a quoted one in any case is ANALYZE.
+    [InlineData("EXPLAIN (\"ANALYZE\") DELETE FROM t", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [EXPLAIN (\"Analyze\") DELETE FROM t]", "deleteWithoutWhere")]
+    // QA 2026-12-09: CockroachDB runs a row-returning statement inside [ … ] as a statement source.
+    [InlineData("SELECT * FROM [DELETE FROM t RETURNING 1]", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE t SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("INSERT INTO t2 SELECT * FROM [DELETE FROM t RETURNING *]", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [EXPLAIN ANALYZE DELETE FROM t]", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [SELECT * FROM [DELETE FROM t RETURNING 1]]", "deleteWithoutWhere")]
+    // Review round 2: a source inside an array literal or subscript.
+    [InlineData("SELECT ARRAY[x, (SELECT 1 FROM [DELETE FROM t RETURNING 1])] FROM y", "deleteWithoutWhere")]
+    [InlineData("SELECT a[i + (SELECT count(*) FROM [DELETE FROM t RETURNING 1])] FROM b", "deleteWithoutWhere")]
+    [InlineData("SELECT ARRAY['x', (SELECT 1 FROM [UPDATE t SET a = 1 RETURNING a])]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [EXPLAIN ANALYZE (VERBOSE) DELETE FROM t]", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [EXPLAIN (ANALYZE) DELETE FROM t]", "deleteWithoutWhere")]
+    [InlineData("SELECT * FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [SELECT 1 FROM [DELETE FROM t RETURNING 1]]]]]]]]]]", "crdbNestedSource")]
     public async Task A_destructive_or_cluster_wide_statement_is_blocked_without_confirmedDestructive(string sql, string rule)
     {
         await Run(async (rpc, sid) =>

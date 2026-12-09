@@ -379,6 +379,27 @@ public sealed class OracleProviderIntegrationTests
         Assert.Equal(2, await CountFromOutsideAsync(table));
     }
 
+    /// <summary>
+    /// QA 2026-12-09: the state read's probe began a read-only transaction (SET TRANSACTION accepted) and the caller's token
+    /// fired before its ROLLBACK: the probe's transaction is still ended, so the tab is not left read-only.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_cancel_after_the_read_only_probe_began_still_ends_the_probe()
+    {
+        const string table = "q_qa_ro_probe";
+        await FreshTableAsync(table);
+        var provider = TestOracle.Supported(Directory.CreateTempSubdirectory("qora-ro-").FullName);
+        await using var c = await provider.OpenAsync(Tcp(), AppPassword, null, null, CancellationToken.None);
+        var tx = provider.Transactions;
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        await using (var cmd = c.CreateCommand()) { cmd.CommandText = "COMMIT"; await cmd.ExecuteNonQueryAsync(); }
+        using var cts = new CancellationTokenSource();
+        Assert.False(await OracleTransactions.ReadOnlyStillOpenAsync((Oracle.ManagedDataAccess.Client.OracleConnection)c, cts.Token, cts.Cancel));
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        await using (var cmd = c.CreateCommand()) { cmd.CommandText = $"INSERT INTO {table} VALUES (1)"; await cmd.ExecuteNonQueryAsync(); }
+        Assert.Equal(1, await CountFromOutsideAsync(table));
+    }
+
     [IntegrationFact]
     public async Task An_app_owned_commit_or_rollback_still_ends_a_read_only_transaction()
     {

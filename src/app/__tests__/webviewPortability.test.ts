@@ -54,7 +54,8 @@ const rel = (f: string) => relative(process.cwd(), f).replace(/\\/g, "/");
 describe("webview portability (WebView2 vs WebKitGTK / WKWebView)", () => {
   it("TS/TSX sources use no Chromium-only APIs and no writing-mode on form controls", () => {
     expect(files(SRC, /\.tsx?$/).flatMap((f) => scanSource(rel(f), readFileSync(f, "utf8")))).toEqual([]);
-  });
+    // Parses every source file (about 3.7 s alone, 2026-12-09): the 5 s default timed out under a loaded full run.
+  }, 30_000);
 
   it("stylesheets use no Chromium-only CSS properties", () => {
     const found = files(SRC, /\.css$/).flatMap((f) =>

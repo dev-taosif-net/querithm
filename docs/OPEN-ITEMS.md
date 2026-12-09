@@ -3,6 +3,92 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## QA of v0.1.8 → dev (2026-12-09)
+
+Found by the multi-agent QA of everything since v0.1.8 and judged real, but not fixed in that change (out of scope, a
+design decision, or needs a server or platform this machine lacks). Detail and the fixed findings:
+[2026-12-09-qa-v0.1.8-to-dev.md](AuditReport/2026-12-09-qa-v0.1.8-to-dev.md).
+
+- **2026-12-09 · CockroachDB · a three-part name in another database counts as the current database's object.**
+  `PgReferenceFinder` takes `chain[^2]` as the schema and ignores the database part, so find usages / rename of
+  `public.t` hits `otherdb.public.t`, and `CockroachDbSchemaCompare.WithReferences` adds a false dependency. `RefContext`
+  carries no current database. Next: add the session's database to `RefContext` and give a hit whose database part
+  differs no confidence (or Possible), with a `CockroachDbTests` case `SELECT x.a FROM otherdb.public.t AS x`.
+- **2026-12-09 · MySQL, TiDB (compare) · TIME values parsed with `TimeSpan.TryParse` (pre-existing).**
+  `KeyComparers.cs` (the `Time` key and value paths): "24:00:00" reads as 24 days, "100:30:00" and 9 fractional digits
+  fail, "100:00:00" vs "100:00:00.0" compare different. Next: a token reader for `[-]H+:MM:SS[.F…]` to ticks, with cases
+  for TIME ≥ 24 h as key and value in `DataCompareTests`.
+- **2026-12-09 · SQLite, DuckDB, MySQL, ClickHouse · hashed object ids collide through the 0x1F separator.** FNV-1a
+  with byte 0x1F between parts (`MySqlCatalog.cs` 19-28, `SqliteMetadata`, `DuckDbMetadata.cs:80`,
+  `ClickHouseMetadata.cs:22`): `Hash("a\u001F","b") == Hash("a","\u001Fb")`. Low (names with U+001F). Next: length-prefix
+  each part, with a test of that pair; note it changes every hashed id again (see the bound-object entry below).
+- **2026-12-09 · TiDB, CockroachDB · Cancel through SSH on macOS breaks the connection.** The forward admits only
+  ticketed connections where peer ownership cannot be read (`SshTunnelManager.Admit`, `PeerOwnership` null on macOS);
+  TiDB's KILL side connection (`TiDbProvider.SendKill`) and Npgsql's cancel request are refused, the driver's fallback
+  closes the connection and the open transaction is lost. ClickHouse refuses SSH on macOS for this reason. Next (owner
+  decision): refuse SSH on macOS for these engines with the reason, or ticket side connections; test with a forward that
+  has no peer ownership.
+- **2026-12-09 · TiDB · PROCESS granted through a role reads as missing in the activity monitor.**
+  `TiDbActivity.cs:83` / `:164` check `USER_PRIVILEGES` for the user only, so the lock panes are switched off and the
+  blocking banner asks for PROCESS although the server allows the reads. Next: probe by reading
+  (`SELECT 1 FROM information_schema.DATA_LOCK_WAITS LIMIT 0`, catch 1227/1142), with a `TiDbMonitorTests` integration
+  case granting PROCESS through a default role.
+- **2026-12-09 · TiDB · a stop meant for a cancelled metadata read can stop the tab's next run.** Pinned reads take no
+  `ExecLock` (`ObjectService.cs:45-50`); the `DriverToken` stop is `KILL QUERY <connection id>` sent from a background
+  task (`DriverToken.cs:46-55`), and a run started in that window is killed with 1317. Next: a run waits for the
+  connection's pending stops (or pinned reads take `ExecLock` where `CancelsOnlyThroughProvider`), with a
+  `CancelRecoveryTests` case.
+- **2026-12-09 · TiDB · Cancel during the grid save's BEGIN or SAVEPOINT can cost the open transaction.**
+  `DataEditorService.cs:227/244/250` use `DriverScope(stopThroughProvider: false)` and set `CurrentCommand` only for row
+  statements, so only MySqlConnector's own cancel (which breaks a TiDB connection) ends a stalled SAVEPOINT. Next: route
+  those statements through the provider stop, with a fake that blocks in `SavepointAsync`.
+- **2026-12-09 · CockroachDB · the bounded COPY abort can leave the tab busy if both bounds pass.** After
+  `PostgresImport.cs:299-309`'s limits, `Pool.DiscardAsync` (`Pool.cs:300`) awaits `conn.Db.DisposeAsync()` with no
+  limit, so `ExecLock` is never released if that close blocks. Next: bound that dispose, with an import-loader fake that
+  never answers.
+- **2026-12-09 · SQL Server (SSH) · a second open attempt can hide a tunnel bypass; an unobserved task error.**
+  `SqlServerProvider.cs:344` takes `TunnelForward.Before` once for both attempts, so the first, abandoned dial's port
+  counts for the second; the `ContinueWith` at `:465` never observes the open's error. Next: snapshot per attempt and
+  observe the task, with a `TunnelForward.ListSeam` two-attempt case.
+- **2026-12-09 · Linux (SSH) · IPv4-mapped loopback may not count as on the forward (unverified).**
+  `TunnelForward.OnForward` (`TunnelForward.cs:24-30`) filters with `IPAddress.IsLoopback`; a dual-mode socket shows as
+  `::ffff:127.0.0.1` in `/proc/net/tcp6`. CI's Linux SSH tests pass, so it may not occur. Next: a Linux test with a
+  dual-mode socket; if it fails, compare after `MapToIPv4()`.
+- **2026-12-09 · ClickHouse, TiDB · statements still not flagged that CockroachDB-like engines might flag.** Fixed:
+  BACKUP / RESTORE / INSERT INTO FUNCTION (ClickHouse), BACKUP / SET CONFIG (TiDB). Not flagged: ClickHouse
+  `OPTIMIZE … FINAL` (without DEDUPLICATE), `GRANT` / `REVOKE`; TiDB `SET GLOBAL` (as on MySQL). Next (owner decision):
+  whether these need a confirmation; if so, rules in `ClickHouseLanguageService.Statement` / `TiDbLanguageService.TiDbFindings`
+  with `…SecurityTests` cases.
+- **2026-12-09 · UI · test gaps and nits from the UI review.** (1) `largeSchema.ts:5` `LARGE_SCHEMA_ENGINES` and the 458 KB
+  typing tests in `perf.test.ts:191` leave out ClickHouse (exact name folding) and CockroachDB: add them and check the §14
+  #4b 5 ms limit. (2) `profileEditor.ssh-paste.test.tsx` / `secrets.flow.test.tsx`: after a timeout the next tests fail with
+  extra mock calls; reset mocks in `afterEach`. (3) `EngineLogo.tsx` TiDB mark is red (`#d9383a`), close to SQL Server's and
+  to the Prod / error colour (design decision). (4) `monaco.ts` `editorFaces()` preloads from settings, not the start
+  cache (`shownFonts`), and only the regular weight: one wasted font load on a cold start. Next: each with its test.
+- **2026-12-09 · Oracle · a cancel during the read-only probe's SET TRANSACTION (pre-existing).** The QA fix bounds the
+  probe's ROLLBACK by the cleanup limit, so a cancel after SET TRANSACTION returns no longer leaves the probe's
+  transaction open (`OracleTransactions.ReadOnlyStillOpenAsync`). If the token fires while SET TRANSACTION runs and the
+  driver throws after the server accepted it, the probe's transaction still stays open; a ROLLBACK there could end the
+  user's own transaction when the server refused it, so it is not sent blindly. Next: on that cancel, mark the state
+  Unknown and re-read it (V$TRANSACTION for the session) before any ROLLBACK, with an integration case.
+- **2026-12-09 · Compare · text with an offset at the very ends of the date range.** `KeyComparers.TryDateTime` now reads
+  "Z" / offset text as UTC; .NET wraps "0001-01-01T00:00:00+06:00" into the same day (a day off) and refuses
+  "9999-12-31T23:00:00-06:00" (the compare stops with "not a date/time"). Found by review round 3 of the QA, nit. Next:
+  read such text through `TryInstantTicks` (label minus offset, no `DateTime` range), with both cases in `DataCompareTests`.
+- **2026-12-09 · CockroachDB · an unclosed `[` holds the rest of the statement in the editor.** The splitter now keeps a
+  `[ … ]` source whole (`PgSplitter.Split`, cockroach mode), so while the user types `SELECT a[` with no ';' after it, the
+  statements below read as one until the bracket closes: completion scope and folding see one statement there. Execution
+  is not at risk (the server refuses that text; ';' still splits at any depth). Found by review round 4 of the QA, nit.
+  Next: end an unclosed bracket's hold at a line that starts with a statement keyword, with a `CockroachDbTests` case.
+- **2026-12-09 · CockroachDB · `ARRAY[update = set]` asks for a confirmation.** A bracket whose first word is UPDATE and
+  that holds SET at its own level (`CockroachDbLanguageService.UpdateSetFollows`) is read as a statement, so an array of
+  columns named `update` and `set` joined by an operator gets `updateWithoutWhere` (an extra prompt, never a bypass).
+  Found by review round 5 of the QA, nit. Next: require SET right after a table reference (name, alias, `@{…}`, `[n AS t]`),
+  with `SELECT ARRAY[update = set] FROM …` in `CockroachDbTests.Array_literals_and_subscripts_are_no_findings`.
+- **2026-12-09 · Gate · local runs during the QA.** `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
+  (median 385.6 ms) failed alone on the loaded machine; the PostgreSQL socket-host cases of `PentestConnStrInjectionTests`
+  failed as already listed under 2026-12-07 below. Next: both in CI (the QA's CI runs) and on a quiet machine.
+
 ## Completion and metadata
 
 - **2026-12-09 · SQLite, DuckDB (and every engine whose definition lookup takes an id) · a tab bound to an object keeps

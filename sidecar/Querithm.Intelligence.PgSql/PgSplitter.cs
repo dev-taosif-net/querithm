@@ -94,6 +94,11 @@ sealed class PgSplitter
         var result = new List<List<PgToken>>();
         var cur = new List<PgToken>();
         var depth = 0;
+        // CockroachDB: a `[ … ]` statement source holds a statement of its own (`SELECT * FROM [UPDATE t SET a = 1 WHERE …]`):
+        // no statement keyword inside it starts the next statement (QA 2026-12-09: the SET split it in two, and each half
+        // ran as a broken batch). ';' still ends a statement at any bracket depth — a source holds one statement, and an
+        // unclosed '[' must not join the statements after it into one batch.
+        var brackets = 0;
         var s = new PgSplitter(tokens, cockroach);
         for (var i = 0; i < tokens.Count; i++)
         {
@@ -101,14 +106,17 @@ sealed class PgSplitter
             var t = tokens[i];
             if (t.Kind == PgTokenKind.Punct && t.Text == "(") depth++;
             else if (t.Kind == PgTokenKind.Punct && t.Text == ")") depth = Math.Max(0, depth - 1);
+            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "[") brackets++;
+            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "]") brackets = Math.Max(0, brackets - 1);
             if (t.Kind == PgTokenKind.Punct && t.Text == ";" && depth == 0)
             {
                 if (cur.Any(x => !x.IsTrivia)) result.Add(cur);
                 cur = [];
                 s.Reset();
+                brackets = 0;
                 continue;
             }
-            if (depth == 0 && t.Kind == PgTokenKind.Word)
+            if (depth == 0 && brackets == 0 && t.Kind == PgTokenKind.Word)
             {
                 if (s._started && s.Starts(i))
                 {

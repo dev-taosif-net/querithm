@@ -144,7 +144,11 @@ public sealed class TiDbLanguageService : IDialectService
                 case "BATCH":
                 {
                     var dml = code.FindIndex(t => t.Is("DELETE") || t.Is("UPDATE") || t.Is("INSERT") || t.Is("REPLACE"));
-                    var dry = code.Take(dml < 0 ? code.Count : dml).Any(t => t.Is("DRY"));
+                    // DRY RUN only where the grammar puts it, right after LIMIT n: DRY is not reserved, so `BATCH ON dry` is a
+                    // shard column (QA 2026-12-09).
+                    var limit = code.FindIndex(t => t.Is("LIMIT"));
+                    var dry = limit >= 0 && (dml < 0 || limit < dml) && limit + 3 < code.Count
+                              && code[limit + 2].Is("DRY") && code[limit + 3].Is("RUN");
                     if (dry) break;
                     yield return F("nonTransactional", "BATCH runs the statement as many transactions that commit one by one: a failure or Cancel leaves part of it done, and none of it can be rolled back.");
                     if (dml >= 0)
@@ -164,6 +168,14 @@ public sealed class TiDbLanguageService : IDialectService
                     break;
                 case "RESTORE":
                     yield return F("restore", "RESTORE writes tables from a backup over what the cluster holds.");
+                    break;
+                // QA 2026-12-09: data copied out of the cluster, and settings changed for every node (CockroachDB's crdbExport /
+                // crdbClusterSetting).
+                case "BACKUP":
+                    yield return F("backup", "BACKUP copies data out of the cluster to storage outside it.");
+                    break;
+                case "SET" when code.Count > 1 && code[1].Is("CONFIG"):
+                    yield return F("clusterConfig", "SET CONFIG changes a setting of every TiDB, TiKV or PD node of that kind in the cluster.");
                     break;
                 case "IMPORT" when code.Count > 1 && code[1].Is("INTO"):
                     yield return F("import", "IMPORT INTO loads rows outside any transaction: it cannot be rolled back, and a failure can leave part of it written.");
@@ -194,22 +206,26 @@ public sealed class TiDbLanguageService : IDialectService
 
     /// <summary>
     /// Every string literal of a BACKUP, RESTORE, IMPORT INTO or LOAD DATA statement that holds a URL (<c>://</c>) or a
-    /// query (<c>?</c>): TiDB's external storage takes its keys there. The literal is replaced by the mask, which is not a
-    /// literal, so a re-run fails instead of using a wrong location.
+    /// query (<c>?</c>): TiDB's external storage takes its keys there. In any other statement, a literal that is a URL
+    /// naming a credential (<c>SET GLOBAL tidb_cloud_storage_uri = 's3://…?secret-access-key=…'</c>, QA 2026-12-09). The
+    /// literal is replaced by the mask, which is not a literal, so a re-run fails instead of using a wrong location.
     /// </summary>
     internal static Redaction RedactStorageUrls(string text)
     {
         if (!(text.Contains("BACKUP", StringComparison.OrdinalIgnoreCase) || text.Contains("RESTORE", StringComparison.OrdinalIgnoreCase)
-              || text.Contains("IMPORT", StringComparison.OrdinalIgnoreCase) || text.Contains("LOAD", StringComparison.OrdinalIgnoreCase)))
-            return new Redaction(text, []); // exact shortcut: none of the verbs, nothing to mask
+              || text.Contains("IMPORT", StringComparison.OrdinalIgnoreCase) || text.Contains("LOAD", StringComparison.OrdinalIgnoreCase)
+              || text.Contains("://", StringComparison.Ordinal)))
+            return new Redaction(text, []); // exact shortcut: none of the verbs and no URL, nothing to mask
         var spans = new SortedDictionary<int, int>();
         foreach (var mode in Readings(text))
             foreach (var code in Statements(text, mode))
             {
                 var verb = code[0].Text.ToUpperInvariant();
-                if (verb is not ("BACKUP" or "RESTORE" or "IMPORT" or "LOAD")) continue;
+                var storage = verb is "BACKUP" or "RESTORE" or "IMPORT" or "LOAD";
                 foreach (var t in code)
-                    if (t.Kind == MySqlTokenKind.String && (t.Text.Contains("://", StringComparison.Ordinal) || t.Text.Contains('?')))
+                    if (t.Kind == MySqlTokenKind.String && (storage
+                            ? t.Text.Contains("://", StringComparison.Ordinal) || t.Text.Contains('?')
+                            : Querithm.Intelligence.PgSql.CockroachDbRedaction.HoldsUriCredential(t.Text)))
                         spans[t.Offset] = Math.Max(spans.GetValueOrDefault(t.Offset), t.Length);
             }
         if (spans.Count == 0) return new Redaction(text, []);

@@ -181,8 +181,30 @@ static class PgScopeBuilder
         if (into < 1) return false;
         var v = VerbBefore(s, into - 1);
         if (v < 0) return false;
-        insert = s[v].Is("INSERT") || s[v].Is("REPLACE");
+        // CockroachDB's UPSERT INTO names its target as INSERT INTO does (QA 2026-12-09); no other dialect has the word as a verb.
+        insert = s[v].Is("INSERT") || s[v].Is("REPLACE") || (s[v].Is("UPSERT") && UpsertVerbAt(s, v));
         return insert || s[v].Is("MERGE");
+    }
+
+    /// <summary>
+    /// UPSERT at <paramref name="v"/> is CockroachDB's verb, not a column or alias named upsert (<c>SELECT x AS upsert INTO
+    /// v</c>, PL/pgSQL's INTO): it starts the statement, follows EXPLAIN [ANALYZE | VERBOSE] or ';', or follows the ')' that
+    /// closes a CTE body (<c>WITH a AS (…) UPSERT INTO t</c>).
+    /// </summary>
+    static bool UpsertVerbAt(List<Tok> s, int v)
+    {
+        if (v == 0) return true;
+        var prev = s[v - 1];
+        if (prev.Is("EXPLAIN") || prev.Is("ANALYZE") || prev.Is("ANALYSE") || prev.Is("VERBOSE") || prev.IsP(";")) return true;
+        if (!prev.IsP(")")) return false;
+        var depth = 0;
+        for (var k = v - 1; k >= 0; k--)
+        {
+            if (s[k].IsP(")")) depth++;
+            else if (s[k].IsP("(") && --depth == 0)
+                return k >= 1 && (s[k - 1].Is("AS") || s[k - 1].Is("MATERIALIZED") || s[k - 1].Is("EXPLAIN"));
+        }
+        return false;
     }
 
     /// <summary>Index of the matching ')' for every '(' (the statement end when a parenthesis is still open).</summary>
@@ -380,7 +402,8 @@ static class PgScopeBuilder
             }
         }
         // Fourth round (L7): a word that ends a FROM item in this dialect (DuckDB QUALIFY, Oracle START …) names no item.
-        else if (s[j].IsIdent && !EndsItem(s, j))
+        // A word followed by `.` qualifies a name (ClickHouse's database `default`: `FROM default.t`, QA 2026-12-09).
+        else if (s[j].IsIdent && (!EndsItem(s, j) || (j + 1 < s.Count && s[j + 1].IsP("."))))
         {
             var chain = Chain(s, j);
             var last = chain[^1];

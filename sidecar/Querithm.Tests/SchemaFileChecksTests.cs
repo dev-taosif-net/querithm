@@ -111,6 +111,12 @@ public class SchemaFileChecksTests
     [Theory]
     [InlineData("mssql", ModuleKind.Procedure, "CREATE PROCEDURE dbo.m AS SELECT 1", true)]
     [InlineData("mssql", ModuleKind.Procedure, "ALTER PROCEDURE dbo.m AS SELECT 1", true)] // the script makes it CREATE OR ALTER
+    // QA 2026-12-09: SQL Server keeps CREATE PROC as written.
+    [InlineData("mssql", ModuleKind.Procedure, "CREATE PROC dbo.m AS SELECT 1", true)]
+    [InlineData("mssql", ModuleKind.Procedure, "create proc dbo.m AS SELECT 1", true)]
+    [InlineData("mssql", ModuleKind.Procedure, "ALTER PROC dbo.m AS SELECT 1", true)]
+    [InlineData("mssql", ModuleKind.View, "CREATE PROC dbo.m AS SELECT 1", false)]
+    [InlineData("mysql", ModuleKind.Procedure, "CREATE DEFINER = proc@localhost FUNCTION m() RETURNS INT RETURN 1", false)] // a definer named proc
     [InlineData("mssql", ModuleKind.Procedure, "DROP TABLE dbo.x", false)]
     [InlineData("mssql", ModuleKind.View, "DROP TABLE dbo.x CREATE VIEW dbo.m AS SELECT 1", false)] // T-SQL needs no ';'
     [InlineData("mssql", ModuleKind.View, "CREATE PROCEDURE dbo.m AS SELECT 1", false)] // CREATE of another kind

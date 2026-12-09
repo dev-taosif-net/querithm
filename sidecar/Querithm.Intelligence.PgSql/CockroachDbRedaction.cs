@@ -54,7 +54,7 @@ public static class CockroachDbRedaction
     }
 
     /// <summary>A literal that is a URI with a query string naming a credential, or with <c>user:password@</c>.</summary>
-    internal static bool HoldsUriCredential(string literal)
+    public static bool HoldsUriCredential(string literal)
     {
         var scheme = literal.IndexOf("://", StringComparison.Ordinal);
         if (scheme < 0) return false;

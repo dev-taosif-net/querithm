@@ -298,6 +298,30 @@ public sealed class PgLanguageService : IDialectService
         {
             var first = words[0];
             void Add(string rule, string description) => add(rule, description + context, first.Line);
+            // A parenthesized query is read from inside: `(WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)` runs the
+            // DELETE on PostgreSQL and CockroachDB (QA 2026-12-09, review round 5; pre-existing). Every leading layer is
+            // unwrapped in one pass over the matching parentheses (one copy, no nesting budget spent: `((((SELECT 1))))` is no
+            // finding however deep). What follows a layer's ')' (ORDER BY, LIMIT, UNION …) cannot hold a data-modifying CTE:
+            // both servers refuse one outside the top level.
+            if (IsOpen(first))
+            {
+                var match = new int[words.Count];
+                var open = new Stack<int>();
+                for (var k = 0; k < words.Count; k++)
+                {
+                    if (IsOpen(words[k])) open.Push(k);
+                    else if (words[k].Kind == PgTokenKind.Punct && words[k].Text == ")" && open.Count > 0) match[open.Pop()] = k;
+                }
+                while (open.Count > 0) match[open.Pop()] = words.Count;
+                int from = 0, to = words.Count;
+                while (from < to && IsOpen(words[from]))
+                {
+                    to = Math.Min(match[from], to);
+                    from++;
+                }
+                if (from < to) StatementCore(words.GetRange(from, to - from), add, context);
+                return;
+            }
             if (first.Is("EXPLAIN"))
             {
                 if (ExplainTarget(words) is { } target) Statement(target, add, " EXPLAIN ANALYZE runs the statement.");
@@ -392,6 +416,13 @@ public sealed class PgLanguageService : IDialectService
             else if (first.Text == "\\" && words.Count > 1 && (words[1].Is("c") || words[1].Is("connect")) && words.Count > 2) Use = words[2].Text;
         }
 
+        /// <summary>An opening parenthesis (not one inside a string or a name).</summary>
+        static bool IsOpen(PgToken t) => t.Kind == PgTokenKind.Punct && t.Text == "(";
+
+        /// <summary>A quoted option name that is ANALYZE: "analyze" to PostgreSQL, in any case to CockroachDB.</summary>
+        static bool QuotedAnalyze(PgToken t) =>
+            t.Kind == PgTokenKind.QuotedIdent && (string.Equals(t.Text, "\"analyze\"", StringComparison.OrdinalIgnoreCase) || string.Equals(t.Text, "\"analyse\"", StringComparison.OrdinalIgnoreCase));
+
         /// <summary>
         /// The statement EXPLAIN executes, or null when it only plans it. <c>EXPLAIN ANALYZE [VERBOSE] stmt</c> and
         /// <c>EXPLAIN (ANALYZE [true|on|1], ...) stmt</c> execute; <c>EXPLAIN (ANALYZE false) stmt</c> does not.
@@ -403,14 +434,31 @@ public sealed class PgLanguageService : IDialectService
             if (i < words.Count && words[i].Text == "(")
             {
                 var close = Close(words, i);
+                var unicodeName = false;
                 for (var k = i + 1; k < close; k++)
-                    if ((words[k].Is("ANALYZE") || words[k].Is("ANALYSE")) && words[k - 1].Text is "(" or ",")
+                {
+                    // A quoted option name is the same option: "analyze" on PostgreSQL, any case on CockroachDB (it upper-cases
+                    // option names), review rounds 4–5 of the QA (pre-existing).
+                    if ((words[k].Is("ANALYZE") || words[k].Is("ANALYSE") || QuotedAnalyze(words[k])) && words[k - 1].Text is "(" or ",")
                         analyze = !(k + 1 < close && (words[k + 1].Is("FALSE") || words[k + 1].Is("OFF") || words[k + 1].Is("NO") || words[k + 1].Text == "0"));
+                    // U&"…" spells a name in escapes this reading does not undo (PostgreSQL runs `EXPLAIN (U&"\0061nalyze") DELETE`):
+                    // any such option counts as ANALYZE (fail closed, as DoBlock reads U&'…').
+                    if (words[k].Kind == PgTokenKind.QuotedIdent && k >= 2 && words[k - 1].Text == "&" && words[k - 2].Is("U")) unicodeName = true;
+                }
+                analyze |= unicodeName;
                 i = close + 1;
             }
             else
+            {
                 for (; i < words.Count && (words[i].Is("ANALYZE") || words[i].Is("ANALYSE") || words[i].Is("VERBOSE")); i++)
                     analyze |= !words[i].Is("VERBOSE");
+                // CockroachDB's EXPLAIN ANALYZE (DEBUG | PLAN | DISTSQL | VERBOSE …) stmt: options after ANALYZE, which run the
+                // statement like any EXPLAIN ANALYZE (QA 2026-12-09). A parenthesized query there (`(SELECT …)`, `(WITH …)`,
+                // PostgreSQL's form) is the statement itself and is kept.
+                if (analyze && i + 1 < words.Count && words[i].Text == "(" && words[i + 1].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent
+                    && !(words[i + 1].Is("SELECT") || words[i + 1].Is("WITH") || words[i + 1].Is("VALUES") || words[i + 1].Is("TABLE")))
+                    i = Close(words, i) + 1;
+            }
             return analyze && i < words.Count ? words.GetRange(i, words.Count - i) : null;
         }
 

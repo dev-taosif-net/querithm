@@ -584,6 +584,10 @@ public sealed class SqliteDataCompareTests
         Assert.True(KeyComparers.ValuesEqual(ValueKind.Dynamic, ValueKind.Float, "rInf", "Infinity", o));
         Assert.True(KeyComparers.ValuesEqual(ValueKind.Integer, ValueKind.Dynamic, "5", "i5", o));
         Assert.False(KeyComparers.ValuesEqual(ValueKind.Binary, ValueKind.Dynamic, "\\x05", "t05", o));
+        // QA 2026-12-09: ISO text with Z or an offset against a typed date/time column is its UTC time on every computer.
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Dynamic, ValueKind.DateTime, "t2024-01-05T10:00:00Z", "2024-01-05 10:00:00", o));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Dynamic, ValueKind.DateTime, "t2024-01-05T10:00:00+06:00", "2024-01-05 04:00:00", o));
+        Assert.True(KeyComparers.TryDateTime("2024-01-05T10:00:00+06:00", out var utc) && utc == new DateTime(2024, 1, 5, 4, 0, 0));
         // The class tag is part of the value: a typed text that happens to read like a tagged one is another value.
         Assert.False(KeyComparers.ValuesEqual(ValueKind.Dynamic, ValueKind.Text, "the", "the", o));
         Assert.False(KeyComparers.ValuesEqual(ValueKind.Text, ValueKind.Dynamic, "i5", "i5", o));

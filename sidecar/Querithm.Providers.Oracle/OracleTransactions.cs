@@ -123,12 +123,16 @@ public sealed class OracleTransactions : ITransactionControl
     /// one is open, and the refusal leaves that transaction as it was. Accepted, it began a new read-only transaction
     /// because a typed COMMIT, ROLLBACK or DDL had ended Querithm's; that probe is rolled back at once (it holds nothing).
     /// </summary>
-    static async Task<bool> ReadOnlyStillOpenAsync(OracleConnection c, CancellationToken ct)
+    internal static async Task<bool> ReadOnlyStillOpenAsync(OracleConnection c, CancellationToken ct, Action? accepted = null)
     {
         if (!ReadOnlyBegun(c)) return false;
         try { await ExecuteAsync(c, "SET TRANSACTION READ ONLY", ct).ConfigureAwait(false); }
         catch (OracleException ex) when (ex.Number == SetTransactionNotFirst) { return true; }
-        await ExecuteAsync(c, "ROLLBACK", ct).ConfigureAwait(false);
+        accepted?.Invoke(); // tests: the caller's token fires here
+        // The probe's own transaction is ended whatever the caller's token does now: left open, it would keep the tab read-only
+        // (ORA-01456 on its next write) while the state read reports Unknown (QA 2026-12-09). Bounded by the cleanup limit.
+        using var cleanup = Cleanup.Start();
+        await ExecuteAsync(c, "ROLLBACK", cleanup.Token).ConfigureAwait(false);
         return false;
     }
 

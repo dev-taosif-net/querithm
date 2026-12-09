@@ -28,7 +28,87 @@ public sealed class CockroachDbLanguageService : IDialectService
     public const string DatabaseSwitchRefusal =
         "This statement switches the connection to another database. Querithm keeps a separate set of connections for each CockroachDB database, so a switched connection would run other statements in the wrong database: choose the database in the tab's database list instead of USE, SET database or set_config('database', …).";
 
-    public Classification Classify(string text)
+    public Classification Classify(string text) => Classify(text, 0);
+
+    /// <summary>How many <c>[ … ]</c> statement sources inside each other are read; deeper ones are read by their words only.</summary>
+    internal const int MaxSourceDepth = 8;
+
+    /// <summary>The verbs that change rows or schema: a statement source nested past <see cref="MaxSourceDepth"/> holding one is a finding (fail closed).</summary>
+    static readonly string[] WriteVerbs = ["DELETE", "UPDATE", "INSERT", "UPSERT", "DROP", "TRUNCATE", "ALTER", "CREATE", "GRANT", "REVOKE", "BACKUP", "RESTORE", "IMPORT", "EXPORT", "CANCEL", "PAUSE", "RESUME", "SET", "RESET", "USE", "EXECUTE", "EXPERIMENTAL", "REFRESH", "REASSIGN"];
+
+    /// <summary>Words after a first word that make it an expression (<c>ARRAY[update IS NULL]</c>), not a statement.</summary>
+    static readonly HashSet<string> ExpressionWords = new(["IS", "ISNULL", "NOTNULL", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "SIMILAR", "COLLATE"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Reserved words that start a statement: never a column, so whatever follows them is that statement.</summary>
+    static readonly HashSet<string> ReservedStarts = new(["SELECT", "WITH", "VALUES", "TABLE"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether <c>[ … ]</c> between <paramref name="open"/> and <paramref name="close"/> can hold a statement: a reserved
+    /// statement word (SELECT, WITH, VALUES, TABLE) not followed by <c>,</c> or <c>.</c>; two words, as every other statement
+    /// starts (<c>DELETE FROM</c>, <c>UPDATE t</c>, <c>SHOW TABLES</c>, <c>USE db</c>, a statement no list here knows);
+    /// <c>EXPLAIN (…)</c>; or <c>(</c>. An array literal or subscript — <c>ARRAY[1, 2]</c>, <c>a[i + 1]</c>,
+    /// <c>ARRAY[use, b]</c>, <c>a[delete - 1]</c> — is not read as a statement, but is looked into (<see cref="StatementSources"/>).
+    /// </summary>
+    static bool StatementLike(List<PgToken> words, int open, int close)
+    {
+        var first = words[open + 1];
+        if (first.Text == "(" && first.Kind is PgTokenKind.Punct or PgTokenKind.Operator) return true;
+        if (first.Kind != PgTokenKind.Word || open + 2 >= close) return false;
+        var next = words[open + 2];
+        if (ReservedStarts.Contains(first.Text)) return next.Text is not ("," or ".");
+        if (first.Is("EXPLAIN") && next.Text == "(") return true;
+        // UPDATE <table> … SET whatever the table is called (`UPDATE between SET`: BETWEEN is not reserved), review round 4:
+        // the SET at the source's own level before any ',' (`ARRAY[update, set]` is two columns), within a table reference's
+        // length (so nested `a[update[update[…` stays linear).
+        if (first.Is("UPDATE") && UpdateSetFollows(words, open + 2, Math.Min(close, open + 2 + 64))) return true;
+        return next.Kind == PgTokenKind.QuotedIdent || (next.Kind == PgTokenKind.Word && !ExpressionWords.Contains(next.Text));
+    }
+
+    /// <summary>A SET at depth 0 of <paramref name="from"/>..<paramref name="to"/>, before any ',' there.</summary>
+    static bool UpdateSetFollows(List<PgToken> words, int from, int to)
+    {
+        var depth = 0;
+        for (var k = from; k < to; k++)
+        {
+            var t = words[k];
+            if (t.Kind is PgTokenKind.String or PgTokenKind.DollarString or PgTokenKind.QuotedIdent) continue;
+            if (t.Text is "(" or "[" or "{") depth++;
+            else if (t.Text is ")" or "]" or "}") depth--;
+            else if (depth == 0 && t.Text == ",") return false;
+            else if (depth == 0 && t.Is("SET")) return true;
+            if (depth < 0) return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Each <c>[ … ]</c> of the statement that can hold a statement (<see cref="StatementLike"/>) and is not inside another
+    /// such one, with its matching <c>]</c> (or the statement's end), in order. A bracket that cannot hold one (an array
+    /// literal or subscript) is looked into: <c>ARRAY[x, (SELECT 1 FROM [DELETE FROM t RETURNING 1])]</c> holds a source
+    /// (review round 2 of the QA fix).
+    /// </summary>
+    internal static List<(int Open, int Close)> StatementSources(List<PgToken> words)
+    {
+        static bool Bracket(PgToken t, string b) => t.Text == b && t.Kind is not (PgTokenKind.String or PgTokenKind.DollarString or PgTokenKind.QuotedIdent);
+        var close = new int[words.Count];
+        var open = new Stack<int>();
+        for (var k = 0; k < words.Count; k++)
+        {
+            if (Bracket(words[k], "[")) open.Push(k);
+            else if (Bracket(words[k], "]") && open.Count > 0) close[open.Pop()] = k;
+        }
+        while (open.Count > 0) close[open.Pop()] = words.Count;
+        var found = new List<(int, int)>();
+        for (var k = 0; k < words.Count; k++)
+        {
+            if (!Bracket(words[k], "[") || close[k] <= k + 1 || !StatementLike(words, k, close[k])) continue;
+            found.Add((k, close[k]));
+            k = close[k]; // what is inside is read with the source
+        }
+        return found;
+    }
+
+    Classification Classify(string text, int depth)
     {
         var classification = _pg.Classify(text);
         var findings = new List<DestructiveFinding>();
@@ -38,6 +118,30 @@ public sealed class CockroachDbLanguageService : IDialectService
         {
             var outer = stmt.Where(t => !t.IsTrivia).ToList();
             if (outer.Count == 0) continue;
+            // A `[ … ]` statement source runs a statement of its own (`SELECT * FROM [DELETE FROM t RETURNING 1]`): the PostgreSQL
+            // rules above never see it as one, so each outermost source is read whole, as a statement, here (QA 2026-12-09).
+            var read = StatementSources(outer);
+            foreach (var (open, close) in read)
+            {
+                var from = outer[open + 1].Offset;
+                var sub = text[from..(outer[close - 1].Offset + outer[close - 1].Length)];
+                if (depth + 1 >= MaxSourceDepth)
+                {
+                    var verb = outer.Skip(open + 1).Take(close - open - 1).FirstOrDefault(t => WriteVerbs.Any(t.Is));
+                    if (verb.Text != null)
+                        findings.Add(new DestructiveFinding
+                        {
+                            Rule = "crdbNestedSource", Statement = Snippet(text, outer), Line = outer[open].Line, Column = 1,
+                            Description = $"A statement nested more than {MaxSourceDepth} levels deep in [ … ] holds {verb.Text.ToUpperInvariant()}: it is not read further, so it is treated as one that changes data.",
+                        });
+                    continue;
+                }
+                var inner = Classify(sub, depth + 1);
+                foreach (var f in inner.Destructive)
+                    findings.Add(f with { Line = f.Line + outer[open + 1].Line - 1 });
+                refusal ??= inner.Refusal;
+                ddl |= inner.HasDdl;
+            }
             // set_config anywhere in the statement, read once over all of it (bodies included).
             if (SetsDatabaseConfig(outer, 0)) refusal ??= DatabaseSwitchRefusal;
             // The statement itself, every statement source it holds (a CTE body `AS (…)` / `AS MATERIALIZED (…)`, and `[…]`:
@@ -45,8 +149,11 @@ public sealed class CockroachDbLanguageService : IDialectService
             // EXPLAIN [ANALYZE] holds (CockroachDB prepares USE, SET, SET CLUSTER SETTING, BACKUP …, and EXPLAIN ANALYZE runs
             // them; measured), a few levels deep. Each is read from its first words only, by offset: no copies.
             var seen = new HashSet<(string, string)>();
-            foreach (var start in StatementStarts(outer))
+            var r = 0;
+            foreach (var start in StatementStarts(outer)) // in order, as read is
             {
+                while (r < read.Count && read[r].Close <= start) r++;
+                if (r < read.Count && start > read[r].Open) continue; // inside a source read whole, as a statement, above
                 var at = start;
                 for (var level = 0; at >= 0 && at < outer.Count && level < 4; at = Inner(outer, at), level++)
                 {
@@ -63,9 +170,10 @@ public sealed class CockroachDbLanguageService : IDialectService
             }
         }
         if (findings.Count == 0 && refusal == null && !ddl) return classification;
+        var known = classification.Destructive.Select(f => (f.Rule, f.Description, f.Statement, f.Line)).ToHashSet();
         return classification with
         {
-            Destructive = [.. classification.Destructive, .. findings], Refusal = classification.Refusal ?? refusal, HasDdl = classification.HasDdl || ddl,
+            Destructive = [.. classification.Destructive, .. findings.Where(f => known.Add((f.Rule, f.Description, f.Statement, f.Line)))], Refusal = classification.Refusal ?? refusal, HasDdl = classification.HasDdl || ddl,
         };
     }
 

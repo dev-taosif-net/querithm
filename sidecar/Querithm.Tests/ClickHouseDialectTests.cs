@@ -158,6 +158,7 @@ public class ClickHouseDialectTests
     [InlineData("ALTER TABLE t ADD COLUMN b Int32", true)]
     [InlineData("SELECT 1", false)]
     [InlineData("INSERT INTO t VALUES (1)", false)]
+    [InlineData("RESTORE TABLE t FROM Disk('backups', 'b.zip')", true)] // review round 3: restored tables reach the explorer
     public void Ddl_is_flagged_so_the_snapshot_is_read_again(string sql, bool ddl) => Assert.Equal(ddl, Lang.Classify(sql).HasDdl);
 
     [Theory]
@@ -223,6 +224,12 @@ public class ClickHouseDialectTests
     [InlineData("CREATE TABLE f ENGINE = ArrowFlight('h:8815', 'ds', 'user', 'Secr3t!pw')", "Secr3t!pw")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Authorization' = 'Bearer Secr3tTok'))", "Bearer Secr3tTok")]
     [InlineData("CREATE NAMED COLLECTION c AS url = 'https://u:Secr3t!pw@h/x'", "Secr3t!pw")]
+    // QA 2026-12-09: database engines that take a password, and s3's session token.
+    [InlineData("CREATE DATABASE d ENGINE = MaterializedMySQL('h:3306', 'db', 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("CREATE TABLE t (a UInt8) ENGINE = ExternalDistributed('PostgreSQL', 'h:5432', 'db', 't', 'user', 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("SELECT * FROM s3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'Secr3tSessionTok')", "Secr3tSessionTok")]
+    [InlineData("SELECT * FROM icebergS3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'Secr3tSessionTok')", "Secr3tSessionTok")]
+    [InlineData("SELECT * FROM deltaLakeCluster('c', 'https://b/k', 'AKIAX', 'Secr3tKey/abc', 'Secr3tSessionTok')", "Secr3tSessionTok")]
     // Review round 3: the dictionary header form and the *Cluster functions.
     [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(HTTP(url 'https://h/d' format 'TSV' headers(header(name 'Authorization' value 'Bearer Secr3tTok')))) LAYOUT(FLAT()) LIFETIME(0)", "Bearer Secr3tTok")]
     [InlineData("SELECT * FROM icebergS3Cluster('c', 'https://b/t', 'AKIAX', 'Secr3tKey/abc')", "Secr3tKey/abc")]

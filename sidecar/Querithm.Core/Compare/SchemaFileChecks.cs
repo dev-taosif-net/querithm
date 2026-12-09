@@ -229,6 +229,8 @@ public static class SchemaFileChecks
         {
             // PACKAGE is not PACKAGE BODY.
             if (Matches(code, i, kind)) return !(kind is ["PACKAGE"] && i + 1 < code.Count && code[i + 1].Equals("BODY", StringComparison.OrdinalIgnoreCase));
+            // SQL Server keeps CREATE PROC as written, and its saved definition is that text (QA 2026-12-09).
+            if (kind is ["PROCEDURE"] && code[i].Equals("PROC", StringComparison.OrdinalIgnoreCase) && code[i - 1] is not ("=" or "@")) return true;
             var t = code[i];
             // A DEFINER value: the token after '=', and MySQL's @host (one token, or '@' and the host).
             if (HeaderWords.Contains(t) || t is "=" or "@" || code[i - 1] is "=" or "@" || t.StartsWith('@')) continue;

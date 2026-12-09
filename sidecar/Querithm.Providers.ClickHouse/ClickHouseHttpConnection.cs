@@ -127,6 +127,9 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         var handler = new SocketsHttpHandler
         {
             UseProxy = false,
+            // A redirect would send the statement (user data) again to wherever the server or a proxy points, and under any
+            // TLS mode but Verify full to any host: the request fails with the redirect status instead (QA 2026-12-09).
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None, // the driver decodes compressed responses itself
             // Below the server's keep_alive_timeout (30 s by default), so an idle socket is dropped here before the server
             // closes it under a new request.

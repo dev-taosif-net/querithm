@@ -36,20 +36,25 @@ public sealed class ClickHouseLanguageService : IDialectService
             // redis: the engine form Redis('host:port', db_index, 'password') and the table function redis('host:port', 'key',
             // 'structure', db_index, 'password').
             ["MYSQL"] = [3, 4], ["POSTGRESQL"] = [3, 4], ["MATERIALIZEDPOSTGRESQL"] = [3, 4], ["MONGODB"] = [3, 4], ["REDIS"] = [2, 3, 4],
+            // The database engine MaterializedMySQL('host:port', 'db', 'user', 'password') and
+            // ExternalDistributed('MySQL' | 'PostgreSQL', 'host:port', 'db', 'table', 'user', 'password') (QA 2026-12-09).
+            ["MATERIALIZEDMYSQL"] = [2, 3], ["EXTERNALDISTRIBUTED"] = [4, 5],
             // remote('addresses', db, table | 'db.table', 'user', 'password'): position 3 is the user or the password.
             ["REMOTE"] = [3, 4], ["REMOTESECURE"] = [3, 4],
             // s3 / gcs / oss / cosn('url', 'access_key_id', 'secret_access_key', …).
-            ["S3"] = [1, 2], ["S3CLUSTER"] = [2, 3], ["GCS"] = [1, 2], ["OSS"] = [1, 2], ["COSN"] = [1, 2],
+            // s3's fourth argument is a session token when keys are given (or the format: masking it is harmless, QA 2026-12-09).
+            ["S3"] = [1, 2, 3], ["S3CLUSTER"] = [2, 3, 4], ["GCS"] = [1, 2], ["OSS"] = [1, 2], ["COSN"] = [1, 2],
             // azureBlobStorage('connection string' | 'url', 'container', 'path', 'account_name', 'account_key', …): an Azure
             // connection string carries AccountKey / SharedAccessSignature, so the first argument is masked whatever it holds.
             ["AZUREBLOBSTORAGE"] = [0, 4], ["AZUREBLOBSTORAGECLUSTER"] = [1, 5],
             // The engines and table functions that take S3 keys or an Azure connection string the same way.
-            ["S3QUEUE"] = [1, 2], ["ICEBERG"] = [1, 2], ["ICEBERGS3"] = [1, 2], ["DELTALAKE"] = [1, 2], ["HUDI"] = [1, 2],
+            // … and the session token after the keys, as s3 (review round 2 of the QA fix).
+            ["S3QUEUE"] = [1, 2, 3], ["ICEBERG"] = [1, 2, 3], ["ICEBERGS3"] = [1, 2, 3], ["DELTALAKE"] = [1, 2, 3], ["HUDI"] = [1, 2, 3],
             ["AZUREQUEUE"] = [0, 4], ["ICEBERGAZURE"] = [0, 4], ["DELTALAKEAZURE"] = [0, 4],
             // ArrowFlight('host:port', 'dataset', 'user', 'password'); YTsaurus('url', 'path', 'oauth_token').
             ["ARROWFLIGHT"] = [2, 3], ["YTSAURUS"] = [2],
             // The *Cluster forms take the cluster name first.
-            ["ICEBERGS3CLUSTER"] = [2, 3], ["ICEBERGCLUSTER"] = [2, 3], ["DELTALAKECLUSTER"] = [2, 3], ["HUDICLUSTER"] = [2, 3], ["GCSCLUSTER"] = [2, 3],
+            ["ICEBERGS3CLUSTER"] = [2, 3, 4], ["ICEBERGCLUSTER"] = [2, 3, 4], ["DELTALAKECLUSTER"] = [2, 3, 4], ["HUDICLUSTER"] = [2, 3, 4], ["GCSCLUSTER"] = [2, 3],
             ["ICEBERGAZURECLUSTER"] = [1, 5], ["DELTALAKEAZURECLUSTER"] = [1, 5],
         },
         ConnectionArguments = new Dictionary<string, int[]>
@@ -59,7 +64,7 @@ public sealed class ClickHouseLanguageService : IDialectService
         },
         Extra = AuthMethodSecret,
         Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "_HASH",
-            "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "AUTHORIZATION", "COOKIE", "://"],
+            "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "EXTERNALDISTRIBUTED", "AUTHORIZATION", "COOKIE", "://"],
     };
 
     /// <summary>
@@ -176,7 +181,7 @@ public sealed class ClickHouseLanguageService : IDialectService
     }
 
     /// <summary>Words that start a DDL statement (the snapshot is read again after a run that has one).</summary>
-    static readonly HashSet<string> DdlVerbs = Set("CREATE", "REPLACE", "ALTER", "DROP", "RENAME", "TRUNCATE", "ATTACH", "DETACH", "EXCHANGE", "UNDROP", "GRANT", "REVOKE");
+    static readonly HashSet<string> DdlVerbs = Set("CREATE", "REPLACE", "ALTER", "DROP", "RENAME", "TRUNCATE", "ATTACH", "DETACH", "EXCHANGE", "UNDROP", "GRANT", "REVOKE", "RESTORE");
 
     static void Statement(List<PgToken> code, string excerpt, List<DestructiveFinding> findings, ref bool ddl, ref bool begins, ref bool ends)
     {
@@ -202,9 +207,25 @@ public sealed class ClickHouseLanguageService : IDialectService
             Add("alter", "CREATE OR REPLACE replaces an existing object (a table's rows with it).");
         else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "DEDUPLICATE")) Add("deduplicate", "OPTIMIZE … DEDUPLICATE removes rows it finds duplicated; they cannot be brought back.");
         else if (verb.Is("KILL")) Add("kill", $"KILL {Word(code, verbAt + 1)} stops work running on the server, also work of other users.");
+        // QA 2026-12-09: data copied out of the server, and tables written from a backup (CockroachDB's crdbExport / crdbRestore).
+        else if (verb.Is("BACKUP")) Add("backup", "BACKUP copies data out of the server to storage outside it.");
+        else if (verb.Is("RESTORE")) Add("restore", "RESTORE writes tables or whole databases from a backup (with allow_non_empty_tables, into tables that hold rows).");
+        // INSERT INTO [TABLE] FUNCTION f(…).
+        else if (verb.Is("INSERT") && FunctionAt(code, verbAt) is { } fn)
+            Add("export", $"INSERT INTO FUNCTION {Word(code, fn + 1)} writes rows to a system outside this server.");
         else if (verb.Is("SYSTEM")) Add("system", $"SYSTEM {Word(code, verbAt + 1)} changes how the whole server runs (caches, merges, replication, shutdown).");
         else if (verb.Is("BEGIN") || (verb.Is("START") && code.Count > verbAt + 1 && code[verbAt + 1].Is("TRANSACTION"))) begins = true;
         else if (verb.Is("COMMIT") || verb.Is("ROLLBACK")) ends = true;
+    }
+
+    /// <summary>Where FUNCTION stands in <c>INSERT INTO [TABLE] FUNCTION …</c> starting at <paramref name="verbAt"/>, else null.</summary>
+    static int? FunctionAt(List<PgToken> code, int verbAt)
+    {
+        var i = verbAt + 1;
+        if (i >= code.Count || !code[i].Is("INTO")) return null;
+        i++;
+        if (i < code.Count && code[i].Is("TABLE")) i++;
+        return i < code.Count && code[i].Is("FUNCTION") ? i : null;
     }
 
     /// <summary>The rule of an <c>ALTER TABLE … DELETE / UPDATE</c> mutation (rows changed in the background, no undo), else null.</summary>

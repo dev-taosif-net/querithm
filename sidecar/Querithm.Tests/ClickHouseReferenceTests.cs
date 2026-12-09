@@ -90,6 +90,25 @@ public class ClickHouseReferenceTests
 
     // ---------------------------------------------------------------------------------------------- queries
 
+    // QA 2026-12-09: `default` is ClickHouse's standard database and the server stores view queries qualified with it, but the
+    // word also ends a FROM item in the shared rules: `default.t` was no reference at all.
+    [Theory]
+    [InlineData("SELECT a FROM default.t", "default.t", 8)]
+    [InlineData("CREATE VIEW default.v (`x` UInt64) AS SELECT t.x FROM default.t", "default.t", 8)]
+    [InlineData("INSERT INTO default.t (x) VALUES (1)", "default.t", 8)]
+    [InlineData("SELECT 1 FROM default.src AS s JOIN default.t ON s.id = t.x", "default.t", 8)]
+    public void A_name_qualified_with_the_default_database_is_found(string sql, string part, int add)
+    {
+        var target = new RefTarget(RefKind.Table, "default", "t");
+        var ctx = new RefContext
+        {
+            DefaultSchema = "default",
+            Columns = (s, t) => (s, t) switch { ("default", "t") => ["x"], ("default", "src") => ["id"], _ => null },
+            SchemasOf = n => n is "t" or "src" or "v" ? ["default"] : [],
+        };
+        Assert.Contains((At(sql, part, 0, add), RefConfidence.Exact), F.Find(sql, target, ctx).Hits.Select(h => (h.Offset, h.Confidence)));
+    }
+
     [Fact]
     public void Tables_and_columns_through_aliases_and_database_qualified_names()
     {
