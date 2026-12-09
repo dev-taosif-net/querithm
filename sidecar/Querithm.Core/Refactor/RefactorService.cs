@@ -631,6 +631,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var warnings = new List<string>();
         bool Accepted(Found f) => f.Hit.Confidence == RefConfidence.Exact ? !exclude.Contains(HitId(f)) : include.Contains(HitId(f));
         var accepted = r.Found.Where(Accepted).ToList();
+        // A hit the finder lists but never rewrites (a dictionary's source query): ticking it refuses the rename with why.
+        if (accepted.FirstOrDefault(f => f.Hit.NotRenamed) is { } notRenamed)
+            throw QuerithmException.Invalid(notRenamed.Hit.Reason ?? "This reference is not rewritten by a rename: change it by hand.");
         // A routine the script leaves out (DuckDB macros): shown with its rewritten text, its hits not tickable, so its
         // possible hits are not counted as left for the user to tick (review of 2026-12-07).
         var serverUpdated = r.ServerUpdated.Select(o => o.Id).ToHashSet();

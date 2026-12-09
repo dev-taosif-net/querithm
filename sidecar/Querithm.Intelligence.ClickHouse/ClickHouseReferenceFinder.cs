@@ -138,7 +138,50 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         return (-1, -1, -1, -1, -1);
     }
 
-    const string SourceQueryReason = "the dictionary loads with its own source query, which names it: after the rename its next load fails";
+    const string SourceQueryReason = "the dictionary's source query or condition names it: after the rename its next load fails. This text is not rewritten here: change the dictionary's SOURCE by hand";
+
+    /// <summary>SOURCE(CLICKHOUSE(…)) keys whose string value is SQL text, not a name.</summary>
+    static readonly HashSet<string> SourceTextKeys = new(StringComparer.OrdinalIgnoreCase) { "QUERY", "WHERE", "UPDATE_FIELD", "INVALIDATE_QUERY" };
+
+    /// <summary>
+    /// The tokens of a dictionary's definition that can name a source column (review round 3 of lead review 2): each attribute's
+    /// name and its EXPRESSION / DEFAULT expression (not its type, nor HIERARCHICAL / INJECTIVE / IS_OBJECT_ID), the PRIMARY KEY
+    /// list and RANGE(MIN … MAX …). Type names, LAYOUT, LIFETIME, SETTINGS, COMMENT and ON CLUSTER are never columns.
+    /// </summary>
+    static IEnumerable<int> ColumnPlaces(List<PgToken> c, ClickHouseCreateHeader h)
+    {
+        if (h.Columns is { } cols)
+        {
+            var depth = 0;
+            var expectName = true;
+            var inExpression = false;
+            for (var k = cols.Open + 1; k < cols.Close; k++)
+            {
+                if (P(c, k, "(")) { depth++; continue; }
+                if (P(c, k, ")")) { depth--; continue; }
+                if (depth == 0 && P(c, k, ",")) { expectName = true; inExpression = false; continue; }
+                if (expectName && Ident(c[k])) { expectName = false; yield return k; continue; }
+                if (depth == 0 && c[k].Kind == PgTokenKind.Word)
+                {
+                    if (c[k].Is("EXPRESSION") || c[k].Is("DEFAULT")) { inExpression = true; continue; }
+                    if (c[k].Is("HIERARCHICAL") || c[k].Is("INJECTIVE") || c[k].Is("IS_OBJECT_ID")) { inExpression = false; continue; }
+                }
+                if (inExpression && Ident(c[k]) && !P(c, k + 1, "(")) yield return k;
+            }
+        }
+        for (var k = (h.Columns?.Close ?? h.Name[^1]) + 1; k + 1 < h.End; k++)
+        {
+            if (c[k].Is("PRIMARY") && c[k + 1].Is("KEY"))
+                for (var m = k + 2; m < h.End && Ident(c[m]); m += 2)
+                {
+                    yield return m;
+                    if (!P(c, m + 1, ",")) break;
+                }
+            if (c[k].Is("RANGE") && P(c, k + 1, "("))
+                for (var m = k + 2; m + 1 < h.End && !P(c, m, ")"); m++)
+                    if ((c[m].Is("MIN") || c[m].Is("MAX")) && Ident(c[m + 1])) yield return m + 1;
+        }
+    }
 
     /// <summary>Whether a dictionary's source query (a string) names <paramref name="name"/> as a name, on its own tokens.</summary>
     static bool QueryNames(PgToken query, string name)
@@ -226,7 +269,7 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                     if (IsTable(target, ownSchema, ownName)) Hit(h.Name[^1], RefConfidence.Exact, null, definition: true);
                     if (source is { } s && IsTable(target, s.Schema, s.Name))
                         Hit(table, s.Exact ? RefConfidence.Exact : RefConfidence.Possible, s.Exact ? null : NoDatabaseReason);
-                    else if (queryReads) Hit(query, RefConfidence.Possible, SourceQueryReason);
+                    else if (queryReads) hits.TryAdd(c[query].Offset, new RefHit(c[query].Offset, c[query].Length, RefConfidence.Possible, SourceQueryReason, NotRenamed: true));
                 }
                 else if (target.Kind == RefKind.Column && (source is { } s && IsTable(target, s.Schema, s.Name) || queryReads))
                 {
@@ -234,12 +277,11 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                     // attributes, their EXPRESSION / DEFAULT expressions and the PRIMARY KEY (names compared exactly, as the
                     // server does). Inside SOURCE(…): only its strings (QUERY, UPDATE_FIELD, WHERE …), each on its own tokens; its
                     // words are parameter keys and the table's own name.
-                    for (var k = h.Name[^1] + 1; k < h.End; k++)
-                    {
-                        var inSource = sourceFrom >= 0 && k > sourceFrom && k < sourceTo;
-                        if (!inSource && Ident(c[k]) && N.Equals(Name(c[k]), target.Column)) Hit(k, RefConfidence.Possible, AttributeReason);
-                        else if (inSource && c[k].Kind == PgTokenKind.String && QueryNames(c[k], target.Column!)) Hit(k, RefConfidence.Possible, SourceQueryReason);
-                    }
+                    foreach (var k in ColumnPlaces(c, h))
+                        if (N.Equals(Name(c[k]), target.Column)) Hit(k, RefConfidence.Possible, AttributeReason);
+                    for (var k = sourceFrom + 1; sourceFrom >= 0 && k + 1 < sourceTo; k++)
+                        if (c[k].Kind == PgTokenKind.Word && SourceTextKeys.Contains(c[k].Text) && c[k + 1].Kind == PgTokenKind.String && QueryNames(c[k + 1], target.Column!))
+                            hits.TryAdd(c[k + 1].Offset, new RefHit(c[k + 1].Offset, c[k + 1].Length, RefConfidence.Possible, SourceQueryReason, NotRenamed: true));
                 }
                 continue;
             }
@@ -332,13 +374,9 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         if (newName.Contains('\0')) throw new ArgumentException("A name cannot contain a NUL character.");
         if (original.Length > 0 && original[0] == '\'')
         {
-            var text = ClickHouseTokenizer.UnquoteText(original);
-            // A dictionary's source query or condition is not a name: it is never rewritten here (review of lead review 2:
-            // writing the new name over it would change what the dictionary loads).
-            foreach (var ch in text)
-                if (!(char.IsLetterOrDigit(ch) || ch is '_' or '.' or '$'))
-                    throw new ArgumentException("A name inside a dictionary's source query or condition is not rewritten here: change the dictionary's SOURCE by hand.");
-            var (schema, _) = Split(text);
+            // A name in a string (dictGet('db.d', …), SOURCE … TABLE 'x'): any characters (a dictionary's source query is a hit
+            // marked NotRenamed, never passed here).
+            var (schema, _) = Split(ClickHouseTokenizer.UnquoteText(original));
             // The server splits the string at its first dot: a new name with one cannot stand alone there.
             if (schema == null && newName.Contains('.'))
                 throw new ArgumentException("A name with a dot cannot be written in a dictionary name given as a string without its database (dictGet('db.name', …)): qualify it first.");

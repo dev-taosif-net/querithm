@@ -10,8 +10,12 @@ public enum RefKind { Table, View, Procedure, Function, Column, Type, Sequence }
 
 public enum RefConfidence { Exact, Possible }
 
-/// <summary>One reference: the identifier's span in the text (quotes included), and why it is only possible.</summary>
-public sealed record RefHit(int Offset, int Length, RefConfidence Confidence, string? Reason = null, bool Definition = false);
+/// <summary>
+/// One reference: the identifier's span in the text (quotes included), and why it is only possible. <paramref name="NotRenamed"/>:
+/// the hit is listed but never rewritten (ClickHouse: a dictionary's source query or condition, a text and not a name); a rename
+/// that includes it is refused with its <paramref name="Reason"/>.
+/// </summary>
+public sealed record RefHit(int Offset, int Length, RefConfidence Confidence, string? Reason = null, bool Definition = false, bool NotRenamed = false);
 
 public sealed record RefScan(IReadOnlyList<RefHit> Hits, bool DynamicSql = false, bool ParseFailed = false);
 

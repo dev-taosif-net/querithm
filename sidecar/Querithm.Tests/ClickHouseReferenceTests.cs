@@ -43,6 +43,13 @@ public class ClickHouseReferenceTests
     [InlineData("CREATE DICTIONARY db.d (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(HOST 'h' USER 'u' TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "b", false)]
     // A dictionary that loads another table never reads it.
     [InlineData("CREATE DICTIONARY db.d (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'tgt' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "a", false)]
+    // Review round 3: a type name, LIFETIME's MAX, an ON CLUSTER name and SOURCE's TABLE / USER values are not columns.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64, d Date) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "Date", false)]
+    [InlineData("CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(MIN 0 MAX 1000)", "MAX", false)]
+    [InlineData("CREATE DICTIONARY db.d ON CLUSTER c (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "c", false)]
+    [InlineData("CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(USER 'default' TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "default", false)]
+    // RANGE(MIN … MAX …) reads its columns.
+    [InlineData("CREATE DICTIONARY db.d (id UInt64, a Date, b Date) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(RANGE_HASHED()) RANGE(MIN a MAX b) LIFETIME(0)", "b", true)]
     public void A_dictionary_reads_a_source_column_wherever_it_names_it(string sql, string column, bool reads) =>
         Assert.Equal(reads, Hits(sql, Column("src", column)).Count > 0);
 
@@ -54,8 +61,10 @@ public class ClickHouseReferenceTests
         Assert.Equal(RefConfidence.Possible, hit.Confidence);
         var original = sql.Substring(hit.Offset, hit.Length);
         Assert.StartsWith("'SELECT", original);
-        Assert.Throws<ArgumentException>(() => F.Rename(original, "src2"));
-        Assert.Equal("'db.d2'", F.Rename("'db.d'", "d2")); // a name in a string is still renamed
+        Assert.True(hit.NotRenamed); // listed, never rewritten: a rename that includes it is refused with the reason
+        Assert.Equal("'db.d2'", F.Rename("'db.d'", "d2")); // a name in a string is still renamed, whatever its characters
+        Assert.Equal("'db.n2'", F.Rename("'db.my-join'", "n2"));
+        Assert.Equal("'db.বিক্রয়২'", F.Rename("'db.বিক্রয়'", "বিক্রয়২"));
     }
 
     static RefTarget Table(string table) => new(RefKind.Table, "db", table);
