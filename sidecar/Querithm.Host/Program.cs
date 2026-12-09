@@ -179,7 +179,21 @@ if (args is ["--self-test"])
         Console.Error.WriteLine(oracleTraits.Unavailable is { } why ? $"oracle platform unavailable: {why}" : "oracle platform supported");
     }
     catch (Exception ex) { Console.Error.WriteLine($"oracle platform self-test error: {ex.GetType().Name}: {ex.Message}"); oracleOk = false; }
-    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && tidbOk && arrowOk && duckdbOk && oracleOk ? 0 : 1;
+    // Phase D5 (hidden): the trimmed build reads ClickHouse values — the driver builds its nested-type readers by reflection —
+    // from a canned answer through an in-memory transport (no server, no socket), and its classifier refuses a session SET.
+    var clickhouseOk = false;
+    try
+    {
+        using var selfTestLimit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var problem = await Querithm.Providers.ClickHouse.ClickHouseSelfTest.RunAsync(selfTestLimit.Token);
+        var chLanguage = new Querithm.Providers.ClickHouse.ClickHouseProvider().Language;
+        var chClassified = chLanguage.Classify("SELECT 1; DROP TABLE t").Destructive.Length > 0 && chLanguage.Classify("SET max_threads = 1").Refusal != null;
+        if (problem != null) Console.Error.WriteLine($"clickhouse values: {problem}");
+        clickhouseOk = problem == null && chClassified;
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"clickhouse self-test error: {ex.GetType().Name}: {ex.Message}"); }
+    Console.Error.WriteLine($"clickhouse {(clickhouseOk ? "ok" : "FAILED")}");
+    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && tidbOk && arrowOk && duckdbOk && oracleOk && clickhouseOk ? 0 : 1;
 }
 
 var dataDir = Environment.GetEnvironmentVariable("QUERITHM_DATA_DIR") ?? Paths.DefaultDataDir();

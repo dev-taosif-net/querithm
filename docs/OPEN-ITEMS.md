@@ -560,6 +560,74 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
   ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
   `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
+## ClickHouse (Phase D5, hidden engine)
+
+- **2026-12-08 · ClickHouse · exposing it in the picker is the owner's decision.** The engine ships behind the dev setting
+  (`EngineSetup.BehindFlag = [TiDb, ClickHouse]`; `QUERITHM_DEV_ENGINES=clickhouse` or the `dev.engines` setting exposes it).
+  Before exposing: CI's trimmed self-test (`clickhouse ok`) and installer-size check on every RID, the `--clickhouse` UI
+  smoke in CI (written, not run locally: it needs the web build and Chrome), release notes, and the owner's call. Then:
+  move ClickHouse out of `BehindFlag` and `ENGINES.clickHouse.hidden`, update the README and the smoke's default-build check.
+- **2026-12-08 · ClickHouse · grid edit and data compare refused.** A MergeTree sorting / primary key does not make a row
+  unique, ClickHouse has no row address, and an UPDATE / DELETE is a mutation no transaction undoes
+  (`ClickHouseUnavailable.DataEditReason`, [ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a
+  design that proves one row (for example a key the user confirms plus a `count() = 1` check in the same mutation), with
+  tests on the fixture before `FeatureRefusal(DataEdit)` returns null.
+- **2026-12-08 · ClickHouse · import refused.** An INSERT is stored block by block; one that fails part-way keeps its
+  blocks (measured: `ClickHouseTunnelImportTests.An_insert_that_fails_part_way_keeps_the_blocks_it_already_stored`) and a
+  dropped connection leaves the client unable to tell how much. Next: an idempotent design — one insert per file with an
+  `insert_deduplication_token` per block on a table with `non_replicated_deduplication_window` (or a Replicated engine),
+  so a retry after an ambiguous failure stores nothing twice — proved with a kill-the-connection test before enabling it.
+- **2026-12-08 · ClickHouse · schema compare refused.** DDL has no transaction, a column type change is a background
+  mutation, and an engine or key change means creating the table again and copying its data, so an apply script cannot
+  fail safely ([ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a compare that only shows the
+  difference (an `ISchemaCompareDialect` whose apply stays refused), with a fixture test.
+- **2026-12-09 · ClickHouse · rename does not scan dictionary definitions or other databases.** The snapshot lists
+  dictionaries as tables and `GetDefinitionsAsync` fetches only view engines; writers and plain views in other databases
+  are a review line only. Also unresolved: Distributed / Buffer / Merge engine arguments, `joinGet` on Join tables, a
+  dictionary's `SOURCE(… QUERY '…')`, lambda parameters, and partition-key columns (the server refuses them at step 1,
+  before anything changes). Next: fetch dictionary definitions and other databases' materialized-view headers
+  (`ClickHouseCreateHeader`), each with a `ClickHouseRefactorTests` case; a fake-server case for the "catalog unreadable"
+  refusal, which has no automated test yet.
+- **2026-12-09 · ClickHouse · monitor: replicas.** It sees only the replica that received the request (no
+  `clusterAllReplicas` / `KILL QUERY ON CLUSTER`): a query on another replica behind the same address is not listed and
+  its cancel reports "no longer running on the server this request reached" (`ClickHouseActivity.cs`, `WhyNotAsync`).
+  Next: read `clusterAllReplicas('<cluster>', system.processes)` when the profile names a cluster, kill with
+  `ON CLUSTER`, and test against a two-replica fixture.
+- **2026-12-09 · ClickHouse · monitor: a missing function is detected only by error code 46.** A proxy that refuses
+  `queryID()` with another code still gets the reconnect back-off (`ClickHouseActivity.ProbeAsync`). Unknown whether real
+  proxies (chproxy) answer with 46. Next: check chproxy's answer for a refused function and map it if it is distinct.
+- **2026-12-09 · ClickHouse · a Dynamic result that blocks runs twice.** Keeping nanoseconds exact runs a result with a
+  `Dynamic` column (or JSON for a readonly = 1 user) again as text once its header arrives; a query that finishes before its
+  first block (`ORDER BY`, `GROUP BY`, top-N) has then done all its work twice: 1,434 ms against 553 ms for `ORDER BY` over
+  10^8 rows (`ClickHouseMeasureTests`, fixture). Next: a pre-flight `DESCRIBE (…)` for statements that are not streamed (one
+  round trip, no execution) when a measured share of real results hold `Dynamic`, or a per-profile choice, measured on the
+  same shapes.
+- **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
+  forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
+  connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
+- **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
+  lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only. Under-masking (review 2026-12-09): a URI password holding an unencoded `/`, `?` or `#` (the authority ends there), and credentials in a URL's query string (`?api_key=…`), reach history unmasked.
+  Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
+  tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
+  key form), and a timing of `RedactSecrets` on the 1 MB document.
+- **2026-12-09 · ClickHouse · rename checks left for later.** Not tested on the pinned image: live / window views (in another
+  database they refuse the rename, in this one they get a review line; both are experimental types needing
+  `allow_experimental_live_view` / `allow_experimental_window_view`, which the test user's profile does not enable). Not
+  followed by the token reader: Distributed / Buffer / Merge engine arguments (a review line names such tables), `joinGet`
+  on Join tables and lambda parameters; a dictionary's `SOURCE(… QUERY '…')` is followed for dependencies, and for a column
+  rename any dictionary whose definition names the column refuses it. Partition-key columns are refused only by the
+  server, at the first statement, before anything changes. Next: fixture cases once the image enables the experimental
+  view types, and `is_in_partition_key` in the snapshot.
+- **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** After merging `dev` (TiDB, SQLite compare,
+  Oracle follow-ups): `dotnet test sidecar` (SQL Server and PostgreSQL fixtures up, `QUERITHM_IT_MSSQL_HOST` /
+  `QUERITHM_IT_PG_HOST=127.0.0.1`) 7,667 passed, 8 failed — the three `PentestConnStrInjectionTests` socket-host cases (this
+  worktree's socket path is over the 108-character limit; they fail the same way on the base commit) and five timing tests
+  (`LargeDocumentBuildTests` sqlite / duckdb / mysql, `LargeDocumentTests.Pg_tier2_on_a_10k_line…`, `MonitorTests.B10…`),
+  which pass when run alone. Vitest 8,436 passed, 7 failed by its 5 s limit under load; the 7 files pass alone (723 tests).
+  ClickHouse, TiDB unit, registry and architecture tests with the ClickHouse fixture: 512 passed. The TiDB integration
+  suites, the `--clickhouse` / `--tidb` UI smoke and `cargo audit` were not run here (no TiDB fixture up; CI runs the smoke;
+  no Rust change). Next: rerun the gate on a quiet machine from a short checkout path after merging.
+
 ## Verification not yet run
 
 - **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only

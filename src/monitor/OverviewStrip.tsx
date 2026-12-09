@@ -9,6 +9,7 @@ import { useTopics } from "./useModel";
 const LABELS: Record<string, string> = {
   cpu: "CPU", batchRequests: "Batch req/s", compilations: "Compilations/s", userConnections: "Connections", ple: "Page life",
   tps: "TPS", queries: "Queries/s", cacheHit: "Cache hit", activeConnections: "Active", idleInTx: "Idle in tx", tempBytes: "Temp bytes/s", deadlocks: "Deadlocks", checkpoints: "Checkpoints/min",
+  failedQueries: "Failed/s", memory: "Memory", merges: "Merges", selectedRows: "Rows read/s", selectedBytes: "Read/s", insertedRows: "Rows inserted/s",
 };
 
 /** Overview metrics per engine; none where the engine has no Activity monitor (SQLite). */
@@ -23,6 +24,9 @@ const ORDER: Record<Engine, string[]> = {
   // Phase D7: session counts from CLUSTER_PROCESSLIST / CLUSTER_TIDB_TRX. The counters the sidecar sends empty for TiDB
   // (query rate, CPU, deadlocks: not read from SQL) are left out, as other engines leave out what they lack.
   tiDb: ["activeConnections", "userConnections", "idleInTx"],
+  // Phase D5: system.events rates (queries, failed queries, rows and bytes read, rows inserted) and system.metrics point
+  // values (running queries, connections, tracked memory, merges). ClickHouse reports no server CPU there: no CPU tile.
+  clickHouse: ["queries", "failedQueries", "activeConnections", "userConnections", "memory", "merges", "selectedRows", "selectedBytes", "insertedRows"],
 };
 
 export function formatMetric(v: MetricValue | undefined): string {
@@ -32,6 +36,7 @@ export function formatMetric(v: MetricValue | undefined): string {
     case "perSec": return `${v.value.toFixed(v.value < 10 ? 1 : 0)}/s`;
     case "perMin": return `${v.value.toFixed(1)}/min`;
     case "bytesPerSec": return `${bytes(v.value)}/s`;
+    case "bytes": return bytes(v.value);
     case "seconds": return `${Math.round(v.value).toLocaleString("en-US")} s`;
     default: return Math.round(v.value).toLocaleString("en-US");
   }

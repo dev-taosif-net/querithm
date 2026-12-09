@@ -36,6 +36,7 @@ public static class PlanParsing
             Engine.DuckDb => ParseOrInvalid(provider.Plans, p.Raw, "duckdb-json"),
             Engine.Oracle => ParseOrInvalid(provider.Plans, p.Raw, "oracle-json"),
             Engine.TiDb => ParseOrInvalid(provider.Plans, p.Raw, "tidb-json"),
+            Engine.ClickHouse => ParseOrInvalid(provider.Plans, p.Raw, "clickhouse-json"),
             _ => throw QuerithmException.Invalid($"Plans of {ProfileRules.EngineName(p.Engine)} cannot be opened from text."),
         };
     }

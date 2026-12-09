@@ -22,12 +22,17 @@ export function riskLabel(p: KillPreview | null): string {
 
 /**
  * How the server names the session: Oracle tells a reused SID apart by its SERIAL# (the first part of the sidecar's
- * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; other engines by the id alone.
+ * "SERIAL#:LOGON_TIME" identity), which an ALTER SYSTEM KILL SESSION names too; ClickHouse by the query id a KILL QUERY names
+ * (after the start in the sidecar's "start:query id" identity; the number is derived from it); other engines by the id alone.
  */
 export function sessionLabel(engine: Engine | undefined, key: SessionKey): string {
   if (engine === "oracle") {
     const serial = key.instance.split(":")[0];
     if (/^\d+$/.test(serial)) return `${key.id}, serial# ${serial}`;
+  }
+  if (engine === "clickHouse") {
+    const colon = key.instance.indexOf(":");
+    if (colon > 0 && colon < key.instance.length - 1) return `${key.id} (query ${key.instance.slice(colon + 1)})`;
   }
   return String(key.id);
 }
@@ -43,6 +48,8 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const terminate = mode === "terminateSession";
+  // Lead review 2: a ClickHouse row is a running query, not a session (no session over HTTP).
+  const query = engine === "clickHouse";
   useEffect(() => {
     if (!terminate) return;
     rpc("monitor.killPreview", { monitorId: model.monitorId, key: row.key }).then(setPreview, (e) => setPreviewError(String(e?.message ?? e)));
@@ -73,7 +80,7 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
   };
 
   const facts: [string, string][] = [
-    ["Session", `${sessionLabel(engine, row.key)}${row.status ? ` · ${escapeForDisplay(row.status)}` : ""}`],
+    [query ? "Query" : "Session", `${sessionLabel(engine, row.key)}${row.status ? ` · ${escapeForDisplay(row.status)}` : ""}`],
     ["Login", escapeForDisplay(text(row.login))],
     ["Host", escapeForDisplay(text(row.host))],
     ["Program", escapeForDisplay(text(row.program))],
@@ -86,12 +93,12 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
     if (preview?.hasWrites != null) facts.push(["Transaction wrote", preview.hasWrites ? "yes" : "no (read-only)"]);
     if (preview && preview.blockedCount > 0) facts.push(["Sessions waiting on it", String(preview.blockedCount)]);
     if (preview?.rollingBack) facts.push(["State", "already rolling back"]);
-    if (preview?.sessionEnded) facts.push(["State", "the session has ended"]);
+    if (preview?.sessionEnded) facts.push(["State", query ? "the query has finished" : "the session has ended"]);
   }
   return (
     <Modal
-      title={terminate ? `Terminate session ${sessionLabel(engine, row.key)}?` : `Cancel the running query of session ${sessionLabel(engine, row.key)}?`}
-      subtitle={terminate ? "The session ends; the server rolls back its open transaction." : "Only the running statement is cancelled; the session stays connected."}
+      title={terminate ? `Terminate session ${sessionLabel(engine, row.key)}?` : engine === "clickHouse" ? `Cancel query ${sessionLabel(engine, row.key)}?` : `Cancel the running query of session ${sessionLabel(engine, row.key)}?`}
+      subtitle={terminate ? "The session ends; the server rolls back its open transaction." : engine === "clickHouse" ? "Only this query is stopped; nothing else runs in its name." : "Only the running statement is cancelled; the session stays connected."}
       danger
       width={620}
       onClose={onClose}
@@ -127,7 +134,7 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
         </pre>
         <label className="flex items-start gap-2">
           <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid="kill-confirm" />
-          <span>I checked that this is the right session{terminate ? " and want to end it" : ""}.</span>
+          <span>I checked that this is the right {query ? "query" : "session"}{terminate ? " and want to end it" : ""}.</span>
         </label>
         {risky && (
           <label className="flex items-start gap-2 text-warn">
@@ -137,7 +144,7 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
         )}
         {prod && (
           <label className="block space-y-1">
-            <span className="text-err font-semibold">Production server: type the session id ({row.key.id}) to confirm.</span>
+            <span className="text-err font-semibold">Production server: type the {query ? "query's" : "session"} id ({row.key.id}) to confirm.</span>
             <input className="q-input w-40" value={typed} onChange={(e) => setTyped(e.target.value)} data-testid="kill-typed" />
           </label>
         )}

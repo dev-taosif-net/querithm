@@ -25,7 +25,8 @@ export function killAvailability(row: ActivityRow | undefined, caps: MonitorCapa
   if (mode === "cancelRequest") {
     if (caps && !caps.canCancelRequest) return { enabled: false, reason: caps.cancelReason ?? "Cancelling a single request is not supported." };
     const running = row.statementStart != null || ["running", "runnable", "suspended", "active"].includes(row.status);
-    if (!running) return { enabled: false, reason: "No running query." };
+    // A ClickHouse row is the query itself: "cancelling" is one the server was already asked to stop.
+    if (!running) return { enabled: false, reason: row.status === "cancelling" ? "Already being cancelled." : "No running query." };
     return { enabled: true };
   }
   if (caps && !caps.canTerminate) return { enabled: false, reason: caps.terminateReason ?? "Terminating sessions is not allowed for this login." };

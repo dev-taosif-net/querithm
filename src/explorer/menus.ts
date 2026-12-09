@@ -44,6 +44,8 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   oracle: () => "EXECUTE",
   // Phase D7: TiDB has no stored routines.
   tiDb: null,
+  // Phase D5: no stored routines.
+  clickHouse: null,
 };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
@@ -61,15 +63,20 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   oracle: () => undefined,
   // Phase D7: RENAME TABLE renames tables and views; TiDB has no routines to rename.
   tiDb: () => undefined,
+  // Phase D5: tables, views, materialized views and dictionaries (RENAME TABLE). What a rename cannot carry through (a
+  // materialized view writing into the table, a live view) depends on the dependents, so the sidecar refuses it with the reason.
+  clickHouse: () => undefined,
 };
 
 /**
  * Why the engine cannot rename a column of an object of this kind (the sidecar refuses with the same reason). SQLite and
- * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b).
+ * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so does ClickHouse (Phase D5).
  */
 export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
   sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   duckDb: (kind) => (kind === "view" ? "DuckDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  // Phase D5: ClickHouse refuses ALTER … RENAME COLUMN on a view (measured); materialized views are views here.
+  clickHouse: (kind) => (kind === "view" ? "ClickHouse cannot rename a column of a view; name it with AS in the view's definition" : undefined),
 };
 
 /**
@@ -85,6 +92,7 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   // D4 S11: ALTER TRIGGER … ENABLE / DISABLE, on a table's or a view's trigger alike.
   oracle: {},
   tiDb: { always: "TiDB has no triggers" },
+  clickHouse: { always: "ClickHouse has no triggers" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,

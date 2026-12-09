@@ -25,10 +25,11 @@ export interface DialectTraits {
   regularIdentifier: RegExp;
   /**
    * How the server spells an unquoted identifier: folded to lower case (PostgreSQL) or upper case (Oracle), after which
-   * names compare exactly and a quoted name is exact; null where names compare case-insensitively, quoted or not, and
-   * keep the case they were written in (SQL Server's default collation, SQLite, MySQL on its default settings, DuckDB).
+   * names compare exactly and a quoted name is exact; `exact` where nothing is folded and names compare exactly, quoted or
+   * not (ClickHouse); null where names compare case-insensitively, quoted or not, and keep the case they were written in
+   * (SQL Server's default collation, SQLite, MySQL on its default settings, DuckDB).
    */
-  identifierFold: "lower" | "upper" | null;
+  identifierFold: "lower" | "upper" | "exact" | null;
   /** A string literal holding `text` for SQL the user copies (values sent to the server travel as parameters). */
   stringLiteral(text: string): string;
   /** `USE db` changes the session's database, and the editor shows the database the script switches to. */
@@ -152,6 +153,23 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: true,
   },
+  // Phase D5 (hidden engine). A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
+  // or not; backticks (or double quotes) delimit them, and a backslash escapes inside strings and quoted names.
+  clickHouse: {
+    label: "ClickHouse SQL",
+    language: "clickhouse",
+    defaultSchema: null,
+    quote: (name) => "`" + name.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`",
+    regularIdentifier: /^[A-Za-z_][A-Za-z0-9_$]*$/,
+    identifierFold: "exact",
+    // A backslash escapes in ClickHouse strings: doubled, it reads as itself.
+    stringLiteral: (text) => "'" + text.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'",
+    // USE has no effect over HTTP (no session): the sidecar refuses it and the toolbar picks the database.
+    useStatement: false,
+    serverDiagnostics: false,
+    dollarQuotedBodies: false,
+    loginSchema: false,
+  },
 };
 
 export interface EngineTraits {
@@ -264,6 +282,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   pg: {
     label: "PostgreSQL",
@@ -296,6 +315,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   sqlite: {
     label: "SQLite",
@@ -327,6 +347,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   mySql: {
     label: "MySQL / MariaDB",
@@ -358,6 +379,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["server"],
+    hidden: false,
   },
   duckDb: {
     label: "DuckDB",
@@ -391,6 +413,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     locations: ["file", "memory"],
+    hidden: false,
   },
   // Phase D4, hidden engine (the picker offers only what the sidecar exposes). Since S06 the editor, profile dialog and
   // Messages know it, since S09 plans, since S11 procedures (Execute), compare and rename, since S12 the activity monitor
@@ -432,6 +455,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: true,
     locations: ["server"],
+    hidden: false,
   },
   // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
   // MySQL's dialect: the editor's lang.* calls go to MySQL's service; the run's guard, plans, history redaction and the
@@ -471,6 +495,42 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     locations: ["server"],
     hidden: true,
   },
+  // Phase D5, hidden engine behind the dev setting (QUERITHM_DEV_ENGINES / dev.engines = clickhouse). HTTPS on 8443 by
+  // default; the sidecar refuses transactions, grid edits, import and compare with the reason, and EXPLAIN never
+  // runs the query, so there is only the estimated plan.
+  clickHouse: {
+    label: "ClickHouse",
+    shortLabel: "ClickHouse",
+    listLabel: "ClickHouse",
+    badge: "CH",
+    dialect: "clickHouse",
+    language: DIALECTS.clickHouse.language,
+    defaultSchema: DIALECTS.clickHouse.defaultSchema,
+    defaultPort: 8443,
+    defaultAuth: "password",
+    defaultUser: "default",
+    defaultDatabase: null,
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "none",
+    actualPlanConfirm: null,
+    actualPlanRun: null,
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    triggerFunctions: false,
+    procedures: false,
+    // Phase D5: running queries (system.processes), top queries (system.query_log) and metrics; cancel by query id.
+    monitor: true,
+    serverOutput: false,
+    locations: ["server"],
+    hidden: true,
+  },
 };
 
 /** Engines in display order (the profile editor's picker, the empty explorer). */
@@ -483,7 +543,7 @@ export const SERVER_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hi
 export const LOCAL_ENGINES: Engine[] = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && !ENGINES[e].locations.includes("server"));
 /**
  * Every engine Querithm works with, servers first: the one list the welcome screen, the empty Explorer and the product
- * description name, so a new engine shows up in all of them at once.
+ * description name, so a new engine shows up in all of them at once — once it leaves the hidden-engine flag.
  */
 export const ENGINES_BY_PLACE: Engine[] = [...SERVER_ENGINES, ...LOCAL_ENGINES];
 

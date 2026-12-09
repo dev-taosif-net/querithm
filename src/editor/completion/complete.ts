@@ -33,6 +33,7 @@ const PSEUDO_TABLES: Record<Dialect, Set<string>> = {
   duckDb: new Set(["excluded"]),
   mySql: new Set(),
   oracle: new Set(),
+  clickHouse: new Set(),
 };
 
 const STATEMENT_END_WORDS =new Set(["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "DEFAULT", "ONLY", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_USER"]);
@@ -189,6 +190,13 @@ const RULES: Record<Dialect, CompletionRules> = {
     call: null,
     namedArguments: "arrow",
   },
+  // Phase D5: no stored procedures; arguments are positional.
+  clickHouse: {
+    plainName: DIALECTS.clickHouse.regularIdentifier,
+    qualifyScalarFunctions: false,
+    call: null,
+    namedArguments: null,
+  },
 };
 /** Tier-1 completion items for the cursor in `req` (§9). Never throws. */
 export function complete(req: CompletionRequest): CompletionResult {
@@ -218,7 +226,7 @@ export function complete(req: CompletionRequest): CompletionResult {
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
-const OPEN_QUOTES: Record<Dialect, string> = { tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"' };
+const OPEN_QUOTES: Record<Dialect, string> = { tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"', clickHouse: '`"' };
 const CLOSE_QUOTE: Record<string, string> = { "[": "]", '"': '"', "`": "`" };
 
 /**
@@ -364,6 +372,7 @@ const BUILTIN_ROW_SOURCES: Partial<Record<Dialect, Record<string, string[] | "al
   pg: { generate_series: "alias", unnest: "alias", generate_subscripts: "alias", json_each: ["key", "value"], jsonb_each: ["key", "value"], json_each_text: ["key", "value"], jsonb_each_text: ["key", "value"] },
   duckDb: { generate_series: ["generate_series"], range: ["range"], unnest: "alias" },
   oracle: { dual: ["DUMMY"] },
+  clickHouse: { numbers: ["number"], one: ["dummy"] },
 };
 
 function builtinRowSource(dialect: Dialect, t: TableInScope): string[] | undefined {

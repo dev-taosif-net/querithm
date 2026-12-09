@@ -10,7 +10,7 @@ import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
 import { toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
-import { MonitorModel, COLUMNS, DEFAULT_COLUMNS } from "./model";
+import { MonitorModel, COLUMNS, DEFAULT_COLUMNS, columnTitle } from "./model";
 import { useTopics } from "./useModel";
 import { registerModel, goToSession } from "./monitorActions";
 import { SessionsPane } from "./SessionsPane";
@@ -88,7 +88,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
   if (!model) return <PaneStateBody view={{ kind: "loading" }} />;
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="activity-tab">
-      <Header model={model} profileName={profile?.name ?? "server"} onRestart={restart} />
+      <Header model={model} profileName={profile?.name ?? "server"} engine={engine} onRestart={restart} />
       <OverviewStrip model={model} engine={engine} />
       <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[11.5px] shrink-0" role="tablist">
         {PANES.map((p) => (
@@ -100,7 +100,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
       </div>
       <div className="flex-1 min-h-0 flex">
         <div className="flex-1 min-w-0 flex flex-col">
-          {pane === "sessions" && <SessionsView model={model} columns={columns} setColumns={setColumns} actions={actions} onRestart={restart} />}
+          {pane === "sessions" && <SessionsView model={model} engine={engine} columns={columns} setColumns={setColumns} actions={actions} onRestart={restart} />}
           {pane === "blocking" && <PaneGate model={model} pane="sessions" onRestart={restart}><BlockingTree model={model} actions={actions} /></PaneGate>}
           {pane === "locks" && <LocksPane model={model} />}
           {pane === "waits" && <WaitsPane model={model} engine={engine} />}
@@ -129,7 +129,7 @@ function PaneGate({ model, pane, children, onRestart }: { model: MonitorModel; p
   );
 }
 
-function Header({ model, profileName, onRestart }: { model: MonitorModel; profileName: string; onRestart: () => void }) {
+function Header({ model, profileName, engine, onRestart }: { model: MonitorModel; profileName: string; engine: Engine; onRestart: () => void }) {
   useTopics(model, ["connection", "counts"]);
   const c = model.counts();
   const [interval, setIntervalMs] = useState(2_000);
@@ -140,7 +140,12 @@ function Header({ model, profileName, onRestart }: { model: MonitorModel; profil
       <span className="text-muted !shrink min-w-0 truncate" title="Connections this monitor holds: 1 while running, +1 while a kill runs on its own connection.">
         monitor: {model.connectionCount} connection{model.connectionCount === 1 ? "" : "s"}, 2 during a kill
       </span>
-      <span className="text-muted !shrink min-w-0 truncate">{c.total} sessions · {c.running} running · <span className={c.blocked ? "text-err" : ""}>{c.blocked} blocked</span> · {c.sleepingWithTx} idle with open tx · {c.headBlockers} head blockers</span>
+      {engine === "clickHouse" ? (
+        // A ClickHouse row is one running query: HTTP keeps no session, transaction or lock, so nothing is idle or blocked.
+        <span className="text-muted !shrink min-w-0 truncate" data-testid="monitor-counts">{c.total} queries · {c.running} running · {c.cancelling} being cancelled</span>
+      ) : (
+        <span className="text-muted !shrink min-w-0 truncate" data-testid="monitor-counts">{c.total} sessions · {c.running} running · <span className={c.blocked ? "text-err" : ""}>{c.blocked} blocked</span> · {c.sleepingWithTx} idle with open tx · {c.headBlockers} head blockers</span>
+      )}
       <span className="flex-1 !shrink" />
       {model.stopped ? (
         <span className="text-err !shrink min-w-0 flex items-center gap-1"><span className="truncate" title={model.stopped}>Monitor stopped: {model.stopped}</span><button className="q-btn ml-1 shrink-0" onClick={onRestart}>Restart</button></span>
@@ -165,8 +170,8 @@ function Header({ model, profileName, onRestart }: { model: MonitorModel; profil
   );
 }
 
-function SessionsView({ model, columns, setColumns, actions, onRestart }: {
-  model: MonitorModel; columns: string[]; setColumns: (c: string[]) => void;
+function SessionsView({ model, engine, columns, setColumns, actions, onRestart }: {
+  model: MonitorModel; engine: Engine; columns: string[]; setColumns: (c: string[]) => void;
   actions: { detail: (r: ActivityRow) => void; diagnose: (r: ActivityRow) => void; kill: (r: ActivityRow, m: KillMode) => void }; onRestart: () => void;
 }) {
   useTopics(model, ["status", "connection", "selection"]);
@@ -195,14 +200,14 @@ function SessionsView({ model, columns, setColumns, actions, onRestart }: {
               {COLUMNS.map((c) => (
                 <label key={c.id} className="flex items-center gap-1.5 py-0.5">
                   <input type="checkbox" checked={columns.includes(c.id)} onChange={(e) => setColumns(e.target.checked ? COLUMNS.filter((x) => columns.includes(x.id) || x.id === c.id).map((x) => x.id) : columns.filter((x) => x !== c.id))} />
-                  {c.title}
+                  {columnTitle(c, engine)}
                 </label>
               ))}
             </div>
           )}
         </div>
         <span className="flex-1" />
-        <span className="text-muted">{row ? `session ${row.key.id}` : "select a session"}</span>
+        <span className="text-muted">{row ? `${engine === "clickHouse" ? "query" : "session"} ${row.key.id}` : engine === "clickHouse" ? "select a query" : "select a session"}</span>
         <button className="q-btn" disabled={!row} onClick={() => row && actions.detail(row)}>Detail</button>
         <button className="q-btn" disabled={!row} onClick={() => row && actions.diagnose(row)}>Why is it slow?</button>
         {term.goToSession ? (
@@ -215,7 +220,7 @@ function SessionsView({ model, columns, setColumns, actions, onRestart }: {
           </>
         )}
       </div>
-      {view.kind === "empty" ? <PaneStateBody view={view} /> : <SessionsPane model={model} columns={columns} />}
+      {view.kind === "empty" ? <PaneStateBody view={view} /> : <SessionsPane model={model} columns={columns} engine={engine} />}
     </div>
   );
 }

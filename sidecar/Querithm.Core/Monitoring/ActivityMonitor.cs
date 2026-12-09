@@ -461,7 +461,9 @@ public sealed class ActivityMonitor : IAsyncDisposable
         try { result = await session.TickAsync(conn, req, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            // A sign-in rejected mid-run (ClickHouse signs in on every HTTP request): reconnect, where a rejected sign-in stops
+            // the monitor instead of failing one every tick with the same secret.
+            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             FailTick(req, ex is OperationCanceledException ? "The monitor query timed out (5 s); the server may be busy." : Describe(ex));
             return;
         }
@@ -792,7 +794,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             lock (_state) Fail(MonitorPane.TopQueries, JobFailure(ex));
         }
     }
@@ -1104,7 +1106,8 @@ public sealed class ActivityMonitor : IAsyncDisposable
             connected = _connection == MonitorConnectionState.Connected && session != null && scheduler != null;
             rolling = [.. _terminated.Keys];
         }
-        var refusal = KillGuard.Check(new KillGuard.Context(p, env, connected, _latest, session?.Self, _sessions.Registry, session?.Capabilities, rolling));
+        var refusal = KillGuard.Check(new KillGuard.Context(p, env, connected, _latest, session?.Self, _sessions.Registry, session?.Capabilities, rolling,
+            MonitorRules.For(Provider.Engine).RowsAreQueries));
         if (refusal != null) return refusal;
         // A Querithm connection reconnected mid-run and is not identified again yet: its new session would pass as foreign (K7).
         if (_sessions.Registry.HasReconnected())

@@ -421,6 +421,47 @@ public class CancelRecoveryTests
         await refreshed.Task.WaitAsync(Wait);
     }
 
+    /// <summary>
+    /// Phase D5: ClickHouse over HTTP. The statement has sent its first rows and then stops; the server never acknowledges the
+    /// KILL QUERY either. Cancel still ends the run at once (the connection's sockets are cut) and the tab runs the next query.
+    /// </summary>
+    [Fact]
+    public async Task A_clickhouse_read_whose_server_never_acknowledges_the_kill_ends_on_cancel_and_the_tab_runs_on()
+    {
+        await using var server = new FakeClickHouseServer();
+        var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond = async (req, s, ct) =>
+        {
+            if (!req.Sql.Contains("stall", StringComparison.Ordinal) && !req.Sql.StartsWith("KILL", StringComparison.Ordinal))
+            {
+                await FakeClickHouseServer.WriteRowsAsync(s, [("one", "UInt8")], [[[1]]], ct: ct);
+                return;
+            }
+            if (req.Sql.Contains("stall", StringComparison.Ordinal))
+            {
+                await FakeClickHouseServer.WriteHeadersAsync(s, ct);
+                await s.WriteAsync(FakeClickHouseServer.Header(("n", "UInt64")), ct);
+                await s.WriteAsync(FakeClickHouseServer.U64(7), ct);
+                await s.FlushAsync(ct);
+                stalled.TrySetResult();
+            }
+            await Task.Delay(Timeout.Infinite, ct);
+        };
+        await using var h = new Integration.TestClickHouse.Host();
+        var sid = await h.OpenAsync(new Profile
+        {
+            Id = "", Name = "ch-cancel", Engine = Engine.ClickHouse, Host = "127.0.0.1", Port = server.Port, Auth = AuthKind.Password, Username = "u",
+            DatabaseDefault = "db", TlsMode = TlsMode.Disable, TimeoutS = 5,
+        }, "pw");
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT stall" });
+        await stalled.Task.WaitAsync(Wait);
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+        var done = await h.Notifier.WaitDone(r.ExecutionId!, (int)Wait.TotalMilliseconds);
+        Assert.Equal(ExecState.Cancelled, done.State);
+        var next = await h.RunAsync(sid, "SELECT 1 AS one", timeoutMs: (int)Wait.TotalMilliseconds);
+        Assert.Equal(ExecState.Done, next.Done.State);
+    }
+
     [Fact]
     public async Task A_server_that_ignores_cancel_gets_its_connection_closed_and_the_tab_is_free_again()
     {

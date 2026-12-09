@@ -189,7 +189,7 @@ public sealed record MetricValue
     /// <summary>cpu | batchRequests | compilations | userConnections | ple | tps | cacheHit | activeConnections | idleInTx | tempBytes | deadlocks | checkpoints</summary>
     public required string Key { get; init; }
     public double? Value { get; init; }
-    /// <summary>percent | perSec | count | seconds | bytesPerSec | perMin</summary>
+    /// <summary>percent | perSec | count | seconds | bytes | bytesPerSec | perMin</summary>
     public required string Unit { get; init; }
     /// <summary>Scope or provenance ("SQL Server process", "database CPU, 15 s") or why Value is null.</summary>
     public string? Note { get; init; }

@@ -76,7 +76,7 @@ describe("engine table", () => {
       label: "SQLite", shortLabel: "SQLite", listLabel: "SQLite", badge: "SL", dialect: "sqlite", language: "sqlite", defaultSchema: "main", defaultPort: null,
       defaultAuth: "none", defaultUser: null, defaultDatabase: "main", statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: false, linkedServersLabel: null,
-      triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"],
+      triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"], hidden: false,
     });
   });
 
@@ -85,7 +85,7 @@ describe("engine table", () => {
       label: "MySQL / MariaDB", shortLabel: "MySQL", listLabel: "MySQL / MariaDB", badge: "MY", dialect: "mySql", language: "mysql", defaultSchema: null, defaultPort: 3306,
       defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
-      triggerFunctions: false, procedures: true, monitor: false, serverOutput: false, locations: ["server"],
+      triggerFunctions: false, procedures: true, monitor: false, serverOutput: false, locations: ["server"], hidden: false,
     });
   });
 });
@@ -98,7 +98,7 @@ describe("Oracle (Phase D4, hidden engine)", () => {
       statisticsTime: false, actualPlan: "explainAnalyze", actualPlanConfirm: ENGINES.oracle.actualPlanConfirm, actualPlanRun: "Run for the actual plan",
       trace: false, debugger: false, synonyms: false, packages: true, foreignServers: false, dbLinks: true, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: true,
-      locations: ["server"],
+      locations: ["server"], hidden: false,
     });
     // D4 S09: actual plans run the statement (GATHER_PLAN_STATISTICS) and are rolled back; DDL is refused, since Oracle commits it.
     expect(ENGINES.oracle.actualPlanConfirm).toContain("DDL is refused");
@@ -203,6 +203,23 @@ describe("dialect table", () => {
   });
 });
 
+describe("ClickHouse (Phase D5, hidden engine)", () => {
+  it("is known to the editor but not named where Querithm lists the engines it works with", () => {
+    expect(ENGINE_LIST).toContain("clickHouse");
+    expect(ENGINES.clickHouse.hidden).toBe(true);
+    expect(ENGINES_BY_PLACE).not.toContain("clickHouse");
+    expect(SERVER_ENGINES).not.toContain("clickHouse");
+    expect(engineNames(ENGINES_BY_PLACE)).not.toContain("ClickHouse");
+  });
+
+  it("names compare exactly, backticks escape with a backslash, a USE is not offered (no session)", () => {
+    expect(DIALECTS.clickHouse).toMatchObject({ label: "ClickHouse SQL", defaultSchema: null, identifierFold: "exact", useStatement: false, serverDiagnostics: false });
+    expect(foldIdentifier("Orders", false, "clickHouse")).toBe("Orders");
+    expect(DIALECTS.clickHouse.stringLiteral("it's a \\ path")).toBe("'it\\'s a \\\\ path'");
+    expect(ENGINES.clickHouse).toMatchObject({ defaultPort: 8443, defaultAuth: "password", actualPlan: "none", procedures: false, monitor: true, locations: ["server"] });
+  });
+});
+
 describe("identifier quoting table", () => {
   const cases: Record<Dialect, [name: string, quoted: string][]> = {
     tsql: [["Orders", "[Orders]"], ["Odd]Name", "[Odd]]Name]"], ["a]]b", "[a]]]]b]"], ["]", "[]]]"], ['say "hi"', '[say "hi"]'], ["", "[]"]],
@@ -211,6 +228,7 @@ describe("identifier quoting table", () => {
     mySql: [["Orders", "`Orders`"], ["we`ird", "`we``ird`"], ["``", "``````"], ['say "hi"', '`say "hi"`'], ["x]y", "`x]y`"], ["", "``"]],
     duckDb: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["{a}", '"{a}"'], ["", '""']],
     oracle: [["ORDERS", '"ORDERS"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["", '""']],
+    clickHouse: [["Orders", "`Orders`"], ["we`ird", "`we\\`ird`"], ["a\\b", "`a\\\\b`"], ['say "hi"', '`say "hi"`'], ["", "``"]],
   };
   it.each(DIALECT_LIST)("%s delimits and doubles its closing delimiter", (d) => {
     for (const [name, quoted] of cases[d]) expect(DIALECTS[d].quote(name)).toBe(quoted);

@@ -44,6 +44,8 @@ export function fixturePassword(engine, text) {
     case "oracle": return composeValue("oracle", "QUERITHM_APP_PASSWORD", text);
     // Phase D7: TiDB's root (the single server's and the cluster's; tidb/start.sh sets it on the first bootstrap).
     case "tidb": return composeValue("tidb", "TIDB_ROOT_PASSWORD", text);
+    // Phase D5: ClickHouse's admin user (querithm).
+    case "clickhouse": return composeValue("clickhouse", "CLICKHOUSE_PASSWORD", text);
     default: throw new Error(`no fixture password for ${engine}`);
   }
 }

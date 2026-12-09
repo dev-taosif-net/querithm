@@ -15,8 +15,9 @@
          version Microsoft.Data.Sqlite 10.0.13 brings (bundled SQLite 3.53.3), pinned explicitly. -->
     <PackageVersion Include="SQLitePCLRaw.core" Version="2.1.13" />
     <PackageVersion Include="StreamJsonRpc" Version="2.26.150" />
-    <PackageVersion Include="Microsoft.Extensions.Logging" Version="10.0.13" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.13" />
+    <!-- 10.0.15 since Phase D5: ClickHouse.Driver 1.7.0 needs Microsoft.Extensions.* >= 10.0.15 (a servicing update). -->
+    <PackageVersion Include="Microsoft.Extensions.Logging" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.13" />
     <!-- SSH tunnels (§2): MIT; pulls BouncyCastle.Cryptography (MIT) for ed25519 and modern ciphers. -->
     <PackageVersion Include="SSH.NET" Version="2026.0.0" />
@@ -29,6 +30,12 @@
          redistributed unmodified only, so the Host roots it untrimmed. Its MIT-Kerberos and other notices are carried in
          THIRD-PARTY-NOTICES.md. 23.26.400 (published 2026-10-20). -->
     <PackageVersion Include="Oracle.ManagedDataAccess.Core" Version="23.26.400" />
+    <!-- Phase D5 (hidden engine): ClickHouse's official ADO.NET driver over HTTP(S) (MIT; bundles its MIT-licensed
+         ClickHouse.Driver.Common and the experimental native TCP client, which Querithm never uses). Pulls NodaTime
+         (Apache-2.0), Microsoft.IO.RecyclableMemoryStream (MIT) and Microsoft.Extensions.Http / DependencyInjection (MIT).
+         No IsTrimmable metadata and reflection over nested types, so the Host roots it. 1.7.0 (published 2026-12-03): 1.6.0
+         fixed errors the server sends after the result started (#750-752) and CommandTimeout (#618). -->
+    <PackageVersion Include="ClickHouse.Driver" Version="1.7.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />

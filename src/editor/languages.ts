@@ -1,6 +1,7 @@
 // Monarch tokenizers per dialect (§9 Monaco wiring). Language ids come from DIALECTS (engines.ts); LANGUAGES below holds
 // one entry per dialect, so a new dialect cannot compile without its editor language.
 import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
+import { CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, clickhouseLanguage, clickhouseLanguageConfiguration } from "./clickhouseLanguage";
 import type { Dialect } from "../ipc/contract";
 
 export const TSQL_KEYWORDS = `ADD ALL ALTER AND ANY APPLY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY CASCADE CASE CATCH CHECK
@@ -68,6 +69,8 @@ export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = {
   duckDb: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: [], wordOperators: [...WORD_OPERATORS, "ILIKE", "GLOB", "SIMILAR"] },
   // PL/SQL BOOLEAN literals; not reserved words.
   oracle: { constantKeywords: ["NULL"], constantIdents: ["TRUE", "FALSE"], wordOperators: WORD_OPERATORS },
+  // ClickHouse: inf and nan are number literals the server reads as names.
+  clickHouse: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: ["INF", "NAN"], wordOperators: [...WORD_OPERATORS, "ILIKE", "GLOBAL"] },
 };
 
 /** The Monarch word lists of one dialect: its keywords, types and functions, and its §5.2 kinds (lower case). */
@@ -728,5 +731,12 @@ export const LANGUAGES: Record<Dialect, EditorLanguage> = {
   oracle: {
     aliases: ["Oracle", "oracle"], extensions: [], tokens: oracleLanguage, configuration: oracleLanguageConfiguration,
     words: [ORACLE_KEYWORDS, ORACLE_TYPES, ORACLE_FUNCTIONS],
+  },
+  // Phase D5 (hidden engine).
+  clickHouse: {
+    aliases: ["ClickHouse", "clickhouse"], extensions: [],
+    tokens: () => clickhouseLanguage(wordLists("clickHouse", CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS), wordCases("clickHouse")),
+    configuration: clickhouseLanguageConfiguration(sharedConfiguration),
+    words: [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
   },
 };
