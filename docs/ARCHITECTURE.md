@@ -2825,7 +2825,7 @@ without a UI stall.
 
 ### TiDB release gate (Phase D7, hidden engine)
 
-Pinned fixture: `pingcap/tidb:v8.5.8` (unistore single server, `--profile tidb`, 127.0.0.1:14000, in CI) and PD + TiKV + two TiDB servers of the same release (`--profile tidb-cluster`, 127.0.0.1:14001 / 14002, `QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job — 27 s to healthy, 146 s of tests, peak 2.6 GB, measured 2026-12-09). Unit tests: `TiDbTests.cs`, `DriverTokenTests`, `CancelRecoveryTests` (cancel only through the provider), `EngineRegistryTests`, Vitest `engineWords.test.ts`; integration: `TiDbIntegrationTests`, `TiDbCompareTests`, `TiDbMonitorTests`, `TiDbRefactorTests`, `TiDbSshTests`, `TiDbClusterTests`; UI: `smoke-ui.mjs --tidb`; trimmed self-test line `tidb ok`.
+Pinned fixture: `pingcap/tidb:v8.5.8` (unistore single server, `--profile tidb`, 127.0.0.1:14000, in CI) and PD + TiKV + two TiDB servers of the same release (`--profile tidb-cluster`, 127.0.0.1:14001 / 14002, `QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job — 27 s to healthy, 146 s of tests, peak 2.6 GB, measured 2026-12-09; first green GitHub runner run 2026-12-09, CI run 48246641994: the whole job 3 min 58 s, TiKV given 262,144 open files). Unit tests: `TiDbTests.cs`, `DriverTokenTests`, `CancelRecoveryTests` (cancel only through the provider), `EngineRegistryTests`, Vitest `engineWords.test.ts`; integration: `TiDbIntegrationTests`, `TiDbCompareTests`, `TiDbMonitorTests`, `TiDbRefactorTests`, `TiDbSshTests`, `TiDbClusterTests`; UI: `smoke-ui.mjs --tidb`; trimmed self-test line `tidb ok`.
 
 | Area | State | Reason / limit | Evidence |
 |---|---|---|---|
