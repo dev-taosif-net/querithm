@@ -94,7 +94,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
 
     static string Group(string type) => type switch { "view" => "table", "table_macro" => "macro", _ => type };
 
-    internal static long IdOf(string schema, string type, string name) => Hash(schema, Group(type), name.ToLowerInvariant());
+    /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
+    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, Group(type), name.ToLowerInvariant()));
 
     static ObjectKind? KindOf(string type) => type switch
     {

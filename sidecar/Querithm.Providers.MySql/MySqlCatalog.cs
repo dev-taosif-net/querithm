@@ -27,7 +27,8 @@ public class MySqlMetadata : IMetadataProvider
         return (long)(h & long.MaxValue);
     }
 
-    internal static long IdOf(string schema, string group, string name) => Hash(schema, group, name);
+    /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
+    internal static long IdOf(string schema, string group, string name) => ObjectIds.Safe(Hash(schema, group, name));
 
     const string StampQuery = """
         SELECT t.TABLE_NAME, t.TABLE_TYPE, SHA2(CONCAT_WS('#',
