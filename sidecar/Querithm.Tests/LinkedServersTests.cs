@@ -161,6 +161,8 @@ public class LinkedServersTests
         var meta = new OracleMetadata();
         var withLinks = meta.StampSql(new HashSet<OracleMetadata.Piece>());
         Assert.Contains("ALL_DB_LINKS", withLinks);
+        // A link's id takes 52 bits of the hash, so it survives a JavaScript number (2026-12-09).
+        Assert.Contains("-(2 + " + OracleMetadata.IdHash("'DBLINK' || '|' || l.owner || '|' || l.db_link") + ") AS object_id", withLinks);
         Assert.DoesNotContain("SYS.LINK$", withLinks, StringComparison.OrdinalIgnoreCase);
 
         var withoutLinks = meta.StampSql(new HashSet<OracleMetadata.Piece> { OracleMetadata.Piece.DbLinks });
