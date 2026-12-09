@@ -507,6 +507,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
 `--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
 
+- **2026-12-09 · Compare · a saved schema file's table options are not checked on load (nit, review of the TiDB merge).**
+  `SchemaFileChecks.Refusal` checks every part of a `.qschema.json` but `ModelTable.Options` (added by D7 alongside D1's
+  checks). TiDB rebuilds its options from tokens, so nothing reaches a script; but a hand-edited SQLite or MySQL file with
+  `Options` shows a "table options" difference whose script step is empty. Next: refuse `Options` on dialects that do not
+  write it and check TiDB's form (collation name, quoted policy, integer shard bits), with `SchemaFileChecksTests` cases.
+- **2026-12-09 · TiDB · a saved schema file's AUTO_RANDOM bounds are not checked.** `auto_random(n[, m])` is accepted with any 1–3 digit numbers (the same rule as `MySqlSchemaCompare.IsAutoRandom`),
+  so `auto_random(0)` or `(999, 999)` reaches the script and TiDB refuses it when run (shard bits 1–15, range 32–64). A
+  broken script, not an injected one; next: the same bounds in both places.
+
 - **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
   it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
   118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the
@@ -559,7 +568,7 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   evidence, are in [ARCHITECTURE.md](ARCHITECTURE.md) §16 "CockroachDB …" rows. Before exposing: the items below that
   the owner wants first, CI `release-smoke` on every RID with the self-test's `cockroachdb ok` line, installer sizes
   (metric 17: no new package or assembly, so no change is expected), release notes, the README engine list and the
-  CLAUDE.md active-engine line. Next: the owner's go-ahead; then `EngineSetup.BehindFlag = []`, `hidden: false` in
+  CLAUDE.md active-engine line. Next: the owner's go-ahead; then `CockroachDb` out of `EngineSetup.BehindFlag`, `hidden: false` in
   `src/engines.ts`, and `EngineRegistryTests` / `engines.test.ts` updated to expect it exposed.
 - **2026-12-09 · all engines (found on CockroachDB) · grid apply inside an aborted transaction fails with the raw server error.** When the tab's open transaction already failed (PostgreSQL / CockroachDB: "current transaction is aborted", 25P02), Apply's SAVEPOINT is refused and the error reaches the webview as the driver's text, before `DataEditorService.RunPatchAsync` has anything to undo (pre-existing; nothing is written). Next: read the transaction's aborted state first (or catch the SAVEPOINT's refusal) and say "roll back your transaction first", with a `GridApplyRecoveryTests` case.
 - **2026-12-09 · PostgreSQL and CockroachDB (COPY imports) · a Cancel that lands during a socket write breaks the connection.** `PostgresBulkLoader.CopyAsync` passes the run's token to `writer.WriteAsync`; Npgsql breaks the connector when a cancel lands while a write is in flight, so inside the user's open transaction that transaction is lost (pre-existing; found by the D6 review round 3; rare on a local fixture, and it can make `CockroachDbImportTests.Inside_an_open_transaction_a_cancel_or_a_reject_limit_keeps_the_user_s_work` flaky). The bounded abort of CockroachDB's COPY (the writer's own timeout, then a close as a last resort) was reviewed three times; its plain-TCP path (no TLS) is not covered by a test, and the batches-mode cancel test cannot tell the driver's own break from the last-resort close. Next: let `MappedRows.Read` see the cancel between rows and write without the token (bounded by the writer's timeout); a batches-mode cancel test on an insecure node (`cockroach-multi`) asserting the elapsed time and that the original session is gone.
@@ -583,7 +592,81 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
 - **2026-12-09 · CockroachDB · the monitor's top-queries read: bounded, its slow form not explained.** On the long-lived fixture (10,800 rows in `statement_statistics`) the read with `aggregated_ts > now() - INTERVAL '2 hours'` took 6.0–9.6 s over Npgsql and 0.8 s in the CLI. It now binds the window start (read first from the server's `now()`), and the integration test passes there; a statement timeout on it is a Degraded pane with a reason (`TopQueriesTimeoutReason`), never a raw error. Not re-measured as a number, and why the `now()` form was slow over the extended protocol is not proven. Next: a #B-style timing of the top-queries read in `pnpm bench -- --cockroach` with a §14 row.
 - **2026-12-09 · CockroachDB · the monitor's last review fix was not reviewed again.** Its three review rounds ran; round 3's findings were fixed (an unreachable node's error row sorts first and names the node; a truncated pane within the cap shows its reason, not "first 1,000 of 12"; a retried read keeps no state from the failed attempt) with unit and Vitest cases, but that fix had no fourth round (the review cap). Next: a review of `CockroachDbActivitySession.SessionsAsync` and `PaneStateView.PaneNotice` with the next change there.
 
+## ClickHouse (Phase D5, hidden engine)
+
+- **2026-12-08 · ClickHouse · exposing it in the picker is the owner's decision.** The engine ships behind the dev setting
+  (`EngineSetup.BehindFlag = [TiDb, ClickHouse, CockroachDb]`; `QUERITHM_DEV_ENGINES=clickhouse` or the `dev.engines` setting exposes it).
+  Before exposing: CI's trimmed self-test (`clickhouse ok`) and installer-size check on every RID, the `--clickhouse` UI
+  smoke in CI (written, not run locally: it needs the web build and Chrome), release notes, and the owner's call. Then:
+  move ClickHouse out of `BehindFlag` and `ENGINES.clickHouse.hidden`, update the README and the smoke's default-build check.
+- **2026-12-08 · ClickHouse · grid edit and data compare refused.** A MergeTree sorting / primary key does not make a row
+  unique, ClickHouse has no row address, and an UPDATE / DELETE is a mutation no transaction undoes
+  (`ClickHouseUnavailable.DataEditReason`, [ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a
+  design that proves one row (for example a key the user confirms plus a `count() = 1` check in the same mutation), with
+  tests on the fixture before `FeatureRefusal(DataEdit)` returns null.
+- **2026-12-08 · ClickHouse · import refused.** An INSERT is stored block by block; one that fails part-way keeps its
+  blocks (measured: `ClickHouseTunnelImportTests.An_insert_that_fails_part_way_keeps_the_blocks_it_already_stored`) and a
+  dropped connection leaves the client unable to tell how much. Next: an idempotent design — one insert per file with an
+  `insert_deduplication_token` per block on a table with `non_replicated_deduplication_window` (or a Replicated engine),
+  so a retry after an ambiguous failure stores nothing twice — proved with a kill-the-connection test before enabling it.
+- **2026-12-08 · ClickHouse · schema compare refused.** DDL has no transaction, a column type change is a background
+  mutation, and an engine or key change means creating the table again and copying its data, so an apply script cannot
+  fail safely ([ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a compare that only shows the
+  difference (an `ISchemaCompareDialect` whose apply stays refused), with a fixture test.
+- **2026-12-09 · ClickHouse · monitor: replicas.** It sees only the replica that received the request (no
+  `clusterAllReplicas` / `KILL QUERY ON CLUSTER`): a query on another replica behind the same address is not listed and
+  its cancel reports "no longer running on the server this request reached" (`ClickHouseActivity.cs`, `WhyNotAsync`).
+  Next: read `clusterAllReplicas('<cluster>', system.processes)` when the profile names a cluster, kill with
+  `ON CLUSTER`, and test against a two-replica fixture.
+- **2026-12-09 · ClickHouse · monitor: a missing function is detected only by error code 46.** A proxy that refuses
+  `queryID()` with another code still gets the reconnect back-off (`ClickHouseActivity.ProbeAsync`). Unknown whether real
+  proxies (chproxy) answer with 46. Next: check chproxy's answer for a refused function and map it if it is distinct.
+- **2026-12-09 · ClickHouse · a Dynamic result that blocks runs twice.** Keeping nanoseconds exact runs a result with a
+  `Dynamic` column (or JSON for a readonly = 1 user) again as text once its header arrives; a query that finishes before its
+  first block (`ORDER BY`, `GROUP BY`, top-N) has then done all its work twice: 1,434 ms against 553 ms for `ORDER BY` over
+  10^8 rows (`ClickHouseMeasureTests`, fixture). Next: a pre-flight `DESCRIBE (…)` for statements that are not streamed (one
+  round trip, no execution) when a measured share of real results hold `Dynamic`, or a per-profile choice, measured on the
+  same shapes.
+- **2026-12-08 · ClickHouse · through SSH on macOS refused.** macOS cannot name a loopback connection's process, so the
+  forward admits only connections made while connecting; HTTP opens new ones later. Next: an SSH channel per HTTP
+  connection (SSH.NET direct-tcpip from the connect callback) instead of the loopback forward, tested on macOS CI.
+- **2026-12-08 · ClickHouse · secret redaction masks some non-secret arguments.** By position: `s3` / `gcs` without keys
+  lose their format and structure literals, `redis` its structure, `ssh_key BY KEY` its public key — in history only. Under-masking (review 2026-12-09): a URI password holding an unencoded `/`, `?` or `#` (the authority ends there), and credentials in a URL's query string (`?api_key=…`), reach history unmasked.
+  Also unmeasured: the `URL`, `_HASH` and `://` triggers make more ClickHouse statements go through the redaction
+  tokenizer when history is written. Next: per-function argument counts (mask positions only when the call has the
+  key form), and a timing of `RedactSecrets` on the 1 MB document.
+- **2026-12-09 · ClickHouse · rename checks left for later.** Not tested on the pinned image: live / window views (in another
+  database they refuse the rename, in this one they get a review line; both are experimental types needing
+  `allow_experimental_live_view` / `allow_experimental_window_view`, which the test user's profile does not enable). Not
+  followed by the token reader: Distributed / Buffer / Merge engine arguments (a review line names such tables), `joinGet`
+  on Join tables and lambda parameters; a dictionary's `SOURCE(… QUERY '…')` is followed for dependencies, and for a column
+  rename any dictionary whose definition names the column refuses it. Partition-key columns are refused only by the
+  server, at the first statement, before anything changes. Next: fixture cases once the image enables the experimental
+  view types, and `is_in_partition_key` in the snapshot. Also without an automated test: the rename's refusal when the
+  catalog cannot be read (a fake-server case in `ClickHouseRefactorTests`).
+- **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** After merging `dev` (TiDB, SQLite compare,
+  Oracle follow-ups): `dotnet test sidecar` (SQL Server and PostgreSQL fixtures up, `QUERITHM_IT_MSSQL_HOST` /
+  `QUERITHM_IT_PG_HOST=127.0.0.1`) 7,667 passed, 8 failed — the three `PentestConnStrInjectionTests` socket-host cases (this
+  worktree's socket path is over the 108-character limit; they fail the same way on the base commit) and five timing tests
+  (`LargeDocumentBuildTests` sqlite / duckdb / mysql, `LargeDocumentTests.Pg_tier2_on_a_10k_line…`, `MonitorTests.B10…`),
+  which pass when run alone. Vitest 8,436 passed, 7 failed by its 5 s limit under load; the 7 files pass alone (723 tests).
+  ClickHouse, TiDB unit, registry and architecture tests with the ClickHouse fixture: 512 passed. The TiDB integration
+  suites, the `--clickhouse` / `--tidb` UI smoke and `cargo audit` were not run here (no TiDB fixture up; CI runs the smoke;
+  no Rust change). Next: rerun the gate on a quiet machine from a short checkout path after merging.
+
 ## Verification not yet run
+
+- **2026-12-09 · CockroachDB + ClickHouse · the merge of `dev` (ClickHouse D5, saved-schema identity checks) into the
+  CockroachDB branch ran only unit suites.** All three dev-setting engines sit behind the flag
+  (`EngineSetup.BehindFlag = [TiDb, ClickHouse, CockroachDb]`); contract 1.29.0. Ran: `dotnet build sidecar`,
+  `pnpm typecheck`, `pnpm gen:contract`, the SchemaFileChecks / CockroachDb / PgSql / Postgres / EngineRegistry /
+  SchemaCompare / Refactor / ClickHouse / TiDb / ArchitectureRules / Contract xUnit filters (non-integration) and the
+  engines, editor, explorer, connections, monitor, import, settings, results, refactor, ipc and fixture Vitest files.
+  The untrimmed Debug `--self-test` printed both `clickhouse ok` and `cockroachdb ok` (exit 0). Not run: the full
+  `pnpm test`, `QUERITHM_IT=1` (CockroachDB, ClickHouse and TiDB fixtures), the trimmed release `--self-test` (CI now
+  expects both lines, `release.yml` too), `smoke-ui.mjs` (default,
+  `--cockroach`, `--clickhouse`, `--tidb`) and `pnpm bench` (`--cockroach`, `--clickhouse`). Next: run those gates in CI
+  or on a quiet machine with the three fixtures up (`--profile cockroach --profile tidb --profile clickhouse`).
 
 - **2026-12-09 · CockroachDB + TiDB · the merge of `dev` (TiDB, SQLite compare, Oracle follow-ups) into the CockroachDB
   branch ran only unit suites.** Both engines sit behind the dev setting (`EngineSetup.BehindFlag = [TiDb, CockroachDb]`);

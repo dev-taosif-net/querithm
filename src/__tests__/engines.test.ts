@@ -201,6 +201,23 @@ describe("dialect table", () => {
   });
 });
 
+describe("ClickHouse (Phase D5, hidden engine)", () => {
+  it("is known to the editor but not named where Querithm lists the engines it works with", () => {
+    expect(ENGINE_LIST).toContain("clickHouse");
+    expect(ENGINES.clickHouse.hidden).toBe(true);
+    expect(ENGINES_BY_PLACE).not.toContain("clickHouse");
+    expect(SERVER_ENGINES).not.toContain("clickHouse");
+    expect(engineNames(ENGINES_BY_PLACE)).not.toContain("ClickHouse");
+  });
+
+  it("names compare exactly, backticks escape with a backslash, a USE is not offered (no session)", () => {
+    expect(DIALECTS.clickHouse).toMatchObject({ label: "ClickHouse SQL", defaultSchema: null, identifierFold: "exact", useStatement: false, serverDiagnostics: false });
+    expect(foldIdentifier("Orders", false, "clickHouse")).toBe("Orders");
+    expect(DIALECTS.clickHouse.stringLiteral("it's a \\ path")).toBe("'it\\'s a \\\\ path'");
+    expect(ENGINES.clickHouse).toMatchObject({ defaultPort: 8443, defaultAuth: "password", actualPlan: "none", procedures: false, monitor: true, locations: ["server"] });
+  });
+});
+
 describe("identifier quoting table", () => {
   const cases: Record<Dialect, [name: string, quoted: string][]> = pgFamily({
     tsql: [["Orders", "[Orders]"], ["Odd]Name", "[Odd]]Name]"], ["a]]b", "[a]]]]b]"], ["]", "[]]]"], ['say "hi"', '[say "hi"]'], ["", "[]"]],
@@ -209,6 +226,7 @@ describe("identifier quoting table", () => {
     mySql: [["Orders", "`Orders`"], ["we`ird", "`we``ird`"], ["``", "``````"], ['say "hi"', '`say "hi"`'], ["x]y", "`x]y`"], ["", "``"]],
     duckDb: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["{a}", '"{a}"'], ["", '""']],
     oracle: [["ORDERS", '"ORDERS"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["", '""']],
+    clickHouse: [["Orders", "`Orders`"], ["we`ird", "`we\\`ird`"], ["a\\b", "`a\\\\b`"], ['say "hi"', '`say "hi"`'], ["", "``"]],
   });
   it.each(DIALECT_LIST)("%s delimits and doubles its closing delimiter", (d) => {
     for (const [name, quoted] of cases[d]) expect(DIALECTS[d].quote(name)).toBe(quoted);
@@ -339,7 +357,7 @@ describe("CockroachDB", () => {
       triggerFunctions: true, procedures: true, locations: ["server"], hidden: true,
     });
     expect(ENGINES.cockroachDb.actualPlanConfirm).toContain("DDL and TRUNCATE are refused");
-    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cockroachDb", "tiDb"]);
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cockroachDb", "tiDb", "clickHouse"]);
     expect(dialectOf("cockroachDb")).toBe("cockroachDb");
     expect(languageOf("cockroachDb")).toBe("cockroachdb");
     expect(dialectForLanguage("cockroachdb")).toBe("cockroachDb");
@@ -360,7 +378,7 @@ describe("CockroachDB", () => {
   });
 
   it("pgFamily gives CockroachDB PostgreSQL's entry unless a table lists its own", () => {
-    const t = pgFamily({ tsql: 1, pg: 2, sqlite: 3, mySql: 4, duckDb: 5, oracle: 6 });
+    const t = pgFamily({ tsql: 1, pg: 2, sqlite: 3, mySql: 4, duckDb: 5, oracle: 6, clickHouse: 7 });
     expect(t.cockroachDb).toBe(2);
     expect(Object.keys(t).sort()).toEqual([...DialectValues].sort());
   });

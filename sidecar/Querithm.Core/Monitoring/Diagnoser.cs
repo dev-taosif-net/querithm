@@ -20,11 +20,12 @@ public static class Diagnoser
     public static Diagnosis Run(SessionKey key, ActivityRow? row, IReadOnlyList<ActivityRow> rows, KillPreview? preview, RequestDetail? detail,
         WaitDelta[]? waits, Engine engine, WaitDictionary dictionary)
     {
+        var rowsAreQueries = MonitorRules.For(engine).RowsAreQueries;
         if (row == null)
             return new Diagnosis
             {
                 Key = key,
-                Findings = [new DiagnosisFinding { Rule = "sessionEnded", Severity = "info", Message = "The session ended.", Evidence = [] }],
+                Findings = [new DiagnosisFinding { Rule = "sessionEnded", Severity = "info", Message = rowsAreQueries ? "The query finished." : "The session ended.", Evidence = [] }],
                 Evidence = [],
             };
         var findings = new List<(int Order, DiagnosisFinding F)>();
@@ -197,9 +198,13 @@ public static class Diagnoser
             Add(99, new DiagnosisFinding
             {
                 Rule = "onCpu", Severity = "info",
-                Message = "No obvious cause: it is running on CPU (no blocking, no notable wait).",
-                NextStep = "Open the plan to see where the work goes.",
-                Evidence = [.. new[] { row.CpuMs is { } cpu ? $"CPU {N(cpu)} ms" : "CPU not reported", row.LogicalReads is { } l ? $"{N(l)} logical reads" : null, row.Reads is { } r ? $"{N(r)} reads" : null,
+                // An engine that reports no waits (ClickHouse) cannot tell CPU from I/O or network: never claim "on CPU" for it.
+                Message = MonitorRules.For(engine).ReportsWaits
+                    ? "No obvious cause: it is running on CPU (no blocking, no notable wait)."
+                    : "No obvious cause: nothing blocks it, and this server reports no wait types, so whether it spends its time on CPU, disk or network is not known here.",
+                NextStep = MonitorRules.For(engine).ReportsWaits ? "Open the plan to see where the work goes." : "Open its text in a new tab and EXPLAIN it to see where the work goes.",
+                Evidence = [.. new[] { row.CpuMs is { } cpu ? $"CPU {N(cpu)} ms" : "CPU not reported", row.LogicalReads is { } l ? $"{N(l)} logical reads" : null,
+                    row.Reads is { } r ? rowsAreQueries ? $"{N(r)} rows read" : $"{N(r)} reads" : null,
                     row.ElapsedMs is { } e ? $"elapsed {N(e)} ms" : null }.OfType<string>()],
             });
 

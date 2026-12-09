@@ -88,6 +88,12 @@ const FIELDS: Record<Engine, EngineFields> = {
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
     aliases: "tidb ti db pingcap",
   },
+  // Phase D5 (hidden engine): the driver's keywords; HTTPS checks the certificate by default, Require skips the check.
+  clickHouse: {
+    connectionStringExample: "Host=localhost;Port=8443;Protocol=https;Username=default;Password=…;Database=default",
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
+    aliases: "clickhouse click house olap analytics",
+  },
   // Phase D6 (hidden engine): libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
   cockroachDb: {
     connectionStringExample: "Host=localhost;Port=26257;Database=defaultdb;Username=app;Password=…  or  postgresql://…",
@@ -108,7 +114,7 @@ function locationsOf(info: readonly EngineInfo[] | null, engine: Engine): Locati
  * The sidecar refuses them too (OracleConnectionStrings.Validate).
  */
 export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[]> = {
-  mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [], tiDb: [],
+  mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [], tiDb: [], clickHouse: [],
   cockroachDb: [
     { label: "Client certificate", reason: "not available yet: sign in with a user name and password." },
     { label: "Single sign-on (JWT / OIDC)", reason: "not available yet: sign in with a user name and password." },
@@ -122,6 +128,8 @@ export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[
 /** The default port a profile goes to when Port is empty: Oracle's depends on the transport (TCPS 2484, TCP 1521). */
 export function defaultPortOf(p: Pick<Profile, "engine" | "tlsMode">): number | null {
   if (knownEngine(p.engine) === "oracle") return p.tlsMode === "disable" ? 1521 : 2484;
+  // ClickHouse serves HTTPS and HTTP on different ports.
+  if (knownEngine(p.engine) === "clickHouse") return p.tlsMode === "disable" ? 8123 : 8443;
   return engineTraits(p.engine).defaultPort;
 }
 
@@ -147,6 +155,7 @@ const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   duckDb: [{ id: "none", label: "None (a database on this computer)" }],
   oracle: [{ id: "password", label: "Password" }],
   tiDb: [{ id: "password", label: "Password" }],
+  clickHouse: [{ id: "password", label: "Password" }],
   cockroachDb: [{ id: "password", label: "Password / SCRAM" }],
 };
 
@@ -178,6 +187,13 @@ const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
     { id: "default", label: "TCPS — Verify full (certificate and server name, default)" },
     { id: "verifyCa", label: "TCPS — Verify CA (certificate chain; server name not checked)" },
     { id: "disable", label: "TCP — not encrypted (not recommended)" },
+  ],
+  // The sidecar's ClickHouseConnections: HTTPS and HTTP are separate ports, so there is no "prefer TLS".
+  clickHouse: [
+    { id: "default", label: "HTTPS — Verify full (certificate and host name, default)" },
+    { id: "verifyCa", label: "HTTPS — Verify CA (certificate chain; host name not checked)" },
+    { id: "require", label: "HTTPS — Require (encrypted, certificate not checked) — not recommended" },
+    { id: "disable", label: "HTTP — not encrypted (not recommended)" },
   ],
   mySql: [
     { id: "default", label: "Default — Verify full (certificate and host name)" },
@@ -1625,7 +1641,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                       <Row label="Certificate" hint={p.trustCert ? <span className="q-profile-reveal text-warn">The server certificate is not validated: anyone on the network path could pose as this server. Use only for development servers.</span> : undefined} hintId={`${fid}-trust-hint`}>
                         <Check checked={p.trustCert} onChange={(v) => set({ trustCert: v })} describedBy={p.trustCert ? `${fid}-trust-hint` : undefined}>Trust server certificate</Check>
                       </Row>
-                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
+                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || knownEngine(p.engine) === "clickHouse" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
                       <Row label="CA certificate" htmlFor={`${fid}-ca`} hint="Used by Verify CA / Verify full." hintId={`${fid}-ca-hint`}>
                         <input id={`${fid}-ca`} ref={refs.ca} className={`${INPUT} q-mono`} value={p.caPath ?? ""} onChange={(e) => set({ caPath: e.target.value || null })} placeholder="/etc/ssl/certs/root.crt" aria-describedby={`${fid}-ca-hint`} />
                       </Row>
@@ -1795,7 +1811,7 @@ function SshSection({ id, open, onToggle, ssh, onChange, secret, onSecret, saved
 }
 
 /** Bundled engine logos; null draws Querithm's own engine mark (EngineLogo) instead. */
-const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null, tiDb: null, cockroachDb: null };
+const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null, tiDb: null, clickHouse: null, cockroachDb: null };
 
 function EngineMark({ engine, logo, size }: { engine: Engine; logo: string | null; size: number }) {
   return logo ? <img src={logo} alt="" style={{ width: size, height: size }} className="shrink-0" draggable={false} /> : <EngineLogo engine={engine} size={size} decorative />;

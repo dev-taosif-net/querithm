@@ -48,6 +48,8 @@
     <ProjectReference Include="..\Querithm.Intelligence.DuckDb\Querithm.Intelligence.DuckDb.csproj" />
     <ProjectReference Include="..\Querithm.Providers.Oracle\Querithm.Providers.Oracle.csproj" />
     <ProjectReference Include="..\Querithm.Intelligence.Oracle\Querithm.Intelligence.Oracle.csproj" />
+    <ProjectReference Include="..\Querithm.Providers.ClickHouse\Querithm.Providers.ClickHouse.csproj" />
+    <ProjectReference Include="..\Querithm.Intelligence.ClickHouse\Querithm.Intelligence.ClickHouse.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="StreamJsonRpc" />
@@ -89,6 +91,13 @@
     <TrimmerRootAssembly Include="Querithm.Providers.Oracle" />
     <TrimmerRootAssembly Include="Querithm.Intelligence.Oracle" />
     <TrimmerRootAssembly Include="Oracle.ManagedDataAccess" />
+    <!-- Phase D5 (hidden): ClickHouse. ClickHouse.Driver has no IsTrimmable metadata and builds readers for nested types by
+         reflection (MakeGenericType, Type.GetType("System.Tuple`N"), compiled expressions), so it and its bundled Common
+         assembly are rooted whole; the Host self-test decodes nested values through the trimmed build (clickhouse ok). -->
+    <TrimmerRootAssembly Include="Querithm.Providers.ClickHouse" />
+    <TrimmerRootAssembly Include="Querithm.Intelligence.ClickHouse" />
+    <TrimmerRootAssembly Include="ClickHouse.Driver" />
+    <TrimmerRootAssembly Include="ClickHouse.Driver.Common" />
   </ItemGroup>
   <ItemGroup>
     <!-- Memory audit 2026-11-27 C1 (§16 "GC conserve memory"): the GC compacts the large object heap and gives memory

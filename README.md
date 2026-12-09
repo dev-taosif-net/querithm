@@ -28,6 +28,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
   TCPS by default with a password; its driver has no Intel macOS build, so there it is listed but disabled with the reason.
   TiDB (8.5 and later) is in preview behind the developer setting (`QUERITHM_DEV_ENGINES=tidb` or `dev.engines`): it is
   not offered in the connection dialog until it ships.
+  ClickHouse (over HTTPS) is in development behind a developer setting (`QUERITHM_DEV_ENGINES=clickhouse`) and is not
+  offered in the connection dialog yet.
 - Multi-tab SQL editor (Monaco): highlighting, folding and formatting in each engine's dialect (T-SQL, PostgreSQL,
   MySQL, Oracle SQL and PL/SQL, SQLite, DuckDB); syntax diagnostics for T-SQL.
 - Two-tier autocomplete: a tolerant tokenizer answers in ~1–3 ms from the cached schema; each engine's own parser
@@ -87,8 +89,8 @@ images). Afterwards `QUERITHM_OFFLINE=1 pnpm build` builds with no network. Taur
 ```
 src-tauri/   Rust shell: window, keyring, sidecar supervision, IPC relay (no SQL)
 src/         React webview: editor, completion (tier 1), results, explorer, plans, trace, debugger
-sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB; TiDB and
-             CockroachDB built in, hidden behind the dev setting until they are released), intelligence
+sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB; TiDB,
+             ClickHouse and CockroachDB built in, hidden behind the dev setting until they are released), intelligence
 scripts/     build, contract generation, dev bridge, bench, notices
 docs/        Architecture spec, release notes, audits and plans/ (the open backlog)
 ```

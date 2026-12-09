@@ -10,8 +10,12 @@ public enum RefKind { Table, View, Procedure, Function, Column, Type, Sequence }
 
 public enum RefConfidence { Exact, Possible }
 
-/// <summary>One reference: the identifier's span in the text (quotes included), and why it is only possible.</summary>
-public sealed record RefHit(int Offset, int Length, RefConfidence Confidence, string? Reason = null, bool Definition = false);
+/// <summary>
+/// One reference: the identifier's span in the text (quotes included), and why it is only possible. <paramref name="NotRenamed"/>:
+/// the hit is listed but never rewritten (ClickHouse: a dictionary's source query or condition, a text and not a name); a rename
+/// that includes it is refused with its <paramref name="Reason"/>.
+/// </summary>
+public sealed record RefHit(int Offset, int Length, RefConfidence Confidence, string? Reason = null, bool Definition = false, bool NotRenamed = false);
 
 public sealed record RefScan(IReadOnlyList<RefHit> Hits, bool DynamicSql = false, bool ParseFailed = false);
 
@@ -95,4 +99,12 @@ public interface IReferenceFinder
     /// <c>new AS old</c> in that text (which output names stay would depend on every branch). Default: none.
     /// </summary>
     IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) => new HashSet<int>();
+
+    /// <summary>
+    /// Phase D5 (ClickHouse): why renaming <paramref name="target"/> cannot be scripted safely because of this module
+    /// (<paramref name="label"/>, schema.name), which references it with <paramref name="hits"/> — a materialized view that
+    /// writes into the renamed table, a live view whose query cannot be changed in place — or null. The rename is then refused
+    /// with the reason before any script is made; find usages still lists the hits. Default: none.
+    /// </summary>
+    string? RenameRefusal(string definition, string label, RefTarget target, IReadOnlyList<RefHit> hits) => null;
 }

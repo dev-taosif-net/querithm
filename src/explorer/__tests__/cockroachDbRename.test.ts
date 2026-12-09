@@ -1,6 +1,18 @@
+// @vitest-environment jsdom
 // Phase D6 (lead review): CockroachDB renames objects with ALTER … RENAME; the sidecar refuses a rename that a view or
 // routine reads, with their names. The explorer offers Rename, and refuses a view's column as the sidecar does.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+// The tables under test are plain data; the menu actions menus.ts imports load Monaco and the IPC client (as in menus.test.ts).
+vi.mock("../../ipc/client", () => ({}));
+vi.mock("../../app/actions", () => ({}));
+vi.mock("../../app/tabActions", () => ({}));
+vi.mock("../../debug/startDebug", () => ({}));
+vi.mock("../../erd/erdActions", () => ({}));
+vi.mock("../../compare/compareActions", () => ({}));
+vi.mock("../../monitor/monitorActions", () => ({}));
+vi.mock("../../refactor/refactorActions", () => ({}));
+vi.mock("../../editor/editors", () => ({}));
+vi.mock("../../connections/fileAccess", () => ({}));
 import { COLUMN_RENAME_REFUSAL, RENAME_REFUSAL } from "../menus";
 
 describe("CockroachDB rename in the explorer", () => {

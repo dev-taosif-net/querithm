@@ -245,6 +245,9 @@ public static class FixtureSecrets
             "oracle-mon" => ComposeValue(Compose.Value, "oracle", "QUERITHM_MON_PASSWORD"),
             // D4 S07: SYSTEM, only to end a test's own session (ALTER SYSTEM KILL SESSION) from outside.
             "oracle-admin" => ComposeValue(Compose.Value, "oracle", "ORACLE_PWD"),
+            // Phase D5: ClickHouse's admin user (querithm) and the read-only querithm_ro (clickhouse/initdb/01-users.sh).
+            "clickhouse" => ComposeValue(Compose.Value, "clickhouse", "CLICKHOUSE_PASSWORD"),
+            "clickhouse-ro" => ComposeValue(Compose.Value, "clickhouse", "QUERITHM_RO_PASSWORD"),
             // Phase D6: CockroachDB's admin test user (COCKROACH_USER) and its least-privileged user (cockroach/01-users.sh).
             "cockroach" => ComposeValue(Compose.Value, "cockroach", "COCKROACH_PASSWORD"),
             "cockroach-ro" => ComposeValue(Compose.Value, "cockroach", "QUERITHM_RO_PASSWORD"),

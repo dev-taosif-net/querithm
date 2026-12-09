@@ -52,6 +52,7 @@ export function targetKindOf(kind: ObjectKind): RefactorKind {
 const PLAIN_LOCAL: Record<Dialect, RegExp> = pgFamily({
   tsql: /^[A-Za-z_][A-Za-z0-9_]*$/, pg: DIALECTS.pg.regularIdentifier, sqlite: DIALECTS.sqlite.regularIdentifier,
   mySql: DIALECTS.mySql.regularIdentifier, duckDb: DIALECTS.duckDb.regularIdentifier, oracle: DIALECTS.oracle.regularIdentifier,
+  clickHouse: DIALECTS.clickHouse.regularIdentifier,
 });
 
 /**

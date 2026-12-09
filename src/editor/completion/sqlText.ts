@@ -14,7 +14,7 @@ import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
 const norm = knownDialect;
 /** The prefixes that mark a variable or parameter name under the cursor (hover shows it as one). */
-const VARIABLE_PREFIXES: Record<Dialect, string[]> = pgFamily({ tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"] });
+const VARIABLE_PREFIXES: Record<Dialect, string[]> = pgFamily({ tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"], clickHouse: [] });
 const eq = (a: string | undefined, b: string | undefined): boolean => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 /** Offsets of the statement around `offset` (for "execute current statement"); empty range at offset if none. */
@@ -152,6 +152,8 @@ function isUseStatement(T: Token[], i: number): boolean {
  * prompt would bind nothing.
  * Oracle: `:name`, `:1` and `:"name"` binds in first-use order (names compare as the server folds them), none in SQL*Plus
  * commands or in stored PL/SQL (a trigger's `:NEW` / `:OLD`), exactly as the sidecar binds them (oracleStatements.ts).
+ * ClickHouse: `{name:Type}` placeholders, each name once in first-use order (names keep their case), shown as written so
+ * the dialog says the type the server reads the value as.
  */
 export function undeclaredParameters(text: string, dialect: Dialect): string[] {
   if (typeof text !== "string") return [];
@@ -167,6 +169,7 @@ export function undeclaredParameters(text: string, dialect: Dialect): string[] {
       case "mySql": return [];
       case "duckDb": return duckDbParams(T);
       case "oracle": return oracleBinds(text);
+      case "clickHouse": return clickHouseParams(text, T);
       default: return assertNever(d);
     }
   } catch {
@@ -244,6 +247,38 @@ function sqliteParams(T: Token[]): string[] {
     }
   }
   return [...byName].sort((a, b) => a[1] - b[1]).map(([name]) => name);
+}
+
+/**
+ * ClickHouse `{name:Type}` placeholders on tokens: `{`, a name, `:`, the type's tokens up to the `}` that closes at the
+ * same depth (types nest: `{d:DateTime64(3, 'UTC')}`). A map literal `{'k': 1}` starts with a string, so it is no
+ * placeholder; a brace that never closes is still being typed.
+ */
+function clickHouseParams(text: string, T: Token[]): string[] {
+  // The lexer gives braces and the colon as operators and parentheses as punctuation; either is read.
+  const is = (t: Token, v: string) => isPunct(t, v) || isOp(t, v);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i + 3 < T.length; i++) {
+    // A word between { and : is always a parameter name, reserved or not ({from:DateTime}, {limit:UInt32}).
+    if (!is(T[i], "{") || !(isNameTok(T[i + 1]) || T[i + 1].kind === "keyword") || !is(T[i + 2], ":")) continue;
+    let depth = 0;
+    let close = -1;
+    for (let k = i + 3; k < T.length; k++) {
+      if (is(T[k], "(")) depth++;
+      else if (is(T[k], ")")) depth--;
+      else if (is(T[k], "{") || is(T[k], ";")) break;
+      else if (is(T[k], "}") && depth === 0) { close = k; break; }
+    }
+    if (close < 0 || close === i + 3) continue;
+    const name = text.slice(T[i + 1].start, T[i + 1].end);
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(text.slice(T[i].start, T[close].end));
+    }
+    i = close;
+  }
+  return out;
 }
 
 /**

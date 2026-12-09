@@ -38,6 +38,6 @@ describe("fixture secrets (L33)", () => {
 
   it("finds every engine's password and the bastion's in the real compose file", () => {
     const text = readFileSync(COMPOSE_FILE, "utf8");
-    for (const engine of ["mssql", "pg", "mysql", "mariadb", "ssh", "oracle", "cockroach"]) expect(fixturePassword(engine, text).length).toBeGreaterThanOrEqual(6);
+    for (const engine of ["mssql", "pg", "mysql", "mariadb", "ssh", "oracle", "clickhouse", "cockroach"]) expect(fixturePassword(engine, text).length).toBeGreaterThanOrEqual(6);
   });
 });

@@ -79,6 +79,7 @@ const OPS_S = ["->>", "->", "||", "==", "!=", "<>", "<=", ">=", "<<", ">>"];
 const OPS_M = ["<=>", "->>", "->", ":=", "||", "&&", "<=", ">=", "<>", "!=", "<<", ">>"];
 const OPS_O = ["||", ":=", "=>", "<>", "!=", "^=", "~=", "<=", ">=", "**", "..", "<<", ">>"];
 const OPS_D = ["->>", "->", "::", "//", "**", "||", "==", "!=", "<>", "<=", ">=", "<<", ">>", ":=", "=>"];
+const OPS_C = ["->", "::", "||", "==", "!=", "<>", "<=", ">="];
 
 /** The lexical rules of a dialect. Each flag is one rule; the T-SQL and PostgreSQL rows reproduce the older two modes. */
 interface LexRules {
@@ -154,6 +155,13 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_O, prefixes: "Nn", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: null, at: null, colonParams: true, questionParams: false, hashComments: false,
     dashNeedsSpace: false, nestedComments: false, hexLiterals: false, go: false, dollarStart: false, oracle: true,
+  },
+  // ClickHouse (Phase D5), as the sidecar's ClickHouseTokenizer reads it: '' strings with backslash escapes, `` and "" names,
+  // nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters, never names.
+  clickHouse: {
+    tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
+    brackets: false, backticks: true, dollar: null, at: null, colonParams: false, questionParams: false, hashComments: true,
+    dashNeedsSpace: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
   },
 });
 

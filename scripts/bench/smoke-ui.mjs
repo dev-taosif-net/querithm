@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
-// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb]
+// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb | --clickhouse]
 // --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach), with the
 // hidden engine exposed by the dev setting.
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
 // --tidb (Phase D7): only the TiDB workflow, with the hidden engine exposed by the dev setting, on the TiDB single server
 // alone (docker compose --profile tidb up -d --wait tidb).
+// --clickhouse (Phase D5): only the ClickHouse workflow, on the ClickHouse fixture alone, with the hidden engine exposed by
+// the dev setting (QUERITHM_DEV_ENGINES=clickhouse) as a developer would; a default build must not offer it.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -22,12 +24,14 @@ const MSSQL_PW = fixturePassword("mssql");
 const PG_PW = fixturePassword("pg");
 const MYSQL_PW = fixturePassword("mysql");
 const ORACLE_PW = fixturePassword("oracle");
+const CLICKHOUSE_PW = fixturePassword("clickhouse");
 const oracleOnly = process.argv.includes("--oracle");
 const cockroachOnly = process.argv.includes("--cockroach");
 // Read only in --cockroach (the compose file holds it; the default run never needs the CockroachDB fixture).
 const COCKROACH_PW = cockroachOnly ? fixturePassword("cockroach") : "";
 const tidbOnly = process.argv.includes("--tidb");
 const TIDB_PW = tidbOnly ? fixturePassword("tidb") : "";
+const clickhouseOnly = process.argv.includes("--clickhouse");
 const appVersion = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8")).version;
 const out = path.resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? path.join(os.tmpdir(), "querithm-smoke"));
 mkdirSync(out, { recursive: true });
@@ -82,9 +86,10 @@ const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.m
   // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). No QUERITHM_DEV_ENGINES:
   // the engine picker must offer SQLite, MySQL and DuckDB (they left the hidden-engine flag in 0.2.0) and Oracle (it left
   // it on 2026-11-15) in a default build, --oracle included.
-  // --cockroach exposes CockroachDB (Phase D6) and --tidb exposes TiDB (Phase D7), both hidden behind the dev setting; the
-  // default run checks the picker does not offer TiDB.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : tidbOnly ? "tidb" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
+  // --cockroach / --tidb / --clickhouse expose CockroachDB (Phase D6) / TiDB (Phase D7) / ClickHouse (Phase D5), hidden behind
+  // the dev setting; the default run checks the picker does not offer TiDB, and the --oracle run (a default build) that it
+  // does not offer ClickHouse.
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : tidbOnly ? "tidb" : clickhouseOnly ? "clickhouse" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -639,6 +644,9 @@ try {
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database")), { timeout: 5_000 }).then(() => true, () => false);
     if (!offered) errors.push(`oracle: the picker does not offer Oracle in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    // Phase D5: ClickHouse is behind the hidden-engine flag, so a default build does not offer it.
+    if (await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("ClickHouse"))))
+      errors.push("the picker offers ClickHouse in a default build (it is a hidden engine)");
     await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("Oracle Database"))?.click());
     await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] label')].some((l) => l.textContent?.trim() === "Service name"), { timeout: 5_000 })
       .catch(() => errors.push("oracle: the Service name field did not appear"));
@@ -906,6 +914,130 @@ try {
       await shot("27o-oracle-monitor-grant");
       await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label")?.startsWith("Close Activity"))?.click());
       await sleep(400);
+    }
+  } else if (clickhouseOnly) {
+    // Phase D5 (--clickhouse): the hidden engine exposed by the dev setting, on the ClickHouse fixture (docker compose
+    // --profile clickhouse up -d --wait clickhouse) alone: the picker offers ClickHouse → a profile made in the dialog (plain
+    // HTTP, the warned downgrade) → a query with unsigned and nested values → a SET refused with its reason → Cancel of a
+    // long aggregation (stopped on the server by its query id) → the session runs the next statement → the explorer.
+    console.log("[step] ClickHouse profile, values, refusal, cancel");
+    const editorText = (sql) => page.evaluate((s) => window.__bench.setEditorText?.(s), sql);
+    const typeSql = async (sql) => {
+      await page.click(".monaco-editor .view-lines");
+      if (!(await editorText(sql))) {
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type(sql);
+        await page.keyboard.press("Escape");
+      }
+    };
+    const messagesText = () => page.evaluate(() => document.querySelector("[data-q-messages]")?.textContent ?? "(no Messages pane)");
+    const showMessages = () => page.evaluate(() => document.querySelector('[data-q-panel-tab="messages"]')?.click());
+    const runAndShowMessages = async (timeout = 30_000) => {
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 5_000 }).catch(() => {});
+      await page.waitForFunction(() => !document.querySelector('button[aria-label="Cancel the running query"]'), { timeout }).catch(() => errors.push("clickhouse: a run did not end"));
+      await showMessages();
+      await page.waitForSelector("[data-q-messages]", { timeout: 5_000 }).catch(() => {});
+    };
+    await closeDialogs();
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("P"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.activeElement?.tagName === "INPUT" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+      .catch(() => errors.push("clickhouse: command palette did not open"));
+    await page.keyboard.type("New connection profile");
+    await sleep(300);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]', { timeout: 10_000 }).catch(() => errors.push("clickhouse: the profile editor did not open"));
+    await sleep(800); // system.engines answers: the picker then offers the exposed engines
+    await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
+    const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("ClickHouse")), { timeout: 5_000 }).then(() => true, () => false);
+    if (!offered) errors.push(`clickhouse: the picker does not offer ClickHouse with the dev setting: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("ClickHouse"))?.click());
+    await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] label')].some((l) => l.textContent?.trim() === "Database"), { timeout: 5_000 })
+      .catch(() => errors.push("clickhouse: the Database field did not appear"));
+    const fill = (label, value) => page.evaluate((l, v) => {
+      const el = [...document.querySelectorAll('[role="dialog"] label')].find((x) => x.textContent?.trim() === l);
+      const input = el?.htmlFor ? document.getElementById(el.htmlFor) : null;
+      if (!input) return false;
+      input.focus();
+      input.select?.();
+      return true;
+    }, label, value).then(async (ok) => { if (ok) await page.keyboard.type(value); else errors.push(`clickhouse: no "${label}" field`); });
+    await fill("Host", "127.0.0.1");
+    await fill("Port", "18123");
+    await fill("Database", "querithm");
+    await fill("User name", "querithm");
+    await fill("Password", CLICKHOUSE_PW);
+    // HTTPS with the certificate checked is the default; the fixture's HTTP port needs the explicit, warned downgrade.
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.startsWith("Encryption"))?.click());
+    await page.waitForSelector('[role="dialog"] select[aria-label="Encryption"]', { timeout: 5_000 }).catch(() => errors.push("clickhouse: the Encryption row did not open"));
+    const defaultTls = await page.evaluate(() => document.querySelector('[role="dialog"] select[aria-label="Encryption"]')?.value);
+    if (defaultTls !== "default") errors.push(`clickhouse: a new profile does not start with Verify full (got ${defaultTls})`);
+    await page.select('[role="dialog"] select[aria-label="Encryption"]', "disable");
+    await page.waitForFunction(() => document.querySelector('[role="dialog"]')?.textContent?.includes("cross the network as plain text"), { timeout: 5_000 })
+      .catch(() => errors.push("clickhouse: HTTP did not warn that it is not encrypted"));
+    await page.evaluate(() => document.querySelector('[role="dialog"] button[aria-pressed][aria-label="Dev"]')?.click());
+    await fill("Name", "Smoke ClickHouse");
+    await shot("28-clickhouse-profile");
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Save")?.click());
+    await page.waitForFunction(() => !document.querySelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]'), { timeout: 10_000 })
+      .catch(async () => errors.push(`clickhouse: the profile did not save: ${await openDialogText()}`));
+    const ch = await page.evaluate(() => window.__bench.rpc("profile.list").then((ps) => ps.find((p) => p.name === "Smoke ClickHouse")));
+    if (!ch) errors.push("clickhouse: the saved profile is not in profile.list");
+    else {
+      if (ch.engine !== "clickHouse" || ch.tlsMode !== "disable" || ch.databaseDefault !== "querithm" || ch.port !== 18123) errors.push(`clickhouse: the saved profile is not the one typed: ${JSON.stringify({ engine: ch.engine, tlsMode: ch.tlsMode, db: ch.databaseDefault, port: ch.port })}`);
+      if (JSON.stringify(ch).includes(CLICKHOUSE_PW)) errors.push("clickhouse: the password reached the stored profile");
+      await page.evaluate((id, pw) => window.__bench.useProd(id, pw), ch.id, CLICKHOUSE_PW);
+      await sleep(1500);
+
+      // Unsigned, nested and decimal values in the grid.
+      await typeSql("SELECT toUInt64(18446744073709551615) AS u64, [1, NULL, 3] AS arr, map('k', 1) AS mp, toDecimal128('1.5', 10) AS d, 'ok' AS status");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => /\b1 row\b/.test(document.body.innerText), { timeout: 30_000 })
+        .catch(async () => errors.push(`clickhouse: the grid did not show the query's row: ${await messagesText()}`));
+      await sleep(500);
+      await shot("28a-clickhouse-results");
+
+      // A SET is refused before anything runs, with the reason (HTTP keeps no session).
+      await typeSql("SET max_threads = 1");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => document.body.innerText.includes("keeps no session"), { timeout: 10_000 })
+        .catch(async () => errors.push(`clickhouse: the SET refusal did not show its reason: ${(await messagesText()).slice(0, 300)} ${await openDialogText()}`));
+      await shot("28b-clickhouse-refused");
+      await closeDialogs();
+
+      // Cancel a long aggregation: the read ends at once and the server stops the query by its id.
+      await typeSql("SELECT sum(cityHash64(number)) FROM numbers(100000000000)");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 10_000 })
+        .catch(() => errors.push("clickhouse: the aggregation did not start running"));
+      await sleep(1500);
+      const t0 = Date.now();
+      await page.evaluate(() => document.querySelector('button[aria-label="Cancel the running query"]')?.click());
+      await showMessages();
+      const cancelled = await page.waitForFunction(() => document.querySelector("[data-q-messages]")?.textContent?.includes("Cancelled by user"), { timeout: 20_000 }).then(() => true, () => false);
+      if (!cancelled) errors.push(`clickhouse: Cancel did not end the aggregation: ${(await messagesText()).slice(-300)}`);
+      else console.log(`  clickhouse cancel → cancelled in ${Date.now() - t0} ms`);
+      await shot("28c-clickhouse-cancelled");
+
+      // The session runs the next statement (a table the explorer then lists).
+      await typeSql("CREATE TABLE IF NOT EXISTS querithm.smoke_ch_t (id UInt64, name String) ENGINE = MergeTree ORDER BY id");
+      await runAndShowMessages();
+      if (!/Completed/.test(await messagesText())) errors.push(`clickhouse: the session did not run the next statement after Cancel: ${(await messagesText()).slice(-300)}`);
+      const clickRow = (label) => page.evaluate((l) => {
+        const r = [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].find((x) => x.getAttribute("aria-label")?.startsWith(l));
+        r?.click();
+        return !!r;
+      }, label);
+      const rows = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].map((x) => x.getAttribute("aria-label")).join(" | ").slice(0, 400));
+      await sleep(2500); // the DDL's metadata refresh
+      if (!(await clickRow("Database querithm"))) errors.push(`clickhouse: the explorer has no querithm row: ${await rows()}`);
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.startsWith("Tables,")), { timeout: 15_000 })
+        .catch(async () => errors.push(`clickhouse: querithm did not list its categories: ${await rows()}`));
+      await clickRow("Tables,");
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.includes("smoke_ch_t")), { timeout: 15_000 })
+        .catch(async () => errors.push(`clickhouse: Tables does not list smoke_ch_t: ${await rows()}`));
+      await shot("28d-clickhouse-explorer");
     }
   } else {
   // (Not re-indented: the full run below is unchanged.)

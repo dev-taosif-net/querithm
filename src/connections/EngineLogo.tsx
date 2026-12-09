@@ -94,6 +94,15 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
           <path d="M8 8.5h8M8 8.5l4 7M16 8.5l-4 7" stroke={cut} strokeWidth="1.2" strokeLinecap="round" />
         </svg>
       );
+    case "clickHouse":
+      // Our own mark (not ClickHouse's logo): column bars of a columnar store.
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
+          {!decorative && <title>{name}</title>}
+          <rect x="3.5" y="3.5" width="17" height="17" rx="2.5" fill={mono ? "currentColor" : "#d0a600"} />
+          <path d="M8 7v10M11 7v10M14 7v10M17 10v4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
     case "cockroachDb":
       // Our own mark (not CockroachDB's logo): three linked nodes of a cluster.
       return (

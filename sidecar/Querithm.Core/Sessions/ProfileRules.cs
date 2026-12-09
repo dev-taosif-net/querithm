@@ -285,6 +285,7 @@ public static class ProfileRules
         Engine.DuckDb => "DuckDB",
         Engine.Oracle => "Oracle",
         Engine.TiDb => "TiDB",
+        Engine.ClickHouse => "ClickHouse",
         Engine.CockroachDb => "CockroachDB",
         _ => engine.ToString(),
     };

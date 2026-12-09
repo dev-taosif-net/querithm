@@ -805,7 +805,7 @@ function scheduleDiagnostics(tabId: string, model: monaco.editor.ITextModel, ski
 }
 
 /** Formats with the bundled sql-formatter in one of its languages (no network, no sidecar). */
-async function formatLocally(text: string, language: "postgresql" | "sqlite" | "mysql" | "duckdb" | "plsql"): Promise<{ text: string; error?: string | null }> {
+async function formatLocally(text: string, language: "postgresql" | "sqlite" | "mysql" | "duckdb" | "plsql" | "clickhouse"): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
   try {
     const { format } = await import("sql-formatter");
@@ -821,7 +821,7 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
   }
 }
 
-/** Formats SQL: T-SQL in the sidecar (ScriptDom); PostgreSQL, SQLite, MySQL, DuckDB and Oracle with the bundled sql-formatter. */
+/** Formats SQL: T-SQL in the sidecar (ScriptDom); PostgreSQL, SQLite, MySQL, DuckDB, Oracle and ClickHouse with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
   switch (dialect) {
@@ -833,6 +833,7 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     case "duckDb": return formatLocally(text, "duckdb");
     // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
     case "oracle": return formatLocally(text, "plsql");
+    case "clickHouse": return formatLocally(text, "clickhouse");
     case "tsql":
       return rpc("lang.format", {
         text, dialect, options: { keywordCase: s.keywordCase, indentSize: s.indentSize, leadingCommas: s.leadingCommas, newlineBeforeJoin: s.newlineBeforeJoin },

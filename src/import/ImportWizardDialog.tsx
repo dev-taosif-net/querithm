@@ -34,9 +34,9 @@ function bytes(n: number) {
 }
 
 /** The bulk loader takes trigger, constraint-check and table-lock options (SQL Server's SqlBulkCopy only). */
-const BULK_COPY_OPTIONS: Record<Engine, boolean> = { mssql: true, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, cockroachDb: false };
+const BULK_COPY_OPTIONS: Record<Engine, boolean> = { mssql: true, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, clickHouse: false, cockroachDb: false };
 /** CREATE TABLE commits on its own there (and any open transaction with it): a new table stays if the load then fails. */
-const DDL_COMMITS: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: true, duckDb: false, oracle: true, tiDb: true, cockroachDb: true };
+const DDL_COMMITS: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: true, duckDb: false, oracle: true, tiDb: true, clickHouse: true, cockroachDb: true };
 
 export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" }> }) {
   const close = () => useUi.getState().closeDialog(d);

@@ -372,7 +372,7 @@ abstract class ColumnEncoder(int ordinal)
         switch (shape.Hint)
         {
             case ColumnHint.ProviderString or ColumnHint.ProviderBytes: return new ProviderStringEncoder(ordinal, provider);
-            case ColumnHint.Dynamic: return new DynamicEncoder(ordinal, cells, resultIndex);
+            case ColumnHint.Dynamic: return new DynamicEncoder(ordinal, cells, resultIndex, shape.ReadDynamic);
         }
         if (clr == typeof(decimal))
             return shape.Precision is > 0 and <= 38 && shape.Scale is >= 0 && shape.Scale <= shape.Precision
@@ -380,6 +380,7 @@ abstract class ColumnEncoder(int ordinal)
                 : new ProviderStringEncoder(ordinal, provider);
         if (clr == typeof(DateTime) && shape.TimestampMicros is { } micros) return new MicrosTimestampEncoder(ordinal, micros);
         if (clr == typeof(DateTime)) return new TimestampEncoder(ordinal, null);
+        if (clr == typeof(DateTimeOffset)) return new DateTimeOffsetEncoder(ordinal, shape.ReadOffset);
         if (clr == typeof(string))
             return new TextEncoder(ordinal, shape.Hint == ColumnHint.LargeText, cells, resultIndex, shape.OpenText == null ? r => r.GetString(ordinal) : null, ct, shape.OpenText);
         if (clr == typeof(byte[])) return new BinaryEncoder(ordinal, cells, resultIndex, ct, shape.OpenBinary);
@@ -562,7 +563,7 @@ sealed class MicrosTimestampEncoder(int ordinal, Func<DbDataReader, int, long> r
     }
 }
 
-sealed class DateTimeOffsetEncoder(int ordinal) : ColumnEncoder(ordinal)
+sealed class DateTimeOffsetEncoder(int ordinal, Func<DbDataReader, int, DateTimeOffset>? read = null) : ColumnEncoder(ordinal)
 {
     readonly TimestampType _type = new(TimeUnit.Microsecond, "UTC");
     TimestampArray.Builder? _b;
@@ -576,7 +577,7 @@ sealed class DateTimeOffsetEncoder(int ordinal) : ColumnEncoder(ordinal)
         if (r.IsDBNull(Ordinal)) { _b.AppendNull(); _off.AppendNull(); }
         else
         {
-            var v = r.GetFieldValue<DateTimeOffset>(Ordinal);
+            var v = read?.Invoke(r, Ordinal) ?? r.GetFieldValue<DateTimeOffset>(Ordinal);
             _b.Append(v.ToUniversalTime());
             _off.Append((short)v.Offset.TotalMinutes);
         }
@@ -795,7 +796,7 @@ sealed class ProviderStringEncoder(int ordinal, IDbProvider provider) : ColumnEn
 /// — plus the class of each cell. Text and hex over the 1 MB limit are truncated, flagged, and kept for query.cell. The
 /// schema never changes after the first row, whatever later rows hold.
 /// </summary>
-sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultIndex) : ColumnEncoder(ordinal)
+sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultIndex, Func<DbDataReader, int, object?>? read = null) : ColumnEncoder(ordinal)
 {
     StringArray.Builder _b = new();
     UInt8Array.Builder _c = new();
@@ -821,7 +822,7 @@ sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultInd
 
     public override void Append(DbDataReader r, long rowIndex)
     {
-        var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : r.GetValue(Ordinal));
+        var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : read != null ? read(r, Ordinal) : r.GetValue(Ordinal));
         _c.Append((byte)cls);
         if (text == null) { _b.AppendNull(); _f.Append(false); Bytes += 2; return; }
         if (text.Length > ResultSetEncoder.TextLimitChars)

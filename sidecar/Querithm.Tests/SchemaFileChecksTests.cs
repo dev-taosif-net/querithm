@@ -26,6 +26,7 @@ public class SchemaFileChecksTests
         "pg" => (new PostgresSchemaCompare(), new PgLanguageService()),
         "mysql" => (new MySqlSchemaCompare(), new MySqlLanguageService()),
         "oracle" => (new OracleSchemaCompare(), new OracleLanguageService()),
+        "tidb" => (new TiDbSchemaCompare(), new TiDbLanguageService()),
         _ => (new SqliteSchemaCompare(), new SqliteLanguageService()),
     };
 
@@ -45,7 +46,8 @@ public class SchemaFileChecksTests
     static string? Check(string engine, SchemaModel m)
     {
         var (d, l) = Engine(engine);
-        return SchemaFileChecks.Refusal(m, d, l);
+        // The service picks the dialect from the file's engine, so a TiDB file says TiDb.
+        return SchemaFileChecks.Refusal(engine == "tidb" ? m with { Engine = Querithm.Contract.Engine.TiDb } : m, d, l);
     }
 
     [Theory]
@@ -175,6 +177,35 @@ public class SchemaFileChecksTests
     [InlineData("oracle", "ALWAYS AS (1)", "the identity of column c of table s.t is not an identity")]
     [InlineData("pg", "by default", null)]
     [InlineData("mysql", "auto_increment", null)]
+    // TiDB's AUTO_RANDOM key column, as its model reader writes it (TiDbSchemaCompare.CompleteAsync).
+    [InlineData("tidb", "auto_random(5)", null)]
+    [InlineData("tidb", "auto_random(4, 54)", null)]
+    [InlineData("tidb", "auto_random(5); DROP TABLE x", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5) DEFAULT 1", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5, 6, 7)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random((5))", "the identity of column c of table s.t is not an identity")]
+    // Only the exact form TiDB's writer reads (MySqlSchemaCompare.IsAutoRandom); any other spelling would be written as
+    // AUTO_INCREMENT, a different column than the file describes.
+    [InlineData("tidb", "AUTO_RANDOM(5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random (5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5,6)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5) -- x", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random/**/(5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_increment", null)]
+    // AUTO_RANDOM is TiDB's alone: elsewhere it would make a broken script (or a different column).
+    [InlineData("mysql", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("mssql", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("oracle", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("pg", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
+    // SQL Server and Oracle write the identity as it is: an unclosed comment would take in the script text after it.
+    [InlineData("mssql", "1,1 /*", "the identity of column c of table s.t is not an identity")]
+    [InlineData("mssql", "1,1 --", "the identity of column c of table s.t is not an identity")]
+    [InlineData("oracle", "BY DEFAULT /*", "the identity of column c of table s.t is not an identity")]
+    [InlineData("oracle", "BY DEFAULT --", "the identity of column c of table s.t is not an identity")]
+    [InlineData("mssql", "1,1 /* /* */", "the identity of column c of table s.t is not an identity")] // T-SQL nests comments
+    [InlineData("mssql", "1/**/,1", null)] // a closed comment is trivia
+    // Text that holds no code token at all is no identity either.
+    [InlineData("mssql", "-- 1) DROP TABLE dbo.x", "the identity of column c of table s.t is not an identity")]
     [InlineData("sqlite", "rowid alias, autoincrement", null)]
     public void An_identity_must_be_the_engines_form(string engine, string identity, string? refusal) =>
         Refused(refusal, Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Identity = identity })])));

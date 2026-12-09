@@ -511,6 +511,7 @@ function TxSwitchDialog({ d }: { d: Extract<Dialog, { kind: "txSwitch" }> }) {
  */
 const UNTYPED_PARAMS: Record<Dialect, string | null> = pgFamily({
   tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null,
+  clickHouse: "Each value is sent as text; the server reads it as the type its placeholder names ({name:Type}).",
   oracle: "Each value is bound as text (VARCHAR2); Oracle converts it to the type of the column or expression it meets. A trigger's :NEW and :OLD are never asked for.",
 });
 
@@ -697,6 +698,7 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
       }
       case "sqlite":
       case "duckDb":
+      case "clickHouse":
         return null;
       // D4 S11: the sidecar builds Oracle's block (see `go`): it alone knows which outputs are IN OUT and each type's literals.
       case "oracle":

@@ -39,11 +39,11 @@ public class EngineRegistryTests
         Assert.Equal(stillHidden, ProviderRegistry.HiddenEngines([Engine.Pg], setting));
 
     [Fact]
-    public void The_shipped_build_exposes_every_engine_but_tidb_and_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
+    public void The_shipped_build_exposes_every_engine_but_tidb_clickhouse_and_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
     {
-        // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7) and CockroachDB (Phase D6) ship behind it until the
-        // owner exposes them.
-        Assert.Equal([Engine.TiDb, Engine.CockroachDb], EngineSetup.BehindFlag);
+        // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7), ClickHouse (Phase D5) and CockroachDB (Phase D6) ship
+        // behind it until the owner exposes them.
+        Assert.Equal([Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb], EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -51,14 +51,16 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Equal([Engine.TiDb, Engine.CockroachDb], registry.Hidden.Select(h => h.Engine).Order());
+            Assert.Equal([Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb], registry.Hidden.Select(h => h.Engine).Order());
             Assert.Null(registry.TryGet(Engine.TiDb));
+            Assert.Null(registry.TryGet(Engine.ClickHouse));
+            Assert.Null(registry.ForDialect(Dialect.ClickHouse));
             Assert.Null(registry.TryGet(Engine.CockroachDb));
-            Assert.Equal(Enum.GetValues<Engine>().Length - 2, registry.All.Count());
+            Assert.Equal(Enum.GetValues<Engine>().Length - 3, registry.All.Count());
             // TiDB reads MySQL's dialect: a dialect-only call goes to the MySQL provider, exposed or not (lowest engine wins).
             Assert.IsType<Querithm.Providers.MySql.MySqlProvider>(registry.ForDialect(Dialect.MySql));
             var withTiDb = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
-            Assert.Equal(Engine.CockroachDb, Assert.Single(withTiDb.Hidden).Engine);
+            Assert.Equal([Engine.ClickHouse, Engine.CockroachDb], withTiDb.Hidden.Select(h => h.Engine).Order());
             Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(withTiDb.TryGet(Engine.TiDb));
             Assert.Equal(Engine.MySql, withTiDb.ForDialect(Dialect.MySql)!.Engine);
             var reversed = new ProviderRegistry(shipped.Reverse(), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
@@ -66,8 +68,12 @@ public class EngineRegistryTests
             // CockroachDB has a dialect of its own: hidden, no dialect call reaches it; exposed, it owns its dialect.
             Assert.Null(registry.ForDialect(Dialect.CockroachDb));
             var both = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb,cockroachDb"));
-            Assert.Empty(both.Hidden);
+            Assert.Equal(Engine.ClickHouse, Assert.Single(both.Hidden).Engine);
             Assert.Equal(Engine.CockroachDb, both.ForDialect(Dialect.CockroachDb)!.Engine);
+            var withClickHouse = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "clickhouse"));
+            Assert.IsType<Querithm.Providers.ClickHouse.ClickHouseProvider>(withClickHouse.TryGet(Engine.ClickHouse));
+            Assert.Equal([Engine.TiDb, Engine.CockroachDb], withClickHouse.Hidden.Select(h => h.Engine).Order());
+            Assert.Empty(new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb,clickhouse,cockroachDb")).Hidden);
             Assert.NotNull(registry.TryGet(Engine.Oracle));
             Assert.NotNull(registry.ForDialect(Dialect.Oracle));
             // The mechanism stays for the next engine: one named behind the flag is hidden until the dev setting exposes it.
@@ -93,7 +99,8 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            Assert.All(engines, e => Assert.Equal(e.Engine is not (Engine.TiDb or Engine.CockroachDb), e.Exposed));
+            // Every engine but the three behind the dev setting (TiDB, Phase D7; ClickHouse, Phase D5; CockroachDB, Phase D6).
+            Assert.All(engines, e => Assert.True(e.Exposed == (e.Engine is not (Engine.TiDb or Engine.ClickHouse or Engine.CockroachDb)), $"{e.Engine} exposed: {e.Exposed}"));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile

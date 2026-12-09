@@ -144,6 +144,14 @@ public interface IMetadataProvider
     /// has no such setting. Read with every refresh, next to <see cref="SearchPathAsync"/>.
     /// </summary>
     Task<NameRules?> NameRulesAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<NameRules?>(null);
+
+    /// <summary>
+    /// Phase D5 (ClickHouse): reads what completion takes from the server itself instead of a bundled list (its built-in
+    /// functions), kept per <paramref name="serverVersion"/> (the snapshot's) for the sidecar process. Called with every
+    /// refresh after the catalog; the provider returns at once when it has them. Bounded by the provider; a failure must
+    /// not fail the refresh (the caller logs it and goes on). Default: nothing to read.
+    /// </summary>
+    Task PrepareCompletionAsync(DbConnection connection, string? serverVersion, CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>

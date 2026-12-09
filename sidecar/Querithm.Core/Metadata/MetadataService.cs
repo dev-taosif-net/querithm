@@ -600,6 +600,13 @@ public sealed class MetadataService
                 _log.LogInformation("Metadata refresh {Profile}/{Db}: how the server reads names could not be read: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
             }
             var version = provider.ServerVersion(db);
+            // Phase D5: what completion reads from the server itself (ClickHouse's functions), once per server version; the
+            // provider bounds it, and a failure leaves completion without it instead of failing the refresh.
+            try { await provider.Metadata.PrepareCompletionAsync(db, version, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogInformation("Metadata refresh {Profile}/{Db}: completion's server data could not be read: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
+            }
             if (lease != null) { await lease.DisposeAsync().ConfigureAwait(false); lease = null; }
             if (dedicated != null) { await dedicated.DisposeAsync().ConfigureAwait(false); dedicated = null; }
             if (conn != null) { var done = conn; conn = null; await done.Pool.ReturnAsync(done).ConfigureAwait(false); }

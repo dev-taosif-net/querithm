@@ -1,0 +1,74 @@
+{
+  "date": "2026-12-08T20:34:31.681Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "3.clickhouse": {
+      "metric": "ClickHouse: execute → first batch of SELECT number, toString(number) FROM numbers(1000000) (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 359.61,
+      "pass": true,
+      "samples": [
+        2457,
+        438,
+        333,
+        285,
+        360
+      ],
+      "wholeReadMedianMs": 1354,
+      "wholeSamples": [
+        6272,
+        1566,
+        1273,
+        1344,
+        1354
+      ]
+    },
+    "15.clickhouse": {
+      "metric": "ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)",
+      "unit": "ms",
+      "target": 500,
+      "value": 4.6,
+      "pass": true,
+      "samples": [
+        25.2,
+        4.9,
+        4.6,
+        3.3,
+        3.9
+      ]
+    },
+    "9.clickhouse": {
+      "metric": "ClickHouse: full metadata refresh of 600 tables × 15 columns",
+      "unit": "ms",
+      "target": 3000,
+      "value": 521.67,
+      "pass": true,
+      "samples": [
+        604,
+        636,
+        522,
+        451,
+        459
+      ],
+      "objects": 600
+    },
+    "9b.clickhouse": {
+      "metric": "ClickHouse: metadata refresh after 1 of those 600 tables changed (details read for that table only)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 276.61,
+      "pass": true,
+      "samples": [
+        277,
+        265,
+        269,
+        472,
+        522
+      ]
+    }
+  }
+}

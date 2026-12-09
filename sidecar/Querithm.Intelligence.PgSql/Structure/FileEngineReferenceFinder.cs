@@ -8,7 +8,9 @@ namespace Querithm.Intelligence.PgSql.Structure;
 /// Find usages and Rename for SQLite and DuckDB (completion audit Phase 2, slice 1b): references to a table, view, macro,
 /// sequence, type or column on the engine's own tokens (<see cref="PgCompletionRules.Tokenize"/>), resolved by query level
 /// through <see cref="StatementScope"/>, as the PostgreSQL, MySQL and Oracle finders do. Both engines compare every name
-/// case-insensitively, quoted or not, so one class serves both. Strings and comments are never matched.
+/// case-insensitively, quoted or not, so one class serves both. Strings and comments are never matched. Names compare by the
+/// rules' <see cref="PgCompletionRules.Names"/> (both engines: case-insensitively; ClickHouse, Phase D5, which builds on this
+/// finder: exactly).
 /// <para>
 /// SQLite's triggers (<c>CREATE TRIGGER … ON t … BEGIN …; END</c>) reference their table, the UPDATE OF columns, and
 /// NEW.col / OLD.col of their table in WHEN and the body. A DuckDB macro's parameters are bare names in its body, so a
@@ -17,7 +19,7 @@ namespace Querithm.Intelligence.PgSql.Structure;
 /// </summary>
 public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked) : IReferenceFinder
 {
-    static readonly StringComparer N = StringComparer.OrdinalIgnoreCase;
+    readonly StringComparer N = rules.Names;
 
     readonly PgCompletionRules _rules = rules;
 
@@ -113,7 +115,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
         return chain.Count >= 2 ? d.Name(chain[^2]) : null;
     }
 
-    static string Resolve(string? schema, string name, RefContext ctx)
+    string Resolve(string? schema, string name, RefContext ctx)
     {
         if (schema != null) return schema;
         var schemas = ctx.SchemasOf(name);
@@ -122,10 +124,10 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
     }
 
     /// <summary>Unqualified, and another schema (SQLite's temp, a DuckDB schema) holds the same name: which one the engine reads depends on its search order.</summary>
-    static string? Ambiguous(string? schema, string name, RefContext ctx) =>
+    string? Ambiguous(string? schema, string name, RefContext ctx) =>
         schema == null && ctx.SchemasOf(name).Count > 1 ? "unqualified: another schema has an object with this name" : null;
 
-    static Func<ScopeItem, bool?> Has(string column, RefContext ctx, StatementScope scope, bool unknownIs = true) => item => item.Kind switch
+    Func<ScopeItem, bool?> Has(string column, RefContext ctx, StatementScope scope, bool unknownIs = true) => item => item.Kind switch
     {
         ScopeItemKind.Table => ctx.Columns(Resolve(item.Schema, item.Name!, ctx), item.Name!)?.Contains(column, N) ?? (unknownIs ? null : false),
         _ => scope.Projects(item, column, N) ?? (unknownIs ? null : false),
@@ -152,7 +154,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
     }
 
     /// <summary>A macro's parameter names: <c>CREATE MACRO m(a, b := 1) AS …</c>.</summary>
-    static HashSet<string> Parameters(Doc d, int start, int end)
+    HashSet<string> Parameters(Doc d, int start, int end)
     {
         var set = new HashSet<string>(N);
         var (header, kind) = Header(d, start, end);
@@ -341,7 +343,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
     }
 
     /// <summary>nextval('s.seq') / currval: the sequence named inside the literal (DuckDB).</summary>
-    static RefHit? Sequence(Doc d, int i, RefTarget target, RefContext ctx)
+    RefHit? Sequence(Doc d, int i, RefTarget target, RefContext ctx)
     {
         if (i < 2 || !d.P(i - 1, "(") || !(d[i - 2].Is("nextval") || d[i - 2].Is("currval"))) return null;
         var t = d[i];
@@ -435,7 +437,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
     }
 
     /// <summary>The column as the snapshot spells it (names compare case-insensitively).</summary>
-    static string Spelled(RefContext ctx, string schema, string table, string column) =>
+    string Spelled(RefContext ctx, string schema, string table, string column) =>
         ctx.Columns(schema, table)?.FirstOrDefault(c => N.Equals(c, column)) ?? column;
 
     // ---------------------------------------------------------------------------------------------- local symbols

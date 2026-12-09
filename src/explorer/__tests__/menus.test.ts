@@ -81,6 +81,9 @@ describe.each<[Engine, SnapObject["kind"], string | undefined]>([
   ["pg", "func", undefined],
   ["oracle", "view", undefined],
   ["mssql", "proc", undefined],
+  // Phase D5: RENAME TABLE renames tables, views, materialized views and dictionaries; the sidecar refuses what it cannot carry through.
+  ["clickHouse", "table", undefined],
+  ["clickHouse", "view", undefined],
 ])("Rename… on %s %s", (engine, kind, reason) => {
   it(reason ? "is unavailable with the engine's reason" : "is available", () => {
     useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
@@ -97,6 +100,8 @@ describe.each<[Engine, SnapObject["kind"], string | undefined]>([
   ["duckDb", "view", "DuckDB cannot rename a column of a view; name it with AS in the view's definition"],
   ["duckDb", "table", undefined],
   ["pg", "view", undefined],
+  ["clickHouse", "view", "ClickHouse cannot rename a column of a view; name it with AS in the view's definition"],
+  ["clickHouse", "table", undefined],
 ])("Rename… on a column of a %s %s", (engine, kind, reason) => {
   it(reason ? "is unavailable with the engine's reason" : "is available", () => {
     useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });

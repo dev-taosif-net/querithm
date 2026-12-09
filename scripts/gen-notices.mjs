@@ -68,6 +68,15 @@ if (existsSync(assets)) {
       // Phase D4: ODP.NET is redistributed under the Oracle Free Distribution, Hosting, and Use Terms, which require a
       // copy of the license with every distribution, and its info.txt carries the third-party notices (MIT Kerberos and
       // others) that must be kept. Both verbatim.
+      // Phase D5: ClickHouse.Driver's MIT license, and the MIT / BSD notices of the codecs it vendors into
+      // ClickHouse.Driver.Common.dll (LZ4, xxHash, ZstdSharp / zstd), which must accompany every copy of the binary.
+      if (name === "ClickHouse.Driver") {
+        for (const f of ["LICENSE", "THIRD-PARTY-NOTICES.txt"]) {
+          const p = path.join(dir, f);
+          if (!existsSync(p)) throw new Error(`${name} ${version}: ${f} is missing from the package; its notices must ship`);
+          verbatim.push({ title: `${name} ${version} — ${f}`, text: readFileSync(p, "utf8").replace(/^﻿/, "") });
+        }
+      }
       if (name === "Oracle.ManagedDataAccess.Core") {
         for (const f of [file, "info.txt"].filter(Boolean)) {
           const p = path.join(dir, f);

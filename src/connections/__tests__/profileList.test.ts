@@ -38,7 +38,7 @@ describe("connect dialog: search", () => {
     const list = ALL_ENGINES.map((e) => prof(e, { engine: e }));
     for (const term of ENGINE_TERMS[engine]) expect(ids(filterProfiles(list, term))).toContain(engine);
     // The full product name is specific to one engine.
-    const full = ({ mssql: "sql server", pg: "postgresql", sqlite: "sqlite", mySql: "mariadb", duckDb: "duckdb", oracle: "oracle", tiDb: "tidb", cockroachDb: "cockroachdb" } satisfies Record<Engine, string>)[engine];
+    const full = ({ mssql: "sql server", pg: "postgresql", sqlite: "sqlite", mySql: "mariadb", duckDb: "duckdb", oracle: "oracle", tiDb: "tidb", clickHouse: "clickhouse", cockroachDb: "cockroachdb" } satisfies Record<Engine, string>)[engine];
     expect(ids(filterProfiles(list, full))).toEqual([engine]);
   });
 });

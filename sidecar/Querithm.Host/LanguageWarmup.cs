@@ -54,7 +54,7 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
     /// <summary>The bundled catalog's name for an engine (Data/&lt;name&gt;.json).</summary>
     internal static string CatalogKey(Engine engine) => engine switch
     {
-        Engine.Mssql => "mssql", Engine.Pg => "pg", Engine.MySql => "mysql", Engine.Oracle => "oracle", Engine.Sqlite => "sqlite", Engine.DuckDb => "duckdb",
+        Engine.Mssql => "mssql", Engine.Pg => "pg", Engine.MySql => "mysql", Engine.Oracle => "oracle", Engine.Sqlite => "sqlite", Engine.DuckDb => "duckdb", Engine.ClickHouse => "clickhouse",
         Engine.TiDb => "mysql", // Phase D7: MySQL's dialect and built-ins
         Engine.CockroachDb => "pg", // Phase D6: PostgreSQL's built-in catalog (pg_catalog functions and types CockroachDB also has)
         _ => engine.ToString().ToLowerInvariant(),

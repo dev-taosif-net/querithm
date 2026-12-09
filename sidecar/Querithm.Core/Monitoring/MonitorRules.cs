@@ -20,7 +20,11 @@ public sealed record MonitorRules(
     /// <summary>A terminated session can linger in the session list (rolling back) and is remembered as terminated.</summary>
     bool RemembersTerminated,
     /// <summary>Wait types read "Class:Event" (PostgreSQL wait_event_type:wait_event), so the class drives the diagnosis.</summary>
-    bool WaitTypeHasClass)
+    bool WaitTypeHasClass,
+    /// <summary>Rows carry wait types: without them (ClickHouse) no finding may say a session is "on CPU" for want of a wait.</summary>
+    bool ReportsWaits = true,
+    /// <summary>A row is one running query, not a session (ClickHouse over HTTP): findings say "query", and its reads are rows read.</summary>
+    bool RowsAreQueries = false)
 {
     public static MonitorRules For(Engine engine) => engine switch
     {
@@ -42,6 +46,11 @@ public sealed record MonitorRules(
         // a cancel names the running statement by its digest; the one wait is a pessimistic row-lock wait ("lock:…").
         Engine.TiDb => new(MaxSessionId: (1L << 53) - 1, CancelNeedsStatementStart: true, LockWaitPrefix: "lock:", WaitsSampledPerTick: false,
             ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false),
+        // ClickHouse (Phase D5): a row is one running query (HTTP keeps no session) whose id is a 31-bit number derived from its
+        // query id; the query is what a cancel names, so there is no separate statement start. It reports no wait types: the
+        // lock prefix is one no wait type can start with. Nothing can be terminated.
+        Engine.ClickHouse => new(MaxSessionId: int.MaxValue, CancelNeedsStatementStart: false, LockWaitPrefix: "\0", WaitsSampledPerTick: false,
+            ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false, ReportsWaits: false, RowsAreQueries: true),
         // CockroachDB (Phase D6): session ids are 128-bit, shown as a 31-bit id derived from them (CockroachDbActivity.IdOf);
         // CANCEL QUERY stops whatever runs now, so a cancel names the query id the dialog showed; a statement waiting for
         // another transaction's lock reads "lock: <strength>"; there are no wait counters to sample.
