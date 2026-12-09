@@ -81,6 +81,9 @@ public sealed class TiDbIntegrationTests
 
     internal static async Task<(Host H, Profile P, string Sid)> OpenAsync(Profile? profile = null, int port = Port)
     {
+        // The test database goes on the server the profile names: a cluster profile (14001) must not reach the single
+        // server's port (14000), which the CI cluster job does not start (run 48232879749).
+        port = profile?.Port ?? port;
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", port, null);
         var h = new Host();
         var p = await h.Rpc.ProfileSave(profile ?? ProfileFor(port: port));
