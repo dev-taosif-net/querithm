@@ -744,8 +744,10 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   bootstrapped and TiDB gave up after its 40 s PD timeout. Reproduced locally with that limit; fixed in
   `scripts/bench/docker/compose.yml` (TiKV `ulimits.nofile` 262,144, PD and TiKV health checks, TiDB waits for a healthy
   TiKV); with it the suite passed locally (4/4, 43 s to healthy, 141 s of tests). The job now prints each container's state
-  and fatal lines on failure. Next: dispatch the workflow with `tidb_cluster` checked; it must be green, and its time and
-  memory recorded in §16.
+  and fatal lines on failure. Second run (48232879749): the cluster came up, 2 of 4 tests passed; the other two failed at
+  once because `TiDbIntegrationTests.OpenAsync` created the test database on the single server's port (14000), which the
+  job does not start — fixed (the profile's own port; 4/4 locally with only the cluster up). Next: dispatch the workflow
+  with `tidb_cluster` checked; it must be green, and its time and memory recorded in §16.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both
