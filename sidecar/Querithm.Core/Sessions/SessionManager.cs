@@ -997,6 +997,12 @@ public sealed class SessionManager : IAsyncDisposable
                         try { await RefreshTxStateAsync(s, pinned, limit.Token).ConfigureAwait(false); }
                         catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
                     _notifier.Notify("session.stateChanged", s.State());
+                    // The server could not tell whether it committed (CockroachDB 40003): unknown, as a COMMIT cut short.
+                    if (commit && ex is CommitOutcomeUnknownException unknown)
+                    {
+                        s.CommitOutcomeUnknown = true;
+                        throw new QuerithmException("txOutcomeUnknown", unknown.Message);
+                    }
                     if (!cutShort) throw;
                     var why = s.Closing.IsCancellationRequested ? "the tab closed" : bound.IsCancellationRequested ? $"it did not finish within {TxEndLimit.TotalMinutes:0} min" : "it was cancelled";
                     if (s.TxState == TxState.Open)

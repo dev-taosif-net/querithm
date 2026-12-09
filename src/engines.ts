@@ -56,6 +56,23 @@ export function foldIdentifier(name: string, quoted: boolean, dialect: Dialect):
   return fold === "lower" ? name.replace(/[A-Z]+/g, (s) => s.toLowerCase()) : fold === "upper" ? name.toUpperCase() : name;
 }
 
+/**
+ * A per-dialect table whose CockroachDB entry is PostgreSQL's (Phase D6): CockroachDB speaks PostgreSQL's lexical language
+ * and most of its syntax, so a table with nothing CockroachDB-specific takes the `pg` entry by construction instead of a
+ * copy. A table where CockroachDB differs lists `cockroachDb` itself.
+ */
+export function pgFamily<T>(table: Omit<Record<Dialect, T>, "cockroachDb">): Record<Dialect, T> {
+  return { ...table, cockroachDb: table.pg } as Record<Dialect, T>;
+}
+
+/**
+ * The dialect whose grammar rules a dialect reads where completion and the editor test a dialect by name: CockroachDB
+ * reads PostgreSQL's (Phase D6), every other dialect its own.
+ */
+export function grammarDialect(d: Dialect): Exclude<Dialect, "cockroachDb"> {
+  return d === "cockroachDb" ? "pg" : d;
+}
+
 const bracket = (name: string) => `[${name.replace(/]/g, "]]")}]`;
 const doubleQuote = (name: string) => `"${name.replace(/"/g, '""')}"`;
 const backtick = (name: string) => `\`${name.replace(/`/g, "``")}\``;
@@ -170,6 +187,22 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
   },
+  // Phase D6 (hidden engine): PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
+  // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
+  // standard_conforming_strings is always on, so a backslash is literal and needs no E'' string.
+  cockroachDb: {
+    label: "CockroachDB SQL",
+    language: "cockroachdb",
+    defaultSchema: "public",
+    quote: doubleQuote,
+    regularIdentifier: /^[a-z_][a-z0-9_$]*$/,
+    identifierFold: "lower",
+    stringLiteral: singleQuoted,
+    useStatement: false,
+    serverDiagnostics: false,
+    dollarQuotedBodies: true,
+    loginSchema: false,
+  },
 };
 
 export interface EngineTraits {
@@ -245,10 +278,12 @@ export interface EngineTraits {
    */
   locations: LocationKind[];
   /**
-   * Phase D7: the engine ships behind the sidecar's hidden-engine flag. It stays out of the places Querithm names the engines
-   * it works with (welcome tagline, empty explorer, engine lists) until it is exposed; the picker follows `system.engines`.
+   * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
+   * exposes it (`system.engines`), and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer,
+   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today: CockroachDB
+   * (Phase D6) and TiDB (Phase D7).
    */
-  hidden?: boolean;
+  hidden: boolean;
 }
 
 export const ENGINES: Record<Engine, EngineTraits> = {
@@ -456,6 +491,44 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     serverOutput: true,
     locations: ["server"],
     hidden: false,
+  },
+  // Phase D6, hidden engine. Execution, explorer, scripting, completion and estimated / actual text plans; editing, import,
+  // compare, rename and the monitor work as proven on the fixture; trace and the debugger are off (ARCHITECTURE §16 D6).
+  cockroachDb: {
+    label: "CockroachDB",
+    shortLabel: "CockroachDB",
+    listLabel: "CockroachDB",
+    badge: "CR",
+    dialect: "cockroachDb",
+    language: DIALECTS.cockroachDb.language,
+    defaultSchema: DIALECTS.cockroachDb.defaultSchema,
+    defaultPort: 26257,
+    defaultAuth: "password",
+    defaultUser: "root",
+    defaultDatabase: "defaultdb",
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "explainAnalyze",
+    actualPlanConfirm:
+      "EXPLAIN ANALYZE executes the statement. Querithm runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay. DDL and TRUNCATE are refused (CockroachDB commits the transaction before them), and sequence values it draws are not undone.",
+    actualPlanRun: "Run EXPLAIN ANALYZE",
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    // Triggers run a trigger function, which Modify opens, as on PostgreSQL.
+    triggerFunctions: true,
+    procedures: true,
+    // The activity monitor reads CockroachDB's cluster-wide session, query, transaction and lock views; waits, metrics,
+    // I/O and deadlocks have no source there and say why (the sidecar's capabilities).
+    monitor: true,
+    serverOutput: false,
+    locations: ["server"],
+    hidden: true,
   },
   // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
   // MySQL's dialect: the editor's lang.* calls go to MySQL's service; the run's guard, plans, history redaction and the

@@ -25,7 +25,7 @@ import { tabForNewConnection } from "./tabActions";
 import { useConnections } from "../store/connections";
 import { GridConflictsDialog, GridPendingDialog, GridPreviewDialog } from "../results/GridDialogs";
 import { UpdateDialog } from "./UpdateDialog";
-import { assertNever, dialectOf, DIALECTS, engineTraits } from "../engines";
+import { assertNever, dialectOf, DIALECTS, engineTraits, pgFamily } from "../engines";
 
 // The wizard (and its grid preview) loads when first opened.
 const ImportWizardDialog = lazyDialog(async () => { const m = await import("../import/ImportWizardDialog"); return { default: m.ImportWizardDialog }; });
@@ -509,11 +509,11 @@ function TxSwitchDialog({ d }: { d: Extract<Dialog, { kind: "txSwitch" }> }) {
  * Oracle (D4 S06) binds every value as text (VARCHAR2) and the server converts it where it is used, so no type is asked
  * for there (the sidecar would not use it: S04).
  */
-const UNTYPED_PARAMS: Record<Dialect, string | null> = {
+const UNTYPED_PARAMS: Record<Dialect, string | null> = pgFamily({
   tsql: null, pg: null, sqlite: null, mySql: null, duckDb: null,
   clickHouse: "Each value is sent as text; the server reads it as the type its placeholder names ({name:Type}).",
   oracle: "Each value is bound as text (VARCHAR2); Oracle converts it to the type of the column or expression it meets. A trigger's :NEW and :OLD are never asked for.",
-};
+});
 
 function ParamsDialog({ d }: { d: Extract<Dialog, { kind: "params" }> }) {
   const [values, setValues] = useState(() => d.names.map((name) => ({ name, value: "", isNull: false, type: "" })));
@@ -651,7 +651,8 @@ function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>
   const build = (): string | null => {
     const dialect = dialectOf(engine);
     switch (dialect) {
-      case "pg": {
+      case "pg":
+      case "cockroachDb": {
         const args = params.filter((p) => !p.output || p.name).map((p) => {
           const x = values[p.name];
           const val = x?.isNull ? "NULL" : lit(p.type, x?.v ?? "").replace(/^N'/, "'");

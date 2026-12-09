@@ -361,7 +361,11 @@ public sealed class PostgresProvider : IDbProvider
     /// <summary>OIDs below this belong to the system catalogs (PostgreSQL's FirstNormalObjectId): no snapshot lists them.</summary>
     const uint FirstUserOid = 16384;
 
-    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
+    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
+        Origins(columns, snapshot, oid => oid >= FirstUserOid);
+
+    /// <summary>The origins RowDescription gives; <paramref name="isUserTable"/> says which table OIDs a snapshot should hold.</summary>
+    internal static TracedOrigins Origins(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot, Func<uint, bool> isUserTable)
     {
         if (snapshot == null) return TracedOrigins.None;
         var byId = snapshot.Objects.GroupBy(o => o.Id).ToDictionary(g => g.Key, g => g.First());
@@ -379,7 +383,7 @@ public sealed class PostgresProvider : IDbProvider
                 if (col != null) origins[i] = new ColumnOrigin(obj.Id, col.Name);
                 else if (c.ColumnAttributeNumber > 0) missing ??= $"{obj.Schema}.{obj.Name}";
             }
-            else if (c.TableOID >= FirstUserOid && c.ColumnAttributeNumber > 0 && c.BaseSchemaName?.StartsWith("pg_", StringComparison.Ordinal) != true)
+            else if (isUserTable(c.TableOID) && c.ColumnAttributeNumber > 0 && c.BaseSchemaName?.StartsWith("pg_", StringComparison.Ordinal) != true)
                 missing ??= string.IsNullOrEmpty(c.BaseTableName) ? "the table this query reads"
                     : string.IsNullOrEmpty(c.BaseSchemaName) ? c.BaseTableName : $"{c.BaseSchemaName}.{c.BaseTableName}";
         }

@@ -72,6 +72,13 @@ public interface IReferenceFinder
     bool ServerTracked(string definition, ObjectKind kind);
 
     /// <summary>
+    /// Phase D6 (CockroachDB, measured v26.2): the server refuses to rename what this definition reads (a view or routine
+    /// keeps a dependency on it and will not follow the rename), so a rename it reads is refused with its name rather than
+    /// scripted. Default: never.
+    /// </summary>
+    bool BlocksRename(string definition, ObjectKind kind) => false;
+
+    /// <summary>
     /// Phase D4 S11: the rename dialog's new name in the catalog's spelling, as the engine reads it typed (Oracle folds
     /// <c>emp2</c> to EMP2 and keeps <c>"emp2"</c> exact). Default: as typed.
     /// </summary>

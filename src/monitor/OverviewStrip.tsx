@@ -27,6 +27,8 @@ const ORDER: Record<Engine, string[]> = {
   // Phase D5: system.events rates (queries, failed queries, rows and bytes read, rows inserted) and system.metrics point
   // values (running queries, connections, tracked memory, merges). ClickHouse reports no server CPU there: no CPU tile.
   clickHouse: ["queries", "failedQueries", "activeConnections", "userConnections", "memory", "merges", "selectedRows", "selectedBytes", "insertedRows"],
+  // Phase D6: CockroachDB's node metrics are closed to SQL sessions, so the metrics pane is degraded (the sidecar says why).
+  cockroachDb: [],
 };
 
 export function formatMetric(v: MetricValue | undefined): string {

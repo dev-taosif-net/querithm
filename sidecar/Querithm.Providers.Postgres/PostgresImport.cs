@@ -188,19 +188,39 @@ public sealed class PostgresImport : IImportDialect
 /// <summary>COPY … FROM STDIN (FORMAT csv): one COPY for a single transaction, or one per batch (each commits) in batches mode.</summary>
 public sealed class PostgresBulkLoader : IBulkLoader
 {
+    readonly ITransactionControl _transactions;
+    readonly TimeSpan? _abortAnswerLimit;
+
+    public PostgresBulkLoader() : this(PostgresTransactions.Instance) { }
+
+    /// <summary>
+    /// Phase D6: CockroachDB loads with the same COPY, under its own transaction control (40003 at COMMIT is an unknown
+    /// outcome). <paramref name="abortAnswerLimit"/>: how an aborted COPY ends there — CockroachDB never answers a CopyFail
+    /// mid-stream (measured v26.2.13: no answer in 15 s), so inside a transaction it is ended normally (CopyDone) for the
+    /// caller to roll back, in batches mode with CopyFail. The writer's own timeout is set to this, so the driver breaks the
+    /// connector when no answer comes; the end is waited for at most twice this, then the connection is closed as a last resort
+    /// (bounded too: at most three times this in all; 18 ms measured on TLS). The server rolls back and the caller's undo
+    /// abandons the connection. A connector already broken (the timeout cannot be set) skips all this: its error goes up.
+    /// </summary>
+    internal PostgresBulkLoader(ITransactionControl transactions, TimeSpan? abortAnswerLimit = null)
+    {
+        _transactions = transactions;
+        _abortAnswerLimit = abortAnswerLimit;
+    }
+
     public async Task LoadAsync(DbConnection connection, BulkTarget target, IBulkRows rows, ImportRunOptions o, BulkTransaction tx, int? commandTimeoutS, CancellationToken ct)
     {
         var conn = (NpgsqlConnection)connection;
         if (tx.Mode != BulkTxMode.Own)
         {
-            await CopyAsync(conn, target, rows, tx.Mode == BulkTxMode.Batches ? tx.CommitEvery : null, tx, ct).ConfigureAwait(false);
+            await CopyAsync(conn, target, rows, tx.Mode == BulkTxMode.Batches ? tx.CommitEvery : null, tx, _abortAnswerLimit, ct).ConfigureAwait(false);
             return;
         }
-        var tx2 = PostgresTransactions.Instance;
+        var tx2 = _transactions;
         await tx2.BeginAsync(conn, ct).ConfigureAwait(false);
         try
         {
-            await CopyAsync(conn, target, rows, null, tx, ct).ConfigureAwait(false);
+            await CopyAsync(conn, target, rows, null, tx, _abortAnswerLimit, ct).ConfigureAwait(false);
             await tx.CommitAsync(() => tx2.CommitAsync(conn, ct)).ConfigureAwait(false);
         }
         catch
@@ -214,7 +234,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
     /// One COPY for everything, or one per batch outside a transaction (each COPY commits on its own as it completes, so a
     /// batch's completion runs under <see cref="BulkTransaction.InCommit"/>).
     /// </summary>
-    static async Task CopyAsync(NpgsqlConnection conn, BulkTarget target, IBulkRows rows, int? commitEvery, BulkTransaction tx, CancellationToken ct)
+    static async Task CopyAsync(NpgsqlConnection conn, BulkTarget target, IBulkRows rows, int? commitEvery, BulkTransaction tx, TimeSpan? abortAnswerLimit, CancellationToken ct)
     {
         var copy = $"COPY {PostgresImport.Q(target.Schema)}.{PostgresImport.Q(target.Table)} ({string.Join(", ", target.Columns.Select(c => PostgresImport.Q(c.Name)))}) FROM STDIN (FORMAT csv)";
         var bytea = target.Columns.Select(c => PostgresDataEdit.BaseName(c.Type) == "bytea").ToArray();
@@ -225,6 +245,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
             long inChunk = 0;
             var writer = (NpgsqlCopyTextWriter)await conn.BeginTextImportAsync(copy, ct).ConfigureAwait(false);
             var aborted = false;
+            var endedByAbort = false;
             try
             {
                 var line = new StringBuilder();
@@ -266,18 +287,55 @@ public sealed class PostgresBulkLoader : IBulkLoader
                 // Cancelled, a reject limit, or a write error: abort the COPY on this same flow (Cancel must not race
                 // a running write), so the server ends it and the caller can roll back.
                 aborted = true;
-                try { await writer.CancelAsync().ConfigureAwait(false); } catch { /* the COPY already ended */ }
+                if (abortAnswerLimit is { } limit && TrySetTimeout(writer, limit))
+                {
+                    endedByAbort = true; // the writer is not disposed again below: its end may still run on its own task
+                    // The driver's own read / write timeout (set above) breaks the connector on this same flow when no answer
+                    // comes (review round 3: closing it from another thread instead left two reads blocked forever on a
+                    // plain-TCP connection; with TLS the second read fails at once). The end is given twice the limit, so the
+                    // driver goes first; a concurrent close, bounded too, is only the last resort (at most three limits in all).
+                    // On a task of its own: the text writer's DisposeAsync finishes the COPY synchronously (StreamWriter calls the
+                    // stream's Dispose; review round 2), so the CopyDone goes through the raw stream's real async dispose.
+                    var end = commitEvery == null
+                        ? Task.Run(async () => { await writer.FlushAsync().ConfigureAwait(false); await writer.BaseStream.DisposeAsync().ConfigureAwait(false); })
+                        : writer.CancelAsync();
+                    if (await Task.WhenAny(end, Task.Delay(limit + limit)).ConfigureAwait(false) != end)
+                    {
+                        var broken = Task.Run(async () => await conn.DisposeAsync().ConfigureAwait(false));
+                        _ = broken.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the bound
+                        await Task.WhenAny(broken, Task.Delay(limit)).ConfigureAwait(false); // breaking it measured 18 ms on TLS
+                    }
+                    if (end.IsCompleted) try { await end.ConfigureAwait(false); } catch { /* the COPY's own error, or its connection was broken */ }
+                    else _ = end.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed later, never awaited past the bound
+                }
+                else
+                    try { await writer.CancelAsync().ConfigureAwait(false); } catch { /* the COPY already ended */ }
                 throw;
             }
             finally
             {
                 // Dispose completes the COPY (or raises the server's error); after Cancel it only releases the writer.
-                if (aborted) { try { await writer.DisposeAsync().ConfigureAwait(false); } catch { /* aborted */ } }
+                if (endedByAbort) { /* ended (or its connection broken) in the bounded abort above */ }
+                else if (aborted) { try { await writer.DisposeAsync().ConfigureAwait(false); } catch { /* aborted */ } }
                 else if (commitEvery != null) await tx.CommitAsync(() => writer.DisposeAsync().AsTask()).ConfigureAwait(false);
                 else await writer.DisposeAsync().ConfigureAwait(false);
             }
             rows.Loaded(sent, commitEvery != null);
         }
+    }
+
+    /// <summary>
+    /// Sets the COPY's read / write timeout; false when the connector is already broken (Npgsql's Break disposed the stream's
+    /// buffers: the setter then throws), and the original error goes up as it is (review of the bounded abort).
+    /// </summary>
+    static bool TrySetTimeout(NpgsqlCopyTextWriter writer, TimeSpan limit)
+    {
+        try
+        {
+            writer.Timeout = (int)limit.TotalMilliseconds;
+            return true;
+        }
+        catch (Exception) { return false; }
     }
 
     static string Escape(string v)

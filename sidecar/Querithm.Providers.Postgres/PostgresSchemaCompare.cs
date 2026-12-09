@@ -17,6 +17,16 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     static string N(string schema, string name) => $"{Q(schema)}.{Q(name)}";
     static string Lit(string s) => PostgresDataEdit.Literal(s);
 
+    /// <summary>CockroachDB's catalog (Phase D6): <see cref="CockroachModelSql"/>, and the model says <see cref="Engine.CockroachDb"/>.</summary>
+    readonly bool _cockroach;
+
+    public PostgresSchemaCompare() { }
+
+    internal PostgresSchemaCompare(bool cockroach) => _cockroach = cockroach;
+
+    /// <summary>The CockroachDB model read's limit, in seconds.</summary>
+    internal const int CockroachModelTimeoutS = 120;
+
     public StringComparer Names => StringComparer.Ordinal;
     public bool TransactionalDdl => true;
     public bool AlterTypeNeedsDependentsDropped => false;
@@ -101,17 +111,114 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
                (SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND {UserNs})::int;
         """;
 
+    /// <summary>
+    /// PostgreSQL's model read on CockroachDB's <c>pg_catalog</c> (measured v26.2.13): its own schemas left out
+    /// (<c>crdb_internal</c>, <c>pg_extension</c>), <c>relispartition</c> NULL there (read as false), hidden columns
+    /// (the implicit <c>rowid</c>, hash-shard and expression-index columns) left out as SELECT * leaves them out, and a
+    /// view's text from <c>pg_views</c> / <c>pg_matviews</c> (pg_get_viewdef cost about 120 ms a call there).
+    /// </summary>
+    internal static readonly string CockroachModelSql = Cockroach(ModelSql
+        .Replace("n.nspname NOT LIKE 'pg\\_%'", "n.nspname NOT LIKE 'pg\\_%' AND n.nspname NOT IN ('crdb_internal','pg_extension')")
+        .Replace("NOT c.relispartition", "NOT COALESCE(c.relispartition, false)")
+        .Replace("WHERE c.relispartition AND", "WHERE COALESCE(c.relispartition, false) AND")
+        .Replace("NOT a.attisdropped", "NOT a.attisdropped AND a.attishidden IS NOT TRUE")
+        .Replace("pg_get_viewdef(c.oid, true),", "COALESCE(pv.definition, pm.definition),")
+        .Replace("""
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('v','m')
+            """, """
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_views pv ON pv.schemaname = n.nspname AND pv.viewname = c.relname
+            LEFT JOIN pg_matviews pm ON pm.schemaname = n.nspname AND pm.matviewname = c.relname
+            WHERE c.relkind IN ('v','m')
+            """));
+
+    /// <summary>
+    /// The column and constraint reads (statements 4 and 5) as joins over materialized catalog sets. PostgreSQL's per-row
+    /// joins and correlated <c>ARRAY(SELECT … FROM unnest(conkey) JOIN pg_attribute …)</c> make CockroachDB build its virtual
+    /// <c>pg_attribute</c> again for each row: profiled on 600 tables × 15 columns (v26.2.13), the column read took 73 s and the
+    /// constraint read 110 s; these take 109 ms and 196 ms. A constraint's text is CockroachDB's own <c>condef</c> (what its
+    /// <c>pg_get_constraintdef</c> returns, without a call per row); a column's collation through one join each.
+    /// </summary>
+    static string Cockroach(string sql)
+    {
+        var parts = sql.Split(";\n");
+        if (parts.Length < 8 || !parts[4].TrimStart().StartsWith("SELECT a.attrelid", StringComparison.Ordinal) || !parts[5].TrimStart().StartsWith("SELECT con.conrelid", StringComparison.Ordinal)
+            || !parts[7].TrimStart().StartsWith("SELECT c.oid::bigint, n.nspname, c.relname, c.relkind::text", StringComparison.Ordinal))
+            throw new InvalidOperationException("The schema-compare model query changed shape: update its CockroachDB reads.");
+        parts[4] = CockroachColumnsSql;
+        parts[5] = CockroachConstraintsSql;
+        parts[7] = CockroachViewsSql;
+        return string.Join(";\n", parts);
+    }
+
+    const string CockroachRelations = "c.relkind IN ('r','p') AND NOT COALESCE(c.relispartition, false) AND " + UserNs + " AND n.nspname NOT IN ('crdb_internal','pg_extension')";
+
+    const string CockroachColumnsSql = $"""
+        WITH rel AS MATERIALIZED (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {CockroachRelations}),
+        att AS MATERIALIZED (SELECT attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity, attgenerated, attishidden, attcollation FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped),
+        def AS MATERIALIZED (SELECT adrelid, adnum, adbin FROM pg_attrdef),
+        typ AS MATERIALIZED (SELECT oid, typcollation FROM pg_type),
+        col AS MATERIALIZED (SELECT co.oid, quote_ident(cn.nspname) || '.' || quote_ident(co.collname) AS name FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace)
+        SELECT a.attrelid::bigint, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
+               a.attidentity::text, a.attgenerated::text,
+               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END
+        FROM att a JOIN rel ON rel.oid = a.attrelid LEFT JOIN def d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        JOIN typ t ON t.oid = a.atttypid LEFT JOIN col ON col.oid = a.attcollation
+        WHERE a.attishidden IS NOT TRUE
+        ORDER BY a.attrelid, a.attnum
+        """;
+
+    /// <summary>
+    /// Views and materialized views with their text and output columns, the columns aggregated from one materialized read of
+    /// <c>pg_attribute</c> rather than a correlated sub-select per view (#21.crdb's last per-row read, lead review of D6).
+    /// </summary>
+    const string CockroachViewsSql = $"""
+        WITH v AS MATERIALIZED (
+          SELECT c.oid, n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relkind IN ('v','m') AND {UserNs} AND n.nspname NOT IN ('crdb_internal','pg_extension')
+        ),
+        att AS MATERIALIZED (SELECT attrelid, attnum, attname, atttypid, atttypmod FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped AND attishidden IS NOT TRUE),
+        vc AS (SELECT a.attrelid, array_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod) ORDER BY a.attnum) AS cols FROM att a JOIN v ON v.oid = a.attrelid GROUP BY a.attrelid),
+        pv AS MATERIALIZED (SELECT schemaname, viewname, definition FROM pg_views),
+        pm AS MATERIALIZED (SELECT schemaname, matviewname, definition FROM pg_matviews)
+        SELECT v.oid::bigint, v.nspname, v.relname, v.relkind::text, COALESCE(pv.definition, pm.definition), COALESCE(vc.cols, ARRAY[]::text[])
+        FROM v LEFT JOIN vc ON vc.attrelid = v.oid
+        LEFT JOIN pv ON pv.schemaname = v.nspname AND pv.viewname = v.relname
+        LEFT JOIN pm ON pm.schemaname = v.nspname AND pm.matviewname = v.relname
+        """;
+
+    const string CockroachConstraintsSql = $"""
+        WITH k AS MATERIALIZED (
+          SELECT con.oid, con.conrelid, con.conname, con.contype, con.condef, con.confrelid, con.conkey, con.confkey, con.confdeltype, con.confupdtype, con.condeferrable
+          FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE con.contype IN ('p','u','c','f') AND {CockroachRelations}
+        ),
+        att AS MATERIALIZED (SELECT attrelid, attnum, attname FROM pg_attribute WHERE attnum > 0),
+        kc AS (SELECT k.oid, array_agg(a.attname ORDER BY u.o) AS cols FROM k CROSS JOIN LATERAL unnest(k.conkey) WITH ORDINALITY AS u(n, o)
+               JOIN att a ON a.attrelid = k.conrelid AND a.attnum = u.n GROUP BY k.oid),
+        rc AS (SELECT k.oid, array_agg(a.attname ORDER BY u.o) AS cols FROM k CROSS JOIN LATERAL unnest(k.confkey) WITH ORDINALITY AS u(n, o)
+               JOIN att a ON a.attrelid = k.confrelid AND a.attnum = u.n GROUP BY k.oid)
+        SELECT k.conrelid::bigint, k.conname, k.contype::text, k.condef, COALESCE(kc.cols, ARRAY[]::text[]), rn.nspname, rcl.relname,
+               COALESCE(rc.cols, ARRAY[]::text[]), k.confdeltype::text, k.confupdtype::text, k.condeferrable
+        FROM k LEFT JOIN kc ON kc.oid = k.oid LEFT JOIN rc ON rc.oid = k.oid
+        LEFT JOIN pg_class rcl ON rcl.oid = k.confrelid LEFT JOIN pg_namespace rn ON rn.oid = rcl.relnamespace
+        ORDER BY k.conrelid, k.conname
+        """;
+
     public async Task<SchemaModel> ReadModelAsync(DbConnection c, CancellationToken ct)
     {
         await using (var probe = c.CreateCommand())
         {
             probe.CommandText = "SELECT current_setting('server_version_num')::int";
-            if ((int)(await probe.ExecuteScalarAsync(ct).ConfigureAwait(false))! < 120000)
+            // Convert, not a cast: CockroachDB's ::int is INT8 (Phase D6).
+            if (Convert.ToInt32(await probe.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture) < 120000)
                 throw new NotSupportedException("Schema compare needs PostgreSQL 12 or later (generated columns and the catalogs it reads).");
         }
         await using var cmd = c.CreateCommand();
-        cmd.CommandText = ModelSql;
-        cmd.CommandTimeout = 300;
+        cmd.CommandText = _cockroach ? CockroachModelSql : ModelSql;
+        // CockroachDB: bounded at 2 minutes (the dialect says so in words); its reads take seconds on 600 tables.
+        cmd.CommandTimeout = _cockroach ? CockroachModelTimeoutS : 300;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         async Task Each(Action row)
         {
@@ -123,7 +230,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
         string db = "", version = "";
         var major = 0;
-        await Each(() => { db = r.GetString(0); version = r.GetString(1); major = r.GetInt32(2) / 10000; });
+        await Each(() => { db = r.GetString(0); version = r.GetString(1); major = Convert.ToInt32(r.GetValue(2), System.Globalization.CultureInfo.InvariantCulture) / 10000; });
         var schemas = new List<string>();
         await Each(() => schemas.Add(r.GetString(0)));
         var extensions = new List<string>();
@@ -222,7 +329,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         var notCompared = new List<string>();
         await Each(() =>
         {
-            void Note(int i, string what) { var n = r.GetInt32(i); if (n > 0) notCompared.Add($"{n} {what}"); }
+            void Note(int i, string what) { var n = Convert.ToInt32(r.GetValue(i), System.Globalization.CultureInfo.InvariantCulture); if (n > 0) notCompared.Add($"{n} {what}"); }
             Note(0, "partitions are not compared (only their parent tables)");
             Note(1, "exclusion constraints are not compared");
             Note(2, "aggregates and window functions are not compared");
@@ -233,7 +340,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
         return new SchemaModel
         {
-            Engine = Engine.Pg, ServerVersion = version, MajorVersion = major, Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Engine = _cockroach ? Engine.CockroachDb : Engine.Pg, ServerVersion = version, MajorVersion = major, Database = db, CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Schemas = schemas.ToArray(), Extensions = extensions.ToArray(),
             Tables = tables.Select(kv => new ModelTable
             {

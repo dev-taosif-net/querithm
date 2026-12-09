@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch: # run on any branch from the Actions tab (e.g. the release smoke before a tag)
     inputs:
+      cockroach_multi:
+        description: "Also run the CockroachDB three-node tests (Phase D6; a new cluster each run, removed after)"
+        type: boolean
+        default: false
       tidb_cluster:
         description: "Also run the TiDB PD / TiKV cluster suite (about 3 min, 2.6 GB)"
         type: boolean
@@ -89,7 +93,7 @@ jobs:
           status=0; "$exe" --self-test 2> self-test.txt || status=$?
           cat self-test.txt
           test "$status" -eq 0
-          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "tidb ok" "duckdb ok" "oracle ok" "clickhouse ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
+          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "tidb ok" "duckdb ok" "oracle ok" "clickhouse ok" "cockroachdb ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
           # D4 S13: Intel macOS lists Oracle with the driver's reason (owner decision O6); every other RID supports it.
           if [ "${{ matrix.rid }}" = osx-x64 ]; then want="oracle platform unavailable: Oracle's driver"; else want="oracle platform supported"; fi
           grep -q "$want" self-test.txt || { echo "::error::missing '$want'"; exit 1; }
@@ -123,11 +127,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
+      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite; the hidden engine's).
       # D7: --profile tidb adds the TiDB 8.5 single server (unistore, about 300 MB RAM) for the TiDB suites; the PD / TiKV
       # cluster (--profile tidb-cluster) runs in the opt-in tidb-cluster job below.
       # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and
       # the bench's ClickHouse metrics (3 / 15 / 9 / 9b.clickhouse).
-      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile tidb --profile clickhouse up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile tidb --profile clickhouse ps)
+      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse ps)
       - run: node scripts/bench/gen-schema.mjs --apply   # waits until SQL Server and PostgreSQL take queries (no healthchecks)
       - run: node scripts/fixture/load-testdb.mjs   # querithm_test for PostgresTestDbIntegrationTests
       # Before the tests: W10 runs the trimmed release sidecar's --self-test (wait dictionary under trimming).
@@ -140,6 +145,9 @@ jobs:
       - if: ${{ !cancelled() }}
         name: UI smoke, Oracle workflow (hidden engine exposed)
         run: node scripts/bench/smoke-ui.mjs smoke-screens-oracle --oracle --no-build
+      - if: ${{ !cancelled() }}
+        name: UI smoke, CockroachDB workflow (hidden engine, exposed by the dev setting)
+        run: node scripts/bench/smoke-ui.mjs smoke-screens-cockroach --cockroach --no-build
       - if: ${{ !cancelled() }}
         name: UI smoke, TiDB workflow (hidden engine exposed by the dev setting)
         run: node scripts/bench/smoke-ui.mjs smoke-screens-tidb --tidb --no-build
@@ -155,6 +163,7 @@ jobs:
             smoke-screens/
             smoke-screens-oracle/
             smoke-screens-tidb/
+            smoke-screens-cockroach/
             smoke-screens-clickhouse/
 
   # D7: the TiDB distributed-failure suite (TiDbClusterTests: global kill across two TiDB servers, the monitor's per-server
@@ -175,6 +184,26 @@ jobs:
       - run: QUERITHM_IT=1 QUERITHM_IT_TIDB_CLUSTER=1 dotnet test sidecar/Querithm.Tests --filter "FullyQualifiedName~TiDbClusterTests"
       - if: failure()
         run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster logs --tail 200 pd tikv tidb-cluster tidb-cluster-2
+
+  # Phase D6: the CockroachDB three-node cluster (40001 across gateways, node loss, cluster-wide sessions) is opt-in: it is
+  # created for the run and removed after it, never kept (without a license key a multi-node cluster is throttled after 7
+  # days; the owner chose no key), and it costs about 1.5 GB of RAM next to the main fixture, so it runs on its own runner
+  # only when asked from the Actions tab (Run workflow → "Also run the CockroachDB three-node tests").
+  cockroach-multi:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cockroach_multi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 24 }
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      - run: node scripts/bench/docker/cockroach-multi.mjs up
+      - run: QUERITHM_IT=1 QUERITHM_IT_CRDB_MULTI=1 dotnet test sidecar --filter "FullyQualifiedName~CockroachDbMultiNode"
+      - if: always()
+        run: node scripts/bench/docker/cockroach-multi.mjs down
 
   audit:
     runs-on: ubuntu-24.04

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
-// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --tidb | --clickhouse]
+// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb | --clickhouse]
+// --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach), with the
+// hidden engine exposed by the dev setting.
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
 // --tidb (Phase D7): only the TiDB workflow, with the hidden engine exposed by the dev setting, on the TiDB single server
@@ -24,6 +26,9 @@ const MYSQL_PW = fixturePassword("mysql");
 const ORACLE_PW = fixturePassword("oracle");
 const CLICKHOUSE_PW = fixturePassword("clickhouse");
 const oracleOnly = process.argv.includes("--oracle");
+const cockroachOnly = process.argv.includes("--cockroach");
+// Read only in --cockroach (the compose file holds it; the default run never needs the CockroachDB fixture).
+const COCKROACH_PW = cockroachOnly ? fixturePassword("cockroach") : "";
 const tidbOnly = process.argv.includes("--tidb");
 const TIDB_PW = tidbOnly ? fixturePassword("tidb") : "";
 const clickhouseOnly = process.argv.includes("--clickhouse");
@@ -81,9 +86,10 @@ const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.m
   // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). No QUERITHM_DEV_ENGINES:
   // the engine picker must offer SQLite, MySQL and DuckDB (they left the hidden-engine flag in 0.2.0) and Oracle (it left
   // it on 2026-11-15) in a default build, --oracle included.
-  // --tidb / --clickhouse expose TiDB (Phase D7) / ClickHouse (Phase D5), hidden behind the dev setting; the default run
-  // checks the picker does not offer TiDB, and the --oracle run (a default build) that it does not offer ClickHouse.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: tidbOnly ? "tidb" : clickhouseOnly ? "clickhouse" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
+  // --cockroach / --tidb / --clickhouse expose CockroachDB (Phase D6) / TiDB (Phase D7) / ClickHouse (Phase D5), hidden behind
+  // the dev setting; the default run checks the picker does not offer TiDB, and the --oracle run (a default build) that it
+  // does not offer ClickHouse.
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : tidbOnly ? "tidb" : clickhouseOnly ? "clickhouse" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -124,10 +130,21 @@ function oracleNow(sql) {
     { input: `SET HEADING OFF FEEDBACK OFF PAGESIZE 0\n${sql};\nEXIT\n`, encoding: "utf8", timeout: 60_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
   return (r.stdout ?? "").trim();
 }
+/** A value read on the CockroachDB fixture itself (the cockroach CLI in its container), as an outside check. */
+function cockroachNow(sql) {
+  const r = spawnSync("docker", ["exec", "-i", "querithm-fixture-cockroach-1", "bash", "-c", '/cockroach/cockroach sql --url="$(cat /cockroach/server.url)" -d querithm --format=tsv'],
+    { input: `${sql};\n`, encoding: "utf8", timeout: 10_000, env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
+  return (r.stdout ?? "").trim().split("\n").slice(1).join("\n").trim();
+}
 const background = [];
 let browser;
 try {
   await sleep(3000);
+  // vite preview can take longer than that on a loaded machine: wait until it answers (bounded), so the first page load
+  // does not meet a refused connection.
+  for (let t = Date.now(); Date.now() - t < 30_000 && preview.exitCode === null; await sleep(250)) {
+    if (await fetch(`http://127.0.0.1:${uiPort}/`).then((r) => r.ok, () => false)) break;
+  }
   // A busy port must fail the run, not silently test whatever server already listens there.
   if (preview.exitCode !== null || bridge.exitCode !== null) throw new Error(`port ${uiPort} or ${bridgePort} is in use; set QUERITHM_UI_PORT / QUERITHM_BRIDGE_PORT`);
   // On a busy machine the preview server can take longer than the 3 s above to listen: wait for it (at most 60 s).
@@ -297,6 +314,163 @@ try {
     }
   };
   const clickButton = (label) => page.evaluate((l) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === l || b.getAttribute("aria-label") === l)?.click(), label);
+  // Phase D6 (--cockroach): the hidden engine with the dev setting on (the bridge gets QUERITHM_DEV_ENGINES=cockroachDb), on
+  // the fixture's single secure node alone: the picker offers CockroachDB → a profile made in the dialog (TLS Require, the
+  // default) → a query to the grid → Cancel of a pg_sleep → the session runs the next statement → the explorer lists the
+  // new table → the estimated plan opens from the text plan → a grid edit is applied and read back on the server.
+  if (cockroachOnly) {
+    console.log("[step] CockroachDB profile, query, cancel, explorer, plan");
+    const editorText = (sql) => page.evaluate((s) => window.__bench.setEditorText?.(s), sql);
+    const typeSql = async (sql) => {
+      await page.click(".monaco-editor .view-lines");
+      if (!(await editorText(sql))) {
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type(sql);
+        await page.keyboard.press("Escape");
+      }
+    };
+    const messagesText = () => page.evaluate(() => document.querySelector("[data-q-messages]")?.textContent ?? "(no Messages pane)");
+    const showMessages = () => page.evaluate(() => document.querySelector('[data-q-panel-tab="messages"]')?.click());
+    const runAndShowMessages = async (timeout = 60_000) => {
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 5_000 }).catch(() => {});
+      await page.waitForFunction(() => !document.querySelector('button[aria-label="Cancel the running query"]'), { timeout }).catch(() => errors.push("cockroach: a run did not end"));
+      await showMessages();
+      await page.waitForSelector("[data-q-messages]", { timeout: 5_000 }).catch(() => {});
+    };
+    await closeDialogs();
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("P"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.activeElement?.tagName === "INPUT" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+      .catch(() => errors.push("cockroach: command palette did not open"));
+    await page.keyboard.type("New connection profile");
+    await sleep(300);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]', { timeout: 10_000 }).catch(() => errors.push("cockroach: the profile editor did not open"));
+    await sleep(800); // system.engines answers: the picker then offers the exposed engines
+    await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
+    const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("CockroachDB")), { timeout: 5_000 }).then(() => true, () => false);
+    if (!offered) errors.push(`cockroach: the picker does not offer CockroachDB with the dev setting on: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("CockroachDB"))?.click());
+    await sleep(300);
+    const fill = (label, value) => page.evaluate((l) => {
+      const el = [...document.querySelectorAll('[role="dialog"] label')].find((x) => x.textContent?.trim() === l);
+      const input = el?.htmlFor ? document.getElementById(el.htmlFor) : null;
+      if (!input) return false;
+      input.focus();
+      input.select?.();
+      return true;
+    }, label).then(async (ok) => { if (ok) await page.keyboard.type(value); else errors.push(`cockroach: no "${label}" field`); });
+    await fill("Host", "127.0.0.1");
+    await fill("Port", "26258");
+    await fill("Database", "querithm");
+    await fill("User name", "querithm");
+    await fill("Password", COCKROACH_PW);
+    if (!(await page.evaluate(() => document.querySelector("[data-q-auth-unavailable]")?.textContent?.includes("Client certificate")))) errors.push("cockroach: client-certificate sign-in is not shown as unavailable");
+    await page.evaluate(() => document.querySelector('[role="dialog"] button[aria-pressed][aria-label="Dev"]')?.click());
+    await fill("Name", "Smoke CockroachDB");
+    await shot("40-cockroach-profile");
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Save")?.click());
+    await page.waitForFunction(() => !document.querySelector('[role="dialog"] button[role="combobox"][aria-label="Server type"]'), { timeout: 10_000 })
+      .catch(async () => errors.push(`cockroach: the profile did not save: ${await openDialogText()}`));
+    const crdb = await page.evaluate(() => window.__bench.rpc("profile.list").then((ps) => ps.find((p) => p.name === "Smoke CockroachDB")));
+    if (!crdb) errors.push("cockroach: the saved profile is not in profile.list");
+    else {
+      if (crdb.engine !== "cockroachDb" || crdb.port !== 26258 || crdb.databaseDefault !== "querithm" || !["default", "require"].includes(crdb.tlsMode)) errors.push(`cockroach: the saved profile is not the one typed: ${JSON.stringify({ engine: crdb.engine, tlsMode: crdb.tlsMode, db: crdb.databaseDefault, port: crdb.port })}`);
+      if (JSON.stringify(crdb).includes(COCKROACH_PW)) errors.push("cockroach: the password reached the stored profile");
+      await page.evaluate((id, pw) => window.__bench.useProd(id, pw), crdb.id, COCKROACH_PW);
+      await sleep(1500);
+
+      await typeSql("SELECT 'ok' AS status, 42::INT8 AS answer, 1234567890.0123456789::DECIMAL(20,10) AS amount");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => /\b1 row\b/.test(document.body.innerText), { timeout: 30_000 })
+        .catch(async () => errors.push(`cockroach: the grid did not show the query's row: ${await messagesText()}`));
+      await sleep(500);
+      await shot("40a-cockroach-results");
+
+      await typeSql("SELECT pg_sleep(30)");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector('button[aria-label="Cancel the running query"]'), { timeout: 10_000 })
+        .catch(() => errors.push("cockroach: the sleep did not start running"));
+      await sleep(1000);
+      const t0 = Date.now();
+      await page.evaluate(() => document.querySelector('button[aria-label="Cancel the running query"]')?.click());
+      await showMessages();
+      const cancelled = await page.waitForFunction(() => document.querySelector("[data-q-messages]")?.textContent?.includes("Cancelled by user"), { timeout: 20_000 }).then(() => true, () => false);
+      if (!cancelled) errors.push(`cockroach: Cancel did not end the sleep: ${(await messagesText()).slice(-300)}`);
+      else console.log(`  cockroach cancel → cancelled in ${Date.now() - t0} ms`);
+      await shot("40b-cockroach-cancelled");
+
+      await typeSql("CREATE TABLE IF NOT EXISTS public.smoke_crdb_t (id INT8 PRIMARY KEY, name STRING); UPSERT INTO public.smoke_crdb_t VALUES (1, 'one'), (2, 'two')");
+      await runAndShowMessages();
+      if (!/Completed/.test(await messagesText())) errors.push(`cockroach: the session did not run the next statement after Cancel: ${(await messagesText()).slice(-300)}`);
+
+      const clickRow = (label) => page.evaluate((l) => {
+        const r = [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].find((x) => x.getAttribute("aria-label")?.startsWith(l));
+        r?.click();
+        return !!r;
+      }, label);
+      const rows = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].map((x) => x.getAttribute("aria-label")).join(" | ").slice(0, 400));
+      await sleep(3000); // the DDL's metadata refresh
+      if (!(await clickRow("Database querithm"))) errors.push(`cockroach: the explorer has no querithm row: ${await rows()}`);
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.startsWith("Tables,")), { timeout: 15_000 })
+        .catch(async () => errors.push(`cockroach: querithm did not list its categories: ${await rows()}`));
+      await clickRow("Tables,");
+      await page.waitForFunction(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.includes("smoke_crdb_t")), { timeout: 15_000 })
+        .catch(async () => errors.push(`cockroach: Tables does not list smoke_crdb_t: ${await rows()}`));
+      await shot("40c-cockroach-explorer");
+
+      // The estimated plan: CockroachDB's text EXPLAIN read into the plan view.
+      await typeSql("SELECT * FROM public.smoke_crdb_t WHERE name = 'two'");
+      await page.keyboard.down("Control"); await page.keyboard.press("L"); await page.keyboard.up("Control");
+      // The plan graph's operator cards: SCAN with its row estimate.
+      await page.waitForFunction(() => /\bSCAN\b/i.test(document.body.innerText) && document.body.innerText.includes("Est rows"), { timeout: 20_000 })
+        .catch(async () => errors.push(`cockroach: the estimated plan did not show a scan: ${(await messagesText()).slice(-300)}`));
+      await shot("40d-cockroach-plan");
+
+      // Grid edit (lead review of D6): the result is editable by its primary key with crdb_internal_mvcc_timestamp as the
+      // row version; one cell is changed and applied, and the server holds the new value.
+      console.log("[step] CockroachDB grid edit");
+      await typeSql("SELECT id, name FROM public.smoke_crdb_t ORDER BY id");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => /\b2 rows\b/.test(document.body.innerText), { timeout: 20_000 })
+        .catch(async () => errors.push(`cockroach: the grid did not show 2 rows: ${(await messagesText()).slice(0, 300)}`));
+      await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
+        .catch(async () => errors.push(`cockroach: the grid Edit button did not appear (the result should be editable): ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
+      await page.evaluate(() => document.querySelector("[data-q-edit-toggle]:not([aria-disabled])")?.click());
+      await page.waitForFunction(() => document.body.innerText.includes("Type or double-click to edit"), { timeout: 5_000 }).catch(() => errors.push("cockroach: grid edit bar did not appear"));
+      await sleep(500);
+      const crdbGrid = await page.evaluate(() => {
+        const c = document.querySelector("[data-q-grid-edit] canvas")?.getBoundingClientRect();
+        return c ? { x: c.left, y: c.top } : null;
+      });
+      if (crdbGrid) {
+        const at = await cursorToColumn(page, crdbGrid, "name"); // name of the first row
+        if (at) errors.push(`cockroach: ${at}`);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+          .catch(() => errors.push("cockroach: grid cell editor did not open"));
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type("uno");
+        await sleep(200);
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.body.innerText.includes("1 changed"), { timeout: 5_000 }).catch(() => errors.push("cockroach: grid edit was not staged"));
+        await shot("40e-cockroach-staged");
+        await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Apply")?.click());
+        await sleep(500);
+        await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Apply changes")?.click());
+        let applied = "";
+        for (let i = 0; i < 50 && (applied = cockroachNow("SELECT name FROM public.smoke_crdb_t WHERE id = 1")) !== "uno"; i++) await sleep(200);
+        if (applied !== "uno") errors.push(`cockroach: the applied edit did not reach the server (name = ${applied}): ${await openDialogText()}`);
+        await shot("40f-cockroach-applied");
+      } else errors.push("cockroach: editable grid canvas not found");
+      await closeDialogs();
+      await typeSql("DROP TABLE IF EXISTS public.smoke_crdb_t");
+      await page.keyboard.press("F5");
+      await sleep(1500);
+      await closeDialogs();
+    }
+  } else
   // Phase D4 (--oracle): Oracle in a default build, on the Oracle Free fixture (docker compose --profile oracle
   // up -d --wait oracle) and nothing else: no dev flag → the picker offers Oracle → a profile made in the dialog (plain TCP,
   // the warned downgrade) → a PL/SQL block with DBMS_OUTPUT and an ad-hoc :bind → result + message → a compile error that

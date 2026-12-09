@@ -46,6 +46,8 @@ export function fixturePassword(engine, text) {
     case "tidb": return composeValue("tidb", "TIDB_ROOT_PASSWORD", text);
     // Phase D5: ClickHouse's admin user (querithm).
     case "clickhouse": return composeValue("clickhouse", "CLICKHOUSE_PASSWORD", text);
+    // Phase D6: CockroachDB's admin test user (the hidden engine's UI smoke signs in as it).
+    case "cockroach": return composeValue("cockroach", "COCKROACH_PASSWORD", text);
     default: throw new Error(`no fixture password for ${engine}`);
   }
 }

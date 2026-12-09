@@ -190,5 +190,5 @@ public static class PgTokenizer
     /// Statements split on ';' outside parentheses, strings and dollar bodies, and before a statement keyword that starts
     /// a new statement without one (<c>SELECT 1\nSELECT 2</c>, see <see cref="PgSplitter"/>).
     /// </summary>
-    public static List<List<PgToken>> Statements(List<PgToken> tokens) => PgSplitter.Split(tokens);
+    public static List<List<PgToken>> Statements(List<PgToken> tokens, bool cockroach = false) => PgSplitter.Split(tokens, cockroach);
 }

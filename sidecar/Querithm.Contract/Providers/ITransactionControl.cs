@@ -64,6 +64,13 @@ public interface ITransactionControl
 /// </summary>
 public sealed class NoTransactionOpenException(string message) : InvalidOperationException(message);
 
+/// <summary>
+/// Phase D6: a COMMIT the server answered with "the outcome is unknown" (CockroachDB's 40003, result is ambiguous): the
+/// transaction may or may not have been committed. Callers report the outcome as unknown — never "nothing was written",
+/// never a retry. The message says so in plain words; <see cref="Exception.InnerException"/> is the server's error.
+/// </summary>
+public sealed class CommitOutcomeUnknownException(string message, Exception inner) : Exception(message, inner);
+
 /// <summary>Transaction control by SQL statements, for engines whose drivers follow transactions begun in SQL.</summary>
 public abstract class SqlTransactionControl : ITransactionControl
 {
@@ -86,7 +93,7 @@ public abstract class SqlTransactionControl : ITransactionControl
         return true;
     }
 
-    public Task CommitAsync(DbConnection connection, CancellationToken ct) => RunAsync(connection, CommitSql, ct);
+    public virtual Task CommitAsync(DbConnection connection, CancellationToken ct) => RunAsync(connection, CommitSql, ct);
     public Task RollbackAsync(DbConnection connection, CancellationToken ct) => RunAsync(connection, RollbackSql, ct);
     public Task SavepointAsync(DbConnection connection, string name, CancellationToken ct) => RunAsync(connection, SavepointSql(Checked(name)), ct);
     public Task RollbackToSavepointAsync(DbConnection connection, string name, CancellationToken ct) => RunAsync(connection, RollbackToSavepointSql(Checked(name)), ct);

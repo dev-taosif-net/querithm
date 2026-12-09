@@ -381,6 +381,10 @@ public sealed class FakeDbProvider : IDbProvider
         public void Dispose() => done();
     }
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
+
+    /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
+    public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
+    public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
     public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
     public void AddParameter(DbCommand command, QueryParameter parameter) => throw new NotSupportedException();
     /// <summary>Phase D0f tests: which columns the fake engine does not trust (Dynamic).</summary>

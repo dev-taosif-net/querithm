@@ -11,6 +11,7 @@
 //   pnpm bench -- --duckdb     # DuckDB per-engine metrics only (temp-dir files, no Docker)
 //   pnpm bench -- --oracle     # Oracle per-engine metrics only (the oracle fixture, --profile oracle), and 3 / 4 on Oracle
 //   pnpm bench -- --tidb       # TiDB per-engine metrics only (the tidb fixture, --profile tidb; hidden engine exposed)
+//   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6, hidden engine; the fixture's --profile cockroach)
 //   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse; hidden engine)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
@@ -28,7 +29,7 @@ import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const args = process.argv.slice(2);
-const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : "all";
+const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
 const RUNS = 5;
 
@@ -40,6 +41,8 @@ const TIDB = { host: "127.0.0.1", port: 14000, user: "root", password: fixturePa
 // Phase D4: Oracle Free's least-privileged app user over plain TCP (the fixture's TCPS certificate is self-signed).
 const CLICKHOUSE = { host: "127.0.0.1", port: 18123, user: "querithm", password: fixturePassword("clickhouse"), db: "querithm" };
 const ORACLE = { host: "127.0.0.1", port: 15210, user: "querithm_app", password: fixturePassword("oracle"), service: "FREEPDB1" };
+// Phase D6: CockroachDB's single secure node (TLS Require), the fixture's admin test user. Read only when --cockroach runs.
+const COCKROACH = { host: "127.0.0.1", port: 26258, user: "querithm", password: () => fixturePassword("cockroach"), db: "querithm" };
 
 // metric id → [name, unit, target, compare] ; compare: "le" (value must be ≤ target)
 const TARGETS = {
@@ -168,6 +171,16 @@ const TARGETS = {
   "21.oracle": ["Oracle: schema compare of the app user's schema with itself (600 tables, 150 views, 200 triggers)", "ms", 2000],
   "22.oracle": ["Oracle: data compare 100k × 10 against a copy with 1,000 changed rows", "ms", 1500],
   "24.oracle": ["Oracle: find usages of a column a view reads + 5 open tabs (definitions cached)", "ms", 120],
+  // Phase D6 (hidden engine): CockroachDB v26.2 single node, TLS Require.
+  "11b.crdb": ["CockroachDB: execute → first batch on a cold pool connection (TCP, TLS, SCRAM, product read, SELECT 1, median)", "ms", 300],
+  "15.crdb": ["CockroachDB: cancel latency (CancelRequest of a running pg_sleep)", "ms", 500],
+  "8.crdb": ["CockroachDB: database switch (a pooled connection of the other database, overhead over one roundtrip)", "ms", 20],
+  "9.crdb": ["CockroachDB: metadata snapshot load from SQLite (600 tables, 150 views)", "ms", 80],
+  "10.crdb": ["CockroachDB: incremental refresh with 10 changed objects (one fnv64a marker query)", "ms", 2000],
+  "5.crdb": ["CockroachDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
+  "20.crdb": ["CockroachDB: grid edits, DML preview for 100 staged cells (mvcc tokens read untimed)", "ms", 15],
+  "23.crdb": ["CockroachDB: import 100k × 10 CSV into a new table (COPY in one transaction, median of 3)", "ms", 2000],
+  "21.crdb": ["CockroachDB: schema compare of the bench database with itself (600 tables, 150 views)", "ms", 2000],
   "11cold.mysql": ["MySQL: execute → first batch on a cold pool connection (TCP, TLS, login, identity read, SELECT 1, median)", "ms", 300],
   "8.mysql": ["MySQL: database switch on an existing connection (COM_INIT_DB, median)", "ms", 20],
   "15.mysql": ["MySQL: cancel latency (KILL QUERY on a side connection)", "ms", 500],
@@ -835,7 +848,11 @@ async function previewPatchMetric({ call, until }, run, sessionId, { engine, set
   if (selDone.state !== "done" || !rs) throw new Error(`#20.${engine} select ${selDone.state}: ${selDone.error?.message ?? "no result set"}`);
   if (!rs.edit?.editable) throw new Error(`#20.${engine}: the result is read-only: ${JSON.stringify(rs.edit)}`);
   const v = (t) => ({ isNull: false, useDefault: false, text: t });
-  const updates = Array.from({ length: 100 }, (_, i) => ({ rowIndex: i, key: [v(String(i + 1))], changes: { v: v(`y${i}`) }, original: { v: v("x") }, token: null }));
+  // An engine with a row version (CockroachDB's mvcc timestamp) needs each row's token, read untimed as the grid does.
+  const tokens = rs.edit.tokenKind
+    ? (await call("data.rowTokens", { sessionId, executionId: sel.executionId, resultIndex: 0, keys: Array.from({ length: 100 }, (_, i) => [v(String(i + 1))]) })).tokens
+    : [];
+  const updates = Array.from({ length: 100 }, (_, i) => ({ rowIndex: i, key: [v(String(i + 1))], changes: { v: v(`y${i}`) }, original: { v: v("x") }, token: tokens[i] ?? null }));
   const samples = [];
   for (let i = 0; i < RUNS + 2; i++) {
     const t0 = performance.now();
@@ -1202,6 +1219,178 @@ async function duckdbMetrics() {
       setup: ["DROP TABLE IF EXISTS q_bench_edit", "CREATE TABLE q_bench_edit (id INTEGER PRIMARY KEY, v VARCHAR, n INTEGER); INSERT INTO q_bench_edit SELECT i, 'x', 1 FROM range(1, 101) t(i);"],
     });
     record("20.duckdb", edit.ms, { samples: edit.samples });
+  } finally {
+    sc.kill();
+  }
+}
+
+/**
+ * Phase D6 per-engine metrics for CockroachDB (hidden: exposed with QUERITHM_DEV_ENGINES), on the fixture's single secure
+ * node (`docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cockroach up -d --wait cockroach`).
+ * The bench schema lives in a database of its own (qbench), dropped at the end. Triggers are left out of the #9 shape: each
+ * is a schema change of its own on CockroachDB, and the 600 tables and 150 views already take minutes to create.
+ */
+async function cockroachMetrics() {
+  console.log("cockroach metrics");
+  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "cockroachDb" });
+  const { call, until, frames } = sc;
+  const password = COCKROACH.password();
+  const profileOf = (name, db = COCKROACH.db) => call("profile.save", { id: "", name, engine: "cockroachDb", host: COCKROACH.host, port: COCKROACH.port, auth: "password", username: COCKROACH.user, environment: "dev", tlsMode: "default", databaseDefault: db });
+  try {
+    const cold = [];
+    for (let i = 0; i < 15; i++) {
+      const profile = await profileOf(`Bench CockroachDB cold ${i}`);
+      const { sessionId } = await call("session.open", { profileId: profile.id, secret: password });
+      const before = new Set(frames.keys());
+      const t0 = performance.now();
+      const ex = await call("query.execute", { sessionId, sql: "SELECT 1", options: { noHistory: true } });
+      const done = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 60_000, "cockroach cold", true);
+      if (done.error) throw new Error(`#11b.crdb: ${done.error.message}`);
+      let f;
+      for (let w = 0; w < 100 && !(f = [...frames.entries()].find(([k, v]) => !before.has(k) && v.firstAt)?.[1]); w++) await sleep(10);
+      if (!f) throw new Error("#11b.crdb: no batch frame");
+      cold.push(f.firstAt - t0);
+      await call("session.close", { sessionId, force: true });
+      await call("profile.delete", { profileId: profile.id });
+    }
+    record("11b.crdb", median(cold), { samples: cold.map((x) => Math.round(x * 10) / 10) });
+
+    const admin = await profileOf("Bench CockroachDB admin");
+    const adminSession = (await call("session.open", { profileId: admin.id, secret: password })).sessionId;
+    const runOn = async (sessionId, sql, limit = 1_800_000) => {
+      const ex = await call("query.execute", { sessionId, sql, options: { noHistory: true } });
+      const done = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, limit, "cockroach run", true);
+      if (done.error) throw new Error(`cockroach bench: ${done.error.message}`);
+      return done;
+    };
+
+    // #15.crdb: cancel 200 ms into a running pg_sleep; query.cancel → query.done(cancelled); the connection is reused.
+    const cancels = [];
+    for (let i = 0; i < RUNS; i++) {
+      const ex = await call("query.execute", { sessionId: adminSession, sql: "SELECT pg_sleep(30)", options: { noHistory: true } });
+      await sleep(200);
+      const t0 = performance.now();
+      await call("query.cancel", { executionId: ex.executionId });
+      const d = await until((m, p) => m === "query.done" && p.executionId === ex.executionId, 30_000, "cockroach cancel", true);
+      if (d.state !== "cancelled") throw new Error(`#15.crdb: state ${d.state}`);
+      cancels.push(Math.round((performance.now() - t0) * 10) / 10);
+    }
+    record("15.crdb", median(cancels), { samples: cancels });
+
+    // #8.crdb: the tab's database list switches the session to defaultdb and back (a pool per database, as PostgreSQL),
+    // after one switch each way warmed both pools; the overhead over a SELECT 1 round trip.
+    {
+      const rt = [];
+      for (let i = 0; i < RUNS; i++) {
+        const t0 = performance.now();
+        await runOn(adminSession, "SELECT 1");
+        rt.push(performance.now() - t0);
+      }
+      for (const db of ["defaultdb", COCKROACH.db]) await call("session.changeDatabase", { sessionId: adminSession, database: db });
+      const sw = [];
+      for (let i = 0; i < RUNS * 2; i++) {
+        const t0 = performance.now();
+        await call("session.changeDatabase", { sessionId: adminSession, database: i % 2 === 0 ? "defaultdb" : COCKROACH.db });
+        sw.push(performance.now() - t0);
+      }
+      record("8.crdb", Math.max(0, median(sw) - median(rt)), { switchMedianMs: Math.round(median(sw) * 10) / 10, roundTripMedianMs: Math.round(median(rt) * 10) / 10 });
+    }
+
+    // #20.crdb / #23.crdb (lead review of D6: grid edit and import): the #20 and #23 shapes in the fixture database's public
+    // schema; a DDL's catalog refresh is awaited untimed (the snapshot must hold the table before the edit or the import).
+    {
+      const has = async (name) => (await call("meta.snapshot", { profileId: admin.id, database: COCKROACH.db })).objects.some((o) => o.schema === "public" && o.name === name && o.columns?.length);
+      const waitFor = async (name, present) => {
+        for (let i = 0; i < 300; i++) {
+          if ((await has(name)) === present) return;
+          if (i % 20 === 0) await call("meta.refresh", { profileId: admin.id, database: COCKROACH.db });
+          await sleep(100);
+        }
+        throw new Error(`cockroach bench: ${name} ${present ? "never reached" : "never left"} the snapshot`);
+      };
+      // A table left by an earlier run must leave the snapshot first: its old id would satisfy the wait below.
+      await runOn(adminSession, "DROP TABLE IF EXISTS public.q_bench_edit");
+      await waitFor("q_bench_edit", false);
+      const edit = await previewPatchMetric(sc, runOn, adminSession, {
+        engine: "cockroachDb", refresh: () => waitFor("q_bench_edit", true), select: "SELECT id, v, n FROM public.q_bench_edit ORDER BY id",
+        setup: ["CREATE TABLE public.q_bench_edit (id INT8 PRIMARY KEY, v STRING, n INT8)",
+          "INSERT INTO public.q_bench_edit SELECT i, 'x', 1 FROM generate_series(1, 100) AS g(i)"],
+      });
+      record("20.crdb", edit.ms, { samples: edit.samples });
+      await runOn(adminSession, "DROP TABLE public.q_bench_edit");
+      const imp = await importMetric(sc, runOn, adminSession, {
+        engine: "cockroachDb", schema: "public", csv: writeImportCsv(mkdtempSync(path.join(os.tmpdir(), "qbench-crdb-"))),
+        dropped: (name) => waitFor(name, false), created: (name) => waitFor(name, true),
+      });
+      record("23.crdb", imp.ms, { rows: imp.rows, samples: imp.samples });
+    }
+
+    // #9.crdb / #10.crdb / #5.crdb on 600 tables × 15 columns and 150 views in the qbench database.
+    await runOn(adminSession, "DROP DATABASE IF EXISTS qbench CASCADE; CREATE DATABASE qbench");
+    const profile = await profileOf("Bench CockroachDB", "qbench");
+    const { sessionId } = await call("session.open", { profileId: profile.id, secret: password });
+    try {
+      const cols = Array.from({ length: 14 }, (_, c) => `c${c} STRING`).join(", ");
+      const created = performance.now();
+      await runOn(sessionId, Array.from({ length: 600 }, (_, t) => `CREATE TABLE qb_t${t + 1} (id INT8 PRIMARY KEY, ${cols});`).join("\n"));
+      await runOn(sessionId, Array.from({ length: 150 }, (_, v) => `CREATE VIEW qb_v${v + 1} AS SELECT id, c0 FROM qb_t${v + 1} WHERE id > ${v + 1};`).join("\n"));
+      console.log(`  (bench schema created in ${Math.round((performance.now() - created) / 1000)} s)`);
+      const refreshed = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status === "fresh" && p.full, 900_000, "cockroach full refresh");
+      await call("meta.refresh", { profileId: profile.id, database: "qbench", full: true });
+      await refreshed;
+      const snaps = [];
+      let objects = 0;
+      for (let i = 0; i < RUNS; i++) {
+        const t0 = performance.now();
+        const s = await call("meta.snapshot", { profileId: profile.id, database: "qbench" });
+        snaps.push(performance.now() - t0);
+        objects = s.objects.length;
+      }
+      record("9.crdb", median(snaps), { objects, samples: snaps.map((x) => Math.round(x * 10) / 10) });
+
+      // The views are replaced through another profile (the admin's session on qbench): DDL refreshes only the profile that
+      // ran it, so the timed refresh is the first to read the 10 changes (on the measured profile they raced it: 9 seen).
+      const changer = (await call("session.open", { profileId: admin.id, secret: password, database: "qbench" })).sessionId;
+      const incr = [];
+      for (let r = 0; r < RUNS; r++) {
+        await runOn(changer, Array.from({ length: 10 }, (_, k) => `CREATE OR REPLACE VIEW qb_v${k + 1} AS SELECT id, c0 FROM qb_t${k + 1} WHERE id > ${r + 100};`).join("\n"));
+        const done = until((m, p) => m === "meta.updated" && p.profileId === profile.id && p.status === "fresh", 120_000, "cockroach incremental");
+        const t0 = performance.now();
+        await call("meta.refresh", { profileId: profile.id, database: "qbench" });
+        const e = await done;
+        incr.push(performance.now() - t0);
+        if (e.changed < 10) throw new Error(`#10.crdb: the refresh saw ${e.changed} changed objects, not 10`);
+      }
+      record("10.crdb", median(incr), { samples: incr.map((x) => Math.round(x)) });
+      await call("session.close", { sessionId: changer, force: true }).catch(() => {});
+
+      const t2 = await tier2Metric(sc, { dialect: "cockroachDb", profileId: profile.id, database: "qbench", sessionId, table: "qb_t" });
+      record("5.crdb", t2.p95, t2);
+
+      // #21.crdb (lead review of D6: schema compare): qbench compared with itself, both sides read in parallel.
+      {
+        const a = await call("session.open", { profileId: profile.id, database: "qbench", secret: password });
+        const b = await call("session.open", { profileId: profile.id, database: "qbench", secret: password });
+        const sides = { source: { sessionId: a.sessionId, database: "qbench" }, target: { sessionId: b.sessionId, database: "qbench" } };
+        await call("schemaCompare.run", sides); // warm-up
+        const runs = [];
+        let items = 0;
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          items = (await call("schemaCompare.run", sides)).items.length;
+          runs.push(performance.now() - t0);
+        }
+        record("21.crdb", median(runs), { objects: items, samples: runs.map((x) => Math.round(x)) });
+        await call("session.close", { sessionId: a.sessionId, force: true });
+        await call("session.close", { sessionId: b.sessionId, force: true });
+      }
+    } finally {
+      await call("session.close", { sessionId, force: true }).catch(() => {});
+      await runOn(adminSession, "DROP DATABASE IF EXISTS qbench CASCADE").catch((e) => console.log(`  could not drop qbench: ${e.message}`));
+    }
+  } catch (e) {
+    console.log(`  cockroach metrics failed: ${e.message}`);
+    throw e;
   } finally {
     sc.kill();
   }
@@ -2271,6 +2460,8 @@ if (only === "all" || only === "engine" || only === "mysql") await mysqlMetrics(
 if (only === "all" || only === "engine" || only === "duckdb") await duckdbMetrics();
 if (only === "all" || only === "engine" || only === "oracle") await oracleMetrics();
 if (only === "all" || only === "engine" || only === "tidb") await tidbMetrics();
+// Phase D6: the hidden engine's fixture is opt-in (compose profile `cockroach`), so its metrics run only when asked for.
+if (only === "cockroach") await cockroachMetrics();
 if (only === "all" || only === "engine" || only === "clickhouse") await clickhouseMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.
 const stepErrors = [];

@@ -141,6 +141,17 @@ public sealed class PostgresPlans : IPlanProvider
 /// <summary>Script as for PostgreSQL from catalog functions (pg_get_functiondef, pg_get_viewdef, columns).</summary>
 public sealed class PostgresScripter : IObjectScripter
 {
+    /// <summary>
+    /// CockroachDB (Phase D6, through <see cref="CockroachDb.CockroachDbScripter"/>): routine arguments are read without
+    /// <c>array_fill</c> (CockroachDB has none) and with every array present (its multi-array <c>unnest</c> yields no rows
+    /// when one is NULL), and triggers are scripted with CREATE OR REPLACE (CockroachDB has it; it reports PostgreSQL 13).
+    /// </summary>
+    readonly bool _cockroach;
+
+    public PostgresScripter() { }
+
+    internal PostgresScripter(bool cockroach) => _cockroach = cockroach;
+
     public async Task<string> ScriptAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)
     {
         var name = PostgresMetadata.Qualified(o);
@@ -150,7 +161,7 @@ public sealed class PostgresScripter : IObjectScripter
             ObjectKind.Type => "TYPE", ObjectKind.Trigger => "TRIGGER", _ => "TABLE",
         };
         var meta = new PostgresMetadata();
-        var major = (c as NpgsqlConnection)?.PostgreSqlVersion.Major;
+        var major = _cockroach ? 14 : (c as NpgsqlConnection)?.PostgreSqlVersion.Major;
         if (o.Kind == ObjectKind.Trigger) return await ScriptTriggerAsync(c, o, kind, major, ct).ConfigureAwait(false);
         if (o.Kind == ObjectKind.ForeignServer) return await ScriptForeignServerAsync(c, o, kind, ct).ConfigureAwait(false);
         if (o.Kind == ObjectKind.Type && kind is not (ScriptKind.SelectTop or ScriptKind.Execute)) return await ScriptTypeAsync(c, o, kind, ct).ConfigureAwait(false);
@@ -160,7 +171,7 @@ public sealed class PostgresScripter : IObjectScripter
             case ScriptKind.Drop: return $"DROP {keyword} IF EXISTS {name};\n";
             case ScriptKind.SelectTop: return o.Kind == ObjectKind.Tvf ? $"SELECT * FROM {name}(/* arguments */) LIMIT 1000;\n" : $"SELECT * FROM {name} LIMIT 1000;\n";
             case ScriptKind.Execute:
-                return await ArgsAsync(c, o, ct).ConfigureAwait(false) is { } args
+                return await ArgsAsync(c, o, _cockroach, ct).ConfigureAwait(false) is { } args
                     ? CallRoutine(name, o.Kind == ObjectKind.Proc, args)
                     : o.Kind == ObjectKind.Proc ? $"CALL {name}(/* arguments */);\n" : $"SELECT * FROM {name}(/* arguments */);\n";
         }
@@ -403,16 +414,19 @@ public sealed class PostgresScripter : IObjectScripter
     internal readonly record struct PgArg(string? Name, string Type, char Mode, bool Optional);
 
     /// <summary>The routine's arguments in order (overloads: the oid when known, else the first by name, as for definitions); null when it does not exist.</summary>
-    static async Task<List<PgArg>?> ArgsAsync(DbConnection c, ObjectRef o, CancellationToken ct)
+    static async Task<List<PgArg>?> ArgsAsync(DbConnection c, ObjectRef o, bool cockroach, CancellationToken ct)
     {
         await using var cmd = (NpgsqlCommand)c.CreateCommand();
-        // pronargdefaults counts the trailing input arguments (modes i, b, v) that have a default.
-        cmd.CommandText = """
-            SELECT CASE WHEN a.name <> '' THEN quote_ident(a.name) END, format_type(a.typ, NULL), a.mode::text, p.pronargs, p.pronargdefaults
+        // pronargdefaults counts the trailing input arguments (modes i, b, v) that have a default. CockroachDB: modes and
+        // names as empty arrays when NULL (unnest pads the shorter ones with NULL), a NULL mode read as 'i'.
+        var unnested = cockroach
+            ? """COALESCE(p.proargmodes::text[], ARRAY[]::text[]), COALESCE(p.proargnames, ARRAY[]::text[])"""
+            : """COALESCE(p.proargmodes, array_fill('i'::"char", ARRAY[p.pronargs::int])), p.proargnames""";
+        cmd.CommandText = $"""
+            SELECT CASE WHEN a.name <> '' THEN quote_ident(a.name) END, format_type(a.typ, NULL), COALESCE(a.mode::text, 'i'), p.pronargs, p.pronargdefaults
             FROM pg_proc p
             LEFT JOIN LATERAL unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[]),
-                                     COALESCE(p.proargmodes, array_fill('i'::"char", ARRAY[p.pronargs::int])),
-                                     p.proargnames) WITH ORDINALITY AS a(typ, mode, name, ord) ON true
+                                     {unnested}) WITH ORDINALITY AS a(typ, mode, name, ord) ON true
             WHERE p.oid = (SELECT p2.oid FROM pg_proc p2 JOIN pg_namespace n ON n.oid = p2.pronamespace
                            WHERE (@oid::bigint IS NOT NULL AND p2.oid = @oid::oid) OR (@oid::bigint IS NULL AND n.nspname = @s AND p2.proname = @n)
                            ORDER BY p2.oid LIMIT 1)

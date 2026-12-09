@@ -9,7 +9,7 @@ namespace Querithm.Intelligence.PgSql;
 /// </summary>
 public static class PgRedaction
 {
-    static readonly SecretRules Rules = new()
+    internal static readonly SecretRules Rules = new()
     {
         SecretNames = new HashSet<string> { "CONNECTION" },
         Triggers = ["CONNECTION", "DBLINK"],
@@ -24,8 +24,10 @@ public static class PgRedaction
         },
     };
 
-    public static Redaction Redact(string text) =>
-        SecretRedaction.MayContainSecrets(text, Rules) ? SecretRedaction.Apply(text, Tokens(PgTokenizer.Tokenize(text)), Rules) : new Redaction(text, []);
+    public static Redaction Redact(string text) => Redact(text, Rules);
+
+    internal static Redaction Redact(string text, SecretRules rules) =>
+        SecretRedaction.MayContainSecrets(text, rules) ? SecretRedaction.Apply(text, Tokens(PgTokenizer.Tokenize(text)), rules) : new Redaction(text, []);
 
     /// <summary>The significant tokens as the redactor reads them (PostgreSQL and DuckDB share the lexer).</summary>
     public static List<RedactToken> Tokens(List<PgToken> tokens)

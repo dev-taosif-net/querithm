@@ -36,7 +36,7 @@ const TARGET = (o: Record<string, unknown> = {}) => ({
 });
 const FILE = { token: "tok", name: "2024 sales.v2.csv", size: 2048 };
 
-function open(d: Record<string, unknown> = {}, engine: "mssql" | "pg" = "mssql") {
+function open(d: Record<string, unknown> = {}, engine: "mssql" | "pg" | "cockroachDb" = "mssql") {
   useProfiles.setState({ profiles: [{ id: "p", name: "Prod", engine, environment: "prod" } as never] });
   m.pick.mockResolvedValue(FILE);
   const dialog = { kind: "import", profileId: "p", database: "Sales", ...d } as never;
@@ -46,7 +46,7 @@ function open(d: Record<string, unknown> = {}, engine: "mssql" | "pg" = "mssql")
 const emit = (e: Record<string, unknown>) => act(() => m.notify.forEach((h) => h(e)));
 const prog = (o: Record<string, unknown> = {}) => ({ jobId: "job1", phase: "loading", rowsProcessed: 10, rowsLoaded: 1000, bytesProcessed: 50, totalBytes: 100, rejected: 0, elapsedMs: 2500, done: false, cancelled: false, ...o });
 
-async function toTarget(ins = INS(), target = TARGET(), d: Record<string, unknown> = {}, engine: "mssql" | "pg" = "mssql") {
+async function toTarget(ins = INS(), target = TARGET(), d: Record<string, unknown> = {}, engine: "mssql" | "pg" | "cockroachDb" = "mssql") {
   const r = open(d, engine);
   m.rpc.mockImplementation(async (method: string) => (method === "import.inspect" ? ins : method === "import.checkTarget" ? target : undefined));
   m.openSession.mockResolvedValue("sid");
@@ -236,6 +236,16 @@ describe("target step", () => {
     expect(second.typeOverrides).toEqual({ amount: "money" });
     fireEvent.change(screen.getByDisplayValue("CREATE TABLE dbo.t (id int)"), { target: { value: "CREATE TABLE edited" } });
     expect(screen.getByDisplayValue("CREATE TABLE edited")).toBeTruthy();
+  });
+
+  // Lead review of D6: CockroachDB commits DDL on its own, so a new table's CREATE runs first, outside the load, and the
+  // wizard says the table stays if the import fails. SQL Server and PostgreSQL keep DDL in the transaction: no such line.
+  it("says the new table stays where the engine commits CREATE TABLE on its own (CockroachDB)", async () => {
+    await toTarget(INS(), TARGET({ createTableSql: "CREATE TABLE public.t (id INT8)" }), {}, "cockroachDb");
+    expect(document.querySelector("[data-q-import-ddl-commits]")?.textContent).toContain("CockroachDB commits CREATE TABLE on its own");
+    cleanup();
+    await toTarget(INS(), TARGET(), {}, "pg");
+    expect(document.querySelector("[data-q-import-ddl-commits]")).toBeNull();
   });
 
   it("goes back to the file step", async () => {

@@ -105,6 +105,10 @@ describe("ActivityTab", () => {
     push(snap([row(1)], { status: [{ pane: "sessions", state: "truncated", total: 1500 }], paused: true }));
     expect(document.querySelector("[data-pane-notice]")?.textContent).toContain("Showing the first 1,000 of 1,500, by priority");
     expect(document.querySelector("[data-pane-notice]")?.textContent).toContain("Paused at");
+    // Truncated within the cap (a CockroachDB node that did not answer): the reason, never "first 1,000 of 12".
+    push(snap([row(1)], { status: [{ pane: "sessions", state: "truncated", total: 12, reason: "CockroachDB node 3 did not answer: its sessions are not shown." }] }));
+    expect(document.querySelector("[data-pane-notice]")?.textContent).toContain("node 3 did not answer");
+    expect(document.querySelector("[data-pane-notice]")?.textContent).not.toContain("Showing the first");
     fireEvent.click(screen.getByRole("tab", { name: "Locks" }));
     push(snap([row(1)], { status: [{ pane: "locks", state: "degraded", reason: "requires VIEW SERVER STATE" }] }));
     expect(document.querySelector('[data-pane-state="degraded"]')?.textContent).toContain("requires VIEW SERVER STATE");

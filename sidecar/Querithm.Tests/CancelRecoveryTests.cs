@@ -1248,4 +1248,24 @@ public class CancelRecoveryTests
         public string ToEditableScript(string definition, Capabilities caps) => definition;
         public Task<RowCount[]> GetRowCountsAsync(System.Data.Common.DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => _inner.GetRowCountsAsync(c, objectIds, ct);
     }
+
+    /// <summary>
+    /// Phase D6: a CockroachDB catalog read of Querithm's own that the cluster asked to retry (40001) waits before it runs
+    /// again; a cancel in that pause (a refresh cancelled, the sidecar shutting down) ends it at once instead of after the
+    /// pause, and it never runs again.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_during_a_CockroachDB_retry_pause_ends_the_read_at_once_and_it_never_runs_again()
+    {
+        using var cts = new CancellationTokenSource();
+        var calls = 0;
+        var read = Querithm.Providers.Postgres.CockroachDb.CockroachDbErrors.ReadAsync<int>(_ =>
+        {
+            calls++;
+            cts.CancelAfter(Grace);
+            throw new Npgsql.PostgresException("restart transaction", "ERROR", "ERROR", "40001");
+        }, cts.Token, _ => TimeSpan.FromHours(1));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(Wait));
+        Assert.Equal(1, calls);
+    }
 }

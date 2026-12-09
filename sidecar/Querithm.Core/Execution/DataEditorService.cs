@@ -370,6 +370,13 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             else await tx.CommitAsync(db, limit.Token).ConfigureAwait(false);
             return;
         }
+        catch (CommitOutcomeUnknownException ex)
+        {
+            // The server could not tell whether the COMMIT took effect (CockroachDB 40003): never "nothing was written".
+            log.LogWarning("The grid changes' commit has an unknown outcome");
+            await UndoAsync(ctx, inTx).ConfigureAwait(false);
+            throw new QuerithmException("outcomeUnknown", $"{ex.Message} Re-run the query to see the table's rows before you apply anything again.");
+        }
         catch (Exception ex)
         {
             log.LogWarning("Finishing the grid changes failed: {Error}", Logging.LogScrubber.Describe(ex));

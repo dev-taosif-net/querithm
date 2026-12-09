@@ -9,12 +9,12 @@ import {
   collectVariables, isNameTok, isOp, isPunct, lastStartingBefore, locateStatement, scan, W,
 } from "./scanner";
 import { ALL_KINDS, findObject, resolveTable } from "./schemaIndex";
-import { assertNever, DIALECTS, knownDialect } from "../../engines";
+import { assertNever, DIALECTS, knownDialect, pgFamily } from "../../engines";
 import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
 const norm = knownDialect;
 /** The prefixes that mark a variable or parameter name under the cursor (hover shows it as one). */
-const VARIABLE_PREFIXES: Record<Dialect, string[]> = { tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"], clickHouse: [] };
+const VARIABLE_PREFIXES: Record<Dialect, string[]> = pgFamily({ tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"], clickHouse: [] });
 const eq = (a: string | undefined, b: string | undefined): boolean => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 /** Offsets of the statement around `offset` (for "execute current statement"); empty range at offset if none. */
@@ -161,7 +161,9 @@ export function undeclaredParameters(text: string, dialect: Dialect): string[] {
     const d = norm(dialect);
     const T = getStream(text, d).code;
     switch (d) {
-      case "pg": return pgParams(T);
+      case "pg":
+      case "cockroachDb":
+        return pgParams(T);
       case "tsql": return tsqlUndeclared(text, T);
       case "sqlite": return sqliteParams(T);
       case "mySql": return [];
