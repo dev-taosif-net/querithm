@@ -168,7 +168,7 @@ const TARGETS = {
   "10.crdb": ["CockroachDB: incremental refresh with 10 changed objects (one fnv64a marker query)", "ms", 2000],
   "5.crdb": ["CockroachDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   "20.crdb": ["CockroachDB: grid edits, DML preview for 100 staged cells (mvcc tokens read untimed)", "ms", 15],
-  "23.crdb": ["CockroachDB: import 100k × 10 CSV into a new table (multi-row INSERTs, median of 3)", "ms", 2000],
+  "23.crdb": ["CockroachDB: import 100k × 10 CSV into a new table (COPY in one transaction, median of 3)", "ms", 2000],
   "21.crdb": ["CockroachDB: schema compare of the bench database with itself (600 tables, 150 views)", "ms", 2000],
   "11cold.mysql": ["MySQL: execute → first batch on a cold pool connection (TCP, TLS, login, identity read, SELECT 1, median)", "ms", 300],
   "8.mysql": ["MySQL: database switch on an existing connection (COM_INIT_DB, median)", "ms", 20],

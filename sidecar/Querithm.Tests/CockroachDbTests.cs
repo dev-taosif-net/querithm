@@ -689,6 +689,23 @@ public class CockroachDbTests
         Assert.Equal("crdb", Querithm.Intelligence.PgSql.Completion.PgCompletionRules.Cockroach.DocumentKey);
     }
 
+    // Lead review: the schema read is bounded and says so in words (a statement timeout or a command timeout), never a hang.
+    [Fact]
+    public async Task A_schema_read_that_runs_out_of_time_says_so()
+    {
+        await using var slow = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => throw new PostgresException("canceling statement due to statement timeout", "ERROR", "ERROR", "57014"));
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => _crdb.SchemaCompare!.ReadModelAsync(slow, CancellationToken.None));
+        Assert.Equal(CockroachDbSchemaCompare.TimeoutMessage, ex.Message);
+        Assert.Contains("nothing was changed", ex.Message);
+    }
+
+    [Fact]
+    public void Above_the_cap_the_column_family_check_is_skipped_and_said_so()
+    {
+        var notes = CockroachDbSchemaCompare.Notes([], [], familiesSkipped: 750);
+        Assert.Contains(notes, n => n.StartsWith("Column families were not checked", StringComparison.Ordinal) && n.Contains("750"));
+    }
+
     [Fact]
     public void The_compare_model_SQL_reads_CockroachDB_s_catalog_its_own_way()
     {
@@ -697,7 +714,10 @@ public class CockroachDbTests
         Assert.Contains("'crdb_internal','pg_extension'", sql);
         Assert.Contains("COALESCE(c.relispartition, false)", sql);
         Assert.Contains("a.attishidden IS NOT TRUE", sql);
-        Assert.Contains("LEFT JOIN pg_views pv", sql);
+        Assert.Contains("LEFT JOIN pv ON pv.schemaname = v.nspname", sql); // view text from pg_views, read once
+        Assert.Contains("att AS MATERIALIZED", sql); // the profiled join form (73 s / 110 s → about 0.1 s / 0.2 s on 600 tables)
+        Assert.Contains("a.attcollation <> t.typcollation", sql); // collation still compared
+        Assert.DoesNotContain("ARRAY(SELECT a.attname FROM unnest(con.conkey)", sql);
         Assert.False(_crdb.SchemaCompare!.TransactionalDdl);
         Assert.DoesNotContain("BEGIN", _crdb.SchemaCompare.Wrap([new MigrationStep(MigrationPhase.Tables, "CREATE TABLE a (id INT8);", "c")], "-- h"));
         Assert.Equal("(t.k)::STRING", _crdb.DataCompare!.OrderExpression("t.k", ValueKind.Text));

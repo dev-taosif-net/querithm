@@ -62,8 +62,9 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   oracle: () => undefined,
   // Phase D7: RENAME TABLE renames tables and views; TiDB has no routines to rename.
   tiDb: () => undefined,
-  // Phase D6: the sidecar refuses find usages and rename on CockroachDB (it does not report what uses an object).
-  cockroachDb: () => "Rename is not available for CockroachDB yet",
+  // Phase D6: ALTER … RENAME for every kind; the sidecar refuses a rename a view or routine reads (CockroachDB keeps
+  // those references and refuses the rename itself), with their names.
+  cockroachDb: () => undefined,
 };
 
 /**
@@ -73,6 +74,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
 export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
   sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   duckDb: (kind) => (kind === "view" ? "DuckDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  // Phase D6: no ALTER VIEW … RENAME COLUMN on CockroachDB (measured v26.2).
+  cockroachDb: (kind) => (kind === "view" ? "CockroachDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
 };
 
 /**

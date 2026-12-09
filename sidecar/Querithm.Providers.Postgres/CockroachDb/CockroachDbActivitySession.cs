@@ -178,14 +178,14 @@ sealed class CockroachDbActivitySession(CockroachDbActivity.Probe probe, Monitor
                metadata->>'db', (statistics->'statistics'->>'cnt')::INT8, (statistics->'statistics'->'svcLat'->>'mean')::FLOAT8,
                (statistics->'statistics'->'numRows'->>'mean')::FLOAT8, (statistics->'statistics'->'rowsRead'->>'mean')::FLOAT8
         FROM crdb_internal.statement_statistics
-        WHERE aggregated_ts > now() - INTERVAL '2 hours' AND app_name NOT LIKE '$ internal%' AND app_name NOT LIKE '$$ %'
+        WHERE aggregated_ts > $1 AND app_name NOT LIKE '$ internal%' AND app_name NOT LIKE '$$ %'
         LIMIT 200001
         """;
 
     internal const string TopQueryTextsSql = """
         SELECT DISTINCT ON (fp) fp, query, db FROM (
           SELECT encode(fingerprint_id, 'hex') AS fp, metadata->>'query' AS query, metadata->>'db' AS db, aggregated_ts
-          FROM crdb_internal.statement_statistics WHERE aggregated_ts > now() - INTERVAL '2 hours'
+          FROM crdb_internal.statement_statistics WHERE aggregated_ts > $2
         ) s WHERE fp = ANY($1) ORDER BY fp, aggregated_ts DESC
         """;
 
@@ -204,20 +204,35 @@ sealed class CockroachDbActivitySession(CockroachDbActivity.Probe probe, Monitor
         if (!probe.StatementStats) return Degraded<TopQueryRead>(MonitorPane.TopQueries);
         try
         {
+            // The window's start as a bound timestamp, not now() - INTERVAL: a constant the view's aggregated_ts filter can use.
+            var start = await WindowStartAsync(connection, ct).ConfigureAwait(false);
             var list = await ReadAllAsync(connection, TopQueriesSql, r => Counter(r.GetString(0), r.GetString(1), r.GetString(2), S(r, 3), r.GetString(4), S(r, 5),
-                L(r, 6) ?? 0, D(r, 7), D(r, 8), D(r, 9)), ct).ConfigureAwait(false);
+                L(r, 6) ?? 0, D(r, 7), D(r, 8), D(r, 9)), ct, cmd => Add(cmd, start)).ConfigureAwait(false);
             // A full read every time: an hour that left the two-hour window is dropped (its counters no longer change).
             return PaneResult<TopQueryRead>.Ok(new TopQueryRead([.. list], true, null), CockroachDbActivity.TopQueriesNote);
         }
+        // A busy cluster's statement statistics can take longer than the monitor's 5 s statement_timeout: the pane says so
+        // and tries again on the next read, never a raw error (lead review of D6).
+        catch (PostgresException ex) when (ex.SqlState == "57014" && connection.State == System.Data.ConnectionState.Open) { return PaneResult<TopQueryRead>.Degraded(TopQueriesTimeoutReason); }
         catch (PostgresException ex) when (connection.State == System.Data.ConnectionState.Open) { return PaneResult<TopQueryRead>.Error(Describe(ex)); }
     }
+
+    internal const string TopQueriesTimeoutReason =
+        "CockroachDB's statement statistics took longer than 5 s to read (the cluster is busy or keeps many statements): top queries are not shown this time; the next read tries again.";
+
+    internal const string WindowStartSql = "SELECT now() - INTERVAL '2 hours'";
+
+    /// <summary>The two-hour window's start by the server's clock (the client's may be skewed), read first and then bound.</summary>
+    static async Task<DateTime> WindowStartAsync(DbConnection connection, CancellationToken ct) =>
+        (await ReadAllAsync(connection, WindowStartSql, r => r.GetFieldValue<DateTime>(0), ct).ConfigureAwait(false)).Single();
 
     public async Task<IReadOnlyDictionary<string, TopQueryText>> TopQueryTextsAsync(DbConnection connection, IReadOnlyList<string> textKeys, CancellationToken ct)
     {
         var keys = textKeys.Where(k => k.Length == 16 && k.All(char.IsAsciiHexDigitLower)).Distinct().ToArray();
         var result = new Dictionary<string, TopQueryText>(StringComparer.Ordinal);
         if (keys.Length == 0) return result;
-        var rows = await ReadAllAsync(connection, TopQueryTextsSql, r => (Key: r.GetString(0), Text: S(r, 1), Db: S(r, 2)), ct, cmd => Add(cmd, keys)).ConfigureAwait(false);
+        var start = await WindowStartAsync(connection, ct).ConfigureAwait(false);
+        var rows = await ReadAllAsync(connection, TopQueryTextsSql, r => (Key: r.GetString(0), Text: S(r, 1), Db: S(r, 2)), ct, cmd => { Add(cmd, keys); Add(cmd, start); }).ConfigureAwait(false);
         foreach (var (key, text, db) in rows) result[key] = new TopQueryText(text, string.IsNullOrEmpty(db) ? null : db);
         return result;
     }

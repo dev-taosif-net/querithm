@@ -368,7 +368,7 @@ public sealed class CockroachDbActivityTests
         var nextHour = CockroachDbActivitySession.Counter("17ba463009772bb5", "b8d9fb7c8f769c6a", "bc5c7fc0a4b3915c", "app", "2026-12-08 21:00:00+00", "querithm", 1, 0.025, 2, 3000);
         var otherApp = CockroachDbActivitySession.Counter("17ba463009772bb5", "b8d9fb7c8f769c6a", "bc5c7fc0a4b3915c", "cli", "2026-12-08 20:00:00+00", "querithm", 1, 0.025, 2, 3000);
         Assert.Equal(3, new[] { a.Entry, nextHour.Entry, otherApp.Entry }.Distinct().Count());
-        Assert.Contains("aggregated_ts > now() - INTERVAL '2 hours'", CockroachDbActivitySession.TopQueriesSql);
+        Assert.Contains("aggregated_ts > $1", CockroachDbActivitySession.TopQueriesSql);
         Assert.Contains("app_name NOT LIKE '$ internal%' AND app_name NOT LIKE '$$ %'", CockroachDbActivitySession.TopQueriesSql);
     }
 
@@ -376,9 +376,13 @@ public sealed class CockroachDbActivityTests
     public async Task Top_query_texts_are_asked_for_by_valid_fingerprints_only_as_a_parameter()
     {
         object? bound = null;
+        var serverNow = new DateTime(2026, 12, 9, 10, 0, 0, DateTimeKind.Utc);
         await using var conn = new FakeDbConnection((c, _) =>
         {
-            bound = c.Params.Single().Value;
+            // The window start comes from the server's clock, then is bound (review: a skewed client clock moved it).
+            if (c.CommandText == CockroachDbActivitySession.WindowStartSql) return Task.FromResult(Table([("t", typeof(DateTime))], [serverNow]));
+            bound = c.Params[0].Value;
+            Assert.Equal(serverNow, c.Params[1].Value);
             return Task.FromResult(Table([("f", typeof(string)), ("q", typeof(string)), ("d", typeof(string))], ["17ba463009772bb5", "SELECT _", "querithm"]));
         });
         var texts = await Session().TopQueryTextsAsync(conn, ["17ba463009772bb5", "x'; --", "17BA463009772BB5"], CancellationToken.None);
@@ -430,7 +434,12 @@ public sealed class CockroachDbActivityTests
         Assert.Equal(PaneState.Error, tick.Sessions!.State);
         Assert.Contains("statement_timeout", tick.Sessions.Reason);
         Assert.Equal(PaneState.Error, (await Session().LocksAsync(open, 100, CancellationToken.None)).State);
-        Assert.Equal(PaneState.Error, (await Session().TopQueriesAsync(open, CancellationToken.None)).State);
+        // Top queries: a statement timeout is the cluster being busy, said as a degraded pane, not an error (lead review).
+        var top = await Session().TopQueriesAsync(open, CancellationToken.None);
+        Assert.Equal((PaneState.Degraded, CockroachDbActivitySession.TopQueriesTimeoutReason), (top.State, top.Reason));
+        var denied = new Npgsql.PostgresException("permission denied", "ERROR", "ERROR", "42501");
+        await using var refused = new FakeDbConnection((_, _) => throw denied);
+        Assert.Equal(PaneState.Error, (await Session().TopQueriesAsync(refused, CancellationToken.None)).State);
         FakeDbConnection? broken = null;
         broken = new FakeDbConnection((_, _) => { broken!.Break(); throw new Npgsql.PostgresException("terminating connection", "FATAL", "FATAL", "57P01"); });
         await using var _ = broken;

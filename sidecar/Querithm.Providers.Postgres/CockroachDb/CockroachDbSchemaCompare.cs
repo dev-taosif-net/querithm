@@ -35,10 +35,24 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
 
     public async Task<SchemaModel> ReadModelAsync(DbConnection connection, CancellationToken ct)
     {
-        var model = await CockroachDbErrors.ReadAsync(t => _pg.ReadModelAsync(connection, t), ct).ConfigureAwait(false);
-        var notes = await CockroachDbErrors.ReadAsync(t => TableNotesAsync(connection, t), ct).ConfigureAwait(false);
-        return Adapt(model, notes);
+        try
+        {
+            var model = await CockroachDbErrors.ReadAsync(t => _pg.ReadModelAsync(connection, t), ct).ConfigureAwait(false);
+            var notes = await CockroachDbErrors.ReadAsync(t => TableNotesAsync(connection, t), ct).ConfigureAwait(false);
+            return Adapt(model, notes);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && IsTimeout(ex))
+        {
+            // Bounded (PostgresSchemaCompare.CockroachModelTimeoutS): said in words, never a hang (lead review of D6).
+            throw new TimeoutException(TimeoutMessage, ex);
+        }
     }
+
+    internal static readonly string TimeoutMessage =
+        $"Reading the schema from CockroachDB took too long (each catalog read is limited to {PostgresSchemaCompare.CockroachModelTimeoutS / 60} minutes), so the compare stopped and nothing was changed. The cluster may be busy: try again later.";
+
+    static bool IsTimeout(Exception ex) =>
+        ex is TimeoutException || ex.InnerException is TimeoutException || ex is PostgresException { SqlState: "57014" };
 
     /// <summary>The model with the database part dropped from its own names, references read from module text, and the not-compared notes.</summary>
     internal static SchemaModel Adapt(SchemaModel model, IReadOnlyList<string> tableNotes)
@@ -161,30 +175,55 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     }
 
     /// <summary>
-    /// Tables with column families or a LOCALITY (multi-region) option, read from <c>SHOW CREATE ALL TABLES</c> on tokens:
-    /// the model has neither, so each such table is named as not compared, with what a script would do to it.
+    /// Above this many objects (tables, views, sequences: <c>SHOW CREATE ALL TABLES</c> writes each) the column-family check
+    /// is skipped and said so: it took 50.7 s for 600 tables and 150 views (about 70 ms an object, profiled v26.2.13), and
+    /// no faster source names a table's families without unsafe internals.
     /// </summary>
+    internal const int FamiliesCheckMaxTables = 100;
+
+    /// <summary>
+    /// Tables with a LOCALITY (multi-region) option, from <c>SHOW TABLES</c>' own column (NULL without regions; measured),
+    /// and tables with column families, from <c>SHOW CREATE ALL TABLES</c> on tokens up to <see cref="FamiliesCheckMaxTables"/>
+    /// objects: the model has neither, so each such table is named as not compared, with what a script would do to it.
+    /// </summary>
+
     static async Task<IReadOnlyList<string>> TableNotesAsync(DbConnection c, CancellationToken ct)
     {
         var families = new List<string>();
         var locality = new List<string>();
-        await using var cmd = (NpgsqlCommand)c.CreateCommand();
-        cmd.CommandText = "SELECT create_statement FROM [SHOW CREATE ALL TABLES]";
-        cmd.CommandTimeout = 300;
-        await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        var tables = 0;
+        // LOCALITY from SHOW TABLES' own column (NULL in a database without regions; measured), one fast read.
+        await using (var cmd = (NpgsqlCommand)c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT schema_name, table_name, locality, type = 'table' FROM [SHOW TABLES]";
+            cmd.CommandTimeout = PostgresSchemaCompare.CockroachModelTimeoutS;
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
-                var (table, hasFamilies, hasLocality) = Read(r.GetString(0));
-                if (table == null) continue;
-                if (hasFamilies) families.Add(table);
-                if (hasLocality) locality.Add(table);
+                tables++; // every object: SHOW CREATE ALL TABLES writes views and sequences too
+                if (!r.IsDBNull(2) && r.GetBoolean(3)) locality.Add($"{r.GetString(0)}.{r.GetString(1)}");
             }
+        }
+        if (tables > FamiliesCheckMaxTables) return Notes(families, locality, familiesSkipped: tables);
+        await using (var cmd = (NpgsqlCommand)c.CreateCommand())
+        {
+            cmd.CommandText = "SELECT create_statement FROM [SHOW CREATE ALL TABLES]";
+            cmd.CommandTimeout = PostgresSchemaCompare.CockroachModelTimeoutS;
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var (table, hasFamilies, _) = Read(r.GetString(0));
+                if (table != null && hasFamilies) families.Add(table);
+            }
+        }
         return Notes(families, locality);
     }
 
-    internal static IReadOnlyList<string> Notes(IReadOnlyCollection<string> families, IReadOnlyCollection<string> locality)
+    internal static IReadOnlyList<string> Notes(IReadOnlyCollection<string> families, IReadOnlyCollection<string> locality, int familiesSkipped = 0)
     {
         var notes = new List<string>();
+        if (familiesSkipped > 0)
+            notes.Add($"Column families were not checked: the database has {familiesSkipped} tables, views and sequences, and reading every CREATE statement takes about 70 ms each on CockroachDB (checked up to {FamiliesCheckMaxTables}); a table the script creates keeps all its columns in one family");
         if (families.Count > 0)
             notes.Add($"{families.Count} table(s) with column families ({string.Join(", ", families.Take(5))}{(families.Count > 5 ? ", …" : "")}): families are not compared, and a table the script creates keeps all its columns in one family");
         if (locality.Count > 0)

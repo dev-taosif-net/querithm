@@ -74,6 +74,11 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
         {
             throw new QuerithmException("compareUnsupported", ex.Message);
         }
+        catch (TimeoutException ex)
+        {
+            // Phase D6: a provider bounds its model read and says why in words (CockroachDB's catalog reads).
+            throw new QuerithmException("compareTimeout", ex.Message);
+        }
     }
 
     async Task<Loaded> LoadAsync(CompareSide side, string role, CancellationToken ct)
