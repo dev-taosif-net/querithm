@@ -101,10 +101,10 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     /// <summary>
     /// The script's table changes are a whole-document scan, read with the long document in the background. Before (dev CI
     /// run 48219890129, and locally alone), only the tokens and statements were: the first request that resolved a column
-    /// scanned the whole 2 MB script for CREATE / ALTER / DROP TABLE, MySQL, Oracle, SQLite and DuckDB also built each
-    /// statement's leading tokens to tell a routine apart, the scan ran past the request's deadline and was cancelled
-    /// before it was kept, and every next request started it again: no answer, ever (PostgreSQL skips the routine check,
-    /// so it stayed under the deadline). Shown without a clock: a request already cancelled still gets the changes.
+    /// scanned the whole 2 MB script for CREATE / ALTER / DROP TABLE (MySQL, Oracle, SQLite and DuckDB also built every
+    /// statement's leading tokens to tell a routine apart, since then only a CREATE statement's), the scan ran past the
+    /// request's deadline and was cancelled before it was kept, and every next request started it again: no answer, ever
+    /// (PostgreSQL skips the routine check, so it stayed under the deadline). Shown without a clock: a request already cancelled still gets the changes.
     /// </summary>
     [Theory]
     [InlineData("pg")]

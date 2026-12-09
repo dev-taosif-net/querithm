@@ -96,8 +96,7 @@ sealed class PgDocument
                 _ = doc.Statements; // split here too, not on the next request
                 // And the script's table changes: a scan of the whole document, which a request on a long one could never
                 // finish within its deadline — cancelled before it was kept, it began again on every request and none ever
-                // answered (dev CI run 48219890129: MySQL, Oracle, SQLite and DuckDB build each statement's leading tokens
-                // to tell a routine apart). Read here once; an edit then keeps them (Incremental).
+                // answered (dev CI run 48219890129). Read here once; an edit then keeps them (Incremental).
                 // A scan that fails (never seen: the code is written not to throw on any text) must not cost the document,
                 // as it did not before: it is kept, and a request that asks for the table changes meets the error then.
                 try { _ = doc.ScriptTablesNamed(""); }
@@ -515,9 +514,9 @@ sealed class PgDocument
             Tier2Cancellation.Check(k);
             // A routine written as one statement (MySQL / MariaDB stored programs, SQLite triggers) is a body of its own:
             // its DDL runs with the routine (review 2026-12-02), as a PL/pgSQL body's does.
-            // Only a statement that starts with CREATE can be one (IsRoutine): its leading tokens are built only then. Building
-            // them for every statement made the scan of a 1.9 MB script take 171–434 ms (MySQL, SQLite) against PostgreSQL's
-            // 44–89 ms, which skips the check (dev CI run 48219890129).
+            // Only a statement that starts with CREATE can be one (IsRoutine): its leading tokens are built only then. Built
+            // for every statement, the scan of a 1.9 MB script took 171–434 ms (MySQL, SQLite; local Debug runs, 2026-12-09),
+            // now 30–56 ms; PostgreSQL skips the check (DollarBodiesAreCode).
             var routine = !Rules.DollarBodiesAreCode && FirstCode(sts[k]) is { } first && first.Is("CREATE")
                           && PgCompletionContext.IsRoutine(Code(sts[k].Where(t => !t.IsTrivia).Take(16)));
             if (starts[k] >= 0) Scan(sts[k], 0, 0, sts[k].Count, routine ? (sts[k][0].Offset, sts[k][^1].Offset + sts[k][^1].Length) : (-1, -1));

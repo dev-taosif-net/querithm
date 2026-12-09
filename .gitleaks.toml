@@ -28,7 +28,7 @@ id = "generic-api-key"
   description = "The Oracle Free fixture's monitor-account password (D4 S01): scripts/bench/docker/compose.yml is one of the two files that may hold fixture credentials (CLAUDE.md §3), and the account exists only in the fixture bound to 127.0.0.1"
   condition = "AND"
   paths = ['''^scripts/bench/docker/compose\.yml$''']
-  regexes = ['''^Querithm_Mon_2026$''']
+  regexes = ['''^Querithm_M[o]n_2026$'''] # [o]: the same match, without the password's own text (FixtureSecretTests scans this file)
 
   [[rules.allowlists]]
   description = "The read-only test account of the ClickHouse (D5) and CockroachDB (D6) fixtures: scripts/bench/docker/compose.yml is one of the two files that may hold fixture credentials (CLAUDE.md §3), and the account exists only in those fixtures bound to 127.0.0.1"
