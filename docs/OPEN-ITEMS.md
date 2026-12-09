@@ -581,13 +581,6 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   mutation, and an engine or key change means creating the table again and copying its data, so an apply script cannot
   fail safely ([ARCHITECTURE.md](ARCHITECTURE.md) §16 "ClickHouse capabilities"). Next: a compare that only shows the
   difference (an `ISchemaCompareDialect` whose apply stays refused), with a fixture test.
-- **2026-12-09 · ClickHouse · rename does not scan dictionary definitions or other databases.** The snapshot lists
-  dictionaries as tables and `GetDefinitionsAsync` fetches only view engines; writers and plain views in other databases
-  are a review line only. Also unresolved: Distributed / Buffer / Merge engine arguments, `joinGet` on Join tables, a
-  dictionary's `SOURCE(… QUERY '…')`, lambda parameters, and partition-key columns (the server refuses them at step 1,
-  before anything changes). Next: fetch dictionary definitions and other databases' materialized-view headers
-  (`ClickHouseCreateHeader`), each with a `ClickHouseRefactorTests` case; a fake-server case for the "catalog unreadable"
-  refusal, which has no automated test yet.
 - **2026-12-09 · ClickHouse · monitor: replicas.** It sees only the replica that received the request (no
   `clusterAllReplicas` / `KILL QUERY ON CLUSTER`): a query on another replica behind the same address is not listed and
   its cancel reports "no longer running on the server this request reached" (`ClickHouseActivity.cs`, `WhyNotAsync`).
@@ -617,7 +610,8 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   on Join tables and lambda parameters; a dictionary's `SOURCE(… QUERY '…')` is followed for dependencies, and for a column
   rename any dictionary whose definition names the column refuses it. Partition-key columns are refused only by the
   server, at the first statement, before anything changes. Next: fixture cases once the image enables the experimental
-  view types, and `is_in_partition_key` in the snapshot.
+  view types, and `is_in_partition_key` in the snapshot. Also without an automated test: the rename's refusal when the
+  catalog cannot be read (a fake-server case in `ClickHouseRefactorTests`).
 - **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** After merging `dev` (TiDB, SQLite compare,
   Oracle follow-ups): `dotnet test sidecar` (SQL Server and PostgreSQL fixtures up, `QUERITHM_IT_MSSQL_HOST` /
   `QUERITHM_IT_PG_HOST=127.0.0.1`) 7,667 passed, 8 failed — the three `PentestConnStrInjectionTests` socket-host cases (this
