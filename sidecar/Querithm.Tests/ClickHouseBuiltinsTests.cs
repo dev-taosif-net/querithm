@@ -161,6 +161,41 @@ public class ClickHouseBuiltinsTests
         Assert.Contains("LIMIT", read);
     }
 
+    /// <summary>
+    /// CI (2026-12-09): a fake server's refresh read no functions, and that empty list stood for its server version for the
+    /// rest of the process (the first read wins), so the real server of that version had no built-ins. Every server lists
+    /// hundreds: an empty answer is a failed read, asked again after <see cref="ClickHouseBuiltins.RetryAfter"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(true, "listed no functions")]                                // system.functions answers with no rows
+    [InlineData(false, "cannot see the columns of system.functions")]        // the column probe sees none (the CI fake's answer)
+    public async Task A_read_that_lists_no_functions_is_not_kept_for_the_version(bool columnsVisible, string why)
+    {
+        await using var server = new FakeClickHouseServer();
+        server.Respond = (req, s, ct) => req.Sql.Contains("system.columns", StringComparison.Ordinal) && columnsVisible
+            ? FakeClickHouseServer.WriteRowsAsync(s, [("name", "String")], [[FakeClickHouseServer.Str("name")]], ct: ct)
+            : FakeClickHouseServer.WriteRowsAsync(s, [("name", "String"), ("a", "UInt8"), ("c", "UInt8"), ("al", "String")], [], ct: ct);
+        await using var c = await new ClickHouseProvider().OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
+        var v = Version();
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => ClickHouseFunctions.EnsureAsync(c, v, CancellationToken.None));
+        Assert.Contains(why, ex.Message);
+        Assert.Equal(columnsVisible ? 1 : 0, server.Requests.Count(r => r.Sql.Contains("FROM system.functions", StringComparison.Ordinal)));
+        Assert.Null(ClickHouseBuiltins.For(v));
+        Assert.False(ClickHouseBuiltins.Wanted(v, DateTime.UtcNow));
+        Assert.True(ClickHouseBuiltins.Wanted(v, DateTime.UtcNow + ClickHouseBuiltins.RetryAfter + TimeSpan.FromSeconds(1)));
+    }
+
+    /// <summary>
+    /// The built-ins are cached per server version for the whole test process, which also runs the fixture's integration
+    /// tests: the fake must never report the fixture's version (CI, 2026-12-09).
+    /// </summary>
+    [Fact]
+    public void The_fake_server_never_reports_the_fixtures_version()
+    {
+        Assert.Matches(@"^\d+\.\d+", FakeClickHouseServer.FixtureImageVersion());
+        Assert.NotEqual(FakeClickHouseServer.FixtureImageVersion(), FakeClickHouseServer.Version);
+    }
+
     [Fact]
     public async Task A_server_version_without_a_number_is_never_read_or_cached()
     {
