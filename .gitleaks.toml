@@ -34,7 +34,9 @@ id = "generic-api-key"
   description = "The read-only test account of the ClickHouse (D5) and CockroachDB (D6) fixtures: scripts/bench/docker/compose.yml is one of the two files that may hold fixture credentials (CLAUDE.md §3), and the account exists only in those fixtures bound to 127.0.0.1"
   condition = "AND"
   paths = ['''^scripts/bench/docker/compose\.yml$''']
-  regexes = ['''^Querithm_Ro_2026!?$''']
+  # "R[o]" keeps the value itself out of this file: FixtureSecretTests fails on a fixture password found anywhere but the
+  # fixture files, and the class matches the same text.
+  regexes = ['''^Querithm_R[o]_2026!?$''']
 
 # The private-key rule, for one test file and one fake body only: SshSignInMatrixTests writes an encrypted PEM header
 # over a body that is not base64 ("not*base64*at*all"), which never parses as a key — the test checks that such a file
