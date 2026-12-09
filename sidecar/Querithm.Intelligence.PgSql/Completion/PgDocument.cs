@@ -98,7 +98,10 @@ sealed class PgDocument
                 // finish within its deadline — cancelled before it was kept, it began again on every request and none ever
                 // answered (dev CI run 48219890129: MySQL, Oracle, SQLite and DuckDB build each statement's leading tokens
                 // to tell a routine apart). Read here once; an edit then keeps them (Incremental).
-                _ = doc.ScriptTablesNamed("");
+                // A scan that fails (never seen: the code is written not to throw on any text) must not cost the document,
+                // as it did not before: it is kept, and a request that asks for the table changes meets the error then.
+                try { _ = doc.ScriptTablesNamed(""); }
+                catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { PgTier2Completion.Report(e); }
                 return doc;
             }, doc => Store(key, doc), doc => Cache.TryRemove(new KeyValuePair<string, PgDocument>(key, doc)), rules.ReleaseThread);
         d = new PgDocument(text, rules);
@@ -512,13 +515,24 @@ sealed class PgDocument
             Tier2Cancellation.Check(k);
             // A routine written as one statement (MySQL / MariaDB stored programs, SQLite triggers) is a body of its own:
             // its DDL runs with the routine (review 2026-12-02), as a PL/pgSQL body's does.
-            var routine = !Rules.DollarBodiesAreCode && sts[k].Count > 0 && PgCompletionContext.IsRoutine(Code(sts[k].Where(t => !t.IsTrivia).Take(16)));
+            // Only a statement that starts with CREATE can be one (IsRoutine): its leading tokens are built only then. Building
+            // them for every statement made the scan of a 1.9 MB script take 171–434 ms (MySQL, SQLite) against PostgreSQL's
+            // 44–89 ms, which skips the check (dev CI run 48219890129).
+            var routine = !Rules.DollarBodiesAreCode && FirstCode(sts[k]) is { } first && first.Is("CREATE")
+                          && PgCompletionContext.IsRoutine(Code(sts[k].Where(t => !t.IsTrivia).Take(16)));
             if (starts[k] >= 0) Scan(sts[k], 0, 0, sts[k].Count, routine ? (sts[k][0].Offset, sts[k][^1].Offset + sts[k][^1].Length) : (-1, -1));
         }
         // Text order: a body's changes were read after the outer text's (review 2026-12-02: DROP TABLE t after a function
         // whose body creates t still found the body's CREATE last).
         // Stable: ALTER TABLE t DROP COLUMN a, ADD COLUMN a … gives two changes at one offset, in that order.
         return list.OrderBy(t => t.Offset).ToList();
+    }
+
+    static PgToken? FirstCode(List<PgToken> statement)
+    {
+        foreach (var t in statement)
+            if (!t.IsTrivia) return t;
+        return null;
     }
 
     static PgToken? NextWord(List<PgToken> raw, int at)

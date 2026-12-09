@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.Oracle;
@@ -25,7 +26,7 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     static SchemaSnapshot Shop(string engine)
     {
         string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
-        var schema = engine switch { "pg" => "public", "mysql" => "shop", "oracle" => "APP", _ => "main" };
+        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "clickhouse" => "shop", "oracle" => "APP", _ => "main" };
         return new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
@@ -36,12 +37,14 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     static IDialectService Service(string engine) => engine switch
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
-        "sqlite" => new SqliteLanguageService(), _ => new DuckDbLanguageService(),
+        "sqlite" => new SqliteLanguageService(), "clickhouse" => new ClickHouseLanguageService(), "cockroach" => new CockroachDbLanguageService(),
+        _ => new DuckDbLanguageService(),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
-        "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, _ => Dialect.DuckDb,
+        "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "clickhouse" => Dialect.ClickHouse,
+        "cockroach" => Dialect.CockroachDb, _ => Dialect.DuckDb,
     };
 
     [Theory]
@@ -50,6 +53,8 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     [InlineData("oracle")]
     [InlineData("sqlite")]
     [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    [InlineData("cockroach")]
     public void A_document_read_slower_than_the_deadline_is_read_once_and_then_answers(string engine)
     {
         var sb = new StringBuilder(BackgroundBuild.MinChars + 200);
@@ -88,6 +93,8 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
         "mysql" => MySqlCompletion.RulesFor(MySqlLexMode.Default, "shop"),
         "oracle" => OracleCompletion.RulesFor("APP"),
         "sqlite" => SqliteCompletion.Rules,
+        "clickhouse" => ClickHouseLanguageService.RulesFor("shop"),
+        "cockroach" => PgCompletionRules.Cockroach,
         _ => DuckDbLanguageService.RulesFor("main"),
     };
 
@@ -105,6 +112,8 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     [InlineData("oracle")]
     [InlineData("sqlite")]
     [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    [InlineData("cockroach")]
     public void A_long_documents_table_changes_are_read_with_it_in_the_background(string engine)
     {
         var rules = Rules(engine);

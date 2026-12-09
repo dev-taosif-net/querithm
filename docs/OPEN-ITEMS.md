@@ -653,6 +653,15 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   ClickHouse, TiDB unit, registry and architecture tests with the ClickHouse fixture: 512 passed. The TiDB integration
   suites, the `--clickhouse` / `--tidb` UI smoke and `cargo audit` were not run here (no TiDB fixture up; CI runs the smoke;
   no Rust change). Next: rerun the gate on a quiet machine from a short checkout path after merging.
+- **2026-12-09 · Completion · keystrokes in a 2 MB+ script now always carry its table changes along (unmeasured).**
+  Since the long-document fix (a long script's CREATE / ALTER / DROP TABLE changes are read with it in the background,
+  `PgDocument.Get`), every document read in the background has them, so each keystroke's part-read
+  (`PgDocument.Incremental`) copies the changes after the edit point (`TablesAround`, `ScriptTable.Moved`), which before
+  happened only after a request had asked for them (most column completions do). Cost not measured: §14 #5f uses a 1 MB
+  script, under the 2 MB background threshold. A schema dump of thousands of CREATE TABLE statements is the case to
+  watch. Next: time a keystroke at the start of a 2–4 MB dump of 5,000 tables per engine (the #5f method); if it misses
+  #5f's target, move the changes after the edit point lazily (an offset delta kept with the list) instead of copying
+  them.
 
 ## Verification not yet run
 
