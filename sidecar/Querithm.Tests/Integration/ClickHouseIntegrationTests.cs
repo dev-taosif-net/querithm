@@ -525,6 +525,40 @@ public sealed class ClickHouseIntegrationTests
 
     // ---- metadata, script and plans ----
 
+    /// <summary>
+    /// CI's --clickhouse UI smoke (after this suite left objects in querithm): a table created in a tab must appear in the
+    /// snapshot after the DDL's refresh, whatever else the database holds.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_table_created_after_the_snapshot_appears_after_an_ordinary_refresh()
+    {
+        await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_late_t SYNC");
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http());
+        var profileId = h.Services.Sessions.All.Single().Profile.Id;
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = profileId, Database = "querithm", Full = true });
+        await h.Services.Metadata.WaitAsync(profileId, "querithm");
+        var before = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = profileId, Database = "querithm" });
+        try
+        {
+            var run = await h.RunAsync(sid, "CREATE TABLE IF NOT EXISTS querithm.ch_late_t (id UInt64, name String) ENGINE = MergeTree ORDER BY id");
+            Assert.True(run.Done.State == ExecState.Done, run.Why);
+            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = profileId, Database = "querithm" });
+            await h.Services.Metadata.WaitAsync(profileId, "querithm");
+            var after = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = profileId, Database = "querithm" });
+            Assert.True(after.Objects.Any(o => o.Name == "ch_late_t"),
+                $"before: {string.Join(", ", before.Objects.Select(o => o.Name))}; after: {string.Join(", ", after.Objects.Select(o => o.Name))}; events: "
+                + string.Join(" / ", h.Notifier.Of<MetaUpdatedEvent>().Select(e => $"{e.Status} changed {e.Changed} full {e.Full} {e.Error}")));
+            // The webview's path (the smoke's failure): the refresh's changed ids, as a JavaScript number holds them, fetch the
+            // new table from meta.objects.
+            var changed = h.Notifier.Of<MetaUpdatedEvent>().Last(e => e.ChangedIds is { Length: > 0 }).ChangedIds!;
+            var asJs = changed.Select(id => (long)(double)id).ToArray();
+            var fetched = await h.Rpc.MetaObjects(new ObjectsParams { ProfileId = profileId, Database = "querithm", Ids = asJs });
+            Assert.Contains(fetched, o => o.Name == "ch_late_t");
+        }
+        finally { await TestClickHouse.ExecAsync("DROP TABLE IF EXISTS querithm.ch_late_t SYNC"); }
+    }
+
     [IntegrationFact]
     public async Task Metadata_lists_tables_views_and_their_columns_and_a_sorting_key_is_never_a_row_key()
     {

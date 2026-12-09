@@ -5,6 +5,16 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Completion and metadata
 
+- **2026-12-09 · SQLite, DuckDB (and every engine whose definition lookup takes an id) · a tab bound to an object keeps
+  its id across an upgrade.** Found by the review of the 53-bit object id fix (pre-existing). A query tab saved before
+  the upgrade restores its `boundObject.objectId` (`src/app/persistence.ts` 286/342); hashed ids all changed, so on
+  SQLite and DuckDB `meta.definition` by that id finds nothing (`SqliteMetadata.GetDefinitionAsync`,
+  `DuckDbMetadata.GetDefinitionAsync`), Apply takes it for a new object and skips the "server definition changed" check,
+  and keeps the stale id (`src/app/actions.ts` ~1503/1529). Before the fix the check never worked on those engines (every
+  id was rounded); new tabs are now fine. `ObjectService.DefinitionAsync` also caches under any id the webview sends, so
+  old ids leave harmless `definition_cache` rows until a full refresh. Next: refresh the bound id from the snapshot by
+  schema and name on restore (or fall back to schema + name when the id misses), with an `actions.test.ts` case.
+
 - **2026-12-08 · All engines · suggest details pane open by default: what is left.** (1) Its render cost is measured
   by a scratch script only ([ARCHITECTURE.md](ARCHITECTURE.md) §14 #4e: +5–6 ms median per arrow move, +2–6 ms per
   keystroke while the list is open), with no target and no `pnpm bench` metric. Next: a UI bench metric (the same

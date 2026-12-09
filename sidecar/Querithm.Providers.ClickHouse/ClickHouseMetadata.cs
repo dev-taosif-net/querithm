@@ -30,7 +30,8 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         return (long)(h & long.MaxValue);
     }
 
-    internal static long IdOf(string database, string name) => Hash(database, "rel", name);
+    /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
+    internal static long IdOf(string database, string name) => ObjectIds.Safe(Hash(database, "rel", name));
 
     /// <summary>Engines that read another system: the explorer notes them (their rows live elsewhere).</summary>
     static readonly HashSet<string> External = new(StringComparer.Ordinal)

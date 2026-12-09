@@ -188,6 +188,27 @@ public sealed class OracleMetadataIntegrationTests
         Assert.Equal("NUMBER", p[0].TypeName);
     }
 
+    /// <summary>
+    /// 2026-12-09: a database link's id is a hash (the catalog gives none); the webview reads ids as JavaScript numbers, so
+    /// -(2 + hash) must stay within 2^53 − 1 or an incremental refresh's meta.objects misses the link. The server's own
+    /// SHA-256, over 5,000 names, as the stamp query computes it.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_database_link_id_survives_a_javascript_number()
+    {
+        await using var c = await OpenAsync();
+        await using var cmd = c.CreateCommand();
+        var id = $"-(2 + {OracleMetadata.IdHash("'DBLINK' || '|' || 'QUERITHM_APP' || '|' || ('LINK_' || LEVEL)")})";
+        cmd.CommandText = $"SELECT MIN({id}), MAX({id}), COUNT(DISTINCT {id}) FROM dual CONNECT BY LEVEL <= 5000";
+        await using var r = await cmd.ExecuteReaderAsync(Timeout());
+        Assert.True(await r.ReadAsync(Timeout()));
+        long min = Convert.ToInt64(r.GetValue(0)), max = Convert.ToInt64(r.GetValue(1));
+        Assert.InRange(min, -Querithm.Contract.Providers.ObjectIds.MaxSafe, -2L);
+        Assert.InRange(max, -Querithm.Contract.Providers.ObjectIds.MaxSafe, -2L);
+        Assert.Equal(min, (long)(double)min);
+        Assert.Equal(5000L, Convert.ToInt64(r.GetValue(2)));
+    }
+
     [IntegrationFact]
     public async Task A_marker_moves_with_ALTER_TABLE_ADD_and_CREATE_INDEX_but_not_with_DML_or_statistics()
     {

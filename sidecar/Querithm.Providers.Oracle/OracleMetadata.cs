@@ -91,6 +91,11 @@ public sealed class OracleMetadata : IMetadataProvider
 
     /// <summary>A 60-bit number from SHA-256 over the text: sums of these stay exact in NUMBER and fit a long.</summary>
     static string H(string text) => $"TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(NVL({text}, '~'), 'SHA256')), 1, 15), 'XXXXXXXXXXXXXXX')";
+    /// <summary>
+    /// A 52-bit number the same way, for an object id the catalog does not give (a database link): the webview reads ids as
+    /// JavaScript numbers, exact only up to 2^53 − 1, so -(2 + it) must stay within that (2026-12-09, see ObjectIds).
+    /// </summary>
+    internal static string IdHash(string text) => $"TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(NVL({text}, '~'), 'SHA256')), 1, 13), 'XXXXXXXXXXXXX')";
     static string J(params string[] parts) => string.Join(" || '|' || ", parts);
     const string InS = "IN (SELECT owner FROM s)";
     const string DdlTime = "TO_CHAR(o.last_ddl_time, 'YYYYMMDDHH24MISS')";
@@ -238,7 +243,7 @@ public sealed class OracleMetadata : IMetadataProvider
             ? $"""
 
             UNION ALL
-            SELECT -(2 + {H(J("'DBLINK'", "l.owner", "l.db_link"))}) AS object_id,
+            SELECT -(2 + {IdHash(J("'DBLINK'", "l.owner", "l.db_link"))}) AS object_id,
               l.owner, l.db_link, 'DATABASE LINK',
               {H(J("l.owner", "l.db_link", "l.username", "l.host"))} AS marker,
               NULL AS rtype, NULL AS parent, 'VALID' AS status,

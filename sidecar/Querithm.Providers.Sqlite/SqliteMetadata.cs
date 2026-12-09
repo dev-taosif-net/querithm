@@ -51,7 +51,8 @@ public sealed class SqliteMetadata : IMetadataProvider
         return (long)(h & long.MaxValue);
     }
 
-    internal static long IdOf(string schema, string type, string name) => Hash(schema, type == "view" ? "table" : type, name.ToLowerInvariant());
+    /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
+    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, type == "view" ? "table" : type, name.ToLowerInvariant()));
 
     static ObjectKind? KindOf(string type) => type switch { "table" => ObjectKind.Table, "view" => ObjectKind.View, "trigger" => ObjectKind.Trigger, _ => null };
 
