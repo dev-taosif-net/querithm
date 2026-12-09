@@ -728,9 +728,14 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
   on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
   Oracle follow-ups branch; any failure that repeats there is real.
-- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
-  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
-  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
+- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not passed on a GitHub runner yet.** Its first run (CI run
+  48219890129, opt-in job `tidb-cluster`) failed before any test: TiKV exited at once ("the maximum number of open file
+  descriptors is too small, got 65536, expect greater or equal to 123880" — the runner's Docker default), the cluster never
+  bootstrapped and TiDB gave up after its 40 s PD timeout. Reproduced locally with that limit; fixed in
+  `scripts/bench/docker/compose.yml` (TiKV `ulimits.nofile` 262,144, PD and TiKV health checks, TiDB waits for a healthy
+  TiKV); with it the suite passed locally (4/4, 43 s to healthy, 141 s of tests). The job now prints each container's state
+  and fatal lines on failure. Next: dispatch the workflow with `tidb_cluster` checked; it must be green, and its time and
+  memory recorded in §16.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both

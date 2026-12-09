@@ -168,12 +168,31 @@ services:
     profiles: ["tidb-cluster"]
     command: ["--name=pd", "--data-dir=/tmp/pd", "--client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://pd:2379",
               "--peer-urls=http://0.0.0.0:2380", "--advertise-peer-urls=http://pd:2380", "--initial-cluster=pd=http://pd:2380"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:2379/pd/api/v1/health"]
+      interval: 2s
+      timeout: 3s
+      start_period: 60s
+      retries: 30
   tikv:
     image: pingcap/tikv:v8.5.8@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69
     profiles: ["tidb-cluster"]
     command: ["--addr=0.0.0.0:20160", "--advertise-addr=tikv:20160", "--status-addr=0.0.0.0:20180", "--advertise-status-addr=tikv:20180",
               "--data-dir=/tmp/tikv", "--pd=pd:2379"]
-    depends_on: [pd]
+    # TiKV refuses to start below 123,880 open files ("the maximum number of open file descriptors is too small"): the
+    # GitHub ubuntu-24.04 runner's Docker gives a container 65,536 (CI run 48219890129: TiKV exited, the cluster never
+    # bootstrapped and TiDB gave up after its 40 s PD timeout), Docker Desktop 1,048,576. Set, not inherited.
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    depends_on:
+      pd: { condition: service_healthy }
+    # Healthy only once TiKV serves its status port: a TiKV that exited is reported as such, not waited on by TiDB.
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:20180/status"]
+      interval: 2s
+      timeout: 3s
+      start_period: 60s
+      retries: 30
   tidb-cluster:
     image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
     profiles: ["tidb-cluster"]
@@ -183,7 +202,8 @@ services:
     command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb-cluster"]
     volumes: ["./tidb:/opt/querithm:ro"]
     ports: ["127.0.0.1:14001:4000"]
-    depends_on: [tikv]
+    depends_on:
+      tikv: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:10080/status"]
       interval: 3s
