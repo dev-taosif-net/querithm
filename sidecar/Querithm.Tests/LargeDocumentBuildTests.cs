@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.Oracle;
@@ -25,7 +26,7 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     static SchemaSnapshot Shop(string engine)
     {
         string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
-        var schema = engine switch { "pg" => "public", "mysql" => "shop", "oracle" => "APP", _ => "main" };
+        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "clickhouse" => "shop", "oracle" => "APP", _ => "main" };
         return new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
@@ -36,12 +37,14 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     static IDialectService Service(string engine) => engine switch
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
-        "sqlite" => new SqliteLanguageService(), _ => new DuckDbLanguageService(),
+        "sqlite" => new SqliteLanguageService(), "clickhouse" => new ClickHouseLanguageService(), "cockroach" => new CockroachDbLanguageService(),
+        _ => new DuckDbLanguageService(),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
-        "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, _ => Dialect.DuckDb,
+        "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "clickhouse" => Dialect.ClickHouse,
+        "cockroach" => Dialect.CockroachDb, _ => Dialect.DuckDb,
     };
 
     [Theory]
@@ -50,6 +53,8 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     [InlineData("oracle")]
     [InlineData("sqlite")]
     [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    [InlineData("cockroach")]
     public void A_document_read_slower_than_the_deadline_is_read_once_and_then_answers(string engine)
     {
         var sb = new StringBuilder(BackgroundBuild.MinChars + 200);
@@ -80,6 +85,55 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.Contains(items, i => i.Label.Equals("status", StringComparison.OrdinalIgnoreCase));
         svc.Forget(request.DocId);
         Assert.False(DocumentCaches.Holds(request.DocId));
+    }
+
+    static PgCompletionRules Rules(string engine) => engine switch
+    {
+        "pg" => PgCompletionRules.Postgres,
+        "mysql" => MySqlCompletion.RulesFor(MySqlLexMode.Default, "shop"),
+        "oracle" => OracleCompletion.RulesFor("APP"),
+        "sqlite" => SqliteCompletion.Rules,
+        "clickhouse" => ClickHouseLanguageService.RulesFor("shop"),
+        "cockroach" => PgCompletionRules.Cockroach,
+        _ => DuckDbLanguageService.RulesFor("main"),
+    };
+
+    /// <summary>
+    /// The script's table changes are a whole-document scan, read with the long document in the background. Before (dev CI
+    /// run 48219890129, and locally alone), only the tokens and statements were: the first request that resolved a column
+    /// scanned the whole 2 MB script for CREATE / ALTER / DROP TABLE (MySQL, Oracle, SQLite and DuckDB also built every
+    /// statement's leading tokens to tell a routine apart, since then only a CREATE statement's), the scan ran past the
+    /// request's deadline and was cancelled before it was kept, and every next request started it again: no answer, ever
+    /// (PostgreSQL skips the routine check, so it stayed under the deadline). Shown without a clock: a request already cancelled still gets the changes.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("mysql")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    [InlineData("cockroach")]
+    public void A_long_documents_table_changes_are_read_with_it_in_the_background(string engine)
+    {
+        var rules = Rules(engine);
+        var sb = new StringBuilder(BackgroundBuild.MinChars + 200);
+        sb.Append("CREATE TABLE made (id INT, note INT);\n");
+        for (var i = 0; sb.Length < BackgroundBuild.MinChars + 100; i++) sb.Append("SELECT o.id FROM orders o WHERE o.id > ").Append(i).Append(";\n");
+        var text = sb.ToString();
+        var docId = "tables-" + Guid.NewGuid();
+        PgDocument doc;
+        using (PgCompletionRules.Use(rules)) doc = PgDocument.Get(text, docId); // the background read, waited for
+        try
+        {
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            List<ScriptTable> made;
+            using (Tier2Cancellation.Use(cancelled.Token)) made = doc.ScriptTablesNamed(engine == "oracle" ? "MADE" : "made");
+            var table = Assert.Single(made);
+            Assert.Equal(TableChange.Create, table.Change);
+        }
+        finally { PgDocument.Forget(docId); }
     }
 
     /// <summary>

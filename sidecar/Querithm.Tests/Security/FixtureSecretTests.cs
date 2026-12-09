@@ -62,6 +62,11 @@ public class FixtureSecretTests
             ["QUERITHM_RO_PASSWORD (clickhouse)"] = FixtureSecrets.ComposeValue(compose, "clickhouse", "QUERITHM_RO_PASSWORD"),
             ["COCKROACH_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "cockroach", "COCKROACH_PASSWORD"),
             ["QUERITHM_RO_PASSWORD (cockroach)"] = FixtureSecrets.ComposeValue(compose, "cockroach", "QUERITHM_RO_PASSWORD"),
+            // Oracle and TiDB too (the Oracle monitor password sat in .gitleaks.toml unseen until 2026-12-09).
+            ["QUERITHM_APP_PASSWORD (oracle)"] = FixtureSecrets.ComposeValue(compose, "oracle", "QUERITHM_APP_PASSWORD"),
+            ["QUERITHM_MON_PASSWORD (oracle)"] = FixtureSecrets.ComposeValue(compose, "oracle", "QUERITHM_MON_PASSWORD"),
+            ["ORACLE_PWD"] = FixtureSecrets.ComposeValue(compose, "oracle", "ORACLE_PWD"),
+            ["TIDB_ROOT_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "tidb", "TIDB_ROOT_PASSWORD"),
             ["ssh key passphrase"] = FixtureSecrets.SshKeyPassphrase,
         };
         string[] skipDirs = ["bin", "obj", "node_modules", "target", "dist", "out", ".git", "results", "gen"];

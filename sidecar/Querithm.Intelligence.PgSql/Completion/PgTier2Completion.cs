@@ -36,7 +36,7 @@ public static class PgTier2Completion
     /// </summary>
     public static Action<Exception>? OnError { get; set; }
 
-    static void Report(Exception e)
+    internal static void Report(Exception e)
     {
         try { OnError?.Invoke(e); }
         catch { /* a logging failure must not change the answer */ }

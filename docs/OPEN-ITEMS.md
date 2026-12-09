@@ -653,6 +653,15 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   ClickHouse, TiDB unit, registry and architecture tests with the ClickHouse fixture: 512 passed. The TiDB integration
   suites, the `--clickhouse` / `--tidb` UI smoke and `cargo audit` were not run here (no TiDB fixture up; CI runs the smoke;
   no Rust change). Next: rerun the gate on a quiet machine from a short checkout path after merging.
+- **2026-12-09 · Completion · keystrokes in a 2 MB+ script now always carry its table changes along (unmeasured).**
+  Since the long-document fix (a long script's CREATE / ALTER / DROP TABLE changes are read with it in the background,
+  `PgDocument.Get`), every document read in the background has them, so each keystroke's part-read
+  (`PgDocument.Incremental`) copies the changes after the edit point (`TablesAround`, `ScriptTable.Moved`), which before
+  happened only after a request had asked for them (most column completions do). Cost not measured: §14 #5f uses a 1 MB
+  script, under the 2 MB background threshold. A schema dump of thousands of CREATE TABLE statements is the case to
+  watch. Next: time a keystroke at the start of a 2–4 MB dump of 5,000 tables per engine (the #5f method); if it misses
+  #5f's target, move the changes after the edit point lazily (an offset delta kept with the list) instead of copying
+  them.
 
 ## Verification not yet run
 
@@ -744,11 +753,6 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   (`Path.GetTempPath()`), and verify from a `.claude/worktrees/…` checkout (the main checkout passes either way):
   `dotnet test sidecar --filter PentestConnStrInjectionTests`; for PostgreSQL, find why Npgsql never dials the planted
   socket on this machine (log the path it opens), and verify with the same filter in the main checkout.
-  (2) `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers`: no answer in
-  60 s for SQLite / DuckDB (and MySQL / Oracle under load), also alone on the loaded machine; it failed the same way on
-  CI's `windows-latest` runner at `f3fc9c2` (sqlite, duckdb, mysql, oracle). Passed in Release (8/8, 5 s) and in Debug
-  on a quieter machine (8/8, 9 s). Next: profile the background read with `dotnet-trace`; check `BackgroundBuild`'s
-  slots (ProcessorCount / 2) against other tests' abandoned reads.
   (3) Timing tests under load. Failed also when run alone on the loaded machine:
   `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (p95 297 ms), `MonitorTests.B10_a_1000_node_tree_builds_within_5ms`
   (p95 9.8 ms against 5 ms), `webviewPortability.test.ts` (5 s timeout). Passed alone or on another run: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
