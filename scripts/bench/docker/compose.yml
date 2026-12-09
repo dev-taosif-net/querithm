@@ -1,7 +1,6 @@
 # Benchmark/test fixture (§14): SQL Server 2022 + PostgreSQL 16 + an SSH bastion (+ MySQL 8.4 / MariaDB 11.8, Phase D2;
-# + Oracle Free 26ai behind the `oracle` profile, Phase D4; + TiDB 8.5 behind `tidb` / `tidb-cluster`, Phase D7; + ClickHouse 26.8 behind `clickhouse`,
-# Phase D5). Development
-# credentials only.
+# + Oracle Free 26ai behind the `oracle` profile, Phase D4; + TiDB 8.5 behind `tidb` / `tidb-cluster`, Phase D7;
+# + ClickHouse 26.8 behind `clickhouse`, Phase D5). Development credentials only.
 name: querithm-fixture
 services:
   mssql:

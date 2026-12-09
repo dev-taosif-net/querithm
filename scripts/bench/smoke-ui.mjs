@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
-// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --clickhouse]
+// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --tidb | --clickhouse]
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
 // --tidb (Phase D7): only the TiDB workflow, with the hidden engine exposed by the dev setting, on the TiDB single server
@@ -82,7 +82,7 @@ const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.m
   // the engine picker must offer SQLite, MySQL and DuckDB (they left the hidden-engine flag in 0.2.0) and Oracle (it left
   // it on 2026-11-15) in a default build, --oracle included.
   // --tidb / --clickhouse expose TiDB (Phase D7) / ClickHouse (Phase D5), hidden behind the dev setting; the default run
-  // checks the picker offers neither.
+  // checks the picker does not offer TiDB, and the --oracle run (a default build) that it does not offer ClickHouse.
   env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: tidbOnly ? "tidb" : clickhouseOnly ? "clickhouse" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });

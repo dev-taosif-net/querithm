@@ -560,55 +560,10 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
   ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
   `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
-## Verification not yet run
-
-- **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only
-  on a busy Windows machine.** Other sessions' test hosts, ~38 `dotnet` processes and the Docker fixture held the CPU.
-  - On a quiet machine (2026-12-09): Vitest passed 8,550 / 8,550; `dotnet test sidecar` passed 7,039 and failed only the three
-    `PentestConnStrInjectionTests` socket cases (this worktree's socket path is over the 108-character limit).
-  - In the last full runs, on a loaded machine: Vitest failed 2–8 tests by "Test timed out in 5000ms" or a worker that
-    did not start (`ResultsPanel`, `webviewPortability`, `ProfileEditor.oracle`, `profileEditor.ssh-paste`, `lexer`,
-    `Dialogs`, `navigation`, `schemaCompare`). Every one of those files then passed alone (13 files, 470 tests).
-  - `dotnet test sidecar` (7,109 passed) failed the three socket cases above. It also failed wall-clock gates:
-    `ModuleParameterDefaultsTimingTests`, `CompletionCacheTimingTests` (median 1,122 ms against 300), and
-    `LargeDocumentBuildTests` (sqlite, duckdb, mysql, oracle). Two more timed out:
-    `DataCompareTests.A_cancelled_read_the_server_never_stops…` and `PinnedReadTests.A_read_stopped_by_its_deadline…`
-    (pg). Those two passed 3 of 3 alone.
-  - The UI smoke (`node scripts/bench/smoke-ui.mjs out/`, ports 1562/1563) passed every step on 2026-12-09, the SQL Server
-    deadlock monitor included (it failed on the busy machine the day before).
-  - Next: on a quiet machine (or CI), run the full `pnpm test` again. Run the socket cases from a checkout with a
-    short path, or move their sockets under the temp directory (a test-only change).
-
-- **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
-  the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
-  `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
-  The long-key ORDER BY was measured with sqlplus on the fixture (ARCHITECTURE §16 "Oracle data compare": 0.73–0.84 s
-  one item, 0.85–1.14 s guarded pieces, 200,000 rows); #22.oracle keys on NUMBER, so its SQL is unchanged. Not run
-  because the bench's UI and engine metrics need a quiet machine and five sessions shared this one. Next: `pnpm bench --
-  --oracle` on a quiet machine after the merge; #11cold.oracle and #22.oracle must stay within 20 % of the last
-  `bench/results/` run.
-- **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
-  sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
-  tested. Rerun alone: the completion timing tests passed except
-  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (a latency budget); the three
-  `Security.PentestConnStrInjectionTests` socket-host cases fail because the test's Unix socket path under this
-  worktree's `bin` folder is longer than 108 characters ("invalid length for use with domain sockets"; the PostgreSQL
-  ones time out the same way). No completion, tier-2 or connection-string code changed on the branch. Next: run `dotnet
-  test sidecar` from the main checkout (shorter path) on a quiet machine after the merge into `dev`; any of these
-  failing there is real. Also consider a shorter temp directory for those socket tests so deep worktrees can run them.
-- **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
-  Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
-  `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
-  alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
-  on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
-  Oracle follow-ups branch; any failure that repeats there is real.
-- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
-  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
-  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
 ## ClickHouse (Phase D5, hidden engine)
 
 - **2026-12-08 · ClickHouse · exposing it in the picker is the owner's decision.** The engine ships behind the dev setting
-  (`EngineSetup.BehindFlag = [ClickHouse]`; `QUERITHM_DEV_ENGINES=clickhouse` or the `dev.engines` setting exposes it).
+  (`EngineSetup.BehindFlag = [TiDb, ClickHouse]`; `QUERITHM_DEV_ENGINES=clickhouse` or the `dev.engines` setting exposes it).
   Before exposing: CI's trimmed self-test (`clickhouse ok`) and installer-size check on every RID, the `--clickhouse` UI
   smoke in CI (written, not run locally: it needs the web build and Chrome), release notes, and the owner's call. Then:
   move ClickHouse out of `BehindFlag` and `ENGINES.clickHouse.hidden`, update the README and the smoke's default-build check.
@@ -663,14 +618,61 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   rename any dictionary whose definition names the column refuses it. Partition-key columns are refused only by the
   server, at the first statement, before anything changes. Next: fixture cases once the image enables the experimental
   view types, and `is_in_partition_key` in the snapshot.
-- **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** `dotnet test sidecar` (at d903027): 7,226
-  passed, 3 failed — the `PentestConnStrInjectionTests` MySQL / PostgreSQL socket-host cases, which fail the same way on the
-  base commit 85f79c0 here (the socket path passes the 108-character Unix-socket limit under the deep worktree path). The
-  ClickHouse, refactor and architecture filter with the fixture (`QUERITHM_IT=1`): 407 passed, 2 skipped at the last commit.
-  SQL Server / PostgreSQL integration suites (monitor, refactor) were not run: their fixtures were not up. Vitest: 8,592
-  passed, 2 failed under load (`webviewPortability`, `ProfileEditor.oracle`), both passing when run alone. The `--clickhouse`
-  UI smoke was not run locally (CI runs it); `pnpm bench -- --clickhouse` ran. Next: rerun the gate on a quiet machine from
-  a short checkout path after merging.
+- **2026-12-09 · ClickHouse branch · gate runs on a shared, loaded machine.** After merging `dev` (TiDB, SQLite compare,
+  Oracle follow-ups): `dotnet test sidecar` (SQL Server and PostgreSQL fixtures up, `QUERITHM_IT_MSSQL_HOST` /
+  `QUERITHM_IT_PG_HOST=127.0.0.1`) 7,667 passed, 8 failed — the three `PentestConnStrInjectionTests` socket-host cases (this
+  worktree's socket path is over the 108-character limit; they fail the same way on the base commit) and five timing tests
+  (`LargeDocumentBuildTests` sqlite / duckdb / mysql, `LargeDocumentTests.Pg_tier2_on_a_10k_line…`, `MonitorTests.B10…`),
+  which pass when run alone. Vitest 8,436 passed, 7 failed by its 5 s limit under load; the 7 files pass alone (723 tests).
+  ClickHouse, TiDB unit, registry and architecture tests with the ClickHouse fixture: 512 passed. The TiDB integration
+  suites, the `--clickhouse` / `--tidb` UI smoke and `cargo audit` were not run here (no TiDB fixture up; CI runs the smoke;
+  no Rust change). Next: rerun the gate on a quiet machine from a short checkout path after merging.
+
+## Verification not yet run
+
+- **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only
+  on a busy Windows machine.** Other sessions' test hosts, ~38 `dotnet` processes and the Docker fixture held the CPU.
+  - On a quiet machine (2026-12-09): Vitest passed 8,550 / 8,550; `dotnet test sidecar` passed 7,039 and failed only the three
+    `PentestConnStrInjectionTests` socket cases (this worktree's socket path is over the 108-character limit).
+  - In the last full runs, on a loaded machine: Vitest failed 2–8 tests by "Test timed out in 5000ms" or a worker that
+    did not start (`ResultsPanel`, `webviewPortability`, `ProfileEditor.oracle`, `profileEditor.ssh-paste`, `lexer`,
+    `Dialogs`, `navigation`, `schemaCompare`). Every one of those files then passed alone (13 files, 470 tests).
+  - `dotnet test sidecar` (7,109 passed) failed the three socket cases above. It also failed wall-clock gates:
+    `ModuleParameterDefaultsTimingTests`, `CompletionCacheTimingTests` (median 1,122 ms against 300), and
+    `LargeDocumentBuildTests` (sqlite, duckdb, mysql, oracle). Two more timed out:
+    `DataCompareTests.A_cancelled_read_the_server_never_stops…` and `PinnedReadTests.A_read_stopped_by_its_deadline…`
+    (pg). Those two passed 3 of 3 alone.
+  - The UI smoke (`node scripts/bench/smoke-ui.mjs out/`, ports 1562/1563) passed every step on 2026-12-09, the SQL Server
+    deadlock monitor included (it failed on the busy machine the day before).
+  - Next: on a quiet machine (or CI), run the full `pnpm test` again. Run the socket cases from a checkout with a
+    short path, or move their sockets under the temp directory (a test-only change).
+
+- **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
+  the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
+  `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
+  The long-key ORDER BY was measured with sqlplus on the fixture (ARCHITECTURE §16 "Oracle data compare": 0.73–0.84 s
+  one item, 0.85–1.14 s guarded pieces, 200,000 rows); #22.oracle keys on NUMBER, so its SQL is unchanged. Not run
+  because the bench's UI and engine metrics need a quiet machine and five sessions shared this one. Next: `pnpm bench --
+  --oracle` on a quiet machine after the merge; #11cold.oracle and #22.oracle must stay within 20 % of the last
+  `bench/results/` run.
+- **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
+  sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
+  tested. Rerun alone: the completion timing tests passed except
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (a latency budget); the three
+  `Security.PentestConnStrInjectionTests` socket-host cases fail because the test's Unix socket path under this
+  worktree's `bin` folder is longer than 108 characters ("invalid length for use with domain sockets"; the PostgreSQL
+  ones time out the same way). No completion, tier-2 or connection-string code changed on the branch. Next: run `dotnet
+  test sidecar` from the main checkout (shorter path) on a quiet machine after the merge into `dev`; any of these
+  failing there is real. Also consider a shorter temp directory for those socket tests so deep worktrees can run them.
+- **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
+  Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
+  `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
+  alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
+  on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
+  Oracle follow-ups branch; any failure that repeats there is real.
+- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
+  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
+  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
 - **2026-12-08 · SQLite, DuckDB · `pnpm bench` flagged #23 (CSV import) as a regression during the completion low-items
   change, which touches no import code.** Two runs each, machine busy (Docker fixture, review agents): #23.sqlite 653.7 →
   1,083.7 / 1,026.0 ms, #23.duckdb 780.6 → 1,503.3 / 1,679.2 ms, all within the 2,000 ms target; #5 and #24 passed on both
