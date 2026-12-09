@@ -168,7 +168,7 @@ public class ClickHouseBuiltinsTests
     /// </summary>
     [Theory]
     [InlineData(true, "listed no functions")]                                // system.functions answers with no rows
-    [InlineData(false, "cannot see the columns of system.functions")]        // the column probe sees none (the CI fake's answer)
+    [InlineData(false, "cannot see the columns of system.functions")]        // the column probe sees no name column (as the CI fake answered)
     public async Task A_read_that_lists_no_functions_is_not_kept_for_the_version(bool columnsVisible, string why)
     {
         await using var server = new FakeClickHouseServer();
@@ -193,7 +193,7 @@ public class ClickHouseBuiltinsTests
     public void The_fake_server_never_reports_the_fixtures_version()
     {
         Assert.Matches(@"^\d+\.\d+", FakeClickHouseServer.FixtureImageVersion());
-        Assert.NotEqual(FakeClickHouseServer.FixtureImageVersion(), FakeClickHouseServer.Version);
+        Assert.NotEqual(FakeClickHouseServer.Version, FakeClickHouseServer.FixtureImageVersion());
     }
 
     [Fact]
