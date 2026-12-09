@@ -203,6 +203,42 @@ public class ClickHouseFailureTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"open took {sw.Elapsed}");
     }
 
+    /// <summary>
+    /// CI run 48278871621 (Linux, macOS): a socket cut by a cancel read as a clean end there, so a response without a length
+    /// ended as a whole, empty answer and the cancelled read returned normally. A read that finds the end of a socket this
+    /// connection cut now throws, on every platform; a zero-byte read and a socket that ends on its own still return 0.
+    /// </summary>
+    [Fact]
+    public async Task A_read_on_a_socket_the_connection_cut_throws_instead_of_ending_cleanly()
+    {
+        var cut = new ClickHouseHttpConnection.TrackedStream(new EndsCleanly(), _ => { });
+        var buffer = new byte[16];
+        Assert.Equal(0, cut.Read(buffer)); // the server ended the response: a clean end
+        cut.Dispose(); // what AbortStreams does
+        Assert.Throws<IOException>(() => cut.Read(buffer));
+        Assert.Throws<IOException>(() => cut.Read(buffer, 0, buffer.Length));
+        await Assert.ThrowsAsync<IOException>(async () => await cut.ReadAsync(buffer.AsMemory()));
+        Assert.Equal(0, cut.Read(Span<byte>.Empty));
+        var timedOut = new ClickHouseHttpConnection.TrackedStream(new EndsCleanly(), _ => { }) { TimeoutS = 7 };
+        timedOut.Dispose();
+        Assert.IsType<ClickHouseTimeoutException>(Record.Exception(() => timedOut.Read(buffer)));
+    }
+
+    /// <summary>A socket as Linux and macOS give it after it is closed under a read: every read is a clean end.</summary>
+    sealed class EndsCleanly : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => 0;
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     /// <summary>Review round 3: the pool's probe reports a cut read as the cancel it is (the pool then keeps the connection).</summary>
     [Fact]
     public async Task A_probe_cancelled_during_its_read_is_a_cancel_not_a_broken_connection()

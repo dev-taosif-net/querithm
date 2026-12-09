@@ -86,8 +86,11 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   Found by review round 5 of the QA, nit. Next: require SET right after a table reference (name, alias, `@{…}`, `[n AS t]`),
   with `SELECT ARRAY[update = set] FROM …` in `CockroachDbTests.Array_literals_and_subscripts_are_no_findings`.
 - **2026-12-09 · Gate · local runs during the QA.** `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
-  (median 385.6 ms) failed alone on the loaded machine; the PostgreSQL socket-host cases of `PentestConnStrInjectionTests`
-  failed as already listed under 2026-12-07 below. Next: both in CI (the QA's CI runs) and on a quiet machine.
+  (median 385.6 ms) failed alone on the loaded machine, and in CI run 48278871621 on `macos-15` (median 349.8 ms against
+  300 ms; that runner took 6 min for the suite against Linux's 3, and the earlier runs passed it). It is a T-SQL completion
+  budget this QA does not touch; its limit was not raised. The PostgreSQL socket-host cases of `PentestConnStrInjectionTests`
+  failed as already listed under 2026-12-07 below (CI's Windows runner passed them). Next: the cache test on a quiet
+  machine; if `macos-15` keeps missing it, profile the declaration parse there before deciding on a per-runner time scale.
 
 ## Completion and metadata
 

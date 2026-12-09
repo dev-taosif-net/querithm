@@ -285,13 +285,24 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
     }
 
     /// <summary>A socket stream that tells its connection when it closes.</summary>
-    sealed class TrackedStream(Stream inner, Action<Stream> closed) : Stream
+    internal sealed class TrackedStream(Stream inner, Action<Stream> closed) : Stream
     {
         /// <summary>Set when the socket was cut for a command timeout: reads then throw <see cref="ClickHouseTimeoutException"/>.</summary>
         int _timeoutS;
         public int TimeoutS { get => Volatile.Read(ref _timeoutS); set => Volatile.Write(ref _timeoutS, value); }
 
         Exception Why(Exception e) => TimeoutS is > 0 and var t ? new ClickHouseTimeoutException(t, e) : e;
+
+        /// <summary>
+        /// A read that found the end of a socket this connection cut (a cancel, a timeout, Close) throws instead: on some
+        /// platforms the cut socket reads as a clean end, and a response without a length then ended as a whole, empty
+        /// answer — a cancelled metadata read returned an empty list (CI run 48278871621, Linux and macOS). A zero-byte read
+        /// (the handler's wait for data) still returns 0.
+        /// </summary>
+        int Checked(int n, int asked) =>
+            n == 0 && asked > 0 && Volatile.Read(ref _closed) == 1
+                ? throw Why(new IOException("The connection was closed while its response was being read."))
+                : n;
 
         int _closed;
         public override bool CanRead => inner.CanRead;
@@ -303,20 +314,20 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
         public override Task FlushAsync(CancellationToken ct) => inner.FlushAsync(ct);
         public override int Read(byte[] buffer, int offset, int count)
         {
-            try { return inner.Read(buffer, offset, count); }
-            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+            try { return Checked(inner.Read(buffer, offset, count), count); }
+            catch (Exception e) when (TimeoutS > 0 && e is not ClickHouseTimeoutException) { throw Why(e); }
         }
 
         public override int Read(Span<byte> buffer)
         {
-            try { return inner.Read(buffer); }
-            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+            try { return Checked(inner.Read(buffer), buffer.Length); }
+            catch (Exception e) when (TimeoutS > 0 && e is not ClickHouseTimeoutException) { throw Why(e); }
         }
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
         {
-            try { return await inner.ReadAsync(buffer, ct).ConfigureAwait(false); }
-            catch (Exception e) when (TimeoutS > 0) { throw Why(e); }
+            try { return Checked(await inner.ReadAsync(buffer, ct).ConfigureAwait(false), buffer.Length); }
+            catch (Exception e) when (TimeoutS > 0 && e is not ClickHouseTimeoutException) { throw Why(e); }
         }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
