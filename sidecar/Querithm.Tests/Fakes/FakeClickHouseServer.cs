@@ -47,6 +47,25 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     /// </summary>
     public string? UnknownFunction { get; set; }
 
+    /// <summary>
+    /// The version the fake reports. Built-ins are cached per server version for the whole process, so it must never be a
+    /// real fixture's: its unreadable system.functions would stand for that server's (CI, 2026-12-09).
+    /// </summary>
+    public const string Version = "26.8.58.3-fake";
+
+    /// <summary>The version of the ClickHouse image compose.yml pins (clickhouse/clickhouse-server:&lt;version&gt;@sha256:…).</summary>
+    public static string FixtureImageVersion()
+    {
+        const string image = "clickhouse/clickhouse-server:";
+        var compose = File.ReadAllText(FixtureSecrets.FixtureFile("compose.yml"));
+        var at = compose.IndexOf(image, StringComparison.Ordinal);
+        if (at < 0) throw new InvalidOperationException("compose.yml has no ClickHouse image");
+        var start = at + image.Length;
+        var end = start;
+        while (end < compose.Length && compose[end] is not ('@' or '\r' or '\n' or ' ')) end++;
+        return compose[start..end];
+    }
+
     public int Port =>((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>Sockets the server holds open now (a stalled response keeps its socket until the client closes it).</summary>
@@ -105,7 +124,7 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
                 if (request.Sql.StartsWith("SELECT version(), currentDatabase()", StringComparison.Ordinal))
                 {
                     await WriteRowsAsync(stream, [("v", "String"), ("db", "String"), ("tz", "String"), ("ro", "Int64")],
-                        [[Str("26.8.58.3"), Str(request.Database ?? "default"), Str("UTC"), I64(0)]], keepAlive: true);
+                        [[Str(Version), Str(request.Database ?? "default"), Str("UTC"), I64(0)]], keepAlive: true);
                     continue;
                 }
                 if (UnknownFunction is { } missing && request.Sql.Contains(missing + "(", StringComparison.Ordinal))

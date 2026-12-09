@@ -35,6 +35,9 @@ public static class ClickHouseFunctions
         try
         {
             var rows = await ReadAsync(connection, bounded.Token).ConfigureAwait(false);
+            // Every server lists hundreds: an empty answer (a row policy, a proxy) is a failed read, asked again later — kept, it
+            // would stand for every server of this version until the process ends (the first read wins).
+            if (rows.Count == 0) throw new InvalidDataException("the server listed no functions");
             ClickHouseBuiltins.Store(serverVersion, ClickHouseBuiltins.Parse(rows));
         }
         catch (Exception ex) when (ct.IsCancellationRequested && ex is not OperationCanceledException)
@@ -61,7 +64,7 @@ public static class ClickHouseFunctions
             await using var r = await probe.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false)) columns.Add(r.GetString(0));
         }
-        if (!columns.Contains("name")) return [];
+        if (!columns.Contains("name")) throw new InvalidDataException("this login cannot see the columns of system.functions");
         string Text(string column, int max) => columns.Contains(column) ? $"substringUTF8({column}, 1, {max})" : "''";
         string Flag(string column) => columns.Contains(column) ? $"toUInt8({column})" : "toUInt8(0)";
         await using var cmd = connection.CreateCommand();
