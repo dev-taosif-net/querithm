@@ -28,9 +28,9 @@ describe("monaco bootstrap", () => {
     m.initMonaco();
     m.initMonaco();
     const ids = fake.monaco.languages.register.mock.calls.map((c) => c[0].id);
-    expect(ids).toEqual(["tsql", "pgsql", "sqlite", "mysql", "duckdb", "oracle", "clickhouse"]);
-    expect(fake.monaco.languages.setMonarchTokensProvider).toHaveBeenCalledTimes(7);
-    expect(fake.monaco.languages.setLanguageConfiguration).toHaveBeenCalledTimes(7);
+    expect(ids).toEqual(["tsql", "pgsql", "sqlite", "mysql", "duckdb", "oracle", "clickhouse", "cockroachdb"]);
+    expect(fake.monaco.languages.setMonarchTokensProvider).toHaveBeenCalledTimes(8);
+    expect(fake.monaco.languages.setLanguageConfiguration).toHaveBeenCalledTimes(8);
     expect(fake.monaco.editor.defineTheme).toHaveBeenCalledTimes(1);
     expect(fake.monaco.editor.setTheme).toHaveBeenCalledWith("querithm");
     expect((self as any).MonacoEnvironment.getWorker()).toBeTruthy();

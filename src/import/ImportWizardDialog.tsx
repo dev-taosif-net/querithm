@@ -34,7 +34,9 @@ function bytes(n: number) {
 }
 
 /** The bulk loader takes trigger, constraint-check and table-lock options (SQL Server's SqlBulkCopy only). */
-const BULK_COPY_OPTIONS: Record<Engine, boolean> = { mssql: true, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, clickHouse: false };
+const BULK_COPY_OPTIONS: Record<Engine, boolean> = { mssql: true, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, clickHouse: false, cockroachDb: false };
+/** CREATE TABLE commits on its own there (and any open transaction with it): a new table stays if the load then fails. */
+const DDL_COMMITS: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: true, duckDb: false, oracle: true, tiDb: true, clickHouse: false, cockroachDb: true };
 
 export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" }> }) {
   const close = () => useUi.getState().closeDialog(d);
@@ -381,6 +383,11 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
           {newTable ? (
             <>
               <div className="text-[11px] text-muted">The table is created first, through the normal (guarded) execution. Edit the statement or the column types if needed.</div>
+              {DDL_COMMITS[engine] && (
+                <div className="text-[11px] text-muted" data-q-import-ddl-commits>
+                  {engineTraits(engine).shortLabel} commits CREATE TABLE on its own, before the rows load (and any open transaction with it): if the import then fails, the new empty table stays.
+                </div>
+              )}
               <table className="w-full text-[11px]">
                 <thead className="text-muted text-left"><tr><th className="font-normal">File column</th><th className="font-normal">Column</th><th className="font-normal">Type</th></tr></thead>
                 <tbody>

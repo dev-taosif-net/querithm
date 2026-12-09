@@ -1,6 +1,6 @@
 // Find usages and rename: the pure parts — grouping hits, local renames, labels.
 import type { Dialect, FindUsagesResult, ObjectKind, RefactorKind, RefactorTarget, TextEdit, UsageHit } from "../ipc/contract";
-import { DELIMIT, DIALECTS } from "../engines";
+import { DELIMIT, DIALECTS, pgFamily } from "../engines";
 import { reservedWords } from "../editor/completion/keywords";
 
 export interface HitGroup {
@@ -49,11 +49,11 @@ export function targetKindOf(kind: ObjectKind): RefactorKind {
 }
 
 /** A local symbol (alias, CTE, column alias) that reads the same without delimiters. */
-const PLAIN_LOCAL: Record<Dialect, RegExp> = {
+const PLAIN_LOCAL: Record<Dialect, RegExp> = pgFamily({
   tsql: /^[A-Za-z_][A-Za-z0-9_]*$/, pg: DIALECTS.pg.regularIdentifier, sqlite: DIALECTS.sqlite.regularIdentifier,
   mySql: DIALECTS.mySql.regularIdentifier, duckDb: DIALECTS.duckDb.regularIdentifier, oracle: DIALECTS.oracle.regularIdentifier,
   clickHouse: DIALECTS.clickHouse.regularIdentifier,
-};
+});
 
 /**
  * A local symbol's new text: a T-SQL variable keeps its @, a bracketed or quoted name stays so; anything that is not a

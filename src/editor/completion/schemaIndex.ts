@@ -1,7 +1,7 @@
 // O(1) lookups over one (profile, database) SchemaSnapshot for tier-1 completion (§9).
 import type { Dialect, ObjectKind, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
 import type { SchemaIndex, TableInScope } from "./types";
-import { DIALECTS, foldIdentifier, knownDialect } from "../../engines";
+import { DIALECTS, foldIdentifier, grammarDialect, knownDialect } from "../../engines";
 
 /**
  * `loginSchema`: the signed-in user's schema, for a dialect where unqualified names resolve to it (Oracle,
@@ -30,7 +30,7 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
   const traits = DIALECTS[knownDialect(dialect)];
   // M6: where the server resolves by a login's default schema (SQL Server) or search path (PostgreSQL), what the last
   // refresh read; the engine's default otherwise.
-  const d = knownDialect(dialect);
+  const d = grammarDialect(knownDialect(dialect));
   const serverPath = d === "tsql" || d === "pg" ? (snapshot?.searchPath ?? []).filter((s): s is string => typeof s === "string" && s !== "") : [];
   const defaultSchema = serverPath[0] ?? traits.defaultSchema ?? (traits.loginSchema && loginSchema ? loginSchema : null) ?? snapshot?.database ?? "";
   const searchPath = d === "pg" ? serverPath.slice(1) : d === "tsql" && !eq(defaultSchema, "dbo") ? ["dbo"] : [];

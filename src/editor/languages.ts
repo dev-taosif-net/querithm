@@ -3,6 +3,7 @@
 import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
 import { CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, clickhouseLanguage, clickhouseLanguageConfiguration } from "./clickhouseLanguage";
 import type { Dialect } from "../ipc/contract";
+import { pgFamily } from "../engines";
 
 export const TSQL_KEYWORDS = `ADD ALL ALTER AND ANY APPLY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY CASCADE CASE CATCH CHECK
 CHECKPOINT CLOSE CLUSTERED COALESCE COLLATE COLUMN COMMIT COMPUTE CONSTRAINT CONTAINS CONTAINSTABLE CONTINUE CONVERT CREATE CROSS CURRENT
@@ -61,7 +62,7 @@ export interface LexicalKinds {
   wordOperators: string[];
 }
 const WORD_OPERATORS = ["AND", "OR", "NOT", "IN", "LIKE", "BETWEEN", "IS"];
-export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = {
+export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = pgFamily({
   tsql: { constantKeywords: ["NULL"], constantIdents: [], wordOperators: WORD_OPERATORS },
   pg: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: [], wordOperators: [...WORD_OPERATORS, "ILIKE", "SIMILAR", "ISNULL", "NOTNULL"] },
   sqlite: { constantKeywords: ["NULL"], constantIdents: ["TRUE", "FALSE"], wordOperators: [...WORD_OPERATORS, "GLOB", "REGEXP", "MATCH", "ISNULL", "NOTNULL"] },
@@ -71,7 +72,7 @@ export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = {
   oracle: { constantKeywords: ["NULL"], constantIdents: ["TRUE", "FALSE"], wordOperators: WORD_OPERATORS },
   // ClickHouse: inf and nan are number literals the server reads as names.
   clickHouse: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: ["INF", "NAN"], wordOperators: [...WORD_OPERATORS, "ILIKE", "GLOBAL"] },
-};
+});
 
 /** The Monarch word lists of one dialect: its keywords, types and functions, and its §5.2 kinds (lower case). */
 function wordLists(d: Dialect, keywords: string[], types: string[], functions: string[]) {
@@ -738,5 +739,10 @@ export const LANGUAGES: Record<Dialect, EditorLanguage> = {
     tokens: () => clickhouseLanguage(wordLists("clickHouse", CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS), wordCases("clickHouse")),
     configuration: clickhouseLanguageConfiguration(sharedConfiguration),
     words: [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
+  },
+  // Phase D6: PostgreSQL's tokenizer and brackets under CockroachDB's own language id (so its tabs reach its provider).
+  cockroachDb: {
+    aliases: ["CockroachDB", "cockroachdb"], extensions: [], tokens: pgLanguage, configuration: pgLanguageConfiguration,
+    words: [PG_KEYWORDS, PG_TYPES, PG_FUNCTIONS],
   },
 };

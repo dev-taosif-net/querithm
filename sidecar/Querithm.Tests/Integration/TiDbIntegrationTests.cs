@@ -57,6 +57,9 @@ public sealed class TiDbIntegrationTests
 
     internal static async Task ExecAsync(string sql, int port = Port, string? database = Db)
     {
+        // The shared test database exists only once a test made it: a fresh container (CI, a restarted fixture) has none,
+        // so a test whose first statement runs in it would depend on another class running before it.
+        if (database == Db) await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", port, null);
         await using var c = new MySqlConnection(Cs(port, database));
         await c.OpenAsync();
         await using var cmd = c.CreateCommand();
@@ -68,6 +71,7 @@ public sealed class TiDbIntegrationTests
 
     internal static async Task<object?> ScalarAsync(string sql, int port = Port)
     {
+        await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", port, null); // as in ExecAsync
         await using var c = new MySqlConnection(Cs(port));
         await c.OpenAsync();
         await using var cmd = c.CreateCommand();

@@ -58,6 +58,7 @@ public class GridApplyRecoveryTests
             {
                 "pg" => ((IDataEditDialect)new PostgresDataEdit(), (ITransactionControl)new FakePgTransactions()),
                 "mysql" => (new MySqlDataEdit(), new MySqlTransactions()),
+                "crdb" => (new Querithm.Providers.Postgres.CockroachDb.CockroachDbDataEdit(), Querithm.Providers.Postgres.CockroachDb.CockroachDbTransactions.Instance),
                 _ => (new SqlServerDataEdit(), new FakeTransactions()),
             };
             Provider.DataEditImpl = Dialect;
@@ -98,7 +99,7 @@ public class GridApplyRecoveryTests
 
         public Session Open() => Sessions.Get(Sessions.Open(new SessionOpenParams { ProfileId = _profile.Id, Secret = "x" }).SessionId);
 
-        string T(string mssql, string pg, string mysql) => Engine switch { "pg" => pg, "mysql" => mysql, _ => mssql };
+        string T(string mssql, string pg, string mysql) => Engine switch { "pg" or "crdb" => pg, "mysql" => mysql, _ => mssql };
 
         /// <summary>A table with an identity key and a text column; the patch inserts <paramref name="rows"/> rows.</summary>
         public (ResultEditInfo Edit, GridPatchParams Patch) Inserts(Session s, int rows)
@@ -307,6 +308,25 @@ public class GridApplyRecoveryTests
         await rig.Notifier.WaitDone(id);
         Assert.Contains(RollbackSql(engine), rig.Statements());
         Assert.Equal(TxState.None, s.TxState);
+    }
+
+    // Phase D6: CockroachDB answers a COMMIT whose outcome it could not learn with 40003. That is no refusal: the changes
+    // may be stored, so the apply says the outcome is unknown, never "nothing was written", and sends nothing again.
+    [Fact]
+    public async Task CockroachDB_an_ambiguous_commit_says_the_outcome_is_unknown_never_that_nothing_was_written()
+    {
+        await using var rig = new Rig("crdb");
+        var s = rig.Open();
+        var (edit, patch) = rig.Inserts(s, 2);
+        rig.FailTx = sql => sql == "COMMIT" ? new Npgsql.PostgresException("result is ambiguous (error=rpc error)", "ERROR", "ERROR", "40003") : null;
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
+        Assert.Equal("outcomeUnknown", ex.Code);
+        Assert.StartsWith(Querithm.Providers.Postgres.CockroachDb.CockroachDbErrors.AmbiguousExplanation, ex.Message);
+        Assert.DoesNotContain("nothing was written", ex.Message, StringComparison.Ordinal);
+        await rig.Notifier.WaitDone(id);
+        Assert.Equal(2, rig.Writes); // each insert sent once
     }
 
     [Theory, MemberData(nameof(Engines))]

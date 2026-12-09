@@ -103,6 +103,18 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
           <path d="M8 7v10M11 7v10M14 7v10M17 10v4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       );
+    case "cockroachDb":
+      // Our own mark (not CockroachDB's logo): three linked nodes of a cluster.
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
+          {!decorative && <title>{name}</title>}
+          <rect x="3.5" y="3.5" width="17" height="17" rx="4" fill={mono ? "currentColor" : "#3a6ea5"} />
+          <path d="M12 7.5L7.5 15.5h9z" fill="none" stroke={cut} strokeWidth="1.2" strokeLinejoin="round" />
+          <circle cx="12" cy="7.5" r="1.7" fill={cut} />
+          <circle cx="7.5" cy="15.5" r="1.7" fill={cut} />
+          <circle cx="16.5" cy="15.5" r="1.7" fill={cut} />
+        </svg>
+      );
     default:
       return assertNever(shown);
   }

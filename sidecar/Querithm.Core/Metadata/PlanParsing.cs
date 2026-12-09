@@ -37,6 +37,7 @@ public static class PlanParsing
             Engine.Oracle => ParseOrInvalid(provider.Plans, p.Raw, "oracle-json"),
             Engine.TiDb => ParseOrInvalid(provider.Plans, p.Raw, "tidb-json"),
             Engine.ClickHouse => ParseOrInvalid(provider.Plans, p.Raw, "clickhouse-json"),
+            Engine.CockroachDb => ParseOrInvalid(provider.Plans, p.Raw, "crdb-text"),
             _ => throw QuerithmException.Invalid($"Plans of {ProfileRules.EngineName(p.Engine)} cannot be opened from text."),
         };
     }

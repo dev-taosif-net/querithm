@@ -1,0 +1,96 @@
+{
+  "date": "2026-12-08T17:54:33.783Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11b.crdb": {
+      "metric": "CockroachDB: execute → first batch on a cold pool connection (TCP, TLS, SCRAM, product read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 357.31,
+      "pass": false,
+      "samples": [
+        1491.8,
+        569.1,
+        506.1,
+        360.4,
+        477.2,
+        533.9,
+        380.3,
+        348.2,
+        307.3,
+        337.2,
+        318.5,
+        312.5,
+        331.8,
+        357.3,
+        263.7
+      ]
+    },
+    "15.crdb": {
+      "metric": "CockroachDB: cancel latency (CancelRequest of a running pg_sleep)",
+      "unit": "ms",
+      "target": 500,
+      "value": 42.9,
+      "pass": true,
+      "samples": [
+        195.5,
+        42.9,
+        35,
+        35.7,
+        47.4
+      ]
+    },
+    "8.crdb": {
+      "metric": "CockroachDB: database switch (a pooled connection of the other database, overhead over one roundtrip)",
+      "unit": "ms",
+      "target": 20,
+      "value": 0,
+      "pass": true,
+      "switchMedianMs": 4.7,
+      "roundTripMedianMs": 10.8
+    },
+    "9.crdb": {
+      "metric": "CockroachDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 16.23,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        112.8,
+        16.2,
+        16,
+        17,
+        14.6
+      ]
+    },
+    "10.crdb": {
+      "metric": "CockroachDB: incremental refresh with 10 changed objects (one fnv64a marker query)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 596.45,
+      "pass": true,
+      "samples": [
+        651,
+        596,
+        561,
+        737,
+        526
+      ]
+    },
+    "5.crdb": {
+      "metric": "CockroachDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 23.53,
+      "pass": true,
+      "p95": 23.53279999998631,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    }
+  }
+}

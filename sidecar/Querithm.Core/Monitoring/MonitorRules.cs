@@ -51,6 +51,11 @@ public sealed record MonitorRules(
         // lock prefix is one no wait type can start with. Nothing can be terminated.
         Engine.ClickHouse => new(MaxSessionId: int.MaxValue, CancelNeedsStatementStart: false, LockWaitPrefix: "\0", WaitsSampledPerTick: false,
             ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false, ReportsWaits: false, RowsAreQueries: true),
+        // CockroachDB (Phase D6): session ids are 128-bit, shown as a 31-bit id derived from them (CockroachDbActivity.IdOf);
+        // CANCEL QUERY stops whatever runs now, so a cancel names the query id the dialog showed; a statement waiting for
+        // another transaction's lock reads "lock: <strength>"; there are no wait counters to sample.
+        Engine.CockroachDb => new(MaxSessionId: int.MaxValue, CancelNeedsStatementStart: true, LockWaitPrefix: "lock: ", WaitsSampledPerTick: false,
+            ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false),
         _ => throw new QuerithmException("unsupported", $"The activity monitor has no rules for {Sessions.ProfileRules.EngineName(engine)}."),
     };
 }

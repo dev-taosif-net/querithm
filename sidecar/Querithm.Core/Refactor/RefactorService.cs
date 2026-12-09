@@ -76,12 +76,17 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// (<see cref="IMetadataProvider.GetDependenciesAsync"/>): one in another database (whose definitions are not scanned) refuses
     /// the rename, and one of this database that a column rename finds no hit in (it may select <c>*</c>) gets a review line.
     /// </param>
+    /// <param name="DependentsBlockRename">
+    /// Phase D6 (CockroachDB 26.2, measured): the server keeps what views and routines read by id and refuses to rename it
+    /// while one of them reads it (2BP01; a routine they call: 0A000), so the rename is refused up front with their names
+    /// (<see cref="IReferenceFinder.BlocksRename"/>) and no module is ever rewritten.
+    /// </param>
     sealed record RenameRules(
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
         bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
         bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
         bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false,
-        bool MaterializedViewDependents = false);
+        bool MaterializedViewDependents = false, bool DependentsBlockRename = false);
 
     static RenameRules RulesFor(Engine e) => e switch
     {
@@ -115,6 +120,10 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         Engine.ClickHouse => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: false, RelationsShareNamespace: true, CreateOrderFromText: true, TableColumnsOnly: true, KeyColumnsBlockRename: true,
             DictionariesUnchecked: true, MaterializedViewDependents: true),
+        // CockroachDB (D6): PostgreSQL's names and name spaces; views and routines block a rename of what they read, triggers
+        // follow it; a view's columns cannot be renamed (no ALTER VIEW … RENAME COLUMN).
+        Engine.CockroachDb => new(ModuleNamesResolveInOwnSchema: false, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
+            RoutineOverloads: true, RelationsShareNamespace: true, TableColumnsOnly: true, DependentsBlockRename: true),
         _ => throw new QuerithmException("refactorUnsupported", $"Rename is not available for {ProfileRules.EngineName(e)} yet."),
     };
 
@@ -399,6 +408,33 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             warnings.Add($"{t.Schema}.{t.Name} has {string.Join(", ", indexes)}: DuckDB refuses the rename while the table has an index made with CREATE INDEX, so drop {(indexes.Count == 1 ? "it" : "them")} first and create {(indexes.Count == 1 ? "it" : "them")} again after.");
     }
 
+    /// <summary>
+    /// CockroachDB (D6): the views and routines that read the target, which the server keeps by id and will not let it be
+    /// renamed under (measured v26.2: 2BP01 for a table, view or column, 0A000 for a routine one calls). A reference the
+    /// rename would change refuses it here with their names; one only possible is a review line (the server then refuses
+    /// the script, which is one statement, and nothing changes).
+    /// </summary>
+    static void Blockers(ScanResult r, RefactorTarget t, Engine engine, Func<Found, bool> accepted, HashSet<long> serverUpdated, Func<SnapObject, bool> isSelf, List<string> warnings)
+    {
+        var blocking = new List<SnapObject>();
+        var maybe = new List<SnapObject>();
+        foreach (var g in r.Found.Where(f => f.Object != null && !f.Hit.Definition).GroupBy(f => f.Object!.Id))
+        {
+            var o = g.First().Object!;
+            if (serverUpdated.Contains(o.Id) || isSelf(o) || !r.Finder.BlocksRename(r.Definitions[o.Id], o.Kind)) continue;
+            if (g.Any(accepted)) blocking.Add(o);
+            else maybe.Add(o);
+        }
+        static string List(IEnumerable<SnapObject> objs) => string.Join(", ", objs.OrderBy(o => o.Schema).ThenBy(o => o.Name).Select(o => $"{o.Schema}.{o.Name}"));
+        var what = t.Column != null ? $"{t.Schema}.{t.Name}.{t.Column}" : $"{t.Schema}.{t.Name}";
+        var name = ProfileRules.EngineName(engine);
+        if (blocking.Count > 0)
+            throw new QuerithmException("refactorBlocked",
+                $"{name} refuses to rename {what} while {List(blocking)} {(blocking.Count == 1 ? "reads" : "read")} it: it keeps each view's and routine's references and does not change them. Drop {(blocking.Count == 1 ? "it" : "them")}, rename, and create {(blocking.Count == 1 ? "it" : "them")} again with the new name, or keep the name.");
+        if (maybe.Count > 0)
+            warnings.Add($"{List(maybe)} may read {what} (possible references only): if one does, {name} refuses the rename and nothing changes.");
+    }
+
     /// <summary>Rewritten modules in drop order (dependents first) and create order (dependencies first), from the catalog's references.</summary>
     static (List<(SnapObject Obj, string After, bool SchemaBound)> Drop, List<(SnapObject Obj, string After, bool SchemaBound)> Create) Ordered(
         ScanResult r, List<(SnapObject Obj, string After, bool SchemaBound)> rewritten, SchemaModel model, List<string> warnings)
@@ -663,6 +699,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         }
 
         var isSelf = (SnapObject o) => t.Kind != RefactorKind.Column && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name);
+        if (rules.DependentsBlockRename) Blockers(r, t, engine, Accepted, serverUpdated, isSelf, warnings);
         var previews = new List<RenameObjectPreview>();
         var rewritten = new List<(SnapObject Obj, string After, bool SchemaBound)>();
         var leftAlone = new List<(SnapObject Obj, string After, bool SchemaBound)>();

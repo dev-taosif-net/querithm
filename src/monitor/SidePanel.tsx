@@ -49,10 +49,10 @@ export function SidePanel({ model, view, engine, profileId, onClose }: { model: 
 }
 
 /** A row is one running query, not a session (ClickHouse over HTTP keeps no session). */
-const ROWS_ARE_QUERIES: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, clickHouse: true };
+const ROWS_ARE_QUERIES: Record<Engine, boolean> = { mssql: false, pg: false, sqlite: false, mySql: false, duckDb: false, oracle: false, tiDb: false, clickHouse: true, cockroachDb: false };
 
-/** The session's text can be opened in a new tab behind EXPLAIN (PostgreSQL, MySQL, ClickHouse); SQL Server's detail carries its live or cached plan. */
-const EXPLAIN_TEXT: Record<Engine, boolean> = { mssql: false, pg: true, sqlite: false, mySql: true, duckDb: false, oracle: false, tiDb: false, clickHouse: true };
+/** The session's text can be opened in a new tab behind EXPLAIN (PostgreSQL, MySQL, ClickHouse, CockroachDB); SQL Server's detail carries its live or cached plan. */
+const EXPLAIN_TEXT: Record<Engine, boolean> = { mssql: false, pg: true, sqlite: false, mySql: true, duckDb: false, oracle: false, tiDb: false, clickHouse: true, cockroachDb: true };
 
 function Detail({ model, row, engine, profileId }: { model: MonitorModel; row: ActivityRow; engine: Engine; profileId: string }) {
   const [d, setD] = useState<RequestDetail | null>(null);

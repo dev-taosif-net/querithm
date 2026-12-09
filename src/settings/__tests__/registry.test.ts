@@ -34,7 +34,7 @@ describe("settings registry", () => {
     expect(defOf("mysqlLineCommentStyle").engine).toEqual({ only: "mySql", other: "The other engines always use -- for line comments." });
     expect(defOf("newlineBeforeJoin").engine!.other).toMatch(/^On the other engines, Format document decides JOIN/);
     // Every engine with Explain analyze… is named, by the menu item it really has (not "Actual plan").
-    // A hidden engine (Phase D7: TiDB) is not named until it is exposed.
+    // A hidden engine (CockroachDB, Phase D6; TiDB, Phase D7) is not named in these fixed texts until it is exposed.
     const analyze = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].actualPlan === "explainAnalyze");
     expect(analyze).toEqual(expect.arrayContaining(["pg", "duckDb", "oracle"]));
     for (const e of analyze) expect(defOf("statisticsTime").engine!.other).toContain(ENGINES[e].listLabel);

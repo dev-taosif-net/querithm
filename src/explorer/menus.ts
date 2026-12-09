@@ -46,6 +46,7 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   tiDb: null,
   // Phase D5: no stored routines.
   clickHouse: null,
+  cockroachDb: (kind) => (kind === "proc" ? "CALL" : "SELECT"),
 };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
@@ -66,17 +67,23 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   // Phase D5: tables, views, materialized views and dictionaries (RENAME TABLE). What a rename cannot carry through (a
   // materialized view writing into the table, a live view) depends on the dependents, so the sidecar refuses it with the reason.
   clickHouse: () => undefined,
+  // Phase D6: ALTER … RENAME for every kind; the sidecar refuses a rename a view or routine reads (CockroachDB keeps
+  // those references and refuses the rename itself), with their names.
+  cockroachDb: () => undefined,
 };
 
 /**
  * Why the engine cannot rename a column of an object of this kind (the sidecar refuses with the same reason). SQLite and
- * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so does ClickHouse (Phase D5).
+ * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so do ClickHouse (Phase D5) and
+ * CockroachDB (Phase D6).
  */
 export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
   sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   duckDb: (kind) => (kind === "view" ? "DuckDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   // Phase D5: ClickHouse refuses ALTER … RENAME COLUMN on a view (measured); materialized views are views here.
   clickHouse: (kind) => (kind === "view" ? "ClickHouse cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  // Phase D6: no ALTER VIEW … RENAME COLUMN on CockroachDB (measured v26.2).
+  cockroachDb: (kind) => (kind === "view" ? "CockroachDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
 };
 
 /**
@@ -93,6 +100,8 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   oracle: {},
   tiDb: { always: "TiDB has no triggers" },
   clickHouse: { always: "ClickHouse has no triggers" },
+  // ALTER TABLE … ENABLE / DISABLE TRIGGER, as on PostgreSQL (measured v26.2).
+  cockroachDb: { onView: "ALTER TABLE does not accept views" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,

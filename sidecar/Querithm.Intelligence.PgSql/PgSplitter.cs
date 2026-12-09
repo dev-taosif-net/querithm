@@ -62,15 +62,39 @@ sealed class PgSplitter
     bool _withPending;
     bool _explainPending;
 
-    PgSplitter(List<PgToken> tokens) => _t = tokens;
+    /// <summary>
+    /// CockroachDB's statement forms (Phase D6), read only for CockroachDB text: PostgreSQL's splitting is unchanged by
+    /// them. See <see cref="CockroachStarts"/>.
+    /// </summary>
+    readonly bool _crdb;
+    /// <summary>CockroachDB: depth-0 words of the current statement seen so far.</summary>
+    int _words;
+    /// <summary>
+    /// CockroachDB: every token so far is a job / session / query control word (`CANCEL QUERIES IF EXISTS`, `RESUME JOBS FOR
+    /// SCHEDULES`, `SHOW JOBS WHEN COMPLETE`), so a SELECT next gives the statement its ids. Any other token (an id literal,
+    /// a name, a parenthesis) ends that.
+    /// </summary>
+    bool _controlOnly;
 
-    /// <summary>Statements split on ';' outside parentheses, strings and dollar bodies, and before an unambiguous statement keyword.</summary>
-    public static List<List<PgToken>> Split(List<PgToken> tokens)
+    static readonly HashSet<string> ControlVerbs = Set("CANCEL PAUSE RESUME DROP SHOW");
+    static readonly HashSet<string> ControlWords = Set("ALL JOBS SESSIONS QUERIES SCHEDULES IF EXISTS FOR WHEN COMPLETE");
+
+    PgSplitter(List<PgToken> tokens, bool cockroach)
+    {
+        _t = tokens;
+        _crdb = cockroach;
+    }
+
+    /// <summary>
+    /// Statements split on ';' outside parentheses, strings and dollar bodies, and before an unambiguous statement keyword.
+    /// <paramref name="cockroach"/>: the text is CockroachDB's (its own statement forms are kept whole).
+    /// </summary>
+    public static List<List<PgToken>> Split(List<PgToken> tokens, bool cockroach = false)
     {
         var result = new List<List<PgToken>>();
         var cur = new List<PgToken>();
         var depth = 0;
-        var s = new PgSplitter(tokens);
+        var s = new PgSplitter(tokens, cockroach);
         for (var i = 0; i < tokens.Count; i++)
         {
             Tier2Cancellation.Check(i);
@@ -95,6 +119,7 @@ sealed class PgSplitter
                 s.Observe(i);
             }
             else if (!t.IsTrivia && !s._started) s._started = true; // a statement that opens with '(' or a meta-command
+            else if (!t.IsTrivia) s._controlOnly = false; // CockroachDB: an id, a name or a group after the control words
             cur.Add(t);
         }
         if (cur.Any(x => !x.IsTrivia)) result.Add(cur);
@@ -105,6 +130,8 @@ sealed class PgSplitter
     {
         _started = _schemaElements = _insertPending = _withPending = _explainPending = false;
         _kind = _verb = _object = "";
+        _words = 0;
+        _controlOnly = false;
     }
 
     static string U(PgToken? t) => t is { Kind: PgTokenKind.Word } w ? w.Text.ToUpperInvariant() : "";
@@ -126,6 +153,11 @@ sealed class PgSplitter
     void Observe(int i)
     {
         var u = U(_t[i]);
+        if (_crdb)
+        {
+            _words++;
+            _controlOnly = _started ? _controlOnly && ControlWords.Contains(u) : ControlVerbs.Contains(u);
+        }
         if (!_started)
         {
             _started = true;
@@ -133,6 +165,7 @@ sealed class PgSplitter
             switch (u)
             {
                 case "INSERT": _insertPending = true; break;
+                case "UPSERT" when _crdb: _insertPending = true; break;
                 case "WITH": _withPending = true; break;
                 case "EXPLAIN": _explainPending = true; break;
                 case "CREATE" or "ALTER":
@@ -149,11 +182,13 @@ sealed class PgSplitter
             case "SELECT" or "VALUES" or "TABLE": _insertPending = false; break;
             case "WITH" when IsCte(i): _withPending = true; break;
         }
-        if (u is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "VALUES" or "TABLE" or "EXECUTE" && (_withPending || _explainPending))
+        // CockroachDB's UPSERT INTO is the main verb after WITH / EXPLAIN as INSERT is (not a CTE named upsert: INTO follows).
+        var upsert = _crdb && u == "UPSERT" && U(Near(i, 1, 1)) == "INTO";
+        if ((upsert || u is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "VALUES" or "TABLE" or "EXECUTE") && (_withPending || _explainPending))
         {
             _withPending = _explainPending = false;
             if (_verb == "") _verb = u;
-            if (u == "INSERT") _insertPending = true;
+            if (u == "INSERT" || upsert) _insertPending = true;
         }
     }
 
@@ -183,6 +218,7 @@ sealed class PgSplitter
                 if (Continuation.Contains(pw) || (Reserved.Contains(pw) && !Terminal.Contains(pw))) return false;
                 break;
         }
+        if (_crdb && CockroachStarts(i, u, prev) is { } crdb) return crdb;
         var n1 = Near(i, 1, 1);
         var n2 = Near(i, 1, 2);
         var w1 = U(n1);
@@ -207,7 +243,8 @@ sealed class PgSplitter
             case "COMMENT": return w1 == "ON";
             case "BEGIN" or "COMMIT" or "ROLLBACK" or "ABORT": return Ends(n1) || Transaction.Contains(w1) || IsStarterWord(w1);
             case "START": return w1 == "TRANSACTION";
-            case "EXPLAIN": return Paren(n1) || w1 is "ANALYZE" or "ANALYSE" or "VERBOSE" or "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "WITH" or "VALUES" or "TABLE" or "EXECUTE" or "CREATE" or "DECLARE";
+            case "EXPLAIN": return Paren(n1) || w1 is "ANALYZE" or "ANALYSE" or "VERBOSE" or "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "WITH" or "VALUES" or "TABLE" or "EXECUTE" or "CREATE" or "DECLARE"
+                || (_crdb && w1 == "UPSERT" && U(n2) == "INTO");
             case "VACUUM": return Ends(n1) || Paren(n1) || NameIsh(n1) || w1 is "FULL" or "FREEZE" or "VERBOSE" or "ANALYZE";
             case "ANALYZE": return _kind is not ("EXPLAIN" or "VACUUM") && (Ends(n1) || Paren(n1) || NameIsh(n1) || w1 == "VERBOSE");
             case "COPY": return NameIsh(n1) || Paren(n1);
@@ -224,6 +261,33 @@ sealed class PgSplitter
             case "DISCARD": return w1 is "ALL" or "PLANS" or "SEQUENCES" or "TEMP" or "TEMPORARY";
             default: return false;
         }
+    }
+
+    /// <summary>
+    /// CockroachDB's own forms (Phase D6), decided before PostgreSQL's rules; null leaves the word to them.
+    /// <list type="bullet">
+    /// <item>SET / RESET / SHOW CLUSTER SETTING, SHOW [ALL | PUBLIC] CLUSTER SETTINGS, … FOR VIRTUAL CLUSTER, and SHOW
+    /// CREATE … — where that word opens the statement, a `[…]`, or what a PREPARE … AS / EXPLAIN [ANALYZE] holds.</item>
+    /// <item>ALTER TABLE … [UN]SPLIT AT SELECT, ALTER TABLE … [EXPERIMENTAL_]RELOCATE [LEASE | VOTERS | NONVOTERS] SELECT.</item>
+    /// <item>CANCEL | PAUSE | RESUME | DROP | SHOW JOBS / SESSIONS / QUERIES / SCHEDULES [IF EXISTS | FOR SCHEDULES | WHEN
+    /// COMPLETE] SELECT …, while nothing but those words came before.</item>
+    /// <item>UPSERT INTO starts a statement as INSERT INTO does.</item>
+    /// </list>
+    /// </summary>
+    bool? CockroachStarts(int i, string u, PgToken? prev)
+    {
+        var pu = U(prev);
+        var pp = Near(i, -1, 2);
+        var opener = (_words == 1 && pu == _kind) || pp is { Kind: PgTokenKind.Punct, Text: "[" }
+                     || (_kind is "PREPARE" or "EXPLAIN" && (U(pp) is "AS" or "EXPLAIN" or "ANALYZE" or "ANALYSE" or "VERBOSE" || pp is { Kind: PgTokenKind.Punct, Text: ")" }));
+        if (opener && ((u == "CLUSTER" && pu is "SET" or "RESET" or "SHOW") || (u == "CREATE" && pu == "SHOW"))) return false;
+        if (u == "CLUSTER" && (pu == "VIRTUAL" || ((_kind == "SHOW" || U(pp) == "SHOW") && U(Near(i, 1, 1)) is "SETTING" or "SETTINGS"))) return false;
+        if (u != "SELECT") return u == "UPSERT" ? U(Near(i, 1, 1)) == "INTO" && !Pending : null;
+        if (pu == "AT" && U(pp) is "SPLIT" or "UNSPLIT") return false;
+        if (_controlOnly && _words >= 2) return false;
+        if (_kind == "ALTER" && (pu is "RELOCATE" or "EXPERIMENTAL_RELOCATE" || (pu is "LEASE" or "VOTERS" or "NONVOTERS" && U(pp) is "RELOCATE" or "EXPERIMENTAL_RELOCATE")))
+            return false;
+        return null;
     }
 
     static bool IsStarterWord(string w) => w is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "WITH" or "CREATE" or "ALTER" or "DROP" or "SET";

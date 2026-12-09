@@ -3,6 +3,7 @@
 // TABLE actions. Bundled and offline (CLAUDE.md §1): nothing is read from the server. Each list is per dialect; a dialect
 // without the feature has none, and the slot offers nothing (breadth.ts).
 import type { Dialect } from "../../ipc/contract";
+import { pgFamily } from "../../engines";
 
 export interface Word {
   label: string;
@@ -95,7 +96,7 @@ export const TSQL_STATISTICS = words("IO TIME XML PROFILE", "statistics");
 export const TSQL_DEADLOCK_PRIORITY = words("LOW NORMAL HIGH", "deadlock priority");
 export const TSQL_DATEFORMAT = words("mdy dmy ymd ydm myd dym", "date format");
 
-export const ISOLATION_LEVELS: Record<Dialect, Word[]> = {
+export const ISOLATION_LEVELS: Record<Dialect, Word[]> = pgFamily({
   tsql: words("READ_SP_UNCOMMITTED READ_SP_COMMITTED REPEATABLE_SP_READ SNAPSHOT SERIALIZABLE", "isolation level"),
   pg: words("READ_SP_UNCOMMITTED READ_SP_COMMITTED REPEATABLE_SP_READ SERIALIZABLE", "isolation level"),
   mySql: words("READ_SP_UNCOMMITTED READ_SP_COMMITTED REPEATABLE_SP_READ SERIALIZABLE", "isolation level"),
@@ -103,7 +104,7 @@ export const ISOLATION_LEVELS: Record<Dialect, Word[]> = {
   sqlite: [],
   duckDb: [],
   clickHouse: [],
-};
+});
 
 /** PostgreSQL `SET |` / `SHOW |` / `RESET |`: the settings a session may change. */
 export const PG_SETTINGS = words(`
@@ -192,7 +193,7 @@ iso_week=date part (isowk, isoww); tzoffset=date part (tz), DATEPART only
 `);
 
 /** `EXTRACT(| FROM …)` per dialect. */
-export const EXTRACT_FIELDS: Record<Dialect, Word[]> = {
+export const EXTRACT_FIELDS: Record<Dialect, Word[]> = pgFamily({
   tsql: [],
   pg: words(`century day decade dow doy epoch hour isodow isoyear julian microseconds millennium milliseconds minute month
 quarter second timezone timezone_hour timezone_minute week year`, "field"),
@@ -203,10 +204,10 @@ HOUR_MICROSECOND HOUR_SECOND HOUR_MINUTE DAY_MICROSECOND DAY_SECOND DAY_MINUTE D
 yearweek epoch century decade millennium era julian timezone timezone_hour timezone_minute`, "field"),
   sqlite: [],
   clickHouse: words("YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND", "field"),
-};
+});
 
 /** `INTERVAL n |` / `INTERVAL '1' |` units per dialect; MySQL's also for TIMESTAMPADD / TIMESTAMPDIFF's first argument. */
-export const INTERVAL_UNITS: Record<Dialect, Word[]> = {
+export const INTERVAL_UNITS: Record<Dialect, Word[]> = pgFamily({
   tsql: [],
   pg: words("YEAR MONTH DAY HOUR MINUTE SECOND YEAR_SP_TO_SP_MONTH DAY_SP_TO_SP_HOUR DAY_SP_TO_SP_MINUTE DAY_SP_TO_SP_SECOND HOUR_SP_TO_SP_MINUTE HOUR_SP_TO_SP_SECOND MINUTE_SP_TO_SP_SECOND", "interval unit"),
   mySql: EXTRACT_FIELDS.mySql.map((w) => ({ ...w, detail: "interval unit" })),
@@ -214,12 +215,12 @@ export const INTERVAL_UNITS: Record<Dialect, Word[]> = {
   duckDb: words("YEAR YEARS MONTH MONTHS DAY DAYS HOUR HOURS MINUTE MINUTES SECOND SECONDS MILLISECOND MILLISECONDS MICROSECOND MICROSECONDS WEEK WEEKS QUARTER QUARTERS DECADE CENTURY MILLENNIUM", "interval unit"),
   sqlite: [],
   clickHouse: words("NANOSECOND MICROSECOND MILLISECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR", "interval unit"),
-};
+});
 
 export const MYSQL_TIMESTAMP_UNITS = words("MICROSECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR", "unit");
 
 /** PostgreSQL / DuckDB `date_trunc('|'` / `date_part('|'` (inside the string: no quotes inserted). */
-export const STRING_DATEPARTS: Record<Dialect, Word[]> = {
+export const STRING_DATEPARTS: Record<Dialect, Word[]> = pgFamily({
   tsql: [],
   pg: words("microseconds milliseconds second minute hour day week month quarter year decade century millennium", "date part"),
   duckDb: words("microseconds milliseconds second minute hour day week month quarter year decade century millennium isoyear dow doy epoch", "date part"),
@@ -227,11 +228,11 @@ export const STRING_DATEPARTS: Record<Dialect, Word[]> = {
   oracle: [],
   sqlite: [],
   clickHouse: words("nanosecond microsecond millisecond second minute hour day week month quarter year", "date part"),
-};
+});
 
 // ---------------------------------------------------------------------------------------------- collations
 
-export const COLLATIONS: Record<Dialect, Word[]> = {
+export const COLLATIONS: Record<Dialect, Word[]> = pgFamily({
   tsql: words(`DATABASE_DEFAULT SQL_Latin1_General_CP1_CI_AS SQL_Latin1_General_CP1_CS_AS Latin1_General_CI_AS Latin1_General_CS_AS
 Latin1_General_CI_AI Latin1_General_100_CI_AS Latin1_General_100_CI_AS_SC Latin1_General_100_CI_AS_SC_UTF8
 Latin1_General_100_BIN2 Latin1_General_100_BIN2_UTF8 Latin1_General_BIN Latin1_General_BIN2 SQL_Latin1_General_CP1_CI_AI`, "collation"),
@@ -251,7 +252,7 @@ latin1_bin ascii_general_ci binary`, "collation"),
   duckDb: [...words("binary nocase noaccent nfc", "collation"), { label: "nocase.noaccent", detail: "collation", insert: '"nocase.noaccent"' }],
   oracle: words("BINARY BINARY_CI BINARY_AI USING_NLS_COMP USING_NLS_SORT USING_NLS_SORT_CI USING_NLS_SORT_AI GENERIC_M GENERIC_M_CI GENERIC_M_AI", "collation"),
   clickHouse: [],
-};
+});
 
 // ---------------------------------------------------------------------------------------------- CONVERT styles
 
@@ -268,7 +269,7 @@ export const TSQL_CONVERT_STYLES = pairs(`
 // ---------------------------------------------------------------------------------------------- DDL actions
 
 /** `ALTER TABLE t |`. */
-export const ALTER_TABLE_ACTIONS: Record<Dialect, Word[]> = {
+export const ALTER_TABLE_ACTIONS: Record<Dialect, Word[]> = pgFamily({
   tsql: words("ADD ALTER_SP_COLUMN DROP_SP_COLUMN DROP_SP_CONSTRAINT ADD_SP_CONSTRAINT WITH_SP_CHECK NOCHECK_SP_CONSTRAINT CHECK_SP_CONSTRAINT ENABLE_SP_TRIGGER DISABLE_SP_TRIGGER SWITCH REBUILD SET", "ALTER TABLE"),
   pg: words("ADD_SP_COLUMN ADD_SP_CONSTRAINT ALTER_SP_COLUMN DROP_SP_COLUMN DROP_SP_CONSTRAINT RENAME_SP_COLUMN RENAME_SP_TO RENAME_SP_CONSTRAINT SET_SP_SCHEMA OWNER_SP_TO ENABLE_SP_TRIGGER DISABLE_SP_TRIGGER ENABLE_SP_ROW_SP_LEVEL_SP_SECURITY ATTACH_SP_PARTITION DETACH_SP_PARTITION VALIDATE_SP_CONSTRAINT", "ALTER TABLE"),
   mySql: words("ADD_SP_COLUMN ADD_SP_INDEX ADD_SP_CONSTRAINT ADD_SP_PRIMARY_SP_KEY ADD_SP_FOREIGN_SP_KEY ALTER_SP_COLUMN MODIFY_SP_COLUMN CHANGE_SP_COLUMN DROP_SP_COLUMN DROP_SP_INDEX DROP_SP_FOREIGN_SP_KEY DROP_SP_PRIMARY_SP_KEY RENAME_SP_COLUMN RENAME_SP_INDEX RENAME_SP_TO ENGINE CONVERT_SP_TO_SP_CHARACTER_SP_SET AUTO_INCREMENT", "ALTER TABLE"),
@@ -276,10 +277,10 @@ export const ALTER_TABLE_ACTIONS: Record<Dialect, Word[]> = {
   duckDb: words("ADD_SP_COLUMN ALTER_SP_COLUMN DROP_SP_COLUMN RENAME_SP_COLUMN RENAME_SP_TO ADD_SP_PRIMARY_SP_KEY", "ALTER TABLE"),
   oracle: words("ADD MODIFY DROP_SP_COLUMN DROP_SP_CONSTRAINT ADD_SP_CONSTRAINT RENAME_SP_COLUMN RENAME_SP_TO RENAME_SP_CONSTRAINT ENABLE_SP_CONSTRAINT DISABLE_SP_CONSTRAINT SET_SP_UNUSED_SP_COLUMN DROP_SP_UNUSED_SP_COLUMNS MOVE SHRINK_SP_SPACE", "ALTER TABLE"),
   clickHouse: words("ADD_SP_COLUMN DROP_SP_COLUMN MODIFY_SP_COLUMN RENAME_SP_COLUMN COMMENT_SP_COLUMN ADD_SP_INDEX DROP_SP_INDEX MODIFY_SP_ORDER_SP_BY MODIFY_SP_TTL UPDATE DELETE_SP_WHERE DROP_SP_PARTITION DETACH_SP_PARTITION ATTACH_SP_PARTITION FREEZE MODIFY_SP_SETTING", "ALTER TABLE"),
-};
+});
 
 /** `ALTER TABLE t ADD |`. */
-export const ADD_WORDS: Record<Dialect, Word[]> = {
+export const ADD_WORDS: Record<Dialect, Word[]> = pgFamily({
   tsql: words("CONSTRAINT PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK DEFAULT", "ALTER TABLE ADD"),
   pg: words("COLUMN CONSTRAINT PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK EXCLUDE", "ALTER TABLE ADD"),
   mySql: words("COLUMN INDEX KEY CONSTRAINT PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK FULLTEXT SPATIAL PARTITION", "ALTER TABLE ADD"),
@@ -287,10 +288,10 @@ export const ADD_WORDS: Record<Dialect, Word[]> = {
   duckDb: words("COLUMN PRIMARY_SP_KEY", "ALTER TABLE ADD"),
   oracle: words("CONSTRAINT PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK PARTITION", "ALTER TABLE ADD"),
   clickHouse: words("COLUMN INDEX PROJECTION CONSTRAINT", "ALTER TABLE ADD"),
-};
+});
 
 /** `ALTER TABLE t DROP |`. */
-export const DROP_WORDS: Record<Dialect, Word[]> = {
+export const DROP_WORDS: Record<Dialect, Word[]> = pgFamily({
   tsql: words("COLUMN CONSTRAINT", "ALTER TABLE DROP"),
   pg: words("COLUMN CONSTRAINT", "ALTER TABLE DROP"),
   mySql: words("COLUMN INDEX KEY PRIMARY_SP_KEY FOREIGN_SP_KEY CONSTRAINT CHECK PARTITION", "ALTER TABLE DROP"),
@@ -298,10 +299,10 @@ export const DROP_WORDS: Record<Dialect, Word[]> = {
   duckDb: words("COLUMN", "ALTER TABLE DROP"),
   oracle: words("COLUMN CONSTRAINT PRIMARY_SP_KEY UNIQUE PARTITION UNUSED_SP_COLUMNS", "ALTER TABLE DROP"),
   clickHouse: words("COLUMN INDEX PROJECTION CONSTRAINT PARTITION", "ALTER TABLE DROP"),
-};
+});
 
 /** `ADD CONSTRAINT name |`. */
-export const CONSTRAINT_KINDS: Record<Dialect, Word[]> = {
+export const CONSTRAINT_KINDS: Record<Dialect, Word[]> = pgFamily({
   tsql: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK DEFAULT", "constraint"),
   pg: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK EXCLUDE", "constraint"),
   mySql: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
@@ -309,7 +310,7 @@ export const CONSTRAINT_KINDS: Record<Dialect, Word[]> = {
   duckDb: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
   oracle: words("PRIMARY_SP_KEY FOREIGN_SP_KEY UNIQUE CHECK", "constraint"),
   clickHouse: words("CHECK ASSUME", "constraint"),
-};
+});
 
 /** PostgreSQL / DuckDB `ALTER TABLE t ALTER COLUMN c |`. */
 export const ALTER_COLUMN_ACTIONS = words("TYPE SET_SP_DATA_SP_TYPE SET_SP_DEFAULT DROP_SP_DEFAULT SET_SP_NOT_SP_NULL DROP_SP_NOT_SP_NULL", "ALTER COLUMN");

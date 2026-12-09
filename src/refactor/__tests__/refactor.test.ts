@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { Dialect, FindUsagesResult, UsageHit } from "../../ipc/contract";
-import { DIALECT_LIST } from "../../engines";
+import { DIALECT_LIST, pgFamily } from "../../engines";
 import { applyEdits, counts, groupHits, localRenameText, targetKindOf, targetLabel } from "../refactor";
 
 const hit = (over: Partial<UsageHit>): UsageHit => ({
@@ -46,7 +46,7 @@ describe("local rename", () => {
   });
 
   // Phase D0e leftover: a plain-looking new name that is a reserved word must be delimited, or the edit breaks the query.
-  const RESERVED_RENAME: Record<Dialect, [newName: string, text: string][]> = {
+  const RESERVED_RENAME: Record<Dialect, [newName: string, text: string][]> = pgFamily({
     tsql: [["order", "[order]"], ["Select", "[Select]"], ["user", "[user]"], ["orders", "orders"]],
     pg: [["order", '"order"'], ["user", '"user"'], ["limit", '"limit"'], ["orders", "orders"]],
     sqlite: [["order", '"order"'], ["pragma", '"pragma"'], ["Group", '"Group"'], ["orders", "orders"]],
@@ -54,7 +54,7 @@ describe("local rename", () => {
     duckDb: [["order", '"order"'], ["qualify", '"qualify"'], ["pivot", '"pivot"'], ["orders", "orders"]],
     oracle: [["ORDER", '"ORDER"'], ["LEVEL", '"LEVEL"'], ["order", '"order"'], ["ORDERS", "ORDERS"]],
     clickHouse: [["order", "`order`"], ["Final", "`Final`"], ["settings", "`settings`"], ["orders", "orders"]],
-  };
+  });
 
   it.each(DIALECT_LIST)("%s: a reserved word as the new name is delimited the dialect's way, any case", (d) => {
     for (const [name, text] of RESERVED_RENAME[d]) expect(localRenameText("o", name, d), `${d} ${name}`).toBe(text);

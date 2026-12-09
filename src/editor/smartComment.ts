@@ -5,7 +5,7 @@
 import type { Dialect } from "../ipc/contract";
 import { getStream, type Token, type TokenStream } from "./completion/lexer";
 import { statementBoundsAt } from "./completion/sqlText";
-import { knownDialect } from "../engines";
+import { grammarDialect, knownDialect } from "../engines";
 
 export type CommentMode = "toggle" | "add" | "remove" | "block" | "statement" | "strip" | "section" | "docHeader" | "convert";
 
@@ -80,10 +80,12 @@ const DIALECT_LABEL: Record<Dialect, string> = {
   sqlite: "SQLite",
   duckDb: "DuckDB",
   clickHouse: "ClickHouse",
+  cockroachDb: "CockroachDB",
 };
 
 function supportsNestedBlockComments(d: Dialect): boolean {
-  return d === "tsql" || d === "pg" || d === "duckDb";
+  const g = grammarDialect(d);
+  return g === "tsql" || g === "pg" || g === "duckDb";
 }
 
 function linePrefixFor(d: Dialect, opts: CommentOptions): string {

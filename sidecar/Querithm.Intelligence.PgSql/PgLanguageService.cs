@@ -11,6 +11,13 @@ namespace Querithm.Intelligence.PgSql;
 /// </summary>
 public sealed class PgLanguageService : IDialectService
 {
+    /// <summary>The text is CockroachDB's (Phase D6): its own statement forms split as it reads them (<see cref="PgSplitter"/>).</summary>
+    readonly bool _cockroach;
+
+    public PgLanguageService() { }
+
+    internal PgLanguageService(bool cockroach) => _cockroach = cockroach;
+
     public Redaction RedactSecrets(string text) => PgRedaction.Redact(text);
 
     public void Forget(string docId) => Completion.DocumentCaches.Forget(docId);
@@ -33,9 +40,9 @@ public sealed class PgLanguageService : IDialectService
     public Classification Classify(string text)
     {
         var mayMisread = text.IndexOf('\\') >= 0;
-        var standard = Classify(text, PgTokenizer.Tokenize(text), standardStrings: true, mayMisread, withBatches: true);
+        var standard = Classify(text, PgTokenizer.Tokenize(text), standardStrings: true, mayMisread, withBatches: true, _cockroach);
         if (!mayMisread) return standard;
-        var other = Classify(text, PgTokenizer.Tokenize(text, standardStrings: false), standardStrings: false, flagReadingChanges: true, withBatches: false);
+        var other = Classify(text, PgTokenizer.Tokenize(text, standardStrings: false), standardStrings: false, flagReadingChanges: true, withBatches: false, _cockroach);
         var findings = standard.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
         foreach (var f in other.Destructive)
@@ -48,14 +55,14 @@ public sealed class PgLanguageService : IDialectService
         };
     }
 
-    static Classification Classify(string text, List<PgToken> tokens, bool standardStrings, bool flagReadingChanges, bool withBatches)
+    static Classification Classify(string text, List<PgToken> tokens, bool standardStrings, bool flagReadingChanges, bool withBatches, bool cockroach)
     {
         var scan = new Scan(standardStrings);
         var lineOf = withBatches ? LineIndex(text) : null;
         // One batch per statement: Npgsql would split them anyway, and per-statement execution lets server error
         // positions (relative to the statement) map to exact editor lines.
         var batches = new List<BatchInfo>();
-        foreach (var stmt in PgTokenizer.Statements(tokens))
+        foreach (var stmt in PgTokenizer.Statements(tokens, cockroach))
         {
             var words = stmt.Where(t => !t.IsTrivia).ToList();
             if (words.Count == 0) continue;
@@ -525,7 +532,7 @@ public sealed class PgLanguageService : IDialectService
                 if (t.Line > start) list.Add(new FoldingRange { StartLine = start, EndLine = t.Line });
             }
         }
-        foreach (var stmt in PgTokenizer.Statements(tokens))
+        foreach (var stmt in PgTokenizer.Statements(tokens, _cockroach))
         {
             var real = stmt.Where(t => !t.IsTrivia).ToList();
             if (real.Count == 0) continue;
@@ -557,18 +564,19 @@ public sealed class PgLanguageService : IDialectService
     /// qualifier (completion audit M6). Found once per text on the document completion reads next. Without one, the
     /// login's own search path (<paramref name="serverPath"/>: a role's <c>ALTER ROLE … SET search_path</c>), else public.
     /// </summary>
-    static PgCompletionRules RulesAt(string? docId, string? text, int offset, IReadOnlyList<string>? serverPath = null)
+    PgCompletionRules RulesAt(string? docId, string? text, int offset, IReadOnlyList<string>? serverPath = null)
     {
-        var fallback = serverPath is [{ Length: > 0 } first, ..] ? PgCompletionRules.PostgresFor(first, serverPath.Skip(1).Where(s => s.Length > 0).ToList()) : PgCompletionRules.Postgres;
+        var base_ = _cockroach ? PgCompletionRules.Cockroach : PgCompletionRules.Postgres;
+        var fallback = serverPath is [{ Length: > 0 } first, ..] ? PgCompletionRules.PostgresFor(first, serverPath.Skip(1).Where(s => s.Length > 0).ToList(), _cockroach) : base_;
         if (string.IsNullOrEmpty(text)) return fallback;
         offset = Math.Clamp(offset, 0, text.Length);
         List<string>? path = null;
-        foreach (var (end, schemas) in DocumentStatements.Scan(PgCompletionRules.Postgres, text, docId, "pg-search-path", (sts, _) => SearchPaths(sts)))
+        foreach (var (end, schemas) in DocumentStatements.Scan(base_, text, docId, _cockroach ? "crdb-search-path" : "pg-search-path", (sts, _) => SearchPaths(sts)))
         {
             if (end > offset) break;
             path = schemas;
         }
-        return path is { Count: > 0 } ? PgCompletionRules.PostgresFor(path[0], path.Skip(1).ToList()) : fallback;
+        return path is { Count: > 0 } ? PgCompletionRules.PostgresFor(path[0], path.Skip(1).ToList(), _cockroach) : fallback;
     }
 
     /// <summary>Each SET search_path / SET SCHEMA of the document: where it ends and its schemas, "$user" left out.</summary>

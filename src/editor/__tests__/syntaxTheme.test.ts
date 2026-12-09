@@ -94,7 +94,7 @@ const DIALECT_LANGUAGES = DIALECT_LIST.map((d) => [d, LANGUAGES[d].tokens()] as 
 const specificity = (rule: string, token: string) => (rule === "" ? 0 : token === rule || token.startsWith(`${rule}.`) ? rule.split(".").length : -1);
 
 describe("SQL syntax themes: token coverage", () => {
-  it("covers all seven dialects", () => expect(DIALECT_LANGUAGES.map(([d]) => d)).toEqual(["tsql", "pg", "sqlite", "mySql", "duckDb", "oracle", "clickHouse"]));
+  it("covers every dialect", () => expect(DIALECT_LANGUAGES.map(([d]) => d)).toEqual(["tsql", "pg", "sqlite", "mySql", "duckDb", "oracle", "clickHouse", "cockroachDb"]));
 
   it.each(DIALECT_LANGUAGES)("every %s token kind has a rule (identifiers are not left as plain text)", (_, lang) => {
     const missing = [...emittedTokens(lang)].filter((t) => !UNSTYLED.has(t) && !TOKEN_ROLES.some((r) => specificity(r.token, t) > 0));

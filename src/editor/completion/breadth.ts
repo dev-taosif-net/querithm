@@ -3,6 +3,7 @@
 // SQL). Each answers what fits there — the views after DROP VIEW, a table's columns after ALTER TABLE t DROP COLUMN,
 // the date parts in DATEADD(| — where the general clause model offered statement templates or every function. A slot it
 // does not know returns undefined, and the general model answers as before.
+import { grammarDialect } from "../../engines";
 import type { Dialect, ObjectKind } from "../../ipc/contract";
 import type { Token } from "./lexer";
 import * as L from "./wordLists";
@@ -152,8 +153,9 @@ function skipIfExists(T: Token[], j: number): number {
  * The slot at the cursor, when it is one of context breadth's. `T`: the code tokens; `s`: the statement's first token;
  * `k`: the token before the word being typed (before its qualifier, when one is typed); `prefix`: the word.
  */
-export function breadthAt(T: Token[], s: number, k: number, dialect: Dialect, prefix: string, text = "", at = -1): Special | undefined {
+export function breadthAt(T: Token[], s: number, k: number, asked: Dialect, prefix: string, text = "", at = -1): Special | undefined {
   if (s < 0 || k < s) return undefined;
+  const dialect = grammarDialect(asked);
   const local1 = local(T, s, k, dialect, text);
   if (local1) return local1;
   const open = innermostOpen(T, s, k);
@@ -768,7 +770,8 @@ const DATEPART_STRING_FUNCS = new Set(["DATE_TRUNC", "DATE_PART", "DATEDIFF", "D
  * Inside the string at `idx` (its text up to the cursor in `inside`): PostgreSQL / DuckDB `nextval('|` (a sequence) and
  * `date_trunc('|` (a date part), the first argument of the call.
  */
-export function stringSlot(T: Token[], idx: number, d: Dialect): Special | undefined {
+export function stringSlot(T: Token[], idx: number, asked: Dialect): Special | undefined {
+  const d = grammarDialect(asked);
   if (d !== "pg" && d !== "duckDb") return undefined;
   if (!P(T[idx - 1], "(")) return undefined;
   const fn = W(T[idx - 2]);
