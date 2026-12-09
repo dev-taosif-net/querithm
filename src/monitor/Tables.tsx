@@ -199,21 +199,23 @@ export function IoPane({ model }: { model: MonitorModel }) {
  * statistics report CPU and logical reads; MySQL's statement digests report rows examined (in the logical-reads field) and
  * no CPU time; Oracle's V$SQLSTATS reports CPU, buffer gets (in the logical-reads field) and user I/O wait, by SQL_ID;
  * ClickHouse's system.query_log reports CPU and rows read (in the logical-reads field), by normalized query hash.
+ * TiDB's statement summary (D7) reports keys TiKV scanned (in the logical-reads field) and CPU only where Top SQL is on, by digest.
  */
-type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats" | "queryLog";
+type TopQuerySource = "statistics" | "pgStatStatements" | "digests" | "sqlStats" | "stmtSummary" | "queryLog";
 const TOP_QUERY_SOURCE: Record<Engine, TopQuerySource> = {
-  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats", clickHouse: "queryLog",
+  mssql: "statistics", pg: "pgStatStatements", sqlite: "statistics", mySql: "digests", duckDb: "statistics", oracle: "sqlStats", tiDb: "stmtSummary", clickHouse: "queryLog",
 };
-const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets", queryLog: "rows read" };
-const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID", queryLog: "Normalized hash" };
+const READS_LABEL: Record<TopQuerySource, string> = { statistics: "logical reads", pgStatStatements: "shared blocks", digests: "rows examined", sqlStats: "buffer gets", stmtSummary: "keys scanned", queryLog: "rows read" };
+const HASH_TITLE: Record<TopQuerySource, string> = { statistics: "Query hash", pgStatStatements: "Query id", digests: "Digest", sqlStats: "SQL_ID", stmtSummary: "Digest", queryLog: "Normalized hash" };
 
 export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorModel; engine: Engine; onOpenText: (text: string) => void }) {
   useTopics(model, ["top", "texts", "status", "connection"]);
   const source = TOP_QUERY_SOURCE[engine];
   const pg = source === "pgStatStatements";
-  const cpu = source === "statistics" || source === "sqlStats" || source === "queryLog";
+  // TiDB's summary has CPU only where Top SQL is on: the column shows (a dash where none), the default order stays duration.
+  const cpu = source === "statistics" || source === "sqlStats" || source === "stmtSummary" || source === "queryLog";
   const io = pg || source === "sqlStats";
-  const [order, setOrder] = useState(cpu ? "cpu" : "duration");
+  const [order, setOrder] = useState(cpu && source !== "stmtSummary" ? "cpu" : "duration");
   const [since, setSince] = useState(false);
   useEffect(() => {
     void rpc("monitor.setTopQueries", { monitorId: model.monitorId, orderBy: order, sinceStart: since }).catch(() => {});
@@ -247,6 +249,7 @@ export function TopQueriesPane({ model, engine, onOpenText }: { model: MonitorMo
         {pg && <span className="text-muted">pg_stat_statements reports no CPU time.</span>}
         {source === "digests" && <span className="text-muted">Statement digests report no CPU time.</span>}
         {source === "sqlStats" && <span className="text-muted">Cursors in the shared pool (V$SQLSTATS): a statement aged out of it is no longer counted.</span>}
+        {source === "stmtSummary" && <span className="text-muted">TiDB's statement summary starts again every tidb_stmt_summary_refresh_interval (30 minutes by default).</span>}
         {source === "queryLog" && <span className="text-muted">Queries finished since the monitor started (system.query_log, written every few seconds).</span>}
       </div>
       <VirtualTable rows={rows} columns={cols} rowKey={(q) => `${q.queryHash}|${q.database}`} onRowClick={(q) => { const t = q.textId ? model.texts.get(q.textId) : undefined; if (t) onOpenText(t); }} testId="top-table" />

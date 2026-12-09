@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Querithm.Contract;
+using Querithm.Core;
 using static Querithm.Tests.Integration.OracleScriptIntegrationTests;
 
 namespace Querithm.Tests.Integration;
@@ -130,6 +131,263 @@ public sealed class OracleCompareTests
             Assert.Equal("-0100-03-04 05:06:07.250", await ScalarAsync(c, "SELECT LTRIM(TO_CHAR(t, 'SYYYY-MM-DD HH24:MI:SS.FF3')) FROM q_fix_bc_tgt WHERE id = 1"));
             Assert.Equal("-0100-03-04", await ScalarAsync(c, "SELECT LTRIM(TO_CHAR(d, 'SYYYY-MM-DD')) FROM q_fix_bc_tgt WHERE id = 1"));
             foreach (var t in new[] { "q_fix_bc_src", "q_fix_bc_tgt" }) await DropAsync(c, "TABLE", t);
+        }
+    }
+
+    /// <summary>
+    /// BC DATE and TIMESTAMP keys line up by value (before: "is not a date/time" and the compare stopped midway), and the
+    /// sync block writes BC keys back as BC; NVARCHAR2 keys with characters above U+FFFF and in U+E000–U+FFFF arrive in
+    /// code-point order (before: UTF-16 BINARY order, which the merge refused as out of order).
+    /// </summary>
+    [IntegrationFact]
+    public async Task BC_date_and_timestamp_keys_and_NVARCHAR2_keys_above_U_FFFF_line_up_and_sync()
+    {
+        string[] tables = ["q_fu_bck_src", "q_fu_bck_tgt", "q_fu_nk_src", "q_fu_nk_tgt"];
+        await using (var c = await OpenAsync())
+        {
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+            await RunScriptAsync(c, """
+                CREATE TABLE q_fu_bck_src (d DATE, t TIMESTAMP(9), v NUMBER, PRIMARY KEY (d, t));
+                CREATE TABLE q_fu_bck_tgt (d DATE, t TIMESTAMP(9), v NUMBER, PRIMARY KEY (d, t));
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0001-12-31', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0001-12-31 23:59:59', 'SYYYY-MM-DD HH24:MI:SS'), 3);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0004-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0004-02-29 01:02:03.5', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 6);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('-0100-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0100-03-01', 'SYYYY-MM-DD'), 7);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
+                INSERT INTO q_fu_bck_src VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-4712-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-4712-01-01 00:00:00.000000001', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 1);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('-0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 20);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0100-03-04 05:06:07', 'SYYYY-MM-DD HH24:MI:SS'), TO_TIMESTAMP('0100-03-04 05:06:07.25', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 2);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('0001-01-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('0001-01-01', 'SYYYY-MM-DD'), 4);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0004-02-29', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0004-02-29 01:02:03.5', 'SYYYY-MM-DD HH24:MI:SS.FF9'), 6);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('-0100-03-01', 'SYYYY-MM-DD'), TO_TIMESTAMP('-0100-03-01', 'SYYYY-MM-DD'), 7);
+                INSERT INTO q_fu_bck_tgt VALUES (TO_DATE('2026-01-02', 'SYYYY-MM-DD'), TO_TIMESTAMP('2026-01-02', 'SYYYY-MM-DD'), 5);
+                CREATE TABLE q_fu_nk_src (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_nk_tgt (k NVARCHAR2(10) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('a'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\E000x'), 1);
+                INSERT INTO q_fu_nk_src VALUES (UNISTR('\D83D\DE01'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('a'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\FF21'), 2);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_nk_tgt VALUES (UNISTR('\E000y'), 1);
+                COMMIT;
+                """);
+        }
+        try
+        {
+            await using var h = await OracleS11Host.OpenAsync();
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") });
+            var done = await WaitAsync(h, start.CompareId);
+            Assert.Null(done.Error);
+            // -0001-12-31 and the Julian leap day -0100-02-29 only in the source, 0100-03-04 (AD) and -0100-03-01 only in the
+            // target (the leap day is a key of its own), -0100-03-04 differs in v; -0004-02-29 (a BC leap day) is identical.
+            Assert.Equal((2, 2, 1, 4), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Contains("TO_DATE('-0001-12-31 00:00:00', 'SYYYY-MM-DD HH24:MI:SS')", sync.Sql);
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
+            var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bck_src"), Target = Table(h, "q_fu_bck_tgt") })).CompareId);
+            Assert.Null(again.Error);
+            Assert.Equal((0, 7), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+
+            var n = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_nk_src"), Target = Table(h, "q_fu_nk_tgt") });
+            var nd = await WaitAsync(h, n.CompareId);
+            Assert.Null(nd.Error);
+            // U+E000 x and the second emoji only in the source, U+E000 y only in the target, U+FF21 differs.
+            Assert.Equal((2, 1, 1, 2), (nd.SourceOnly, nd.TargetOnly, nd.Different, nd.Identical));
+            var nsync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = n.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Equal(ExecState.Done, (await h.RunAsync(nsync.Sql)).State);
+            var nagain = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_nk_src"), Target = Table(h, "q_fu_nk_tgt") })).CompareId);
+            Assert.Null(nagain.Error);
+            Assert.Equal((0, 5), (nagain.Different + nagain.SourceOnly + nagain.TargetOnly, nagain.Identical));
+        }
+        finally
+        {
+            await using var c = await OpenAsync();
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+        }
+    }
+
+    /// <summary>
+    /// NVARCHAR2(2000) keys whose AL32UTF8 form is longer than the 4,000 bytes TO_CHAR returns (ORA-01401 before) and that
+    /// hold characters above U+FFFF and in U+E000–U+FFFF — also past the first 1,000 characters — line up in code-point
+    /// order, from tables and from custom queries alike, and the sync leaves both sides identical. Before, such keys kept
+    /// UTF-16 order and the merge stopped them as out of order.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Long_NVARCHAR2_keys_with_characters_above_U_FFFF_line_up_from_tables_and_queries()
+    {
+        string[] tables = ["q_fu_lk_src", "q_fu_lk_tgt", "q_fu_lv_src", "q_fu_lv_tgt", "q_fu_lc_src", "q_fu_lc_tgt", "q_fu_pc_src", "q_fu_pc_tgt", "q_fu_bc_src", "q_fu_bc_tgt"];
+        await using (var c = await OpenAsync())
+        {
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+            await RunScriptAsync(c, """
+                CREATE TABLE q_fu_lk_src (k NVARCHAR2(2000) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_lk_tgt (k NVARCHAR2(2000) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_lk_src VALUES (RPAD(N'a', 1200, N'a') || UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_lk_src VALUES (RPAD(N'a', 1200, N'a') || UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_lk_src VALUES (RPAD(N'a', 1200, N'a') || UNISTR('\E000'), 1);
+                INSERT INTO q_fu_lk_src VALUES (RPAD(UNISTR('\20AC'), 1500, UNISTR('\20AC')), 1);
+                INSERT INTO q_fu_lk_src VALUES (RPAD(UNISTR('\20AC'), 1500, UNISTR('\20AC')) || UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_lk_src VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_lk_src VALUES (UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (RPAD(N'a', 1200, N'a') || UNISTR('\D83D\DE00'), 2);
+                INSERT INTO q_fu_lk_tgt VALUES (RPAD(N'a', 1200, N'a') || UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (RPAD(UNISTR('\20AC'), 1500, UNISTR('\20AC')), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (RPAD(UNISTR('\20AC'), 1500, UNISTR('\20AC')) || UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\D83D\DE00'), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\FF21'), 1);
+                INSERT INTO q_fu_lk_tgt VALUES (UNISTR('\E001'), 1);
+                INSERT INTO q_fu_lk_src SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lk_tgt SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                CREATE TABLE q_fu_lv_src (k VARCHAR2(4000) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_lv_tgt (k VARCHAR2(4000) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_lv_src SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lv_tgt SELECT RPAD('a', 2500, 'a') || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b', 'd'));
+                INSERT INTO q_fu_lv_src SELECT 'a' || RPAD(UNISTR('\0301'), 1100, UNISTR('\0301')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('Y', 'X'));
+                INSERT INTO q_fu_lv_tgt SELECT 'a' || RPAD(UNISTR('\0301'), 1100, UNISTR('\0301')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('Y', 'X'));
+                CREATE TABLE q_fu_lc_src (k VARCHAR2(1000 CHAR) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_lc_tgt (k VARCHAR2(1000 CHAR) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_lc_src SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                INSERT INTO q_fu_lc_tgt SELECT RPAD(UNISTR('\20AC'), 700, UNISTR('\20AC')) || column_value, 1 FROM TABLE(sys.odcivarchar2list('c', 'a', 'b'));
+                CREATE TABLE q_fu_pc_src (k NCHAR(10) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_pc_tgt (k NCHAR(10) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_pc_src VALUES (N'ab', 1);
+                INSERT INTO q_fu_pc_src VALUES (N'ab' || UNISTR('\0009'), 1);
+                INSERT INTO q_fu_pc_src VALUES (N'a', 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'ab', 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'ab' || UNISTR('\0009'), 1);
+                INSERT INTO q_fu_pc_tgt VALUES (N'a', 2);
+                CREATE TABLE q_fu_bc_src (k CHAR(3) PRIMARY KEY, v NUMBER);
+                CREATE TABLE q_fu_bc_tgt (k CHAR(3) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_fu_bc_src VALUES ('   ', 1);
+                INSERT INTO q_fu_bc_src VALUES (CHR(9) || 'x', 1);
+                INSERT INTO q_fu_bc_tgt VALUES ('   ', 1);
+                INSERT INTO q_fu_bc_tgt VALUES (CHR(9) || 'x', 2);
+                COMMIT;
+                """);
+        }
+        try
+        {
+            await using var h = await OracleS11Host.OpenAsync();
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") });
+            var done = await WaitAsync(h, start.CompareId);
+            Assert.Null(done.Error);
+            // 1,200 a + U+E000 only in the source, U+E001 only in the target, 1,200 a + 😀 differs in v; the three keys of
+            // 700 € (2,100 bytes) that differ only after NLSSORT's 2,000-byte key are told apart (they tied before).
+            Assert.Equal((1, 1, 1, 8), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+
+            // The same keys through custom queries (their column types come from the driver).
+            var queries = await h.Rpc.DataCompareStart(new DataCompareParams
+            {
+                Source = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lk_src" },
+                Target = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lk_tgt" },
+                Key = ["K"],
+            });
+            var q = await WaitAsync(h, queries.CompareId);
+            Assert.Null(q.Error);
+            Assert.Equal((1, 1, 1, 8), (q.SourceOnly, q.TargetOnly, q.Different, q.Identical));
+
+            // VARCHAR2(4000) keys sharing their first 2,500 bytes.
+            var lv = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lv_src"), Target = Table(h, "q_fu_lv_tgt") })).CompareId);
+            Assert.Null(lv.Error);
+            // ... and keys of a letter and 1,100 combining marks (2,202 bytes with the last character, one "complete character" to SUBSTRC) that
+            // differ only in their last character.
+            Assert.Equal((0, 1, 0, 5), (lv.SourceOnly, lv.TargetOnly, lv.Different, lv.Identical));
+
+            // VARCHAR2(1000 CHAR) keys of 700 € (2,100 bytes) through custom queries, whose column type says no CHAR.
+            var lc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams
+            {
+                Source = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lc_src" },
+                Target = new DataCompareSide { SessionId = h.Sid, Database = OracleS11Host.Db, Query = "SELECT k, v FROM q_fu_lc_tgt" },
+                Key = ["K"],
+            })).CompareId);
+            Assert.Null(lc.Error);
+            Assert.Equal((0, 0, 0, 3), (lc.SourceOnly, lc.TargetOnly, lc.Different, lc.Identical));
+
+            // NCHAR keys compare without their padding on both sides: 'ab' before 'ab' + TAB, as the merge orders them
+            // (TO_CHAR kept the blanks, so the server put 'ab' + TAB first and the merge stopped).
+            var pc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_pc_src"), Target = Table(h, "q_fu_pc_tgt") })).CompareId);
+            Assert.Null(pc.Error);
+            Assert.Equal((0, 0, 1, 2), (pc.SourceOnly, pc.TargetOnly, pc.Different, pc.Identical));
+            // An all-blank CHAR key is empty text to the merge, so the server sorts it first too (NLSSORT alone kept its
+            // blanks and put it after CHR(9) || 'x').
+            var bc = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_bc_src"), Target = Table(h, "q_fu_bc_tgt") })).CompareId);
+            Assert.Null(bc.Error);
+            Assert.Equal((0, 0, 1, 1), (bc.SourceOnly, bc.TargetOnly, bc.Different, bc.Identical));
+
+            // A fresh table compare to sync from: the compares above replaced the first one (a tab keeps only the latest few).
+            var fresh = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") });
+            Assert.Null((await WaitAsync(h, fresh.CompareId)).Error);
+            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = fresh.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
+            var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_lk_src"), Target = Table(h, "q_fu_lk_tgt") })).CompareId);
+            Assert.Null(again.Error);
+            Assert.Equal((0, 10), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+        }
+        finally
+        {
+            await using var c = await OpenAsync();
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+        }
+    }
+
+    /// <summary>
+    /// A TIMESTAMP WITH TIME ZONE key before year 1 and DATE keys on Julian-only leap days (1500-02-29) line up by value
+    /// and sync (before: "not a date/time" midway); a key written with a time zone region is refused with that reason
+    /// before any sync script exists.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Offset_keys_before_year_1_and_Julian_leap_days_line_up_and_a_region_key_is_refused_with_the_reason()
+    {
+        string[] tables = ["q_fu_tz_src", "q_fu_tz_tgt", "q_fu_rg_src", "q_fu_rg_tgt"];
+        await using (var c = await OpenAsync())
+        {
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
+            await RunScriptAsync(c, """
+                CREATE TABLE q_fu_tz_src (t TIMESTAMP(6) WITH TIME ZONE, d DATE, v NUMBER);
+                CREATE TABLE q_fu_tz_tgt (t TIMESTAMP(6) WITH TIME ZONE, d DATE, v NUMBER);
+                INSERT INTO q_fu_tz_src VALUES (TO_TIMESTAMP_TZ('-0100-03-04 05:06:07.25 +05:00', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'), TO_DATE('1500-02-29', 'SYYYY-MM-DD'), 1);
+                INSERT INTO q_fu_tz_src VALUES (TO_TIMESTAMP_TZ('-0004-02-29 00:00:00 -08:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1500-03-01', 'SYYYY-MM-DD'), 1);
+                INSERT INTO q_fu_tz_src VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1582-10-04', 'SYYYY-MM-DD'), 1);
+                INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('-0100-03-04 05:06:07.25 +05:00', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'), TO_DATE('1500-02-29', 'SYYYY-MM-DD'), 2);
+                INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1582-10-04', 'SYYYY-MM-DD'), 1);
+                INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1582-10-15', 'SYYYY-MM-DD'), 1);
+                CREATE TABLE q_fu_rg_src (t TIMESTAMP WITH TIME ZONE, v NUMBER);
+                CREATE TABLE q_fu_rg_tgt (t TIMESTAMP WITH TIME ZONE, v NUMBER);
+                INSERT INTO q_fu_rg_src VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 Europe/Paris', 'SYYYY-MM-DD HH24:MI:SS TZR'), 1);
+                INSERT INTO q_fu_rg_tgt VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 Europe/Paris', 'SYYYY-MM-DD HH24:MI:SS TZR'), 1);
+                COMMIT;
+                """);
+        }
+        try
+        {
+            await using var h = await OracleS11Host.OpenAsync();
+            // Oracle refuses a TIMESTAMP WITH TIME ZONE primary key (ORA-02329): the key is chosen, as a user would.
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_tz_src"), Target = Table(h, "q_fu_tz_tgt"), Key = ["T", "D"] });
+            var done = await WaitAsync(h, start.CompareId);
+            Assert.Null(done.Error);
+            // -0004-02-29 −08:00 only in the source, 1582-10-15 only in the target, the BC +05:00 / 1500-02-29 key differs in v.
+            Assert.Equal((1, 1, 1, 1), (done.SourceOnly, done.TargetOnly, done.Different, done.Identical));
+            var sync = await h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true, Update = true, Delete = true });
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sync.Sql)).State);
+            var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_tz_src"), Target = Table(h, "q_fu_tz_tgt"), Key = ["T", "D"] })).CompareId);
+            Assert.Null(again.Error);
+            Assert.Equal((0, 3), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+
+            var region = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_rg_src"), Target = Table(h, "q_fu_rg_tgt"), Key = ["T"] })).CompareId);
+            Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Error, StringComparison.OrdinalIgnoreCase);
+            var noSync = await Assert.ThrowsAsync<QuerithmException>(() =>
+                h.Rpc.DataCompareSyncSql(new DataSyncSqlParams { CompareId = region.CompareId, Insert = true, Update = true, Delete = true }));
+            Assert.Contains("nothing to sync", noSync.Message);
+        }
+        finally
+        {
+            await using var c = await OpenAsync();
+            foreach (var t in tables) await DropAsync(c, "TABLE", t);
         }
     }
 

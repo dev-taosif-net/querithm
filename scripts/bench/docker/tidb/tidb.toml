@@ -1,0 +1,8 @@
+# Phase D7 TiDB fixture configuration (development only). TLS with the certificate start.sh mints; plain connections stay
+# allowed so the tests can show both (require-secure-transport off).
+[security]
+ssl-cert = "/tmp/querithm-tls/server.pem"
+ssl-key = "/tmp/querithm-tls/server-key.pem"
+
+[log]
+level = "warn"

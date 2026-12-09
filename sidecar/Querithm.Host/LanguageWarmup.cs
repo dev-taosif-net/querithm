@@ -55,6 +55,7 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
     internal static string CatalogKey(Engine engine) => engine switch
     {
         Engine.Mssql => "mssql", Engine.Pg => "pg", Engine.MySql => "mysql", Engine.Oracle => "oracle", Engine.Sqlite => "sqlite", Engine.DuckDb => "duckdb", Engine.ClickHouse => "clickhouse",
+        Engine.TiDb => "mysql", // Phase D7: MySQL's dialect and built-ins
         _ => engine.ToString().ToLowerInvariant(),
     };
 }

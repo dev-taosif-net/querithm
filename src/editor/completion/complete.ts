@@ -1,5 +1,5 @@
 // Tier-1 completion (§9 context table). Synchronous, from the cached SchemaIndex; never throws.
-import type { CompletionKind, Dialect, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
+import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { lastStartingBefore, neverAlias, scan } from "./scanner";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, resolveTable, synonymTarget } from "./schemaIndex";
@@ -217,7 +217,7 @@ export function complete(req: CompletionRequest): CompletionResult {
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
-    items = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase).build();
+    items = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase, req.engine).build();
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
@@ -495,6 +495,7 @@ class Builder {
     private readonly rowCounts?: Map<number, RowInfo>,
     private readonly aliasMask = "",
     private readonly otherDatabase?: (database: string) => SchemaIndex | null | undefined,
+    private readonly engine?: Engine,
   ) {
     const { text, base } = region;
     this.openQuote = openQuoteAt(text, ctx.prefixStart - base, dialect);
@@ -597,13 +598,13 @@ class Builder {
         case "values": if (slot === "argValue") this.argValue(); else this.values(); break;
         default:
           this.statementTemplates();
-          this.keywords(statementStartKeywords(this.dialect), 8);
+          this.keywords(statementStartKeywords(this.dialect, this.engine), 8);
           if (/^[@:$]/.test(this.ctx.prefix)) this.variables(1);
           break;
       }
       if (this.nextStatement && clause !== "unknown") {
         this.statementTemplates();
-        this.keywords(statementStartKeywords(this.dialect), 9);
+        this.keywords(statementStartKeywords(this.dialect, this.engine), 9);
       }
     }
     return this.finalize(objectContext);
@@ -701,7 +702,7 @@ class Builder {
     // `DROP TABLE t` then a new line: the next statement may start (never inside a string or comment).
     if (sp.kind === "none" && this.nextStatement && !this.ctx.specialInText) {
       this.statementTemplates();
-      this.keywords(statementStartKeywords(this.dialect), 9);
+      this.keywords(statementStartKeywords(this.dialect, this.engine), 9);
     }
   }
 
@@ -1029,7 +1030,7 @@ class Builder {
       }
     }
     if (schema === undefined) {
-      for (const f of builtinFunctions(this.dialect)) {
+      for (const f of builtinFunctions(this.dialect, this.engine)) {
         const bare = niladicFunctions(this.dialect).has(f);
         this.cands.push({ label: f, kind: "func", detail: "built-in function", group: group + 1, insertText: bare ? f : `${f}($0)`, isSnippet: !bare });
       }

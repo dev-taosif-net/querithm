@@ -14,7 +14,7 @@ const ENGINE_TRAITS = {
   defaultPort: "number|null", defaultAuth: "string", defaultUser: "string|null", defaultDatabase: "string|null", statisticsIo: "boolean",
   statisticsTime: "boolean", actualPlan: "string", actualPlanConfirm: "string|null", actualPlanRun: "string|null", trace: "boolean", debugger: "boolean",
   synonyms: "boolean", packages: "boolean", foreignServers: "boolean", dbLinks: "boolean", serverObjects: "boolean", linkedServersLabel: "string|null", triggerFunctions: "boolean",
-  procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object", hidden: "boolean",
+  procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object", hidden: "boolean|undefined",
 } satisfies Record<keyof EngineTraits, string>;
 
 const DIALECT_TRAITS = {
@@ -32,7 +32,8 @@ describe("engine table", () => {
 
   it.each(ENGINE_LIST)("%s answers every trait with a value of the right type", (e) => {
     const t = ENGINES[e];
-    expect(Object.keys(t).sort()).toEqual(Object.keys(ENGINE_TRAITS).sort());
+    // `hidden` is set only on an engine behind the sidecar's flag (Phase D7).
+    expect(Object.keys(t).sort()).toEqual(Object.keys(ENGINE_TRAITS).filter((k) => k !== "hidden" || t.hidden !== undefined).sort());
     for (const [k, want] of Object.entries(ENGINE_TRAITS)) expect(want.split("|"), `${e}.${k}`).toContain(typeOf(t[k as keyof EngineTraits]));
     expect(t.label && t.shortLabel && t.badge).toBeTruthy();
     expect(["withRun", "explainAnalyze", "none"]).toContain(t.actualPlan);
@@ -148,9 +149,10 @@ describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
     expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    // Every engine but one behind the hidden-engine flag (Phase D5: ClickHouse).
+    // Phase D7: a hidden engine (TiDB, behind the sidecar's dev setting) is in none of the lists Querithm names itself by.
     expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
-    for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e) && !ENGINES[e].hidden);
+    expect(ENGINES.tiDb.hidden).toBe(true);
+    for (const e of ENGINE_LIST) if (!ENGINES[e].hidden) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e));
   });
 
   it("joins list labels without a serial comma, with and / or", () => {

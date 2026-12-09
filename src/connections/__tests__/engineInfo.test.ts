@@ -7,7 +7,7 @@ vi.mock("../../ipc/client", () => ({ rpc }));
 import { loadEngineInfo, offeredEngines } from "../engineInfo";
 
 const info = (engine: EngineInfo["engine"], exposed: boolean): EngineInfo => ({
-  engine, dialect: engine === "mssql" ? "tsql" : engine, name: engine, exposed, defaultAuth: "none", authKinds: [], locations: ["server"],
+  engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine, name: engine, exposed, defaultAuth: "none", authKinds: [], locations: ["server"],
 });
 
 describe("engines the sidecar exposes (system.engines)", () => {

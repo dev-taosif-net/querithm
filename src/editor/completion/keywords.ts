@@ -1,5 +1,5 @@
 // Static word tables for the tier-1 scanner and completion (§9). Pure data, per dialect.
-import type { Dialect } from "../../ipc/contract";
+import type { Dialect, Engine } from "../../ipc/contract";
 
 const set = (s: string): Set<string> => new Set(s.trim().split(/\s+/));
 
@@ -356,8 +356,8 @@ const FUNCS: Record<Dialect, string[]> = {
   tsql: TSQL_FUNCS.split(/\s+/), pg: PG_FUNCS.split(/\s+/), sqlite: SQLITE_FUNCS.split(/\s+/), mySql: MYSQL_FUNCS.split(/\s+/),
   duckDb: DUCKDB_FUNCS.split(/\s+/), oracle: ORACLE_FUNCS.split(/\s+/), clickHouse: CLICKHOUSE_FUNCS.split(/\s+/),
 };
-export function builtinFunctions(dialect: Dialect): string[] {
-  return FUNCS[dialect];
+export function builtinFunctions(dialect: Dialect, engine?: Engine): string[] {
+  return plus(FUNCS[dialect], "func", dialect, engine, ENGINE_FUNCS);
 }
 
 /**
@@ -505,8 +505,31 @@ const STMT_KW: Record<Dialect, string[]> = {
   tsql: STMT_KW_T, pg: STMT_KW_P, sqlite: STMT_KW_S, mySql: STMT_KW_M, duckDb: STMT_KW_D, oracle: STMT_KW_O, clickHouse: STMT_KW_C,
 };
 
-export function statementStartKeywords(dialect: Dialect): string[] {
-  return STMT_KW[dialect];
+/**
+ * Phase D7: an engine's own words on top of its dialect's (TiDB reads MySQL's dialect): statement starts and built-in
+ * functions only that engine runs. Checked on TiDB 8.5.8 (every function answers, none is unknown).
+ */
+const ENGINE_STMT_KW: Partial<Record<Engine, string[]>> = {
+  tiDb: kw(`BATCH ON | FLASHBACK TABLE | FLASHBACK DATABASE | RECOVER TABLE | SPLIT TABLE | IMPORT INTO | ADMIN SHOW DDL JOBS |
+TRACE | PLAN REPLAYER DUMP EXPLAIN | BACKUP DATABASE | RESTORE DATABASE`),
+};
+const ENGINE_FUNCS: Partial<Record<Engine, string[]>> = {
+  tiDb: `TIDB_VERSION TIDB_IS_DDL_OWNER TIDB_PARSE_TSO TIDB_PARSE_TSO_LOGICAL TIDB_CURRENT_TSO TIDB_BOUNDED_STALENESS
+TIDB_DECODE_KEY TIDB_DECODE_PLAN TIDB_DECODE_BINARY_PLAN TIDB_DECODE_SQL_DIGESTS TIDB_ENCODE_SQL_DIGEST TIDB_SHARD
+TIDB_ROW_CHECKSUM CURRENT_RESOURCE_GROUP`.split(/\s+/),
+};
+const withEngine = new Map<string, string[]>();
+function plus(base: string[], kind: string, dialect: Dialect, engine: Engine | undefined, extra: Partial<Record<Engine, string[]>>): string[] {
+  const own = engine ? extra[engine] : undefined;
+  if (!own) return base;
+  const key = `${kind}:${dialect}:${engine}`;
+  let list = withEngine.get(key);
+  if (!list) withEngine.set(key, (list = base.concat(own)));
+  return list;
+}
+
+export function statementStartKeywords(dialect: Dialect, engine?: Engine): string[] {
+  return plus(STMT_KW[dialect], "stmt", dialect, engine, ENGINE_STMT_KW);
 }
 
 export function clauseKeywords(clause: string, dialect: Dialect): string[] {

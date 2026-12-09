@@ -13,7 +13,7 @@ public sealed partial class MySqlReferenceFinder
     public IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) =>
         offsets.Count == 0 ? new HashSet<int>() : SelectItems.SetOperationOrderItems(Code(text), offsets);
 
-    static List<PgToken> Code(string text)
+    List<PgToken> Code(string text)
     {
         var code = new List<PgToken>();
         foreach (var t in Flatten(text))

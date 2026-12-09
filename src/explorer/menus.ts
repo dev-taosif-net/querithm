@@ -42,6 +42,8 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   duckDb: () => "SELECT",
   // D4 S11: an anonymous block calling the routine with named arguments (OUT values and ref cursors come back as results).
   oracle: () => "EXECUTE",
+  // Phase D7: TiDB has no stored routines.
+  tiDb: null,
   // Phase D5: no stored routines.
   clickHouse: null,
 };
@@ -59,6 +61,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
     : kind === "sequence" || kind === "type" ? "Rename on DuckDB covers tables, views and columns"
     : undefined,
   oracle: () => undefined,
+  // Phase D7: RENAME TABLE renames tables and views; TiDB has no routines to rename.
+  tiDb: () => undefined,
   // Phase D5: tables, views, materialized views and dictionaries (RENAME TABLE). What a rename cannot carry through (a
   // materialized view writing into the table, a live view) depends on the dependents, so the sidecar refuses it with the reason.
   clickHouse: () => undefined,
@@ -87,6 +91,7 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   duckDb: { always: "DuckDB has no triggers" },
   // D4 S11: ALTER TRIGGER … ENABLE / DISABLE, on a table's or a view's trigger alike.
   oracle: {},
+  tiDb: { always: "TiDB has no triggers" },
   clickHouse: { always: "ClickHouse has no triggers" },
 };
 /**

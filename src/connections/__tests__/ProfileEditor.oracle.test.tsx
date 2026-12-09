@@ -40,7 +40,7 @@ const base = (id: string, engine: Engine, over: Partial<Profile> = {}): Profile 
   environment: "dev", color: null, groupName: null, tlsMode: "default", trustCert: false, caPath: null, timeoutS: 15, commandTimeoutS: 0, options: null, createdAt: 0, updatedAt: 0, ...over,
 });
 const info = (engine: Engine, exposed: boolean, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
-  engine, dialect: engine === "mssql" ? "tsql" : engine, name: engine, exposed, defaultAuth: "none", authKinds: [], locations,
+  engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine, name: engine, exposed, defaultAuth: "none", authKinds: [], locations,
 });
 const ALL = (): EngineInfo[] => [info("mssql", true), info("pg", true), info("sqlite", true, ["file", "memory"]), info("mySql", true), info("duckDb", true, ["file", "memory"])];
 

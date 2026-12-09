@@ -13,15 +13,16 @@ internal static class EngineSetup
     /// A new engine's provider ships hidden until its release gates pass; QUERITHM_DEV_ENGINES or the dev.engines setting
     /// exposes it. SQLite, MySQL / MariaDB and DuckDB left the flag in 0.2.0 (owner decision 2026-11-01, after
     /// release-smoke passed on every RID). Oracle (Phase D4) left it on 2026-11-15 (owner decision S13-a, after D4 S13's
-    /// release gates and CI release-smoke on every RID). ClickHouse (Phase D5) is behind it until the owner exposes it.
+    /// release gates and CI release-smoke on every RID). TiDB (Phase D7) and ClickHouse (Phase D5) ship behind it; exposing either is an owner decision.
     /// </summary>
-    public static Engine[] BehindFlag => [Engine.ClickHouse];
+    public static Engine[] BehindFlag => [Engine.TiDb, Engine.ClickHouse];
 
     public static IDbProvider[] Providers(string dataDir) =>
     [
         new Querithm.Providers.SqlServer.SqlServerProvider(), new Querithm.Providers.Postgres.PostgresProvider(),
         new Querithm.Providers.Sqlite.SqliteProvider(), new Querithm.Providers.MySql.MySqlProvider(),
         new Querithm.Providers.DuckDb.DuckDbProvider(dataDir), new Querithm.Providers.Oracle.OracleProvider(dataDir),
+        new Querithm.Providers.MySql.TiDbProvider(),
         new Querithm.Providers.ClickHouse.ClickHouseProvider(),
     ];
 }

@@ -395,6 +395,216 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
   Cancel (`ConnectCancelled`) stays quiet and closes it. Next: throw `ConnectCancelled` there too, after checking the
   other callers that show that message (`actions.test.ts` "Connection cancelled." cases); a case in `startDebug.test.ts`.
 
+## SQLite compare (Phase D1)
+
+- **2026-12-09 · PostgreSQL · a saved schema file whose text holds a string ending in a backslash is refused.** A
+  default, check, index predicate or routine body such as `split_part(path, '\'::text, 1)` reads as an open string on a
+  server with `standard_conforming_strings = off`, and Npgsql splits commands the same way, so the file check refuses
+  it (`PostgresSchemaCompare.ExpressionRefusal`, "a string is left open when strings are read with backslash escapes")
+  even when the file came from an ordinary server. Fail-closed on purpose (on such a target the text means something
+  else). Next: when the script is generated, rewrite a plain `'…'` literal holding `\` as `E'…'` with its backslashes
+  doubled, on tokens (it reads the same in both modes), then accept such parts; test with the `split_part` default.
+
+- **2026-12-09 · Oracle · a column default or check condition read from the server that ends in a line comment would
+  break a live compare's script.** Pre-existing; found by the D1 review (round 9). `DATA_DEFAULT` / `SEARCH_CONDITION`
+  go into `MODIFY (c DEFAULT … )` / `CHECK (…)` on one line, so a trailing `-- …` would take in what follows (not checked
+  on a server: Oracle may not keep such a comment). Modules and index statements of every engine now put their
+  terminator on a line of its own after a line comment (fixed in this change), and a saved file's expression part that
+  ends in one is refused. Next: on the Oracle fixture, create a column default and a check ending in a comment and see
+  what `ALL_TAB_COLUMNS` / `ALL_CONSTRAINTS` return; if the comment stays, end such a part with a line break.
+
+- **2026-12-09 · Compare (all engines) · review findings of the D1 follow-ups judged real but left as minor.** Each is
+  a missed optimisation, a narrow false refusal or a benign race; none loses data or bypasses a guard.
+  (1) `SqlServerSchemaCompare.ExpressionRefusal` parses with ScriptDom's SQL Server 2022 parser: a saved file with newer
+  T-SQL syntax is refused. (2) `SchemaFileChecks` refuses a SQLite collation whose name holds punctuation (a custom
+  `"en-US"`), though SQLite's script quotes it. (3) `classMark` (`src/compare/dataCompare.ts`) marks the text `Infinity`
+  or `1e999` as number-like. (4) A real column named `<key>__class` collides with the diff's hidden class sibling (the
+  D0f query-result convention has the same edge). (5) SQLite adds columns in place only to tables without table
+  constraints: `ALTER TABLE … ADD COLUMN` appends after them, so the stored text would differ from the source's (rebuilt
+  instead, by design). (6) `DataCompareService`: a source read waiting on a stuck target's read-ahead is closed by the
+  escalation too (a reconnect, not a fault); on Oracle `CancelUnread` may make the next rollback fail, so the pool
+  discards the connection after a failed or cancelled compare; the escalation's `Pool.DiscardAsync` runs fire-and-forget
+  (it catches its own errors today); `State.Stop`'s `Cts.Cancel` may run beside the run's `Cts.Dispose` (benign in .NET's
+  implementation). (7) A SQLite text key against a SQL Server key or a CHAR / NCHAR key is trimmed in the merge
+  (`KeyComparers`, padded keys) while SQLite orders it untrimmed: keys `'a'` and `'a '` stop the compare as a repeated
+  key, and `'ab\t'` before `'ab '` as an order the compare cannot reproduce — never a wrong pairing (the SQLite form of
+  the "trims VARCHAR2 keys only in the merge" entry). Next: take them with the next compare change; for (6), a test
+  that a cancelled Oracle compare's connection goes back to the pool would show whether the discard happens; for (7),
+  refuse such a key pair up front when a SQLite key holds trailing spaces or control characters. (8) An Oracle PL/SQL unit in a
+  hand-made saved file that ends in `/ -- x` gets a second `/` and compiles with an error (no run-on: the appended `/`
+  ends it); refuse a unit whose last line holds a `/` with other text.
+
+- **2026-12-09 · PostgreSQL · a routine with a SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14+) cannot run from
+  the editor or a schema-compare migration.** `PgSplitter` splits it at each ';' inside the body, and Npgsql's own SQL
+  parser splits a command at them again (v10.0.3, `SqlQueryParser`), so the server gets an open body (syntax error).
+  Pre-existing; found in the D1 review. A saved schema file holding one now opens and compares
+  (`PostgresSchemaCompare.ModuleIsOneStatement`). Keeping such bodies whole in the splitter was tried and reverted: a
+  `CASE` used as a label (`SELECT 1 AS case`) or a missing `END` hid every later statement, a DROP included, from the
+  destructive classifier. Next: recognise the body fail-closed (END that closes it found, else split as now), send such
+  a statement unsplit (`NpgsqlBatch`, or `EnableSqlRewriting` off for it), and add an integration test that creates and
+  calls one on the PostgreSQL fixture; keep `PgSqlTests.Begin_atomic_hides_no_statement_from_the_classifier` green.
+
+- **2026-12-08 · DuckDB · `SignInMatrixFileEnginesTests.A_revoked_grant_closes_the_session_and_the_next_open_is_refused(DuckDb)` flaked once.**
+  In a 515-test run on a loaded machine it failed with "A tab on this file has an open transaction or a running query"
+  (a helper read still on the connection when the grant was revoked); it passed 3 of 3 runs alone. No DuckDB code
+  changed. Next: run it in a loop on a quiet machine; if it fails, wait for the session's helper reads in the test (or in
+  the revoke path) before checking the open-transaction rule.
+
+## Oracle follow-ups
+
+- **2026-12-08 · Oracle · sign-in other than a password (wallet, OS, token, proxy) not offered.** Moved here from
+  docs/plans/oracle-follow-ups.md; the decision and its preconditions are in [ARCHITECTURE.md](ARCHITECTURE.md) §16
+  ("Oracle sign-in other than a password"). Open because no user has asked for it, and each one adds a credential
+  outside the keyring or a file the sidecar would read. Next, only if picked up: an explicit credential and file-access
+  design (wallet / token file location and reads through picked-file tokens, §13 rules 1 and 6; how
+  `OracleConnectionStrings.Parse` treats pasted `WALLET_LOCATION` / `TOKEN_AUTH` / `PROXY_USER`; how TLS verification
+  and Verify full through a tunnel apply), then tests for the allowed credential path and a refusal with a reason for
+  every unsupported combination before the option appears in the profile dialog.
+
+- **2026-12-08 · Oracle · fresh-instance failures not reproduced.** D4 S13 saw, on the first run after the Oracle
+  fixture started, an unknown assertion fail in
+  `OracleMonitorTests.A_running_statement_is_cancelled_by_its_execution_and_its_session_stays` (the rig now reports it
+  instead of hanging) and the first actual plan refused as aged out. Rechecked 2026-12-08: `OracleMonitorTests` +
+  `OraclePlanIntegrationTests` 14/14 three times, each right after `ALTER SYSTEM FLUSH SHARED_POOL`; a freshly started
+  instance was not tried (the shared fixture cannot be restarted while other sessions use it, and a second Oracle does
+  not fit the Docker VM's memory). The actual plan now reads its run statistics up to 4 times in all, 250 ms apart, before refusing
+  (`OraclePlans.ReadStatisticsAsync`, never re-running the statement). Next: on CI's fresh fixture (or `docker compose
+  -p querithm-fixture … up -d oracle` on a fresh volume), run both classes first thing; if the monitor test fails, copy
+  its assertion message here; if the plan is still refused after the re-reads, the cursor's statistics need another
+  source (e.g. `V$SQL_PLAN_MONITOR`).
+
+- **2026-12-08 · Oracle · data compare on a database character set other than AL32UTF8 tested without a server.** On
+  such a database (other than US7ASCII / WE8ISO8859P1) VARCHAR2 / CHAR keys, and NCHAR / NVARCHAR2 keys anywhere but
+  AL32UTF8, keep Oracle's BINARY order, and the merge's out-of-order stop names the character set
+  (`IDataCompareDialect.KeyOrderCaveat`): such keys with characters that sort differently still cannot be compared.
+  Unit-tested only (`OracleDataCompareTests`,
+  `DataCompareTests.Keys_out_of_order_on_a_server_with_a_caveat_name_it_and_keys_in_order_compare_as_before`): the Free
+  image is AL32UTF8 only. MAX_STRING_SIZE = EXTENDED (8,191-character pieces) is likewise tested only as SQL text.
+  `OracleIdentifiers.MaxBytes` counts a name's UTF-8 bytes, which over-counts non-ASCII names in a single-byte database.
+  Next: a WE8MSWIN1252 (and an EXTENDED) PDB or container in a CI job or a manual run; if users need such keys, order
+  them by their AL32UTF8 bytes through the same TO_CHAR pieces where the national conversion is lossless, or refuse them
+  up front.
+- **2026-12-09 · Oracle · a TIMESTAMP WITH TIME ZONE key within hours of 1582-10-15 stops the compare.** Core maps date
+  labels the same way for every engine (`KeyComparers.TryInstantTicks`, `Shift` at sidecar/Querithm.Core/Compare/KeyComparers.cs:239): an offset is plain label arithmetic, as SQL
+  Server's and PostgreSQL's proleptic dates need (labels 1582-10-05…14 are days there). Oracle's day after 1582-10-04 is
+  1582-10-15, so an Oracle key such as `1582-10-15 02:00 +05:00` (1582-10-04 21:00 UTC to Oracle) sorts on the server
+  before `1582-10-04 22:00 +00:00` while the merge puts it after: the compare stops as out of order, it never pairs rows
+  wrongly. Not fixed because Core's key normalising does not know which engine's calendar a side uses; the round-1 skip
+  of Oracle's ten days broke SQL Server instead (review of the Oracle follow-ups). Next, if a user needs it: let a
+  dialect name its calendar (Oracle: Julian before 1582-10-15) and pass it to `KeyComparers.Normalize` per side, with
+  `DataCompareTests` cases for both calendars.
+- **2026-12-09 · Oracle vs SQL Server · data compare trims VARCHAR2 keys only in the merge.** Pre-existing, found by the
+  Oracle follow-ups review: when SQL Server is either side, `ComparePlan.PaddedKeys` makes the merge trim trailing
+  blanks from every text key (sidecar/Querithm.Core/Compare/DataComparer.cs:55), but Oracle orders a VARCHAR2 key
+  untrimmed (`OracleDataCompare.OrderExpression` trims CHAR / NCHAR only). An Oracle VARCHAR2 key `' '`, or `'ab '`
+  beside `'ab' || CHR(9)`, arrives in an order the merge refuses: the compare stops as out of order (its message names
+  trailing spaces), it never pairs rows wrongly. Next: give `OrderExpression` the plan's padding (or let Core ask the
+  dialect for a trimmed order when the other side pads) and wrap VARCHAR2 keys in `RTRIM(col, ' ')` then, with an
+  Oracle-vs-SQL Server case in `DataCompareIntegrationTests`.
+
+## TiDB (Phase D7, hidden engine)
+
+Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
+`--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
+
+- **2026-12-09 · Compare · a saved schema file's table options are not checked on load (nit, review of the TiDB merge).**
+  `SchemaFileChecks.Refusal` checks every part of a `.qschema.json` but `ModelTable.Options` (added by D7 alongside D1's
+  checks). TiDB rebuilds its options from tokens, so nothing reaches a script; but a hand-edited SQLite or MySQL file with
+  `Options` shows a "table options" difference whose script step is empty. Next: refuse `Options` on dialects that do not
+  write it and check TiDB's form (collation name, quoted policy, integer shard bits), with `SchemaFileChecksTests` cases.
+- **2026-12-09 · TiDB · a saved schema file's AUTO_RANDOM bounds are not checked.** `auto_random(n[, m])` is accepted with any 1–3 digit numbers (the same rule as `MySqlSchemaCompare.IsAutoRandom`),
+  so `auto_random(0)` or `(999, 999)` reaches the script and TiDB refuses it when run (shard bits 1–15, range 32–64). A
+  broken script, not an injected one; next: the same bounds in both places.
+
+- **2026-12-08 · TiDB · exposing the engine is an owner decision.** TiDB ships behind `EngineSetup.BehindFlag`. Before
+  it leaves the flag: the CI release-smoke and trimmed self-test on every RID (only win-x64 was run locally: `tidb ok`,
+  118,683,825 bytes), installer sizes against the 120 MB / 150 MB budget, user release notes, the README line, and the
+  smoke's default-run check that the picker does not offer it (`smoke-ui.mjs`, flip it). Next: the owner's go, then
+  `BehindFlag => []` with `EngineRegistryTests` updated as for Oracle (commit a14d09b).
+- **2026-12-08 · TiDB · an undetermined commit is not reproduced.** Error code 2 ("execution result undetermined") is
+  explained (`TiDbErrors.Explain`, unit test) but no fixture test makes TiDB return it: stopping TiKV before COMMIT gives
+  9005 after 81 s with nothing applied. Next: on the cluster fixture, cut TiKV's network (`docker network disconnect`)
+  between prewrite and commit of a large transaction, and assert the message and that the outcome is then checked.
+- **2026-12-08 · TiDB / MySQL · a MySQL profile pointed at a TiDB server keeps MySQL's behaviour** (owner decision):
+  its Cancel breaks the connection (driver cleanup), `SHOW WARNINGS LIMIT 50` fails after each batch (logged, dropped),
+  plans fail (no `FORMAT=JSON`), and the guard does not read `/*T!` comments. Next, when TiDB is exposed: have
+  `MySqlProvider.OpenAsync` refuse a server whose version names TiDB with "use a TiDB connection" (as the TiDB profile
+  refuses MySQL), with an integration test on the fixture.
+- **2026-12-09 · TiDB / Core · cancel-wait leftovers (final review nits, commit 022a951).** (a) One failed KILL may take
+  longer than its 3 s + 3 s: MySqlConnector likely cancels a KILL that hit its own command timeout through yet another side
+  connection (`TiDbProvider.SendKill`, unconfirmed in the driver's source), so two in a row can pass `DriverToken.StopWaitLimit`
+  (15 s) on a server that barely answers, and the late KILL can then meet the state read or undo (bounded, as documented).
+  (b) A grid save or import waits for stops up to three times (`DriverToken.DisposeAsync`, `ToolContext.StopsSettledAsync`,
+  the tool run's cleanup): after a first wait that timed out, the run's escalation message ("at most 60 s") is not strict.
+  (c) `ActivityTab.test.tsx` checks TiDB's process label through `processLabel` only, not rendered in the card and graph.
+  Next: set the side connection's `CancellationTimeout`, remember in `Execution.StopsSettledAsync` that it timed out once,
+  and render a TiDB deadlock without spids in the pane test.
+- **2026-12-09 · TiDB · releases before 8.5 are refused** (owner decision whether to support them). `TiDbProvider.Minimum` =
+  8.5, the pinned LTS; the refusal is unit-tested on faked version strings (`A_release_before_the_supported_one_is_refused…`,
+  6.5–8.4). 7.5 LTS lacks nothing Querithm is known to use (savepoints 6.2, global kill 6.1, `verbose` plans), but no
+  fixture runs it. Next, if the owner wants older releases: pin `pingcap/tidb:v7.5.x` as a second profile, run the TiDB
+  integration suites against it, then lower `Minimum`.
+- **2026-12-08 · All engines · gate runs of the D7 branch on a shared machine (four other sessions building and testing).**
+  Failed in the full runs, passed alone and unrelated to the change: MariaDB `MySqlEditImportTests` (2) and
+  `MySqlCompareTests` (2) waiting 15 s for a metadata refresh (15/15 alone); Vitest `Dialogs.test.tsx`,
+  `pentest.shell-keyring.test.tsx`, `ResultsPanel.layouts.test.tsx`, `FontSettingsPage.test.tsx`,
+  `ProfileEditor.oracle.test.tsx` and `lexer.test.ts` M4 (all pass alone). Failed alone too, wall-clock gates on code
+  the branch does not touch: `semanticProviderPerf.test.ts` (26 ms vs 12), `perf.test.ts` #4b tier 1 for pg / duckDb /
+  oracle (15.1–16.6 ms vs 15), `webviewPortability.test.ts` (5 s timeout) — the same machine-load flakes listed under
+  "Verification not yet run". `dotnet test sidecar` (6,975 passed): the three Unix-socket tests whose path is too long in
+  this deep worktree (listed above) and ten wall-clock gates (`Tier2CompletionTests` 12k lines, `Tier2CancellationTests`
+  mysql / pg, `MonitorTests.B10`, `ModuleParameterDefaultsTimingTests`, `LargeDocumentBuildTests` ×4,
+  `CompletionCacheTimingTests`). Not run locally: the default `smoke-ui.mjs` run (its new check that the picker does not
+  offer TiDB) — the `--tidb` run passed. Next: re-run `pnpm test` and both smoke runs on a quiet machine or in CI; none
+  may fail there. 2026-12-09 (follow-ups): the seven MariaDB cases of `MySqlEditImportTests` / `MySqlCompareTests` run
+  together fail the same way on the committed branch head (scratch worktree, 7 of 41) as with the follow-ups, each waiting
+  ~16 s for a metadata refresh; one class alone passes (3/3). So the MariaDB wait is not load alone: cases sharing
+  `q_d2_mariadb` and refreshing it at once. Next: find what holds the refresh (MariaDB metadata locks from the parallel DDL?).
+## Verification not yet run
+
+- **2026-12-09 · All engines · gate runs of the SQLite compare change (and its lead-review follow-ups) that failed only
+  on a busy Windows machine.** Other sessions' test hosts, ~38 `dotnet` processes and the Docker fixture held the CPU.
+  - On a quiet machine (2026-12-09): Vitest passed 8,550 / 8,550; `dotnet test sidecar` passed 7,039 and failed only the three
+    `PentestConnStrInjectionTests` socket cases (this worktree's socket path is over the 108-character limit).
+  - In the last full runs, on a loaded machine: Vitest failed 2–8 tests by "Test timed out in 5000ms" or a worker that
+    did not start (`ResultsPanel`, `webviewPortability`, `ProfileEditor.oracle`, `profileEditor.ssh-paste`, `lexer`,
+    `Dialogs`, `navigation`, `schemaCompare`). Every one of those files then passed alone (13 files, 470 tests).
+  - `dotnet test sidecar` (7,109 passed) failed the three socket cases above. It also failed wall-clock gates:
+    `ModuleParameterDefaultsTimingTests`, `CompletionCacheTimingTests` (median 1,122 ms against 300), and
+    `LargeDocumentBuildTests` (sqlite, duckdb, mysql, oracle). Two more timed out:
+    `DataCompareTests.A_cancelled_read_the_server_never_stops…` and `PinnedReadTests.A_read_stopped_by_its_deadline…`
+    (pg). Those two passed 3 of 3 alone.
+  - The UI smoke (`node scripts/bench/smoke-ui.mjs out/`, ports 1562/1563) passed every step on 2026-12-09, the SQL Server
+    deadlock monitor included (it failed on the busy machine the day before).
+  - Next: on a quiet machine (or CI), run the full `pnpm test` again. Run the socket cases from a checkout with a
+    short path, or move their sockets under the temp directory (a test-only change).
+
+- **2026-12-09 · Oracle · `pnpm bench -- --oracle` not run for the Oracle follow-ups.** The connect query now also reads
+  the database character sets and MAX_STRING_SIZE (two scalar subqueries of NLS_DATABASE_PARAMETERS and a
+  `LENGTHB(RPAD(…))`, same round trip), and data compare orders text keys that can pass 1,999 bytes in guarded pieces.
+  The long-key ORDER BY was measured with sqlplus on the fixture (ARCHITECTURE §16 "Oracle data compare": 0.73–0.84 s
+  one item, 0.85–1.14 s guarded pieces, 200,000 rows); #22.oracle keys on NUMBER, so its SQL is unchanged. Not run
+  because the bench's UI and engine metrics need a quiet machine and five sessions shared this one. Next: `pnpm bench --
+  --oracle` on a quiet machine after the merge; #11cold.oracle and #22.oracle must stay within 20 % of the last
+  `bench/results/` run.
+- **2026-12-08 · .NET suite · failures on the Oracle follow-ups worktree that its code does not reach.** `dotnet test
+  sidecar` on the branch: 11 failed of 7,391 (6,936 passed, 444 skipped), run while four other sessions built and
+  tested. Rerun alone: the completion timing tests passed except
+  `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (a latency budget); the three
+  `Security.PentestConnStrInjectionTests` socket-host cases fail because the test's Unix socket path under this
+  worktree's `bin` folder is longer than 108 characters ("invalid length for use with domain sockets"; the PostgreSQL
+  ones time out the same way). No completion, tier-2 or connection-string code changed on the branch. Next: run `dotnet
+  test sidecar` from the main checkout (shorter path) on a quiet machine after the merge into `dev`; any of these
+  failing there is real. Also consider a shorter temp directory for those socket tests so deep worktrees can run them.
+- **2026-12-08 · UI tests · timing tests failed on the loaded machine during the Oracle follow-ups gate.** `pnpm test`'s
+  Vitest half failed 8 tests (5 s timeouts in `webviewPortability`, `lexer` M4, three ProfileEditor / secrets SSH tests,
+  `ResultsPanel.retention`; perf budgets in `semanticProviderPerf` and `completion/perf`) and a rerun of those files
+  alone failed 10, a different set (§14 #4b medians 15–30 ms against 15 ms), while four other sessions built and tested
+  on the same machine. The branch changes no TypeScript. Next: rerun `pnpm test` on a quiet machine before merging the
+  Oracle follow-ups branch; any failure that repeats there is real.
+- **2026-12-09 · TiDB · the CI `tidb-cluster` job has not run on a GitHub runner.** Added as an opt-in job
+  (`.github/workflows/ci.yml`, workflow_dispatch input `tidb_cluster`); its suite passed locally (4/4, 146 s, peak 2.6 GB).
+  Next: run the workflow with `tidb_cluster` checked once; it must be green, and its time and memory recorded in §16.
 ## ClickHouse (Phase D5, hidden engine)
 
 - **2026-12-08 · ClickHouse · exposing it in the picker is the owner's decision.** The engine ships behind the dev setting

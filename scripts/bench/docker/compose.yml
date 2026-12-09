@@ -1,6 +1,7 @@
 # Benchmark/test fixture (§14): SQL Server 2022 + PostgreSQL 16 + an SSH bastion (+ MySQL 8.4 / MariaDB 11.8, Phase D2;
-# + Oracle Free 26ai behind the `oracle` profile, Phase D4; + ClickHouse 26.8 behind the `clickhouse` profile, Phase D5).
-# Development credentials only.
+# + Oracle Free 26ai behind the `oracle` profile, Phase D4; + TiDB 8.5 behind `tidb` / `tidb-cluster`, Phase D7; + ClickHouse 26.8 behind `clickhouse`,
+# Phase D5). Development
+# credentials only.
 name: querithm-fixture
 services:
   mssql:
@@ -86,6 +87,72 @@ services:
       timeout: 10s
       start_period: 15m
       retries: 40
+  # Phase D7 (hidden engine): TiDB 8.5 LTS, pinned by tag and digest. `tidb` is one server on its built-in unistore
+  # storage (no PD / TiKV), enough for SQL, TLS, cancel and limits; tidb/start.sh mints a throwaway TLS certificate at
+  # every start (nothing committed) and sets root's fixture password (below) on the first bootstrap:
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb
+  tidb:
+    image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
+    profiles: ["tidb"]
+    entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
+    command: ["--store=unistore", "--path=/tmp/tidb"]
+    volumes: ["./tidb:/opt/querithm:ro"]
+    ports: ["127.0.0.1:14000:4000"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:10080/status"]
+      interval: 3s
+      timeout: 3s
+      start_period: 60s
+      retries: 40
+  # Phase D7 distributed failures: PD + TiKV + two TiDB servers on the same cluster (a second server shows a KILL sent
+  # through another server, as behind a load balancer). About 2 GB RAM: up only while its tests run, then stopped:
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster up -d --wait tidb-cluster tidb-cluster-2
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster stop tidb-cluster tidb-cluster-2 tikv pd
+  pd:
+    image: pingcap/pd:v8.5.8@sha256:424e896800e42e1b7eb585b604c8daa3454110d0f0df5ab41f7c5f49164d3aef
+    profiles: ["tidb-cluster"]
+    command: ["--name=pd", "--data-dir=/tmp/pd", "--client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://pd:2379",
+              "--peer-urls=http://0.0.0.0:2380", "--advertise-peer-urls=http://pd:2380", "--initial-cluster=pd=http://pd:2380"]
+  tikv:
+    image: pingcap/tikv:v8.5.8@sha256:ab84580b6795868940231aa778a34b082d19e4417e6d66f755c609bebdbbfd69
+    profiles: ["tidb-cluster"]
+    command: ["--addr=0.0.0.0:20160", "--advertise-addr=tikv:20160", "--status-addr=0.0.0.0:20180", "--advertise-status-addr=tikv:20180",
+              "--data-dir=/tmp/tikv", "--pd=pd:2379"]
+    depends_on: [pd]
+  tidb-cluster:
+    image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
+    profiles: ["tidb-cluster"]
+    entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
+    command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb-cluster"]
+    volumes: ["./tidb:/opt/querithm:ro"]
+    ports: ["127.0.0.1:14001:4000"]
+    depends_on: [tikv]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:10080/status"]
+      interval: 3s
+      timeout: 3s
+      start_period: 120s
+      retries: 60
+  tidb-cluster-2:
+    image: pingcap/tidb:v8.5.8@sha256:df168c764bf2dfdb166dc37a5c3b0e210d29d5f3ab2d33317fd0fdf7b32037f5
+    profiles: ["tidb-cluster"]
+    entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      TIDB_ROOT_PASSWORD: "Querithm_Dev_2026!"
+    command: ["--store=tikv", "--path=pd:2379", "--advertise-address=tidb-cluster-2"]
+    volumes: ["./tidb:/opt/querithm:ro"]
+    ports: ["127.0.0.1:14002:4000"]
+    depends_on: [tidb-cluster]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:10080/status"]
+      interval: 3s
+      timeout: 3s
+      start_period: 120s
+      retries: 60
   # Phase D5 (hidden engine): ClickHouse 26.8 LTS, pinned by tag and multi-arch index digest; runs only when asked for:
   #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile clickhouse up -d --wait clickhouse
   # HTTP on 18123, HTTPS on 18443 with a self-signed certificate clickhouse/tls-entry.sh makes in the container on its

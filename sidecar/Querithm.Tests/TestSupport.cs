@@ -113,6 +113,8 @@ public sealed class TestHost : IAsyncDisposable
     public static string PgPassword => FixtureSecrets.Password("pg");
     /// <summary>Every MySQL / MariaDB fixture service uses the same root password (mysql84's).</summary>
     public static string MySqlPassword => FixtureSecrets.Password("mysql");
+    /// <summary>Phase D7: the TiDB fixtures' root (single server and cluster).</summary>
+    public static string TiDbPassword => FixtureSecrets.Password("tidb");
 
     public static bool IntegrationEnabled => Environment.GetEnvironmentVariable("QUERITHM_IT") == "1";
 
@@ -237,6 +239,7 @@ public static class FixtureSecrets
             "pg" => ComposeValue(Compose.Value, "postgres", "POSTGRES_PASSWORD"),
             "mysql" => ComposeValue(Compose.Value, "mysql84", "MYSQL_ROOT_PASSWORD"),
             "ssh" => ComposeValue(Compose.Value, "ssh", "SSH_PASSWORD"),
+            "tidb" => ComposeValue(Compose.Value, "tidb", "TIDB_ROOT_PASSWORD"),
             // Phase D4: Oracle Free's least-privileged test user and its monitor user (oracle/startup/01-users.sh creates both).
             "oracle" => ComposeValue(Compose.Value, "oracle", "QUERITHM_APP_PASSWORD"),
             "oracle-mon" => ComposeValue(Compose.Value, "oracle", "QUERITHM_MON_PASSWORD"),

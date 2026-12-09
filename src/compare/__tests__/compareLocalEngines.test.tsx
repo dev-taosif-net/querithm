@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// Schema / data compare on Phase D engines. SQLite and DuckDB have neither: the sidecar's capabilities say why, and the
-// tab shows that reason before anything runs (a file profile's explorer session knows it). An in-memory database has no
+// Schema / data compare on Phase D engines. DuckDB has neither: the sidecar's capabilities say why, and the tab shows that
+// reason before anything runs (a file profile's explorer session knows it). SQLite has both since Phase D1: a file side
+// shows no reason and compares through its session. An in-memory database has no
 // explorer session: its side goes through the query tab session it was opened from (Phase D0d), reads that session's
 // own snapshot, and the sidecar's refusal of the call is what the tab shows. Server engines keep the explorer's session
 // and the shared snapshot.
@@ -38,7 +39,7 @@ const { SchemaCompareTab } = await import("../SchemaCompareTab");
 const { DataCompareTab } = await import("../DataCompareTab");
 const A = await import("../compareActions");
 
-const SQLITE_REASON = "SQLite has no schema compare in Querithm: compare its file with a schema model instead.";
+const DUCKDB_SCHEMA_REASON = "Schema compare is not available for DuckDB yet.";
 const DUCKDB_REASON = "DuckDB has no data compare in Querithm yet.";
 
 const profile = (engine: Engine, location: Profile["location"]) => ({ id: "p", name: "Local", engine, location, auth: "none" }) as never;
@@ -78,14 +79,30 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("schema compare", () => {
-  it("a SQLite file: the sidecar's reason is shown and Compare stays off (no empty result)", () => {
-    useProfiles.setState({ profiles: [profile("sqlite", "file")] });
-    servers({ sessionId: "explorer", databases: [{ name: "main", isSystem: false } as never], caps: caps({ schemaCompare: SQLITE_REASON }) as never });
-    schemaTab({ profileId: "p", database: "main" });
-    expect(screen.getByRole("note").textContent).toBe(SQLITE_REASON);
+  it("a DuckDB file: the sidecar's reason is shown and Compare stays off (no empty result)", () => {
+    useProfiles.setState({ profiles: [profile("duckDb", "file")] });
+    servers({ sessionId: "explorer", databases: [{ name: "sales", isSystem: false } as never], caps: caps({ schemaCompare: DUCKDB_SCHEMA_REASON }) as never });
+    schemaTab({ profileId: "p", database: "sales" });
+    expect(screen.getByRole("note").textContent).toBe(DUCKDB_SCHEMA_REASON);
     expect(compareButton().disabled).toBe(true);
-    expect(compareButton().title).toBe(SQLITE_REASON);
+    expect(compareButton().title).toBe(DUCKDB_SCHEMA_REASON);
     expect(m.rpc).not.toHaveBeenCalledWith("schemaCompare.run", expect.anything());
+  });
+
+  it("a SQLite file (Phase D1): no reason, Compare reads both sides through the file's session and shows the result", async () => {
+    useProfiles.setState({ profiles: [profile("sqlite", "file")] });
+    servers({ sessionId: "explorer", databases: [{ name: "main", isSystem: false } as never], caps: caps() as never });
+    useSnapshots.setState({ entries: snapshot("main", [obj("main", "orders")]) });
+    m.rpc.mockResolvedValue({ compareId: "c", source: {}, target: {}, items: [], possibleRenames: [], notes: [], transactionalDdl: true, elapsedMs: 1 });
+    schemaTab({ profileId: "p", database: "main" });
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(compareButton().disabled).toBe(false);
+    fireEvent.click(compareButton());
+    await screen.findByText(/checked ·/);
+    const side = { sessionId: "explorer", database: "main", schema: null };
+    expect(m.rpc).toHaveBeenCalledWith("schemaCompare.run", { source: side, target: side });
+    // SQLite DDL is transactional: no warning that a failed step cannot roll back.
+    expect(screen.queryByText(/commits DDL as it goes/)).toBeNull();
   });
 
   it("an in-memory DuckDB database: the tab session's schemas, the call goes through that session, the refusal is shown", async () => {
@@ -140,20 +157,32 @@ describe("data compare", () => {
     expect(compareButton().title).toBe(DUCKDB_REASON);
   });
 
-  it("an in-memory SQLite database: tables from the tab session's view, the call through that session, the refusal shown", async () => {
+  it("an in-memory SQLite database: tables from the tab session's view, both sides through that one session (Phase D1)", async () => {
     useProfiles.setState({ profiles: [profile("sqlite", "memory")] });
     servers({ memory: true });
     tab({ sessionId: "s1", database: "main" });
     useSnapshots.setState({ entries: snapshot("main", [obj("main", "orders"), obj("temp", "scratch"), obj("main", "big", "view")], "s1") });
-    m.rpc.mockRejectedValue(new RpcError("SQLite has no data compare in Querithm.", -32000, "unsupported"));
+    // Both sides on the one tab: SQLite reads two tables on its one connection, so the compare starts there.
+    m.rpc.mockResolvedValue({ compareId: "c", executionId: "e", key: [], columns: [], notes: [] });
     dataTab({ profileId: "p", database: "main", table: "main.orders", sessionId: "s1" });
     const list = document.getElementById("dc-tables-Source")!;
     expect(Array.from(list.querySelectorAll("option")).map((o) => o.value)).toEqual(["main.big", "main.orders", "temp.scratch"]);
     expect(options("Source database")).toContain("main");
     fireEvent.click(compareButton());
-    expect((await screen.findByRole("alert")).textContent).toBe("SQLite has no data compare in Querithm.");
-    expect(m.rpc).toHaveBeenCalledWith("dataCompare.start", expect.objectContaining({ source: { sessionId: "s1", database: "main", schema: "main", table: "orders" } }));
+    await waitFor(() => expect(m.rpc).toHaveBeenCalledWith("dataCompare.start", expect.objectContaining({ source: { sessionId: "s1", database: "main", schema: "main", table: "orders" } })));
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(m.sessionFor).not.toHaveBeenCalled();
+  });
+
+  it("a SQLite file (Phase D1): no reason, the compare starts through the file's session", async () => {
+    useProfiles.setState({ profiles: [profile("sqlite", "file")] });
+    servers({ sessionId: "explorer", databases: [{ name: "main", isSystem: false } as never], caps: caps() as never });
+    useSnapshots.setState({ entries: snapshot("main", [obj("main", "orders")]) });
+    m.rpc.mockResolvedValue({ compareId: "c", executionId: "e", key: [], columns: [], notes: [] });
+    dataTab({ profileId: "p", database: "main", table: "main.orders" });
+    expect(screen.queryByRole("note")).toBeNull();
+    fireEvent.click(compareButton());
+    await waitFor(() => expect(m.rpc).toHaveBeenCalledWith("dataCompare.start", expect.objectContaining({ source: { sessionId: "explorer", database: "main", schema: "main", table: "orders" } })));
   });
 
   it("regression: MySQL keeps the explorer's session and the shared snapshot", async () => {

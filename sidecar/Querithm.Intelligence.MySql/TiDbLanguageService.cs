@@ -1,0 +1,256 @@
+using System.Text;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+
+namespace Querithm.Intelligence.MySql;
+
+/// <summary>
+/// TiDB's language (Phase D7): MySQL's dialect read the way TiDB reads it, plus the statements only TiDB has. Built on two
+/// <see cref="MySqlLanguageService"/> readings, never on text matching:
+/// <list type="bullet">
+/// <item>TiDB runs the code inside <c>/*T! … */</c> and <c>/*T![feature] … */</c> (a feature it lacks leaves a comment) and
+/// inside every <c>/*!NNNNN … */</c> whatever the version (measured on 8.5.8: <c>/*!99999 DELETE FROM t … */</c> deletes).
+/// MySQL reads a <c>/*T!</c> as a comment, so a destructive statement inside one passed MySQL's guard. Both readings are
+/// classified — TiDB's comments as code, and as comments (an unknown feature) — and every finding of either counts.</item>
+/// <item>Statements MySQL has not: <c>BATCH … DELETE / UPDATE / INSERT</c> (non-transactional DML, committed in pieces),
+/// <c>FLASHBACK CLUSTER</c>, <c>RESTORE</c>, <c>IMPORT INTO</c>, <c>ADMIN</c> commands that change the cluster and
+/// <c>SHUTDOWN</c> are destructive findings.</item>
+/// <item>Storage URLs of <c>BACKUP</c>, <c>RESTORE</c>, <c>IMPORT INTO</c> and <c>LOAD DATA</c> carry cloud keys in their
+/// query (<c>s3://b/p?access-key=…&amp;secret-access-key=…</c>): every such string literal is masked before text is kept.</item>
+/// </list>
+/// </summary>
+public sealed class TiDbLanguageService : IDialectService
+{
+    /// <summary>TiDB's reading: its executable comments are code.</summary>
+    public static readonly MySqlLexMode TiDbMode = new(TiDb: true);
+
+    readonly MySqlLanguageService _tidb = new(TiDbMode);
+    readonly MySqlLanguageService _plain = new();
+
+    public Classification Classify(string text)
+    {
+        var primary = _tidb.Classify(text);
+        var findings = primary.Destructive.ToList();
+        var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
+        void Add(DestructiveFinding f, string suffix = "")
+        {
+            if (seen.Add((f.Rule, f.Line, f.Statement))) findings.Add(suffix.Length == 0 ? f : f with { Description = f.Description + suffix });
+        }
+        var refusal = primary.Refusal;
+        bool ddl = primary.HasDdl, begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
+        if (HasTiDbComment(text))
+        {
+            var other = _plain.Classify(text);
+            refusal ??= other.Refusal;
+            ddl |= other.HasDdl;
+            begins |= other.BeginsTransaction;
+            ends |= other.EndsTransaction;
+            foreach (var f in other.Destructive) Add(f, " (Read with TiDB's /*T! … */ comments as comments: a server without the feature they name skips them.)");
+        }
+        foreach (var mode in Readings(text))
+        {
+            foreach (var f in TiDbFindings(text, mode)) Add(f);
+            if (TiDbDdl(text, mode)) ddl = true;
+            refusal ??= UnsupportedObject(text, mode);
+        }
+        return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
+    }
+
+    /// <summary>
+    /// Every reading the TiDB-only rules check: TiDB's (its comments as code) in each sql_mode reading MySQL's classifier
+    /// reads (ANSI_QUOTES, NO_BACKSLASH_ESCAPES, gated versions: <see cref="MySqlLanguageService.ModesToRead"/>), and the same
+    /// with TiDB's comments as comments when the text has one. A statement only some reading sees still counts (review
+    /// 2026-12-08: <c>SELECT 'x'; FLASHBACK CLUSTER …; -- '</c> under NO_BACKSLASH_ESCAPES).
+    /// </summary>
+    internal static IEnumerable<MySqlLexMode> Readings(string text)
+    {
+        var seen = new HashSet<MySqlLexMode>();
+        foreach (var m in MySqlLanguageService.ModesToRead(text, TiDbMode))
+            if (seen.Add(m)) yield return m;
+        if (!HasTiDbComment(text)) yield break;
+        foreach (var m in MySqlLanguageService.ModesToRead(text, MySqlLexMode.Default))
+            if (seen.Add(m)) yield return m;
+    }
+
+    /// <summary>Whether a <c>/*T!</c> comment opens anywhere in the text, read on TiDB's tokens.</summary>
+    public static bool HasTiDbComment(string text) =>
+        text.Contains("/*T!", StringComparison.Ordinal) // exact shortcut before tokenizing: no marker, no such comment
+        && MySqlTokenizer.Tokenize(text, TiDbMode).Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal));
+
+    /// <summary>Whether a <c>/*T!</c> or <c>/*!</c> executable comment opens anywhere in the text, read on TiDB's tokens.</summary>
+    public static bool HasExecutableComment(string text) =>
+        text.Contains("/*", StringComparison.Ordinal)
+        && MySqlTokenizer.Tokenize(text, TiDbMode).Any(t => t.Kind == MySqlTokenKind.Comment && (t.Text.StartsWith("/*T!", StringComparison.Ordinal) || t.Text.StartsWith("/*!", StringComparison.Ordinal)));
+
+    /// <summary>
+    /// Object kinds TiDB 8.5 does not have (its parser fails on them, or answers "Unsupported type"): refused before the text
+    /// runs, with the reason, instead of the server's error.
+    /// </summary>
+    static readonly Dictionary<string, string> Unsupported = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["PROCEDURE"] = "TiDB has no stored procedures: CREATE PROCEDURE is not supported. Run the statements directly, or from the application.",
+        ["FUNCTION"] = "TiDB has no stored functions: CREATE FUNCTION is not supported. Use an expression, or a view.",
+        ["TRIGGER"] = "TiDB has no triggers: CREATE TRIGGER is not supported. Do the work in the statements that change the table.",
+        ["EVENT"] = "TiDB has no event scheduler: CREATE EVENT is not supported. Schedule the statement outside the database.",
+    };
+
+    /// <summary>What CREATE makes, after OR REPLACE, ALGORITHM / DEFINER / SQL SECURITY clauses and AGGREGATE.</summary>
+    static readonly HashSet<string> CreatedKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TABLE", "VIEW", "INDEX", "UNIQUE", "FULLTEXT", "SPATIAL", "DATABASE", "SCHEMA", "SEQUENCE", "USER", "ROLE", "TEMPORARY", "GLOBAL",
+        "PLACEMENT", "RESOURCE", "BINDING", "TABLESPACE", "SERVER", "LOGFILE", "PROCEDURE", "FUNCTION", "TRIGGER", "EVENT",
+    };
+
+    /// <summary>The refusal for the first CREATE of an object kind TiDB lacks, read in <paramref name="mode"/>; null when none.</summary>
+    static string? UnsupportedObject(string text, MySqlLexMode mode)
+    {
+        foreach (var code in Statements(text, mode))
+        {
+            if (!code[0].Is("CREATE")) continue;
+            foreach (var t in code.Skip(1))
+            {
+                if (t.Kind != MySqlTokenKind.Word || !CreatedKinds.Contains(t.Text)) continue;
+                if (Unsupported.TryGetValue(t.Text, out var why)) return why;
+                break;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The DDL statements MySQL's reading does not count (FLASHBACK, RECOVER, RESTORE, IMPORT INTO, BATCH).</summary>
+    static bool TiDbDdl(string text, MySqlLexMode mode) =>
+        Statements(text, mode).Any(code => code.Count > 0 && (code[0].Is("FLASHBACK") || code[0].Is("RECOVER") || code[0].Is("RESTORE")));
+
+    static IEnumerable<List<MySqlToken>> Statements(string text, MySqlLexMode mode)
+    {
+        foreach (var st in MySqlSplitter.Split(text, mode))
+            foreach (var piece in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
+                if (piece.Count > 0) yield return piece;
+    }
+
+    /// <summary>Findings for the statements only TiDB has, read in <paramref name="mode"/>.</summary>
+    static IEnumerable<DestructiveFinding> TiDbFindings(string text, MySqlLexMode mode)
+    {
+        var lineAt = LineIndex(text);
+        foreach (var code in Statements(text, mode))
+        {
+            var verb = code[0].Text.ToUpperInvariant();
+            var stmt = Shorten(text, code[0].Offset, code[^1].Offset + code[^1].Length);
+            DestructiveFinding F(string rule, string description) =>
+                new() { Rule = rule, Statement = stmt, Line = lineAt(code[0].Offset), Column = 1, Description = description };
+            switch (verb)
+            {
+                // BATCH [ON col] LIMIT n [DRY RUN [QUERY]] <DML>: the DML runs as many transactions committed one by one.
+                case "BATCH":
+                {
+                    var dml = code.FindIndex(t => t.Is("DELETE") || t.Is("UPDATE") || t.Is("INSERT") || t.Is("REPLACE"));
+                    var dry = code.Take(dml < 0 ? code.Count : dml).Any(t => t.Is("DRY"));
+                    if (dry) break;
+                    yield return F("nonTransactional", "BATCH runs the statement as many transactions that commit one by one: a failure or Cancel leaves part of it done, and none of it can be rolled back.");
+                    if (dml >= 0)
+                    {
+                        var inner = code.GetRange(dml, code.Count - dml);
+                        var innerVerb = inner[0].Text.ToUpperInvariant();
+                        if (innerVerb is "DELETE" or "UPDATE" && !MySqlLanguageService.HasTopLevel(inner, innerVerb, "WHERE", needsOperand: true))
+                            yield return F(innerVerb == "DELETE" ? "deleteWithoutWhere" : "updateWithoutWhere",
+                                innerVerb == "DELETE" ? "DELETE without WHERE removes every row." : "UPDATE without WHERE changes every row.");
+                    }
+                    break;
+                }
+                // FLASHBACK CLUSTER TO TIMESTAMP / TSO rewinds every table of the cluster; FLASHBACK TABLE / DATABASE only
+                // brings a dropped one back.
+                case "FLASHBACK" when code.Any(t => t.Is("CLUSTER")):
+                    yield return F("flashback", "FLASHBACK CLUSTER rewinds every database of the cluster to the given time: every change made since is lost.");
+                    break;
+                case "RESTORE":
+                    yield return F("restore", "RESTORE writes tables from a backup over what the cluster holds.");
+                    break;
+                case "IMPORT" when code.Count > 1 && code[1].Is("INTO"):
+                    yield return F("import", "IMPORT INTO loads rows outside any transaction: it cannot be rolled back, and a failure can leave part of it written.");
+                    break;
+                // ADMIN SHOW / CHECK / CHECKSUM only read.
+                case "ADMIN" when code.Count > 1 && !(code[1].Is("SHOW") || code[1].Is("CHECK") || code[1].Is("CHECKSUM")):
+                    yield return F("admin", $"ADMIN {code[1].Text.ToUpperInvariant()} changes the cluster's state (DDL jobs, indexes, settings) and cannot be rolled back.");
+                    break;
+                case "SHUTDOWN":
+                    yield return F("shutdown", "SHUTDOWN stops the TiDB server this connection is on.");
+                    break;
+            }
+        }
+    }
+
+    public bool IsPlainQuery(string batchText, SchemaSnapshot? schema) =>
+        // An executable comment reads differently on TiDB (always code) than in MySQL's reading: never stopped early.
+        !HasExecutableComment(batchText) && _tidb.IsPlainQuery(batchText, schema);
+
+    public Redaction RedactSecrets(string text)
+    {
+        // MySQL's secret syntax in both readings (a secret inside a /*T! comment is code to TiDB), then storage URLs.
+        var a = _tidb.RedactSecrets(text);
+        var b = _plain.RedactSecrets(a.Text);
+        var c = RedactStorageUrls(b.Text);
+        return new Redaction(c.Text, [.. a.Secrets, .. b.Secrets, .. c.Secrets]);
+    }
+
+    /// <summary>
+    /// Every string literal of a BACKUP, RESTORE, IMPORT INTO or LOAD DATA statement that holds a URL (<c>://</c>) or a
+    /// query (<c>?</c>): TiDB's external storage takes its keys there. The literal is replaced by the mask, which is not a
+    /// literal, so a re-run fails instead of using a wrong location.
+    /// </summary>
+    internal static Redaction RedactStorageUrls(string text)
+    {
+        if (!(text.Contains("BACKUP", StringComparison.OrdinalIgnoreCase) || text.Contains("RESTORE", StringComparison.OrdinalIgnoreCase)
+              || text.Contains("IMPORT", StringComparison.OrdinalIgnoreCase) || text.Contains("LOAD", StringComparison.OrdinalIgnoreCase)))
+            return new Redaction(text, []); // exact shortcut: none of the verbs, nothing to mask
+        var spans = new SortedDictionary<int, int>();
+        foreach (var mode in Readings(text))
+            foreach (var code in Statements(text, mode))
+            {
+                var verb = code[0].Text.ToUpperInvariant();
+                if (verb is not ("BACKUP" or "RESTORE" or "IMPORT" or "LOAD")) continue;
+                foreach (var t in code)
+                    if (t.Kind == MySqlTokenKind.String && (t.Text.Contains("://", StringComparison.Ordinal) || t.Text.Contains('?')))
+                        spans[t.Offset] = Math.Max(spans.GetValueOrDefault(t.Offset), t.Length);
+            }
+        if (spans.Count == 0) return new Redaction(text, []);
+        var sb = new StringBuilder();
+        var secrets = new List<string>();
+        var from = 0;
+        foreach (var (offset, length) in spans)
+        {
+            if (offset < from) continue; // inside a span already masked
+            sb.Append(text, from, offset - from).Append(SecretRedaction.Mask);
+            var literal = text.Substring(offset, length);
+            var inner = literal.Length >= 2 ? literal[1..^1] : literal;
+            if (inner.Length > 0) secrets.Add(inner);
+            from = offset + length;
+        }
+        sb.Append(text, from, text.Length - from);
+        return new Redaction(sb.ToString(), secrets);
+    }
+
+    public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) => _tidb.Complete(p, schema, ct);
+    public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => _tidb.Signature(p, schema, ct);
+    public Diagnostic[] Diagnostics(DiagnosticsParams p) => _tidb.Diagnostics(p);
+    public FormatResult Format(FormatParams p) => _tidb.Format(p);
+    public FoldingRange[] Folding(FoldingParams p) => _tidb.Folding(p);
+
+    public void Forget(string docId)
+    {
+        _tidb.Forget(docId);
+        _plain.Forget(docId);
+    }
+
+    static string Shorten(string text, int from, int to) => to - from > 200 ? text.Substring(from, 200) + "…" : text[from..to];
+
+    static Func<int, int> LineIndex(string text)
+    {
+        var starts = new List<int> { 0 };
+        for (var i = 0; i < text.Length; i++) if (text[i] == '\n') starts.Add(i + 1);
+        return offset =>
+        {
+            var idx = starts.BinarySearch(Math.Clamp(offset, 0, text.Length));
+            return (idx >= 0 ? idx : ~idx - 1) + 1;
+        };
+    }
+}

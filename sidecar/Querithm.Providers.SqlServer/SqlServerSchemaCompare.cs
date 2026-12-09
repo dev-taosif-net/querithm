@@ -281,6 +281,42 @@ public sealed class SqlServerSchemaCompare : ISchemaCompareDialect
         return Tokens(expression).Select(IdentName).Where(n => n != null && set.Contains(n)).Select(n => n!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    /// <summary>
+    /// T-SQL needs no ';' between statements, so a type or expression from a saved file is parsed by ScriptDom in a probe
+    /// that holds exactly one statement when the text is what it claims to be.
+    /// </summary>
+    public string? ExpressionRefusal(string text, ExpressionPart part)
+    {
+        // A kind (CLUSTERED, NONCLUSTERED COLUMNSTORE …) is keywords and names only.
+        if (part == ExpressionPart.Kind)
+            return Tokens(text).Where(t => !Trivia(t)).All(t => t.Text.Length > 0 && t.Text.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')) ? null : "not a kind";
+        if (part == ExpressionPart.Signature) return null; // not part of a T-SQL script
+        var probe = part switch
+        {
+            ExpressionPart.Type => $"DECLARE @q {text};",
+            ExpressionPart.TypeDefinition => $"CREATE TYPE q {text};",
+            ExpressionPart.Expression => $"SELECT {text};",
+            ExpressionPart.Module or ExpressionPart.Index => text,
+            _ => $"SELECT 1 WHERE {text};",
+        };
+        var script = TSqlParsing.NewParser().Parse(new StringReader(probe), out var errors) as TSqlScript;
+        var statements = script?.Batches.SelectMany(b => b.Statements).ToList();
+        if (errors.Count > 0 || statements is not { Count: 1 }) return "not one statement";
+        // A module or index script must be that one CREATE: the kind it names is checked on the shared header rule.
+        return part switch
+        {
+            ExpressionPart.Module when statements[0] is not (ViewStatementBody or ProcedureStatementBody or FunctionStatementBody or TriggerStatementBody) => "not a module",
+            ExpressionPart.Index when statements[0] is not (CreateIndexStatement or CreateColumnStoreIndexStatement) => "not an index",
+            ExpressionPart.TypeDefinition when statements[0] is not (CreateTypeUddtStatement or CreateTypeTableStatement) => "not a type",
+            _ => null,
+        };
+    }
+
+    public IReadOnlyList<string> CodeTokens(string text) => Tokens(text).Where(t => !Trivia(t)).Select(t => t.Text).ToList();
+
+    /// <summary>Wrap ends every step with GO on a line of its own.</summary>
+    public bool EndsStepsOnOwnLine => true;
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);

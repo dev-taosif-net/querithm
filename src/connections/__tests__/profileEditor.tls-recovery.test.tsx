@@ -24,7 +24,7 @@ import { useProfiles } from "../../store/profiles";
 import { useUi } from "../../store/ui";
 
 const info = (engine: Engine, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
-  engine, dialect: engine === "mssql" ? "tsql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,
+  engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,
 });
 const base = (id: string, engine: Engine, over: Partial<Profile> = {}): Profile => ({
   id, name: `Name-${id}`, engine, host: "198.51.100.10", port: 1433, auth: engine === "mssql" ? "sql" : "password", username: "sa", databaseDefault: null,

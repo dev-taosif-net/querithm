@@ -44,6 +44,8 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   // Phase D4 placeholder (hidden engine; grid edit refused in the sidecar): Oracle's DATE holds a time of day, and
   // BINARY_FLOAT / BINARY_DOUBLE take NaN and Infinity. S10 sets the rest with the grid-edit tests.
   oracle: { nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false },
+  // Phase D7: TiDB's types are MySQL's (signed TINYINT, TIMESTAMP a date and time, no NaN / Infinity).
+  tiDb: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT },
   // Phase D5 (grid edit refused in the sidecar: a sorting key is no row key): unsigned and 128/256-bit integers, nan / inf.
   clickHouse: {
     nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false,

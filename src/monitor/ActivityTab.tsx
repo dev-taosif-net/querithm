@@ -106,7 +106,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
           {pane === "waits" && <WaitsPane model={model} engine={engine} />}
           {pane === "io" && <IoPane model={model} />}
           {pane === "topQueries" && <TopQueriesPane model={model} engine={engine} onOpenText={(t) => newQueryTab({ profileId, text: t })} />}
-          {pane === "deadlocks" && <DeadlocksPane model={model} profileId={profileId} />}
+          {pane === "deadlocks" && <DeadlocksPane model={model} profileId={profileId} engine={engine} />}
           {pane === "history" && <HistoryPane model={model} />}
         </div>
         {side && <SidePanel model={model} view={side} engine={engine} profileId={profileId} onClose={() => setSide(null)} />}

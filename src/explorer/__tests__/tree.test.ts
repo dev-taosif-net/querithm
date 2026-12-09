@@ -444,6 +444,19 @@ describe("linked servers, foreign servers and database links", () => {
     }
   });
 
+  it("a flat database lists empty Procedures and Functions only where the engine has stored routines (TiDB has none)", () => {
+    const cats = (engine: Engine) => {
+      const p = profile(engine, engine);
+      return labels(buildTree(input({
+        profiles: [p], servers: { [engine]: conn(engine, { databases: [{ name: "shop", isSystem: false }] }) }, order: [engine],
+        entries: { [snapKey(engine, "shop")]: entry(engine, "shop", [obj(1, "shop", "orders", "table")]) },
+        expanded: new Set([serverKey(engine), dbKey(engine, "shop")]),
+      })).rows).filter((l) => l.trim().startsWith("cat:")).map((l) => l.trim());
+    };
+    expect(cats("mySql")).toEqual(["cat:tables", "cat:views", "cat:procs", "cat:funcs"]);
+    expect(cats("tiDb")).toEqual(["cat:tables", "cat:views"]);
+  });
+
   it("PostgreSQL foreign servers stay visible in both flat mode and Group by schema mode", () => {
     const p = profile("pg", "pg");
     const objects = [

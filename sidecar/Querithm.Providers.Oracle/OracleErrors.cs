@@ -125,6 +125,15 @@ internal static class OracleErrors
                "and the SSH tunnel reaches only the listener itself. Connect to a node's own listener and service (not the SCAN name), or connect without the SSH tunnel.";
     }
 
+    /// <summary>
+    /// The listener's redirect sent the driver to an address this computer reaches directly: the open succeeded, but its
+    /// session runs outside the SSH tunnel (<see cref="TunnelForward"/>). Querithm closes that connection.
+    /// </summary>
+    internal static string TunnelBypassed(string serverHost, int serverPort) =>
+        $"The Oracle listener at {serverHost}:{serverPort} sent the connection on to another address (a RAC SCAN listener, a shared-server dispatcher or a REDIRECT), " +
+        "and the driver reached it directly, outside the SSH tunnel: the sign-in went to that address without the tunnel. Querithm closed the connection before using it. " +
+        "Connect to a node's own listener and service (not the SCAN name), or connect without the SSH tunnel.";
+
     static bool IsLoopback(string host) =>
         host.Equals("localhost", StringComparison.OrdinalIgnoreCase) || (System.Net.IPAddress.TryParse(host, out var ip) && System.Net.IPAddress.IsLoopback(ip));
 

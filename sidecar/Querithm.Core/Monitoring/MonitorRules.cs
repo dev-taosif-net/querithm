@@ -8,7 +8,7 @@ namespace Querithm.Core.Monitoring;
 /// </summary>
 public sealed record MonitorRules(
     /// <summary>Largest session id (SQL Server spids fit a smallint).</summary>
-    int MaxSessionId,
+    long MaxSessionId,
     /// <summary>Cancelling a request needs the statement start the dialog showed (PostgreSQL cancels whatever runs now).</summary>
     bool CancelNeedsStatementStart,
     /// <summary>A wait type with this prefix is a lock wait when the dictionary does not know it.</summary>
@@ -40,6 +40,11 @@ public sealed record MonitorRules(
         // now, so a cancel names the execution (SQL_ID:SQL_EXEC_ID); row and table locks are "enq: …" events; a killed session
         // stays in V$SESSION as KILLED, which its row reports itself.
         Engine.Oracle => new(MaxSessionId: int.MaxValue, CancelNeedsStatementStart: true, LockWaitPrefix: "enq: ", WaitsSampledPerTick: false,
+            ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false),
+        // TiDB (D7): connection ids pass 2^31 on a cluster (global kill), and a 64-bit one where its 32-bit pool runs out —
+        // bounded by what the webview's numbers hold exactly (2^53 − 1): a larger id is refused, never rounded to another;
+        // a cancel names the running statement by its digest; the one wait is a pessimistic row-lock wait ("lock:…").
+        Engine.TiDb => new(MaxSessionId: (1L << 53) - 1, CancelNeedsStatementStart: true, LockWaitPrefix: "lock:", WaitsSampledPerTick: false,
             ResolvesLockObjectNames: false, RemembersTerminated: false, WaitTypeHasClass: false),
         // ClickHouse (Phase D5): a row is one running query (HTTP keeps no session) whose id is a 31-bit number derived from its
         // query id; the query is what a cancel names, so there is no separate statement start. It reports no wait types: the

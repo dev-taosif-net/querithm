@@ -34,6 +34,7 @@ export const ENGINE_TERMS: Record<Engine, string[]> = {
   mySql: ["mysql", "mariadb", "my sql"],
   duckDb: ["duckdb", "duck db", "duck"],
   oracle: ["oracle", "ora", "plsql", "pl/sql"],
+  tiDb: ["tidb", "ti db"],
   clickHouse: ["clickhouse", "click house", "ch"],
 };
 

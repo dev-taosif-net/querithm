@@ -28,6 +28,7 @@ export const PLAN_FORMATS: Record<PlanFormat, { engine: Engine; title: string }>
   mysqlJson: { engine: "mySql", title: "Show this MySQL EXPLAIN plan in the Plan panel" },
   duckdbJson: { engine: "duckDb", title: "Show this DuckDB plan in the Plan panel" },
   oracleJson: { engine: "oracle", title: "Show this Oracle plan in the Plan panel" },
+  tidbPlan: { engine: "tiDb", title: "Show this TiDB plan in the Plan panel" },
 };
 
 export function planEngine(format: PlanFormat): Engine {

@@ -425,6 +425,8 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
             _ => t.Text,
         }).ToList();
 
+    public IReadOnlyList<string> CodeTokens(string text) => OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
+
     public string NormalizeExpression(string expression)
     {
         var t = Canonical(expression);
@@ -619,8 +621,13 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var def = (m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim();
         var plsql = m.Kind is not (ModuleKind.View or ModuleKind.MaterializedView);
         if (plsql && !def.EndsWith("\n/", StringComparison.Ordinal)) def += "\n/";
-        if (!plsql && !def.EndsWith(';')) def += ";";
-        return def;
+        if (plsql) return def;
+        // A view's ';' on a line of its own after a trailing line comment (the comment would take it in).
+        var tokens = OracleTokenizer.Tokenize(def);
+        if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
+        var last = tokens.LastOrDefault();
+        // A '--+' hint is a line comment too (review round 12).
+        return def + (last.Kind is OracleTokenKind.Comment or OracleTokenKind.Hint && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

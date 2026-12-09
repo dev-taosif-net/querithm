@@ -585,6 +585,8 @@ function addCats(c: DbCtx, m: Map<ObjectKind, SnapObject[]> | undefined, schema:
     const list = ofKinds(m, cat.kinds);
     // Under a schema (or unschemed database-level extras) only non-empty categories are shown; the flat tree keeps the four main ones.
     if (!list.length && (nonEmptyOnly || schema !== undefined || !MAIN_CATS.has(cat.id))) continue;
+    // Phase D7: an empty Procedures / Functions folder only where the engine has stored routines (TiDB has none).
+    if (!list.length && (cat.id === "procs" || cat.id === "funcs") && !engineTraits(c.engine).procedures) continue;
     const key = catKey(p.id, db, cat.id, schema);
     const open = i.expanded.has(key) && list.length > 0;
     const filter = i.folderFilters[key]?.trim().toLowerCase() || undefined;

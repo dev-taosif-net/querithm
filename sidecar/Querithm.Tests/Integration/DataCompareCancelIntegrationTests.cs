@@ -1,0 +1,80 @@
+using System.Diagnostics;
+using Querithm.Contract;
+using Querithm.Host;
+
+namespace Querithm.Tests.Integration;
+
+/// <summary>
+/// Phase D1 review: a server read stops on its token (the extra driver Cancel runs only on a file engine's own
+/// connection), the cancel RPC and a closing tab stop the run off their own thread, and a read still running 5 s later
+/// has its pool connection closed. On each server fixture a compare whose source sorts tens of millions of generated
+/// rows is cancelled: the cancel RPC answers at once, the compare ends Cancelled without an error, and the session runs
+/// a query right after.
+/// </summary>
+[Collection("datacompare")]
+public class DataCompareCancelIntegrationTests
+{
+    static async Task CancelAsync(RpcServer rpc, CapturingNotifier notifier, string sid, string? db, string longQuery, string runAfter)
+    {
+        var start = await rpc.DataCompareStart(new DataCompareParams
+        {
+            Source = new DataCompareSide { SessionId = sid, Database = db, Query = longQuery },
+            Target = new DataCompareSide { SessionId = sid, Database = db, Query = "SELECT 1 AS id" + (longQuery.Contains("dual", StringComparison.OrdinalIgnoreCase) ? " FROM dual" : "") },
+            Key = ["id"],
+        });
+        await Task.Delay(1000);
+        var sw = Stopwatch.StartNew();
+        Assert.True((await rpc.DataCompareCancel(new DataCompareRef { CompareId = start.CompareId })).Cancelled);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"the cancel RPC took {sw.ElapsedMilliseconds} ms");
+        DataCompareProgressEvent? done = null;
+        for (var i = 0; i < 1800 && (done = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done)) == null; i++)
+            await Task.Delay(50);
+        Assert.NotNull(done);
+        Assert.True(done!.Cancelled, $"not cancelled: {done.Error}");
+        Assert.Null(done.Error);
+        // The read cancels its command before its reader is disposed: SqlClient drained the rest of this stream (34 s to
+        // minutes on the fixture) when the cancel found the source's reader idle behind the merge. Now every engine stops
+        // within a few seconds (SQL Server 2–5 s over 3 runs, 2026-12-09).
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10)), $"the compare stopped after {sw.ElapsedMilliseconds} ms");
+        var after = await rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = runAfter });
+        Assert.Equal(ExecState.Done, (await notifier.WaitDone(after.ExecutionId!)).State);
+    }
+
+    [IntegrationFact]
+    public async Task Sql_server()
+    {
+        await using var h = new TestHost();
+        var (_, sid) = await h.OpenMssqlAsync("master");
+        await CancelAsync(h.Rpc, h.Notifier, sid, "master",
+            "SELECT TOP (50000000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS id FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c",
+            "SELECT 1");
+    }
+
+    [IntegrationFact]
+    public async Task Postgres()
+    {
+        await using var h = new TestHost();
+        var (_, sid) = await h.OpenPgAsync("postgres");
+        await CancelAsync(h.Rpc, h.Notifier, sid, "postgres", "SELECT g AS id FROM generate_series(1, 50000000) g", "SELECT 1");
+    }
+
+    [IntegrationFact]
+    public async Task MySql()
+    {
+        var (h, _, sid) = await MySqlIntegrationTests.OpenAsync("mysql");
+        await using var _h = h;
+        // No window function and no LIMIT inside: MySQL merges the derived table, so describing the query costs nothing,
+        // while the compare's ORDER BY sorts the whole cross join (a ROW_NUMBER() source was materialized just to be
+        // described: 2.5 min with the fixture's 3,774 columns).
+        await CancelAsync(h.Rpc, h.Notifier, sid, null,
+            "SELECT a.ORDINAL_POSITION AS id FROM information_schema.COLUMNS a CROSS JOIN information_schema.COLUMNS b CROSS JOIN information_schema.COLUMNS c",
+            "SELECT 1");
+    }
+
+    [IntegrationFact]
+    public async Task Oracle()
+    {
+        await using var h = await OracleS11Host.OpenAsync(refresh: false);
+        await CancelAsync(h.Rpc, h.Notifier, h.Sid, OracleS11Host.Db, "SELECT LEVEL AS id FROM dual CONNECT BY LEVEL <= 50000000", "SELECT 1 FROM dual");
+    }
+}

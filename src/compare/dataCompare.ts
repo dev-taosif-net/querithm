@@ -63,6 +63,17 @@ export function diffTone(kind: number, mask: Uint8Array | null, meta: { bit: num
   return (mask[meta.bit >> 3] & (1 << (meta.bit & 7))) !== 0 ? "changed" : null;
 }
 
+/**
+ * Phase D1: the mark after a SQLite value whose text reads like another storage class — text that looks like a number
+ * or like a blob's 0x form — so `7` (an integer, right-aligned) and `7 ‹text›` are told apart. Null for every other value.
+ */
+export function classMark(cls: number | null, text: string | null): string | null {
+  if (cls !== 3 || text == null) return null; // StorageClass.Text
+  const t = text.trim();
+  const numeric = t !== "" && !Number.isNaN(Number(t));
+  return numeric || /^0x[0-9a-f]*$/i.test(t) ? "‹text›" : null;
+}
+
 export function count(n: number) {
   return n.toLocaleString("en-US");
 }

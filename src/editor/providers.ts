@@ -1,5 +1,5 @@
 // Monaco providers (§9 Monaco wiring). Tier 1 answers synchronously; tier 2 (sidecar AST) refines in place.
-import type { CompletionItem, CompletionKind, Dialect } from "../ipc/contract";
+import type { CompletionItem, CompletionKind, Dialect, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
 import type { SchemaIndex, Tier1Item } from "./completion/types";
@@ -35,6 +35,8 @@ export interface DocContext {
   /** The model's own key when it differs from the tab (a notebook cell): the sidecar caches per document. */
   docId?: string;
   dialect: Dialect;
+  /** Phase D7: the tab's engine, for words only it has on top of its dialect's (TiDB). */
+  engine?: Engine;
   profileId?: string;
   database?: string;
   /** A session-owned engine's tab (SQLite): its session, whose own view completion and signature help read (Phase D0d). */
@@ -60,7 +62,7 @@ export function docContext(model: monaco.editor.ITextModel): DocContext | null {
   if (isDisconnected(tab?.profileId)) return { tabId, ...(docId ? { docId } : {}), dialect, schema: null };
   const snap = tabSnapshot(tab);
   const sessionId = tabScope(tab)?.sessionId;
-  return { tabId, ...(docId ? { docId } : {}), dialect, profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? null };
+  return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? null };
 }
 
 const kindMap: Record<CompletionKind, monaco.languages.CompletionItemKind> = {
@@ -495,7 +497,7 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   const used = useSchemaAt(ctx, text, offset);
   const itemSchema = used ? used.schema : ctx.schema;
   const rowCounts = used ? undefined : rowCountsFor(ctx.schema, ctx.snapVersion, ctx.profileId, ctx.database, ctx.sessionId);
-  const result = complete({ text, offset, dialect: ctx.dialect, schema: used ? used.schema : ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, aliasMask: useSettings.getState().aliasMask, rowCounts,
+  const result = complete({ text, offset, dialect: ctx.dialect, engine: ctx.engine, schema: used ? used.schema : ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, aliasMask: useSettings.getState().aliasMask, rowCounts,
     ...(ctx.profileId && !ctx.sessionId ? { otherDatabase: otherDatabaseOf(ctx.profileId) } : {}) });
   lastTier1Ms = performance.now() - t0;
   pushStat(completionStats.tier1, lastTier1Ms);

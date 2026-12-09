@@ -21,6 +21,9 @@ const ORDER: Record<Engine, string[]> = {
   duckDb: [],
   // D4 S12: V$SYSSTAT rates (execute count, commits + rollbacks, logical vs physical reads), V$SESSION counts, V$SYSMETRIC CPU.
   oracle: ["cpu", "queries", "tps", "cacheHit", "activeConnections", "idleInTx"],
+  // Phase D7: session counts from CLUSTER_PROCESSLIST / CLUSTER_TIDB_TRX. The counters the sidecar sends empty for TiDB
+  // (query rate, CPU, deadlocks: not read from SQL) are left out, as other engines leave out what they lack.
+  tiDb: ["activeConnections", "userConnections", "idleInTx"],
   // Phase D5: system.events rates (queries, failed queries, rows and bytes read, rows inserted) and system.metrics point
   // values (running queries, connections, tracked memory, merges). ClickHouse reports no server CPU there: no CPU tile.
   clickHouse: ["queries", "failedQueries", "activeConnections", "userConnections", "memory", "merges", "selectedRows", "selectedBytes", "insertedRows"],

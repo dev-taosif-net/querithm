@@ -14,7 +14,7 @@ import { busyKey, busySource, isBusy, trackBusy, useBusy, useBusyKey } from "../
 import { BusyButtonContent, LoadingStatus } from "../app/LoadingStatus";
 import { useExecutionStream } from "../results/useExecutionStream";
 import { useExecutions } from "../store/executions";
-import { count, dataSideReady, DIFF_FILTERS, diffTone, parseKey, sideToParams, type DataCompareTabParams, type DataSideState, type DiffFilter } from "./dataCompare";
+import { classMark, count, dataSideReady, DIFF_FILTERS, diffTone, parseKey, sideToParams, type DataCompareTabParams, type DataSideState, type DiffFilter } from "./dataCompare";
 
 const ResultGrid = lazy(() => import("../results/ResultGrid").then((m) => ({ default: m.ResultGrid })));
 
@@ -44,7 +44,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
   const running = !!start && !progress?.done && !interrupted;
   const profiles = useProfiles((s) => s.profiles);
   const name = (id?: string) => profiles.find((p) => p.id === id)?.name ?? "?";
-  // SQLite and DuckDB have no data compare: the sidecar's reason, before anything runs (it refuses a call as well).
+  // An engine without data compare (DuckDB): the sidecar's reason, before anything runs (it refuses a call as well).
   const refusal = useConnections((s) => capabilityRefusal(s.servers, source.profileId, "dataCompare") ?? capabilityRefusal(s.servers, target.profileId, "dataCompare"));
 
   useEffect(() => {
@@ -183,6 +183,11 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
     },
     [rs, layout],
   );
+  // A SQLite value carries its storage class (the column's class sibling): text that reads like a number is marked.
+  const annotate = useCallback(
+    (row: number, col: number) => (rs && rs.columns[col]?.classField != null ? classMark(rs.storageClass(row, col), rs.text(row, col)) : null),
+    [rs],
+  );
 
   const p = progress;
   return (
@@ -248,7 +253,7 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
           </div>
           <div className={`flex-1 min-h-0 relative ${starting ? "opacity-50" : ""}`} aria-busy={starting || undefined}>
             {rs ? (
-              <Suspense fallback={null}><ResultGrid rs={rs} executionId={start.executionId} tone={tone} /></Suspense>
+              <Suspense fallback={null}><ResultGrid rs={rs} executionId={start.executionId} tone={tone} annotate={annotate} /></Suspense>
             ) : (
               <div className="h-full flex items-center justify-center text-muted">{interrupted ? "No rows arrived before the engine stopped." : "Waiting for the first rows…"}</div>
             )}

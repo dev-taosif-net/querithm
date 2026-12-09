@@ -85,6 +85,17 @@ public sealed record ModelTable
     public ModelCheck[] Checks { get; init; } = [];
     public ModelIndex[] Indexes { get; init; } = [];
     public ModelFk[] Fks { get; init; } = [];
+    /// <summary>
+    /// Phase D1 (SQLite): the CREATE TABLE as the engine stores it. Its keys, checks, foreign keys and options live only
+    /// there, so two tables also compare on it (without the name, on tokens), and a rebuild creates the table from it.
+    /// Null on the server engines.
+    /// </summary>
+    public string? Definition { get; init; }
+    /// <summary>
+    /// Phase D7: the table options the dialect compares, in its own canonical text (TiDB: collation, SHARD_ROW_ID_BITS,
+    /// placement policy); null where it compares none. Older saved models have none.
+    /// </summary>
+    public string? Options { get; init; }
 }
 
 /// <summary>Package and PackageBody (Phase D4 S11, Oracle): a rename rewrites a package that uses the target; schema compare does not model them.</summary>
@@ -176,6 +187,14 @@ public enum MigrationPhase
 }
 
 public sealed record MigrationStep(MigrationPhase Phase, string Sql, string Comment);
+
+/// <summary>
+/// What a piece of text from a saved schema file stands for (it is checked before it goes into a script): a column or
+/// sequence type, an expression (default, computed), a check, an index filter, a type's definition (SQL Server: what
+/// follows CREATE TYPE name), a routine's argument list (PostgreSQL), an index or key kind (SQL Server: CLUSTERED …), a
+/// module's script as the migration holds it, or a CREATE INDEX statement as the migration holds it.
+/// </summary>
+public enum ExpressionPart { Type, Expression, Check, Filter, TypeDefinition, Signature, Kind, Module, Index }
 
 /// <summary>
 /// The statements a rename script is made of (refactor.previewRename): the rename itself, the modules that are rewritten,
@@ -271,6 +290,11 @@ public interface ISchemaCompareDialect : IRenameScripts
     string DropIndex(ModelTable t, ModelIndex i);
     string AddFk(ModelTable t, ModelFk f);
 
+    /// <summary>Phase D7: why a primary key cannot change from <paramref name="from"/> to <paramref name="to"/> in place (TiDB clustered keys), or null.</summary>
+    string? KeyChangeRefusal(ModelKey? from, ModelKey? to) => null;
+    /// <summary>Phase D7: the statement that changes the target table's <see cref="ModelTable.Options"/> to the source's, or null.</summary>
+    string? AlterTableOptions(ModelTable target, ModelTable source) => null;
+
     /// <summary>
     /// The dependent stops its dependencies from being dropped or their columns from being altered (SQL Server:
     /// schema-bound modules; PostgreSQL: anything the server records a dependency for).
@@ -281,4 +305,74 @@ public interface ISchemaCompareDialect : IRenameScripts
 
     /// <summary>Renames identifier <paramref name="from"/> wherever it appears in an expression (a computed column, check or filter of one table), on tokens.</summary>
     string RenameIdentifier(string expression, string from, string to);
+
+    // ---------------------------------------------------------------- table rebuilds (Phase D1, SQLite)
+
+    /// <summary>
+    /// Phase D1: ALTER TABLE cannot change a column, key, check or foreign key (SQLite), so a table that changes in any way
+    /// but its indexes is rebuilt (<see cref="RebuildTable"/>), and constraints are never added or dropped on their own:
+    /// they are part of <see cref="CreateTable"/>. False on the server engines.
+    /// </summary>
+    bool RebuildsTables => false;
+
+    /// <summary>
+    /// The statements that rebuild <paramref name="from"/> (the target's table) as <paramref name="to"/> (the source's):
+    /// a new table under a free name, the rows copied for the column pairs given (target name → source name), the old table
+    /// dropped and the new one renamed to its name. Indexes, triggers and views come back in their own steps.
+    /// </summary>
+    IReadOnlyList<string> RebuildTable(ModelTable from, ModelTable to, IReadOnlyList<(string From, string To)> copy, ISet<string> takenNames) =>
+        throw new NotSupportedException("This engine alters tables in place.");
+
+    /// <summary>
+    /// Phase D1: the statements that add <paramref name="added"/> to <paramref name="from"/> in place (SQLite's ALTER TABLE
+    /// … ADD COLUMN) when that gives exactly <paramref name="to"/>, else null (the table is rebuilt).
+    /// </summary>
+    IReadOnlyList<string>? AddColumnsInPlace(ModelTable from, ModelTable to, IReadOnlyList<ModelColumn> added) => null;
+
+    /// <summary>
+    /// Why a piece of text read from a saved schema file is not one <paramref name="part"/> on this engine's own parser,
+    /// beyond the shared check (no ';' token, one batch), or null. SQL Server needs no ';' between statements, so it
+    /// parses the text in a one-statement probe.
+    /// </summary>
+    string? ExpressionRefusal(string text, ExpressionPart part) => null;
+
+    /// <summary>
+    /// The text's tokens without whitespace and comments, each as written (a string literal or quoted name keeps its
+    /// quotes, so it never reads as punctuation), on this engine's own lexer: the saved-file checks read these.
+    /// </summary>
+    IReadOnlyList<string> CodeTokens(string text);
+
+    /// <summary>
+    /// A saved module's script that the engine's classifier splits but that is one statement of the engine's own (a
+    /// PostgreSQL 14+ SQL-standard body, BEGIN ATOMIC … END, whose ';' the classifier splits at). Only the saved-file check
+    /// asks; the editor and the migration's run still split it, so each piece is classified and guarded on its own.
+    /// </summary>
+    bool ModuleIsOneStatement(string script) => false;
+
+    /// <summary>
+    /// The migration script ends each step on a line of its own (SQL Server: GO), so a step's text need not end in its own
+    /// terminator; elsewhere a step's statement ends in the ';' (Oracle units: the '/') the dialect wrote after it.
+    /// </summary>
+    bool EndsStepsOnOwnLine => false;
+
+    /// <summary>
+    /// Phase D1: what makes two tables' <see cref="ModelTable.Definition"/>s differ beyond the parts compared (options,
+    /// column order, clauses, constraints as written), one line each; empty when the dialect cannot say.
+    /// </summary>
+    IReadOnlyList<string> DescribeDefinitionChange(ModelTable from, ModelTable to) => [];
+
+    /// <summary>
+    /// Runs before the transaction of a script that rebuilds or drops tables (SQLite: foreign keys off, so dropping a
+    /// table neither cascades into nor is refused by the tables that reference it), or null. The dialect's
+    /// <see cref="IRenameScripts.Wrap"/> turns it back on after the commit, and the provider once no transaction is open
+    /// after a run that did not get that far.
+    /// </summary>
+    string? RebuildGuard => null;
+
+    /// <summary>
+    /// The check the guard put off, for the tables given (<paramref name="existing"/>: those that exist before the
+    /// script): <c>Before</c> opens the transaction and counts each table's foreign keys that do not match; <c>After</c>
+    /// ends it and fails the script when a count went up — violations the file already had do not fail it. Null: none.
+    /// </summary>
+    (string Before, string After)? ForeignKeyCheck(IReadOnlyList<string> tables, ISet<string> existing) => null;
 }
