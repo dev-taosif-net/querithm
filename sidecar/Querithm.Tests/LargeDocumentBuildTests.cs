@@ -82,6 +82,51 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
         Assert.False(DocumentCaches.Holds(request.DocId));
     }
 
+    static PgCompletionRules Rules(string engine) => engine switch
+    {
+        "pg" => PgCompletionRules.Postgres,
+        "mysql" => MySqlCompletion.RulesFor(MySqlLexMode.Default, "shop"),
+        "oracle" => OracleCompletion.RulesFor("APP"),
+        "sqlite" => SqliteCompletion.Rules,
+        _ => DuckDbLanguageService.RulesFor("main"),
+    };
+
+    /// <summary>
+    /// The script's table changes are a whole-document scan, read with the long document in the background. Before (dev CI
+    /// run 48219890129, and locally alone), only the tokens and statements were: the first request that resolved a column
+    /// scanned the whole 2 MB script for CREATE / ALTER / DROP TABLE, MySQL, Oracle, SQLite and DuckDB also built each
+    /// statement's leading tokens to tell a routine apart, the scan ran past the request's deadline and was cancelled
+    /// before it was kept, and every next request started it again: no answer, ever (PostgreSQL skips the routine check,
+    /// so it stayed under the deadline). Shown without a clock: a request already cancelled still gets the changes.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("mysql")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public void A_long_documents_table_changes_are_read_with_it_in_the_background(string engine)
+    {
+        var rules = Rules(engine);
+        var sb = new StringBuilder(BackgroundBuild.MinChars + 200);
+        sb.Append("CREATE TABLE made (id INT, note INT);\n");
+        for (var i = 0; sb.Length < BackgroundBuild.MinChars + 100; i++) sb.Append("SELECT o.id FROM orders o WHERE o.id > ").Append(i).Append(";\n");
+        var text = sb.ToString();
+        var docId = "tables-" + Guid.NewGuid();
+        PgDocument doc;
+        using (PgCompletionRules.Use(rules)) doc = PgDocument.Get(text, docId); // the background read, waited for
+        try
+        {
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            List<ScriptTable> made;
+            using (Tier2Cancellation.Use(cancelled.Token)) made = doc.ScriptTablesNamed(engine == "oracle" ? "MADE" : "made");
+            var table = Assert.Single(made);
+            Assert.Equal(TableChange.Create, table.Change);
+        }
+        finally { PgDocument.Forget(docId); }
+    }
+
     /// <summary>
     /// Second round: the read checked that it was still current, then stored; a forget between the two left the forgotten
     /// document cached. The store is undone now when the read is no longer current after it.

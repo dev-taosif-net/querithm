@@ -94,6 +94,11 @@ sealed class PgDocument
                 using var scope = PgCompletionRules.Use(rules);
                 var doc = new PgDocument(text, rules);
                 _ = doc.Statements; // split here too, not on the next request
+                // And the script's table changes: a scan of the whole document, which a request on a long one could never
+                // finish within its deadline — cancelled before it was kept, it began again on every request and none ever
+                // answered (dev CI run 48219890129: MySQL, Oracle, SQLite and DuckDB build each statement's leading tokens
+                // to tell a routine apart). Read here once; an edit then keeps them (Incremental).
+                _ = doc.ScriptTablesNamed("");
                 return doc;
             }, doc => Store(key, doc), doc => Cache.TryRemove(new KeyValuePair<string, PgDocument>(key, doc)), rules.ReleaseThread);
         d = new PgDocument(text, rules);

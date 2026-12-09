@@ -739,11 +739,6 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   (`Path.GetTempPath()`), and verify from a `.claude/worktrees/…` checkout (the main checkout passes either way):
   `dotnet test sidecar --filter PentestConnStrInjectionTests`; for PostgreSQL, find why Npgsql never dials the planted
   socket on this machine (log the path it opens), and verify with the same filter in the main checkout.
-  (2) `LargeDocumentBuildTests.A_document_read_slower_than_the_deadline_is_read_once_and_then_answers`: no answer in
-  60 s for SQLite / DuckDB (and MySQL / Oracle under load), also alone on the loaded machine; it failed the same way on
-  CI's `windows-latest` runner at `f3fc9c2` (sqlite, duckdb, mysql, oracle). Passed in Release (8/8, 5 s) and in Debug
-  on a quieter machine (8/8, 9 s). Next: profile the background read with `dotnet-trace`; check `BackgroundBuild`'s
-  slots (ProcessorCount / 2) against other tests' abandoned reads.
   (3) Timing tests under load. Failed also when run alone on the loaded machine:
   `Tier2CompletionTests.Twelve_thousand_line_proc_completion_latency` (p95 297 ms), `MonitorTests.B10_a_1000_node_tree_builds_within_5ms`
   (p95 9.8 ms against 5 ms), `webviewPortability.test.ts` (5 s timeout). Passed alone or on another run: `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
