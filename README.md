@@ -30,6 +30,8 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
   not offered in the connection dialog until it ships.
   ClickHouse (over HTTPS) is in development behind a developer setting (`QUERITHM_DEV_ENGINES=clickhouse`) and is not
   offered in the connection dialog yet.
+  CockroachDB is in development behind the same developer setting (`QUERITHM_DEV_ENGINES=cockroachDb`) and is not
+  offered in the connection dialog yet.
 - Multi-tab SQL editor (Monaco): highlighting, folding and formatting in each engine's dialect (T-SQL, PostgreSQL,
   MySQL, Oracle SQL and PL/SQL, SQLite, DuckDB); syntax diagnostics for T-SQL.
 - Two-tier autocomplete: a tolerant tokenizer answers in ~1–3 ms from the cached schema; each engine's own parser
