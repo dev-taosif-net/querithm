@@ -168,8 +168,10 @@ jobs:
 
   # D7: the TiDB distributed-failure suite (TiDbClusterTests: global kill across two TiDB servers, the monitor's per-server
   # identity, TiKV stopped and started under an open transaction) on PD + TiKV + two TiDB servers. Opt-in, not on every
-  # push: measured locally (2026-12-09) at 27 s to healthy plus 146 s of tests (the TiKV-loss case waits out TiDB's commit
+  # push: measured locally (2026-12-09) at 43 s to healthy plus 141 s of tests (the TiKV-loss case waits out TiDB's commit
   # retries, 81 s), peak 2.6 GB for the four containers (TiKV 1 GB at rest). Run it from the Actions tab with tidb_cluster.
+  # First runner run (48219890129) failed before any test: TiKV exited on the runner's 65,536 open-file limit (it needs
+  # 123,880); compose.yml now sets TiKV's limit and gives PD and TiKV health checks.
   tidb-cluster:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.tidb_cluster }}
     runs-on: ubuntu-24.04
@@ -182,8 +184,17 @@ jobs:
       # The project name is the one the suite's docker stop / start of TiKV uses (querithm-fixture-tikv-1).
       - run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster up -d --wait tidb-cluster tidb-cluster-2
       - run: QUERITHM_IT=1 QUERITHM_IT_TIDB_CLUSTER=1 dotnet test sidecar/Querithm.Tests --filter "FullyQualifiedName~TiDbClusterTests"
+      # On failure: which container stopped and why — each one's state and exit code, its fatal lines first (TiDB's PD retries
+      # otherwise bury them), then the last lines of each.
       - if: failure()
-        run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster logs --tail 200 pd tikv tidb-cluster tidb-cluster-2
+        name: Cluster state and logs
+        run: |
+          f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile tidb-cluster"
+          $f ps -a
+          for s in pd tikv tidb-cluster tidb-cluster-2; do
+            echo "::group::$s: fatal and error lines"; $f logs --no-color "$s" 2>&1 | grep -E '\[(FATAL|ERROR)\]' | tail -40 || true; echo "::endgroup::"
+          done
+          for s in pd tikv tidb-cluster tidb-cluster-2; do echo "::group::$s: last 80 lines"; $f logs --no-color --tail 80 "$s"; echo "::endgroup::"; done
 
   # Phase D6: the CockroachDB three-node cluster (40001 across gateways, node loss, cluster-wide sessions) is opt-in: it is
   # created for the run and removed after it, never kept (without a license key a multi-node cluster is throttled after 7
