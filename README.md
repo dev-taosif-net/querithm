@@ -86,6 +86,25 @@ Run `pnpm offline:prepare` once while online (pnpm store, NuGet packages for eve
 images). Afterwards `QUERITHM_OFFLINE=1 pnpm build` builds with no network. Tauri's AppImage bundler downloads
 `linuxdeploy` on first use; build `--bundles deb,rpm` offline or do one online build to cache it.
 
+## Claude Code agents
+
+The repo ships its own Claude Code setup in [`.claude/`](.claude/). The rules every AI agent follows are in
+[CLAUDE.md](CLAUDE.md) (other agents start from [AGENTS.md](AGENTS.md)). Type a command in Claude Code to run it:
+
+| Command | What it does |
+|---|---|
+| `/qrm-feature <request>` | Builds one feature end to end. A devil's-advocate agent first attacks the request (does it already exist? edge cases, engines that differ). Then specialist planner agents (UI/UX always, plus contract, sidecar, per-engine dialect, security or performance as needed) plan in parallel; their plans merge into one. Claude builds contract → sidecar → UI with tests for every active engine, runs `pnpm test` and `/review-fix`, and sums up. |
+| `/qrm-qa [scope]` | QA of what changed: blank = everything on `dev` since the last release tag; or `staged`, a path, or a feature. A devil's-advocate agent tries to break it, 2–6 QA agents (UI/UX always) check engines, security, cancel and concurrency, performance and failure recovery. Missing tests are written, confirmed issues fixed, the whole CLAUDE.md gate runs. |
+| `/qrm-security [focus] [fix]` | Security test: a threat model, then attacker agents per attack surface (RPC/socket, webview/Tauri, secrets, SQL injection and guard bypass per engine, file sandbox and imports, TLS/SSH, supply chain, updater). Probes run only against the local build and the Docker fixture. Every §13 rule is checked with evidence and the report goes to [docs/AuditReport/](docs/AuditReport/). Without `fix` it changes no production code; with `fix` it fixes findings test-first. |
+| `/qrm-stress [focus] [fix]` | Stress test: the §14 bench plus a long scripted user session (many tabs, huge results, floods, typing, concurrency, cancel) across engines, sampling memory, frames and DOM every second, then a postmortem in [docs/AuditReport/](docs/AuditReport/). `fix` works as in `/qrm-security`. |
+| `/qrm-release [X.Y.Z]` | Releases `dev`: version bump (given, or next patch), release notes in [docs/release-notes/](docs/release-notes/), fast-forward `main`, wait for CI, tag `vX.Y.Z`, watch `release.yml` until it is published. Only the owner starts it; Claude never runs it on its own. |
+| `/review-fix` | The self-review loop that ends every code change: a fresh agent reviews the diff for bugs, performance, security, concurrency, error handling and regressions; confirmed issues are fixed and tests re-run, up to 3 rounds. Open items go to [docs/OPEN-ITEMS.md](docs/OPEN-ITEMS.md). |
+
+[`.claude/settings.json`](.claude/settings.json) wires the **review gate** hook
+([`.claude/hooks/review-gate.mjs`](.claude/hooks/review-gate.mjs)): Claude may stop only after a review round that
+changed no code (it gives up and warns after 3 rounds). The same file turns off Claude's commit and PR attribution, so
+commits carry only the owner's name. The skills live in [`.claude/skills/`](.claude/skills/), one `SKILL.md` each.
+
 ## Layout
 
 ```
