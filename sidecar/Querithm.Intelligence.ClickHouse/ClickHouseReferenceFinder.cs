@@ -138,7 +138,7 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         return (-1, -1, -1, -1, -1);
     }
 
-    const string SourceQueryReason = "the dictionary's source query or condition names it: after the rename its next load fails. This text is not rewritten here: change the dictionary's SOURCE by hand";
+    const string SourceQueryReason = "The dictionary's source query or condition names it, so after the rename its next load fails. That text is not rewritten by a rename: untick this reference to rename the rest, and change the dictionary's SOURCE by hand";
 
     /// <summary>SOURCE(CLICKHOUSE(…)) keys whose string value is SQL text, not a name.</summary>
     static readonly HashSet<string> SourceTextKeys = new(StringComparer.OrdinalIgnoreCase) { "QUERY", "WHERE", "UPDATE_FIELD", "INVALIDATE_QUERY" };
@@ -157,14 +157,14 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
             var inExpression = false;
             for (var k = cols.Open + 1; k < cols.Close; k++)
             {
-                if (P(c, k, "(")) { depth++; continue; }
-                if (P(c, k, ")")) { depth--; continue; }
+                if (P(c, k, "(") || P(c, k, "[")) { depth++; continue; }
+                if (P(c, k, ")") || P(c, k, "]")) { depth--; continue; }
                 if (depth == 0 && P(c, k, ",")) { expectName = true; inExpression = false; continue; }
                 if (expectName && Ident(c[k])) { expectName = false; yield return k; continue; }
                 if (depth == 0 && c[k].Kind == PgTokenKind.Word)
                 {
                     if (c[k].Is("EXPRESSION") || c[k].Is("DEFAULT")) { inExpression = true; continue; }
-                    if (c[k].Is("HIERARCHICAL") || c[k].Is("INJECTIVE") || c[k].Is("IS_OBJECT_ID")) { inExpression = false; continue; }
+                    if (c[k].Is("HIERARCHICAL") || c[k].Is("BIDIRECTIONAL") || c[k].Is("INJECTIVE") || c[k].Is("IS_OBJECT_ID")) { inExpression = false; continue; }
                 }
                 if (inExpression && Ident(c[k]) && !P(c, k + 1, "(")) yield return k;
             }
@@ -172,11 +172,15 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
         for (var k = (h.Columns?.Close ?? h.Name[^1]) + 1; k + 1 < h.End; k++)
         {
             if (c[k].Is("PRIMARY") && c[k + 1].Is("KEY"))
-                for (var m = k + 2; m < h.End && Ident(c[m]); m += 2)
+            {
+                // PRIMARY KEY a, b or PRIMARY KEY (a, b) (verification review: the server takes both).
+                var first = k + 2 < h.End && P(c, k + 2, "(") ? k + 3 : k + 2;
+                for (var m = first; m < h.End && Ident(c[m]); m += 2)
                 {
                     yield return m;
                     if (!P(c, m + 1, ",")) break;
                 }
+            }
             if (c[k].Is("RANGE") && P(c, k + 1, "("))
                 for (var m = k + 2; m + 1 < h.End && !P(c, m, ")"); m++)
                     if ((c[m].Is("MIN") || c[m].Is("MAX")) && Ident(c[m + 1])) yield return m + 1;
@@ -269,7 +273,11 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                     if (IsTable(target, ownSchema, ownName)) Hit(h.Name[^1], RefConfidence.Exact, null, definition: true);
                     if (source is { } s && IsTable(target, s.Schema, s.Name))
                         Hit(table, s.Exact ? RefConfidence.Exact : RefConfidence.Possible, s.Exact ? null : NoDatabaseReason);
-                    else if (queryReads) hits.TryAdd(c[query].Offset, new RefHit(c[query].Offset, c[query].Length, RefConfidence.Possible, SourceQueryReason, NotRenamed: true));
+                    // Every SOURCE string that is SQL text and names the table (QUERY, WHERE, INVALIDATE_QUERY, UPDATE_FIELD): listed,
+                    // never rewritten (verification review).
+                    for (var k = sourceFrom + 1; sourceFrom >= 0 && k + 1 < sourceTo; k++)
+                        if (c[k].Kind == PgTokenKind.Word && SourceTextKeys.Contains(c[k].Text) && c[k + 1].Kind == PgTokenKind.String && QueryNames(c[k + 1], target.Name))
+                            hits.TryAdd(c[k + 1].Offset, new RefHit(c[k + 1].Offset, c[k + 1].Length, RefConfidence.Possible, SourceQueryReason, NotRenamed: true));
                 }
                 else if (target.Kind == RefKind.Column && (source is { } s && IsTable(target, s.Schema, s.Name) || queryReads))
                 {

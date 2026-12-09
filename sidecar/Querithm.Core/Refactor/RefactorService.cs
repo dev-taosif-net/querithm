@@ -476,6 +476,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var bare = offsets != null && finder.SetOperationOrderItems(text, offsets).Count == 0 ? finder.UnaliasedSelectItems(text, offsets) : null;
         foreach (var h in ordered)
         {
+            // Never rewrite what the finder marks as text, not a name (a defence beside the preview's refusal).
+            if (h.NotRenamed) throw QuerithmException.Invalid(h.Reason ?? "This reference is not rewritten by a rename: change it by hand.");
             var original = text.Substring(h.Offset, h.Length);
             var renamed = RenameHit(finder, original, newName);
             if (bare?.Contains(h.Offset) == true)
@@ -638,7 +640,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // possible hits are not counted as left for the user to tick (review of 2026-12-07).
         var serverUpdated = r.ServerUpdated.Select(o => o.Id).ToHashSet();
         bool LeftOut(SnapObject? o) => o != null && rules.RoutinesLeftAsTheyAre && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && !serverUpdated.Contains(o.Id);
-        var possibleLeft = r.Found.Count(f => f.Hit.Confidence == RefConfidence.Possible && !include.Contains(HitId(f)) && !LeftOut(f.Object));
+        var possibleLeft = r.Found.Count(f => f.Hit.Confidence == RefConfidence.Possible && !f.Hit.NotRenamed && !include.Contains(HitId(f)) && !LeftOut(f.Object));
         if (possibleLeft > 0) warnings.Add($"{possibleLeft} possible reference(s) are left as they are: check them and tick the ones to rename.");
         if (!r.Unchecked.IsEmpty) warnings.Add($"{r.Unchecked.Count} object(s) cannot be checked (dynamic SQL or encrypted): review them by hand.");
 

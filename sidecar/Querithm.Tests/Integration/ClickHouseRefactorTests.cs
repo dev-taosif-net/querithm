@@ -208,6 +208,28 @@ public sealed class ClickHouseRefactorTests
         finally { await TestClickHouse.ExecAsync($"DROP DATABASE IF EXISTS {other} SYNC"); }
     }
 
+    /// <summary>
+    /// Verification review: a tab's dictionary whose source query names the renamed column is listed; ticking that reference
+    /// refuses the rename with the reason (the query text is never rewritten), and leaving it unticked renames the rest.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_ticked_dictionary_source_query_reference_refuses_the_rename_and_is_never_rewritten()
+    {
+        await using var r = await SetupAsync();
+        var tab = new OpenTabText { TabId = "t1", Title = "dict.sql", Text = $"CREATE DICTIONARY {r.Db}.qd (id UInt64, a String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, b AS a FROM {r.Db}.src')) LAYOUT(FLAT()) LIFETIME(0)" };
+        var usages = await r.H.Rpc.RefactorFindUsages(new FindUsagesParams { SessionId = r.Sid, Target = r.Column("src", "b"), Tabs = [tab] });
+        var query = Assert.Single(usages.Hits, h => h.TabId == "t1");
+        Assert.Contains("not rewritten by a rename", query.Reason);
+        var ticked = await Assert.ThrowsAsync<QuerithmException>(() => r.H.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = r.Sid, Target = r.Column("src", "b"), NewName = "b2", Tabs = [tab], Include = [query.Id],
+        }));
+        Assert.Equal("invalid", ticked.Code);
+        Assert.Contains("not rewritten by a rename", ticked.Message);
+        var unticked = await r.H.Rpc.RefactorPreviewRename(new RenameParams { SessionId = r.Sid, Target = r.Column("src", "b"), NewName = "b2", Tabs = [tab] });
+        Assert.Contains("RENAME COLUMN", unticked.Sql);
+    }
+
     [IntegrationFact]
     public async Task Renaming_the_source_of_a_refreshable_materialized_view_changes_its_query()
     {

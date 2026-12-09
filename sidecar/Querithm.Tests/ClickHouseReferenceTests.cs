@@ -50,6 +50,8 @@ public class ClickHouseReferenceTests
     [InlineData("CREATE DICTIONARY db.d (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(USER 'default' TABLE 'src' DB 'db')) LAYOUT(FLAT()) LIFETIME(0)", "default", false)]
     // RANGE(MIN … MAX …) reads its columns.
     [InlineData("CREATE DICTIONARY db.d (id UInt64, a Date, b Date) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(RANGE_HASHED()) RANGE(MIN a MAX b) LIFETIME(0)", "b", true)]
+    // Verification review: a parenthesised PRIMARY KEY list.
+    [InlineData("CREATE DICTIONARY db.d (x UInt64, b String) PRIMARY KEY (a, b) SOURCE(CLICKHOUSE(TABLE 'src' DB 'db')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)", "a", true)]
     public void A_dictionary_reads_a_source_column_wherever_it_names_it(string sql, string column, bool reads) =>
         Assert.Equal(reads, Hits(sql, Column("src", column)).Count > 0);
 
@@ -62,6 +64,11 @@ public class ClickHouseReferenceTests
         var original = sql.Substring(hit.Offset, hit.Length);
         Assert.StartsWith("'SELECT", original);
         Assert.True(hit.NotRenamed); // listed, never rewritten: a rename that includes it is refused with the reason
+        // Verification review: an INVALIDATE_QUERY string naming the table is listed too, never rewritten.
+        const string invalidate = "CREATE DICTIONARY db.d (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(TABLE 'src' DB 'db' INVALIDATE_QUERY 'SELECT max(k) FROM db.src')) LAYOUT(FLAT()) LIFETIME(0)";
+        var hitsInv = F.Find(invalidate, Table("src"), Ctx()).Hits;
+        Assert.Equal(2, hitsInv.Count);
+        Assert.Single(hitsInv, h => h.NotRenamed && invalidate.Substring(h.Offset, h.Length).StartsWith("'SELECT max", StringComparison.Ordinal));
         Assert.Equal("'db.d2'", F.Rename("'db.d'", "d2")); // a name in a string is still renamed, whatever its characters
         Assert.Equal("'db.n2'", F.Rename("'db.my-join'", "n2"));
         Assert.Equal("'db.বিক্রয়২'", F.Rename("'db.বিক্রয়'", "বিক্রয়২"));
