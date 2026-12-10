@@ -108,6 +108,12 @@ public sealed record GridPreviewResult
     public required string Sql { get; init; }
     public int StatementCount { get; init; }
     public string[] Notes { get; init; } = [];
+    /// <summary>
+    /// The production confirmation data.applyPatch would ask for with these changes (ProdWrite, or Destructive when rows
+    /// are deleted), or null when it would ask none. The review dialog shows it, so one click confirms the SQL and the
+    /// target together; data.applyPatch still refuses without ConfirmedProd / ConfirmedDestructive (§13 rule 7).
+    /// </summary>
+    public GuardBlock? Guard { get; init; }
 }
 
 public sealed record GridConflictRow

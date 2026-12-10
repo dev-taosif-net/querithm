@@ -17,7 +17,7 @@ import { useDismiss } from "../app/dismiss";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { knownEngine } from "../engines";
 import { MAX_DUPLICATE, stagings, type GridStaging } from "./staging";
-import { applyChanges, reviewChanges, scheduleTokens, stagingFor } from "./gridEdit";
+import { applyChanges, scheduleTokens, stagingFor } from "./gridEdit";
 import { setChartSpec, setResultChart } from "./resultViews";
 import type { ChartSpec } from "../charts/chartSpec";
 import { Icon, type IconName } from "../app/icons";
@@ -883,7 +883,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
   useSyncExternalStore(staging.subscribe, staging.getVersion);
   const width = usePanelWidth();
   const compact = width === "narrow";
-  // A review dialog opened from the menu is in flight before the Apply starts; staging.busy covers every Apply.
+  // Review SQL runs inside an Apply (staging.busy); this also covers the moment before applyChanges marks it busy.
   const [reviewing, setReviewing] = useState(false);
   // Only the review's first read (the SQL from the server) says so: the dialog that follows is the user's own wait.
   const [preparing, setPreparing] = useState(false);
@@ -990,9 +990,8 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
             unavailable: reviewFirst ? `Apply always shows the SQL on ${word}` : applyBlocked,
             run: () => {
               setReviewing(true);
-              void (async () => {
-                if (await reviewChanges(tabId, executionId, staging, setPreparing)) await applyChanges(tabId, executionId, staging, false, true);
-              })().finally(() => {
+              // The review runs inside the Apply (one in flight per staging): a Ctrl+S meanwhile joins it.
+              void applyChanges(tabId, executionId, staging, false, { onReading: setPreparing }).finally(() => {
                 setPreparing(false);
                 setReviewing(false);
               });

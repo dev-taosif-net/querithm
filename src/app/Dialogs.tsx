@@ -12,6 +12,7 @@ import { PresenceList } from "./Presence";
 import { PasswordInput } from "./SecretInput";
 import { escapeForDisplay } from "../monitor/format";
 import { ServerChip } from "./EnvTag";
+import { GuardTarget, SafetySettingsButton } from "./GuardTarget";
 import { txAgeLong } from "./txAge";
 import { tabTitleText } from "./tabTitle";
 import { ConnectDialog } from "../connections/ConnectDialog";
@@ -337,15 +338,6 @@ function GuardDialog({ d }: { d: Extract<Dialog, { kind: "guard" }> }) {
   const write = b.reason === "prodWrite";
   const firstRun = !destructive && !write;
   const hasGridWrite = destructive && findings.some((f) => f.rule === "gridEdit");
-  const openedSettings = useRef(false);
-  const openSafetySettings = () => {
-    if (openedSettings.current) return;
-    openedSettings.current = true;
-    d.resolve(false);
-    if (!useUi.getState().dialogs.some((x) => x.kind === "settings")) {
-      useUi.getState().openDialog({ kind: "settings", page: "execution", focus: "prodConfirmations" });
-    }
-  };
   return (
     <Modal
       danger={!firstRun}
@@ -363,9 +355,7 @@ function GuardDialog({ d }: { d: Extract<Dialog, { kind: "guard" }> }) {
       width={560}
       footer={
         <>
-          <button type="button" className="q-btn q-btn-ghost mr-auto text-[11px] text-muted hover:text-fg" onClick={openSafetySettings}>
-            Safety settings…
-          </button>
+          <SafetySettingsButton cancel={() => d.resolve(false)} />
           <button type="button" className="q-btn" data-modal-cancel onClick={() => d.resolve(false)} autoFocus>Cancel (Esc)</button>
           <button type="button" className={`q-btn ${firstRun ? "q-btn-primary" : "q-btn-danger"}`} onClick={() => d.resolve(true)}>
             {destructive ? "Confirm & run on PROD" : write ? "Write to PROD" : "Continue on PROD"}
@@ -389,26 +379,7 @@ function GuardDialog({ d }: { d: Extract<Dialog, { kind: "guard" }> }) {
             <>This is the first query on this <b>Production</b> database since Querithm started. Check the server and database below.</>
           )}
         </p>
-        <div className={`p-3 bg-bg border ${firstRun ? "border-warn/45" : "border-err/40"} rounded-lg space-y-1.5 q-mono text-[11px]`}>
-          <div>
-            <span className="text-muted">Connection:</span>{" "}
-            <b className={firstRun ? "text-warn" : "text-err"}>{escapeForDisplay(b.profileName ?? "")}</b>{" "}
-            <span className="text-muted">({escapeForDisplay(b.server ?? "")})</span>
-          </div>
-          <div>
-            <span className="text-muted">Database:</span>{" "}
-            <b className="text-fg">{b.database != null ? escapeForDisplay(b.database) : "(default)"}</b>
-          </div>
-          {findings.map((f, i) => (
-            <div key={i} className="pt-1 border-t border-line/60">
-              <div>
-                <span className="text-muted">Rule:</span> <b className="text-warn">{escapeForDisplay(f.description ?? "")}</b>
-                {f.line > 0 && <span className="text-muted"> (line {f.line})</span>}
-              </div>
-              {f.statement && <div className="pt-1 text-err break-all">{escapeForDisplay(f.statement)}</div>}
-            </div>
-          ))}
-        </div>
+        <GuardTarget block={b} tone={firstRun ? "warn" : "danger"} />
         {firstRun && (
           <p className="text-[11px] text-muted">
             Shown once per database in Strict safety mode. Switch to <b>Risky only</b> in Safety settings to let SELECT queries run without asking.

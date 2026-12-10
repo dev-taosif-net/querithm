@@ -9,6 +9,7 @@ import { ask, toast } from "../store/ui";
 import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
 import { GridStaging, pendingIn, stagingKey, stagings } from "./staging";
+import { escapeForDisplay } from "../monitor/format";
 
 export function editInfo(executionId: string, resultIndex: number): ResultEditInfo | undefined {
   return useExecutions.getState().views[executionId]?.edits?.[resultIndex];
@@ -76,15 +77,21 @@ export function scheduleTokens(executionId: string, staging: GridStaging) {
   }, 300));
 }
 
-/** Review SQL: the generated statements with literals (read-only). Resolves true when the user chose Apply. */
 /**
- * Shows the SQL Apply would run and asks first. `onReading(true)` right before the SQL is read from the server and
- * `onReading(false)` once it arrived (or failed): the caller's "Preparing the SQL…" covers that read only, never a dialog
- * (neither the rows-changed confirm before it nor the review after it).
+ * Review SQL: shows the statements Apply would run (values as literals, read-only) and asks first. Resolves with the
+ * patch that was shown when the user chose Apply (Apply sends exactly that one), or null.
+ *
+ * On a Production connection the preview also says which confirmation the server's guard asks for (§13 rule 7). The
+ * dialog then shows the target with the SQL, and its Apply is that confirmation, so the user is asked once, not twice.
+ * The server still refuses the patch without the flag; anything it asks beyond what was shown still opens the guard dialog.
+ *
+ * `onReading(true)` right before the SQL is read from the server and `onReading(false)` once it arrived (or failed):
+ * the caller's "Preparing the SQL…" covers that read only, never a dialog (neither the rows-changed confirm before it
+ * nor the review after it).
  */
-export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging, onReading?: (reading: boolean) => void): Promise<boolean> {
+export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging, onReading?: (reading: boolean) => void): Promise<GridPatchParams | null> {
   const patch = await preparePatch(executionId, staging, false);
-  if (!patch) return false;
+  if (!patch) return null;
   try {
     let preview;
     onReading?.(true);
@@ -93,16 +100,24 @@ export async function reviewChanges(tabId: string, executionId: string, staging:
     } finally {
       onReading?.(false);
     }
-    return await ask<boolean>((resolve) => ({ kind: "gridPreview", title: titleOf(staging), sql: preview.sql, notes: preview.notes, engine: engineOf(tabId), resolve }));
+    const guard = preview.guard ?? undefined;
+    const apply = await ask<boolean>((resolve) => ({ kind: "gridPreview", title: titleOf(staging, patch), sql: preview.sql, notes: preview.notes.map(escapeForDisplay), engine: engineOf(tabId), guard, resolve }));
+    if (!apply) return null;
+    if (guard?.reason === "destructive") patch.confirmedDestructive = true;
+    else if (guard?.reason === "prodWrite") patch.confirmedProd = true;
+    return patch;
   } catch (e) {
     toast("error", (e as Error).message);
-    return false;
+    return null;
   }
 }
 
-function titleOf(s: GridStaging) {
-  const c = s.counts;
-  return `Changes to ${s.edit.schema}.${s.edit.table}: ${c.updates} updated, ${c.inserts} new, ${c.deletes} deleted`;
+/**
+ * The review's header, counted from the patch it shows (an edit staged while the SQL was read is not in it). Server
+ * names are escaped (PT9-2): no bidi override or line separator reaches the dialog.
+ */
+function titleOf(s: GridStaging, p: GridPatchParams) {
+  return `Changes to ${escapeForDisplay(`${s.edit.schema}.${s.edit.table}`)}: ${p.updates.length} updated, ${p.inserts.length} new, ${p.deletes.length} deleted`;
 }
 
 function engineOf(tabId: string): Engine {
@@ -155,13 +170,23 @@ async function preparePatch(executionId: string, staging: GridStaging, force: bo
 /** The Apply in flight per staging (H6): a second Ctrl+S, a key repeat or the button joins it instead of writing again. */
 const applying = new WeakMap<GridStaging, Promise<boolean>>();
 
-/** Apply (Ctrl+S in the grid). Prod always shows the preview first, then the sidecar's guard dialogs. */
-export function applyChanges(tabId: string, executionId: string, staging: GridStaging, force = false, reviewed = false): Promise<boolean> {
+/** Review SQL (the ⋯ menu off Prod and staging): show the SQL first, as Prod always does. */
+export interface ReviewFirst {
+  /** See `reviewChanges`: true right before the SQL is read, false once it arrived or failed. */
+  onReading?: (reading: boolean) => void;
+}
+
+/**
+ * Apply (Ctrl+S in the grid). Prod and staging show the preview first; on Prod that one dialog is also the guard's
+ * confirmation. `review`: show the preview first anywhere (Review SQL). The review runs inside this Apply, so a Ctrl+S
+ * pressed meanwhile joins it: a patch the review showed is never sent after another Apply wrote the same rows.
+ */
+export function applyChanges(tabId: string, executionId: string, staging: GridStaging, force = false, review?: ReviewFirst): Promise<boolean> {
   const running = applying.get(staging);
   if (running) return running;
   // The edit row shows "Applying…" and locks its buttons for an Apply started anywhere (button, Ctrl+S, prompts).
   staging.setBusy(true);
-  const p = applyOnce(tabId, executionId, staging, force, reviewed).finally(() => {
+  const p = applyOnce(tabId, executionId, staging, force, review).finally(() => {
     applying.delete(staging);
     staging.setBusy(false);
   });
@@ -169,14 +194,14 @@ export function applyChanges(tabId: string, executionId: string, staging: GridSt
   return p;
 }
 
-async function applyOnce(tabId: string, executionId: string, staging: GridStaging, force = false, reviewed = false): Promise<boolean> {
+async function applyOnce(tabId: string, executionId: string, staging: GridStaging, force = false, review?: ReviewFirst): Promise<boolean> {
   if (!staging.hasChanges) return true;
   const t = useTabs.getState().tabs[tabId];
   // Prod and staging show the SQL before writing (Apply and Ctrl+S alike); the sidecar's ProdWrite guard still decides.
   const env = useProfiles.getState().byId(t?.profileId)?.environment;
   const reviewFirst = env === "prod" || env === "staging";
-  if (reviewFirst && !force && !reviewed && !(await reviewChanges(tabId, executionId, staging))) return false;
-  const patch = await preparePatch(executionId, staging, force);
+  // What the review showed is what is written: the patch is not built again after it (its confirmation covers that one).
+  const patch = (reviewFirst || review) && !force ? await reviewChanges(tabId, executionId, staging, review?.onReading) : await preparePatch(executionId, staging, force);
   if (!patch) return false;
   let result: GridApplyResult | undefined;
   for (let round = 0; round < 3; round++) {

@@ -167,7 +167,22 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var header = new StringBuilder($"-- Changes to {CommentText.Safe($"{edit.Schema}.{edit.Table} ({session.Profile.Name}{(session.Database != null ? " · " + session.Database : "")})")}.\n");
         header.Append("-- Preview only: the values are sent as parameters, never inlined, and everything runs in one transaction.");
         foreach (var n in notes) header.Append("\n-- ").Append(CommentText.Safe(n));
-        return new GridPreviewResult { Sql = PatchBuilder.Preview(d, statements, header.ToString()), StatementCount = statements.Count, Notes = notes };
+        // Asked with nothing confirmed, the guard only reports what Apply needs: it marks nothing confirmed.
+        var (findings, destructive) = GuardFindings(edit, p);
+        var guard = statements.Count == 0 ? null : executions.ToolGuard(session, false, false, findings, destructive);
+        return new GridPreviewResult { Sql = PatchBuilder.Preview(d, statements, header.ToString()), StatementCount = statements.Count, Notes = notes, Guard = guard };
+    }
+
+    /// <summary>What the production guard is shown for a patch: the write summary, and the deletions (destructive).</summary>
+    static (DestructiveFinding[] Findings, DestructiveFinding[] Destructive) GuardFindings(ResultEditInfo edit, GridPatchParams p)
+    {
+        var table = $"{edit.Schema}.{edit.Table}";
+        var summary = $"Grid changes to {table}: {p.Updates.Length} updated, {p.Inserts.Length} inserted, {p.Deletes.Length} deleted row(s).";
+        var findings = new[] { new DestructiveFinding { Rule = "gridEdit", Statement = summary, Description = "Writes the staged grid changes" } };
+        var destructive = p.Deletes.Length > 0
+            ? new[] { new DestructiveFinding { Rule = "delete", Statement = $"DELETE {p.Deletes.Length} row(s) FROM {table}", Description = $"Deletes {p.Deletes.Length} row(s) from {table}" } }
+            : [];
+        return (findings, destructive);
     }
 
     static string[] Notes(ResultEditInfo edit, GridPatchParams p)
@@ -194,11 +209,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         if (session.TxState != TxState.None && !session.Provider.Transactions.Traits.Savepoints) throw NoSavepoints(session);
 
         var table = $"{edit.Schema}.{edit.Table}";
-        var summary = $"Grid changes to {table}: {p.Updates.Length} updated, {p.Inserts.Length} inserted, {p.Deletes.Length} deleted row(s).";
-        var findings = new[] { new DestructiveFinding { Rule = "gridEdit", Statement = summary, Description = "Writes the staged grid changes" } };
-        var destructive = p.Deletes.Length > 0
-            ? new[] { new DestructiveFinding { Rule = "delete", Statement = $"DELETE {p.Deletes.Length} row(s) FROM {table}", Description = $"Deletes {p.Deletes.Length} row(s) from {table}" } }
-            : [];
+        var (findings, destructive) = GuardFindings(edit, p);
         if (executions.ToolGuard(session, p.ConfirmedProd, p.ConfirmedDestructive, findings, destructive) is { } block)
             return new GridApplyResult { Blocked = block };
 

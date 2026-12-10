@@ -215,6 +215,16 @@ export class GridStaging {
     return null;
   }
 
+  /**
+   * The value a copy of this cell carries (a fill-handle drag, Duplicate), or undefined when the grid does not hold it
+   * whole: a value shown shortened, or one the server generated on an earlier apply and the grid never read back.
+   */
+  copyable(ref: RowRef, ordinal: number): Cell | undefined {
+    const c = this.cell(ref, ordinal);
+    if (c.unknown || (ref.kind === "existing" && !c.staged && this.isTruncated(ref.row, ordinal))) return undefined;
+    return c.isDefault ? { value: null, isDefault: true } : { value: c.value };
+  }
+
   private isTruncated(row: number, ordinal: number): boolean {
     const ci = this.colIndex.get(ordinal);
     return ci != null && row < this.src.rowCount && this.src.isTruncatedPhysical(row, ci);
@@ -401,10 +411,7 @@ export class GridStaging {
           values.set(o, col.hasDefault ? { value: null, isDefault: true } : { value: null });
           continue;
         }
-        const c = this.cell(ref, o);
-        const shortened = ref.kind === "existing" && !c.staged && this.isTruncated(ref.row, o);
-        if (c.unknown || shortened) values.set(o, col.hasDefault ? { value: null, isDefault: true } : { value: null });
-        else values.set(o, c.isDefault ? { value: null, isDefault: true } : { value: c.value });
+        values.set(o, this.copyable(ref, o) ?? (col.hasDefault ? { value: null, isDefault: true } : { value: null }));
       }
       return values;
     });

@@ -322,7 +322,7 @@ returns a DTO; ids are opaque strings (ULIDs).
 | `import.checkTarget` | `{sessionId, inspectionId, schema, table, newTable, mapping?}` | `{mapping, verdicts, createTableSql?}` | New table: CREATE TABLE from the inferred types; existing: per-column verdicts with suggested ALTER/ADD |
 | `import.run` / `import.cancel` | `ImportRunParams` / `{jobId}` | `{jobId}` or `{blocked}` / `{cancelled}` | One guarded execution; native bulk load; reject log; `import.progress` every 250 ms |
 | `data.rowTokens` | `{sessionId, executionId, resultIndex, keys, expect?}` | `{tokens}` | Grid edits (§7): row-version tokens of edited rows; null = row changed since the query |
-| `data.previewPatch` | `GridPatchParams` | `{sql, statementCount, notes}` | The generated DML with literals, never executed |
+| `data.previewPatch` | `GridPatchParams` | `{sql, statementCount, notes, guard?}` | The generated DML with literals, never executed; `guard`: the Prod block `data.applyPatch` would raise (asked with nothing confirmed, so it confirms nothing) |
 | `data.applyPatch` | `GridPatchParams` | `GridApplyResult` (`blocked`, `conflicts`, `insertedKeys`) | One execution in one transaction (savepoint inside an open one); sidecar-enforced guards |
 | `schemaCompare.run` | `{source, target}` (each `{sessionId, database, schema?}` or `{fileToken}`) | `SchemaCompareResult` (`compareId`, items with class/tags/changes, `possibleRenames`, `notes`, `migrationRefusal?`) | Reads both models in parallel; the last 4 comparisons are kept in the sidecar |
 | `schemaCompare.objectSql` | `{compareId, key}` | `{source?, target?}` | One object scripted from each side's model for the diff view |
@@ -1767,7 +1767,13 @@ columns are never copied: DEFAULT when they have one, else empty for the user to
 runs, whoever started it). Cancel is the one way out (there is no separate Done: it would only repeat Cancel): it
 leaves at once when nothing is staged and otherwise asks "Discard N staged changes…?" (Keep editing is the default).
 Apply keeps the grid in edit mode, so edit → Apply → edit needs no new Edit click. On Prod and Stage one "Review & apply to
-PROD…" button always shows the SQL first (`applyChanges`; the sidecar's ProdWrite guard still decides); the ledger is
+PROD…" button always shows the SQL first (`applyChanges`; the sidecar's ProdWrite guard still decides). On Prod that review
+is the guard's confirmation too: `data.previewPatch` returns the block Apply would raise, the review shows its target in
+red with Cancel focused, and its "Write to PROD" sends the reviewed patch itself with `confirmedProd` (or
+`confirmedDestructive` when rows are deleted), so the user is asked once (§16 "Grid review is the Prod confirmation").
+The **fill handle** (the square at a selection's corner, edit mode only) repeats the selected values over the cells it is
+dragged across, down, up, left or right, as one undo step (`src/results/fill.ts`); a source shown shortened or not known
+is not copied, DEFAULT goes to new rows only, and locked cells are skipped with a toast. The ledger is
 locked while changes are staged. The
 **footer** describes the shown result set (rows, "212 of 1,234" when filtered, streaming, row limit, incomplete; the
 Arrow batch count is its tooltip; for a grid the column count is the **position readout** "Cols a–b of N", the first
@@ -2502,6 +2508,7 @@ without a UI stall.
 | Completion tier label (§9) | status bar labels the IntelliSense tier | no label (`session.capabilities` still reports `tier1+tier2` for both engines) | Removed at the owner's request; the status bar keeps the §12 contents (server, database, TX, timer, rows, sidecar health) |
 | Environments | Dev / Staging / Prod | Local / Dev / Test / Staging / Prod (enum values appended; stored as text) | Matches the usual promotion path; only Prod adds guards (§6) |
 | Execution watchdog (§13 rule 9) | closes executions idle 10 min | idle executions give back their truncated-cell buffer after 10 min and are closed after 12 h; the small per-result edit record stays | Grid edits must still resolve their table after a coffee break; the memory that matters (cells) is still freed |
+| Grid review is the Prod confirmation (2026-12-10) | grid Apply on Prod: the SQL review, then the guard dialog | one dialog: `data.previewPatch` reports the guard block (`QueryGuard.Tool` asked with nothing confirmed, which marks nothing confirmed); the review shows the target (`GuardTarget`, escaped as the guard dialog does) and its Apply sends that exact reviewed patch with the matching flag. `data.applyPatch` still refuses without it, and a block the review did not show (the setting changed in between) still opens the guard dialog | Owner request: two back-to-back dialogs for one Apply. The confirmation covers exactly the SQL shown, because the patch is not rebuilt after the review. Tests: `Security/ProdConfirmationsSettingTests` (grid preview cases), `gridEdit.test`, `GridDialogs.test` |
 | Prod guard for generated writes (§6) | first execution per launch | grid patches (and later imports, syncs) ask every time (`GuardReason.ProdWrite`); deletes also need the destructive confirm | A generated write is not a statement the user typed and re-read |
 | Unknown stored values (Phase D0a) | — | a profile whose stored engine, sign-in or location this build cannot read (a newer build wrote it), or whose engine has no provider, is listed with `unsupported` and never opened, tested or overwritten; a snippet of an unknown dialect is not offered (it stays in the table). Enum text is parsed strictly (names only; no numbers or flag lists) | The old fallbacks read such a profile as a SQL Server login and such a snippet as T-SQL |
 | Provider features (Phase D0a) | every provider implements every interface member | `IDbProvider.FeatureRefusal(Feature)` declares what a provider does not implement (with the reason); the mandatory members (`Metadata`, `Plans`, `Scripter`, `DataEdit`, `Import`) stay non-null and are guarded by these flags rather than made nullable. `session.capabilities` carries the flags and every RPC refuses with the same reason (`FeatureGuard`) | Nullable members would put a null check at every call site; one flag per feature keeps the refusal reason in one place and lets the UI disable the action with it |

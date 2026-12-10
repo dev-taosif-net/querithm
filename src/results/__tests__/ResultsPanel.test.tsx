@@ -761,7 +761,7 @@ describe("ResultsPanel edit mode", () => {
       await waitFor(() => expect(screen.getByRole("button", { name: "Apply" }).getAttribute("aria-disabled")).toBeNull());
       fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
       fireEvent.click(menuItem("Review SQL"));
-      await waitFor(() => expect(edit.applyChanges).toHaveBeenLastCalledWith("tab1", "e1", staging, false, true));
+      await waitFor(() => expect(edit.applyChanges).toHaveBeenLastCalledWith("tab1", "e1", staging, false, { onReading: expect.any(Function) }));
     });
   }
 
@@ -785,8 +785,9 @@ describe("ResultsPanel edit mode", () => {
     act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
     let reading!: (on: boolean) => void;
     let answer!: (ok: boolean) => void;
-    edit.reviewChanges.mockImplementationOnce(async (...a: unknown[]) => {
-      reading = a[3] as (on: boolean) => void;
+    // The review runs inside the Apply (one in flight per staging), which reports the SQL read.
+    edit.applyChanges.mockImplementationOnce(async (...a: unknown[]) => {
+      reading = (a[4] as { onReading: (on: boolean) => void }).onReading;
       return new Promise<boolean>((r) => (answer = r));
     });
     const status = () => document.querySelector("[role=status].sr-only") as HTMLElement;
@@ -805,18 +806,8 @@ describe("ResultsPanel edit mode", () => {
     await waitFor(() => expect(document.querySelector("[data-q-review-preparing]")).toBeNull());
     expect(status().textContent).toBe("");
     await act(async () => answer(false));
-    expect(edit.applyChanges).not.toHaveBeenCalled();
-  });
-
-  it("Review SQL that is cancelled does not apply", async () => {
-    setup({ 0: editInfo() });
-    await openEditing();
-    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
-    edit.reviewChanges.mockResolvedValueOnce(false);
-    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
-    fireEvent.click(menuItem("Review SQL"));
-    await waitFor(() => expect(edit.reviewChanges).toHaveBeenCalled());
-    expect(edit.applyChanges).not.toHaveBeenCalled();
+    expect(edit.applyChanges).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-q-review-preparing]")).toBeNull();
   });
 
   it("flags invalid values and blocks Apply", async () => {

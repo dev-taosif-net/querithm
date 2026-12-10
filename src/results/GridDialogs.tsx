@@ -6,9 +6,16 @@ import { Modal } from "../app/Modal";
 import { initMonaco, monaco } from "../editor/monaco";
 import { languageOf } from "../engines";
 import { fontOptions } from "../app/fontEffects";
+import { GuardTarget, SafetySettingsButton } from "../app/GuardTarget";
 
-/** Read-only Monaco view of the generated statements (values shown as literals; they are sent as parameters). */
+/**
+ * Read-only Monaco view of the generated statements (values shown as literals; they are sent as parameters). With a
+ * `guard` (a Production connection) it is also the production confirmation: the target is shown above the SQL, the
+ * dialog is red, Cancel has the focus (Enter never writes to Production), and Apply confirms the SQL and the write at once.
+ */
 export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPreview" }> }) {
+  const guard = d.guard;
+  const destructive = guard?.reason === "destructive";
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     initMonaco();
@@ -23,23 +30,42 @@ export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPrevi
   }, [d]);
   return (
     <Modal
-      title="Review changes"
+      title={guard ? (destructive ? "⚠ Review and delete data on PRODUCTION" : "⚠ Review and write data on PRODUCTION") : "Review changes"}
       subtitle={d.title}
+      danger={!!guard}
       onClose={() => d.resolve(false)}
       width={900}
       footer={
-        <>
-          <button className="q-btn" onClick={() => d.resolve(false)}>Cancel</button>
-          <button className="q-btn q-btn-primary" onClick={() => d.resolve(true)} autoFocus>Apply changes</button>
-        </>
+        guard ? (
+          <>
+            <SafetySettingsButton cancel={() => d.resolve(false)} />
+            <button type="button" className="q-btn" data-modal-cancel onClick={() => d.resolve(false)} autoFocus>Cancel (Esc)</button>
+            <button type="button" className="q-btn q-btn-danger" onClick={() => d.resolve(true)}>{destructive ? "Delete & write to PROD" : "Write to PROD"}</button>
+          </>
+        ) : (
+          <>
+            <button className="q-btn" onClick={() => d.resolve(false)}>Cancel</button>
+            <button className="q-btn q-btn-primary" onClick={() => d.resolve(true)} autoFocus>Apply changes</button>
+          </>
+        )
       }
     >
+      {guard && (
+        <div className="mb-3 space-y-2">
+          <p className="text-fg leading-relaxed">
+            {destructive
+              ? <>These changes <b>delete rows</b> on a <b>Production</b> connection. Check the target and the SQL below.</>
+              : <>These changes are written to a <b>Production</b> connection. Check the target and the SQL below.</>}
+          </p>
+          <GuardTarget block={guard} tone="danger" />
+        </div>
+      )}
       {d.notes.length > 0 && (
         <ul className="mb-2 space-y-0.5 text-[11px] text-muted list-disc pl-4">
           {d.notes.map((n) => <li key={n}>{n}</li>)}
         </ul>
       )}
-      <div ref={host} className="h-[50vh] border border-line rounded" />
+      <div ref={host} className={`${guard ? "h-[40vh]" : "h-[50vh]"} border border-line rounded`} />
     </Modal>
   );
 }

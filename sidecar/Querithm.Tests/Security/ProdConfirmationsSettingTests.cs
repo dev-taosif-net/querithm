@@ -134,6 +134,91 @@ public sealed class ProdConfirmationsSettingTests
         Assert.Null(h.Services.Executions.ToolGuard(session, false, false, [write], [del]));
     }
 
+    /// <summary>
+    /// The grid's review dialog is the Production confirmation (one dialog, not the review and then the guard): the
+    /// preview reports the block Apply would raise, and asking it confirms nothing, so Apply still refuses without the
+    /// flag the dialog sets. A deletion needs the destructive flag; the write flag alone never passes it.
+    /// </summary>
+    [Fact]
+    public async Task Grid_preview_reports_the_confirmation_apply_needs_and_confirms_nothing_itself()
+    {
+        var h = new SqliteHost();
+        await using var _ = h;
+        var path = h.NewDatabase(setup: "CREATE TABLE g (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO g(name) VALUES ('a'),('b');");
+        var (_, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite, EnvironmentKind.Prod);
+        var (_, _, exec) = await h.RunAsync(sid, "SELECT id, name FROM g ORDER BY id", new ExecuteOptions { ConfirmedProd = true });
+        var edit = h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == exec).Edit!;
+        if (!edit.Editable) edit = await h.Notifier.WaitEdit(exec);
+        Assert.True(edit.Editable, edit.Reason);
+
+        static GridValue V(string t) => new() { Text = t };
+        GridPatchParams Update(bool prod = false) => new()
+        {
+            SessionId = sid, ExecutionId = exec, ConfirmedProd = prod,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Original = new() { ["name"] = V("a") }, Changes = new() { ["name"] = V("A") } }],
+        };
+        GridPatchParams Delete(bool prod = false, bool destructive = false) => new()
+        {
+            SessionId = sid, ExecutionId = exec, ConfirmedProd = prod, ConfirmedDestructive = destructive,
+            Deletes = [new GridRowDelete { RowIndex = 1, Key = [V("2")], Original = new() { ["name"] = V("b") } }],
+        };
+
+        var write = await h.Rpc.DataPreviewPatch(Update());
+        Assert.Equal(GuardReason.ProdWrite, write.Guard?.Reason);
+        Assert.Contains(write.Guard!.Findings, f => f.Rule == "gridEdit");
+        // Previewing confirmed nothing: Apply without the flag is still refused, with the same block.
+        var blocked = await h.Rpc.DataApplyPatch(Update());
+        Assert.Equal(GuardReason.ProdWrite, blocked.Blocked?.Reason);
+        Assert.Equal("a", Scalar(path, "SELECT name FROM g WHERE id = 1"));
+        // The flag the review dialog sets writes it, without a second dialog.
+        var written = await h.Rpc.DataApplyPatch(Update(prod: true));
+        Assert.True(written.Ok, written.Error);
+        Assert.Null(written.Blocked);
+        Assert.Equal("A", Scalar(path, "SELECT name FROM g WHERE id = 1"));
+
+        var del = await h.Rpc.DataPreviewPatch(Delete());
+        Assert.Equal(GuardReason.Destructive, del.Guard?.Reason);
+        Assert.Equal(["gridEdit", "delete"], del.Guard!.Findings.Select(f => f.Rule));
+        Assert.Equal(GuardReason.Destructive, (await h.Rpc.DataApplyPatch(Delete(prod: true))).Blocked?.Reason);
+        Assert.Equal(1L, Scalar(path, "SELECT count(*) FROM g WHERE id = 2"));
+        var deleted = await h.Rpc.DataApplyPatch(Delete(destructive: true));
+        Assert.True(deleted.Ok, deleted.Error);
+        Assert.Equal(0L, Scalar(path, "SELECT count(*) FROM g WHERE id = 2"));
+
+        // Confirmations off: the preview asks for nothing, as Apply does not.
+        await Set(h, "\"off\"");
+        Assert.Null((await h.Rpc.DataPreviewPatch(Update())).Guard);
+    }
+
+    [Fact]
+    public async Task Grid_preview_asks_for_no_confirmation_off_production()
+    {
+        var h = new SqliteHost();
+        await using var _ = h;
+        var path = h.NewDatabase(setup: "CREATE TABLE g (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO g(name) VALUES ('a');");
+        var (_, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite, EnvironmentKind.Dev);
+        var (_, _, exec) = await h.RunAsync(sid, "SELECT id, name FROM g");
+        var edit = h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == exec).Edit!;
+        if (!edit.Editable) edit = await h.Notifier.WaitEdit(exec);
+        Assert.True(edit.Editable, edit.Reason);
+        var preview = await h.Rpc.DataPreviewPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Deletes = [new GridRowDelete { RowIndex = 0, Key = [new GridValue { Text = "1" }], Original = new() { ["name"] = new GridValue { Text = "a" } } }],
+        });
+        Assert.Null(preview.Guard);
+        Assert.Contains("DELETE", preview.Sql);
+    }
+
+    static object? Scalar(string path, string sql)
+    {
+        using var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False");
+        c.Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd.ExecuteScalar();
+    }
+
     [Fact]
     public async Task Off_refusals_still_hold()
     {

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import {
-  CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type GridCell, type GridColumn, type GridKeyEventArgs,
+  CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type FillPatternEventArgs, type GridCell, type GridColumn, type GridKeyEventArgs,
   type GridMouseEventArgs, type GridSelection, type Item, type SpriteMap, type Theme,
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
@@ -24,6 +24,8 @@ import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
 import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
 import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
+import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
+import { plural } from "../app/plural";
 
 /**
  * Starting widths fitted to the data (by column id): computed once from the first rows, then only a number column grows
@@ -1231,6 +1233,51 @@ export function ResultGrid({
     [staging, rs, totalRows, refAt, stage, revealRow],
   );
 
+  /**
+   * The fill handle (the square at the selection's corner, dragged over more cells): the selected values repeat over
+   * those cells, as one undo step. Glide's own fill is never used: it copies the drawn text (a shortened value stays
+   * shortened) and stages each cell as its own undo step.
+   */
+  const onFillPattern = useCallback(
+    (e: FillPatternEventArgs) => {
+      e.preventDefault();
+      if (!staging) return;
+      if (!rs.complete) {
+        toast("info", "Wait for all rows to arrive before filling.");
+        return;
+      }
+      if (fillCount(e.patternSource, e.fillDestination) > MAX_FILL_CELLS) {
+        toast("warn", `A fill can write up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells. Fill a smaller range, or use an UPDATE statement.`);
+        return;
+      }
+      const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
+      let notHeld = 0;
+      let noDefault = 0;
+      for (const c of fillCells(e.patternSource, e.fillDestination)) {
+        const [sx, sy] = c.from;
+        if (c.y >= totalRows || sy >= totalRows || !rs.columns[c.x] || !rs.columns[sx]) continue;
+        const value = staging.copyable(refAt(sy), rs.columns[sx].ordinal);
+        if (!value) {
+          notHeld++;
+          continue;
+        }
+        const ref = refAt(c.y);
+        if (value.isDefault && ref.kind === "existing") {
+          noDefault++;
+          continue;
+        }
+        changes.push({ ref, ordinal: rs.columns[c.x].ordinal, cell: value });
+      }
+      stage(changes);
+      const why = [
+        notHeld ? `${plural(notHeld, "cell")} whose source value is shortened in the grid or not known yet (edit those in the cell viewer, or re-run the query)` : "",
+        noDefault ? `${plural(noDefault, "cell")} whose source is DEFAULT, which only new rows can take` : "",
+      ].filter(Boolean);
+      if (why.length) toast("warn", `Not filled: ${why.join("; ")}.`);
+    },
+    [staging, rs, totalRows, refAt, stage],
+  );
+
   const textAt = useCallback(
     (row: number, col: number): string | null => {
       if (!staging) return rs.text(row, col);
@@ -1554,6 +1601,9 @@ export function ResultGrid({
       onCellActivated={openCell}
       onCellEdited={staging ? onCellEdited : undefined}
       onPaste={staging ? onPaste : undefined}
+      fillHandle={!!staging}
+      allowedFillDirections="orthogonal"
+      onFillPattern={staging ? onFillPattern : undefined}
       onDelete={staging ? () => false : undefined}
       onKeyDown={staging ? onKeyDown : undefined}
       drawCell={staging ? drawCell : drawFitted}

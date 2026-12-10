@@ -53,7 +53,8 @@ export type Dialog =
   | { kind: "diff"; title: string; left: string; right: string; leftTitle: string; rightTitle: string; resolve?: (ok: boolean) => void; okLabel?: string; language: string }
   | { kind: "execProc"; tabId?: string; profileId: string; database: string; objectId: number }
   | { kind: "cellViewer"; title: string; value: string; language?: string; onSave?: (value: string) => void }
-  | { kind: "gridPreview"; title: string; sql: string; notes: string[]; engine: Engine; resolve: (apply: boolean) => void }
+  /** `guard`: the Production confirmation Apply needs (the server's guard): shown in the same dialog, so Apply confirms both. */
+  | { kind: "gridPreview"; title: string; sql: string; notes: string[]; engine: Engine; guard?: GuardBlock; resolve: (apply: boolean) => void }
   | { kind: "gridConflicts"; conflicts: GridConflictRow[]; staging: GridStaging; resolve: (choice: "overwrite" | "discard" | "cancel") => void }
   | { kind: "gridPending"; tabId: string; summary: string; resolve: (choice: "apply" | "discard" | "cancel") => void }
   /** `sessionId`: a session-owned engine's query tab session the wizard reads and imports through (Phase D0d). */

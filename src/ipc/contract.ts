@@ -668,6 +668,7 @@ export interface GridPreviewResult {
   sql: string;
   statementCount: number;
   notes: string[];
+  guard?: GuardBlock | null;
 }
 export interface GridRowDelete {
   rowIndex: number;

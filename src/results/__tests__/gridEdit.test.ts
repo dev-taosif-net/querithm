@@ -126,7 +126,7 @@ describe("reviewChanges", () => {
       staging.setCell(ex(0), 1, { value: "uno" });
       rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : { sql: "UPDATE ...", notes: ["n"] }));
       answers(true);
-      expect(await reviewChanges("tab1", EX, staging)).toBe(true);
+      expect(await reviewChanges("tab1", EX, staging)).toMatchObject({ confirmedProd: false, confirmedDestructive: false });
       expect(ask.mock.calls[0][0]).toMatchObject({ kind: "gridPreview", sql: "UPDATE ...", engine, notes: ["n"] });
       expect(ask.mock.calls[0][0].title).toContain("dbo.orders: 1 updated");
     });
@@ -141,7 +141,7 @@ describe("reviewChanges", () => {
       order.push("dialog");
       answer(false);
     });
-    expect(await reviewChanges("tab1", EX, staging, (on) => order.push(on ? "reading" : "read"))).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging, (on) => order.push(on ? "reading" : "read"))).toBeNull();
     expect(order).toEqual(["reading", "read", "dialog"]);
     expect(toast).not.toHaveBeenCalled();
     rpc.mockImplementation(async (m: string) => {
@@ -149,7 +149,7 @@ describe("reviewChanges", () => {
       throw new Error("bad sql");
     });
     const read = vi.fn();
-    expect(await reviewChanges("tab1", EX, staging, read)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging, read)).toBeNull();
     expect(read.mock.calls).toEqual([[true], [false]]);
   });
 
@@ -160,23 +160,23 @@ describe("reviewChanges", () => {
       if (m === "data.rowTokens") return { tokens: ["t"] };
       throw new Error("bad sql");
     });
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(toast).toHaveBeenCalledWith("error", "bad sql");
   });
 
   it("refuses when values are invalid, the session is closed or token reads fail", async () => {
     const { staging } = setup();
     staging.setCell(ex(0), 1, { value: "waytoolong" }); // nvarchar(5)
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(toast).toHaveBeenLastCalledWith("error", expect.stringContaining("Fix this value first"));
     staging.revert([ex(0)]);
     staging.setCell(ex(0), 1, { value: "uno" });
     useExecutions.setState({ views: { [EX]: { ...view(EX), sessionId: "" } } });
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(toast).toHaveBeenLastCalledWith("error", expect.stringContaining("session is closed"));
     useExecutions.setState({ views: { [EX]: view(EX, { edits: { 0: editInfo() } }) } });
     rpc.mockRejectedValue(new Error("tokens down"));
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(toast).toHaveBeenLastCalledWith("error", "tokens down");
   });
 
@@ -238,7 +238,7 @@ describe("reviewChanges", () => {
     staging.setCell(ex(0), 1, { value: "uno" });
     rpc.mockResolvedValue({ tokens: [null] });
     answers(true);
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(ask.mock.calls[0][0]).toMatchObject({ kind: "confirm", title: "Rows changed on the server" });
     expect(staging.hasChanges).toBe(false);
   });
@@ -248,7 +248,7 @@ describe("reviewChanges", () => {
     staging.setCell(ex(0), 1, { value: "uno" });
     rpc.mockResolvedValue({ tokens: [null] });
     answers(false);
-    expect(await reviewChanges("tab1", EX, staging)).toBe(false);
+    expect(await reviewChanges("tab1", EX, staging)).toBeNull();
     expect(staging.hasChanges).toBe(true);
   });
 });
@@ -328,11 +328,164 @@ describe("applyChanges", () => {
     expect(rpc.mock.calls.some((c) => c[0] === "data.applyPatch")).toBe(false);
     answers(true);
     expect(await applyChanges("tab1", EX, staging)).toBe(true);
-    // an already reviewed apply skips the second preview
+    // the patch written is the one the review showed: it is not built again after the dialog
     staging.setCell(ex(1), 1, { value: "dos" });
-    ask.mockReset();
-    expect(await applyChanges("tab1", EX, staging, false, true)).toBe(true);
-    expect(ask).not.toHaveBeenCalled();
+    rpc.mockClear();
+    answers(true);
+    expect(await applyChanges("tab1", EX, staging)).toBe(true);
+    const calls = rpc.mock.calls.filter((c) => c[0] !== "data.rowTokens");
+    expect(calls.map((c) => c[0])).toEqual(["data.previewPatch", "data.applyPatch"]);
+    expect(calls[1][1]).toBe(calls[0][1]);
+  });
+
+  describe("Review SQL (the menu, off Prod) runs inside the Apply", () => {
+    for (const engine of ["mssql", "pg"] as const) {
+      it(`shows the SQL first and reports the read; Cancel writes nothing (${engine})`, async () => {
+        const { staging } = setup(engine);
+        staging.setCell(ex(0), 1, { value: "uno" });
+        rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : m === "data.previewPatch" ? { sql: "x", notes: [] } : okResult));
+        const reading: boolean[] = [];
+        answers(false);
+        expect(await applyChanges("tab1", EX, staging, false, { onReading: (on) => reading.push(on) })).toBe(false);
+        expect(ask.mock.calls.map((c) => c[0].kind)).toEqual(["gridPreview"]);
+        expect(reading).toEqual([true, false]);
+        expect(rpc.mock.calls.some((c) => c[0] === "data.applyPatch")).toBe(false);
+        answers(true);
+        expect(await applyChanges("tab1", EX, staging, false, {})).toBe(true);
+        expect(rpc.mock.calls.filter((c) => c[0] === "data.applyPatch")).toHaveLength(1);
+      });
+    }
+
+    it("an edit staged while the SQL is read is not written, stays staged, and the header counts what is written", async () => {
+      const { staging } = setup();
+      staging.setCell(ex(0), 1, { value: "uno" });
+      staging.toggleDelete([ex(1)]);
+      rpc.mockImplementation(async (m: string) => {
+        if (m === "data.rowTokens") return { tokens: ["t", "t"] };
+        if (m === "data.previewPatch") {
+          // Keys still reach the grid while the SQL is read: undo the deletion and stage another value.
+          staging.toggleDelete([ex(1)]);
+          staging.setCell(ex(2), 2, { value: "9" });
+          return { sql: "x", notes: ["Not checked for concurrent changes: na‮me."] };
+        }
+        return { ...okResult, appliedDeletes: 1 };
+      });
+      answers(true);
+      expect(await applyChanges("tab1", EX, staging, false, {})).toBe(true);
+      const d = ask.mock.calls[0][0];
+      expect(d.title).toBe("Changes to dbo.orders: 1 updated, 0 new, 1 deleted");
+      // Server notes are escaped too (PT9-2): this dialog is the Prod confirmation.
+      expect(d.notes[0]).not.toContain("‮");
+      const sent = rpc.mock.calls.find((c) => c[0] === "data.applyPatch")![1];
+      expect(sent.deletes.map((x: { rowIndex: number }) => x.rowIndex)).toEqual([1]);
+      expect(sent.updates.map((x: { rowIndex: number }) => x.rowIndex)).toEqual([0]);
+      expect(staging.cell(ex(2), 2)).toMatchObject({ value: "9", staged: true });
+    });
+
+    it("a Ctrl+S while the review is open joins it: the new row is inserted once", async () => {
+      const { staging } = setup();
+      staging.addRow(new Map([[1, { value: "n" }]]));
+      rpc.mockImplementation(async (m: string) => (m === "data.previewPatch" ? { sql: "INSERT ...", notes: [] } : { ok: true, appliedUpdates: 0, appliedInserts: 1, appliedDeletes: 0 }));
+      let answer!: (ok: boolean) => void;
+      ask.mockImplementation((_d, resolve) => (answer = resolve));
+      const review = applyChanges("tab1", EX, staging, false, {});
+      const ctrlS = applyChanges("tab1", EX, staging);
+      expect(ctrlS).toBe(review);
+      await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+      answer(true);
+      expect(await Promise.all([review, ctrlS])).toEqual([true, true]);
+      expect(rpc.mock.calls.filter((c) => c[0] === "data.applyPatch")).toHaveLength(1);
+      expect(staging.committed).toHaveLength(1);
+    });
+
+    it("the review header escapes the table's name (PT9-2)", async () => {
+      const { staging } = setup();
+      (staging.edit as { table: string }).table = "orders\u202Eevil";
+      staging.setCell(ex(0), 1, { value: "uno" });
+      rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : { sql: "x", notes: [] }));
+      answers(false);
+      await applyChanges("tab1", EX, staging, false, {});
+      expect(ask.mock.calls[0][0].title).not.toContain("\u202E");
+      expect(ask.mock.calls[0][0].title).toContain("Changes to dbo.orders");
+    });
+  });
+
+  describe("Prod: the review is the production confirmation (one dialog, not two)", () => {
+    const guard = (reason: string, findings: unknown[] = []) => ({ reason, profileName: "Billing", server: "db1", database: "sales", findings });
+
+    for (const engine of ["mssql", "pg"] as const) {
+      it(`a write: the review shows the target, and its Apply sends confirmedProd, so no guard dialog follows (${engine})`, async () => {
+        const { staging } = setup(engine, "prod");
+        staging.setCell(ex(0), 1, { value: "uno" });
+        const sent: { p: boolean; d: boolean }[] = [];
+        rpc.mockImplementation(async (m: string, p: { confirmedProd: boolean; confirmedDestructive: boolean }) => {
+          if (m === "data.rowTokens") return { tokens: ["t"] };
+          if (m === "data.previewPatch") return { sql: "UPDATE ...", notes: [], guard: guard("prodWrite") };
+          sent.push({ p: p.confirmedProd, d: p.confirmedDestructive });
+          // The sidecar still decides: without the flag it blocks.
+          return p.confirmedProd ? okResult : { ok: false, appliedUpdates: 0, appliedInserts: 0, appliedDeletes: 0, blocked: guard("prodWrite") };
+        });
+        answers(true);
+        expect(await applyChanges("tab1", EX, staging)).toBe(true);
+        expect(ask.mock.calls.map((c) => c[0].kind)).toEqual(["gridPreview"]);
+        expect(ask.mock.calls[0][0].guard).toMatchObject({ reason: "prodWrite", profileName: "Billing" });
+        expect(sent).toEqual([{ p: true, d: false }]);
+      });
+    }
+
+    it("deleting rows: Apply sends confirmedDestructive (the one destructive confirmation)", async () => {
+      const { staging } = setup("mssql", "prod");
+      staging.toggleDelete([ex(0)]);
+      const sent: { p: boolean; d: boolean }[] = [];
+      rpc.mockImplementation(async (m: string, p: { confirmedProd: boolean; confirmedDestructive: boolean }) => {
+        if (m === "data.rowTokens") return { tokens: ["t"] };
+        if (m === "data.previewPatch") return { sql: "DELETE ...", notes: [], guard: guard("destructive", [{ rule: "delete", line: 0, column: 0, description: "Deletes 1 row(s)" }]) };
+        sent.push({ p: p.confirmedProd, d: p.confirmedDestructive });
+        return { ...okResult, appliedUpdates: 0, appliedDeletes: 1 };
+      });
+      answers(true);
+      expect(await applyChanges("tab1", EX, staging)).toBe(true);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(sent).toEqual([{ p: false, d: true }]);
+    });
+
+    it("Cancel in the review writes nothing and confirms nothing", async () => {
+      const { staging } = setup("mssql", "prod");
+      staging.setCell(ex(0), 1, { value: "uno" });
+      rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : m === "data.previewPatch" ? { sql: "x", notes: [], guard: guard("prodWrite") } : okResult));
+      answers(false);
+      expect(await applyChanges("tab1", EX, staging)).toBe(false);
+      expect(rpc.mock.calls.some((c) => c[0] === "data.applyPatch")).toBe(false);
+      expect(staging.hasChanges).toBe(true);
+    });
+
+    it("a block the review did not show (Production confirmations off when previewed, on at Apply) still opens the guard dialog", async () => {
+      const { staging } = setup("mssql", "prod");
+      staging.setCell(ex(0), 1, { value: "uno" });
+      const sent: boolean[] = [];
+      rpc.mockImplementation(async (m: string, p: { confirmedProd: boolean }) => {
+        if (m === "data.rowTokens") return { tokens: ["t"] };
+        if (m === "data.previewPatch") return { sql: "x", notes: [] };
+        sent.push(p.confirmedProd);
+        return p.confirmedProd ? okResult : { ok: false, appliedUpdates: 0, appliedInserts: 0, appliedDeletes: 0, blocked: guard("prodWrite") };
+      });
+      answers(true, true);
+      expect(await applyChanges("tab1", EX, staging)).toBe(true);
+      expect(ask.mock.calls.map((c) => c[0].kind)).toEqual(["gridPreview", "guard"]);
+      expect(ask.mock.calls[0][0].guard).toBeUndefined();
+      expect(sent).toEqual([false, true]);
+    });
+
+    it("a staging profile still reviews, with no production confirmation", async () => {
+      const { staging } = setup("pg", "staging");
+      staging.setCell(ex(0), 1, { value: "uno" });
+      rpc.mockImplementation(async (m: string) => (m === "data.rowTokens" ? { tokens: ["t"] } : m === "data.previewPatch" ? { sql: "x", notes: [], guard: null } : okResult));
+      answers(true);
+      expect(await applyChanges("tab1", EX, staging)).toBe(true);
+      expect(ask.mock.calls[0][0]).toMatchObject({ kind: "gridPreview", guard: undefined });
+      const patch = rpc.mock.calls.find((c) => c[0] === "data.applyPatch")![1];
+      expect(patch).toMatchObject({ confirmedProd: false, confirmedDestructive: false });
+    });
   });
 
   it("asks for guard confirmations: destructive and prod set the matching flag, declining stops", async () => {
