@@ -3,6 +3,13 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## New logo (2026-12-10)
+
+- **2026-12-10 · Start screen · the "ready" step is mostly cut off (pre-existing timing).** `splashStage(4)` is followed only by `getAppInfo()` before `hideSplash()` (`src/app/App.tsx`), which fades in 160 ms; the tail's 0.45 s step-out (`public/boot-splash.css`, stage 4) is mostly hidden, and its glow and the mark's settle start after 0.3 s, so they are never seen. The old pulse's draw and glow had the same timing. Next: decide whether stage 4 should stay on screen about 0.5 s before the fade (costs start time, §14 #1) or drop the glow and settle; verify by recording the start screen.
+- **2026-12-10 · Results grid · Go to column's flash ignores the app's "Reduce visual effects" (found in the 0.1.9 notes review).** The band stops pulsing only for the system's `prefers-reduced-motion` (`src/theme/tokens.css` ~1857); Settings › Appearance › "Reduce visual effects" (`src/settings/registry.ts` ~118) says it turns off animations, but the flash still pulses. Next: key the flash's reduced variant on that setting too; verify with a `columnFlash.test.ts` case.
+- **2026-12-10 · Start screen · the reduced-motion test lists its selectors by hand.** `scripts/__tests__/startScreen.test.ts` ("stops every animation under reduced motion") would not notice a newly animated class. Next: collect every class whose rule sets `animation` / `transition` / `transform` outside the media block and check each is covered.
+- **2026-12-10 · Download site (querithm-releases) · two cosmetic leftovers.** The primary button's gradient still ends in the old logo's indigo `#4f46e5` (`style.css`), and the site's SVG favicon is the full drawing, soft at 16 px, where the app uses `docs/brand/querithm-mark-16.svg` (`favicon.ico` is already the pixel-fit one). Next: ask the owner whether the site's accent should follow the new blues; point `<link rel="icon" type="image/svg+xml">` at a 16 px-grid SVG.
+
 ## Grid edit: one Prod dialog and the fill handle (2026-12-10)
 
 Left open by the change that makes the grid's SQL review the Production confirmation and adds the fill handle (review round 1).
@@ -370,10 +377,6 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   (pre-existing).** `TSqlReferenceFinder.Collect` (~186) and `SelectItems.Outputs` build nested `Concat`s (linear per
   item): 12,500 JOINs 2 s, 25,000 3 s, 50,000 16 s (Release); `Find` takes no CancellationToken and `DeepStack.Run`
   blocks until it ends. Next: collect into one list; pass the request's token; a timing case with 50,000 JOINs.
-- **2026-12-08 · Release notes · the lower T-SQL analysis limit.** A statement with more than 400,000 operators (or
-  about 66,000 JOINs, UNION ALL rows of a seed script, EXCEPTs or INTERSECTs; about 33,000 LEFT / RIGHT / FULL OUTER or
-  CROSS JOINs) is now refused for analysis (750,000 before): on Production it then asks for the destructive-run
-  confirmation, and editor help is off for it. Next: one line in the next `docs/release-notes/` under Production safety.
 - **2026-12-08 · UI · one long query keeps the result budget from clearing any shown result.** `enforceResultBudget`
   (`src/app/actions.ts` ~901) clears no shown run while any stream is open, whatever its size: a 60 s `WAITFOR` in one
   tab with no rows held four hidden 1M-row results (1.2 GB against 512 MB) in CI's #13budget. The bench now stops its
