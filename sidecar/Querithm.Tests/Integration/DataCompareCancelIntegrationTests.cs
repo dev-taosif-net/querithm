@@ -14,17 +14,25 @@ namespace Querithm.Tests.Integration;
 [Collection("datacompare")]
 public class DataCompareCancelIntegrationTests
 {
-    static async Task CancelAsync(RpcServer rpc, CapturingNotifier notifier, string sid, string? db, string longQuery, string runAfter)
+    static async Task CancelAsync(RpcServer rpc, CapturingNotifier notifier, string sid, string? db, string longQuery, string runAfter, string? targetQuery = null)
     {
         var start = await rpc.DataCompareStart(new DataCompareParams
         {
             Source = new DataCompareSide { SessionId = sid, Database = db, Query = longQuery },
-            Target = new DataCompareSide { SessionId = sid, Database = db, Query = "SELECT 1 AS id" + (longQuery.Contains("dual", StringComparison.OrdinalIgnoreCase) ? " FROM dual" : "") },
+            Target = new DataCompareSide { SessionId = sid, Database = db, Query = targetQuery ?? "SELECT 1 AS id" },
             Key = ["id"],
         });
         await Task.Delay(1000);
         var sw = Stopwatch.StartNew();
-        Assert.True((await rpc.DataCompareCancel(new DataCompareRef { CompareId = start.CompareId })).Cancelled);
+        if (!(await rpc.DataCompareCancel(new DataCompareRef { CompareId = start.CompareId })).Cancelled)
+        {
+            // The compare ended before the cancel (CI run 48287445340, Oracle): say how, not only that.
+            // Done is set before the done event is sent: wait for the event (bounded) so the message carries the error.
+            DataCompareProgressEvent? ended = null;
+            for (var i = 0; i < 200 && (ended = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done)) == null; i++)
+                await Task.Delay(50);
+            Assert.Fail($"the compare had already ended before the cancel: {ended?.Error ?? "without an error"}");
+        }
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"the cancel RPC took {sw.ElapsedMilliseconds} ms");
         DataCompareProgressEvent? done = null;
         for (var i = 0; i < 1800 && (done = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done)) == null; i++)
@@ -75,6 +83,9 @@ public class DataCompareCancelIntegrationTests
     public async Task Oracle()
     {
         await using var h = await OracleS11Host.OpenAsync(refresh: false);
-        await CancelAsync(h.Rpc, h.Notifier, h.Sid, OracleS11Host.Db, "SELECT LEVEL AS id FROM dual CONNECT BY LEVEL <= 50000000", "SELECT 1 FROM dual");
+        // A cross join streams its rows. CONNECT BY LEVEL <= 50000000 ended the compare before the cancel in CI run 48287445340
+        // (cause not captured; suspected: it holds the hierarchy in the session's memory, which a small server refuses at once).
+        await CancelAsync(h.Rpc, h.Notifier, h.Sid, OracleS11Host.Db,
+            "SELECT ROWNUM AS id FROM all_objects a CROSS JOIN all_objects b CROSS JOIN all_objects c", "SELECT 1 FROM dual", "SELECT 1 AS id FROM dual");
     }
 }

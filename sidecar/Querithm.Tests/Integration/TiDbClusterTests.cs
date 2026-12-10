@@ -15,6 +15,47 @@ namespace Querithm.Tests.Integration;
 public sealed class TiDbClusterTests
 {
     const int First = 14001, Second = 14002;
+
+    /// <summary>
+    /// Until root signs in on both TiDB servers with the fixture's password. Only the server that bootstraps the cluster runs
+    /// start.sh's initialize SQL (ALTER USER root …), and either may win: the other one, if it loaded its privilege cache
+    /// before that commit, refuses the password (1045, CI run 48287445340) until TiDB's 10-minute full reload. FLUSH
+    /// PRIVILEGES through the server that signs in makes every server reload. Each test starts with this.
+    /// </summary>
+    static async Task BothSignInAsync()
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(90);
+        while (true)
+        {
+            var (first, firstWhy) = await SignsInAsync(First);
+            var (second, secondWhy) = await SignsInAsync(Second);
+            if (first && second) return;
+            if (DateTime.UtcNow >= deadline)
+                Assert.Fail($"root does not sign in on both TiDB servers after 90 s: first: {firstWhy ?? "ok"}; second: {secondWhy ?? "ok"}");
+            if (first || second)
+            {
+                await using var c = new MySqlConnection(Cs(first ? First : Second, null));
+                await c.OpenAsync();
+                await using var flush = c.CreateCommand();
+                flush.CommandText = "FLUSH PRIVILEGES";
+                await flush.ExecuteNonQueryAsync();
+            }
+            await Task.Delay(1000);
+        }
+    }
+
+    /// <summary>Whether root signs in on <paramref name="port"/> (no database: the test database may not exist yet), and if not, why.</summary>
+    static async Task<(bool, string?)> SignsInAsync(int port)
+    {
+        try
+        {
+            await using var c = new MySqlConnection(Cs(port, null));
+            await c.OpenAsync();
+            return (true, null);
+        }
+        catch (MySqlException ex) { return (false, $"{ex.ErrorCode}: {ex.Message}"); }
+    }
+
     const string TiKv = "querithm-fixture-tikv-1";
 
     static void Docker(params string[] args)
@@ -49,6 +90,7 @@ public sealed class TiDbClusterTests
     {
         // As behind a load balancer: the KILL lands on another TiDB server than the statement's. TiDB's global kill (on by
         // default since 6.1) routes it; a cancel side connection need not reach the same server.
+        await BothSignInAsync();
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
         await using var runner = new MySqlConnection(Cs(First));
         await runner.OpenAsync();
@@ -78,6 +120,7 @@ public sealed class TiDbClusterTests
     [IntegrationFact("QUERITHM_IT_TIDB_CLUSTER")]
     public async Task Cancel_through_querithm_reaches_a_statement_whose_id_is_past_two_to_the_31()
     {
+        await BothSignInAsync();
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
         var (h, _, sid) = await OpenAsync(ProfileFor(port: First));
         await using var _ = h;
@@ -94,6 +137,7 @@ public sealed class TiDbClusterTests
     [IntegrationFact("QUERITHM_IT_TIDB_CLUSTER")]
     public async Task Monitor_a_session_on_another_tidb_server_is_listed_with_its_instance_and_terminated_through_global_kill()
     {
+        await BothSignInAsync();
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
         await using var rig = new TiDbMonitorTests.Rig(First);
         await rig.InitAsync();
@@ -127,6 +171,7 @@ public sealed class TiDbClusterTests
     [IntegrationFact("QUERITHM_IT_TIDB_CLUSTER")]
     public async Task Losing_tikv_fails_reads_and_writes_with_the_reason_cancel_still_ends_a_stuck_run_and_the_tab_recovers()
     {
+        await BothSignInAsync();
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
         await ExecAsync("CREATE TABLE IF NOT EXISTS cl_probe (id INT PRIMARY KEY); CREATE TABLE IF NOT EXISTS cl_t (id INT PRIMARY KEY, v INT); REPLACE INTO cl_t VALUES (1, 1)", First);
         var (h, _, sid) = await OpenAsync(ProfileFor(port: First));

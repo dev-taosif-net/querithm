@@ -85,6 +85,11 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   columns named `update` and `set` joined by an operator gets `updateWithoutWhere` (an extra prompt, never a bypass).
   Found by review round 5 of the QA, nit. Next: require SET right after a table reference (name, alias, `@{…}`, `[n AS t]`),
   with `SELECT ARRAY[update = set] FROM …` in `CockroachDbTests.Array_literals_and_subscripts_are_no_findings`.
+- **2026-12-09 · TiDB, CockroachDB · no data compare cancel integration case.** `DataCompareCancelIntegrationTests`
+  covers SQL Server, PostgreSQL, MySQL and Oracle; TiDB and CockroachDB compare through the MySQL and PostgreSQL code but
+  their cancel path is not run against a server. Found by the review of the CI fixture fixes (pre-existing). Next: a case
+  each with a long generated source (TiDB: a cross join of `information_schema.COLUMNS`; CockroachDB:
+  `generate_series`), run with `QUERITHM_IT=1` on the fixture.
 - **2026-12-09 · Gate · local runs during the QA.** `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (median 385.6 ms) failed alone on the loaded machine, and in CI run 48278871621 on `macos-15` (median 349.8 ms against
   300 ms; that runner took 6 min for the suite against Linux's 3, and the earlier runs passed it). It is a T-SQL completion
