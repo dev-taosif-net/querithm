@@ -90,6 +90,14 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   their cancel path is not run against a server. Found by the review of the CI fixture fixes (pre-existing). Next: a case
   each with a long generated source (TiDB: a cross join of `information_schema.COLUMNS`; CockroachDB:
   `generate_series`), run with `QUERITHM_IT=1` on the fixture.
+- **2026-12-10 · Tests (TiDB cluster, compare cancel) · nits from the review of the CI fixture fixes.** (1)
+  `TiDbClusterTests.BothSignInAsync`: a failing reopen or `FLUSH PRIVILEGES` ends the test at once instead of retrying to
+  the deadline; catch `MySqlException` there and keep looping. (2) Its 90 s deadline and the 10 s done-event wait in
+  `DataCompareCancelIntegrationTests` are not scaled with `TestTime.Of`. (3) When the done event is not seen in 10 s the
+  message says "without an error"; say "done event not seen" instead. (4) `Cancel_through_querithm_…_past_two_to_the_31`
+  uses only the first server but now also waits for the second. CI run 48463164896's `tidb-cluster` job passed with the
+  helper. Next: the four edits, then `QUERITHM_IT=1 QUERITHM_IT_TIDB_CLUSTER=1 dotnet test sidecar --filter TiDbClusterTests`
+  on the cluster fixture.
 - **2026-12-09 · Gate · local runs during the QA.** `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses`
   (median 385.6 ms) failed alone on the loaded machine, and in CI run 48278871621 on `macos-15` (median 349.8 ms against
   300 ms; that runner took 6 min for the suite against Linux's 3, and the earlier runs passed it). It is a T-SQL completion
