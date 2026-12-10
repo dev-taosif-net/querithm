@@ -1820,3 +1820,40 @@ select {
 }
 .monaco-editor :is(.monaco-hover .markdown-hover, .suggest-details .docs) td:last-child { color: var(--q-fg); font-size: 11px; }
 .monaco-editor :is(.monaco-hover .markdown-hover, .suggest-details .docs) td:last-child em { color: var(--q-muted); }
+
+/* Go to column's landing band (src/results/columnFlash.ts): over the column the grid scrolled to, stronger over its
+   header, two pulses in the accent color, then gone. Reduced motion: no pulse, one steady fade. */
+.q-col-flash {
+  position: fixed;
+  /* Under dialogs and the palette (z-40 in the app root, earlier in the body than this band). */
+  z-index: 30;
+  pointer-events: none;
+  border-radius: 3px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--q-accent) 38%, transparent) 0,
+    color-mix(in srgb, var(--q-accent) 38%, transparent) var(--q-flash-head, 28px),
+    color-mix(in srgb, var(--q-accent) 14%, transparent) var(--q-flash-head, 28px)
+  );
+  /* Inset only: an outer glow would paint past the clip, over the row numbers, the scrollbars and the panel above. */
+  box-shadow:
+    inset 0 0 0 2px var(--q-accent),
+    inset 0 0 12px 2px color-mix(in srgb, var(--q-accent) 45%, transparent);
+  animation: q-col-flash 1600ms ease-in-out forwards;
+}
+@keyframes q-col-flash {
+  0% { opacity: 0; }
+  10% { opacity: 1; }
+  28% { opacity: 0.35; }
+  46% { opacity: 1; }
+  64% { opacity: 0.35; }
+  80% { opacity: 0.9; }
+  100% { opacity: 0; }
+}
+@keyframes q-col-flash-calm {
+  0%, 55% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-col-flash { animation: q-col-flash-calm 1600ms linear forwards; box-shadow: inset 0 0 0 2px var(--q-accent); }
+}

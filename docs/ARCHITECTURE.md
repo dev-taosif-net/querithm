@@ -1791,10 +1791,16 @@ up to its first 200 rows (NULL counts as 4 characters), up to 34 characters; num
 (`ArrowResultSet.numberWidth`: integers and decimals format only their extremes, exact-text numbers read their byte
 length, at batch time; floats are read per row in time-bounded slices, one per frame, and grow the column when done), widest value + 2 characters, never capped. A dynamically typed (SQLite) column counts
 as numbers once its non-NULL cells so far are all integer / real, so one that starts with NULLs still sizes for the
-numbers that come later. The header gets min(name, max(value + 6, 12)) characters and a longer name loses its
-**middle** to "…" (customer_ad…line1 / customer_ad…line2: the end tells similar names apart; the tooltip, which starts
-with the full name, holds it whole); 48–240 px for text. Before rows arrive the width comes from the column's type; a
-finished set without rows also fits each whole name (names are all it shows). A later batch, or a staged / pasted
+numbers that come later. The header always gets its **whole name** and marks, up to 64 advances (64 Latin or 32 wide
+characters), even over short
+values and past the 240 px text cap (a cut "intLea…ypeId" over one-digit values was hard to read, 2026-12-10). The
+name's room is rounded up plus 1 px (`fitMiddle` keeps a name whole only when every unrounded advance fits), and
+Glide's 30 px menu slot (the sort arrow and hover hint, where the title stops) is always kept right of it: a width that
+changed on sort would move the slot from under the pointer, and the next click would select the column; only a
+longer name, or a column the user narrows, loses its **middle** to "…" (customer_ad…line1 / customer_ad…line2: the end
+tells similar names apart; the tooltip, which starts with the full name, holds it whole); values alone size text
+columns 48–240 px. Before rows arrive the width comes from the column's type, never under the whole name, so the
+title does not narrow when rows come. A later batch, or a staged / pasted
 value, only **widens a number column** that needs it (at batch or staging time, never while scrolling); text columns
 are not recomputed. A width the user drags wins and is kept by column id (the model index), never the view position.
 A number is **never cut**: a right-aligned cell whose value still does not fit (a user-narrowed column, a mixed
@@ -1820,7 +1826,14 @@ too) to the column on the cursor's row, else the first visible row, puts the cur
 stay; whole-row selections stay only when the cursor keeps its row, so Copy and Ctrl+Delete never reach rows away from
 the cursor) and focuses the grid; Esc gives focus back to where it was, or to the grid when that control is gone (the
 palette, a menu item), and Tab leaves the box for the grid. The list shows at most 200 columns ("N more — keep
-typing"). The readout reads only refs on scroll: column offsets are summed when widths change, the viewport width
+typing"). Where the jump lands is marked: a band in the accent color covers the column, stronger over its header,
+pulses twice and fades out in 1.6 s (`columnFlash.ts`, plain DOM portaled to the body at z-30, under dialogs and the
+palette, so it renders no React). Its x comes from live DOM values (`getBounds()` without a cell reads `scrollLeft`
+now; a cell's bounds use Glide's React state, a scheduler task behind the scroll event), so it follows the column if
+the grid scrolls meanwhile; it stays inside the scroller's client area (never over its scrollbars), right of the row
+numbers and down to the last row (header plus the rows' height under the live content top), moves when columns move
+without a scroll (a batch, the row numbers growing a digit, a resize, a font), and goes on the next jump or when the
+grid goes (a band that ended on its own is let go, so scrolling then schedules nothing). With reduced motion it does not pulse: it shows, then fades once. The readout reads only refs on scroll: column offsets are summed when widths change, the viewport width
 comes from a ResizeObserver, and a width change or a resize updates the readout without waiting for a scroll.
 
 Monaco models are created once per tab and disposed on close; switching tabs calls `editor.setModel()` on a shared

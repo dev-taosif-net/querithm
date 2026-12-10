@@ -3,6 +3,36 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Results grid: whole header names and the Go to column band (2026-12-10)
+
+Left open by the change that sizes headers to their whole name and marks where Go to column lands (review round 1).
+
+- **2026-12-10 · Results grid (all engines) · a column wider than 500 px snaps to 500 when the user starts resizing it.**
+  Glide's `maxColumnWidth` defaults to 500 and `ResultGrid.tsx` passes none, so a 64-character name at a grid font of
+  about 15 px or more (and a very wide number column, pre-existing) jumps narrower on the first drag. Next: pass
+  `maxColumnWidth` at least the widest fitted width, and test a drag on a 64-character name at a 16 px grid font.
+- **2026-12-10 · Results grid (all engines) · Go to column on a set with no rows (or a filter that hides them all) does
+  not scroll (pre-existing).** Glide's `scrollTo` reads `getBounds(col, 0)`, undefined when there is no row 0, and
+  returns; the band then stays hidden while the column is off screen. Next: scroll by the summed column offsets
+  (`columnOffsets`) when `totalRows` is 0, with a `ResultGrid.test.tsx` case on an empty 40-column set.
+- **2026-12-10 · Results grid · the band does not follow a panel resize during its 1.6 s** (`src/results/columnFlash.ts`
+  is moved only on scroll). Low. Next: reposition from the grid's existing ResizeObserver while a band shows.
+- **2026-12-10 · Results grid · a right-to-left column name (Hebrew, Arabic) draws no title when sorted or hovered
+  (pre-existing).** Glide puts the menu slot on the left for such a title (`getHeaderMenuBounds`), so `drawHeader`'s
+  `end: menuBounds.x` leaves no room and `fitMiddle` returns "". Next: take the slot from the side Glide drew it on,
+  with a `ResultGrid.test.tsx` case drawing a sorted Hebrew-named header.
+- **2026-12-10 · Results grid · some emoji in a column name count one advance where they draw two (pre-existing).**
+  `advances` (`src/results/ResultGrid.tsx`) counts BMP emoji outside its ranges (U+2B50 ⭐, U+231A ⌚, U+23E9–23F3,
+  U+2B1B/2B1C) as one, so a name like "is_⭐" is fitted one advance short and cut to "…" on a sorted or hovered
+  header. Next: count Emoji_Presentation code points as two (a code-point table, no regex), with an `advances` case.
+- **2026-12-10 · Results grid · `pnpm bench` not run for this change.** It touches two §14 paths lightly: the scroll
+  handler (`onVisibleRegionChanged` now also calls `placeFlash`, which returns at once when no band shows) and the
+  first-batch width fit (`fitWidth` arithmetic, §14 #40). Not measured. Next: `pnpm bench -- --ui` with the SQL Server
+  fixture up (grid scroll #12 and execute → first batch #11), compared with the last `bench/results/` run (≤ 20 %).
+- **2026-12-10 · Results grid · the Go to column band (z-30, last in the body) paints over the auto-hide Explorer
+  flyout (also z-30, earlier) and Glide's search box for its 1.6 s.** Cosmetic, `pointer-events: none`. Next: mount the
+  band in the grid's own stacking context, or stop it when the flyout or search opens; check by eye in the app.
+
 ## QA of v0.1.8 → dev (2026-12-09)
 
 Found by the multi-agent QA of everything since v0.1.8 and judged real, but not fixed in that change (out of scope, a

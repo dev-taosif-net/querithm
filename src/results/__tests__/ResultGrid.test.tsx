@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
 import { forwardRef, Profiler, useImperativeHandle } from "react";
 
-const { latest, scrollTo, focusGrid, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0 }, scrollTo: vi.fn(), focusGrid: vi.fn(), rpc: vi.fn() }));
+const { latest, scrollTo, focusGrid, getBounds, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0 }, scrollTo: vi.fn(), focusGrid: vi.fn(), getBounds: vi.fn(), rpc: vi.fn() }));
 
 vi.mock("@glideapps/glide-data-grid", async (orig) => {
   const actual = await orig<typeof import("@glideapps/glide-data-grid")>();
@@ -13,7 +13,7 @@ vi.mock("@glideapps/glide-data-grid", async (orig) => {
     DataEditor: forwardRef(function FakeEditor(props: unknown, ref) {
       latest.props = props;
       latest.renders++;
-      useImperativeHandle(ref, () => ({ scrollTo, focus: focusGrid }) as never);
+      useImperativeHandle(ref, () => ({ scrollTo, focus: focusGrid, getBounds }) as never);
       return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" /></div>;
     }),
   };
@@ -25,7 +25,7 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, drawHeaderTitle, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
 import { defaultSettings, useSettings } from "../../store/settings";
 import { cellFont, DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK, type GridMetrics } from "../../theme/fonts";
@@ -70,6 +70,11 @@ const handle = () => {
 const M = DEFAULT_GRID_FONT.metrics;
 /** Header mark widths at those sizes: one letter (P / F), PF, and "?" (whole pixels). */
 const LEAD = M.mark, LEAD_PF = Math.round(M.mark * 1.55), NULLABLE = Math.round(M.header * 0.73);
+/**
+ * A header sized to `n` characters of name (whole pixels, rounded up, + 1 px) with `marks` px of P / F / ? marks, the
+ * left padding and Glide's 30 px menu slot (the sort arrow's place, always kept).
+ */
+const labelPx = (n: number, marks = 0, m: GridMetrics = M) => Math.ceil(n * m.headerAdvance) + 1 + marks + m.padding + 30;
 /** Grid font metrics at a size and density. */
 const metricsAt = (gridFontSize: number, gridRowDensity = "comfortable", gridFontWeight = "400") => gridMetrics({ gridFontSize, gridFontWeight, gridRowDensity });
 /** Publishes a grid font, as src/app/fontEffects.ts does once the font has loaded. */
@@ -176,25 +181,29 @@ describe("fit-to-data widths", () => {
   it("sizes text from the values (at most 34 characters) and numbers to the widest value + 2, with the header's marks", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([
-      textCol("code", ["ab", "abcdef"]),
-      intCol("amount", [5, 123456]),
+      textCol("code", ["ab", "abcdefghij"]),
+      intCol("amount", [5, 1234567890]),
       textCol("note", ["x".repeat(100), "y"]),
       textCol("customer_lifetime_value_bucket", ["A", "B"]),
       intCol("id", [1, 2], { "q:pk": "1", "q:nullable": "0" }),
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="w" />);
-    // 6 characters of value, a 4-character header: the value decides (6 × 7.2 + 2 × 8).
-    expect(widthOf(0)).toBe(Math.round(6 * 0.6 * M.font + 2 * M.padding));
-    expect(widthOf(0)).toBe(59);
-    // 123456 + 2 characters of headroom.
-    expect(widthOf(1)).toBe(Math.round(8 * 0.6 * M.font + 2 * M.padding));
+    // 10 characters of value, a 4-character header (with the menu slot): the value decides (10 × 7.2 + 2 × 8).
+    expect(widthOf(0)).toBe(Math.round(10 * 0.6 * M.font + 2 * M.padding));
+    expect(widthOf(0)).toBe(88);
+    expect(widthOf(0)).toBeGreaterThan(labelPx(4));
+    // 1234567890 + 2 characters of headroom (wider than the header with its slot).
+    expect(widthOf(1)).toBe(Math.round(12 * 0.6 * M.font + 2 * M.padding));
+    expect(widthOf(1)).toBeGreaterThan(labelPx(6));
     // 100 characters are capped at 34, then at 240 px.
     expect(widthOf(2)).toBe(240);
-    // A long name over a short value: the header gets max(1 + 6, 12) characters and loses its middle to "…".
-    expect(widthOf(3)).toBe(Math.round(12 * 0.6 * M.header + 2 * M.padding));
-    // A tiny value never makes a column narrower than 48 px.
-    expect(widthOf(4)).toBe(48);
+    // A long name over a short value: the header gets its whole name (30 characters), never "custom…bucket".
+    expect(widthOf(3)).toBe(labelPx(30));
+    // "id" (P, NOT NULL) over one digit: its name, mark and menu slot decide.
+    expect(widthOf(4)).toBe(labelPx(2, LEAD));
+    // A tiny value under a one-letter name never makes a column narrower than 48 px.
+    expect(fitWidth({ ...rs.columns[2], name: "x" }, 1, false)).toBe(48);
     expect(fitWidth(rs.columns[4], 40, true)).toBeGreaterThan(240); // numbers are never capped (never cut)
   });
 
@@ -207,21 +216,68 @@ describe("fit-to-data widths", () => {
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="w" />);
-    const label = 8 * 0.6 * M.header;
-    expect(widthOf(0)).toBe(Math.round(Math.max(4 * 0.6 * M.font, label) + 2 * M.padding));
-    expect(widthOf(1)).toBe(Math.round(label + LEAD_PF + 2 * M.padding));
-    expect(widthOf(2)).toBe(Math.round(label + LEAD + NULLABLE + 2 * M.padding));
+    expect(widthOf(0)).toBe(Math.max(Math.round(4 * 0.6 * M.font + 2 * M.padding), labelPx(8)));
+    expect(widthOf(1)).toBe(labelPx(8, LEAD_PF));
+    expect(widthOf(2)).toBe(labelPx(8, LEAD + NULLABLE));
+  });
+
+  it("shows a header's whole name over short values, past the 240 px text cap, up to 64 characters", () => {
+    const long = "intCarryForwardBalanceDays_previous_policy_year"; // 47 characters
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      intCol("intLeaveTypeId", [4]),
+      textCol(long, ["0"]),
+      textCol("x".repeat(90), ["a"]),
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="w" />);
+    // The screenshot's case: "intLea…ypeId" over a one-digit value is now the whole name.
+    expect(widthOf(0)).toBe(labelPx(14));
+    expect(widthOf(1)).toBe(labelPx(long.length));
+    expect(widthOf(1)).toBeGreaterThan(240);
+    // A name past 64 characters stops there and loses its middle (the tooltip holds it whole).
+    expect(widthOf(2)).toBe(labelPx(64));
+    // Drawn at its fitted width, the name is whole for every length, at advances whose products have a fraction
+    // (14 × 6.6 = 92.4 px was rounded to 92 and drawn "intLea…ypeId"); and on a sorted or hovered column, before the
+    // arrow in the menu slot.
+    for (const adv of [6.6, 7.23, 8.41]) {
+      const m = { ...M, headerAdvance: adv };
+      const drawn = (name: string, sorted: boolean) => {
+        const width = fitWidth({ ...rs.columns[0], name }, 1, true, m);
+        const ctx = { ...headerCtx().ctx, measureText: (t: string) => ({ width: t.length * adv, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }) };
+        const texts: string[] = [];
+        ctx.fillText = vi.fn((t: string) => texts.push(t)) as never;
+        drawHeaderTitle(ctx as never, { ...rs.columns[0], name }, { ...headerTheme(`adv-${adv}`), cellHorizontalPadding: m.padding }, { x: 0, y: 0, width, height: 28 },
+          { selected: false, numeric: true, end: sorted ? width - 30 : undefined, colors: { pk: "", fk: "", nul: "" }, metrics: m });
+        return texts.join("");
+      };
+      for (let n = 1; n <= 64; n++) {
+        const name = "intLeaveTypeIdBalanceCarriedForwardFromLastPolicyYearUntilNow_xyz".slice(0, n);
+        expect(drawn(name, false)).toBe(name);
+        expect(drawn(name, true)).toBe(name);
+      }
+    }
+    // A wide value still decides when it is wider than the name.
+    expect(fitWidth(rs.columns[0], 30, true)).toBe(Math.round(32 * 0.6 * M.font + 2 * M.padding));
+    // Sorting never changes a width: the menu slot under the pointer stays put, so a second click on the arrow sorts
+    // the other way instead of selecting the column.
+    act(() => P().onHeaderMenuClick(0));
+    expect(rs.sort).toEqual({ col: 0, dir: "asc" });
+    expect(widthOf(0)).toBe(labelPx(14));
+    act(() => P().onHeaderMenuClick(0));
+    expect(rs.sort).toEqual({ col: 0, dir: "desc" });
+    expect(widthOf(0)).toBe(labelPx(14));
   });
 
   it("uses a type-based width until rows arrive (and for a set without rows)", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([textCol("customer_name", []), intCol("n", [])]));
     render(<ResultGrid rs={rs} executionId="w" />);
-    expect(widthOf(0)).toBe(Math.round((118 * M.font) / 12));
+    expect(widthOf(0)).toBe(Math.max(Math.round((118 * M.font) / 12), labelPx(13)));
     expect(widthOf(1)).toBe(Math.round((64 * M.font) / 12));
     act(() => rs.append(makeBatch([textCol("customer_name", ["Contoso"]), intCol("n", [7])])));
     expect(widthOf(1)).toBe(48);
-    expect(widthOf(0)).toBe(Math.round(13 * 0.6 * M.header + 2 * M.padding));
+    expect(widthOf(0)).toBe(labelPx(13));
   });
 
   it("grows a number column once when a later batch holds a wider value, never shrinks it, and leaves text columns alone", () => {
@@ -1216,6 +1272,103 @@ describe("Go to column and the footer's column readout", () => {
     expect(scrollTo).not.toHaveBeenCalled();
   });
 
+  it("a band pulses over the column it lands on: placed once the grid has drawn the scroll, follows it, gone on the next jump or unmount", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const runFrames = () => act(() => { for (const f of frames.splice(0)) f(0); });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, right: 1000, top: 0, bottom: 600, x: 0, y: 0, width: 1000, height: 600, toJSON: () => ({}) });
+    let scrolled = 0;
+    // The scroll area (no cell: live DOM values) starts at x = 100 less the scroll, 400 px tall; column -1 is the row
+    // numbers (44 px from x = 100). A cell's own x is Glide's React state, a step behind the scroll: 0 here, never read.
+    // The scroller's client area stops 10 px short of the 1000 × 600 box: its scrollbars, never covered.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(990);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(590);
+    // The scroll area is never shorter than the view (a DOM scrollHeight): 2000 px here, 5000 px wide (scrollWidth too:
+    // scale 1). Cells are 1 px wider than their columns, as Glide makes them: never read for the band's size or place.
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(5000);
+    getBounds.mockImplementation((col?: number) => col === undefined ? { x: 100 - scrolled, y: 50, width: 5000, height: 2000 }
+      : col === -1 ? { x: 100, y: 50, width: 45, height: 28 } : { x: 0, y: 50, width: P().columns[col].width + 1, height: 28 });
+    try {
+      const h = handle();
+      const { unmount } = render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+      const bands = () => [...document.querySelectorAll<HTMLElement>("[data-q-col-flash]")];
+      act(() => h.current!.goToColumn!(2));
+      expect(bands()).toHaveLength(1);
+      const band = bands()[0];
+      expect(band.className).toBe("q-col-flash");
+      expect(band.getAttribute("aria-hidden")).toBe("true");
+      expect(band.style.visibility).toBe("hidden"); // not over the old scroll position
+      runFrames();
+      expect(band.style.visibility).toBe("");
+      const [w0, w1, w2] = [0, 1, 2].map((c) => P().columns[c].width as number);
+      // Right of the 44 px row numbers and columns 0–1; 50 rows run past the view, so down to its client bottom (590).
+      expect([band.style.left, band.style.top, band.style.width, band.style.height]).toEqual([`${144 + w0 + w1}px`, "50px", `${w2}px`, "540px"]);
+      // A column to the left grows without a scroll (a user resize here; a batch, a font): the band moves with it.
+      act(() => P().onColumnResize({ id: "0" }, w0 + 30, 0));
+      runFrames();
+      expect(band.style.left).toBe(`${174 + w0 + w1}px`);
+      act(() => P().onColumnResize({ id: "0" }, w0, 0));
+      runFrames();
+      expect(band.style.getPropertyValue("--q-flash-head")).toBe("28px");
+      // A column running under the vertical scrollbar: the band stops at the client area's edge (990), not the box's.
+      scrolled = 144 + w0 + w1 - 980;
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+      runFrames();
+      expect([band.style.left, band.style.width]).toEqual(["980px", "10px"]);
+      // The grid scrolls while the band shows: it follows the column, and stops at the row numbers.
+      scrolled = w0 + w1 + 20;
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+      runFrames();
+      expect([band.style.left, band.style.width]).toEqual(["144px", `${w2 - 20}px`]);
+      // Scrolled out of view: hidden, not drawn over the row numbers.
+      scrolled = w0 + w1 + w2 + 50;
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+      runFrames();
+      expect(band.style.visibility).toBe("hidden");
+      // Another jump replaces the band; unmounting the grid removes it.
+      scrolled = 0;
+      act(() => h.current!.goToColumn!(3));
+      expect(band.isConnected).toBe(false);
+      expect(bands().map((b) => b.dataset.qColFlash)).toEqual(["3"]);
+      // Ended on its own: the grid lets it go, and a scroll then schedules no frame for it.
+      act(() => bands()[0].dispatchEvent(new Event("animationend")));
+      expect(bands()).toHaveLength(0);
+      frames.length = 0;
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+      expect(frames).toHaveLength(0);
+      act(() => h.current!.goToColumn!(1));
+      expect(bands()).toHaveLength(1);
+      unmount();
+      expect(bands()).toHaveLength(0);
+    } finally {
+      getBounds.mockReset();
+    }
+  });
+
+  it("the band ends at the last row of a short result, not over the empty space under it", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ left: 0, right: 1000, top: 0, bottom: 600, x: 0, y: 0, width: 1000, height: 600, toJSON: () => ({}) });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(990);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(590);
+    // Three rows in a 590 px view: the scroll area is as tall as the view, the rows end far above it.
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(5000);
+    getBounds.mockImplementation((col?: number) => col === undefined ? { x: 100, y: 50, width: 5000, height: 590 }
+      : col === -1 ? { x: 100, y: 50, width: 45, height: 28 } : { x: 0, y: 50, width: P().columns[col].width + 1, height: 28 });
+    try {
+      const h = handle();
+      render(<ResultGrid rs={twelveRowsLike(3)} executionId="e3" handleRef={h} />);
+      act(() => h.current!.goToColumn!(1));
+      act(() => { for (const f of frames.splice(0)) f(0); });
+      const band = document.querySelector<HTMLElement>("[data-q-col-flash]")!;
+      expect(band.style.height).toBe(`${28 + 3 * M.row}px`);
+    } finally {
+      getBounds.mockReset();
+    }
+  });
+
   it("a visible-region event writes 'Cols a–b of N' (fully visible columns only) with zero React renders", async () => {
     resized = [];
     vi.stubGlobal("ResizeObserver", FakeRO);
@@ -1435,7 +1588,7 @@ describe("number widths read every row (B1)", () => {
 });
 
 describe("header names keep their end (S3) and wide characters count double (S4)", () => {
-  it("similar long names cut in the middle stay distinct, with at least 12 characters of name", () => {
+  it("long names get their whole width; cut narrower by the user, similar names keep their ends", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([
       { name: "customer_address_line1", type: new Utf8(), values: ["a"], meta: { "q:typeName": "varchar" } },
@@ -1443,7 +1596,7 @@ describe("header names keep their end (S3) and wide characters count double (S4)
     ]));
     rs.finish(false);
     render(<ResultGrid rs={rs} executionId="s3" />);
-    expect(P().columns[0].width).toBe(Math.round(12 * 0.6 * M.header + 2 * M.padding));
+    expect(P().columns[0].width).toBe(labelPx(22));
     const draw = (col: number) => {
       const { ctx, texts } = headerCtx();
       // 12 characters of room at 7 px.
@@ -1487,15 +1640,29 @@ describe("header names keep their end (S3) and wide characters count double (S4)
 });
 
 describe("a finished set without rows (S2)", () => {
-  it("fits the whole column name (names are all it shows); before the set finishes it uses the type's width", () => {
-      const rs = new ArrowResultSet(0);
+  it("fits the whole column name before the set finishes and after (the title never narrows when rows come)", () => {
+    const rs = new ArrowResultSet(0);
     rs.append(makeBatch([{ name: "customer_lifetime_value_bucket", type: new Int32(), values: [], meta: { "q:typeName": "int", "q:pk": "1" } }]));
     render(<ResultGrid rs={rs} executionId="s2" />);
-    expect(P().columns[0].width).toBe(Math.round((64 * M.font) / 12));
+    const whole = labelPx(30, LEAD);
+    expect(whole).toBeGreaterThan(Math.round((64 * M.font) / 12)); // the type's width alone would cut it
+    expect(P().columns[0].width).toBe(whole);
     act(() => rs.finish(false));
-    expect(P().columns[0].width).toBe(Math.round(30 * 0.6 * M.header + LEAD + 2 * M.padding));
+    expect(P().columns[0].width).toBe(whole);
   });
 });
+
+/** `n` rows of an id and a name column. */
+function twelveRowsLike(n: number) {
+  const rs = new ArrowResultSet(0);
+  const v = Array.from({ length: n }, (_, i) => i);
+  rs.append(makeBatch([
+    { name: "id", type: new Int32(), values: v, meta: { "q:typeName": "int", "q:ordinal": "0" } },
+    { name: "name", type: new Utf8(), values: v.map((i) => `n${i}`), meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+  ]));
+  rs.finish(false);
+  return rs;
+}
 
 function twelveRows() {
   const rs = new ArrowResultSet(0);

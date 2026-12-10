@@ -61,6 +61,12 @@ async function cursorToColumn(page, grid, name) {
   }
   await el.click();
   await option.dispose();
+  // Where the jump landed is marked (src/results/columnFlash.ts): a band shows over the column for 1.6 s.
+  const band = await page.waitForFunction(() => {
+    const b = document.querySelector("[data-q-col-flash]");
+    return !!b && b.style.visibility !== "hidden" && b.getBoundingClientRect().width > 0;
+  }, { timeout: 1_500 }).then(() => true, () => false);
+  if (!band) return `Go to column ${name} showed no band over the column`;
   const back = await page.waitForFunction(() => !document.querySelector("[data-q-goto-column-box]") && !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
   return back ? null : `Go to column ${name} did not return focus to the grid`;
 }

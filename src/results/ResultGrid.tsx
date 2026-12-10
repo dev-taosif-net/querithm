@@ -22,6 +22,7 @@ import type { GridMetrics } from "../theme/fonts";
 import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
+import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
 import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 
 /**
@@ -403,8 +404,13 @@ const WIDTH_SAMPLE = 200;
 /** Text values wider than this many characters are cut with "…" (the user can widen the column). */
 const TEXT_CHARS = 34;
 const MIN_WIDTH = 48;
-/** A header gets at least this many characters of its name before the middle is cut ("customer_…line1"). */
-const LABEL_MIN = 12;
+/**
+ * A header shows its whole name up to this many advances, 64 Latin characters or 32 wide (CJK, fullwidth) ones (the
+ * column is made that wide even over a short value); only a longer name loses its middle to "…" ("customer_…line1"),
+ * and the tooltip holds it whole.
+ */
+const LABEL_MAX = 64;
+/** Text values never make a column wider than this; the header's name may (LABEL_MAX). */
 const MAX_WIDTH = 240;
 
 /** The header's mark before the name: P (primary key), F (foreign key) or PF. */
@@ -416,23 +422,37 @@ function markWidth(c: ColumnModel, m: GridMetrics): { lead: number; nullable: nu
 }
 
 /**
- * A column's starting width from its widest sampled value (`valueChars`). Text is sized to at most 34 characters; a
- * number gets 2 characters of headroom and is never cut. The header gets min(name, max(value + 6, 12)) characters, and
- * a longer name loses its middle to "…", keeping the end that tells similar names apart (the tooltip holds it whole).
+ * A column's starting width from its widest sampled value (`valueChars`). Text is sized to at most 34 characters (and
+ * 240 px); a number gets 2 characters of headroom and is never cut. The header always fits its whole name and marks
+ * (up to 64 characters, `labelWidth`), so a long name over short values is read in full, not cut to "intLea…ypeId".
  */
 export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, gm: GridMetrics = gridFontNow().metrics): number {
   const v = numeric ? valueChars + 2 : Math.min(valueChars, TEXT_CHARS);
-  const label = Math.min(advances(c.name), Math.max(v + 6, LABEL_MIN));
+  const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH);
+  return Math.max(Math.round(value), labelWidth(c, gm));
+}
+
+/** Glide's header menu slot (its `menuButtonSize`): the sort arrow and the hover hint are drawn there, and the title stops before it. */
+const MENU_SLOT = 30;
+
+/**
+ * Room for the header's whole name (at most LABEL_MAX characters) with its P / F / PF and "?" marks, the left padding
+ * and the menu slot on the right, in whole pixels. The slot is always kept (not only once sorted): the title stops
+ * before it on a sorted or hovered column, and a width that changed on sort would move the slot out from under the
+ * pointer, so the next click on the arrow would select the column instead. Rounded up, plus 1 px: the advance is kept
+ * to 1/100 px, and fitMiddle keeps a name whole only when every unrounded advance fits (14 × 6.6 = 92.4 px rounded to
+ * 92 cut "intLeaveTypeId" to "intLea…ypeId").
+ */
+function labelWidth(c: ColumnModel, gm: GridMetrics): number {
   const m = markWidth(c, gm);
-  const px = Math.max(v * cellAdvance(gm), label * headerAdvance(gm) + m.lead + m.nullable) + 2 * gm.padding;
-  return Math.round(Math.min(Math.max(px, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH));
+  return Math.ceil(Math.min(advances(c.name), LABEL_MAX) * headerAdvance(gm)) + 1 + m.lead + m.nullable + gm.padding + MENU_SLOT;
 }
 
 /**
- * Width before any row has arrived: a typical value of the type. A finished set without rows shows only its names, so
- * there the whole name (and its marks) fits too.
+ * Width before any row has arrived: a typical value of the type, and never less than the header's whole name (and its
+ * marks), so the column does not narrow its title when the rows come.
  */
-function fallbackWidth(c: ColumnModel, complete: boolean, gm: GridMetrics): number {
+function fallbackWidth(c: ColumnModel, gm: GridMetrics): number {
   const t = c.typeName.toLowerCase();
   const d = t === "date" ? 84
     : t.includes("offset") || t.includes("tz") ? 200
@@ -443,9 +463,7 @@ function fallbackWidth(c: ColumnModel, complete: boolean, gm: GridMetrics): numb
     : 56;
   // The typical widths are for 12 px text.
   const typical = Math.round(((d + 8) * gm.font) / 12);
-  if (!complete) return typical;
-  const m = markWidth(c, gm);
-  return Math.max(typical, Math.round(advances(c.name) * headerAdvance(gm) + m.lead + m.nullable + 2 * gm.padding));
+  return Math.max(typical, labelWidth(c, gm));
 }
 
 /**
@@ -819,10 +837,10 @@ export function ResultGrid({
       rs.columns.map((c, i) => {
         const id = String(i);
         // Glide's accessible table reads the title; drawHeader draws it with its marks.
-        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, rs.complete, gf.metrics), hasMenu: true, menuIcon: "qEmpty" };
+        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, gf.metrics), hasMenu: true, menuIcon: "qEmpty" };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs.columns, widths, autoStamp, rs.complete, rs.sort?.col, rs.sort?.dir, gf],
+    [rs.columns, widths, autoStamp, rs.sort?.col, rs.sort?.dir, gf],
   );
 
   /** One cell of an editable result set. */
@@ -1236,8 +1254,8 @@ export function ResultGrid({
   const markerWidth = Math.max(44, String(totalRows).length * Math.ceil(headerAdvance(gf.metrics) + 1) + 16);
   const offsets = useMemo(() => columnOffsets(columns.map((c) => ("width" in c ? c.width : 0))), [columns]);
   const viewportWidth = useRef(0);
-  const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key });
-  live.current = { offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key };
+  const live = useRef({ offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key, rows: totalRows, rowPx: gf.metrics.row });
+  live.current = { offsets, marker: markerWidth, store: visibleColumns, rs, font: gf.key, rows: totalRows, rowPx: gf.metrics.row };
   // A grid shown again after a font change while it was hidden starts on its column at the refitted widths: worked out
   // in the first render, because Glide applies scrollOffsetX only once its scroller has a size (after our frames), and
   // the scroll it then makes would otherwise be taken for the user's.
@@ -1274,12 +1292,32 @@ export function ResultGrid({
     const { first, last } = fullyVisibleColumns(r, r.tx, off, viewportWidth.current - marker);
     store.set({ owner, first, last });
   }, []);
+  /** Go to column's landing band (columnFlash.ts), while it shows: it follows the column when the grid scrolls. */
+  const flash = useRef<ColumnFlash | null>(null);
+  const flashFrame = useRef(0);
+  const placeFlash = useCallback(() => {
+    if (flashFrame.current || !flash.current) return;
+    // Next frame: Glide has drawn the new scroll position by then, so its bounds are the ones on screen.
+    flashFrame.current = requestAnimationFrame(() => {
+      flashFrame.current = 0;
+      flash.current?.reposition();
+    });
+  }, []);
+  useEffect(() => () => {
+    cancelAnimationFrame(flashFrame.current);
+    flash.current?.stop();
+    flash.current = null;
+  }, []);
   const onVisibleRegionChanged = useCallback((r: { x: number; y: number; width: number; height: number }, tx: number) => {
     region.current = { x: r.x, y: r.y, width: r.width, height: r.height, tx };
     publishVisible();
-  }, [publishVisible]);
+    placeFlash();
+  }, [publishVisible, placeFlash]);
   // Widths changed (first batch fitted, a number grew, a user resize): the same region shows other columns.
   useEffect(publishVisible, [offsets, markerWidth, visibleColumns, publishVisible]);
+  // Columns move without a scroll too (a batch widens a number column, the row numbers grow a digit, a user resize, a
+  // new grid font): a band that shows moves with them.
+  useEffect(placeFlash, [offsets, markerWidth, gf, placeFlash]);
   // The panel's store outlives this grid (a hidden tab unmounts only its grids): leave nothing that holds this result set.
   useEffect(() => {
     if (!visibleColumns) return;
@@ -1374,6 +1412,41 @@ export function ResultGrid({
       if (col < 0 || col >= rs.columns.length) return;
       const row = Math.min(selection.current?.cell[1] ?? region.current?.y ?? 0, Math.max(0, totalRows - 1));
       ref.current?.scrollTo(col, row);
+      // A band pulses over the column so the eye finds where the jump landed (header and rows, then fades out).
+      flash.current?.stop();
+      const band: ColumnFlash = startColumnFlash(() => {
+        const g = ref.current;
+        if (!g) return null;
+        // The column's x from live DOM values: getBounds() with no cell reads the canvas and the scroller's scrollLeft
+        // now, while a cell's bounds use Glide's React state, which renders a task after the scroll event (a band
+        // placed from it trailed the last scroll step). The header's own bounds give its top, height and the scale.
+        const area = g.getBounds(), head = g.getBounds(col, -1), off = live.current.offsets;
+        const w = off[col + 1] - off[col];
+        const scroller = box.current?.querySelector<HTMLElement>(".dvn-scroller");
+        if (!area || !head || !scroller || !(w > 0) || !(scroller.scrollWidth > 0)) return null;
+        // CSS px per grid px, the ratio Glide's own getBounds() uses (its width is scrollWidth × scale). Never from a
+        // cell's bounds: Glide makes every cell 1 px wider than its column, which drifted the band (marker + offset) / w
+        // px right, a whole column past the 150th.
+        const scale = area.width / scroller.scrollWidth;
+        const x = area.x + (live.current.marker + off[col]) * scale;
+        // Inside the scroller's client area (never over its scrollbars), right of the row numbers (bounds of column
+        // -1), down to the last row: the content's top (area.y, live scrollTop) plus the header and the rows' height
+        // (the scroll area's own height is never less than the view's, so it would take in the empty space under a
+        // few rows).
+        const view = scroller.getBoundingClientRect();
+        const marker = g.getBounds(-1, -1);
+        const { rows, rowPx } = live.current;
+        return columnFlashRect({ x, y: head.y, width: w * scale, height: head.height }, {
+          left: view.left,
+          right: view.left + scroller.clientWidth * scale,
+          bottom: Math.min(view.top + scroller.clientHeight * scale, area.y + head.height + rows * rowPx * scale),
+        }, marker ? marker.x + live.current.marker * scale : view.left);
+      }, col, () => {
+        // Ended on its own: let it go (and its closure over this render), so scrolling no longer schedules frames.
+        if (flash.current === band) flash.current = null;
+      });
+      flash.current = band;
+      placeFlash();
       if (totalRows > 0) {
         setSelection((s) => ({
           columns: s.columns,
