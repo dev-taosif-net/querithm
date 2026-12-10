@@ -16,9 +16,9 @@ html[data-theme="light"] {
   --s-muted: #8c949e;
   --s-body-a: #38bdf8;
   --s-body-b: #2f6fed;
-  --s-body-c: #4f46e5;
-  --s-pulse-a: #d8b4fe;
-  --s-pulse-b: #a855f7;
+  --s-body-c: #1d4ed8;
+  --s-tail-a: #67e8f9;
+  --s-tail-b: #06b6d4;
   --s-idle: #1e222e;
   --s-track: #1b1f2a;
   position: fixed;
@@ -40,9 +40,9 @@ html[data-theme="light"] #splash {
   --s-fg: #1f2328;
   --s-muted: #59636e;
   --s-body-a: #0ea5e9;
-  /* On white the pale end of the pulse would fade out: a deeper violet keeps it readable. */
-  --s-pulse-a: #a855f7;
-  --s-pulse-b: #7c3aed;
+  /* On white the pale end of the tail would fade out: a deeper cyan keeps it readable. */
+  --s-tail-a: #06b6d4;
+  --s-tail-b: #0891b2;
   --s-idle: #e3e8ef;
   --s-track: #eef1f6;
 }
@@ -80,10 +80,11 @@ html[data-theme="light"] #splash {
 .splash-ba { stop-color: var(--s-body-a); }
 .splash-bb { stop-color: var(--s-body-b); }
 .splash-bc { stop-color: var(--s-body-c); }
-.splash-ua { stop-color: var(--s-pulse-a); }
-.splash-ub { stop-color: var(--s-pulse-b); }
+.splash-ta { stop-color: var(--s-tail-a); }
+.splash-tb { stop-color: var(--s-tail-b); }
 
-/* Entrance: the three layers drop into a stack, the bottom one first, then the pulse line and the name appear.
+/* The mark is a Q built from table cells (docs/brand/querithm-logo.svg): a ring of seven cells and a loose eighth, the
+   tail. Entrance: the three rows of the ring drop into place, the bottom one first, then the name appears.
    It plays again whenever the screen comes back (Restart engine): a hidden element restarts its animations. */
 .splash-tier {
   transform-box: fill-box;
@@ -105,7 +106,7 @@ html[data-theme="light"] #splash {
   to { transform: none; opacity: 1; }
 }
 
-/* The three layers are the three steps of the start (src/app/splash.ts): engine, settings, workspace. */
+/* The three rows are the three steps of the start (src/app/splash.ts): engine, settings, workspace. */
 .splash-idle { fill: var(--s-idle); }
 .splash-lit {
   opacity: 0;
@@ -114,7 +115,7 @@ html[data-theme="light"] #splash {
   transform-origin: center;
 }
 
-/* A finished step: the layer stays lit, with one small pop as it finishes. */
+/* A finished step: the row stays lit, with one small pop as it finishes. */
 #splash:is([data-stage="2"], [data-stage="3"], [data-stage="4"]) .splash-t1 .splash-lit,
 #splash:is([data-stage="3"], [data-stage="4"]) .splash-t2 .splash-lit,
 #splash[data-stage="4"] .splash-t3 .splash-lit {
@@ -122,62 +123,54 @@ html[data-theme="light"] #splash {
   animation: splash-pop 0.45s ease-out;
 }
 @keyframes splash-pop {
-  40% { transform: scale(1.06); }
+  40% { transform: scale(1.08); }
 }
 
-/* The step in progress breathes. */
+/* The step in progress: its cells light one after another, again and again. */
 #splash[data-stage="1"] .splash-t1 .splash-lit,
 #splash[data-stage="2"] .splash-t2 .splash-lit,
 #splash[data-stage="3"] .splash-t3 .splash-lit {
   animation: splash-breathe 0.9s ease-in-out infinite alternate;
 }
+#splash[data-stage] .splash-tier .splash-k1 { animation-delay: 0.18s; }
+#splash[data-stage] .splash-tier .splash-k2 { animation-delay: 0.36s; }
 @keyframes splash-breathe {
-  from { opacity: 0.22; }
-  to { opacity: 0.7; }
+  from { opacity: 0.18; }
+  to { opacity: 0.8; }
 }
 
-/* The pulse, the tail of the Q: a beat runs along its faint line while the app starts. Once the app is ready the
-   whole pulse is drawn, glows once, and the mark settles. */
-.splash-track,
-.splash-pulse {
-  fill: none;
-  stroke-width: 36;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+/* The tail: while the app starts it waits in its empty slot, tucked in toward the ring, and blinks like a text cursor.
+   Once the app is ready it lights, steps out to its place, glows once, and the mark settles. */
+.splash-tail {
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: translate(-24px, -24px);
 }
-.splash-track {
-  stroke: var(--s-track);
+.splash-slot {
+  fill: var(--s-track);
   animation: splash-fade 0.4s 0.4s ease both;
 }
 @keyframes splash-fade {
   from { opacity: 0; }
   to { opacity: 1; }
 }
-.splash-pulse {
-  stroke-dasharray: 38 100;
-  stroke-dashoffset: 38;
-  opacity: 0;
+#splash:is([data-stage="1"], [data-stage="2"], [data-stage="3"]) .splash-tail .splash-lit {
+  animation: splash-blink 1.1s 0.6s steps(1, end) infinite;
 }
-#splash:is([data-stage="1"], [data-stage="2"], [data-stage="3"]) .splash-pulse {
+@keyframes splash-blink {
+  0% { opacity: 0.85; }
+  50% { opacity: 0; }
+}
+#splash[data-stage="4"] .splash-tail {
+  transform: none;
+  transition: transform 0.45s cubic-bezier(0.2, 0.9, 0.25, 1.35);
+}
+#splash[data-stage="4"] .splash-tail .splash-lit {
   opacity: 1;
-  animation: splash-run 1.25s 0.5s cubic-bezier(0.45, 0, 0.4, 1) infinite;
-}
-@keyframes splash-run {
-  from { stroke-dashoffset: 38; }
-  to { stroke-dashoffset: -100; }
-}
-#splash[data-stage="4"] .splash-pulse {
-  stroke-dasharray: 100 100;
-  stroke-dashoffset: 0;
-  opacity: 1;
-  animation: splash-draw 0.5s ease-out, splash-glow 1.1s 0.35s ease-out;
-}
-@keyframes splash-draw {
-  from { stroke-dashoffset: 100; }
-  to { stroke-dashoffset: 0; }
+  animation: splash-glow 1.1s 0.3s ease-out;
 }
 @keyframes splash-glow {
-  30% { filter: drop-shadow(0 0 34px var(--s-pulse-b)); }
+  30% { filter: drop-shadow(0 0 30px var(--s-tail-b)); }
 }
 #splash[data-stage="4"] .splash-mark {
   animation: splash-settle 0.5s 0.3s ease-out;
@@ -186,23 +179,27 @@ html[data-theme="light"] #splash {
   45% { transform: scale(1.05); }
 }
 
-/* Reduce motion: nothing moves; the layers still change with the steps. */
+/* Reduce motion: nothing moves; the rows still change with the steps, and the tail stands in its place.
+   !important: the stage rules above are more specific (#splash[data-stage] …) and would otherwise keep their
+   animations, and a media query adds no specificity. */
 @media (prefers-reduced-motion: reduce) {
   #splash[data-leaving],
-  .splash-lit {
-    transition: none;
+  #splash .splash-lit,
+  #splash .splash-tail {
+    transition: none !important;
   }
   #splash .splash-tier,
   #splash .splash-name,
-  #splash .splash-track,
+  #splash .splash-slot,
   #splash .splash-lit,
-  #splash .splash-pulse,
+  #splash .splash-tail,
   #splash .splash-mark {
-    animation: none;
+    animation: none !important;
   }
-  #splash .splash-pulse {
-    stroke-dasharray: 100 100;
-    stroke-dashoffset: 0;
+  #splash .splash-tail {
+    transform: none !important;
+  }
+  #splash .splash-tail .splash-lit {
     opacity: 1;
   }
   #splash[data-stage="1"] .splash-t1 .splash-lit,

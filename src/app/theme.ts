@@ -100,7 +100,7 @@ export interface BootColors {
   bg: string;
   fg: string;
   muted: string;
-  /** The start screen's idle tier and track (boot-splash.css --s-idle / --s-track). */
+  /** The start screen's idle cells and the tail's empty slot (boot-splash.css --s-idle / --s-track). */
   idle: string;
   track: string;
 }

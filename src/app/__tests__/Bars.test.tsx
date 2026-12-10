@@ -816,12 +816,19 @@ describe("Logo", () => {
   it("renders the cropped mark by default and the padded app-icon crop on request, with unique gradient ids", () => {
     const { container } = render(<><Logo className="a" /><Logo tile className="b" /></>);
     const svgs = container.querySelectorAll("svg");
-    expect(svgs[0].getAttribute("viewBox")).toBe("102 71 368 368");
-    expect(svgs[1].getAttribute("viewBox")).toBe("84 53 404 404");
-    // Transparent in every theme: no background shape behind the mark.
-    expect(container.querySelector("rect")).toBeNull();
+    expect(svgs[0].getAttribute("viewBox")).toBe("62 62 368 368");
+    expect(svgs[1].getAttribute("viewBox")).toBe("30 30 432 432");
     const ids = [...container.querySelectorAll("linearGradient")].map((g) => g.id);
     expect(new Set(ids).size).toBe(ids.length);
+    for (const svg of svgs) {
+      // Transparent in every theme: only the ring and the tail cell, each filled with its own logo's gradient, and the
+      // tail is one 96-unit cell, not a background.
+      const own = [...svg.querySelectorAll("linearGradient")].map((g) => `url(#${g.id})`);
+      const shapes = [...svg.querySelectorAll("path, rect")];
+      expect(shapes).toHaveLength(2);
+      for (const s of shapes) expect(own).toContain(s.getAttribute("fill"));
+      expect(svg.querySelector("rect")?.getAttribute("width")).toBe("96");
+    }
   });
 });
 

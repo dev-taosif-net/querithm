@@ -61,6 +61,30 @@ describe("index.html", () => {
     expect(index.indexOf('id="splash"')).toBeLessThan(index.indexOf("/src/main.tsx"));
   });
 
+  it("draws the cells logo: three rows of the ring (one per step) and the tail, with no inline style", () => {
+    const mark = index.split('<svg class="splash-mark"')[1]?.split("</svg>")[0] ?? "";
+    const rows = [1, 2, 3].map((t) => mark.split(`splash-tier splash-t${t}"`)[1]?.split("</g>")[0] ?? "");
+    // The ring is the 3 × 3 grid without its centre and its bottom-right cell (the tail): 3 + 2 + 2 cells.
+    expect(rows.map((r) => (r.match(/class="splash-lit[\s"]/g) ?? []).length)).toEqual([3, 2, 2]);
+    expect(rows.map((r) => (r.match(/class="splash-idle"/g) ?? []).length)).toEqual([3, 2, 2]);
+    const tail = mark.split('class="splash-tail"')[1]?.split("</g>")[0] ?? "";
+    expect(tail).toContain('class="splash-slot"');
+    expect(tail).toContain('fill="url(#splash-tailfill)"');
+    expect(mark).not.toMatch(/\sstyle=/);
+    // Every class the mark uses has a rule in the stylesheet.
+    for (const cls of new Set([...mark.matchAll(/class="([^"]+)"/g)].flatMap((m) => m[1].split(" "))))
+      expect(splashCss, cls).toMatch(new RegExp(`\\.${cls}(?![\\w-])`));
+  });
+
+  it("stops every animation under reduced motion, over the more specific stage rules", () => {
+    const reduce = splashCss.split("@media (prefers-reduced-motion: reduce) {")[1]?.split("\n}\n")[0] ?? "";
+    const stopped = reduce.split("{").find((_, i, a) => a[i + 1]?.includes("animation: none !important")) ?? "";
+    for (const part of ["#splash .splash-tier", "#splash .splash-lit", "#splash .splash-tail", "#splash .splash-slot", "#splash .splash-mark"])
+      expect(stopped).toContain(part);
+    expect(reduce).toContain("transform: none !important");
+    expect(reduce).toContain("transition: none !important");
+  });
+
   // Tauri gives every inline <style> a nonce and adds it to style-src; with a nonce there the webview ignores
   // 'unsafe-inline', which Monaco's injected styles need. script-src allows no inline script at all.
   it("holds no inline <style> and no inline <script>", () => {
