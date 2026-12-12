@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { columnFlashRect, FLASH_MS, startColumnFlash } from "../columnFlash";
 
@@ -69,5 +71,32 @@ describe("startColumnFlash", () => {
     expect(bands()).toHaveLength(0);
     expect(measure).not.toHaveBeenCalled();
     expect(ended).not.toHaveBeenCalled(); // a stop is not an end
+  });
+});
+
+describe("q-col-flash keyframes (tokens.css)", () => {
+  const css = readFileSync(join(process.cwd(), "src/theme/tokens.css"), "utf8");
+
+  it("pulses twice and fades out, matching FLASH_MS in both default and reduced-motion rules", () => {
+    const block = css.match(/@keyframes\s+q-col-flash\s*\{([\s\S]*?)\n\}/)?.[1];
+    expect(block).toBeTruthy();
+
+    const stops: { pct: number; opacity: number }[] = [];
+    for (const m of block!.matchAll(/([0-9.,%\s]+)\{[^}]*opacity\s*:\s*([0-9.]+)/g)) {
+      const opacity = Number(m[2]);
+      for (const p of m[1].matchAll(/([0-9.]+)%/g)) stops.push({ pct: Number(p[1]), opacity });
+    }
+    stops.sort((a, b) => a.pct - b.pct);
+    expect(stops.length).toBeGreaterThanOrEqual(4);
+    expect(stops[0]).toEqual({ pct: 0, opacity: 0 });
+    expect(stops[stops.length - 1]).toEqual({ pct: 100, opacity: 0 });
+
+    // Collapse adjacent equal opacities so flat peaks count once, then count local maxima.
+    const collapsed = stops.map((s) => s.opacity).filter((v, i, arr) => i === 0 || v !== arr[i - 1]);
+    const peaks = collapsed.filter((v, i, arr) => i > 0 && i < arr.length - 1 && v > arr[i - 1] && v > arr[i + 1]);
+    expect(peaks).toHaveLength(2);
+
+    expect(css).toMatch(new RegExp(`animation:\\s*q-col-flash\\s+${FLASH_MS}ms\\b`));
+    expect(css).toMatch(new RegExp(`animation:\\s*q-col-flash-calm\\s+${FLASH_MS}ms\\b`));
   });
 });

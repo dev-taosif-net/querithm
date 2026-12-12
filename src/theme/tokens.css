@@ -1843,11 +1843,9 @@ select {
 }
 @keyframes q-col-flash {
   0% { opacity: 0; }
-  10% { opacity: 1; }
-  28% { opacity: 0.35; }
-  46% { opacity: 1; }
-  64% { opacity: 0.35; }
-  80% { opacity: 0.9; }
+  12% { opacity: 1; }
+  36% { opacity: 0.35; }
+  60% { opacity: 1; }
   100% { opacity: 0; }
 }
 @keyframes q-col-flash-calm {
