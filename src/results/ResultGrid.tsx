@@ -871,13 +871,13 @@ export function ResultGrid({
         displayData: truncated ? `${display} ⋯` : display,
         allowOverlay: lock != null ? text != null : !needsViewer(c, text) && !truncated,
         readonly: lock != null,
-        contentAlign: c.kind === "number" || numberClass ? "right" : undefined,
+        contentAlign: c.kind === "number" || numberClass || (text == null && memory.auto?.num[String(col)] === true) ? "right" : undefined,
         copyData: text ?? "NULL",
         themeOverride: Object.keys(override).length ? override : undefined,
       };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, staging, refAt, colors, muted, nullColor, stagingVersion],
+    [rs, staging, refAt, colors, muted, nullColor, stagingVersion, memory, autoStamp],
   );
 
   const getCellContent = useCallback(
@@ -891,6 +891,7 @@ export function ResultGrid({
       if (text === null) {
         return {
           kind: GridCellKind.Text, data: "", displayData: t === "muted" ? "" : "NULL", allowOverlay: false, readonly: true,
+          contentAlign: c.kind === "number" || memory.auto?.num[String(col)] === true ? "right" : undefined,
           themeOverride: { textDark: loaded ? nullColor : muted, ...(bg ? { bgCell: bg } : {}) }, copyData: "NULL",
         };
       }
@@ -910,7 +911,7 @@ export function ResultGrid({
     },
     // version re-binds the callback so Glide re-reads cells after batches arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, version, muted, nullColor, staging, stagedCell, tone, annotate, colors],
+    [rs, version, muted, nullColor, staging, stagedCell, tone, annotate, colors, memory, autoStamp],
   );
 
   /** Left accent bar on staged cells and a strike line through deleted rows (Glide themes have neither). */

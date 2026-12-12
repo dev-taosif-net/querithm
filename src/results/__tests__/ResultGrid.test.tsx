@@ -456,14 +456,58 @@ describe("NULL chip", () => {
   it("the grid hands real NULLs to the chip: read-only and editable cells keep data '' and show NULL", () => {
     const rs = build();
     render(<ResultGrid rs={rs} executionId="e1" />);
-    expect(cell(2, 1)).toMatchObject({ data: "", displayData: "NULL", copyData: "NULL" });
+    expect(cell(2, 1)).toMatchObject({ data: "", displayData: "NULL", copyData: "NULL", contentAlign: "right" });
+    expect(cell(3, 2).contentAlign).toBeUndefined();
+    const ro = headerCtx();
+    P().drawCell({ ctx: ro.ctx, rect, col: 2, row: 1, theme: theme("chip-ro"), cell: cell(2, 1), highlighted: false }, vi.fn());
+    expect(ro.texts[0].x).toBe(100 - 8 - 36 + 4);
     cleanup();
     const staging = new GridStaging(editFor(), rs, "mssql");
     render(<ResultGrid rs={rs} executionId="e1" staging={staging} />);
+    expect(cell(2, 1).contentAlign).toBe("right");
+    expect(cell(3, 2).contentAlign).toBeUndefined();
     const { ctx, texts } = headerCtx();
     P().drawCell({ ctx, rect, col: 2, row: 1, theme: theme("chip-edit"), cell: cell(2, 1), highlighted: false }, vi.fn());
     expect(ctx.stroke).toHaveBeenCalledTimes(1);
     expect(texts[0].text).toBe("NULL");
+    expect(texts[0].x).toBe(100 - 8 - 36 + 4);
+  });
+
+  it("SQLite: NULL aligns right in a numeric dynamic column (and flips once numbers arrive), stays left in mixed or bool columns", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      ...dynamicColumn("num", [[1, "42"], [0, null], [2, "1.5"]], 0),
+      ...dynamicColumn("mixed", [[1, "42"], [0, null], [3, "x"]], 1),
+      ...dynamicColumn("late", [[0, null], [0, null], [0, null]], 2),
+      { name: "flag", type: new Bool(), values: [true, null, false], meta: { "q:typeName": "bit", "q:ordinal": "3" } },
+    ]));
+    render(<ResultGrid rs={rs} executionId="null-dyn" engine="sqlite" />);
+    expect(cell(0, 1).contentAlign).toBe("right");
+    expect(cell(1, 1).contentAlign).toBeUndefined();
+    expect(cell(2, 0).contentAlign).toBeUndefined();
+    expect(cell(3, 1).contentAlign).toBeUndefined();
+    act(() => rs.append(makeBatch([
+      ...dynamicColumn("num", [[1, "7"]], 0),
+      ...dynamicColumn("mixed", [[1, "7"]], 1),
+      ...dynamicColumn("late", [[1, "9"]], 2),
+      { name: "flag", type: new Bool(), values: [false], meta: { "q:typeName": "bit", "q:ordinal": "3" } },
+    ])));
+    expect(cell(2, 0).contentAlign).toBe("right");
+    cleanup();
+    const dynEdit = editInfo({
+      columns: [
+        { ordinal: 0, column: "num", type: "INT", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: true, key: true },
+        { ordinal: 1, column: "mixed", type: "TEXT", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: true, key: false },
+        { ordinal: 2, column: "late", type: "INT", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: true, key: false },
+        { ordinal: 3, column: "flag", type: "BIT", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: true, key: false },
+      ],
+    });
+    const staging = new GridStaging(dynEdit, rs, "sqlite");
+    render(<ResultGrid rs={rs} executionId="null-dyn-edit" engine="sqlite" staging={staging} />);
+    expect(cell(0, 1).contentAlign).toBe("right");
+    expect(cell(1, 1).contentAlign).toBeUndefined();
+    expect(cell(2, 0).contentAlign).toBe("right");
+    expect(cell(3, 1).contentAlign).toBeUndefined();
   });
 });
 
