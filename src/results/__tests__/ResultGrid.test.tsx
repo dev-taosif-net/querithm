@@ -25,7 +25,7 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, drawHeaderTitle, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, drawHeaderTitle, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NULL_CHIP_PAD, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
 import { defaultSettings, useSettings } from "../../store/settings";
 import { cellFont, DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK, type GridMetrics } from "../../theme/fonts";
@@ -397,6 +397,8 @@ describe("header marks", () => {
 
 describe("NULL chip", () => {
   const rect = { x: 0, y: 0, width: 100, height: 22 };
+  /** The chip in the mock's 7 px font: the word (4 × 7) and its padding on both sides. */
+  const CHIP = 4 * 7 + 2 * NULL_CHIP_PAD;
   const theme = (font: string) => ({ cellHorizontalPadding: 8, baseFontFull: `12px ${font}`, textDark: "#nullink", textBubble: "#fgink" }) as never;
   const nullCell = (extra: Record<string, unknown> = {}) => ({ kind: GridCellKind.Text, data: "", displayData: "NULL", allowOverlay: false, readonly: true, ...extra });
   const draw = (cell: unknown, opts: { width?: number; highlighted?: boolean; font?: string } = {}) => {
@@ -413,7 +415,118 @@ describe("NULL chip", () => {
     expect(ctx.arcTo).toHaveBeenCalledTimes(4); // rounded corners
     expect(ctx.fill).not.toHaveBeenCalled();
     expect(ctx.strokeStyle).toBe("#nullink");
-    expect(texts).toEqual([{ text: "NULL", x: 8 + 4, fill: "#nullink", font: "" }]);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toMatchObject({ text: "NULL", x: 8 + NULL_CHIP_PAD, fill: "#nullink" });
+  });
+
+  it("sizes the chip from the word as drawn: a font whose NULL is wider than four 0s keeps the word inside, centred", () => {
+    // Regression: the chip was 4 × advance("0") + 8, so in such a font the last L sat on the outline.
+    const { ctx, texts } = headerCtx();
+    ctx.measureText.mockImplementation((t: string) => ({ width: t === "NULL" ? 34 : t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }));
+    for (const contentAlign of [undefined, "right"]) {
+      ctx.arcTo.mockClear();
+      texts.length = 0;
+      drawFitted({ ctx, rect, theme: theme("chip-wide"), cell: nullCell({ contentAlign }), highlighted: false } as never, vi.fn());
+      // The outline's left and right edges (Glide's roundedRect: arcTo through every corner).
+      const xs = ctx.arcTo.mock.calls.flatMap((c) => [c[0] as number, c[2] as number]);
+      const [left, right] = [Math.min(...xs), Math.max(...xs)];
+      const start = texts[0].x, end = texts[0].x + 34;
+      expect(start - left).toBeCloseTo(NULL_CHIP_PAD - 0.5);
+      expect(right - end).toBeCloseTo(NULL_CHIP_PAD - 0.5);
+    }
+  });
+
+  it("a word of fractional width starts on a whole pixel, its two gaps within 1 px of each other", () => {
+    const { ctx, texts } = headerCtx();
+    ctx.measureText.mockImplementation((t: string) => ({ width: t === "NULL" ? 28.8 : t.length * 7.2, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }));
+    for (const contentAlign of [undefined, "right"]) {
+      ctx.arcTo.mockClear();
+      texts.length = 0;
+      drawFitted({ ctx, rect: { ...rect, x: 13 }, theme: theme("chip-frac"), cell: nullCell({ contentAlign }), highlighted: false } as never, vi.fn());
+      const xs = ctx.arcTo.mock.calls.flatMap((c) => [c[0] as number, c[2] as number]);
+      const gapL = texts[0].x - Math.min(...xs), gapR = Math.max(...xs) - (texts[0].x + 28.8);
+      expect(Number.isInteger(texts[0].x)).toBe(true);
+      expect(Math.abs(gapL - gapR)).toBeLessThanOrEqual(1);
+      expect(Math.min(gapL, gapR)).toBeGreaterThanOrEqual(NULL_CHIP_PAD - 1);
+    }
+  });
+
+  it("a column holding NULL is fitted wide enough for the whole chip, at every grid font size", () => {
+    const col = { ...build().columns[0], name: "n", pk: false, fk: null, nullable: null };
+    for (let size = 9; size <= 20; size++) {
+      // The real advance (0.6 em) and a narrower font's (Consolas: about 0.55 em).
+      for (const m of [metricsAt(size), { ...metricsAt(size), advance: Math.round(size * 55) / 100 }]) {
+        for (const numeric of [false, true]) {
+          const { ctx } = headerCtx();
+          ctx.measureText.mockImplementation((t: string) => ({ width: t.length * m.advance, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }));
+          const width = fitWidth(col, 4, numeric, m, true);
+          drawFitted({ ctx, rect: { ...rect, width }, theme: { ...(theme(`chip-fit-${size}-${m.advance}`) as object), cellHorizontalPadding: m.padding }, cell: nullCell(), highlighted: false } as never, vi.fn());
+          expect(ctx.stroke).toHaveBeenCalledTimes(1);
+        }
+      }
+    }
+  });
+
+  it("auto-fit reserves the chip for NULLs in text, integer and float columns (Consolas-like 6.05 px advance)", () => {
+    const m = { ...metricsAt(11), advance: 6.05 };
+    setGridFont(m);
+    const pending: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => pending.push(f));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const rs = new ArrowResultSet(0);
+    // The float's only NULL is past the first rows sampled at once (200): only the sliced read sees it.
+    const rows = 300;
+    const only = <T,>(v: T) => Array.from({ length: rows }, () => v);
+    rs.append(makeBatch([
+      { name: "t", type: new Utf8(), values: only(null), meta: { "q:typeName": "nvarchar" } },
+      { name: "i", type: new Int32(), values: only(null), meta: { "q:typeName": "int" } },
+      { name: "f", type: new Float64(), values: Array.from({ length: rows }, (_, r) => (r === 250 ? null : 1)), meta: { "q:typeName": "float" } },
+    ]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="chip-fit" />);
+    while (pending.length) act(() => pending.shift()!(0)); // the float column's sliced read
+    const chip = Math.ceil(4 * m.advance) + 2 * NULL_CHIP_PAD + 2 * m.padding; // 25 + 12 + 14 = 51
+    // Before, the integer and float columns fitted 6 × 6.05 + 14 = 50 px and showed an italic NULL.
+    for (const i of [0, 1, 2]) expect(P().columns[i].width).toBeGreaterThanOrEqual(chip);
+  });
+
+  it("the fitted width covers a word up to the advance's 1/100 px rounding wider than four advances", () => {
+    // "0" measures 6.2520 px, kept as 6.25: four advances are 25 px, the word 25.008 px (26 px once rounded up).
+    const m = { ...metricsAt(11), advance: 6.25 };
+    const col = { ...build().columns[0], name: "n", pk: false, fk: null, nullable: null };
+    const { ctx } = headerCtx();
+    ctx.measureText.mockImplementation((t: string) => ({ width: t === "NULL" ? 25.008 : t.length * 6.252, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }));
+    const width = fitWidth(col, 4, false, m, true);
+    drawFitted({ ctx, rect: { ...rect, width }, theme: { ...(theme("chip-slack") as object), cellHorizontalPadding: m.padding }, cell: nullCell(), highlighted: false } as never, vi.fn());
+    expect(ctx.stroke).toHaveBeenCalledTimes(1);
+  });
+
+  it("SQLite: a dynamic number column whose NULLs arrive in a later batch grows to fit the chip", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch(dynamicColumn("n", [[1, "1"], [1, "2"]], 0)));
+    render(<ResultGrid rs={rs} executionId="chip-dyn" engine="sqlite" />);
+    const chip = Math.ceil(4 * M.advance + 0.02) + 2 * NULL_CHIP_PAD + 2 * M.padding;
+    expect(P().columns[0].width).toBeLessThan(chip);
+    act(() => rs.append(makeBatch(dynamicColumn("n", [[0, null], [0, null]], 0))));
+    expect(P().columns[0].width).toBeGreaterThanOrEqual(chip);
+  });
+
+  it("a NULL staged into a number column without one grows the column to fit the chip", () => {
+    const m = { ...metricsAt(11), advance: 6.05 };
+    setGridFont(m);
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "id", type: new Int32(), values: [1, 2], meta: { "q:pk": "1", "q:typeName": "int", "q:ordinal": "0", "q:nullable": "0" } },
+      { name: "name", type: new Utf8(), values: ["one", "two"], meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+      { name: "q", type: new Int32(), values: [10, 20], meta: { "q:typeName": "int", "q:ordinal": "2" } },
+    ]));
+    rs.finish(false);
+    const staging = new GridStaging(editFor(), rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="chip-staged" staging={staging} />);
+    const chip = Math.ceil(4 * m.advance + 0.02) + 2 * NULL_CHIP_PAD + 2 * m.padding;
+    expect(P().columns[2].width).toBeLessThan(chip);
+    act(() => void staging.setCell({ kind: "existing", row: 0 }, 2, { value: null }));
+    expect(P().columns[2].width).toBeGreaterThanOrEqual(chip);
   });
 
   it("the text 'NULL' and the empty string are plain text, never a chip", () => {
@@ -443,8 +556,8 @@ describe("NULL chip", () => {
 
   it("aligns like the cell: right for numbers", () => {
     const { texts } = draw(nullCell({ contentAlign: "right" }));
-    // chip = 4 × 7 + 8 = 36 px, ending at the right padding; the word sits 4 px inside it.
-    expect(texts[0].x).toBe(100 - 8 - 36 + 4);
+    // The chip ends at the right padding; the word sits NULL_CHIP_PAD inside it.
+    expect(texts[0].x).toBe(100 - 8 - CHIP + NULL_CHIP_PAD);
   });
 
   it("falls back to an italic NULL, no outline, in a cell too narrow for the chip", () => {
@@ -460,7 +573,7 @@ describe("NULL chip", () => {
     expect(cell(3, 2).contentAlign).toBeUndefined();
     const ro = headerCtx();
     P().drawCell({ ctx: ro.ctx, rect, col: 2, row: 1, theme: theme("chip-ro"), cell: cell(2, 1), highlighted: false }, vi.fn());
-    expect(ro.texts[0].x).toBe(100 - 8 - 36 + 4);
+    expect(ro.texts[0].x).toBe(100 - 8 - CHIP + NULL_CHIP_PAD);
     cleanup();
     const staging = new GridStaging(editFor(), rs, "mssql");
     render(<ResultGrid rs={rs} executionId="e1" staging={staging} />);
@@ -470,7 +583,7 @@ describe("NULL chip", () => {
     P().drawCell({ ctx, rect, col: 2, row: 1, theme: theme("chip-edit"), cell: cell(2, 1), highlighted: false }, vi.fn());
     expect(ctx.stroke).toHaveBeenCalledTimes(1);
     expect(texts[0].text).toBe("NULL");
-    expect(texts[0].x).toBe(100 - 8 - 36 + 4);
+    expect(texts[0].x).toBe(100 - 8 - CHIP + NULL_CHIP_PAD);
   });
 
   it("SQLite: NULL aligns right in a numeric dynamic column (and flips once numbers arrive), stays left in mixed or bool columns", () => {

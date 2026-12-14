@@ -96,7 +96,8 @@ export function FontPreview() {
             <div className="border-b border-r border-line truncate" style={cell}>{r.name}</div>
             <div className="border-b border-r border-line truncate" style={cell} data-cut={r.note && r.note.length > 18 ? "" : undefined}>
               {r.note ?? (
-                <span className="inline-block px-1 rounded-[3px] border leading-none py-px" style={{ color: "var(--q-null)", borderColor: "var(--q-null)", fontSize: Math.max(8, g.font - 1) }}>
+                // 5 px + the 1 px border: the grid chip's NULL_CHIP_PAD (6, src/results/ResultGrid.tsx); keep the two equal.
+                <span className="inline-block px-[5px] rounded-[3px] border leading-none py-px" style={{ color: "var(--q-null)", borderColor: "var(--q-null)", fontSize: Math.max(8, g.font - 1) }}>
                   NULL
                 </span>
               )}

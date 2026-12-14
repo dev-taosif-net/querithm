@@ -37,10 +37,12 @@ interface AutoWidths {
   chars: Record<string, number>;
   /** Number columns (and dynamically typed ones whose non-NULL cells so far are all integer / real): never cut. */
   num: Record<string, boolean>;
+  /** Columns with a NULL seen so far: their width keeps room for the whole NULL chip (`fitWidth`), in any font. */
+  nulls: Record<string, boolean>;
   /** A dynamically typed column's number and other non-NULL cells so far. */
   classes: Record<string, { numbers: number; others: number }>;
   /** Float columns still being read in slices (`runNumberScans`): the next batch and row, the widest value so far. */
-  scans: Record<string, { b: number; row: number; chars: number }>;
+  scans: Record<string, { b: number; row: number; chars: number; nulls?: boolean }>;
   /** Batches already sampled. */
   batches: number;
   /** Bumped on every change, so the column list is rebuilt only then. */
@@ -241,9 +243,12 @@ const headerIcons: SpriteMap = { qEmpty: () => `<svg xmlns="http://www.w3.org/20
 
 /** The fixed advance of the grid's monospace font, per canvas font string; measured again once the web font loads. */
 const advance = new Map<string, number>();
-if (typeof document !== "undefined") document.fonts?.addEventListener?.("loadingdone", () => advance.clear());
+/** The NULL chip's word, measured in its own font once per canvas font string (cleared with `advance`). */
+const nullWord = new Map<string, number>();
+const clearMeasures = () => { advance.clear(); nullWord.clear(); };
+if (typeof document !== "undefined") document.fonts?.addEventListener?.("loadingdone", clearMeasures);
 // A new grid font: the old strings' advances are never asked for again.
-useGridFont.subscribe(() => advance.clear());
+useGridFont.subscribe(clearMeasures);
 /** Latin keeps the monospace advance; other text (CJK, emoji, ⏎) is measured. A code-unit scan, not a pattern: cells hold SQL. */
 function latin(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
@@ -357,11 +362,18 @@ export const drawFitted: DrawCellCallback = (args, drawContent) => {
   }
 };
 
+/** Room for the NULL chip's word on each side, from the outline's outer pixel edge to the word (px, before rounding). */
+export const NULL_CHIP_PAD = 6;
+
 /**
  * NULL as an outlined chip (1 px, 3 px radius, outline = text color, no fill) at the cell's font and alignment: the NULL
  * color on a plain cell, the base text color on a tinted (staged, new, deleted, error, compare, search hit) or selected
  * one (--q-null is under 4.5:1 on a search hit in Querithm Light, Cortado and Damson). A cell
  * too narrow for the chip shows an italic NULL in the same ink.
+ *
+ * The chip is sized from the word itself, measured in `font` once per font string, not from four cached "0" advances:
+ * when those did not match the word as drawn, the last L sat on the outline. The word sits centred on a whole pixel,
+ * its two gaps within 1 px of each other.
  */
 function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
   const { ctx, rect, theme, highlighted } = args;
@@ -372,8 +384,17 @@ function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
   const ink = tinted || highlighted ? theme.textBubble : theme.textDark;
   const pad = theme.cellHorizontalPadding;
   const right = cell.contentAlign === "right";
-  const textW = textWidth(ctx, "NULL", font);
-  const chipW = textW + 8;
+  let textW = nullWord.get(font);
+  if (textW === undefined) {
+    // Once per font string, in that font whatever an earlier draw left on ctx; the scroll path then measures nothing.
+    ctx.save();
+    ctx.font = font;
+    textW = ctx.measureText("NULL").width || textWidth(ctx, "NULL", font);
+    ctx.restore();
+    nullWord.set(font, textW);
+  }
+  // A whole-pixel width, so the outline's +0.5 offset puts it on the pixel grid (crisp at devicePixelRatio 1 and 2).
+  const chipW = Math.ceil(textW) + 2 * NULL_CHIP_PAD;
   const y = rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font);
   ctx.save();
   ctx.fillStyle = ink;
@@ -384,14 +405,15 @@ function drawNullChip(args: Parameters<DrawCellCallback>[0], font: string) {
     ctx.fillText("NULL", right ? rect.x + rect.width - pad - textW : rect.x + pad, y);
   } else {
     const chipH = Math.max(4, rect.height - 8);
-    const x = right ? rect.x + rect.width - pad - chipW : rect.x + pad;
-    const top = rect.y + (rect.height - chipH) / 2;
+    const x = Math.round(right ? rect.x + rect.width - pad - chipW : rect.x + pad);
+    const top = Math.round(rect.y + (rect.height - chipH) / 2);
     ctx.strokeStyle = ink;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    roundedRect(ctx, Math.round(x) + 0.5, Math.round(top) + 0.5, Math.round(chipW) - 1, Math.round(chipH) - 1, 3);
+    roundedRect(ctx, x + 0.5, top + 0.5, chipW - 1, Math.round(chipH) - 1, 3);
     ctx.stroke();
-    ctx.fillText("NULL", x + 4, y);
+    // A whole-pixel x: fractional canvas text draws blurrier on Windows.
+    ctx.fillText("NULL", Math.round(x + (chipW - textW) / 2), y);
   }
   ctx.restore();
 }
@@ -428,9 +450,12 @@ function markWidth(c: ColumnModel, m: GridMetrics): { lead: number; nullable: nu
  * 240 px); a number gets 2 characters of headroom and is never cut. The header always fits its whole name and marks
  * (up to 64 characters, `labelWidth`), so a long name over short values is read in full, not cut to "intLea…ypeId".
  */
-export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, gm: GridMetrics = gridFontNow().metrics): number {
+export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, gm: GridMetrics = gridFontNow().metrics, nulls = false): number {
   const v = numeric ? valueChars + 2 : Math.min(valueChars, TEXT_CHARS);
-  const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH);
+  // A column holding NULL fits its chip (the word and NULL_CHIP_PAD each side), not the italic fallback. The advance is
+  // kept to 1/100 px, so the word drawn (measured) may be up to 4 × 0.005 px wider than 4 advances: rounded up past it.
+  const chip = nulls ? Math.ceil(4 * cellAdvance(gm) + 0.02) + 2 * NULL_CHIP_PAD + 2 * gm.padding : 0;
+  const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, chip, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH);
   return Math.max(Math.round(value), labelWidth(c, gm));
 }
 
@@ -487,14 +512,15 @@ export function advances(text: string): number {
   return n;
 }
 
-/** Widest value of column `col` over physical rows [from, to), in advances (NULL = 4). */
-function sampleColumn(rs: ArrowResultSet, col: number, from: number, to: number): number {
-  let chars = 0;
+/** Widest value of column `col` over physical rows [from, to), in advances (NULL = 4), and whether a NULL was among them. */
+function sampleColumn(rs: ArrowResultSet, col: number, from: number, to: number): { chars: number; nulls: boolean } {
+  let chars = 0, nulls = false;
   for (let r = from; r < to; r++) {
     const t = rs.textPhysical(r, col);
+    if (t == null) nulls = true;
     chars = Math.max(chars, t == null ? 4 : advances(t));
   }
-  return chars;
+  return { chars, nulls };
 }
 
 /**
@@ -512,20 +538,21 @@ function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory, gf: GridFo
     a.m = gf.metrics;
     for (const [i, c] of rs.columns.entries()) {
       const id = String(i);
-      if (a.chars[id] !== undefined) a.px[id] = fitWidth(c, a.chars[id], a.num[id], a.m);
+      if (a.chars[id] !== undefined) a.px[id] = fitWidth(c, a.chars[id], a.num[id], a.m, a.nulls[id]);
     }
     a.stamp++;
   }
   if (!a) {
     if (rs.rowCount === 0) return 0;
-    a = memory.auto = { px: {}, chars: {}, num: {}, classes: {}, scans: {}, batches: 0, stamp: 1, font: gf.key, m: gf.metrics };
+    a = memory.auto = { px: {}, chars: {}, num: {}, nulls: {}, classes: {}, scans: {}, batches: 0, stamp: 1, font: gf.key, m: gf.metrics };
     const n = Math.min(rs.rowCount, WIDTH_SAMPLE);
     rs.columns.forEach((c, i) => {
       const id = String(i);
       a!.num[id] = c.kind === "number";
       // A number column is read in full below (a float column in slices, starting from its first rows' width); text
       // (and a dynamic column's text cells) from the first rows.
-      a!.chars[id] = c.kind === "number" && !rs.slowNumberScan(i) ? 0 : sampleColumn(rs, i, 0, n);
+      if (c.kind === "number" && !rs.slowNumberScan(i)) a!.chars[id] = 0;
+      else ({ chars: a!.chars[id], nulls: a!.nulls[id] } = sampleColumn(rs, i, 0, n));
     });
   }
   if (rs.batches.length > a.batches) {
@@ -550,8 +577,13 @@ function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory, gf: GridFo
           const num = k.numbers > 0 && k.others === 0;
           if (num !== a!.num[id]) grown.add(i);
           a!.num[id] = num;
-          if (!(w.numbers > 0 && w.others === 0)) return; // a batch with text in it keeps the text cap
         }
+        // A first NULL in any batch (a dynamic column's all-NULL or text batch too) makes room for its chip.
+        if (w.nulls && !a!.nulls[id]) {
+          a!.nulls[id] = true;
+          grown.add(i);
+        }
+        if (dynamic && !(w.numbers > 0 && w.others === 0)) return; // a batch with text in it keeps the text cap
         const chars = Math.max(w.chars, w.nulls ? 4 : 0);
         if (chars <= a!.chars[id]) return;
         a!.chars[id] = chars;
@@ -563,7 +595,7 @@ function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory, gf: GridFo
       const id = String(i);
       if (!fresh && !grown.has(i)) continue;
       // Only ever wider: a later batch or a staged value never narrows a column.
-      a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id], a.m));
+      a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id], a.m, a.nulls[id]));
     }
     if (!fresh && grown.size) a.stamp++;
   }
@@ -595,6 +627,7 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
       const to = Math.min(len, job.row + SCAN_CHUNK);
       const w = rs.numberWidth(i, job.b, job.row, to);
       job.chars = Math.max(job.chars, w.chars, w.nulls ? 4 : 0);
+      if (w.nulls) job.nulls = true;
       rows += to - job.row;
       job.row = to;
       if (to >= len) {
@@ -603,9 +636,11 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
       }
     }
     delete a.scans[id];
-    if (job.chars <= a.chars[id]) continue;
-    a.chars[id] = job.chars;
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], job.chars, true, a.m));
+    const firstNull = !!job.nulls && !a.nulls[id];
+    if (firstNull) a.nulls[id] = true;
+    if (job.chars <= a.chars[id] && !firstNull) continue;
+    a.chars[id] = Math.max(a.chars[id], job.chars);
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], true, a.m, a.nulls[id]));
     grew = true;
   }
   if (grew) a.stamp++;
@@ -623,21 +658,29 @@ function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: Grid
   rs.columns.forEach((c, i) => a.num[String(i)] && byOrdinal.set(c.ordinal, i));
   if (!byOrdinal.size) return false;
   const widest = new Map<number, number>();
-  const take = (ordinal: number, value: string | null) => {
+  /** Columns that get their first NULL from a staged value (DEFAULT shows "(default)", not the chip). */
+  const firstNulls = new Set<number>();
+  const take = (ordinal: number, value: string | null, isDefault = false) => {
     const i = byOrdinal.get(ordinal);
-    if (i === undefined || value == null) return;
+    if (i === undefined) return;
+    if (value == null) {
+      if (!isDefault && !a.nulls[String(i)]) firstNulls.add(i);
+      return;
+    }
     if (value.length > (widest.get(i) ?? 0)) widest.set(i, value.length);
   };
-  for (const cells of staging.edits.values()) for (const [o, c] of cells) take(o, c.value);
-  for (const r of staging.inserted) for (const [o, c] of r.values) take(o, c.value);
+  for (const cells of staging.edits.values()) for (const [o, c] of cells) take(o, c.value, c.isDefault);
+  for (const r of staging.inserted) for (const [o, c] of r.values) take(o, c.value, c.isDefault);
   for (const cells of staging.applied.values()) for (const [o, v] of cells) take(o, v);
   for (const r of staging.committed) for (const [o, v] of r.values) take(o, v);
   let grew = false;
-  for (const [i, chars] of widest) {
+  for (const i of new Set([...widest.keys(), ...firstNulls])) {
     const id = String(i);
-    if (chars <= a.chars[id]) continue;
-    a.chars[id] = chars;
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], chars, true, a.m));
+    const chars = widest.get(i) ?? 0;
+    if (chars <= a.chars[id] && !firstNulls.has(i)) continue;
+    if (firstNulls.has(i)) a.nulls[id] = true;
+    a.chars[id] = Math.max(a.chars[id], chars);
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], true, a.m, a.nulls[id]));
     grew = true;
   }
   if (grew) a.stamp++;
