@@ -286,6 +286,27 @@ public class MonitorCoverageTests
     }
 
     [Fact]
+    public async Task B1_a_session_read_idle_is_not_blocked_by_a_blocker_row_read_after_it()
+    {
+        // Regression (CI 2026-12-14, MonitorIntegrationTests+SqlServer.B1): the blockers are the batch's second statement. A
+        // session that started its UPDATE between the two reads was listed sleeping, with no request or text, yet blocked.
+        // 63: no request row yet, but its wait (dm_os_waiting_tasks, applied per row) already shows the lock: it keeps the
+        // blocker, or the diagnoser would call it a hidden (permission) blocker (review 2026-12-14).
+        var waitingIdle = Session(63, 4, "sleeping", null, text: null);
+        waitingIdle[9] = "LCK_M_U";
+        var rows = FakeResult.Table(SessionColumns, Session(60, 4), Session(61, 4, "sleeping", null, text: null), Session(62, 4, "suspended"), waitingIdle);
+        var (r, _, _) = await TickAsync(rows, Blockers((61, 60), (62, 60), (61, -2), (63, 60)));
+        var idle = r.Sessions!.Value!.Single(x => x.Key.Id == 61);
+        Assert.Empty(idle.BlockedBy);
+        Assert.Null(idle.BlockedByNote);
+        Assert.Equal([60L], r.Sessions.Value!.Single(x => x.Key.Id == 62).BlockedBy); // a running request keeps its blocker
+        Assert.Equal([60L], r.Sessions.Value!.Single(x => x.Key.Id == 63).BlockedBy);
+        var g = BlockingGraph.Build(r.Sessions.Value!, null);
+        Assert.Equal([60L], g.HeadBlockers);
+        Assert.Equal(2, g.BlockedCount);
+    }
+
+    [Fact]
     public async Task B5_B12_a_self_edge_is_ignored_and_a_parallel_request_blocked_by_two_sessions_lists_both_once()
     {
         var rows = FakeResult.Table(SessionColumns, Session(60, 3), Session(61, 3), Session(62, 3));

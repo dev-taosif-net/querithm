@@ -345,8 +345,12 @@ sealed class MySqlActivitySession(MySqlActivity.Probe probe, MonitorCapabilities
                 Status = sleeping ? (x.TrxState != null ? "idle in transaction" : "sleeping") : "running",
                 Command = x.Command, BackendType = "foreground", IsUserSession = x.User is not (null or "system user" or "event_scheduler"),
                 WaitType = waitType, WaitResource = waitType == null ? null : x.State, WaitMs = lockWait ? x.WaitMs : waitType != null ? x.StatementMs ?? x.Seconds * 1000 : null,
-                BlockedBy = blockers.TryGetValue(x.Id, out var b) ? [.. b.Order()] : [],
-                BlockedByNote = mdl.Contains(x.Id) ? "A metadata lock held by another session (any granted lock on the object is shown)." : null,
+                // The lock waits are read after the sessions: a thread read asleep that started a statement in between is not
+                // blocked in this tick (only a running statement waits on a lock); the next tick shows it with its statement.
+                // A row whose transaction already shows LOCK WAIT (INNODB_TRX is a cache) keeps it: a lock wait with no
+                // blocker reads as a hidden (permission) blocker in the diagnoser.
+                BlockedBy = (!sleeping || lockWait) && blockers.TryGetValue(x.Id, out var b) ? [.. b.Order()] : [],
+                BlockedByNote = !sleeping && mdl.Contains(x.Id) ? "A metadata lock held by another session (any granted lock on the object is shown)." : null,
                 TextId = textId, TextNote = x.InfoLength > 4096 ? $"First 4,096 of {x.InfoLength:N0} characters." : null,
                 QueryHash = x.Digest, ElapsedMs = sleeping ? null : x.StatementMs ?? x.Seconds * 1000, TxElapsedMs = x.TxMs,
                 StateChangeMs = x.Seconds * 1000, StatementStart = sleeping ? null : x.EventId, RowCount = x.RowsSent,

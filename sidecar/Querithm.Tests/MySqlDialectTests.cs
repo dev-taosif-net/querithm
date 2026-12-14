@@ -269,6 +269,31 @@ public sealed class MySqlActivityRulesTests
         Assert.Contains("CONNECTION_ADMIN", caps.OtherLoginsReason);
     }
 
+    [Fact]
+    public async Task A_thread_read_asleep_is_not_blocked_by_lock_waits_read_after_it()
+    {
+        // Regression (CI 2026-12-14, the SQL Server twin of this race failed B1): the lock waits and metadata-lock waits are
+        // the batch's later statements; a thread that started its statement between the reads was listed asleep yet blocked.
+        static object?[] Row(long id, string command, string? info, string? trx) =>
+            [id, "t" + id, "app", "h", "db", command, command == "Sleep" ? null : "updating", 1L, info, (long?)info?.Length, null, null, null, null, trx, null, null, null, null, 2L];
+        var cols = Enumerable.Range(0, 20).Select(i => ($"c{i}", i is 0 or 7 or 9 or 11 or 13 or 15 or 16 or 17 or 19 ? typeof(long) : typeof(string))).ToArray();
+        (string, Type)[] pairs = [("w", typeof(long)), ("b", typeof(long))];
+        var p = Probe();
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
+            Querithm.Tests.Fakes.FakeResult.Table(cols, Row(7, "Sleep", null, null), Row(8, "Query", "UPDATE t SET v = 1", "LOCK WAIT"), Row(9, "Sleep", null, "RUNNING"),
+                Row(10, "Sleep", null, "LOCK WAIT")),
+            Querithm.Tests.Fakes.FakeResult.Table(pairs, [7L, 9L], [8L, 9L], [10L, 9L]),
+            Querithm.Tests.Fakes.FakeResult.Table(pairs, [7L, 9L])])));
+        await conn.OpenAsync();
+        var s = new MySqlActivitySession(p, MySqlActivity.Capabilities(p), new SessionKey { Id = 1, Instance = "t1" });
+        var rows = (await s.TickAsync(conn, new TickRequest(true, false, false, false, 100), CancellationToken.None)).Sessions!.Value!;
+        Assert.Empty(rows.Single(r => r.Key.Id == 7).BlockedBy);
+        Assert.Null(rows.Single(r => r.Key.Id == 7).BlockedByNote);
+        Assert.Equal([9L], rows.Single(r => r.Key.Id == 8).BlockedBy); // a running statement keeps its blocker
+        // Its transaction already in LOCK WAIT (INNODB_TRX is a cache): a lock wait keeps its blocker (review 2026-12-14).
+        Assert.Equal([9L], rows.Single(r => r.Key.Id == 10).BlockedBy);
+    }
+
     [Theory]
     [InlineData("5.7.44", false, "MySQL 8.0")]
     [InlineData("8.0.36", false, null)]

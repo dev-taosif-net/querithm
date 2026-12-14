@@ -283,7 +283,9 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
                 Status = sleeping ? (x.TrxState != null ? "idle in transaction" : "sleeping") : "running",
                 Command = x.Command, BackendType = "foreground", IsUserSession = x.User is not null,
                 WaitType = lockWait ? TiDbActivity.LockWait : null, WaitResource = lockWait ? "row lock (pessimistic transaction)" : null, WaitMs = lockWait ? x.WaitMs : null,
-                BlockedBy = blockers.TryGetValue(x.Id, out var b) ? [.. b.Order()] : [],
+                // The lock waits are read after the sessions: a session read asleep is not blocked in this tick, unless its
+                // transaction already shows LockWaiting (see MySqlActivity).
+                BlockedBy = (!sleeping || lockWait) && blockers.TryGetValue(x.Id, out var b) ? [.. b.Order()] : [],
                 TextId = textId, TextNote = x.InfoLength > 4096 ? $"First 4,096 of {x.InfoLength:N0} characters." : null,
                 QueryHash = digest, ElapsedMs = sleeping ? null : x.Seconds * 1000, TxElapsedMs = x.TxMs,
                 StateChangeMs = x.Seconds * 1000, StatementStart = digest, RowCount = x.RowsAffected,

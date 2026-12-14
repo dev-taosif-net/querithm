@@ -588,6 +588,26 @@ public sealed class TiDbMonitorRulesTests
         Assert.Equal((db, obj), TiDbActivitySession.KeyObject(keyInfo));
 
     [Fact]
+    public async Task A_session_read_asleep_is_not_blocked_by_lock_waits_read_after_it()
+    {
+        // Regression (CI 2026-12-14, the SQL Server twin of this race failed B1): the wait pairs are read after the sessions.
+        static object?[] Row(long id, string command, string? info, string? trx) =>
+            ["10.0.0.1:10080", id, "app", "h", "db", command, null, 1L, info, (long?)info?.Length, null, null, trx, null, null, null, 2L];
+        var cols = Enumerable.Range(0, 17).Select(i => ($"c{i}", i is 1 or 7 or 9 or 11 or 13 or 14 or 15 or 16 ? typeof(long) : typeof(string))).ToArray();
+        var probe = new TiDbActivity.Probe("8.5.8", Process: true, KillOthers: true, Login: "root@%", StatementSummary: true);
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
+            Querithm.Tests.Fakes.FakeResult.Table(cols, Row(7, "Sleep", null, null), Row(8, "Query", "UPDATE t SET v = 1", "LockWaiting"), Row(9, "Sleep", null, "Idle"),
+                Row(10, "Sleep", null, "LockWaiting")),
+            Querithm.Tests.Fakes.FakeResult.Table([("w", typeof(long)), ("b", typeof(long))], [7L, 9L], [8L, 9L], [10L, 9L])])));
+        await conn.OpenAsync();
+        var s = new TiDbActivitySession(probe, TiDbActivity.Capabilities(probe), new SessionKey { Id = 1, Instance = "10.0.0.1:10080" });
+        var rows = (await s.TickAsync(conn, new TickRequest(true, false, false, false, 100), CancellationToken.None)).Sessions!.Value!;
+        Assert.Empty(rows.Single(r => r.Key.Id == 7).BlockedBy);
+        Assert.Equal([9L], rows.Single(r => r.Key.Id == 8).BlockedBy); // a running statement keeps its blocker
+        Assert.Equal([9L], rows.Single(r => r.Key.Id == 10).BlockedBy); // its transaction already shows the lock wait
+    }
+
+    [Fact]
     public async Task The_banners_lock_wait_read_is_bounded_on_the_server_not_by_the_drivers_timeout()
     {
         // The driver's timeout cancel breaks a TiDB connection: the read carries MAX_EXECUTION_TIME instead (review 2026-12-09).

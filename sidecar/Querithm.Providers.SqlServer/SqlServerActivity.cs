@@ -432,13 +432,23 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
                 if (!blockers.TryGetValue(sid, out var list)) blockers[sid] = list = [];
                 if (!list.Contains(b)) list.Add(b);
             }
+            // The batch's next statement reads the blockers a moment after the sessions: a session that started a statement in
+            // between was read idle (no request, no text) and then blocked. Only a running request waits on a lock, so such a
+            // row is not blocked in this tick; the next tick shows it blocked with its request and text (CI 2026-12-14, B1). A row
+            // whose wait (read per row from dm_os_waiting_tasks) already shows keeps it: dropping it would leave a lock wait with
+            // no blocker, which the diagnoser reads as a hidden (permission) blocker. Until the next tick a dropped link can make
+            // the idle-read session look like the head of a chain it is waiting in.
             if (sessionsResult.Value is { } rows)
                 sessionsResult = sessionsResult with
                 {
-                    Value = rows.Select(row => row with
+                    Value = rows.Select(row =>
                     {
-                        BlockedBy = blockers.TryGetValue(row.Key.Id, out var bl) ? [.. bl.Order()] : [],
-                        BlockedByNote = notes.GetValueOrDefault(row.Key.Id),
+                        var waiting = row.Command != null || row.WaitType != null;
+                        return row with
+                        {
+                            BlockedBy = waiting && blockers.TryGetValue(row.Key.Id, out var bl) ? [.. bl.Order()] : [],
+                            BlockedByNote = waiting ? notes.GetValueOrDefault(row.Key.Id) : null,
+                        };
                     }).ToArray(),
                 };
             if (waits || metrics || io) await r.NextResultAsync(ct).ConfigureAwait(false);

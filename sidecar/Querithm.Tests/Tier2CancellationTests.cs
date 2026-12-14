@@ -141,10 +141,36 @@ public class Tier2CancellationTests(Xunit.Abstractions.ITestOutputHelper output)
 
         // Cancelled a few milliseconds in (tokenizing), at 40 % and at 70 % of the uncancelled time (splitting, the
         // statement at the cursor, scopes and items): every phase must stop. A request that already ended is not counted.
-        foreach (var at in new[] { 3, full * 0.4, full * 0.7 })
+        foreach (var fraction in new double?[] { null, 0.4, 0.7 })
+        {
+            var at = fraction is { } f0 ? full * f0 : 3;
+            var (stops, finished, early) = Trials(at);
+            // Runs that all ended before the cancel ran faster than the uncancelled measurement (a noisy runner, JIT tiering:
+            // macos-15-intel read 990 ms uncancelled, then five runs under 693 ms, CI 2026-12-14). The cancel point is
+            // measured again from those runs, once; the stop bound below is unchanged.
+            if (stops.Count < 3 && fraction is { } f) // every run not in stops ended early: at least 3 here
+            {
+                var ran = early.Order().ElementAt(early.Count / 2);
+                var redo = ran * f;
+                output.WriteLine($"  {engine}: {early.Count} of 5 runs ended before the cancel at {at:F0} ms (median {ran:F1} ms); again at {redo:F0} ms");
+                at = redo;
+                (stops, finished, _) = Trials(at);
+            }
+            Assert.True(stops.Count >= 3, $"{engine}: cancelled at {at:F0} ms, only {stops.Count} of 5 runs were still going");
+            stops.Sort();
+            var median = stops[stops.Count / 2];
+            output.WriteLine($"{engine}: 1 MB document, uncancelled {full:F1} ms; cancelled at {at:F0} ms, stopped after median {median:F2} ms, max {stops[^1]:F2} ms"
+                + (finished.Count > 0 ? $"; {finished.Count} finished instead, {string.Join(" / ", finished.Select(x => x.ToString("F1")))} ms after the cancel" : ""));
+            Assert.True(median <= 50, $"{engine}: cancelled at {at:F0} ms, stopped {median:F1} ms after the cancel (median; uncancelled {full:F1} ms)");
+        }
+
+        // Five runs cancelled at `at`: how long each still-going run took to end after the cancel, those that finished
+        // instead of throwing, and the length of each run that had already ended before the cancel.
+        (List<double> Stops, List<double> Finished, List<double> Early) Trials(double at)
         {
             var stops = new List<double>();
             var finished = new List<double>();
+            var early = new List<double>();
             for (var trial = 0; trial < 5; trial++)
             {
                 using var cts = new CancellationTokenSource();
@@ -166,7 +192,11 @@ public class Tier2CancellationTests(Xunit.Abstractions.ITestOutputHelper output)
                 cancelledAt = Stopwatch.GetTimestamp();
                 cts.Cancel();
                 Assert.True(worker.Join(TimeSpan.FromSeconds(30)), "the request never ended");
-                if (endedAt < cancelledAt) continue; // finished before the cancel (a fast run): nothing to measure
+                if (endedAt < cancelledAt) // finished before the cancel (a fast run): nothing to measure
+                {
+                    early.Add(Stopwatch.GetElapsedTime(start, endedAt).TotalMilliseconds);
+                    continue;
+                }
                 var after = Stopwatch.GetElapsedTime(cancelledAt, endedAt).TotalMilliseconds;
                 output.WriteLine($"  {engine} trial at {at:F0} ms: ended {after:F1} ms after the cancel, {(threw ? "cancelled" : "finished")}, gen2 collections {GC.CollectionCount(2) - gen2Before}");
                 stops.Add(after);
@@ -174,12 +204,7 @@ public class Tier2CancellationTests(Xunit.Abstractions.ITestOutputHelper output)
                 // end within the bound, which is what a superseded request needs.
                 if (!threw) finished.Add(after);
             }
-            Assert.True(stops.Count >= 3, $"{engine}: cancelled at {at:F0} ms, only {stops.Count} of 5 runs were still going");
-            stops.Sort();
-            var median = stops[stops.Count / 2];
-            output.WriteLine($"{engine}: 1 MB document, uncancelled {full:F1} ms; cancelled at {at:F0} ms, stopped after median {median:F2} ms, max {stops[^1]:F2} ms"
-                + (finished.Count > 0 ? $"; {finished.Count} finished instead, {string.Join(" / ", finished.Select(f => f.ToString("F1")))} ms after the cancel" : ""));
-            Assert.True(median <= 50, $"{engine}: cancelled at {at:F0} ms, stopped {median:F1} ms after the cancel (median; uncancelled {full:F1} ms)");
+            return (stops, finished, early);
         }
     }
 }
