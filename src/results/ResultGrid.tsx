@@ -237,8 +237,8 @@ export function gridTheme(gf: GridFont = gridFontNow()): Partial<Theme> {
   };
 }
 
-// The header's menu slot draws nothing of Glide's (drawHeader paints the sort arrow there). Key, foreign-key and NULL
-// marks are letters drawn with the title (drawHeaderTitle), so no column takes Glide's 24 px icon slot.
+// The header's menu slot draws nothing of Glide's (drawHeader paints the sort arrow there). The key and link signs and
+// the NULL "?" are drawn with the title (drawHeaderTitle), so no column takes Glide's 24 px icon slot.
 const headerIcons: SpriteMap = { qEmpty: () => `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>` };
 
 /** The fixed advance of the grid's monospace font, per canvas font string; measured again once the web font loads. */
@@ -440,12 +440,63 @@ const LABEL_MAX = 64;
 /** Text values never make a column wider than this; the header's name may (LABEL_MAX). */
 const MAX_WIDTH = 240;
 
-/** The header's mark before the name: P (primary key), F (foreign key) or PF. */
-const leadMark = (c: ColumnModel) => (c.pk && c.fk ? "PF" : c.pk ? "P" : c.fk ? "F" : "");
-/** Room the header's marks take (whole pixels): the lead letter(s) and "?" after the name when the column is nullable. */
+/** A header sign before the name: a key (primary key) or a link (foreign key), the Object Explorer's own two icons. */
+type KeySign = "key" | "link";
+const NO_SIGNS: readonly KeySign[] = [], PK_SIGNS: readonly KeySign[] = ["key"], FK_SIGNS: readonly KeySign[] = ["link"], PF_SIGNS: readonly KeySign[] = ["key", "link"];
+/** The header's signs before the name: a key, a link, or both (key first) for a column that is both (shared arrays). */
+const keySigns = (c: Pick<ColumnModel, "pk" | "fk">): readonly KeySign[] => (c.pk ? (c.fk ? PF_SIGNS : PK_SIGNS) : c.fk ? FK_SIGNS : NO_SIGNS);
+/** Space between the last sign and the name (whole pixels): the icons' own margins give the rest. */
+const signGap = (m: GridMetrics) => Math.max(2, Math.round(m.mark / 7));
+/** Room the header's marks take (whole pixels): the signs before the name and "?" after it when the column is nullable. */
 function markWidth(c: ColumnModel, m: GridMetrics): { lead: number; nullable: number } {
-  const lead = leadMark(c);
-  return { lead: lead === "PF" ? Math.round(m.mark * 1.55) : lead ? m.mark : 0, nullable: c.nullable === true ? Math.round(m.header * 0.73) : 0 };
+  const n = keySigns(c).length;
+  return { lead: n ? n * m.mark + signGap(m) : 0, nullable: c.nullable === true ? Math.round(m.header * 0.73) : 0 };
+}
+
+/**
+ * Strokes one header sign in a `size` px square whose left edge is `x`, centred on `cy`: the paths of the app's `key`
+ * and `fk` icons (src/app/icons.tsx, 24-unit box), drawn with canvas primitives (a header is canvas, not DOM). The
+ * stroke is size / 10 (1.4 px at the default 14 px), rounded like the icons.
+ */
+function drawKeySign(ctx: CanvasRenderingContext2D, sign: KeySign, x: number, cy: number, size: number, color: string) {
+  const u = size / 24;
+  const top = cy - size / 2;
+  const px = (v: number) => x + v * u;
+  const py = (v: number) => top + v * u;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = size / 10;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (sign === "key") {
+    // M4 12a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0z M11 12h10 M18 12v3 M21 12v2
+    ctx.moveTo(px(11), py(12));
+    ctx.arc(px(7.5), py(12), 3.5 * u, 0, 2 * Math.PI);
+    ctx.moveTo(px(11), py(12));
+    ctx.lineTo(px(21), py(12));
+    ctx.moveTo(px(18), py(12));
+    ctx.lineTo(px(18), py(15));
+    ctx.moveTo(px(21), py(12));
+    ctx.lineTo(px(21), py(14));
+  } else {
+    // M9.5 14.5l5-5 M8 11l-2 2a3.5 3.5 0 0 0 5 5l2-2 M16 13l2-2a3.5 3.5 0 0 0-5-5l-2 2. Each arc joins points 5√2 apart,
+    // so SVG draws it as a half circle of radius 2.5√2 (its 3.5 is too small and is scaled up): the outer half, angles
+    // decreasing (sweep 0).
+    const r = 2.5 * Math.SQRT2 * u;
+    ctx.moveTo(px(9.5), py(14.5));
+    ctx.lineTo(px(14.5), py(9.5));
+    ctx.moveTo(px(8), py(11));
+    ctx.lineTo(px(6), py(13));
+    ctx.arc(px(8.5), py(15.5), r, 1.25 * Math.PI, 0.25 * Math.PI, true);
+    ctx.lineTo(px(13), py(16));
+    ctx.moveTo(px(16), py(13));
+    ctx.lineTo(px(18), py(11));
+    ctx.arc(px(15.5), py(8.5), r, 0.25 * Math.PI, 1.25 * Math.PI, true);
+    ctx.lineTo(px(11), py(8));
+  }
+  ctx.stroke();
+  ctx.restore();
 }
 
 /**
@@ -466,7 +517,7 @@ export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, g
 const MENU_SLOT = 30;
 
 /**
- * Room for the header's whole name (at most LABEL_MAX characters) with its P / F / PF and "?" marks, the left padding
+ * Room for the header's whole name (at most LABEL_MAX characters) with its key / link signs and "?", the left padding
  * and the menu slot on the right, in whole pixels. The slot is always kept (not only once sorted): the title stops
  * before it on a sorted or hovered column, and a width that changed on sort would move the slot out from under the
  * pointer, so the next click on the arrow would select the column instead. Rounded up, plus 1 px: the advance is kept
@@ -713,10 +764,12 @@ function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: Grid
 type HeaderTheme = Pick<Theme, "cellHorizontalPadding" | "textHeader" | "textHeaderSelected" | "fontFamily" | "headerFontStyle"> & { headerFontFull?: string };
 
 /**
- * The header's title, drawn over Glide's header background: the bold P / F / PF mark (key in --q-warn, foreign key in
- * --q-accent), the name with its middle cut to "…" in the room left, then "?" in the NULL color when the column is nullable (nothing
- * when nullability is unknown). On a selected header every mark takes the selected ink. A number column's title is
- * right-aligned over its values. `end` is where the title must stop (the sort arrow's slot when it shows). `clip`
+ * The header's title, drawn over Glide's header background: the key sign (primary key, --q-warn) and / or the link sign
+ * (foreign key, --q-accent) before the name (drawKeySign), the name with its middle cut to "…" in the room left, then "?"
+ * in the NULL color when the column is nullable (nothing when nullability is unknown). On a selected header every mark
+ * takes the selected ink. A number column's title is
+ * right-aligned over its values. `end` is where the title must stop (the sort arrow's slot when it shows): the name is
+ * cut before it and the signs clipped at it. `clip`
  * (compact density) hides what lies past it without moving or cutting a whole name, so the arrow drawn there sits over
  * the end of the name and the name does not jump when the pointer comes and goes; a name already cut is cut before it.
  */
@@ -727,7 +780,7 @@ export function drawHeaderTitle(
   const gm = opts.metrics ?? gridFontNow().metrics;
   const font = theme.headerFontFull ?? `${theme.headerFontStyle} ${theme.fontFamily}`;
   const ink = opts.selected ? theme.textHeaderSelected : theme.textHeader;
-  const lead = leadMark(c);
+  const signs = keySigns(c);
   const m = markWidth(c, gm);
   const pad = theme.cellHorizontalPadding;
   const left = rect.x + pad;
@@ -745,16 +798,21 @@ export function drawHeaderTitle(
   const x = opts.numeric ? Math.max(left, right - (m.lead + nameW + m.nullable)) : left;
   const y = rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font);
   ctx.save();
-  if (clip !== undefined) {
+  // The signs are never cut or moved, so on a column dragged narrower than them they are clipped where the arrow starts
+  // (`end` in Comfortable, `opts.clip` in Compact even when the name was cut before it) instead of drawn under it.
+  const stop = opts.clip ?? opts.end;
+  if (stop !== undefined) {
     ctx.beginPath();
-    ctx.rect(rect.x, rect.y, Math.max(0, clip - rect.x), rect.height);
+    ctx.rect(rect.x, rect.y, Math.max(0, stop - rect.x), rect.height);
     ctx.clip();
   }
   ctx.textAlign = "left";
-  if (lead) {
-    ctx.font = `800 ${gm.mark}px ${theme.fontFamily}`;
-    ctx.fillStyle = opts.selected ? ink : lead === "F" ? opts.colors.fk : opts.colors.pk;
-    ctx.fillText(lead, x, y);
+  // The signs start on a whole pixel and centre on a whole-pixel middle line, so they sit at the same place in every
+  // header whatever the title's fractional x.
+  const cy = Math.round(rect.y + rect.height / 2);
+  for (let i = 0; i < signs.length; i++) {
+    const s = signs[i];
+    drawKeySign(ctx, s, Math.round(x) + i * gm.mark, cy, gm.mark, opts.selected ? ink : s === "key" ? opts.colors.pk : opts.colors.fk);
   }
   ctx.font = font;
   ctx.fillStyle = ink;

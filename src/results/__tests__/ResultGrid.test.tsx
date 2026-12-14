@@ -68,10 +68,12 @@ const handle = () => {
 
 /** The default grid font's sizes (12 px, comfortable): what every grid draws with unless a test sets another font. */
 const M = DEFAULT_GRID_FONT.metrics;
-/** Header mark widths at those sizes: one letter (P / F), PF, and "?" (whole pixels). */
-const LEAD = M.mark, LEAD_PF = Math.round(M.mark * 1.55), NULLABLE = Math.round(M.header * 0.73);
+/** Space between the header's last sign and the name at those sizes (ResultGrid signGap). */
+const SIGN_GAP = Math.max(2, Math.round(M.mark / 7));
+/** Header mark widths at those sizes: one sign (key or link) and its gap, both signs, and "?" (whole pixels). */
+const LEAD = M.mark + SIGN_GAP, LEAD_PF = 2 * M.mark + SIGN_GAP, NULLABLE = Math.round(M.header * 0.73);
 /**
- * A header sized to `n` characters of name (whole pixels, rounded up, + 1 px) with `marks` px of P / F / ? marks, the
+ * A header sized to `n` characters of name (whole pixels, rounded up, + 1 px) with `marks` px of key / link / ? marks, the
  * left padding and Glide's 30 px menu slot (the sort arrow's place, always kept).
  */
 const labelPx = (n: number, marks = 0, m: GridMetrics = M) => Math.ceil(n * m.headerAdvance) + 1 + marks + m.padding + 30;
@@ -80,18 +82,41 @@ const metricsAt = (gridFontSize: number, gridRowDensity = "comfortable", gridFon
 /** Publishes a grid font, as src/app/fontEffects.ts does once the font has loaded. */
 const setGridFont = (m: GridMetrics, stack = MONO_FALLBACK, italic = true) => act(() => useGridFont.setState(gridFontOf(stack, m, italic), true));
 
-/** A canvas that records every fillText with the ink and font it was drawn in; monospace, 7 px per character. */
+/** One stroked path: its ink, line width and the path calls (moveTo / lineTo x, y; arc x, y, r, start, end, anticlockwise). */
+type Stroke = { color: string; width: number; ops: (string | number | boolean)[][] };
+/**
+ * A canvas that records every fillText with the ink and font it was drawn in (monospace, 7 px per character), and every
+ * stroked path (the header's key and link signs).
+ */
 function headerCtx() {
   const texts: { text: string; x: number; fill: string; font: string }[] = [];
+  const strokes: Stroke[] = [];
+  /** "clip" and "stroke" in the order they happened. */
+  const events: string[] = [];
+  let path: Stroke["ops"] = [];
   const ctx = {
-    font: "", fillStyle: "", strokeStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "middle", globalAlpha: 1,
-    save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
-    rect: vi.fn(), clip: vi.fn(),
+    font: "", fillStyle: "", strokeStyle: "", lineWidth: 0, lineCap: "butt", lineJoin: "miter", textAlign: "start", textBaseline: "middle", globalAlpha: 1,
+    save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(() => { path = []; }), closePath: vi.fn(),
+    moveTo: vi.fn((x: number, y: number) => path.push(["moveTo", x, y])), lineTo: vi.fn((x: number, y: number) => path.push(["lineTo", x, y])),
+    arc: vi.fn((x: number, y: number, r: number, a: number, b: number, ccw?: boolean) => path.push(["arc", x, y, r, a, b, !!ccw])),
+    arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(() => { events.push("stroke"); strokes.push({ color: ctx.strokeStyle, width: ctx.lineWidth, ops: [...path] }); }),
+    rect: vi.fn(), clip: vi.fn(() => events.push("clip")),
     measureText: vi.fn((t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 })),
     fillText: vi.fn((text: string, x: number) => texts.push({ text, x, fill: ctx.fillStyle, font: ctx.font })),
   };
-  return { ctx, texts };
+  return { ctx, texts, strokes, events };
 }
+/**
+ * The header signs in recorded strokes: a key strokes one whole circle (centre 7.5 units in from the box's left edge), a
+ * link two half circles (its first move 9.5 units in). `x` is the sign's box left edge, `size` its box.
+ */
+const signsOf = (strokes: Stroke[], size = M.mark) => strokes.map((s) => {
+  const u = size / 24;
+  const arcs = s.ops.filter((o) => o[0] === "arc");
+  return arcs.length === 1
+    ? { sign: "key", color: s.color, x: (arcs[0][1] as number) - 7.5 * u }
+    : { sign: "link", color: s.color, x: (s.ops[0][1] as number) - 9.5 * u };
+});
 /** A header theme with its own font string (the advance cache is per font). */
 const headerTheme = (font: string) => ({
   accentColor: "#2563eb", textHeaderSelected: "#ffffff", textHeader: "#1e293b", cellHorizontalPadding: 8, fontFamily: "mono",
@@ -201,14 +226,14 @@ describe("fit-to-data widths", () => {
     expect(widthOf(2)).toBe(240);
     // A long name over a short value: the header gets its whole name (30 characters), never "custom…bucket".
     expect(widthOf(3)).toBe(labelPx(30));
-    // "id" (P, NOT NULL) over one digit: its name, mark and menu slot decide.
+    // "id" (primary key, NOT NULL) over one digit: its name, key sign and menu slot decide.
     expect(widthOf(4)).toBe(labelPx(2, LEAD));
     // A tiny value under a one-letter name never makes a column narrower than 48 px.
     expect(fitWidth({ ...rs.columns[2], name: "x" }, 1, false)).toBe(48);
     expect(fitWidth(rs.columns[4], 40, true)).toBeGreaterThan(240); // numbers are never capped (never cut)
   });
 
-  it("counts NULL as 4 characters and makes room for P / F / PF and ? in the header", () => {
+  it("counts NULL as 4 characters and makes room for the key / link signs and ? in the header", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([
       textCol("abcdefgh", [null]),
@@ -330,63 +355,147 @@ describe("header marks", () => {
   const menuBounds = { x: 70, y: 0, width: 30, height: 28 };
   const rect = { x: 0, y: 0, width: 100, height: 28 };
   const header = (col: number, opts: { selected?: boolean; hovered?: boolean; width?: number; font?: string; rs?: ArrowResultSet } = {}) => {
-    const { ctx, texts } = headerCtx();
+    const { ctx, texts, strokes } = headerCtx();
     P().drawHeader({ ctx, columnIndex: col, menuBounds, isHovered: !!opts.hovered, isSelected: !!opts.selected, theme: headerTheme(opts.font ?? "marks"), rect: { ...rect, width: opts.width ?? 100 } }, vi.fn());
-    return texts;
+    return { texts, strokes, signs: signsOf(strokes) };
   };
   beforeEach(() => document.documentElement.style.setProperty("--q-accent", "#3b82f6"));
 
-  it("draws P before a key, F before a foreign key, PF for both, and ? after a nullable name; nothing when nullability is unknown", () => {
+  it("draws a key before a primary key, a link before a foreign key, both for a column that is both, and ? after a nullable name; nothing when nullability is unknown", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
-    // id: key, NOT NULL, a number (right-aligned): "P" then "id".
+    // id: key, NOT NULL, a number (right-aligned): the key sign then "id"; no letters are drawn.
     const id = header(0);
-    expect(id.map((t) => t.text)).toEqual(["P", "id"]);
-    expect(id[0]).toMatchObject({ fill: "#f59e0b" });
-    expect(id[0].font).toContain("800");
-    expect(id[1]).toMatchObject({ fill: "#1e293b", x: id[0].x + LEAD });
-    // name: foreign key, nullable: "F", "name", "?".
+    expect(id.texts.map((t) => t.text)).toEqual(["id"]);
+    expect(id.signs.map((s) => [s.sign, s.color])).toEqual([["key", "#f59e0b"]]);
+    expect(id.texts[0]).toMatchObject({ fill: "#1e293b" });
+    expect(id.texts[0].x).toBeCloseTo(id.signs[0].x + LEAD);
+    // name: foreign key, nullable: the link sign, "name", "?".
     const name = header(1);
-    expect(name.map((t) => t.text)).toEqual(["F", "name", "?"]);
-    expect(name[0]).toMatchObject({ x: 8, fill: "#3b82f6" });
-    expect(name[2]).toMatchObject({ fill: "#999", x: 8 + LEAD + 4 * 7 });
-    expect(name[2].font).toContain("400");
-    // qty: key and foreign key, nullability unknown: "PF", no "?".
-    expect(header(2).map((t) => [t.text, t.fill])).toEqual([["PF", "#f59e0b"], ["qty", "#1e293b"]]);
+    expect(name.signs.map((s) => [s.sign, s.color])).toEqual([["link", "#3b82f6"]]);
+    expect(name.signs[0].x).toBeCloseTo(8);
+    expect(name.texts.map((t) => t.text)).toEqual(["name", "?"]);
+    expect(name.texts[0].x).toBe(8 + LEAD);
+    expect(name.texts[1]).toMatchObject({ fill: "#999", x: 8 + LEAD + 4 * 7 });
+    expect(name.texts[1].font).toContain("400");
+    // qty: key and foreign key, nullability unknown: the key in the key color, then the link in the foreign-key color,
+    // side by side; no "?".
+    const qty = header(2);
+    expect(qty.signs.map((s) => [s.sign, s.color])).toEqual([["key", "#f59e0b"], ["link", "#3b82f6"]]);
+    expect(qty.signs[1].x - qty.signs[0].x).toBeCloseTo(M.mark);
+    expect(qty.texts.map((t) => [t.text, t.fill])).toEqual([["qty", "#1e293b"]]);
+    expect(qty.texts[0].x).toBeCloseTo(qty.signs[0].x + LEAD_PF);
     // doc: no marks at all.
-    expect(header(3).map((t) => t.text)).toEqual(["doc"]);
+    expect(header(3)).toMatchObject({ signs: [], texts: [{ text: "doc" }] });
+  });
+
+  it("strokes the signs at the grid's sign size, centred on the header, in whole-pixel boxes", () => {
+    render(<ResultGrid rs={build()} executionId="h" />);
+    const { strokes } = header(2);
+    for (const s of strokes) expect(s.width).toBeCloseTo(M.mark / 10);
+    const key = strokes[0].ops.find((o) => o[0] === "arc")!;
+    // The key's ring: on the header's middle line (28 / 2), radius 3.5 units (its centre 7.5 units in: signsOf).
+    expect(key[2]).toBe(14);
+    expect(key[3]).toBeCloseTo(3.5 * M.mark / 24);
+    expect(key[5] as number - (key[4] as number)).toBeCloseTo(2 * Math.PI);
+    // The link: the outer halves of its two rings (angles decreasing, as the icon's sweep-0 arcs), each running between
+    // the icon's points with no gap: the lower-left ring (6,13) → (11,18), the upper-right one (18,11) → (13,6).
+    const ops = strokes[1].ops;
+    const u = M.mark / 24, left = (ops[0][1] as number) - 9.5 * u, top = 14 - M.mark / 2;
+    const at = (vx: number, vy: number) => [left + vx * u, top + vy * u];
+    const halves = ops.filter((o) => o[0] === "arc");
+    expect(halves.map((a) => [a[4], a[5], a[6]])).toEqual([[1.25 * Math.PI, 0.25 * Math.PI, true], [0.25 * Math.PI, 1.25 * Math.PI, true]]);
+    const ends = [[at(6, 13), at(11, 18)], [at(18, 11), at(13, 6)]];
+    halves.forEach((a, k) => {
+      const i = ops.indexOf(a);
+      const [cx, cy, r, from, to] = a.slice(1, 6) as number[];
+      expect(r).toBeCloseTo(2.5 * Math.SQRT2 * u, 9);
+      // Starts where the line before it ends; ends on the icon's point.
+      expect([cx + r * Math.cos(from), cy + r * Math.sin(from)].map((v, j) => v - (ops[i - 1][1 + j] as number)).every((d) => Math.abs(d) < 1e-9)).toBe(true);
+      expect([cx + r * Math.cos(from), cy + r * Math.sin(from)].map((v, j) => v - ends[k][0][j]).every((d) => Math.abs(d) < 1e-9)).toBe(true);
+      expect([cx + r * Math.cos(to), cy + r * Math.sin(to)].map((v, j) => v - ends[k][1][j]).every((d) => Math.abs(d) < 1e-9)).toBe(true);
+    });
+    // A right-aligned number title whose block starts between pixels still puts its sign box on a whole pixel.
+    const id = header(0, { width: 100.5, font: "marks-frac" });
+    expect(id.texts[0].x % 1).toBeCloseTo(0.5);
+    expect(Math.abs(id.signs[0].x - Math.round(id.signs[0].x))).toBeLessThan(1e-9);
+    // A header whose middle falls between pixels (27 px tall) centres the signs on the whole pixel below it.
+    const odd = headerCtx();
+    P().drawHeader({ ctx: odd.ctx, columnIndex: 0, menuBounds, isHovered: false, isSelected: false, theme: headerTheme("marks-odd"), rect: { x: 0, y: 0, width: 100, height: 27 } }, vi.fn());
+    expect(odd.strokes[0].ops.find((o) => o[0] === "arc")![2]).toBe(14);
+  });
+
+  it("clips the signs at the sort arrow's slot on a column dragged narrower than them, as it cuts the name", () => {
+    const rs = build();
+    rs.setSort(2, "asc");
+    render(<ResultGrid rs={rs} executionId="h" />);
+    // qty (key and link, 2 × 14 px + gap) dragged to 50 px: the arrow's slot starts at 20 px.
+    const { ctx, events } = headerCtx();
+    P().drawHeader({ ctx, columnIndex: 2, menuBounds: { x: 20, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("marks-clip"), rect: { x: 0, y: 0, width: 50, height: 28 } }, vi.fn());
+    // The clip is set before either sign is stroked.
+    expect(events).toEqual(["clip", "stroke", "stroke"]);
+    expect(ctx.rect).toHaveBeenLastCalledWith(0, 0, 20, 28);
+    // Not sorted or hovered: nothing is clipped.
+    const plain = headerCtx();
+    P().drawHeader({ ctx: plain.ctx, columnIndex: 0, menuBounds, isHovered: false, isSelected: false, theme: headerTheme("marks-noclip"), rect }, vi.fn());
+    expect(plain.events).toEqual(["stroke"]);
+  });
+
+  it("Compact: clips the signs where the arrow starts, also when the name was already cut before it", () => {
+    const rs = build();
+    rs.setSort(0, "asc");
+    render(<ResultGrid rs={rs} executionId="h" />);
+    const m = metricsAt(12, "compact");
+    setGridFont(m);
+    // id (key) dragged to Compact's 28 px minimum: no room for the name ("" is a cut name), the arrow from 11 px.
+    const cell = { x: 0, y: 0, width: 28, height: 24 };
+    const { clip } = compactArrow(cell, m);
+    const { ctx, events, texts } = headerCtx();
+    P().drawHeader({ ctx, columnIndex: 0, menuBounds: { x: -2, y: 0, width: 30, height: 24 }, isHovered: false, isSelected: false, theme: { ...headerTheme("marks-compact"), cellHorizontalPadding: m.padding }, rect: cell }, vi.fn());
+    expect(texts.filter((t) => t.text === "id")).toEqual([]);
+    expect(events.slice(0, 2)).toEqual(["clip", "stroke"]);
+    expect(ctx.rect).toHaveBeenCalledWith(0, 0, clip, 24);
   });
 
   it("on a selected header every mark takes the selected ink", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
-    for (const col of [0, 1, 2]) for (const t of header(col, { selected: true })) expect(t.fill).toBe("#ffffff");
+    for (const col of [0, 1, 2]) {
+      const h = header(col, { selected: true });
+      for (const t of h.texts) expect(t.fill).toBe("#ffffff");
+      expect(h.signs.length).toBeGreaterThan(0);
+      for (const s of h.signs) expect(s.color).toBe("#ffffff");
+    }
   });
 
   it("cuts a long name in the middle with … and keeps the marks", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
-    const texts = header(1, { width: 55, font: "marks-narrow" });
-    expect(texts.map((t) => t.text)).toEqual(["F", "n…e", "?"]);
+    // 62 px: 8 px padding each side, the link sign and its gap, and "?" leave 22 px, three 7 px characters.
+    const h = header(1, { width: 62, font: "marks-narrow" });
+    expect(h.signs.map((s) => s.sign)).toEqual(["link"]);
+    expect(h.texts.map((t) => t.text)).toEqual(["n…e", "?"]);
   });
 
   it("right-aligns a number column's title over its values", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
-    const [p, idText] = header(0, { font: "marks-right" });
-    // Block = P (the mark's width) + "id" (2 × 7), ending at the right padding.
-    expect(p.x).toBeCloseTo(100 - 8 - (LEAD + 14));
+    const { signs: [key], texts: [idText] } = header(0, { font: "marks-right" });
+    // Block = the key sign and its gap + "id" (2 × 7), ending at the right padding.
+    expect(key.x).toBeCloseTo(100 - 8 - (LEAD + 14));
     expect(idText.x + 14).toBeCloseTo(92);
     // A text column stays on the left.
-    expect(header(1)[0].x).toBe(8);
+    expect(header(1).signs[0].x).toBeCloseTo(8);
   });
 
   it("never draws under the sort arrow or the hover hint", () => {
     const rs = build();
     rs.setSort(1, "asc");
     render(<ResultGrid rs={rs} executionId="h" />);
-    const sorted = header(1, { width: 100, font: "marks-sort" });
     const end = (t: { text: string; x: number }) => t.x + (t.text === "?" ? NULLABLE : t.text.length * 7);
-    for (const t of sorted) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    const sorted = header(1, { width: 100, font: "marks-sort" });
+    for (const t of sorted.texts) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    for (const s of sorted.signs) expect(s.x + M.mark).toBeLessThanOrEqual(menuBounds.x + 0.001);
     const hovered = header(0, { hovered: true, font: "marks-hover" });
-    for (const t of hovered) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
-    expect(hovered[1].x + 14).toBeCloseTo(menuBounds.x); // right-aligned to the arrow's slot
+    for (const t of hovered.texts) expect(end(t)).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    for (const s of hovered.signs) expect(s.x + M.mark).toBeLessThanOrEqual(menuBounds.x + 0.001);
+    expect(hovered.texts[0].x + 14).toBeCloseTo(menuBounds.x); // right-aligned to the arrow's slot
   });
 
   it("the header tooltip starts with the full column name", () => {
@@ -485,7 +594,10 @@ describe("compact density", () => {
     expect(shown.texts[0].text).toMatch(/^custom\w*…\w*line1$/);
     expect(shown.texts[0].text.length).toBeLessThan(plain.texts[0].text.length);
     expect(shown.texts[0].x + shown.texts[0].text.length * 7).toBeLessThanOrEqual(clip + 0.001);
-    expect(shown.ctx.clip).not.toHaveBeenCalled();
+    // The clip at the arrow stays (it keeps key / link signs off the arrow), but the cut name ends before it, so it hides
+    // none of the name.
+    expect(shown.ctx.rect).toHaveBeenLastCalledWith(0, 0, clip, 24);
+    expect(plain.ctx.clip).not.toHaveBeenCalled();
   });
 
   it("columns have no Glide menu (its 30 px box would cover a narrow header) and Glide's resize floor is 28 px", () => {
@@ -2331,10 +2443,16 @@ describe("grid font", () => {
     render(<ResultGrid rs={build()} executionId="gf-marks" />);
     const m = metricsAt(18);
     setGridFont(m);
-    const { ctx, texts } = headerCtx();
+    const { ctx, texts, strokes } = headerCtx();
     P().drawHeader({ ctx, columnIndex: 1, menuBounds: { x: 170, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("gf-marks"), rect: { x: 0, y: 0, width: 200, height: 28 } }, vi.fn());
-    expect(texts.map((t) => [t.text, t.font.split(" ").slice(0, 2).join(" ")])).toEqual([["F", `800 ${m.mark}px`], ["name", "600 10px"], ["?", `400 ${m.header}px`]]);
-    expect(texts[1].x).toBe(8 + m.mark);
+    expect(texts.map((t) => [t.text, t.font.split(" ").slice(0, 2).join(" ")])).toEqual([["name", "600 10px"], ["?", `400 ${m.header}px`]]);
+    // The link sign grows with the font: an 18 px grid draws it in a 21 px box (17 px header × 1.25), then a 3 px gap.
+    expect(m.mark).toBe(21);
+    const signs = signsOf(strokes, m.mark);
+    expect(signs.map((s) => s.sign)).toEqual(["link"]);
+    expect(signs[0].x).toBeCloseTo(8);
+    expect(strokes[0].width).toBeCloseTo(2.1);
+    expect(texts[0].x).toBe(8 + m.mark + 3);
   });
 
   it("fit-to-data widths are worked out again from the stored character counts; a user's width stays", () => {

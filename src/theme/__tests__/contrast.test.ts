@@ -461,7 +461,7 @@ describe("results grid contrast (tokens.css)", () => {
     const worstOn = (t: string) => Math.min(...headerBacks(vars).map(([, b]) => ratio(c(t, vars), b)));
     return worstOn("--q-null") >= MIN || worstOn("--q-null") >= worstOn("--q-muted") ? "--q-null" : "--q-muted";
   };
-  it.each(Object.entries(themes))("%s: the header marks (P, F, ?) reach 4.5:1 on the header, hovered and focused too", (theme, vars) => {
+  it.each(Object.entries(themes))("%s: the header marks (key and link signs, ?) reach 4.5:1 on the header, hovered and focused too", (theme, vars) => {
     const failures = headerBacks(vars).flatMap(([bg, back]) =>
       ["--q-warn", "--q-accent", nullMark(vars)].map((t) => [`${t} on ${bg}`, ratio(c(t, vars), back)] as const),
     ).filter(([, r]) => r < MIN).map(([n, r]) => `${n}: ${r.toFixed(2)}`);

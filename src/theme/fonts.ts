@@ -135,7 +135,7 @@ export interface GridMetrics {
   font: number;
   /** Header and row-marker text size in px. */
   header: number;
-  /** Key / foreign-key mark size in px. */
+  /** The header's key / foreign-key sign (ResultGrid drawKeySign): its square box in px, 14 at the 12 px default. */
   mark: number;
   /** Cell text weight. */
   weight: string;
@@ -169,10 +169,11 @@ export function gridMetrics(s: Pick<FontSettings, "gridFontSize" | "gridFontWeig
   const density: GridDensity = (GRID_DENSITIES as readonly string[]).includes(s.gridRowDensity) ? (s.gridRowDensity as GridDensity) : "comfortable";
   const compact = density === "compact";
   const row = Math.round(font * 4 / 3) + DENSITY_PAD[density];
+  const header = Math.max(9, font - 1);
   return {
     font,
-    header: Math.max(9, font - 1),
-    mark: Math.max(8, Math.round(font * 0.75)),
+    header,
+    mark: Math.round(header * 1.25),
     weight: (FONT_WEIGHTS as readonly string[]).includes(s.gridFontWeight) ? s.gridFontWeight : "400",
     padding: compact ? Math.max(3, Math.round(font / 4)) : Math.round((font * 2) / 3),
     compact,

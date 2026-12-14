@@ -1834,8 +1834,10 @@ title does not narrow when rows come. A later batch, or a staged / pasted
 value, only **widens a number column** that needs it (at batch or staging time, never while scrolling); text columns
 are not recomputed. A width the user drags wins and is kept by column id (the model index), never the view position.
 A number is **never cut**: a right-aligned cell whose value still does not fit (a user-narrowed column, a mixed
-SQLite column) draws "###" in the muted ink, and its tooltip and the cell viewer show the whole value. **Header marks** are letters drawn with the title, not Glide icons (no 24 px icon slot): a bold
-**P** (primary key, `--q-warn`), **F** (foreign key, `--q-accent`) or **PF** before the name, and **?** in `--q-null`
+SQLite column) draws "###" in the muted ink, and its tooltip and the cell viewer show the whole value. **Header marks** are drawn with the title, not Glide icons (no 24 px icon slot): before the name a
+**key** sign (primary key, `--q-warn`), a **link** sign (foreign key, `--q-accent`) or both, key first — the Object
+Explorer's `key` and `fk` icon paths stroked on the canvas in a box of 1.25 × the header text size (14 px at the 12 px
+default), so they grow with the grid font — and **?** in `--q-null`
 after it when the column allows NULL (nothing when nullability is unknown; `--q-muted` instead where `--q-null` is
 under 4.5:1 on a hovered or focused header — Querithm Light); on a selected header every mark takes the selected ink. A number column's title is right-aligned over its values, and the title never runs under the sort
 arrow. A **real NULL** (no value, shown "NULL"; never the text 'NULL') is drawn as an outlined chip — 1 px, 3 px
