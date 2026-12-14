@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { EngineLogo } from "../EngineLogo";
+import { ENGINE_LIST, ENGINES } from "../../engines";
 
 afterEach(cleanup);
 
@@ -15,10 +16,23 @@ describe("EngineLogo", () => {
     render(<EngineLogo engine="mssql" />);
     expect(screen.getByLabelText("Microsoft SQL Server").getAttribute("width")).toBe("14");
   });
-  it.each([["sqlite", "SQLite"], ["mySql", "MySQL / MariaDB"]] as const)("draws Querithm's own mark for %s, named for screen readers", (engine, name) => {
+  it.each(ENGINE_LIST)("draws Querithm's own inline mark for %s, named for screen readers, never a bundled vendor logo", (engine) => {
+    const name = ENGINES[engine].label;
     const { container } = render(<EngineLogo engine={engine} size={16} />);
     expect(screen.getByLabelText(name).getAttribute("width")).toBe("16");
     expect(container.querySelector("title")?.textContent).toBe(name);
+    expect(container.querySelector("img, image, use")).toBeNull();
+  });
+  it("gives every engine a different drawing, in colour and in mono", () => {
+    for (const mono of [false, true]) {
+      const drawings = ENGINE_LIST.map((engine) => {
+        const { container, unmount } = render(<EngineLogo engine={engine} mono={mono} decorative />);
+        const html = container.innerHTML;
+        unmount();
+        return html;
+      });
+      expect(new Set(drawings).size).toBe(ENGINE_LIST.length);
+    }
   });
   it("falls back to the SQL Server mark when the engine is unknown", () => {
     render(<EngineLogo engine={undefined} />);

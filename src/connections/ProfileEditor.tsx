@@ -28,8 +28,6 @@ import { cleanGroupName, compareGroupNames, describeGroupChoice, findGroup } fro
 import { pickDatabaseFile, requestWriteAccess } from "./fileGrants";
 import { loadEngineInfo, offeredEngines, unavailableEngines } from "./engineInfo";
 import { EngineLogo } from "./EngineLogo";
-import mssqlLogo from "./logos/mssql.svg";
-import pgLogo from "./logos/postgresql.svg";
 import { DEFAULT_ENGINE, ENGINES as ENGINE_TRAITS, engineTraits, knownEngine } from "../engines";
 
 /** Profile fields only some engines' drivers take. */
@@ -1228,7 +1226,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     <Modal
       title={
         <span className="flex items-center gap-2.5 min-w-0">
-          {engineChosen && <EngineMark engine={p.engine} logo={LOGOS[p.engine]} size={20} />}
+          {engineChosen && <EngineMark engine={p.engine} size={20} />}
           <span className="truncate text-[14px] font-semibold">{existing ? `Edit profile — ${existing.name}` : "New connection"}</span>
           {/* The environment is said by its own control; the pill only shows it at a glance. */}
           {envChosen && <span aria-hidden><EnvPill env={p.environment} text={tintText(p.environment)} /></span>}
@@ -1810,11 +1808,9 @@ function SshSection({ id, open, onToggle, ssh, onChange, secret, onSecret, saved
   );
 }
 
-/** Bundled engine logos; null draws Querithm's own engine mark (EngineLogo) instead. */
-const LOGOS: Record<Engine, string | null> = { mssql: mssqlLogo, pg: pgLogo, sqlite: null, mySql: null, duckDb: null, oracle: null, tiDb: null, clickHouse: null, cockroachDb: null };
-
-function EngineMark({ engine, logo, size }: { engine: Engine; logo: string | null; size: number }) {
-  return logo ? <img src={logo} alt="" style={{ width: size, height: size }} className="shrink-0" draggable={false} /> : <EngineLogo engine={engine} size={size} decorative />;
+/** Querithm's own engine mark: we draw our own marks rather than vendors' trademarked logos. */
+function EngineMark({ engine, size }: { engine: Engine; size: number }) {
+  return <EngineLogo engine={engine} size={size} decorative />;
 }
 
 // Ordered along the usual promotion path; only Prod adds guards (§6).
@@ -1934,7 +1930,7 @@ function EngineTiles({ options, unavailable, recent, infoOf, onPick }: {
             onClick={() => !unavailable[e] && onPick(e)}
             className={`flex items-center gap-3 min-h-[60px] px-3.5 py-2 rounded-lg border border-line bg-panel-2 text-left ${unavailable[e] ? "opacity-60 cursor-not-allowed" : "hover:bg-hover hover:border-line-strong"}`}
           >
-            <EngineMark engine={e} logo={LOGOS[e]} size={28} />
+            <EngineMark engine={e} size={28} />
             <span className="min-w-0">
               <span className="block text-[13px] font-medium text-fg truncate">{ENGINE_TRAITS[e].label}</span>
               <span id={`${id}-${e}-sub`} className="block text-[11.5px] text-muted leading-snug" data-q-engine-unavailable={unavailable[e] ? true : undefined}>{unavailable[e] ?? sub(e)}</span>
@@ -2168,7 +2164,7 @@ const EngineSelect = ({ ref, value, options, unavailable = {}, onChange, autoFoc
       >
         {current && value ? (
           <>
-            <EngineMark engine={value} logo={LOGOS[value]} size={16} />
+            <EngineMark engine={value} size={16} />
             <span className="truncate font-semibold">{current.label}</span>
             <span className="flex-1 truncate text-[11px] text-muted">{current.locations.includes("server") ? `Server · default port ${current.defaultPort}` : "File on this computer"}</span>
           </>
@@ -2208,7 +2204,7 @@ const EngineSelect = ({ ref, value, options, unavailable = {}, onChange, autoFoc
                         onClick={() => choose(e)}
                         className={`flex items-center gap-2.5 min-h-[32px] px-2.5 rounded text-[12px] ${unavailable[e] ? "cursor-not-allowed text-muted" : "cursor-pointer text-fg"} ${i === active ? "bg-hover" : ""}`}
                       >
-                        <EngineMark engine={e} logo={LOGOS[e]} size={18} />
+                        <EngineMark engine={e} size={18} />
                         <span className="flex-1 min-w-0">
                           <span className="block truncate">{ENGINE_TRAITS[e].label}</span>
                           {unavailable[e] && <span id={`${id}-why-${e}`} className="block text-[11px] leading-snug whitespace-normal" data-q-engine-unavailable>{unavailable[e]}</span>}

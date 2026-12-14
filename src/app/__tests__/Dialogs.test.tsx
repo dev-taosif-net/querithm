@@ -57,6 +57,7 @@ import { Dialogs, oracleArguments } from "../Dialogs";
 import { useUi } from "../../store/ui";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
+import { ENGINES } from "../../engines";
 import { useSnapshots } from "../../store/snapshots";
 import { useSettings } from "../../store/settings";
 
@@ -64,6 +65,8 @@ const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "prod"
 const pg: any = { id: "pg1", name: "Analytics", engine: "pg", environment: "dev", auth: "entraToken", username: "pgu", host: "pgh" };
 
 const show = (d: any) => act(() => useUi.getState().openDialog(d));
+/** The engine mark before a history entry's connection, by its accessible name. */
+const historyMark = (text: RegExp) => screen.getByText(text).parentElement!.querySelector("svg[role=img]")?.getAttribute("aria-label");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -775,8 +778,8 @@ describe("history", () => {
     show({ kind: "history" });
     await waitFor(() => expect(screen.getByText("select 1")).toBeInTheDocument(), { timeout: 2000 });
     expect(h.rpc).toHaveBeenCalledWith("history.list", { limit: 300, profileId: null, database: null, beforeId: null });
-    expect(screen.getByText(/\[MS\] Prod - Sales · Sales/)).toBeInTheDocument();
-    expect(screen.getByText(/\[PG\] Dev - Analytics · app/)).toBeInTheDocument();
+    expect(historyMark(/^Prod - Sales · Sales/)).toBe("Microsoft SQL Server");
+    expect(historyMark(/^Dev - Analytics · app/)).toBe("PostgreSQL");
     expect(screen.getByText(/\(deleted profile\)/)).toBeInTheDocument();
     expect(screen.getByText("done · 5 ms · 3 rows")).toBeInTheDocument();
     expect(screen.getByText("failed · 9 ms").className).toMatch(/text-err/);
@@ -784,13 +787,16 @@ describe("history", () => {
     await userEvent.setup().click(screen.getByText("select 2"));
     expect(h.a.newQueryTab).toHaveBeenCalledWith({ profileId: "pg1", database: "app", text: "select 2", title: "history.sql" });
   });
-  it("badges Phase D engines' entries by engine and reopens one on its own profile (its dialect comes with it)", async () => {
+  it("marks Phase D engines' entries by engine and reopens one on its own profile (its dialect comes with it)", async () => {
     useProfiles.setState({
       profiles: [
         { id: "sl1", name: "Local", engine: "sqlite", environment: "dev", auth: "none", location: "memory" },
         { id: "my1", name: "Shop", engine: "mySql", environment: "prod", auth: "password", host: "h" },
         { id: "dk1", name: "Lake", engine: "duckDb", environment: "test", auth: "none", location: "file" },
         { id: "or1", name: "Ledger", engine: "oracle", environment: "dev", auth: "password", host: "h" },
+        { id: "ti1", name: "Orders", engine: "tiDb", environment: "dev", auth: "password", host: "h" },
+        { id: "ch1", name: "Events", engine: "clickHouse", environment: "dev", auth: "password", host: "h" },
+        { id: "cr1", name: "Ledger2", engine: "cockroachDb", environment: "dev", auth: "password", host: "h" },
       ] as never,
       groups: [],
     });
@@ -799,14 +805,21 @@ describe("history", () => {
       { id: 5, profileId: "my1", database: "shop", sql: "select `5`", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
       { id: 6, profileId: "dk1", database: "lake", sql: "FROM t6", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
       { id: 7, profileId: "or1", database: "FREEPDB1", sql: "SELECT 7 FROM dual", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
+      { id: 8, profileId: "ti1", database: "shop", sql: "select 8", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
+      { id: 9, profileId: "ch1", database: "default", sql: "select 9", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
+      { id: 10, profileId: "cr1", database: "defaultdb", sql: "select 10", executedAt: 0, status: "done", elapsedMs: 1, rowsAffected: null },
     ]);
     render(<Dialogs />);
     show({ kind: "history" });
     await waitFor(() => expect(screen.getByText("select 4")).toBeInTheDocument(), { timeout: 2000 });
-    expect(screen.getByText(/\[SL\] Dev - Local · main/)).toBeInTheDocument();
-    expect(screen.getByText(/\[MY\] Prod - Shop · shop/)).toBeInTheDocument();
-    expect(screen.getByText(/\[DK\] Test - Lake · lake/)).toBeInTheDocument();
-    expect(screen.getByText(/\[OR\] Dev - Ledger · FREEPDB1/)).toBeInTheDocument(); // D4 S12: the Oracle service
+    expect(historyMark(/^Dev - Local · main/)).toBe("SQLite");
+    expect(historyMark(/^Prod - Shop · shop/)).toBe("MySQL / MariaDB");
+    expect(historyMark(/^Test - Lake · lake/)).toBe("DuckDB");
+    expect(historyMark(/^Dev - Ledger · FREEPDB1/)).toBe(ENGINES.oracle.label); // D4 S12: the Oracle service
+    expect(historyMark(/^Dev - Orders · shop/)).toBe(ENGINES.tiDb.label);
+    expect(historyMark(/^Dev - Events · default/)).toBe(ENGINES.clickHouse.label);
+    expect(historyMark(/^Dev - Ledger2 · defaultdb/)).toBe(ENGINES.cockroachDb.label);
+    expect(screen.queryByText(/\[[A-Z]{2}\]/)).toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByText("FROM t6"));
     expect(h.a.newQueryTab).toHaveBeenCalledWith({ profileId: "dk1", database: "lake", text: "FROM t6", title: "history.sql" });

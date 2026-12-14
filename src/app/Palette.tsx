@@ -4,7 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useUi, toast, type Toast } from "../store/ui";
 import { useActiveTab } from "../store/tabs";
 import { engineBadge, envColor, envLabel, useProfiles } from "../store/profiles";
-import { dialectOf } from "../engines";
+import { dialectOf, engineTraits } from "../engines";
+import type { Engine } from "../ipc/contract";
+import { EngineLogo } from "../connections/EngineLogo";
 import { useConnections } from "../store/connections";
 import { ensureTabSnapshot, tabSnapKey, useSnapshots } from "../store/snapshots";
 import { commands, displayKeys, keysFor } from "./commands";
@@ -21,7 +23,42 @@ interface Item {
   detail?: string;
   hint?: string;
   color?: string;
+  /** A connection's engine: its mark shows before the label. */
+  engine?: Engine;
+  /**
+   * Lower-case text the query may also match, which may repeat the label (a connection: "[pg] dev - sales postgresql …",
+   * its old badge, label and engine names, so "pg dev" still finds it). Every query word found here, with no better
+   * match in the label, scores ALSO_MATCH_SCORE.
+   */
+  alsoMatches?: string;
+  /**
+   * Lower-case text whose letters, in order, may match like the label's own (a connection: its old label "[pg] dev -
+   * sales", so "pgdev" still finds it). Never the engine names: their many letters would match nearly any short word.
+   */
+  alsoFuzzy?: string;
   run: () => void;
+}
+
+/**
+ * A match in `alsoMatches` only: below a label's prefix match (near 100) and its substring match (60 at the
+ * start, less further in), above a subsequence (20); every such row scores the same, so the list keeps its order.
+ */
+const ALSO_MATCH_SCORE = 30;
+
+function itemScore(i: Item, q: string): number {
+  const own = score(i.label, q);
+  const also = i.alsoMatches;
+  if (!q || !also || own > ALSO_MATCH_SCORE) return own;
+  // Every word of the query anywhere in it, in any order: "pg dev", "postgresql analytics".
+  if (q.split(" ").every((w) => also.includes(w))) return ALSO_MATCH_SCORE;
+  // Its letters in order, as the label's own subsequence match: "pgdev" still finds "[pg] dev - …".
+  return own || (i.alsoFuzzy && isSubsequence(i.alsoFuzzy, q) ? 20 : 0);
+}
+
+function isSubsequence(l: string, q: string): boolean {
+  let j = 0;
+  for (const ch of l) if (ch === q[j]) j++;
+  return j === q.length;
 }
 
 function score(label: string, q: string): number {
@@ -30,10 +67,7 @@ function score(label: string, q: string): number {
   if (l.startsWith(q)) return 100 - l.length / 100;
   const i = l.indexOf(q);
   if (i >= 0) return 60 - i / 10;
-  // subsequence
-  let j = 0;
-  for (const ch of l) if (ch === q[j]) j++;
-  return j === q.length ? 20 : 0;
+  return isSubsequence(l, q) ? 20 : 0;
 }
 
 export function Palette() {
@@ -128,18 +162,24 @@ export function Palette() {
       }));
       if (!list.length) list = [{ id: "none", label: snippetLib.error ?? (snippetLib.loaded ? "No snippets yet: use \"Save selection as snippet\"" : "Loading snippets…"), run: () => {} }];
     } else if (effective === "connections") {
-      list = profiles.map((p) => ({
-        id: p.id, label: `[${engineBadge(p)}] ${envLabel[p.environment]} - ${p.name}`, detail: `${p.host ?? ""}${p.port ? `:${p.port}` : ""}`, color: envColor(p),
+      list = profiles.map((p) => {
+        const traits = engineTraits(p.engine);
+        const label = `${envLabel[p.environment]} - ${p.name}`;
+        const oldLabel = `[${engineBadge(p)}] ${label}`.toLowerCase();
+        return {
+        id: p.id, label, engine: p.engine, alsoMatches: `${oldLabel} ${traits.label} ${traits.shortLabel}`.toLowerCase(), alsoFuzzy: oldLabel,
+        detail: `${p.host ?? ""}${p.port ? `:${p.port}` : ""}`, color: envColor(p),
         hint: servers[p.id]?.status === "connected" ? "connected" : undefined,
         run: () => {
           if (tab) void changeConnection(tab.id, p.id);
           else newQueryTab({ profileId: p.id });
         },
-      }));
+        };
+      });
       list.push({ id: "new", label: "+ New connection profile…", run: () => useUi.getState().openDialog({ kind: "profile" }) });
     }
     return list
-      .map((i) => ({ i, s: score(i.label, query) }))
+      .map((i) => ({ i, s: itemScore(i, query) }))
       .filter((x) => x.s > 0)
       .sort((a, b) => b.s - a.s)
       .slice(0, 200)
@@ -187,9 +227,11 @@ export function Palette() {
               onMouseEnter={() => setSel(k)}
               onMouseDown={(e) => { e.preventDefault(); run(i); }}
             >
-              <span className="truncate" style={i.color ? { color: i.color } : undefined}>
-                <span className="text-fg q-mono text-[12px]" style={i.color ? { color: i.color } : undefined}>{i.label}</span>
-                {i.detail && <span className="ml-2 text-muted text-[11px]">{i.detail}</span>}
+              <span className="truncate flex items-center gap-2 min-w-0" style={i.color ? { color: i.color } : undefined}>
+                {i.engine && <EngineLogo engine={i.engine} size={14} />}
+                <span className="min-w-0 truncate text-fg q-mono text-[12px]" style={i.color ? { color: i.color } : undefined}>{i.label}</span>
+                {/* The detail gives way first (the label keeps all but a sliver until the detail is gone). */}
+                {i.detail && <span className="min-w-0 shrink-[1000] truncate text-muted text-[11px]">{i.detail}</span>}
               </span>
               {i.hint && <span className="q-kbd shrink-0">{i.hint}</span>}
             </div>

@@ -48,6 +48,7 @@ import { useSnapshots } from "../../store/snapshots";
 import { useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import { useSnippets } from "../../snippets/snippetStore";
+import { ENGINE_LIST, ENGINES } from "../../engines";
 
 const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "prod", auth: "windows", host: "h1", port: 1433 };
 const pg: any = { id: "pg1", name: "Analytics", engine: "pg", environment: "dev", auth: "trust", host: "h2" };
@@ -73,6 +74,8 @@ beforeEach(() => {
 afterEach(cleanup);
 
 const open = (p: any) => act(() => useUi.getState().setPalette(p));
+/** The engine mark shown before a palette row's label, by its accessible name. */
+const markOf = (label: string) => screen.getByText(label).parentElement!.querySelector("svg[role=img]")?.getAttribute("aria-label");
 
 describe("Palette", () => {
   it("renders nothing when closed", () => {
@@ -349,11 +352,12 @@ describe("Palette", () => {
       const user = userEvent.setup();
       render(<Palette />);
       open({ mode: "connections" });
-      expect(screen.getByText("[MS] Prod - Sales")).toBeInTheDocument();
-      expect(screen.getByText("[PG] Dev - Analytics")).toBeInTheDocument();
+      expect(markOf("Prod - Sales")).toBe("Microsoft SQL Server");
+      expect(markOf("Dev - Analytics")).toBe("PostgreSQL");
+      expect(screen.queryByText(/\[(MS|PG)\]/)).toBeNull();
       expect(screen.getByText("connected")).toBeInTheDocument();
       expect(screen.getByText("h1:1433")).toBeInTheDocument();
-      await user.click(screen.getByText("[PG] Dev - Analytics"));
+      await user.click(screen.getByText("Dev - Analytics"));
       expect(h.actions.changeConnection).toHaveBeenCalledWith("t1", "pg1");
       open({ mode: "connections" });
       await user.click(screen.getByText("+ New connection profile…"));
@@ -364,8 +368,77 @@ describe("Palette", () => {
       const user = userEvent.setup();
       render(<Palette />);
       open({ mode: "connections" });
-      await user.click(screen.getByText("[MS] Prod - Sales"));
+      await user.click(screen.getByText("Prod - Sales"));
       expect(h.actions.newQueryTab).toHaveBeenCalledWith({ profileId: "ms1" });
+    });
+    it("shows every engine's own mark before the connection, never a text badge", () => {
+      useProfiles.setState({ profiles: ENGINE_LIST.map((engine, i) => ({ ...pg, id: `p${i}`, name: `Db${i}`, engine })) as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      ENGINE_LIST.forEach((engine, i) => expect(markOf(`Dev - Db${i}`)).toBe(ENGINES[engine].label));
+      expect(screen.queryByText(/\[[A-Z]{2}\]/)).toBeNull();
+    });
+    it("still finds a connection by its engine's name or old badge, which no longer show in the label", async () => {
+      const user = userEvent.setup();
+      render(<Palette />);
+      open({ mode: "connections" });
+      await user.type(screen.getByPlaceholderText("Switch connection…"), "postgres");
+      expect(screen.getByText("Dev - Analytics")).toBeInTheDocument();
+      expect(screen.queryByText("Prod - Sales")).toBeNull();
+      await user.clear(screen.getByPlaceholderText("Switch connection…"));
+      await user.type(screen.getByPlaceholderText("Switch connection…"), "[[ms]"); // "[[" types a literal "[" in user-event
+      expect(screen.getByText("Prod - Sales")).toBeInTheDocument();
+      expect(screen.queryByText("Dev - Analytics")).toBeNull();
+      await user.clear(screen.getByPlaceholderText("Switch connection…"));
+      await user.type(screen.getByPlaceholderText("Switch connection…"), "microsoft");
+      expect(screen.getByText("Prod - Sales")).toBeInTheDocument();
+      expect(screen.queryByText("Dev - Analytics")).toBeNull();
+    });
+    it.each(["pg dev", "[[pg] dev", "pg analytics", "postgresql analytics", "pgdev", "[[pg]analytics"])("still finds a connection by its old code or engine with its name: %s", async (typed) => {
+      const user = userEvent.setup();
+      render(<Palette />);
+      open({ mode: "connections" });
+      await user.type(screen.getByPlaceholderText("Switch connection…"), typed);
+      expect(screen.getByText("Dev - Analytics")).toBeInTheDocument();
+      expect(screen.queryByText("Prod - Sales")).toBeNull();
+    });
+    it("never matches a query through the letters of an engine's name (a Prod row must not top an unrelated query)", async () => {
+      useProfiles.setState({ profiles: [
+        { ...ms, id: "m", name: "Orders" },
+        { ...pg, id: "p", name: "Billing", environment: "prod" },
+        { ...pg, id: "o", name: "Sales", engine: "oracle", environment: "prod" },
+      ] as any });
+      const user = userEvent.setup();
+      render(<Palette />);
+      open({ mode: "connections" });
+      const input = screen.getByPlaceholderText("Switch connection…");
+      for (const typed of ["dev", "test", "local", "stage"]) {
+        await user.clear(input);
+        await user.type(input, typed);
+        expect(screen.queryByText(/^Prod - /)).toBeNull();
+      }
+      await user.clear(input);
+      await user.type(input, "msord"); // the old label's letters in order still match
+      expect(screen.getByText("Prod - Orders")).toBeInTheDocument();
+      expect(screen.queryByText("Prod - Billing")).toBeNull();
+    });
+    it("ranks a match in the connection's own label above a match in its engine's name; the engine's name never reorders label matches", async () => {
+      useProfiles.setState({ profiles: [
+        { ...pg, id: "a", name: "Orders", engine: "cockroachDb" },
+        { ...pg, id: "b", name: "Orders2", engine: "sqlite" },
+        { ...pg, id: "c", name: "Postgres mirror", engine: "mssql" },
+        { ...pg, id: "d", name: "Shop", engine: "pg" },
+      ] as any });
+      const user = userEvent.setup();
+      render(<Palette />);
+      open({ mode: "connections" });
+      const rows = () => screen.getAllByText(/^Dev - /).map((e) => e.textContent);
+      await user.type(screen.getByPlaceholderText("Switch connection…"), "dev");
+      // Prefix matches rank by the label alone (shorter first), as in every palette mode; CockroachDB's longer name changes nothing.
+      expect(rows()).toEqual(["Dev - Shop", "Dev - Orders", "Dev - Orders2", "Dev - Postgres mirror"]);
+      await user.clear(screen.getByPlaceholderText("Switch connection…"));
+      await user.type(screen.getByPlaceholderText("Switch connection…"), "postgres");
+      expect(rows()).toEqual(["Dev - Postgres mirror", "Dev - Shop"]); // the label match first; CockroachDB's names don't say PostgreSQL
     });
   });
 

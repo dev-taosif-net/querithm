@@ -15,19 +15,13 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
   const a11y = decorative ? { "aria-hidden": true as const } : { role: "img", "aria-label": name };
   switch (shown) {
     case "pg":
-      // PostgreSQL elephant.
+      // Our own mark (not PostgreSQL's elephant logo): a hexagon, for an engine built to be extended, holding the
+      // stepped rows of an index.
       return (
         <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
           {!decorative && <title>{name}</title>}
-          <path d="M13 4.2c5-1.6 9.2 1.6 8.7 6.8-.5 4.6-4.1 7.1-7.7 6.2 1.6-3.1 1.8-8.2-1-13z" fill={mono ? "currentColor" : "#4f86b8"} opacity={mono ? 0.7 : undefined} stroke={mono ? undefined : cut} strokeWidth="0.9" strokeLinejoin="round" />
-          <path
-            d="M6.6 14.4A6 6 0 1 0 4.2 11c-.6 3-.4 6 .7 8.3.5 1.1 2.1 1.2 2.5.2-.6-.7-.9-1.9-.9-3.1 0-.8 0-1.4.1-2z"
-            fill={mono ? "currentColor" : "#336791"}
-            stroke={cut}
-            strokeWidth="0.9"
-            strokeLinejoin="round"
-          />
-          <circle cx="8.3" cy="8.3" r="0.95" fill={cut} />
+          <path d="M12 2.5l8.5 4.75v9.5L12 21.5l-8.5-4.75v-9.5z" fill={mono ? "currentColor" : "#336791"} />
+          <path d="M8 9h8M8 12h6M8 15h4" stroke={cut} strokeWidth="1.6" strokeLinecap="round" />
         </svg>
       );
     case "mssql":

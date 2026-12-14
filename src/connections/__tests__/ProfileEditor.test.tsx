@@ -848,6 +848,27 @@ describe("ProfileEditor switching the server type", () => {
   });
 });
 
+describe("ProfileEditor engine marks", () => {
+  // Vendors' trademark rules ask for a licence to show their logos, so the editor draws Querithm's own marks only.
+  it("draws Querithm's own mark, never a vendor logo image, on every tile, in the picker and in the title", async () => {
+    m.engines = ENGINE_LIST.map((e) => info(e, true, e === "sqlite" || e === "duckDb" ? ["file", "memory"] : ["server"]));
+    const { container } = render(<ProfileEditor onClose={() => {}} />);
+    const tiles = await waitFor(() => {
+      const found = [...container.querySelectorAll("[data-q-engine-tile]")];
+      expect(found.length).toBe(ENGINE_LIST.length);
+      return found;
+    });
+    for (const tile of tiles) expect(tile.querySelector("svg")).not.toBeNull();
+    await userEvent.click(combo());
+    await waitFor(() => expect(optionNames().length).toBe(ENGINE_LIST.length));
+    for (const option of screen.getAllByRole("option")) expect(option.querySelector("svg")).not.toBeNull();
+    await userEvent.click(screen.getByRole("option", { name: "PostgreSQL" }));
+    expect(combo().querySelector("img")).toBeNull();
+    expect(combo().querySelectorAll("svg").length).toBeGreaterThan(1); // the engine mark beside the chevron
+    expect(container.querySelector("img")).toBeNull();
+  });
+});
+
 describe("ProfileEditor server-type picker", () => {
   it("opens from the keyboard into a search box; arrows move, Enter picks, Escape closes back to the button", async () => {
     const onClose = vi.fn();

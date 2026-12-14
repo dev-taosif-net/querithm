@@ -3,7 +3,8 @@ import type { Dependency, Dialect, HistoryEntry, HistoryRetention, ScriptArgumen
 import { rpc, shell } from "../ipc/client";
 import { useUi, type Dialog, toast } from "../store/ui";
 import { useTabs } from "../store/tabs";
-import { engineBadge, envLabel, sshAccount, useProfiles } from "../store/profiles";
+import { envLabel, sshAccount, useProfiles } from "../store/profiles";
+import { EngineLogo } from "../connections/EngineLogo";
 import { useSnapshots } from "../store/snapshots";
 import { Field, Modal } from "./Modal";
 import { BusyButtonContent, LoadingSkeleton, LoadingStatus, useShowAfter } from "./LoadingStatus";
@@ -946,8 +947,11 @@ function HistoryDialog({ close }: { close: () => void }) {
             >
               {opening === h.id && <div aria-hidden className="text-[10.5px] text-muted mb-1">Opening the full statement…</div>}
               <div className="flex justify-between text-[10.5px] text-muted mb-1">
-                <span>
-                  {p ? `[${engineBadge(p)}] ${envLabel[p.environment]} - ${p.name}` : "(deleted profile)"} · {h.database} · {new Date(h.executedAt).toLocaleString()}
+                <span className="flex items-start gap-1.5 min-w-0">
+                  {p && <span className="mt-[1px] flex shrink-0"><EngineLogo engine={p.engine} size={12} /></span>}
+                  <span className="min-w-0">
+                    {p ? `${envLabel[p.environment]} - ${p.name}` : "(deleted profile)"} · {h.database} · {new Date(h.executedAt).toLocaleString()}
+                  </span>
                 </span>
                 <span className={h.status === "failed" ? "text-err" : h.status === "cancelled" ? "text-warn" : "text-ok"}>
                   {h.status} · {h.elapsedMs} ms{h.rowsAffected != null ? ` · ${h.rowsAffected} rows` : ""}
