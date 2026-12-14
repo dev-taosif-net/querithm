@@ -245,7 +245,7 @@ describe("Settings: rows", () => {
     const row = screen.getByRole("switch", { name: "Reads per table" }).closest("[data-setting]") as HTMLElement;
     expect(within(row).getByText("SQL Server")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Reads per table" })).toHaveAccessibleDescription(/PostgreSQL and Oracle: use Plan ▸ Explain analyze… for reads/);
-    expect(screen.getByRole("switch", { name: "Server CPU and elapsed time" })).toHaveAccessibleDescription(/PostgreSQL, Oracle and DuckDB: use Plan ▸ Explain analyze…/);
+    expect(screen.getByRole("switch", { name: "Server CPU and elapsed time" })).toHaveAccessibleDescription(/PostgreSQL, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze…/);
   });
 
   it("a dependent row stays focusable, says why it is off, and ignores changes", async () => {

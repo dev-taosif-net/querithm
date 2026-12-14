@@ -124,7 +124,7 @@ public sealed class ClickHouseSecurityTests
         var dir = Directory.CreateTempSubdirectory("qch-hidden-").FullName;
         try
         {
-            var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
+            var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines([Engine.ClickHouse], null));
             Assert.Contains(registry.Hidden, p => p.Engine == Engine.ClickHouse);
             Assert.Null(registry.TryGet(Engine.ClickHouse));
             var ex = Assert.Throws<QuerithmException>(() => registry.Get(Engine.ClickHouse));

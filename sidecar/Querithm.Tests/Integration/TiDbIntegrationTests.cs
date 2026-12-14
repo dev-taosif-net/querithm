@@ -187,6 +187,15 @@ public sealed class TiDbIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task A_tidb_server_under_a_mysql_profile_is_refused_with_the_reason()
+    {
+        await using var h = new Host();
+        var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(database: null) with { Engine = Engine.MySql }, Secret = TestHost.TiDbPassword });
+        Assert.False(r.Ok);
+        Assert.Equal(MySqlProvider.TiDbUnderMySqlRefusal, r.Error);
+    }
+
+    [IntegrationFact]
     public async Task Stored_routines_triggers_and_events_are_refused_before_they_run_and_none_are_listed()
     {
         var (h, p, sid) = await OpenAsync();

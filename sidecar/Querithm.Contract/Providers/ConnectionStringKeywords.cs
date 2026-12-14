@@ -25,11 +25,28 @@ public static class ConnectionStringKeywords
 {
     /// <summary>
     /// The string's keywords and values split with ADO.NET quoting rules (keys case-insensitive), or an empty map when it
-    /// is not a keyword string (a URI, or malformed). Values are secrets in places: callers compare them, never echo them.
+    /// is not a keyword string (malformed). A postgres:// URI gives only its explicit port, as <c>Port</c>: the one hint it
+    /// carries about the engine (PostgreSQL's 5432 or CockroachDB's 26257, whose console hands out such URIs). Values are
+    /// secrets in places: callers compare them, never echo them.
     /// </summary>
     public static IReadOnlyDictionary<string, string> Tokenize(string connectionString)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var text = connectionString.Trim();
+        if (text.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return map;
+            // An unknown scheme has no default port: Port is -1 unless the URI names one.
+            if (uri.Port > 0) map["Port"] = uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            // A port= query parameter overrides it, the last one winning, as the PostgreSQL provider reads the URI.
+            foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                if (eq > 0 && string.Equals(Uri.UnescapeDataString(pair[..eq]), "port", StringComparison.OrdinalIgnoreCase))
+                    map["Port"] = Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
+            }
+            return map;
+        }
         try
         {
             var raw = new DbConnectionStringBuilder { ConnectionString = connectionString };

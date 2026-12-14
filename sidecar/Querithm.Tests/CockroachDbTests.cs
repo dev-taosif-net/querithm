@@ -8,6 +8,7 @@ using Querithm.Core.Sessions;
 using Querithm.Core.Store;
 using Querithm.Host;
 using Querithm.Intelligence.PgSql;
+using Querithm.Providers.Postgres;
 using Querithm.Providers.Postgres.CockroachDb;
 
 namespace Querithm.Tests;
@@ -23,7 +24,8 @@ public class CockroachDbTests
     static (Services Services, RpcServer Rpc, string Dir) Host(string? devEngines)
     {
         var dir = Directory.CreateTempSubdirectory("qcrdb-").FullName;
-        var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, devEngines));
+        // Named behind the flag, as it shipped until 2026-12-14: the dev setting exposes it as the shipped build now does.
+        var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines([Engine.CockroachDb], devEngines));
         var services = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance, registry, dir);
         return (services, new RpcServer(services, () => { }), dir);
     }
@@ -41,9 +43,9 @@ public class CockroachDbTests
     }
 
     [Fact]
-    public async Task The_shipped_build_lists_CockroachDB_hidden_and_never_saves_or_reads_its_profiles()
+    public async Task Behind_the_flag_CockroachDB_is_listed_hidden_and_never_saves_or_reads_its_profiles()
     {
-        Assert.Contains(Engine.CockroachDb, EngineSetup.BehindFlag);
+        Assert.DoesNotContain(Engine.CockroachDb, EngineSetup.BehindFlag); // the shipped build exposes it (EngineRegistryTests)
         var (services, rpc, dir) = Host(null);
         await using (services)
         {
@@ -189,6 +191,21 @@ public class CockroachDbTests
         Assert.Equal("23505: duplicate key value", other);
         Assert.Equal(CockroachDbProvider.NotCockroachRefusal,
             Assert.Single(_crdb.TranslateException(new CockroachDbProvider.NotCockroachDbException(CockroachDbProvider.NotCockroachRefusal))).Message);
+    }
+
+    /// <summary>
+    /// Since CockroachDB left the dev setting (2026-12-14), a PostgreSQL profile refuses a CockroachDB server: CockroachDB names
+    /// itself in a crdb_version run-time parameter at sign-in, which PostgreSQL never sends. The refusal reaches the user as written.
+    /// </summary>
+    [Fact]
+    public void A_postgresql_profile_tells_a_CockroachDB_server_by_its_sign_in_parameters()
+    {
+        Assert.True(PostgresProvider.IsCockroachDb(new Dictionary<string, string> { ["server_version"] = "13.0.0", ["crdb_version"] = "CockroachDB CCL v26.2.13" }));
+        Assert.False(PostgresProvider.IsCockroachDb(new Dictionary<string, string> { ["server_version"] = "17.2", ["application_name"] = "Querithm" }));
+        Assert.False(PostgresProvider.IsCockroachDb(new Dictionary<string, string>()));
+        Assert.Contains("Use a CockroachDB connection", PostgresProvider.CockroachDbUnderPostgresRefusal);
+        Assert.Equal(PostgresProvider.CockroachDbUnderPostgresRefusal,
+            Assert.Single(new PostgresProvider().TranslateException(new NotSupportedException(PostgresProvider.CockroachDbUnderPostgresRefusal))).Message);
     }
 
     [Fact]

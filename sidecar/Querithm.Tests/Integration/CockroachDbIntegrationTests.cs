@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Apache.Arrow;
 using Querithm.Contract;
 using Querithm.Core;
+using Querithm.Providers.Postgres;
 using Querithm.Providers.Postgres.CockroachDb;
 
 namespace Querithm.Tests.Integration;
@@ -76,6 +77,25 @@ public class CockroachDbIntegrationTests
         });
         Assert.False(r.Ok);
         Assert.Contains("not CockroachDB", r.Error);
+    }
+
+    [IntegrationFact]
+    public async Task A_PostgreSQL_profile_pointed_at_CockroachDB_is_refused_with_the_reason()
+    {
+        await using var h = TestCockroach.NewHost();
+        var r = await h.Rpc.ProfileTest(new ProfileTestParams
+        {
+            Profile = TestCockroach.Profile(tls: TlsMode.VerifyFull, ca: TestCockroach.CaPath) with { Engine = Engine.Pg }, Secret = TestCockroach.Password,
+        });
+        Assert.False(r.Ok);
+        Assert.Equal(PostgresProvider.CockroachDbUnderPostgresRefusal, r.Error);
+        // The CockroachDB profile on the same server and the PostgreSQL profile on PostgreSQL still open.
+        Assert.True((await h.Rpc.ProfileTest(new ProfileTestParams { Profile = TestCockroach.Profile(tls: TlsMode.VerifyFull, ca: TestCockroach.CaPath), Secret = TestCockroach.Password })).Ok);
+        var pg = await h.Rpc.ProfileTest(new ProfileTestParams
+        {
+            Profile = TestCockroach.Profile(host: TestHost.PgHost, port: 54329, user: "postgres", tls: TlsMode.Prefer, database: "postgres") with { Engine = Engine.Pg }, Secret = TestHost.PgPassword,
+        });
+        Assert.True(pg.Ok, pg.Error);
     }
 
     [IntegrationFact]

@@ -39,11 +39,11 @@ public class EngineRegistryTests
         Assert.Equal(stillHidden, ProviderRegistry.HiddenEngines([Engine.Pg], setting));
 
     [Fact]
-    public void The_shipped_build_exposes_every_engine_but_tidb_clickhouse_and_CockroachDB_and_the_flag_still_hides_one_named_behind_it()
+    public void The_shipped_build_exposes_every_engine_and_the_flag_still_hides_one_named_behind_it()
     {
-        // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7), ClickHouse (Phase D5) and CockroachDB (Phase D6) ship
-        // behind it until the owner exposes them.
-        Assert.Equal([Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb], EngineSetup.BehindFlag);
+        // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7), ClickHouse (Phase D5) and CockroachDB (Phase D6) on
+        // 2026-12-14 (owner decision, after their release gates and CI release-smoke on every RID).
+        Assert.Empty(EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -51,29 +51,17 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Equal([Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb], registry.Hidden.Select(h => h.Engine).Order());
-            Assert.Null(registry.TryGet(Engine.TiDb));
-            Assert.Null(registry.TryGet(Engine.ClickHouse));
-            Assert.Null(registry.ForDialect(Dialect.ClickHouse));
-            Assert.Null(registry.TryGet(Engine.CockroachDb));
-            Assert.Equal(Enum.GetValues<Engine>().Length - 3, registry.All.Count());
-            // TiDB reads MySQL's dialect: a dialect-only call goes to the MySQL provider, exposed or not (lowest engine wins).
+            Assert.Empty(registry.Hidden);
+            Assert.Equal(Enum.GetValues<Engine>().Length, registry.All.Count());
+            Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(registry.TryGet(Engine.TiDb));
+            Assert.IsType<Querithm.Providers.ClickHouse.ClickHouseProvider>(registry.TryGet(Engine.ClickHouse));
+            Assert.Equal(Engine.ClickHouse, registry.ForDialect(Dialect.ClickHouse)!.Engine);
+            Assert.IsType<Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider>(registry.TryGet(Engine.CockroachDb));
+            // CockroachDB has a dialect of its own and owns it.
+            Assert.Equal(Engine.CockroachDb, registry.ForDialect(Dialect.CockroachDb)!.Engine);
+            // TiDB reads MySQL's dialect: a dialect-only call goes to the MySQL provider (lowest engine wins), in any order.
             Assert.IsType<Querithm.Providers.MySql.MySqlProvider>(registry.ForDialect(Dialect.MySql));
-            var withTiDb = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
-            Assert.Equal([Engine.ClickHouse, Engine.CockroachDb], withTiDb.Hidden.Select(h => h.Engine).Order());
-            Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(withTiDb.TryGet(Engine.TiDb));
-            Assert.Equal(Engine.MySql, withTiDb.ForDialect(Dialect.MySql)!.Engine);
-            var reversed = new ProviderRegistry(shipped.Reverse(), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb"));
-            Assert.Equal(Engine.MySql, reversed.ForDialect(Dialect.MySql)!.Engine);
-            // CockroachDB has a dialect of its own: hidden, no dialect call reaches it; exposed, it owns its dialect.
-            Assert.Null(registry.ForDialect(Dialect.CockroachDb));
-            var both = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb,cockroachDb"));
-            Assert.Equal(Engine.ClickHouse, Assert.Single(both.Hidden).Engine);
-            Assert.Equal(Engine.CockroachDb, both.ForDialect(Dialect.CockroachDb)!.Engine);
-            var withClickHouse = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "clickhouse"));
-            Assert.IsType<Querithm.Providers.ClickHouse.ClickHouseProvider>(withClickHouse.TryGet(Engine.ClickHouse));
-            Assert.Equal([Engine.TiDb, Engine.CockroachDb], withClickHouse.Hidden.Select(h => h.Engine).Order());
-            Assert.Empty(new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb,clickhouse,cockroachDb")).Hidden);
+            Assert.Equal(Engine.MySql, new ProviderRegistry(shipped.Reverse(), []).ForDialect(Dialect.MySql)!.Engine);
             Assert.NotNull(registry.TryGet(Engine.Oracle));
             Assert.NotNull(registry.ForDialect(Dialect.Oracle));
             // The mechanism stays for the next engine: one named behind the flag is hidden until the dev setting exposes it.
@@ -85,6 +73,15 @@ public class EngineRegistryTests
             var exposed = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines([Engine.Oracle], "oracle"));
             Assert.IsType<OracleProvider>(exposed.TryGet(Engine.Oracle));
             Assert.Empty(exposed.Hidden);
+            // An engine on another engine's dialect, or with a dialect of its own, hides as one alone: no dialect call reaches
+            // a hidden CockroachDB or ClickHouse, and a hidden TiDB leaves MySQL's dialect to MySQL.
+            var three = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines([Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb], "tidb"));
+            Assert.Equal([Engine.ClickHouse, Engine.CockroachDb], three.Hidden.Select(h => h.Engine).Order());
+            Assert.Null(three.TryGet(Engine.ClickHouse));
+            Assert.Null(three.ForDialect(Dialect.ClickHouse));
+            Assert.Null(three.ForDialect(Dialect.CockroachDb));
+            Assert.Equal(Engine.MySql, three.ForDialect(Dialect.MySql)!.Engine);
+            Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(three.TryGet(Engine.TiDb));
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -99,8 +96,8 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            // Every engine but the three behind the dev setting (TiDB, Phase D7; ClickHouse, Phase D5; CockroachDB, Phase D6).
-            Assert.All(engines, e => Assert.True(e.Exposed == (e.Engine is not (Engine.TiDb or Engine.ClickHouse or Engine.CockroachDb)), $"{e.Engine} exposed: {e.Exposed}"));
+            // Every engine (TiDB, ClickHouse and CockroachDB left the dev setting on 2026-12-14).
+            Assert.All(engines, e => Assert.True(e.Exposed, $"{e.Engine} exposed: {e.Exposed}"));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile
@@ -126,7 +123,7 @@ public class EngineRegistryTests
     }
 
     [Fact]
-    public async Task The_shipped_build_lists_tidb_hidden_until_the_dev_setting_exposes_it()
+    public async Task The_shipped_build_offers_tidb_and_reads_its_pasted_strings_and_the_flag_still_hides_it_when_named()
     {
         var dir = Directory.CreateTempSubdirectory("qtidb-").FullName;
         var profile = new Profile { Id = "", Name = "ti", Engine = Engine.TiDb, Host = "tidb.example.test", Port = 4000, Auth = AuthKind.Password, Username = "root" };
@@ -134,9 +131,9 @@ public class EngineRegistryTests
         var basis = new Profile { Id = "", Name = "", Engine = Engine.Mssql, Auth = AuthKind.Sql };
         try
         {
-            // Hidden (no dev setting): listed hidden, its profiles refused, a pasted string never read as TiDB.
+            // Named behind the flag (as it shipped until 2026-12-14): listed hidden, its profiles refused, a pasted string never read as TiDB.
             var hidden = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
-                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null)), dir);
+                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines([Engine.TiDb], null)), dir);
             await using (hidden)
             {
                 var rpc = new RpcServer(hidden, () => { });
@@ -148,12 +145,12 @@ public class EngineRegistryTests
                 Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => hidden.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id })).Code);
                 Assert.Equal(Engine.MySql, (await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = pasted })).Profile.Engine);
             }
-            // Exposed by the dev setting: offered, saved, and a string with TiDB's port reads as TiDB.
-            var exposed = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
-                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "tidb")), dir);
-            await using (exposed)
+            // The shipped build: offered, saved, and a string with TiDB's port reads as TiDB.
+            var shipped = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
+                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null)), dir);
+            await using (shipped)
             {
-                var rpc = new RpcServer(exposed, () => { });
+                var rpc = new RpcServer(shipped, () => { });
                 Assert.True((await rpc.Engines()).Single(e => e.Engine == Engine.TiDb).Exposed);
                 var saved = await rpc.ProfileSave(profile);
                 Assert.Null(Assert.Single(await rpc.ProfileList(), x => x.Id == saved.Id).Unsupported);
@@ -162,6 +159,67 @@ public class EngineRegistryTests
                 // MySQL's port stays MySQL's.
                 var my = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Server=h;Port=3306;User ID=u" });
                 Assert.Equal(Engine.MySql, my.Profile.Engine);
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    /// <summary>
+    /// The shipped build reads PostgreSQL-style strings on CockroachDB's port as CockroachDB and on PostgreSQL's as PostgreSQL;
+    /// ClickHouse's HTTPS port reads as ClickHouse (TiDB's case is the test above).
+    /// </summary>
+    [Theory]
+    [InlineData("Host=crdb.example.test;Port=26257;Username=app;Password=pw;Database=defaultdb", Engine.CockroachDb)]
+    [InlineData("postgresql://app:pw@crdb.example.test:26257/defaultdb?sslmode=verify-full", Engine.CockroachDb)]
+    [InlineData("Host=pg.example.test;Port=5432;Username=app;Password=pw;Database=app", Engine.Pg)]
+    [InlineData("postgres://app:pw@pg.example.test/app", Engine.Pg)]
+    [InlineData("postgresql://app@crdb.example.test/defaultdb?port=26257&sslmode=verify-full", Engine.CockroachDb)]
+    [InlineData("postgresql://app@h:26257/db?port=5432", Engine.Pg)]
+    [InlineData("postgresql://app:p%3Aw@[::1]:26257/defaultdb", Engine.CockroachDb)]
+    [InlineData("Server=h;Port=3306;User ID=u;Password=pw", Engine.MySql)]
+    public async Task The_shipped_build_reads_pasted_strings_for_the_engine_they_name(string connectionString, Engine expected)
+    {
+        // The profile's port and the ranking read the same port (the URI's, or its port= parameter).
+        if (connectionString.Contains("://", StringComparison.Ordinal))
+        {
+            var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
+            var parsed = new PostgresProvider().ParseConnectionString(connectionString, basis);
+            Assert.Equal(parsed.Profile.Port?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(connectionString).GetValueOrDefault("Port"));
+        }
+        await ReadsPastedStringAs(connectionString, expected);
+    }
+
+    [Theory]
+    [InlineData("postgres://u@h/db", null)]
+    [InlineData("postgresql://u@h:0/db", null)]
+    [InlineData("postgresql://u@h:26257/db", "26257")]
+    [InlineData("POSTGRESQL://u@h/db?PORT=5433&port=26257", "26257")]
+    [InlineData("postgresql://u:p@ss@h:26257/db", null)] // an unescaped @ in the password: not a URI either reader takes
+    [InlineData("postgresql://h1:5432,h2:5432/db", null)]
+    public void A_postgres_uri_gives_only_its_port(string uri, string? port)
+    {
+        var keys = Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(uri);
+        Assert.Equal(port, keys.GetValueOrDefault("Port"));
+        Assert.True(keys.Count == (port == null ? 0 : 1));
+    }
+
+    static async Task ReadsPastedStringAs(string connectionString, Engine expected)
+    {
+        var dir = Directory.CreateTempSubdirectory("qpaste-").FullName;
+        try
+        {
+            var services = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance,
+                new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null)), dir);
+            await using (services)
+            {
+                var rpc = new RpcServer(services, () => { });
+                foreach (var basisEngine in new[] { Engine.Mssql, Engine.Pg, Engine.MySql })
+                {
+                    var basis = new Profile { Id = "", Name = "", Engine = basisEngine, Auth = basisEngine == Engine.Mssql ? AuthKind.Sql : AuthKind.Password };
+                    var r = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = connectionString });
+                    Assert.True(expected == r.Profile.Engine, $"basis {basisEngine}: read as {r.Profile.Engine}, expected {expected}");
+                }
             }
         }
         finally { Directory.Delete(dir, true); }

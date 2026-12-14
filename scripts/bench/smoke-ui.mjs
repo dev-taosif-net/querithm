@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
 // Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb | --clickhouse]
-// --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach), with the
-// hidden engine exposed by the dev setting.
+// --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach).
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
-// --tidb (Phase D7): only the TiDB workflow, with the hidden engine exposed by the dev setting, on the TiDB single server
-// alone (docker compose --profile tidb up -d --wait tidb).
-// --clickhouse (Phase D5): only the ClickHouse workflow, on the ClickHouse fixture alone, with the hidden engine exposed by
-// the dev setting (QUERITHM_DEV_ENGINES=clickhouse) as a developer would; a default build must not offer it.
+// --tidb (Phase D7): only the TiDB workflow, on the TiDB single server alone (docker compose --profile tidb up -d --wait tidb).
+// --clickhouse (Phase D5): only the ClickHouse workflow, on the ClickHouse fixture alone.
+// Every run is a default build: CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -89,13 +87,11 @@ if (!process.argv.includes("--no-build") || !existsSync(path.join(root, "dist", 
 }
 
 const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], {
-  // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). No QUERITHM_DEV_ENGINES:
-  // the engine picker must offer SQLite, MySQL and DuckDB (they left the hidden-engine flag in 0.2.0) and Oracle (it left
-  // it on 2026-11-15) in a default build, --oracle included.
-  // --cockroach / --tidb / --clickhouse expose CockroachDB (Phase D6) / TiDB (Phase D7) / ClickHouse (Phase D5), hidden behind
-  // the dev setting; the default run checks the picker does not offer TiDB, and the --oracle run (a default build) that it
-  // does not offer ClickHouse.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cockroachOnly ? "cockroachDb" : tidbOnly ? "tidb" : clickhouseOnly ? "clickhouse" : "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
+  // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). QUERITHM_DEV_ENGINES is
+  // cleared, so every run is a default build: the engine picker must offer SQLite, MySQL and DuckDB (they left the
+  // hidden-engine flag in 0.2.0), Oracle (2026-11-15) and CockroachDB, TiDB and ClickHouse (2026-12-14); the default run
+  // and the --oracle run check that it does.
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -301,7 +297,7 @@ try {
   // Welcome screen (no tab open): close the start tab, audit, then open a query tab from its primary button.
   // The start tab is untitled: it reads "Query1" (stored SQLQuery1.sql, §16 2026-11-19).
   await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => /^Close (SQL)?Query ?\d+$/.test(b.getAttribute("aria-label") ?? ""))?.click());
-  await page.waitForFunction(() => document.body.innerText.replace(/\u00a0/g, " ").includes("A SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, SQLite and DuckDB."), { timeout: 5_000 }).catch(() => errors.push("welcome screen did not appear after closing the last tab"));
+  await page.waitForFunction(() => document.body.innerText.replace(/\u00a0/g, " ").includes("A SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB."), { timeout: 5_000 }).catch(() => errors.push("welcome screen did not appear after closing the last tab"));
   await sleep(300);
   await shot("00-welcome");
   await page.evaluate(() => [...document.querySelectorAll(".q-btn-primary")].find((b) => b.textContent?.startsWith("+ New Query"))?.click());
@@ -320,8 +316,7 @@ try {
     }
   };
   const clickButton = (label) => page.evaluate((l) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === l || b.getAttribute("aria-label") === l)?.click(), label);
-  // Phase D6 (--cockroach): the hidden engine with the dev setting on (the bridge gets QUERITHM_DEV_ENGINES=cockroachDb), on
-  // the fixture's single secure node alone: the picker offers CockroachDB → a profile made in the dialog (TLS Require, the
+  // Phase D6 (--cockroach): a default build, on the fixture's single secure node alone: the picker offers CockroachDB → a profile made in the dialog (TLS Require, the
   // default) → a query to the grid → Cancel of a pg_sleep → the session runs the next statement → the explorer lists the
   // new table → the estimated plan opens from the text plan → a grid edit is applied and read back on the server.
   if (cockroachOnly) {
@@ -356,7 +351,7 @@ try {
     await sleep(800); // system.engines answers: the picker then offers the exposed engines
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("CockroachDB")), { timeout: 5_000 }).then(() => true, () => false);
-    if (!offered) errors.push(`cockroach: the picker does not offer CockroachDB with the dev setting on: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    if (!offered) errors.push(`cockroach: the picker does not offer CockroachDB in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
     await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("CockroachDB"))?.click());
     await sleep(300);
     const fill = (label, value) => page.evaluate((l) => {
@@ -482,7 +477,7 @@ try {
   // the warned downgrade) → a PL/SQL block with DBMS_OUTPUT and an ad-hoc :bind → result + message → a compile error that
   // jumps to its line and column → Cancel of a DBMS_SESSION.SLEEP → the session runs the next statement → the explorer.
   if (tidbOnly) {
-    // Phase D7 (--tidb): the dev setting exposes TiDB → the picker offers it with its port → a profile made in the dialog
+    // Phase D7 (--tidb): a default build offers TiDB → the picker offers it with its port → a profile made in the dialog
     // (Require: the fixture's certificate is its own CA) → a query → Cancel of a SLEEP keeps the session → the explorer
     // lists a new table → its rows are editable (TiDB's tables are transactional).
     console.log("[step] TiDB profile, query, cancel, explorer, grid edit");
@@ -516,7 +511,7 @@ try {
     await sleep(800); // system.engines answers: the picker then offers the exposed engines
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("TiDB")), { timeout: 5_000 }).then(() => true, () => false);
-    if (!offered) errors.push(`tidb: the picker does not offer TiDB with the dev setting on: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    if (!offered) errors.push(`tidb: the picker does not offer TiDB in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
     await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("TiDB"))?.click());
     await sleep(300);
     const portPlaceholder = await page.evaluate(() => {
@@ -650,9 +645,9 @@ try {
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database")), { timeout: 5_000 }).then(() => true, () => false);
     if (!offered) errors.push(`oracle: the picker does not offer Oracle in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
-    // Phase D5: ClickHouse is behind the hidden-engine flag, so a default build does not offer it.
-    if (await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("ClickHouse"))))
-      errors.push("the picker offers ClickHouse in a default build (it is a hidden engine)");
+    // ClickHouse left the hidden-engine flag on 2026-12-14: a default build offers it.
+    if (!(await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("ClickHouse")))))
+      errors.push("oracle: the picker does not offer ClickHouse in a default build");
     await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("Oracle Database"))?.click());
     await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] label')].some((l) => l.textContent?.trim() === "Service name"), { timeout: 5_000 })
       .catch(() => errors.push("oracle: the Service name field did not appear"));
@@ -922,7 +917,7 @@ try {
       await sleep(400);
     }
   } else if (clickhouseOnly) {
-    // Phase D5 (--clickhouse): the hidden engine exposed by the dev setting, on the ClickHouse fixture (docker compose
+    // Phase D5 (--clickhouse): a default build, on the ClickHouse fixture (docker compose
     // --profile clickhouse up -d --wait clickhouse) alone: the picker offers ClickHouse → a profile made in the dialog (plain
     // HTTP, the warned downgrade) → a query with unsigned and nested values → a SET refused with its reason → Cancel of a
     // long aggregation (stopped on the server by its query id) → the session runs the next statement → the explorer.
@@ -957,7 +952,7 @@ try {
     await sleep(800); // system.engines answers: the picker then offers the exposed engines
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("ClickHouse")), { timeout: 5_000 }).then(() => true, () => false);
-    if (!offered) errors.push(`clickhouse: the picker does not offer ClickHouse with the dev setting: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
+    if (!offered) errors.push(`clickhouse: the picker does not offer ClickHouse in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
     await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim().startsWith("ClickHouse"))?.click());
     await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] label')].some((l) => l.textContent?.trim() === "Database"), { timeout: 5_000 })
       .catch(() => errors.push("clickhouse: the Database field did not appear"));
@@ -2082,8 +2077,9 @@ try {
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction((label) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim() === label), { timeout: 5_000 }, e.label).then(() => true, () => false);
     if (!offered) errors.push(`${e.key}: the engine picker does not offer ${e.label} in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
-    // Phase D7: TiDB stays behind the dev setting in a default build.
-    if (await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("TiDB")))) errors.push(`${e.key}: the picker offers the hidden TiDB engine in a default build`);
+    // CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14: a default build offers them.
+    for (const name of ["CockroachDB", "TiDB", "ClickHouse"])
+      if (!(await page.evaluate((n) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith(n)), name))) errors.push(`${e.key}: the picker does not offer ${name} in a default build`);
     if (!(await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database"))))) errors.push(`${e.key}: the picker does not offer Oracle in a default build`);
     await page.evaluate((label) => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim() === label)?.click(), e.label);
     await page.waitForFunction(() => [...document.querySelectorAll('[role="dialog"] button')].some((b) => b.textContent === "Pick file…"), { timeout: 5_000 })

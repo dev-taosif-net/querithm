@@ -306,6 +306,18 @@ public class MySqlProvider : IDbProvider
         return missing != null ? new TracedOrigins(origins, $"{missing} is not in this database's cached metadata (a TEMPORARY table never is)", Stale: true) : new TracedOrigins(origins, elsewhere);
     }
 
+    /// <summary>
+    /// Why this provider will not use the server its handshake describes, or null. A TiDB server under a MySQL / MariaDB
+    /// profile is refused (owner decision 2026-12-14, when TiDB left the dev setting): it speaks MySQL's protocol, but its
+    /// plans (no FORMAT=JSON), executable comments and transaction rules are TiDB's, which only a TiDB profile handles.
+    /// Only a TiDB a TiDB profile opens (8.5 and later): an older one is refused there, so it keeps opening here as before
+    /// rather than being reachable by no connection at all.
+    /// </summary>
+    protected internal virtual string? RefuseServer(string serverVersion) =>
+        serverVersion.Contains("TiDB", StringComparison.OrdinalIgnoreCase) && TiDbProvider.ServerRefusal(serverVersion) == null ? TiDbUnderMySqlRefusal : null;
+
+    public const string TiDbUnderMySqlRefusal = "This server is TiDB. Use a TiDB connection for it: a MySQL / MariaDB connection does not know TiDB's plans, comments and transaction rules.";
+
     public virtual async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
         var connectionString = BuildConnectionString(profile, secret, database);
@@ -324,6 +336,8 @@ public class MySqlProvider : IDbProvider
         try
         {
             await c.OpenAsync(ct).ConfigureAwait(false);
+            // The handshake's version names the product, so this costs no round trip.
+            if (RefuseServer(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
             // The catalog markers hash GROUP_CONCAT output: the default 1 KB limit would truncate it silently.
             await using var cmd = c.CreateCommand();
             cmd.CommandText = "SET SESSION group_concat_max_len = 16777216";

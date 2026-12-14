@@ -277,6 +277,26 @@ public sealed class TiDbProviderRulesTests
         Assert.Contains("MySQL / MariaDB connection", TiDbProvider.ServerRefusal("11.8.9-MariaDB-ubu2404"));
         Assert.Contains("8.5 and later", TiDbProvider.ServerRefusal("8.0.11-TiDB-v7.5.2"));
         Assert.Contains("8.5 and later", TiDbProvider.ServerRefusal("8.0.11-TiDB-vX"));
+        // The open path asks the provider's hook, so a TiDB profile refuses what ServerRefusal refuses.
+        Assert.Equal(TiDbProvider.ServerRefusal("8.4.13"), P.RefuseServer("8.4.13"));
+        Assert.Null(P.RefuseServer("8.0.11-TiDB-v8.5.8"));
+    }
+
+    /// <summary>Since TiDB left the dev setting (2026-12-14), a MySQL / MariaDB profile refuses a TiDB server a TiDB profile opens, and keeps MySQL's and MariaDB's.</summary>
+    [Fact]
+    public void A_mysql_profile_refuses_a_tidb_server_and_opens_mysql_and_mariadb()
+    {
+        var my = new MySqlProvider();
+        Assert.Equal(MySqlProvider.TiDbUnderMySqlRefusal, my.RefuseServer("8.0.11-TiDB-v8.5.8"));
+        Assert.Equal(MySqlProvider.TiDbUnderMySqlRefusal, my.RefuseServer("8.0.11-TiDB-v9.0.0"));
+        // A TiDB older than a TiDB profile opens keeps opening as MySQL: refused by both it would be reachable by neither.
+        Assert.Null(my.RefuseServer("5.7.25-TiDB-v6.5.0"));
+        Assert.Null(my.RefuseServer("8.0.11-TiDB-v7.5.2-serverless"));
+        Assert.NotNull(TiDbProvider.ServerRefusal("8.0.11-TiDB-v7.5.2-serverless"));
+        Assert.Contains("Use a TiDB connection", MySqlProvider.TiDbUnderMySqlRefusal);
+        Assert.Null(my.RefuseServer("8.4.13"));
+        Assert.Null(my.RefuseServer("11.8.9-MariaDB-ubu2404"));
+        Assert.Null(my.RefuseServer("5.7.44-log"));
     }
 
     /// <summary>Releases before the pinned 8.5 LTS (no fixture runs them) are refused at connect, with the version said.</summary>

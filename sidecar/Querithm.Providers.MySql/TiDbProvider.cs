@@ -9,7 +9,7 @@ using Querithm.Intelligence.MySql;
 namespace Querithm.Providers.MySql;
 
 /// <summary>
-/// TiDB (Phase D7, hidden engine behind the dev setting): its own engine on the MySQL provider (MySqlConnector, MySQL's
+/// TiDB (Phase D7, exposed 2026-12-14): its own engine on the MySQL provider (MySqlConnector, MySQL's
 /// dialect), so its capabilities differ from MySQL's by product (§16, 2026-12-08). Measured on TiDB 8.5.8 (the pinned
 /// fixture) and kept where it differs from MySQL:
 /// <list type="bullet">
@@ -103,6 +103,8 @@ public sealed class TiDbProvider : MySqlProvider
         return null;
     }
 
+    protected internal override string? RefuseServer(string serverVersion) => ServerRefusal(serverVersion);
+
     public override string BuildConnectionString(Profile p, string? secret, string? database)
     {
         // No command timeout in the driver: its timeout cancel breaks a TiDB connection (max_execution_time instead).
@@ -112,10 +114,10 @@ public sealed class TiDbProvider : MySqlProvider
 
     public override async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
+        // base.OpenAsync refuses a server that is not TiDB (or too old) through RefuseServer, before its own round trip.
         var c = await base.OpenAsync(profile, secret, database, file, ct).ConfigureAwait(false);
         try
         {
-            if (ServerRefusal(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
             // The profile's command timeout, in TiDB's own terms: max_execution_time stops a read-only statement past it
             // with 3024 and leaves the connection as it was. Writes are not bounded by it (TiDB applies it to reads only).
             // One round trip with the connection's own id (see ConnectionIdOf).

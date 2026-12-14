@@ -82,19 +82,19 @@ const FIELDS: Record<Engine, EngineFields> = {
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
     aliases: "oracle ora plsql pl/sql",
   },
-  // Phase D7 (hidden engine): MySqlConnector's keywords; TiDB listens on 4000.
+  // Phase D7: MySqlConnector's keywords; TiDB listens on 4000.
   tiDb: {
     connectionStringExample: "Server=localhost;Port=4000;User ID=root;Password=…;Database=…",
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
     aliases: "tidb ti db pingcap",
   },
-  // Phase D5 (hidden engine): the driver's keywords; HTTPS checks the certificate by default, Require skips the check.
+  // Phase D5: the driver's keywords; HTTPS checks the certificate by default, Require skips the check.
   clickHouse: {
     connectionStringExample: "Host=localhost;Port=8443;Protocol=https;Username=default;Password=…;Database=default",
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
     aliases: "clickhouse click house olap analytics",
   },
-  // Phase D6 (hidden engine): libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
+  // Phase D6: libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
   cockroachDb: {
     connectionStringExample: "Host=localhost;Port=26257;Database=defaultdb;Username=app;Password=…  or  postgresql://…",
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],

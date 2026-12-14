@@ -54,7 +54,7 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
       uint8: [0n, 255n], uint16: [0n, 65535n], uint32: [0n, 4294967295n], uint64: [0n, (1n << 64n) - 1n], uint128: [0n, (1n << 128n) - 1n],
     },
   },
-  // Phase D6 (hidden engine; grid edit refused in the sidecar): PostgreSQL's input rules — DECIMAL and FLOAT take NaN
+  // Phase D6 (grid edit since D6, keys from the primary key): PostgreSQL's input rules — DECIMAL and FLOAT take NaN
   // and Infinity, BYTES reads \x hex, no money type.
   cockroachDb: { nanInfinity: true, moneyIsNumber: false, timestampIsDateTime: true, byteaHex: true, anyValue: false },
 };

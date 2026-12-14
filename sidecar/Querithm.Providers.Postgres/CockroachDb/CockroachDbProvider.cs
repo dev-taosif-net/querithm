@@ -8,7 +8,7 @@ using Querithm.Intelligence.PgSql;
 namespace Querithm.Providers.Postgres.CockroachDb;
 
 /// <summary>
-/// CockroachDB (Phase D6, hidden engine) over Npgsql's PostgreSQL wire protocol. Its own <see cref="Engine"/> and
+/// CockroachDB (Phase D6, exposed 2026-12-14) over Npgsql's PostgreSQL wire protocol. Its own <see cref="Engine"/> and
 /// <see cref="Dialect"/> (language calls route by dialect, §16 D6), living in the PostgreSQL provider's assembly: the
 /// transport — data sources, TLS and SSH routing, cleartext refusal, notices, parameters, value reading — is the
 /// PostgreSQL provider's, reached through <see cref="_pg"/> with CockroachDB's defaults (port 26257, database
@@ -21,7 +21,7 @@ public sealed class CockroachDbProvider : IDbProvider
     public const int DefaultPort = 26257;
     public const string DefaultDatabaseName = "defaultdb";
 
-    readonly PostgresProvider _pg = new();
+    readonly PostgresProvider _pg = new() { AcceptsCockroachDb = true };
 
     /// <summary>The product a connection reported at open (its <c>version()</c>), until the connection is collected.</summary>
     static readonly ConditionalWeakTable<DbConnection, ProductInfo> Products = new();
@@ -107,7 +107,7 @@ public sealed class CockroachDbProvider : IDbProvider
         version != null && int.TryParse(version.Split('.')[0], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var m) ? m : null;
 
     public const string NotCockroachRefusal =
-        "This server is not CockroachDB (it answered as PostgreSQL). Use a PostgreSQL profile for it.";
+        "This server is not CockroachDB (it answered as PostgreSQL). Use a PostgreSQL connection for it.";
 
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {

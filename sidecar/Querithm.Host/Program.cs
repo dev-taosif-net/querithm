@@ -113,7 +113,7 @@ if (args is ["--self-test"])
     }
     catch (Exception ex) { Console.Error.WriteLine($"mysql self-test error: {ex.GetType().Name}: {ex.Message}"); }
     Console.Error.WriteLine($"mysql {(mysqlOk ? "ok" : "FAILED")}");
-    // Phase D7 (hidden engine): TiDB as trimmed — no driver command timeout (its cancel breaks TiDB connections), the
+    // Phase D7: TiDB as trimmed — no driver command timeout (its cancel breaks TiDB connections), the
     // table-format plan through System.Text.Json nodes, and the guard reading TiDB's /*T! comments as code.
     var tidbOk = false;
     try

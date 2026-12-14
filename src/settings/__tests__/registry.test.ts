@@ -34,11 +34,11 @@ describe("settings registry", () => {
     expect(defOf("mysqlLineCommentStyle").engine).toEqual({ only: "mySql", other: "The other engines always use -- for line comments." });
     expect(defOf("newlineBeforeJoin").engine!.other).toMatch(/^On the other engines, Format document decides JOIN/);
     // Every engine with Explain analyze… is named, by the menu item it really has (not "Actual plan").
-    // A hidden engine (CockroachDB, Phase D6; TiDB, Phase D7) is not named in these fixed texts until it is exposed.
+    // A hidden engine would not be named in these fixed texts until it is exposed (none is since 2026-12-14).
     const analyze = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].actualPlan === "explainAnalyze");
-    expect(analyze).toEqual(expect.arrayContaining(["pg", "duckDb", "oracle"]));
+    expect(analyze).toEqual(expect.arrayContaining(["pg", "duckDb", "oracle", "cockroachDb", "tiDb"]));
     for (const e of analyze) expect(defOf("statisticsTime").engine!.other).toContain(ENGINES[e].listLabel);
-    expect(defOf("statisticsTime").engine!.other).toBe("PostgreSQL, Oracle and DuckDB: use Plan ▸ Explain analyze… for server timings.");
+    expect(defOf("statisticsTime").engine!.other).toBe("PostgreSQL, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze… for server timings.");
     expect(defOf("statisticsIo").engine!.other).toBe("PostgreSQL and Oracle: use Plan ▸ Explain analyze… for reads.");
   });
 

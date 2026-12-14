@@ -14,8 +14,8 @@ using Querithm.Intelligence.ClickHouse;
 namespace Querithm.Providers.ClickHouse;
 
 /// <summary>
-/// ClickHouse (Phase D5) through the official ClickHouse.Driver over HTTP(S), a hidden engine behind the dev setting until
-/// its release gates pass and the owner exposes it. Pooled connections (each with an HTTP client of its own); HTTPS with the
+/// ClickHouse (Phase D5) through the official ClickHouse.Driver over HTTP(S), exposed on 2026-12-14 after
+/// its release gates (owner decision). Pooled connections (each with an HTTP client of its own); HTTPS with the
 /// certificate checked by default; one statement per request, each under an explicit query id that Cancel stops on the
 /// server (<c>KILL QUERY WHERE query_id = …</c>) while the read is cut here at once. HTTP keeps no session, so transactions,
 /// SET / USE and temporary tables are refused with the reason, and so are grid edits (a sorting key is no row key), import

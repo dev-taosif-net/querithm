@@ -170,7 +170,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: true,
   },
-  // Phase D5 (hidden engine). A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
+  // Phase D5. A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
   // or not; backticks (or double quotes) delimit them, and a backslash escapes inside strings and quoted names.
   clickHouse: {
     label: "ClickHouse SQL",
@@ -187,7 +187,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
   },
-  // Phase D6 (hidden engine): PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
+  // Phase D6: PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
   // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
   // standard_conforming_strings is always on, so a backslash is literal and needs no E'' string.
   cockroachDb: {
@@ -280,8 +280,8 @@ export interface EngineTraits {
   /**
    * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
    * exposes it (`system.engines`), and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer,
-   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today: ClickHouse
-   * (Phase D5), CockroachDB (Phase D6) and TiDB (Phase D7).
+   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today none: ClickHouse
+   * (Phase D5), CockroachDB (Phase D6) and TiDB (Phase D7) left it on 2026-12-14.
    */
   hidden: boolean;
 }
@@ -492,7 +492,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     locations: ["server"],
     hidden: false,
   },
-  // Phase D6, hidden engine. Execution, explorer, scripting, completion and estimated / actual text plans; editing, import,
+  // Phase D6 (exposed 2026-12-14). Execution, explorer, scripting, completion and estimated / actual text plans; editing, import,
   // compare, rename and the monitor work as proven on the fixture; trace and the debugger are off (ARCHITECTURE §16 D6).
   cockroachDb: {
     label: "CockroachDB",
@@ -528,9 +528,9 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
-    hidden: true,
+    hidden: false,
   },
-  // Phase D7, hidden engine (the picker offers only what the sidecar exposes; it is behind the dev setting). TiDB speaks
+  // Phase D7 (exposed 2026-12-14; the picker offers only what the sidecar exposes). TiDB speaks
   // MySQL's dialect: the editor's lang.* calls go to MySQL's service; the run's guard, plans, history redaction and the
   // row-limit stop use TiDB's reading in the sidecar (its /*T! comments as code). No stored routines, triggers or events;
   // actual plans are EXPLAIN ANALYZE of SELECT / TABLE only, in a transaction rolled back. Completion adds TiDB's own
@@ -566,9 +566,9 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
-    hidden: true,
+    hidden: false,
   },
-  // Phase D5, hidden engine behind the dev setting (QUERITHM_DEV_ENGINES / dev.engines = clickhouse). HTTPS on 8443 by
+  // Phase D5 (exposed 2026-12-14). HTTPS on 8443 by
   // default; the sidecar refuses transactions, grid edits, import and compare with the reason, and EXPLAIN never
   // runs the query, so there is only the estimated plan.
   clickHouse: {
@@ -602,7 +602,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     locations: ["server"],
-    hidden: true,
+    hidden: false,
   },
 };
 

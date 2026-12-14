@@ -182,7 +182,7 @@ public sealed class CockroachDbSecurityTests
     public async Task While_hidden_a_CockroachDB_profile_never_saves_or_opens()
     {
         var dir = Directory.CreateTempSubdirectory("qcrdb-hidden-").FullName;
-        var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
+        var registry = new ProviderRegistry(EngineSetup.Providers(dir), ProviderRegistry.HiddenEngines([Engine.CockroachDb], null));
         await using (var services = Services.Create(LocalStore.InMemory(), new CapturingFrames(), new CapturingNotifier(), NullLoggerFactory.Instance, registry, dir))
         {
             var rpc = new RpcServer(services, () => { });

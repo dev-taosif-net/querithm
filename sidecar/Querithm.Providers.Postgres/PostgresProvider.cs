@@ -451,6 +451,7 @@ public sealed class PostgresProvider : IDbProvider
         try
         {
             await conn.OpenAsync(ct).ConfigureAwait(false);
+            if (!AcceptsCockroachDb && IsCockroachDb(conn.PostgresParameters)) throw new NotSupportedException(CockroachDbUnderPostgresRefusal);
             return conn;
         }
         catch (Exception ex)
@@ -461,6 +462,21 @@ public sealed class PostgresProvider : IDbProvider
             throw;
         }
     }
+
+    /// <summary>
+    /// Set by the CockroachDB provider, which opens through this one. A PostgreSQL profile refuses a CockroachDB server
+    /// (owner decision 2026-12-14, when CockroachDB left the dev setting): its catalog reads fail on columns CockroachDB
+    /// lacks (xmin), and its plans and transaction rules are CockroachDB's, which only a CockroachDB profile handles.
+    /// </summary>
+    internal bool AcceptsCockroachDb { get; init; }
+
+    /// <summary>
+    /// CockroachDB reports a <c>crdb_version</c> run-time parameter at sign-in (PostgreSQL never does), so the check needs
+    /// no round trip.
+    /// </summary>
+    internal static bool IsCockroachDb(IReadOnlyDictionary<string, string> parameters) => parameters.ContainsKey("crdb_version");
+
+    public const string CockroachDbUnderPostgresRefusal = "This server is CockroachDB. Use a CockroachDB connection for it: a PostgreSQL connection cannot read CockroachDB's catalog, plans and transaction rules.";
 
     internal const string CleartextRefused =
         "This server asked for the password in plain text, which Querithm sends only over a verified connection: set Encryption to Verify full (with the server's CA if it is not publicly trusted) and test again.";

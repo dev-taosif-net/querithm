@@ -143,19 +143,18 @@ describe("Oracle (Phase D4, hidden engine)", () => {
 
 describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
-    expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle"]);
+    expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle", "cockroachDb", "tiDb", "clickHouse"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    // A hidden engine (CockroachDB, Phase D6; TiDB, Phase D7: behind the sidecar's dev setting) is in none of the lists
-    // Querithm names itself by until it is exposed.
+    // A hidden engine is in none of the lists Querithm names itself by until it is exposed. None is since 2026-12-14
+    // (ClickHouse, Phase D5; CockroachDB, Phase D6; TiDB, Phase D7 left the sidecar's dev setting).
     expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
-    expect(ENGINES.tiDb.hidden).toBe(true);
-    expect(ENGINES.cockroachDb.hidden).toBe(true);
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual([]);
     for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e) && !ENGINES[e].hidden);
   });
 
   it("joins list labels without a serial comma, with and / or", () => {
-    expect(engineNames(ENGINES_BY_PLACE)).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, SQLite and DuckDB");
-    expect(engineNames(SERVER_ENGINES, "or")).toBe("SQL Server, PostgreSQL, MySQL / MariaDB or Oracle");
+    expect(engineNames(ENGINES_BY_PLACE)).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB");
+    expect(engineNames(SERVER_ENGINES, "or")).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB or ClickHouse");
     expect(engineNames(["sqlite", "duckDb"], "or")).toBe("SQLite or DuckDB");
     expect(engineNames(["pg"])).toBe("PostgreSQL");
     expect(engineNames([])).toBe("");
@@ -201,13 +200,13 @@ describe("dialect table", () => {
   });
 });
 
-describe("ClickHouse (Phase D5, hidden engine)", () => {
-  it("is known to the editor but not named where Querithm lists the engines it works with", () => {
+describe("ClickHouse (Phase D5)", () => {
+  it("is named where Querithm lists the engines it works with since it left the dev setting", () => {
     expect(ENGINE_LIST).toContain("clickHouse");
-    expect(ENGINES.clickHouse.hidden).toBe(true);
-    expect(ENGINES_BY_PLACE).not.toContain("clickHouse");
-    expect(SERVER_ENGINES).not.toContain("clickHouse");
-    expect(engineNames(ENGINES_BY_PLACE)).not.toContain("ClickHouse");
+    expect(ENGINES.clickHouse.hidden).toBe(false);
+    expect(ENGINES_BY_PLACE).toContain("clickHouse");
+    expect(SERVER_ENGINES).toContain("clickHouse");
+    expect(engineNames(ENGINES_BY_PLACE)).toContain("ClickHouse");
   });
 
   it("names compare exactly, backticks escape with a backslash, a USE is not offered (no session)", () => {
@@ -348,25 +347,25 @@ describe("helpers", () => {
   });
 });
 
-// Phase D6: CockroachDB, a hidden engine of its own on PostgreSQL's lexical language.
+// Phase D6: CockroachDB, an engine of its own on PostgreSQL's lexical language (exposed 2026-12-14).
 describe("CockroachDB", () => {
-  it("is a server engine with CockroachDB's defaults, its own dialect and Monaco language, and hidden", () => {
+  it("is a server engine with CockroachDB's defaults, its own dialect and Monaco language", () => {
     expect(ENGINES.cockroachDb).toMatchObject({
       label: "CockroachDB", shortLabel: "CockroachDB", dialect: "cockroachDb", language: "cockroachdb", defaultSchema: "public", defaultPort: 26257,
       defaultAuth: "password", defaultDatabase: "defaultdb", actualPlan: "explainAnalyze", trace: false, debugger: false, monitor: true,
-      triggerFunctions: true, procedures: true, locations: ["server"], hidden: true,
+      triggerFunctions: true, procedures: true, locations: ["server"], hidden: false,
     });
     expect(ENGINES.cockroachDb.actualPlanConfirm).toContain("DDL and TRUNCATE are refused");
-    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cockroachDb", "tiDb", "clickHouse"]);
     expect(dialectOf("cockroachDb")).toBe("cockroachDb");
     expect(languageOf("cockroachDb")).toBe("cockroachdb");
     expect(dialectForLanguage("cockroachdb")).toBe("cockroachDb");
   });
 
-  it("stays out of the fixed lists of the engines Querithm works with while hidden", () => {
-    expect(SERVER_ENGINES).not.toContain("cockroachDb");
-    expect(ENGINES_BY_PLACE).not.toContain("cockroachDb");
-    expect(engineNames(ENGINES_BY_PLACE)).not.toContain("CockroachDB");
+  it("is in the fixed lists of the engines Querithm works with", () => {
+    expect(SERVER_ENGINES).toContain("cockroachDb");
+    expect(ENGINES_BY_PLACE).toContain("cockroachDb");
+    expect(engineNames(ENGINES_BY_PLACE)).toContain("CockroachDB");
+    expect(engineNames(ENGINES_BY_PLACE)).toContain("TiDB");
   });
 
   it("reads names and strings as PostgreSQL does, without E'' (standard_conforming_strings is always on)", () => {
