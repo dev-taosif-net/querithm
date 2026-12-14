@@ -56,7 +56,7 @@ describe("Appearance → Readability", () => {
     expect(preset("Comfortable")).toBeChecked();
     expect(preset("Custom")).toBeDisabled();
     await user.click(preset("Large"));
-    expect(useSettings.getState()).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy" });
+    expect(useSettings.getState()).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "comfortable" });
     expect(preset("Large")).toBeChecked();
     await raf();
     await waitFor(() => expect(status()).toBe("Readability Large: editor font 15 px, results grid font 14 px."));
@@ -70,13 +70,13 @@ describe("Appearance → Readability", () => {
   });
 
   it("the preview is hidden from screen readers and is drawn at the chosen sizes", () => {
-    useSettings.setState({ gridFontSize: 14, gridRowDensity: "roomy", editorFontSize: 15 });
+    useSettings.setState({ gridFontSize: 14, gridRowDensity: "compact", editorFontSize: 15 });
     const { container } = open();
     const preview = container.ownerDocument.querySelector<HTMLElement>("[data-font-preview]")!;
     expect(preview).toHaveAttribute("aria-hidden", "true");
     expect(preview.querySelector<HTMLElement>("[data-font-preview-editor]")!.style.fontSize).toBe("15px");
     const grid = preview.querySelector<HTMLElement>("[data-font-preview-grid]")!;
-    expect(grid.dataset.rowHeight).toBe(String(gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "roomy" }).row));
+    expect(grid.dataset.rowHeight).toBe(String(gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "compact" }).row));
     expect(within(grid).getByText("NULL")).toBeInTheDocument();
     expect(grid.textContent).toContain("Left at the front desk");
   });
@@ -90,7 +90,7 @@ describe("Appearance → Readability", () => {
   });
 
   it("Reset fonts to defaults asks once and puts back only the font keys", async () => {
-    useSettings.setState({ editorFontSize: 18, gridRowDensity: "roomy", editorFontWeight: "500", wordWrap: true, uiScale: 120 });
+    useSettings.setState({ editorFontSize: 18, gridRowDensity: "compact", editorFontWeight: "500", wordWrap: true, uiScale: 120 });
     open();
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Reset fonts to defaults" }));
@@ -352,13 +352,16 @@ describe("Appearance → Results grid font", () => {
     expect(useSettings.getState()).toMatchObject({ gridFontFamily: "custom", gridFontCustom: "Consolas" });
   });
 
-  it("row height and weight are radio groups named for the grid", async () => {
+  it("density and weight are radio groups named for the grid; density offers Comfortable and Compact only", async () => {
     open();
     const user = userEvent.setup();
-    await user.click(within(screen.getByRole("radiogroup", { name: "Row height" })).getByRole("radio", { name: "Roomy" }));
+    expect(screen.queryByRole("radiogroup", { name: "Row height" })).toBeNull();
+    const density = screen.getByRole("radiogroup", { name: "Results grid Density" });
+    expect(within(density).getAllByRole("radio").map((r) => r.getAttribute("aria-label") ?? r.closest("label")?.textContent?.trim())).toEqual(["Comfortable", "Compact"]);
+    await user.click(within(density).getByRole("radio", { name: "Compact" }));
     await user.click(within(screen.getByRole("radiogroup", { name: "Results grid font Weight" })).getByRole("radio", { name: "Medium" }));
     await user.click(within(screen.getByRole("radiogroup", { name: "Editor font Weight" })).getByRole("radio", { name: "Semibold" }));
     await user.click(within(screen.getByRole("radiogroup", { name: "Line spacing" })).getByRole("radio", { name: "Tight" }));
-    expect(useSettings.getState()).toMatchObject({ gridRowDensity: "roomy", gridFontWeight: "500", editorFontWeight: "600", editorLineHeight: 150 });
+    expect(useSettings.getState()).toMatchObject({ gridRowDensity: "compact", gridFontWeight: "500", editorFontWeight: "600", editorLineHeight: 150 });
   });
 });

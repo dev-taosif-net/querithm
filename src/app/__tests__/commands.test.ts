@@ -353,7 +353,7 @@ describe("commands: keyboard dispatch", () => {
     await cmd("view.gridFontReset").run();
     expect(useSettings.getState()).toMatchObject({ editorFontSize: 13, gridFontSize: 12 });
     await cmd("view.readabilityLarge").run();
-    expect(useSettings.getState()).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy" });
+    expect(useSettings.getState()).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "comfortable" });
     await cmd("view.readabilityComfortable").run();
     useUi.setState({ dialogs: [] });
     await cmd("view.fontSettings").run();

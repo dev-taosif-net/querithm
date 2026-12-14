@@ -632,7 +632,7 @@ describe("sessions grid font", () => {
     push(snap([row(1, { login: "app" })]));
     expect(gridProps.current.theme.baseFontStyle).toBe("400 12px");
     try {
-      act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 16, gridFontWeight: "500", gridRowDensity: "roomy" }), true), true));
+      act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 16, gridFontWeight: "500", gridRowDensity: "compact" }), true), true));
       expect(gridProps.current.theme.fontFamily).toBe('"Hack", monospace');
       expect(gridProps.current.theme.baseFontStyle).toBe("500 16px");
     } finally {
@@ -652,7 +652,7 @@ describe("sessions grid font", () => {
     // Unmeasured (jsdom has no canvas), the advance is 12 px at 0.6 em, what the widths were set for: unchanged.
     expect(base[(gridProps.current.columns as { id: string }[]).findIndex((c) => c.id === "login")]).toBe(login.width);
     try {
-      const m = { ...gridMetrics({ gridFontSize: 16, gridFontWeight: "400", gridRowDensity: "roomy" }), advance: 9.6 };
+      const m = { ...gridMetrics({ gridFontSize: 16, gridFontWeight: "400", gridRowDensity: "compact" }), advance: 9.6 };
       act(() => useGridFont.setState(gridFontOf('"Hack", monospace', m, true), true));
       expect([gridProps.current.rowHeight, gridProps.current.headerHeight]).toEqual([m.row, m.headerRow]);
       expect(widths()).toEqual(base.map((w) => Math.round(w * (9.6 / SESSIONS_DESIGN_ADVANCE))));

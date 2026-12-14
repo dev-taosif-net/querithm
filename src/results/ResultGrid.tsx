@@ -428,6 +428,9 @@ const WIDTH_SAMPLE = 200;
 /** Text values wider than this many characters are cut with "…" (the user can widen the column). */
 const TEXT_CHARS = 34;
 const MIN_WIDTH = 48;
+/** Compact density's narrowest fitted column: room for one or two characters and the sort arrow over them. */
+const MIN_WIDTH_COMPACT = 28;
+const minWidth = (gm: GridMetrics) => (gm.compact ? MIN_WIDTH_COMPACT : MIN_WIDTH);
 /**
  * A header shows its whole name up to this many advances, 64 Latin characters or 32 wide (CJK, fullwidth) ones (the
  * column is made that wide even over a short value); only a longer name loses its middle to "…" ("customer_…line1"),
@@ -455,7 +458,7 @@ export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, g
   // A column holding NULL fits its chip (the word and NULL_CHIP_PAD each side), not the italic fallback. The advance is
   // kept to 1/100 px, so the word drawn (measured) may be up to 4 × 0.005 px wider than 4 advances: rounded up past it.
   const chip = nulls ? Math.ceil(4 * cellAdvance(gm) + 0.02) + 2 * NULL_CHIP_PAD + 2 * gm.padding : 0;
-  const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, chip, MIN_WIDTH), numeric ? Infinity : MAX_WIDTH);
+  const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, chip, minWidth(gm)), numeric ? Infinity : MAX_WIDTH);
   return Math.max(Math.round(value), labelWidth(c, gm));
 }
 
@@ -469,10 +472,29 @@ const MENU_SLOT = 30;
  * pointer, so the next click on the arrow would select the column instead. Rounded up, plus 1 px: the advance is kept
  * to 1/100 px, and fitMiddle keeps a name whole only when every unrounded advance fits (14 × 6.6 = 92.4 px rounded to
  * 92 cut "intLeaveTypeId" to "intLea…ypeId").
+ * Compact density keeps no slot: the name, its marks and the (smaller) padding on both sides; the arrow is drawn over
+ * the end of the name instead (compactArrow).
  */
 function labelWidth(c: ColumnModel, gm: GridMetrics): number {
   const m = markWidth(c, gm);
-  return Math.ceil(Math.min(advances(c.name), LABEL_MAX) * headerAdvance(gm)) + 1 + m.lead + m.nullable + gm.padding + MENU_SLOT;
+  return Math.ceil(Math.min(advances(c.name), LABEL_MAX) * headerAdvance(gm)) + 1 + m.lead + m.nullable + gm.padding + (gm.compact ? gm.padding : MENU_SLOT);
+}
+
+/** Half the width of the sort arrow (drawHeader): the sorted triangle is 9 px wide, the hover hint 7 px. */
+const ARROW_HALF = 4.5;
+/** Glide's resize edge at a header's right (its `edgeDetectionBuffer`): a press there resizes, never clicks. */
+const RESIZE_EDGE = 5;
+
+/**
+ * Compact density: the sort arrow's centre, at the right edge of the header less the padding and clear of the resize
+ * edge (over the end of the name, left to right names too); where the name is clipped so the arrow reads on it; and
+ * `hit`, from where a click sorts. Compact columns have no Glide menu (whose fixed 30 px box would cover most of a
+ * narrow header, so a click there could never select the column): onHeaderClicked sorts on a click from `hit` on.
+ */
+export function compactArrow(rect: { x: number; width: number }, gm: GridMetrics): { cx: number; clip: number; hit: number } {
+  const cx = rect.x + rect.width - Math.max(gm.padding, RESIZE_EDGE + 1) - ARROW_HALF;
+  const clip = cx - ARROW_HALF - 2;
+  return { cx, clip, hit: clip - 1 };
 }
 
 /**
@@ -694,11 +716,13 @@ type HeaderTheme = Pick<Theme, "cellHorizontalPadding" | "textHeader" | "textHea
  * The header's title, drawn over Glide's header background: the bold P / F / PF mark (key in --q-warn, foreign key in
  * --q-accent), the name with its middle cut to "…" in the room left, then "?" in the NULL color when the column is nullable (nothing
  * when nullability is unknown). On a selected header every mark takes the selected ink. A number column's title is
- * right-aligned over its values. `end` is where the title must stop (the sort arrow's slot when it shows).
+ * right-aligned over its values. `end` is where the title must stop (the sort arrow's slot when it shows). `clip`
+ * (compact density) hides what lies past it without moving or cutting a whole name, so the arrow drawn there sits over
+ * the end of the name and the name does not jump when the pointer comes and goes; a name already cut is cut before it.
  */
 export function drawHeaderTitle(
   ctx: CanvasRenderingContext2D, c: ColumnModel, theme: HeaderTheme, rect: { x: number; y: number; width: number; height: number },
-  opts: { selected: boolean; numeric: boolean; end?: number; colors: { pk: string; fk: string; nul: string }; metrics?: GridMetrics },
+  opts: { selected: boolean; numeric: boolean; end?: number; clip?: number; colors: { pk: string; fk: string; nul: string }; metrics?: GridMetrics },
 ) {
   const gm = opts.metrics ?? gridFontNow().metrics;
   const font = theme.headerFontFull ?? `${theme.headerFontStyle} ${theme.fontFamily}`;
@@ -707,12 +731,25 @@ export function drawHeaderTitle(
   const m = markWidth(c, gm);
   const pad = theme.cellHorizontalPadding;
   const left = rect.x + pad;
-  const right = opts.end ?? rect.x + rect.width - pad;
-  const name = fitMiddle(ctx, c.name, Math.max(0, right - left - m.lead - m.nullable), font);
+  let right = opts.end ?? rect.x + rect.width - pad;
+  let name = fitMiddle(ctx, c.name, Math.max(0, right - left - m.lead - m.nullable), font);
+  let clip = opts.clip;
+  if (clip !== undefined && name !== c.name) {
+    // Already cut to "customer_ad…line1": its end tells similar names apart, so it is cut again before the arrow
+    // instead of hidden under it.
+    right = clip;
+    clip = undefined;
+    name = fitMiddle(ctx, c.name, Math.max(0, right - left - m.lead - m.nullable), font);
+  }
   const nameW = textWidth(ctx, name, font);
   const x = opts.numeric ? Math.max(left, right - (m.lead + nameW + m.nullable)) : left;
   const y = rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font);
   ctx.save();
+  if (clip !== undefined) {
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, Math.max(0, clip - rect.x), rect.height);
+    ctx.clip();
+  }
   ctx.textAlign = "left";
   if (lead) {
     ctx.font = `800 ${gm.mark}px ${theme.fontFamily}`;
@@ -882,7 +919,7 @@ export function ResultGrid({
       rs.columns.map((c, i) => {
         const id = String(i);
         // Glide's accessible table reads the title; drawHeader draws it with its marks.
-        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, gf.metrics), hasMenu: true, menuIcon: "qEmpty" };
+        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, gf.metrics), hasMenu: !gf.metrics.compact, menuIcon: "qEmpty" };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rs.columns, widths, autoStamp, rs.sort?.col, rs.sort?.dir, gf],
@@ -988,18 +1025,23 @@ export function ResultGrid({
       const { ctx, columnIndex, menuBounds, isHovered, isSelected, theme: colTheme, rect } = args;
       const isSorted = rs.sort?.col === columnIndex;
       const c = rs.columns[columnIndex];
+      const arrowShown = isSorted || isHovered;
+      // Compact keeps no slot for the arrow: it sits over the end of the name, which is clipped there, not cut or moved.
+      const compact = gf.metrics.compact ? compactArrow(rect, gf.metrics) : null;
       if (c) {
         drawHeaderTitle(ctx, c, colTheme, rect, {
           selected: isSelected,
           numeric: c.kind === "number" || memory.auto?.num[String(columnIndex)] === true,
-          // Never under the sort arrow or the hover hint.
-          end: isSorted || isHovered ? menuBounds.x : undefined,
+          // Comfortable: never under the sort arrow or the hover hint.
+          end: arrowShown && !compact ? menuBounds.x : undefined,
+          clip: arrowShown && compact ? compact.clip : undefined,
           colors: markColors,
           metrics: gf.metrics,
         });
       }
+      const arrowX = compact ? compact.cx : menuBounds.x + menuBounds.width / 2;
       if (isSorted) {
-        const cx = menuBounds.x + menuBounds.width / 2;
+        const cx = arrowX;
         const cy = menuBounds.y + menuBounds.height / 2;
         ctx.save();
         ctx.beginPath();
@@ -1018,7 +1060,7 @@ export function ResultGrid({
         ctx.fill();
         ctx.restore();
       } else if (isHovered) {
-        const cx = menuBounds.x + menuBounds.width / 2;
+        const cx = arrowX;
         const cy = menuBounds.y + menuBounds.height / 2;
         ctx.save();
         ctx.fillStyle = isSelected ? colTheme.textHeaderSelected : colTheme.textHeader;
@@ -1055,9 +1097,16 @@ export function ResultGrid({
   // Glide already selects the column on mousedown, so decide from the selection as it was before the press.
   const downCols = useRef<CompactSelection | undefined>(undefined);
   const onHeaderClicked = useCallback(
-    (col: number, e?: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }) => {
+    (col: number, e?: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; localEventX?: number; bounds?: { width: number } }) => {
       const before = downCols.current ?? selection.columns;
       downCols.current = undefined;
+      // Compact: a plain click on the arrow (drawn over the end of the name) sorts. The new order clears the selection
+      // Glide made on mousedown, as a sort from Comfortable's menu slot does.
+      if (gf.metrics.compact && e?.bounds && e.localEventX !== undefined && !e.shiftKey && !e.ctrlKey && !e.metaKey
+        && e.localEventX >= compactArrow({ x: 0, width: e.bounds.width }, gf.metrics).hit) {
+        onHeaderMenuClick(col);
+        return;
+      }
       // A plain click on the only selected column deselects it; the next click selects it again.
       let cols = before.length === 1 && before.hasIndex(col) ? CompactSelection.empty() : CompactSelection.fromSingleSelection(col);
       if (e?.ctrlKey || e?.metaKey) {
@@ -1073,7 +1122,7 @@ export function ResultGrid({
         rows: CompactSelection.empty(),
       });
     },
-    [selection.columns],
+    [selection.columns, gf.metrics, onHeaderMenuClick],
   );
 
   const stage = useCallback(
@@ -1640,6 +1689,8 @@ export function ResultGrid({
       getCellsForSelection={true}
       // Keyed by the column's id (its model index), never its view position, so hiding or moving columns keeps widths.
       onColumnResize={(col, w, i) => setWidths((s) => ({ ...s, [col.id ?? String(i)]: w }))}
+      // Compact fits columns down to 28 px: Glide's default 50 would snap one to 50 on the first resize move.
+      minColumnWidth={gf.metrics.compact ? MIN_WIDTH_COMPACT : undefined}
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
       onCellActivated={openCell}

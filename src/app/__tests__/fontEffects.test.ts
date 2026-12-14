@@ -365,7 +365,7 @@ describe("fontKey", () => {
     const base = fontKey(settings());
     for (const over of [
       { editorFontFamily: "jetbrains-mono" }, { editorFontCustom: "X" }, { editorFontSize: 15 }, { editorFontWeight: "500" }, { editorLineHeight: 150 },
-      { gridFontFamily: "system" }, { gridFontCustom: "Y" }, { gridFontSize: 13 }, { gridFontWeight: "600" }, { gridRowDensity: "roomy" },
+      { gridFontFamily: "system" }, { gridFontCustom: "Y" }, { gridFontSize: 13 }, { gridFontWeight: "600" }, { gridRowDensity: "compact" },
     ] as Partial<Settings>[]) expect(fontKey(settings(over))).not.toBe(base);
     expect(fontKey(settings({ minimap: false, theme: "light" }))).toBe(base);
   });
@@ -373,7 +373,7 @@ describe("fontKey", () => {
 
 describe("start cache (querithm.fontBoot)", () => {
   it("keeps the font settings and draws them before the settings load, so the loaded ones change nothing", () => {
-    const mine = settings({ editorFontFamily: "jetbrains-mono", editorFontSize: 15, gridFontFamily: "custom", gridFontCustom: "M+ 1m", gridRowDensity: "roomy" });
+    const mine = settings({ editorFontFamily: "jetbrains-mono", editorFontSize: 15, gridFontFamily: "custom", gridFontCustom: "M+ 1m", gridRowDensity: "compact" });
     keepFontBoot(mine);
     resetFontEffects(); // a new start: the cache is read again
     const before = { ...defaultSettings, loaded: false };

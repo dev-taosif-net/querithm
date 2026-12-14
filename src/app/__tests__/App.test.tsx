@@ -539,7 +539,7 @@ describe("App", () => {
       act(() => useSettings.setState({ editorFontSize: 20 } as any));
       expect(h.applyFonts).toHaveBeenCalledTimes(1);
       expect(h.refresh).not.toHaveBeenCalled();
-      act(() => useSettings.setState({ gridFontSize: 15, gridRowDensity: "roomy" } as any));
+      act(() => useSettings.setState({ gridFontSize: 15, gridRowDensity: "compact" } as any));
       expect(h.applyFonts).toHaveBeenCalledTimes(2);
       act(() => useSettings.setState({ wordWrap: !useSettings.getState().wordWrap } as any));
       expect(h.applyFonts).toHaveBeenCalledTimes(2);

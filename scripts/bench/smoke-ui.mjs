@@ -1097,10 +1097,10 @@ try {
     });
     if (editorPx === null) console.log("[skip] fonts: no editor open to measure");
     else if (editorPx !== "15px") errors.push(`fonts: Large left the editor at ${editorPx}, expected 15px`);
-    // gridMetrics(14 px, roomy).row = round(14 × 4/3) + 10 = 29 (src/theme/fonts.ts). The attribute is the rendering half's.
+    // gridMetrics(14 px, comfortable).row = round(14 × 4/3) + 6 = 25 (src/theme/fonts.ts). The attribute is the rendering half's.
     const gridRow = await page.evaluate(() => document.querySelector("[data-q-grid-row]")?.getAttribute("data-q-grid-row") ?? null);
     if (gridRow === null) console.log("[skip] fonts: no grid with data-q-grid-row on screen");
-    else if (gridRow !== "29") errors.push(`fonts: Large drew grid rows of ${gridRow} px, expected 29`);
+    else if (gridRow !== "25") errors.push(`fonts: Large drew grid rows of ${gridRow} px, expected 25`);
     await openAppearance();
     await page.focus("#setting-editorFontFamily");
     await page.keyboard.press("End");

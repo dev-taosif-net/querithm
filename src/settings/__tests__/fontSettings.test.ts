@@ -32,7 +32,7 @@ describe("Readability presets", () => {
     expect(READABILITY.map((r) => [r.id, r.values])).toEqual([
       ["compact", { editorFontSize: 12, editorLineHeight: 150, gridFontSize: 11, gridRowDensity: "compact" }],
       ["comfortable", { editorFontSize: 13, editorLineHeight: 170, gridFontSize: 12, gridRowDensity: "comfortable" }],
-      ["large", { editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy" }],
+      ["large", { editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "comfortable" }],
     ]);
     expect(readabilityOf(defaultSettings)).toBe("comfortable");
   });
@@ -41,7 +41,7 @@ describe("Readability presets", () => {
     useSettings.setState({ editorFontWeight: "500", editorFontFamily: "jetbrains-mono" });
     applyReadability("large");
     const st = useSettings.getState();
-    expect(st).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy", editorFontWeight: "500", editorFontFamily: "jetbrains-mono" });
+    expect(st).toMatchObject({ editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "comfortable", editorFontWeight: "500", editorFontFamily: "jetbrains-mono" });
     expect(readabilityOf(st)).toBe("large");
     expect(h.announce).toHaveBeenCalledWith("Readability Large: editor font 15 px, results grid font 14 px.");
     st.set({ gridFontSize: 13 });
@@ -80,7 +80,7 @@ describe("font size steps (palette)", () => {
 
 describe("reset fonts", () => {
   it("puts back only the font keys", () => {
-    useSettings.setState({ editorFontSize: 18, editorFontFamily: "custom", editorFontCustom: "Fira Code", gridRowDensity: "roomy", gridFontFamily: "system", wordWrap: true, uiScale: 120, theme: "light" });
+    useSettings.setState({ editorFontSize: 18, editorFontFamily: "custom", editorFontCustom: "Fira Code", gridRowDensity: "compact", gridFontFamily: "system", wordWrap: true, uiScale: 120, theme: "light" });
     expect(changedFontKeys(useSettings.getState()).sort()).toEqual(["editorFontCustom", "editorFontFamily", "editorFontSize", "gridFontFamily", "gridRowDensity"]);
     resetFonts();
     const st = useSettings.getState();

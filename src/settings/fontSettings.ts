@@ -22,7 +22,7 @@ type PresetValues = Pick<Settings, "editorFontSize" | "editorLineHeight" | "grid
 export const READABILITY: readonly { id: ReadabilityId; label: string; values: PresetValues }[] = [
   { id: "compact", label: "Compact", values: { editorFontSize: 12, editorLineHeight: 150, gridFontSize: 11, gridRowDensity: "compact" } },
   { id: "comfortable", label: "Comfortable", values: { editorFontSize: 13, editorLineHeight: 170, gridFontSize: 12, gridRowDensity: "comfortable" } },
-  { id: "large", label: "Large", values: { editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "roomy" } },
+  { id: "large", label: "Large", values: { editorFontSize: 15, editorLineHeight: 160, gridFontSize: 14, gridRowDensity: "comfortable" } },
 ];
 
 /** The preset the values match, or "custom". */

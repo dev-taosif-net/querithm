@@ -48,7 +48,7 @@ export interface Settings {
   /** Results grid text size in px (whole pixels: src/theme/fonts.ts gridMetrics). */
   gridFontSize: number;
   gridFontWeight: string;
-  /** Results grid row height around the text: "compact" | "comfortable" | "roomy". */
+  /** Results grid density: "comfortable" or "compact" (shorter rows, narrower columns; src/theme/fonts.ts). */
   gridRowDensity: string;
   minimap: boolean;
   wordWrap: boolean;

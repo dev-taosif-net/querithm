@@ -25,7 +25,7 @@ import { CompactSelection, GridCellKind } from "@glideapps/glide-data-grid";
 import { useUi } from "../../store/ui";
 import { ArrowResultSet } from "../model";
 import { GridStaging } from "../staging";
-import { ResultGrid, SCAN_CHUNK, SLICE_MS, SLICE_ROWS, advances, drawFitted, drawHeaderTitle, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NULL_CHIP_PAD, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
+import { ResultGrid, SCAN_CHUNK, compactArrow, SLICE_MS, SLICE_ROWS, advances, drawFitted, drawHeaderTitle, fitMiddle, readableOn, fitText, fitWidth, gridTheme, tint, keepLeftColumn, keepTopRow, leftColumn, NULL_CHIP_PAD, NUMBER_OVERFLOW, type ResultGridHandle } from "../ResultGrid";
 import { defaultSettings, useSettings } from "../../store/settings";
 import { cellFont, DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK, type GridMetrics } from "../../theme/fonts";
@@ -86,6 +86,7 @@ function headerCtx() {
   const ctx = {
     font: "", fillStyle: "", strokeStyle: "", lineWidth: 0, textAlign: "start", textBaseline: "middle", globalAlpha: 1,
     save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
+    rect: vi.fn(), clip: vi.fn(),
     measureText: vi.fn((t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 })),
     fillText: vi.fn((text: string, x: number) => texts.push({ text, x, fill: ctx.fillStyle, font: ctx.font })),
   };
@@ -392,6 +393,152 @@ describe("header marks", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
     act(() => P().onItemHovered({ kind: "header", location: [0, -1], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
     expect(document.querySelector('[role="tooltip"]')!.textContent).toBe("id · int · Primary key · NOT NULL");
+  });
+});
+
+describe("compact density", () => {
+  /** 12 px compact: 3 px each side, no slot kept for the sort arrow. */
+  const C = metricsAt(12, "compact");
+  const theme = (font: string) => ({ ...headerTheme(font), cellHorizontalPadding: C.padding });
+  /** "doc": no key marks, nullability unknown, so the title is the name alone. */
+  const doc = (name: string) => ({ ...build().columns[3], name });
+
+  it("fits a column to its whole name and the padding on each side, with no slot for the arrow", () => {
+    expect(C.compact).toBe(true);
+    const name = "customer_name";
+    expect(fitWidth(doc(name), 1, false, C)).toBe(Math.ceil(13 * C.headerAdvance) + 1 + 2 * C.padding);
+    // Comfortable keeps the 30 px slot and its wider padding.
+    expect(fitWidth(doc(name), 1, false, M)).toBe(labelPx(13));
+    expect(fitWidth(doc(name), 1, false, C)).toBeLessThan(fitWidth(doc(name), 1, false, M) - 30);
+    // A short name over short values: the compact floor, not 48 px.
+    expect(fitWidth(doc("n"), 1, false, C)).toBe(28);
+    expect(fitWidth(doc("n"), 1, false, M)).toBe(48);
+    // Values are fitted with the compact padding too.
+    expect(fitWidth(doc("n"), 20, false, C)).toBe(Math.round(20 * C.advance + 2 * C.padding));
+  });
+
+  it("draws the whole name at its fitted width, hovered or sorted too, at advances whose products have a fraction", () => {
+    for (const adv of [6.6, 7.23, 8.41]) {
+      const m = { ...C, headerAdvance: adv };
+      const drawn = (name: string, numeric: boolean, arrow: boolean) => {
+        const width = fitWidth(doc(name), 1, numeric, m);
+        const rect = { x: 0, y: 0, width, height: 24 };
+        const ctx = { ...headerCtx().ctx, measureText: (t: string) => ({ width: t.length * adv, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }) };
+        const texts: string[] = [];
+        ctx.fillText = vi.fn((t: string) => texts.push(t)) as never;
+        drawHeaderTitle(ctx as never, doc(name), { ...headerTheme(`c-adv-${adv}`), cellHorizontalPadding: m.padding }, rect,
+          { selected: false, numeric, clip: arrow ? compactArrow(rect, m).clip : undefined, colors: { pk: "", fk: "", nul: "" }, metrics: m });
+        return texts.join("");
+      };
+      for (let n = 1; n <= 64; n++) {
+        const name = "intLeaveTypeIdBalanceCarriedForwardFromLastPolicyYearUntilNow_xyz".slice(0, n);
+        for (const numeric of [false, true]) for (const arrow of [false, true]) expect(drawn(name, numeric, arrow)).toBe(name);
+      }
+    }
+  });
+
+  it("puts the arrow over the end of the name on hover and while sorted; the name is clipped there, never cut or moved", () => {
+    const rs = build();
+    render(<ResultGrid rs={rs} executionId="compact" />);
+    setGridFont(C);
+    const rect = { x: 0, y: 0, width: 40, height: 24 };
+    const menuBounds = { x: 10, y: 0, width: 30, height: 24 };
+    const { cx, clip } = compactArrow(rect, C);
+    const draw = (hovered: boolean) => {
+      const h = headerCtx();
+      P().drawHeader({ ctx: h.ctx, columnIndex: 3, menuBounds, isHovered: hovered, isSelected: false, theme: theme(`compact-${hovered}`), rect }, vi.fn());
+      return h;
+    };
+    const plain = draw(false);
+    expect(plain.ctx.clip).not.toHaveBeenCalled();
+    expect(plain.ctx.moveTo).not.toHaveBeenCalled();
+    const hovered = draw(true);
+    // The same text at the same place: only what lies under the arrow is hidden.
+    expect(hovered.texts.map((t) => [t.text, t.x])).toEqual(plain.texts.map((t) => [t.text, t.x]));
+    expect(hovered.ctx.rect).toHaveBeenCalledWith(0, 0, clip, 24);
+    expect(hovered.ctx.clip).toHaveBeenCalledTimes(1);
+    // The hint sits at the right, clear of Glide's 5 px resize edge (3 px padding is less than that).
+    expect(hovered.ctx.moveTo.mock.calls[0][0]).toBeCloseTo(cx);
+    expect(cx).toBeCloseTo(40 - 6 - 4.5);
+    expect(cx + 4.5).toBeLessThanOrEqual(40 - 5);
+    expect(clip).toBeLessThan(cx - 4.5);
+    // Sorted: the arrow shows without the pointer, the same way.
+    act(() => rs.setSort(3, "desc"));
+    const sorted = draw(false);
+    expect(sorted.texts.map((t) => [t.text, t.x])).toEqual(plain.texts.map((t) => [t.text, t.x]));
+    expect(sorted.ctx.clip).toHaveBeenCalledTimes(1);
+    expect(sorted.ctx.moveTo.mock.calls[0][0]).toBeCloseTo(cx);
+  });
+
+  it("a name already cut is cut again before the arrow, not hidden under it", () => {
+    const rect = { x: 0, y: 0, width: 120, height: 24 };
+    const { clip } = compactArrow(rect, C);
+    const draw = (arrow: boolean) => {
+      const h = headerCtx();
+      drawHeaderTitle(h.ctx as never, doc("customer_address_line1"), theme(`cut-${arrow}`), rect,
+        { selected: false, numeric: false, clip: arrow ? clip : undefined, colors: { pk: "", fk: "", nul: "" }, metrics: C });
+      return h;
+    };
+    const plain = draw(false), shown = draw(true);
+    // 7 px a character: 114 px hold 16 characters with the "…"; the room before the arrow fewer, the end kept.
+    expect(plain.texts[0].text).toBe("customer…s_line1");
+    expect(shown.texts[0].text).toMatch(/^custom\w*…\w*line1$/);
+    expect(shown.texts[0].text.length).toBeLessThan(plain.texts[0].text.length);
+    expect(shown.texts[0].x + shown.texts[0].text.length * 7).toBeLessThanOrEqual(clip + 0.001);
+    expect(shown.ctx.clip).not.toHaveBeenCalled();
+  });
+
+  it("columns have no Glide menu (its 30 px box would cover a narrow header) and Glide's resize floor is 28 px", () => {
+    render(<ResultGrid rs={build()} executionId="compact-menu" />);
+    expect(P().columns.every((c: { hasMenu: boolean }) => c.hasMenu)).toBe(true);
+    expect(P().minColumnWidth).toBeUndefined();
+    setGridFont(C);
+    expect(P().columns.every((c: { hasMenu: boolean }) => !c.hasMenu)).toBe(true);
+    expect(P().minColumnWidth).toBe(28);
+  });
+
+  it("a plain click on the arrow sorts (and does not select); anywhere else on the header selects the column", () => {
+    const rs = build();
+    const { container } = render(<ResultGrid rs={rs} executionId="compact-click" />);
+    setGridFont(C);
+    const box = container.querySelector<HTMLElement>("[data-q-grid-font]")!;
+    const width = 30;
+    const { hit } = compactArrow({ x: 0, width }, C);
+    const click = (col: number, localEventX: number, mods: { shiftKey?: boolean } = {}) => {
+      fireEvent.mouseDown(box);
+      // Glide selects the column on mousedown before it reports the click.
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection(col), rows: CompactSelection.empty() }));
+      act(() => P().onHeaderClicked(col, { localEventX, localEventY: 10, bounds: { x: 0, y: 0, width, height: 24 }, ...mods }));
+    };
+    // Left of the arrow (most of a 30 px header): selects, no sort.
+    click(3, hit - 1);
+    expect(rs.sort).toBeNull();
+    expect(P().gridSelection.columns.hasIndex(3)).toBe(true);
+    // On the arrow: sorts and does not select the column Glide picked on mousedown (a new order clears the selection,
+    // as a sort from Comfortable's menu slot does).
+    click(0, hit + 1);
+    expect(rs.sort).toEqual({ col: 0, dir: "asc" });
+    expect(P().gridSelection.columns.hasIndex(0)).toBe(false);
+    click(0, hit + 1);
+    expect(rs.sort).toEqual({ col: 0, dir: "desc" });
+    // Shift or Ctrl on the arrow selects instead of sorting.
+    click(0, hit + 1, { shiftKey: true });
+    expect(rs.sort).toEqual({ col: 0, dir: "desc" });
+    expect(P().gridSelection.columns.hasIndex(0)).toBe(true);
+  });
+
+  it("a mounted grid fits compact widths, and sorting never changes them", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "customer_name", type: new Utf8(), values: ["a", "b"], meta: { "q:typeName": "nvarchar" } }]));
+    render(<ResultGrid rs={rs} executionId="compact-w" />);
+    const comfy = P().columns[0].width;
+    setGridFont(C);
+    const w = P().columns[0].width;
+    expect(w).toBe(fitWidth(rs.columns[0], 1, false, C));
+    expect(w).toBeLessThan(comfy);
+    act(() => P().onHeaderMenuClick(0));
+    expect(rs.sort).toEqual({ col: 0, dir: "asc" });
+    expect(P().columns[0].width).toBe(w);
   });
 });
 
@@ -2148,7 +2295,7 @@ describe("grid font", () => {
 
   it("theme font strings are whole pixels at every size, weight and density (no 11.16 px, no float noise)", () => {
     for (let size = 9; size <= 20; size++) {
-      for (const density of ["compact", "comfortable", "roomy"]) {
+      for (const density of ["compact", "comfortable"]) {
         for (const weight of ["400", "500", "600"]) {
           const m = metricsAt(size, density, weight);
           const t = gridTheme(gridFontOf(STACK, m, false));
@@ -2171,7 +2318,7 @@ describe("grid font", () => {
     expect([P().rowHeight, P().headerHeight]).toEqual([22, 26]);
     expect(box.dataset.qGridFont).toBe(`400 12px ${MONO_FALLBACK}`);
     expect(box.dataset.qGridRow).toBe("22");
-    const m = metricsAt(16, "roomy", "500");
+    const m = metricsAt(16, "compact", "500");
     setGridFont(m, STACK, false);
     expect(P().theme).toMatchObject({ baseFontStyle: "500 16px", headerFontStyle: `600 ${m.header}px`, fontFamily: STACK, cellHorizontalPadding: m.padding });
     expect([P().rowHeight, P().headerHeight]).toEqual([m.row, m.headerRow]);
@@ -2215,7 +2362,7 @@ describe("grid font", () => {
     const scroll = view.getByTestId("scroll");
     scroll.scrollTop = 40 * 22; // row 40 at the top
     fireEvent.scroll(scroll);
-    const m = metricsAt(16, "roomy");
+    const m = metricsAt(16, "compact");
     setGridFont(m);
     expect(scrollTo).not.toHaveBeenCalled(); // next frame, once Glide has laid out the new heights
     act(() => frames.splice(0).forEach((f) => f(0)));

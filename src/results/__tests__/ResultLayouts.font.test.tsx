@@ -39,12 +39,12 @@ describe("stacked panes and the grid font", () => {
     // The panel's height before its ResizeObserver reports: 400 px (StackedSets' first value).
     expect(bodyHeights()).toEqual([fitHeight(rows, 400), fitHeight(rows, 400), fitHeight(rows, 400)]);
     const before = bodyHeights()[1];
-    act(() => useGridFont.setState(gridFontOf(MONO_FALLBACK, gridMetrics({ gridFontSize: 18, gridFontWeight: "400", gridRowDensity: "roomy" }), true), true));
+    act(() => useGridFont.setState(gridFontOf(MONO_FALLBACK, gridMetrics({ gridFontSize: 18, gridFontWeight: "400", gridRowDensity: "compact" }), true), true));
     const after = bodyHeights();
     expect(after[1]).toBeGreaterThan(before);
     expect(after).toEqual([fitHeight(rows, 400), fitHeight(rows, 400), fitHeight(rows, 400)]);
     // The same row and header height again (another font family): no pane changes.
-    act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 18, gridFontWeight: "400", gridRowDensity: "roomy" }), true), true));
+    act(() => useGridFont.setState(gridFontOf('"Hack", monospace', gridMetrics({ gridFontSize: 18, gridFontWeight: "400", gridRowDensity: "compact" }), true), true));
     expect(bodyHeights()).toEqual(after);
   });
 });

@@ -129,7 +129,7 @@ export const settingDefs: SettingDef[] = [
   // Appearance › Readability, Editor font, Results grid font (docs/plans/font-picker.md §5).
   {
     id: "readability", keys: [], page: "appearance", group: "Readability", label: "Text size",
-    description: "Sets the editor and results grid sizes, line spacing and row height together. Fonts and weight stay as they are. The preview shows the result.",
+    description: "Sets the editor and results grid sizes, line spacing and grid density together. Fonts and weight stay as they are. The preview shows the result.",
     control: { kind: "readability" },
     keywords: ["font", "typeface", "readable", "hard to read", "small text", "blurry", "dyslexia", "line height", "line spacing", "row height", "density", "compact", "comfortable", "large", "preset", "bigger", "smaller", "low vision"],
     note: (s) => (s.uiScale !== 100 ? `At ${s.uiScale} % interface scale the editor shows ${Math.round((s.editorFontSize * s.uiScale) / 100)} px text and the results grid ${Math.round((s.gridFontSize * s.uiScale) / 100)} px.` : null),
@@ -174,10 +174,10 @@ export const settingDefs: SettingDef[] = [
     note: (s) => (s.gridFontSize < SMALL_TEXT_PX ? SMALL_TEXT_NOTE : null),
   },
   {
-    id: "gridRowDensity", keys: ["gridRowDensity"], page: "appearance", group: "Results grid font", label: "Row height",
-    description: "Room around the text of each results grid row.",
+    id: "gridRowDensity", keys: ["gridRowDensity"], page: "appearance", group: "Results grid font", label: "Density", context: "Results grid",
+    description: "Compact makes rows shorter and columns narrower, with less room around values and column names; a name is still shown whole. The sort arrow then shows over the end of the name when you point at the header or the column is sorted.",
     control: { kind: "segmented", options: GRID_DENSITIES.map((d) => ({ value: d, label: GRID_DENSITY_LABELS[d] })) },
-    keywords: ["row height", "density", "compact", "roomy", "spacing", "results", "grid", "table", "readable"],
+    keywords: ["row height", "column width", "density", "compact", "comfortable", "spacing", "padding", "narrow", "results", "grid", "table", "readable"],
   },
   {
     id: "gridFontWeight", keys: ["gridFontWeight"], page: "appearance", group: "Results grid font", label: "Weight", context: "Results grid font",

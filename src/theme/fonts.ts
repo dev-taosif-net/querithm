@@ -48,9 +48,14 @@ export const FONT_WEIGHTS = ["400", "500", "600"] as const;
 export type FontWeight = (typeof FONT_WEIGHTS)[number];
 export const FONT_WEIGHT_LABELS: Record<FontWeight, string> = { "400": "Regular", "500": "Medium", "600": "Semibold" };
 
-export const GRID_DENSITIES = ["compact", "comfortable", "roomy"] as const;
+/**
+ * The results grid's density. Compact: shorter rows, less room each side of the text, and no slot kept for the sort
+ * arrow (it is drawn over the end of the name). A saved "roomy" (removed 2026-12-14) is no longer a choice and reads
+ * as the default, Comfortable.
+ */
+export const GRID_DENSITIES = ["comfortable", "compact"] as const;
 export type GridDensity = (typeof GRID_DENSITIES)[number];
-export const GRID_DENSITY_LABELS: Record<GridDensity, string> = { compact: "Compact", comfortable: "Comfortable", roomy: "Roomy" };
+export const GRID_DENSITY_LABELS: Record<GridDensity, string> = { comfortable: "Comfortable", compact: "Compact" };
 
 const GENERIC_FAMILIES = new Set([
   "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace",
@@ -134,8 +139,13 @@ export interface GridMetrics {
   mark: number;
   /** Cell text weight. */
   weight: string;
-  /** Horizontal cell padding in px. */
+  /** Horizontal cell padding in px (each side of a value and of a header's name). */
   padding: number;
+  /**
+   * Compact density: columns are fitted with no slot for the sort arrow, which is drawn over the end of the name when the
+   * header is hovered or sorted. Comfortable keeps the slot, so the arrow never covers the name.
+   */
+  compact: boolean;
   row: number;
   headerRow: number;
   /** Width of one character of the cell font in px: 0.6 em until the font has loaded and been measured (measureAdvances). */
@@ -147,22 +157,25 @@ export interface GridMetrics {
 /** 0.6 em to 1/100 px: the advance of the common monospace fonts, used until the real one is measured. */
 const em06 = (px: number) => Math.round(px * 60) / 100;
 
-const DENSITY_PAD: Record<GridDensity, number> = { compact: 4, comfortable: 6, roomy: 10 };
+/** Room above and below the text of a row. */
+const DENSITY_PAD: Record<GridDensity, number> = { compact: 4, comfortable: 6 };
 
 /**
  * The grid's sizes, all whole pixels (fractional canvas text draws blurrier on Windows). Comfortable at 12 px gives
- * 22 px rows and a 26 px header, the sizes the grid had at its old 0.93 scale.
+ * 22 px rows, a 26 px header and 8 px each side of the text; Compact gives 20 px rows and 3 px each side.
  */
 export function gridMetrics(s: Pick<FontSettings, "gridFontSize" | "gridFontWeight" | "gridRowDensity">): GridMetrics {
   const font = Math.round(s.gridFontSize);
-  const pad = DENSITY_PAD[(GRID_DENSITIES as readonly string[]).includes(s.gridRowDensity) ? (s.gridRowDensity as GridDensity) : "comfortable"];
-  const row = Math.round(font * 4 / 3) + pad;
+  const density: GridDensity = (GRID_DENSITIES as readonly string[]).includes(s.gridRowDensity) ? (s.gridRowDensity as GridDensity) : "comfortable";
+  const compact = density === "compact";
+  const row = Math.round(font * 4 / 3) + DENSITY_PAD[density];
   return {
     font,
     header: Math.max(9, font - 1),
     mark: Math.max(8, Math.round(font * 0.75)),
     weight: (FONT_WEIGHTS as readonly string[]).includes(s.gridFontWeight) ? s.gridFontWeight : "400",
-    padding: Math.round((font * 2) / 3),
+    padding: compact ? Math.max(3, Math.round(font / 4)) : Math.round((font * 2) / 3),
+    compact,
     row,
     headerRow: row + 4,
     advance: em06(font),

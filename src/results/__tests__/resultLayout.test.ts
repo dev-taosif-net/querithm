@@ -87,7 +87,7 @@ describe("stacked sizes and the mount window", () => {
   });
 
   it("follows the grid font: rows and header from gridMetrics at the chosen size and density", () => {
-    for (const [size, density] of [[9, "compact"], [16, "roomy"], [20, "comfortable"]] as const) {
+    for (const [size, density] of [[9, "compact"], [16, "compact"], [20, "comfortable"]] as const) {
       const m = gridMetrics({ gridFontSize: size, gridFontWeight: "400", gridRowDensity: density });
       useGridFont.setState(gridFontOf(MONO_FALLBACK, m, true), true);
       const least = m.headerRow + 3 * m.row + 14;

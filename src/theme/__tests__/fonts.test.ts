@@ -3,7 +3,7 @@ import {
   editorLineHeightPx, FONT_NAME_MAX, fontStack, gridMetrics, GRID_DENSITIES, hasItalic, isFontAvailable, isMonospace,
   MONO_FALLBACK, MONO_PRESETS, monoStack, sanitizeFontFamily, type FontSettings,
 } from "../fonts";
-import { defaultSettings, useSettings } from "../../store/settings";
+import { defaultSettings, sanitizeSettings, useSettings } from "../../store/settings";
 
 const base: FontSettings = {
   editorFontFamily: "cascadia-mono", editorFontCustom: "", editorFontSize: 13, editorFontWeight: "400", editorLineHeight: 170,
@@ -94,10 +94,24 @@ describe("gridMetrics", () => {
     const m = gridMetrics({ gridFontSize: 12, gridFontWeight: "400", gridRowDensity: "comfortable" });
     expect([m.font, m.header, m.row, m.headerRow]).toEqual([12, 11, 22, 26]);
   });
-  it("rows grow with density", () => {
-    const rows = GRID_DENSITIES.map((d) => gridMetrics({ gridFontSize: 13, gridFontWeight: "400", gridRowDensity: d }).row);
-    expect(rows[0]).toBeLessThan(rows[1]);
-    expect(rows[1]).toBeLessThan(rows[2]);
+  it("offers Comfortable and Compact only", () => {
+    expect([...GRID_DENSITIES]).toEqual(["comfortable", "compact"]);
+  });
+  it("compact has shorter rows, less room each side of the text and no arrow slot, at every size", () => {
+    for (let size = 9; size <= 20; size++) {
+      const at = (d: string) => gridMetrics({ gridFontSize: size, gridFontWeight: "400", gridRowDensity: d });
+      const comfy = at("comfortable"), compact = at("compact");
+      expect(compact.row).toBeLessThan(comfy.row);
+      expect(compact.padding).toBeLessThan(comfy.padding);
+      expect(compact.padding).toBeGreaterThanOrEqual(3);
+      expect([comfy.compact, compact.compact]).toEqual([false, true]);
+    }
+    // 12 px: 20 px rows and 3 px each side (comfortable: 22 px and 8 px).
+    const m = gridMetrics({ gridFontSize: 12, gridFontWeight: "400", gridRowDensity: "compact" });
+    expect([m.row, m.headerRow, m.padding]).toEqual([20, 24, 3]);
+  });
+  it("a saved Roomy (no longer offered) reads as Comfortable", () => {
+    expect(gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "roomy" })).toEqual(gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "comfortable" }));
   });
   it("an unknown density or weight falls back", () => {
     const m = gridMetrics({ gridFontSize: 12, gridFontWeight: "900", gridRowDensity: "huge" });
@@ -160,5 +174,11 @@ describe("settings store: font keys", () => {
     s.set({ editorFontFamily: "custom", editorFontCustom: "  Fira  Code ", gridFontFamily: "jetbrains-mono" });
     expect(useSettings.getState()).toMatchObject({ editorFontFamily: "custom", editorFontCustom: "Fira Code", gridFontFamily: "jetbrains-mono" });
     s.set({ ...defaultSettings });
+  });
+  it("a saved Roomy density (removed) loads as the default, Comfortable", () => {
+    const roomy = sanitizeSettings({ gridRowDensity: "roomy", gridFontSize: 14 }).values;
+    expect(roomy).toMatchObject({ gridFontSize: 14 });
+    expect(roomy).not.toHaveProperty("gridRowDensity");
+    expect(sanitizeSettings({ gridRowDensity: "compact" }).values).toMatchObject({ gridRowDensity: "compact" });
   });
 });

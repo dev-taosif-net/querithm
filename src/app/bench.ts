@@ -300,7 +300,7 @@ async function fontSwitch30(rounds = 3) {
     { editorFontFamily: "jetbrains-mono", gridFontFamily: "editor" },
     { editorFontFamily: "cascadia-mono" },
     { editorFontSize: s0.editorFontSize + 1, gridFontSize: s0.gridFontSize + 1 },
-    { gridRowDensity: s0.gridRowDensity === "roomy" ? "compact" : "roomy" },
+    { gridRowDensity: s0.gridRowDensity === "compact" ? "comfortable" : "compact" },
     before,
   ];
   const root = document.documentElement;
