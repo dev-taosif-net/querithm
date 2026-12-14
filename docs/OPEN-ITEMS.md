@@ -3,6 +3,12 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Release notes for the next version (2026-12-14)
+
+- **2026-12-14 · Windows app icon · the fix needs a line in the next release notes.** The installed app's icon on the Windows desktop and in Explorer's large views showed only part of the logo, shifted right (the 256 px image in `src-tauri/icons/icon.ico` was cropped wrong since the new logo, 0.1.9). No notes file exists yet for the next version (latest is `docs/release-notes/v0.1.9.md`). Next: when that file is written, add under a "Fixes" heading something like "Windows: the Querithm icon on the desktop now shows the whole logo"; remove this entry then.
+- **2026-12-14 · App icons test · three small gaps (review round 3 nits; the review loop's 3-round cap was reached).** In `scripts/__tests__/appIcons.test.ts`: (1) the PNG signature check has no message, so an ICO packed with BMP frames (ImageMagick's default below 256 px) fails as a bare "expected false to be true"; (2) the loose-PNG loop does not check the image is square, while `expectWholeMark` uses the width for the vertical limits; (3) `icoFrames` / `icnsPngFrames` call `expect` while the tests are collected, so a bad header is a file-level error, not a named failure. And `docs/brand/README.md` says "any tool that packs PNGs into an ICO will do", but the test needs 8-bit RGBA PNG frames. Next: add the message and the square check, move the parsing into a test, reword the README; `npx vitest run scripts/__tests__/appIcons.test.ts` stays green.
+- **2026-12-14 · Vitest gate · UI tests timed out at 5 s in one full run (machine load).** In a full `pnpm vitest run` (Docker fixture up), `ProfileEditor.oracle.test.tsx`, `profileEditor.ssh-paste.test.tsx`, `profileEditor.tls-recovery.test.tsx` and `FontSettingsPage.test.tsx` timed out (plus `perf.test.ts` #4b mySql at 28 ms vs 15, see the bench/test gate entry below); all 200 tests of those files passed when run alone. Next: re-run the full Vitest suite with the Docker fixture stopped; if they still time out, profile the slowest case.
+
 ## Results grid: NULL chip padding (2026-12-14)
 
 Left open by the change that sizes the NULL chip from the word itself and fits columns to the whole chip (review rounds 2 and 3; the review loop's 3-round cap was reached).
