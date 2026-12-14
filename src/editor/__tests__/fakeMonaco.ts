@@ -61,7 +61,12 @@ export class FakeEditor {
   addAction(a: FakeEditor["actions"][number]) { this.actions.push(a); return { dispose() {} }; }
   undoStops = 0;
   suggestVisible = false;
+  /** The open list was asked for with Ctrl+Space (SuggestModel State.Manual) rather than opened by itself. */
+  suggestManual = false;
   _contextKeyService = { getContextKeyValue: (k: string) => (k === "suggestWidgetVisible" ? this.suggestVisible : undefined) };
+  getContribution(id: string) {
+    return id === "editor.contrib.suggestController" ? { model: { state: !this.suggestVisible ? 0 : this.suggestManual ? 1 : 2 } } : null;
+  }
   layout = vi.fn();
   createDecorationsCollection = vi.fn(() => ({ set: vi.fn(), clear: vi.fn() }));
   cursorPositionCbs: Array<(e: unknown) => void> = [];
@@ -110,7 +115,7 @@ export function makeFakeMonaco() {
   const monaco = {
     Uri: { parse: (s: string) => ({ toString: () => s }) },
     Range: FakeRange,
-    KeyCode: { Enter: 3, Escape: 9, PageUp: 11, PageDown: 12, UpArrow: 16, DownArrow: 18, KeyC: 33, KeyK: 41, KeyU: 51 },
+    KeyCode: { Tab: 2, Enter: 3, Escape: 9, PageUp: 11, PageDown: 12, UpArrow: 16, DownArrow: 18, KeyC: 33, KeyK: 41, KeyU: 51 },
     KeyMod: { CtrlCmd: 2048, chord: (a: number, b: number) => a | (b << 16) },
     MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
     editor: {
@@ -123,6 +128,7 @@ export function makeFakeMonaco() {
       getModels: () => models,
       setModelMarkers: vi.fn(),
       registerCommand: vi.fn((id: string, fn: (...a: any[]) => void) => { commands[id] = fn; }),
+      addKeybindingRule: vi.fn(() => ({ dispose() {} })),
       defineTheme: vi.fn(),
       setTheme: vi.fn(),
       remeasureFonts: vi.fn(),

@@ -58,6 +58,8 @@ interface Cand {
    */
   doc?: () => string;
   group: number;
+  /** A primary-key column of a table in scope: first among its group's columns (rank.ts RankKey.pk). */
+  pk?: boolean;
   order?: number;
   /** Strings the prefix is matched against (default: [label]). */
   match?: string[];
@@ -83,7 +85,7 @@ interface Cand {
 }
 
 /** A ranked candidate: the sortText fields as numbers (k1, k2) and the lower-case label that breaks their ties. */
-interface Scored { c: Cand; k1: number; k2: number; low: string; tier: number; m: number; u: number; rest: number }
+interface Scored { c: Cand; k1: number; k2: number; low: string; tier: number; m: number; u: number; rest: number; exact: boolean }
 
 /**
  * Lower-case forms of an object's name and `schema.name`, kept per snapshot object (an indexed snapshot never changes:
@@ -983,7 +985,8 @@ class Builder {
     return before ?? after;
   }
 
-  private columnCands(t: TableInScope, group: number, qualify = false): void {
+  /** `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list). */
+  private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true): void {
     const { cols, display, obj } = this.columnsOf(t);
     const kindNote = t.isCte ? "CTE " : t.isDerived ? "derived " : "";
     const prefixWith = qualify ? t.alias ?? t.name : undefined;
@@ -1001,6 +1004,7 @@ class Builder {
         ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
         usageKeys: [name.toLowerCase(), label.toLowerCase()],
       };
+      if (keyFirst && c.col?.pk) cand.pk = true;
       if (prefixWith) cand.filterText = name;
       if (ins !== label) cand.insertText = ins;
       this.cands.push(cand);
@@ -1179,7 +1183,8 @@ class Builder {
     // A SET target (the scanner kept only the written table): its columns, bare (audit M9). T-SQL may assign a
     // variable there too (`UPDATE t SET @x = col`).
     if (clause === "set" && this.ctx.setTarget) {
-      for (const t of tables) this.columnCands(t, 1, false);
+      // Not key first: a key column is the one least likely to be set (updateExpansion leaves it out too).
+      for (const t of tables) this.columnCands(t, 1, false, false);
       if (this.dialect === "tsql") this.variables(4);
       this.updateExpansion();
       return;
@@ -1622,11 +1627,14 @@ class Builder {
       }
       const tier = c.kind === "keyword" && objectContext ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
-      // sortText's fields in its order, widths and caps: tier, match, group, usage (most first), order, rest.
+      // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
+      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && rest === 0;
+      // sortText's fields in its order, widths and caps: tier, match, group, key rank, usage (most first), order, rest.
       const uc = Math.max(0, Math.min(999999, Math.floor(u)));
-      const k1 = ((tier * 10 + m) * 100 + Math.min(c.group, 99)) * 1e6 + (999999 - uc);
+      // keyRank inlined (no object per candidate on this per-keystroke loop); rank.ts keyRank gives the same digit.
+      const k1 = ((((tier * 10 + m) * 100 + Math.min(c.group, 99)) * 3) + (exact ? 0 : c.pk ? 1 : 2)) * 1e6 + (999999 - uc);
       const k2 = Math.min(c.order ?? 0, 9999) * 1000 + Math.min(rest, 999);
-      scored.push({ c, k1, k2, low, tier, m, u, rest });
+      scored.push({ c, k1, k2, low, tier, m, u, rest, exact });
     }
     scored.sort((a, b) => a.k1 - b.k1 || a.k2 - b.k2 || (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
     const out: Tier1Item[] = new Array(Math.min(MAX_ITEMS, scored.length));
@@ -1634,7 +1642,7 @@ class Builder {
       const s = scored[i];
       const c = s.c;
       if (c.obj) this.fillObject(c);
-      const key = sortText({ tier: s.tier, match: s.m, group: c.group, usage: s.u, order: c.order ?? 0, rest: s.rest, label: c.label });
+      const key = sortText({ tier: s.tier, match: s.m, group: c.group, pk: c.pk, exact: s.exact, usage: s.u, order: c.order ?? 0, rest: s.rest, label: c.label });
       out[i] = this.item(c, key, i < EAGER_DOCS);
     }
     return out;

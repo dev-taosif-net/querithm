@@ -128,9 +128,10 @@ describe("complete: expression contexts", () => {
     expect(firstIndex(items, (l) => l.startsWith("c."))).toBeLessThan(firstIndex(items, (l) => l.startsWith("o.")));
     expect(items[0].kind).toBe("column");
   });
-  it("usage count breaks ties within a rank", () => {
+  it("usage count breaks ties within a rank, after the primary key (owner request 2026-12-14: the key first)", () => {
     const items = itemsOf("SELECT | FROM dbo.Orders", "tsql", IDX, new Map([["status", 10]]));
-    expect(items[0].label).toBe("Status");
+    expect(items[0].label).toBe("OrderId");
+    expect(items[1].label).toBe("Status");
   });
   it("UPDATE ... SET → target columns", () => {
     expect(new Set(colLabels("UPDATE dbo.Customers SET |"))).toEqual(new Set(["CustomerId", "FullName", "Email"]));

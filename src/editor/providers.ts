@@ -4,6 +4,7 @@ import { rpc } from "../ipc/client";
 import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
 import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
+import { expressionStartsAt } from "./completion/expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
 import { getStream, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
@@ -13,7 +14,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
-import { suggestWidgetVisible } from "./monacoInternals";
+import { suggestListManual, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
@@ -202,8 +203,8 @@ function findEditor(model: monaco.editor.ITextModel) {
 
 /**
  * Re-opens or refreshes an editor's suggest list from code (a late tier-2 answer, a schema or row counts arriving) as an
- * *auto* list, like one opened by typing: Enter there is accepted only for an item that changes the text
- * (`acceptSuggestionOnEnter: "smart"` applies to auto lists only), so a refresh never makes Enter a no-op.
+ * *auto* list, like one opened by typing: no row focused (`suggest.selectionMode: "never"`), so Enter starts a new line
+ * and Tab or an arrow key picks an item.
  */
 export function refreshSuggest(editor: monaco.editor.ICodeEditor, source: string) {
   editor.trigger(source, "editor.action.triggerSuggest", { auto: true });
@@ -229,6 +230,34 @@ const mayRefresh = (editor: monaco.editor.ICodeEditor) => {
   const model = editor.getModel();
   return !model || !navigated.has(model);
 };
+
+/**
+ * Tab accepts the top row of a list that opened by itself, where no row is focused (`selectionMode: "never"`): Monaco's
+ * own Tab binding (acceptSelectedSuggestion) needs a focused row, so Tab would indent there. With a focused row, or no
+ * list, Tab keeps Monaco's bindings — and inside a snippet with a next placeholder (Tab jumps there: `UPDATE … SET
+ * ${2:column} = ${3:value} WHERE $0`, review 2026-12-14) or with Tab moving focus (Ctrl+M) too. Registered once: the
+ * rule is global, like the one shared Monaco instance.
+ */
+export const TAB_ACCEPTS_TOP_ROW = {
+  command: "querithm.acceptTopSuggestion",
+  when: "suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion && textInputFocus && !hasNextTabstop && !editorTabMovesFocus",
+} as const;
+
+/**
+ * The Tab rule's command. A visible list with no focused row is an auto list, which always has rows (Monaco cancels an
+ * auto list without items) — or a Ctrl+Space list still loading or empty ("No suggestions."), which has none: Monaco's
+ * `focusAndAcceptSuggestion` would close that message and swallow the key, so Tab closes it and indents as it would
+ * have (review 2026-12-14).
+ */
+export function acceptTopSuggestion(editor: monaco.editor.ICodeEditor | undefined) {
+  if (!editor) return;
+  if (suggestListManual(editor)) {
+    editor.trigger("keyboard", "hideSuggestWidget", {});
+    editor.trigger("keyboard", "tab", {});
+    return;
+  }
+  editor.trigger("keyboard", "focusAndAcceptSuggestion", {});
+}
 
 /**
  * Whether the cursor is still in the word a tier-2 request was made for: after `wordStart`, on the same line, with only
@@ -376,17 +405,28 @@ export const BRACKET_NAMES: ReadonlySet<string> = new Set(["tsql", "sqlite"]);
 const SPACE_TRIGGER_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", "exec", "use"]);
 
 /**
- * A list opened by a typed space or comma with nothing typed yet is shown only where an object name comes next.
- * Anywhere else (`FROM t o |`, `WHERE a = 1 AND |`, `SELECT a, |`) Enter must start a new line, not accept the first
- * keyword or column; Ctrl+Space and typing a letter still open the list there.
+ * Clauses where a typed space opens the list where a value expression starts (`WHERE |`, `AND |`, `ON |`,
+ * `ORDER BY |`, `SELECT a, |`): the columns of the tables in scope (owner report 2026-12-14). Not VALUES, EXEC
+ * arguments or DECLARE: a literal or a new name goes there.
  */
-function wantsList(trigger: monaco.languages.CompletionContext | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string } }): boolean {
+const EXPRESSION_CLAUSES = new Set(["select", "where", "on", "having", "groupBy", "orderBy", "set", "insertColumns"]);
+
+/**
+ * A list opened by a typed space or comma with nothing typed yet is shown where an object name comes next (`FROM |`),
+ * and, on a space, where a value expression starts (`WHERE |`, `AND |`, `SELECT a, |`; expressionStart.ts). After an
+ * operand (`FROM t o |`, `WHERE a |`) a keyword or an operator comes next: no list. Such a list has no focused row
+ * (`suggest.selectionMode: "never"`), so Enter still starts a new line; Ctrl+Space and typing a letter open the list
+ * anywhere. `startsExpression` is asked last, and only then (it reads the tokens before the caret).
+ */
+export function wantsList(trigger: monaco.languages.CompletionContext | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string } }, startsExpression: () => boolean): boolean {
   if (!trigger || trigger.triggerKind !== monaco.languages.CompletionTriggerKind.TriggerCharacter) return true;
   if (trigger.triggerCharacter !== " " && trigger.triggerCharacter !== ",") return true;
   if (ctx.prefix || ctx.qualifier !== undefined) return true;
   // A context-breadth slot (`DROP VIEW |`, `COLLATE |`, `SET |`) has its own list; "none" is a new name.
   if (ctx.special) return ctx.special.kind !== "none";
-  return trigger.triggerCharacter === " " && SPACE_TRIGGER_CLAUSES.has(ctx.clause) && ctx.slot === undefined;
+  if (trigger.triggerCharacter !== " " || ctx.slot !== undefined) return false;
+  if (SPACE_TRIGGER_CLAUSES.has(ctx.clause)) return true;
+  return EXPRESSION_CLAUSES.has(ctx.clause) && startsExpression();
 }
 
 /** Merge key: one entry per name and kind family, so a column `Count` and the function COUNT both stay (§9). */
@@ -505,7 +545,12 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
     return inDollarBody(text, offset, ctx.dialect) ? dollarBodyCompletion(model, ctx, text, offset, position) : { suggestions: [] };
   }
   if (result.context.inNumber) return { suggestions: [] };
-  if (!wantsList(trigger, result.context)) return { suggestions: [], incomplete: true };
+  // In a `$$` body the outer text holds the body as one string: its own text is read there (as tier 1 did).
+  const startsExpression = () => {
+    const b = result.context.body;
+    return b ? expressionStartsAt(b.text, offset - b.base, ctx.dialect) : expressionStartsAt(text, offset, ctx.dialect);
+  };
+  if (!wantsList(trigger, result.context, startsExpression)) return { suggestions: [], incomplete: true };
   // In a routine body tier 2 answers `$1` and `"Quoted"`: the range must cover a typed `$` or opening `"` too. The body
   // tier 1 read (result.context.body) is the one used: no second slice of it per keystroke (R4).
   const read = result.context.body;
@@ -856,6 +901,10 @@ export function installProviders() {
       void import("../store/ui").then(({ toast }) => toast("error", `Pick columns failed: ${e instanceof Error ? e.message : String(e)}`));
     });
   });
+  // Any editor with text focus: the rule is global, and an editor outside the groups (a dialog's) has lists too.
+  monaco.editor.registerCommand(TAB_ACCEPTS_TOP_ROW.command, () =>
+    acceptTopSuggestion(monaco.editor.getEditors().find((e) => e.hasTextFocus()) ?? focusedEditor()));
+  monaco.editor.addKeybindingRule({ keybinding: monaco.KeyCode.Tab, ...TAB_ACCEPTS_TOP_ROW });
   // Uses still waiting for their batch are written before the window goes.
   if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage());
   // A schema that arrives (or fails) while the list is open replaces the "Loading schema…" row with the real names;

@@ -723,6 +723,13 @@ function setEditorText(text: string): boolean {
   return true;
 }
 
+/** UI smoke: the active tab's text (what Enter or Tab in a completion list left), or null without an editor. */
+function editorText(): string | null {
+  const id = useTabs.getState().activeId;
+  const model = id ? getModel(id) : undefined;
+  return model ? model.getValue() : null;
+}
+
 /** UI smoke: the active tab's cursor (line and column), or null without an editor. */
 function editorPosition(): { lineNumber: number; column: number } | null {
   const id = useTabs.getState().activeId;
@@ -1074,6 +1081,7 @@ export function installBench() {
     disconnect,
     useProd,
     setEditorText,
+    editorText,
     editorPosition,
     startConcurrent,
     rpc,

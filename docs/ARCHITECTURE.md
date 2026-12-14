@@ -1215,13 +1215,29 @@ untrusted.
 
 **Monaco wiring.** Completion provider (trigger chars `. @ ( ,`, space, and `[` where `[x]` is a name: SQL Server,
 SQLite) returns tier 1
-synchronously with `incomplete: true`, then re-triggers when tier 2 items differ. A list opened by a typed space or comma
-with nothing typed yet is shown only where an object name comes next (`FROM |`, `JOIN |`), so Enter after `FROM t o ` or
-`a, ` starts a new line instead of accepting a keyword. Enter is `acceptSuggestionOnEnter: "smart"`: in a list that
-opened by itself it accepts only an item that changes the text (a keyword typed in full, the "Loading schema…" row start
-a new line). Lists re-opened from code (tier 2, a schema or row counts arriving) are auto lists (`{ auto: true }`) so the
-same rule holds, and tier 2 opens a new list only while the cursor is still in the word it asked for and no Escape was
-pressed since. Items merge by name and kind family (a column `Count` and the
+synchronously with `incomplete: true`, then re-triggers when tier 2 items differ. **Enter (2026-12-14, owner report).** A
+list that opens by itself while typing has no focused row (`suggest.selectionMode: "never"`), so Enter always starts a
+new line there; Tab accepts its top row (a global keybinding rule, only while no row is focused and not inside a snippet
+with a next placeholder or while Tab moves focus, to
+`querithm.acceptTopSuggestion`: Monaco's `focusAndAcceptSuggestion`, or, on a Ctrl+Space "Loading…" / "No suggestions."
+message, which has no row, close it and indent), and an arrow key focuses a row for Enter. A Ctrl+Space list focuses its first row and takes Enter; Ctrl+Space while an auto list shows focuses that list's top row (Monaco's `focusSuggestion`), and Enter then accepts it unless it equals what was typed ("smart").
+Before, row 0 was focused and `acceptSuggestionOnEnter: "smart"` let Enter take any item that changed the text — an
+auto alias, a re-cased keyword, a snippet — so `orders` + Enter gave `Orders ord`. "smart" stays for a row the user
+focused. The details pane shows the focused row's documentation, so in an auto list it appears after an arrow key.
+**Space trigger.** A list opened by a typed space with nothing typed yet is shown where an object name comes next
+(`FROM |`, `JOIN |`) and where a value expression starts (`WHERE |`, `AND |`, `ON |`, `ORDER BY |`, `SELECT a, |`,
+`= |`; `completion/expressionStart.ts`, on the lexer's tokens), never after an operand (`FROM t o |`, `WHERE a |`), and
+for an expression only at the end of the line's text (a `)`, `,`, `;` or a comment may follow): a space typed mid-line
+(`SELECT a, |b`) opens none, as accepting would replace the next word. The comma itself opens none. Lists re-opened from
+code (tier 2, a schema or row counts arriving) are auto lists (`{ auto: true }`); tier 2 opens a new list only while the
+cursor is still in the word it asked for and no Escape was pressed since. (Monaco's triggerSuggest has the precondition
+`!suggestWidgetVisible`, so a refresh of a list already open does nothing; it updates on the next keystroke:
+[OPEN-ITEMS](OPEN-ITEMS.md#completion-and-metadata).)
+**Primary key first (2026-12-14).** In a column list, a table's primary-key columns rank first in their group (nearest
+table, other tables), before usage counts and names (`RankKey.pk`), except that a column named exactly as typed comes
+before them (`Status` over the key `StatusId`, `RankKey.exact`); a typed word ranks by how it matches first; an UPDATE's
+SET list and the INSERT column list keep their own order (the key, or an identity column, is the one least likely to be
+written). Items merge by name and kind family (a column `Count` and the
 function COUNT stay two items); where tier 1 has the item its insert text wins (the dialect's quoting: a reserved word
 delimited, an alias as written) and tier 2 refines the detail — except for a schema object (table, view, synonym, table
 function, procedure, function, type), whose tier-1 description below is kept. **List rows (2026-11-25).** An object row

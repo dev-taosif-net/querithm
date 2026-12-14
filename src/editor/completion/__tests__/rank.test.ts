@@ -90,7 +90,20 @@ describe("rank: best match", () => {
 
 describe("rank: sortText", () => {
   it("encodes fields as fixed-width zero-padded segments", () => {
-    expect(sortText(key({ tier: 0, match: 1, group: 3, usage: 5, order: 2, label: "Foo" }))).toBe("0103999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "2" + "999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, pk: true, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "1" + "999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, exact: true, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "0" + "999994" + "0002" + "000" + "foo");
+  });
+
+  it("a column named exactly as typed comes before the key, the key before the rest", () => {
+    expect(sortText(key({ group: 1, exact: true, label: "Status" })) < sortText(key({ group: 1, pk: true, label: "StatusId" }))).toBe(true);
+    expect(sortText(key({ group: 1, pk: true, exact: true, label: "Id" })) < sortText(key({ group: 1, pk: true, label: "IdX" }))).toBe(true);
+  });
+
+  it("a primary-key column comes first in its group, before usage counts, but after the match rank and the group", () => {
+    expect(sortText(key({ group: 1, pk: true, usage: 0, label: "zId" })) < sortText(key({ group: 1, usage: 999, label: "aName" }))).toBe(true);
+    expect(sortText(key({ group: 2, pk: true, label: "a" })) > sortText(key({ group: 1, label: "z" }))).toBe(true);
+    expect(sortText(key({ match: 1, group: 1, pk: true, label: "a" })) > sortText(key({ match: 0, group: 1, label: "z" }))).toBe(true);
     // Characters beyond the typed prefix: the shorter name first (Orders before Order Details).
     expect(sortText(key({ tier: 0, match: 0, group: 2, usage: 0, order: 0, rest: 1, label: "Orders" })) < sortText(key({ tier: 0, match: 0, group: 2, usage: 0, order: 0, rest: 8, label: "Order Details" }))).toBe(true);
   });

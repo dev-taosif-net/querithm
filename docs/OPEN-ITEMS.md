@@ -155,6 +155,57 @@ design decision, or needs a server or platform this machine lacks). Detail and t
 
 ## Completion and metadata
 
+- **2026-12-14 · All engines · column suggestions and Enter: what is left after slices 1, 2 and "primary key
+  first".** Plan: [2026-12-14-column-suggestions.md](plans/2026-12-14-column-suggestions.md). (1) The new smoke-ui
+  checks (`scripts/bench/smoke-ui.mjs`, after "04b-completion-details": WHERE + space opens a list, Enter starts a new
+  line, Tab accepts the key, Ctrl+Space + Enter accepts; no focused row after `o.`, the key first) were written but not
+  run: Docker was not running. Next: `node scripts/bench/smoke-ui.mjs out/` with the SQL Server fixture. (2) §14 #4b
+  read 13–56 ms p95 with the change and 13–18 ms at HEAD in the same session (the machine's slow mode; 2.64 ms in one
+  quiet run): no regression shown, none measured either. Next: `dotnet build-server shutdown`, then alternate HEAD and
+  new `pnpm bench -- --tier1` on a quiet machine. (3) A space at an expression start now sends a `lang.complete`
+  request (120 ms debounce) where none went before; the count per typed script is not measured (plan slice 2,
+  "Performance"). (4) A column only tier 2 lists (a table the snapshot does not hold yet) is not ordered key first:
+  the contract's `CompletionItem` has no key flag (`providers.ts` tier-2 merge, group 4). (5) Release notes for the
+  next version need, under Editor: "The column list now opens by itself after WHERE, AND, OR, ON, ORDER BY, GROUP BY
+  and in the select list." / "Enter now always starts a new line while a suggestion list is open by itself. Press Tab
+  to take the top suggestion, or the arrow keys to pick one." (changes a habit: its own line) / "Primary key columns
+  are listed first." (6) Slices 3–6 of the plan. (7) Review round 2 nits, left as they are (harmless for Enter, but Tab
+  now accepts the top row there): `src/editor/completion/expressionStart.ts` opens a list after MERGE `WHEN MATCHED
+  THEN `, statement-level `IF … THEN ` / `ELSE `, PostgreSQL `SELECT DISTINCT ON ` (a `(` comes next) and T-SQL
+  `DECLARE @x int = ` (the scanner reads clause `select`; the top row is `@x` itself); on a tab whose schema is loading
+  or disconnected, a space at an expression start opens a list whose top row is the status row, so Tab inserts nothing;
+  `SELECT ` + Tab inserts the top function where Tab indented before. Next: tell THEN / ELSE inside a CASE from the
+  statement-level ones on the tokens, skip `DISTINCT ON`, treat a DECLARE default as no expression list, and keep the
+  status row out of the Tab rule (a context key set by the provider). (8) Pre-existing: the tier-1 scanner reads the
+  clause after DuckDB `QUALIFY`, ClickHouse `PREWHERE` and Oracle `START WITH` / `CONNECT BY` as `from`, so a space
+  there opens the table list, not the columns (`expressionStart.ts` handles the words, the provider never reaches it;
+  `providers.test.ts` "dialect words on the tokens"). Next: clause detection for those words in
+  `src/editor/completion/scanner.ts`, with a case per dialect through `provideCompletionItems`. (9) Review round 3 nits
+  (round cap reached, left as they are): `expressionStart.ts` also opens a list after `OVER ( `, `ROWS BETWEEN `, a
+  FOREIGN KEY's `REFERENCES u(b) ON ` and PostgreSQL `ON CONFLICT ( ` (a keyword comes next), and opens none after MySQL
+  `&&` / `:=`, Oracle `^=`, T-SQL `!<` / `!>` / `+=`, `TOP (@n) ` and `SELECT ALL `; `complete.ts` finalize sets `exact`
+  from the shortest match string, not the one that matched (`WHERE or|` with an alias `ord` and a column `No` ranks
+  `ord.No` above the key); `providers.ts` `TAB_ACCEPTS_TOP_ROW.when` spells the context keys out instead of using
+  `SUGGEST_VISIBLE_KEY` / `SUGGEST_FOCUSED_KEY`; the smoke-ui "AND + Ctrl+Space + Enter" step tests Ctrl+Space focusing
+  a row of the open auto list (Monaco's `focusSuggestion`), not a fresh Ctrl+Space list. Next: fix with a test each.
+
+- **2026-12-14 · All engines · a list already open is never refreshed from code (pre-existing).** Found by the review
+  of the column-suggestions change. `refreshSuggest` (`src/editor/providers.ts`) triggers
+  `editor.action.triggerSuggest`, whose precondition includes `!suggestWidgetVisible` (Monaco 0.52.2
+  `suggestController.js` TriggerSuggestAction; `editor.trigger` checks it, `common/editorAction.js`). So "a schema or a
+  late tier-2 answer refreshes the open list" does nothing in the real editor; the list updates only on the next
+  keystroke (`incomplete: true`). The provider tests pass only because `fakeMonaco.ts` records the trigger without the
+  precondition. Next: hide then re-trigger (`hideSuggestWidget` + triggerSuggest), or the suggest controller's own
+  `triggerSuggest(undefined, true)` through `monacoInternals.ts`, keeping the "user moved the selection" guard; verify in
+  `smoke-ui.mjs` by opening a list on a tab whose schema is still loading and waiting for the table rows.
+- **2026-12-14 · Gate · timing tests under load during the column-suggestions gate.** A full `pnpm test` run:
+  `lexer.test.ts` "M4: a large text no longer typed in …" timed out at 5 s (passed alone, 68/68); `dotnet test sidecar`:
+  `Tier2CancellationTests.A_cancelled_request_on_a_1_mb_document_ends_within_50_ms(pg)` and
+  `CompletionCacheTimingTests.Declarations_past_the_cache_budget_keep_most_of_their_parses` (median 438 ms), both listed
+  above as known load flakes; no sidecar code changed. Rerun alone: Tier2CancellationTests passed; the
+  CompletionCacheTimingTests one failed again (median 363.9 ms against 300; it fails at HEAD too, entry above). Next:
+  rerun on a quiet machine.
+
 - **2026-12-09 · SQLite, DuckDB (and every engine whose definition lookup takes an id) · a tab bound to an object keeps
   its id across an upgrade.** Found by the review of the 53-bit object id fix (pre-existing). A query tab saved before
   the upgrade restores its `boundObject.objectId` (`src/app/persistence.ts` 286/342); hashed ids all changed, so on

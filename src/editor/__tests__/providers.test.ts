@@ -8,7 +8,9 @@ import { useConnections } from "../../store/connections";
 import { snapKey, useSnapshots } from "../../store/snapshots";
 import { useSnippets } from "../../snippets/snippetStore";
 import { buildSchemaIndex } from "../completion/schemaIndex";
-import { DIALECTS } from "../../engines";
+import { DIALECTS, DIALECT_LIST } from "../../engines";
+import { scan } from "../completion/scanner";
+import { expressionStartsAt } from "../completion/expressionStart";
 
 /** An index of a snapshot without objects (a first read still running, a failed one). */
 const buildIndex = () => buildSchemaIndex({ profileId: "p1", database: "SalesDB", status: "fresh", objects: [], fks: [] }, "tsql", []);
@@ -1245,7 +1247,9 @@ describe("completion provider: merge, quoting, trigger and range (review regress
     expect(after.detail).toBe("nvarchar(50) NULL");
   });
 
-  it("a typed space opens the list only where an object name comes next, so Enter still starts a new line", () => {
+  // Owner report 2026-12-14: `SELECT * FROM saas.empEmployeeBasicInfo ebi WHERE ` + space showed nothing. Such a list
+  // has no focused row now (editors.ts selectionMode "never"), so Enter still starts a new line.
+  it("a typed space opens the list where an object name comes next or an expression starts, not after an operand", () => {
     vi.useFakeTimers();
     const space = { triggerKind: 1, triggerCharacter: " " };
     const comma = { triggerKind: 1, triggerCharacter: "," };
@@ -1253,8 +1257,11 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       ["select * from ", space, true],
       ["select * from dbo.Orders o join ", space, true],
       ["select * from dbo.Orders o ", space, false],
-      ["select * from dbo.Orders o where o.OrderId = 1 and ", space, false],
-      ["select o.OrderId, ", comma, false],
+      ["select * from dbo.Orders o where o.OrderId = 1 and ", space, true],
+      ["select * from dbo.Orders o where ", space, true],
+      ["select * from dbo.Orders o where o.OrderId ", space, false],
+      ["select o.OrderId, ", space, true],
+      ["select o.OrderId, ", comma, false], // the comma itself: the space after it opens the list
       ["select * from dbo.Orders o ", { triggerKind: 0 }, true], // Ctrl+Space
     ];
     for (const [text, trigger, shown] of cases) {
@@ -1262,6 +1269,72 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       const r = completion("tsql").provideCompletionItems(m, pos(m, text.length), trigger);
       expect(r.suggestions.length > 0, `${text} ${JSON.stringify(trigger)}`).toBe(shown);
     }
+  });
+
+  it("the list a space opens after WHERE holds the table's columns, through its alias", () => {
+    vi.useFakeTimers();
+    const text = "SELECT * FROM dbo.Orders o WHERE ";
+    const m = doc("tsql", text);
+    const r = completion("tsql").provideCompletionItems(m, pos(m, text.length), { triggerKind: 1, triggerCharacter: " " });
+    expect(r.suggestions.map(labelOf)).toContain("o.OrderId");
+  });
+
+  describe("a typed space opens the list where an expression starts, on every dialect", () => {
+    const space = { triggerKind: 1, triggerCharacter: " " } as any;
+    /** The caret is at `|` when the text has one, at the end otherwise. */
+    const opens = (d: string, sql: string) => {
+      const at = sql.includes("|") ? sql.indexOf("|") : sql.length;
+      const text = sql.replace("|", "");
+      const c = scan(text, at, d as never);
+      if (c.inStringOrComment || c.inNumber) return false;
+      return P.wantsList(space, c, () => (c.body ? expressionStartsAt(c.body.text, at - c.body.base, d as never) : expressionStartsAt(text, at, d as never)));
+    };
+    const from = "select * from saas.empEmployeeBasicInfo ebi";
+    const OPEN = [
+      `${from} where `, `${from} where ebi.EmployeeId = 1 and `, `${from} where ebi.EmployeeId = 1 or `, `${from} where not `,
+      `${from} join saas.Department d on `, `${from} order by `, `${from} group by `, `${from} group by ebi.DepartmentId having `,
+      `${from} where ebi.EmployeeId = `, `${from} where ebi.EmployeeId <> `, `${from} where ebi.EmployeeId between `,
+      `${from} where ebi.EmployeeId in ( `, `${from} order by ebi.FirstName, `,
+      "select ", "select distinct ", "select ebi.EmployeeId, ", "select case when ", "select case when 1 = 1 then ",
+      "select count( ", "select ebi.EmployeeId + ",
+      // At the end of the line's text: a closing bracket, comma or semicolon, a comment, or the next line may follow.
+      "select count( |)", `${from} where |;`, `${from} where | -- why`, `${from} where |\n  and ebi.Age > 1`,
+      "select distinct ", "select count(distinct ",
+    ];
+    const CLOSED = [
+      `${from} `, `${from} where ebi.EmployeeId `, `${from} where ebi.EmployeeId is `, `${from} where ebi.EmployeeId not `,
+      "select * ", `${from} where ebi.FirstName = 'Ab `, `${from} -- note `, `${from} order by ebi.FirstName `,
+      "select ebi.Case ", // a column named like a keyword, after a qualifier
+      // Review 2026-12-14: a space typed in the middle of a line; accepting would replace the next word.
+      "select ebi.FirstName, |ebi.LastName from saas.empEmployeeBasicInfo ebi", `${from} where ebi.EmployeeId = |1`,
+      `${from} where ebi.EmployeeId = 1 and |ebi.Age > 1`,
+      `${from} where ebi.EmployeeId is distinct `,
+    ];
+    for (const d of DIALECT_LIST) {
+      it(d, () => {
+        for (const text of OPEN) expect(opens(d, text), `${d}: ${JSON.stringify(text)}`).toBe(true);
+        for (const text of CLOSED) expect(opens(d, text), `${d}: ${JSON.stringify(text)}`).toBe(false);
+      });
+    }
+    it("dialect words: T-SQL TOP", () => {
+      expect(opens("tsql", "select top 10 ")).toBe(true);
+      expect(opens("tsql", "select top (10) ")).toBe(true);
+      expect(opens("tsql", "select top 10 ebi.EmployeeId ")).toBe(false);
+    });
+    // The token check alone: the scanner reads these clauses as FROM (a gap recorded in OPEN-ITEMS), so through the
+    // provider the list after them is a FROM list, opened by the FROM rule (review 2026-12-14).
+    it("dialect words on the tokens: Oracle CONNECT BY / START WITH, ClickHouse PREWHERE, DuckDB QUALIFY", () => {
+      const starts = (d: string, text: string) => expressionStartsAt(text, text.length, d as never);
+      expect(starts("oracle", "select * from emp start with ")).toBe(true);
+      expect(starts("oracle", "select * from emp start with mgr is null connect by ")).toBe(true);
+      expect(starts("clickHouse", "select * from t prewhere ")).toBe(true);
+      expect(starts("duckDb", "select a, row_number() over (order by a) rn from t qualify ")).toBe(true);
+      expect(starts("oracle", "select * from emp with ")).toBe(false);
+    });
+    it("inside a PostgreSQL $$ body, on the body's own tokens", () => {
+      expect(opens("pg", "DO $$ BEGIN PERFORM 1 FROM orders o WHERE ")).toBe(true);
+      expect(opens("pg", "DO $$ BEGIN PERFORM 1 FROM orders o WHERE o.id ")).toBe(false);
+    });
   });
 
   it("a decimal point opens no list, so the next Enter cannot turn 1.5 into 1.5CustomerId (audit H8)", () => {
@@ -1413,6 +1486,50 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     // Kept for the next keystroke's list.
     const r = completion("pgsql").provideCompletionItems(m, pos(m, DO.pg.length));
     expect(r.suggestions.some((s: any) => (s.label.label ?? s.label) === "v_enter_total")).toBe(true);
+  });
+
+  it("Tab accepts the top row of a list with no focused row, through one global keybinding rule", () => {
+    P.installProviders(); // a second call adds nothing
+    const calls = (fake.monaco.editor.addKeybindingRule as any).mock.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toEqual({
+      keybinding: fake.monaco.KeyCode.Tab,
+      command: "querithm.acceptTopSuggestion",
+      // Review 2026-12-14: not inside a snippet with a next placeholder (Tab jumps there), not when Tab moves focus.
+      when: "suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion && textInputFocus && !hasNextTabstop && !editorTabMovesFocus",
+    });
+    expect(fake.commands["querithm.acceptTopSuggestion"]).toBeTypeOf("function");
+  });
+
+  it("the Tab command acts on the editor with text focus, a dialog's too", () => {
+    const dialog = new FakeEditor(null, {});
+    dialog.focus = true;
+    dialog.suggestVisible = true;
+    fake.created.push(dialog);
+    try {
+      fake.commands["querithm.acceptTopSuggestion"]();
+      expect(dialog.triggered).toEqual(["keyboard:focusAndAcceptSuggestion"]);
+    } finally {
+      fake.created.splice(fake.created.indexOf(dialog), 1);
+    }
+  });
+
+  it("Tab in a list that opened by itself accepts its top row", () => {
+    const editor = new FakeEditor(null, {});
+    editor.suggestVisible = true;
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:focusAndAcceptSuggestion"]);
+  });
+
+  // Review 2026-12-14: Monaco's focusAndAcceptSuggestion on a Ctrl+Space "Loading…" / "No suggestions." message (visible,
+  // no row) closed it and swallowed the key, where Tab indented before.
+  it("Tab on a Ctrl+Space list with no rows closes it and indents, as before", () => {
+    const editor = new FakeEditor(null, {});
+    editor.suggestVisible = true;
+    editor.suggestManual = true;
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:hideSuggestWidget", "keyboard:tab"]);
+    expect(() => P.acceptTopSuggestion(undefined)).not.toThrow();
   });
 
   it("a schema or row counts arriving leave an open list alone once the user moved its selection", () => {

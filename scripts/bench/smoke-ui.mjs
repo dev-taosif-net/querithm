@@ -1661,8 +1661,13 @@ try {
   await shot("04-completion");
   const suggestions = await page.evaluate(() => [...document.querySelectorAll(".suggest-widget .monaco-list-row")].map((r) => r.getAttribute("aria-label")).slice(0, 8));
   console.log("suggestions", suggestions);
-  // The details pane shows beside the list without Ctrl+Space (suggestDetails, on by default): the highlighted column as
-  // a one-row table, like a table's hover.
+  // A list that opened by itself has no focused row (selectionMode "never", owner report 2026-12-14): Enter stays a new
+  // line. The primary key is its first row (owner request 2026-12-14).
+  if (await page.evaluate(() => document.querySelectorAll(".suggest-widget.visible .monaco-list-row.focused").length > 0)) errors.push("a list that opened by itself has a focused row: Enter would accept it");
+  if (!(suggestions[0] ?? "").includes("OrderId")) errors.push(`the primary key is not the first column of o.: ${suggestions.slice(0, 3).join(" | ")}`);
+  // The details pane shows beside the list without Ctrl+Space (suggestDetails, on by default) for the focused row: an
+  // arrow key focuses one. The highlighted column shows as a one-row table, like a table's hover.
+  await page.keyboard.press("ArrowDown");
   const details = await page.waitForFunction(() => {
     const d = document.querySelector(".suggest-details-container .suggest-details");
     const visible = d && getComputedStyle(d).display !== "none" && d.getBoundingClientRect().width > 0;
@@ -1672,6 +1677,36 @@ try {
   else if (!/Column\s*Type\s*Nullability/.test(details)) errors.push(`the completion details pane has no column table: ${details.slice(0, 200)}`);
   await shot("04b-completion-details");
   await page.keyboard.press("Escape");
+  // Owner report 2026-12-14: a space after WHERE opens the column list by itself, Enter there starts a new line, Tab
+  // accepts the top row, and a Ctrl+Space list still takes Enter.
+  {
+    // A row of the column list (`o.OrderId`), not the keyword list typing `WHERE` left open before the space's answer.
+    const columnListShown = (label) => page.waitForFunction((l) => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")]
+      .some((r) => (r.getAttribute("aria-label") ?? "").includes(l)), { timeout: 5_000 }, label).then(() => true, () => false);
+    const text = () => page.evaluate(() => window.__bench.editorText?.() ?? "");
+    await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+    await page.keyboard.type("SELECT * FROM dbo.Orders o WHERE ");
+    if (!(await columnListShown("o.OrderId"))) errors.push("a space after WHERE opened no column list");
+    await shot("04c-completion-where");
+    await page.keyboard.press("Enter");
+    await sleep(300);
+    const afterEnter = (await text()).split("\n");
+    if (afterEnter.length !== 2 || afterEnter[0].trimEnd() !== "SELECT * FROM dbo.Orders o WHERE" || afterEnter[1].trim() !== "")
+      errors.push(`Enter in a list that opened by itself did not start a new line: ${JSON.stringify(afterEnter.join("\n").slice(0, 80))}`);
+    await page.keyboard.type("o.Ord");
+    if (!(await columnListShown("OrderId"))) errors.push("typing o.Ord opened no list");
+    await page.keyboard.press("Tab");
+    await sleep(300);
+    if (!(await text()).includes("o.OrderId")) errors.push(`Tab did not accept the top row (the key, OrderId): ${JSON.stringify((await text()).slice(-40))}`);
+    await page.keyboard.type(" = 1 AND ");
+    if (!(await columnListShown("o.OrderId"))) errors.push("a space after AND opened no column list");
+    await page.keyboard.down("Control"); await page.keyboard.press("Space"); await page.keyboard.up("Control");
+    await sleep(200);
+    await page.keyboard.press("Enter");
+    await sleep(300);
+    if (!/AND o\.\w+/.test(await text())) errors.push(`Enter on a row Ctrl+Space focused did not accept it: ${JSON.stringify((await text()).slice(-40))}`);
+    await page.keyboard.press("Escape");
+  }
   // Estimated plan.
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
   await page.keyboard.type("SELECT c.FullName, o.TotalAmount FROM dbo.Orders o JOIN dbo.Customers c ON c.CustomerId = o.CustomerId WHERE o.OrderDate >= '2026-01-01'");

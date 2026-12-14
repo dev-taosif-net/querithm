@@ -10,6 +10,7 @@ Start here for work that is still open. The order below is a suggested implement
 | 4 | [Local-first AI Copilot](ai-copilot.md) | Planned | Write the privacy and network tests, then add the sidecar provider interface and loopback Ollama integration. |
 | 5 | [Headless CLI and team snippets](devops-cli.md) | Planned | Define the CLI exit-code contract and implement read-only `compare-schema`. Team snippets can start independently using the existing local snippet library. |
 | 6 | [Completion Phase 2](completion-phase2.md) | In progress | Slice 1a done (2026-12-06): a shared structural scope; Find usages and Rename resolve names by query level on PostgreSQL, MySQL / MariaDB and Oracle. |
+| 7 | [Column suggestions and Enter](2026-12-14-column-suggestions.md) | In progress | Slices 1, 2 and primary key first done (2026-12-14). Next: run the smoke-ui checks on the fixture, then slice 3 (tier-2 column tests per engine). |
 
 Local Copilot and the read-only CLI can start independently against the current app. ClickHouse, CockroachDB and TiDB ship behind the dev setting (see [OPEN-ITEMS](../OPEN-ITEMS.md) for what stays open and the owner decisions before exposing each); when one of them meets a shared feature, extend that engine's capability checks and tests before claiming support for the combination.
 

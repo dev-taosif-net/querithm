@@ -1,5 +1,6 @@
 // Tier-1 ranking (§9): exact prefix > camel-hump > substring; within a rank: group (nearest table's columns
-// first), then usage count, then a per-item order, then alphabetical. Encoded into a lexicographic sortText.
+// first), then primary-key columns, then usage count, then a per-item order, then alphabetical. Encoded into a
+// lexicographic sortText.
 
 export const MATCH_PREFIX = 0;
 export const MATCH_HUMP = 1;
@@ -106,6 +107,16 @@ export interface RankKey {
   match: number;
   /** Lower = earlier: e.g. 0 FK snippets, 1 nearest table's columns, 2 other columns ... 8 keywords. */
   group: number;
+  /**
+   * A primary-key column: listed first among its group's columns, before usage counts (owner request 2026-12-14: the
+   * key first, then the rest as they rank).
+   */
+  pk?: boolean;
+  /**
+   * A column whose whole name is the typed word: before the key, so typing `Status` lists `Status` above the key
+   * `StatusId` and Tab takes the column typed (review 2026-12-14).
+   */
+  exact?: boolean;
   usage: number;
   /** Secondary order inside a group (e.g. parameter ordinal). */
   order: number;
@@ -114,8 +125,13 @@ export interface RankKey {
   label: string;
 }
 
+/** The field after the group: 0 a column named exactly as typed, 1 a primary-key column, 2 anything else. */
+export function keyRank(k: { pk?: boolean; exact?: boolean }): number {
+  return k.exact ? 0 : k.pk ? 1 : 2;
+}
+
 /** Lexicographic sort key; zero-padded so string order equals numeric order (each field capped at its width). */
 export function sortText(k: RankKey): string {
   const usage = Math.max(0, Math.min(999999, Math.floor(k.usage)));
-  return `${k.tier}${k.match}${pad(Math.min(k.group, 99), 2)}${pad(999999 - usage, 6)}${pad(Math.min(k.order, 9999), 4)}${pad(Math.min(k.rest ?? 0, 999), 3)}${k.label.toLowerCase()}`;
+  return `${k.tier}${k.match}${pad(Math.min(k.group, 99), 2)}${keyRank(k)}${pad(999999 - usage, 6)}${pad(Math.min(k.order, 9999), 4)}${pad(Math.min(k.rest ?? 0, 999), 3)}${k.label.toLowerCase()}`;
 }

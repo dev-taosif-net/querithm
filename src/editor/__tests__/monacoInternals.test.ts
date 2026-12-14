@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 import {
-  SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens, detailsVisibleKey,
-  suggestDetailsStorage, suggestWidgetVisible,
+  SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens,
+  detailsVisibleKey, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
   type DetailsStorage,
 } from "../monacoInternals";
 
@@ -56,6 +56,41 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
     expect(widget).toContain("this._contextKeyService = ");
     const keys = readFileSync(new URL("platform/history/browser/contextScopedHistoryWidget.js", root), "utf8");
     expect(keys).toContain(`new RawContextKey('${SUGGEST_VISIBLE_KEY}'`);
+  });
+
+  it("reads whether the open list was asked for with Ctrl+Space", () => {
+    const withState = (state: unknown) => ({ getContribution: (id: string) => (id === "editor.contrib.suggestController" ? { model: { state } } : null) }) as never;
+    expect(suggestListManual(withState(1))).toBe(true); // State.Manual
+    expect(suggestListManual(withState(2))).toBe(false); // State.Auto
+    expect(suggestListManual(withState(0))).toBe(false); // State.Idle
+  });
+
+  it("answers false when Monaco's internals are not there or throw", () => {
+    expect(suggestListManual({} as never)).toBe(false);
+    expect(suggestListManual({ getContribution: () => null } as never)).toBe(false);
+    expect(suggestListManual({ getContribution: () => { throw new Error("disposed"); } } as never)).toBe(false);
+  });
+
+  it("the bundled Monaco still has the focused-row key, the controller's model and its Manual state (a rename fails here first)", () => {
+    const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+    const suggest = readFileSync(new URL("editor/contrib/suggest/browser/suggest.js", root), "utf8");
+    expect(suggest).toContain(`HasFocusedSuggestion: new RawContextKey('${SUGGEST_FOCUSED_KEY}'`);
+    const ctrl = readFileSync(new URL("editor/contrib/suggest/browser/suggestController.js", root), "utf8");
+    expect(ctrl).toContain("static { this.ID = 'editor.contrib.suggestController'; }");
+    expect(ctrl).toContain("this.model = _instantiationService.createInstance(SuggestModel, this.editor);");
+    // The commands the Tab rule and the selection mode lean on (providers.ts acceptTopSuggestion, editors.ts).
+    expect(ctrl).toContain("id: 'focusAndAcceptSuggestion',");
+    expect(ctrl).toContain("id: 'hideSuggestWidget',");
+    const core = readFileSync(new URL("editor/browser/coreCommands.js", root), "utf8");
+    expect(core).toContain("id: 'tab',");
+    // The Tab rule's `when` keys (providers.ts TAB_ACCEPTS_TOP_ROW): a rename would make the rule take Tab in a snippet.
+    const snippet = readFileSync(new URL("editor/contrib/snippet/browser/snippetController2.js", root), "utf8");
+    expect(snippet).toContain("new RawContextKey('hasNextTabstop'");
+    const keys = readFileSync(new URL("editor/common/editorContextKeys.js", root), "utf8");
+    expect(keys).toContain("new RawContextKey('editorTabMovesFocus'");
+    expect(ctrl).toContain("noFocus = options.selectionMode === 'never';");
+    const model = readFileSync(new URL("editor/contrib/suggest/browser/suggestModel.js", root), "utf8");
+    expect(model).toMatch(/else if \(!this\._triggerState\.auto\) \{\s*return 1 \/\* State\.Manual \*\/;/);
   });
 
   it("clears a model's applied semantic tokens through its tokenization part (V7)", () => {

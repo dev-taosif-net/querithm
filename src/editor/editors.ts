@@ -131,12 +131,17 @@ function editorOptions(): monaco.editor.IStandaloneEditorConstructionOptions {
     selectionHighlight: false,
     bracketPairColorization: { enabled: !s.reducedDecorations },
     // snippetsPreventQuickSuggestions: typing over a snippet placeholder (e.g. `table_name`) must still suggest.
-    suggest: { showStatusBar: true, preview: false, showWords: false, insertMode: "replace", filterGraceful: true, snippetsPreventQuickSuggestions: false },
+    // selectionMode "never": a list that opens by itself while typing has no row focused, so Enter always starts a new
+    // line (owner report 2026-12-14: Enter inserted the first item: an alias, a re-cased keyword, a snippet). Tab accepts
+    // the top row (providers.ts TAB_ACCEPTS_TOP_ROW), an arrow key focuses a row for Enter. A Ctrl+Space list still
+    // focuses its first row and takes Enter.
+    suggest: { showStatusBar: true, preview: false, showWords: false, insertMode: "replace", filterGraceful: true, snippetsPreventQuickSuggestions: false, selectionMode: "never" },
     quickSuggestions: { other: true, comments: false, strings: false },
     suggestOnTriggerCharacters: true,
     // "smart": in a list that opened by itself Enter accepts only an item that changes the text; otherwise it starts a
     // new line. With "on", an item equal to what was typed (a keyword typed in full, the "Loading schema…" row) took
-    // Enter and nothing happened. A list opened with Ctrl+Space still accepts on Enter.
+    // Enter and nothing happened. A list opened with Ctrl+Space still accepts on Enter. With selectionMode "never" an
+    // auto list's row is focused only by the user (an arrow key), so this applies to that row.
     acceptSuggestionOnEnter: "smart",
     tabCompletion: "on",
     wordBasedSuggestions: "off",

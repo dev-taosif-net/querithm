@@ -1,4 +1,5 @@
-// The one place Querithm reads Monaco internals (L23): the suggest widget's visibility, and clearing a model's semantic
+// The one place Querithm reads Monaco internals (L23): the suggest widget's visibility (and whether its list was asked
+// for with Ctrl+Space), and clearing a model's semantic
 // tokens (clearSemanticTokens, below). Monaco 0.52 has no public API for "is the suggest widget
 // open": `editor.createContextKey` only makes keys, and no event reports the widget's visibility. Tier-2 completion
 // (providers.ts) needs it to merge late sidecar items into an open list, so this reads the editor's scoped context key
@@ -17,6 +18,25 @@ export function suggestWidgetVisible(editor: monaco.editor.ICodeEditor): boolean
   try {
     const svc = (editor as unknown as { _contextKeyService?: { getContextKeyValue?(k: string): unknown } })._contextKeyService;
     return typeof svc?.getContextKeyValue === "function" && svc.getContextKeyValue(SUGGEST_VISIBLE_KEY) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a row of the open suggest list is focused (Monaco's `SuggestContext.HasFocusedSuggestion`; the Tab rule's key). */
+export const SUGGEST_FOCUSED_KEY = "suggestWidgetHasFocusedSuggestion";
+
+/**
+ * Whether the open suggest list was asked for (Ctrl+Space: SuggestModel's `State.Manual`, 1) rather than opened by
+ * itself while typing (`State.Auto`, 2). Tab with no focused row (providers.ts `acceptTopSuggestion`) accepts the top row
+ * of an auto list; a manual list with no focused row is a "Loading…" or "No suggestions." message, where Tab indents.
+ * Read through the suggest controller (`SuggestController.model.state`); false when Monaco's internals are not what this
+ * build expects (Tab then accepts, as Monaco's own command would).
+ */
+export function suggestListManual(editor: monaco.editor.ICodeEditor): boolean {
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as { model?: { state?: unknown } } | null;
+    return ctrl?.model?.state === 1;
   } catch {
     return false;
   }

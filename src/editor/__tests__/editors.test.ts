@@ -174,6 +174,9 @@ describe("shared group editors", () => {
     // Regression: with "on", Enter accepted an item equal to what was typed ("Loading schema…", a full keyword) and
     // seemed to do nothing. "smart" starts a new line then.
     expect(e.opts.acceptSuggestionOnEnter).toBe("smart");
+    // Regression (owner report 2026-12-14): a list that opened by itself focused its first row, and Enter inserted it
+    // (`orders` + Enter gave `Orders ord`, `from` + Enter gave `FROM` and no new line). No row is focused there now.
+    expect(e.opts.suggest.selectionMode).toBe("never");
     useSettings.setState({ editorFontSize: 20, minimap: true, wordWrap: false, reducedDecorations: true });
     ed.refreshEditorOptions();
     expect(e.options).toMatchObject({ fontSize: 20, lineHeight: 34, wordWrap: "off", renderLineHighlight: "none", occurrencesHighlight: "off" });
