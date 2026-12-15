@@ -103,6 +103,31 @@ public class CockroachDbDataEditTests
         await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
     }
 
+    /// <summary>CockroachDB's format_type calls STRING(40) "text(44)", a type it does not parse: edit, Script as and the type shown use string(40).</summary>
+    [IntegrationFact]
+    public async Task A_string_column_with_a_length_is_edited_scripted_and_shown_with_the_type_the_server_takes()
+    {
+        var (h, p, sid, s) = await SetupAsync();
+        await using var _ = h;
+        await Ok(h, sid, $"CREATE TABLE {s}.len (id INT8 PRIMARY KEY, v STRING(40), tags STRING(8)[]); INSERT INTO {s}.len VALUES (1, 'a', ARRAY['x'])");
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+        var table = (await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = TestCockroach.Database })).Objects.Single(o => o.Schema == s && o.Name == "len");
+        Assert.Equal(["bigint", "string(40)", "string(8)[]"], table.Columns!.Select(c => c.Type));
+
+        var (exec, edit) = await SelectAsync(h, sid, $"SELECT id, v FROM {s}.len");
+        Assert.True(edit.Editable, edit.Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Token = await Token(h, sid, exec, "1"), Changes = new() { ["v"] = V("changed") }, Original = new() { ["v"] = V("a") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal("changed", await Scalar(h, sid, $"SELECT v FROM {s}.len WHERE id = 1"));
+        await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
+    }
+
     [IntegrationFact]
     public async Task A_row_changed_by_another_session_is_a_conflict_not_a_lost_update()
     {

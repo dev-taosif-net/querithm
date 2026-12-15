@@ -156,13 +156,24 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     const string CockroachRelations = "c.relkind IN ('r','p') AND NOT COALESCE(c.relispartition, false) AND " + UserNs + " AND n.nspname NOT IN ('crdb_internal','pg_extension')";
 
+    /// <summary>
+    /// A column's type as CockroachDB takes it back. Its <c>format_type</c> names STRING(40) "text(44)" (text has no length
+    /// in PostgreSQL, and the stored modifier holds 4 more than the length), which its own parser refuses: a cast, a CREATE
+    /// and an ALTER with it fail (42601, measured on v26.2.13). 25 and 1009 are text and text[].
+    /// </summary>
+    internal const string CockroachColumnType = """
+        CASE WHEN a.atttypmod > 4 AND a.atttypid = 25 THEN 'string(' || (a.atttypmod - 4)::text || ')'
+             WHEN a.atttypmod > 4 AND a.atttypid = 1009 THEN 'string(' || (a.atttypmod - 4)::text || ')[]'
+             ELSE format_type(a.atttypid, a.atttypmod) END
+        """;
+
     const string CockroachColumnsSql = $"""
         WITH rel AS MATERIALIZED (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {CockroachRelations}),
         att AS MATERIALIZED (SELECT attrelid, attnum, attname, atttypid, atttypmod, attnotnull, attidentity, attgenerated, attishidden, attcollation FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped),
         def AS MATERIALIZED (SELECT adrelid, adnum, adbin FROM pg_attrdef),
         typ AS MATERIALIZED (SELECT oid, typcollation FROM pg_type),
         col AS MATERIALIZED (SELECT co.oid, quote_ident(cn.nspname) || '.' || quote_ident(co.collname) AS name FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace)
-        SELECT a.attrelid::bigint, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
+        SELECT a.attrelid::bigint, a.attname, {CockroachColumnType}, NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
                a.attidentity::text, a.attgenerated::text,
                CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END, a.attishidden IS TRUE
         FROM att a JOIN rel ON rel.oid = a.attrelid LEFT JOIN def d ON d.adrelid = a.attrelid AND d.adnum = a.attnum

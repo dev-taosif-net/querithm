@@ -223,7 +223,8 @@ export function validateCellInput(type: string, text: string, engine: Engine): s
     case "varchar":
     case "nvarchar":
     case "character":
-    case "character varying": {
+    case "character varying":
+    case "string": { // CockroachDB: STRING(40); no other engine gives it a length
       const n = args[0];
       return n && text.length > n ? `Longer than ${n} characters` : null;
     }

@@ -267,7 +267,7 @@ public sealed class PostgresMetadata : IMetadataProvider
             await using (var cmd = (NpgsqlCommand)c.CreateCommand())
             {
                 cmd.CommandText = $"""
-                    SELECT a.attrelid::bigint, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+                    SELECT a.attrelid::bigint, a.attnum, a.attname, {(_cockroach ? PostgresSchemaCompare.CockroachColumnType : "format_type(a.atttypid, a.atttypmod)")}, NOT a.attnotnull,
                            a.attidentity <> '' OR COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') LIKE 'nextval(%',
                            a.attgenerated <> '', pg_get_expr(ad.adbin, ad.adrelid)
                     FROM pg_attribute a LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum

@@ -65,6 +65,7 @@ describe("validateCellInput", () => {
     ok("varbinary(16)", "0xDEADBEEF");
     bad("bytea", "DEADBEEF", "pg");
     expect(validateCellInput("nvarchar(3)", "abcd", "mssql")).toBe("Longer than 3 characters");
+    expect(validateCellInput("string(3)", "abcd", "cockroachDb")).toBe("Longer than 3 characters");
     ok("nvarchar(max)", "x".repeat(10000));
     ok("text", "anything", "pg");
     ok("integer[]", "{1,2}", "pg");

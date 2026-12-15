@@ -179,8 +179,8 @@ public sealed class PostgresScripter : IObjectScripter
         if (o.Kind == ObjectKind.Table)
         {
             await using var cmd = c.CreateCommand();
-            cmd.CommandText = """
-                SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(ad.adbin, ad.adrelid)
+            cmd.CommandText = $"""
+                SELECT a.attname, {(_cockroach ? PostgresSchemaCompare.CockroachColumnType : "format_type(a.atttypid, a.atttypmod)")}, a.attnotnull, pg_get_expr(ad.adbin, ad.adrelid)
                 FROM pg_attribute a JOIN pg_class cl ON cl.oid = a.attrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
                 WHERE n.nspname = @s AND cl.relname = @n AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum

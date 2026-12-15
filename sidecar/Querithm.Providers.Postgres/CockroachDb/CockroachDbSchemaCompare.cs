@@ -353,7 +353,7 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     static string? Family(string? name) => name switch
     {
         "smallint" or "integer" or "bigint" => "int",
-        "text" or "character varying" or "character" => "string",
+        "text" or "string" or "character varying" or "character" => "string",
         "bytea" => "bytes",
         "bit" or "bit varying" => "bit",
         "real" or "double precision" => "float",

@@ -104,7 +104,8 @@ public class DataCompareCancelIntegrationTests
 
     /// <summary>
     /// TiDB compares through the MySQL code (TiDbProvider over MySqlConnector) but cancels its own way (§16 "TiDB cancel"):
-    /// the same cross join of information_schema.COLUMNS as MySQL's case, sorted by the compare's ORDER BY.
+    /// 10^8 generated rows, sorted by the compare's ORDER BY. Not MySQL's cross join of information_schema.COLUMNS: in the
+    /// read-only snapshot a compare reads in, TiDB 8.5.8 refuses two information_schema tables in one query (8024).
     /// </summary>
     [IntegrationFact]
     public async Task TiDb()
@@ -112,7 +113,7 @@ public class DataCompareCancelIntegrationTests
         var (h, _, sid) = await TiDbIntegrationTests.OpenAsync();
         await using var _h = h;
         await CancelAsync(h.Rpc, h.Notifier, sid, null,
-            "SELECT a.ORDINAL_POSITION AS id FROM information_schema.COLUMNS a CROSS JOIN information_schema.COLUMNS b CROSS JOIN information_schema.COLUMNS c",
+            $"WITH d AS (SELECT 0 AS n{string.Concat(Enumerable.Range(1, 9).Select(i => $" UNION ALL SELECT {i}"))}) SELECT a.n AS id FROM {string.Join(" CROSS JOIN ", "abcdefgh".Select(x => "d " + x))}",
             "SELECT 1");
     }
 

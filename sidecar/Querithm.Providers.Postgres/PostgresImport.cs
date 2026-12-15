@@ -35,7 +35,7 @@ public sealed class PostgresImport : IImportDialect
     public bool NullUsesDefault => false;
 
     public bool BlankIsNull(string? type) =>
-        type != null && Parse(type).Name is not ("text" or "character varying" or "varchar" or "character" or "char" or "bpchar" or "citext" or "name");
+        type != null && Parse(type).Name is not ("text" or "string" or "character varying" or "varchar" or "character" or "char" or "bpchar" or "citext" or "name");
 
     static (string Name, int[] Args) Parse(string? type)
     {
@@ -112,7 +112,7 @@ public sealed class PostgresImport : IImportDialect
                 return c.Kind == ImportKind.Time ? fits : Bad("times of day");
             case "uuid":
                 return c.Kind == ImportKind.Uuid ? fits : Bad("UUIDs");
-            case "character varying" or "varchar" or "character" or "char" or "bpchar":
+            case "character varying" or "varchar" or "character" or "char" or "bpchar" or "string": // string: CockroachDB
                 if (args.Length == 0 || c.MaxLength <= args[0]) return fits;
                 return new ImportFit(ImportVerdictKind.Widen, $"Values are up to {c.MaxLength:N0} characters; {type} holds {args[0]}", $"varchar({c.MaxLength})");
             case "text" or "json" or "jsonb" or "xml" or "citext":
@@ -175,7 +175,7 @@ public sealed class PostgresImport : IImportDialect
                 return shape.Kind is ImportKind.Date or ImportKind.DateTime or ImportKind.DateTimeOffset ? null : $"'{Clip(value)}' is not a timestamp";
             case "uuid":
                 return shape.Kind == ImportKind.Uuid ? null : $"'{Clip(value)}' is not a UUID";
-            case "character varying" or "varchar" or "character" or "char" or "bpchar":
+            case "character varying" or "varchar" or "character" or "char" or "bpchar" or "string": // string: CockroachDB
                 return args.Length > 0 && value.Length > args[0] ? $"{value.Length} characters, the column holds {args[0]}" : null;
             default:
                 return null;
