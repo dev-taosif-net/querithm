@@ -2,7 +2,7 @@
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
 import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
@@ -17,7 +17,7 @@ import { newTabBinding } from "./tabBinding";
 import { isUntitledTitle, objectLabel, tabTitleText } from "./tabTitle";
 import { announce } from "../store/announce";
 import { announceQueryDone } from "./announcements";
-import { ensureTabSnapshot, sessionParam, tabScope, useSnapshots } from "../store/snapshots";
+import { ensureTabSnapshot, sessionParam, tabScope, tabSnapshot, useSnapshots } from "../store/snapshots";
 import { snapshotOf, useClosedTabs } from "../store/closedTabs";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
@@ -300,23 +300,27 @@ async function confirmStagedLoss(id: string): Promise<boolean> {
   }));
 }
 
-/** Closes a tab once nothing would be lost (settleTab); there is no way to keep a transaction open without its tab. */
-export async function closeTab(id: string, o: { batch?: string } = {}): Promise<boolean> {
+/**
+ * Closes a tab once nothing would be lost (settleTab); there is no way to keep a transaction open without its tab.
+ * `remember: false`: not kept for Reopen closed tab (a placeholder the app opened, such as the debugger's, that never
+ * held anything of the user's).
+ */
+export async function closeTab(id: string, o: { batch?: string; remember?: boolean } = {}): Promise<boolean> {
   if (!(await settleTab(id))) return false;
   const t = tab(id);
   if (!t) return true;
   if (t.traceId) await rpc("trace.stop", { traceId: t.traceId }).catch(() => {});
   if (t.debugId) await rpc("debug.detach", { debugId: t.debugId }).catch(() => {});
-  removeTab(id, o.batch);
+  removeTab(id, o.batch, o.remember ?? true);
   return true;
 }
 
-function removeTab(id: string, batch?: string) {
+function removeTab(id: string, batch?: string, remember = true) {
   const t = tab(id);
   if (!t) return;
   // Remember the text and the place before the model goes, so Ctrl+Shift+T can bring the tab back where it was.
   // A notebook is remembered as its document (without outputs).
-  const closed = snapshotOf(t, t.notebook ? (notebookHooks.text?.(id) ?? "") : (getModel(id)?.getValue() ?? ""));
+  const closed = remember ? snapshotOf(t, t.notebook ? (notebookHooks.text?.(id) ?? "") : (getModel(id)?.getValue() ?? "")) : undefined;
   if (closed && t.notebook) Object.assign(closed, { sql: notebookHooks.serialize?.(id) ?? "", notebook: true });
   const place = workspaceHooks.placeOf?.(id);
   if (closed) useClosedTabs.getState().push({ ...closed, batch, groupId: place?.groupId, index: place?.index });
@@ -433,7 +437,8 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile, sign
   }
   // A new session must respect expiry even when the explorer is already connected.
   const secret = await obtainSecret(profile);
-  if (secret === null) throw new Error("Connection cancelled.");
+  // Cancel in the password prompt is the user's own cancel, as on the status item's "Connecting…": nothing is said.
+  if (secret === null) throw new ConnectCancelled();
   let opened;
   try {
     // Cancel ends the wait at once; a session that opens afterwards is nobody's, so it is closed.
@@ -473,11 +478,16 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile, sign
 export async function changeConnection(tabId: string, profileId: string, database?: string) {
   const t = tab(tabId);
   if (!t) return;
+  // A run still being sent (its session opening, a prompt, the execute's round trip) carries its text and any
+  // confirmation it was given for this connection: it is not moved under it (asked before and after the confirm).
+  const starting = () => runStarting(tabId) && (toast("info", STILL_STARTING_SWITCH), true);
+  if (starting()) return;
   if (t.txState !== "none" && !(await confirmTxSwitch(tabId))) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching connection.");
     return;
   }
+  if (starting()) return;
   // Database switches still queued for the old session are void: none is sent on it while it closes, nor on the new one.
   dropDatabaseSwitches(tabId);
   if (t.sessionId) await rpc("session.close", { sessionId: t.sessionId, force: true }).catch(() => {});
@@ -508,6 +518,12 @@ export async function changeDatabase(tabId: string, database: string) {
   if ((queue ? queue.wanted : t.database) === database) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching database.");
+    return;
+  }
+  // The switch would change the database of the session in place, under a run still being sent (and any Prod or
+  // destructive confirmation it carries): no notFound would ever say it moved.
+  if (runStarting(tabId)) {
+    toast("info", STILL_STARTING_SWITCH);
     return;
   }
   if (t.txState !== "none") {
@@ -549,8 +565,9 @@ async function switchDatabaseNow(tabId: string, database: string, q: { wanted: s
   const t = tab(tabId);
   // The tab closed, or moved to another server, while this waited: nothing to switch.
   if (!t || t.profileId !== q.profileId || t.database === database) return;
-  if (t.busy || t.txState !== "none") {
-    toast("warn", `Not switched to ${database}: ${t.busy ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
+  const running = t.busy || runStarting(tabId);
+  if (running || t.txState !== "none") {
+    toast("warn", `Not switched to ${database}: ${running ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
     return;
   }
   if (!t.sessionId) {
@@ -662,6 +679,12 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
 
 /** Tabs whose run is between F5 and the execution the sidecar accepted. */
 const startingRuns = new Set<string>();
+/** Runs between their call and the sidecar's answer, by tab: a notebook's cells go through executeOnTab, never runQuery. */
+const sendingRuns = new Map<string, number>();
+/** The tab has a run on its way to the sidecar: its session is not moved to another database or server under it. */
+const runStarting = (tabId: string) => startingRuns.has(tabId) || sendingRuns.has(tabId);
+/** A database or connection switch asked for while the tab's run is still being sent. */
+const STILL_STARTING_SWITCH = "This tab's query is still starting. Switch once it has started and ended, or cancel it.";
 
 /** An execution the sidecar accepted. */
 export interface Executed {
@@ -700,6 +723,19 @@ function inMemory(t: TabState | undefined): boolean {
  * error the user was shown). `beforeSend` runs once the session and parameters are settled.
  */
 export async function executeOnTab(
+  tabId: string, sql: string, lineOffset: number, extra?: Partial<ExecuteOptions>, beforeSend?: () => void, onRefused?: (message: string) => void,
+): Promise<Executed | undefined> {
+  sendingRuns.set(tabId, (sendingRuns.get(tabId) ?? 0) + 1);
+  try {
+    return await sendRun(tabId, sql, lineOffset, extra, beforeSend, onRefused);
+  } finally {
+    const left = sendingRuns.get(tabId)! - 1;
+    if (left) sendingRuns.set(tabId, left);
+    else sendingRuns.delete(tabId);
+  }
+}
+
+async function sendRun(
   tabId: string, sql: string, lineOffset: number, extra?: Partial<ExecuteOptions>, beforeSend?: () => void, onRefused?: (message: string) => void,
 ): Promise<Executed | undefined> {
   const t = tab(tabId);
@@ -751,12 +787,17 @@ export async function executeOnTab(
         // and the new target's state (an in-memory database already open there) is left alone.
         const now = tab(tabId);
         if (!now || now.profileId !== target.profileId || now.database !== target.database) {
-          if (now) toast("info", "The tab moved to another connection or database while the query was sent: it was not run there. Run it again to run it on the new one.");
+          // Its profile deleted meanwhile (the tab fell back to "Not connected"): say that, not that it moved.
+          const removed = !!target.profileId && !useProfiles.getState().byId(target.profileId);
+          if (now && removed) toast("info", "The tab's connection was removed while the query was sent: it was not run.");
+          else if (now) toast("info", "The tab moved to another connection or database while the query was sent: it was not run there. Run it again to run it on the new one.");
           return;
         }
         // An in-memory database went with its session: never run the text on a new, empty one as if it were the old one.
+        // Only the session that failed is marked lost: one a newer run (another notebook cell) opened meanwhile is
+        // the tab's new database, neither cleared nor left open without the tab.
         if (inMemory(now)) {
-          markMemoryLost(tabId, MEMORY_GONE);
+          if (!now.sessionId || now.sessionId === sessionId) markMemoryLost(tabId, MEMORY_GONE);
           onRefused?.(MEMORY_GONE);
           return;
         }
@@ -846,6 +887,8 @@ function keepRun(tabId: string, executionId: string, t: TabState): Pick<Partial<
 
 /** A streaming run checks the result budget again each time it has added this many Arrow bytes. */
 const BUDGET_CHECK_BYTES = 32 * 1024 * 1024;
+/** A stream with no rows counts as still streaming (holding back the shown runs) only past this many bytes. */
+const STREAM_HOLDS_BYTES = 4 * 1024 * 1024;
 
 /** What a notebook cell whose result the budget released says. */
 export const RESULT_RELEASED_NOTE = "Result cleared to save memory. Run the cell again to see all of it.";
@@ -897,8 +940,10 @@ export function enforceResultBudget(budget = RESULT_BUDGET_BYTES): number {
   // the background tabs one by one on its way past the budget), nor before its final frames are in (query.done can come
   // first; the linger timer ends it). Data must end for this to: a run the webview wrote itself has no stream and once
   // kept it true for good, so nothing went (bench #13budget, 2026-12-01); data no run owns any more does not count.
+  // Nor does a stream holding no rows and at most a few MB (its schema): a long WAITFOR in one tab held every hidden
+  // tab's result until it ended (CI #13budget, 2026-12-08). Once its rows come, the 32 MB checks see it streaming.
   const freeShown = shown.reduce((n, r) => n + (r.releasable ? r.bytes : 0), 0);
-  const streaming = [...executionData.entries()].some(([id, d]) => !d.streamEnded && !!views[id]);
+  const streaming = [...executionData.entries()].some(([id, d]) => !d.streamEnded && !!views[id] && (d.totalRows > 0 || d.bytes > STREAM_HOLDS_BYTES));
   const releaseShown = !streaming && left - freeShown <= budget ? runsToRelease(shown, left, budget) : [];
   if (!release.length && !releaseShown.length) return 0;
   const shownIds = new Set(releaseShown);
@@ -1490,19 +1535,47 @@ export async function applyProcedure(tabId: string) {
 
 const applying = new Set<string>();
 
-async function applyBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
+/** The id the loaded schema snapshot has for a bound object, by schema, name and kind. */
+function snapshotObjectId(tabId: string, b: NonNullable<TabState["boundObject"]>): number | undefined {
+  const entry = tabSnapshot({ profileId: b.profileId, database: b.database, sessionId: tab(tabId)?.sessionId });
+  return (entry?.snapshot?.objects ?? []).find((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind)?.id;
+}
+
+async function applyBound(tabId: string, bound: NonNullable<TabState["boundObject"]>) {
+  let b = bound;
   let sessionId: string;
   let current: { sql: string; definitionHash: string } | undefined;
   try {
     [sessionId, current] = await trackBusy(applyBusyKey(tabId), `Checking ${busyName(b.profileId, b)} on the server…`, async () => {
       const sid = await useConnections.getState().sessionFor(b.profileId);
+      const read = (objectId: number | null | undefined) =>
+        rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
       try {
-        const def = await rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId: b.objectId, database: b.database, profileId: b.profileId } });
-        return [sid, def] as const;
+        return [sid, await read(b.objectId)] as const;
       } catch (e) {
+        if (!(e instanceof RpcError && e.appCode === "noDefinition")) throw e;
+        // An id from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash changed) finds nothing:
+        // look the object up by the id the schema snapshot has for it now, then by schema and name. The tab keeps the
+        // snapshot's id, or none: the stale one finds nothing again. (The answer's own objectId only echoes the request.)
+        // Never where the PostgreSQL family lets two objects of a schema share a name: a routine's overloads, and triggers
+        // (unique per table only). Their ids are the server's own OIDs.
+        const shared = (b.kind === "func" || b.kind === "proc" || b.kind === "tvf" || b.kind === "trigger") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
+        if (b.objectId != null && !shared) {
+          const now = snapshotObjectId(tabId, b);
+          for (const objectId of now != null && now !== b.objectId ? [now, undefined] : [undefined]) {
+            try {
+              const def = await read(objectId);
+              b = { ...b, objectId };
+              const t = tab(tabId);
+              if (t?.boundObject) useTabs.getState().update(tabId, { boundObject: { ...t.boundObject, objectId } });
+              return [sid, def] as const;
+            } catch (again) {
+              if (!(again instanceof RpcError && again.appCode === "noDefinition")) throw again;
+            }
+          }
+        }
         // A new object (created by this apply) has no definition on the server yet.
-        if (e instanceof RpcError && e.appCode === "noDefinition") return [sid, undefined] as const;
-        throw e;
+        return [sid, undefined] as const;
       }
     }, { short: "Checking…", source: busySource.tab(tabId) });
   } catch (e) {

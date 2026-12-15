@@ -441,7 +441,7 @@ describe("monitor exports: the copy to the picked file shows busy", () => {
     await vi.waitFor(() => expect(btn.closest("button")!.disabled).toBe(false));
     fireEvent.click(btn);
     await vi.waitFor(() => expect(saveExport).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByText("Export…"));
+    fireEvent.click(screen.getByText("Exporting…")); // busy while the dialog is open (exportDialogBusy.test.tsx)
     await act(async () => {});
     expect(rpc.mock.calls.filter(([m]) => m === "monitor.export")).toHaveLength(1);
     await act(async () => closeDialog());
@@ -477,7 +477,7 @@ describe("monitor exports: the copy to the picked file shows busy", () => {
     await vi.waitFor(() => expect(dialogs).toHaveLength(1));
     // The same event, its save dialog still open: nothing starts, not even the confirmation.
     useUi.setState({ dialogs: [] });
-    fireEvent.click(screen.getByText("Export .xdl…"));
+    fireEvent.click(screen.getByText("Exporting…")); // busy while the dialog is open (exportDialogBusy.test.tsx)
     await act(async () => {});
     expect(useUi.getState().dialogs).toHaveLength(0);
     expect(exported()).toEqual(["d1"]);

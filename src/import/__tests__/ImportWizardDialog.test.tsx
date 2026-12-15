@@ -8,10 +8,10 @@ import { useUi } from "../../store/ui";
 
 const m = vi.hoisted(() => ({
   rpc: vi.fn(), toast: vi.fn(), ask: vi.fn(), notify: [] as Array<(e: any) => void>,
-  pick: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), exec: vi.fn(), stream: { v: undefined as any }, refresh: vi.fn(),
+  pick: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), exec: vi.fn(), stream: { v: undefined as any }, refresh: vi.fn(), discard: vi.fn(async (_id: string) => {}),
 }));
 vi.mock("../../ipc/client", () => ({
-  rpc: m.rpc, shell: {},
+  rpc: m.rpc, shell: { resultsDiscard: m.discard },
   RpcError: class RpcError extends Error { appCode?: string; },
   onNotify: (_n: string, h: (e: any) => void) => { m.notify.push(h); return () => { m.notify = m.notify.filter((x) => x !== h); }; },
 }));
@@ -325,6 +325,104 @@ describe("target step", () => {
     await act(async () => answers[0](mapped("Amt")));
     expect(noteSelect().value).toBe("Note");
     expect(importBtn().disabled).toBe(false);
+  });
+
+  const twoColumns = () =>
+    useSnapshots.setState({ entries: { [snapKey("p", "Sales")]: { key: "k", profileId: "p", database: "Sales", status: "fresh", version: 1, snapshot: { objects: [{ schema: "dbo", name: "t", kind: "table", columns: [{ name: "id" }, { name: "Amt" }] }] } } as never } });
+  const noteSelect = () => (screen.getAllByRole("combobox") as HTMLSelectElement[]).find((s) => s.closest("tr")?.textContent?.startsWith("note"))!;
+  const field = (label: string) => screen.getByText(label).closest("label")!.querySelector("select")!;
+  /** Holds every answer of `import.checkTarget` and `import.inspect` until the test gives it. */
+  function held() {
+    const checks: { ok: (v: unknown) => void; fail: (e: Error) => void }[] = [];
+    const inspects: typeof checks = [];
+    m.rpc.mockImplementation((method: string) =>
+      new Promise((ok, fail) => void (method === "import.checkTarget" ? checks : inspects).push({ ok, fail })));
+    return { checks, inspects };
+  }
+
+  it("a check still running when the user goes back to the file applies nothing, and does not bring the target step back", async () => {
+    twoColumns();
+    await toTarget(INS(), TARGET({ tableExists: true }), { table: "t", schema: "dbo" });
+    const { checks } = held();
+    fireEvent.change(noteSelect(), { target: { value: "Amt" } });
+    await waitFor(() => expect(checks).toHaveLength(1));
+    fireEvent.click(screen.getByText("← File"));
+    await act(async () => checks[0].ok(TARGET({ tableExists: true })));
+    expect(screen.getByText("Next: target →")).toBeTruthy();
+    expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("reading the file again drops a running check's answer or failure, and each wait ends on its own", async () => {
+    twoColumns();
+    await toTarget(INS(), TARGET({ tableExists: true }), { table: "t", schema: "dbo" });
+    const { checks, inspects } = held();
+    const next = () => screen.getByText("Next: target →") as HTMLButtonElement;
+    fireEvent.click(screen.getByText("← File"));
+    fireEvent.click(next());
+    await waitFor(() => expect(checks).toHaveLength(1));
+    fireEvent.change(field("Delimiter"), { target: { value: ";" } });
+    await waitFor(() => expect(inspects).toHaveLength(1));
+    // The old check ends first: nothing of it applies, and the file is still being read.
+    await act(async () => checks[0].fail(new Error("old check")));
+    expect(m.toast).not.toHaveBeenCalled();
+    expect(next().disabled).toBe(true);
+    expect(screen.getByText("Reading file…")).toBeTruthy();
+    await act(async () => inspects[0].ok(INS({ delimiter: ";", rowCount: 99 })));
+    expect(screen.getByText(/99 rows/)).toBeTruthy();
+    expect(next().disabled).toBe(false);
+  });
+
+  it("two option changes in a row: only the newest read of the file applies", async () => {
+    open();
+    m.rpc.mockResolvedValue(INS());
+    fireEvent.click(screen.getByText("Choose file…"));
+    await screen.findByText(/1,234 rows/);
+    const { inspects } = held();
+    fireEvent.change(field("Delimiter"), { target: { value: ";" } });
+    fireEvent.change(field("Delimiter"), { target: { value: "|" } });
+    await waitFor(() => expect(inspects).toHaveLength(2));
+    await act(async () => inspects[1].ok(INS({ delimiter: "|", rowCount: 22 })));
+    expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(true); // the older read still runs
+    await act(async () => inspects[0].ok(INS({ delimiter: ";", rowCount: 11, previewExecutionId: "old-preview" })));
+    expect(screen.getByText(/22 rows/)).toBeTruthy();
+    // The dropped read's preview is let go of, in the shell and in the sidecar.
+    expect(m.discard.mock.calls).toEqual([["old-preview"]]);
+    expect(m.rpc).toHaveBeenCalledWith("query.close", { executionId: "old-preview" });
+    expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("when the newest check fails, the earlier verdicts go and Import waits until Check again passes; the mapping stays", async () => {
+    twoColumns();
+    const verdicts = [{ fileColumn: "amount", targetColumn: "amt", kind: "widen", message: "needs wider", suggestedSql: "ALTER TABLE t ALTER COLUMN amt decimal(18,2)" }];
+    await toTarget(INS(), TARGET({ tableExists: true, verdicts }), { table: "t", schema: "dbo" });
+    const importBtn = () => screen.getByText(/^Import 1,234 rows/).closest("button") as HTMLButtonElement;
+    expect(importBtn().disabled).toBe(false);
+    const { checks } = held();
+    fireEvent.change(noteSelect(), { target: { value: "Amt" } });
+    await waitFor(() => expect(checks).toHaveLength(1));
+    await act(async () => checks[0].fail(new Error("connection lost")));
+    expect(m.toast).toHaveBeenCalledWith("error", "connection lost");
+    expect(screen.queryByText("needs wider")).toBeNull();
+    expect(noteSelect().value).toBe("Amt");
+    expect(importBtn().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toMatch(/could not be checked/);
+    fireEvent.click(screen.getByText("Check again"));
+    await waitFor(() => expect(checks).toHaveLength(2));
+    expect(m.rpc.mock.calls.at(-1)![1].mapping).toContainEqual({ fileColumn: "note", targetColumn: "Amt" });
+    await act(async () => checks[1].ok(TARGET({ tableExists: true })));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(importBtn().disabled).toBe(false);
+  });
+
+  it("a new table whose regenerate fails keeps no DDL of the earlier check to run", async () => {
+    await toTarget();
+    const { checks } = held();
+    fireEvent.click(screen.getByText("Regenerate CREATE TABLE"));
+    await waitFor(() => expect(checks).toHaveLength(1));
+    await act(async () => checks[0].fail(new Error("bad type")));
+    expect(screen.queryByDisplayValue(/CREATE TABLE/)).toBeNull();
+    expect((screen.getByText(/^Create table and import/).closest("button") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText("Regenerate CREATE TABLE").closest("button") as HTMLButtonElement).getAttribute("aria-disabled")).toBeNull();
   });
 
   it("shows engine-specific load options: SQL Server has bulk-copy switches, PostgreSQL does not", async () => {

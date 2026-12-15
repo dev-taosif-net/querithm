@@ -128,7 +128,7 @@ describe("startDebug", () => {
     m.ensureSession.mockRejectedValue(new ReconnectDeclined("Not connected."));
     await startDebug("p", "shop", fn());
     expect(m.toast).not.toHaveBeenCalled();
-    expect(m.closeTab).toHaveBeenCalledWith("tab1");
+    expect(m.closeTab).toHaveBeenCalledWith("tab1", { remember: false }); // not kept for Reopen closed tab
     expect(m.rpc).not.toHaveBeenCalled();
   });
 
@@ -138,8 +138,19 @@ describe("startDebug", () => {
     m.ensureSession.mockRejectedValue(new ConnectCancelled("Connection cancelled."));
     await startDebug("p", "shop", fn());
     expect(m.toast).not.toHaveBeenCalled();
-    expect(m.closeTab).toHaveBeenCalledWith("tab1");
+    expect(m.closeTab).toHaveBeenCalledWith("tab1", { remember: false }); // not kept for Reopen closed tab
     expect(m.rpc).not.toHaveBeenCalled();
+  });
+
+  // Cancel in the password prompt: openTabSession throws ConnectCancelled (actions.test "cancel throws"), as the status
+  // item's Cancel does; it once threw a plain Error("Connection cancelled."), toasted as "Debugger: Connection cancelled.".
+  it("Cancel in the password prompt says nothing and closes the placeholder tab without keeping it", async () => {
+    const { ConnectCancelled } = (await import("../../app/actions")) as unknown as { ConnectCancelled: new () => Error };
+    m.ask.mockResolvedValue("SELECT 1");
+    m.ensureSession.mockRejectedValue(new ConnectCancelled());
+    await startDebug("p", "shop", fn());
+    expect(m.toast).not.toHaveBeenCalled();
+    expect(m.closeTab).toHaveBeenCalledWith("tab1", { remember: false });
   });
 
   it("a failed connect is said and keeps the tab", async () => {

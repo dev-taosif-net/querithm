@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
 import { BusyButtonContent } from "../app/LoadingStatus";
+import { inFlightKeys, useInFlight } from "../app/inFlight";
 import type { DeadlockEvent, DeadlockProcess, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { ask, toast } from "../store/ui";
@@ -65,9 +66,10 @@ export function DeadlocksPane({ model, profileId, engine }: { model: MonitorMode
 /**
  * Exports running, from the confirmation to the last part saved (by export key: monitor and event): the save dialog
  * between the two busy steps is not tracked, and a second export there would take the key the first one's copy is
- * about to use. Module-wide, so another event's export (or this event shown again) is not held up or let through.
+ * about to use. Module-wide, so another event's export (or this event shown again) is not held up or let through;
+ * observable, so the button shows busy while the dialog is open.
  */
-const exportsInFlight = new Set<string>();
+const exportsInFlight = inFlightKeys();
 
 function DeadlockDetail({ event, model, profileId, engine }: { event: DeadlockEvent; model: MonitorModel; profileId: string; engine?: Engine }) {
   const canExport = !engine || engine === "mssql";
@@ -75,7 +77,9 @@ function DeadlockDetail({ event, model, profileId, engine }: { event: DeadlockEv
   const saveKey = busyKey("deadlockExportSave", model.monitorId, event.id);
   const writing = useBusyKey(exportKey);
   const saving = useBusyKey(saveKey);
-  const exporting = writing || saving;
+  // The save dialog sits between the two busy steps: the button still says so, and a click there does nothing.
+  const held = useInFlight(exportsInFlight, exportKey);
+  const exporting = writing || saving || held;
   const exportXdl = async () => {
     if (exportsInFlight.has(exportKey) || isBusy(exportKey) || isBusy(saveKey)) return;
     const ok = await ask<boolean>((resolve) => ({ kind: "confirm", title: "Export the deadlock graph?", body: "The .xdl file contains the query text of every process in the deadlock (user data).", ok: "Export", resolve }));

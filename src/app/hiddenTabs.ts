@@ -89,14 +89,16 @@ export function useStripLayout(group: DockviewGroupPanel | undefined, panels: ID
       // Pinned tabs come first in the strip (applyPinnedOrder); hold as many as fit in the sticky share.
       const pinned = els.filter((t) => isPinned(t.id));
       const { offsets, covered } = stickyOffsets(pinned.map((t) => t.el.getBoundingClientRect().width), strip.clientWidth);
-      pinned.forEach((t, i) => {
-        const held = i < offsets.length;
+      // Every tab, not only the pinned ones: unpinning the last pin moves nothing, so its element keeps what it was given.
+      for (const t of els) {
+        const i = pinned.indexOf(t);
+        const held = i >= 0 && i < offsets.length;
         writePx(t.el.style, "left", held ? offsets[i] : null);
         t.el.toggleAttribute("data-q-sticky", held);
         // An overlay by design: tabs scroll under it (the UI smoke's layout check skips such layers).
         t.el.toggleAttribute("data-layout-layer", held);
         t.el.toggleAttribute("data-q-sticky-edge", held && i === offsets.length - 1);
-      });
+      }
       writePx(strip.style, "scrollPaddingLeft", covered);
       strip.toggleAttribute("data-q-scrolled", strip.scrollLeft > 0);
       const tabs: StripTab[] = els.map((t, i) => ({ ...t, sticky: i < offsets.length && isPinned(t.id) }));

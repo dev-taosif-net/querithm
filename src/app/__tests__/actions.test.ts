@@ -83,6 +83,7 @@ import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import * as A from "../actions";
 import { ENGINE_LIST } from "../../engines";
+import { tabSnapKey, useSnapshots } from "../../store/snapshots";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
 import { applyBusyKey, busySource, cancelBusy, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
 
@@ -451,6 +452,16 @@ describe("closeTab remembers the tab for Ctrl+Shift+T", () => {
     ]);
   });
 
+  it("remember: false closes the tab (its session too) without keeping it for Reopen closed tab (the debugger's placeholder)", async () => {
+    h.rpc.mockResolvedValue(undefined);
+    const id = A.newQueryTab({ profileId: "pg1", database: "app", text: "-- waiting for the target to reach the function…", title: "🐞 order_total", readOnly: true });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    expect(await A.closeTab(id, { remember: false })).toBe(true);
+    expect(tabOf(id)).toBeUndefined();
+    expect(h.rpc).toHaveBeenCalledWith("session.close", { sessionId: "s1", force: false });
+    expect(useClosedTabs.getState().list).toEqual([]);
+  });
+
   it("forgets an empty scratch tab", async () => {
     const id = A.newQueryTab({ text: "" });
     expect(await A.closeTab(id)).toBe(true);
@@ -563,6 +574,20 @@ describe("ensureSession", () => {
     await tick();
     answer("password", null);
     await expect(p).rejects.toThrow("Connection cancelled.");
+    // The user's own cancel, as the status item's Cancel on "Connecting…": callers end quietly (the debugger closes its
+    // placeholder tab instead of saying "Debugger: Connection cancelled.").
+    await expect(p).rejects.toBeInstanceOf(A.ConnectCancelled);
+  });
+  it("a run whose password prompt is cancelled says nothing and leaves no session error", async () => {
+    useProfiles.setState({ profiles: [{ ...ms, auth: "sql" }, pg] });
+    h.shell.secretExists.mockResolvedValueOnce(false);
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const run = A.executeOnTab(id, "select 1", 1);
+    await tick();
+    answer("password", null);
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(tabOf(id).sessionError).toBeUndefined();
   });
   it("asks again after expiry even with a connected explorer", async () => {
     useProfiles.setState({ profiles: [{ ...ms, auth: "sql", passwordRetention: "duration", passwordRetentionMinutes: 15 }, pg] });
@@ -1568,6 +1593,61 @@ describe("objects", () => {
       await A.applyProcedure(id);
       expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(true);
     });
+    // A tab saved before an upgrade keeps an id the sidecar no longer gives the object (SQLite and DuckDB ids hash the
+    // name, and the hash changed): Apply took the object for a new one and skipped the "server definition changed" check.
+    it.each(ENGINE_LIST.filter((e) => e !== "pg" && e !== "cockroachDb"))("%s: an id that misses is looked up again by the snapshot's id, else by name: the check still runs and the stale id goes", async (engine) => {
+      useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...ms, id: "e1", engine }] });
+      useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
+      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create view v as select 2", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "main", name: "v", kind: "view", definitionHash: "h1" } });
+      const reads: unknown[] = [];
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m === "meta.definition") {
+          reads.push(p.object.objectId);
+          if (p.object.objectId === 7) throw new RpcError("none", -1, "noDefinition");
+          // As the sidecar answers: the id only echoes the request, so a read by name names none.
+          return { sql: "create view v as select 1", definitionHash: "changed", objectId: p.object.objectId ?? null };
+        }
+        return { executionId: "ex1" };
+      });
+      // No snapshot loaded: by schema and name; the stale id is dropped, so the next Apply does not miss again.
+      let p = A.applyProcedure(bound);
+      await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+      expect(dialogOf("diff")).toMatchObject({ left: "create view v as select 1", okLabel: "Overwrite Server Version" });
+      expect(reads).toEqual([7, undefined]);
+      expect(useTabs.getState().tabs[bound].boundObject).toMatchObject({ objectId: undefined, definitionHash: "h1" });
+      answer("diff", false);
+      await p;
+      // With the snapshot loaded: its id for that schema, name and kind (a trigger may share the name).
+      const key = tabSnapKey({ profileId: "e1", database: "db" })!;
+      const objects = [{ id: 98, schema: "main", name: "v", kind: "trigger" }, { id: 99, schema: "main", name: "v", kind: "view" }];
+      useSnapshots.setState({ entries: { [key]: { key, profileId: "e1", database: "db", status: "ready", snapshot: { objects }, version: 1 } as any } });
+      useTabs.getState().update(bound, { boundObject: { ...useTabs.getState().tabs[bound].boundObject!, objectId: 7 } });
+      reads.length = 0;
+      p = A.applyProcedure(bound);
+      await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+      expect(reads).toEqual([7, 99]);
+      expect(useTabs.getState().tabs[bound].boundObject).toMatchObject({ objectId: 99, definitionHash: "h1" });
+      answer("diff", false);
+      await p;
+      useSnapshots.setState({ entries: {} });
+      expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(false);
+    });
+    it.each((["pg", "cockroachDb"] as const).flatMap((e) => (["func", "trigger"] as const).map((kind) => [e, kind] as const)))("%s: a %s whose id misses is not looked up by name (others may share it)", async (engine, kind) => {
+      useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...pg, id: "e1", engine }] });
+      useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
+      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create function f()", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind, definitionHash: "h1" } });
+      const reads: unknown[] = [];
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m === "meta.definition") {
+          reads.push(p.object.objectId);
+          throw new RpcError("none", -1, "noDefinition");
+        }
+        return { executionId: "ex1" };
+      });
+      await A.applyProcedure(bound);
+      expect(reads).toEqual([7]);
+      expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(true);
+    });
     it("compareWithServer opens a diff of server vs tab", async () => {
       h.rpc.mockResolvedValue({ sql: "server" });
       const p = A.compareWithServer(id);
@@ -1884,6 +1964,24 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     lose();
     expect(await run).toBeUndefined();
     expect(h.rpc.mock.calls.filter((c) => c[0] === "query.execute")).toHaveLength(1);
+    expect(h.rpc.mock.calls.some((c) => c[0] === "session.open")).toBe(false);
+  });
+
+  it("a run whose profile was deleted while it was sent says the connection was removed, not that the tab moved", async () => {
+    useTabs.getState().add({ id: "t1", title: "q.sql", profileId: "ms1", database: "master", sessionId: "s1" });
+    let lose!: () => void;
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "query.execute") return new Promise((_r, reject) => (lose = () => reject(new RpcError("gone", -32000, "notFound"))));
+      return {};
+    });
+    const run = A.executeOnTab("t1", "select 1", 1);
+    await vi.waitFor(() => expect(lose).toBeTypeOf("function"));
+    // What deleteProfile does to the tab: the profile goes, the tab falls back to "Not connected".
+    useProfiles.setState({ profiles: [pg] });
+    useTabs.getState().update("t1", { profileId: undefined, database: undefined, sessionId: undefined });
+    lose();
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual(["The tab's connection was removed while the query was sent: it was not run."]);
     expect(h.rpc.mock.calls.some((c) => c[0] === "session.open")).toBe(false);
   });
 
@@ -2205,6 +2303,70 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
     await p;
     expect(tabOf(id).database).toBe("sales");
     expect(entries()).toEqual([]);
+  });
+
+  it("a database or connection switch while a run is being sent is refused: the run never lands on the new database", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("query.execute", { executionId: "e1" });
+    const id = A.newQueryTab({ profileId: "ms1", database: "master" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const run = A.runQuery(id);
+    await vi.waitFor(() => expect(q.count("query.execute")).toBe(1));
+    // The execute's answer is held: the run is still being sent, so the tab is not busy yet.
+    expect(tabOf(id).busy).toBe(false);
+    await A.changeDatabase(id, "sales");
+    await A.changeConnection(id, "pg1");
+    expect(q.count("session.changeDatabase")).toBe(0);
+    expect(q.count("session.close")).toBe(0);
+    expect(tabOf(id)).toMatchObject({ profileId: "ms1", database: "master", sessionId: "s1" });
+    expect(useUi.getState().toasts.find((t) => /still starting/.test(t.text))?.count).toBe(2); // one toast, said twice
+    q.release();
+    expect(await run).toBe("e1");
+  });
+
+  it("a notebook cell being sent refuses the switch too (cells go through executeOnTab, not runQuery)", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("query.execute", { executionId: "e1" });
+    useTabs.getState().add({ id: "nb", title: "a.sqlbook", notebook: true, profileId: "ms1", database: "master", sessionId: "s1" });
+    const cells = [A.executeOnTab("nb", "DELETE FROM a", 1), A.executeOnTab("nb", "DELETE FROM b", 1)];
+    await vi.waitFor(() => expect(q.count("query.execute")).toBe(2));
+    await A.changeDatabase("nb", "sales");
+    await A.changeConnection("nb", "pg1");
+    expect(q.count("session.changeDatabase")).toBe(0);
+    expect(tabOf("nb")).toMatchObject({ profileId: "ms1", database: "master", sessionId: "s1" });
+    q.release();
+    await Promise.all(cells);
+    // Both answered: switching works again.
+    await A.changeDatabase("nb", "sales");
+    expect(q.count("session.changeDatabase")).toBe(1);
+  });
+
+  it("a switch queued behind another is not sent once a run started meanwhile", async () => {
+    let answerSwitch!: () => void;
+    let answerRun!: () => void;
+    const calls: string[] = [];
+    h.rpc.mockImplementation(async (m: string, p: any) => {
+      calls.push(m === "session.changeDatabase" ? `${m}:${p.database}` : m);
+      if (m === "session.changeDatabase") return new Promise((r) => (answerSwitch = () => r({ database: p.database })));
+      if (m === "query.execute") return new Promise((r) => (answerRun = () => r({ executionId: "e1" })));
+      return undefined;
+    });
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const first = A.changeDatabase(id, "a");
+    await vi.waitFor(() => expect(calls).toContain("session.changeDatabase:a"));
+    // B waits behind A; a run starts meanwhile and is sent.
+    const second = A.changeDatabase(id, "b");
+    const run = A.runQuery(id);
+    await vi.waitFor(() => expect(calls).toContain("query.execute"));
+    // A answers while the run's execute is still out: B's turn comes, and it is not sent.
+    answerSwitch();
+    await first;
+    await second;
+    expect(calls.filter((c) => c.startsWith("session.changeDatabase"))).toEqual(["session.changeDatabase:a"]);
+    expect(toasts().join()).toMatch(/Not switched to b: a query started in the tab meanwhile/);
+    answerRun();
+    await run;
   });
 
   it("Compare with server: a failure is said, not lost (regression: no error handling)", async () => {

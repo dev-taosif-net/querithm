@@ -4,9 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useUi, toast, type Toast } from "../store/ui";
 import { useActiveTab } from "../store/tabs";
 import { engineBadge, envColor, envLabel, useProfiles } from "../store/profiles";
-import { dialectOf, engineTraits } from "../engines";
+import { dialectOf, engineTraits, isEngine } from "../engines";
 import type { Engine } from "../ipc/contract";
-import { EngineLogo } from "../connections/EngineLogo";
+import { EngineLogo, UNKNOWN_ENGINE_NAME } from "../connections/EngineLogo";
 import { useConnections } from "../store/connections";
 import { ensureTabSnapshot, tabSnapKey, useSnapshots } from "../store/snapshots";
 import { commands, displayKeys, keysFor } from "./commands";
@@ -26,11 +26,14 @@ interface Item {
   /** A connection's engine: its mark shows before the label. */
   engine?: Engine;
   /**
-   * Lower-case text the query may also match, which may repeat the label (a connection: "[pg] dev - sales postgresql …",
-   * its old badge, label and engine names, so "pg dev" still finds it). Every query word found here, with no better
-   * match in the label, scores ALSO_MATCH_SCORE.
+   * Lower-case text a query word of 3+ characters may also match, which may repeat the label (a connection: "[pg] dev -
+   * sales postgresql …", its old badge, label and engine names, so "postgresql sales" still finds it). A row whose
+   * label has no match of its own, where every query word is found here or in the label (or, under 3 characters,
+   * equals one of `alsoWords`), scores ALSO_MATCH_SCORE.
    */
   alsoMatches?: string;
+  /** Lower-case words a short query word (1–2 characters) matches only whole: a connection's old badge ("pg"). */
+  alsoWords?: readonly string[];
   /**
    * Lower-case text whose letters, in order, may match like the label's own (a connection: its old label "[pg] dev -
    * sales", so "pgdev" still finds it). Never the engine names: their many letters would match nearly any short word.
@@ -40,19 +43,28 @@ interface Item {
 }
 
 /**
- * A match in `alsoMatches` only: below a label's prefix match (near 100) and its substring match (60 at the
- * start, less further in), above a subsequence (20); every such row scores the same, so the list keeps its order.
+ * A match through `alsoMatches` / `alsoWords` (the engine's names, the old badge): below every match in the row's own
+ * label (prefix near 100, substring 40–60, letters in order 20), so "post" lists "Dev - Pos totals" before a PostgreSQL
+ * "Prod - Orders". Shorter labels first among them, as among prefix matches (6–15). `alsoFuzzy` letters in order: 5.
  */
-const ALSO_MATCH_SCORE = 30;
+const ALSO_MATCH_SCORE = 15;
+const ALSO_FUZZY_SCORE = 5;
+/** A query word shorter than this matches an engine's names only as a whole badge: "se" or "te" while typing would
+ *  otherwise pull in every SQL Server, SQLite and ClickHouse row. */
+const ENGINE_WORD_MIN = 3;
 
 function itemScore(i: Item, q: string): number {
   const own = score(i.label, q);
   const also = i.alsoMatches;
-  if (!q || !also || own > ALSO_MATCH_SCORE) return own;
-  // Every word of the query anywhere in it, in any order: "pg dev", "postgresql analytics".
-  if (q.split(" ").every((w) => also.includes(w))) return ALSO_MATCH_SCORE;
-  // Its letters in order, as the label's own subsequence match: "pgdev" still finds "[pg] dev - …".
-  return own || (i.alsoFuzzy && isSubsequence(i.alsoFuzzy, q) ? 20 : 0);
+  if (!q || !also || own > 0) return own;
+  // Every word of the query, in any order, in the label or (3+ characters) the engine's names and old badge, or equal
+  // to the old badge: "pg dev", "postgresql analytics".
+  const label = i.label.toLowerCase();
+  const found = (w: string) => label.includes(w) || (w.length >= ENGINE_WORD_MIN ? also.includes(w) : !!i.alsoWords?.includes(w));
+  if (q.split(" ").filter(Boolean).every(found)) return ALSO_MATCH_SCORE - Math.min(label.length, 900) / 100;
+  // Its letters in order, as the label's own subsequence match: "pgdev" still finds "[pg] dev - …". Not under 3
+  // characters either: "se" would find the "s" of "[sl]" and the "e" of "dev".
+  return q.length >= ENGINE_WORD_MIN && i.alsoFuzzy && isSubsequence(i.alsoFuzzy, q) ? ALSO_FUZZY_SCORE : 0;
 }
 
 function isSubsequence(l: string, q: string): boolean {
@@ -66,7 +78,8 @@ function score(label: string, q: string): number {
   const l = label.toLowerCase();
   if (l.startsWith(q)) return 100 - l.length / 100;
   const i = l.indexOf(q);
-  if (i >= 0) return 60 - i / 10;
+  // Floored: a match far into a long label (a snippet's title) still ranks above letters in order, and is never dropped.
+  if (i >= 0) return Math.max(40, 60 - i / 10);
   return isSubsequence(l, q) ? 20 : 0;
 }
 
@@ -163,11 +176,14 @@ export function Palette() {
       if (!list.length) list = [{ id: "none", label: snippetLib.error ?? (snippetLib.loaded ? "No snippets yet: use \"Save selection as snippet\"" : "Loading snippets…"), run: () => {} }];
     } else if (effective === "connections") {
       list = profiles.map((p) => {
-        const traits = engineTraits(p.engine);
         const label = `${envLabel[p.environment]} - ${p.name}`;
-        const oldLabel = `[${engineBadge(p)}] ${label}`.toLowerCase();
+        // An engine this build does not know is searched as "unknown engine", never as the default engine (SQL Server).
+        const traits = isEngine(p.engine) ? engineTraits(p.engine) : undefined;
+        const badge = traits ? engineBadge(p).toLowerCase() : undefined;
+        const oldLabel = badge ? `[${badge}] ${label}`.toLowerCase() : label.toLowerCase();
+        const names = traits ? `${traits.label} ${traits.shortLabel}` : UNKNOWN_ENGINE_NAME;
         return {
-        id: p.id, label, engine: p.engine, alsoMatches: `${oldLabel} ${traits.label} ${traits.shortLabel}`.toLowerCase(), alsoFuzzy: oldLabel,
+        id: p.id, label, engine: p.engine, alsoMatches: `${oldLabel} ${names}`.toLowerCase(), alsoWords: badge ? [badge] : undefined, alsoFuzzy: oldLabel,
         detail: `${p.host ?? ""}${p.port ? `:${p.port}` : ""}`, color: envColor(p),
         hint: servers[p.id]?.status === "connected" ? "connected" : undefined,
         run: () => {
@@ -206,6 +222,12 @@ export function Palette() {
           ref={input}
           className="w-full bg-panel px-3 py-2.5 text-[13px] text-fg outline-none border-b border-line-strong"
           placeholder={placeholder}
+          aria-label={placeholder}
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-controls="q-palette-list"
+          aria-activedescendant={items[sel] ? `q-palette-${sel}` : undefined}
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
@@ -218,20 +240,26 @@ export function Palette() {
             else if (e.key === "Enter") { e.preventDefault(); run(items[sel]); }
           }}
         />
-        <div className="max-h-[50vh] overflow-y-auto py-1">
+        <div id="q-palette-list" role="listbox" aria-label={placeholder} className="max-h-[50vh] overflow-y-auto py-1">
           {items.map((i, k) => (
             <div
               key={i.id}
+              id={`q-palette-${k}`}
+              role="option"
+              aria-selected={k === sel}
               ref={(el) => { if (k === sel && el) el.scrollIntoView({ block: "nearest" }); }}
               className={`px-3 py-1.5 flex items-center justify-between gap-3 cursor-default ${k === sel ? "bg-accent/25 q-hl" : "hover:bg-hover"}`}
               onMouseEnter={() => setSel(k)}
               onMouseDown={(e) => { e.preventDefault(); run(i); }}
             >
-              <span className="truncate flex items-center gap-2 min-w-0" style={i.color ? { color: i.color } : undefined}>
+              <span className="truncate flex flex-1 items-center gap-2 min-w-0" style={i.color ? { color: i.color } : undefined}>
                 {i.engine && <EngineLogo engine={i.engine} size={14} />}
-                <span className="min-w-0 truncate text-fg q-mono text-[12px]" style={i.color ? { color: i.color } : undefined}>{i.label}</span>
-                {/* The detail gives way first (the label keeps all but a sliver until the detail is gone). */}
-                {i.detail && <span className="min-w-0 shrink-[1000] truncate text-muted text-[11px]">{i.detail}</span>}
+                {/* Beside a detail the label keeps its whole width up to 75 % of the row and the detail takes the rest, so
+                    the label never loses a sliver to it and the detail never shrinks to nothing behind a dangling gap.
+                    The share is of the row because the parent fills it (flex-1): sized to its content instead, it would
+                    cut labels that have room. */}
+                <span className={`${i.detail ? "shrink-0 max-w-[75%]" : "min-w-0"} truncate text-fg q-mono text-[12px]`} style={i.color ? { color: i.color } : undefined}>{i.label}</span>
+                {i.detail && <span className="min-w-0 truncate text-muted text-[11px]">{i.detail}</span>}
               </span>
               {i.hint && <span className="q-kbd shrink-0">{i.hint}</span>}
             </div>

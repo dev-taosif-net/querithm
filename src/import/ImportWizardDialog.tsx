@@ -5,7 +5,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Engine, ImportColumnVerdict, ImportFormat, ImportInspectResult, ImportMapping, ImportProgressEvent, ImportReadOptions, ImportRunOptions, ImportTargetResult,
 } from "../ipc/contract";
-import { onNotify, rpc, RpcError } from "../ipc/client";
+import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { useExecutionStream } from "../results/useExecutionStream";
 import { Modal, Field } from "../app/Modal";
 import { ServerChip } from "../app/EnvTag";
@@ -49,9 +49,12 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const [opts, setOpts] = useState<ImportReadOptions>({ format: "auto", delimiter: null, hasHeader: null, encoding: null, sheet: null, nullValues: null });
   const [ins, setIns] = useState<ImportInspectResult | null>(null);
   const [progress, setProgress] = useState<ImportProgressEvent | null>(null);
-  const [busy, setBusy] = useState(false);
-  // What `busy` waits on, so the button that started it says so (Regenerate, or Import starting: DDL and a session).
-  const [action, setAction] = useState<"check" | "run">("check");
+  // What the wizard waits on, each counted apart, so one's end never clears another's: file reads, target checks, and
+  // the import (its start: DDL and a session, then the load).
+  const [inspecting, setInspecting] = useState(0);
+  const [checking, setChecking] = useState(0);
+  const [running, setRunning] = useState(false);
+  const busy = inspecting > 0 || checking > 0 || running;
   const [sessionId, setSessionId] = useState<string>();
   const [newTable, setNewTable] = useState(!d.table);
   // Where the sign-in owns a schema (Oracle, D4 S10) it is the default target; where the database is the schema (MySQL),
@@ -81,7 +84,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     if (e.jobId === watch.current.token || e.jobId === watch.current.job) setProgress(e);
     if (e.jobId === watch.current.job && e.done) {
       setResult(e);
-      setBusy(false);
+      setRunning(false);
       const t = watch.current.target;
       if (t && e.errorCode === "outcomeUnknown") markUncertainImport(d.profileId, d.database, t.schema, t.table, { rows: t.rows, file: t.file });
       else if (t && !e.error) forgetUncertainImport(d.profileId, d.database, t.schema, t.table);
@@ -115,22 +118,42 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     }
   };
 
+  // The newest file read and the newest check, by number: an older one ending late applies nothing.
+  const inspects = useRef(0);
+  const checks = useRef(0);
+
+  /** What the last check said no longer holds: Import waits for a new one. */
+  const clearTarget = () => {
+    setTarget(null);
+    setDdl("");
+    setFixes(new Set());
+  };
+
   const inspect = async (f: PickedFile, o: ImportReadOptions) => {
-    setBusy(true);
+    const seq = ++inspects.current;
+    // A check still running is for the file as it was read before.
+    checks.current++;
+    setInspecting((n) => n + 1);
     setProgress(null);
     try {
       const r = await rpc("import.inspect", { fileToken: f.token, filePath: null, options: o });
+      if (seq !== inspects.current) {
+        // Nobody will show this read's preview: its frames go from the shell, its execution from the sidecar.
+        void shell.resultsDiscard(r.previewExecutionId).catch(() => {});
+        void rpc("query.close", { executionId: r.previewExecutionId }).catch(() => {});
+        return;
+      }
       setIns(r);
       setOpts({ ...o, format: r.format, delimiter: r.delimiter ?? null, hasHeader: r.hasHeader, encoding: r.encoding, sheet: r.sheet ?? null });
       setMapping(null);
-      setTarget(null);
+      clearTarget();
       if (!d.table && !table) setTable(r.fileName.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_]+/g, "_").replace(/^(\d)/, "t_$1"));
       const key = r.columns.find((c) => c.candidateKey && (c.kind === "int32" || c.kind === "int64" || c.kind === "uuid"));
       setPk(key ? [key.name] : []);
     } catch (e) {
-      toast("error", (e as Error).message);
+      if (seq === inspects.current) toast("error", (e as Error).message);
     } finally {
-      setBusy(false);
+      setInspecting((n) => n - 1);
     }
   };
 
@@ -147,22 +170,19 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     return s;
   };
 
-  // Checks still running, and the newest one's number: two remaps in a row run two checks, and only the newest one's
-  // answer applies (an older one ending late would put back its mapping), while Import waits until none runs.
-  const checks = useRef({ latest: 0, running: 0 });
+  // Two remaps in a row run two checks: only the newest one's answer applies (an older one ending late would put back
+  // its mapping), while Import waits until none runs.
   const check = async (m: ImportMapping[] | null = mapping) => {
-    // Not while the import starts: its DDL and run use what was checked, and this check's end would clear that busy.
-    if (!ins || !table.trim() || (busy && action === "run")) return;
-    const seq = ++checks.current.latest;
-    checks.current.running++;
-    setAction("check");
-    setBusy(true);
+    // Not while the import starts: its DDL and run use what was checked.
+    if (!ins || !table.trim() || running) return;
+    const seq = ++checks.current;
+    setChecking((n) => n + 1);
     try {
       const sid = await ensureSession();
       const r = await rpc("import.checkTarget", {
         sessionId: sid, inspectionId: ins.inspectionId, schema: schema.trim(), table: table.trim(), newTable, mapping: m, typeOverrides: types, primaryKey: pk,
       });
-      if (seq !== checks.current.latest) return;
+      if (seq !== checks.current) return;
       setTarget(r);
       setMapping(r.mapping);
       setDdl(r.createTableSql ?? "");
@@ -170,9 +190,12 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       setStep("target");
     } catch (e) {
       // A newer check answers for the mapping now on screen; this one's failure no longer applies.
-      if (seq === checks.current.latest) toast("error", (e as Error).message);
+      if (seq !== checks.current) return;
+      toast("error", (e as Error).message);
+      // The mapping on screen is unchecked: an earlier check's verdicts and DDL must not let it import.
+      clearTarget();
     } finally {
-      if (--checks.current.running === 0) setBusy(false);
+      setChecking((n) => n - 1);
     }
   };
 
@@ -185,8 +208,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
 
   const run = async () => {
     if (!ins || !file || !target) return;
-    setAction("run");
-    setBusy(true);
+    setRunning(true);
     setResult(null);
     try {
       const sid = await ensureSession();
@@ -196,7 +218,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
         const err = await executeGuarded(sid, sql);
         if (err) {
           toast("error", `DDL failed: ${err}`);
-          setBusy(false);
+          setRunning(false);
           return;
         }
       }
@@ -208,7 +230,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
           mapping, options: runOpts, confirmedProd,
         });
         if (r.blocked) {
-          if (!(await ask<boolean>((resolve) => ({ kind: "guard", block: r.blocked!, resolve })))) return setBusy(false);
+          if (!(await ask<boolean>((resolve) => ({ kind: "guard", block: r.blocked!, resolve })))) return setRunning(false);
           confirmedProd = true;
           continue;
         }
@@ -220,11 +242,11 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
         return;
       }
       // Both rounds came back blocked: nothing started, so the button is usable again (never stuck on "Starting import…").
-      setBusy(false);
+      setRunning(false);
     } catch (e) {
       const code = e instanceof RpcError ? e.appCode : undefined;
       toast("error", code === "fileToken" ? "The file can be imported once per pick. Pick it again to import it again." : (e as Error).message);
-      setBusy(false);
+      setRunning(false);
     }
   };
 
@@ -252,14 +274,18 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       bodyClassName="p-4 overflow-auto max-h-[75vh]"
       footer={
         <>
-          {step !== "file" && step !== "load" && <button className="q-btn" onClick={() => setStep("file")}>← File</button>}
+          {step !== "file" && step !== "load" && <button className="q-btn" disabled={running} onClick={() => {
+            // A check still running would bring its target step back.
+            checks.current++;
+            setStep("file");
+          }}>← File</button>}
           <div className="flex-1" />
           {step === "file" && <button className="q-btn q-btn-primary" disabled={!ins || busy || !table.trim()} onClick={() => void check()}>Next: target →</button>}
           {step === "target" && (
-            <button className="q-btn q-btn-primary" disabled={busy || blocking.length > 0 || doubtBlocks}
-              aria-busy={(busy && action === "run") || undefined}
-              title={blocking.length ? "Resolve the red verdicts first" : doubtBlocks ? "Check the table first: the last import into it may already have written these rows" : undefined} onClick={() => void run()}>
-              <BusyButtonContent busy={busy && action === "run"} busyLabel="Starting import…"
+            <button className="q-btn q-btn-primary" disabled={busy || !target || blocking.length > 0 || doubtBlocks}
+              aria-busy={running || undefined}
+              title={!target && !busy ? "The last check failed: check the target again first" : blocking.length ? "Resolve the red verdicts first" : doubtBlocks ? "Check the table first: the last import into it may already have written these rows" : undefined} onClick={() => void run()}>
+              <BusyButtonContent busy={running} busyLabel="Starting import…"
                 label={`${newTable ? "Create table and import" : "Import"}${ins ? ` ${ins.rowCount.toLocaleString()} rows` : ""}`} />
             </button>
           )}
@@ -277,7 +303,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
               <LoadingStatus label={`Profiling every row… ${progress.rowsProcessed.toLocaleString()} rows${pct != null ? ` (${pct} %)` : ""}`} />
             )}
           </div>
-          {busy && (!progress || progress.phase !== "profiling") && <LoadingStatus label={ins ? "Checking target…" : "Reading file…"} />}
+          {busy && (!progress || progress.phase !== "profiling") && <LoadingStatus label={inspecting > 0 ? "Reading file…" : "Checking target…"} />}
           {ins && file && (
             <>
               <div className="grid grid-cols-5 gap-2">
@@ -364,8 +390,14 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
         </div>
       )}
 
-      {step === "target" && target && ins && (
+      {step === "target" && ins && (
         <div className="space-y-3">
+          {!target && !busy && (
+            <div className="flex items-center gap-2 text-warn" role="alert">
+              <span>This mapping could not be checked. Nothing can be imported until it is.</span>
+              <button className="q-btn" onClick={() => void check()}>Check again</button>
+            </div>
+          )}
           {doubt && (
             <div className="p-2 rounded border border-warn/50 border-l-2 border-l-warn bg-warn/(--q-warn-row-alpha) text-fg" role="alert">
               <div className="font-semibold text-warn">The last import into {schema}.{table} may already have written its rows</div>
@@ -395,13 +427,13 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                     <tr key={m.fileColumn} className="border-t border-line/50">
                       <td className="q-mono">{m.fileColumn}</td>
                       <td><input className="q-input h-[20px]" value={m.targetColumn ?? ""} placeholder="(skip)" onChange={(e) => setMapping((mapping ?? []).map((x) => (x.fileColumn === m.fileColumn ? { ...x, targetColumn: e.target.value || null } : x)))} /></td>
-                      <td><input className="q-input h-[20px] q-mono" value={types[m.fileColumn] ?? target.proposedTypes?.[m.fileColumn] ?? ""} onChange={(e) => setTypes({ ...types, [m.fileColumn]: e.target.value })} /></td>
+                      <td><input className="q-input h-[20px] q-mono" value={types[m.fileColumn] ?? target?.proposedTypes?.[m.fileColumn] ?? ""} onChange={(e) => setTypes({ ...types, [m.fileColumn]: e.target.value })} /></td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <button className="q-btn" aria-disabled={busy || undefined} aria-busy={(busy && action === "check") || undefined} onClick={() => !busy && void check()}>
-                <BusyButtonContent busy={busy && action === "check"} label="Regenerate CREATE TABLE" busyLabel="Regenerating…" />
+              <button className="q-btn" aria-disabled={busy || undefined} aria-busy={checking > 0 || undefined} onClick={() => !busy && void check()}>
+                <BusyButtonContent busy={checking > 0} label="Regenerate CREATE TABLE" busyLabel="Regenerating…" />
               </button>
               <textarea className="q-input w-full h-40 q-mono text-[11px]" value={ddl} onChange={(e) => setDdl(e.target.value)} spellCheck={false} />
             </>
@@ -413,7 +445,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                   <tr key={m.fileColumn} className="border-t border-line/50">
                     <td className="q-mono">{m.fileColumn}</td>
                     <td>
-                      <select className="q-input h-[20px] py-0" value={m.targetColumn ?? ""} disabled={busy && action === "run"} onChange={(e) => setMap(m.fileColumn, e.target.value || null)}>
+                      <select className="q-input h-[20px] py-0" value={m.targetColumn ?? ""} disabled={running} onChange={(e) => setMap(m.fileColumn, e.target.value || null)}>
                         <option value="">(skip)</option>
                         {targetColumns.map((c) => <option key={c} value={c}>{c}</option>)}
                       </select>
@@ -423,7 +455,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
               </tbody>
             </table>
           )}
-          {target.verdicts.length > 0 && (
+          {target && target.verdicts.length > 0 && (
             <div className="space-y-1">
               <div className="text-[11px] font-semibold text-muted">Checks</div>
               {target.verdicts.map((v: ImportColumnVerdict, i) => (

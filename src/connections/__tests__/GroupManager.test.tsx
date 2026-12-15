@@ -170,6 +170,41 @@ describe("Group manager", () => {
     expect(screen.getByText("Members (3)")).toBeTruthy();
   });
 
+  it.each([
+    ["Create", "Creating…", "group.create", async (): Promise<void> => {
+      await userEvent.click(screen.getByRole("button", { name: "+ New" }));
+      await userEvent.type(screen.getByLabelText("New group name"), "Fresh");
+    }],
+    ["Rename", "Renaming…", "group.rename", async (): Promise<void> => void (await userEvent.type(nameBox(), " 2"))],
+    ["Remove from group (1)", "Removing…", "group.assign", async (): Promise<void> => void (await userEvent.click(screen.getByLabelText(/ledger/)))],
+    ["Add 1 connection", "Adding…", "group.assign", async (): Promise<void> => {
+      await userEvent.click(screen.getByRole("button", { name: "Add connections…" }));
+      await userEvent.click(screen.getByLabelText(/reports/));
+    }],
+    ["Delete group…", "Deleting…", "group.delete", async (): Promise<void> => {}],
+  ] as const)("%s says %s while the change waits (a busy store takes up to 5 s), and no second change starts", async (label, busyLabel, method, prepare) => {
+    render(<GroupManagerDialog focus="Payments" onClose={() => {}} />);
+    await prepare();
+    let refuse!: (e: Error) => void;
+    m.rpc.mockImplementation((x: unknown) => (x === "group.list" ? Promise.resolve(groups) : new Promise((_r, reject) => (refuse = reject))));
+    await userEvent.click(screen.getByRole("button", { name: label }));
+    if (method === "group.delete") {
+      expect(screen.queryByRole("button", { name: busyLabel })).toBeNull(); // the question is open: nothing is sent yet
+      await answerConfirm(true);
+    }
+    const answered = new Set(useUi.getState().dialogs);
+    const busy = await screen.findByRole("button", { name: busyLabel });
+    expect(busy.getAttribute("aria-busy")).toBe("true");
+    for (const b of [busy, screen.getByRole("button", { name: method === "group.delete" ? "Deleting…" : "Delete group…" })]) {
+      expect(b.getAttribute("aria-disabled")).toBe("true");
+      await userEvent.click(b);
+    }
+    expect(useUi.getState().dialogs.filter((d) => d.kind === "confirm" && !answered.has(d))).toEqual([]); // Delete asks nothing either
+    expect(m.rpc.mock.calls.filter(([x]) => x !== "group.list").map(([x]) => x)).toEqual([method]);
+    refuse(new m.RpcError("Querithm's store is busy. Nothing was changed; try again.", -32001, "storeBusy"));
+    expect((await screen.findByRole("button", { name: label })).getAttribute("aria-busy")).toBeNull();
+  });
+
   it("the Show groups switch is the same setting the Explorer and the Connect dialog use", async () => {
     render(<GroupManagerDialog onClose={() => {}} />);
     await userEvent.click(screen.getByLabelText("Show groups in the Object Explorer and the Connect dialog"));

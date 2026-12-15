@@ -22,8 +22,11 @@ public sealed class GroupStoreTests : IDisposable
     readonly GroupStore _groups;
     readonly string _dir = Directory.CreateTempSubdirectory("qgroups-").FullName;
 
-    public GroupStoreTests()
+    readonly Xunit.Abstractions.ITestOutputHelper output;
+
+    public GroupStoreTests(Xunit.Abstractions.ITestOutputHelper output)
     {
+        this.output = output;
         _profiles = new ProfileStore(_store);
         _groups = new GroupStore(_store, _profiles);
     }
@@ -417,6 +420,38 @@ public sealed class GroupStoreTests : IDisposable
             Assert.Equal(c.Name, name);
             if (name != null) Assert.Equal(c.Key, GroupNames.Key(name));
         });
+    }
+
+    /// <summary>
+    /// §14 #41c: a group change on 500 profiles, as the RPC runs it (the write, then every changed profile read again),
+    /// on a store file. The manager's buttons say "Renaming…" and the like for what this does not cover: a store another
+    /// window is writing to (up to 5 s).
+    /// </summary>
+    [Fact]
+    public void A_group_change_on_500_profiles_takes_under_200_ms()
+    {
+        var store = new LocalStore(Path.Combine(_dir, "groups500.db"));
+        var profiles = new ProfileStore(store);
+        var groups = new GroupStore(store, profiles);
+        var ids = Enumerable.Range(0, 500)
+            .Select(i => profiles.Save(new Profile { Id = "", Name = $"p{i:000}", Engine = Engine.Pg, Environment = EnvironmentKind.Dev, GroupName = "A" }).Id).ToArray();
+        void Timed(string what, Func<int, GroupChange> change)
+        {
+            var times = new List<double>();
+            for (var i = 0; i < 5; i++)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var changed = change(i).Changed.ToHashSet(StringComparer.Ordinal);
+                var read = profiles.List().Count(p => changed.Contains(p.Id));
+                times.Add(sw.Elapsed.TotalMilliseconds);
+                Assert.Equal(500, read);
+            }
+            times.Sort();
+            output.WriteLine($"{what}, 500 profiles: median {times[2]:F1} ms, max {times[^1]:F1} ms");
+            Assert.True(times[2] < TestTime.Budget(200), $"{what}: median {times[2]:F1} ms");
+        }
+        Timed("rename", i => groups.Rename(i % 2 == 0 ? "A" : "B", i % 2 == 0 ? "B" : "A"));
+        Timed("assign", i => groups.Assign(ids, i % 2 == 0 ? "C" : null));
     }
 
     object? Scalar(string sql)
