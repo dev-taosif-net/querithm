@@ -800,7 +800,7 @@ public static class DocumentStatements
         {
             // Read outside completion's own catch: a fault here answers as if the document switched nothing (no schema
             // change), and completion goes on — never a failed request instead of a list (review 2026-12-02).
-            PgTier2Completion.OnError?.Invoke(e);
+            PgTier2Completion.Report(e);
             return scan([], _ => true);
         }
     }
