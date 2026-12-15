@@ -460,6 +460,13 @@ export class ArrowResultSet {
     return seen.mask;
   }
 
+  /** NULLs of column `colIndex` in batch `b`: the Arrow null count, no row is read (a text column's first NULL). */
+  nullCount(colIndex: number, b: number): number {
+    const col = this.columns[colIndex];
+    const vec = col ? this.vectors[b]?.[col.field] : undefined;
+    return vec ? vec.nullCount : 0;
+  }
+
   /**
    * Whether `numberWidth` builds a string per row for this column (a float, or a number type without a fast path):
    * the grid reads those in time-bounded slices instead of all at once. Integers, decimals and number text are cheap.

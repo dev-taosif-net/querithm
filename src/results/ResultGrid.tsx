@@ -440,6 +440,8 @@ const minWidth = (gm: GridMetrics) => (gm.compact ? MIN_WIDTH_COMPACT : MIN_WIDT
 const LABEL_MAX = 64;
 /** Text values never make a column wider than this; the header's name may (LABEL_MAX). */
 const MAX_WIDTH = 240;
+/** Glide's own resize cap (its `maxColumnWidth` default): the grid passes it, or the widest fitted width when wider. */
+const MAX_DRAG_WIDTH = 500;
 
 /** A header sign before the name: a key (primary key) or a link (foreign key), the Object Explorer's own two icons. */
 type KeySign = "key" | "link";
@@ -457,8 +459,11 @@ function markWidth(c: ColumnModel, m: GridMetrics): { lead: number; nullable: nu
 /**
  * Strokes one header sign in a `size` px square whose left edge is `x`, centred on `cy`: the paths of the app's `key`
  * and `fk` icons (src/app/icons.tsx, 24-unit box), drawn with canvas primitives (a header is canvas, not DOM). The
- * stroke is size / 10 (1.4 px at the default 14 px), rounded like the icons.
+ * stroke has the Explorer `Icon`'s weight, 1.75 of its 24 units (about 1.02 px at the default 14 px sign), with round
+ * caps and joins like the icons, so the header's signs are the Explorer's signs in shape and weight.
  */
+/** The Explorer `Icon`'s stroke width in its 24-unit box (src/app/icons.tsx). */
+const ICON_STROKE = 1.75;
 function drawKeySign(ctx: CanvasRenderingContext2D, sign: KeySign, x: number, cy: number, size: number, color: string) {
   const u = size / 24;
   const top = cy - size / 2;
@@ -466,7 +471,7 @@ function drawKeySign(ctx: CanvasRenderingContext2D, sign: KeySign, x: number, cy
   const py = (v: number) => top + v * u;
   ctx.save();
   ctx.strokeStyle = color;
-  ctx.lineWidth = size / 10;
+  ctx.lineWidth = (size * ICON_STROKE) / 24;
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.beginPath();
@@ -509,7 +514,9 @@ export function fitWidth(c: ColumnModel, valueChars: number, numeric: boolean, g
   const v = numeric ? valueChars + 2 : Math.min(valueChars, TEXT_CHARS);
   // A column holding NULL fits its chip (the word and NULL_CHIP_PAD each side), not the italic fallback. The advance is
   // kept to 1/100 px, so the word drawn (measured) may be up to 4 × 0.005 px wider than 4 advances: rounded up past it.
-  const chip = nulls ? Math.ceil(4 * cellAdvance(gm) + 0.02) + 2 * NULL_CHIP_PAD + 2 * gm.padding : 0;
+  // A font whose "NULL" is wider than four "0"s (isMonospace compares only "iiiii" and "WWWWW") uses the word as
+  // measured with the grid metrics (measureAdvances, `nullWord`).
+  const chip = nulls ? Math.ceil(Math.max(4 * cellAdvance(gm) + 0.02, gm.nullWord ?? 0)) + 2 * NULL_CHIP_PAD + 2 * gm.padding : 0;
   const value = Math.min(Math.max(v * cellAdvance(gm) + 2 * gm.padding, chip, minWidth(gm)), numeric ? Infinity : MAX_WIDTH);
   return Math.max(Math.round(value), labelWidth(c, gm));
 }
@@ -534,19 +541,23 @@ function labelWidth(c: ColumnModel, gm: GridMetrics): number {
 
 /** Half the width of the sort arrow (drawHeader): the sorted triangle is 9 px wide, the hover hint 7 px. */
 const ARROW_HALF = 4.5;
+/** Room around the arrow's box that still sorts in Compact (a click slightly off the glyph). */
+const ARROW_HIT_SLACK = 1;
 /** Glide's resize edge at a header's right (its `edgeDetectionBuffer`): a press there resizes, never clicks. */
 const RESIZE_EDGE = 5;
 
 /**
  * Compact density: the sort arrow's centre, at the right edge of the header less the padding and clear of the resize
  * edge (over the end of the name, left to right names too); where the name is clipped so the arrow reads on it; and
- * `hit`, from where a click sorts. Compact columns have no Glide menu (whose fixed 30 px box would cover most of a
- * narrow header, so a click there could never select the column): onHeaderClicked sorts on a click from `hit` on.
+ * `hit` to `hitEnd`, where a click sorts: the arrow's own box and 1 px around it. Compact columns have no Glide menu
+ * (whose fixed 30 px box would cover most of a narrow header, so a click there could never select the column):
+ * onHeaderClicked sorts on a click in that span, and the rest of the header selects (in a 28 px column at 12 px, 7 px
+ * left of the arrow, between Glide's resize edges).
  */
-export function compactArrow(rect: { x: number; width: number }, gm: GridMetrics): { cx: number; clip: number; hit: number } {
+export function compactArrow(rect: { x: number; width: number }, gm: GridMetrics): { cx: number; clip: number; hit: number; hitEnd: number } {
   const cx = rect.x + rect.width - Math.max(gm.padding, RESIZE_EDGE + 1) - ARROW_HALF;
   const clip = cx - ARROW_HALF - 2;
-  return { cx, clip, hit: clip - 1 };
+  return { cx, clip, hit: cx - ARROW_HALF - ARROW_HIT_SLACK, hitEnd: cx + ARROW_HALF + ARROW_HIT_SLACK };
 }
 
 /**
@@ -568,20 +579,46 @@ function fallbackWidth(c: ColumnModel, gm: GridMetrics): number {
 }
 
 /**
+ * The BMP code points with Unicode's Emoji_Presentation property (emoji-data.txt, Unicode 15.1) outside U+2600–27BF,
+ * which `advances` counts as two whole: pairs of first and last code point, in order. They draw as two-advance emoji
+ * in every grid font's fallback (U+2B50 ⭐, U+231A ⌚, U+23E9–23EC, U+23F0 ⏰, U+23F3 ⏳, U+25FD/25FE, U+2B1B/2B1C, U+2B55).
+ */
+const EMOJI_BMP: readonly number[] = [0x231a, 0x231b, 0x23e9, 0x23ec, 0x23f0, 0x23f0, 0x23f3, 0x23f3, 0x25fd, 0x25fe, 0x2b1b, 0x2b1c, 0x2b50, 0x2b50, 0x2b55, 0x2b55];
+function emojiBmp(c: number): boolean {
+  if (c < 0x231a || c > 0x2b55) return false;
+  for (let i = 0; i < EMOJI_BMP.length; i += 2) if (c >= EMOJI_BMP[i] && c <= EMOJI_BMP[i + 1]) return true;
+  return false;
+}
+
+/**
  * Advances of `text` in the grid's monospace font: East Asian wide / fullwidth characters and emoji take two, the rest
- * one. A code-unit scan, not a pattern (cells hold SQL); an astral pair (emoji, rare CJK) counts two in all.
+ * one. A code-unit scan, not a pattern (cells hold SQL); an astral pair (emoji, rare CJK) counts two in all. Variation
+ * selectors draw nothing, except that VS16 (U+FE0F) turns the symbol before it (©, ⬆, ↔…) into its two-advance emoji.
  */
 export function advances(text: string): number {
   let n = 0;
+  /** The advances and code unit of the character before (VS16 widens it). */
+  let last = 0, lastCode = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
-    if (c < 0x1100) n++;
+    let w = 1;
+    if (c < 0x1100) w = 1;
     else if (c >= 0xdc00 && c <= 0xdfff) continue; // the low half of a pair: counted with its high half
-    else if (
+    else if (c >= 0xfe00 && c <= 0xfe0f) {
+      // A symbol (not a letter or digit: those take a keycap or nothing) asked for in its emoji form.
+      if (c === 0xfe0f && last === 1 && lastCode >= 0xa9) {
+        n++;
+        last = 2;
+      }
+      continue;
+    } else if (
       (c >= 0xd800 && c <= 0xdbff) || c <= 0x115f || (c >= 0x2600 && c <= 0x27bf) || (c >= 0x2e80 && c <= 0xa4cf && c !== 0x303f)
       || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6)
-    ) n += 2;
-    else n++;
+      || emojiBmp(c)
+    ) w = 2;
+    n += w;
+    last = w;
+    lastCode = c;
   }
   return n;
 }
@@ -635,7 +672,15 @@ function updateAutoWidths(rs: ArrowResultSet, memory: GridViewMemory, gf: GridFo
       rs.columns.forEach((c, i) => {
         const id = String(i);
         const dynamic = c.classField != null;
-        if (!dynamic && !a!.num[id]) return;
+        if (!dynamic && !a!.num[id]) {
+          // A text column keeps its sampled width, but its first NULL anywhere (past the first rows too, in this or a
+          // later batch) makes room for the chip once: the batch's Arrow null count, no row is read.
+          if (!a!.nulls[id] && rs.nullCount(i, b) > 0) {
+            a!.nulls[id] = true;
+            grown.add(i);
+          }
+          return;
+        }
         // A float column builds a string per row: read in slices after this batch (`runNumberScans`), one scan per
         // column that follows the batches as they come. "###" covers a wider value until it grows the column.
         if (!dynamic && rs.slowNumberScan(i)) {
@@ -723,13 +768,16 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
 
 /**
  * A staged or new value wider than its number column (an edit, a paste): the column grows once to hold it, by the same
- * rule as a batch. Runs when the staged values change, never while scrolling; returns whether a width changed.
+ * rule as a batch. A NULL staged in any column (a number or a text one), or shown on a new row whose column got no
+ * value and has no default ("+ Row", a paste that fills only some columns), makes room for the chip once. Growth only:
+ * an undo never narrows a column. Runs when the staged values change, never while scrolling; returns whether a width
+ * changed.
  */
 function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: GridStaging): boolean {
   const a = memory.auto;
   if (!a) return false;
   const byOrdinal = new Map<number, number>();
-  rs.columns.forEach((c, i) => a.num[String(i)] && byOrdinal.set(c.ordinal, i));
+  rs.columns.forEach((c, i) => byOrdinal.set(c.ordinal, i));
   if (!byOrdinal.size) return false;
   const widest = new Map<number, number>();
   /** Columns that get their first NULL from a staged value (DEFAULT shows "(default)", not the chip). */
@@ -741,12 +789,19 @@ function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: Grid
       if (!isDefault && !a.nulls[String(i)]) firstNulls.add(i);
       return;
     }
-    if (value.length > (widest.get(i) ?? 0)) widest.set(i, value.length);
+    // Only a number column grows for a wider value; a text column keeps its sampled width (the user can widen it).
+    if (a.num[String(i)] && value.length > (widest.get(i) ?? 0)) widest.set(i, value.length);
   };
   for (const cells of staging.edits.values()) for (const [o, c] of cells) take(o, c.value, c.isDefault);
   for (const r of staging.inserted) for (const [o, c] of r.values) take(o, c.value, c.isDefault);
   for (const cells of staging.applied.values()) for (const [o, v] of cells) take(o, v);
   for (const r of staging.committed) for (const [o, v] of r.values) take(o, v);
+  // A new row's column without a value shows NULL unless it has a default or is generated (staging.cell): only the
+  // columns with no NULL so far are checked, each once it is found.
+  if (staging.inserted.length) {
+    const open = rs.columns.filter((c, i) => !a.nulls[String(i)] && !firstNulls.has(i) && !staging.column(c.ordinal)?.hasDefault && !staging.column(c.ordinal)?.generated);
+    for (const c of open) if (staging.inserted.some((r) => !r.values.has(c.ordinal))) firstNulls.add(byOrdinal.get(c.ordinal)!);
+  }
   let grew = false;
   for (const i of new Set([...widest.keys(), ...firstNulls])) {
     const id = String(i);
@@ -754,7 +809,7 @@ function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: Grid
     if (chars <= a.chars[id] && !firstNulls.has(i)) continue;
     if (firstNulls.has(i)) a.nulls[id] = true;
     a.chars[id] = Math.max(a.chars[id], chars);
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], true, a.m, a.nulls[id]));
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], a.num[id], a.m, a.nulls[id]));
     grew = true;
   }
   if (grew) a.stamp++;
@@ -776,7 +831,7 @@ type HeaderTheme = Pick<Theme, "cellHorizontalPadding" | "textHeader" | "textHea
  */
 export function drawHeaderTitle(
   ctx: CanvasRenderingContext2D, c: ColumnModel, theme: HeaderTheme, rect: { x: number; y: number; width: number; height: number },
-  opts: { selected: boolean; numeric: boolean; end?: number; clip?: number; colors: { pk: string; fk: string; nul: string }; metrics?: GridMetrics },
+  opts: { selected: boolean; numeric: boolean; start?: number; end?: number; clip?: number; colors: { pk: string; fk: string; nul: string }; metrics?: GridMetrics },
 ) {
   const gm = opts.metrics ?? gridFontNow().metrics;
   const font = theme.headerFontFull ?? `${theme.headerFontStyle} ${theme.fontFamily}`;
@@ -784,7 +839,9 @@ export function drawHeaderTitle(
   const signs = keySigns(c);
   const m = markWidth(c, gm);
   const pad = theme.cellHorizontalPadding;
-  const left = rect.x + pad;
+  // A whole pixel: the signs and the name move together during a smooth horizontal scroll (a fractional rect.x), so
+  // the gap between them never steps by a pixel, and the name draws crisp (fractional canvas text is blurrier on Windows).
+  const left = Math.round(opts.start ?? rect.x + pad);
   let right = opts.end ?? rect.x + rect.width - pad;
   let name = fitMiddle(ctx, c.name, Math.max(0, right - left - m.lead - m.nullable), font);
   let clip = opts.clip;
@@ -796,7 +853,9 @@ export function drawHeaderTitle(
     name = fitMiddle(ctx, c.name, Math.max(0, right - left - m.lead - m.nullable), font);
   }
   const nameW = textWidth(ctx, name, font);
-  const x = opts.numeric ? Math.max(left, right - (m.lead + nameW + m.nullable)) : left;
+  const block = m.lead + nameW + m.nullable;
+  // Right-aligned: rounded down, so the block never ends past `right` (the arrow's slot).
+  const x = opts.numeric && right - block > left ? Math.floor(right - block) : left;
   const y = rect.y + rect.height / 2 + getMiddleCenterBias(ctx, font);
   ctx.save();
   // The signs are never cut or moved, so on a column dragged narrower than them they are clipped where the arrow starts
@@ -808,12 +867,11 @@ export function drawHeaderTitle(
     ctx.clip();
   }
   ctx.textAlign = "left";
-  // The signs start on a whole pixel and centre on a whole-pixel middle line, so they sit at the same place in every
-  // header whatever the title's fractional x.
+  // The signs start on the title's whole-pixel x and centre on a whole-pixel middle line.
   const cy = Math.round(rect.y + rect.height / 2);
   for (let i = 0; i < signs.length; i++) {
     const s = signs[i];
-    drawKeySign(ctx, s, Math.round(x) + i * gm.mark, cy, gm.mark, opts.selected ? ink : s === "key" ? opts.colors.pk : opts.colors.fk);
+    drawKeySign(ctx, s, x + i * gm.mark, cy, gm.mark, opts.selected ? ink : s === "key" ? opts.colors.pk : opts.colors.fk);
   }
   ctx.font = font;
   ctx.fillStyle = ink;
@@ -973,13 +1031,21 @@ export function ResultGrid({
     [rs, version, committed],
   );
 
-  const columns: GridColumn[] = useMemo(
-    () =>
-      rs.columns.map((c, i) => {
+  const { columns, maxColumnWidth } = useMemo(
+    () => {
+      // Glide's resize cap: its default 500, or the widest fitted (or user) width when one is wider, so no column snaps
+      // narrower on the first drag and a narrowed one can be dragged back to its fit.
+      let widest = MAX_DRAG_WIDTH;
+      const cols: GridColumn[] = rs.columns.map((c, i) => {
         const id = String(i);
+        const fit = memory.auto?.px[id] ?? fallbackWidth(c, gf.metrics);
+        const width = widths[id] ?? fit;
+        widest = Math.max(widest, fit, width);
         // Glide's accessible table reads the title; drawHeader draws it with its marks.
-        return { id, title: c.name, width: widths[id] ?? memory.auto?.px[id] ?? fallbackWidth(c, gf.metrics), hasMenu: !gf.metrics.compact, menuIcon: "qEmpty" };
-      }),
+        return { id, title: c.name, width, hasMenu: !gf.metrics.compact, menuIcon: "qEmpty" };
+      });
+      return { columns: cols, maxColumnWidth: widest };
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rs.columns, widths, autoStamp, rs.sort?.col, rs.sort?.dir, gf],
   );
@@ -1087,12 +1153,17 @@ export function ResultGrid({
       const arrowShown = isSorted || isHovered;
       // Compact keeps no slot for the arrow: it sits over the end of the name, which is clipped there, not cut or moved.
       const compact = gf.metrics.compact ? compactArrow(rect, gf.metrics) : null;
+      // Comfortable: Glide puts its menu slot (where the arrow is drawn and its click sorts) on the left for a
+      // right-to-left title (getHeaderMenuBounds). The title then always starts after it, so it neither vanishes nor
+      // moves when the arrow comes; labelWidth's 30 px are kept on that side instead.
+      const slotLeft = !compact && menuBounds.x + menuBounds.width / 2 < rect.x + rect.width / 2;
       if (c) {
         drawHeaderTitle(ctx, c, colTheme, rect, {
           selected: isSelected,
           numeric: c.kind === "number" || memory.auto?.num[String(columnIndex)] === true,
+          start: slotLeft ? menuBounds.x + menuBounds.width : undefined,
           // Comfortable: never under the sort arrow or the hover hint.
-          end: arrowShown && !compact ? menuBounds.x : undefined,
+          end: arrowShown && !compact && !slotLeft ? menuBounds.x : undefined,
           clip: arrowShown && compact ? compact.clip : undefined,
           colors: markColors,
           metrics: gf.metrics,
@@ -1161,8 +1232,8 @@ export function ResultGrid({
       downCols.current = undefined;
       // Compact: a plain click on the arrow (drawn over the end of the name) sorts. The new order clears the selection
       // Glide made on mousedown, as a sort from Comfortable's menu slot does.
-      if (gf.metrics.compact && e?.bounds && e.localEventX !== undefined && !e.shiftKey && !e.ctrlKey && !e.metaKey
-        && e.localEventX >= compactArrow({ x: 0, width: e.bounds.width }, gf.metrics).hit) {
+      const arrow = gf.metrics.compact && e?.bounds ? compactArrow({ x: 0, width: e.bounds.width }, gf.metrics) : null;
+      if (arrow && e?.localEventX !== undefined && !e.shiftKey && !e.ctrlKey && !e.metaKey && e.localEventX >= arrow.hit && e.localEventX <= arrow.hitEnd) {
         onHeaderMenuClick(col);
         return;
       }
@@ -1763,8 +1834,11 @@ export function ResultGrid({
       getCellsForSelection={true}
       // Keyed by the column's id (its model index), never its view position, so hiding or moving columns keeps widths.
       onColumnResize={(col, w, i) => setWidths((s) => ({ ...s, [col.id ?? String(i)]: w }))}
-      // Compact fits columns down to 28 px: Glide's default 50 would snap one to 50 on the first resize move.
-      minColumnWidth={gf.metrics.compact ? MIN_WIDTH_COMPACT : undefined}
+      // Columns are fitted down to 48 px (28 in Compact): Glide's default 50 would snap one to 50 on the first resize move.
+      minColumnWidth={minWidth(gf.metrics)}
+      // Glide's default 500 would snap a wider fitted column (a 64-character name at a large font, a wide number) to
+      // 500 on the first resize move: the cap is never below the widest fitted width.
+      maxColumnWidth={maxColumnWidth}
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
       onCellActivated={openCell}

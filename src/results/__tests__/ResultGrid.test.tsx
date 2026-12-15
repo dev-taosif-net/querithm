@@ -68,10 +68,11 @@ const handle = () => {
 
 /** The default grid font's sizes (12 px, comfortable): what every grid draws with unless a test sets another font. */
 const M = DEFAULT_GRID_FONT.metrics;
-/** Space between the header's last sign and the name at those sizes (ResultGrid signGap). */
-const SIGN_GAP = Math.max(2, Math.round(M.mark / 7));
-/** Header mark widths at those sizes: one sign (key or link) and its gap, both signs, and "?" (whole pixels). */
-const LEAD = M.mark + SIGN_GAP, LEAD_PF = 2 * M.mark + SIGN_GAP, NULLABLE = Math.round(M.header * 0.73);
+/**
+ * Header mark widths at those sizes (12 px: 11 px header, 14 px signs, a 2 px gap; pinned as numbers, not ResultGrid's
+ * formula): one sign (key or link) and its gap, both signs, and "?" (whole pixels).
+ */
+const LEAD = 16, LEAD_PF = 30, NULLABLE = 8;
 /**
  * A header sized to `n` characters of name (whole pixels, rounded up, + 1 px) with `marks` px of key / link / ? marks, the
  * left padding and Glide's 30 px menu slot (the sort arrow's place, always kept).
@@ -83,7 +84,7 @@ const metricsAt = (gridFontSize: number, gridRowDensity = "comfortable", gridFon
 const setGridFont = (m: GridMetrics, stack = MONO_FALLBACK, italic = true) => act(() => useGridFont.setState(gridFontOf(stack, m, italic), true));
 
 /** One stroked path: its ink, line width and the path calls (moveTo / lineTo x, y; arc x, y, r, start, end, anticlockwise). */
-type Stroke = { color: string; width: number; ops: (string | number | boolean)[][] };
+type Stroke = { color: string; width: number; cap: string; join: string; ops: (string | number | boolean)[][] };
 /**
  * A canvas that records every fillText with the ink and font it was drawn in (monospace, 7 px per character), and every
  * stroked path (the header's key and link signs).
@@ -99,7 +100,7 @@ function headerCtx() {
     save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(() => { path = []; }), closePath: vi.fn(),
     moveTo: vi.fn((x: number, y: number) => path.push(["moveTo", x, y])), lineTo: vi.fn((x: number, y: number) => path.push(["lineTo", x, y])),
     arc: vi.fn((x: number, y: number, r: number, a: number, b: number, ccw?: boolean) => path.push(["arc", x, y, r, a, b, !!ccw])),
-    arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(() => { events.push("stroke"); strokes.push({ color: ctx.strokeStyle, width: ctx.lineWidth, ops: [...path] }); }),
+    arcTo: vi.fn(), fill: vi.fn(), stroke: vi.fn(() => { events.push("stroke"); strokes.push({ color: ctx.strokeStyle, width: ctx.lineWidth, cap: ctx.lineCap, join: ctx.lineJoin, ops: [...path] }); }),
     rect: vi.fn(), clip: vi.fn(() => events.push("clip")),
     measureText: vi.fn((t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 })),
     fillText: vi.fn((text: string, x: number) => texts.push({ text, x, fill: ctx.fillStyle, font: ctx.font })),
@@ -295,6 +296,31 @@ describe("fit-to-data widths", () => {
     expect(widthOf(0)).toBe(labelPx(14));
   });
 
+  it("a 64-character name at a 16 px grid font is not snapped to 500 px on the first resize drag", () => {
+    // Regression: Glide's maxColumnWidth defaults to 500 and the grid passed none, so a wider fitted column jumped
+    // narrower as soon as a drag started.
+    setGridFont(metricsAt(16));
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([textCol("n".repeat(64), ["a"]), intCol("id", [1])]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="max-w" />);
+    const w = widthOf(0) as number;
+    expect(w).toBeGreaterThan(500);
+    expect(P().maxColumnWidth).toBeGreaterThanOrEqual(w);
+    // Glide's drag: the pointer's width clamped to [minColumnWidth, maxColumnWidth] (data-grid-dnd offsetColumnSize).
+    const drag = (to: number) => Math.min(Math.max(Math.round(to), Math.ceil(P().minColumnWidth)), Math.floor(P().maxColumnWidth));
+    expect(drag(w + 1)).toBeGreaterThan(500);
+    act(() => P().onColumnResize({ id: "0" }, drag(w - 10), 0));
+    expect(widthOf(0)).toBe(w - 10);
+    // A narrowed column can be dragged back to its fit.
+    expect(drag(w)).toBe(w);
+    // A set of narrow columns keeps Glide's 500.
+    cleanup();
+    setGridFont(M);
+    render(<ResultGrid rs={build()} executionId="max-w2" />);
+    expect(P().maxColumnWidth).toBe(500);
+  });
+
   it("uses a type-based width until rows arrive (and for a set without rows)", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([textCol("customer_name", []), intCol("n", [])]));
@@ -388,10 +414,15 @@ describe("header marks", () => {
     expect(header(3)).toMatchObject({ signs: [], texts: [{ text: "doc" }] });
   });
 
+  it("the default grid font is 12 px with 14 px signs (the pinned LEAD / LEAD_PF / NULLABLE above)", () => {
+    expect([M.font, M.header, M.mark]).toEqual([12, 11, 14]);
+  });
+
   it("strokes the signs at the grid's sign size, centred on the header, in whole-pixel boxes", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
     const { strokes } = header(2);
-    for (const s of strokes) expect(s.width).toBeCloseTo(M.mark / 10);
+    // The Explorer's Icon weight: 1.75 of its 24 units (src/app/icons.tsx), rounded caps and joins as its strokes.
+    for (const s of strokes) expect(s).toMatchObject({ width: (14 * 1.75) / 24, cap: "round", join: "round" });
     const key = strokes[0].ops.find((o) => o[0] === "arc")!;
     // The key's ring: on the header's middle line (28 / 2), radius 3.5 units (its centre 7.5 units in: signsOf).
     expect(key[2]).toBe(14);
@@ -414,14 +445,30 @@ describe("header marks", () => {
       expect([cx + r * Math.cos(from), cy + r * Math.sin(from)].map((v, j) => v - ends[k][0][j]).every((d) => Math.abs(d) < 1e-9)).toBe(true);
       expect([cx + r * Math.cos(to), cy + r * Math.sin(to)].map((v, j) => v - ends[k][1][j]).every((d) => Math.abs(d) < 1e-9)).toBe(true);
     });
-    // A right-aligned number title whose block starts between pixels still puts its sign box on a whole pixel.
+    // A right-aligned number title whose block starts between pixels: the sign box and the name on whole pixels.
     const id = header(0, { width: 100.5, font: "marks-frac" });
-    expect(id.texts[0].x % 1).toBeCloseTo(0.5);
+    expect(Number.isInteger(id.texts[0].x)).toBe(true);
     expect(Math.abs(id.signs[0].x - Math.round(id.signs[0].x))).toBeLessThan(1e-9);
     // A header whose middle falls between pixels (27 px tall) centres the signs on the whole pixel below it.
     const odd = headerCtx();
     P().drawHeader({ ctx: odd.ctx, columnIndex: 0, menuBounds, isHovered: false, isSelected: false, theme: headerTheme("marks-odd"), rect: { x: 0, y: 0, width: 100, height: 27 } }, vi.fn());
     expect(odd.strokes[0].ops.find((o) => o[0] === "arc")![2]).toBe(14);
+  });
+
+  it("during a smooth horizontal scroll (fractional x) the gap between a sign and its name never changes", () => {
+    // Regression: the sign box was at Math.round(x), the name at the fractional x + lead, so the gap stepped by 1 px.
+    render(<ResultGrid rs={build()} executionId="h" />);
+    for (const col of [0, 1, 2]) {
+      const gaps = new Set<number>();
+      for (let x = 10; x < 12; x += 0.1) {
+        const { ctx, texts, strokes } = headerCtx();
+        P().drawHeader({ ctx, columnIndex: col, menuBounds: { ...menuBounds, x: x + 70 }, isHovered: false, isSelected: false, theme: headerTheme(`marks-scroll-${col}`), rect: { ...rect, x } }, vi.fn());
+        const signs = signsOf(strokes);
+        gaps.add(Math.round((texts[0].x - signs[0].x) * 1000) / 1000);
+        expect(Number.isInteger(texts[0].x)).toBe(true);
+      }
+      expect([...gaps]).toEqual([col === 2 ? LEAD_PF : LEAD]);
+    }
   });
 
   it("clips the signs at the sort arrow's slot on a column dragged narrower than them, as it cuts the name", () => {
@@ -498,6 +545,39 @@ describe("header marks", () => {
     expect(hovered.texts[0].x + 14).toBeCloseTo(menuBounds.x); // right-aligned to the arrow's slot
   });
 
+  it("Comfortable: a right-to-left (Hebrew) name keeps its title when sorted or hovered; it starts after Glide's left slot", () => {
+    // Regression: Glide puts the menu slot on the left for an RTL title, so `end: menuBounds.x` was the header's left
+    // edge and no title was drawn while sorted or hovered.
+    const rs = new ArrowResultSet(0);
+    const hebrew = "שם_לקוח";
+    rs.append(makeBatch([{ name: hebrew, type: new Utf8(), values: ["א", "ב"], meta: { "q:typeName": "nvarchar", "q:ordinal": "0" } }]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="rtl" />);
+    // Glide's slot, the name (7 px a character in this canvas), 1 px of slack and the right padding.
+    const width = 30 + hebrew.length * 7 + 1 + 8;
+    const draw = (hovered: boolean) => {
+      const h = headerCtx();
+      // Glide's slot for an RTL title: the header's left 30 px (getHeaderMenuBounds).
+      P().drawHeader({ ctx: h.ctx, columnIndex: 0, menuBounds: { x: 0, y: 0, width: 30, height: 28 }, isHovered: hovered, isSelected: false, theme: headerTheme("rtl"), rect: { x: 0, y: 0, width, height: 28 } }, vi.fn());
+      return h;
+    };
+    const plain = draw(false);
+    expect(plain.texts.map((t) => t.text)).toEqual([hebrew]);
+    expect(plain.texts[0].x).toBeGreaterThanOrEqual(30);
+    const hovered = draw(true);
+    expect(hovered.texts.map((t) => [t.text, t.x])).toEqual(plain.texts.map((t) => [t.text, t.x]));
+    // The hint sits in Glide's slot on the left, where its click sorts.
+    expect(hovered.ctx.moveTo.mock.calls[0][0]).toBeCloseTo(15);
+    act(() => rs.setSort(0, "asc"));
+    const sorted = draw(false);
+    expect(sorted.texts.map((t) => [t.text, t.x])).toEqual(plain.texts.map((t) => [t.text, t.x]));
+    expect(sorted.texts[0].x + hebrew.length * 7).toBeLessThanOrEqual(width + 0.001);
+    // A left-to-right name keeps the slot on the right as before.
+    const ltr = headerCtx();
+    P().drawHeader({ ctx: ltr.ctx, columnIndex: 0, menuBounds: { x: width - 30, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("rtl-ltr"), rect: { x: 0, y: 0, width, height: 28 } }, vi.fn());
+    expect(ltr.texts[0].x).toBe(8);
+  });
+
   it("the header tooltip starts with the full column name", () => {
     render(<ResultGrid rs={build()} executionId="h" />);
     act(() => P().onItemHovered({ kind: "header", location: [0, -1], bounds: { x: 0, y: 0, width: 1, height: 1 } }));
@@ -511,6 +591,8 @@ describe("compact density", () => {
   const theme = (font: string) => ({ ...headerTheme(font), cellHorizontalPadding: C.padding });
   /** "doc": no key marks, nullability unknown, so the title is the name alone. */
   const doc = (name: string) => ({ ...build().columns[3], name });
+  /** Half the sorted arrow's width (drawHeader's triangle). */
+  const ARROW = 4.5;
 
   it("fits a column to its whole name and the padding on each side, with no slot for the arrow", () => {
     expect(C.compact).toBe(true);
@@ -603,7 +685,8 @@ describe("compact density", () => {
   it("columns have no Glide menu (its 30 px box would cover a narrow header) and Glide's resize floor is 28 px", () => {
     render(<ResultGrid rs={build()} executionId="compact-menu" />);
     expect(P().columns.every((c: { hasMenu: boolean }) => c.hasMenu)).toBe(true);
-    expect(P().minColumnWidth).toBeUndefined();
+    // Comfortable fits columns down to 48 px: Glide's default 50 would snap one to 50 on the first resize move.
+    expect(P().minColumnWidth).toBe(48);
     setGridFont(C);
     expect(P().columns.every((c: { hasMenu: boolean }) => !c.hasMenu)).toBe(true);
     expect(P().minColumnWidth).toBe(28);
@@ -637,6 +720,45 @@ describe("compact density", () => {
     click(0, hit + 1, { shiftKey: true });
     expect(rs.sort).toEqual({ col: 0, dir: "desc" });
     expect(P().gridSelection.columns.hasIndex(0)).toBe(true);
+  });
+
+  it("clicking `id` at every x of a Compact header: only the arrow's own box (2 px around it) sorts, the rest selects", () => {
+    // Regression: a click sorted from 7.5 px left of the arrow's centre to the right edge, so a narrow header selected
+    // only in about 5 px.
+    const rs = build();
+    const { container } = render(<ResultGrid rs={rs} executionId="compact-id" />);
+    setGridFont(C);
+    const box = container.querySelector<HTMLElement>("[data-q-grid-font]")!;
+    for (const width of [28, P().columns[0].width as number, 60]) {
+      const { cx } = compactArrow({ x: 0, width }, C);
+      const sorts: number[] = [];
+      for (let x = 0; x < width; x++) {
+        act(() => rs.setSort(null));
+        act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+        fireEvent.mouseDown(box);
+        act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection(0), rows: CompactSelection.empty() }));
+        act(() => P().onHeaderClicked(0, { localEventX: x, localEventY: 10, bounds: { x: 0, y: 0, width, height: 24 } }));
+        if (rs.sort) sorts.push(x);
+        else expect(P().gridSelection.columns.hasIndex(0)).toBe(true);
+      }
+      // The sorted arrow is 9 px wide: every click on it sorts, none more than 2 px off it does.
+      for (let x = Math.ceil(cx - ARROW); x <= Math.floor(cx + ARROW); x++) expect(sorts).toContain(x);
+      for (const x of sorts) expect(Math.abs(x - cx)).toBeLessThanOrEqual(ARROW + 2);
+    }
+  });
+
+  it("Comfortable: a click at a header's right edge selects the column and never sorts (Compact's arrow click is Compact's only)", () => {
+    const rs = build();
+    const { container } = render(<ResultGrid rs={rs} executionId="comfy-click" />);
+    const box = container.querySelector<HTMLElement>("[data-q-grid-font]")!;
+    const width = P().columns[3].width as number;
+    for (const x of [width - 1, width - 8, compactArrow({ x: 0, width }, M).hit + 1]) {
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+      fireEvent.mouseDown(box);
+      act(() => P().onHeaderClicked(3, { localEventX: x, localEventY: 10, bounds: { x: 0, y: 0, width, height: 26 } }));
+      expect(rs.sort).toBeNull();
+      expect(P().gridSelection.columns.hasIndex(3)).toBe(true);
+    }
   });
 
   it("a mounted grid fits compact widths, and sorting never changes them", () => {
@@ -786,6 +908,86 @@ describe("NULL chip", () => {
     expect(P().columns[2].width).toBeLessThan(chip);
     act(() => void staging.setCell({ kind: "existing", row: 0 }, 2, { value: null }));
     expect(P().columns[2].width).toBeGreaterThanOrEqual(chip);
+  });
+
+  it("a text column whose first NULL comes after the first 200 rows grows once to fit the chip (first batch and later ones)", () => {
+    // Regression: text widths were sampled from the first 200 rows only, and later batches skipped text columns, so a
+    // 'Y' / 'N' column stayed at 48 px and its later NULLs fell back to the italic NULL.
+    const chip = Math.ceil(4 * M.advance + 0.02) + 2 * NULL_CHIP_PAD + 2 * M.padding;
+    const flags = (n: number, nullAt: number) => Array.from({ length: n }, (_, r) => (r === nullAt ? null : r % 2 ? "Y" : "N"));
+    const textCol = (values: (string | null)[]) => ({ name: "f", type: new Utf8(), values, meta: { "q:typeName": "char" } });
+    // In the first batch, at row 300.
+    const first = new ArrowResultSet(0);
+    first.append(makeBatch([textCol(flags(400, 300))]));
+    render(<ResultGrid rs={first} executionId="chip-300" />);
+    expect(P().columns[0].width).toBeGreaterThanOrEqual(chip);
+    cleanup();
+    // In a later batch: the column grows once, and never narrows again.
+    const later = new ArrowResultSet(0);
+    later.append(makeBatch([textCol(flags(250, -1))]));
+    render(<ResultGrid rs={later} executionId="chip-later" />);
+    const before = P().columns[0].width as number;
+    expect(before).toBeLessThan(chip);
+    act(() => later.append(makeBatch([textCol(flags(100, 50))])));
+    const grown = P().columns[0].width as number;
+    expect(grown).toBeGreaterThanOrEqual(chip);
+    act(() => later.append(makeBatch([textCol(flags(100, -1))])));
+    expect(P().columns[0].width).toBe(grown);
+  });
+
+  it("NULLs staged in a text column, and empty values of a new row, widen the column to fit the chip (growth only)", () => {
+    const m = { ...metricsAt(11), advance: 6.05 };
+    setGridFont(m);
+    const chip = Math.ceil(4 * m.advance + 0.02) + 2 * NULL_CHIP_PAD + 2 * m.padding;
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "id", type: new Int32(), values: [1, 2], meta: { "q:pk": "1", "q:typeName": "int", "q:ordinal": "0", "q:nullable": "0" } },
+      { name: "name", type: new Utf8(), values: ["Y", "N"], meta: { "q:typeName": "nvarchar", "q:ordinal": "1" } },
+      { name: "q", type: new Int32(), values: [1, 2], meta: { "q:typeName": "int", "q:ordinal": "2" } },
+      { name: "f", type: new Utf8(), values: ["Y", "N"], meta: { "q:typeName": "char", "q:ordinal": "3" } },
+    ]));
+    rs.finish(false);
+    const info = editInfo({
+      columns: [
+        ...editInfo().columns,
+        { ordinal: 3, column: "f", type: "char(1)", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: true, key: false },
+      ],
+    });
+    const staging = new GridStaging(info, rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="chip-staged-text" staging={staging} />);
+    expect(P().columns[3].width).toBeLessThan(chip);
+    // A NULL set in the 'Y' / 'N' text column.
+    act(() => void staging.setCell({ kind: "existing", row: 0 }, 3, { value: null }));
+    expect(cell(3, 0).displayData).toBe("NULL");
+    const grown = P().columns[3].width as number;
+    expect(grown).toBeGreaterThanOrEqual(chip);
+    // Undone: the column keeps its width (growth only).
+    act(() => void staging.undo());
+    expect(P().columns[3].width).toBe(grown);
+    cleanup();
+    // "+ Row": the int column (nullable, no default) shows NULL on the new row.
+    const s2 = new GridStaging(info, rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="chip-addrow" staging={s2} />);
+    expect(P().columns[2].width).toBeLessThan(chip);
+    act(() => void s2.addRow());
+    expect(cell(2, 2).displayData).toBe("NULL");
+    expect(P().columns[2].width).toBeGreaterThanOrEqual(chip);
+    // The identity column shows DEFAULT there, not the chip: it does not grow for it.
+    expect(cell(0, 2).displayData).toBe("(default)");
+  });
+
+  it("the fitted width uses the measured NULL word when it is wider than four advances", () => {
+    // A font accepted as monospace whose "NULL" is wider than four "0"s: 30 px against 4 × 6.6 = 26.4.
+    const m = { ...metricsAt(11), nullWord: 30 };
+    const col = { ...build().columns[0], name: "n", pk: false, fk: null, nullable: null };
+    const { ctx } = headerCtx();
+    ctx.measureText.mockImplementation((t: string) => ({ width: t === "NULL" ? 30 : t.length * m.advance, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }));
+    const width = fitWidth(col, 4, false, m, true);
+    expect(width).toBe(30 + 2 * NULL_CHIP_PAD + 2 * m.padding);
+    drawFitted({ ctx, rect: { ...rect, width }, theme: { ...(theme("chip-word") as object), cellHorizontalPadding: m.padding }, cell: nullCell(), highlighted: false } as never, vi.fn());
+    expect(ctx.stroke).toHaveBeenCalledTimes(1);
+    // Narrower than four advances: the advances still decide.
+    expect(fitWidth(col, 4, false, { ...m, nullWord: 20 }, true)).toBe(fitWidth(col, 4, false, metricsAt(11), true));
   });
 
   it("the text 'NULL' and the empty string are plain text, never a chip", () => {
@@ -2224,6 +2426,22 @@ describe("header names keep their end (S3) and wide characters count double (S4)
     }
   });
 
+  it("BMP emoji with emoji presentation take two advances (a code-point table), and a variation selector 16 widens the one before it", () => {
+    // Regression: these counted one, so "is_⭐" was fitted one advance short and cut to "…" when sorted or hovered.
+    for (const e of ["⭐", "⌚", "⌛", "⏩", "⏰", "⏳", "◽", "⬛", "⬜", "⭕"]) expect(advances(e)).toBe(2);
+    expect(advances("is_⭐")).toBe(5);
+    // Not emoji by default (text presentation): one advance; with VS16 (U+FE0F) they draw as emoji, two.
+    for (const t of ["⬆", "↔", "©"]) {
+      expect(advances(t)).toBe(1);
+      expect(advances(`${t}️`)).toBe(2);
+    }
+    // An emoji already counted two does not grow with VS16; other variation selectors draw nothing.
+    expect(advances("⭐️")).toBe(2);
+    expect(advances("a︎")).toBe(1);
+    // Neighbours of the table's ranges stay one.
+    for (const t of ["⌙", "⌜", "⏨", "⏱", "◼", "⬚", "⭏", "⭖"]) expect(advances(t)).toBe(1);
+  });
+
   it("CJK, fullwidth and emoji take two advances when sizing; Latin one", () => {
     expect(advances("abc")).toBe(3);
     expect(advances("東京都")).toBe(6);
@@ -2551,7 +2769,7 @@ describe("grid font", () => {
     const signs = signsOf(strokes, m.mark);
     expect(signs.map((s) => s.sign)).toEqual(["link"]);
     expect(signs[0].x).toBeCloseTo(8);
-    expect(strokes[0].width).toBeCloseTo(2.1);
+    expect(strokes[0].width).toBeCloseTo((21 * 1.75) / 24);
     expect(texts[0].x).toBe(8 + m.mark + 3);
   });
 
