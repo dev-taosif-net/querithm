@@ -2400,6 +2400,15 @@ describe("completion provider: code audit 2026-11-26", () => {
       const t = { kind: "qident", start: 0, end: src.length, value: src.slice(1, -1), upper: "" } as any;
       expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(true);
     }
+    // Review: a keyword or a sign glued to the closing quote does not make it the next name's opening one.
+    for (const [d, text] of [["pg", '"Order| Details"AS"x" FROM t'], ["oracle", 'SELECT "My| Table"@remote'], ["pg", `"a| b"#>>'{x}'`]] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const start = src.indexOf('"');
+      const end = src.indexOf('"', start + 1) + 1;
+      const t = { kind: "qident", start, end, value: src.slice(start + 1, end - 1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(true);
+    }
     // Still not its own: the lexer closed the name at the next one's opening quote.
     for (const [d, text, end] of [["pg", '"Cust|, "Name"', 8], ["mySql", "`Cust|, `Name`", 8], ["pg", '"Cust|, upper("x")', 14]] as const) {
       const caret = text.indexOf("|");

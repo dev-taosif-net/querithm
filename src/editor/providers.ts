@@ -550,14 +550,17 @@ export function wordEndAt(text: string, offset: number, open = "", quotedEnd = -
  * quote) end at their own.
  */
 export function closesOwnName(text: string, offset: number, t: Token, dialect: Dialect): boolean {
-  void dialect; // the quote characters say it all; kept for the callers' shape
   if (t.open || t.end - 1 <= offset) return true;
   if (t.end - offset > 256) return false; // as wordEndAt: a quote that far is not this name's
   const close = text[t.end - 1];
   const between = text.slice(offset, t.end - 1);
   if (close === "]") return !between.includes("[");
-  // The closing quote followed by a name glued to it opens that name; otherwise it closes this one.
-  if (t.end >= text.length || !isNameChar(text.charCodeAt(t.end))) return true;
+  // The closing quote opens the next name when a plain name is glued to it and the same quote follows that name
+  // (`"Cust|, "Name"`, `"Cust|, upper("x")`), as wordSpanAt reads a leftover quote; otherwise it closes this one (a
+  // keyword or `@` glued to it: `"Order| Details"AS"x"`, Oracle `"My| Table"@remote`).
+  const code = getStream(text, dialect).code;
+  const next = code[lastStartingBefore(code, t.end) + 1];
+  if (!next || next.start !== t.end || next.kind !== "ident" || text[next.end] !== close) return true;
   for (let i = 0; i < between.length; i++) {
     const ch = between[i];
     // A doubled quote is the name's own character (`"a""b"`).

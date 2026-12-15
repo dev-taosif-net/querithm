@@ -550,11 +550,27 @@ export const CACHE_MAX_CHARS = 2_000_000;
 const cache: TokenStream[] = [];
 
 function trimCache(): void {
-  if (cache.length > CACHE_SIZE) cache.length = CACHE_SIZE;
+  // The newest stream of each variant is kept whatever its size: on a MySQL tab under ANSI_QUOTES completion lexes the
+  // ANSI variant and highlighting, pairs and signature help the default one on the same keystroke, and with one cap a
+  // large script's two streams evicted each other (two full lexes a keystroke, review of the ANSI change). Without an
+  // ANSI stream this is the cap as before.
+  // The newest stream of the other variant than the newest one (none when no ANSI stream is cached).
+  const pinned = cache.length ? cache.findIndex((e) => !!e.ansi !== !!cache[0].ansi) : -1;
+  const max = CACHE_SIZE + (pinned > 0 ? 1 : 0);
   let total = cache.length ? cache[0].text.length : 0;
+  if (pinned > 0) total += cache[pinned].text.length;
+  let kept = 1;
   for (let i = 1; i < cache.length; i++) {
+    if (i === pinned) { kept++; continue; }
     total += cache[i].text.length;
-    if (total > CACHE_MAX_CHARS) { cache.length = i; return; }
+    if (kept >= max || total > CACHE_MAX_CHARS) {
+      // Drop this one and every older one but the pinned stream.
+      const keepPinned = pinned > i ? cache[pinned] : undefined;
+      cache.length = i;
+      if (keepPinned) cache.push(keepPinned);
+      return;
+    }
+    kept++;
   }
 }
 

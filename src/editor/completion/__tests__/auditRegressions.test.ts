@@ -280,4 +280,21 @@ describe("MySQL ANSI_QUOTES: tier 1 reads \"…\" as a name when the snapshot sa
     expect(getStream(text, "pg", { ansiQuotes: true }).code[1].kind).toBe("qident");
     expect(getStream("SELECT 'a'", "pg", { ansiQuotes: true }).code[1].kind).toBe("string");
   });
+  // Review: completion lexes the ANSI variant, highlighting and the rest the default one, on the same keystroke. With
+  // one character cap for the cache, a script over half of it evicted the other variant each time: two full lexes.
+  it("lexer: the newest stream of each variant stays cached, whatever its size (no full re-lex per keystroke)", async () => {
+    const { clearTokenCache, getStream, tokenCacheSize, CACHE_MAX_CHARS } = await import("../lexer");
+    clearTokenCache();
+    const big = "SELECT \"a\", b FROM t WHERE c = 1;\n".repeat(Math.ceil((CACHE_MAX_CHARS * 0.6) / 34));
+    const plain = getStream(big, "mySql");
+    const ansi = getStream(big, "mySql", { ansiQuotes: true });
+    expect(tokenCacheSize()).toBe(2);
+    expect(getStream(big, "mySql")).toBe(plain); // a cache hit, not a fresh lex
+    expect(getStream(big, "mySql", { ansiQuotes: true })).toBe(ansi);
+    // Still: a third large text of the default variant evicts the older default one.
+    getStream(big + "x", "mySql");
+    expect(getStream(big, "mySql", { ansiQuotes: true })).toBe(ansi);
+    expect(tokenCacheSize()).toBeLessThanOrEqual(2);
+    clearTokenCache();
+  });
 });
