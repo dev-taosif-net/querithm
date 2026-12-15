@@ -1286,18 +1286,24 @@ export function ResultGrid({
     [selection.columns, gf.metrics, onHeaderMenuClick],
   );
 
+  /**
+   * Stages `changes` as one undo step. Locked cells (identity, computed, rows marked for deletion…) are skipped and a
+   * toast says so, instead of half-applying silently; `quiet` leaves the toast to the caller (the fill handle folds it
+   * into its own). Returns how many were skipped and the first one's reason.
+   */
   const stage = useCallback(
-    (changes: { ref: RowRef; ordinal: number; cell: Cell }[], fullValue = false) => {
-      if (!staging || !changes.length) return;
+    (changes: { ref: RowRef; ordinal: number; cell: Cell }[], fullValue = false, quiet = false): { skipped: number; why: string | null } => {
+      if (!staging || !changes.length) return { skipped: 0, why: null };
       const n = staging.setCells(changes, fullValue);
-      // Locked cells (identity, computed, rows marked for deletion…) are skipped: say so instead of half-applying silently.
-      if (n < changes.length) {
+      const skipped = changes.length - n;
+      let why: string | null = null;
+      if (skipped) {
         const first = changes.find((c) => staging.lockReason(c.ref, c.ordinal, fullValue) != null);
-        const why = first ? staging.lockReason(first.ref, first.ordinal, fullValue) : null;
-        const skipped = changes.length - n;
-        toast("warn", `${skipped} cell${skipped === 1 ? " was" : "s were"} not changed${why ? `: ${why}` : ""}.`);
+        why = first ? staging.lockReason(first.ref, first.ordinal, fullValue) : null;
+        if (!quiet) toast("warn", `${skipped} cell${skipped === 1 ? " was" : "s were"} not changed${why ? `: ${why}` : ""}.`);
       }
       if (changes.some((c) => c.ref.kind === "existing")) onStaged?.();
+      return { skipped, why };
     },
     [staging, onStaged],
   );
@@ -1488,25 +1494,51 @@ export function ResultGrid({
   );
 
   /**
+   * A refused fill's source selection: Glide widens the selection over the dragged area right after onFillPattern,
+   * refused or not, so the next selection change to exactly that area is turned back into this one (a microtask lets
+   * it go if Glide sends none, as for a keyboard fill).
+   */
+  const refusedFill = useRef<{ before: GridSelection; dest: FillPatternEventArgs["fillDestination"] } | null>(null);
+  const onSelectionChange = useCallback((next: GridSelection) => {
+    const refused = refusedFill.current;
+    refusedFill.current = null;
+    const r = next.current?.range;
+    if (refused && r && r.x === refused.dest.x && r.y === refused.dest.y && r.width === refused.dest.width && r.height === refused.dest.height) {
+      setSelection(refused.before);
+      return;
+    }
+    setSelection(next);
+  }, []);
+
+  /**
    * The fill handle (the square at the selection's corner, dragged over more cells): the selected values repeat over
    * those cells, as one undo step. Glide's own fill is never used: it copies the drawn text (a shortened value stays
-   * shortened) and stages each cell as its own undo step.
+   * shortened) and stages each cell as its own undo step. What is not filled (locked targets, sources the grid does not
+   * hold whole, DEFAULT where it cannot go) is said in one toast.
    */
   const onFillPattern = useCallback(
     (e: FillPatternEventArgs) => {
       e.preventDefault();
       if (!staging) return;
+      const refuse = (kind: "info" | "warn", text: string) => {
+        toast(kind, text);
+        refusedFill.current = { before: selection, dest: e.fillDestination };
+        queueMicrotask(() => {
+          if (refusedFill.current?.dest === e.fillDestination) refusedFill.current = null;
+        });
+      };
       if (!rs.complete) {
-        toast("info", "Wait for all rows to arrive before filling.");
+        refuse("info", "Wait for all rows to arrive before filling.");
         return;
       }
       if (fillCount(e.patternSource, e.fillDestination) > MAX_FILL_CELLS) {
-        toast("warn", `A fill can write up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells. Fill a smaller range, or use an UPDATE statement.`);
+        refuse("warn", `A fill can write up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells. Fill a smaller range, or use an UPDATE statement.`);
         return;
       }
       const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
       let notHeld = 0;
       let noDefault = 0;
+      let noColumnDefault = 0;
       for (const c of fillCells(e.patternSource, e.fillDestination)) {
         const [sx, sy] = c.from;
         if (c.y >= totalRows || sy >= totalRows || !rs.columns[c.x] || !rs.columns[sx]) continue;
@@ -1516,20 +1548,32 @@ export function ResultGrid({
           continue;
         }
         const ref = refAt(c.y);
+        const ordinal = rs.columns[c.x].ordinal;
         if (value.isDefault && ref.kind === "existing") {
           noDefault++;
           continue;
         }
-        changes.push({ ref, ordinal: rs.columns[c.x].ordinal, cell: value });
+        // A new row's DEFAULT dragged sideways: only a column with a default (or one the server generates) takes it.
+        // Elsewhere the cell would read DEFAULT while the server stores NULL, or refuses a NOT NULL column.
+        if (value.isDefault && c.x !== sx) {
+          const target = staging.column(ordinal);
+          if (!target?.hasDefault && !target?.generated) {
+            noColumnDefault++;
+            continue;
+          }
+        }
+        changes.push({ ref, ordinal, cell: value });
       }
-      stage(changes);
+      const locked = stage(changes, false, true);
       const why = [
+        locked.skipped ? `${plural(locked.skipped, "cell")} that cannot be changed${locked.why ? ` (${locked.why})` : ""}` : "",
         notHeld ? `${plural(notHeld, "cell")} whose source value is shortened in the grid or not known yet (edit those in the cell viewer, or re-run the query)` : "",
         noDefault ? `${plural(noDefault, "cell")} whose source is DEFAULT, which only new rows can take` : "",
+        noColumnDefault ? `${plural(noColumnDefault, "cell")} whose source is DEFAULT, in a column that has no default` : "",
       ].filter(Boolean);
       if (why.length) toast("warn", `Not filled: ${why.join("; ")}.`);
     },
-    [staging, rs, totalRows, refAt, stage],
+    [staging, rs, totalRows, refAt, stage, selection],
   );
 
   const textAt = useCallback(
@@ -1883,7 +1927,7 @@ export function ResultGrid({
       drawCell={staging ? drawCell : drawFitted}
       drawHeader={drawHeader}
       gridSelection={selection}
-      onGridSelectionChange={setSelection}
+      onGridSelectionChange={onSelectionChange}
       // Clicking a row number selects the whole row; Ctrl/Shift+click adds rows or a range.
       rowMarkers={{ kind: "clickable-number", width: markerWidth, theme: markerTheme }}
       onVisibleRegionChanged={onVisibleRegionChanged}
