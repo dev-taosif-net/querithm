@@ -391,6 +391,104 @@ describe("target step", () => {
     expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("two option changes in a row: the second read asks for both, and both show meanwhile", async () => {
+    open();
+    m.rpc.mockResolvedValue(INS());
+    fireEvent.click(screen.getByText("Choose file…"));
+    await screen.findByText(/1,234 rows/);
+    const { inspects } = held();
+    fireEvent.change(field("Delimiter"), { target: { value: ";" } });
+    fireEvent.change(field("Encoding"), { target: { value: "latin1" } });
+    await waitFor(() => expect(inspects).toHaveLength(2));
+    expect(m.rpc.mock.calls.filter(([x]) => x === "import.inspect").at(-1)![1].options).toMatchObject({ delimiter: ";", encoding: "latin1" });
+    expect([field("Delimiter").value, field("Encoding").value]).toEqual([";", "latin1"]);
+    // The read fails: the options of the answer on screen are back, and the next change builds on those.
+    await act(async () => { inspects[0].ok(INS({ delimiter: ";" })); inspects[1].fail(new Error("cannot read")); });
+    expect([field("Delimiter").value, field("Encoding").value]).toEqual([",", "utf-8"]);
+    fireEvent.change(field("First row"), { target: { value: "false" } });
+    expect(m.rpc.mock.calls.filter(([x]) => x === "import.inspect").at(-1)![1].options).toMatchObject({ delimiter: ",", encoding: "utf-8", hasHeader: false });
+  });
+
+  it("the target cannot change under a running check: its answer never lands on another table", async () => {
+    await toTarget();
+    fireEvent.click(screen.getByText("← File"));
+    const { checks } = held();
+    const fields = () => [
+      field("Load into"), screen.getByText("Schema").closest("label")!.querySelector("input")!, screen.getByText("Table").closest("label")!.querySelector("input")!,
+      ...(screen.getAllByRole("checkbox") as HTMLInputElement[]),
+    ];
+    expect(fields()).toHaveLength(6);
+    expect(fields().some((f) => f.disabled)).toBe(false);
+    fireEvent.click(screen.getByText("Next: target →"));
+    await waitFor(() => expect(checks).toHaveLength(1));
+    expect(fields().every((f) => f.disabled)).toBe(true);
+    await act(async () => checks[0].fail(new Error("no such schema")));
+    expect(fields().some((f) => f.disabled)).toBe(false);
+  });
+
+  it("nor do the column names, types and DDL a regenerate is working on", async () => {
+    await toTarget();
+    const { checks } = held();
+    const inputs = () => [screen.getByDisplayValue("decimal(10,2)"), screen.getByDisplayValue("id"), screen.getByDisplayValue(/CREATE TABLE/)] as HTMLInputElement[];
+    expect(inputs().some((f) => f.disabled)).toBe(false);
+    fireEvent.click(screen.getByText("Regenerate CREATE TABLE"));
+    await waitFor(() => expect(checks).toHaveLength(1));
+    expect(inputs().every((f) => f.disabled)).toBe(true);
+  });
+
+  it("closed while its session opens: the session is closed when it arrives, and nothing is checked or said", async () => {
+    const { unmount } = open();
+    m.rpc.mockResolvedValue(INS());
+    fireEvent.click(screen.getByText("Choose file…"));
+    await screen.findByText(/1,234 rows/);
+    let opened!: (s: string) => void;
+    m.openSession.mockReturnValue(new Promise((r) => (opened = r)));
+    fireEvent.click(screen.getByText("Next: target →"));
+    await waitFor(() => expect(m.openSession).toHaveBeenCalled());
+    unmount();
+    m.closeSession.mockClear();
+    await act(async () => opened("late"));
+    expect(m.closeSession.mock.calls).toEqual([["late"]]);
+    expect(m.rpc.mock.calls.some(([x]) => x === "import.checkTarget")).toBe(false);
+    expect(m.toast).not.toHaveBeenCalled();
+  });
+
+  it("closed while it reads the file: the preview is dropped when it arrives; a failure says nothing", async () => {
+    for (const end of ["ok", "fail"] as const) {
+      const { unmount } = open();
+      const { inspects } = held();
+      fireEvent.click(screen.getByText("Choose file…"));
+      await waitFor(() => expect(inspects).toHaveLength(1));
+      unmount();
+      await act(async () => (end === "ok" ? inspects[0].ok(INS({ previewExecutionId: "late-preview" })) : inspects[0].fail(new Error("gone"))));
+    }
+    expect(m.discard.mock.calls).toEqual([["late-preview"]]);
+    expect(m.rpc).toHaveBeenCalledWith("query.close", { executionId: "late-preview" });
+    expect(m.toast).not.toHaveBeenCalled();
+  });
+
+  it("closed while the import starts: no load follows its DDL, and one that already started is cancelled", async () => {
+    const start = () => fireEvent.click(screen.getByText("Create table and import 1,234 rows"));
+    const during = await toTarget();
+    let ddlDone!: (e: string | null) => void;
+    m.exec.mockReturnValueOnce(new Promise((r) => (ddlDone = r)));
+    start();
+    await waitFor(() => expect(m.exec).toHaveBeenCalled());
+    during.unmount();
+    await act(async () => ddlDone(null));
+    expect(m.rpc.mock.calls.some(([x]) => x === "import.run")).toBe(false);
+
+    const after = await toTarget();
+    let started!: (r: unknown) => void;
+    m.rpc.mockImplementation((method: string) => (method === "import.run" ? new Promise((r) => (started = r)) : Promise.resolve(undefined)));
+    start();
+    await waitFor(() => expect(started).toBeTypeOf("function"));
+    after.unmount();
+    await act(async () => started({ jobId: "job9" }));
+    expect(m.rpc).toHaveBeenCalledWith("import.cancel", { jobId: "job9" });
+    expect(m.toast).not.toHaveBeenCalled();
+  });
+
   it("when the newest check fails, the earlier verdicts go and Import waits until Check again passes; the mapping stays", async () => {
     twoColumns();
     const verdicts = [{ fileColumn: "amount", targetColumn: "amt", kind: "widen", message: "needs wider", suggestedSql: "ALTER TABLE t ALTER COLUMN amt decimal(18,2)" }];
