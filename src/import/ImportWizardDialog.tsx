@@ -5,7 +5,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Engine, ImportColumnVerdict, ImportFormat, ImportInspectResult, ImportMapping, ImportProgressEvent, ImportReadOptions, ImportRunOptions, ImportTargetResult,
 } from "../ipc/contract";
-import { onNotify, rpc, RpcError } from "../ipc/client";
+import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { useExecutionStream } from "../results/useExecutionStream";
 import { Modal, Field } from "../app/Modal";
 import { ServerChip } from "../app/EnvTag";
@@ -137,7 +137,12 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     setProgress(null);
     try {
       const r = await rpc("import.inspect", { fileToken: f.token, filePath: null, options: o });
-      if (seq !== inspects.current) return;
+      if (seq !== inspects.current) {
+        // Nobody will show this read's preview: its frames go from the shell, its execution from the sidecar.
+        void shell.resultsDiscard(r.previewExecutionId).catch(() => {});
+        void rpc("query.close", { executionId: r.previewExecutionId }).catch(() => {});
+        return;
+      }
       setIns(r);
       setOpts({ ...o, format: r.format, delimiter: r.delimiter ?? null, hasHeader: r.hasHeader, encoding: r.encoding, sheet: r.sheet ?? null });
       setMapping(null);

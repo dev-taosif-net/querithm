@@ -252,10 +252,12 @@ export function Palette() {
               onMouseEnter={() => setSel(k)}
               onMouseDown={(e) => { e.preventDefault(); run(i); }}
             >
-              <span className="truncate flex items-center gap-2 min-w-0" style={i.color ? { color: i.color } : undefined}>
+              <span className="truncate flex flex-1 items-center gap-2 min-w-0" style={i.color ? { color: i.color } : undefined}>
                 {i.engine && <EngineLogo engine={i.engine} size={14} />}
                 {/* Beside a detail the label keeps its whole width up to 75 % of the row and the detail takes the rest, so
-                    the label never loses a sliver to it and the detail never shrinks to nothing behind a dangling gap. */}
+                    the label never loses a sliver to it and the detail never shrinks to nothing behind a dangling gap.
+                    The share is of the row because the parent fills it (flex-1): sized to its content instead, it would
+                    cut labels that have room. */}
                 <span className={`${i.detail ? "shrink-0 max-w-[75%]" : "min-w-0"} truncate text-fg q-mono text-[12px]`} style={i.color ? { color: i.color } : undefined}>{i.label}</span>
                 {i.detail && <span className="min-w-0 truncate text-muted text-[11px]">{i.detail}</span>}
               </span>

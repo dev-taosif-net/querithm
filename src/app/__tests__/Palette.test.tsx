@@ -507,6 +507,8 @@ describe("Palette", () => {
       open({ mode: "connections" });
       const label = screen.getByText("Dev - Analytics");
       expect(label.className.split(" ")).toEqual(expect.arrayContaining(["shrink-0", "max-w-[75%]", "truncate"]));
+      // 75 % of the row, not of the label and detail together (that cut labels with free room beside them).
+      expect(label.parentElement!.className.split(" ")).toEqual(expect.arrayContaining(["flex-1", "min-w-0"]));
       const detail = screen.getByText("a-very-long-host-name.example.internal");
       expect(detail.className).not.toMatch(/shrink-\[/);
       expect(detail.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "truncate"]));

@@ -480,7 +480,7 @@ export async function changeConnection(tabId: string, profileId: string, databas
   if (!t) return;
   // A run still being sent (its session opening, a prompt, the execute's round trip) carries its text and any
   // confirmation it was given for this connection: it is not moved under it (asked before and after the confirm).
-  const starting = () => startingRuns.has(tabId) && (toast("info", STILL_STARTING_SWITCH), true);
+  const starting = () => runStarting(tabId) && (toast("info", STILL_STARTING_SWITCH), true);
   if (starting()) return;
   if (t.txState !== "none" && !(await confirmTxSwitch(tabId))) return;
   if (t.busy) {
@@ -522,7 +522,7 @@ export async function changeDatabase(tabId: string, database: string) {
   }
   // The switch would change the database of the session in place, under a run still being sent (and any Prod or
   // destructive confirmation it carries): no notFound would ever say it moved.
-  if (startingRuns.has(tabId)) {
+  if (runStarting(tabId)) {
     toast("info", STILL_STARTING_SWITCH);
     return;
   }
@@ -565,7 +565,7 @@ async function switchDatabaseNow(tabId: string, database: string, q: { wanted: s
   const t = tab(tabId);
   // The tab closed, or moved to another server, while this waited: nothing to switch.
   if (!t || t.profileId !== q.profileId || t.database === database) return;
-  const running = t.busy || startingRuns.has(tabId);
+  const running = t.busy || runStarting(tabId);
   if (running || t.txState !== "none") {
     toast("warn", `Not switched to ${database}: ${running ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
     return;
@@ -679,6 +679,10 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
 
 /** Tabs whose run is between F5 and the execution the sidecar accepted. */
 const startingRuns = new Set<string>();
+/** Runs between their call and the sidecar's answer, by tab: a notebook's cells go through executeOnTab, never runQuery. */
+const sendingRuns = new Map<string, number>();
+/** The tab has a run on its way to the sidecar: its session is not moved to another database or server under it. */
+const runStarting = (tabId: string) => startingRuns.has(tabId) || sendingRuns.has(tabId);
 /** A database or connection switch asked for while the tab's run is still being sent. */
 const STILL_STARTING_SWITCH = "This tab's query is still starting. Switch once it has started and ended, or cancel it.";
 
@@ -719,6 +723,19 @@ function inMemory(t: TabState | undefined): boolean {
  * error the user was shown). `beforeSend` runs once the session and parameters are settled.
  */
 export async function executeOnTab(
+  tabId: string, sql: string, lineOffset: number, extra?: Partial<ExecuteOptions>, beforeSend?: () => void, onRefused?: (message: string) => void,
+): Promise<Executed | undefined> {
+  sendingRuns.set(tabId, (sendingRuns.get(tabId) ?? 0) + 1);
+  try {
+    return await sendRun(tabId, sql, lineOffset, extra, beforeSend, onRefused);
+  } finally {
+    const left = sendingRuns.get(tabId)! - 1;
+    if (left) sendingRuns.set(tabId, left);
+    else sendingRuns.delete(tabId);
+  }
+}
+
+async function sendRun(
   tabId: string, sql: string, lineOffset: number, extra?: Partial<ExecuteOptions>, beforeSend?: () => void, onRefused?: (message: string) => void,
 ): Promise<Executed | undefined> {
   const t = tab(tabId);
@@ -1540,9 +1557,10 @@ async function applyBound(tabId: string, bound: NonNullable<TabState["boundObjec
         // An id from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash changed) finds nothing:
         // look the object up by the id the schema snapshot has for it now, then by schema and name. The tab keeps the
         // snapshot's id, or none: the stale one finds nothing again. (The answer's own objectId only echoes the request.)
-        // Never for a PostgreSQL-family routine, whose overloads share a name (its id is the server's own OID).
-        const overloads = (b.kind === "func" || b.kind === "proc" || b.kind === "tvf") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
-        if (b.objectId != null && !overloads) {
+        // Never where the PostgreSQL family lets two objects of a schema share a name: a routine's overloads, and triggers
+        // (unique per table only). Their ids are the server's own OIDs.
+        const shared = (b.kind === "func" || b.kind === "proc" || b.kind === "tvf" || b.kind === "trigger") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
+        if (b.objectId != null && !shared) {
           const now = snapshotObjectId(tabId, b);
           for (const objectId of now != null && now !== b.objectId ? [now, undefined] : [undefined]) {
             try {

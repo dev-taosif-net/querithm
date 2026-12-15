@@ -8,10 +8,10 @@ import { useUi } from "../../store/ui";
 
 const m = vi.hoisted(() => ({
   rpc: vi.fn(), toast: vi.fn(), ask: vi.fn(), notify: [] as Array<(e: any) => void>,
-  pick: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), exec: vi.fn(), stream: { v: undefined as any }, refresh: vi.fn(),
+  pick: vi.fn(), openSession: vi.fn(), closeSession: vi.fn(), exec: vi.fn(), stream: { v: undefined as any }, refresh: vi.fn(), discard: vi.fn(async (_id: string) => {}),
 }));
 vi.mock("../../ipc/client", () => ({
-  rpc: m.rpc, shell: {},
+  rpc: m.rpc, shell: { resultsDiscard: m.discard },
   RpcError: class RpcError extends Error { appCode?: string; },
   onNotify: (_n: string, h: (e: any) => void) => { m.notify.push(h); return () => { m.notify = m.notify.filter((x) => x !== h); }; },
 }));
@@ -383,8 +383,11 @@ describe("target step", () => {
     await waitFor(() => expect(inspects).toHaveLength(2));
     await act(async () => inspects[1].ok(INS({ delimiter: "|", rowCount: 22 })));
     expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(true); // the older read still runs
-    await act(async () => inspects[0].ok(INS({ delimiter: ";", rowCount: 11 })));
+    await act(async () => inspects[0].ok(INS({ delimiter: ";", rowCount: 11, previewExecutionId: "old-preview" })));
     expect(screen.getByText(/22 rows/)).toBeTruthy();
+    // The dropped read's preview is let go of, in the shell and in the sidecar.
+    expect(m.discard.mock.calls).toEqual([["old-preview"]]);
+    expect(m.rpc).toHaveBeenCalledWith("query.close", { executionId: "old-preview" });
     expect((screen.getByText("Next: target →") as HTMLButtonElement).disabled).toBe(false);
   });
 

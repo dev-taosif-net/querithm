@@ -1632,10 +1632,10 @@ describe("objects", () => {
       useSnapshots.setState({ entries: {} });
       expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(false);
     });
-    it.each(["pg", "cockroachDb"] as const)("%s: a routine whose id misses is not looked up by name (its overloads share it)", async (engine) => {
+    it.each((["pg", "cockroachDb"] as const).flatMap((e) => (["func", "trigger"] as const).map((kind) => [e, kind] as const)))("%s: a %s whose id misses is not looked up by name (others may share it)", async (engine, kind) => {
       useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...pg, id: "e1", engine }] });
       useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
-      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create function f()", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind: "func", definitionHash: "h1" } });
+      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create function f()", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind, definitionHash: "h1" } });
       const reads: unknown[] = [];
       h.rpc.mockImplementation(async (m: string, p: any) => {
         if (m === "meta.definition") {
@@ -2322,6 +2322,23 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
     expect(useUi.getState().toasts.find((t) => /still starting/.test(t.text))?.count).toBe(2); // one toast, said twice
     q.release();
     expect(await run).toBe("e1");
+  });
+
+  it("a notebook cell being sent refuses the switch too (cells go through executeOnTab, not runQuery)", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("query.execute", { executionId: "e1" });
+    useTabs.getState().add({ id: "nb", title: "a.sqlbook", notebook: true, profileId: "ms1", database: "master", sessionId: "s1" });
+    const cells = [A.executeOnTab("nb", "DELETE FROM a", 1), A.executeOnTab("nb", "DELETE FROM b", 1)];
+    await vi.waitFor(() => expect(q.count("query.execute")).toBe(2));
+    await A.changeDatabase("nb", "sales");
+    await A.changeConnection("nb", "pg1");
+    expect(q.count("session.changeDatabase")).toBe(0);
+    expect(tabOf("nb")).toMatchObject({ profileId: "ms1", database: "master", sessionId: "s1" });
+    q.release();
+    await Promise.all(cells);
+    // Both answered: switching works again.
+    await A.changeDatabase("nb", "sales");
+    expect(q.count("session.changeDatabase")).toBe(1);
   });
 
   it("a switch queued behind another is not sent once a run started meanwhile", async () => {

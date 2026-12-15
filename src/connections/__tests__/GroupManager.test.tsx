@@ -192,12 +192,14 @@ describe("Group manager", () => {
       expect(screen.queryByRole("button", { name: busyLabel })).toBeNull(); // the question is open: nothing is sent yet
       await answerConfirm(true);
     }
+    const answered = new Set(useUi.getState().dialogs);
     const busy = await screen.findByRole("button", { name: busyLabel });
     expect(busy.getAttribute("aria-busy")).toBe("true");
     for (const b of [busy, screen.getByRole("button", { name: method === "group.delete" ? "Deleting…" : "Delete group…" })]) {
       expect(b.getAttribute("aria-disabled")).toBe("true");
       await userEvent.click(b);
     }
+    expect(useUi.getState().dialogs.filter((d) => d.kind === "confirm" && !answered.has(d))).toEqual([]); // Delete asks nothing either
     expect(m.rpc.mock.calls.filter(([x]) => x !== "group.list").map(([x]) => x)).toEqual([method]);
     refuse(new m.RpcError("Querithm's store is busy. Nothing was changed; try again.", -32001, "storeBusy"));
     expect((await screen.findByRole("button", { name: label })).getAttribute("aria-busy")).toBeNull();
