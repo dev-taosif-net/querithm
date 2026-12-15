@@ -153,6 +153,28 @@ describe("alerts", () => {
     expect(sent()[1]).toEqual({ kind: "blockedSession", enabled: true, threshold: 5, forSeconds: 0 });
   });
 
+  it("does not send back an older value when another tab changed the rule while this one was saving", async () => {
+    const m = newModel();
+    const stored = ruleView("blockedSession");
+    const event = (rule: Partial<typeof stored.rule>) => act(() => m.setAlerts(alerts([{ ...stored, rule: { ...stored.rule, ...rule } }])));
+    m.setAlerts(alerts([stored]));
+    const replies: (() => void)[] = [];
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise((r) => replies.push(() => r(null))) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const sent = () => rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0]);
+    const box = () => screen.getByRole("checkbox", { name: "Blocked session" });
+    fireEvent.click(box()); // this tab: on
+    await flush();
+    event({ enabled: true }); // this tab's change, stored
+    event({ enabled: true, threshold: 77 }); // the other tab's, stored right after it, before this tab has its answer
+    await act(async () => replies[0]());
+    await flush();
+    fireEvent.click(box()); // off again: with the other tab's threshold, not the one this tab sent before
+    await flush();
+    expect(sent()[1]).toEqual({ ...stored.rule, enabled: false, threshold: 77 });
+  });
+
   it("shows why a rule has no data, what this engine lacks, and offers snooze only while a rule is on", async () => {
     const m = newModel();
     m.setAlerts(alerts([ruleView("cpu", { state: "noData", reason: "requires VIEW SERVER STATE" }, true), ruleView("logSpace"), ruleView("transactionIdAge", { unavailable: "This is a PostgreSQL measurement; SQL Server has none." })]));

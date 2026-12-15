@@ -99,6 +99,12 @@ public sealed class FakeActivitySession : IActivitySession
     public LockRow[] LockRows { get; set; } = [];
     /// <summary>Runs inside the locks job (e.g. a query that never returns).</summary>
     public Func<CancellationToken, Task>? OnLocks { get; set; }
+    /// <summary>Every tick pane is degraded: the login may read none of it.</summary>
+    public bool NoGrants { get; set; }
+    /// <summary>Runs inside the top-queries job.</summary>
+    public Func<CancellationToken, Task>? OnTop { get; set; }
+    /// <summary>Runs inside the deadlock poll, before it returns its events.</summary>
+    public Func<Task>? OnDeadlocks { get; set; }
     /// <summary>Events the deadlock poll returns.</summary>
     public List<DeadlockEvent> DeadlockEvents { get; } = [];
 
@@ -107,6 +113,9 @@ public sealed class FakeActivitySession : IActivitySession
         Interlocked.Increment(ref Ticks);
         await Owner.Run(connection, "tick", ct);
         if (OnTick != null) await OnTick(request, ct);
+        if (NoGrants) // nothing was asked of the server (ClickHouse, a login that may read only its query log)
+            return new TickResult(PaneResult<ActivityRow[]>.Degraded("no grant"), new Dictionary<string, string?>(), PaneResult<WaitCounter[]>.Degraded("no grant"),
+                PaneResult<MetricCounter[]>.Degraded("no grant"), PaneResult<IoCounter[]>.Degraded("no grant"), null);
         var rows = Rows.Append(new ActivityRow { Key = Self, Status = "running", BlockedBy = [], IsUserSession = true }).ToArray();
         return new TickResult(
             request.Sessions ? PaneResult<ActivityRow[]>.Ok(rows) : null, new Dictionary<string, string?>(),
@@ -129,6 +138,7 @@ public sealed class FakeActivitySession : IActivitySession
     public async Task<PaneResult<TopQueryRead>> TopQueriesAsync(DbConnection connection, CancellationToken ct)
     {
         await Owner.Run(connection, "top", ct);
+        if (OnTop != null) await OnTop(ct);
         return PaneResult<TopQueryRead>.Ok(new TopQueryRead([], true, null));
     }
 
@@ -141,6 +151,7 @@ public sealed class FakeActivitySession : IActivitySession
     {
         lock (DeadlockReads) DeadlockReads.Add(recentOnly);
         await Owner.Run(connection, "deadlocks", ct);
+        if (OnDeadlocks != null) await OnDeadlocks();
         var events = DeadlockEvents.Where(e => e.At >= fromMs && e.At <= toMs).OrderByDescending(e => e.At).ToList();
         return events.Count > max ? PaneResult<DeadlockEvent[]>.Truncated([.. events.Take(max)], events.Count) : PaneResult<DeadlockEvent[]>.Ok([.. events]);
     }
@@ -191,8 +202,14 @@ public sealed class FakeQueryStore : IQueryStoreReader
     static readonly QueryStoreDatabase App = new() { Name = "app", State = QueryStoreState.ReadWrite };
     public QueryStoreDatabase[] Databases { get; set; } = [App];
 
-    public Task<QueryStoreDatabasesResult> DatabasesAsync(DbConnection connection, string? after, int max, long budgetMs, CancellationToken ct) =>
-        Task.FromResult(new QueryStoreDatabasesResult { Databases = Databases });
+    /// <summary>Reads of the databases' states (the alert rule's job).</summary>
+    public int StateReads;
+
+    public Task<QueryStoreDatabasesResult> DatabasesAsync(DbConnection connection, string? after, int max, long budgetMs, CancellationToken ct)
+    {
+        StateReads++;
+        return Task.FromResult(new QueryStoreDatabasesResult { Databases = Databases });
+    }
 
     public Task<QueryStoreResult> ReadAsync(DbConnection connection, QueryStoreRequest request, CancellationToken ct)
     {

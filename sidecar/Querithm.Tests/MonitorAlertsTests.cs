@@ -554,10 +554,10 @@ public class MonitorAlertsTests
         rig.Activity.Session!.OnTick = (req, ct) =>
         {
             if (!req.Sessions && !req.Metrics) return Task.CompletedTask; // every pane backs off: ClickHouse is not asked anything
-            var never = new TaskCompletionSource();
-            ct.Register(() => never.TrySetCanceled(ct));
-            return never.Task;
+            return Never(ct);
         };
+        rig.Activity.Session.OnTop = Never; // a silent server answers nothing
+        NoAnswer(rig);
         rig.Provider.OnOpen = _ => neverCloses ? throw new HttpRequestException("no route") : Task.CompletedTask;
         rig.Clock.Run(9_000);
         Assert.Equal(MonitorConnectionState.Connected, rig.M(id).Connection); // one timeout: perhaps busy
@@ -638,5 +638,248 @@ public class MonitorAlertsTests
         Rule(rig, id, AlertRuleKind.QueryStoreReadOnly);
         rig.Clock.Run(10_000);
         Assert.Equal("Query Store of app stopped collecting: it reached its maximum size.", Assert.Single(Told(rig)).Message);
+    });
+
+    /// <summary>A read that only its token ends; resumes on the clock's thread, unlike Task.Delay.</summary>
+    static Task Never(CancellationToken ct)
+    {
+        var never = new TaskCompletionSource();
+        ct.Register(() => never.TrySetCanceled(ct));
+        return never.Task;
+    }
+
+    /// <summary>The check "is the server there at all" (SELECT 1) gets no answer either.</summary>
+    static void NoAnswer(MonitorServiceTests.Rig rig) =>
+        rig.Provider.Handler = async (cmd, ct) => { if (cmd.CommandText == "SELECT 1") await Never(ct); return FakeResult.None; };
+
+    static AlertRuleView View(MonitorServiceTests.Rig rig, string id, AlertRuleKind kind) => rig.Monitors.Alerts(id).Rules.Single(r => r.Rule.Kind == kind);
+
+    [Fact]
+    public void AL41_a_reading_that_a_pause_overtook_is_refused_under_the_lock_and_changes_nothing()
+    {
+        var a = new Alerts(rules: Cpu(forS: 0));
+        a.P.NoData(AlertRuleKind.Cpu, "The monitor is paused.");
+        Assert.False(a.P.Observe(AlertRuleKind.Cpu, 0, () => new AlertInput([new AlertReading("", 95, "x")]), () => false));
+        Assert.False(a.P.Observe(AlertRuleKind.Cpu, 0, () => AlertInput.Missing("stale"), () => false));
+        Assert.False(a.P.Observe(AlertRuleKind.Cpu, 0, () => throw new InvalidOperationException(), () => false));
+        Assert.False(a.P.NoData(AlertRuleKind.Cpu, "stale", () => false));
+        Assert.Equal((AlertRuleState.NoData, "The monitor is paused."), (a.View(AlertRuleKind.Cpu).State, a.View(AlertRuleKind.Cpu).Reason));
+        Assert.Empty(a.Told);
+        Assert.True(a.P.Observe(AlertRuleKind.Cpu, 0, () => new AlertInput([new AlertReading("", 95, "x")]), () => true));
+        Assert.Single(a.Told);
+    }
+
+    [Fact]
+    public Task AL42_a_paused_monitor_without_a_connection_fires_nothing_and_waits_from_the_resume_on() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        var id = rig.Start().MonitorId;
+        Rule(rig, id, AlertRuleKind.ConnectionLost, forS: 20);
+        rig.Clock.Run(3_000);
+        rig.Provider.OnOpen = _ => throw new InvalidOperationException("unreachable");
+        rig.DropMonitorConnection();
+        rig.Clock.Run(10_000);
+        Assert.Equal(AlertRuleState.Pending, View(rig, id, AlertRuleKind.ConnectionLost).State);
+        rig.M(id).Pause();
+        rig.Clock.Run(120_000);
+        Assert.Empty(Told(rig)); // before: fired at 20 s while the pane said "Paused"
+        Assert.Equal((AlertRuleState.NoData, "The monitor is paused."), (View(rig, id, AlertRuleKind.ConnectionLost).State, View(rig, id, AlertRuleKind.ConnectionLost).Reason));
+        rig.M(id).Resume();
+        Assert.Equal(AlertRuleState.Pending, View(rig, id, AlertRuleKind.ConnectionLost).State);
+        rig.Clock.Run(18_000);
+        Assert.Empty(Told(rig));
+        rig.Clock.Run(3_000);
+        Assert.Equal(AlertRuleKind.ConnectionLost, Assert.Single(Told(rig)).Kind);
+    });
+
+    [Fact]
+    public Task AL43_a_pause_and_resume_while_the_watch_still_sleeps_keeps_one_watch() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        var id = rig.Start().MonitorId;
+        Rule(rig, id, AlertRuleKind.ConnectionLost, forS: 20);
+        rig.Clock.Run(3_000);
+        rig.Provider.OnOpen = _ => throw new InvalidOperationException("unreachable");
+        rig.DropMonitorConnection();
+        rig.Clock.Run(10_000);
+        rig.M(id).Pause();
+        rig.Clock.Run(1_000);
+        rig.M(id).Resume();
+        rig.Clock.Run(18_000);
+        Assert.Empty(Told(rig)); // 20 s from the resume, not from the loss
+        rig.Clock.Run(3_000);
+        Assert.Single(Told(rig));
+    });
+
+    [Fact]
+    public Task AL44_a_tick_that_a_pause_and_a_resume_overtook_is_not_judged() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.NewSession = () => new FakeActivitySession { Cpu = 95 };
+        var id = rig.Start().MonitorId;
+        Rule(rig, id, AlertRuleKind.Cpu, 90, 0);
+        var during = 0;
+        rig.Activity.Session!.OnTick = (_, _) =>
+        {
+            if (during++ > 0) return Task.CompletedTask;
+            rig.M(id).Pause();
+            rig.M(id).Resume();
+            return Task.CompletedTask;
+        };
+        rig.Clock.Run(900); // one more tick was due at most: the one with the pause in it
+        while (during == 0) rig.Clock.Run(10);
+        Assert.Empty(Told(rig));
+        Assert.Equal("Not read yet.", View(rig, id, AlertRuleKind.Cpu).Reason);
+        rig.Clock.Run(2_000);
+        Assert.Single(Told(rig));
+    });
+
+    [Fact]
+    public Task AL45_deadlocks_listed_by_a_poll_that_a_pause_overtook_alert_after_the_resume_once() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        var id = rig.Start(panes: [MonitorPane.Sessions, MonitorPane.Deadlocks]).MonitorId;
+        Rule(rig, id, AlertRuleKind.Deadlock, 1);
+        rig.Clock.Run(5_000); // the first poll: history
+        rig.Activity.Session!.DeadlockEvents.Add(new DeadlockEvent { Id = "new", At = Time.NowMs(), Victims = [], Processes = [], Resources = [] });
+        rig.Activity.Session.OnDeadlocks = () => { rig.M(id).Pause(); return Task.CompletedTask; };
+        rig.Clock.Run(31_000);
+        Assert.Empty(Told(rig));
+        rig.Activity.Session.OnDeadlocks = null;
+        rig.M(id).Resume();
+        rig.Clock.Run(31_000);
+        Assert.Equal("1 new deadlock.", Assert.Single(Told(rig)).Message);
+        rig.Clock.Run(61_000);
+        Assert.Single(Told(rig));
+    });
+
+    [Fact]
+    public Task AL46_where_only_the_top_queries_may_be_read_they_are_the_servers_answer() => Sim(async () =>
+    {
+        // ClickHouse, a user with a grant on system.query_log only: its ticks ask the server nothing.
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        rig.Activity.NewSession = () => new FakeActivitySession { NoGrants = true };
+        var id = rig.Start().MonitorId;
+        Rule(rig, id, AlertRuleKind.ConnectionLost, forS: 10);
+        rig.Clock.Run(12_000);
+        Assert.Equal(AlertRuleState.Ok, View(rig, id, AlertRuleKind.ConnectionLost).State); // before: "Not read yet" for good
+
+        // The server goes silent: noticed by the timeouts of that read, not by the ticks, which still end at once.
+        rig.Activity.NewSession = () => new FakeActivitySession { NoGrants = true };
+        rig.Activity.Session!.OnTop = Never;
+        NoAnswer(rig);
+        rig.Provider.OnOpen = _ => throw new HttpRequestException("no route");
+        rig.Clock.Run(8_000);
+        Assert.Equal(MonitorConnectionState.Connected, rig.M(id).Connection);
+        rig.Clock.Run(60_000);
+        Assert.Equal(MonitorConnectionState.Reconnecting, rig.M(id).Connection);
+        Assert.Equal(AlertRuleKind.ConnectionLost, Assert.Single(Told(rig)).Kind);
+
+        // Back: the alert resolves by the same read.
+        rig.Provider.OnOpen = null;
+        rig.Provider.Handler = (_, _) => Task.FromResult(FakeResult.None);
+        rig.Clock.Run(60_000);
+        Assert.Equal(AlertState.Resolved, rig.Monitors.Alerts(id).Alerts.Single().State);
+        Assert.Single(Told(rig));
+    });
+
+    [Fact]
+    public Task AL47_a_query_log_that_is_only_slow_is_not_a_lost_connection() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        rig.Activity.NewSession = () => new FakeActivitySession { NoGrants = true, OnTop = Never }; // over its limit every time
+        var asked = 0;
+        rig.Provider.Handler = (cmd, _) => { if (cmd.CommandText == "SELECT 1") asked++; return Task.FromResult(FakeResult.None); };
+        var id = rig.Start().MonitorId;
+        Rule(rig, id, AlertRuleKind.ConnectionLost);
+        rig.Clock.Run(120_000);
+        Assert.True(asked > 0);
+        Assert.DoesNotContain(rig.Snapshots(id), s => s.Connection == MonitorConnectionState.Reconnecting);
+        Assert.Empty(Told(rig));
+        Assert.Equal(AlertRuleState.Ok, View(rig, id, AlertRuleKind.ConnectionLost).State);
+    });
+
+    [Fact]
+    public Task AL48_a_tick_cut_short_for_a_kill_is_not_a_silent_server() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        var id = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        rig.Clock.Run(3_000);
+        var hung = 0;
+        rig.Activity.Session!.OnTick = (req, ct) => { if (!req.Sessions) return Task.CompletedTask; hung++; return Never(ct); };
+        for (var kills = 0; kills < 5; kills++)
+        {
+            var before = hung;
+            for (var i = 0; hung == before && i < 40_000; i += 100) rig.Clock.Run(100);
+            Assert.True(hung > before);
+            var claim = await rig.M(id).Scheduler!.PreemptAsync(1_000); // as a kill takes the connection
+            Assert.NotNull(claim);
+            claim.Dispose();
+        }
+        Assert.Equal(MonitorConnectionState.Connected, rig.M(id).Connection);
+        Assert.DoesNotContain(rig.Snapshots(id), s => s.Connection == MonitorConnectionState.Reconnecting);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AL49_a_resume_starts_the_count_of_silent_ticks_again(bool pauseBetween) => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        var id = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        rig.Clock.Run(3_000);
+        var ended = 0;
+        rig.Activity.Session!.OnTick = async (req, ct) =>
+        {
+            if (!req.Sessions) return;
+            try { await Never(ct); } finally { ended++; }
+        };
+        void Until(int count) { for (var i = 0; ended < count && i < 60_000; i += 100) rig.Clock.Run(100); Assert.Equal(count, ended); }
+        Until(2);
+        if (pauseBetween) { rig.M(id).Pause(); rig.M(id).Resume(); }
+        Until(3);
+        rig.Clock.Run(10);
+        Assert.Equal(!pauseBetween, rig.Snapshots(id).Any(s => s.Connection == MonitorConnectionState.Reconnecting));
+    });
+
+    [Fact]
+    public Task AL50_only_the_monitor_that_feeds_the_alerts_reads_for_them_and_a_takeover_reads_at_once() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        var stores = new List<FakeQueryStore>();
+        rig.Activity.NewSession = () =>
+        {
+            var store = new FakeQueryStore();
+            stores.Add(store);
+            return new FakeActivitySession { QueryStore = store };
+        };
+        var a = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        rig.Clock.Run(1_000);
+        var b = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = a, Rules =
+            [new AlertRule { Kind = AlertRuleKind.QueryStoreReadOnly, Enabled = true }, new AlertRule { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 90 }] });
+        rig.Clock.Run(65_000);
+        Assert.Equal((1, 0), (stores[0].StateReads, stores[1].StateReads));
+        Assert.Equal(3, rig.Activity.Calls.Count(c => c == "health")); // every 30 s by one monitor, not by both
+        await rig.Monitors.StopAsync(a);
+        rig.Clock.Run(3_000);
+        Assert.Equal(1, stores[1].StateReads); // before: up to 5 minutes later
+        Assert.Equal(4, rig.Activity.Calls.Count(c => c == "health"));
+        Assert.Equal(AlertRuleState.Ok, View(rig, b, AlertRuleKind.QueryStoreReadOnly).State);
+        // One that fed them before, and whose own 5 minutes are not over, reads at once too.
+        var c = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        rig.Clock.Run(3_000);
+        rig.M(b).Pause();
+        rig.Clock.Run(3_000);
+        rig.M(b).Resume();
+        rig.Clock.Run(3_000);
+        Assert.Equal((1, 1), (stores[1].StateReads, stores[2].StateReads)); // the third took over
+        await rig.Monitors.StopAsync(c);
+        rig.Clock.Run(3_000);
+        Assert.Equal(2, stores[1].StateReads);
     });
 }
