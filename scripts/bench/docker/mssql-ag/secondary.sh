@@ -15,8 +15,8 @@ server=$!
 # bash is PID 1 here and ignores SIGTERM: pass `docker compose stop` on to SQL Server, so it shuts down cleanly.
 trap 'kill -TERM "$server" 2> /dev/null' TERM INT
 
-sql() { # host, statement: one value per line, no headers
-  "$SQLCMD" -C -b -S "$1" -U sa -P "$MSSQL_SA_PASSWORD" -h -1 -y 0 -Q "SET NOCOUNT ON; $2" | tr -d ' \r'
+sql() { # host, statement: one value per line (-y 0: no headers, and no cut at 256 characters)
+  "$SQLCMD" -C -b -S "$1" -U sa -P "$MSSQL_SA_PASSWORD" -y 0 -Q "SET NOCOUNT ON; $2" | tr -d ' \r'
 }
 
 up() {
