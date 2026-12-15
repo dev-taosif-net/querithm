@@ -14,7 +14,7 @@ using Querithm.Providers.Postgres.CockroachDb;
 namespace Querithm.Tests;
 
 /// <summary>
-/// Phase D6: CockroachDB as a hidden engine of its own (Engine / Dialect CockroachDb) over the PostgreSQL transport. No
+/// Phase D6: CockroachDB as an engine of its own (Engine / Dialect CockroachDb) over the PostgreSQL transport. No
 /// server is needed here; CockroachDbIntegrationTests runs the same rules against the pinned fixture.
 /// </summary>
 public class CockroachDbTests
@@ -206,6 +206,21 @@ public class CockroachDbTests
         Assert.Contains("Use a CockroachDB connection", PostgresProvider.CockroachDbUnderPostgresRefusal);
         Assert.Equal(PostgresProvider.CockroachDbUnderPostgresRefusal,
             Assert.Single(new PostgresProvider().TranslateException(new NotSupportedException(PostgresProvider.CockroachDbUnderPostgresRefusal))).Message);
+    }
+
+    /// <summary>
+    /// The switch behind the refusal above, without a server: a PostgreSQL provider refuses CockroachDB, and the one the
+    /// CockroachDB provider opens through accepts it (before this, only the Docker integration test covered either side).
+    /// The open itself needs a real sign-in (Npgsql loads the server's types inside OpenAsync), which the integration tests
+    /// run: <c>CockroachDbIntegrationTests</c> "…PostgreSQL_profile_pointed_at_CockroachDB…".
+    /// </summary>
+    [Fact]
+    public void Only_the_provider_inside_the_CockroachDB_provider_accepts_a_CockroachDB_server()
+    {
+        Assert.False(new PostgresProvider().AcceptsCockroachDb);
+        var inner = typeof(CockroachDbProvider).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .Where(f => f.FieldType == typeof(PostgresProvider)).Select(f => (PostgresProvider)f.GetValue(_crdb)!).ToArray();
+        Assert.True(Assert.Single(inner).AcceptsCockroachDb);
     }
 
     [Fact]

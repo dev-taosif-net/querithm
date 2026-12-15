@@ -496,6 +496,34 @@ public class SchemaCompareTests
         Assert.Contains("not available", ex.Message);
     }
 
+    /// <summary>
+    /// A profile that refuses its server at the open (a PostgreSQL profile on CockroachDB, a MySQL profile on TiDB 8.5+:
+    /// the provider throws NotSupportedException from OpenAsync) came back as "compareUnsupported", as if schema compare
+    /// were missing for the engine. The refusal's own words reach the user, under the open's code.
+    /// </summary>
+    [Theory]
+    [InlineData(PostgresProvider.CockroachDbUnderPostgresRefusal)]
+    [InlineData(Querithm.Providers.MySql.MySqlProvider.TiDbUnderMySqlRefusal)]
+    public async Task A_server_the_profile_refuses_at_the_open_is_not_reported_as_compare_unsupported(string refusal)
+    {
+        var store = LocalStore.InMemory();
+        var profiles = new ProfileStore(store);
+        var profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Pg, Host = "h" });
+        var provider = new MetadataRefreshTests.FakeProvider(new MetadataRefreshTests.SlowMetadata(), new NotSupportedException(refusal), new PostgresProvider().SchemaCompare);
+        var sessions = new SessionManager(profiles, new ProviderRegistry([provider]), new CapturingNotifier(), Log.Null);
+        sessions.RememberSecret(profile.Id, "x");
+        var metaStore = new MetadataStore(store);
+        var metadata = new MetadataService(sessions, metaStore, new SchemaCache(metaStore), new CapturingNotifier(), Log.Null);
+        var objects = new ObjectService(sessions, metadata);
+        var service = new SchemaCompareService(sessions, objects, new ProviderRegistry([provider]), new DefinitionFetcher(sessions, objects, metadata, Log.Null), Log.Null);
+        var sid = sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Database = "db" }).SessionId;
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => service.RunAsync(new SchemaCompareParams
+        {
+            Source = new CompareSide { SessionId = sid }, Target = new CompareSide { SessionId = sid },
+        }, CancellationToken.None));
+        Assert.Equal(("serverRefused", refusal), (ex.Code, ex.Message));
+    }
+
     [Fact]
     public void Definition_cache_records_missing_and_encrypted_modules()
     {
