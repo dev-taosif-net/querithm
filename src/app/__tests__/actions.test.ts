@@ -1677,16 +1677,101 @@ describe("objects", () => {
         expect(ran()).toBe(2);
       });
 
-      it("dropped and created again by someone else: the snapshot's one object of that name is compared", async () => {
-        defs = { 8: "theirs" };
-        snapshot(obj(8), { ...obj(9), schema: "other" });
+      // The bound object is gone and one of that name is left: 5 was always there (another overload, another table's trigger).
+      it("a surviving sibling is compared as one that may be another object; Cancel leaves the tab as it was", async () => {
+        defs = { 5: "h5" };
+        snapshot(obj(5), { ...obj(9), schema: "other" });
         const p = A.applyProcedure(bound);
         await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
-        expect(dialogOf("diff")).toMatchObject({ left: "def 8" });
-        expect(reads).toEqual([7, 8]);
+        expect(dialogOf("diff")).toMatchObject({ left: "def 5", leftTitle: "SERVER: MAY BE ANOTHER OBJECT", okLabel: "Apply Anyway" });
+        expect(dialogOf("diff").title).toMatch(/as you opened it is gone.*may be another/);
+        expect(reads).toEqual([7, 5]);
+        expect(tabOf(bound).boundObject).toEqual(own);
         answer("diff", false);
         await p;
         expect(ran()).toBe(0);
+        expect(tabOf(bound).boundObject).toEqual(own);
+      });
+
+      const applyOver = async () => {
+        const p = A.applyProcedure(bound);
+        await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+        answer("diff", true);
+        await p;
+        expect(ran()).toBe(1);
+      };
+      it("the sibling unchanged by the Apply is not the tab's: the tab takes the one the Apply made", async () => {
+        defs = { 5: "h5" };
+        snapshot(obj(5));
+        await applyOver();
+        defs[12] = "mine";
+        done();
+        await vi.waitFor(() => expect(reads).toEqual([7, 5, 7, 5]));
+        await tick();
+        expect(tabOf(bound).boundObject).toEqual(own);
+        snapshot(obj(5), obj(12));
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 12, definitionHash: "mine" }));
+      });
+      it("the one the Apply did change is the tab's (someone had dropped it and created it again)", async () => {
+        defs = { 8: "theirs" };
+        snapshot(obj(8));
+        await applyOver();
+        defs[8] = "mine";
+        done();
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 8, definitionHash: "mine" }));
+      });
+
+      /** Applies with no snapshot loaded; the script drops and creates the object (12 for 7). */
+      const applyUnloaded = async () => {
+        defs = { 5: "h5", 7: "h7" };
+        await A.applyProcedure(bound);
+        defs = { 5: "h5", 12: "mine" };
+        done();
+        await vi.waitFor(() => expect(reads).toEqual([7, 7]));
+        await tick();
+      };
+      it.each([["alone", []], ["beside another", [5]]] as const)("no snapshot loaded, and one from before the run arrives first (the old object %s): the tab still takes the new one, never the other", async (_what, others) => {
+        await applyUnloaded();
+        snapshot(...others.map(obj), obj(7));
+        await tick();
+        expect(tabOf(bound).boundObject).toEqual(own);
+        snapshot(...others.map(obj), obj(12));
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 12, definitionHash: "mine" }));
+      });
+      it("no snapshot loaded and the first one is from after the run: its only object of that name is the new one", async () => {
+        await applyUnloaded();
+        snapshot(obj(12));
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 12, definitionHash: "mine" }));
+      });
+      it("no snapshot loaded and the id already lost: one left of that name is never taken for the new one", async () => {
+        defs = { 5: "h5" };
+        const p = A.applyProcedure(bound);
+        await vi.waitFor(() => expect(dialogOf("confirm")).toBeTruthy());
+        answer("confirm", true);
+        await p;
+        defs[12] = "mine";
+        done();
+        await vi.waitFor(() => expect(reads).toEqual([7, 7]));
+        await tick();
+        snapshot(obj(5)); // read before the run
+        await tick();
+        snapshot(obj(5), obj(12));
+        await tick();
+        expect(tabOf(bound).boundObject).toEqual(own);
+      });
+
+      it("Compare with the server reads by id, never another's by name, and says when the original is gone", async () => {
+        defs = { 5: "h5", 7: "h7" };
+        const p = A.compareWithServer(bound);
+        await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+        expect(dialogOf("diff")).toMatchObject({ left: "def 7" });
+        answer("diff", true);
+        await p;
+        defs = { 5: "h5" };
+        await A.compareWithServer(bound);
+        expect(dialogOf("diff")).toBeUndefined();
+        expect(toasts().join()).toMatch(/public\.f was not found on the server/);
+        expect(reads).toEqual([7, 7]);
       });
 
       it.each([["none", []], ["only the lost id", [7]], ["two", [8, 9]]] as const)("with %s of that name in the snapshot it says the original was not found, and applies only on a yes", async (_what, ids) => {
@@ -1730,6 +1815,21 @@ describe("objects", () => {
       made = true;
       (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "ex1", state: "done" }));
       await vi.waitFor(() => expect(tabOf(id).boundObject).toMatchObject({ definitionHash: "h2", objectId: undefined }));
+    });
+    it("Compare with the server: an object with a name of its own is found by name when its id misses; else the server's reason is said", async () => {
+      let there = true;
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m !== "meta.definition") return {};
+        if (!there || p.object.objectId != null) throw new RpcError("No definition is available for dbo.p", -1, "noDefinition");
+        return { sql: "by name", definitionHash: "h1", objectId: null };
+      });
+      const p = A.compareWithServer(id);
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ left: "by name" }));
+      answer("diff", true);
+      await p;
+      there = false;
+      await A.compareWithServer(id);
+      expect(toasts()).toContain("No definition is available for dbo.p");
     });
     it("compareWithServer opens a diff of server vs tab", async () => {
       h.rpc.mockResolvedValue({ sql: "server" });
