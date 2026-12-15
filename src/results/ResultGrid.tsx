@@ -19,7 +19,7 @@ export { formatStatNumber, type SelectionStats } from "./selectionStats";
 import { clampLeft } from "./tipPosition";
 import { cellFont, gridFontNow, useGridFont, type GridFont } from "./gridScale";
 import { installFontWheel } from "../app/fontWheel";
-import type { GridMetrics } from "../theme/fonts";
+import { measuringContext, type GridMetrics } from "../theme/fonts";
 import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
@@ -246,7 +246,9 @@ const headerIcons: SpriteMap = { qEmpty: () => `<svg xmlns="http://www.w3.org/20
 const advance = new Map<string, number>();
 /** The NULL chip's word, measured in its own font once per canvas font string (cleared with `advance`). */
 const nullWord = new Map<string, number>();
-const clearMeasures = () => { advance.clear(); nullWord.clear(); };
+/** Header names that are not all Latin, measured once per header font string and name at fit time (`nameWidth`). */
+const headerNames = new Map<string, number>();
+const clearMeasures = () => { advance.clear(); nullWord.clear(); headerNames.clear(); };
 if (typeof document !== "undefined") document.fonts?.addEventListener?.("loadingdone", clearMeasures);
 // A new grid font: the old strings' advances are never asked for again.
 useGridFont.subscribe(clearMeasures);
@@ -536,7 +538,36 @@ const MENU_SLOT = 30;
  */
 function labelWidth(c: ColumnModel, gm: GridMetrics): number {
   const m = markWidth(c, gm);
-  return Math.ceil(Math.min(advances(c.name), LABEL_MAX) * headerAdvance(gm)) + 1 + m.lead + m.nullable + gm.padding + (gm.compact ? gm.padding : MENU_SLOT);
+  return Math.ceil(nameWidth(c.name, gm)) + 1 + m.lead + m.nullable + gm.padding + (gm.compact ? gm.padding : MENU_SLOT);
+}
+
+/** A 2D context for `nameWidth` (none in jsdom or a locked-down webview: the counted advances stay). */
+let nameCtx: ReturnType<typeof measuringContext> | undefined;
+
+/**
+ * The header name's width in the header font: its advances (at most LABEL_MAX), or, for a name that is not all Latin
+ * (emoji, CJK, a fallback or bold face that draws wider than two advances), the wider of that and the name as measured,
+ * once per header font string and name at fit time (never while drawing or scrolling). Compact keeps only 1 px past
+ * this width, so a name drawn wider than its counted advances was always cut with "…".
+ */
+function nameWidth(name: string, gm: GridMetrics): number {
+  const n = advances(name);
+  const counted = Math.min(n, LABEL_MAX) * headerAdvance(gm);
+  if (n > LABEL_MAX || latin(name)) return counted;
+  const font = `600 ${gm.header}px ${gridFontNow().stack}`;
+  const key = `${font}\n${name}`;
+  let w = headerNames.get(key);
+  if (w === undefined) {
+    if (nameCtx === undefined) nameCtx = measuringContext();
+    w = 0;
+    if (nameCtx) {
+      nameCtx.font = font;
+      const measured = nameCtx.measureText(name).width;
+      if (Number.isFinite(measured)) w = measured;
+    }
+    headerNames.set(key, w);
+  }
+  return Math.max(counted, w);
 }
 
 /** Half the width of the sort arrow (drawHeader): the sorted triangle is 9 px wide, the hover hint 7 px. */
