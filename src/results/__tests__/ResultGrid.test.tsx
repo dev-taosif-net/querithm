@@ -576,6 +576,13 @@ describe("header marks", () => {
     const ltr = headerCtx();
     P().drawHeader({ ctx: ltr.ctx, columnIndex: 0, menuBounds: { x: width - 30, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("rtl-ltr"), rect: { x: 0, y: 0, width, height: 28 } }, vi.fn());
     expect(ltr.texts[0].x).toBe(8);
+    // A left-to-right column under 30 px (dragged in Compact, shown in Comfortable): Glide's slot starts left of the
+    // header there, and the title still starts at the padding, not past the column.
+    act(() => rs.setSort(null));
+    const narrow = headerCtx();
+    P().drawHeader({ ctx: narrow.ctx, columnIndex: 0, menuBounds: { x: -2, y: 0, width: 30, height: 28 }, isHovered: false, isSelected: false, theme: headerTheme("rtl-narrow"), rect: { x: 0, y: 0, width: 28, height: 28 } }, vi.fn());
+    expect(narrow.texts.length).toBeGreaterThan(0);
+    expect(narrow.texts.every((t) => t.x <= 8)).toBe(true);
   });
 
   it("the header tooltip starts with the full column name", () => {

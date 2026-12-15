@@ -1187,7 +1187,9 @@ export function ResultGrid({
       // Comfortable: Glide puts its menu slot (where the arrow is drawn and its click sorts) on the left for a
       // right-to-left title (getHeaderMenuBounds). The title then always starts after it, so it neither vanishes nor
       // moves when the arrow comes; labelWidth's 30 px are kept on that side instead.
-      const slotLeft = !compact && menuBounds.x + menuBounds.width / 2 < rect.x + rect.width / 2;
+      // Told by position, not by centre: a left-to-right slot also lies left of the middle on a column under 30 px (a
+      // width dragged in Compact, kept in Comfortable), where it starts left of the header.
+      const slotLeft = !compact && Math.abs(menuBounds.x - rect.x) < 0.5 && rect.width > menuBounds.width;
       if (c) {
         drawHeaderTitle(ctx, c, colTheme, rect, {
           selected: isSelected,

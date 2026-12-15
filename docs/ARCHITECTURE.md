@@ -1839,7 +1839,7 @@ mousedown, as in Comfortable (§16
 longer name, or a column the user narrows, loses its **middle** to "…" (customer_ad…line1 / customer_ad…line2: the end
 tells similar names apart; the tooltip, which starts with the full name, holds it whole); values alone size text
 columns 48–240 px (28–240 px under Compact; Glide's `minColumnWidth` is that floor in both densities, and its
-`maxColumnWidth` is 500 px or the widest fitted width, so no column snaps on the first resize drag). Before rows arrive the width comes from the column's type, never under the whole name, so the
+`maxColumnWidth` is 500 px or the widest fitted width, so no column snaps on the first resize drag; Glide's double-click auto-size on a resize edge takes the same cap, so once one column is wider than 500 px a long text column can auto-size up to that width). Before rows arrive the width comes from the column's type, never under the whole name, so the
 title does not narrow when rows come. A later batch, or a staged / pasted
 value, only **widens a number column** that needs it (at batch or staging time, never while scrolling); text columns
 are not recomputed, except that a text column's first NULL anywhere (a batch's Arrow null count, past the first 200
