@@ -154,4 +154,53 @@ public class CockroachDbSchemaCompareRulesTests
         Assert.DoesNotContain("DROP COLUMN", stays.Sql);
         Assert.Contains(stays.Warnings, w => w.Contains("public.t.old is not dropped", StringComparison.Ordinal) || w.Contains("old is not dropped", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void A_key_that_keeps_its_columns_stays_and_says_what_it_cannot_change()
+    {
+        var t = new ModelTable { Schema = "public", Name = "t", Columns = [C("id", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var named = Migrate(M(t with { PrimaryKey = t.PrimaryKey with { Name = "pk_t" } }), M(t));
+        Assert.DoesNotContain("PRIMARY KEY", named.Sql);
+        Assert.Contains(named.Warnings, w => w.Contains("keeps its name t_pkey (the source's is pk_t)", StringComparison.Ordinal));
+
+        var computed = C("k", "bigint", false) with { Computed = "a + 1", Persisted = true };
+        var ct = new ModelTable { Schema = "public", Name = "c", Columns = [C("a", "bigint", false), computed], PrimaryKey = new ModelKey { Name = "c_pkey", Columns = ["k"] } };
+        var r = Migrate(M(ct with { Columns = [ct.Columns[0], computed with { Computed = "a + 2" }] }), M(ct));
+        Assert.DoesNotContain("DROP COLUMN", r.Sql);
+        Assert.Contains(r.Warnings, w => w.Contains("computed and part of the primary key", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_renamed_key_column_is_not_rewritten_even_when_the_key_changes()
+    {
+        var target = new ModelTable { Schema = "public", Name = "t", Columns = [C("a", "bigint", false), C("b", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["a"] } };
+        var source = target with { Columns = [C("a2", "text", false), C("b", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["b"] } };
+        var cmp = SchemaComparer.Compare(M(source), M(target), D);
+        var item = cmp.Items.Single(i => i.Name == "t");
+        var r = new MigrationScriptBuilder(cmp).Build([item.Key], [new PossibleRename { TableKey = item.Key, From = "a", To = "a2", Type = "bigint" }], includeDataLoss: true, "-- h");
+        Assert.Contains("RENAME COLUMN \"a\" TO \"a2\"", r.Sql);
+        Assert.DoesNotContain("TYPE text", r.Sql);
+        Assert.Contains(r.Warnings, w => w.Contains("a2", StringComparison.Ordinal) && w.Contains("part of the primary key", StringComparison.Ordinal));
+    }
+
+    /// <summary>The word set gives RefText.ContainsWord's answer for every name, whatever its characters.</summary>
+    [Fact]
+    public void The_word_set_answers_as_the_scan_does()
+    {
+        const string text = "SELECT a.Id, \"my name\", x$1, 'in string' FROM t1 -- T10 été\nWHERE _b = 1";
+        var words = RefText.Words(text);
+        foreach (var name in new[] { "id", "ID", "i", "t1", "t10", "t", "my name", "name", "x$1", "x", "été", "_b", "b", "string", "from t1", "", "no such" })
+            if (name.Length > 0) Assert.Equal(RefText.ContainsWord(text, name), RefText.MayContain(text, words, name));
+    }
+
+    /// <summary>COPY's row writes: a cancel reaches a write only later, and never when the work ended first.</summary>
+    [Fact]
+    public async Task A_late_cancel_lets_a_write_in_flight_end()
+    {
+        using var caller = new CancellationTokenSource();
+        using var late = new LateCancel(caller.Token, TimeSpan.FromMilliseconds(200));
+        caller.Cancel();
+        Assert.False(late.Token.IsCancellationRequested);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Delay(TestTime.Of(TimeSpan.FromSeconds(10)), late.Token));
+    }
 }

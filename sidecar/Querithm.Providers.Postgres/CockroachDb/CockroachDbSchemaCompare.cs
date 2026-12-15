@@ -319,12 +319,11 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     /// an identity's sequence. Indexes, checks, foreign keys, views and routines on the column are dropped first and
     /// created again (<see cref="AlterTypeNeedsDependentsDropped"/>), so those rules do not stop the script.
     /// </summary>
-    public string? AlterColumnRefusal(ModelTable target, ModelTable source, ModelColumn from, ModelColumn to)
+    public string? AlterColumnRefusal(ModelTable target, ModelColumn from, ModelColumn to)
     {
         if (AlterColumnRefusal(from, to) is { } pg) return pg;
         if (!Rewrites(from, to)) return null;
-        var renamed = !target.Columns.Any(c => c.Name == from.Name);
-        string? why = (renamed ? source : target).PrimaryKey?.Columns.Contains(from.Name, StringComparer.Ordinal) == true ? "is part of the primary key"
+        string? why = target.PrimaryKey?.Columns.Contains(from.Name, StringComparer.Ordinal) == true ? "is part of the primary key"
             : from.Identity != null ? "is an identity column, which owns a sequence" : null;
         return why == null ? null
             : $"CockroachDB cannot change {to.Name} from {from.Type} to {to.Type}: that rewrites the column, and it {why}; add a new column and copy the values";

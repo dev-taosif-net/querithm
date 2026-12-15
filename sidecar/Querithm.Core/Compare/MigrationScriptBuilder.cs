@@ -342,15 +342,22 @@ public sealed class MigrationScriptBuilder
         // Columns whose change needs the column dropped and added (computed ones), refused, or held back (data loss).
         var replace = new List<(ModelColumn From, ModelColumn To)>();
         var alter = new List<(ModelColumn From, ModelColumn To)>();
+        // The target's key under the confirmed renames' new names, as `was` names its column below.
+        var keyed = t.PrimaryKey is { } tk ? t with { PrimaryKey = tk with { Columns = tk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).ToArray() } } : t;
         foreach (var (was, now) in altered)
         {
             if (was.Computed != null || now.Computed != null)
             {
+                if (_d.ReplacesPrimaryKeyInPlace && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
+                {
+                    _warnings.Add($"{name}.{now.Name} is computed and part of the primary key, so it cannot be dropped and added again: it is unchanged.");
+                    continue;
+                }
                 if (was.Computed == null && !includeDataLoss) { _skipped.Add($"make {name}.{now.Name} computed (its stored values are lost)"); continue; }
                 replace.Add((was, now));
                 continue;
             }
-            if (_d.AlterColumnRefusal(t, s, was, now) is { } why) { _warnings.Add($"{name}: {why}."); continue; }
+            if (_d.AlterColumnRefusal(keyed, was, now) is { } why) { _warnings.Add($"{name}: {why}."); continue; }
             if (SchemaComparer.TypeChanged(was, now) && !includeDataLoss) { _skipped.Add($"change {name}.{now.Name} from {was.Type} to {now.Type}"); continue; }
             if (was.Nullable && !now.Nullable) _warnings.Add($"{name}.{now.Name} becomes NOT NULL: the script fails if it holds NULLs.");
             alter.Add((was, now));
@@ -413,8 +420,12 @@ public sealed class MigrationScriptBuilder
                 dropPk = addPk = null;
             }
             else if (_d.ReplacesPrimaryKeyInPlace && dropPk != null && addPk != null
-                     && dropPk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).SequenceEqual(addPk.Columns, _names))
-                dropPk = addPk = null; // the same columns, retyped or renamed: the key follows them
+                     && keyed.PrimaryKey!.Columns.SequenceEqual(addPk.Columns, _names))
+            {
+                // The same columns, retyped or renamed: the key follows them. Its own name cannot change this way.
+                if (!_names.Equals(dropPk.Name, addPk.Name)) _warnings.Add($"{name}: the primary key keeps its name {dropPk.Name} (the source's is {addPk.Name}).");
+                dropPk = addPk = null;
+            }
         }
         (string Sql, string OldKeyNote)? replacePk = addPk != null && _d.ReplacesPrimaryKeyInPlace ? _d.ReplacePrimaryKey(t, addPk) : null;
         if (replacePk != null && dropPk != null)

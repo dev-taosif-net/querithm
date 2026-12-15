@@ -287,10 +287,10 @@ public interface ISchemaCompareDialect : IRenameScripts
     string? AlterColumnRefusal(ModelColumn from, ModelColumn to);
 
     /// <summary>
-    /// <see cref="AlterColumnRefusal(ModelColumn, ModelColumn)"/> where the tables matter too (CockroachDB rewrites no key
-    /// column): what Core asks. <paramref name="from"/> already has a confirmed rename's new name.
+    /// <see cref="AlterColumnRefusal(ModelColumn, ModelColumn)"/> where the table matters too (CockroachDB rewrites no key
+    /// column): what Core asks. <paramref name="from"/> and the target's key already have a confirmed rename's new names.
     /// </summary>
-    string? AlterColumnRefusal(ModelTable target, ModelTable source, ModelColumn from, ModelColumn to) => AlterColumnRefusal(from, to);
+    string? AlterColumnRefusal(ModelTable target, ModelColumn from, ModelColumn to) => AlterColumnRefusal(from, to);
     string? DropDefault(ModelTable t, ModelColumn c);
     string? AddDefault(ModelTable t, ModelColumn c);
     /// <summary>SQL Server cannot change a column's type under an index, key, check or default; PostgreSQL rebuilds them itself.</summary>
