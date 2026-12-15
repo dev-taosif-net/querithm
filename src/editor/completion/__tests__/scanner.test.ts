@@ -364,6 +364,8 @@ describe("scanner: dialect row-filter clauses read as WHERE", () => {
     ["tsql", "SELECT start.| FROM dbo.Orders start", "select"],
     ["pg", "SELECT * FROM t start JOIN |", "join"],
     ["mySql", "SELECT * FROM t prewhere JOIN |", "join"],
+    ["clickHouse", "SELECT prewhere, | FROM t", "select"],
+    ["clickHouse", "SELECT qualify, | FROM t", "select"],
   ] as const)("%s: the word is a name there: %s", (dialect, sql, clause) => {
     expect(ctxOf(sql, dialect).clause).toBe(clause);
   });

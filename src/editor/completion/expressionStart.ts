@@ -46,7 +46,7 @@ const LOOK_BACK = 4096;
  * Words that start a block or a statement list: a CASE right after one is a procedure's CASE statement (`BEGIN CASE
  * WHEN … THEN stmt;`), whose THEN / ELSE take statements, not an expression.
  */
-const STATEMENT_BEFORE = new Set(["BEGIN", "LOOP", "DO", "THEN", "ELSE", "DECLARE", "IS", "AS"]);
+const STATEMENT_BEFORE = new Set(["BEGIN", "LOOP", "REPEAT", "DO", "THEN", "ELSE", "DECLARE", "IS", "AS"]);
 
 /**
  * Whether the THEN / ELSE at `i` belongs to a CASE expression: read back over the tokens to the CASE it closes, skipping
@@ -131,9 +131,11 @@ const DECLARE_STOP = new Set([
  */
 function referencesOn(T: Token[], i: number): boolean {
   let j = i - 1;
+  // PostgreSQL `REFERENCES u (b) MATCH FULL ON` (SIMPLE, PARTIAL).
+  if (W(T[j - 1]) === "MATCH" && (W(T[j]) === "FULL" || W(T[j]) === "SIMPLE" || W(T[j]) === "PARTIAL")) j -= 2;
   if (isPunct(T[j], ")")) {
     let parens = 0;
-    for (; j >= 0; j--) {
+    for (let n = 0; j >= 0 && n < LOOK_BACK; j--, n++) {
       if (isPunct(T[j], ")")) parens++;
       else if (isPunct(T[j], "(") && --parens === 0) break;
     }

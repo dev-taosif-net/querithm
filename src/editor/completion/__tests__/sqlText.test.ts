@@ -318,6 +318,7 @@ describe("columnsInsertion: the place and the spaces for picked columns", () => 
     ["tsql", "SELECT 1|abc", "SELECT 1␣C␣abc"],
     ["tsql", "SELECT COUNT|(*) FROM t", "SELECT COUNT(*)␣C FROM t"],
     ["pg", "SELECT count|(x, (1)) FROM t", "SELECT count(x, (1))␣C FROM t"],
+    ["tsql", "SELECT COUNT|(", "SELECT COUNT(␣C"],
     ["tsql", "SELECT dbo|. FROM t", "SELECT dbo.␣C FROM t"],
     ["tsql", "SELECT 'abc'| FROM t", "SELECT 'abc'␣C FROM t"],
     ["pg", "SELECT t.*| FROM t", "SELECT t.*␣C FROM t"],

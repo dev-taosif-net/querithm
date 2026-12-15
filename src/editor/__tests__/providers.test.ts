@@ -1371,6 +1371,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
     it.each(["pg", "mySql", "oracle"] as const)("%s: a procedure's CASE statement takes statements after THEN / ELSE", (d) => {
       expect(opens(d, "begin case when a = 1 then ")).toBe(false);
       expect(opens(d, "begin x := 1; case v when 1 then y := 2; else ")).toBe(false);
+      if (d === "mySql") expect(opens(d, "begin repeat case when a = 1 then ")).toBe(false);
       expect(opens(d, "begin return case when a = 1 then ")).toBe(true);
     });
     it("T-SQL: an IF … ELSE without semicolons opens no list after ELSE, a CASE inside it does", () => {
@@ -1395,7 +1396,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
     it.each(DIALECT_LIST)("%s: no list after OVER (, ROWS / RANGE BETWEEN, a foreign key's REFERENCES … ON, ON CONFLICT (", (d) => {
       for (const text of [
         "select row_number() over ( ", "select sum(a) over (order by a rows between ", "select sum(a) over (order by a range between ",
-        "create table t (a int references u(b) on ", "create table t (a int, foreign key (a) references s.u (b) on ", "create table t (a int references u on ",
+        "create table t (a int references u(b) on ", "create table t (a int, foreign key (a) references s.u (b) on ", "create table t (a int references u on ", "create table t (a int references u (b) match full on ",
         "insert into t (a) values (1) on conflict ( ",
       ]) expect(opens(d, text), `${d}: ${text}`).toBe(false);
       // Still: BETWEEN in a condition, ON in a join, a call's or a list's parenthesis.

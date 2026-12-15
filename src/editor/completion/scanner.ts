@@ -1818,8 +1818,11 @@ class Analyzer {
         // Dialect clauses that filter rows like WHERE (their own never-alias words, DIALECT_NEVER_ALIAS): DuckDB and
         // ClickHouse QUALIFY, ClickHouse PREWHERE, Oracle's hierarchical START WITH / CONNECT BY. Read as FROM before,
         // so a space there opened the table list.
-        case "QUALIFY": if (this.dialect === "duckDb" || this.dialect === "clickHouse") top.clause = "where"; break;
-        case "PREWHERE": if (this.dialect === "clickHouse") top.clause = "where"; break;
+        // ClickHouse reserves neither word: a column so named in the select list stays a name (review).
+        case "QUALIFY":
+          if (this.dialect === "duckDb" || (this.dialect === "clickHouse" && top.clause !== "select")) top.clause = "where";
+          break;
+        case "PREWHERE": if (this.dialect === "clickHouse" && TABLE_CLAUSES.has(top.clause)) top.clause = "where"; break;
         case "START": if (this.dialect === "oracle" && W(next) === "WITH") top.clause = "where"; break;
         case "CONNECT": if (this.dialect === "oracle" && W(next) === "BY") top.clause = "where"; break;
         case "PARTITION": if (W(next) === "BY") top.clause = "groupBy"; break;

@@ -517,15 +517,15 @@ export function columnsInsertion(text: string, offset: number, dialect: Dialect)
       const k = firstStartingAtOrAfter(T, at);
       const next = T[k];
       if (next && next.start === at && isPunct(next, "(")) {
-        // `COUNT|(*)`: the call's arguments belong to the name (a list left open: up to what was typed).
+        // `COUNT|(*)`: the call's arguments belong to the name; a list left open (`COUNT|(`): just inside it.
         let depth = 0;
         let j = k;
         for (; j < T.length; j++) {
           if (isPunct(T[j], "(")) depth++;
           else if (isPunct(T[j], ")") && --depth === 0) break;
         }
-        at = j < T.length ? T[j].end : at;
-        pastGlued = j < T.length;
+        at = j < T.length ? T[j].end : next.end;
+        pastGlued = true;
       } else if (next && next.start === at && isPunct(next, ".")) {
         at = next.end; // `dbo|. FROM`: a qualifier whose name is not typed yet
         pastGlued = true;
