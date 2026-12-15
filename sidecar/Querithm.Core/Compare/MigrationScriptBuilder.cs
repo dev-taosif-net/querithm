@@ -375,6 +375,12 @@ public sealed class MigrationScriptBuilder
             }
             if (was.Computed != null || now.Computed != null)
             {
+                // A plain key column that becomes computed (computedKeys holds only those computed already).
+                if (_d.ReplacesPrimaryKeyInPlace && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
+                {
+                    _warnings.Add($"{name}.{now.Name} becomes computed and is part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
+                    continue;
+                }
                 if (was.Computed == null && !includeDataLoss) { _skipped.Add($"make {name}.{now.Name} computed (its stored values are lost)"); continue; }
                 replace.Add((was, now));
                 continue;

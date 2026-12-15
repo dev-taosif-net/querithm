@@ -227,6 +227,38 @@ public class CockroachDbSchemaCompareRulesTests
         Assert.True(At("ALTER PRIMARY KEY USING COLUMNS (\"id\")") is var key and > 0 && At("DROP COLUMN \"k\"") is var first && first > key && At("DROP COLUMN \"a\"") > first, r.Sql);
     }
 
+    /// <summary>A key column that becomes computed, or stops being so, would be dropped and added again: held back, nothing dropped.</summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)] // renamed as well: the rename runs, the definition stays
+    public void A_key_column_that_becomes_computed_or_plain_stays_and_nothing_is_dropped(bool becomesComputed, bool renamed)
+    {
+        var plain = new ModelTable
+        {
+            Schema = "public", Name = "t", Columns = [C("x", "bigint"), C("id", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] },
+            Indexes = [new ModelIndex { Name = "i", Columns = ["id"], Definition = "CREATE INDEX i ON public.t USING btree (id ASC)" }],
+            Checks = [new ModelCheck { Name = "ck", Expression = "CHECK ((id > 0))", Columns = ["id"] }],
+        };
+        var computed = plain with { Columns = [plain.Columns[0], plain.Columns[1] with { Computed = "x + 1", Persisted = true, Uses = ["x"] }] };
+        var (source, target) = becomesComputed ? (computed, plain) : (plain, computed);
+        if (renamed)
+            source = source with
+            {
+                Columns = [source.Columns[0], source.Columns[1] with { Name = "id2" }], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id2"] },
+                Indexes = [plain.Indexes[0] with { Columns = ["id2"], Definition = "CREATE INDEX i ON public.t USING btree (id2 ASC)" }],
+                Checks = [new ModelCheck { Name = "ck", Expression = "CHECK ((id2 > 0))", Columns = ["id2"] }],
+            };
+        var cmp = SchemaComparer.Compare(M(source), M(target), D);
+        var item = cmp.Items.Single(i => i.Name == "t");
+        var r = new MigrationScriptBuilder(cmp).Build([item.Key], renamed ? [new PossibleRename { TableKey = item.Key, From = "id", To = "id2", Type = "bigint" }] : [], includeDataLoss: true, "-- h");
+        Assert.DoesNotContain("DROP COLUMN", r.Sql);
+        Assert.DoesNotContain("ADD COLUMN", r.Sql);
+        Assert.DoesNotContain("PRIMARY KEY", r.Sql);
+        if (!renamed) Assert.DoesNotContain("DROP ", r.Sql);
+        Assert.Contains("part of the primary key, so it cannot be dropped and added again", Assert.Single(r.Warnings));
+    }
+
     [Fact]
     public void A_renamed_key_column_is_not_rewritten_even_when_the_key_changes()
     {
