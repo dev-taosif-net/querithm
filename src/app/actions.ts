@@ -846,6 +846,8 @@ function keepRun(tabId: string, executionId: string, t: TabState): Pick<Partial<
 
 /** A streaming run checks the result budget again each time it has added this many Arrow bytes. */
 const BUDGET_CHECK_BYTES = 32 * 1024 * 1024;
+/** A stream with no rows counts as still streaming (holding back the shown runs) only past this many bytes. */
+const STREAM_HOLDS_BYTES = 4 * 1024 * 1024;
 
 /** What a notebook cell whose result the budget released says. */
 export const RESULT_RELEASED_NOTE = "Result cleared to save memory. Run the cell again to see all of it.";
@@ -897,8 +899,10 @@ export function enforceResultBudget(budget = RESULT_BUDGET_BYTES): number {
   // the background tabs one by one on its way past the budget), nor before its final frames are in (query.done can come
   // first; the linger timer ends it). Data must end for this to: a run the webview wrote itself has no stream and once
   // kept it true for good, so nothing went (bench #13budget, 2026-12-01); data no run owns any more does not count.
+  // Nor does a stream holding no rows and at most a few MB (its schema): a long WAITFOR in one tab held every hidden
+  // tab's result until it ended (CI #13budget, 2026-12-08). Once its rows come, the 32 MB checks see it streaming.
   const freeShown = shown.reduce((n, r) => n + (r.releasable ? r.bytes : 0), 0);
-  const streaming = [...executionData.entries()].some(([id, d]) => !d.streamEnded && !!views[id]);
+  const streaming = [...executionData.entries()].some(([id, d]) => !d.streamEnded && !!views[id] && (d.totalRows > 0 || d.bytes > STREAM_HOLDS_BYTES));
   const releaseShown = !streaming && left - freeShown <= budget ? runsToRelease(shown, left, budget) : [];
   if (!release.length && !releaseShown.length) return 0;
   const shownIds = new Set(releaseShown);

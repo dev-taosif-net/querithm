@@ -154,6 +154,31 @@ describe("enforceResultBudget (H1)", () => {
     expect(useExecutions.getState().views.b1?.released).toBe(true);
   });
 
+  // CI #13budget 2026-12-08: a 60 s WAITFOR in one tab, with no rows, held four hidden 1M-row results (1.2 GB against
+  // 512 MB) until it ended. A stream holding no rows and no more than a few MB says nothing about the budget.
+  it("P3: a running stream that holds no rows yet does not hold the budget; one with rows does", () => {
+    tabs(
+      { id: "A", executions: ["a1"], activeExecutionId: "a1" },
+      { id: "B", executions: ["b1"], activeExecutionId: "b1" },
+      { id: "C", executions: ["c1"], activeExecutionId: "c1" },
+    );
+    useTabs.setState({ mru: ["A", "C", "B"] });
+    run("a1", "A", 0, 3, "streaming");
+    executionData.get("a1")!.resultSets[0].bytes = 2_000; // its schema only
+    run("b1", "B", 300, 1);
+    run("c1", "C", 300, 2);
+    expect(A.enforceResultBudget()).toBe(1); // B, the least recently used, brings 600 MB under 512
+    expect(useExecutions.getState().views.b1?.released).toBe(true);
+    // The same stream once its first rows are in: shown runs wait for its end again.
+    executionData.get("a1")!.resultSets[0].rowCount = 10;
+    run("c2", "C", 600, 4);
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, C: { ...useTabs.getState().tabs.C, executions: ["c1", "c2"], activeExecutionId: "c2" } } });
+    h.rpc.mockClear();
+    expect(A.enforceResultBudget()).toBe(1); // only the older c1 goes; the shown c2 stays while a1 streams rows
+    expect(h.rpc.mock.calls.map((c) => (c[1] as { executionId: string }).executionId)).toEqual(["c1"]);
+    expect(executionData.has("c2")).toBe(true);
+  });
+
   // Bench #13budget 2026-12-01: a run the webview writes itself (a refused statement, a lost in-memory database) has no
   // stream, so its data never ended; while one existed in any tab, every result counted as still streaming and no shown
   // run of a hidden tab could go, for the rest of the session.
