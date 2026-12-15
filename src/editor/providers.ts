@@ -947,7 +947,7 @@ export function installProviders() {
     acceptTopSuggestion(monaco.editor.getEditors().find((e) => e.hasTextFocus()) ?? focusedEditor()));
   monaco.editor.addKeybindingRule({ keybinding: monaco.KeyCode.Tab, ...TAB_ACCEPTS_TOP_ROW });
   // Uses still waiting for their batch are written before the window goes.
-  if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage());
+  if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage({ atQuit: true }));
   // A schema that arrives (or fails) while the list is open replaces the "Loading schema…" row with the real names;
   // row counts arriving add themselves to the open list's table items.
   const refreshOpenLists = () => {
