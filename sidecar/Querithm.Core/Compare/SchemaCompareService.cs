@@ -68,11 +68,18 @@ public sealed class SchemaCompareService(SessionManager sessions, ObjectService 
         var db = database ?? s.Database ?? throw QuerithmException.Invalid("Choose a database to compare.");
         try
         {
-            return await objects.OnConnectionAsync(sessionId, db, (c, dct) => dialect.ReadModelAsync(c, dct), ct).ConfigureAwait(false);
+            return await objects.OnConnectionAsync(sessionId, db, async (c, dct) =>
+            {
+                // Only the model read's own refusal means compare is missing; the open's comes out below.
+                try { return await dialect.ReadModelAsync(c, dct).ConfigureAwait(false); }
+                catch (NotSupportedException ex) { throw new QuerithmException("compareUnsupported", ex.Message); }
+            }, ct).ConfigureAwait(false);
         }
         catch (NotSupportedException ex)
         {
-            throw new QuerithmException("compareUnsupported", ex.Message);
+            // The open refused the server (a PostgreSQL profile on CockroachDB, a MySQL profile on TiDB 8.5+): its words,
+            // not "compare is not available".
+            throw new QuerithmException("serverRefused", ex.Message);
         }
         catch (TimeoutException ex)
         {

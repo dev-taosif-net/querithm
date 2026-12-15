@@ -188,7 +188,7 @@ describe("performance", () => {
   // Completion audit M16: a script on one 458 KB line was re-lexed whole per keystroke (the incremental re-lex restarted
   // at the line's start): 2026-11-25, this machine, busy, typing in its middle: median 11.6 ms, p95 27.4 ms before;
   // median 0.8 ms (T-SQL) / 0.8 ms (PostgreSQL), p95 3.1 / 1.3 ms after.
-  it.each(["tsql", "pg"] as const)("tier-1 completion while typing in a script on one 458 KB line: %s (§14 #4, audit M16)", (d) => {
+  it.each(["tsql", "pg", "clickHouse", "cockroachDb"] as const)("tier-1 completion while typing in a script on one 458 KB line: %s (§14 #4, audit M16)", (d) => {
     clearTokenCache();
     const stmt = "SELECT o.OrderId, o.CustomerId, c.FullName FROM dbo.Orders o JOIN dbo.Customers c ON c.CustomerId = o.CustomerId WHERE o.Status = 'x'; ";
     let t = stmt.repeat(Math.ceil(458_000 / stmt.length));

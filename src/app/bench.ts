@@ -12,7 +12,7 @@ import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudg
 import { shell } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
-import { snapKey, useSnapshots } from "../store/snapshots";
+import { snapKey, tabSnapshot, useSnapshots } from "../store/snapshots";
 import { completionStats } from "../editor/providers";
 import { useSettings, type TabLayout } from "../store/settings";
 import { APP_THEMES } from "../theme/appThemes";
@@ -181,11 +181,32 @@ function stripTabs(cases: { title: string; database: string; pinned?: boolean; d
   } catch (e) {
     // Leave nothing behind for the steps after this one.
     for (const id of ids) useTabs.getState().update(id, { dirty: false });
-    void Promise.all(ids.map((id) => closeTab(id)));
+    // Not awaited (the open's own error is what the caller gets), so a failing close is logged here instead of
+    // becoming an unhandled rejection. A warning, not an error: the smoke counts console errors as failures.
+    void Promise.all(ids.map((id) => closeTab(id))).catch((err: unknown) => console.warn("stripTabs: closing the tabs after a failed open:", err));
     throw e;
   }
   useSettings.getState().set({ tabLayout: "singleLine" });
   return { ids, layout, active: start };
+}
+
+/**
+ * UI smoke: the schema load state of each tab's database (the snapshot entry its completion reads), null where no load
+ * has started. The tab-strip step waits for "loading" / "refreshing" to end before it drops the database.
+ */
+function schemaStatus(ids: string[]): (string | null)[] {
+  return ids.map((id) => tabSnapshot(useTabs.getState().tabs[id])?.status ?? null);
+}
+
+/**
+ * UI smoke (a list opened while the schema loads): opens and activates an empty query tab on `database` of the active
+ * tab's connection. Same shape as `stripTabs`, so `closeStripTabs` closes it without a save prompt.
+ */
+function openSchemaTab(database: string) {
+  const start = useTabs.getState().activeId;
+  const base = start ? useTabs.getState().tabs[start] : undefined;
+  const id = newQueryTab({ profileId: base?.profileId ?? "", database, text: "" });
+  return { ids: [id], layout: useSettings.getState().tabLayout, active: start };
 }
 
 /**
@@ -1091,6 +1112,8 @@ export function installBench() {
     tabSwitch30,
     stripTabs,
     closeStripTabs,
+    schemaStatus,
+    openSchemaTab,
     themeSwitch30,
     fontSwitch30,
     bigResult,

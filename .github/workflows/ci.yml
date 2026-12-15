@@ -14,6 +14,10 @@ on:
         description: "Also run the TiDB PD / TiKV cluster suite (about 3 min, 2.6 GB)"
         type: boolean
         default: false
+      monitor_extra:
+        description: "Also run the activity monitor's extra fixture tests (MonitorExtraTests: 1,000+ sessions, replication lag, skewed clocks)"
+        type: boolean
+        default: false
 
 # Least privilege for GITHUB_TOKEN; actions are pinned to commit SHAs (tags can be moved).
 permissions:
@@ -127,7 +131,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
-      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite; the hidden engine's).
+      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite).
       # D7: --profile tidb adds the TiDB 8.5 single server (unistore, about 300 MB RAM) for the TiDB suites; the PD / TiKV
       # cluster (--profile tidb-cluster) runs in the opt-in tidb-cluster job below.
       # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and
@@ -195,6 +199,36 @@ jobs:
             echo "::group::$s: fatal and error lines"; $f logs --no-color "$s" 2>&1 | grep -E '\[(FATAL|ERROR)\]' | tail -40 || true; echo "::endgroup::"
           done
           for s in pd tikv tidb-cluster tidb-cluster-2; do echo "::group::$s: last 80 lines"; $f logs --no-color --tail 80 "$s"; echo "::endgroup::"; done
+
+  # Activity monitor cases with a fixture of their own (MonitorExtraTests): more than 1,000 PostgreSQL sessions (S2), a
+  # PostgreSQL standby and a SQL Server availability group that fall behind (HE6), and a server (PostgreSQL) or a client
+  # (SQL Server) on a shifted clock in another time zone (S11). Opt-in from the Actions tab like tidb-cluster: two capped
+  # SQL Servers and four PostgreSQL servers. SQL Server's S11 runs the tests in a container with its own clock
+  # (scripts/bench/skewed-client.mjs); on Linux that container shares the host network, as the ports are bound to
+  # 127.0.0.1, which host.docker.internal does not reach. It runs against the availability group's primary.
+  monitor-extra:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.monitor_extra }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 24 }
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      - id: fixture
+        run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra up -d --build --wait postgres postgres-many postgres-standby postgres-skewed mssql-ag-1 mssql-ag-2
+      - run: QUERITHM_IT=1 QUERITHM_IT_MONITOR_EXTRA=1 QUERITHM_IT_MSSQL_HOST=127.0.0.1 QUERITHM_IT_PG_HOST=127.0.0.1 dotnet test sidecar/Querithm.Tests --filter "FullyQualifiedName~MonitorExtraTests"
+      - if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        name: SQL Server S11 with the client on a shifted clock
+        run: QUERITHM_IT_MSSQL_PORT=14341 node scripts/bench/skewed-client.mjs
+      - if: failure()
+        name: Fixture state and logs
+        run: |
+          f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra"
+          $f ps -a
+          for s in mssql-ag-1 mssql-ag-2 postgres-many postgres-standby postgres-skewed; do echo "::group::$s: last 80 lines"; $f logs --no-color --tail 80 "$s"; echo "::endgroup::"; done
 
   # Phase D6: the CockroachDB three-node cluster (40001 across gateways, node loss, cluster-wide sessions) is opt-in: it is
   # created for the run and removed after it, never kept (without a license key a multi-node cluster is throttled after 7

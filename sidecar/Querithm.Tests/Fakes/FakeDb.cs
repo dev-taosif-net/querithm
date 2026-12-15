@@ -56,6 +56,9 @@ public static class FakeDbInvariants
 /// <summary>A connection that runs every command through <see cref="Handler"/> and enforces one command at a time.</summary>
 public sealed class FakeDbConnection : DbConnection
 {
+    // One counter for every test in the process, so ids from 101 up can belong to any test's fake connections (a
+    // monitor's own, a tab's). A kill test's fixed target must stay at or below 100 (the monitor tests use 55–95), or be
+    // reserved from this counter (MonitorHardeningTests.FreeId); checked 2026-12-15 by grepping every KillAsync caller.
     static int _nextSpid = 100;
     int _active;
     int _disposed;

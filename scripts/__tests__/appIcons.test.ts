@@ -9,9 +9,15 @@ const bytes = (p: string) => readFileSync(new URL(`../../${p}`, import.meta.url)
 
 type Image = { width: number; height: number; alpha: (x: number, y: number) => number };
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
 /** Decodes an 8-bit RGBA, non-interlaced PNG (what the icon tools write). */
 function decodePng(png: Buffer): Image {
-  expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+  expect(
+    png.subarray(0, 8).equals(PNG_SIGNATURE),
+    `not a PNG (starts ${png.subarray(0, 8).toString("hex")}): the icon tools must write 8-bit RGBA PNG frames, ` +
+      "not BMP ones (ImageMagick packs frames under 256 px as BMP by default)",
+  ).toBe(true);
   let pos = 8;
   let width = 0;
   let height = 0;
@@ -55,35 +61,65 @@ function decodePng(png: Buffer): Image {
   return { width, height, alpha: (x, y) => out[y * stride + x * 4 + 3] };
 }
 
-/** Every frame of an ICO file, with its declared size (0 in the directory means 256). Decoding checks it is a PNG. */
-function icoFrames(ico: Buffer): { size: number; png: Buffer }[] {
-  expect(ico.readUInt16LE(0)).toBe(0);
-  expect(ico.readUInt16LE(2)).toBe(1);
+/**
+ * Every frame of an ICO file, with its declared size (0 in the directory means 256). Decoding checks it is a PNG.
+ * Runs while the tests are collected, so it never calls `expect`: a bad header goes into `problems`, which a named
+ * test asserts empty, instead of failing the whole file.
+ */
+function icoFrames(ico: Buffer): { problems: string[]; frames: { size: number; png: Buffer }[] } {
+  const problems: string[] = [];
+  if (ico.length < 6) return { problems: [`ICO file is ${ico.length} bytes, shorter than its 6-byte header`], frames: [] };
+  if (ico.readUInt16LE(0) !== 0) problems.push(`ICO reserved field is ${ico.readUInt16LE(0)}, not 0`);
+  if (ico.readUInt16LE(2) !== 1) problems.push(`ICO type is ${ico.readUInt16LE(2)}, not 1 (icon)`);
   const count = ico.readUInt16LE(4);
-  return Array.from({ length: count }, (_, i) => {
+  const frames: { size: number; png: Buffer }[] = [];
+  for (let i = 0; i < count; i++) {
     const e = 6 + 16 * i;
+    if (e + 16 > ico.length) {
+      problems.push(`ICO directory entry ${i} runs past the end of the file`);
+      break;
+    }
     const size = ico[e] || 256;
-    expect(ico[e + 1] || 256, `height of ICO frame ${i}`).toBe(size);
+    const height = ico[e + 1] || 256;
+    if (height !== size) problems.push(`ICO frame ${i} is ${size}x${height}, not square`);
     const len = ico.readUInt32LE(e + 8);
     const off = ico.readUInt32LE(e + 12);
-    return { size, png: ico.subarray(off, off + len) };
-  });
+    if (off + len > ico.length) {
+      problems.push(`ICO frame ${i} (${len} bytes at ${off}) runs past the end of the file`);
+      continue;
+    }
+    frames.push({ size, png: ico.subarray(off, off + len) });
+  }
+  return { problems, frames };
 }
 
-/** The PNG frames of an icns file, by type (any entry whose data is a PNG; the older is32/il32 frames are not). */
-function icnsPngFrames(icns: Buffer): [string, Buffer][] {
-  expect(icns.toString("latin1", 0, 4)).toBe("icns");
-  expect(icns.readUInt32BE(4)).toBe(icns.length);
-  const out: [string, Buffer][] = [];
+/**
+ * The PNG frames of an icns file, by type (any entry whose data is a PNG; the older is32/il32 frames are not). Like
+ * `icoFrames`, it reports a bad header in `problems` instead of calling `expect` while the tests are collected.
+ */
+function icnsPngFrames(icns: Buffer): { problems: string[]; frames: [string, Buffer][] } {
+  const problems: string[] = [];
+  if (icns.length < 8 || icns.toString("latin1", 0, 4) !== "icns")
+    return { problems: ["not an icns file (no 'icns' magic)"], frames: [] };
+  if (icns.readUInt32BE(4) !== icns.length)
+    problems.push(`icns header says ${icns.readUInt32BE(4)} bytes, the file has ${icns.length}`);
+  const frames: [string, Buffer][] = [];
   for (let pos = 8; pos < icns.length; ) {
+    if (pos + 8 > icns.length) {
+      problems.push(`icns entry at ${pos} runs past the end of the file`);
+      break;
+    }
     const type = icns.toString("latin1", pos, pos + 4);
     const len = icns.readUInt32BE(pos + 4);
-    expect(len, `icns ${type} length`).toBeGreaterThanOrEqual(8);
+    if (len < 8 || pos + len > icns.length) {
+      problems.push(`icns ${type} length ${len} at ${pos} is out of range`);
+      break;
+    }
     const data = icns.subarray(pos + 8, pos + len);
-    if (data.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))) out.push([type, data]);
+    if (data.subarray(0, 4).equals(PNG_SIGNATURE.subarray(0, 4))) frames.push([type, data]);
     pos += len;
   }
-  return out;
+  return { problems, frames };
 }
 
 /**
@@ -115,21 +151,28 @@ function expectWholeMark(img: Image, label: string) {
 }
 
 describe("app icons", () => {
-  const frames = icoFrames(bytes("src-tauri/icons/icon.ico"));
+  const ico = icoFrames(bytes("src-tauri/icons/icon.ico"));
+  const icns = icnsPngFrames(bytes("src-tauri/icons/icon.icns"));
 
-  it("icon.ico holds the hand-checked sizes, 16 px first", () => {
-    expect(frames.map((f) => f.size)).toEqual([16, 24, 32, 48, 64, 256]);
+  it("icon.ico and icon.icns have valid headers", () => {
+    expect(ico.problems, "icon.ico").toEqual([]);
+    expect(icns.problems, "icon.icns").toEqual([]);
+    expect(icns.frames.length, "icon.icns PNG frames").toBeGreaterThan(0);
   });
 
-  it.each(frames.map((f) => [f.size, f.png] as const))("icon.ico %i px frame holds the whole mark", (size, png) => {
+  it("icon.ico holds the hand-checked sizes, 16 px first", () => {
+    expect(ico.frames.map((f) => f.size)).toEqual([16, 24, 32, 48, 64, 256]);
+  });
+
+  it.each(ico.frames.map((f) => [f.size, f.png] as const))("icon.ico %i px frame holds the whole mark", (size, png) => {
     const img = decodePng(png);
     expect({ width: img.width, height: img.height }).toEqual({ width: size, height: size });
     expectWholeMark(img, `icon.ico ${size}px`);
   });
 
-  it.each(icnsPngFrames(bytes("src-tauri/icons/icon.icns")))("icon.icns %s frame holds the whole mark", (type, png) => {
+  it.each(icns.frames)("icon.icns %s frame holds the whole mark", (type, png) => {
     const img = decodePng(png);
-    expect(img.width).toBe(img.height);
+    expect(img.width, `icon.icns ${type} is ${img.width}x${img.height}, not square`).toBe(img.height);
     expectWholeMark(img, `icon.icns ${type}`);
   });
 
@@ -139,8 +182,10 @@ describe("app icons", () => {
     expect(pngs).toEqual(expect.arrayContaining(["icon.png", "32x32.png", "128x128@2x.png", "StoreLogo.png"]));
   });
 
-  it.each(pngs)(
-    "%s holds the whole mark",
-    (name) => expectWholeMark(decodePng(bytes(`src-tauri/icons/${name}`)), name),
-  );
+  it.each(pngs)("%s holds the whole mark", (name) => {
+    const img = decodePng(bytes(`src-tauri/icons/${name}`));
+    // expectWholeMark takes its vertical limits from the width, so a non-square image would be judged wrongly.
+    expect(img.width, `${name} is ${img.width}x${img.height}, not square`).toBe(img.height);
+    expectWholeMark(img, name);
+  });
 });

@@ -4,7 +4,7 @@
 // Unlike ProfileEditor.test.tsx (which spies on save), these run the real store against a mocked rpc and shell.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent from "../../testing/userEvent";
 import type { Engine, Profile } from "../../ipc/contract";
 
 const m = vi.hoisted(() => {
@@ -76,7 +76,13 @@ beforeEach(() => {
   useConnections.setState({ servers: {}, order: [], disconnected: {} });
   useUi.setState({ dialogs: [], toasts: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // A test that timed out keeps running after it is failed: reset every mock here (calls and queued once-answers), so
+  // its leftovers never show as extra calls in the next test. The unmount above makes its next query throw and end it.
+  for (const f of [m.rpc, m.secretSet, m.secretDelete, m.secretExists, m.secretEndConnection, m.ask]) f.mockReset();
+  m.log.length = 0;
+});
 
 describe("useProfiles.save: null keeps, empty removes, a value stores (§13 rule 1)", () => {
   it.each<[string, string | null | undefined, string[]]>([

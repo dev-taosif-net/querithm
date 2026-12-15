@@ -14,7 +14,7 @@ namespace Querithm.Tests.Security;
 /// a Prod profile unless <c>confirmedDestructive</c> is set, whatever the UI did; what HTTP cannot keep (SET, USE,
 /// transactions, temporary tables) and what writes or reads files (INTO OUTFILE, FROM INFILE) are hard refusals no flag
 /// lifts. Rules 1–2: HTTPS with the certificate and name checked is the default, every weaker mode is explicit, and the
-/// driver's secret keywords never reach a log. The hidden engine stays closed until the dev setting exposes it. No server is
+/// driver's secret keywords never reach a log. Named behind the flag (as it shipped until 2026-12-14), it stays closed. No server is
 /// needed: everything here runs before anything dials.
 /// </summary>
 public sealed class ClickHouseSecurityTests

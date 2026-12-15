@@ -1,11 +1,12 @@
-// The §14 #4b schema: 5,000 tables of 21 columns and 3,000 foreign keys, per engine (Oracle folds names to upper case).
+// The §14 #4b schema: 5,000 tables of 21 columns and 3,000 foreign keys, per engine (Oracle folds names to upper case;
+// ClickHouse matches names exactly; TiDB completes with the MySQL dialect, so mySql covers it).
 // Shared by perf.test.ts and the bench's tier-1 metrics (scripts/bench/run.mjs --tier1), so both time the same thing.
 import type { Dialect, SchemaSnapshot } from "../../../../ipc/contract";
 
-export const LARGE_SCHEMA_ENGINES = ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle"] as const satisfies readonly Dialect[];
+export const LARGE_SCHEMA_ENGINES = ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cockroachDb"] as const satisfies readonly Dialect[];
 
 const DEFAULT_SCHEMA: Record<(typeof LARGE_SCHEMA_ENGINES)[number], string> = {
-  tsql: "dbo", pg: "public", mySql: "db", sqlite: "main", duckDb: "main", oracle: "APP",
+  tsql: "dbo", pg: "public", mySql: "db", sqlite: "main", duckDb: "main", oracle: "APP", clickHouse: "default", cockroachDb: "public",
 };
 
 /** The snapshot, and the login schema to build its index with (Oracle). */

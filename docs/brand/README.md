@@ -45,8 +45,9 @@ cp docs/brand/querithm-logo.svg src-tauri/icons/icon.svg
 ```
 
 `icon.ico` is then rebuilt from hand-checked PNGs (16, 24, 32, 48, 64 and 256 px; the 16 px one is
-`querithm-mark-16.svg` drawn on its pixel grid), because the generated 16 px icon is blurry. Any tool that packs PNGs
-into an ICO will do; keep the 16 px image first. The 256 px image is `icons/128x128@2x.png` as generated: Windows
+`querithm-mark-16.svg` drawn on its pixel grid), because the generated 16 px icon is blurry. Use a tool that stores
+every frame as an 8-bit RGBA PNG (not BMP: ImageMagick writes frames under 256 px as BMP unless told otherwise), since
+the test below reads only that format; keep the 16 px image first. The 256 px image is `icons/128x128@2x.png` as generated: Windows
 shows that frame on the desktop and in Explorer's large views, so a badly cropped one breaks the installed app's icon.
 `scripts/__tests__/appIcons.test.ts` checks that every frame holds the whole mark.
 

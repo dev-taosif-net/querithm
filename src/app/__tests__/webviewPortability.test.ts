@@ -28,7 +28,13 @@ const CHROMIUM_ONLY_APIS: Record<string, string> = {
 /** Elements WebKit renders as native controls, which ignore writing-mode. */
 const FORM_CONTROLS = new Set(["button", "input", "select", "textarea", "option"]);
 
+/** Words one of the checks below needs in the text: a file holding none of them cannot fail, so it is not parsed. */
+const NEEDLES = [...Object.keys(CHROMIUM_ONLY_APIS), "writing-mode", "writingMode"];
+
 function scanSource(name: string, text: string): string[] {
+  // Parsing every source file took about 3.7 s alone and timed out under a loaded full run; only the few files that
+  // hold a word a finding needs are parsed (an identifier and a class or style value always appear in the text).
+  if (!NEEDLES.some((w) => text.includes(w))) return [];
   const sf = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, name.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const found: string[] = [];
   const at = (n: ts.Node) => `${name}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
@@ -54,7 +60,8 @@ const rel = (f: string) => relative(process.cwd(), f).replace(/\\/g, "/");
 describe("webview portability (WebView2 vs WebKitGTK / WKWebView)", () => {
   it("TS/TSX sources use no Chromium-only APIs and no writing-mode on form controls", () => {
     expect(files(SRC, /\.tsx?$/).flatMap((f) => scanSource(rel(f), readFileSync(f, "utf8")))).toEqual([]);
-    // Parses every source file (about 3.7 s alone, 2026-12-09): the 5 s default timed out under a loaded full run.
+    // Parsing every source file took about 3.7 s alone (2026-12-09) and the 5 s default timed out under a loaded full
+    // run; scanSource now parses only files that hold a word a finding needs. The 30 s limit stays as a margin.
   }, 30_000);
 
   it("stylesheets use no Chromium-only CSS properties", () => {

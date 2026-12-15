@@ -69,3 +69,63 @@ public sealed class OptInTheoryAttribute(params string[] needs) : TheoryAttribut
         set => base.Skip = value;
     }
 }
+
+/// <summary>
+/// Whether this machine can connect a Unix-domain socket at all. On one Windows 11 build (10.0.26300) every AF_UNIX
+/// connect fails with WSAEINVAL ("An invalid argument was supplied"), even a .NET client to a .NET listener bound in the
+/// same process a moment before, so the socket-host pentests there waited for a client that never came; that is the
+/// machine, not Npgsql or MySqlConnector (measured 2026-12-15). CI never skips: a failing probe there fails the test.
+/// </summary>
+public static class UnixSocketGate
+{
+    static readonly Lazy<string?> Probe = new(() =>
+    {
+        var dir = Directory.CreateTempSubdirectory("qus").FullName;
+        try
+        {
+            var path = Path.Combine(dir, "p.sock");
+            using var listener = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+            listener.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
+            listener.Listen(1);
+            using var client = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+            client.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint(path));
+            return null;
+        }
+        catch (System.Net.Sockets.SocketException e)
+        {
+            return $"needs a machine where a Unix-domain socket connects (here: {e.SocketErrorCode}, {e.Message})";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException)
+        {
+            return $"needs a machine where a Unix-domain socket connects (here: {e.GetType().Name}, {e.Message})";
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { /* best effort */ }
+        }
+    });
+
+    /// <summary>Null when the test may run (always on CI), else the skip reason.</summary>
+    public static string? SkipReason =>
+        Environment.GetEnvironmentVariable("CI") is { Length: > 0 } and not "0" and not "false" ? null : Probe.Value;
+}
+
+/// <summary>A <see cref="FactAttribute"/> skipped where a Unix-domain socket cannot connect (see <see cref="UnixSocketGate"/>).</summary>
+public sealed class UnixSocketFactAttribute : FactAttribute
+{
+    public override string? Skip
+    {
+        get => base.Skip ?? UnixSocketGate.SkipReason;
+        set => base.Skip = value;
+    }
+}
+
+/// <summary>The theory form of <see cref="UnixSocketFactAttribute"/>.</summary>
+public sealed class UnixSocketTheoryAttribute : TheoryAttribute
+{
+    public override string? Skip
+    {
+        get => base.Skip ?? UnixSocketGate.SkipReason;
+        set => base.Skip = value;
+    }
+}

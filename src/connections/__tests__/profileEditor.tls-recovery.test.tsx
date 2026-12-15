@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent from "../../testing/userEvent";
 import type { Engine, EngineInfo, Profile, TlsCertError } from "../../ipc/contract";
 
 const m = vi.hoisted(() => ({

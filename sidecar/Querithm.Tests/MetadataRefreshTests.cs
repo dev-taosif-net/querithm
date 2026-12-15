@@ -63,7 +63,7 @@ public class MetadataRefreshTests
         public Task<TxState> StateAsync(DbConnection c, CancellationToken ct) => Task.FromResult(TxState.None);
     }
 
-    internal sealed class FakeProvider(IMetadataProvider metadata, Exception? openFails = null) : IDbProvider
+    internal sealed class FakeProvider(IMetadataProvider metadata, Exception? openFails = null, ISchemaCompareDialect? schemaCompare = null) : IDbProvider
     {
         public Engine Engine => Engine.Pg;
         public Dialect Dialect => Dialect.Pg;
@@ -77,7 +77,7 @@ public class MetadataRefreshTests
         public IDebugProvider? Debugger => null;
         public IDataEditDialect DataEdit => throw new NotSupportedException();
         public IImportDialect Import => throw new NotSupportedException();
-        public ISchemaCompareDialect? SchemaCompare => null;
+        public ISchemaCompareDialect? SchemaCompare => schemaCompare;
         public IDataCompareDialect? DataCompare => null;
         public IReferenceFinder? References => null;
         public IActivityProvider? Activity => null;

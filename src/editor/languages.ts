@@ -733,7 +733,7 @@ export const LANGUAGES: Record<Dialect, EditorLanguage> = {
     aliases: ["Oracle", "oracle"], extensions: [], tokens: oracleLanguage, configuration: oracleLanguageConfiguration,
     words: [ORACLE_KEYWORDS, ORACLE_TYPES, ORACLE_FUNCTIONS],
   },
-  // Phase D5 (hidden engine).
+  // Phase D5.
   clickHouse: {
     aliases: ["ClickHouse", "clickhouse"], extensions: [],
     tokens: () => clickhouseLanguage(wordLists("clickHouse", CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS), wordCases("clickHouse")),

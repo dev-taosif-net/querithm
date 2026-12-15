@@ -245,7 +245,16 @@ public class MonitorTests
     public void B10_a_1000_node_tree_builds_within_5ms()
     {
         var rows = Enumerable.Range(1, 1_000).Select(i => Row(i, blockedBy: i == 1 ? [] : [Math.Max(1, i / 2)])).ToArray();
-        BlockingGraph.Build(rows); // warm
+        // Warm up past tiered JIT: a method is recompiled at tier 1 after 30 calls, counted only once the 100 ms
+        // call-counting delay has passed, and the compile runs in the background. One warm-up call measured tier-0
+        // code (p95 9–44 ms on a loaded machine against a median under 1 ms). The monitor builds the tree on every
+        // tick, so the tier-1 time is the one users see. Bounded: 60 calls, then up to 400 ms.
+        var warm = System.Diagnostics.Stopwatch.StartNew();
+        for (var calls = 0; calls < 60 || warm.ElapsedMilliseconds < 400; calls++)
+        {
+            BlockingGraph.Build(rows);
+            if (calls >= 60) Thread.Sleep(5);
+        }
         // 20 runs, nearest-rank p95: a single GC/scheduling blip on a shared CI runner failed a 1-shot run (CI 46682071534, macos-15).
         var times = new List<double>(20);
         BlockingInfo g = null!;

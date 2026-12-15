@@ -98,6 +98,29 @@ public class CockroachDbIntegrationTests
         Assert.True(pg.Ok, pg.Error);
     }
 
+    /// <summary>
+    /// The refusal above is in the provider's OpenAsync, which every open goes through; Test connection was the only path
+    /// tested. A tab's session on the same profile: its first query fails with the reason in the tab, and nothing ran.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_PostgreSQL_profile_pointed_at_CockroachDB_refuses_a_tab_s_query_with_the_reason()
+    {
+        await using var h = TestCockroach.NewHost();
+        var p = await h.Rpc.ProfileSave(TestCockroach.Profile(tls: TlsMode.VerifyFull, ca: TestCockroach.CaPath) with { Engine = Engine.Pg });
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestCockroach.Password })).SessionId;
+        string shown;
+        try
+        {
+            var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT 1" });
+            var done = await h.Notifier.WaitDone(r.ExecutionId!, TestTime.Ms(60_000));
+            Assert.Equal(ExecState.Failed, done.State);
+            Assert.Empty(h.Frames.For(r.ExecutionId!).Where(f => f.Kind == 0x02));
+            shown = string.Join("\n", h.Messages(r.ExecutionId!).Append(done.Error?.Message ?? ""));
+        }
+        catch (QuerithmException ex) { shown = ex.Message; } // refused at the RPC: the tab shows this message as is
+        Assert.Contains(PostgresProvider.CockroachDbUnderPostgresRefusal, shown);
+    }
+
     [IntegrationFact]
     public async Task Values_reach_Arrow_without_loss_decimals_exact_and_INT_as_INT8()
     {

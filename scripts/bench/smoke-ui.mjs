@@ -107,8 +107,8 @@ function mssqlActivity() {
   return r.status === 0 ? r.stdout : `(sqlcmd failed: ${r.error?.message ?? r.stderr})`;
 }
 /** A foreign session on the fixture SQL Server (sqlcmd in the container), left running in the background. */
-function sqlBg(sql) {
-  return spawn("docker", ["exec", mssqlContainer, "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", "SalesDB", "-Q", sql],
+function sqlBg(sql, db = "SalesDB") {
+  return spawn("docker", ["exec", mssqlContainer, "/opt/mssql-tools18/bin/sqlcmd", "-S", "localhost", "-U", "sa", "-P", MSSQL_PW, "-C", "-d", db, "-Q", sql],
     { stdio: "ignore", env: { ...process.env, MSYS_NO_PATHCONV: "1" } });
 }
 /** A short statement on the fixture SQL Server; returns its single-column output. */
@@ -316,6 +316,55 @@ try {
     }
   };
   const clickButton = (label) => page.evaluate((l) => [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === l || b.getAttribute("aria-label") === l)?.click(), label);
+  // Settings › Appearance (the font steps): opens the dialog when it is closed.
+  const openAppearance = async () => {
+    if (!(await page.$('[role="dialog"] [role="tablist"]'))) await clickButton("Settings");
+    await page.waitForSelector('[role="dialog"] [role="tablist"]', { timeout: 5_000 }).catch(() => errors.push("fonts: Settings did not open"));
+    await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] [role="tab"]')].find((t) => t.textContent?.trim() === "Appearance")?.click());
+    await page.waitForSelector("#setting-readability", { timeout: 5_000 }).catch(() => errors.push("fonts: Appearance has no Readability row"));
+  };
+  // The editor's and the shown result grid's font size in px as drawn (null when there is none on screen).
+  const editorFontPx = () => page.evaluate(() => {
+    const v = [...document.querySelectorAll(".monaco-editor .view-lines")].find((e) => e.getBoundingClientRect().width > 0);
+    return v ? parseFloat(getComputedStyle(v).fontSize) : null;
+  });
+  const gridFontPx = () => page.evaluate(() => {
+    const m = /(\d+(?:\.\d+)?)px/.exec(document.querySelector("[data-q-grid-font]")?.getAttribute("data-q-grid-font") ?? "");
+    return m ? Number(m[1]) : null;
+  });
+  /** Holds Ctrl and turns the wheel once over the shown editor or result grid (ARCHITECTURE §12 "Fonts"). False: nothing to point at. */
+  const ctrlWheel = async (surface, deltaY) => {
+    const at = await page.evaluate((s) => {
+      const els = s === "editor" ? [...document.querySelectorAll(".monaco-editor")] : [...document.querySelectorAll("[data-q-grid-font]")];
+      const r = els.map((e) => e.getBoundingClientRect()).find((b) => b.width > 0 && b.height > 0);
+      return r ? { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 60) } : null;
+    }, surface);
+    if (!at) return false;
+    await page.mouse.move(at.x, at.y);
+    // The listeners exist only while Ctrl is held (src/app/fontWheel.ts): the key goes down first, then the wheel.
+    await page.keyboard.down("Control");
+    try {
+      await sleep(50);
+      await page.mouse.wheel({ deltaY });
+    } finally {
+      await page.keyboard.up("Control");
+    }
+    return true;
+  };
+  // Longer than a wheel gesture (WHEEL_GESTURE_MS, 500 ms): the next notch starts a new gesture.
+  const WHEEL_PAUSE_MS = 600;
+  /** Waits until `read()` gives `want` (at most `ms`); returns the last value read. */
+  const settlesAt = async (read, want, ms = 3_000) => {
+    let v = await read();
+    for (const end = Date.now() + ms; v !== want && Date.now() < end; v = await read()) await sleep(100);
+    return v;
+  };
+  /** Resolves when a background sqlcmd ends, or after `ms` (it is killed in the run's finally either way). */
+  const ended = (child, ms) => new Promise((r) => {
+    if (child.exitCode !== null) return r(true);
+    const t = setTimeout(() => r(false), ms);
+    child.once("exit", () => { clearTimeout(t); r(true); });
+  });
   // Phase D6 (--cockroach): a default build, on the fixture's single secure node alone: the picker offers CockroachDB → a profile made in the dialog (TLS Require, the
   // default) → a query to the grid → Cancel of a pg_sleep → the session runs the next statement → the explorer lists the
   // new table → the estimated plan opens from the text plan → a grid edit is applied and read back on the server.
@@ -1073,17 +1122,11 @@ try {
     await page.keyboard.press("Escape"); // clears the search, keeps the dialog
     if (!(await page.evaluate(() => !!document.querySelector('[role="dialog"] [role="tablist"]')))) errors.push("Escape in the settings search closed the dialog");
   }
-  // Fonts (ARCHITECTURE §12 "Fonts"): Appearance → Readability → Large reaches the editor (15 px) and, once a grid
-  // is drawn with the new metrics, the grid's rows; a typed font that is not installed is reported; Reset fonts puts the
-  // defaults back so the rest of the run sees the usual sizes.
+  // Fonts (ARCHITECTURE §12 "Fonts"): Appearance → Readability → Large reaches the editor (15 px); a typed font that is
+  // not installed is reported; Reset fonts puts the defaults back so the rest of the run sees the usual sizes. The grid's
+  // rows under Large are checked later, with a result on screen ("Fonts on a result grid").
   {
     console.log("[step] Settings fonts: Large, missing font, reset");
-    const openAppearance = async () => {
-      if (!(await page.$('[role="dialog"] [role="tablist"]'))) await clickButton("Settings");
-      await page.waitForSelector('[role="dialog"] [role="tablist"]', { timeout: 5_000 });
-      await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] [role="tab"]')].find((t) => t.textContent?.trim() === "Appearance")?.click());
-      await page.waitForSelector("#setting-readability", { timeout: 5_000 }).catch(() => errors.push("fonts: Appearance has no Readability row"));
-    };
     await openAppearance();
     await page.evaluate(() => document.querySelector('#setting-readability input[value="large"]')?.click());
     await sleep(200);
@@ -1097,10 +1140,6 @@ try {
     });
     if (editorPx === null) console.log("[skip] fonts: no editor open to measure");
     else if (editorPx !== "15px") errors.push(`fonts: Large left the editor at ${editorPx}, expected 15px`);
-    // gridMetrics(14 px, comfortable).row = round(14 × 4/3) + 6 = 25 (src/theme/fonts.ts). The attribute is the rendering half's.
-    const gridRow = await page.evaluate(() => document.querySelector("[data-q-grid-row]")?.getAttribute("data-q-grid-row") ?? null);
-    if (gridRow === null) console.log("[skip] fonts: no grid with data-q-grid-row on screen");
-    else if (gridRow !== "25") errors.push(`fonts: Large drew grid rows of ${gridRow} px, expected 25`);
     await openAppearance();
     await page.focus("#setting-editorFontFamily");
     await page.keyboard.press("End");
@@ -1200,6 +1239,84 @@ try {
     }
     await page.evaluate(() => window.__bench.explorerWidth(280));
     await sleep(300);
+  }
+  // Busy feedback (§14 #41 / #41b, ARCHITECTURE §16 "Busy feedback for actions"): Script as ▸ CREATE on a table whose
+  // catalog read waits (another session holds a schema lock on it for a few seconds) shows "Scripting…" on the row and
+  // in the status bar, then opens exactly one tab; a second time, Cancel on the status item stops it and no tab opens.
+  {
+    console.log("[step] Script as ▸ CREATE: Scripting…, then one tab; Cancel opens none");
+    const title = "CREATE Customers.sql";
+    const scriptTabs = () => page.evaluate((t) => [...document.querySelectorAll("[data-q-tab-title]")].filter((x) => x.textContent?.trim() === t).length, title);
+    // Sch-M on dbo.Customers until ROLLBACK: catalog reads of the table wait on it (the sidecar's lock limit is 10 s).
+    const holdCustomers = (seconds) => sqlBg(`BEGIN TRAN; ALTER TABLE dbo.Customers ADD smoke_script_hold int NULL; WAITFOR DELAY '00:00:0${seconds}'; ROLLBACK;`);
+    const scriptCreate = async () => {
+      const opened = await page.evaluate(() => {
+        const r = [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].find((x) => x.getAttribute("aria-label")?.startsWith("table dbo.Customers"));
+        r?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 }));
+        return !!r;
+      });
+      if (!opened) return "the dbo.Customers row is not in the Explorer";
+      await page.waitForSelector('[role="menu"]', { timeout: 5_000 }).catch(() => {});
+      await page.evaluate(() => [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].find((b) => b.getAttribute("aria-label")?.startsWith("Script as"))?.click());
+      const create = await page.waitForFunction(() => {
+        const b = [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].find((x) => /^CREATE\b/.test(x.getAttribute("aria-label") ?? "") && !(x.getAttribute("aria-label") ?? "").startsWith("CREATE with"));
+        b?.click();
+        return !!b;
+      }, { timeout: 5_000 }).then(() => true, () => false);
+      return create ? null : "the Script as submenu has no CREATE";
+    };
+    const busyShown = () => page.waitForFunction(() =>
+      /^Scripting CREATE .*Customers…/.test(document.querySelector("[data-q-busy-status]")?.textContent?.trim() ?? "")
+        && !!document.querySelector("[data-q-explorer] [data-q-row-busy]"),
+    { timeout: 5_000 }).then(() => true, () => false);
+    const before = await scriptTabs();
+    const holds = [];
+    let hold = holdCustomers(5);
+    holds.push(hold);
+    background.push(hold);
+    try {
+      await sleep(1_000); // the lock is taken
+      const why = await scriptCreate();
+      if (why) errors.push(`Script as: ${why}`);
+      else {
+        if (!(await busyShown())) errors.push(`Script as ▸ CREATE: no "Scripting CREATE Customers…" in the status bar with a busy mark on the row while the catalog read waited (status: "${await page.evaluate(() => document.querySelector("[data-q-busy-status]")?.textContent?.trim() ?? "none")}")`);
+        else await shot("02f-script-as-busy");
+        await ended(hold, 15_000);
+        const n = await settlesAt(scriptTabs, before + 1, 10_000);
+        await sleep(800); // a second tab would open by now
+        const after = await scriptTabs();
+        if (after !== before + 1) errors.push(`Script as ▸ CREATE opened ${after - before} "${title}" tab(s) (${n} at first), expected exactly one`);
+        if (await page.evaluate(() => !!document.querySelector("[data-q-busy-status]"))) errors.push("Script as ▸ CREATE: the status bar still shows the busy item after the tab opened");
+        // Close the script tab (it is the active one) so the steps below see the query tab.
+        if (after > before) {
+          await page.keyboard.down("Control"); await page.keyboard.press("W"); await page.keyboard.up("Control");
+          await sleep(400);
+          await closeDialogs();
+        }
+      }
+      // Cancel: the same, stopped from the status bar's Cancel while it waits.
+      hold = holdCustomers(6);
+      holds.push(hold);
+      background.push(hold);
+      await sleep(1_000);
+      const base = await scriptTabs();
+      const why2 = await scriptCreate();
+      if (why2) errors.push(`Script as (Cancel): ${why2}`);
+      else if (!(await busyShown())) errors.push("Script as ▸ CREATE (Cancel): no \"Scripting…\" to cancel");
+      else {
+        await page.evaluate(() => document.querySelector("[data-q-busy-cancel]")?.click());
+        await page.waitForFunction(() => !document.querySelector("[data-q-busy-status]") && !document.querySelector("[data-q-row-busy]"), { timeout: 5_000 })
+          .catch(() => errors.push("Script as ▸ CREATE: Cancel did not end the busy state"));
+        await ended(hold, 15_000);
+        await sleep(1_500); // the server's answer after the lock would have opened the tab by now
+        const left = await scriptTabs();
+        if (left !== base) errors.push(`Script as ▸ CREATE: a cancelled script still opened ${left - base} tab(s)`);
+      }
+    } finally {
+      // Each hold rolls back by itself within seconds; killing the client only ends the wait for it here.
+      for (const h of holds) try { h.kill(); } catch { /* ended */ }
+      await closeDialogs();
+    }
   }
   // Connection groups (§6): Connect dialog › Organize › Select profiles… › tick the fixture › Move to group… › a new
   // name; the Explorer then shows Group › Server with no "No group" row, and the move is undone so the rest of the run
@@ -1303,6 +1420,60 @@ try {
   await page.waitForFunction(() => document.querySelector("[data-q-results]")?.getAttribute("data-q-result-layout") === "tabs", { timeout: 5_000 })
     .catch(() => errors.push("layouts: back to Tabs did not happen"));
   await sleep(200);
+  // Fonts on a result grid (ARCHITECTURE §12 "Fonts"): with a result on screen, Readability "Large" draws the grid at
+  // 14 px Comfortable, whose rows are round(14 × 4/3) + 6 = 25 px (gridMetrics, src/theme/fonts.ts); Reset fonts puts the
+  // defaults back. The early font step runs before any grid exists, so this is where the rows are measured; no grid here
+  // is an error, not a skip.
+  {
+    console.log("[step] Fonts on a result grid: Large gives 25 px rows, then reset");
+    const gridRow = () => page.evaluate(() => document.querySelector("[data-q-grid-font]")?.getAttribute("data-q-grid-row") ?? null);
+    const startRow = await gridRow();
+    if (startRow === null) errors.push("fonts: no result grid (data-q-grid-row) on screen to measure after Readability Large");
+    else {
+      await openAppearance();
+      await page.evaluate(() => document.querySelector('#setting-readability input[value="large"]')?.click());
+      await sleep(200);
+      if (!(await page.evaluate(() => document.querySelector('#setting-readability input[value="large"]')?.checked))) errors.push("fonts: Readability Large was not chosen (grid step)");
+      await clickButton("Done");
+      const row = await settlesAt(gridRow, "25", 5_000);
+      if (row !== "25") errors.push(`fonts: Readability Large drew grid rows of ${row ?? "(grid gone)"} px, expected 25 (was ${startRow})`);
+      await shot("03u-results-fonts-large");
+      await openAppearance();
+      await clickButton("Reset fonts to defaults");
+      await sleep(150);
+      await clickButton("Reset");
+      await sleep(300);
+      if (!(await page.evaluate(() => document.querySelector('#setting-readability input[value="comfortable"]')?.checked))) errors.push("fonts: Reset fonts did not bring Comfortable back (grid step)");
+      await clickButton("Done");
+      const back = await settlesAt(gridRow, startRow, 5_000);
+      if (back !== startRow) errors.push(`fonts: after Reset fonts the grid rows are ${back} px, expected ${startRow} again`);
+    }
+  }
+  // Ctrl+wheel font size (ARCHITECTURE §12 "Fonts", src/app/fontWheel.ts): one notch over the editor makes only the
+  // editor one px larger, one over a result grid only the grid; a notch back restores each. The page is not zoomed.
+  {
+    console.log("[step] Ctrl+wheel font size over the editor and a result grid");
+    const zoom = () => page.evaluate(() => `${window.devicePixelRatio}|${window.visualViewport?.scale ?? 1}|${window.innerWidth}`);
+    const zoomBefore = await zoom();
+    const e0 = await editorFontPx();
+    const g0 = await gridFontPx();
+    if (e0 === null) errors.push("Ctrl+wheel: no editor on screen");
+    if (g0 === null) errors.push("Ctrl+wheel: no result grid (data-q-grid-font) on screen");
+    if (e0 !== null && g0 !== null) {
+      for (const [surface, read, other, start, otherStart] of [["editor", editorFontPx, gridFontPx, e0, g0], ["grid", gridFontPx, editorFontPx, g0, e0]]) {
+        if (!(await ctrlWheel(surface, -100))) { errors.push(`Ctrl+wheel: nothing to point at over the ${surface}`); continue; }
+        const up = await settlesAt(read, start + 1);
+        if (up !== start + 1) errors.push(`Ctrl+wheel up over the ${surface}: its font is ${up} px, expected ${start + 1}`);
+        if ((await other()) !== otherStart) errors.push(`Ctrl+wheel over the ${surface} also changed the other surface's font (${await other()} px, was ${otherStart})`);
+        await sleep(WHEEL_PAUSE_MS);
+        await ctrlWheel(surface, 100);
+        const down = await settlesAt(read, start);
+        if (down !== start) errors.push(`Ctrl+wheel down over the ${surface}: its font is ${down} px, expected ${start} again`);
+        await sleep(WHEEL_PAUSE_MS);
+      }
+      if ((await zoom()) !== zoomBefore) errors.push(`Ctrl+wheel zoomed the page (${zoomBefore} → ${await zoom()})`);
+    }
+  }
   // The chip click took the keyboard into the panel: give it back to the editor for the next query.
   await page.click(".monaco-editor .view-lines");
   // Grid editing: a single-table result is editable; stage a value, review the SQL, discard.
@@ -1362,6 +1533,38 @@ try {
     if (!(await page.evaluate(() => document.body.innerText.includes("1 changed")))) errors.push("Keep editing lost the staged change");
     await editMenu("Discard all");
     await sleep(200);
+    // Fill handle (OPEN-ITEMS 2026-12-10): the small square at the selection's bottom-right corner, dragged two rows
+    // down, copies the first row's FullName into rows 2 and 3: "2 changed". Glide draws it on the canvas, so its place is
+    // worked out from Go to column's band (the column's left, width and header height) and the row height.
+    {
+      console.log("[step] Grid fill handle: drag two rows down");
+      const at = await cursorToColumn(page, grid, "FullName");
+      const cell = await page.evaluate(() => {
+        const b = document.querySelector("[data-q-col-flash]");
+        const row = Number(document.querySelector("[data-q-grid-edit]")?.getAttribute("data-q-grid-row") ?? NaN);
+        if (!b || !Number.isFinite(row)) return null;
+        const r = b.getBoundingClientRect();
+        const head = parseFloat(b.style.getPropertyValue("--q-flash-head"));
+        return { x: r.left, w: r.width, y: r.top + head, h: row };
+      });
+      if (at) errors.push(`fill handle: ${at}`);
+      else if (!cell || !(cell.w > 0)) errors.push("fill handle: the column band was gone before the cell's place could be read");
+      else {
+        // Glide's handle: centred 2 px inside the cell's bottom-right corner, hit within 6 px (data-grid.js fillHandleClickSize).
+        const hx = cell.x + cell.w - 2;
+        const hy = cell.y + cell.h - 2;
+        await page.mouse.move(hx, hy);
+        await page.mouse.down();
+        await page.mouse.move(hx, hy + cell.h, { steps: 4 });
+        await page.mouse.move(hx, hy + 2 * cell.h, { steps: 4 });
+        await page.mouse.up();
+        const filled = await page.waitForFunction(() => document.body.innerText.includes("2 changed"), { timeout: 5_000 }).then(() => true, () => false);
+        if (!filled) errors.push(`fill handle: dragging it two rows down did not stage "2 changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        else await shot("03a2-grid-fill-handle");
+        await editMenu("Discard all");
+        await sleep(200);
+      }
+    }
     // Duplicate: select the first row by its number, Ctrl+D copies it as a new row (one undo step).
     await page.mouse.click(grid.x + 10, grid.y + 28 + 12);
     await sleep(150);
@@ -1501,7 +1704,19 @@ try {
         { title: "sprEmployeeLeaveBalancePinned.sql", database: db, pinned: true },
         { title: "sprPyrSalaryGenerateModified.sql", database: db, dirty: true },
       ]), longDb);
-      await sleep(800);
+      // The database is dropped right after this step (ROLLBACK IMMEDIATE): wait until no schema load of these tabs is
+      // still running, or the drop cuts it off and its console error fails the run. A tab whose load has not started
+      // after the first 1.5 s counts as settled (opened inactive, it may never load).
+      {
+        const start = Date.now();
+        let states = [];
+        for (; Date.now() - start < 20_000; await sleep(150)) {
+          states = await page.evaluate((ids) => window.__bench.schemaStatus(ids), opened.ids);
+          const running = states.some((s) => s === "loading" || s === "refreshing");
+          if (!running && (states.every((s) => s !== null) || Date.now() - start > 1_500)) break;
+        }
+        if (states.some((s) => s === "loading" || s === "refreshing")) errors.push(`tab strip, one line: the tabs' schema loads did not finish within 20 s (${states.join(", ")})`);
+      }
       const slots = await page.evaluate(() => ["Pinned", "Modified"].map((kind) => {
         const header = [...document.querySelectorAll(".dv-tab .q-tab")].find((h) => h.querySelector("[data-q-tab-title]")?.textContent?.endsWith(kind));
         const slot = header?.querySelector(".q-tab-slot")?.getBoundingClientRect();
@@ -1701,6 +1916,47 @@ try {
     await sleep(300);
     if (!/AND o\.\w+/.test(await text())) errors.push(`Enter on a row Ctrl+Space focused did not accept it: ${JSON.stringify((await text()).slice(-40))}`);
     await page.keyboard.press("Escape");
+  }
+  // A list opened while the schema loads is refreshed when it arrives (OPEN-ITEMS 2026-12-14, "a list already open is
+  // never refreshed from code"): on a new tab of a database whose catalog read waits (another session holds an
+  // uncommitted CREATE TABLE there for a few seconds), "SELECT * FROM " opens the list with its "Loading schema…" row;
+  // without another key, the table rows must appear in that open list once the schema is in.
+  {
+    console.log("[step] Completion: a list opened while the schema loads gets the tables");
+    const db = "Querithm_Smoke_SchemaLoading";
+    sqlNow(`IF DB_ID(N'${db}') IS NULL CREATE DATABASE [${db}];`, "master");
+    sqlNow("IF OBJECT_ID(N'dbo.smoke_late_rows') IS NULL CREATE TABLE dbo.smoke_late_rows (id int PRIMARY KEY, note nvarchar(40));", db);
+    const listRows = () => page.evaluate(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")].map((r) => r.getAttribute("aria-label") ?? ""));
+    let opened;
+    // sys.objects reads wait on the uncommitted row (READ COMMITTED); the sidecar's lock limit is 10 s, the hold 6 s.
+    const hold = sqlBg("BEGIN TRAN; CREATE TABLE dbo.smoke_hold_catalog (i int); WAITFOR DELAY '00:00:06'; ROLLBACK;", db);
+    background.push(hold);
+    try {
+      await sleep(1_000); // the hold has its lock before the tab asks for the schema
+      opened = await page.evaluate((d) => window.__bench.openSchemaTab(d), db);
+      await page.waitForFunction(() => window.__bench.editorText?.() === "", { timeout: 5_000 }).catch(() => errors.push("schema loading: the new tab's editor did not show"));
+      await page.click(".monaco-editor .view-lines");
+      await page.keyboard.type("SELECT * FROM ");
+      const loading = await page.waitForFunction(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")]
+        .some((r) => (r.getAttribute("aria-label") ?? "").includes("Loading schema")), { timeout: 5_000 }).then(() => true, () => false);
+      if (!loading) {
+        const states = await page.evaluate((ids) => window.__bench.schemaStatus(ids), opened.ids);
+        errors.push(`schema loading: the list did not open with "Loading schema…" while the catalog read waited (schema ${states[0]}; list: ${(await listRows()).slice(0, 4).join(" | ") || "none"})`);
+      } else {
+        await shot("04d-completion-schema-loading");
+        // No key from here on: the open list must be refreshed by the schema's arrival (the hold ends within 6 s).
+        const refreshed = await page.waitForFunction(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")]
+          .some((r) => (r.getAttribute("aria-label") ?? "").includes("smoke_late_rows")), { timeout: 20_000 }).then(() => true, () => false);
+        if (!refreshed) errors.push(`schema loading: the open list was not refreshed with the tables once the schema arrived (schema ${(await page.evaluate((ids) => window.__bench.schemaStatus(ids), opened.ids))[0]}; list: ${(await listRows()).slice(0, 4).join(" | ") || "closed"})`);
+        else await shot("04e-completion-schema-arrived");
+      }
+      await page.keyboard.press("Escape");
+    } finally {
+      try { hold.kill(); } catch { /* ended */ }
+      await ended(hold, 10_000);
+      if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), opened).catch((e) => errors.push(`schema loading: closing the test tab failed: ${e.message}`));
+      sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
+    }
   }
   // Estimated plan.
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
@@ -2005,6 +2261,90 @@ try {
     await sleep(300);
   } finally {
     await page.evaluate(() => window.__bench.rpc("settings.set", { key: "guard.prodConfirmations", valueJson: '"risky"' })).catch(() => {});
+  }
+  // Grid edit on Production (OPEN-ITEMS 2026-12-10, "one Prod dialog"): on a Prod profile the grid's SQL review is the
+  // production confirmation. Review & apply opens exactly one dialog, red, naming the target (connection and database);
+  // "Write to PROD" writes with no second question, and the server holds the new value. The value is put back after.
+  {
+    console.log("[step] Grid edit on a Prod profile: one red review, Write to PROD, the value reads back");
+    const firstId = sqlNow("SELECT TOP 1 CustomerId FROM dbo.Customers ORDER BY CustomerId");
+    const original = sqlNow(`SELECT FullName FROM dbo.Customers WHERE CustomerId = ${Number(firstId)}`);
+    const value = "Smoke Prod Write";
+    const modals = () => page.evaluate(() => [...document.querySelectorAll("[data-q-modal-box]")].map((b) => ({
+      role: b.getAttribute("role"),
+      red: b.className.includes("border-err"),
+      title: b.querySelector("[data-modal-title]")?.textContent ?? "",
+      target: b.querySelector("[data-q-guard-target]")?.textContent?.replace(/\s+/g, " ") ?? "",
+      write: [...b.querySelectorAll("button")].some((x) => x.textContent?.trim() === "Write to PROD"),
+    })));
+    try {
+      if (!/^\d+$/.test(firstId)) throw new Error(`no customer to edit (${firstId})`);
+      await closeDialogs();
+      await page.click(".monaco-editor .view-lines");
+      await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+      await page.keyboard.type("SELECT CustomerId, FullName, Email FROM dbo.Customers ORDER BY CustomerId;");
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("F5");
+      await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 20_000 })
+        .catch(async () => errors.push(`prod grid edit: the Edit button did not appear: ${await openDialogText()}`));
+      await page.evaluate(() => document.querySelector("[data-q-edit-toggle]:not([aria-disabled])")?.click());
+      await page.waitForFunction(() => document.body.innerText.includes("Type or double-click to edit"), { timeout: 5_000 }).catch(() => errors.push("prod grid edit: the edit bar did not appear"));
+      await sleep(500);
+      const prodGrid = await page.evaluate(() => {
+        const c = document.querySelector("[data-q-grid-edit] canvas")?.getBoundingClientRect();
+        return c ? { x: c.left, y: c.top } : null;
+      });
+      if (!prodGrid) throw new Error("the editable grid canvas was not found");
+      const at = await cursorToColumn(page, prodGrid, "FullName");
+      if (at) throw new Error(at);
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+        .catch(() => errors.push("prod grid edit: the cell editor did not open"));
+      await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+      await page.keyboard.type(value);
+      await sleep(200);
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.body.innerText.includes("1 changed"), { timeout: 5_000 }).catch(() => errors.push("prod grid edit: the change was not staged"));
+      const clicked = await page.evaluate(() => {
+        const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim().startsWith("Review & apply"));
+        b?.click();
+        return b?.textContent?.trim() ?? null;
+      });
+      if (!clicked) throw new Error("no Review & apply button on a Prod grid (Prod applies through the review)");
+      await page.waitForSelector("[data-q-modal-box]", { timeout: 15_000 }).catch(() => errors.push("prod grid edit: Review & apply opened no dialog"));
+      await sleep(1_000); // a second dialog (a guard after the review) would be open by now
+      const shown = await modals();
+      if (shown.length !== 1) errors.push(`prod grid edit: ${shown.length} dialogs open after Review & apply, expected exactly one: ${JSON.stringify(shown)}`);
+      const d = shown[0];
+      if (d) {
+        if (!d.red || d.role !== "alertdialog") errors.push(`prod grid edit: the review is not the red production confirmation (role ${d.role}, red ${d.red})`);
+        if (!/PRODUCTION/.test(d.title)) errors.push(`prod grid edit: the review's title does not say PRODUCTION: "${d.title}"`);
+        if (!d.target.includes("Primary Billing") || !d.target.includes("SalesDB")) errors.push(`prod grid edit: the review does not name the target (connection and database): "${d.target}"`);
+        if (!d.write) errors.push("prod grid edit: the review has no Write to PROD button");
+      }
+      await shot("08b-prod-grid-review");
+      await page.evaluate(() => [...document.querySelectorAll("[data-q-modal-box] button")].find((b) => b.textContent?.trim() === "Write to PROD")?.click());
+      let stored = "";
+      for (let i = 0; i < 50 && (stored = sqlNow(`SELECT FullName FROM dbo.Customers WHERE CustomerId = ${Number(firstId)}`)) !== value; i++) {
+        if ((await modals()).length) break; // a second question: reported below
+        await sleep(200);
+      }
+      const after = await modals();
+      if (after.length) errors.push(`prod grid edit: a second dialog opened after Write to PROD: ${JSON.stringify(after)}`);
+      if (stored !== value) errors.push(`prod grid edit: the server holds "${stored}" after Write to PROD, expected "${value}"`);
+      await shot("08c-prod-grid-written");
+    } catch (e) {
+      errors.push(`prod grid edit: ${e.message}`);
+    } finally {
+      await closeDialogs();
+      if (/^\d+$/.test(firstId)) sqlNow(`UPDATE dbo.Customers SET FullName = N'${original.replace(/'/g, "''")}' WHERE CustomerId = ${Number(firstId)}`);
+      // Leave edit mode (nothing is staged after the write) so the next tab's steps start read-only.
+      if (await page.evaluate(() => !!document.querySelector("[data-q-grid-edit]"))) {
+        await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
+        await sleep(200);
+        await page.evaluate(() => [...document.querySelectorAll('[role="alertdialog"] button')].find((b) => b.textContent === "Discard and leave")?.click());
+      }
+    }
   }
   // PostgreSQL tab.
   await page.evaluate(async (pw) => {
@@ -2425,6 +2765,53 @@ try {
     await sleep(5000);
     const orphans = pgNow("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'Querithm Monitor'");
     if (orphans !== "0") errors.push(`orphan monitor connection after the sidecar died: ${orphans}`);
+  }
+  // Font start cache (querithm.fontBoot, src/app/fontEffects.ts): a size changed by Ctrl+wheel is kept for the next
+  // start, and after a reload the editor is drawn at that size from its first frame, never the default first and then
+  // a switch when the settings load. Last in the run: it reloads the page. The size is put back afterwards.
+  {
+    console.log("[step] Font start cache: the kept size is drawn from the first frame after a reload");
+    await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label")?.startsWith("Close Activity"))?.click());
+    await sleep(400);
+    await closeDialogs();
+    const e0 = await editorFontPx();
+    if (e0 === null) errors.push("font start cache: no editor on screen");
+    else {
+      await ctrlWheel("editor", -100);
+      const e1 = await settlesAt(editorFontPx, e0 + 1);
+      if (e1 !== e0 + 1) errors.push(`font start cache: Ctrl+wheel left the editor at ${e1} px, expected ${e0 + 1}`);
+      const kept = await settlesAt(() => page.evaluate(() => {
+        try { return JSON.parse(localStorage.getItem("querithm.fontBoot") ?? "null")?.editorFontSize ?? null; } catch { return null; }
+      }), e0 + 1);
+      if (kept !== e0 + 1) errors.push(`font start cache: querithm.fontBoot holds editorFontSize ${kept}, expected ${e0 + 1}`);
+      // Every editor font size drawn from the first frame of the next start (rAF from the document's start, 15 s).
+      await page.evaluateOnNewDocument(() => {
+        const seen = [];
+        window.__smokeEditorPx = seen;
+        const t0 = performance.now();
+        const poll = () => {
+          const v = document.querySelector(".monaco-editor .view-lines");
+          if (v) {
+            const px = getComputedStyle(v).fontSize;
+            if (seen.at(-1) !== px) seen.push(px);
+          }
+          if (performance.now() - t0 < 15_000) requestAnimationFrame(poll);
+        };
+        requestAnimationFrame(poll);
+      });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => window.__bench?.ready === true, { timeout: 30_000 }).catch(() => errors.push("font start cache: the app was not ready after the reload"));
+      await page.waitForSelector(".monaco-editor .view-lines", { timeout: 30_000 }).catch(() => errors.push("font start cache: no editor after the reload"));
+      await sleep(3_000); // the settings load and the fonts are applied meanwhile
+      const seen = await page.evaluate(() => window.__smokeEditorPx ?? []);
+      if (!seen.length) errors.push("font start cache: no editor font was seen after the reload");
+      else if (seen.some((px) => px !== `${e0 + 1}px`)) errors.push(`font start cache: after the reload the editor was drawn at ${seen.join(" → ")}, expected ${e0 + 1}px from the first frame`);
+      // Back to the size the run started with (the settings are kept in the fixture's store).
+      await sleep(WHEEL_PAUSE_MS);
+      await ctrlWheel("editor", 100);
+      const back = await settlesAt(editorFontPx, e0);
+      if (back !== e0) errors.push(`font start cache: Ctrl+wheel down left the editor at ${back} px, expected ${e0} again`);
+    }
   }
   } // the full run (not --oracle)
 } catch (e) {

@@ -3,7 +3,7 @@
 // (SQL Server, PostgreSQL, MySQL / MariaDB). SQLite and DuckDB have neither (checked at the end).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent from "../../testing/userEvent";
 import type { Engine, EngineInfo, Profile, SshSettings } from "../../ipc/contract";
 
 const m = vi.hoisted(() => ({
@@ -87,7 +87,12 @@ beforeEach(() => {
   useConnections.setState({ servers: {}, order: [], disconnected: {} });
   useUi.setState({ dialogs: [], toasts: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // A test that timed out keeps running after it is failed: reset every mock here (calls and queued once-answers), so
+  // its leftovers never show as extra calls in the next test. The unmount above makes its next query throw and end it.
+  for (const f of [m.rpc, m.secretDelete, m.secretSet, m.secretExists, m.openDialog, saveSpy]) f.mockReset();
+});
 
 // ───────────────────────────── SSH tunnel ─────────────────────────────
 

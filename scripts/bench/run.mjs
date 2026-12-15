@@ -10,9 +10,9 @@
 //   pnpm bench -- --mysql      # MySQL per-engine metrics only (the mysql84 fixture)
 //   pnpm bench -- --duckdb     # DuckDB per-engine metrics only (temp-dir files, no Docker)
 //   pnpm bench -- --oracle     # Oracle per-engine metrics only (the oracle fixture, --profile oracle), and 3 / 4 on Oracle
-//   pnpm bench -- --tidb       # TiDB per-engine metrics only (the tidb fixture, --profile tidb; hidden engine exposed)
-//   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6, hidden engine; the fixture's --profile cockroach)
-//   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse; hidden engine)
+//   pnpm bench -- --tidb       # TiDB per-engine metrics only (the tidb fixture, --profile tidb)
+//   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6; the fixture's --profile cockroach)
+//   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
 import { spawn, spawnSync, execFileSync } from "node:child_process";
@@ -36,7 +36,7 @@ const RUNS = 5;
 const MSSQL = { host: process.env.QUERITHM_IT_MSSQL_HOST || "localhost", port: Number(process.env.QUERITHM_IT_MSSQL_PORT || 14333), user: "sa", password: fixturePassword("mssql"), db: "SalesDB" };
 const PG = { host: process.env.QUERITHM_IT_PG_HOST || "localhost", port: 54329, user: "postgres", password: fixturePassword("pg"), db: "postgres" };
 const MYSQL = { host: "127.0.0.1", port: 33084, user: "root", password: fixturePassword("mysql"), db: "q_bench" };
-// Phase D7: the TiDB 8.5 single server (unistore), hidden behind the dev setting.
+// Phase D7: the TiDB 8.5 single server (unistore).
 const TIDB = { host: "127.0.0.1", port: 14000, user: "root", password: fixturePassword("tidb"), db: "q_bench" };
 // Phase D4: Oracle Free's least-privileged app user over plain TCP (the fixture's TCPS certificate is self-signed).
 const CLICKHOUSE = { host: "127.0.0.1", port: 18123, user: "querithm", password: fixturePassword("clickhouse"), db: "querithm" };
@@ -134,7 +134,7 @@ const TARGETS = {
   // Completion Phase 2 slice 1b: find usages on the 600-table fixture (150 views, 200 triggers), as #24.oracle.
   "24.sqlite": ["SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)", "ms", 120],
   // Phase D2: MySQL 8.4 (the fixture's mysql84, TLS required), hidden behind the dev setting like SQLite.
-  // Phase D7: TiDB 8.5 (hidden engine), the fixture's single server (unistore, TLS required).
+  // Phase D7: TiDB 8.5, the fixture's single server (unistore, TLS required).
   "11cold.tidb": ["TiDB: execute → first batch on a cold pool connection (TCP, TLS, login, CONNECTION_ID read, SELECT 1, median)", "ms", 300],
   "8.tidb": ["TiDB: database switch on an existing connection (COM_INIT_DB, median)", "ms", 20],
   "15.tidb": ["TiDB: cancel latency (Querithm's KILL QUERY on a side connection)", "ms", 500],
@@ -146,7 +146,7 @@ const TARGETS = {
   "15.oracle": ["Oracle: cancel latency (OracleCommand.Cancel of a running SELECT)", "ms", 500],
   "9.oracle": ["Oracle: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)", "ms", 80],
   "10.oracle": ["Oracle: incremental refresh with 10 changed objects (least-privileged user, ALL_* views)", "ms", 2000],
-  // Phase D5: ClickHouse (hidden engine), the fixture's ClickHouse 26.8 over plain HTTP.
+  // Phase D5: ClickHouse, the fixture's ClickHouse 26.8 over plain HTTP.
   "3.clickhouse": ["ClickHouse: execute → first batch of SELECT number, toString(number) FROM numbers(1000000) (median)", "ms", 1000],
   "15.clickhouse": ["ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)", "ms", 500],
   "9.clickhouse": ["ClickHouse: full metadata refresh of 600 tables × 15 columns", "ms", 3000],
@@ -171,7 +171,7 @@ const TARGETS = {
   "21.oracle": ["Oracle: schema compare of the app user's schema with itself (600 tables, 150 views, 200 triggers)", "ms", 2000],
   "22.oracle": ["Oracle: data compare 100k × 10 against a copy with 1,000 changed rows", "ms", 1500],
   "24.oracle": ["Oracle: find usages of a column a view reads + 5 open tabs (definitions cached)", "ms", 120],
-  // Phase D6 (hidden engine): CockroachDB v26.2 single node, TLS Require.
+  // Phase D6: CockroachDB v26.2 single node, TLS Require.
   "11b.crdb": ["CockroachDB: execute → first batch on a cold pool connection (TCP, TLS, SCRAM, product read, SELECT 1, median)", "ms", 300],
   "15.crdb": ["CockroachDB: cancel latency (CancelRequest of a running pg_sleep)", "ms", 500],
   "8.crdb": ["CockroachDB: database switch (a pooled connection of the other database, overhead over one roundtrip)", "ms", 20],
@@ -1225,14 +1225,14 @@ async function duckdbMetrics() {
 }
 
 /**
- * Phase D6 per-engine metrics for CockroachDB (hidden: exposed with QUERITHM_DEV_ENGINES), on the fixture's single secure
+ * Phase D6 per-engine metrics for CockroachDB, on the fixture's single secure
  * node (`docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cockroach up -d --wait cockroach`).
  * The bench schema lives in a database of its own (qbench), dropped at the end. Triggers are left out of the #9 shape: each
  * is a schema change of its own on CockroachDB, and the 600 tables and 150 views already take minutes to create.
  */
 async function cockroachMetrics() {
   console.log("cockroach metrics");
-  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "cockroachDb" });
+  const sc = await startSidecar();
   const { call, until, frames } = sc;
   const password = COCKROACH.password();
   const profileOf = (name, db = COCKROACH.db) => call("profile.save", { id: "", name, engine: "cockroachDb", host: COCKROACH.host, port: COCKROACH.port, auth: "password", username: COCKROACH.user, environment: "dev", tlsMode: "default", databaseDefault: db });
@@ -1645,13 +1645,13 @@ END;
 }
 
 /**
- * Phase D5 (lead review): ClickHouse's §14 ids through the RPC surface on the fixture (QUERITHM_DEV_ENGINES=clickhouse):
+ * Phase D5 (lead review): ClickHouse's §14 ids through the RPC surface on the fixture:
  * #3 first batch of a 1M-row SELECT (the whole read beside it), #15 cancel of a running sum, #9 a full refresh of 600 × 15
  * and #9b an ordinary refresh after one of them changed. The bench database is made and dropped here.
  */
 async function clickhouseMetrics() {
   console.log("clickhouse metrics");
-  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "clickhouse" });
+  const sc = await startSidecar();
   const { call, until, frames } = sc;
   const BENCH_DB = "q_bench_ch";
   const profileOf = (name, db) => call("profile.save", { id: "", name, engine: "clickHouse", host: CLICKHOUSE.host, port: CLICKHOUSE.port, auth: "password", username: CLICKHOUSE.user, environment: "dev", tlsMode: "disable", databaseDefault: db });
@@ -1783,7 +1783,7 @@ async function clickhouseMetrics() {
     const reads = [];
     const firsts = [];
     for (let i = 0; i < RUNS; i++) {
-      const fresh = await startSidecar({ QUERITHM_DEV_ENGINES: "clickhouse" });
+      const fresh = await startSidecar();
       try {
         const p = await fresh.call("profile.save", { id: "", name: "Bench ClickHouse functions", engine: "clickHouse", host: CLICKHOUSE.host, port: CLICKHOUSE.port, auth: "password", username: CLICKHOUSE.user, environment: "dev", tlsMode: "disable", databaseDefault: CLICKHOUSE.db });
         const refresh = async () => {
@@ -1819,7 +1819,7 @@ async function clickhouseMetrics() {
 /** Phase D7: TiDB's engine metrics, as MySQL's (no triggers: TiDB has none). */
 async function tidbMetrics() {
   console.log("tidb metrics");
-  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "tidb" });
+  const sc = await startSidecar();
   const { call, until, frames } = sc;
   const profileOf = (name, db) => call("profile.save", { id: "", name, engine: "tiDb", host: TIDB.host, port: TIDB.port, auth: "password", username: TIDB.user, environment: "dev", tlsMode: "require", databaseDefault: db });
   const run = async (sessionId, sql) => {
@@ -2460,7 +2460,7 @@ if (only === "all" || only === "engine" || only === "mysql") await mysqlMetrics(
 if (only === "all" || only === "engine" || only === "duckdb") await duckdbMetrics();
 if (only === "all" || only === "engine" || only === "oracle") await oracleMetrics();
 if (only === "all" || only === "engine" || only === "tidb") await tidbMetrics();
-// Phase D6: the hidden engine's fixture is opt-in (compose profile `cockroach`), so its metrics run only when asked for.
+// Phase D6: CockroachDB's fixture is opt-in (compose profile `cockroach`), so its metrics run only when asked for.
 if (only === "cockroach") await cockroachMetrics();
 if (only === "all" || only === "engine" || only === "clickhouse") await clickhouseMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.

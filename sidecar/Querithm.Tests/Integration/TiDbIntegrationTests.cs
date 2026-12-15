@@ -16,8 +16,8 @@ namespace Querithm.Tests.Integration;
 
 /// <summary>
 /// Phase D7 against the pinned TiDB 8.5.8 single server (QUERITHM_IT=1; <c>docker compose -p querithm-fixture -f
-/// scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb</c>): the hidden engine exposed by the dev setting,
-/// as the shipped build would expose it. Each test owns its tables (prefix per test), so the classes run in parallel.
+/// scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb</c>), registered as the shipped build registers it
+/// (exposed since 2026-12-14). Each test owns its tables (prefix per test), so the classes run in parallel.
 /// </summary>
 public sealed class TiDbIntegrationTests
 {
@@ -193,6 +193,29 @@ public sealed class TiDbIntegrationTests
         var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = ProfileFor(database: null) with { Engine = Engine.MySql }, Secret = TestHost.TiDbPassword });
         Assert.False(r.Ok);
         Assert.Equal(MySqlProvider.TiDbUnderMySqlRefusal, r.Error);
+    }
+
+    /// <summary>
+    /// The refusal above is in the provider's OpenAsync, which every open goes through; Test connection was the only path
+    /// tested. A tab's session on the same profile: its first query fails with the reason in the tab, and nothing ran.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_tidb_server_under_a_mysql_profile_refuses_a_tab_s_query_with_the_reason()
+    {
+        await using var h = new Host();
+        var p = await h.Rpc.ProfileSave(ProfileFor(database: null) with { Engine = Engine.MySql });
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.TiDbPassword })).SessionId;
+        string shown;
+        try
+        {
+            var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT 1" });
+            var done = await h.Notifier.WaitDone(r.ExecutionId!, TestTime.Ms(60_000));
+            Assert.Equal(ExecState.Failed, done.State);
+            Assert.Empty(h.Frames.For(r.ExecutionId!).Where(f => f.Kind == 0x02));
+            shown = string.Join("\n", h.Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == r.ExecutionId).Select(m => m.Message).Append(done.Error?.Message ?? ""));
+        }
+        catch (QuerithmException ex) { shown = ex.Message; } // refused at the RPC: the tab shows this message as is
+        Assert.Contains(MySqlProvider.TiDbUnderMySqlRefusal, shown);
     }
 
     [IntegrationFact]

@@ -83,4 +83,41 @@ describe("installBench", () => {
     expect(useSettings.getState().tabLayout).toBe("twoLine");
     expect(activateTab).toHaveBeenLastCalledWith("a");
   });
+  it("UI smoke tab strip: a failing open throws its own error, and a failing cleanup close is logged, not an unhandled rejection", async () => {
+    installBench();
+    const b = (window as any).__bench;
+    const base = { txState: "none", busy: false, dirty: false, executions: [], bottomTab: "results", bottomOpen: false, bottomSize: 0.35, actualPlan: false };
+    useTabs.setState({ tabs: { a: { ...base, id: "a", title: "a.sql", profileId: "p1", database: "SalesDB" } as any }, order: ["a"], activeId: "a", mru: ["a"] });
+    vi.mocked(newQueryTab).mockReset();
+    vi.mocked(newQueryTab).mockImplementationOnce((o: any) => {
+      useTabs.setState((st) => ({ tabs: { ...st.tabs, f1: { ...base, id: "f1", title: o.title, profileId: o.profileId, database: o.database } as any }, order: [...st.order, "f1"] }));
+      return "f1";
+    }).mockImplementationOnce(() => { throw new Error("open failed"); });
+    vi.mocked(closeTab).mockReset();
+    vi.mocked(closeTab).mockRejectedValueOnce(new Error("close failed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(() => b.stripTabs([{ title: "x.sql", database: "LongDb", dirty: true }, { title: "y.sql", database: "LongDb" }])).toThrow("open failed");
+    expect(useTabs.getState().tabs.f1.dirty).toBe(false);
+    // Let the cleanup's rejection settle: Vitest fails the file on an unhandled one.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(closeTab).toHaveBeenCalledWith("f1");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("stripTabs"), expect.objectContaining({ message: "close failed" }));
+    warn.mockRestore();
+  });
+  it("UI smoke schema loading: opens an active tab on a database of the active connection, closable by closeStripTabs; no load yet reads null", () => {
+    installBench();
+    const b = (window as any).__bench;
+    const base = { txState: "none", busy: false, dirty: false, executions: [], bottomTab: "results", bottomOpen: false, bottomSize: 0.35, actualPlan: false };
+    useTabs.setState({ tabs: { a: { ...base, id: "a", title: "a.sql", profileId: "p1", database: "SalesDB" } as any }, order: ["a"], activeId: "a", mru: ["a"] });
+    useSettings.setState({ tabLayout: "twoLine" });
+    vi.mocked(newQueryTab).mockReset();
+    vi.mocked(newQueryTab).mockImplementation((o: any) => {
+      useTabs.setState((st) => ({ tabs: { ...st.tabs, n1: { ...base, id: "n1", title: "Query2", profileId: o.profileId, database: o.database } as any }, order: [...st.order, "n1"] }));
+      return "n1";
+    });
+    expect(b.openSchemaTab("LoadingDb")).toEqual({ ids: ["n1"], layout: "twoLine", active: "a" });
+    expect(vi.mocked(newQueryTab).mock.calls[0][0]).toEqual(expect.objectContaining({ profileId: "p1", database: "LoadingDb", text: "" }));
+    expect(vi.mocked(newQueryTab).mock.calls[0][0]).not.toHaveProperty("activate", false);
+    expect(b.schemaStatus(["n1", "missing"])).toEqual([null, null]);
+  });
 });

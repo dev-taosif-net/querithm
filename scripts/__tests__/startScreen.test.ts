@@ -31,6 +31,99 @@ function pageBg(selector: string): number[] {
   return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
 }
 
+const REDUCED = "@media (prefers-reduced-motion: reduce) {";
+
+/** `text` without comments, and without each block that starts at one of `starts` (balanced braces). */
+function withoutBlocks(text: string, starts: RegExp): string {
+  let out = text.replace(/\/\*[\s\S]*?\*\//g, "");
+  for (let m = starts.exec(out); m; m = starts.exec(out)) {
+    let depth = 0;
+    let end = m.index;
+    const open = out.indexOf("{", m.index);
+    if (open < 0) break; // malformed: no block follows
+    for (let i = open; i < out.length; i++) {
+      if (out[i] === "{") depth++;
+      else if (out[i] === "}" && --depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+    out = out.slice(0, m.index) + out.slice(end);
+    starts.lastIndex = 0;
+  }
+  return out;
+}
+
+/** Splits `text` on `sep` characters that are outside (), [] and quotes. */
+function splitTop(text: string, sep: (c: string) => boolean): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = "";
+  let cur = "";
+  for (const c of text) {
+    if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "(" || c === "[") depth++;
+    else if (c === ")" || c === "]") depth--;
+    else if (depth === 0 && sep(c)) {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  parts.push(cur);
+  return parts.map((x) => x.trim()).filter(Boolean);
+}
+
+/** The element a selector styles, as the classes of its last compound (or the whole compound when it has none). */
+function subjectsOf(selector: string): string[] {
+  const last = splitTop(selector, (c) => /[\s>+~]/.test(c)).at(-1) ?? "";
+  const classes = [...last.replace(/\([^)]*\)|\[[^\]]*\]/g, "").matchAll(/\.[\w-]+/g)].map((m) => m[0]);
+  return classes.length > 0 ? classes : [last];
+}
+
+type Rule = { selectors: string[]; body: string };
+
+function rulesOf(css: string): Rule[] {
+  return css
+    .split("}")
+    .map((chunk) => chunk.split("{"))
+    .filter((pair) => pair.length === 2)
+    .map(([sel, body]) => ({ selectors: splitTop(sel, (c) => c === ","), body }));
+}
+
+const MOTION = ["animation", "transition", "transform"] as const;
+
+/** Each (property, element) a rule outside the reduced-motion block animates, transitions or transforms. */
+function motionSubjects(css: string): { property: (typeof MOTION)[number]; subject: string }[] {
+  const outside = withoutBlocks(css, /@media \(prefers-reduced-motion: reduce\)|@keyframes [\w-]+/g);
+  const out: { property: (typeof MOTION)[number]; subject: string }[] = [];
+  for (const rule of rulesOf(outside))
+    for (const property of MOTION) {
+      const value = new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`).exec(rule.body)?.[1]?.trim();
+      if (!value || value === "none") continue;
+      for (const subject of new Set(rule.selectors.flatMap(subjectsOf)))
+        if (!out.some((o) => o.property === property && o.subject === subject)) out.push({ property, subject });
+    }
+  return out;
+}
+
+/** The motion subjects the reduced-motion block does not set to `none !important`, as "property subject". */
+function uncoveredMotion(css: string): string[] {
+  const reduce = css.split(REDUCED)[1]?.split("\n}\n")[0] ?? "";
+  const stopped = (property: string) =>
+    new Set(
+      rulesOf(reduce)
+        .filter((r) => new RegExp(`(?:^|;)\\s*${property}\\s*:\\s*none !important`).test(r.body))
+        .flatMap((r) => r.selectors.flatMap(subjectsOf)),
+    );
+  return motionSubjects(css)
+    .filter((m) => !stopped(m.property).has(m.subject))
+    .map((m) => `${m.property} ${m.subject}`);
+}
+
 describe("start screen: one background per theme, in every layer", () => {
   it.each([
     ["dark", "DARK_BG", "html"],
@@ -77,12 +170,20 @@ describe("index.html", () => {
   });
 
   it("stops every animation under reduced motion, over the more specific stage rules", () => {
-    const reduce = splashCss.split("@media (prefers-reduced-motion: reduce) {")[1]?.split("\n}\n")[0] ?? "";
-    const stopped = reduce.split("{").find((_, i, a) => a[i + 1]?.includes("animation: none !important")) ?? "";
-    for (const part of ["#splash .splash-tier", "#splash .splash-lit", "#splash .splash-tail", "#splash .splash-slot", "#splash .splash-mark"])
-      expect(stopped).toContain(part);
-    expect(reduce).toContain("transform: none !important");
-    expect(reduce).toContain("transition: none !important");
+    // Every element a rule outside the media block animates, moves or transitions must be stopped inside it, so a
+    // newly animated class fails here instead of moving for a user who asked for less motion.
+    const missing = uncoveredMotion(splashCss);
+    expect(missing, "motion rules that reduced motion does not stop").toEqual([]);
+    // The collector sees the stage rules (the reason for !important) and the fade-out.
+    const subjects = motionSubjects(splashCss).map((m) => `${m.property} ${m.subject}`);
+    expect(subjects).toEqual(
+      expect.arrayContaining(["animation .splash-lit", "animation .splash-mark", "transform .splash-tail", "transition #splash[data-leaving]"]),
+    );
+  });
+
+  it("the reduced-motion check notices a newly animated class", () => {
+    const added = `${splashCss}\n.splash-new { animation: splash-fade 1s; }\n#splash .splash-name { transition: color 1s; }\n`;
+    expect(uncoveredMotion(added)).toEqual(["animation .splash-new", "transition .splash-name"]);
   });
 
   // Tauri gives every inline <style> a nonce and adds it to style-src; with a nonce there the webview ignores

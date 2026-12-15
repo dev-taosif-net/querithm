@@ -7,7 +7,7 @@ using Querithm.Providers.MySql;
 namespace Querithm.Tests;
 
 /// <summary>
-/// Phase D7 (TiDB, hidden engine): the rules that need no server — TiDB's reading of executable comments and its own
+/// Phase D7 (TiDB): the rules that need no server — TiDB's reading of executable comments and its own
 /// statements in the production guard, storage-URL secrets, the table-format plans, versions, refusals and errors. The
 /// same behaviour against the pinned server is in Integration/TiDbIntegrationTests.
 /// </summary>
