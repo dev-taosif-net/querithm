@@ -15,6 +15,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 {
     static string Q(string s) => PostgresImport.Q(s);
     static string N(string schema, string name) => $"{Q(schema)}.{Q(name)}";
+    internal static string QuoteName(string name) => Q(name);
+    internal static string QualifiedName(string schema, string name) => N(schema, name);
     static string Lit(string s) => PostgresDataEdit.Literal(s);
 
     /// <summary>CockroachDB's catalog (Phase D6): <see cref="CockroachModelSql"/>, and the model says <see cref="Engine.CockroachDb"/>.</summary>
@@ -162,10 +164,9 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         col AS MATERIALIZED (SELECT co.oid, quote_ident(cn.nspname) || '.' || quote_ident(co.collname) AS name FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace)
         SELECT a.attrelid::bigint, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
                a.attidentity::text, a.attgenerated::text,
-               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END
+               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END, a.attishidden IS TRUE
         FROM att a JOIN rel ON rel.oid = a.attrelid LEFT JOIN def d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
         JOIN typ t ON t.oid = a.atttypid LEFT JOIN col ON col.oid = a.attcollation
-        WHERE a.attishidden IS NOT TRUE
         ORDER BY a.attrelid, a.attnum
         """;
 
@@ -243,10 +244,14 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         {
             var identity = r.GetString(5) switch { "a" => "always", "d" => "by default", _ => null };
             var generated = r.GetString(6) == "s";
+            // CockroachDB: a hidden column is a user's NOT VISIBLE one, or one CockroachDB makes itself (rowid, a hash-shard
+            // or expression-index column), which is left out as before (OPEN-ITEMS 2026-12-09).
+            var hidden = _cockroach && r.GetBoolean(8);
+            if (hidden && CockroachDb.CockroachDbSchemaCompare.CockroachHiddenColumn(r.GetString(1))) return;
             List(cols, r.GetInt64(0)).Add(new ModelColumn
             {
                 Name = r.GetString(1), Type = r.GetString(2), Nullable = r.GetBoolean(3), Identity = identity,
-                Default = generated ? null : S(4), Computed = generated ? S(4) : null, Persisted = generated, Collation = S(7),
+                Default = generated ? null : S(4), Computed = generated ? S(4) : null, Persisted = generated, Collation = S(7), Hidden = hidden,
             });
         });
 
@@ -593,6 +598,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         if (c.Identity != null) sb.Append($" GENERATED {(c.Identity == "always" ? "ALWAYS" : "BY DEFAULT")} AS IDENTITY");
         if (!c.Nullable) sb.Append(" NOT NULL");
         if (c.Default != null) sb.Append($" DEFAULT {EscapeStrings(c.Default)}");
+        if (c.Hidden) sb.Append(" NOT VISIBLE"); // CockroachDB only (the model reader sets it there; a file check refuses it elsewhere)
         return sb.ToString();
     }
 
@@ -627,6 +633,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
             else list.Add($"ALTER TABLE {table} ALTER COLUMN {col} SET GENERATED {(to.Identity == "always" ? "ALWAYS" : "BY DEFAULT")};");
         }
         if (from.Nullable != to.Nullable) list.Add($"ALTER TABLE {table} ALTER COLUMN {col} {(to.Nullable ? "DROP" : "SET")} NOT NULL;");
+        if (from.Hidden != to.Hidden) list.Add($"ALTER TABLE {table} ALTER COLUMN {col} SET {(to.Hidden ? "NOT VISIBLE" : "VISIBLE")};");
         return list.ToArray();
     }
 

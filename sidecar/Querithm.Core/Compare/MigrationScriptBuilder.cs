@@ -318,6 +318,7 @@ public sealed class MigrationScriptBuilder
         var renameSteps = new List<(string Sql, string Comment)>();
         var renamedFrom = new HashSet<string>(_names); // target names
         var renamedTo = new HashSet<string>(_names);
+        var newNames = new Dictionary<string, string>(_names); // old → new name of a renamed column
         foreach (var r in renames)
         {
             var oldCol = dropped.FirstOrDefault(c => _names.Equals(c.Name, r.From));
@@ -328,6 +329,7 @@ public sealed class MigrationScriptBuilder
             renameSteps.Add((_d.RenameColumn(t, oldCol.Name, newCol.Name), $"rename column {name}.{oldCol.Name} to {newCol.Name}"));
             renamedFrom.Add(oldCol.Name);
             renamedTo.Add(newCol.Name);
+            newNames[oldCol.Name] = newCol.Name;
             var after = oldCol with { Name = newCol.Name };
             if (after with { DefaultName = newCol.DefaultName, DefaultSystemNamed = newCol.DefaultSystemNamed } != newCol) altered.Add((after, newCol));
         }
@@ -348,7 +350,7 @@ public sealed class MigrationScriptBuilder
                 replace.Add((was, now));
                 continue;
             }
-            if (_d.AlterColumnRefusal(was, now) is { } why) { _warnings.Add($"{name}: {why}."); continue; }
+            if (_d.AlterColumnRefusal(t, s, was, now) is { } why) { _warnings.Add($"{name}: {why}."); continue; }
             if (SchemaComparer.TypeChanged(was, now) && !includeDataLoss) { _skipped.Add($"change {name}.{now.Name} from {was.Type} to {now.Type}"); continue; }
             if (was.Nullable && !now.Nullable) _warnings.Add($"{name}.{now.Name} becomes NOT NULL: the script fails if it holds NULLs.");
             alter.Add((was, now));
@@ -393,6 +395,8 @@ public sealed class MigrationScriptBuilder
 
         // Keys, checks and indexes: the removed and changed ones, plus (SQL Server) those on touched columns.
         ModelKey? dropPk = null, addPk = null;
+        // Dropped columns of a key that stays (they stay with it) or that is replaced in place (dropped after it).
+        var keyColumnsDropped = new List<ModelColumn>();
         if (d.PrimaryKey != null || (t.PrimaryKey != null && Touches(t.PrimaryKey.Columns)))
         {
             dropPk = t.PrimaryKey;
@@ -401,9 +405,24 @@ public sealed class MigrationScriptBuilder
             if (_d.KeyChangeRefusal(dropPk, addPk) is { } why)
             {
                 _warnings.Add($"{name}: {why}.");
+                foreach (var c in dropped.Where(c => t.PrimaryKey?.Columns.Contains(c.Name, _names) == true).ToList())
+                {
+                    _warnings.Add($"{name}.{c.Name} is not dropped: it is part of that primary key.");
+                    dropped.Remove(c);
+                }
                 dropPk = addPk = null;
             }
+            else if (_d.ReplacesPrimaryKeyInPlace && dropPk != null && addPk != null
+                     && dropPk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).SequenceEqual(addPk.Columns, _names))
+                dropPk = addPk = null; // the same columns, retyped or renamed: the key follows them
         }
+        (string Sql, string OldKeyNote)? replacePk = addPk != null && _d.ReplacesPrimaryKeyInPlace ? _d.ReplacePrimaryKey(t, addPk) : null;
+        if (replacePk != null && dropPk != null)
+            foreach (var c in dropped.Where(c => dropPk.Columns.Contains(c.Name, _names)).ToList())
+            {
+                keyColumnsDropped.Add(c);
+                dropped.Remove(c);
+            }
         var uniquesOut = d.Uniques.Removed.Concat(d.Uniques.Changed.Select(x => x.From)).Concat(d.Uniques.Same.Where(x => Touches(x.From.Columns)).Select(x => x.From)).ToList();
         var uniquesIn = d.Uniques.Added.Concat(d.Uniques.Changed.Select(x => x.To)).Concat(d.Uniques.Same.Where(x => Touches(x.From.Columns)).Select(x => x.To)).ToList();
         var checksOut = d.Checks.Removed.Concat(d.Checks.Changed.Select(x => x.From)).Concat(d.Checks.Same.Where(x => CheckTouches(x.From)).Select(x => x.From)).ToList();
@@ -422,7 +441,7 @@ public sealed class MigrationScriptBuilder
         foreach (var i in indexesOut) Step(MigrationPhase.Tables, _d.DropIndex(t, i), $"drop index {i.Name} on {name}");
         foreach (var c in checksOut) Step(MigrationPhase.Tables, _d.DropConstraint(t, c.Name), $"drop check {c.Name} on {name}");
         foreach (var u in uniquesOut) Step(MigrationPhase.Tables, _d.DropConstraint(t, u.Name), $"drop unique key {u.Name} on {name}");
-        if (dropPk != null) Step(MigrationPhase.Tables, _d.DropConstraint(t, dropPk.Name), $"drop primary key {dropPk.Name} on {name}");
+        if (dropPk != null && replacePk == null) Step(MigrationPhase.Tables, _d.DropConstraint(t, dropPk.Name), $"drop primary key {dropPk.Name} on {name}");
 
         // Defaults: dropped where they change, and (SQL Server) on every column that is altered, replaced or dropped.
         // A renamed column is named by its new name (it is "was" here), so its steps wait for the rename.
@@ -461,7 +480,13 @@ public sealed class MigrationScriptBuilder
         foreach (var c in defaultsBack) Step(MigrationPhase.Tables, _d.AddDefault(t, c), $"set default of {name}.{c.Name}");
         if (d.Options != null) Step(MigrationPhase.Tables, _d.AlterTableOptions(t, s), $"change table options of {name}");
 
-        if (addPk != null) Step(MigrationPhase.Keys, _d.AddKey(s, addPk, true), $"add primary key {addPk.Name} on {name}");
+        if (replacePk != null)
+        {
+            Step(MigrationPhase.Keys, replacePk.Value.Sql, $"make ({string.Join(", ", addPk!.Columns)}) the primary key of {name}");
+            foreach (var c in keyColumnsDropped) Step(MigrationPhase.Keys, _d.DropColumn(t, c), $"drop column {name}.{c.Name} (data loss), no longer part of the key");
+            if (dropPk != null && keyColumnsDropped.Count == 0) _warnings.Add($"{name}: {replacePk.Value.OldKeyNote}.");
+        }
+        else if (addPk != null) Step(MigrationPhase.Keys, _d.AddKey(s, addPk, true), $"add primary key {addPk.Name} on {name}");
         foreach (var u in uniquesIn) Step(MigrationPhase.Keys, _d.AddKey(s, u, false), $"add unique key {u.Name} on {name}");
         foreach (var c in checksIn) Step(MigrationPhase.Keys, _d.AddCheck(s, c), $"add check {c.Name} on {name}");
         foreach (var i in indexesIn) Step(MigrationPhase.Keys, _d.CreateIndex(s, i), $"create index {i.Name} on {name}");

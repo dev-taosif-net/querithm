@@ -61,12 +61,13 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
         var shardedKeys = new List<string>();
         var tables = model.Tables.Select(t =>
         {
-            // A constraint on a hidden column is CockroachDB's own (a hash-sharded index's shard check): the index creates it.
+            // A constraint on a column the model leaves out is CockroachDB's own (a hash-sharded index's shard check): the
+            // index creates it. A user's NOT VISIBLE column is in the model, and so are its constraints.
             var visible = t.Columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
             // A primary key on hidden columns: the implicit rowid of a table declared without one (CockroachDB makes it
             // again for a table created without a key), or a hash-sharded key's shard column before its own columns
-            // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}). Only CockroachDB's own columns: a key on a user's
-            // NOT VISIBLE column is kept as it is (the model has no hidden columns, so a script naming it fails visibly).
+            // (measured v26.2.13: {rowid}; {crdb_internal_id_shard_4, id}). Only CockroachDB's own columns: a user's NOT
+            // VISIBLE column is in the model (with its marker), so a key on it is kept as it is.
             var pk = t.PrimaryKey;
             if (pk != null && pk.Columns.Any(c => !visible.Contains(c) && CockroachOwnColumn(c)))
             {
@@ -100,6 +101,12 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     internal static bool CockroachOwnColumn(string name) =>
         name is "rowid" or "crdb_region" || (name.Length > 6 && name.StartsWith("rowid_", StringComparison.Ordinal) && name[6..].All(char.IsAsciiDigit))
         || (name.StartsWith("crdb_internal_", StringComparison.Ordinal) && name.Contains("_shard_", StringComparison.Ordinal));
+
+    /// <summary>
+    /// A hidden column the model leaves out: CockroachDB's own (<see cref="CockroachOwnColumn"/>) or an expression index's
+    /// <c>crdb_internal_idx_expr…</c>; any other hidden column is a user's NOT VISIBLE column, compared with its marker.
+    /// </summary>
+    internal static bool CockroachHiddenColumn(string name) => CockroachOwnColumn(name) || name.StartsWith("crdb_internal_", StringComparison.Ordinal);
 
     /// <summary>
     /// <paramref name="sql"/> with <c>db.schema.name</c> written <c>schema.name</c> where <c>db</c> is
@@ -293,9 +300,111 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     public string AddColumn(ModelTable t, ModelColumn c) => _pg.AddColumn(t, c);
     public string DropColumn(ModelTable t, ModelColumn c) => _pg.DropColumn(t, c);
     public string RenameColumn(ModelTable t, string from, string to) => _pg.RenameColumn(t, from, to);
-    public string[] AlterColumn(ModelTable t, ModelColumn from, ModelColumn to) => _pg.AlterColumn(t, from, to);
+    /// <summary>
+    /// PostgreSQL's statements, except that a type change which needs no rewrite has no <c>USING</c>: CockroachDB rewrites the
+    /// column whenever USING is given, and it rewrites no column that is in a key or owns a sequence.
+    /// </summary>
+    public string[] AlterColumn(ModelTable t, ModelColumn from, ModelColumn to)
+    {
+        if (string.Equals(from.Type, to.Type, StringComparison.OrdinalIgnoreCase) || Rewrites(from, to)) return _pg.AlterColumn(t, from, to);
+        return [$"ALTER TABLE {PostgresSchemaCompare.QualifiedName(t.Schema, t.Name)} ALTER COLUMN {PostgresSchemaCompare.QuoteName(to.Name)} TYPE {to.Type}{(to.Collation != null ? $" COLLATE {to.Collation}" : "")};",
+            .. _pg.AlterColumn(t, @from with { Type = to.Type }, to)];
+    }
+
     public string? AlterColumnRefusal(ModelColumn from, ModelColumn to) => _pg.AlterColumnRefusal(from, to);
+
+    /// <summary>
+    /// The type changes CockroachDB refuses whatever the values (v26.2 documentation, "Alter column data types", and its
+    /// schema changer; not measured on the fixture): one that rewrites the column while it is in the primary key or owns
+    /// an identity's sequence. Indexes, checks, foreign keys, views and routines on the column are dropped first and
+    /// created again (<see cref="AlterTypeNeedsDependentsDropped"/>), so those rules do not stop the script.
+    /// </summary>
+    public string? AlterColumnRefusal(ModelTable target, ModelTable source, ModelColumn from, ModelColumn to)
+    {
+        if (AlterColumnRefusal(from, to) is { } pg) return pg;
+        if (!Rewrites(from, to)) return null;
+        var renamed = !target.Columns.Any(c => c.Name == from.Name);
+        string? why = (renamed ? source : target).PrimaryKey?.Columns.Contains(from.Name, StringComparer.Ordinal) == true ? "is part of the primary key"
+            : from.Identity != null ? "is an identity column, which owns a sequence" : null;
+        return why == null ? null
+            : $"CockroachDB cannot change {to.Name} from {from.Type} to {to.Type}: that rewrites the column, and it {why}; add a new column and copy the values";
+    }
+
+    /// <summary>
+    /// Whether CockroachDB rewrites the column for this type change (its ClassifyConversion, v26.2): not within integers,
+    /// strings, bytes, bit strings or floats (a narrower type only checks the values), nor for a DECIMAL whose scale or a
+    /// time type whose precision does not go down. Anything else, and any type not read here, counts as a rewrite.
+    /// </summary>
+    internal static bool Rewrites(ModelColumn from, ModelColumn to)
+    {
+        var sameType = string.Equals(from.Type, to.Type, StringComparison.OrdinalIgnoreCase);
+        if (!Equals(from.Collation, to.Collation)) return true;
+        if (sameType) return false;
+        var (f, fa) = TypeParts(from.Type);
+        var (t, ta) = TypeParts(to.Type);
+        if (Family(f) is not { } family || family != Family(t)) return true;
+        return family switch
+        {
+            "decimal" => ta.ElementAtOrDefault(1) < fa.ElementAtOrDefault(1),
+            "timestamp" or "time" or "timetz" => (ta.Length > 0 ? ta[0] : 6) < (fa.Length > 0 ? fa[0] : 6),
+            _ => false,
+        };
+    }
+
+    static string? Family(string? name) => name switch
+    {
+        "smallint" or "integer" or "bigint" => "int",
+        "text" or "character varying" or "character" => "string",
+        "bytea" => "bytes",
+        "bit" or "bit varying" => "bit",
+        "real" or "double precision" => "float",
+        "numeric" => "decimal",
+        "timestamp without time zone" or "timestamp with time zone" => "timestamp",
+        "time without time zone" => "time",
+        "time with time zone" => "timetz",
+        _ => null,
+    };
+
+    /// <summary>
+    /// A type as format_type writes it, on tokens: its words and its numbers ("timestamp(3) without time zone" →
+    /// ("timestamp without time zone", [3])); a null name for any other shape (an array, a quoted or qualified name).
+    /// </summary>
+    static (string? Name, int[] Args) TypeParts(string type)
+    {
+        var words = new List<string>();
+        var args = new List<int>();
+        var depth = 0;
+        foreach (var t in PgTokenizer.Tokenize(type))
+        {
+            if (t.IsTrivia) continue;
+            if (t.Text == "(") depth++;
+            else if (t.Text == ")") depth--;
+            else if (depth == 0 && t.Kind == PgTokenKind.Word) words.Add(t.Text.ToLowerInvariant());
+            else if (depth == 1 && t.Text == ",") { }
+            else if (depth == 1 && t.Kind == PgTokenKind.Number && int.TryParse(t.Text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n)) args.Add(n);
+            else return (null, []);
+        }
+        return depth == 0 ? (string.Join(' ', words), args.ToArray()) : (null, []);
+    }
+
     public string? DropDefault(ModelTable t, ModelColumn c) => _pg.DropDefault(t, c);
+
+    /// <summary>
+    /// A table that has only CockroachDB's implicit rowid key cannot get it back: a lone DROP of an explicit key is refused
+    /// outside a transaction with a matching ADD, and there is no ALTER PRIMARY KEY to rowid (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    public string? KeyChangeRefusal(ModelKey? from, ModelKey? to) =>
+        from != null && to == null
+            ? $"CockroachDB cannot drop the primary key ({string.Join(", ", from.Columns)}) back to its implicit rowid key, so the key stays; create the table anew and copy its rows to change it"
+            : null;
+
+    public bool ReplacesPrimaryKeyInPlace => true;
+
+    /// <summary>ALTER PRIMARY KEY USING COLUMNS, from the implicit rowid key or from another explicit one; its columns must be NOT NULL.</summary>
+    public (string Sql, string OldKeyNote) ReplacePrimaryKey(ModelTable t, ModelKey to) =>
+        ($"ALTER TABLE {PostgresSchemaCompare.QualifiedName(t.Schema, t.Name)} ALTER PRIMARY KEY USING COLUMNS ({string.Join(", ", to.Columns.Select(PostgresSchemaCompare.QuoteName))});",
+         $"CockroachDB keeps the old primary key ({string.Join(", ", t.PrimaryKey?.Columns ?? [])}) as a unique index after ALTER PRIMARY KEY; drop it by hand if it is not wanted");
+
     public string? AddDefault(ModelTable t, ModelColumn c) => _pg.AddDefault(t, c);
     public string AddKey(ModelTable t, ModelKey k, bool primary) => _pg.AddKey(t, k, primary);
     public string DropConstraint(ModelTable t, string name) => _pg.DropConstraint(t, name);

@@ -1008,8 +1008,10 @@ public class DataCompareTests
     }
 
     /// <summary>SQL Server's dialect whose server may sort the key differently from the compare (as Oracle on WE8MSWIN1252).</summary>
-    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
+    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string? why, params string[] never) : IDataCompareDialect
     {
+        public Task<IReadOnlyList<string>> NeverInsertableAsync(System.Data.Common.DbConnection connection, string schema, string table, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(table == "t" ? never : throw new InvalidOperationException("asked for the target only"));
         public System.Collections.Concurrent.ConcurrentQueue<string?> Asked { get; } = new();
         public ValueKind KindOf(string? columnType) => inner.KindOf(columnType);
         public string OrderExpression(string columnExpr, ValueKind kind) => inner.OrderExpression(columnExpr, kind);
@@ -1026,6 +1028,24 @@ public class DataCompareTests
             Asked.Enqueue(columnType);
             return why;
         }
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (CockroachDB: no OVERRIDING SYSTEM VALUE): a sync that would insert into a GENERATED ALWAYS
+    /// identity column is refused with the column named, before a script exists; updates and deletes alone are scripted.
+    /// </summary>
+    [Fact]
+    public async Task A_sync_that_inserts_into_a_generated_always_identity_column_is_refused_by_name()
+    {
+        var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2), Rows(2, 2), p =>
+            p.DataCompareImpl = new KeyOrderCaveatDialect(p.DataCompareImpl!, null, "id"));
+        await using var _ = services;
+        var (start, done) = await CompareAsync(services, notifier, sid);
+        Assert.Equal(1, done.SourceOnly);
+        var ex = Assert.Throws<QuerithmException>(() => services.DataCompare.SyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true }));
+        Assert.Equal("compareIdentity", ex.Code);
+        Assert.Contains("id in dbo.t is GENERATED ALWAYS AS IDENTITY", ex.Message);
+        Assert.DoesNotContain("INSERT", services.DataCompare.SyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = false, Update = true, Delete = true }).Sql);
     }
 
     /// <summary>

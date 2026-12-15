@@ -916,7 +916,10 @@ public class CockroachDbTests
         Assert.DoesNotContain("pg_get_viewdef", sql);
         Assert.Contains("'crdb_internal','pg_extension'", sql);
         Assert.Contains("COALESCE(c.relispartition, false)", sql);
-        Assert.Contains("a.attishidden IS NOT TRUE", sql);
+        // Hidden columns are read with their flag (a user's NOT VISIBLE ones are in the model; OPEN-ITEMS 2026-12-09), and a
+        // view's output columns still leave them out.
+        Assert.Contains("a.attishidden IS TRUE", sql);
+        Assert.Contains("AND attishidden IS NOT TRUE", sql);
         Assert.Contains("LEFT JOIN pv ON pv.schemaname = v.nspname", sql); // view text from pg_views, read once
         Assert.Contains("att AS MATERIALIZED", sql); // the profiled join form (73 s / 110 s → about 0.1 s / 0.2 s on 600 tables)
         Assert.Contains("a.attcollation <> t.typcollation", sql); // collation still compared

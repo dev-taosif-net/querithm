@@ -1,0 +1,157 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Core.Compare;
+using Querithm.Intelligence.PgSql;
+using Querithm.Providers.Postgres;
+using Querithm.Providers.Postgres.CockroachDb;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// OPEN-ITEMS 2026-12-09 (CockroachDB schema and data compare): a user's NOT VISIBLE columns are in the model with their
+/// marker; a primary key changes with ALTER PRIMARY KEY (a lone DROP or ADD is refused there), and a key back to the implicit
+/// rowid is refused with the reason; a type change has USING only when CockroachDB rewrites the column, and one that would
+/// rewrite a key or identity column is refused up front.
+/// </summary>
+public class CockroachDbSchemaCompareRulesTests
+{
+    static readonly CockroachDbSchemaCompare D = new();
+
+    static ModelColumn C(string name, string type, bool nullable = true, bool hidden = false) => new() { Name = name, Type = type, Nullable = nullable, Hidden = hidden };
+
+    static SchemaModel M(params ModelTable[] tables) => new()
+    {
+        Engine = Engine.CockroachDb, ServerVersion = "13.0.0", MajorVersion = 13, Database = "querithm", Schemas = ["public"], Tables = tables, Modules = [],
+    };
+
+    static SchemaMigrationResult Migrate(SchemaModel source, SchemaModel target)
+    {
+        var cmp = SchemaComparer.Compare(source, target, D);
+        var keys = cmp.Items.Where(i => i.Class != CompareClass.Identical).Select(i => i.Key).ToList();
+        return new MigrationScriptBuilder(cmp).Build(keys, [], includeDataLoss: true, "-- h");
+    }
+
+    [Fact]
+    public void A_not_visible_column_is_created_compared_and_changed_with_its_marker()
+    {
+        var table = new ModelTable { Schema = "public", Name = "t", Columns = [C("id", "bigint", false), C("secret", "text", hidden: true)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        Assert.Contains("\"secret\" text NOT VISIBLE", D.CreateTable(table));
+        Assert.Contains("NOT VISIBLE", D.AddColumn(table, table.Columns[1]));
+
+        // Visible on the target, NOT VISIBLE on the source: one ALTER COLUMN … SET NOT VISIBLE, and back.
+        var visible = table with { Columns = [table.Columns[0], table.Columns[1] with { Hidden = false }] };
+        var hide = Migrate(M(table), M(visible));
+        Assert.Contains("ALTER TABLE \"public\".\"t\" ALTER COLUMN \"secret\" SET NOT VISIBLE;", hide.Sql);
+        var show = Migrate(M(visible), M(table));
+        Assert.Contains("ALTER TABLE \"public\".\"t\" ALTER COLUMN \"secret\" SET VISIBLE;", show.Sql);
+        Assert.Contains(SchemaComparer.Compare(M(table), M(visible), D).Items.Single(i => i.Name == "t").Changes, c => c.Contains("VISIBLE → NOT VISIBLE", StringComparison.Ordinal));
+
+        // CockroachDB's own hidden columns stay out of the model; a user's hidden column of another name is kept.
+        Assert.True(CockroachDbSchemaCompare.CockroachHiddenColumn("rowid"));
+        Assert.True(CockroachDbSchemaCompare.CockroachHiddenColumn("crdb_internal_id_shard_16"));
+        Assert.True(CockroachDbSchemaCompare.CockroachHiddenColumn("crdb_internal_idx_expr"));
+        Assert.False(CockroachDbSchemaCompare.CockroachHiddenColumn("secret"));
+    }
+
+    [Fact]
+    public void A_not_visible_column_in_a_saved_file_of_another_engine_is_refused()
+    {
+        var model = new SchemaModel
+        {
+            Engine = Engine.Pg, Database = "db", Schemas = ["public"], Modules = [],
+            Tables = [new ModelTable { Schema = "public", Name = "t", Columns = [C("c", "text", hidden: true)] }],
+        };
+        Assert.Equal("column c of table public.t is NOT VISIBLE, which only CockroachDB has",
+            SchemaFileChecks.Refusal(model, new PostgresSchemaCompare(), new PgLanguageService()));
+        Assert.Null(SchemaFileChecks.Refusal(model with { Engine = Engine.CockroachDb }, D, new PgLanguageService()));
+    }
+
+    [Fact]
+    public void A_key_from_the_implicit_rowid_is_added_with_ALTER_PRIMARY_KEY_and_back_to_rowid_is_refused()
+    {
+        var keyed = new ModelTable { Schema = "public", Name = "t", Columns = [C("id", "bigint", false), C("v", "text")], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var rowid = keyed with { PrimaryKey = null };
+
+        // Source has the explicit key, the target only rowid: one ALTER PRIMARY KEY, no lone ADD PRIMARY KEY.
+        var add = Migrate(M(keyed), M(rowid));
+        Assert.Contains("ALTER TABLE \"public\".\"t\" ALTER PRIMARY KEY USING COLUMNS (\"id\");", add.Sql);
+        Assert.DoesNotContain("ADD CONSTRAINT \"t_pkey\" PRIMARY KEY", add.Sql);
+        Assert.DoesNotContain("DROP CONSTRAINT", add.Sql);
+
+        // Source rowid only, the target keyed: CockroachDB cannot go back to rowid; the key stays, with the reason.
+        var drop = Migrate(M(rowid), M(keyed));
+        Assert.DoesNotContain("DROP CONSTRAINT \"t_pkey\"", drop.Sql);
+        Assert.Contains(drop.Warnings, w => w.Contains("cannot drop the primary key (id) back to its implicit rowid key", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_key_on_other_columns_is_replaced_in_place_and_the_old_key_s_index_is_named()
+    {
+        var byId = new ModelTable { Schema = "public", Name = "t", Columns = [C("id", "bigint", false), C("code", "text", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var byCode = byId with { PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["code"] } };
+        var r = Migrate(M(byCode), M(byId));
+        Assert.Contains("ALTER TABLE \"public\".\"t\" ALTER PRIMARY KEY USING COLUMNS (\"code\");", r.Sql);
+        Assert.DoesNotContain("DROP CONSTRAINT \"t_pkey\"", r.Sql);
+        Assert.Contains(r.Warnings, w => w.Contains("keeps the old primary key (id) as a unique index", StringComparison.Ordinal));
+    }
+
+    // CockroachDB v26.2's own classification (docs "Alter column data types"; ClassifyConversion): what rewrites the column.
+    [Theory]
+    [InlineData("character varying(10)", "character varying(20)", false)]
+    [InlineData("character varying(20)", "character varying(10)", false)] // only checks the values
+    [InlineData("character(5)", "text", false)]
+    [InlineData("bigint", "integer", false)]
+    [InlineData("numeric(10,2)", "numeric(12,3)", false)]
+    [InlineData("numeric(10,2)", "numeric(12,1)", true)]
+    [InlineData("numeric(10,2)", "numeric", true)] // scale 2 → 0
+    [InlineData("timestamp(3) without time zone", "timestamp without time zone", false)]
+    [InlineData("timestamp without time zone", "timestamp(3) with time zone", true)]
+    [InlineData("timestamp without time zone", "timestamp with time zone", false)]
+    [InlineData("numeric(10,2)", "text", true)]
+    [InlineData("integer", "text", true)]
+    [InlineData("text", "bytea", true)]
+    [InlineData("text", "text[]", true)]
+    [InlineData("text", "public.\"Mood\"", true)]
+    public void A_type_change_has_USING_only_when_CockroachDB_rewrites_the_column(string from, string to, bool rewrites)
+    {
+        Assert.Equal(rewrites, CockroachDbSchemaCompare.Rewrites(C("c", from), C("c", to)));
+        var t = new ModelTable { Schema = "public", Name = "t", Columns = [C("id", "bigint", false), C("c", from)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var r = Migrate(M(t with { Columns = [t.Columns[0], C("c", to)] }), M(t));
+        Assert.Contains($"ALTER COLUMN \"c\" TYPE {to}{(rewrites ? $" USING \"c\"::{to}" : "")};", r.Sql);
+        Assert.Empty(r.Warnings); // a plain column: CockroachDB runs it either way
+
+        // In the primary key only a change without a rewrite is possible, and the key itself is left alone.
+        var keyed = t with { PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["c"] } };
+        var k = Migrate(M(keyed with { Columns = [t.Columns[0], C("c", to)] }), M(keyed));
+        Assert.DoesNotContain("PRIMARY KEY", k.Sql);
+        Assert.DoesNotContain("DROP CONSTRAINT", k.Sql);
+        Assert.Equal(!rewrites, k.Sql.Contains("TYPE ", StringComparison.Ordinal));
+        if (rewrites) Assert.Contains("it is part of the primary key", Assert.Single(k.Warnings));
+        else Assert.Empty(k.Warnings);
+    }
+
+    [Fact]
+    public void An_identity_column_is_not_rewritten_and_one_widened_is()
+    {
+        var id = C("n", "integer") with { Identity = "by default" };
+        var t = new ModelTable { Schema = "public", Name = "t", Columns = [id] };
+        var text = Migrate(M(t with { Columns = [id with { Type = "numeric(10,0)" }] }), M(t));
+        Assert.DoesNotContain("TYPE ", text.Sql);
+        Assert.Contains(text.Warnings, w => w.Contains("owns a sequence", StringComparison.Ordinal));
+        Assert.Contains("ALTER COLUMN \"n\" TYPE bigint;", Migrate(M(t with { Columns = [id with { Type = "bigint" }] }), M(t)).Sql);
+    }
+
+    [Fact]
+    public void Dropped_columns_of_the_old_key_go_after_the_new_key_and_stay_with_a_key_that_stays()
+    {
+        var target = new ModelTable { Schema = "public", Name = "t", Columns = [C("old", "bigint", false), C("id", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["old"] } };
+        var source = target with { Columns = [target.Columns[1]], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var r = Migrate(M(source), M(target));
+        var key = r.Sql.IndexOf("ALTER PRIMARY KEY USING COLUMNS (\"id\")", StringComparison.Ordinal);
+        Assert.True(key > 0 && r.Sql.IndexOf("DROP COLUMN \"old\"", StringComparison.Ordinal) > key, r.Sql);
+
+        var stays = Migrate(M(source with { PrimaryKey = null }), M(target));
+        Assert.DoesNotContain("DROP COLUMN", stays.Sql);
+        Assert.Contains(stays.Warnings, w => w.Contains("public.t.old is not dropped", StringComparison.Ordinal) || w.Contains("old is not dropped", StringComparison.Ordinal));
+    }
+}

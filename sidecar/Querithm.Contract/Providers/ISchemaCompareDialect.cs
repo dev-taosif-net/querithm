@@ -25,6 +25,11 @@ public sealed record ModelColumn
     public string? Identity { get; init; }
     /// <summary>Only when it differs from the database (SQL Server) or type (PostgreSQL) default.</summary>
     public string? Collation { get; init; }
+    /// <summary>
+    /// CockroachDB: a user's NOT VISIBLE column (left out of SELECT *); CockroachDB's own hidden columns (rowid, hash-shard
+    /// and expression-index columns) are not in the model. False everywhere else, and in files saved before it.
+    /// </summary>
+    public bool Hidden { get; init; }
 }
 
 public sealed record ModelKey
@@ -280,6 +285,12 @@ public interface ISchemaCompareDialect : IRenameScripts
     string[] AlterColumn(ModelTable t, ModelColumn from, ModelColumn to);
     /// <summary>Why the change from → to cannot be scripted as ALTER COLUMN (identity on SQL Server), or null.</summary>
     string? AlterColumnRefusal(ModelColumn from, ModelColumn to);
+
+    /// <summary>
+    /// <see cref="AlterColumnRefusal(ModelColumn, ModelColumn)"/> where the tables matter too (CockroachDB rewrites no key
+    /// column): what Core asks. <paramref name="from"/> already has a confirmed rename's new name.
+    /// </summary>
+    string? AlterColumnRefusal(ModelTable target, ModelTable source, ModelColumn from, ModelColumn to) => AlterColumnRefusal(from, to);
     string? DropDefault(ModelTable t, ModelColumn c);
     string? AddDefault(ModelTable t, ModelColumn c);
     /// <summary>SQL Server cannot change a column's type under an index, key, check or default; PostgreSQL rebuilds them itself.</summary>
@@ -299,6 +310,17 @@ public interface ISchemaCompareDialect : IRenameScripts
 
     /// <summary>Phase D7: why a primary key cannot change from <paramref name="from"/> to <paramref name="to"/> in place (TiDB clustered keys), or null.</summary>
     string? KeyChangeRefusal(ModelKey? from, ModelKey? to) => null;
+
+    /// <summary>
+    /// A primary key changes by one statement (<see cref="ReplacePrimaryKey"/>), never by DROP CONSTRAINT then ADD: a key that
+    /// stays on its columns is left alone when one of them is retyped or renamed. CockroachDB, which refuses a DROP of a
+    /// primary key without the matching ADD in the same transaction (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    bool ReplacesPrimaryKeyInPlace => false;
+
+    /// <summary>The statement that makes <paramref name="to"/> the primary key of <paramref name="t"/>, and what it leaves behind of an explicit old key.</summary>
+    (string Sql, string OldKeyNote) ReplacePrimaryKey(ModelTable t, ModelKey to) => throw new NotSupportedException("This engine drops and adds a primary key.");
+
     /// <summary>Phase D7: the statement that changes the target table's <see cref="ModelTable.Options"/> to the source's, or null.</summary>
     string? AlterTableOptions(ModelTable target, ModelTable source) => null;
 

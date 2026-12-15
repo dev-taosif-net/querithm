@@ -169,6 +169,14 @@ public interface IDataCompareDialect
     string? SyncNote => null;
 
     /// <summary>
+    /// The columns of a target table no INSERT can give a value (CockroachDB's GENERATED ALWAYS identity: it has no OVERRIDING
+    /// SYSTEM VALUE), read on the compare's own connection to it; a sync script that inserts into one is refused. None on
+    /// an engine whose script can write them (<see cref="IdentityInsert"/>, <see cref="InsertOverriding"/>).
+    /// </summary>
+    Task<IReadOnlyList<string>> NeverInsertableAsync(System.Data.Common.DbConnection connection, string schema, string table, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<string>>([]);
+
+    /// <summary>
     /// Phase D4 S11: the engine stores an empty string as NULL (Oracle), so a compare with it on either side counts '' and
     /// NULL as one value — the difference could never be synced away.
     /// </summary>

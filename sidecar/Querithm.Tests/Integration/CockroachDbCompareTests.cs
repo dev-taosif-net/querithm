@@ -106,6 +106,57 @@ public class CockroachDbCompareTests
         }
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a user's NOT VISIBLE column is compared and created with its marker, and a table with only the
+    /// implicit rowid key gets the source's explicit key through ALTER PRIMARY KEY (a lone ADD PRIMARY KEY was refused); the
+    /// other direction (explicit key → rowid) leaves the key with the reason. Both ways, then compared again.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Not_visible_columns_and_a_key_from_rowid_compare_and_migrate_both_ways()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (_, admin) = await TestCockroach.OpenAsync(h);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        string keyed = $"q_cmp_key_{suffix}", rowid = $"q_cmp_rowid_{suffix}";
+        await Ok(h, admin, $"CREATE DATABASE {keyed}; CREATE DATABASE {rowid}");
+        try
+        {
+            var (_, k) = await TestCockroach.OpenAsync(h, database: keyed);
+            var (_, r) = await TestCockroach.OpenAsync(h, database: rowid);
+            await Ok(h, k, "CREATE TABLE t (id INT8 NOT NULL PRIMARY KEY, v STRING, secret STRING NOT VISIBLE)");
+            await Ok(h, r, "CREATE TABLE t (id INT8 NOT NULL, v STRING)");
+            async Task<SchemaCompareResult> Compare(string from, string fromDb, string to, string toDb) => await h.Rpc.SchemaCompareRun(new SchemaCompareParams
+            {
+                Source = new CompareSide { SessionId = from, Database = fromDb, Schema = "public" }, Target = new CompareSide { SessionId = to, Database = toDb, Schema = "public" },
+            });
+
+            // keyed → rowid: the target is rowid-only and lacks the hidden column.
+            var cmp = await Compare(k, keyed, r, rowid);
+            var t = cmp.Items.Single(i => i.Name == "t");
+            Assert.Equal(CompareClass.Different, t.Class);
+            Assert.Contains(t.Changes, c => c.Contains("secret") && c.Contains("NOT VISIBLE"));
+            var migration = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = [t.Key], IncludeDataLoss = true });
+            Assert.Contains("ALTER PRIMARY KEY USING COLUMNS (\"id\")", migration.Sql);
+            Assert.Contains("NOT VISIBLE", migration.Sql);
+            var run = await RunLongAsync(h, r, migration.Sql);
+            Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{migration.Sql}");
+            var again = await Compare(k, keyed, r, rowid);
+            Assert.Equal(CompareClass.Identical, again.Items.Single(i => i.Name == "t").Class);
+
+            // rowid → keyed: CockroachDB cannot go back to rowid; the key stays and the script says why.
+            await Ok(h, r, "DROP TABLE t; CREATE TABLE t (id INT8 NOT NULL, v STRING, secret STRING NOT VISIBLE)");
+            var back = await Compare(r, rowid, k, keyed);
+            var tb = back.Items.Single(i => i.Name == "t");
+            var refused = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = back.CompareId, Keys = [tb.Key], IncludeDataLoss = true });
+            Assert.DoesNotContain("DROP CONSTRAINT", refused.Sql);
+            Assert.Contains(refused.Warnings, w => w.Contains("implicit rowid key", StringComparison.Ordinal));
+        }
+        finally
+        {
+            await Ok(h, admin, $"DROP DATABASE IF EXISTS {keyed} CASCADE; DROP DATABASE IF EXISTS {rowid} CASCADE");
+        }
+    }
+
     /// <summary>Key values each type's comparer must see in the server's own order (ties and look-alikes included).</summary>
     public static TheoryData<string, string[]> KeyTypes => new()
     {
@@ -156,6 +207,68 @@ public class CockroachDbCompareTests
     [InlineData("vector(3)")]
     public void Types_without_a_proven_order_are_refused_as_keys(string type) =>
         Assert.Equal(ValueKind.Unordered, new CockroachDbDataCompare().KindOf(type));
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: type changes as CockroachDB takes them (no USING where nothing is rewritten, so a key column can
+    /// be widened; a rewrite of a plain column with USING), and a sync into a GENERATED ALWAYS identity refused by name,
+    /// while a BY DEFAULT one is scripted.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Type_changes_run_and_a_sync_into_a_generated_always_identity_is_refused()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (p, admin) = await TestCockroach.OpenAsync(h);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        string src = $"q_cmp_ty_src_{suffix}", tgt = $"q_cmp_ty_tgt_{suffix}", schema = TestCockroach.NewSchema();
+        await Ok(h, admin, $"CREATE DATABASE {src}; CREATE DATABASE {tgt}");
+        try
+        {
+            var (_, s) = await TestCockroach.OpenAsync(h, database: src);
+            var (_, t) = await TestCockroach.OpenAsync(h, database: tgt);
+            await Ok(h, s, "CREATE TABLE t (id INT8 NOT NULL PRIMARY KEY, v STRING(40), d DECIMAL(12,1), n STRING)");
+            await Ok(h, t, "CREATE TABLE t (id INT4 NOT NULL PRIMARY KEY, v STRING(10), d DECIMAL(10,2), n INT8); INSERT INTO t VALUES (1, 'a', 1.25, 7)");
+            async Task<SchemaCompareResult> Compare() => await h.Rpc.SchemaCompareRun(new SchemaCompareParams
+            {
+                Source = new CompareSide { SessionId = s, Database = src, Schema = "public" }, Target = new CompareSide { SessionId = t, Database = tgt, Schema = "public" },
+            });
+            var cmp = await Compare();
+            var migration = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = [cmp.Items.Single(i => i.Name == "t").Key], IncludeDataLoss = true });
+            Assert.Empty(migration.Warnings);
+            var run = await RunLongAsync(h, t, migration.Sql);
+            Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{migration.Sql}");
+            Assert.Equal(CompareClass.Identical, (await Compare()).Items.Single(i => i.Name == "t").Class);
+
+            await Ok(h, admin, $"""
+                CREATE SCHEMA {schema};
+                CREATE TABLE {schema}.src (id INT8 PRIMARY KEY, v STRING);
+                CREATE TABLE {schema}.always (id INT8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v STRING);
+                CREATE TABLE {schema}.dflt (id INT8 GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v STRING);
+                INSERT INTO {schema}.src VALUES (1, 'one');
+                """);
+            h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+            await Task.Delay(100);
+            await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+            foreach (var target in new[] { "always", "dflt" })
+            {
+                DataCompareSide Side(string table) => new() { SessionId = admin, Database = TestCockroach.Database, Schema = schema, Table = table };
+                var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Side("src"), Target = Side(target) });
+                DataCompareProgressEvent? done = null;
+                for (var i = 0; i < 600 && done == null; i++)
+                {
+                    done = h.Notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done);
+                    if (done == null) await Task.Delay(50);
+                }
+                Assert.True(done is { Error: null, SourceOnly: 1 }, done?.Error);
+                var sync = new DataSyncSqlParams { CompareId = start.CompareId, Insert = true };
+                if (target == "dflt") await Ok(h, admin, (await h.Rpc.DataCompareSyncSql(sync)).Sql);
+                else Assert.Contains("id in", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => h.Rpc.DataCompareSyncSql(sync))).Message);
+            }
+        }
+        finally
+        {
+            await Ok(h, admin, $"DROP DATABASE IF EXISTS {src} CASCADE; DROP DATABASE IF EXISTS {tgt} CASCADE; DROP SCHEMA IF EXISTS {schema} CASCADE");
+        }
+    }
 
     [IntegrationFact]
     public async Task Two_tables_compare_and_the_sync_script_makes_them_equal()

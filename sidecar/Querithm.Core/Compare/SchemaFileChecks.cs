@@ -86,6 +86,7 @@ public static class SchemaFileChecks
             foreach (var c in t.Columns)
             {
                 var col = $"column {c.Name} of {at}";
+                if (c.Hidden && m.Engine != Engine.CockroachDb) return $"{col} is NOT VISIBLE, which only CockroachDB has";
                 if ((Expression(c.Type, ExpressionPart.Type, $"the type of {col}") ?? Expression(c.Default, ExpressionPart.Expression, $"the default of {col}")
                     ?? Expression(c.Computed, ExpressionPart.Expression, $"the expression of {col}") ?? (d.QuotesCollationName ? QuotedName(c.Collation, $"the collation of {col}") : Name(d, c.Collation, $"the collation of {col}"))
                     ?? Identity(c.Identity, $"the identity of {col}")) is { } bad) return bad;
