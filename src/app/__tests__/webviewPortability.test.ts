@@ -35,7 +35,7 @@ function scanSource(name: string, text: string): string[] {
   // Parsing every source file took about 3.7 s alone and timed out under a loaded full run; only the few files that
   // hold a word a finding needs are parsed (an identifier and a class or style value always appear in the text).
   if (!NEEDLES.some((w) => text.includes(w))) return [];
-  const sf =ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, name.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const sf = ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, name.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const found: string[] = [];
   const at = (n: ts.Node) => `${name}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`;
   const visit = (n: ts.Node) => {

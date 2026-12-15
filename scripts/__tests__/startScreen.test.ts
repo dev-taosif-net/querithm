@@ -39,7 +39,9 @@ function withoutBlocks(text: string, starts: RegExp): string {
   for (let m = starts.exec(out); m; m = starts.exec(out)) {
     let depth = 0;
     let end = m.index;
-    for (let i = out.indexOf("{", m.index); i < out.length; i++) {
+    const open = out.indexOf("{", m.index);
+    if (open < 0) break; // malformed: no block follows
+    for (let i = open; i < out.length; i++) {
       if (out[i] === "{") depth++;
       else if (out[i] === "}" && --depth === 0) {
         end = i + 1;

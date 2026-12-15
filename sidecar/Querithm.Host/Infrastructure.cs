@@ -132,7 +132,11 @@ public sealed class ScrubbingLoggerProvider : ILoggerProvider
         if (ex != null) line += Environment.NewLine + LogScrubber.Scrub(ex.ToString());
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                if (_echo) Console.Error.WriteLine(line); // the file is closed; stderr still gets it
+                return;
+            }
             if (_echo || _file == null) Console.Error.WriteLine(line);
             if (_file == null) return;
             try

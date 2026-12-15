@@ -12,6 +12,8 @@ CERT_PASSWORD="$MSSQL_SA_PASSWORD"
 
 /opt/mssql/bin/sqlservr &
 server=$!
+# bash is PID 1 here and ignores SIGTERM: pass `docker compose stop` on to SQL Server, so it shuts down cleanly.
+trap 'kill -TERM "$server" 2> /dev/null' TERM INT
 
 sql() { # host, statement: one value per line, no headers
   "$SQLCMD" -C -b -S "$1" -U sa -P "$MSSQL_SA_PASSWORD" -h -1 -y 0 -Q "SET NOCOUNT ON; $2" | tr -d ' \r'
@@ -67,3 +69,4 @@ join() {
 # `docker compose up --wait` reports the container unhealthy with this script's lines in its log.
 join || echo "secondary.sh: the availability group could not be set up" >&2
 wait "$server"
+wait "$server" # a trapped TERM ends the first wait early: wait again for SQL Server's own shutdown
