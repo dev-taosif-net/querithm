@@ -2,11 +2,8 @@ using System.Diagnostics;
 using Querithm.Contract;
 using Querithm.Core;
 using Querithm.Core.Logging;
-using Querithm.Providers.DuckDb;
 using Querithm.Providers.MySql;
-using Querithm.Providers.Oracle;
 using Querithm.Providers.Postgres;
-using Querithm.Providers.Sqlite;
 using Querithm.Providers.SqlServer;
 
 namespace Querithm.Tests;
@@ -16,6 +13,9 @@ namespace Querithm.Tests;
 /// database, user, secret, TLS keywords), detection from a new profile's placeholder engine, and refusal of junk input
 /// (§13 rule: validate untrusted RPC input). SQLite and DuckDB never read a connection string. Oracle joined on 2026-11-15
 /// (out of the hidden-engine flag): its Easy Connect and descriptor strings are Oracle's, and the others' stay theirs.
+/// TiDB, ClickHouse and CockroachDB joined on 2026-12-15 (they left the flag on 2026-12-14): the host registers the
+/// shipped providers in the shipped order (<see cref="Querithm.Host.EngineSetup.Providers"/>), so the ranking here is the
+/// one users get.
 /// </summary>
 public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
 {
@@ -23,7 +23,7 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
     readonly TestHost _host;
 
     public ConnectionStringPasteMatrixTests() =>
-        _host = new TestHost(new SqlServerProvider(), new PostgresProvider(), new MySqlProvider(), new SqliteProvider(), new DuckDbProvider(_dir), new OracleProvider(_dir));
+        _host = new TestHost(Querithm.Host.EngineSetup.Providers(_dir));
 
     public async ValueTask DisposeAsync()
     {
@@ -34,7 +34,12 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
     static Profile Basis(Engine engine) => new()
     {
         Id = "", Name = "", Engine = engine, Host = "localhost",
-        Auth = engine switch { Engine.Mssql => AuthKind.Sql, Engine.Pg or Engine.MySql or Engine.Oracle => AuthKind.Password, _ => AuthKind.None },
+        Auth = engine switch
+        {
+            Engine.Mssql => AuthKind.Sql,
+            Engine.Pg or Engine.MySql or Engine.Oracle or Engine.TiDb or Engine.ClickHouse or Engine.CockroachDb => AuthKind.Password,
+            _ => AuthKind.None,
+        },
         Username = null, Environment = EnvironmentKind.Dev, TimeoutS = 15,
     };
 
@@ -191,7 +196,66 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
 
     // ---- regressions: engine detection when several drivers read every keyword ----
 
-    public static TheoryData<Engine> EveryBasis => new() { Engine.Mssql, Engine.Pg, Engine.MySql, Engine.Sqlite, Engine.DuckDb, Engine.Oracle };
+    public static TheoryData<Engine> EveryBasis => new()
+    {
+        Engine.Mssql, Engine.Pg, Engine.MySql, Engine.Sqlite, Engine.DuckDb, Engine.Oracle, Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb,
+    };
+
+    [Fact]
+    public void Every_basis_is_every_engine_the_host_registers()
+    {
+        var registered = Querithm.Host.EngineSetup.Providers(_dir).Select(p => p.Engine).Order().ToArray();
+        Assert.Equal(registered, ((IEnumerable<object[]>)EveryBasis).Select(row => (Engine)row[0]).Order().ToArray());
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryBasis))]
+    public async Task Typical_tidb_strings_are_tidb_from_every_basis(Engine editor)
+    {
+        // TiDB's port (4000) is what tells it from MySQL: the same keywords on 3306 stay MySQL (Typical_mysql_… above).
+        foreach (var cs in new[]
+        {
+            "Server=tidb.example.test;Port=4000;User ID=root;Password=pw;Database=shop",
+            "Server=tidb.example.test;Port=4000;Uid=root;Pwd=pw;Database=shop;SslMode=Required",
+        })
+        {
+            var r = await Parse(cs, editor);
+            Assert.True(r.Profile.Engine == Engine.TiDb, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            Assert.Equal((4000, "pw", "shop"), (r.Profile.Port, r.Secret, r.Profile.DatabaseDefault));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryBasis))]
+    public async Task Typical_cockroachdb_strings_are_cockroachdb_from_every_basis(Engine editor)
+    {
+        foreach (var cs in new[]
+        {
+            "Host=crdb.example.test;Port=26257;Username=app;Password=pw;Database=defaultdb",
+            "postgresql://app:pw@crdb.example.test:26257/defaultdb?sslmode=verify-full",
+        })
+        {
+            var r = await Parse(cs, editor);
+            Assert.True(r.Profile.Engine == Engine.CockroachDb, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            Assert.Equal((26257, "pw", "defaultdb"), (r.Profile.Port, r.Secret, r.Profile.DatabaseDefault));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryBasis))]
+    public async Task Typical_clickhouse_strings_are_clickhouse_from_every_basis(Engine editor)
+    {
+        foreach (var (cs, port) in new (string, int)[]
+        {
+            ("Host=ch.example.test;Port=8443;Protocol=https;Username=reader;Password=pw;Database=web", 8443),
+            ("Host=ch.example.test;Port=8123;Username=reader;Password=pw;Database=web;Compression=false", 8123),
+        })
+        {
+            var r = await Parse(cs, editor);
+            Assert.True(r.Profile.Engine == Engine.ClickHouse, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            Assert.Equal((port, "pw", "web", "reader"), (r.Profile.Port, r.Secret, r.Profile.DatabaseDefault, r.Profile.Username));
+        }
+    }
 
     // Npgsql reads Server / Port / User ID / Password / Database too: before the fix this tied at 0 unknown and
     // PostgreSQL won by registration order from a new profile's placeholder (SQL Server) basis.
@@ -207,7 +271,10 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
         })
         {
             var r = await Parse(cs, editor);
-            Assert.True(r.Profile.Engine == Engine.MySql, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            // Without a port, MySQL and TiDB read the string alike, so a TiDB profile keeps its engine (the editor's
+            // engine wins a tie); with MySQL's port it is MySQL from every basis.
+            var expected = editor == Engine.TiDb && !cs.Contains("Port=", StringComparison.Ordinal) ? Engine.TiDb : Engine.MySql;
+            Assert.True(r.Profile.Engine == expected, $"{editor}: '{cs}' read as {r.Profile.Engine}, expected {expected}");
             Assert.Equal("pw", r.Secret);
             Assert.Equal("shop", r.Profile.DatabaseDefault);
         }
@@ -226,7 +293,11 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
         })
         {
             var r = await Parse(cs, editor);
-            Assert.True(r.Profile.Engine == Engine.Pg, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            // Without a port, PostgreSQL and CockroachDB read the string (keywords or URI) alike, so a CockroachDB profile
+            // keeps its engine (the editor's engine wins a tie); with PostgreSQL's port it is PostgreSQL from every basis.
+            var expected = editor == Engine.CockroachDb && !cs.Contains("Port=", StringComparison.Ordinal) && !cs.Contains(":5432", StringComparison.Ordinal)
+                ? Engine.CockroachDb : Engine.Pg;
+            Assert.True(r.Profile.Engine == expected, $"{editor}: '{cs}' read as {r.Profile.Engine}, expected {expected}");
             Assert.Equal("pw", r.Secret);
         }
     }
