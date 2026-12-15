@@ -355,7 +355,7 @@ public sealed class SqlServerMetadata : IMetadataProvider
     {
         await using var cmd = c.CreateCommand();
         cmd.CommandText = """
-            DECLARE @oid int = COALESCE(OBJECT_ID(@name), @id);
+            DECLARE @oid int = COALESCE(@id, OBJECT_ID(@name));
             SELECT 'uses', COALESCE(rs.name, d.referenced_schema_name, 'dbo'), d.referenced_entity_name, RTRIM(ro.type), d.referenced_id, d.referenced_database_name
             FROM sys.sql_expression_dependencies d
             LEFT JOIN sys.objects ro ON ro.object_id = d.referenced_id
@@ -368,7 +368,8 @@ public sealed class SqlServerMetadata : IMetadataProvider
             JOIN sys.schemas s ON s.schema_id = o.schema_id
             WHERE d.referenced_id = @oid
             """;
-        cmd.Parameters.Add(Param(cmd, "@id", obj.ObjectId is { } id ? (int)id : DBNull.Value));
+        // By name, as for definitions. A table type is the exception: OBJECT_ID does not find it, but finds a table of its name.
+        cmd.Parameters.Add(Param(cmd, "@id", obj.Kind == ObjectKind.Type && obj.ObjectId is { } id ? (int)id : DBNull.Value));
         cmd.Parameters.Add(Param(cmd, "@name", ObjectNameSql(obj)));
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var list = new List<Dependency>();

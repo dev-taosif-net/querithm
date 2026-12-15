@@ -313,6 +313,17 @@ public sealed class MigrationScriptBuilder
         var dropped = d.Dropped.ToList();
         var added = d.Added.ToList();
         var altered = d.Altered.ToList();
+        // A key the engine keeps as it is (TiDB's clustered keys): its columns can neither go nor be made again. Where one is
+        // computed, the server also refuses every change of a column it reads, a rename or a default included, through
+        // other computed columns too (3108, 3106, 8200; measured on TiDB 8.5.8): `read` stays exactly as it is.
+        var keyStays = _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null;
+        var fixedKeys = keyStays && !_d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } fixedKey
+            ? t.Columns.Where(c => c.Computed != null && fixedKey.Columns.Contains(c.Name, _names)).ToList() : [];
+        var read = new HashSet<string>(_names);
+        for (var open = new Queue<ModelColumn>(fixedKeys); open.TryDequeue(out var c);)
+            foreach (var u in t.Columns.Where(x => (c.Uses ?? []).Contains(x.Name, _names)))
+                if (read.Add(u.Name)) open.Enqueue(u);
+        string StaysFor() => $"the primary key column {string.Join(", ", fixedKeys.Select(k => k.Name))} is computed from it, and that key cannot be changed";
         // Confirmed renames: the target column keeps its data under the new name. The renames run after what blocks
         // them is out of the way, and before anything that names the column by its new name.
         var renameSteps = new List<(string Sql, string Comment)>();
@@ -326,6 +337,11 @@ public sealed class MigrationScriptBuilder
             if (oldCol == null || newCol == null) continue;
             dropped.Remove(oldCol);
             added.Remove(newCol);
+            if (read.Contains(oldCol.Name))
+            {
+                _warnings.Add($"{name}.{oldCol.Name} is not renamed to {newCol.Name}: {StaysFor()}.");
+                continue;
+            }
             renameSteps.Add((_d.RenameColumn(t, oldCol.Name, newCol.Name), $"rename column {name}.{oldCol.Name} to {newCol.Name}"));
             renamedFrom.Add(oldCol.Name);
             renamedTo.Add(newCol.Name);
@@ -339,28 +355,36 @@ public sealed class MigrationScriptBuilder
             foreach (var c in dropped) _skipped.Add($"drop column {name}.{c.Name}");
             dropped.Clear();
         }
+        foreach (var c in dropped.Where(c => read.Contains(c.Name)).ToList())
+        {
+            _warnings.Add($"{name}.{c.Name} is not dropped: {StaysFor()}.");
+            dropped.Remove(c);
+        }
         // Columns whose change needs the column dropped and added (computed ones), refused, or held back (data loss).
         var replace = new List<(ModelColumn From, ModelColumn To)>();
         var alter = new List<(ModelColumn From, ModelColumn To)>();
         // The target's key under the confirmed renames' new names, as `was` names its column below.
         var keyed = t.PrimaryKey is { } tk ? t with { PrimaryKey = tk with { Columns = tk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).ToArray() } } : t;
-        // A key the engine keeps as it is (TiDB's clustered keys): its columns can neither go nor be made again.
-        var keyStays = _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null;
-        // Computed key columns where a key changes only in place (CockroachDB) or not at all: they cannot be dropped and added again, so
+        // Computed key columns where a key changes only in place (CockroachDB): they cannot be dropped and added again, so
         // what they read keeps its type and stays; its rename, nullability, default and visibility change under them, and a
         // rename rewrites their expression on the server (measured v26.2.13).
-        var computedKeys = (_d.ReplacesPrimaryKeyInPlace || keyStays) && t.PrimaryKey is { } held
+        var computedKeys = _d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } held
             ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _names)).ToList() : [];
         // The computed key column that reads a target column, by the name that column has after the confirmed renames.
         ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _names.Equals(newNames.GetValueOrDefault(u, u), column)));
         // One goes only after a new key took over from it (below), with the computed key column that reads it.
-        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (keyStays || s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
+        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
         {
             _warnings.Add($"{name}.{c.Name} is not dropped: the primary key column {KeyReading(c.Name)!.Name} is computed from it.");
             dropped.Remove(c);
         }
         foreach (var (was, now) in altered)
         {
+            if (read.Contains(was.Name))
+            {
+                _warnings.Add($"{name}.{now.Name} is not changed: {StaysFor()}.");
+                continue;
+            }
             if (computedKeys.Any(k => _names.Equals(newNames.GetValueOrDefault(k.Name, k.Name), was.Name)))
             {
                 // Only the confirmed renames differ: the server rewrites the expression with them.

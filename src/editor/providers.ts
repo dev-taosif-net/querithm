@@ -240,6 +240,8 @@ const isNavKey = (k: number) => {
 const mayRefresh = (editor: monaco.editor.ICodeEditor) => {
   const model = editor.getModel();
   if (model && navigated.has(model)) return false;
+  // The focused row is the status row ("Loading schema…"): no pick to keep, and the names it waits for must replace it.
+  if (model && statusOnTop.has(model)) return true;
   return !(suggestWidgetVisible(editor) && suggestRowFocused(editor) && !suggestListManual(editor));
 };
 
@@ -781,12 +783,14 @@ const NAME_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", 
 
 /**
  * Why no table or column is listed, as the list's first row: the schema is still loading, failed to load, or the
- * server is disconnected. Accepting it changes nothing (it re-inserts what was typed). Shown only where names belong.
+ * server is disconnected. Accepting it changes nothing. Shown only where names belong, and only before a word is typed:
+ * with one, Monaco would rank it over an exact keyword (its filter text had to be the word), so Ctrl+Space then Enter
+ * after `FRO` would take this row, not FROM, and a disconnected tab would open a list at every word (review 2026-12-15).
  */
 function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string }, typed: string, range: monaco.IRange): monaco.languages.CompletionItem | null {
   // Shown until names are there: an index without objects (a first refresh still running, a read that failed with
   // nothing cached) says nothing by itself (completion audit M21).
-  if (ctx.schema?.objects.length || !NAME_CLAUSES.has(c.clause) || c.slot === "alias" || c.slot === "name") return null;
+  if (typed || ctx.schema?.objects.length || !NAME_CLAUSES.has(c.clause) || c.slot === "alias" || c.slot === "name") return null;
   const tab = useTabs.getState().tabs[ctx.tabId];
   if (!tab?.profileId) return null;
   let label: string;
@@ -796,7 +800,8 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
     const entry = tabSnapshot(tab);
     if (!tabScope(tab)) return null; // no database picked: nothing to load
     // Read, and the database has no objects; or a session's own view before its first run (nothing to read yet, D0d).
-    if (entry?.index && (entry.status === "fresh" || (entry.status === "empty" && entry.sessionId))) return null;
+    // (Stale with a refresh stored: read and empty, then changed by a transaction still open.)
+    if (entry?.index && (entry.status === "fresh" || (entry.status === "stale" && entry.snapshot?.refreshedAt != null) || (entry.status === "empty" && entry.sessionId))) return null;
     // A load or refresh running says loading, whatever failed before it (M18).
     if (entry && entry.status !== "loading" && entry.status !== "refreshing" && (entry.failedAt || entry.status === "error")) {
       label = "Schema not loaded";
@@ -808,7 +813,7 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
     // Not Text: the editors set `suggest.showWords: false` (editors.ts), which drops every item of that kind, so the row
     // never showed (found by smoke-ui, 2026-12-15).
     label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
-    insertText: typed, filterText: typed || label, sortText: "!", range,
+    insertText: "", filterText: label, sortText: "!", range,
   };
 }
 

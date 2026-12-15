@@ -549,6 +549,9 @@ public sealed class TiDbCompareRulesTests
     [InlineData("type")]
     [InlineData("drop")]
     [InlineData("drop both")]
+    [InlineData("nullability")]
+    [InlineData("rename")]
+    [InlineData("through another")]
     public void A_column_a_clustered_computed_key_reads_stays_as_it_is(string change)
     {
         var x = new ModelColumn { Name = "x", Type = "bigint" };
@@ -562,14 +565,24 @@ public sealed class TiDbCompareRulesTests
         var source = change switch
         {
             "type" => target with { Columns = [x with { Type = "int" }, id, v] },
+            "nullability" => target with { Columns = [x with { Nullable = !x.Nullable }, id, v] },
+            "rename" => target with { Columns = [x with { Name = "z" }, id with { Computed = "`z` + 1", Uses = ["z"] }, v] },
+            "through another" => target with { Columns = [x with { Type = "int" }, v with { Computed = null, Uses = null, Persisted = false }, id] },
             "drop" => target with { Columns = [id with { Computed = null, Uses = null, Persisted = false }, v] },
             _ => target with { Columns = [v], PrimaryKey = null, Indexes = [] },
         };
+        // x → v → id: the key reads x through another computed column, which is to become a plain one.
+        if (change == "through another")
+            target = target with { Columns = [x, v with { Computed = "`x` + 1", Persisted = true, Uses = ["x"] }, id with { Computed = "`v` + 1", Uses = ["v"] }] };
+        if (change == "through another") source = source with { Columns = [source.Columns[0], source.Columns[1], target.Columns[2]] };
         SchemaModel M(ModelTable t) => new() { Engine = Engine.TiDb, ServerVersion = "8.5.8", MajorVersion = 8, Database = "db", Schemas = ["db"], Tables = [t], Modules = [] };
         var cmp = SchemaComparer.Compare(M(source), M(target), D);
-        var r = new MigrationScriptBuilder(cmp).Build([cmp.Items.Single(i => i.Name == "t").Key], [], includeDataLoss: true, "-- h");
+        var key = cmp.Items.Single(i => i.Name == "t").Key;
+        var r = new MigrationScriptBuilder(cmp).Build([key], change == "rename" ? [new PossibleRename { TableKey = key, From = "x", To = "z", Type = "bigint" }] : [], includeDataLoss: true, "-- h");
         Assert.DoesNotContain("DROP COLUMN", r.Sql);
         Assert.DoesNotContain("MODIFY COLUMN", r.Sql);
+        Assert.DoesNotContain("RENAME COLUMN", r.Sql);
+        Assert.DoesNotContain("ADD COLUMN", r.Sql);
         if (change != "drop both") Assert.DoesNotContain("DROP ", r.Sql);
         Assert.Contains(r.Warnings, w => w.Contains("x", StringComparison.Ordinal) && w.Contains("primary key column id is computed from it", StringComparison.Ordinal));
     }

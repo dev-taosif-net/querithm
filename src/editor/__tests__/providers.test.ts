@@ -2110,28 +2110,28 @@ describe("completion provider: schema status row", () => {
 
   it("says the schema is loading, and accepting it changes nothing", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     useSnapshots.setState({ entries: { [snapKey("p1", "SalesDB")]: { key: snapKey("p1", "SalesDB"), profileId: "p1", database: "SalesDB", status: "loading", version: 1 } } });
-    const row = statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)));
+    const row = statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)));
     expect(labelOf(row)).toBe("Loading schema…");
-    expect(row.insertText).toBe("Ord");
+    expect(row.insertText).toBe("");
     // The editors' `showWords: false` drops every Text item before the list shows: the row was never seen.
     expect(row.kind).toBe(fake.monaco.languages.CompletionItemKind.Issue);
   });
 
   it("says the load failed, or the server is disconnected", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     useSnapshots.setState({ entries: { [snapKey("p1", "SalesDB")]: { key: snapKey("p1", "SalesDB"), profileId: "p1", database: "SalesDB", status: "error" as never, version: 1, failedAt: Date.now(), error: "x" } } });
-    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17))))).toBe("Schema not loaded");
+    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14))))).toBe("Schema not loaded");
     useConnections.setState({ disconnected: { p1: true } as never });
-    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17))))).toBe("Not connected");
+    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14))))).toBe("Not connected");
   });
 
   it("is not shown once the schema is there", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
-    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)))).toBeUndefined();
+    const m = doc("tsql", "select * from ");
+    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)))).toBeUndefined();
   });
 
   // Completion audit M21: the row went away as soon as an index existed, even an empty one (a first refresh still
@@ -2145,47 +2145,47 @@ describe("completion provider: schema status row", () => {
   }
   it("says the schema is loading while a refresh or a first read runs and nothing is cached yet", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     for (const status of ["refreshing", "stale", "empty", "loading"]) {
       entry(status);
-      expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)))), status).toBe("Loading schema…");
+      expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)))), status).toBe("Loading schema…");
     }
   });
   it("says the load failed when the sidecar answered with an error and nothing is cached", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     entry("error", { error: "login failed" });
-    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17))))).toBe("Schema not loaded");
+    expect(labelOf(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14))))).toBe("Schema not loaded");
   });
   it("says nothing for a database that is really empty (a fresh snapshot without objects)", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     entry("fresh");
-    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)))).toBeUndefined();
+    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)))).toBeUndefined();
   });
   it("says nothing while a refresh runs over a schema already cached", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     useSnapshots.setState({ entries: { [snapKey("p1", "SalesDB")]: { key: snapKey("p1", "SalesDB"), profileId: "p1", database: "SalesDB", status: "refreshing", index: IDX, snapshot: SNAPSHOT, version: 2 } } });
-    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)))).toBeUndefined();
+    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)))).toBeUndefined();
   });
 
   // Second audit review: an error answer with nothing cached still builds an (empty) index, so typing never reached
   // ensure() and the row said "retrying" while nothing retried.
   it("a failed load with nothing cached is retried from typing, not only on a tab or connection change", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     entry("error", { error: "timeout", failedAt: Date.now() - 60_000, retries: 0 });
     rpc.mockReturnValue(new Promise(() => {}));
-    completion("tsql").provideCompletionItems(m, pos(m, 17));
+    completion("tsql").provideCompletionItems(m, pos(m, 14));
     expect(rpc).toHaveBeenCalledWith("meta.snapshot", { profileId: "p1", database: "SalesDB" });
   });
   it("once the retries are used up the row says how to read it again, and typing asks no more", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     entry("error", { error: "timeout", failedAt: Date.now() - 3_600_000, retries: 8 });
     rpc.mockReturnValue(new Promise(() => {}));
-    const row = statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)));
+    const row = statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)));
     expect(rpc).not.toHaveBeenCalledWith("meta.snapshot", expect.anything());
     expect(labelOf(row)).toBe("Schema not loaded");
     expect(row.detail).not.toContain("retrying");
@@ -2193,7 +2193,7 @@ describe("completion provider: schema status row", () => {
   it("no loading row for a session's own empty view (a new in-memory database before it ran anything)", () => {
     vi.useFakeTimers();
     useProfiles.setState({ profiles: [{ id: "mem", name: "Mem", engine: "duckDb", location: "memory", environment: "dev" } as never] });
-    const m = new FakeModel("select * from Ord", "duckdb", { toString: () => "u://mem1" }) as FakeModel & { tabId: string };
+    const m = new FakeModel("select * from ", "duckdb", { toString: () => "u://mem1" }) as FakeModel & { tabId: string };
     m.tabId = "mem1";
     useTabs.setState({ tabs: { ...useTabs.getState().tabs, mem1: { id: "mem1", title: "q", profileId: "mem", database: "memory", sessionId: "s1" } as never } });
     const k = snapKey("mem", "memory", "s1");
@@ -2202,10 +2202,27 @@ describe("completion provider: schema status row", () => {
       snapshot: { profileId: "mem", database: "memory", sessionId: "s1", status: "empty", objects: [], fks: [] }, index: EMPTY,
     } } });
     try {
-      expect(statusOf(completion("duckdb").provideCompletionItems(m, pos(m, 17)))).toBeUndefined();
+      expect(statusOf(completion("duckdb").provideCompletionItems(m, pos(m, 14)))).toBeUndefined();
     } finally {
       useProfiles.setState({ profiles: [] });
     }
+  });
+
+  // Review 2026-12-15: ranked over an exact keyword, it took the Enter and Tab meant for FROM.
+  it.each([["loading"], ["disconnected"]] as const)("is not listed once a word is typed (%s)", (state) => {
+    vi.useFakeTimers();
+    if (state === "loading") entry("loading");
+    else { entry("error"); useConnections.setState({ disconnected: { p1: true } as never }); }
+    for (const text of ["select * fro", "select * from Ord"]) {
+      const m = doc("tsql", text);
+      expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, text.length))), text).toBeUndefined();
+    }
+  });
+  it("says nothing for an empty database that was read, when a transaction's DDL made it stale", () => {
+    vi.useFakeTimers();
+    const m = doc("tsql", "select * from ");
+    entry("stale", { snapshot: { profileId: "p1", database: "SalesDB", status: "stale", objects: [], fks: [], refreshedAt: 5 } });
+    expect(statusOf(completion("tsql").provideCompletionItems(m, pos(m, 14)))).toBeUndefined();
   });
 });
 
@@ -2450,9 +2467,9 @@ describe("completion provider: code audit 2026-11-26", () => {
 
   it("M18: a refresh running after a failed load says the schema is loading, not that the load failed", () => {
     vi.useFakeTimers();
-    const m = doc("tsql", "select * from Ord");
+    const m = doc("tsql", "select * from ");
     useSnapshots.setState({ entries: { [snapKey("p1", "SalesDB")]: { key: snapKey("p1", "SalesDB"), profileId: "p1", database: "SalesDB", status: "refreshing", version: 2, failedAt: Date.now() - 1000, retries: 1 } } });
-    const row = completion("tsql").provideCompletionItems(m, pos(m, 17)).suggestions.find((s: any) => s.sortText === "!");
+    const row = completion("tsql").provideCompletionItems(m, pos(m, 14)).suggestions.find((s: any) => s.sortText === "!");
     expect(labelOf(row)).toBe("Loading schema…");
   });
 

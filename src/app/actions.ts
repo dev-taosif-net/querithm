@@ -1541,8 +1541,9 @@ type Bound = NonNullable<TabState["boundObject"]>;
 function sameNamed(tabId: string, b: Bound) {
   const entry = tabSnapshot({ profileId: b.profileId, database: b.database, sessionId: tab(tabId)?.sessionId });
   const objects = entry?.snapshot?.objects;
-  // A database without objects is loaded too: only "nothing read yet" (no refresh stored, whatever the status says) is undefined.
-  if (!objects?.length) return entry?.snapshot?.refreshedAt != null ? [] : undefined;
+  // A database without objects is loaded too: only "nothing read yet" is undefined (stale can be that, after DDL during
+  // the first read; fresh cannot, though a refresh that found no change leaves no refreshedAt).
+  if (!objects?.length) return entry?.snapshot && (entry.status === "fresh" || entry.snapshot.refreshedAt != null) ? [] : undefined;
   return objects.filter((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind);
 }
 

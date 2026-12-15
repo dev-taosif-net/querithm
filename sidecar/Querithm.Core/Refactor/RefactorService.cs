@@ -380,8 +380,10 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var snap = metadata.Cache.Get(s.Profile.Id, db, s.Id);
         if (snap == null) return catalog;
         var names = NamesFor(s.Provider);
-        var self = snap.Objects.FirstOrDefault(o => (p.Object.ObjectId is { } id ? o.Id == id : names.Equals(o.Schema, p.Object.Schema) && names.Equals(o.Name, p.Object.Name))
-                                                   && IsRefactorIndexable(o.Kind));
+        // The object of this name; the id picks among several (overloads), and is not trusted alone: it may be another's by
+        // now (renamed away). A relation's name is its own, so there a stale id does not matter.
+        var named = snap.Objects.Where(o => names.Equals(o.Schema, p.Object.Schema) && names.Equals(o.Name, p.Object.Name) && IsRefactorIndexable(o.Kind)).ToList();
+        var self = p.Object.ObjectId is { } id ? named.FirstOrDefault(o => o.Id == id) ?? named.FirstOrDefault(o => o.Kind is ObjectKind.Table or ObjectKind.View) : named.FirstOrDefault();
         if (self == null) return catalog;
         var list = new List<Dependency>(catalog);
         var seen = catalog.Select(d => (d.Direction, d.Object.ObjectId)).ToHashSet();

@@ -457,7 +457,8 @@ public sealed class PostgresMetadata : IMetadataProvider
     {
         if (obj.Kind == ObjectKind.ForeignServer) return [];
         await using var cmd = (NpgsqlCommand)c.CreateCommand();
-        // As for definitions, an oid only picks among the objects of this name: it may be a renamed one's by now.
+        // As for definitions, an oid only picks among the objects of this name: it may be a renamed one's by now. (A type
+        // keeps its oid unchecked: the snapshot's id is the type's or, for a composite type, its row's.)
         var target = obj.Kind switch
         {
             ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf =>
