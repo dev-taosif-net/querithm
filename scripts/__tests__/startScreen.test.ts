@@ -79,10 +79,22 @@ describe("index.html", () => {
   it("stops every animation under reduced motion, over the more specific stage rules", () => {
     const reduce = splashCss.split("@media (prefers-reduced-motion: reduce) {")[1]?.split("\n}\n")[0] ?? "";
     const stopped = reduce.split("{").find((_, i, a) => a[i + 1]?.includes("animation: none !important")) ?? "";
-    for (const part of ["#splash .splash-tier", "#splash .splash-lit", "#splash .splash-tail", "#splash .splash-slot", "#splash .splash-mark"])
+    for (const part of ["#splash .splash-tier", "#splash .splash-lit", "#splash .splash-tail", "#splash .splash-slot"])
       expect(stopped).toContain(part);
     expect(reduce).toContain("transform: none !important");
     expect(reduce).toContain("transition: none !important");
+  });
+
+  // The last step lasts only until the app's first data is in, then the screen fades in 160 ms: anything that starts
+  // after the tail's step-out (the old glow and the mark's settle, 0.3 s in) was never seen, so the step has none.
+  it("the ready step only lights the tail and steps it out: no glow, no settle, no delayed animation", () => {
+    expect(splashCss).not.toMatch(/splash-glow|splash-settle/);
+    const outside = splashCss.split("@media (prefers-reduced-motion: reduce) {")[0];
+    const stage4 = [...outside.matchAll(/([^{}]*data-stage="4"[^{}]*)\{([^}]*)\}/g)].filter((m) => !/data-stage="[123]"/.test(m[1]));
+    expect(stage4.length).toBeGreaterThan(0);
+    for (const [, selector, body] of stage4) expect(body, selector.trim()).not.toMatch(/animation\s*:/);
+    // Only the tail moves (its step-out), and nothing animates the mark as a whole.
+    expect(outside).not.toMatch(/\.splash-mark[^{]*\{[^}]*animation\s*:/);
   });
 
   // Tauri gives every inline <style> a nonce and adds it to style-src; with a nonce there the webview ignores

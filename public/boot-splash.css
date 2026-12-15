@@ -140,7 +140,7 @@ html[data-theme="light"] #splash {
 }
 
 /* The tail: while the app starts it waits in its empty slot, tucked in toward the ring, and blinks like a text cursor.
-   Once the app is ready it lights, steps out to its place, glows once, and the mark settles. */
+   Once the app is ready it lights and steps out to its place. */
 .splash-tail {
   transform-box: fill-box;
   transform-origin: center;
@@ -165,18 +165,10 @@ html[data-theme="light"] #splash {
   transform: none;
   transition: transform 0.45s cubic-bezier(0.2, 0.9, 0.25, 1.35);
 }
+/* No glow or settle after the step-out: stage 4 lasts only until the app's first data is in (src/app/App.tsx), so
+   anything starting after the step-out was never seen, and holding the screen for it would cost start time (§14 #1). */
 #splash[data-stage="4"] .splash-tail .splash-lit {
   opacity: 1;
-  animation: splash-glow 1.1s 0.3s ease-out;
-}
-@keyframes splash-glow {
-  30% { filter: drop-shadow(0 0 30px var(--s-tail-b)); }
-}
-#splash[data-stage="4"] .splash-mark {
-  animation: splash-settle 0.5s 0.3s ease-out;
-}
-@keyframes splash-settle {
-  45% { transform: scale(1.05); }
 }
 
 /* Reduce motion: nothing moves; the rows still change with the steps, and the tail stands in its place.
@@ -192,8 +184,7 @@ html[data-theme="light"] #splash {
   #splash .splash-name,
   #splash .splash-slot,
   #splash .splash-lit,
-  #splash .splash-tail,
-  #splash .splash-mark {
+  #splash .splash-tail {
     animation: none !important;
   }
   #splash .splash-tail {
