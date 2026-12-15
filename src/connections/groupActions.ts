@@ -7,9 +7,10 @@ import { plural } from "../app/plural";
 /**
  * Deletes a group after saying what happens to its connections (they leave the group; none is deleted). The count the
  * user saw goes along; when the group changed meanwhile the sidecar refuses (groupChanged) and this asks again with
- * the real count. An empty group goes without asking. True when it was deleted.
+ * the real count. An empty group goes without asking. True when it was deleted. `sending` runs each delete itself, after
+ * the question, so a caller can show it as busy.
  */
-export async function confirmDeleteGroup(name: string): Promise<boolean> {
+export async function confirmDeleteGroup(name: string, sending: (send: () => Promise<unknown>) => Promise<unknown> = (send) => send()): Promise<boolean> {
   const start = useProfiles.getState();
   let expected = start.groups.find((g) => g.name === name)?.members ?? start.profiles.filter((p) => p.groupName === name).length;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -21,7 +22,7 @@ export async function confirmDeleteGroup(name: string): Promise<boolean> {
     })));
     if (!ok) return false;
     try {
-      await useProfiles.getState().deleteGroup(name, expected);
+      await sending(() => useProfiles.getState().deleteGroup(name, expected));
       return true;
     } catch (e) {
       if (e instanceof RpcError && e.appCode === "groupChanged") {
