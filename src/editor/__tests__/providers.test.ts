@@ -1323,8 +1323,35 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       expect(opens("tsql", "select top (10) ")).toBe(true);
       expect(opens("tsql", "select top 10 ebi.EmployeeId ")).toBe(false);
     });
-    // The token check alone: the scanner reads these clauses as FROM (a gap recorded in OPEN-ITEMS), so through the
-    // provider the list after them is a FROM list, opened by the FROM rule (review 2026-12-14).
+    // The scanner reads these clauses as WHERE (scanner.ts): through the provider a space after them lists the FROM
+    // item's columns, not the tables (OPEN-ITEMS 2026-12-14 (8)).
+    it.each([
+      ["duckDb", "select a from t x qualify "],
+      ["clickHouse", "select a from t x prewhere "],
+      ["clickHouse", "select a from t x qualify "],
+      ["oracle", "select * from t x start with "],
+      ["oracle", "select * from t x start with x.a is null connect by "],
+    ] as const)("%s: a space after the dialect's row filter lists the columns, not the tables: %s", (dialect, text) => {
+      vi.useFakeTimers();
+      const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+      const tabId = `rowfilter-${dialect}-${++seq}`;
+      useProfiles.setState({ profiles: [{ id: "rf", engine, environment: "dev" } as never] });
+      useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "rf", database: "d" } as never } });
+      const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+      m.tabId = tabId;
+      const col = (name: string, ordinal: number) => ({ name, type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal });
+      const idx = buildSchemaIndex({ profileId: "rf", database: "d", status: "fresh", fks: [], objects: [
+        { id: 1, schema: "s", name: "t", kind: "table", columns: [col("a", 1), col("b", 2)] }] }, dialect, ["s"]);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("rf", "d")]: { key: snapKey("rf", "d"), profileId: "rf", database: "d", status: "fresh", index: idx, version: 1 } } });
+      try {
+        const r = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.length), space);
+        const kinds = r.suggestions.map((s: any) => s.kind);
+        expect(kinds).toContain(fake.monaco.languages.CompletionItemKind.Field);
+        expect(kinds).not.toContain(fake.monaco.languages.CompletionItemKind.Struct);
+      } finally {
+        useProfiles.setState({ profiles: [] });
+      }
+    });
     it("dialect words on the tokens: Oracle CONNECT BY / START WITH, ClickHouse PREWHERE, DuckDB QUALIFY", () => {
       const starts = (d: string, text: string) => expressionStartsAt(text, text.length, d as never);
       expect(starts("oracle", "select * from emp start with ")).toBe(true);

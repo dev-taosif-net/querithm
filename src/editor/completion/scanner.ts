@@ -1501,6 +1501,10 @@ class Analyzer {
         case "EXCEPT": case "INTERSECT": case "LIMIT": case "RETURNING": case "OUTPUT": case "WHEN":
           frames[top] = "other";
           break;
+        // The dialect's own row filters (QUALIFY, PREWHERE, START WITH, CONNECT BY): a comma after them lists no table.
+        case "QUALIFY": case "PREWHERE": case "START": case "CONNECT":
+          if (DIALECT_NEVER_ALIAS[this.dialect].has(u)) frames[top] = "other";
+          break;
         case "SELECT": case "VALUES": case "EXEC": case "EXECUTE":
           if (frames[top] !== "call") frames[top] = "other";
           if (this.insert && this.insert.source < 0 && i > this.insert.targetEnd && i > this.insert.colsClose) this.insert.source = i;
@@ -1784,6 +1788,13 @@ class Analyzer {
         case "GROUP": top.clause = "groupBy"; break;
         case "ORDER": top.clause = "orderBy"; break;
         case "HAVING": top.clause = "having"; break;
+        // Dialect clauses that filter rows like WHERE (their own never-alias words, DIALECT_NEVER_ALIAS): DuckDB and
+        // ClickHouse QUALIFY, ClickHouse PREWHERE, Oracle's hierarchical START WITH / CONNECT BY. Read as FROM before,
+        // so a space there opened the table list.
+        case "QUALIFY": if (this.dialect === "duckDb" || this.dialect === "clickHouse") top.clause = "where"; break;
+        case "PREWHERE": if (this.dialect === "clickHouse") top.clause = "where"; break;
+        case "START": if (this.dialect === "oracle" && W(next) === "WITH") top.clause = "where"; break;
+        case "CONNECT": if (this.dialect === "oracle" && W(next) === "BY") top.clause = "where"; break;
         case "PARTITION": if (W(next) === "BY") top.clause = "groupBy"; break;
         case "UPDATE":
           if (W(T[i - 1]) === "KEY") top.clause = "set"; // ON DUPLICATE KEY UPDATE col = …: the insert target's columns
