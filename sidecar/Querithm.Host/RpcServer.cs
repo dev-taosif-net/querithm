@@ -725,7 +725,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<JobRef> MetaRefresh(RefreshParams p) => Task.FromResult(s.Metadata.Refresh(p));
     public Task<ObjectDetails> MetaObjectDetails(ObjectDetailsParams p) => Task.Run(() => s.Metadata.Details(p));
     public Task<DefinitionResult> MetaDefinition(DefinitionParams p) => Interactive("Reading the definition", p?.CancelId, ct => s.Objects.EditableDefinitionAsync(p!, ct));
-    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", p?.CancelId, ct => s.Objects.DependenciesAsync(p!, ct));
+    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", p?.CancelId, ct => s.Refactor.DependenciesAsync(p!, ct));
     public Task<ObjectRef[]> MetaSearch(SearchParams p) => Task.Run(() => s.Metadata.Search(p));
     public Task<SqlText> MetaScript(ScriptParams p) => Interactive("Scripting the object", p?.CancelId, ct => s.Objects.ScriptAsync(p!, ct));
     public Task<RowCount[]> MetaRowCounts(RowCountsParams p) => Interactive("Loading row counts", p?.CancelId, ct => s.Objects.RowCountsAsync(p!, ct));

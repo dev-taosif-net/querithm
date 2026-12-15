@@ -23,9 +23,14 @@ public sealed class CockroachDbRenameScripts : IRenameScripts
 
     /// <summary>
     /// ALTER TABLE / VIEW / FUNCTION / PROCEDURE / TYPE / SEQUENCE … RENAME TO (each measured on v26.2.13). A materialized
-    /// view needs ALTER MATERIALIZED VIEW, which the snapshot cannot tell apart: the server then refuses the ALTER VIEW
-    /// ("use the corresponding MATERIALIZED VIEW command") and nothing changes.
+    /// view needs ALTER MATERIALIZED VIEW (the server refuses ALTER VIEW for one, 42809, "use the corresponding MATERIALIZED
+    /// VIEW command"): the snapshot's row notes it (<see cref="CockroachDbMetadata.StampsSql"/>, OPEN-ITEMS 2026-12-09).
     /// </summary>
+    public string RenameObject(RefKind kind, string schema, string name, string newName, string? note) =>
+        kind == RefKind.View && note == CockroachDbMetadata.MaterializedViewNote
+            ? $"ALTER MATERIALIZED VIEW {N(schema, name)} RENAME TO {Q(newName)};"
+            : RenameObject(kind, schema, name, newName);
+
     public string RenameObject(RefKind kind, string schema, string name, string newName)
     {
         var what = kind switch

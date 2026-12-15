@@ -28,6 +28,13 @@ public sealed class RefContext
     public required Func<string, string, IReadOnlyCollection<string>?> Columns { get; init; }
     /// <summary>The schemas that have an object with this name (for unqualified references).</summary>
     public required Func<string, IReadOnlyCollection<string>> SchemasOf { get; init; }
+    /// <summary>
+    /// The database the text runs in, in the catalog's spelling, or null when unknown. The PostgreSQL family reads a
+    /// three-part name (<c>db.schema.t</c>) as an object of the current database only when its first part is this one
+    /// (OPEN-ITEMS 2026-12-09: CockroachDB writes every name in a definition that way, and another database's table of the
+    /// same schema and name counted as a usage).
+    /// </summary>
+    public string? Database { get; init; }
 }
 
 public static class RefText

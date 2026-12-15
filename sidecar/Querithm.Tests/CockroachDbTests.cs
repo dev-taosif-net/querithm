@@ -496,6 +496,8 @@ public class CockroachDbTests
     [InlineData("SELECT a[delete - 1], a[update * 2] FROM t")]
     [InlineData("SELECT ARRAY[update IS NULL], ARRAY[delete AND x] FROM t")]
     [InlineData("SELECT ARRAY[update, set] FROM (SELECT 1 AS update, 2 AS set) AS s")] // review round 5: two columns
+    [InlineData("SELECT ARRAY[update = set] FROM (SELECT 1 AS update, 2 AS set) AS s")] // OPEN-ITEMS 2026-12-09: an operator between them
+    [InlineData("SELECT a[update || set] FROM t")]
     // Review round 3: a source whose statement has a WHERE, or no WHERE to need, is one batch and no finding.
     [InlineData("SELECT * FROM [UPDATE t SET a = 1 WHERE id = 5 RETURNING a]")]
     [InlineData("SELECT * FROM [INSERT INTO t SELECT * FROM s RETURNING id]")]
@@ -515,6 +517,40 @@ public class CockroachDbTests
         var c = _crdb.Language.Classify("SELECT a[1 FROM t; DROP TABLE t");
         Assert.Equal(2, c.Batches.Length);
         Assert.Contains(c.Destructive, f => f.Rule == "drop");
+    }
+
+    // OPEN-ITEMS 2026-12-09: an unclosed '[' no longer holds the statements below it: its hold ends at a line that starts
+    // with a statement keyword (read as the bracket's own statement would read it).
+    [Theory]
+    [InlineData("SELECT a[\nSELECT 1", 2)]
+    [InlineData("SELECT a[1\nDROP TABLE t", 2)]
+    [InlineData("SELECT ARRAY[1\nUPDATE t SET a = 1 WHERE id = 2", 2)]
+    [InlineData("SELECT * FROM [UPDATE t SET a = 1 WHERE id = 1 RETURNING a\nDELETE FROM u WHERE id = 2", 2)]
+    [InlineData("SELECT * FROM [SELECT 1\nSELECT 2", 2)]
+    // A source's own clauses on their own lines keep it whole.
+    [InlineData("SELECT * FROM [UPDATE t\nSET a = 1\nWHERE id = 5\nRETURNING a]", 1)]
+    [InlineData("SELECT * FROM [\nUPDATE t SET a = 1 WHERE id = 5 RETURNING a]", 1)]
+    [InlineData("SELECT * FROM [INSERT INTO t\nSELECT * FROM s RETURNING id]", 1)]
+    [InlineData("SELECT * FROM [SELECT a FROM t\nUNION\nSELECT b FROM u]", 1)]
+    [InlineData("SELECT * FROM [SHOW JOBS]\nWHERE status = 'paused'", 1)]
+    [InlineData("SELECT a[\ni + 1] FROM t", 1)]
+    public void An_unclosed_bracket_holds_no_line_that_starts_a_statement(string sql, int batches) =>
+        Assert.Equal(batches, _crdb.Language.Classify(sql).Batches.Length);
+
+    // OPEN-ITEMS 2026-12-09 nits (4): a prepared INSERT / UPSERT keeps its SELECT.
+    [Theory]
+    [InlineData("PREPARE p AS UPSERT INTO t SELECT * FROM s", 1)]
+    [InlineData("PREPARE p AS INSERT INTO t\nSELECT * FROM s", 1)]
+    [InlineData("PREPARE p AS UPSERT INTO t VALUES (1)\nSELECT 2", 2)]
+    public void A_prepared_insert_or_upsert_keeps_its_select(string sql, int batches) =>
+        Assert.Equal(batches, _crdb.Language.Classify(sql).Batches.Length);
+
+    [Fact]
+    public void A_statement_below_an_unclosed_bracket_is_classified_on_its_own()
+    {
+        var c = _crdb.Language.Classify("SELECT a[\nDELETE FROM t");
+        Assert.Equal(2, c.Batches.Length);
+        Assert.Contains(c.Destructive, f => f.Rule == "deleteWithoutWhere");
     }
 
     [Theory]
@@ -641,6 +677,79 @@ public class CockroachDbTests
         Assert.Equal(2, table.Hits.Count(h => h.Confidence == Contract.Providers.RefConfidence.Exact));
         var column = f.Find(view, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Column, "app", "item", "qty"), RefCtx);
         Assert.Equal(2, column.Hits.Count);
+    }
+
+    // OPEN-ITEMS 2026-12-09: a three-part name whose database part is another database is not this database's object.
+    static readonly Contract.Providers.RefContext InQuerithm = new()
+    {
+        DefaultSchema = "public", Database = "querithm",
+        Columns = (s, t) => s == "public" && t == "t" ? ["a", "b"] : null,
+        SchemasOf = n => n is "t" ? ["public"] : [],
+    };
+
+    [Theory]
+    [InlineData("SELECT x.a FROM otherdb.public.t AS x", 0)]
+    [InlineData("SELECT otherdb.public.t.a FROM otherdb.public.t", 0)]
+    [InlineData("SELECT x.a FROM querithm.public.t AS x", 2)]
+    [InlineData("SELECT querithm.public.t.a FROM querithm.public.t", 3)]
+    [InlineData("SELECT x.a FROM \"Querithm\".public.t AS x", 0)] // another database's quoted name
+    [InlineData("SELECT x.a FROM public.t AS x", 2)]
+    public void A_three_part_name_in_another_database_is_not_this_database_s_object(string sql, int hits)
+    {
+        var f = _crdb.References!;
+        var table = f.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "public", "t"), InQuerithm).Hits;
+        var column = f.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Column, "public", "t", "a"), InQuerithm).Hits;
+        Assert.Equal(hits, table.Count + column.Count);
+        if (hits == 0)
+        {
+            Assert.Null(f.TargetAt(sql, sql.IndexOf(".t", StringComparison.Ordinal) + 1, InQuerithm));
+            Assert.Null(f.TargetAt(sql, sql.IndexOf(".a", StringComparison.Ordinal) + 1, InQuerithm));
+        }
+        // Without the context's database the old reading stands (the part is not compared).
+        var unknown = new Contract.Providers.RefContext { DefaultSchema = "public", Columns = InQuerithm.Columns, SchemasOf = InQuerithm.SchemasOf };
+        Assert.NotEmpty(f.Find(sql, new Contract.Providers.RefTarget(Contract.Providers.RefKind.Table, "public", "t"), unknown).Hits);
+    }
+
+    [Fact]
+    public void A_routine_or_type_in_another_database_is_not_this_database_s()
+    {
+        var f = _crdb.References!;
+        var ctx = new Contract.Providers.RefContext { DefaultSchema = "public", Database = "querithm", Columns = (_, _) => null, SchemasOf = n => n is "f" or "ty" ? ["public"] : [] };
+        Assert.Empty(f.Find("SELECT otherdb.public.f(1), 1::otherdb.public.ty", new Contract.Providers.RefTarget(Contract.Providers.RefKind.Function, "public", "f"), ctx).Hits);
+        Assert.Empty(f.Find("SELECT otherdb.public.f(1), 1::otherdb.public.ty", new Contract.Providers.RefTarget(Contract.Providers.RefKind.Type, "public", "ty"), ctx).Hits);
+        Assert.Single(f.Find("SELECT querithm.public.f(1)", new Contract.Providers.RefTarget(Contract.Providers.RefKind.Function, "public", "f"), ctx).Hits);
+    }
+
+    [Fact]
+    public void Schema_compare_reads_no_reference_to_another_database_s_table_of_the_same_name()
+    {
+        var model = new SchemaModel
+        {
+            Engine = Engine.CockroachDb, ServerVersion = "13.0.0", MajorVersion = 13, Database = "querithm", CapturedAt = 0, Schemas = ["public"], Extensions = [],
+            Tables = [new ModelTable { Schema = "public", Name = "t", Columns = [new ModelColumn { Name = "a", Type = "bigint" }] }],
+            Modules =
+            [
+                new ModelModule { Schema = "public", Name = "v_other", Kind = ModuleKind.View, Definition = "SELECT x.a FROM otherdb.public.t AS x" },
+                new ModelModule { Schema = "public", Name = "v_own", Kind = ModuleKind.View, Definition = "SELECT x.a FROM querithm.public.t AS x" },
+            ],
+            Sequences = [], Types = [],
+        };
+        var adapted = CockroachDbSchemaCompare.Adapt(model, []);
+        Assert.Empty(adapted.Modules.Single(m => m.Name == "v_other").References);
+        Assert.Equal([new ModelRef("public", "t")], adapted.Modules.Single(m => m.Name == "v_own").References);
+    }
+
+    // OPEN-ITEMS 2026-12-09: a materialized view is renamed with ALTER MATERIALIZED VIEW (the server refuses ALTER VIEW for one).
+    [Fact]
+    public void A_materialized_view_is_renamed_with_its_own_statement()
+    {
+        var d = _crdb.RenameScripts!;
+        Assert.Equal("ALTER MATERIALIZED VIEW \"app\".\"mv\" RENAME TO \"mv2\";",
+            d.RenameObject(Contract.Providers.RefKind.View, "app", "mv", "mv2", CockroachDbMetadata.MaterializedViewNote));
+        Assert.Equal("ALTER VIEW \"app\".\"v\" RENAME TO \"v2\";", d.RenameObject(Contract.Providers.RefKind.View, "app", "v", "v2", null));
+        Assert.Equal("ALTER TABLE \"app\".\"t\" RENAME TO \"t2\";", d.RenameObject(Contract.Providers.RefKind.Table, "app", "t", "t2", CockroachDbMetadata.MaterializedViewNote));
+        // The snapshot's row says so: relkind 'm' carries the note.
+        Assert.Contains($"CASE WHEN relkind = 'm' THEN '{CockroachDbMetadata.MaterializedViewNote}' END", CockroachDbMetadata.StampsSql);
     }
 
     // QA 2026-12-09: UPSERT INTO names its target and columns as INSERT INTO does.

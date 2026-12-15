@@ -81,12 +81,17 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// while one of them reads it (2BP01; a routine they call: 0A000), so the rename is refused up front with their names
     /// (<see cref="IReferenceFinder.BlocksRename"/>) and no module is ever rewritten.
     /// </param>
+    /// <param name="DependenciesFromText">
+    /// CockroachDB (v26.2): <c>pg_depend</c> is empty, so the catalog's dependencies name only triggers; the views and
+    /// routines an object is used by, and what a view or routine uses, are read from the cached definitions with the finder
+    /// (<see cref="DependenciesAsync"/>, OPEN-ITEMS 2026-12-09).
+    /// </param>
     sealed record RenameRules(
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
         bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
         bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
         bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false,
-        bool MaterializedViewDependents = false, bool DependentsBlockRename = false);
+        bool MaterializedViewDependents = false, bool DependentsBlockRename = false, bool DependenciesFromText = false);
 
     static RenameRules RulesFor(Engine e) => e switch
     {
@@ -123,7 +128,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // CockroachDB (D6): PostgreSQL's names and name spaces; views and routines block a rename of what they read, triggers
         // follow it; a view's columns cannot be renamed (no ALTER VIEW … RENAME COLUMN).
         Engine.CockroachDb => new(ModuleNamesResolveInOwnSchema: false, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: true, RelationsShareNamespace: true, TableColumnsOnly: true, DependentsBlockRename: true),
+            RoutineOverloads: true, RelationsShareNamespace: true, TableColumnsOnly: true, DependentsBlockRename: true, DependenciesFromText: true),
         _ => throw new QuerithmException("refactorUnsupported", $"Rename is not available for {ProfileRules.EngineName(e)} yet."),
     };
 
@@ -136,13 +141,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         ByQualified = s.Objects.Where(o => IsRefactorIndexable(o.Kind)).GroupBy(o => (o.Schema, o.Name), new NamePairComparer(names)).ToDictionary(g => g.Key, g => g.First(), new NamePairComparer(names)),
     });
 
-    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names)
+    /// <param name="database">The database the text runs in: a three-part name with another database's name is not its object.</param>
+    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names, string? database)
     {
-        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [] };
+        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [], Database = database };
         var idx = IndexOf(snap, names);
         return new RefContext
         {
-            DefaultSchema = defaultSchema,
+            DefaultSchema = defaultSchema, Database = database,
             Columns = (s, t) => idx.ByQualified.TryGetValue((s, t), out var o) && o.Columns is { } c ? c.Select(x => x.Name).ToArray() : null,
             SchemasOf = n => idx.ByName.TryGetValue(n, out var list) ? list.Select(o => o.Schema).Distinct(names).ToArray() : [],
         };
@@ -182,7 +188,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var snap = db == null ? null : metadata.Cache.Get(s.Profile.Id, db, s.Id);
         if (snap == null) return new SymbolAtResult();
         var names = NamesFor(provider);
-        var t = f.TargetAt(p.Text, p.Offset, Context(snap, DefaultSchema(s, provider, db), names));
+        var t = f.TargetAt(p.Text, p.Offset, Context(snap, DefaultSchema(s, provider, db), names, db));
         if (t == null) return new SymbolAtResult();
         var resolved = Resolve(snap, names, new RefactorTarget { Kind = Map(t.Kind), Schema = t.Schema, Name = t.Name, Column = t.Column }, out _);
         return new SymbolAtResult { Target = resolved };
@@ -276,7 +282,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             }
             Interlocked.Increment(ref r.Scanned);
             // Unqualified names in a module resolve against the module's schema (SQL Server) or the default one.
-            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names);
+            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names, db);
             // The snapshot's modify marker changes with the object, so a cached scan never outlives its definition.
             var key = $"{s.Profile.Id}|{db}|{o.Id}|{o.ModifyDate}|{def.Length}|{rt}";
             var scan = _scans.GetOrAdd(key, _ => f.Find(def, rt, ctx));
@@ -293,7 +299,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                                                 (resolved.Column == null || RefText.ContainsWord(t.Text, resolved.Name)));
         Parallel.ForEach(mentioned, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, tab =>
         {
-            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names));
+            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names, db));
             foreach (var h in scan.Hits) found.Add(new Found(null, tab.TabId, tab.Text, h));
         });
         r.Found.AddRange(found.OrderBy(x => x.TabId == null ? 1 : 0).ThenBy(x => x.TabId).ThenBy(x => x.Object?.Schema).ThenBy(x => x.Object?.Name).ThenBy(x => x.Hit.Offset));
@@ -330,6 +336,67 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             Unchecked = r.Unchecked.OrderBy(u => u.Object.Schema).ThenBy(u => u.Object.Name).ToArray(),
             ServerUpdated = r.ServerUpdated.Distinct().Select(o => Ref(r, o)).ToArray(), ObjectsScanned = r.Scanned, ElapsedMs = sw.Elapsed.TotalMilliseconds,
         };
+    }
+
+    // ---------------------------------------------------------------------------------------------- dependencies
+
+    /// <summary>
+    /// meta.dependencies: the catalog's list, and where the engine's catalog does not record what views and routines read
+    /// (<see cref="RenameRules.DependenciesFromText"/>), the ones read from the cached definitions on tokens: the modules that
+    /// use the object, and what the object (a view or routine) uses.
+    /// </summary>
+    public async Task<Dependency[]> DependenciesAsync(DefinitionParams p, CancellationToken ct)
+    {
+        var catalog = await objects.DependenciesAsync(p, ct).ConfigureAwait(false);
+        var s = sessions.Get(p.SessionId);
+        if (!RulesFor(s.Provider.Engine).DependenciesFromText || s.Provider.References is not { } finder)
+            return catalog;
+        var db = p.Object.Database ?? s.Database;
+        if (db == null) return catalog;
+        await definitions.EnsureAsync(s.Id, db, ct).ConfigureAwait(false);
+        var snap = metadata.Cache.Get(s.Profile.Id, db, s.Id);
+        if (snap == null) return catalog;
+        var names = NamesFor(s.Provider);
+        var self = snap.Objects.FirstOrDefault(o => (p.Object.ObjectId is { } id ? o.Id == id : names.Equals(o.Schema, p.Object.Schema) && names.Equals(o.Name, p.Object.Name))
+                                                   && IsRefactorIndexable(o.Kind));
+        if (self == null) return catalog;
+        var list = new List<Dependency>(catalog);
+        var seen = catalog.Select(d => (d.Direction, d.Object.ObjectId)).ToHashSet();
+        ObjectRef RefOf(SnapObject o) => new() { ProfileId = s.Profile.Id, Database = db, Schema = o.Schema, Name = o.Name, Kind = o.Kind, ObjectId = o.Id };
+        void Add(DependencyDirection d, SnapObject o)
+        {
+            if (seen.Add((d, o.Id))) list.Add(new Dependency { Direction = d, Object = RefOf(o), Note = o.Note });
+        }
+        static RefKind? Kind(ObjectKind k) => k switch
+        {
+            ObjectKind.Table => RefKind.Table, ObjectKind.View => RefKind.View, ObjectKind.Proc => RefKind.Procedure, ObjectKind.Func or ObjectKind.Tvf => RefKind.Function,
+            ObjectKind.Sequence => RefKind.Sequence, ObjectKind.Type => RefKind.Type, _ => null,
+        };
+        static bool Module(ObjectKind k) => k is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf;
+        RefContext Ctx() => Context(snap, DefaultSchema(s, s.Provider, db), names, db);
+        // Used by: the views and routines whose text reads it.
+        if (Kind(self.Kind) is { } selfKind)
+        {
+            var target = new RefTarget(selfKind, self.Schema, self.Name);
+            var defs = metadata.Store.DefinitionsContaining(s.Profile.Id, db, self.Name, d => RefText.ContainsWord(d, self.Name));
+            foreach (var o in snap.Objects)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (o.Id == self.Id || !Module(o.Kind) || !defs.TryGetValue(o.Id, out var def) || def == null) continue;
+                if (finder.Find(def, target, Ctx()).Hits.Any(h => !h.Definition)) Add(DependencyDirection.UsedBy, o);
+            }
+        }
+        // Uses: what its own text reads.
+        if (Module(self.Kind) && metadata.Store.Definition(s.Profile.Id, db, self.Id) is { } own)
+        {
+            foreach (var o in snap.Objects)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (o.Id == self.Id || Kind(o.Kind) is not { } kind || !RefText.ContainsWord(own, o.Name)) continue;
+                if (finder.Find(own, new RefTarget(kind, o.Schema, o.Name), Ctx()).Hits.Any(h => !h.Definition)) Add(DependencyDirection.Uses, o);
+            }
+        }
+        return list.ToArray();
     }
 
     // ---------------------------------------------------------------------------------------------- rename
@@ -606,7 +673,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                 }
                 // A definition this user cannot read is taken as one that reads it: refused, never waved on. The finder reads the
                 // attributes and a SOURCE(… QUERY '…') string on tokens (review: no raw word match here).
-                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names)).Hits.Count > 0)
+                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names, r.Database)).Hits.Count > 0)
                     reads.Add($"{o.Schema}.{o.Name}");
             }
             if (reads.Count > 0)
@@ -743,7 +810,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         foreach (var m in leftAlone)
         {
             var caller = rewritten.FirstOrDefault(x => RefText.ContainsWord(r.Definitions[x.Obj.Id], m.Obj.Name)
-                && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names)).Hits.Any(h => !h.Definition));
+                && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names, r.Database)).Hits.Any(h => !h.Definition));
             if (caller.Obj != null)
                 throw new QuerithmException("refactorUnsupported",
                     $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
@@ -764,7 +831,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             : null;
         var (dropOrder, createOrder) = ordered ? Ordered(r, rewritten, model!, warnings) : (rewritten, rewritten);
         if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)
-            createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names), warnings);
+            createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names, r.Database), warnings);
         if (rules.ForeignKeysBlockRename && t.Kind is RefactorKind.Table or RefactorKind.Column) ForeignKeyBlocks(r, t, warnings);
         warnings.AddRange(dependentWarnings);
         foreach (var (o, _, sb) in dropOrder.Where(x => x.SchemaBound))
@@ -823,7 +890,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             {
                 // An engine that cannot rename this kind says why (SQLite views, MySQL routines, DuckDB macros).
                 string sql;
-                try { sql = d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName); }
+                // The object's note (CockroachDB: a materialized view takes ALTER MATERIALIZED VIEW).
+                var note = r.Snapshot.Objects.FirstOrDefault(o => isSelf(o) && KindOf(o.Kind) == t.Kind)?.Note;
+                try { sql = d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName, note); }
                 catch (NotSupportedException ex) { throw new QuerithmException("refactorUnsupported", ex.Message); }
                 Step(MigrationPhase.Tables, sql, $"rename {t.Kind.ToString().ToLowerInvariant()} {t.Schema}.{t.Name} to {newName}");
             }

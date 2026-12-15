@@ -24,6 +24,9 @@ public sealed class CockroachDbMetadata : IMetadataProvider
     /// <summary>Schemas that hold the cluster's own catalogs, never user objects.</summary>
     internal const string SystemSchemas = "n.nspname NOT IN ('pg_catalog','information_schema','crdb_internal','pg_extension')";
 
+    /// <summary>The note a materialized view's snapshot row carries (its rename is ALTER MATERIALIZED VIEW).</summary>
+    public const string MaterializedViewNote = "materialized view";
+
     /// <summary>
     /// Every marker part is one join per catalog, aggregated per object: CockroachDB's <c>pg_catalog</c> tables are virtual
     /// (made for each read), so a sub-select per object read them once per object — measured on the #9.crdb schema (600
@@ -79,7 +82,8 @@ public sealed class CockroachDbMetadata : IMetadataProvider
         enums AS (
           SELECT e.enumtypid AS id, string_agg(e.enumlabel, ',' ORDER BY e.enumsortorder) AS s FROM pg_enum e GROUP BY e.enumtypid
         )
-        SELECT oid::INT8, nspname, relname, relkind::text, fnv64a(m), NULL::text, NULL::INT8, NULL::text
+        SELECT oid::INT8, nspname, relname, relkind::text, fnv64a(m), NULL::text, NULL::INT8,
+               CASE WHEN relkind = 'm' THEN '{MaterializedViewNote}' END
         FROM relmark WHERE relkind <> 'c'
         UNION ALL
         SELECT p.oid::INT8, n.nspname, p.proname, CASE WHEN p.prokind = 'p' THEN 'P' WHEN p.proretset THEN 'T' ELSE 'F' END,
