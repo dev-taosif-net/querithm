@@ -12,7 +12,7 @@ namespace Querithm.Intelligence.ClickHouse;
 /// parser in the sidecar, so diagnostics stay empty and the server reports syntax errors when it runs.
 /// <para>
 /// The classifier finds destructive statements (DROP, TRUNCATE, DELETE / UPDATE without WHERE, ALTER … DELETE / UPDATE
-/// mutations, DETACH, EXCHANGE, OPTIMIZE … DEDUPLICATE, KILL, SYSTEM), DDL, and refuses outright what the HTTP interface
+/// mutations, DETACH, EXCHANGE, OPTIMIZE … DEDUPLICATE / FINAL, KILL, SYSTEM), DDL, and refuses outright what the HTTP interface
 /// cannot keep or Querithm cannot read (<see cref="Refused"/>): it keeps no session between requests, so SET, USE and
 /// temporary tables would silently do nothing for the next statement, and it has no transactions.
 /// </para>
@@ -206,6 +206,9 @@ public sealed class ClickHouseLanguageService : IDialectService
         else if (verb.Is("CREATE") && code.Count > verbAt + 2 && code[verbAt + 1].Is("OR") && code[verbAt + 2].Is("REPLACE"))
             Add("alter", "CREATE OR REPLACE replaces an existing object (a table's rows with it).");
         else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "DEDUPLICATE")) Add("deduplicate", "OPTIMIZE … DEDUPLICATE removes rows it finds duplicated; they cannot be brought back.");
+        // OPEN-ITEMS 2026-12-09 (owner's decision): OPTIMIZE … FINAL merges and rewrites every part of the table (or partition),
+        // and a ReplacingMergeTree / CollapsingMergeTree / AggregatingMergeTree drops or folds rows while doing it.
+        else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "FINAL")) Add("optimizeFinal", "OPTIMIZE … FINAL rewrites every part of the table (heavy on a large table), and a Replacing, Collapsing or Aggregating table drops or folds rows while merging; they cannot be brought back.");
         else if (verb.Is("KILL")) Add("kill", $"KILL {Word(code, verbAt + 1)} stops work running on the server, also work of other users.");
         // QA 2026-12-09: data copied out of the server, and tables written from a backup (CockroachDB's crdbExport / crdbRestore).
         else if (verb.Is("BACKUP")) Add("backup", "BACKUP copies data out of the server to storage outside it.");

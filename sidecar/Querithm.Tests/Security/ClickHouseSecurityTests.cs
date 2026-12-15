@@ -44,6 +44,9 @@ public sealed class ClickHouseSecurityTests
     [InlineData("ALTER TABLE t DELETE WHERE 1", "mutationDelete")]
     [InlineData("ALTER TABLE t UPDATE v = 0 WHERE 1", "mutationUpdate")]
     [InlineData("OPTIMIZE TABLE t FINAL DEDUPLICATE", "deduplicate")]
+    // OPEN-ITEMS 2026-12-09 (owner's decision): OPTIMIZE … FINAL rewrites every part.
+    [InlineData("OPTIMIZE TABLE t FINAL", "optimizeFinal")]
+    [InlineData("optimize table db.t partition tuple() final", "optimizeFinal")]
     [InlineData("SELECT 'a;b';\nDROP DATABASE d", "drop")]
     [InlineData("SELECT 1 # a comment\n; TRUNCATE t", "truncate")]
     // QA 2026-12-09: data copied out of the server and tables written from a backup, as CockroachDB's are.
@@ -62,6 +65,27 @@ public sealed class ClickHouseSecurityTests
             Assert.Contains(rule, first.Blocked!.Findings.Select(f => f.Rule));
             Assert.Null(first.ExecutionId);
         });
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (owner's decision): GRANT and REVOKE are read as the PostgreSQL and MySQL services read them —
+    /// no confirmation (they change who may do what, not data or schema), and on ClickHouse as on PostgreSQL a change that
+    /// makes the explorer read the database again.
+    /// </summary>
+    [Theory]
+    [InlineData("GRANT SELECT ON db.t TO u", "GRANT SELECT ON s.t TO u")]
+    [InlineData("REVOKE ALL ON *.* FROM u", "REVOKE ALL ON ALL TABLES IN SCHEMA s FROM u")]
+    [InlineData("GRANT admin TO u WITH ADMIN OPTION", "GRANT admin TO u WITH ADMIN OPTION")]
+    public void Grant_and_revoke_are_read_as_the_postgresql_and_mysql_services_read_them(string sql, string pgSql)
+    {
+        var ch = new Querithm.Intelligence.ClickHouse.ClickHouseLanguageService().Classify(sql);
+        var pg = new Querithm.Intelligence.PgSql.PgLanguageService().Classify(pgSql);
+        var my = new Querithm.Intelligence.MySql.MySqlLanguageService().Classify(sql);
+        Assert.Empty(ch.Destructive);
+        Assert.Empty(pg.Destructive);
+        Assert.Empty(my.Destructive);
+        Assert.Equal(pg.HasDdl, ch.HasDdl);
+        Assert.Null(ch.Refusal);
     }
 
     /// <summary>

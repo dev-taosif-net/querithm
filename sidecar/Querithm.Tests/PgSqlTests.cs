@@ -452,6 +452,15 @@ public class PgLanguageServiceTests
         Assert.Contains(open.Destructive, f => f.Rule == "drop");
     }
 
+    // OPEN-ITEMS 2026-12-09 (CockroachDB nits (4), pre-existing in the shared splitter): the SELECT of a prepared INSERT is
+    // its source, not the next statement.
+    [Theory]
+    [InlineData("PREPARE p AS INSERT INTO t SELECT * FROM s", 1)]
+    [InlineData("PREPARE p (int) AS INSERT INTO t (a)\nSELECT $1", 1)]
+    [InlineData("PREPARE p AS INSERT INTO t VALUES (1)\nSELECT 2", 2)]
+    [InlineData("PREPARE p AS SELECT 1\nSELECT 2", 2)]
+    public void A_prepared_insert_keeps_its_select(string sql, int batches) => Assert.Equal(batches, Pg.Classify(sql).Batches.Length);
+
     [Fact]
     public void Statements_without_semicolons_become_separate_batches()
     {
