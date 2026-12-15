@@ -141,3 +141,75 @@ export function columnLines(qualified: string, c: SnapColumn, references?: strin
   lines.push(...commentLine(c.comment));
   return lines;
 }
+
+// ---- plain text for a screen reader
+
+/** Whether `line` is a table's separator row (`|:---|:---|`). */
+function separatorRow(line: string): boolean {
+  if (!line.startsWith("|")) return false;
+  for (let i = 0; i < line.length; i++) if (!"|:- ".includes(line[i])) return false;
+  return line.includes("---");
+}
+
+/** A table row's cells: split on the pipes no backslash escapes (an odd run before it), the outer ones dropped. */
+function cells(line: string): string[] {
+  const out: string[] = [];
+  let cell = "";
+  let slashes = 0;
+  for (const ch of line) {
+    if (ch === "|" && slashes % 2 === 0) { out.push(cell); cell = ""; slashes = 0; continue; }
+    slashes = ch === "\\" ? slashes + 1 : 0;
+    cell += ch;
+  }
+  out.push(cell);
+  return out.slice(1, -1);
+}
+
+/** Text outside code fences without its marks: emphasis and code marks dropped, a backslash escape read as its character. */
+function unmark(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length) { out += s[++i]; continue; }
+    if (ch === "*" || ch === "`") continue;
+    out += ch;
+  }
+  return out.replace(/🔑\s*/gu, "key ").trim();
+}
+
+/**
+ * The markdown these helpers build (objectHeader, columnsTable, columnLines, mdFence …) as plain text: a table's rows as
+ * lines of comma-separated cells (its header row left out), no emphasis or code marks, escapes read as their characters,
+ * a code block's lines as they are. For a screen reader, which reads an item's documentation in the suggest list's label
+ * (Monaco's getAriaLabel), where the marks and pipes were read aloud (OPEN-ITEMS 2026-12-08 (2)).
+ */
+export function plainText(md: string): string {
+  const lines = md.split("\n");
+  const out: string[] = [];
+  let fence = "";
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (fence) {
+      if (trimmed === fence) fence = "";
+      else out.push(line);
+      continue;
+    }
+    if (trimmed.startsWith("```")) {
+      let n = 0;
+      while (trimmed[n] === "`") n++;
+      fence = "`".repeat(n);
+      continue;
+    }
+    if (!trimmed || separatorRow(trimmed)) continue;
+    if (trimmed.startsWith("|")) {
+      if (separatorRow(lines[i + 1]?.trim() ?? "")) continue; // the header row
+      const text = cells(trimmed).map(unmark).filter(Boolean).join(", ");
+      if (text) out.push(text);
+      continue;
+    }
+    const text = unmark(trimmed);
+    if (text) out.push(text);
+  }
+  return out.join("\n");
+}

@@ -764,6 +764,32 @@ describe("hover provider", () => {
     expect(fence).toMatch(/^````sql\n@p int ``` \[x\]\(https:\/\/evil\.example\)\nRETURNS int\n````$/m);
   });
 
+  // OPEN-ITEMS 2026-12-08 (4): the column hover was tested on SQL Server and PostgreSQL only; each engine resolves the
+  // alias and folds names its own way (Oracle upper case, ClickHouse exact).
+  it.each(DIALECT_LIST)("%s: a column's hover shows its type, nullability and key, through the alias", (dialect) => {
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `hov-${dialect}-${++seq}`;
+    const N = (s: string) => (dialect === "oracle" ? s.toUpperCase() : s);
+    useProfiles.setState({ profiles: [{ id: "hov", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "hov", database: "d" } as never } });
+    const col = (name: string, type: string, pk: boolean, ordinal: number) => ({ name: N(name), type, nullable: !pk, identity: false, computed: false, pk, ordinal });
+    const idx = buildSchemaIndex({ profileId: "hov", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: N("s"), name: N("orders"), kind: "table", columns: [col("order_no", "int", true, 1), col("note", "text", false, 2)] }] }, dialect, ["d"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("hov", "d")]: { key: snapKey("hov", "d"), profileId: "hov", database: "d", status: "fresh", index: idx, version: 1 } } });
+    const text = "select o.order_no, o.note from s.orders o";
+    const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+    m.tabId = tabId;
+    try {
+      const key = md(hover(DIALECTS[dialect].language)(m, pos(m, text.indexOf("order_no") + 2)));
+      expect(key).toContain(`**${N("s")}.${N("orders")}.${N("order")}\\_${N("no")}** · *column*`);
+      expect(key).toContain(`| **🔑 ${N("order")}\\_${N("no")}** | \`int\` | not null |`);
+      const other = md(hover(DIALECTS[dialect].language)(m, pos(m, text.indexOf("note") + 2)));
+      expect(other).toContain(`| ${N("note")} | \`text\` | *null* |`);
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  });
+
   it("returns nothing for variables, unknown words, and unmapped models", () => {
     const m = doc("tsql", "declare @x int; select @x, 1");
     expect(hover("tsql")(m, pos(m, 24))).toBeNull();
@@ -1470,6 +1496,39 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       expect(P.resolveCompletionItem({ label: "x", insertText: "x", kind: 0 } as any).documentation).toBeUndefined();
     } finally {
       useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: before } });
+    }
+  });
+
+  // OPEN-ITEMS 2026-12-08 (2): with the details pane open Monaco's list label (getAriaLabel) appends the focused item's
+  // raw documentation, so a screen reader read a table as "| Column | Type | Nullability | |:---|…".
+  it("with a screen reader on, the focused item's documentation is plain text (no table pipes or marks read aloud)", () => {
+    vi.useFakeTimers();
+    const text = "select * from dbo.Ord";
+    const m = doc("tsql", text);
+    const ed = new FakeEditor(null, {});
+    ed.model = m;
+    ed.focus = true;
+    fake.created.push(ed);
+    const E = fake.monaco.editor as any;
+    E.EditorOption = { accessibilitySupport: 2 };
+    E.AccessibilitySupport = { Enabled: 2 };
+    let support = 2;
+    (ed as any).getOption = (o: number) => (o === 2 ? support : undefined);
+    try {
+      const orders = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.label.label === "Orders");
+      expect(orders.documentation.value).toContain("| Column |"); // markdown for the pane until Monaco focuses it
+      const plain = P.resolveCompletionItem(orders).documentation;
+      expect(typeof plain).toBe("string");
+      expect(plain).toContain("OrderId");
+      for (const mark of ["|", "**", "`", ":---", "\\"]) expect(plain, mark).not.toContain(mark);
+      // Without a screen reader the pane keeps its table.
+      support = 1;
+      const again = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.label.label === "Orders");
+      expect(P.resolveCompletionItem(again).documentation.value).toContain("| Column |");
+    } finally {
+      delete E.EditorOption;
+      delete E.AccessibilitySupport;
+      fake.created.length = 0;
     }
   });
 

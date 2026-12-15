@@ -26,7 +26,7 @@ import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
-import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText } from "./hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
@@ -432,7 +432,25 @@ const lazyDocs = new WeakMap<monaco.languages.CompletionItem, () => string>();
 export function resolveCompletionItem(item: monaco.languages.CompletionItem): monaco.languages.CompletionItem {
   const doc = lazyDocs.get(item);
   if (doc && !item.documentation) item.documentation = untrusted(doc());
+  // Monaco resolves the focused item, then (details pane open) reads its documentation in the list's label for a screen
+  // reader (suggestWidget.js getAriaLabel), raw: a table read as "| Column | Type |…" (OPEN-ITEMS 2026-12-08 (2)). With
+  // a screen reader on, plain text instead; the pane shows it as text.
+  if (item.documentation && typeof item.documentation !== "string" && screenReaderOn()) item.documentation = plainText(item.documentation.value);
   return item;
+}
+
+/** Whether the editor with text focus has Monaco's screen-reader mode on (accessibilitySupport, detected or set). */
+function screenReaderOn(): boolean {
+  const E = monaco.editor as Partial<typeof monaco.editor>;
+  const option = E.EditorOption?.accessibilitySupport;
+  const enabled = E.AccessibilitySupport?.Enabled;
+  if (option === undefined || enabled === undefined) return false;
+  const editor = monaco.editor.getEditors().find((e) => e.hasTextFocus());
+  try {
+    return typeof editor?.getOption === "function" && editor.getOption(option) === enabled;
+  } catch {
+    return false;
+  }
 }
 
 function toMonaco(item: Tier1Item | CompletionItem, range: monaco.IRange | monaco.languages.CompletionItemRanges, tier: 1 | 2, usageScope?: [string, string]): monaco.languages.CompletionItem {
