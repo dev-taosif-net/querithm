@@ -360,6 +360,14 @@ describe("scanner: dialect row-filter clauses read as WHERE", () => {
     expect(names(c)).toContain(sql.includes("emp") ? "emp e" : "t x");
   });
   it.each([
+    ["oracle", "SELECT | FROM a JOIN b ON a.start = b.start, c"],
+    ["oracle", "SELECT | FROM a JOIN b ON a.connect = b.connect, c"],
+    ["clickHouse", "SELECT | FROM a JOIN b ON a.prewhere = b.prewhere, c"],
+    ["clickHouse", "SELECT | FROM a JOIN b ON a.qualify = b.qualify, c"],
+  ] as const)("%s: a column of that name does not end the FROM list: %s", (dialect, sql) => {
+    expect(names(ctxOf(sql, dialect)).some((n) => n.startsWith("c"))).toBe(true);
+  });
+  it.each([
     ["pg", "SELECT * FROM t qualify WHERE |", "where"],
     ["tsql", "SELECT start.| FROM dbo.Orders start", "select"],
     ["pg", "SELECT * FROM t start JOIN |", "join"],

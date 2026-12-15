@@ -226,7 +226,9 @@ export function validateCellInput(type: string, text: string, engine: Engine): s
     case "character varying":
     case "string": { // CockroachDB: STRING(40); no other engine gives it a length
       const n = args[0];
-      return n && text.length > n ? `Longer than ${n} characters` : null;
+      // SQL Server counts UTF-16 units; the others count characters, so an emoji is one. Counted only past the limit.
+      const longer = n > 0 && text.length > n && (engine === "mssql" || [...text].length > n);
+      return longer ? `Longer than ${n} characters` : null;
     }
     default:
       return null;

@@ -32,7 +32,10 @@ export const LIST_WAIT_MS = 5000;
 const MAX_PER_CALL = 64;
 
 const dbs = new Map<string, Db>();
-const pending = new Map<string, { profileId: string; database: string; items: Set<string> }>();
+type Batch = { profileId: string; database: string; items: Set<string> };
+const pending = new Map<string, Batch>();
+/** Batches a flush took from `pending` and still holds while it waits for their database's list. */
+const waiting = new Set<Batch>();
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 /** Without a connection (no profile or database): this session only. */
 const session = new Map<string, number>();
@@ -122,7 +125,12 @@ export async function flushUsage(opts: { atQuit?: boolean } = {}) {
   flushTimer = undefined;
   const batches = [...pending.values()];
   pending.clear();
-  const write = (b: (typeof batches)[number], items: string[]) =>
+  if (opts.atQuit) {
+    // A flush still waiting for its list would not get to its write any more: those uses go now too.
+    batches.unshift(...waiting);
+    waiting.clear();
+  }
+  const write = (b: Batch, items: string[]) =>
     rpc("lang.usage.record", { profileId: b.profileId, database: b.database, items }).then(() => undefined, () => { /* best effort */ });
   const chunks = (items: string[]) => {
     const out: string[][] = [];
@@ -133,19 +141,23 @@ export async function flushUsage(opts: { atQuit?: boolean } = {}) {
     await Promise.all(batches.flatMap((b) => chunks([...b.items]).map((c) => write(b, c))));
     return;
   }
-  for (const b of batches) {
+  // Side by side: one database's slow list does not hold the others' writes.
+  await Promise.all(batches.map(async (b) => {
     // Written once this database's list has arrived: written before, the list would hold these uses and the merge with
     // the ones counted here would add them twice (Gemini review 2026-12-08). The wait is bounded: a list that never
     // answers would hold this write and every later flush's. Past the limit the items are written anyway and marked,
     // so the late list's merge keeps the larger score instead of adding them up.
     const d = dbs.get(keyOf(b.profileId, b.database));
     const items = [...b.items];
-    if (d?.loading && !(await settledWithin(d.loading, LIST_WAIT_MS)) && !d.loaded) {
+    waiting.add(b);
+    const listed = !d?.loading || (await settledWithin(d.loading, LIST_WAIT_MS));
+    if (!waiting.delete(b)) return; // sent at quit meanwhile
+    if (d && !listed && !d.loaded) {
       d.writtenEarly ??= new Set();
       for (const item of items) d.writtenEarly.add(item);
     }
     for (const c of chunks(items)) await write(b, c);
-  }
+  }));
 }
 
 /**
@@ -166,6 +178,7 @@ export function usageDbCount() {
 export function resetUsage() {
   dbs.clear();
   pending.clear();
+  waiting.clear();
   session.clear();
   clearTimeout(flushTimer);
   flushTimer = undefined;

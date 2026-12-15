@@ -1528,7 +1528,9 @@ class Analyzer {
           break;
         // The dialect's own row filters (QUALIFY, PREWHERE, START WITH, CONNECT BY): a comma after them lists no table.
         case "QUALIFY": case "PREWHERE": case "START": case "CONNECT":
-          if (DIALECT_NEVER_ALIAS[this.dialect].has(u)) frames[top] = "other";
+          // A column of that name (`a.start`) is none of them, nor is START without WITH or CONNECT without BY.
+          if (DIALECT_NEVER_ALIAS[this.dialect].has(u) && T[i - 1]?.value !== "."
+            && (u !== "START" || W(T[i + 1]) === "WITH") && (u !== "CONNECT" || W(T[i + 1]) === "BY")) frames[top] = "other";
           break;
         case "SELECT": case "VALUES": case "EXEC": case "EXECUTE":
           if (frames[top] !== "call") frames[top] = "other";

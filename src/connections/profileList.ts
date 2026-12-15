@@ -39,6 +39,9 @@ export const ENGINE_TERMS: Record<Engine, string[]> = {
   clickHouse: ["clickhouse", "click house", "ch"],
 };
 
+/** The engine words that find `p`: for an engine this build does not know, "unknown engine" — never its placeholder's. */
+export const engineTerms = (p: Profile): string[] => (p.unknownEngine ? ["unknown engine"] : ENGINE_TERMS[p.engine] ?? []);
+
 const isEnvWord = (t: string) => ENV_ORDER.some((e) => ENV_WORDS[e].includes(t));
 
 /** The search box's words, lower case. */
@@ -47,7 +50,7 @@ export const searchTerms = (text: string): string[] => text.toLowerCase().split(
 function haystack(p: Profile): string {
   return [
     p.name, p.host, p.port != null ? String(p.port) : "", p.host && p.port ? `${p.host}:${p.port}` : "", p.file?.displayName,
-    p.groupName, p.username, p.databaseDefault, p.environment, envLabel[p.environment], ...(ENV_WORDS[p.environment] ?? []), ...(p.unknownEngine ? ["unknown engine"] : ENGINE_TERMS[p.engine]),
+    p.groupName, p.username, p.databaseDefault, p.environment, envLabel[p.environment], ...(ENV_WORDS[p.environment] ?? []), ...engineTerms(p),
   ].filter(Boolean).join("\n").toLowerCase();
 }
 

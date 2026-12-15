@@ -66,6 +66,12 @@ describe("validateCellInput", () => {
     bad("bytea", "DEADBEEF", "pg");
     expect(validateCellInput("nvarchar(3)", "abcd", "mssql")).toBe("Longer than 3 characters");
     expect(validateCellInput("string(3)", "abcd", "cockroachDb")).toBe("Longer than 3 characters");
+    // Four UTF-16 units, two characters: only SQL Server counts the units.
+    for (const [type, engine] of [["string(3)", "cockroachDb"], ["character varying(3)", "pg"], ["varchar(3)", "mySql"], ["varchar(3)", "tiDb"]] as const) {
+      expect(validateCellInput(type, "😀😀", engine), engine).toBeNull();
+      expect(validateCellInput(type, "😀😀😀😀", engine), engine).toBe("Longer than 3 characters");
+    }
+    expect(validateCellInput("nvarchar(3)", "😀😀", "mssql")).toBe("Longer than 3 characters");
     ok("nvarchar(max)", "x".repeat(10000));
     ok("text", "anything", "pg");
     ok("integer[]", "{1,2}", "pg");

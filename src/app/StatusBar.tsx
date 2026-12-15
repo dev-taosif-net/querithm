@@ -3,6 +3,7 @@ import { escapeForDisplay } from "../monitor/format";
 import { useActiveTab } from "../store/tabs";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
+import { markEngine } from "../engines";
 import { useExecutions } from "../store/executions";
 import { useConnections } from "../store/connections";
 import { repickFile } from "../connections/fileAccess";
@@ -57,7 +58,7 @@ export function StatusBar() {
         {profile ? (
           // The name truncates (the environment word before it never does), so a long name cannot push the indicators off.
           <span className="font-semibold flex items-center gap-1 text-fg whitespace-nowrap min-w-0 max-w-[45%] truncate" title={addressLine}>
-            <EngineLogo engine={profile.engine} size={12} /> {envLabel[profile.environment].toUpperCase()} - {escapeForDisplay(profile.name ?? "")}
+            <EngineLogo engine={markEngine(profile)} size={12} /> {envLabel[profile.environment].toUpperCase()} - {escapeForDisplay(profile.name ?? "")}
             {tab?.spid ? ` (SPID ${tab.spid})` : ""}
           </span>
         ) : (

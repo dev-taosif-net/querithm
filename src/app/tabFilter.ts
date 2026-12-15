@@ -3,7 +3,7 @@ import type { Profile } from "../ipc/contract";
 import type { TabState } from "../store/tabs";
 import type { ToolTab } from "../store/toolTabs";
 import { envLabel } from "../store/profiles";
-import { ENGINE_TERMS } from "../connections/profileList";
+import { engineTerms } from "../connections/profileList";
 
 export interface TabRow {
   id: string;
@@ -19,7 +19,7 @@ type Searchable = { tab: Pick<TabState, "title"> & Partial<Pick<TabState, "fileP
 function haystack({ tab, profile }: Searchable): string {
   return [
     tab.title, tab.filePath, tab.database, tab.spid ? `spid ${tab.spid}\n${tab.spid}` : undefined,
-    ...(profile ? [profile.name, profile.host, profile.groupName, profile.environment, envLabel[profile.environment], ...ENGINE_TERMS[profile.engine]] : ["no connection"]),
+    ...(profile ? [profile.name, profile.host, profile.groupName, profile.environment, envLabel[profile.environment], ...engineTerms(profile)] : ["no connection"]),
   ].filter(Boolean).join("\n").toLowerCase();
 }
 

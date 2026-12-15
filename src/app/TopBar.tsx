@@ -22,7 +22,7 @@ import { useLastBinding } from "./lastBinding";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
 import { useSettings } from "../store/settings";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES, markEngine } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { busySource, txBusyKey, TX_BUSY, useBusy, useBusyLabel, useSwitchingDatabase } from "./busy";
 import { BusyIconSwap, useShowAfter } from "./LoadingStatus";
@@ -289,7 +289,7 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
               )}
               {/* A lost connection's Reconnect takes the logo's place, so the names keep their room. */}
               <span className={`flex shrink-0 max-[1100px]:hidden ${lost ? "hidden" : ""}`}>
-                <EngineLogo engine={profile.engine} size={14} />
+                <EngineLogo engine={markEngine(profile)} size={14} />
               </span>
               <span data-testid="strip-server" className="truncate min-w-[3ch] text-[11px]">{profile.name}</span>
             </button>

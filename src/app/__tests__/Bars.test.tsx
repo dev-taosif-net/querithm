@@ -211,6 +211,13 @@ describe("TopBar: launch strip", () => {
     expect(screen.getByRole("img", { name: pid === "pg1" ? "PostgreSQL" : "Microsoft SQL Server" })).toBeInTheDocument();
   });
 
+  it("an engine this build does not know: the top bar and the status bar draw the neutral mark, not the placeholder's", () => {
+    useProfiles.setState({ profiles: [{ ...ms, unknownEngine: true, unsupported: "newer" }, pg], groups: [] });
+    render(<><TopBar /><StatusBar /></>);
+    expect(screen.getAllByRole("img", { name: "Unknown engine" })).toHaveLength(2);
+    expect(screen.queryByRole("img", { name: "Microsoft SQL Server" })).toBeNull();
+  });
+
   it("only prod gets the solid badge (keyed on the environment, filled from its own color); others an outlined label", () => {
     setTab({ profileId: "pg1" });
     const { unmount } = render(<TopBar />);

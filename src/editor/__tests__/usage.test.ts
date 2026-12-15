@@ -152,6 +152,37 @@ describe("completion usage", () => {
     expect(calls).toEqual(["lang.usage.list", "lang.usage.record"]);
   });
 
+  it("uses a flush still holds while it waits for the list are sent at quit, once", async () => {
+    vi.useFakeTimers();
+    const recorded: string[][] = [];
+    rpc.mockImplementation((method: string, p: { items?: string[] }) => {
+      if (method === "lang.usage.record") recorded.push(p.items!);
+      return method === "lang.usage.list" ? new Promise(() => {}) : Promise.resolve();
+    });
+    U.recordUsage("orders", "p", "db");
+    const flushed = U.flushUsage(); // takes the batch and waits
+    U.recordUsage("items", "p", "db");
+    void U.flushUsage({ atQuit: true });
+    expect(recorded.flat().sort()).toEqual(["items", "orders"]);
+    await vi.advanceTimersByTimeAsync(U.LIST_WAIT_MS);
+    await flushed;
+    expect(recorded.flat()).toHaveLength(2);
+  });
+
+  it("one database's slow list does not hold another's write", async () => {
+    vi.useFakeTimers();
+    const recorded: string[] = [];
+    rpc.mockImplementation((method: string, p: { database: string }) => {
+      if (method === "lang.usage.record") recorded.push(p.database);
+      return method === "lang.usage.list" ? (p.database === "slow" ? new Promise(() => {}) : Promise.resolve([])) : Promise.resolve();
+    });
+    U.recordUsage("a", "p", "slow");
+    U.recordUsage("b", "p", "quick");
+    void U.flushUsage();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(recorded).toEqual(["quick"]);
+  });
+
   it("forgetUsage drops only the named profile, not another whose id starts with it", () => {
     rpc.mockResolvedValue([]);
     U.usageScores("a", "db");

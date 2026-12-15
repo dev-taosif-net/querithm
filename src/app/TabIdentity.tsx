@@ -9,6 +9,7 @@ import type { Engine, EnvironmentKind, Profile } from "../ipc/contract";
 import type { ToolKind } from "../store/toolTabs";
 import { envColor, envLabel } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
+import { markEngine } from "../engines";
 import { serverAddress, serverAddressLine } from "../connections/serverAddress";
 import { Icon, type IconName } from "./icons";
 import { connectionText, TAB_SURFACES, useThemeKey } from "./tabStyle";
@@ -222,7 +223,7 @@ export function TabLine2({ f, surfaces = TAB_SURFACES, fullDatabase = false, lay
   if (!f.profile && !f.target) {
     return <span className={cls} data-q-tab-subtitle>{f.kind === "query" ? "No connection" : ""}</span>;
   }
-  const engine = f.profile?.engine ?? f.target?.profile?.engine;
+  const engine = markEngine(f.profile ?? f.target?.profile);
   // The database carries the environment's colour; with no database the server does. A file engine's fixed catalog
   // (`main`) names no file: the profile's name stands in for it, and is not repeated after it.
   const db = placeName(f.profile, f.database);

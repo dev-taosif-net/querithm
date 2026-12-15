@@ -23,6 +23,11 @@ describe("open tabs: search", () => {
     const rows = [row("a", ms), row("b", pg)];
     expect(rows.filter((r) => matchesTab(r, word)).map((r) => r.profile?.engine)).toEqual([engine]);
   });
+  it("a tab of an engine this build does not know is found as an unknown engine, not by its placeholder", () => {
+    const r = row("a", prof("Future", "mssql", { unknownEngine: true, unsupported: "newer" }));
+    expect(matchesTab(r, "unknown engine")).toBe(true);
+    expect(matchesTab(r, "sql server")).toBe(false);
+  });
   it("unconnected tabs match 'no connection'", () => {
     expect(matchesTab(row("q"), "no conn")).toBe(true);
     expect(matchesTab(row("q", ms), "no conn")).toBe(false);
