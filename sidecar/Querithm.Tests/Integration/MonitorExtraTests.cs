@@ -11,6 +11,7 @@ namespace Querithm.Tests.Integration;
 /// time zones differ (S11). PostgreSQL's server runs on a shifted clock (<c>postgres-skewed</c>). SQL Server does not take a
 /// shifted clock (it reads the time past libfaketime), so there the client is the shifted one:
 /// <c>node scripts/bench/skewed-client.mjs</c> runs this class's SQL Server test in a container with its own clock.
+/// SQL Server replication lag (HE6) runs on the profile's two-server availability group (mssql-ag-1 and mssql-ag-2).
 /// </summary>
 public class MonitorExtraTests
 {
@@ -107,6 +108,92 @@ public class MonitorExtraTests
             Assert.Contains(H, s.Blocking!.HeadBlockers);
             await ExecAsync(holder, "ROLLBACK");
             await done.WaitAsync(TimeSpan.FromSeconds(15));
+        }
+    }
+
+    /// <summary>
+    /// SQL Server replication lag, repeatable (it was read once by hand, 2026-12-15): the compose profile's two SQL Servers
+    /// (<c>mssql-ag-1</c> on 14341, <c>mssql-ag-2</c> on 14342) are joined at start to a <c>CLUSTER_TYPE = NONE</c>
+    /// availability group <c>qag</c> (database <c>qag_db</c>, asynchronous commit) by
+    /// <c>scripts/bench/docker/mssql-ag/secondary.sh</c>. The primary's Health pane lists the secondary's copy; once its data
+    /// movement is suspended the copy is critical (a suspended copy still reports 0 s behind, so the value is dropped:
+    /// <c>SqlServerHealth.Replica</c>), the replication alert fires, and it resolves after the copy resumes.
+    /// </summary>
+    [Collection("monitor-mssql")]
+    public sealed class SqlServerAvailabilityGroup : IAsyncLifetime
+    {
+        const int PrimaryPort = 14341, SecondaryPort = 14342;
+        const string Copy = "mssql-ag-2 / qag_db";
+        readonly TestHost _host = new();
+
+        public Task InitializeAsync() => Task.CompletedTask;
+        public async Task DisposeAsync() => await _host.DisposeAsync();
+
+        static async Task ExecAsync(int port, string sql, string database = "master")
+        {
+            await using var c = new SqlConnection($"Server={TestHost.MssqlHost},{port};Database={database};User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;ConnectRetryCount=0;Application Name=it-he6-ag");
+            await c.OpenAsync();
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandTimeout = 60;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        static HealthCard? Lag(MonitorSnapshot s) => s.Health?.SingleOrDefault(c => c.Kind == HealthKind.ReplicaLag && c.Subject == Copy);
+
+        async Task<MonitorSnapshot> WaitSnapshot(string monitorId, Func<MonitorSnapshot, bool> until, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            var limit = TestTime.Ms(timeoutMs);
+            while (sw.ElapsedMilliseconds < limit)
+            {
+                if (_host.Notifier.Of<MonitorSnapshot>().LastOrDefault(s => s.MonitorId == monitorId && until(s)) is { } hit) return hit;
+                await Task.Delay(100);
+            }
+            var last = _host.Notifier.Of<MonitorSnapshot>().LastOrDefault(s => s.MonitorId == monitorId && s.Health != null);
+            throw new Xunit.Sdk.XunitException($"no matching snapshot in {limit} ms; last health: "
+                + string.Join(" | ", last?.Health?.Select(h => $"{h.Kind} '{h.Subject}' {h.Level} {h.Value} {h.Note}") ?? []));
+        }
+
+        [IntegrationFact("QUERITHM_IT_MONITOR_EXTRA")]
+        public async Task HE6_a_secondary_whose_data_movement_is_suspended_is_critical_and_its_alert_resolves_after_it_resumes()
+        {
+            var p = await _host.Rpc.ProfileSave(new Profile
+            {
+                Id = "", Name = "AG primary", Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = PrimaryPort, Auth = AuthKind.Sql, Username = "sa",
+                Environment = EnvironmentKind.Dev, TlsMode = TlsMode.Mandatory, TrustCert = true, DatabaseDefault = "qag_db",
+            });
+            await _host.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.MssqlPassword });
+            await ExecAsync(PrimaryPort, "IF OBJECT_ID('dbo.monitor_he6') IS NULL CREATE TABLE dbo.monitor_he6(id int);", "qag_db");
+            var m = await _host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Health] });
+            // Health is read at the start and every 30 s.
+            var healthy = Lag(await WaitSnapshot(m.MonitorId, x => Lag(x) is { } c && c.Level != HealthLevel.Critical, 60_000))!;
+            Assert.DoesNotContain("suspended", healthy.Note);
+            await _host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 5 }] });
+            await ExecAsync(SecondaryPort, "ALTER DATABASE qag_db SET HADR SUSPEND;");
+            try
+            {
+                for (var i = 0; i < 10; i++) await ExecAsync(PrimaryPort, $"INSERT INTO dbo.monitor_he6 VALUES ({i});", "qag_db");
+                var broken = Lag(await WaitSnapshot(m.MonitorId, x => Lag(x)?.Level == HealthLevel.Critical, 90_000))!;
+                Assert.Null(broken.Value); // a stopped copy's "0 s behind" is not shown as a lag
+                await WaitFor(AlertState.Firing);
+            }
+            finally { await ExecAsync(SecondaryPort, "ALTER DATABASE qag_db SET HADR RESUME;"); }
+            await WaitFor(AlertState.Resolved);
+            var told = Assert.Single(_host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify));
+            Assert.Contains("mssql-ag-2", told.Message);
+
+            async Task WaitFor(AlertState state)
+            {
+                var limit = TestTime.Of(TimeSpan.FromSeconds(150)); // a health read every 30 s; resolving takes two
+                var sw = Stopwatch.StartNew();
+                while (sw.Elapsed < limit)
+                {
+                    if (_host.Notifier.Of<MonitorAlertEvent>().Any(e => e.Alerts.Alerts.Any(a => a.State == state))) return;
+                    await Task.Delay(100);
+                }
+                throw new Xunit.Sdk.XunitException($"the replication alert never became {state} within {limit.TotalSeconds:0} s");
+            }
         }
     }
 

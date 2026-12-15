@@ -68,6 +68,46 @@ services:
     command: ["postgres", "-c", "timezone=Asia/Kathmandu"]
     ports: ["127.0.0.1:54333:5432"]
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"], interval: 2s, timeout: 3s, retries: 30 }
+  # Activity monitor, opt-in (MonitorExtraTests HE6 for SQL Server, replication lag): two SQL Servers with Always On
+  # enabled, joined at start to a CLUSTER_TYPE = NONE availability group (qag, database qag_db, asynchronous commit) by
+  # mssql-ag/secondary.sh, which mssql-ag-2 runs as its entry point. The replica names are the host names. mssql-ag-2 is
+  # healthy once its copy of qag_db is there. Memory capped so both fit beside the PostgreSQL servers on a CI runner.
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra up -d --wait mssql-ag-1 mssql-ag-2
+  mssql-ag-1:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: ["monitor-extra"]
+    hostname: mssql-ag-1
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Querithm_Dev_2026!"
+      MSSQL_PID: "Developer"
+      MSSQL_ENABLE_HADR: "1"
+      MSSQL_MEMORY_LIMIT_MB: "1536"
+    ports: ["127.0.0.1:14341:1433"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' > /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 48
+  mssql-ag-2:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: ["monitor-extra"]
+    hostname: mssql-ag-2
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Querithm_Dev_2026!"
+      MSSQL_PID: "Developer"
+      MSSQL_ENABLE_HADR: "1"
+      MSSQL_MEMORY_LIMIT_MB: "1536"
+    entrypoint: ["bash", "/opt/querithm/secondary.sh"]
+    volumes: ["./mssql-ag:/opt/querithm:ro"]
+    ports: ["127.0.0.1:14342:1433"]
+    depends_on: { mssql-ag-1: { condition: service_healthy } }
+    healthcheck:
+      test: ["CMD-SHELL", "[ \"$$(/opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -h -1 -Q 'SET NOCOUNT ON; SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states WHERE is_local = 1' | tr -d ' \\r\\n')\" = 1 ]"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
   # Phase D2: MySQL 8.4 LTS (the floor) and MariaDB 11.8 LTS, pinned by digest; fixture-only credentials.
   mysql84:
     image: mysql:8.4.13@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7
