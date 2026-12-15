@@ -545,6 +545,35 @@ public sealed class TiDbCompareRulesTests
         Assert.Contains("part of the primary key, so it cannot be dropped and added again", Assert.Single(r.Warnings));
     }
 
+    [Theory]
+    [InlineData("type")]
+    [InlineData("drop")]
+    [InlineData("drop both")]
+    public void A_column_a_clustered_computed_key_reads_stays_as_it_is(string change)
+    {
+        var x = new ModelColumn { Name = "x", Type = "bigint" };
+        var id = new ModelColumn { Name = "id", Type = "bigint", Nullable = false, Computed = "`x` + 1", Persisted = true, Uses = ["x"] };
+        var v = new ModelColumn { Name = "v", Type = "bigint" };
+        var target = new ModelTable
+        {
+            Schema = "db", Name = "t", Columns = [x, id, v], PrimaryKey = new ModelKey { Name = "PRIMARY", Columns = ["id"], Kind = "CLUSTERED" },
+            Indexes = [new ModelIndex { Name = "i", Columns = ["id"], Definition = "CREATE INDEX `i` ON `db`.`t` (`id`)" }],
+        };
+        var source = change switch
+        {
+            "type" => target with { Columns = [x with { Type = "int" }, id, v] },
+            "drop" => target with { Columns = [id with { Computed = null, Uses = null, Persisted = false }, v] },
+            _ => target with { Columns = [v], PrimaryKey = null, Indexes = [] },
+        };
+        SchemaModel M(ModelTable t) => new() { Engine = Engine.TiDb, ServerVersion = "8.5.8", MajorVersion = 8, Database = "db", Schemas = ["db"], Tables = [t], Modules = [] };
+        var cmp = SchemaComparer.Compare(M(source), M(target), D);
+        var r = new MigrationScriptBuilder(cmp).Build([cmp.Items.Single(i => i.Name == "t").Key], [], includeDataLoss: true, "-- h");
+        Assert.DoesNotContain("DROP COLUMN", r.Sql);
+        Assert.DoesNotContain("MODIFY COLUMN", r.Sql);
+        if (change != "drop both") Assert.DoesNotContain("DROP ", r.Sql);
+        Assert.Contains(r.Warnings, w => w.Contains("x", StringComparison.Ordinal) && w.Contains("primary key column id is computed from it", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Not_enforced_checks_are_read_from_show_create_table_on_tokens()
     {

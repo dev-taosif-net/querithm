@@ -344,15 +344,17 @@ public sealed class MigrationScriptBuilder
         var alter = new List<(ModelColumn From, ModelColumn To)>();
         // The target's key under the confirmed renames' new names, as `was` names its column below.
         var keyed = t.PrimaryKey is { } tk ? t with { PrimaryKey = tk with { Columns = tk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).ToArray() } } : t;
-        // Computed key columns where a key changes only in place (CockroachDB): they cannot be dropped and added again, so
+        // A key the engine keeps as it is (TiDB's clustered keys): its columns can neither go nor be made again.
+        var keyStays = _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null;
+        // Computed key columns where a key changes only in place (CockroachDB) or not at all: they cannot be dropped and added again, so
         // what they read keeps its type and stays; its rename, nullability, default and visibility change under them, and a
         // rename rewrites their expression on the server (measured v26.2.13).
-        var computedKeys = _d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } held
+        var computedKeys = (_d.ReplacesPrimaryKeyInPlace || keyStays) && t.PrimaryKey is { } held
             ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _names)).ToList() : [];
         // The computed key column that reads a target column, by the name that column has after the confirmed renames.
         ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _names.Equals(newNames.GetValueOrDefault(u, u), column)));
         // One goes only after a new key took over from it (below), with the computed key column that reads it.
-        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
+        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (keyStays || s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
         {
             _warnings.Add($"{name}.{c.Name} is not dropped: the primary key column {KeyReading(c.Name)!.Name} is computed from it.");
             dropped.Remove(c);
@@ -377,7 +379,7 @@ public sealed class MigrationScriptBuilder
             {
                 // A plain key column that becomes computed (computedKeys holds only those computed already), and any column of
                 // a key the engine cannot drop and add (TiDB's clustered keys): the column cannot go without it.
-                if ((_d.ReplacesPrimaryKeyInPlace || _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null) && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
+                if ((_d.ReplacesPrimaryKeyInPlace || keyStays) && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
                 {
                     _warnings.Add($"{name}.{now.Name} {(was.Computed == null ? "becomes computed and is" : now.Computed == null ? "is no longer computed and is" : "is computed and")} part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
                     continue;

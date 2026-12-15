@@ -316,10 +316,9 @@ public sealed class SqlServerMetadata : IMetadataProvider
     async Task<string?> ReadDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
-        // The name first: an id outlives its name (sp_rename, then a new object under the old name), and the renamed object's
-        // text must not pass for this one's. The id is for what OBJECT_ID does not find by name.
-        cmd.CommandText = "SELECT OBJECT_DEFINITION(COALESCE(OBJECT_ID(@name), @id))";
-        cmd.Parameters.Add(Param(cmd, "@id", obj.ObjectId is { } id ? (int)id : DBNull.Value));
+        // By name, whatever id comes with it: an id outlives its name (sp_rename), and the renamed object's text must not pass
+        // for this one's. Every object with a definition in the snapshot has a schema and a name OBJECT_ID finds.
+        cmd.CommandText = "SELECT OBJECT_DEFINITION(OBJECT_ID(@name))";
         cmd.Parameters.Add(Param(cmd, "@name", ObjectNameSql(obj)));
         var v = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return v is string s ? s : null;
@@ -356,7 +355,7 @@ public sealed class SqlServerMetadata : IMetadataProvider
     {
         await using var cmd = c.CreateCommand();
         cmd.CommandText = """
-            DECLARE @oid int = COALESCE(@id, OBJECT_ID(@name));
+            DECLARE @oid int = COALESCE(OBJECT_ID(@name), @id);
             SELECT 'uses', COALESCE(rs.name, d.referenced_schema_name, 'dbo'), d.referenced_entity_name, RTRIM(ro.type), d.referenced_id, d.referenced_database_name
             FROM sys.sql_expression_dependencies d
             LEFT JOIN sys.objects ro ON ro.object_id = d.referenced_id

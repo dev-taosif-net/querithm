@@ -41,11 +41,43 @@ public sealed class RenamedObjectDefinitionTests
             var objects = await Objects(h, p, "querithm_edit");
             Assert.Equal(id, objects.Single(o => o.Name == "q_ren_old").Id);
             Assert.Contains("'second'", (await Read(h, sid, "dbo", "q_ren", ObjectKind.Proc, id)).Sql);
+            // Only renamed away: there is no object of that name any more, and the renamed one does not stand in for it.
+            await Ok(h, sid, "DROP PROCEDURE dbo.q_ren");
+            Assert.Equal("noDefinition", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => Read(h, sid, "dbo", "q_ren", ObjectKind.Proc, id))).Code);
             // The text read by the stale id is not stored as the renamed object's.
             var cached = h.Services.Metadata.Store.Definition(p.Id, "querithm_edit", id);
             Assert.True(cached == null || cached.Contains("'first'", StringComparison.Ordinal), cached);
         }
         finally { await Ok(h, sid, "DROP PROCEDURE IF EXISTS dbo.q_ren, dbo.q_ren_old"); }
+    }
+
+    /// <summary>"Script as DROP" on a trigger renamed away dropped the renamed one.</summary>
+    [IntegrationFact]
+    public async Task Postgresql_scripts_and_reads_the_trigger_that_has_the_name_now()
+    {
+        await using var h = new TestHost();
+        var (p, sid) = await h.OpenPgAsync();
+        var s = $"q_ren_{Guid.NewGuid():N}"[..14];
+        await Ok(h, sid, $"""
+            CREATE SCHEMA {s};
+            CREATE TABLE {s}.a (i int); CREATE TABLE {s}.b (i int);
+            CREATE FUNCTION {s}.f1() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+            CREATE FUNCTION {s}.f2() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+            CREATE TRIGGER tr BEFORE INSERT ON {s}.a FOR EACH ROW EXECUTE FUNCTION {s}.f1();
+            """);
+        try
+        {
+            var id = (await Objects(h, p, p.DatabaseDefault ?? "postgres")).Single(o => o.Schema == s && o.Kind == ObjectKind.Trigger).Id;
+            DefinitionParams At(long? oid) => new() { SessionId = sid, Object = new ObjectRef { Schema = s, Name = "tr", Kind = ObjectKind.Trigger, ObjectId = oid } };
+            async Task<string> Drop(long? oid) => (await h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = At(oid).Object, Kind = ScriptKind.Drop })).Sql;
+            Assert.Contains($"tr ON {s}.a", await Drop(id));
+            Assert.Contains(await h.Rpc.MetaDependencies(At(id)), d => d.Object.Name == "f1");
+            await Ok(h, sid, $"ALTER TRIGGER tr ON {s}.a RENAME TO tr_old; CREATE TRIGGER tr BEFORE INSERT ON {s}.b FOR EACH ROW EXECUTE FUNCTION {s}.f2()");
+            await Assert.ThrowsAnyAsync<Exception>(() => Drop(id)); // not found: never DROP TRIGGER tr_old
+            Assert.Contains($"tr ON {s}.b", await Drop(null));
+            Assert.DoesNotContain(await h.Rpc.MetaDependencies(At(id)), d => d.Object.Name == "f1");
+        }
+        finally { await Ok(h, sid, $"DROP SCHEMA {s} CASCADE"); }
     }
 
     [IntegrationTheory]

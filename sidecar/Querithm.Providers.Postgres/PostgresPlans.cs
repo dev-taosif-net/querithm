@@ -381,7 +381,7 @@ public sealed class PostgresScripter : IObjectScripter
         cmd.CommandText = $"""
             SELECT quote_ident(t.tgname), quote_ident(n.nspname) || '.' || quote_ident(cl.relname), pg_get_triggerdef(t.oid, true) || ';', cl.relkind::text
             FROM pg_trigger t JOIN pg_class cl ON cl.oid = t.tgrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
-            WHERE NOT t.tgisinternal AND {PostgresMetadata.NotPartitionClone} AND ((@oid::bigint IS NOT NULL AND t.oid = @oid::oid) OR (@oid::bigint IS NULL AND n.nspname = @s AND t.tgname = @n))
+            WHERE NOT t.tgisinternal AND {PostgresMetadata.NotPartitionClone} AND n.nspname = @s AND t.tgname = @n AND (@oid::bigint IS NULL OR t.oid = @oid::oid)
             ORDER BY t.oid LIMIT 1
             """;
         cmd.Parameters.AddWithValue("oid", o.ObjectId is { } id ? id : DBNull.Value).NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Bigint;
@@ -428,7 +428,7 @@ public sealed class PostgresScripter : IObjectScripter
             LEFT JOIN LATERAL unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[]),
                                      {unnested}) WITH ORDINALITY AS a(typ, mode, name, ord) ON true
             WHERE p.oid = (SELECT p2.oid FROM pg_proc p2 JOIN pg_namespace n ON n.oid = p2.pronamespace
-                           WHERE (@oid::bigint IS NOT NULL AND p2.oid = @oid::oid) OR (@oid::bigint IS NULL AND n.nspname = @s AND p2.proname = @n)
+                           WHERE n.nspname = @s AND p2.proname = @n AND (@oid::bigint IS NULL OR p2.oid = @oid::oid)
                            ORDER BY p2.oid LIMIT 1)
             ORDER BY a.ord
             """;

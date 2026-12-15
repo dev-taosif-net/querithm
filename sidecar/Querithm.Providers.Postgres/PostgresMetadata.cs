@@ -457,11 +457,19 @@ public sealed class PostgresMetadata : IMetadataProvider
     {
         if (obj.Kind == ObjectKind.ForeignServer) return [];
         await using var cmd = (NpgsqlCommand)c.CreateCommand();
+        // As for definitions, an oid only picks among the objects of this name: it may be a renamed one's by now.
+        var target = obj.Kind switch
+        {
+            ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf =>
+                "SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = @s AND p.proname = @n AND p.oid = @oid::oid",
+            ObjectKind.Trigger =>
+                "SELECT t.oid FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = @s AND t.tgname = @n AND t.oid = @oid::oid",
+            ObjectKind.Type => "SELECT @oid::oid AS oid",
+            _ => "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = @s AND c.relname = @n",
+        };
         // Views record their dependencies through pg_rewrite; tables are "used by" those views (§10 Dependencies).
         cmd.CommandText = $"""
-            WITH target AS (
-              SELECT COALESCE(@oid::oid, (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = @s AND c.relname = @n)) AS oid
-            )
+            WITH target AS ({target})
             SELECT DISTINCT 'uses', n.nspname, c.relname, c.relkind::text, c.oid::bigint
             FROM pg_rewrite r JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass
             JOIN pg_class c ON c.oid = d.refobjid JOIN pg_namespace n ON n.oid = c.relnamespace

@@ -61,9 +61,11 @@ export class FakeEditor {
   addAction(a: FakeEditor["actions"][number]) { this.actions.push(a); return { dispose() {} }; }
   undoStops = 0;
   suggestVisible = false;
+  /** A row of the open list is focused (Ctrl+Space or an arrow key in an auto list). */
+  suggestFocused = false;
   /** The open list was asked for with Ctrl+Space (SuggestModel State.Manual) rather than opened by itself. */
   suggestManual = false;
-  _contextKeyService = { getContextKeyValue: (k: string) => (k === "suggestWidgetVisible" ? this.suggestVisible : undefined) };
+  _contextKeyService = { getContextKeyValue: (k: string) => (k === "suggestWidgetVisible" ? this.suggestVisible : k === "suggestWidgetHasFocusedSuggestion" ? this.suggestFocused : undefined) };
   getContribution(id: string) {
     if (id !== "editor.contrib.suggestController") return null;
     const state = !this.suggestVisible ? 0 : this.suggestManual ? 1 : 2;
@@ -143,7 +145,7 @@ export function makeFakeMonaco() {
       remeasureFonts: vi.fn(),
     },
     languages: {
-      CompletionItemKind: { Keyword: 1, Struct: 2, Interface: 3, Field: 4, Method: 5, Function: 6, Variable: 7, Property: 8, Module: 9, Folder: 10, Reference: 11, Class: 12, Snippet: 13, TypeParameter: 14, Event: 15, Value: 16, EnumMember: 17, Constructor: 18, Text: 0 },
+      CompletionItemKind: { Keyword: 1, Struct: 2, Interface: 3, Field: 4, Method: 5, Function: 6, Variable: 7, Property: 8, Module: 9, Folder: 10, Reference: 11, Class: 12, Snippet: 13, TypeParameter: 14, Event: 15, Value: 16, EnumMember: 17, Constructor: 18, Text: 0, Issue: 26 },
       CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
       CompletionTriggerKind: { Invoke: 0, TriggerCharacter: 1, TriggerForIncompleteCompletions: 2 },
       FoldingRangeKind: { Comment: "comment", Region: "region" },

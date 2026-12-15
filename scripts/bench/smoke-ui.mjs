@@ -1557,11 +1557,13 @@ try {
         const hy = cell.y + cell.h - 2;
         await page.mouse.move(hx, hy);
         await page.mouse.down();
-        await page.mouse.move(hx, hy + cell.h, { steps: 4 });
-        await page.mouse.move(hx, hy + 2 * cell.h, { steps: 4 });
+        // Two rows down, or to the last row of a shorter table (the fixture's dbo.Customers has two rows).
+        const down = Math.min(2, Number(sqlNow("SELECT COUNT(*) FROM dbo.Customers")) - 1);
+        if (down < 1) errors.push("fill handle: dbo.Customers has no second row to fill");
+        for (let n = 1; n <= down; n++) await page.mouse.move(hx, hy + n * cell.h, { steps: 4 });
         await page.mouse.up();
-        const filled = await page.waitForFunction(() => document.body.innerText.includes("2 changed"), { timeout: 5_000 }).then(() => true, () => false);
-        if (!filled) errors.push(`fill handle: dragging it two rows down did not stage "2 changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        const filled = await page.waitForFunction((n) => document.body.innerText.includes(`${n} changed`), { timeout: 5_000 }, down).then(() => true, () => false);
+        if (!filled) errors.push(`fill handle: dragging it ${down} row(s) down did not stage "${down} changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
         else await shot("03a2-grid-fill-handle");
         await editMenu("Discard all");
         await sleep(200);
@@ -1960,7 +1962,8 @@ try {
       sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
     }
   }
-  // Estimated plan.
+  // Estimated plan. The editor is clicked first: the step above closed its tab, which leaves the focus nowhere.
+  await page.click(".monaco-editor .view-lines");
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
   await page.keyboard.type("SELECT c.FullName, o.TotalAmount FROM dbo.Orders o JOIN dbo.Customers c ON c.CustomerId = o.CustomerId WHERE o.OrderDate >= '2026-01-01'");
   await page.keyboard.down("Control"); await page.keyboard.press("L"); await page.keyboard.up("Control");
@@ -2754,23 +2757,9 @@ try {
   await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
   await sleep(300);
   await shot("07-light");
-  // Sidecar crash (L8): a PostgreSQL monitor shows "monitor stopped"; its connection does not outlive the sidecar.
-  {
-    const pgProfile = await page.evaluate(() => window.__bench.rpc("profile.list").then((ps) => ps.find((p) => p.name === "Analytics Cluster")?.id));
-    await page.evaluate((id) => window.__bench.openMonitor(id), pgProfile);
-    await page.waitForSelector('[data-testid="sessions-grid"]', { timeout: 30_000 }).catch(() => errors.push("PostgreSQL monitor did not open"));
-    if (pgNow("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'Querithm Monitor'") === "0") errors.push("PostgreSQL monitor connection not seen on the server");
-    const pid = await page.evaluate(() => window.__bench.rpc("system.ping").then((r) => r.pid));
-    process.kill(pid);
-    await page.waitForFunction(() => document.body.innerText.includes("The sidecar restarted"), { timeout: 15_000 }).catch(() => errors.push("monitor did not report the sidecar restart"));
-    await shot("23-monitor-sidecar-restart");
-    await sleep(5000);
-    const orphans = pgNow("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'Querithm Monitor'");
-    if (orphans !== "0") errors.push(`orphan monitor connection after the sidecar died: ${orphans}`);
-  }
   // Font start cache (querithm.fontBoot, src/app/fontEffects.ts): a size changed by Ctrl+wheel is kept for the next
   // start, and after a reload the editor is drawn at that size from its first frame, never the default first and then
-  // a switch when the settings load. Last in the run: it reloads the page. The size is put back afterwards.
+  // a switch when the settings load. It reloads the page, so only the sidecar crash comes after it. The size is put back.
   {
     console.log("[step] Font start cache: the kept size is drawn from the first frame after a reload");
     await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label")?.startsWith("Close Activity"))?.click());
@@ -2814,6 +2803,20 @@ try {
       const back = await settlesAt(editorFontPx, e0);
       if (back !== e0) errors.push(`font start cache: Ctrl+wheel down left the editor at ${back} px, expected ${e0} again`);
     }
+  }
+  // Sidecar crash (L8): a PostgreSQL monitor shows "monitor stopped"; its connection does not outlive the sidecar.
+  {
+    const pgProfile = await page.evaluate(() => window.__bench.rpc("profile.list").then((ps) => ps.find((p) => p.name === "Analytics Cluster")?.id));
+    await page.evaluate((id) => window.__bench.openMonitor(id), pgProfile);
+    await page.waitForSelector('[data-testid="sessions-grid"]', { timeout: 30_000 }).catch(() => errors.push("PostgreSQL monitor did not open"));
+    if (pgNow("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'Querithm Monitor'") === "0") errors.push("PostgreSQL monitor connection not seen on the server");
+    const pid = await page.evaluate(() => window.__bench.rpc("system.ping").then((r) => r.pid));
+    process.kill(pid);
+    await page.waitForFunction(() => document.body.innerText.includes("The sidecar restarted"), { timeout: 15_000 }).catch(() => errors.push("monitor did not report the sidecar restart"));
+    await shot("23-monitor-sidecar-restart");
+    await sleep(5000);
+    const orphans = pgNow("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'Querithm Monitor'");
+    if (orphans !== "0") errors.push(`orphan monitor connection after the sidecar died: ${orphans}`);
   }
   } // the full run (not --oracle)
 } catch (e) {

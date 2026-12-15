@@ -77,9 +77,8 @@ public sealed class SqlServerScripter : IObjectScripter
         await using var cmd = c.CreateCommand();
         cmd.CommandText = """
             SELECT OBJECT_SCHEMA_NAME(t.parent_id), OBJECT_NAME(t.parent_id)
-            FROM sys.triggers t WHERE t.parent_class = 1 AND t.object_id = COALESCE(@id, OBJECT_ID(@name))
+            FROM sys.triggers t WHERE t.parent_class = 1 AND t.object_id = OBJECT_ID(@name)
             """;
-        cmd.Parameters.Add(new SqlParameter("@id", o.ObjectId is { } id ? (int)id : DBNull.Value) { SqlDbType = System.Data.SqlDbType.Int });
         cmd.Parameters.Add(new SqlParameter("@name", $"{Q(o.Schema)}.{Q(o.Name)}"));
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await r.ReadAsync(ct).ConfigureAwait(false) && !r.IsDBNull(0) ? $"{Q(r.GetString(0))}.{Q(r.GetString(1))}" : null;

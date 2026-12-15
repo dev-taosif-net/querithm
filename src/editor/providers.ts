@@ -14,7 +14,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
-import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestWidgetVisible } from "./monacoInternals";
+import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestRowFocused, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
@@ -232,10 +232,15 @@ const isNavKey = (k: number) => {
   const K = monaco.KeyCode;
   return k === K.UpArrow || k === K.DownArrow || k === K.PageUp || k === K.PageDown;
 };
-/** Whether a list may be refreshed from code now: none is open, or the user has not moved its selection. */
+/**
+ * Whether a list may be refreshed from code now: none is open, or the user has not moved its selection. A focused row in
+ * a list that opened by itself is the user's too (Ctrl+Space focused it): the refreshed list has none focused again, and
+ * Enter would start a new line instead of accepting the row.
+ */
 const mayRefresh = (editor: monaco.editor.ICodeEditor) => {
   const model = editor.getModel();
-  return !model || !navigated.has(model);
+  if (model && navigated.has(model)) return false;
+  return !(suggestWidgetVisible(editor) && suggestRowFocused(editor) && !suggestListManual(editor));
 };
 
 /**
@@ -800,7 +805,9 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
     else { label = "Loading schema…"; detail = "tables and columns appear when it arrives"; }
   }
   return {
-    label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Text, detail,
+    // Not Text: the editors set `suggest.showWords: false` (editors.ts), which drops every item of that kind, so the row
+    // never showed (found by smoke-ui, 2026-12-15).
+    label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
     insertText: typed, filterText: typed || label, sortText: "!", range,
   };
 }

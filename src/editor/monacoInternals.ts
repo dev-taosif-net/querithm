@@ -26,6 +26,16 @@ export function suggestWidgetVisible(editor: monaco.editor.ICodeEditor): boolean
 /** Whether a row of the open suggest list is focused (Monaco's `SuggestContext.HasFocusedSuggestion`; the Tab rule's key). */
 export const SUGGEST_FOCUSED_KEY = "suggestWidgetHasFocusedSuggestion";
 
+/** Whether a row of the editor's open suggest list is focused; false when Monaco's internals are not what this build expects. */
+export function suggestRowFocused(editor: monaco.editor.ICodeEditor): boolean {
+  try {
+    const svc = (editor as unknown as { _contextKeyService?: { getContextKeyValue?(k: string): unknown } })._contextKeyService;
+    return typeof svc?.getContextKeyValue === "function" && svc.getContextKeyValue(SUGGEST_FOCUSED_KEY) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Whether the open suggest list was asked for (Ctrl+Space: SuggestModel's `State.Manual`, 1) rather than opened by
  * itself while typing (`State.Auto`, 2). Tab with no focused row (providers.ts `acceptTopSuggestion`) accepts the top row

@@ -1746,7 +1746,7 @@ describe("objects", () => {
       it("a loaded snapshot without any object is loaded: after Apply anyway the tab takes the object the run made", async () => {
         defs = {};
         snapshot();
-        useSnapshots.setState((s) => ({ entries: Object.fromEntries(Object.entries(s.entries).map(([k, e]) => [k, { ...e, status: "fresh" }])) as any }));
+        useSnapshots.setState((s) => ({ entries: Object.fromEntries(Object.entries(s.entries).map(([k, e]) => [k, { ...e, status: "fresh", snapshot: { ...e.snapshot, refreshedAt: 1 } }])) as any }));
         const p = A.applyProcedure(bound);
         await vi.waitFor(() => expect(dialogOf("confirm")).toBeTruthy());
         answer("confirm", true);

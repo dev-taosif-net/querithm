@@ -1652,6 +1652,23 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(r.suggestions.some((s: any) => (s.label.label ?? s.label) === "v_enter_total")).toBe(true);
   });
 
+  // smoke-ui 2026-12-15: Ctrl+Space focuses a row of a list that opened by itself; the late answer's refresh took the
+  // focus away, so Enter started a new line instead of accepting the row.
+  it("a late answer or a schema leaves an auto list alone once Ctrl+Space focused a row, and still refreshes a Ctrl+Space list", async () => {
+    const { m, editor } = setup();
+    completion("pgsql").provideCompletionItems(m, pos(m, DO.pg.length));
+    editor.suggestVisible = true;
+    editor.suggestFocused = true;
+    await vi.advanceTimersByTimeAsync(130);
+    expect(rpc).toHaveBeenCalledWith("lang.complete", expect.anything());
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
+    expect(editor.triggered).toEqual([]);
+    // Asked for with Ctrl+Space, its first row is focused by Monaco itself, again after a refresh.
+    editor.suggestManual = true;
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
+    expect(editor.triggered).toContain("suggestModel:trigger");
+  });
+
   it("Tab accepts the top row of a list with no focused row, through one global keybinding rule", () => {
     P.installProviders(); // a second call adds nothing
     const calls = (fake.monaco.editor.addKeybindingRule as any).mock.calls;
@@ -2098,6 +2115,8 @@ describe("completion provider: schema status row", () => {
     const row = statusOf(completion("tsql").provideCompletionItems(m, pos(m, 17)));
     expect(labelOf(row)).toBe("Loading schema…");
     expect(row.insertText).toBe("Ord");
+    // The editors' `showWords: false` drops every Text item before the list shows: the row was never seen.
+    expect(row.kind).toBe(fake.monaco.languages.CompletionItemKind.Issue);
   });
 
   it("says the load failed, or the server is disconnected", () => {
