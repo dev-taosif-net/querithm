@@ -194,6 +194,18 @@ public class DataCompareTests
         Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "0001-01-01T00:00:00+06:00", "0001-01-01 00:00:00", O));
     }
 
+    /// <summary>One offset only: text with several is no date, and reading it takes no longer than its length (it doubled per offset).</summary>
+    [Fact]
+    public void Text_with_many_offsets_is_refused_at_once()
+    {
+        foreach (var bad in new[] { "2024-01-01 10:00:00 +01 +01", "2024-01-01T10:00:00ZZ", "2024-01-01T10:00:00+05:30Z" })
+            Assert.False(KeyComparers.TryTicks(bad, out _), bad);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(KeyComparers.TryTicks("abcdefghijkl" + string.Concat(Enumerable.Repeat(" +01", 24)), out _)); // seconds before
+        Assert.False(KeyComparers.TryInstantTicks("abcdefghijkl" + string.Concat(Enumerable.Repeat(" +01", 2_000)), out _, out _));
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(1)), $"took {sw.Elapsed}");
+    }
+
     /// <summary>
     /// OPEN-ITEMS 2026-12-09: TIME as <c>[-]H+:MM:SS[.F…]</c>. TimeSpan's parser read "24:00:00" (PostgreSQL) as 24 days,
     /// refused "100:30:00" (MySQL / TiDB TIME spans ±838:59:59) and 9 fractional digits, and "100:00:00" and "100:00:00.0"

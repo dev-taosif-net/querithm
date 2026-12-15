@@ -73,6 +73,16 @@ public static class KeyComparers
     /// </summary>
     public static bool TryTicks(string s, out long ticks)
     {
+        if (TryLabelTicks(s, out ticks)) return true;
+        // A label with "Z" or a numeric offset: the label minus the offset, as an offset key reads it. DateTime moved
+        // "0001-01-01T00:00:00+06:00" into the same day and refused "9999-12-31T23:00:00-06:00" (OPEN-ITEMS 2026-12-09).
+        if (TryShifted(s.Trim(), out ticks)) return true;
+        return TryDateTime(s, out var dt) && FromLabel(dt.Year, dt.Month, dt.Day, dt.TimeOfDay.Ticks, out ticks);
+    }
+
+    /// <summary>The label form alone (<see cref="TryLabel"/>), nothing <see cref="DateTime"/> reads.</summary>
+    static bool TryLabelTicks(string s, out long ticks)
+    {
         ticks = 0;
         if (TryLabel(s, out var year, out var month, out var day, out var time))
         {
@@ -91,10 +101,7 @@ public static class KeyComparers
             }
             return FromLabel(year, month, day, time, out ticks);
         }
-        // A label with "Z" or a numeric offset: the label minus the offset, as an offset key reads it. DateTime moved
-        // "0001-01-01T00:00:00+06:00" into the same day and refused "9999-12-31T23:00:00-06:00" (OPEN-ITEMS 2026-12-09).
-        if (TryShifted(s.Trim(), out ticks)) return true;
-        return TryDateTime(s, out var dt) && FromLabel(dt.Year, dt.Month, dt.Day, dt.TimeOfDay.Ticks, out ticks);
+        return false;
     }
 
     static readonly long GregorianStartTicks = new DateTime(1582, 10, 15).Ticks;
@@ -245,18 +252,18 @@ public static class KeyComparers
 
     /// <summary>
     /// "label offset", "label+05:30" (no space, PostgreSQL) or "labelZ" as the label's number minus the offset (no
-    /// <see cref="DateTime"/> range: the first and last days of the calendar shift like any other). Only shorter text is read
-    /// through <see cref="TryTicks"/>, so the two never call each other on the same text.
+    /// <see cref="DateTime"/> range: the first and last days of the calendar shift like any other). One offset after a plain
+    /// label: text with more of them is no date.
     /// </summary>
     static bool TryShifted(string t, out long ticks)
     {
         ticks = 0;
         var space = t.LastIndexOf(' ');
-        if (space > 0 && t.IndexOf(' ') != space && OffsetSeconds(t[(space + 1)..]) is { } m && TryTicks(t[..space], out var local))
+        if (space > 0 && t.IndexOf(' ') != space && OffsetSeconds(t[(space + 1)..]) is { } m && TryLabelTicks(t[..space], out var local))
             return Shift(local, m, out ticks);
         var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
-        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
-        if (t.Length > 1 && t.EndsWith('Z') && TryTicks(t[..^1], out var z)) { ticks = z; return true; }
+        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryLabelTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
+        if (t.Length > 1 && t.EndsWith('Z') && TryLabelTicks(t[..^1], out var z)) { ticks = z; return true; }
         return false;
     }
 
