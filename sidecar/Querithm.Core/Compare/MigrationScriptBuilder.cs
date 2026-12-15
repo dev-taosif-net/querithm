@@ -124,7 +124,7 @@ public sealed class MigrationScriptBuilder
                 if (PlanRebuild((ModelTable)p.Source!, (ModelTable)p.Target!, diff, tableRenames, includeDataLoss, touched) is { } rebuild) plans.Add(rebuild);
                 continue;
             }
-            plans.Add(Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched));
+            if (Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched) is { } plan) plans.Add(plan);
         }
         var planByTable = plans.Where(x => x.Target != null).ToDictionary(x => TableId(x.Target!), _names);
         var created = plans.Where(x => x.Target == null).Select(x => TableId(x.Source)).ToHashSet(_names);
@@ -303,7 +303,8 @@ public sealed class MigrationScriptBuilder
         public bool KeysChange { get; set; }
     }
 
-    TablePlan Plan(ModelTable s, ModelTable t, TableDiff original, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
+    /// <summary>Null when a confirmed rename cannot run: every later step names the column by its new name, so the whole table is left as it is.</summary>
+    TablePlan? Plan(ModelTable s, ModelTable t, TableDiff original, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
     {
         var plan = new TablePlan(s, t, original);
         var name = Name(t.Schema, t.Name);
@@ -335,13 +336,13 @@ public sealed class MigrationScriptBuilder
             var oldCol = dropped.FirstOrDefault(c => _names.Equals(c.Name, r.From));
             var newCol = added.FirstOrDefault(c => _names.Equals(c.Name, r.To));
             if (oldCol == null || newCol == null) continue;
-            dropped.Remove(oldCol);
-            added.Remove(newCol);
             if (read.Contains(oldCol.Name))
             {
-                _warnings.Add($"{name}.{oldCol.Name} is not renamed to {newCol.Name}: {StaysFor()}.");
-                continue;
+                _warnings.Add($"{name} is left as it is: {oldCol.Name} cannot be renamed to {newCol.Name}, because {StaysFor()}.");
+                return null;
             }
+            dropped.Remove(oldCol);
+            added.Remove(newCol);
             renameSteps.Add((_d.RenameColumn(t, oldCol.Name, newCol.Name), $"rename column {name}.{oldCol.Name} to {newCol.Name}"));
             renamedFrom.Add(oldCol.Name);
             renamedTo.Add(newCol.Name);

@@ -171,4 +171,26 @@ public class CockroachDbRefactorTests
         Assert.True(read.Done.State == ExecState.Done, read.Done.Error?.Message);
         await DropAsync(h, sid, s);
     }
+
+    /// <summary>A trigger may have a table's name: the table's views and routines are not the trigger's dependents (review 2026-12-15).</summary>
+    [IntegrationFact]
+    public async Task A_trigger_with_a_tables_name_does_not_list_the_tables_dependents()
+    {
+        var (h, p, sid, s) = await SetupAsync();
+        await using var _ = h;
+        var r = await h.RunAsync(sid, $"CREATE TRIGGER item BEFORE INSERT ON {s}.lone FOR EACH ROW EXECUTE FUNCTION {s}.tf()");
+        Assert.True(r.Done.State == ExecState.Done, r.Done.Error?.Message);
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+        var objects = (await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = TestCockroach.Database })).Objects;
+        var trigger = objects.Single(o => o.Schema == s && o.Name == "item" && o.Kind == ObjectKind.Trigger);
+        async Task<HashSet<string>> UsedBy(ObjectKind kind, long? id) =>
+            (await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = s, Name = "item", Kind = kind, ObjectId = id } }))
+                .Where(d => d.Direction == DependencyDirection.UsedBy).Select(d => d.Object.Name).ToHashSet();
+        Assert.DoesNotContain("v_cheap", await UsedBy(ObjectKind.Trigger, trigger.Id));
+        // A table keeps its dependents, with an id from before it was made again too.
+        Assert.Contains("v_cheap", await UsedBy(ObjectKind.Table, 999_999_999));
+        await DropAsync(h, sid, s);
+    }
 }

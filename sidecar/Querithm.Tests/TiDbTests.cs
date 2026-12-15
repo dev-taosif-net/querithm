@@ -566,7 +566,12 @@ public sealed class TiDbCompareRulesTests
         {
             "type" => target with { Columns = [x with { Type = "int" }, id, v] },
             "nullability" => target with { Columns = [x with { Nullable = !x.Nullable }, id, v] },
-            "rename" => target with { Columns = [x with { Name = "z" }, id with { Computed = "`z` + 1", Uses = ["z"] }, v] },
+            // An index and another computed column name it too: nothing of the table may run against a name it does not have.
+            "rename" => target with
+            {
+                Columns = [x with { Name = "z" }, id with { Computed = "`z` + 1", Uses = ["z"] }, v with { Computed = "`z` + 2", Uses = ["z"] }],
+                Indexes = [new ModelIndex { Name = "ix", Columns = ["z"], Definition = "CREATE INDEX `ix` ON `db`.`t` (`z`)" }],
+            },
             "through another" => target with { Columns = [x with { Type = "int" }, v with { Computed = null, Uses = null, Persisted = false }, id] },
             "drop" => target with { Columns = [id with { Computed = null, Uses = null, Persisted = false }, v] },
             _ => target with { Columns = [v], PrimaryKey = null, Indexes = [] },
@@ -574,6 +579,12 @@ public sealed class TiDbCompareRulesTests
         // x → v → id: the key reads x through another computed column, which is to become a plain one.
         if (change == "through another")
             target = target with { Columns = [x, v with { Computed = "`x` + 1", Persisted = true, Uses = ["x"] }, id with { Computed = "`v` + 1", Uses = ["v"] }] };
+        if (change == "rename")
+            target = target with
+            {
+                Columns = [x, id, v with { Computed = "`x` + 2", Uses = ["x"] }],
+                Indexes = [new ModelIndex { Name = "ix", Columns = ["x"], Definition = "CREATE INDEX `ix` ON `db`.`t` (`x`)" }],
+            };
         if (change == "through another") source = source with { Columns = [source.Columns[0], source.Columns[1], target.Columns[2]] };
         SchemaModel M(ModelTable t) => new() { Engine = Engine.TiDb, ServerVersion = "8.5.8", MajorVersion = 8, Database = "db", Schemas = ["db"], Tables = [t], Modules = [] };
         var cmp = SchemaComparer.Compare(M(source), M(target), D);
@@ -584,6 +595,7 @@ public sealed class TiDbCompareRulesTests
         Assert.DoesNotContain("RENAME COLUMN", r.Sql);
         Assert.DoesNotContain("ADD COLUMN", r.Sql);
         if (change != "drop both") Assert.DoesNotContain("DROP ", r.Sql);
+        if (change == "rename") Assert.DoesNotContain("ALTER TABLE", r.Sql);
         Assert.Contains(r.Warnings, w => w.Contains("x", StringComparison.Ordinal) && w.Contains("primary key column id is computed from it", StringComparison.Ordinal));
     }
 
