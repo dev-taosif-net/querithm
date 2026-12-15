@@ -246,6 +246,12 @@ public sealed class PostgresBulkLoader : IBulkLoader
             var writer = (NpgsqlCopyTextWriter)await conn.BeginTextImportAsync(copy, ct).ConfigureAwait(false);
             var aborted = false;
             var endedByAbort = false;
+            // The rows are written without the run's token: Npgsql breaks the connector when a cancel lands while a write is
+            // in flight, and inside the user's open transaction that transaction would be lost (OPEN-ITEMS 2026-12-09). A
+            // cancel is seen between rows instead (IBulkRows.Read throws), and each write is bounded by the writer's own
+            // timeout: the connection's command timeout, or WriteLimit where that is none or longer. Restored for the end.
+            var timeout = ReadTimeout(writer);
+            var bounded = timeout is { } t0 && (t0 <= 0 || t0 > WriteLimit.TotalMilliseconds) && TrySetTimeout(writer, WriteLimit);
             try
             {
                 var line = new StringBuilder();
@@ -271,7 +277,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
                     }
                     if (bad != null) { rows.Reject(bad); continue; }
                     line.Append('\n');
-                    await writer.WriteAsync(line.ToString().AsMemory(), ct).ConfigureAwait(false);
+                    await writer.WriteAsync(line.ToString().AsMemory()).ConfigureAwait(false); // bounded by the writer's timeout (above)
                     sent++;
                     inChunk++;
                     if (sent % 10_000 == 0) rows.Loaded(sent, false);
@@ -281,6 +287,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
                         break;
                     }
                 }
+                if (bounded) TrySetTimeout(writer, TimeSpan.FromMilliseconds(timeout!.Value)); // the COPY's end waits as before
             }
             catch
             {
@@ -328,6 +335,16 @@ public sealed class PostgresBulkLoader : IBulkLoader
     /// Sets the COPY's read / write timeout; false when the connector is already broken (Npgsql's Break disposed the stream's
     /// buffers: the setter then throws), and the original error goes up as it is (review of the bounded abort).
     /// </summary>
+    /// <summary>How long one write of the COPY's rows may take when the connection has no shorter command timeout.</summary>
+    internal static readonly TimeSpan WriteLimit = Cleanup.Limit;
+
+    /// <summary>The writer's read / write timeout in ms (0: none), or null when the connector is already broken.</summary>
+    static int? ReadTimeout(NpgsqlCopyTextWriter writer)
+    {
+        try { return writer.Timeout; }
+        catch (Exception) { return null; }
+    }
+
     static bool TrySetTimeout(NpgsqlCopyTextWriter writer, TimeSpan limit)
     {
         try

@@ -15,13 +15,13 @@ public sealed class BatchInsertLoader(IDataEditDialect dialect, ITransactionCont
     {
         if (tx.Mode != BulkTxMode.Own)
         {
-            await InsertAsync(connection, target, rows, tx.Mode == BulkTxMode.Batches, commandTimeoutS, ct).ConfigureAwait(false);
+            await InsertAsync(connection, target, rows, tx.Mode == BulkTxMode.Batches ? tx : null, commandTimeoutS, ct).ConfigureAwait(false);
             return;
         }
         await transactions.BeginAsync(connection, ct).ConfigureAwait(false);
         try
         {
-            await InsertAsync(connection, target, rows, false, commandTimeoutS, ct).ConfigureAwait(false);
+            await InsertAsync(connection, target, rows, null, commandTimeoutS, ct).ConfigureAwait(false);
             await tx.CommitAsync(() => transactions.CommitAsync(connection, ct)).ConfigureAwait(false);
         }
         catch
@@ -31,8 +31,12 @@ public sealed class BatchInsertLoader(IDataEditDialect dialect, ITransactionCont
         }
     }
 
-    /// <summary>Each INSERT auto-commits when there is no transaction around it (batches mode reports that as committed).</summary>
-    async Task InsertAsync(DbConnection connection, BulkTarget target, IBulkRows rows, bool durable, int? commandTimeoutS, CancellationToken ct)
+    /// <summary>
+    /// Each INSERT auto-commits when there is no transaction around it (<paramref name="selfCommitting"/>, batches mode reports
+    /// that as committed): it then runs under <see cref="BulkTransaction.CommitAsync"/>, so a cancel or a lost connection
+    /// while it runs is reported as an unknown outcome for that batch, never as "not written" (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    async Task InsertAsync(DbConnection connection, BulkTarget target, IBulkRows rows, BulkTransaction? selfCommitting, int? commandTimeoutS, CancellationToken ct)
     {
         var table = $"{dialect.Quote(target.Schema)}.{dialect.Quote(target.Table)}";
         var cols = string.Join(", ", target.Columns.Select(c => dialect.Quote(c.Name)));
@@ -69,9 +73,10 @@ public sealed class BatchInsertLoader(IDataEditDialect dialect, ITransactionCont
             }
             if (tuples.Count == 0) break;
             cmd.CommandText = $"INSERT INTO {table} ({cols}) VALUES {string.Join(", ", tuples)}";
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            if (selfCommitting != null) await selfCommitting.CommitAsync(() => cmd.ExecuteNonQueryAsync(ct)).ConfigureAwait(false);
+            else await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             sent += tuples.Count;
-            rows.Loaded(sent, durable);
+            rows.Loaded(sent, selfCommitting != null);
         }
     }
 
