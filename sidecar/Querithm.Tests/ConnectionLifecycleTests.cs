@@ -342,8 +342,9 @@ public class ConnectionLifecycleTests
         await pool.CloseAllAsync();
         var ex = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => queued.WaitAsync(Wait));
         Assert.Equal("poolClosed", ex.Code);
-        pool.Return(a);
-        Assert.Equal(0, pool.Total);
+        pool.Return(a); // the close runs on a task of its own, and Return does not wait for it
+        Assert.Equal(ConnLifecycle.Discarded, a.State);
+        Assert.True(SpinWait.SpinUntil(() => pool.Total == 0, Wait), "the slot was not freed");
         Assert.Equal(1, ((FakeDbConnection)a.Db).DisposeCount);
     }
 

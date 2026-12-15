@@ -261,8 +261,10 @@ public class GridApplyRecoveryTests
     /// never finishes (Npgsql's close of a connector that never answered), the lost-connection path's discard is bounded by
     /// the pool's close limit, so the run ends and the tab's ExecLock is free. Before, the discard awaited the close forever.
     /// </summary>
-    [Fact]
-    public async Task A_lost_connection_whose_close_never_finishes_still_frees_the_tab()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // a driver that closes synchronously: the bound covers it too
+    public async Task A_lost_connection_whose_close_never_finishes_still_frees_the_tab(bool blocks)
     {
         await using var rig = new Rig("pg");
         var s = rig.Open();
@@ -271,6 +273,7 @@ public class GridApplyRecoveryTests
         pinned.Pool.CloseLimit = TimeSpan.FromMilliseconds(300);
         var neverClosed = new TaskCompletionSource();
         ((FakeDbConnection)pinned.Db).DisposeGate = neverClosed;
+        ((FakeDbConnection)pinned.Db).DisposeBlocks = blocks;
         var (edit, patch) = rig.Inserts(s, 2);
         rig.OnWrite = (n, cmd, _) =>
         {

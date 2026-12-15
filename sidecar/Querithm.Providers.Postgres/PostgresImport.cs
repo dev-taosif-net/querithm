@@ -246,12 +246,11 @@ public sealed class PostgresBulkLoader : IBulkLoader
             var writer = (NpgsqlCopyTextWriter)await conn.BeginTextImportAsync(copy, ct).ConfigureAwait(false);
             var aborted = false;
             var endedByAbort = false;
-            // The rows are written without the run's token: Npgsql breaks the connector when a cancel lands while a write is
-            // in flight, and inside the user's open transaction that transaction would be lost (OPEN-ITEMS 2026-12-09). A
-            // cancel is seen between rows instead (IBulkRows.Read throws), and each write is bounded by the writer's own
-            // timeout: the connection's command timeout, or WriteLimit where that is none or longer. Restored for the end.
-            var timeout = ReadTimeout(writer);
-            var bounded = timeout is { } t0 && (t0 <= 0 || t0 > WriteLimit.TotalMilliseconds) && TrySetTimeout(writer, WriteLimit);
+            // A cancel reaches a row's write only WriteCancelDelay later: Npgsql breaks the connector when one lands while a
+            // write is in flight, and inside the user's open transaction that transaction would be lost (OPEN-ITEMS
+            // 2026-12-09). Normally the write ends first and the cancel is seen between rows (IBulkRows.Read throws); a write the
+            // server does not take (it waits for a lock) is still ended by it. The command timeout applies as before.
+            using var writeCancel = new LateCancel(ct, WriteCancelDelay);
             try
             {
                 var line = new StringBuilder();
@@ -277,7 +276,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
                     }
                     if (bad != null) { rows.Reject(bad); continue; }
                     line.Append('\n');
-                    await writer.WriteAsync(line.ToString().AsMemory()).ConfigureAwait(false); // bounded by the writer's timeout (above)
+                    await writer.WriteAsync(line.ToString().AsMemory(), writeCancel.Token).ConfigureAwait(false);
                     sent++;
                     inChunk++;
                     if (sent % 10_000 == 0) rows.Loaded(sent, false);
@@ -287,7 +286,6 @@ public sealed class PostgresBulkLoader : IBulkLoader
                         break;
                     }
                 }
-                if (bounded) TrySetTimeout(writer, TimeSpan.FromMilliseconds(timeout!.Value)); // the COPY's end waits as before
             }
             catch
             {
@@ -331,20 +329,13 @@ public sealed class PostgresBulkLoader : IBulkLoader
         }
     }
 
+    /// <summary>How long after a cancel a row's write that has not ended is cut short (which breaks the connection).</summary>
+    internal static readonly TimeSpan WriteCancelDelay = TimeSpan.FromSeconds(2);
+
     /// <summary>
     /// Sets the COPY's read / write timeout; false when the connector is already broken (Npgsql's Break disposed the stream's
     /// buffers: the setter then throws), and the original error goes up as it is (review of the bounded abort).
     /// </summary>
-    /// <summary>How long one write of the COPY's rows may take when the connection has no shorter command timeout.</summary>
-    internal static readonly TimeSpan WriteLimit = Cleanup.Limit;
-
-    /// <summary>The writer's read / write timeout in ms (0: none), or null when the connector is already broken.</summary>
-    static int? ReadTimeout(NpgsqlCopyTextWriter writer)
-    {
-        try { return writer.Timeout; }
-        catch (Exception) { return null; }
-    }
-
     static bool TrySetTimeout(NpgsqlCopyTextWriter writer, TimeSpan limit)
     {
         try
@@ -360,5 +351,22 @@ public sealed class PostgresBulkLoader : IBulkLoader
         foreach (var ch in v)
             if (ch is ',' or '"' or '\n' or '\r' or '\\') return "\"" + v.Replace("\"", "\"\"") + "\"";
         return v;
+    }
+}
+
+/// <summary>A token that fires <paramref name="delay"/> after the caller's does: work that normally ends at once is not cut short.</summary>
+internal sealed class LateCancel : IDisposable
+{
+    readonly CancellationTokenSource _late = new();
+    readonly CancellationTokenRegistration _caller;
+
+    public LateCancel(CancellationToken caller, TimeSpan delay) => _caller = caller.Register(() => _late.CancelAfter(delay));
+
+    public CancellationToken Token => _late.Token;
+
+    public void Dispose()
+    {
+        _caller.Dispose(); // waits for a callback that is running, so the source below is no longer used
+        _late.Dispose();
     }
 }

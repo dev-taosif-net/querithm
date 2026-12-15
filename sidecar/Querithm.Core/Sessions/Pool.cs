@@ -307,9 +307,9 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         if (!conn.MoveToDiscarded()) return;
         lock (_gate) _idle.Remove(conn);
         conn.LeasedBy = null;
-        Task closing;
-        try { closing = conn.Db.DisposeAsync().AsTask(); }
-        catch (Exception ex) { closing = Task.FromException(ex); }
+        // On a task of its own: SqlClient, Oracle and DuckDB close synchronously inside DisposeAsync, so the wait below could
+        // not start before such a close returned.
+        var closing = Task.Run(async () => await conn.Db.DisposeAsync().ConfigureAwait(false));
         try { await closing.WaitAsync(CloseLimit).ConfigureAwait(false); }
         catch (TimeoutException)
         {
