@@ -1,0 +1,477 @@
+{
+  "date": "2026-12-15T18:56:03.1738527Z",
+  "os": "Microsoft Windows 10.0.26300",
+  "cores": 12,
+  "fixture": "scripts/bench/docker/compose.yml (SQL Server 2022, PostgreSQL 16, MySQL 8.4)",
+  "results": {
+    "30": {
+      "events": 200,
+      "serverReadAndParseMs": {
+        "value": 301.1261,
+        "target": 2000
+      },
+      "parseTotalMs": {
+        "value": 11.7867,
+        "target": 200
+      },
+      "pollReadMs": {
+        "first": 209.8601,
+        "later": [
+          21.6626,
+          18.7964
+        ],
+        "note": "the 30 s poll: the first primes its position in the event files (a full read), later ones read only new events"
+      },
+      "parsePerEventMs": {
+        "median": 0.0712,
+        "target": 5
+      },
+      "note": "graph render of a 10-process deadlock is measured in the webview (scripts/bench/run.mjs --ui)"
+    },
+    "28-pg-idle": {
+      "sessions": 507,
+      "serverQueryMs": {
+        "median": 6.5713,
+        "p95": 9.1466,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.2442,
+        "p95": 0.5219,
+        "max": 1.7176,
+        "samplesWithAGc": 3,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 196468,
+        "max": 199313,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 196468,
+        "max": 204987
+      },
+      "firstSnapshotBytes": {
+        "value": 193085,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 15,
+        "max": 15,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.10848547191498832,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-mssql-idle": {
+      "sessions": 571,
+      "serverQueryMs": {
+        "median": 49.0131,
+        "p95": 52.6724,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.2375,
+        "p95": 0.4171,
+        "max": 0.4579,
+        "samplesWithAGc": 0,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 198747,
+        "max": 451114,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 198775,
+        "max": 451114
+      },
+      "firstSnapshotBytes": {
+        "value": 197598,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 15,
+        "max": 15,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.07594974564257627,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-pg-active": {
+      "sessions": 515,
+      "serverQueryMs": {
+        "median": 31.0965,
+        "p95": 36.8677,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.5136,
+        "p95": 0.6457,
+        "max": 2.539,
+        "samplesWithAGc": 2,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": null,
+        "max": null,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 200945,
+        "max": 210165
+      },
+      "firstSnapshotBytes": {
+        "value": 197983,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 14,
+        "max": 14,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.06509830575770213,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-mysql-active": {
+      "sessions": 505,
+      "serverQueryMs": {
+        "median": 47.9571,
+        "p95": 60.348,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.2173,
+        "p95": 0.2897,
+        "max": 1.9146,
+        "samplesWithAGc": 1,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 140632,
+        "max": 143312,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 141041,
+        "max": 147001
+      },
+      "firstSnapshotBytes": {
+        "value": 141264,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 15,
+        "max": 16,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.09763473976503323,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-mysql-idle": {
+      "sessions": 503,
+      "serverQueryMs": {
+        "median": 20.6722,
+        "p95": 25.0611,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.0854,
+        "p95": 0.1573,
+        "max": 0.8268,
+        "samplesWithAGc": 1,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 140762,
+        "max": 142780,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 140762,
+        "max": 146514
+      },
+      "firstSnapshotBytes": {
+        "value": 141139,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 14,
+        "max": 14,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.021700101964341894,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-mssql-active": {
+      "sessions": 570,
+      "serverQueryMs": {
+        "median": 141.7309,
+        "p95": 169.0682,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.6385,
+        "p95": 0.7404,
+        "max": 0.8908,
+        "samplesWithAGc": 0,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 199187,
+        "max": 200483,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 200483,
+        "max": 453395
+      },
+      "firstSnapshotBytes": {
+        "value": 199267,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 15,
+        "max": 16,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.1171595285530897,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28h.mssql": {
+      "median": 30.9115,
+      "p95": 40.2313,
+      "max": 43.861,
+      "runs": 40
+    },
+    "28q.Top": {
+      "read": {
+        "median": 62.0746,
+        "p95": 90.4873,
+        "max": 95.8191,
+        "runs": 20
+      },
+      "rows": 50
+    },
+    "28q.Regressed": {
+      "read": {
+        "median": 18.7036,
+        "p95": 20.0893,
+        "max": 20.9374,
+        "runs": 20
+      },
+      "rows": 0
+    },
+    "28q.Forced": {
+      "read": {
+        "median": 7.5663,
+        "p95": 8.4882,
+        "max": 8.6254,
+        "runs": 20
+      },
+      "rows": 0
+    },
+    "28q.databases": {
+      "median": 22.6042,
+      "p95": 34.357,
+      "max": 38.491,
+      "runs": 20
+    },
+    "28h.pg": {
+      "median": 7.0533,
+      "p95": 8.8399,
+      "max": 9.881,
+      "runs": 40
+    },
+    "28-oracle-idle": {
+      "sessions": 101,
+      "serverQueryMs": {
+        "median": 22.9928,
+        "p95": 35.225,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.1697,
+        "p95": 0.2381,
+        "target": 10
+      },
+      "payloadBytesPerTick": {
+        "median": 44346,
+        "max": 70390,
+        "target": 524288
+      },
+      "tickLagMs": {
+        "p95": 16,
+        "max": 16,
+        "target": 200
+      },
+      "ticks": 30,
+      "partsMs": {
+        "sessions": {
+          "median": 16.6265,
+          "p95": 19.2042
+        },
+        "waits": {
+          "median": 1.871,
+          "p95": 2.0984
+        },
+        "metrics": {
+          "median": 3.9063,
+          "p95": 4.4975
+        }
+      },
+      "note": "Oracle Free: PROCESSES = 200, so 100 idle sessions instead of 500"
+    },
+    "31-oracle": {
+      "entries": 310,
+      "fullReadMs": {
+        "median": 9.3314,
+        "p95": 11.3902,
+        "samples": 8,
+        "target": 1500
+      },
+      "deltaAndTop100Ms": {
+        "median": 0.1071,
+        "p95": 0.3148,
+        "target": 20
+      },
+      "note": "V$SQLSTATS read in full every refresh (no incremental cutoff); SQL Server\u0027s full-read target"
+    },
+    "32-oracle": {
+      "sidecarCpuPercent": {
+        "value": 0.14319265969807662,
+        "target": 1,
+        "note": "whole test process, all cores; every pane at 2 s, 100 idle sessions"
+      }
+    },
+    "31-mysql": {
+      "entries": 9999,
+      "capacity": 10000,
+      "fullReadMs": {
+        "median": 32.0812,
+        "p95": 63.6444,
+        "samples": 12,
+        "target": 100
+      },
+      "incrementalReadMs": {
+        "median": "NaN",
+        "p95": "NaN",
+        "target": 100
+      },
+      "deltaAndTop100Ms": {
+        "median": 2.8382,
+        "p95": 9.8172,
+        "target": 20
+      },
+      "fullReadTrackerUpdateMs": {
+        "median": 2.6588,
+        "max": 4.3259,
+        "target": 20
+      },
+      "note": "every refresh is a full read of the statement table (no incremental cutoff on this engine): fullReadMs is the refresh cost"
+    },
+    "31-pg": {
+      "entries": 4768,
+      "capacity": null,
+      "fullReadMs": {
+        "median": 18.1631,
+        "p95": 28.3592,
+        "samples": 12,
+        "target": 100
+      },
+      "incrementalReadMs": {
+        "median": "NaN",
+        "p95": "NaN",
+        "target": 100
+      },
+      "deltaAndTop100Ms": {
+        "median": 1.2876,
+        "p95": 1.5274,
+        "target": 20
+      },
+      "fullReadTrackerUpdateMs": {
+        "median": 1.0794,
+        "max": 2.0219,
+        "target": 20
+      },
+      "note": "every refresh is a full read of the statement table (no incremental cutoff on this engine): fullReadMs is the refresh cost"
+    },
+    "31-mssql": {
+      "entries": 24073,
+      "capacity": null,
+      "fullReadMs": {
+        "median": 130.0153,
+        "p95": 130.0153,
+        "samples": 1,
+        "target": 1500
+      },
+      "incrementalReadMs": {
+        "median": 93.6843,
+        "p95": 131.5127,
+        "target": 300
+      },
+      "deltaAndTop100Ms": {
+        "median": 0.0236,
+        "p95": 0.0388,
+        "target": 20
+      },
+      "fullReadTrackerUpdateMs": {
+        "median": 3.1875,
+        "max": 4.1981,
+        "target": 20
+      },
+      "note": null
+    },
+    "31-mssql-T10-long-running-request": {
+      "entriesReadPerIncrementalRun": 5005,
+      "entriesSinceTheLongRequestStarted": 5000,
+      "incrementalReadMs": {
+        "median": 105.4509,
+        "p95": 136.62,
+        "target": 300
+      }
+    },
+    "29": {
+      "ticks": 300,
+      "estimatedBytes": 11645563,
+      "measuredHeapDeltaBytes": 13474736,
+      "targetBytes": 52428800,
+      "scrubMs": {
+        "median": 1.2678,
+        "p95": 3.176,
+        "max": 5.8354,
+        "target": 50
+      }
+    }
+  }
+}

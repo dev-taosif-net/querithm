@@ -1,0 +1,44 @@
+{
+  "date": "2026-12-15T17:30:55.438Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "4b": {
+      "metric": "Tier-1 completion on a 5,000-table schema (21 columns, 3,000 FKs): FROM | / FROM Tab| / JOIN |, slowest engine and statement (p95, node)",
+      "unit": "ms",
+      "target": 5,
+      "value": 2.84,
+      "pass": true,
+      "slowest": "cockroachDb|SELECT * FROM Tab",
+      "p95": {
+        "tsql|SELECT * FROM ": 2.22,
+        "tsql|SELECT * FROM Tab": 2.14,
+        "tsql|SELECT * FROM Table0001 a JOIN ": 2.15,
+        "pg|SELECT * FROM ": 2.21,
+        "pg|SELECT * FROM Tab": 2.42,
+        "pg|SELECT * FROM Table0001 a JOIN ": 2.31,
+        "mySql|SELECT * FROM ": 2.09,
+        "mySql|SELECT * FROM Tab": 2.24,
+        "mySql|SELECT * FROM Table0001 a JOIN ": 2.27,
+        "sqlite|SELECT * FROM ": 2.18,
+        "sqlite|SELECT * FROM Tab": 2.31,
+        "sqlite|SELECT * FROM Table0001 a JOIN ": 2.17,
+        "duckDb|SELECT * FROM ": 2.07,
+        "duckDb|SELECT * FROM Tab": 2.27,
+        "duckDb|SELECT * FROM Table0001 a JOIN ": 2.24,
+        "oracle|SELECT * FROM ": 2.32,
+        "oracle|SELECT * FROM Tab": 2.44,
+        "oracle|SELECT * FROM Table0001 a JOIN ": 2.36,
+        "clickHouse|SELECT * FROM ": 2.44,
+        "clickHouse|SELECT * FROM Tab": 2.52,
+        "clickHouse|SELECT * FROM Table0001 a JOIN ": 2.76,
+        "cockroachDb|SELECT * FROM ": 2.54,
+        "cockroachDb|SELECT * FROM Tab": 2.84,
+        "cockroachDb|SELECT * FROM Table0001 a JOIN ": 2.69
+      },
+      "samplesPerCase": 200
+    }
+  }
+}

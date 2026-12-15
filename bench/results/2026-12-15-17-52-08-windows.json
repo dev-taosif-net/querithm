@@ -1,0 +1,398 @@
+{
+  "date": "2026-12-15T17:52:08.538Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "1": {
+      "metric": "Cold start to interactive editor",
+      "unit": "ms",
+      "target": 1500,
+      "value": 811,
+      "pass": true,
+      "note": "browser navigation → first keystroke rendered (app cold start: use --app)"
+    },
+    "3": {
+      "metric": "Typing latency in the 12k-line proc (p95)",
+      "unit": "ms",
+      "target": 16,
+      "value": 4.5,
+      "pass": true,
+      "samples": 200,
+      "toPaintP95IncludingVsync": 17.4
+    },
+    "4": {
+      "metric": "Tier-1 completion latency (p95)",
+      "unit": "ms",
+      "target": 5,
+      "value": 1.6,
+      "pass": true,
+      "samples": 300,
+      "schemaObjects": 1157
+    },
+    "7": {
+      "metric": "Tab switch between connected sessions (p95)",
+      "unit": "ms",
+      "target": 50,
+      "value": 22.9,
+      "pass": true,
+      "samples": 50
+    },
+    "11": {
+      "metric": "1M-row result: time to first batch painted (minus server time)",
+      "unit": "ms",
+      "target": 300,
+      "value": 179,
+      "pass": true,
+      "fullFetchMs": 3990.699999999255,
+      "rows": 1000000
+    },
+    "12": {
+      "metric": "1M-row result: scroll frame time (p95)",
+      "unit": "ms",
+      "target": 16,
+      "value": 16.9,
+      "refreshMs": 16.7,
+      "longFrames": 0,
+      "samples": 240,
+      "pass": true
+    },
+    "13": {
+      "metric": "1M-row result: peak webview memory delta",
+      "unit": "MB",
+      "target": 600,
+      "value": 314.78,
+      "pass": true
+    },
+    "14": {
+      "metric": "Frames > 32 ms with 5 concurrent 60 s queries",
+      "unit": "frames",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "frames": 901,
+      "worstMs": 18.5
+    },
+    "18": {
+      "metric": "ERD 2-hop neighbourhood on the fixture: subgraph + layout",
+      "unit": "ms",
+      "target": 30,
+      "value": 2.9,
+      "pass": true,
+      "tables": 6,
+      "samples": [
+        3.900000000372529,
+        2.899999998509884,
+        2.600000001490116,
+        2.599999999627471,
+        3
+      ]
+    },
+    "19": {
+      "metric": "ERD whole-schema compact layout (web worker)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 100.1,
+      "pass": true,
+      "tables": 606,
+      "fks": 301,
+      "samples": [
+        112.69999999925494,
+        100.09999999962747,
+        99.40000000037253
+      ]
+    },
+    "34": {
+      "metric": "Chart 1M-row result, line with 2 series: Chart toggle → first paint (median)",
+      "unit": "ms",
+      "target": 500,
+      "value": 279.7,
+      "pass": true,
+      "rows": 1000000,
+      "samples": [
+        279.90000000037253,
+        279.19999999925494,
+        279.7000000011176
+      ]
+    },
+    "42": {
+      "metric": "Font switch with 30 tabs, the 12k-line proc in front and a 1M-row grid: setting → frame rendered (p95, font loaded)",
+      "unit": "ms",
+      "target": 100,
+      "value": 28.2,
+      "pass": true,
+      "samples": 15,
+      "tabs": 30,
+      "activeTabLines": 1,
+      "grids": 1,
+      "status": {
+        "editor": "ok",
+        "grid": "ok",
+        "editorFor": "cascadia-mono|",
+        "gridFor": "cascadia-mono|",
+        "editorUsing": "default",
+        "gridUsing": "default"
+      },
+      "worstMs": 28.2,
+      "firstLoadMs": [
+        36.7,
+        26.5,
+        27.8,
+        13.8,
+        24
+      ]
+    },
+    "7b": {
+      "metric": "Tab switch 1 ↔ 30 with 30 tabs open (p95)",
+      "unit": "ms",
+      "target": 50,
+      "value": 38.5,
+      "pass": true,
+      "samples": 50
+    },
+    "39switch": {
+      "metric": "App Theme switch with 30 tabs open: theme card → frame rendered (p95)",
+      "unit": "ms",
+      "target": 50,
+      "value": 26.5,
+      "pass": true,
+      "samples": 27,
+      "tabs": 30,
+      "activeTabLines": 1,
+      "withinModeP95": 24.6,
+      "acrossModesP95": 26.5,
+      "worstMs": 29.3,
+      "oneLineTabP95": 28.3
+    },
+    "42long": {
+      "metric": "Font switch: long tasks over 50 ms while switching",
+      "unit": "tasks",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "worstMs": 0
+    },
+    "34frames": {
+      "metric": "Chart toggle on a 1M-row result: frames longer than 32 ms",
+      "unit": "frames",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "frames": 87,
+      "worstMs": 20.2
+    },
+    "37switch": {
+      "metric": "Results layout: Tabs → Stacked with 500 result sets → painted (median of 3)",
+      "unit": "ms",
+      "target": 100,
+      "value": 50.6,
+      "pass": true,
+      "samples": [
+        51,
+        54,
+        44
+      ]
+    },
+    "37frames": {
+      "metric": "Results layout: scroll through 500 stacked result sets: frames longer than 32 ms",
+      "unit": "frames",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "frames": 37,
+      "worstMs": 17
+    },
+    "37mounted": {
+      "metric": "Results layout: most grids mounted at once while scrolling 500 stacked result sets",
+      "unit": "grids",
+      "target": 8,
+      "value": 3,
+      "pass": true,
+      "sets": 500
+    },
+    "37memory": {
+      "metric": "Results layout: JS heap with 500 stacked result sets minus the same run in Tabs",
+      "unit": "MB",
+      "target": 60,
+      "value": 7.57,
+      "pass": true
+    },
+    "36frames": {
+      "metric": "Message flood in a tab (100k PRINT, Messages open): frames longer than 32 ms until the run ends",
+      "unit": "frames",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "ms": 2473,
+      "state": "done",
+      "messages": 20001,
+      "frames": 147,
+      "worstMs": 16.8
+    },
+    "36after": {
+      "metric": "Message flood in a tab with STATISTICS TIME (100k-iteration loop): frames longer than 100 ms from the run's start to 2 s after its end",
+      "unit": "frames",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "frames": 268,
+      "worstMs": 17,
+      "statisticsRows": 300004
+    },
+    "36dom": {
+      "metric": "Message flood in a tab with STATISTICS TIME (100k-iteration loop): DOM elements in its Messages view 2 s after the run ended",
+      "unit": "elements",
+      "target": 5000,
+      "value": 478,
+      "pass": true,
+      "statisticsRows": 300004
+    },
+    "28ui": {
+      "metric": "Activity snapshot, 500 sessions: parse + apply + cell damage in the webview (p95)",
+      "unit": "ms",
+      "target": 16,
+      "value": 6.5,
+      "pass": true,
+      "sessions": 500,
+      "tickBytes": 211282,
+      "samples": 60
+    },
+    "28first": {
+      "metric": "Activity first snapshot, 500 sessions with texts: parse + apply in the webview",
+      "unit": "ms",
+      "target": 50,
+      "value": 2.2,
+      "pass": true,
+      "firstSnapshotBytes": 442882
+    },
+    "30list": {
+      "metric": "Deadlock history: first paint of the 200-event list after the events arrive",
+      "unit": "ms",
+      "target": 100,
+      "value": 28.6,
+      "pass": true,
+      "events": 200
+    },
+    "30graph": {
+      "metric": "Deadlock history: graph render of a 10-process deadlock (median of 10)",
+      "unit": "ms",
+      "target": 50,
+      "value": 16.3,
+      "pass": true,
+      "processes": 10,
+      "samples": [
+        2.199999999254942,
+        14.900000000372529,
+        16.299999998882413,
+        16.40000000037253,
+        16.800000000745058,
+        16.399999998509884,
+        16.200000001117587,
+        16.399999998509884,
+        16.40000000037253,
+        16.300000000745058
+      ]
+    },
+    "33expand": {
+      "metric": "Explorer: expand a 20,000-table folder → painted (median)",
+      "unit": "ms",
+      "target": 50,
+      "value": 19,
+      "pass": true,
+      "objects": 25000,
+      "samples": [
+        19,
+        16.90000000037253,
+        16.799999998882413,
+        19.5,
+        20
+      ]
+    },
+    "33scroll": {
+      "metric": "Explorer: scroll frame time through 20,000 tables (p95; renders once per 16 rows)",
+      "unit": "ms",
+      "target": 16,
+      "value": 16.9,
+      "refreshMs": 16.7,
+      "longFrames": 0,
+      "renders": 23,
+      "steps": 240,
+      "pass": true
+    },
+    "33patch": {
+      "metric": "Explorer: metadata patch to another database while 20,000 rows are expanded → painted (median)",
+      "unit": "ms",
+      "target": 33,
+      "value": 16.5,
+      "pass": true,
+      "samples": [
+        15.900000000372529,
+        20.5,
+        16.5,
+        16.40000000037253,
+        17.40000000037253
+      ]
+    },
+    "33search": {
+      "metric": "Explorer: search keystroke over 25,000 objects (p95, warm)",
+      "unit": "ms",
+      "target": 16,
+      "value": 4,
+      "pass": true,
+      "coldMs": 3.8,
+      "samples": [
+        4,
+        1.099999999627471,
+        0.900000000372529,
+        0.7999999988824129,
+        0.900000000372529,
+        0.900000000372529,
+        0.6999999992549419,
+        0.7000000011175871,
+        1.599999999627471,
+        1.099999999627471,
+        0.8000000007450581,
+        0.900000000372529
+      ]
+    },
+    "33group": {
+      "metric": "Explorer: group a 25,000-object database by schema → painted (median)",
+      "unit": "ms",
+      "target": 50,
+      "value": 16.9,
+      "pass": true,
+      "samples": [
+        5.199999999254942,
+        16.90000000037253,
+        16.800000000745058,
+        17.200000001117587,
+        17.199999999254942
+      ]
+    },
+    "33collapse": {
+      "metric": "Explorer: Collapse all with a 20,000-table folder open → painted (median)",
+      "unit": "ms",
+      "target": 33,
+      "value": 17.1,
+      "pass": true,
+      "samples": [
+        16.40000000037253,
+        17.09999999962747,
+        17.300000000745058,
+        16.90000000037253,
+        17.199999999254942
+      ]
+    },
+    "13budget": {
+      "metric": "Result budget: ArrayBuffer memory the webview holds after 4 more tabs each showed, then hid, a 1M × 40 synthetic result (512 MB budget)",
+      "unit": "MB",
+      "target": 512,
+      "value": 315.5,
+      "pass": true,
+      "beforeMb": 316,
+      "released": 4,
+      "gridsShown": 4
+    }
+  }
+}

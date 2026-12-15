@@ -1,0 +1,1139 @@
+{
+  "date": "2026-12-15T18:41:52.704Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "5": {
+      "metric": "Tier-2 completion latency, 12k-line proc (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 18.8,
+      "pass": true,
+      "samples": 60
+    },
+    "6": {
+      "metric": "Full parse of 12k-line proc",
+      "unit": "ms",
+      "target": 100,
+      "value": 20.55,
+      "pass": true,
+      "lines": 12023,
+      "samples": [
+        152.75840000000062,
+        20.550199999999677,
+        11.700399999999718,
+        29.431000000000495,
+        11.000400000000809
+      ]
+    },
+    "8": {
+      "metric": "DB switch, SQL Server, existing connection (overhead over one roundtrip)",
+      "unit": "ms",
+      "target": 20,
+      "value": 0,
+      "pass": true,
+      "switchMs": 2.3233999999974912,
+      "executeRoundtripMs": 5.717100000001665
+    },
+    "9": {
+      "metric": "Metadata snapshot load from SQLite",
+      "unit": "ms",
+      "target": 80,
+      "value": 21.9,
+      "pass": true,
+      "objects": 1357,
+      "samples": [
+        147.66319999999905,
+        24.56000000000131,
+        20.80580000000009,
+        20.100099999999657,
+        21.897899999999936
+      ]
+    },
+    "10": {
+      "metric": "Incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 26.28,
+      "pass": true,
+      "samples": [
+        24.97979999999916,
+        26.025400000000445,
+        26.284300000001167,
+        28.762800000000425,
+        40.03299999999945
+      ]
+    },
+    "15": {
+      "metric": "Cancel latency",
+      "unit": "ms",
+      "target": 500,
+      "value": 5.06,
+      "pass": true,
+      "samples": [
+        8.570999999999913,
+        3.504400000001624,
+        4.506599999996979,
+        5.059000000001106,
+        6.551599999998871
+      ]
+    },
+    "20": {
+      "metric": "Grid edits: DML preview for 100 staged cells (roundtrip)",
+      "unit": "ms",
+      "target": 15,
+      "value": 2.17,
+      "pass": true,
+      "editable": true,
+      "samples": [
+        35.59319999999934,
+        6.127599999999802,
+        18.02089999999953,
+        1.8141000000032363,
+        1.8339000000014494,
+        2.1662000000033004,
+        2.290100000001985
+      ]
+    },
+    "21": {
+      "metric": "Schema compare of the fixture database with itself, slowest engine",
+      "unit": "ms",
+      "target": 2000,
+      "value": 484,
+      "pass": true,
+      "mssql": {
+        "ms": 484,
+        "objects": 1358
+      },
+      "pg": {
+        "ms": 175,
+        "objects": 1366
+      }
+    },
+    "22": {
+      "metric": "Data compare 100k × 10, 1k differences, slowest engine (incl. server time)",
+      "unit": "ms",
+      "target": 1500,
+      "value": 719,
+      "pass": true,
+      "mssql": {
+        "ms": 719,
+        "differences": 1000,
+        "memoryDeltaMb": 8
+      },
+      "pg": {
+        "ms": 289,
+        "differences": 1000,
+        "memoryDeltaMb": 8
+      },
+      "memoryGatePass": true
+    },
+    "23": {
+      "metric": "Import 100k × 10 CSV, slowest engine (SQL Server / PostgreSQL)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1648,
+      "pass": true,
+      "mssql": {
+        "ms": 1648,
+        "rows": 100000,
+        "error": null
+      },
+      "pg": {
+        "ms": 929,
+        "rows": 100000,
+        "error": null
+      }
+    },
+    "24": {
+      "metric": "Find usages of a column all ~550 cached modules mention + 5 open tabs (p50, SQL Server)",
+      "unit": "ms",
+      "target": 120,
+      "value": 42.67,
+      "pass": true,
+      "objectsScanned": 4,
+      "hits": 179,
+      "repeatedSearchMs": 18.1
+    },
+    "27": {
+      "metric": "Tier-2 completion latency, PostgreSQL, 10k-line PL/pgSQL function (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 31.51,
+      "pass": true,
+      "lines": 10004,
+      "samples": 60,
+      "itemsPerCall": 5
+    },
+    "36": {
+      "metric": "Message flood: 100k PRINT / RAISE NOTICE in one run → query.done (slower engine, median of 3, server time included)",
+      "unit": "ms",
+      "target": 5000,
+      "value": 650,
+      "pass": true,
+      "mssql": {
+        "ms": 268,
+        "notifications": 42,
+        "messages": 20001
+      },
+      "pg": {
+        "ms": 650,
+        "notifications": 43,
+        "messages": 20001
+      }
+    },
+    "sidecarIdleRssMb": null,
+    "fullRefreshMs": 515,
+    "incrChanged0": 0,
+    "incrChanged1": 0,
+    "incrChanged2": 0,
+    "incrChanged3": 0,
+    "incrChanged4": 0,
+    "36notify": {
+      "metric": "Message flood: notifications the sidecar sends for one 100k-message run (most of either engine)",
+      "unit": "notifications",
+      "target": 300,
+      "value": 43,
+      "pass": true,
+      "mssql": {
+        "ms": 268,
+        "notifications": 42,
+        "messages": 20001
+      },
+      "pg": {
+        "ms": 650,
+        "notifications": 43,
+        "messages": 20001
+      }
+    },
+    "dataPlane1MRowsMs": 3784,
+    "dataPlaneFirstBatchMs": 105,
+    "real1MRowsMs": 7353,
+    "11cold": {
+      "metric": "Execute → first batch on a cold pool connection (SELECT 1, median, slower engine)",
+      "unit": "ms",
+      "target": 300,
+      "value": 20.28,
+      "pass": true,
+      "mssqlMedian": 16.5,
+      "mssqlP95": 26.1,
+      "pgMedian": 20.3,
+      "pgP95": 44.1,
+      "samplesPerEngine": 15
+    },
+    "11cold.sqlite": {
+      "metric": "SQLite: execute → first batch on a new tab's own connection (open + hardening + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 4.01,
+      "pass": true,
+      "samples": [
+        226.6,
+        4.1,
+        3.2,
+        4.6,
+        3.5,
+        3.2,
+        4.5,
+        4.6,
+        4,
+        3.1,
+        3.9,
+        3.1,
+        4.6,
+        4.2,
+        2.6
+      ]
+    },
+    "9.sqlite": {
+      "metric": "SQLite: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 9.78,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        49.215900000002875,
+        10.021799999994982,
+        8.779099999999744,
+        9.77850000000035,
+        9.387099999999919
+      ]
+    },
+    "10.sqlite": {
+      "metric": "SQLite: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 10.21,
+      "pass": true,
+      "samples": [
+        10.205999999998312,
+        8.590400000000955,
+        7.958599999998114,
+        22.810700000001816,
+        12.203300000001036
+      ]
+    },
+    "15.sqlite": {
+      "metric": "SQLite: cancel latency (sqlite3_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 1.67,
+      "pass": true,
+      "samples": [
+        5.698599999996077,
+        1.6675000000032014,
+        3.0848000000041793,
+        1.1540999999997439,
+        1.1459999999933643
+      ]
+    },
+    "5.sqlite": {
+      "metric": "SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 13.99,
+      "pass": true,
+      "p95": 13.986200000006647,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.sqlite": {
+      "metric": "SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 11.31,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        15.4,
+        31.1,
+        8.3,
+        9.2,
+        30.1,
+        11.3,
+        6.2
+      ]
+    },
+    "20.sqlite": {
+      "metric": "SQLite: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 2.07,
+      "pass": true,
+      "samples": [
+        13.252000000000407,
+        2.020599999996193,
+        15.996899999998277,
+        7.602899999998044,
+        1.748699999996461,
+        2.0656999999991967,
+        1.7754999999961
+      ]
+    },
+    "23.sqlite": {
+      "metric": "SQLite: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 566.07,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        566,
+        600,
+        409
+      ]
+    },
+    "21.sqlite": {
+      "metric": "SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 303.07,
+      "pass": true,
+      "objects": 952,
+      "samples": [
+        337,
+        303,
+        204
+      ]
+    },
+    "22.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)",
+      "unit": "ms",
+      "target": 1500,
+      "value": 537.72,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 14,
+      "memoryGatePass": true,
+      "samples": [
+        668,
+        538,
+        427
+      ]
+    },
+    "22b.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 keyed on a text column no index serves (key proven by its rows, sorted twice)",
+      "unit": "ms",
+      "target": 3000,
+      "value": 712.06,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 30,
+      "memoryGatePass": true,
+      "samples": [
+        767,
+        712,
+        668
+      ]
+    },
+    "11cold.mysql": {
+      "metric": "MySQL: execute → first batch on a cold pool connection (TCP, TLS, login, identity read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 16.45,
+      "pass": true,
+      "samples": [
+        110.3,
+        18.6,
+        15.6,
+        23.3,
+        15.4,
+        14.1,
+        17.4,
+        14.4,
+        16.9,
+        19,
+        23.6,
+        13.5,
+        14.1,
+        13.2,
+        16.5
+      ]
+    },
+    "8.mysql": {
+      "metric": "MySQL: database switch on an existing connection (COM_INIT_DB, median)",
+      "unit": "ms",
+      "target": 20,
+      "value": 2.45,
+      "pass": true,
+      "samples": [
+        25.72400000000198,
+        3.0280000000057044,
+        2.6975000000093132,
+        2.4461000000010245,
+        2.2458000000042375,
+        4.658500000005006,
+        3.6141999999963446,
+        2.2005000000062864,
+        1.9223000000056345,
+        1.8876999999920372
+      ]
+    },
+    "9.mysql": {
+      "metric": "MySQL: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 9.81,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        38.89340000000084,
+        10.960299999991548,
+        9.81019999999262,
+        7.452700000008917,
+        6.196800000005169
+      ]
+    },
+    "10.mysql": {
+      "metric": "MySQL: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 82.61,
+      "pass": true,
+      "samples": [
+        68.92149999999674,
+        93.60639999998966,
+        74.16219999999157,
+        82.60779999999795,
+        97.41630000001169
+      ]
+    },
+    "15.mysql": {
+      "metric": "MySQL: cancel latency (KILL QUERY on a side connection)",
+      "unit": "ms",
+      "target": 500,
+      "value": 33.96,
+      "pass": true,
+      "samples": [
+        71.7280000000028,
+        35.323300000003655,
+        33.958599999998114,
+        12.433499999999185,
+        33.21779999999853
+      ]
+    },
+    "5.mysql": {
+      "metric": "MySQL: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 14.71,
+      "pass": true,
+      "p95": 14.706399999995483,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "20.mysql": {
+      "metric": "MySQL: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 5.73,
+      "pass": true,
+      "samples": [
+        23.273600000000442,
+        2.3220000000001164,
+        5.727800000007846,
+        3.2418000000034226,
+        11.318400000003749,
+        19.118699999991804,
+        3.859500000005937
+      ]
+    },
+    "23.mysql": {
+      "metric": "MySQL: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1592.03,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        2056,
+        1544,
+        1592
+      ]
+    },
+    "21.mysql": {
+      "metric": "MySQL: schema compare of the fixture database with itself (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 344.76,
+      "pass": true,
+      "objects": 951,
+      "samples": [
+        372,
+        345,
+        312
+      ]
+    },
+    "22.mysql": {
+      "metric": "MySQL: data compare 100k × 10 against a copy with 1,000 changed rows",
+      "unit": "ms",
+      "target": 1500,
+      "value": 250.18,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 2,
+      "memoryGatePass": true,
+      "samples": [
+        455,
+        250,
+        170
+      ]
+    },
+    "24.mysql": {
+      "metric": "MySQL: find usages of a column every fixture module mentions + 5 open tabs",
+      "unit": "ms",
+      "target": 120,
+      "value": 8.58,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        26.1,
+        8.6,
+        13.4,
+        7.1,
+        7.4,
+        7.3,
+        22.8
+      ]
+    },
+    "11cold.duckdb": {
+      "metric": "DuckDB: execute → first batch on a new tab's own connection (new file, open + policy + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 86.76,
+      "pass": true,
+      "samples": [
+        278.8,
+        95.5,
+        80.4,
+        78.6,
+        79.7,
+        88.1,
+        83,
+        78.5,
+        71.9,
+        91,
+        105.3,
+        71.1,
+        88.8,
+        89.1,
+        86.8
+      ]
+    },
+    "9.duckdb": {
+      "metric": "DuckDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 11.42,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        51.69140000001062,
+        13.39660000000731,
+        11.424200000008568,
+        11.376900000002934,
+        10.77369999999064
+      ]
+    },
+    "10.duckdb": {
+      "metric": "DuckDB: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 47.05,
+      "pass": true,
+      "samples": [
+        52.63969999999972,
+        46.35910000000149,
+        45.00430000000051,
+        49.64560000001802,
+        47.052000000025146
+      ]
+    },
+    "15.duckdb": {
+      "metric": "DuckDB: cancel latency (duckdb_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 2.07,
+      "pass": true,
+      "samples": [
+        5.095999999990454,
+        2.0670999999856576,
+        1.5043999999761581,
+        1.449800000002142,
+        2.827499999984866
+      ]
+    },
+    "23.duckdb": {
+      "metric": "DuckDB: import 100k × 10 CSV into a new table (appender, median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 760.35,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        1019,
+        760,
+        743
+      ]
+    },
+    "5.duckdb": {
+      "metric": "DuckDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 17.9,
+      "pass": true,
+      "p95": 17.90109999998822,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.duckdb": {
+      "metric": "DuckDB: find usages of a column a view reads + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 13.5,
+      "pass": true,
+      "objectsScanned": 1,
+      "hits": 126,
+      "samples": [
+        35.7,
+        10.1,
+        11.4,
+        25.4,
+        13.5,
+        11.4,
+        25.3
+      ]
+    },
+    "20.duckdb": {
+      "metric": "DuckDB: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 1.68,
+      "pass": true,
+      "samples": [
+        12.488699999987148,
+        1.9310999999870546,
+        1.7497999999905005,
+        1.4416000000201166,
+        5.409299999999348,
+        1.6803000000072643,
+        1.3708000000042375
+      ]
+    },
+    "11b.oracle": {
+      "metric": "Oracle: execute → first batch on a cold pool connection (TCP, login, product + identity read, SELECT 1 FROM dual, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 47.14,
+      "pass": true,
+      "samples": [
+        664.7,
+        50.4,
+        49.1,
+        48.8,
+        42.6,
+        40.1,
+        51.1,
+        40.5,
+        41.3,
+        60.7,
+        47.1,
+        41.1,
+        40,
+        42.2,
+        48.3
+      ]
+    },
+    "15.oracle": {
+      "metric": "Oracle: cancel latency (OracleCommand.Cancel of a running SELECT)",
+      "unit": "ms",
+      "target": 500,
+      "value": 6.5,
+      "pass": true,
+      "samples": [
+        7.3,
+        6.1,
+        5,
+        6.5,
+        6.8
+      ],
+      "plsqlLoopMedianMs": 7.2,
+      "plsqlLoopSamples": [
+        9.8,
+        4.8,
+        5,
+        7.2,
+        10.1
+      ],
+      "dbmsSessionSleepMedianMs": 2805.7,
+      "dbmsSessionSleepSamples": [
+        5817.7,
+        2805.7,
+        2795.5,
+        5806.3,
+        2805.2
+      ]
+    },
+    "8.oracle": {
+      "metric": "Oracle: database switch on an existing connection",
+      "unit": "ms",
+      "target": 20,
+      "value": null,
+      "pass": true,
+      "notApplicable": "one service per connection; no database switching (§6)"
+    },
+    "9.oracle": {
+      "metric": "Oracle: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 6.17,
+      "pass": true,
+      "objects": 954,
+      "samples": [
+        41.07829999999376,
+        6.383700000005774,
+        6.165799999987939,
+        5.816400000010617,
+        5.82149999999092
+      ],
+      "statuses": [
+        "fresh",
+        "fresh",
+        "fresh",
+        "fresh",
+        "fresh"
+      ]
+    },
+    "10.oracle": {
+      "metric": "Oracle: incremental refresh with 10 changed objects (least-privileged user, ALL_* views)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 2300.25,
+      "pass": false,
+      "samples": [
+        1406,
+        1760,
+        3077,
+        2300,
+        3153
+      ]
+    },
+    "5.oracle": {
+      "metric": "Oracle: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 21.99,
+      "pass": true,
+      "p95": 21.991700000013225,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "27.oracle": {
+      "metric": "Oracle: tier-2 completion latency in a 10k-line PL/SQL package body (cursor queries, SELECT INTO, UPDATE; p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 35.14,
+      "pass": true,
+      "lines": 10003,
+      "samples": 60,
+      "itemsPerCall": 15
+    },
+    "20.oracle": {
+      "metric": "Oracle: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 1.81,
+      "pass": true,
+      "samples": [
+        23.63300000000163,
+        4.597999999998137,
+        1.8086999999941327,
+        1.7289999999920838,
+        1.910600000002887,
+        5.298999999999069,
+        1.6823999999905936
+      ]
+    },
+    "23.oracle": {
+      "metric": "Oracle: import 100k × 10 CSV into a new table (array binding, median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1114.11,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        1225,
+        1114,
+        992
+      ]
+    },
+    "21.oracle": {
+      "metric": "Oracle: schema compare of the app user's schema with itself (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1112.34,
+      "pass": true,
+      "objects": 951,
+      "samples": [
+        1395,
+        1096,
+        1112
+      ]
+    },
+    "22.oracle": {
+      "metric": "Oracle: data compare 100k × 10 against a copy with 1,000 changed rows",
+      "unit": "ms",
+      "target": 1500,
+      "value": 780.56,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 4,
+      "memoryGatePass": true,
+      "samples": [
+        1122,
+        781,
+        687
+      ]
+    },
+    "24.oracle": {
+      "metric": "Oracle: find usages of a column a view reads + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 12.24,
+      "pass": true,
+      "objectsScanned": 1,
+      "hits": 127,
+      "samples": [
+        15.1,
+        11.1,
+        12.2,
+        12.4,
+        12.4,
+        10.7,
+        11.8
+      ]
+    },
+    "11cold.tidb": {
+      "metric": "TiDB: execute → first batch on a cold pool connection (TCP, TLS, login, CONNECTION_ID read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 19.99,
+      "pass": true,
+      "samples": [
+        163.9,
+        17.6,
+        20,
+        20.6,
+        21.1,
+        21,
+        20,
+        20,
+        19.6,
+        25,
+        22.9,
+        19.3,
+        16.7,
+        16,
+        17.6
+      ]
+    },
+    "8.tidb": {
+      "metric": "TiDB: database switch on an existing connection (COM_INIT_DB, median)",
+      "unit": "ms",
+      "target": 20,
+      "value": 2.28,
+      "pass": true,
+      "samples": [
+        24.79700000002049,
+        2.372299999988172,
+        2.2800999999744818,
+        2.7140000000363216,
+        2.377100000041537,
+        2.4768000000040047,
+        2.2677000000257976,
+        2.159400000004098,
+        2.113100000016857,
+        1.890499999979511
+      ]
+    },
+    "9.tidb": {
+      "metric": "TiDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 7.22,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        40.73410000000149,
+        7.224099999992177,
+        5.886899999983143,
+        5.726199999975506,
+        7.845900000014808
+      ]
+    },
+    "10.tidb": {
+      "metric": "TiDB: incremental refresh with 10 changed objects (TiDB's own stamp query)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 157.51,
+      "pass": true,
+      "samples": [
+        162.2801000000327,
+        141.11450000002515,
+        157.5067000000272,
+        167.80300000001444,
+        142.100999999966
+      ]
+    },
+    "15.tidb": {
+      "metric": "TiDB: cancel latency (Querithm's KILL QUERY on a side connection)",
+      "unit": "ms",
+      "target": 500,
+      "value": 20.41,
+      "pass": true,
+      "samples": [
+        65.3523999999743,
+        20.408400000014808,
+        15.083699999959208,
+        19.365699999965727,
+        24.331000000005588
+      ]
+    },
+    "5.tidb": {
+      "metric": "TiDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 16.06,
+      "pass": true,
+      "p95": 16.06449999997858,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "3.clickhouse": {
+      "metric": "ClickHouse: execute → first batch of SELECT number, toString(number) FROM numbers(1000000) (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 38.4,
+      "pass": true,
+      "samples": [
+        410,
+        45,
+        38,
+        36,
+        36
+      ],
+      "wholeReadMedianMs": 258,
+      "wholeSamples": [
+        1228,
+        356,
+        258,
+        238,
+        256
+      ]
+    },
+    "15.clickhouse": {
+      "metric": "ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)",
+      "unit": "ms",
+      "target": 500,
+      "value": 2.4,
+      "pass": true,
+      "samples": [
+        9.4,
+        2.4,
+        1.3,
+        1.8,
+        2.6
+      ]
+    },
+    "9.clickhouse": {
+      "metric": "ClickHouse: full metadata refresh of 600 tables × 15 columns",
+      "unit": "ms",
+      "target": 3000,
+      "value": 140.11,
+      "pass": true,
+      "samples": [
+        184,
+        156,
+        140,
+        134,
+        139
+      ],
+      "objects": 600
+    },
+    "9b.clickhouse": {
+      "metric": "ClickHouse: metadata refresh after 1 of those 600 tables changed (details read for that table only)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 66.77,
+      "pass": true,
+      "samples": [
+        67,
+        81,
+        79,
+        64,
+        64
+      ]
+    },
+    "11cold.clickhouse": {
+      "metric": "ClickHouse: execute → first batch on a new session's cold connection (open with its kill-grant probe, the identity read, SELECT 1; median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 12.88,
+      "pass": true,
+      "samples": [
+        12.7,
+        15.4,
+        13.1,
+        14.1,
+        13.8,
+        12.9,
+        14.8,
+        10.6,
+        10.2,
+        13.3,
+        12.4,
+        13.7,
+        10.2,
+        12.9,
+        10.4
+      ]
+    },
+    "16m.clickhouse": {
+      "metric": "ClickHouse: monitor.start → first snapshot with the sessions pane read (probe, then processes, metrics and events; median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 30.15,
+      "pass": true,
+      "samples": [
+        168,
+        30,
+        30,
+        30,
+        31
+      ]
+    },
+    "9f.clickhouse": {
+      "metric": "ClickHouse: the system.functions read (first full refresh of a small database in a new sidecar minus the second; median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 383.43,
+      "pass": true,
+      "samples": [
+        325,
+        425,
+        381,
+        383,
+        446
+      ],
+      "firstRefreshSamples": [
+        355,
+        456,
+        414,
+        418,
+        488
+      ]
+    },
+    "11cap": {
+      "metric": "Row limit: a 1M-row result capped at 50,000 rows, extra time over the same rows by TOP / LIMIT (the more of SQL Server and MySQL; each must report the stop; PostgreSQL reads on by design, §16)",
+      "unit": "ms",
+      "target": 500,
+      "value": 200,
+      "pass": true,
+      "engine": "mysql",
+      "engines": {
+        "mssql": {
+          "cappedMs": 433,
+          "limitedMs": 470,
+          "extraMs": -37,
+          "ratio": 0.92
+        },
+        "mysql": {
+          "cappedMs": 308,
+          "limitedMs": 108,
+          "extraMs": 200,
+          "ratio": 2.86
+        }
+      }
+    },
+    "2b": {
+      "metric": "Engine memory 25 s after editor work (15 rounds of diagnostics, folding and completion on the 12k-line proc, then lang.forget) minus the settled engine before it",
+      "unit": "MB",
+      "target": 30,
+      "value": -6.29,
+      "pass": true,
+      "connectedMb": 118,
+      "peakMb": 167,
+      "afterMb": 112
+    }
+  }
+}

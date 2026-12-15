@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-15T17:21:11.178Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.tidb": {
+      "metric": "TiDB: execute → first batch on a cold pool connection (TCP, TLS, login, CONNECTION_ID read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 21.75,
+      "pass": true,
+      "samples": [
+        207.6,
+        20.5,
+        17.7,
+        27.8,
+        16.6,
+        20.8,
+        22.2,
+        44,
+        23.7,
+        17.3,
+        41.4,
+        18.1,
+        21.8,
+        25.1,
+        19.1
+      ]
+    },
+    "8.tidb": {
+      "metric": "TiDB: database switch on an existing connection (COM_INIT_DB, median)",
+      "unit": "ms",
+      "target": 20,
+      "value": 1.92,
+      "pass": true,
+      "samples": [
+        39.59520000000339,
+        3.060300000001007,
+        2.0625,
+        1.5146999999997206,
+        1.8224999999983993,
+        1.8348000000005413,
+        2.0380000000004657,
+        1.918100000002596,
+        2.1013999999995576,
+        1.8862999999983003
+      ]
+    },
+    "9.tidb": {
+      "metric": "TiDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 7.71,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        41.86590000000069,
+        7.714400000000751,
+        6.655500000000757,
+        8.295799999999872,
+        6.645999999997002
+      ]
+    },
+    "10.tidb": {
+      "metric": "TiDB: incremental refresh with 10 changed objects (TiDB's own stamp query)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 149.16,
+      "pass": true,
+      "samples": [
+        135.65380000000005,
+        155.55940000000555,
+        149.15899999999965,
+        134.04490000000078,
+        164.48969999999827
+      ]
+    },
+    "15.tidb": {
+      "metric": "TiDB: cancel latency (Querithm's KILL QUERY on a side connection)",
+      "unit": "ms",
+      "target": 500,
+      "value": 20.85,
+      "pass": true,
+      "samples": [
+        70.91889999999694,
+        20.60870000000432,
+        20.848699999995006,
+        13.820999999996275,
+        23.14600000000064
+      ]
+    },
+    "5.tidb": {
+      "metric": "TiDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 16.68,
+      "pass": true,
+      "p95": 16.677499999997963,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    }
+  }
+}

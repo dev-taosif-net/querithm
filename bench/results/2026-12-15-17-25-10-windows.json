@@ -1,0 +1,138 @@
+{
+  "date": "2026-12-15T17:25:10.271Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11b.crdb": {
+      "metric": "CockroachDB: execute → first batch on a cold pool connection (TCP, TLS, SCRAM, product read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 77.14,
+      "pass": true,
+      "samples": [
+        982.4,
+        93.5,
+        80.6,
+        74.6,
+        80.9,
+        77.1,
+        70.2,
+        74.9,
+        73.3,
+        80.2,
+        87.8,
+        70.6,
+        67.3,
+        95.9,
+        71.4
+      ]
+    },
+    "15.crdb": {
+      "metric": "CockroachDB: cancel latency (CancelRequest of a running pg_sleep)",
+      "unit": "ms",
+      "target": 500,
+      "value": 28.7,
+      "pass": true,
+      "samples": [
+        36.9,
+        27,
+        18.3,
+        28.7,
+        29.5
+      ]
+    },
+    "8.crdb": {
+      "metric": "CockroachDB: database switch (a pooled connection of the other database, overhead over one roundtrip)",
+      "unit": "ms",
+      "target": 20,
+      "value": 0,
+      "pass": true,
+      "switchMedianMs": 2.1,
+      "roundTripMedianMs": 5.6
+    },
+    "20.crdb": {
+      "metric": "CockroachDB: grid edits, DML preview for 100 staged cells (mvcc tokens read untimed)",
+      "unit": "ms",
+      "target": 15,
+      "value": 5.27,
+      "pass": true,
+      "samples": [
+        35.90639999999985,
+        6.204399999998714,
+        47.298399999999674,
+        4.210899999998219,
+        5.7678000000014435,
+        5.249599999999191,
+        5.27100000000064
+      ]
+    },
+    "23.crdb": {
+      "metric": "CockroachDB: import 100k × 10 CSV into a new table (COPY in one transaction, median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1184.79,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        4295,
+        1185,
+        1178
+      ]
+    },
+    "9.crdb": {
+      "metric": "CockroachDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 21.97,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        83.7,
+        22,
+        24.8,
+        20.4,
+        14.3
+      ]
+    },
+    "10.crdb": {
+      "metric": "CockroachDB: incremental refresh with 10 changed objects (one fnv64a marker query)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 382.29,
+      "pass": true,
+      "samples": [
+        434,
+        368,
+        434,
+        376,
+        382
+      ]
+    },
+    "5.crdb": {
+      "metric": "CockroachDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 38.48,
+      "pass": true,
+      "p95": 38.476800000004005,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "21.crdb": {
+      "metric": "CockroachDB: schema compare of the bench database with itself (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1403.63,
+      "pass": true,
+      "objects": 751,
+      "samples": [
+        1243,
+        1404,
+        1409
+      ]
+    }
+  }
+}

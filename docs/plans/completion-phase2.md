@@ -12,7 +12,7 @@ before done, `/review-fix`, and open items written down.
 
 | Slice | What | Status |
 |---|---|---|
-| 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench #24 / 24.mysql / 24.oracle not run: Docker down, [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)) |
+| 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench 2026-12-15, two runs: #24 43–45 ms, 24.mysql 9–10 ms, 24.oracle 12–16 ms, target 120) |
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
 | 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
