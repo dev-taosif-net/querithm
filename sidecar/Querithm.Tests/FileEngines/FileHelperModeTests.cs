@@ -52,14 +52,53 @@ public sealed class FileHelperModeTests
     public async Task The_wait_is_bounded_and_then_the_provider_says_why()
     {
         // No unbounded wait (CLAUDE.md §4): a helper that never closes delays the tab by the limit, then the open goes ahead
-        // and DuckDB's one-mode-per-file refusal is the answer.
+        // and fails on DuckDB's one-mode-per-file rule; the answer names the background read that holds the file, not "close
+        // the tabs of that connection" (no tab holds it; OPEN-ITEMS 2026-12-07).
         var (h, path, p, helper) = await HelperHoldsTheFileAsync();
         await using var _ = h;
         await using var __ = helper;
         h.Services.Sessions.HelperWaitLimit = TimeSpan.FromMilliseconds(200);
         var ro = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = DuckDbHost.Grant(path) });
         var (done, _, _) = await h.RunAsync(ro.SessionId, "SELECT 1");
-        Assert.Contains("already open with writes allowed", done.Error?.Message ?? "");
+        Assert.Contains("A metadata read in the background still holds this database file with writes allowed", done.Error?.Message ?? "");
+        Assert.DoesNotContain("Close the tabs", done.Error?.Message ?? "");
+    }
+
+    [Fact]
+    public async Task A_second_helper_that_starts_after_the_wait_is_waited_for_too()
+    {
+        // The wait checked once: a helper that started just after it (or after the first one closed) still collided with the
+        // tab's open. The open now retries once after waiting for it again (OPEN-ITEMS 2026-12-07).
+        var (h, path, p, helper) = await HelperHoldsTheFileAsync();
+        await using var _ = h;
+        var sessions = h.Services.Sessions;
+        sessions.HelperWaitLimit = TimeSpan.FromMinutes(5); // the run must end because the helpers closed
+        System.Data.Common.DbConnection? second = null;
+        sessions.AfterHelperWaitSeam = async () =>
+        {
+            if (second != null) return;
+            // The first helper closed and the tab's wait ended: a second read for the closed tab opens the file right then.
+            // It reads with the grant as it was when it was queued: writes allowed.
+            using var open = new CancellationTokenSource(TestTime.Of(TimeSpan.FromSeconds(30)));
+            sessions.RememberFileGrant(p.Id, DuckDbHost.Grant(path, FileAccessMode.ReadWrite));
+            try { second = await sessions.OpenDedicatedAsync(sessions.GetProfile(p.Id), sessions.Providers.Get(Engine.DuckDb), null, open.Token); }
+            finally { sessions.RememberFileGrant(p.Id, DuckDbHost.Grant(path)); }
+        };
+        var ro = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = DuckDbHost.Grant(path) });
+        var run = h.RunAsync(ro.SessionId, "INSERT INTO t VALUES (3, 'c')");
+        await Task.Delay(300);
+        Assert.False(run.IsCompleted); // waiting for the first helper
+        await helper.DisposeAsync();
+        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(30));
+        while (second == null && DateTime.UtcNow < deadline) await Task.Delay(20);
+        Assert.NotNull(second);
+        await Task.Delay(300);
+        Assert.False(run.IsCompleted, run.IsCompleted ? run.Result.Done.Error?.Message : null); // the open met the second helper and waits for it
+        await second!.DisposeAsync();
+        var (done, _, _) = await run.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
+        Assert.Contains("read-only", done.Error?.Message ?? "", StringComparison.OrdinalIgnoreCase); // the tab's own mode
+        Assert.DoesNotContain("already open", done.Error?.Message ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("metadata read", done.Error?.Message ?? "", StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

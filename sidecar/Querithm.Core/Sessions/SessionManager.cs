@@ -254,17 +254,32 @@ public sealed class SessionManager : IAsyncDisposable
                 throw GrantRefused("fileGrant", "This connection has no access to its database file. Pick the file again (Re-pick file…).");
             VerifyFile(file);
             HelperFile? held = null;
-            if (provider.Traits.OneAccessModePerFile)
-            {
-                if (helper) held = HoldForHelper(file);
-                else await WaitForHelpersAsync(file, ct).ConfigureAwait(false);
-            }
+            var oneMode = provider.Traits.OneAccessModePerFile;
+            if (oneMode && helper) held = HoldForHelper(file);
             System.Data.Common.DbConnection opened;
-            try { opened = await provider.OpenAsync(profile, null, database, file, ct).ConfigureAwait(false); }
-            catch
+            for (var attempt = 0; ; attempt++)
             {
-                if (held != null) ReleaseHelper(file.Identity, held);
-                throw;
+                var helperStarts = Interlocked.Read(ref _helperStarts);
+                var stillHeld = oneMode && !helper && await WaitForHelpersAsync(file, ct).ConfigureAwait(false);
+                if (oneMode && !helper && AfterHelperWaitSeam is { } seam) await seam().ConfigureAwait(false);
+                try
+                {
+                    opened = await provider.OpenAsync(profile, null, database, file, ct).ConfigureAwait(false);
+                    break;
+                }
+                catch (Exception) when (held != null)
+                {
+                    ReleaseHelper(file.Identity, held);
+                    throw;
+                }
+                catch (Exception ex) when (oneMode && !helper && ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                {
+                    // A helper that started after the wait (or a second one after the first closed) took the file in the
+                    // other mode: wait for it and open once more. Past the wait the reason is that read, not other tabs.
+                    if (attempt == 0 && (Interlocked.Read(ref _helperStarts) != helperStarts || OtherModeHelper(file) != null)) continue;
+                    if ((stillHeld || attempt > 0) && OtherModeHelper(file) is { } mode) throw HelperHoldsFile(mode);
+                    throw;
+                }
             }
             if (held != null) ReleaseOnClose(opened, file.Identity, held);
             try { VerifyFile(file); }
@@ -307,6 +322,7 @@ public sealed class SessionManager : IAsyncDisposable
             // A second helper in the other mode joins the first: the provider refuses it, as before, and it lets go at once.
             if (!_helperFiles.TryGetValue(file.Identity, out var h)) _helperFiles[file.Identity] = h = new HelperFile(file.Mode);
             h.Count++;
+            Interlocked.Increment(ref _helperStarts);
             return h;
         }
     }
@@ -346,20 +362,52 @@ public sealed class SessionManager : IAsyncDisposable
     /// other mode (read-only) collided with it: "already open with writes allowed". The tab now waits for such helpers to
     /// close, bounded by <see cref="HelperWaitLimit"/> and its own token; in the same mode it shares the file at once.
     /// </summary>
-    async Task WaitForHelpersAsync(FileGrant file, CancellationToken ct)
+    /// <returns>True when a helper still holds the file in the other mode after <see cref="HelperWaitLimit"/>.</returns>
+    /// <remarks>
+    /// Waits again for a helper that started after the one waited for closed (one limit in all). A helper that starts after
+    /// this returns is met by the open's single retry (<see cref="OpenPhysicalAsync"/>, OPEN-ITEMS 2026-12-07).
+    /// </remarks>
+    async Task<bool> WaitForHelpersAsync(FileGrant file, CancellationToken ct)
     {
-        Task released;
-        lock (_helperFiles)
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
         {
-            if (!_helperFiles.TryGetValue(file.Identity, out var h) || h.Mode == file.Mode) return;
-            released = h.Released.Task;
-        }
-        try { await released.WaitAsync(HelperWaitLimit, ct).ConfigureAwait(false); }
-        catch (TimeoutException)
-        {
-            _log.LogInformation("A metadata read still holds the file in the other access mode after {Seconds:0} s; the tab opens it anyway", HelperWaitLimit.TotalSeconds);
+            Task released;
+            lock (_helperFiles)
+            {
+                if (!_helperFiles.TryGetValue(file.Identity, out var h) || h.Mode == file.Mode) return false;
+                released = h.Released.Task;
+            }
+            var left = HelperWaitLimit - waited.Elapsed;
+            try
+            {
+                if (left <= TimeSpan.Zero) throw new TimeoutException();
+                await released.WaitAsync(left, ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _log.LogInformation("A metadata read still holds the file in the other access mode after {Seconds:0} s; the tab opens it anyway", HelperWaitLimit.TotalSeconds);
+                return true;
+            }
         }
     }
+
+    /// <summary>Helpers started (any file): an open that failed sees whether one began meanwhile.</summary>
+    long _helperStarts;
+
+    /// <summary>Test seam: runs after the tab's wait for helpers and before its open.</summary>
+    internal Func<Task>? AfterHelperWaitSeam { get; set; }
+
+    /// <summary>The access mode a helper holds <paramref name="file"/> in, when it is not the tab's.</summary>
+    FileAccessMode? OtherModeHelper(FileGrant file)
+    {
+        lock (_helperFiles) return _helperFiles.TryGetValue(file.Identity, out var h) && h.Mode != file.Mode ? h.Mode : null;
+    }
+
+    /// <summary>After the bounded wait, the tab's open failed because a background metadata read still holds the file.</summary>
+    internal static QuerithmException HelperHoldsFile(FileAccessMode helperMode) => new("fileBusy",
+        $"A metadata read in the background still holds this database file {(helperMode == FileAccessMode.ReadWrite ? "with writes allowed" : "read-only")}, " +
+        "and the file can be open in one access mode at a time. Try again in a moment: the read lets go of the file when it ends.");
 
     async Task<System.Data.Common.DbConnection> OpenTransportAsync(Profile profile, IDbProvider provider, string? secret, string? sshSecret, string? database,
         CancellationToken ct, Ssh.SshTunnelManager.Tunnel? tunnel)
