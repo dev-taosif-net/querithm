@@ -377,4 +377,52 @@ public sealed class OracleProviderTests : IDisposable
     [Fact]
     public void Rejected_sign_ins_are_recognised_so_the_secret_is_not_retried() =>
         Assert.False(_oracle.Activity!.CredentialsRejected(new InvalidOperationException("ORA-01017")));
+
+    /// <summary>
+    /// The read-only probe's SET TRANSACTION cut short by a cancel (OPEN-ITEMS 2026-12-09): whether the server accepted it is
+    /// unknown, so nothing is rolled back blindly. The probe is asked again: accepted, nothing was open (only that second probe
+    /// is rolled back, false); refused, a read-only transaction is open but not whose (null: Unknown, no ROLLBACK).
+    /// </summary>
+    [Theory]
+    [InlineData(false, false, false)] // cancelled probe never began; second probe accepted → rolled back, none open
+    [InlineData(true, false, false)] // ODP.NET's ORA-01013 instead of an OperationCanceledException
+    [InlineData(false, true, null)] // second probe refused (ORA-01453): someone's read-only transaction is open
+    [InlineData(true, true, null)]
+    public async Task A_cancel_during_the_read_only_probe_never_rolls_back_blindly(bool ora1013, bool secondRefused, bool? expected)
+    {
+        using var cts = new CancellationTokenSource();
+        var sent = new List<string>();
+        var probes = 0;
+        Task Execute(string sql, CancellationToken t)
+        {
+            sent.Add(sql);
+            if (sql != "SET TRANSACTION READ ONLY") return Task.CompletedTask;
+            if (++probes == 1)
+            {
+                cts.Cancel(); // the caller's token fires while the first probe runs
+                throw ora1013 ? OracleErrorFactory.Create(1013, "ORA-01013: user requested cancel of current operation") : new OperationCanceledException(cts.Token);
+            }
+            Assert.False(t.IsCancellationRequested); // the second probe runs under the cleanup bound, not the cancelled token
+            if (secondRefused) throw OracleErrorFactory.Create(OracleTransactions.SetTransactionNotFirst, "ORA-01453: SET TRANSACTION must be first statement of transaction");
+            return Task.CompletedTask;
+        }
+        var open = await OracleTransactions.ReadOnlyProbeAsync(Execute, ex => (ex as OracleException)?.Number, cts.Token);
+        Assert.Equal(expected, open);
+        Assert.Equal(secondRefused ? new[] { "SET TRANSACTION READ ONLY", "SET TRANSACTION READ ONLY" } : ["SET TRANSACTION READ ONLY", "SET TRANSACTION READ ONLY", "ROLLBACK"], sent);
+    }
+
+    [Theory]
+    [InlineData(false, false)] // accepted: the probe began a transaction of its own, rolled back; none open
+    [InlineData(true, true)] // refused (ORA-01453): the read-only transaction is still open
+    public async Task The_read_only_probe_without_a_cancel_reads_the_state(bool refused, bool expected)
+    {
+        var sent = new List<string>();
+        Task Execute(string sql, CancellationToken _)
+        {
+            sent.Add(sql);
+            return refused && sql == "SET TRANSACTION READ ONLY" ? throw OracleErrorFactory.Create(OracleTransactions.SetTransactionNotFirst, "ORA-01453") : Task.CompletedTask;
+        }
+        Assert.Equal(expected, await OracleTransactions.ReadOnlyProbeAsync(Execute, ex => (ex as OracleException)?.Number, CancellationToken.None));
+        Assert.Equal(refused ? new[] { "SET TRANSACTION READ ONLY" } : ["SET TRANSACTION READ ONLY", "ROLLBACK"], sent);
+    }
 }
