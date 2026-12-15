@@ -130,6 +130,22 @@ describe("useHiddenTabs", () => {
     expect(result.current).toEqual(["c"]); // c passes under the held pin; p2 starts right after it
   });
 
+  it("unpinning the last pin, which moves no tab, lets it scroll again and marks the pin before it", () => {
+    const g = group([["p1", 100, 160], ["p2", 160, 220], ["c", 220, 330]]);
+    Object.defineProperty(g.strip, "clientWidth", { value: 400 });
+    const { rerender } = renderHook(({ pins }) => useStripLayout(g.group, g.panels, pins), { initialProps: { pins: pinnedIds("p1", "p2") } });
+    const p1 = g.byId.p1 as HTMLElement;
+    const p2 = g.byId.p2 as HTMLElement;
+    expect(p2.style.left).toBe("60px");
+    expect(p2.hasAttribute("data-q-sticky-edge")).toBe(true);
+    rerender({ pins: pinnedIds("p1") });
+    expect(p2.style.left).toBe("");
+    for (const a of ["data-q-sticky", "data-q-sticky-edge", "data-layout-layer"]) expect(p2.hasAttribute(a), a).toBe(false);
+    expect(p1.style.left).toBe("0px");
+    expect(p1.hasAttribute("data-q-sticky-edge")).toBe(true);
+    expect(g.strip.style.scrollPaddingLeft).toBe("60px");
+  });
+
   it("fades the edge that cuts a tab, and only that one; the left fade starts after the pins (D14)", () => {
     const g = group([["a", 100, 300], ["b", 300, 520]]);
     renderHook(() => useStripLayout(g.group, g.panels, none));
