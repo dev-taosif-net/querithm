@@ -300,23 +300,27 @@ async function confirmStagedLoss(id: string): Promise<boolean> {
   }));
 }
 
-/** Closes a tab once nothing would be lost (settleTab); there is no way to keep a transaction open without its tab. */
-export async function closeTab(id: string, o: { batch?: string } = {}): Promise<boolean> {
+/**
+ * Closes a tab once nothing would be lost (settleTab); there is no way to keep a transaction open without its tab.
+ * `remember: false`: not kept for Reopen closed tab (a placeholder the app opened, such as the debugger's, that never
+ * held anything of the user's).
+ */
+export async function closeTab(id: string, o: { batch?: string; remember?: boolean } = {}): Promise<boolean> {
   if (!(await settleTab(id))) return false;
   const t = tab(id);
   if (!t) return true;
   if (t.traceId) await rpc("trace.stop", { traceId: t.traceId }).catch(() => {});
   if (t.debugId) await rpc("debug.detach", { debugId: t.debugId }).catch(() => {});
-  removeTab(id, o.batch);
+  removeTab(id, o.batch, o.remember ?? true);
   return true;
 }
 
-function removeTab(id: string, batch?: string) {
+function removeTab(id: string, batch?: string, remember = true) {
   const t = tab(id);
   if (!t) return;
   // Remember the text and the place before the model goes, so Ctrl+Shift+T can bring the tab back where it was.
   // A notebook is remembered as its document (without outputs).
-  const closed = snapshotOf(t, t.notebook ? (notebookHooks.text?.(id) ?? "") : (getModel(id)?.getValue() ?? ""));
+  const closed = remember ? snapshotOf(t, t.notebook ? (notebookHooks.text?.(id) ?? "") : (getModel(id)?.getValue() ?? "")) : undefined;
   if (closed && t.notebook) Object.assign(closed, { sql: notebookHooks.serialize?.(id) ?? "", notebook: true });
   const place = workspaceHooks.placeOf?.(id);
   if (closed) useClosedTabs.getState().push({ ...closed, batch, groupId: place?.groupId, index: place?.index });
@@ -433,7 +437,8 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile, sign
   }
   // A new session must respect expiry even when the explorer is already connected.
   const secret = await obtainSecret(profile);
-  if (secret === null) throw new Error("Connection cancelled.");
+  // Cancel in the password prompt is the user's own cancel, as on the status item's "Connecting…": nothing is said.
+  if (secret === null) throw new ConnectCancelled();
   let opened;
   try {
     // Cancel ends the wait at once; a session that opens afterwards is nobody's, so it is closed.

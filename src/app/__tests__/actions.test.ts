@@ -451,6 +451,16 @@ describe("closeTab remembers the tab for Ctrl+Shift+T", () => {
     ]);
   });
 
+  it("remember: false closes the tab (its session too) without keeping it for Reopen closed tab (the debugger's placeholder)", async () => {
+    h.rpc.mockResolvedValue(undefined);
+    const id = A.newQueryTab({ profileId: "pg1", database: "app", text: "-- waiting for the target to reach the function…", title: "🐞 order_total", readOnly: true });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    expect(await A.closeTab(id, { remember: false })).toBe(true);
+    expect(tabOf(id)).toBeUndefined();
+    expect(h.rpc).toHaveBeenCalledWith("session.close", { sessionId: "s1", force: false });
+    expect(useClosedTabs.getState().list).toEqual([]);
+  });
+
   it("forgets an empty scratch tab", async () => {
     const id = A.newQueryTab({ text: "" });
     expect(await A.closeTab(id)).toBe(true);
@@ -563,6 +573,20 @@ describe("ensureSession", () => {
     await tick();
     answer("password", null);
     await expect(p).rejects.toThrow("Connection cancelled.");
+    // The user's own cancel, as the status item's Cancel on "Connecting…": callers end quietly (the debugger closes its
+    // placeholder tab instead of saying "Debugger: Connection cancelled.").
+    await expect(p).rejects.toBeInstanceOf(A.ConnectCancelled);
+  });
+  it("a run whose password prompt is cancelled says nothing and leaves no session error", async () => {
+    useProfiles.setState({ profiles: [{ ...ms, auth: "sql" }, pg] });
+    h.shell.secretExists.mockResolvedValueOnce(false);
+    const id = A.newQueryTab({ profileId: "ms1" });
+    const run = A.executeOnTab(id, "select 1", 1);
+    await tick();
+    answer("password", null);
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(tabOf(id).sessionError).toBeUndefined();
   });
   it("asks again after expiry even with a connected explorer", async () => {
     useProfiles.setState({ profiles: [{ ...ms, auth: "sql", passwordRetention: "duration", passwordRetentionMinutes: 15 }, pg] });
