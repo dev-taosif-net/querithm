@@ -177,6 +177,25 @@ describe("monaco bootstrap", () => {
     expect(fonts.load).toHaveBeenCalledWith('500 14px "JetBrains Mono Variable"');
   });
 
+  it("before the settings load, preloads the face the start cache names, not the default's (no wasted load on a cold start)", async () => {
+    const { useSettings } = await import("../../store/settings");
+    const { FONT_BOOT_CACHE, resetFontEffects } = await import("../../app/fontEffects");
+    const was = useSettings.getState().loaded;
+    localStorage.setItem(FONT_BOOT_CACHE, JSON.stringify({ v: 1, editorFontFamily: "jetbrains-mono", editorFontWeight: "500" }));
+    resetFontEffects();
+    try {
+      useSettings.setState({ loaded: false });
+      expect(m.editorFaces()).toEqual(['500 14px "JetBrains Mono Variable"']);
+      // Once loaded, the settings themselves (the cache is only the start's guess).
+      useSettings.setState({ loaded: true, editorFontFamily: "cascadia-mono", editorFontWeight: "400" });
+      expect(m.editorFaces()).toEqual(['400 14px "Cascadia Mono Variable"', 'italic 400 14px "Cascadia Mono Variable"']);
+    } finally {
+      localStorage.removeItem(FONT_BOOT_CACHE);
+      resetFontEffects();
+      useSettings.setState({ loaded: was });
+    }
+  });
+
   it("drops italic from every token rule when the editor font has no italic face (data-editor-italic)", () => {
     const root = document.documentElement;
     root.dataset.syntax = "color-blind"; // comments, #temp and variables italic

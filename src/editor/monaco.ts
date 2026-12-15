@@ -11,7 +11,7 @@ import { ignoreMonacoCancellations } from "./cancellation";
 import { useSettings } from "../store/settings";
 import { monoPreset, surfaceFont, type FontSettings } from "../theme/fonts";
 import { withTimeLimit } from "../ipc/timeLimit";
-import { FONT_LOAD_LIMIT_MS } from "../app/fontEffects";
+import { FONT_LOAD_LIMIT_MS, shownFonts } from "../app/fontEffects";
 
 export { WARN_MARK_FALLBACK };
 
@@ -44,8 +44,12 @@ export function initMonaco() {
   return monaco;
 }
 
-/** The bundled faces the chosen editor font draws with (upright, and italic when it has one); none for an installed font. */
-export function editorFaces(s: FontSettings = useSettings.getState()): string[] {
+/**
+ * The bundled faces the chosen editor font draws with (upright, and italic when it has one); none for an installed font.
+ * The shown settings: before they load, the start cache's font (what applyFonts draws with first), so a cold start does
+ * not load the default face for nothing.
+ */
+export function editorFaces(s: FontSettings = shownFonts(useSettings.getState())): string[] {
   const p = monoPreset(surfaceFont(s, "editor").id);
   if (!p.bundled || !p.family) return [];
   const upright = `${s.editorFontWeight} 14px "${p.family}"`;
