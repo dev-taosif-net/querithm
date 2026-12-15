@@ -88,9 +88,13 @@ export function scheduleTokens(executionId: string, staging: GridStaging) {
  * `onReading(true)` right before the SQL is read from the server and `onReading(false)` once it arrived (or failed):
  * the caller's "Preparing the SQL…" covers that read only, never a dialog (neither the rows-changed confirm before it
  * nor the review after it).
+ *
+ * `force`: the patch that overwrites conflicting rows (the conflict dialog's "Overwrite with my values"). Its WHERE
+ * differs from the reviewed one, so on Prod and staging it is shown again, and on Prod that review is its one
+ * confirmation too.
  */
-export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging, onReading?: (reading: boolean) => void): Promise<GridPatchParams | null> {
-  const patch = await preparePatch(executionId, staging, false);
+export async function reviewChanges(tabId: string, executionId: string, staging: GridStaging, onReading?: (reading: boolean) => void, force = false): Promise<GridPatchParams | null> {
+  const patch = await preparePatch(executionId, staging, force);
   if (!patch) return null;
   try {
     let preview;
@@ -201,7 +205,9 @@ async function applyOnce(tabId: string, executionId: string, staging: GridStagin
   const env = useProfiles.getState().byId(t?.profileId)?.environment;
   const reviewFirst = env === "prod" || env === "staging";
   // What the review showed is what is written: the patch is not built again after it (its confirmation covers that one).
-  const patch = (reviewFirst || review) && !force ? await reviewChanges(tabId, executionId, staging, review?.onReading) : await preparePatch(executionId, staging, force);
+  // An overwrite (force) is reviewed on Prod and staging too: the review is its one Prod confirmation, never the
+  // target-only guard dialog without the SQL. Off those, it is written as the conflict dialog's choice asked.
+  const patch = reviewFirst || (review && !force) ? await reviewChanges(tabId, executionId, staging, review?.onReading, force) : await preparePatch(executionId, staging, force);
   if (!patch) return false;
   let result: GridApplyResult | undefined;
   for (let round = 0; round < 3; round++) {

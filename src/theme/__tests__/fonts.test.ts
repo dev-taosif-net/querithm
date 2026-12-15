@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   editorLineHeightPx, FONT_NAME_MAX, fontStack, gridMetrics, GRID_DENSITIES, hasItalic, isFontAvailable, isMonospace,
-  MONO_FALLBACK, MONO_PRESETS, monoStack, sanitizeFontFamily, type FontSettings,
+  measureAdvances, MONO_FALLBACK, MONO_PRESETS, monoStack, sanitizeFontFamily, type FontSettings,
 } from "../fonts";
 import { defaultSettings, sanitizeSettings, useSettings } from "../../store/settings";
 
@@ -131,6 +131,31 @@ function fakeCtx(installed: Record<string, number>) {
     },
   };
 }
+
+describe("measureAdvances", () => {
+  const m = gridMetrics({ gridFontSize: 12, gridFontWeight: "400", gridRowDensity: "comfortable" });
+
+  it("measures the character widths and the NULL word in the cell font, the word rounded up to 1/100 px", () => {
+    // A font accepted as monospace whose "NULL" (30.004 px) is wider than four "0"s (4 × 6.6).
+    const fonts: string[] = [];
+    const ctx = {
+      font: "",
+      measureText(text: string) {
+        fonts.push(`${this.font}|${text}`);
+        return { width: text === "NULL" ? 30.004 : 6.6 * text.length } as TextMetrics;
+      },
+    };
+    const out = measureAdvances(m, "Mono", ctx);
+    expect(out).toMatchObject({ advance: 6.6, headerAdvance: 6.6, nullWord: 30.01 });
+    expect(fonts).toContain("400 12px Mono|NULL");
+  });
+
+  it("without a canvas (or an unusable width) the metrics stay as they were, with no NULL width", () => {
+    expect(measureAdvances(m, "Mono", null)).toBe(m);
+    const zero = { font: "", measureText: () => ({ width: 0 }) as TextMetrics };
+    expect(measureAdvances(m, "Mono", zero).nullWord).toBeUndefined();
+  });
+});
 
 describe("isFontAvailable / isMonospace", () => {
   it("tells an installed family from a missing one", () => {

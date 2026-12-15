@@ -1,7 +1,8 @@
 // Go to column's landing mark (§12): a band over the column the grid just scrolled to, header and rows, that pulses
-// twice in the accent color and fades out, so the eye finds the column. Plain DOM portaled to the body (dockview's
-// `contain: layout` clips fixed children, see HeaderTip): no React state, so the pulse never renders the panel. It
-// follows the column while the grid scrolls (`reposition`) and goes away on its own.
+// twice in the accent color and fades out, so the eye finds the column. Plain DOM in the grid's own box (its own
+// stacking context, so the auto-hide Explorer flyout and Glide's search box paint over it): no React state, so the pulse
+// never renders the panel. It follows the column while the grid scrolls or the panel resizes (`reposition`) and goes
+// away on its own.
 
 /** How long the band shows (the CSS animation's length; a timer removes it too, in case no animationend comes). */
 export const FLASH_MS = 1600;
@@ -41,13 +42,24 @@ export interface ColumnFlash {
   stop(): void;
 }
 
+export interface FlashOptions {
+  /**
+   * Where the band is placed (the grid's box: `position: relative`, its own stacking context): `measure` gives window
+   * coordinates, which are moved to the host's. The body when not given.
+   */
+  host?: HTMLElement;
+  /** The calm variant (no pulse, one steady fade): the app's "Reduce visual effects" is on. */
+  calm?: boolean;
+}
+
 /**
  * Starts the band, hidden until the first `reposition` (call it once the grid has drawn the scroll). `onEnd` is called
  * once when the band goes by itself (its animation ended, or the timer), never on `stop`.
  */
-export function startColumnFlash(measure: () => FlashRect | null, col: number, onEnd?: () => void): ColumnFlash {
+export function startColumnFlash(measure: () => FlashRect | null, col: number, onEnd?: () => void, opts: FlashOptions = {}): ColumnFlash {
+  const host = opts.host ?? document.body;
   const el = document.createElement("div");
-  el.className = "q-col-flash";
+  el.className = opts.calm ? "q-col-flash q-col-flash-calm" : "q-col-flash";
   el.setAttribute("aria-hidden", "true");
   el.dataset.qColFlash = String(col);
   el.style.visibility = "hidden";
@@ -65,7 +77,7 @@ export function startColumnFlash(measure: () => FlashRect | null, col: number, o
   };
   const timer = window.setTimeout(ended, FLASH_MS + 200);
   el.addEventListener("animationend", ended);
-  document.body.appendChild(el);
+  host.appendChild(el);
   return {
     reposition() {
       if (done) return;
@@ -75,8 +87,10 @@ export function startColumnFlash(measure: () => FlashRect | null, col: number, o
         return;
       }
       const s = el.style;
-      s.left = `${r.left}px`;
-      s.top = `${r.top}px`;
+      // Read with the band's own measure (both on the reposition frame, never on the scroll event).
+      const at = host.getBoundingClientRect();
+      s.left = `${r.left - at.left}px`;
+      s.top = `${r.top - at.top}px`;
       s.width = `${r.width}px`;
       s.height = `${r.height}px`;
       s.setProperty("--q-flash-head", `${r.head}px`);

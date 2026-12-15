@@ -152,6 +152,11 @@ export interface GridMetrics {
   advance: number;
   /** The same for the header font (600 weight, `header` px). */
   headerAdvance: number;
+  /**
+   * Width of the word "NULL" in the cell font, to 1/100 px rounded up (measureAdvances; unset until measured): the grid
+   * fits a column holding NULL to its chip by it when it is wider than four advances.
+   */
+  nullWord?: number;
 }
 
 /** 0.6 em to 1/100 px: the advance of the common monospace fonts, used until the real one is measured. */
@@ -207,7 +212,13 @@ export function measureAdvances(m: GridMetrics, stack: string, ctx: Measuring | 
     const w = ctx.measureText("0").width;
     return Number.isFinite(w) && w > 0 ? Math.round(w * 100) / 100 : fallback;
   };
-  return { ...m, advance: at(`${m.weight} ${m.font}px ${stack}`, m.advance), headerAdvance: at(`600 ${m.header}px ${stack}`, m.headerAdvance) };
+  const cell = `${m.weight} ${m.font}px ${stack}`;
+  ctx.font = cell;
+  const word = ctx.measureText("NULL").width;
+  return {
+    ...m, advance: at(cell, m.advance), headerAdvance: at(`600 ${m.header}px ${stack}`, m.headerAdvance),
+    ...(Number.isFinite(word) && word > 0 ? { nullWord: Math.ceil(word * 100) / 100 } : {}),
+  };
 }
 
 /**

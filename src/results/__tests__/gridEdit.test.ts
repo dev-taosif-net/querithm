@@ -643,6 +643,63 @@ describe("applyChanges", () => {
       expect(staging.edits.has(1)).toBe(false);
     });
 
+    it("Prod: Overwrite shows the forced patch's SQL, and that review is its one production confirmation", async () => {
+      // Regression: the forced patch (its WHERE differs from the reviewed one) was confirmed only by the target-only
+      // guard dialog, without the SQL.
+      for (const engine of ["mssql", "pg"] as const) {
+        const { staging } = setup(engine, "prod");
+        staging.setCell(ex(0), 1, { value: "uno" });
+        const previews: boolean[] = [];
+        const sent: { force: boolean; p: boolean }[] = [];
+        rpc.mockImplementation(async (m: string, p: { forceOverwriteConflicts: boolean; confirmedProd: boolean }) => {
+          if (m === "data.rowTokens") return { tokens: ["t"] };
+          if (m === "data.previewPatch") {
+            previews.push(p.forceOverwriteConflicts);
+            return { sql: p.forceOverwriteConflicts ? "UPDATE … (no version check)" : "UPDATE … WHERE ver = @v", notes: [], guard: { reason: "prodWrite", profileName: "Billing", server: "db1", database: "sales", findings: [] } };
+          }
+          sent.push({ force: p.forceOverwriteConflicts, p: p.confirmedProd });
+          if (!p.confirmedProd) return { ok: false, appliedUpdates: 0, appliedInserts: 0, appliedDeletes: 0, blocked: { reason: "prodWrite" } };
+          return sent.length === 1 ? conflict([{ rowIndex: 0, reason: "changedOnServer" }]) : okResult;
+        });
+        answers(true, "overwrite", true);
+        expect(await applyChanges("tab1", EX, staging)).toBe(true);
+        expect(ask.mock.calls.map((c) => c[0].kind)).toEqual(["gridPreview", "gridConflicts", "gridPreview"]);
+        expect(ask.mock.calls[2][0].sql).toBe("UPDATE … (no version check)");
+        expect(previews).toEqual([false, true]);
+        expect(sent).toEqual([{ force: false, p: true }, { force: true, p: true }]);
+      }
+    });
+
+    it("Prod: Cancel in the forced patch's review writes nothing and keeps the edits", async () => {
+      const { staging } = setup("mssql", "prod");
+      staging.setCell(ex(0), 1, { value: "uno" });
+      let patches = 0;
+      rpc.mockImplementation(async (m: string) => {
+        if (m === "data.rowTokens") return { tokens: ["t"] };
+        if (m === "data.previewPatch") return { sql: "x", notes: [], guard: { reason: "prodWrite" } };
+        patches++;
+        return conflict([{ rowIndex: 0, reason: "changedOnServer" }]);
+      });
+      answers(true, "overwrite", false);
+      expect(await applyChanges("tab1", EX, staging)).toBe(false);
+      expect(patches).toBe(1);
+      expect(staging.hasChanges).toBe(true);
+    });
+
+    it("off Prod and staging, Overwrite still writes without a review", async () => {
+      const { staging } = setup("pg", "dev");
+      staging.setCell(ex(0), 1, { value: "uno" });
+      let patches = 0;
+      rpc.mockImplementation(async (m: string) => {
+        if (m === "data.rowTokens") return { tokens: ["t"] };
+        return patches++ === 0 ? conflict([{ rowIndex: 0, reason: "changedOnServer" }]) : okResult;
+      });
+      answers("overwrite");
+      expect(await applyChanges("tab1", EX, staging)).toBe(true);
+      expect(ask.mock.calls.map((c) => c[0].kind)).toEqual(["gridConflicts"]);
+      expect(rpc.mock.calls.some((c) => c[0] === "data.previewPatch")).toBe(false);
+    });
+
     it("overwrite with only deleted rows leaves nothing to apply", async () => {
       const { staging } = setup();
       staging.setCell(ex(1), 1, { value: "dos" });
