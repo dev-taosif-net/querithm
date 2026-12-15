@@ -1616,6 +1616,9 @@ export function ResultGrid({
       // The same font, other widths (a batch widened a number column, a user resize): the left edge is over another
       // column now, which a later font change must bring back.
       if (memory.left) memory.left = { ...leftColumn(memory.x, offsets), font: gf.key };
+      // Nothing to restore here: a restore whose frame was cancelled (a result set swapped into this grid before it
+      // ran) must not make a later same-font width change scroll instead of only remembering.
+      restoring.current = false;
       return;
     }
     const to = x;

@@ -2929,6 +2929,32 @@ describe("grid font", () => {
     expect(scroll.scrollLeft).toBe(Math.round(300 + w[1] / 2));
   });
 
+  it("a result set swapped into the same grid in the frame after a font change leaves no restore pending", () => {
+    // Regression (review nit 14): the swap cancelled the restore's frame and left `restoring` set, so a later
+    // same-font width change scrolled to keep the column instead of only remembering it (DataCompareTab and
+    // ImportWizardDialog swap sets without a key).
+    const frames = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.set(++id, f), id));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation((n) => void frames.delete(n));
+    const run = () => act(() => { const fs = [...frames.values()]; frames.clear(); fs.forEach((f) => f(0)); });
+    const first = rowsSet(50);
+    const view = render(<ResultGrid rs={first} executionId="gf-swap" />);
+    const scroll = view.getByTestId("scroll");
+    const w = [P().columns[0].width, P().columns[1].width] as number[];
+    scroll.scrollLeft = w[0] + w[1] / 2;
+    fireEvent.scroll(scroll);
+    setGridFont(metricsAt(20)); // a restore waits for the next frame
+    view.rerender(<ResultGrid rs={rowsSet(50)} executionId="gf-swap" />); // swapped before it runs
+    run();
+    // The user scrolls the new set a little, then resizes its first column at the same font: remembered, no scroll.
+    scroll.scrollLeft = 10;
+    fireEvent.scroll(scroll);
+    act(() => P().onColumnResize({ id: "0" }, 300, 0));
+    run();
+    expect(scroll.scrollLeft).toBe(10);
+  });
+
   it("widths that change at the same font (a user resize) move the remembered left column with them", () => {
     const frames: FrameRequestCallback[] = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
