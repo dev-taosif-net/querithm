@@ -232,6 +232,29 @@ public class ScrubbingLoggerTests : IDisposable
         finally { File.Delete(blocker); }
     }
 
+    /// <summary>
+    /// A logger outlives its provider: <c>Services.Create</c> points the process-wide <c>PgTier2Completion.OnError</c> at
+    /// its logger, so after a test (or the host at shutdown) disposed the provider, the next tier-2 fault anywhere in the
+    /// process wrote to the closed file and threw "Cannot write to a closed TextWriter" into completion
+    /// (<c>Phase1CompletionTests.A_faulting_document_scan_answers_as_if_nothing_switched</c> failed that way in a full run).
+    /// A line written after Dispose is dropped, never thrown, and never reopens the file.
+    /// </summary>
+    [Fact]
+    public void A_line_written_after_the_provider_is_disposed_is_dropped_without_throwing()
+    {
+        var provider = new ScrubbingLoggerProvider(_dir, LogLevel.Information, echoToStderr: false);
+        var log = provider.CreateLogger("late");
+        log.LogInformation("before");
+        var path = provider.FilePath!;
+        provider.Dispose();
+        log.LogInformation("after dispose");
+        provider.Dispose(); // twice is harmless
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var text = new StreamReader(fs).ReadToEnd();
+        Assert.Contains("before", text);
+        Assert.DoesNotContain("after dispose", text);
+    }
+
     [Fact]
     public void A_null_log_directory_logs_to_stderr_only()
     {

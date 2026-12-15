@@ -83,6 +83,7 @@ public sealed class ScrubbingLoggerProvider : ILoggerProvider
     readonly DateTime _day = DateTime.UtcNow;
     int _part = 1;
     StreamWriter? _file;
+    bool _disposed;
 
     /// <summary>The file being written (null: stderr only).</summary>
     public string? FilePath { get; private set; }
@@ -131,6 +132,7 @@ public sealed class ScrubbingLoggerProvider : ILoggerProvider
         if (ex != null) line += Environment.NewLine + LogScrubber.Scrub(ex.ToString());
         lock (_gate)
         {
+            if (_disposed) return;
             if (_echo || _file == null) Console.Error.WriteLine(line);
             if (_file == null) return;
             try
@@ -155,9 +157,18 @@ public sealed class ScrubbingLoggerProvider : ILoggerProvider
         }
     }
 
+    /// <summary>
+    /// Closes the file. A logger can outlive its provider (a static hook such as the PostgreSQL tier-2 error callback
+    /// keeps one): a line it writes afterwards is dropped, never thrown into the caller and never reopens the file.
+    /// </summary>
     public void Dispose()
     {
-        lock (_gate) _file?.Dispose();
+        lock (_gate)
+        {
+            _disposed = true;
+            _file?.Dispose();
+            _file = null;
+        }
     }
 
     sealed class Logger(ScrubbingLoggerProvider owner, string category) : ILogger
