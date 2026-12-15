@@ -68,6 +68,10 @@ public static class PgTokenizer
         var list = new List<PgToken>(Math.Max(16, s.Length / 5));
         var i = 0;
         var line = 1;
+        // A '…' after an E'…' with a line break (and only blanks and line comments) between them continues it, in the same
+        // reading (scan.l quotecontinue; CockroachDB's scanner too): a backslash escapes there as well. Read on its own, the
+        // second literal ended elsewhere than on the server, which hid the statement after it.
+        bool escapeRun = false, newline = false;
         while (i < s.Length)
         {
             var start = i;
@@ -100,7 +104,7 @@ public static class PgTokenizer
             }
             else if (c == '\'' || ((c is 'E' or 'e') && At(s, i + 1) == '\''))
             {
-                var escapes = c != '\'' || !standardStrings;
+                var escapes = c != '\'' || !standardStrings || escapeRun && newline;
                 if (c != '\'') i++;
                 i++;
                 while (i < s.Length)
@@ -171,6 +175,9 @@ public static class PgTokenizer
                 kind = PgTokenKind.Operator;
             }
             list.Add(new PgToken(kind, start, i - start, startLine, s.Substring(start, i - start)));
+            if (kind == PgTokenKind.String) (escapeRun, newline) = (s[start] != '\'' || escapeRun && newline, false);
+            else if (kind == PgTokenKind.Whitespace) newline |= s.AsSpan(start, i - start).IndexOfAny('\n', '\r') >= 0;
+            else if (kind != PgTokenKind.Comment || s[start] != '-') escapeRun = false;
         }
         return list;
     }

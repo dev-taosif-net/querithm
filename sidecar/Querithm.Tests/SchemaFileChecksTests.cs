@@ -400,6 +400,40 @@ public class SchemaFileChecksTests
         Assert.Equal("E'it''s \\\\'", PostgresSchemaCompare.EscapeStrings("'it''s \\'"));
     }
 
+    /// <summary>
+    /// A literal on the next line continues an E'…' as an escape string (scan.l), so two literals read one by one hid the
+    /// DROP from the checks and from the destructive guard; and the script writes a type as it is, so it is checked as it
+    /// is (both found by the review of this change).
+    /// </summary>
+    [Theory]
+    [InlineData("'\\'\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    [InlineData("E'x'\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    [InlineData("E'x' -- c\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    public void A_continued_escape_string_hides_no_statement(string dflt)
+    {
+        var table = Table(new ModelColumn { Name = "c", Type = "text", Default = dflt });
+        if (dflt[0] != 'E')
+        {
+            // Two plain literals stay plain, so no server reads them in a mix of the two: DROP is inside a string in both readings.
+            var create = Engine("pg").D.CreateTable(table);
+            Assert.Contains($"DEFAULT {dflt}", create);
+            Assert.DoesNotContain("DROP", PgReading(create, true));
+            Assert.DoesNotContain("DROP", PgReading(create, false));
+            return;
+        }
+        Assert.NotNull(Check("pg", Model([table])));
+        foreach (var l in new IDialectService[] { new PgLanguageService(), new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider().Language })
+            Assert.NotEmpty(l.Classify($"SELECT ({dflt}").Destructive);
+    }
+
+    [Fact]
+    public void A_type_holding_a_backslash_literal_is_checked_as_the_script_writes_it() =>
+        Assert.StartsWith("the type of column a of table s.t is not one expression", Check("pg", Model([new ModelTable
+        {
+            Schema = "s", Name = "t",
+            Columns = [new ModelColumn { Name = "a", Type = "text DEFAULT '\\'" }, new ModelColumn { Name = "b", Type = "text", Default = "'); DROP TABLE x; --'" }],
+        }])));
+
     // Review round 8: each part alone was one string, but the script joins parts; a part that leaves a string, quoted
     // name, dollar quote or comment open at its end takes in what follows it (a GRANT between two defaults). With the
     // backslash literal written as E'\\' (OPEN-ITEMS 2026-12-09) the joined script reads the same both ways.

@@ -441,8 +441,9 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
         if (!text.Contains('\\')) return null;
-        // The script holds the part with its plain '…' literals as E'…' (EscapeStrings): that text is what both readings see.
-        text = EscapeStrings(text);
+        // The parts the script writes through EscapeStrings are checked as it writes them; every other part as it is.
+        if (part is ExpressionPart.Expression or ExpressionPart.Check or ExpressionPart.TypeDefinition or ExpressionPart.Module or ExpressionPart.Index)
+            text = EscapeStrings(text);
         var tokens = PgTokenizer.Tokenize(text, standardStrings: false);
         // Every token closed at the end in this reading too: a '\' that opens a string here would take in what the
         // script puts after it (review round 8).
@@ -650,28 +651,27 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     /// <paramref name="text"/> with each plain <c>'…'</c> literal that holds a backslash written as <c>E'…'</c>, its
     /// backslashes doubled (on tokens): it then reads the same whether the server reads strings with backslash escapes
     /// (<c>standard_conforming_strings = off</c>) or not, where <c>'\'</c> would be an open string there (a default such as
-    /// <c>split_part(path, '\'::text, 1)</c>, OPEN-ITEMS 2026-12-09). Left as it is where the literal follows a word or
-    /// another string (N'…', U&amp;'…', a continued string): such text is still refused by <see cref="ExpressionRefusal"/>.
+    /// <c>split_part(path, '\'::text, 1)</c>, OPEN-ITEMS 2026-12-09). Left as it is where the literal follows a word (N'…',
+    /// U&amp;'…') or stands next to another string: a literal on the next line continues the first in its reading, so an E
+    /// here would change how the second one ends. Such text is still refused by <see cref="ExpressionRefusal"/>.
     /// </summary>
     internal static string EscapeStrings(string text)
     {
         if (!text.Contains('\\')) return text;
-        var tokens = PgTokenizer.Tokenize(text);
+        var tokens = PgTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
         StringBuilder? sb = null;
         var copied = 0;
-        PgToken? before = null;
-        foreach (var t in tokens)
+        for (var i = 0; i < tokens.Count; i++)
         {
-            if (t.IsTrivia) continue;
+            var t = tokens[i];
             if (t.Kind == PgTokenKind.String && t.Text[0] == '\'' && t.Text.Contains('\\') && ClosedPlainString(t.Text)
                 && (t.Offset == 0 || !(SqlChars.IsIdentPart(text[t.Offset - 1]) || text[t.Offset - 1] is '&' or '\''))
-                && before is not { Kind: PgTokenKind.String })
+                && !(i > 0 && tokens[i - 1].Kind == PgTokenKind.String) && !(i + 1 < tokens.Count && tokens[i + 1].Kind == PgTokenKind.String))
             {
                 sb ??= new StringBuilder(text.Length + 8);
                 sb.Append(text, copied, t.Offset - copied).Append('E').Append(t.Text.Replace("\\", "\\\\", StringComparison.Ordinal));
                 copied = t.Offset + t.Length;
             }
-            before = t;
         }
         return sb == null ? text : sb.Append(text, copied, text.Length - copied).ToString();
     }
