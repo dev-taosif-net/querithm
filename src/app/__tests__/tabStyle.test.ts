@@ -51,12 +51,19 @@ describe("tab surfaces (strip redesign D1–D3, owner revision 4)", () => {
     expect(css.indexOf(".dv-tab.dv-active-tab .q-tab {")).toBeGreaterThan(css.indexOf(".dv-tab:hover .q-tab {"));
     // Every rule whose selector depends on the active, hovered or focused state may only paint: a size change there
     // would make useFullDatabase measure again on every switch.
-    // `border` and `border-left` etc. set a width too (`border-color` / `border-style` alone do not).
+    // `border` and `border-left` etc. set a width too (`border-color` / `border-style` alone do not), and so do the
+    // logical forms (`border-inline*`, `border-block*`), every padding / margin side, and the flex gaps.
     const sizing =
-      /(?:^|[;{\s])(?:padding|margin|border|border-(?:top|right|bottom|left)|border(?:-(?:top|right|bottom|left))?-width|font-weight|font-size|letter-spacing|width|min-width|max-width)\s*:/;
+      /(?:^|[;{\s])(?:(?:padding|margin)(?:-[a-z]+(?:-[a-z]+)?)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-width)?|(?:row-|column-)?gap|font-weight|font-size|letter-spacing|(?:min-|max-)?(?:width|inline-size))\s*:/;
     // The guard itself: it catches the shorthands, and lets colour-only borders through.
-    for (const bad of ["border: 1px solid red", "border-left: 2px solid", "border-right-width: 2px", "padding: 0"]) expect(`{ ${bad}; }`).toMatch(sizing);
-    for (const ok of ["border-color: red", "border-left-color: red", "border-style: solid"]) expect(`{ ${ok}; }`).not.toMatch(sizing);
+    for (const bad of [
+      "border: 1px solid red", "border-left: 2px solid", "border-right-width: 2px", "padding: 0", "padding-left: 2px",
+      "margin-inline-start: 1px", "border-inline: 1px solid", "border-inline-start: 2px solid", "border-inline-end-width: 1px",
+      "border-block-start: 1px solid", "gap: 4px", "column-gap: 2px", "row-gap: 2px", "min-inline-size: 10px",
+    ])
+      expect(`{ ${bad}; }`).toMatch(sizing);
+    for (const ok of ["border-color: red", "border-left-color: red", "border-style: solid", "border-inline-color: red", "border-inline-start-color: red"])
+      expect(`{ ${ok}; }`).not.toMatch(sizing);
     const stateRules = [...css.matchAll(/([^{}]*\.dv-tab[^{}]*(?:\.dv-active-tab|:hover|:focus-visible)[^{}]*)\{([^}]*)\}/g)]
       .filter((m) => /\.q-tab/.test(m[1]) && !/\.q-tab-(?:x|slot|top)|\[data-q-sticky\]|:has\(/.test(m[1]));
     expect(stateRules.length).toBeGreaterThan(5);
