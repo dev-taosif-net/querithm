@@ -2,7 +2,7 @@
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
 import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
@@ -17,7 +17,7 @@ import { newTabBinding } from "./tabBinding";
 import { isUntitledTitle, objectLabel, tabTitleText } from "./tabTitle";
 import { announce } from "../store/announce";
 import { announceQueryDone } from "./announcements";
-import { ensureTabSnapshot, sessionParam, tabScope, useSnapshots } from "../store/snapshots";
+import { ensureTabSnapshot, sessionParam, tabScope, tabSnapshot, useSnapshots } from "../store/snapshots";
 import { snapshotOf, useClosedTabs } from "../store/closedTabs";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
@@ -1518,19 +1518,46 @@ export async function applyProcedure(tabId: string) {
 
 const applying = new Set<string>();
 
-async function applyBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
+/** The id the loaded schema snapshot has for a bound object, by schema, name and kind. */
+function snapshotObjectId(tabId: string, b: NonNullable<TabState["boundObject"]>): number | undefined {
+  const entry = tabSnapshot({ profileId: b.profileId, database: b.database, sessionId: tab(tabId)?.sessionId });
+  return (entry?.snapshot?.objects ?? []).find((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind)?.id;
+}
+
+async function applyBound(tabId: string, bound: NonNullable<TabState["boundObject"]>) {
+  let b = bound;
   let sessionId: string;
   let current: { sql: string; definitionHash: string } | undefined;
   try {
     [sessionId, current] = await trackBusy(applyBusyKey(tabId), `Checking ${busyName(b.profileId, b)} on the server…`, async () => {
       const sid = await useConnections.getState().sessionFor(b.profileId);
+      const read = (objectId: number | null | undefined) =>
+        rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
       try {
-        const def = await rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId: b.objectId, database: b.database, profileId: b.profileId } });
-        return [sid, def] as const;
+        return [sid, await read(b.objectId)] as const;
       } catch (e) {
+        if (!(e instanceof RpcError && e.appCode === "noDefinition")) throw e;
+        // An id from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash changed) finds nothing:
+        // look the object up by the id the schema snapshot has for it now, then by schema and name. The tab keeps the
+        // snapshot's id, or none: the stale one finds nothing again. (The answer's own objectId only echoes the request.)
+        // Never for a PostgreSQL-family routine, whose overloads share a name (its id is the server's own OID).
+        const overloads = (b.kind === "func" || b.kind === "proc" || b.kind === "tvf") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
+        if (b.objectId != null && !overloads) {
+          const now = snapshotObjectId(tabId, b);
+          for (const objectId of now != null && now !== b.objectId ? [now, undefined] : [undefined]) {
+            try {
+              const def = await read(objectId);
+              b = { ...b, objectId };
+              const t = tab(tabId);
+              if (t?.boundObject) useTabs.getState().update(tabId, { boundObject: { ...t.boundObject, objectId } });
+              return [sid, def] as const;
+            } catch (again) {
+              if (!(again instanceof RpcError && again.appCode === "noDefinition")) throw again;
+            }
+          }
+        }
         // A new object (created by this apply) has no definition on the server yet.
-        if (e instanceof RpcError && e.appCode === "noDefinition") return [sid, undefined] as const;
-        throw e;
+        return [sid, undefined] as const;
       }
     }, { short: "Checking…", source: busySource.tab(tabId) });
   } catch (e) {

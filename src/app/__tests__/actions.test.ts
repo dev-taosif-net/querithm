@@ -83,6 +83,7 @@ import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import * as A from "../actions";
 import { ENGINE_LIST } from "../../engines";
+import { tabSnapKey, useSnapshots } from "../../store/snapshots";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
 import { applyBusyKey, busySource, cancelBusy, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
 
@@ -1590,6 +1591,61 @@ describe("objects", () => {
         return { executionId: "ex1" };
       });
       await A.applyProcedure(id);
+      expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(true);
+    });
+    // A tab saved before an upgrade keeps an id the sidecar no longer gives the object (SQLite and DuckDB ids hash the
+    // name, and the hash changed): Apply took the object for a new one and skipped the "server definition changed" check.
+    it.each(ENGINE_LIST.filter((e) => e !== "pg" && e !== "cockroachDb"))("%s: an id that misses is looked up again by the snapshot's id, else by name: the check still runs and the stale id goes", async (engine) => {
+      useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...ms, id: "e1", engine }] });
+      useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
+      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create view v as select 2", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "main", name: "v", kind: "view", definitionHash: "h1" } });
+      const reads: unknown[] = [];
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m === "meta.definition") {
+          reads.push(p.object.objectId);
+          if (p.object.objectId === 7) throw new RpcError("none", -1, "noDefinition");
+          // As the sidecar answers: the id only echoes the request, so a read by name names none.
+          return { sql: "create view v as select 1", definitionHash: "changed", objectId: p.object.objectId ?? null };
+        }
+        return { executionId: "ex1" };
+      });
+      // No snapshot loaded: by schema and name; the stale id is dropped, so the next Apply does not miss again.
+      let p = A.applyProcedure(bound);
+      await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+      expect(dialogOf("diff")).toMatchObject({ left: "create view v as select 1", okLabel: "Overwrite Server Version" });
+      expect(reads).toEqual([7, undefined]);
+      expect(useTabs.getState().tabs[bound].boundObject).toMatchObject({ objectId: undefined, definitionHash: "h1" });
+      answer("diff", false);
+      await p;
+      // With the snapshot loaded: its id for that schema, name and kind (a trigger may share the name).
+      const key = tabSnapKey({ profileId: "e1", database: "db" })!;
+      const objects = [{ id: 98, schema: "main", name: "v", kind: "trigger" }, { id: 99, schema: "main", name: "v", kind: "view" }];
+      useSnapshots.setState({ entries: { [key]: { key, profileId: "e1", database: "db", status: "ready", snapshot: { objects }, version: 1 } as any } });
+      useTabs.getState().update(bound, { boundObject: { ...useTabs.getState().tabs[bound].boundObject!, objectId: 7 } });
+      reads.length = 0;
+      p = A.applyProcedure(bound);
+      await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+      expect(reads).toEqual([7, 99]);
+      expect(useTabs.getState().tabs[bound].boundObject).toMatchObject({ objectId: 99, definitionHash: "h1" });
+      answer("diff", false);
+      await p;
+      useSnapshots.setState({ entries: {} });
+      expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(false);
+    });
+    it.each(["pg", "cockroachDb"] as const)("%s: a routine whose id misses is not looked up by name (its overloads share it)", async (engine) => {
+      useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...pg, id: "e1", engine }] });
+      useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
+      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create function f()", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind: "func", definitionHash: "h1" } });
+      const reads: unknown[] = [];
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m === "meta.definition") {
+          reads.push(p.object.objectId);
+          throw new RpcError("none", -1, "noDefinition");
+        }
+        return { executionId: "ex1" };
+      });
+      await A.applyProcedure(bound);
+      expect(reads).toEqual([7]);
       expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(true);
     });
     it("compareWithServer opens a diff of server vs tab", async () => {
