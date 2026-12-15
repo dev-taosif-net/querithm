@@ -6,7 +6,7 @@ import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { expressionStartsAt } from "./completion/expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, isNameChar, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
+import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
@@ -605,6 +605,14 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   statusOnTop.delete(model); // set again below when this list holds the status row
   const ctx = docContext(model);
   if (!ctx) return { suggestions: [] };
+  // MySQL under the server's ANSI_QUOTES: every token read for this list (tier 1, the quote and range checks below)
+  // takes `"…"` for a name (lexer.ts withLexOptions); the default lexing otherwise, at no cost.
+  return ctx.schema?.ansiQuotes
+    ? withLexOptions({ ansiQuotes: true }, () => provideCompletionIn(model, position, trigger, ctx))
+    : provideCompletionIn(model, position, trigger, ctx);
+}
+
+function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.Position, trigger: monaco.languages.CompletionContext | undefined, ctx: DocContext): monaco.languages.CompletionList {
   // No schema cached for a connected tab (never loaded, or the load failed): load it now, so the next request —
   // `incomplete: true` re-asks on every keystroke — has its tables. ensure() is a no-op while a load is in flight. An
   // index without objects counts as none: a failed answer builds an empty one (second audit review: the retry never ran).

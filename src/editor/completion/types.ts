@@ -123,6 +123,11 @@ export interface SchemaIndex {
    * path, dbo after a SQL Server login's own default schema. Empty elsewhere.
    */
   searchPath?: string[];
+  /**
+   * MySQL / MariaDB / TiDB: the server's ANSI_QUOTES sql_mode (SchemaSnapshot.nameRules), so tier 1 lexes `"…"` as a name
+   * as tier 2 does (lexer.ts withLexOptions). Absent elsewhere and without it.
+   */
+  ansiQuotes?: boolean;
 }
 
 export interface Tier1Item {

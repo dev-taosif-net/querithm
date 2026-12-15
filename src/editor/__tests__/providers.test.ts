@@ -2342,6 +2342,37 @@ describe("completion provider: code audit 2026-11-26", () => {
       expect(got, d).toBe(want);
     }
   });
+  // OPEN-ITEMS 2026-12-08: MySQL under ANSI_QUOTES (the snapshot's name rules): `"…"` is a name for the whole list,
+  // the provider's own quote and range reading included.
+  it("MySQL ANSI_QUOTES: \"c\".| lists the alias's columns, and an opened \"Cust is completed as a quoted name", () => {
+    vi.useFakeTimers();
+    useSettings.setState({ tier2: false });
+    const ansi = (text: string) => {
+      const m = mysqlDoc(text);
+      const key = snapKey("my", "shop");
+      const e = useSnapshots.getState().entries[key];
+      const idx = buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", fks: [], objects: e.index!.objects, nameRules: { ansiQuotes: true, tableNamesCaseSensitive: false } }, "mySql", ["shop"]);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index: idx, version: e.version + 1 } } });
+      return m;
+    };
+    const lang = DIALECTS.mySql.language;
+    let text = 'select "c". from Customers "c"';
+    let m = ansi(text);
+    const cols = completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf);
+    expect(cols).toEqual(expect.arrayContaining(["CustomerId", "Status"]));
+    const head = 'select * from Customers order by "Cust';
+    text = head;
+    m = ansi(text);
+    const item = completion(lang).provideCompletionItems(m, pos(m, head.length)).suggestions.find((s: any) => labelOf(s) === "CustomerId");
+    expect(item, "an opened \"Cust lists the column").toBeDefined();
+    expect(apply(text, item)).toBe('select * from Customers order by "CustomerId"');
+    expect(apply(text, item)).not.toContain('""');
+    // Still, without ANSI_QUOTES "c" is a string: nothing listed after it.
+    text = 'select "c". from Customers c';
+    m = mysqlDoc(text);
+    expect(completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf)).not.toContain("CustomerId");
+  });
+
   it("R3-4: still, an opened quote around a name with a space is replaced up to its own closing quote", () => {
     vi.useFakeTimers();
     useSettings.setState({ tier2: false });

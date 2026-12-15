@@ -28,6 +28,8 @@ export interface Token {
 export interface TokenStream {
   text: string;
   dialect: Dialect;
+  /** Lexed with MySQL's ANSI_QUOTES (`"…"` a name): its own cache entry beside the default stream of the same text. */
+  ansi?: true;
   /** Code tokens (no comments), sorted by start. */
   code: Token[];
   /** Comment tokens, sorted by start. */
@@ -169,6 +171,46 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
   },
 });
 
+/** MySQL under the server's ANSI_QUOTES sql_mode: `"…"` is a name, as in the other dialects (SchemaSnapshot.nameRules). */
+const LEXING_MYSQL_ANSI: LexRules = { ...LEXING.mySql, doubleQuoteStrings: false };
+
+/** Per-call lexer options: the server's name rules where they change the tokens (MySQL ANSI_QUOTES). */
+export interface LexOptions {
+  ansiQuotes?: boolean;
+}
+
+/**
+ * The ANSI_QUOTES of the tier-1 completion running now (withLexOptions): read by a getStream / tokenize call that gives
+ * no options of its own, so the scanner's and the builder's many calls follow the tab's snapshot without each taking it.
+ */
+let scopedAnsi = false;
+
+/**
+ * Runs `fn` with `opts` as the lexer options of every getStream / tokenize call in it that names none (synchronous: the
+ * previous options are back when it returns or throws). Tier-1 completion runs in one, with the snapshot's name rules.
+ */
+export function withLexOptions<T>(opts: LexOptions | undefined, fn: () => T): T {
+  const prev = scopedAnsi;
+  scopedAnsi = !!opts?.ansiQuotes;
+  try {
+    return fn();
+  } finally {
+    scopedAnsi = prev;
+  }
+}
+
+/** Whether `dialect` lexes with ANSI_QUOTES here: MySQL only, from the call's options, else the scope's. */
+function ansiOf(dialect: Dialect, opts?: LexOptions): boolean {
+  return dialect === "mySql" && (opts ? !!opts.ansiQuotes : scopedAnsi);
+}
+
+/** Whether `"` delimits a name in `dialect` under the current withLexOptions scope (MySQL ANSI_QUOTES). */
+export function ansiQuotesNow(dialect: Dialect): boolean {
+  return ansiOf(dialect);
+}
+
+const rulesOf = (dialect: Dialect, ansi: boolean): LexRules => (ansi ? LEXING_MYSQL_ANSI : LEXING[dialect]);
+
 interface SyncState {
   min: number;
   /** Before this position (the end of the edited line), an old `GO` word is lexed again, never reused: GO depends on its line. */
@@ -186,9 +228,8 @@ interface SyncState {
  * Lex `text` from `pos` appending to `code`/`comments`. With `sync`, stops at the first token start
  * (>= sync.min) that coincides with an old token start shifted by `delta` (lexer state is stateless between tokens).
  */
-function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], comments: Token[], sync?: SyncState): void {
+function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], comments: Token[], sync?: SyncState, rules: LexRules = LEXING[dialect]): void {
   const n = text.length;
-  const rules = LEXING[dialect];
   const { tsql, ops } = rules;
   const reserved = reservedWords(dialect);
   while (pos < n) {
@@ -475,11 +516,11 @@ function isGoLine(text: string, start: number, end: number): boolean {
 }
 
 /** Tokenize the whole text (fresh arrays; comments included, in source order). */
-export function tokenize(text: string, dialect: Dialect): Token[] {
+export function tokenize(text: string, dialect: Dialect, opts?: LexOptions): Token[] {
   const code: Token[] = [];
   const comments: Token[] = [];
   try {
-    lexFrom(text ?? "", 0, dialect, code, comments);
+    lexFrom(text ?? "", 0, dialect, code, comments, undefined, rulesOf(dialect, ansiOf(dialect, opts)));
   } catch {
     /* tolerant: return what we have */
   }
@@ -536,11 +577,13 @@ function commonSuffix(a: string, b: string, max: number): number {
   return i;
 }
 
-function fullLex(text: string, dialect: Dialect): TokenStream {
+function fullLex(text: string, dialect: Dialect, ansi = false): TokenStream {
   const code: Token[] = [];
   const comments: Token[] = [];
-  try { lexFrom(text, 0, dialect, code, comments); } catch { /* tolerant */ }
-  return { text, dialect, code, comments, marks: code.filter(isMark) };
+  try { lexFrom(text, 0, dialect, code, comments, undefined, rulesOf(dialect, ansi)); } catch { /* tolerant */ }
+  const stream: TokenStream = { text, dialect, code, comments, marks: code.filter(isMark) };
+  if (ansi) stream.ansi = true;
+  return stream;
 }
 
 /** First index in `arr` whose token ends after `pos` (i.e. contains or follows pos). */
@@ -605,7 +648,7 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   const newC: Token[] = [];
   const newM: Token[] = [];
   const sync: SyncState = { min: editEndNew + 1, goUntil: go ? lineEnd : -1, delta, oldCode: old.code, oldCom: old.comments, ci: keepC, mi: keepM, at: -1 };
-  lexFrom(text, r, old.dialect, newC, newM, sync);
+  lexFrom(text, r, old.dialect, newC, newM, sync, rulesOf(old.dialect, !!old.ansi));
   let code: Token[];
   let comments: Token[];
   // marks: computed before the tail is shifted (old coordinates)
@@ -625,7 +668,9 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
     code = old.code.slice(0, keepC).concat(newC);
     comments = old.comments.slice(0, keepM).concat(newM);
   }
-  return { text, dialect: old.dialect, code, comments, marks };
+  const stream: TokenStream = { text, dialect: old.dialect, code, comments, marks };
+  if (old.ansi) stream.ansi = true;
+  return stream;
 }
 
 function spliceShift(arr: Token[], from: number, to: number, ins: Token[], delta: number): Token[] {
@@ -642,11 +687,15 @@ function spliceShift(arr: Token[], from: number, to: number, ins: Token[], delta
   return arr;
 }
 
-/** Cached token stream for `text` (shared, do not mutate). */
-export function getStream(text: string, dialect: Dialect): TokenStream {
+/**
+ * Cached token stream for `text` (shared, do not mutate). `opts` (else the withLexOptions scope's): MySQL's ANSI_QUOTES,
+ * lexed and cached apart from the default stream of the same text; every other dialect ignores it.
+ */
+export function getStream(text: string, dialect: Dialect, opts?: LexOptions): TokenStream {
+  const ansi = ansiOf(dialect, opts);
   for (let i = 0; i < cache.length; i++) {
     const e = cache[i];
-    if (e.dialect === dialect && e.text === text) {
+    if (e.dialect === dialect && e.text === text && !!e.ansi === ansi) {
       if (i > 0) { cache.splice(i, 1); cache.unshift(e); }
       return e;
     }
@@ -654,7 +703,7 @@ export function getStream(text: string, dialect: Dialect): TokenStream {
   let best = -1, bestP = 0, bestS = 0, bestScore = -1;
   for (let i = 0; i < cache.length; i++) {
     const e = cache[i];
-    if (e.dialect !== dialect) continue;
+    if (e.dialect !== dialect || !!e.ansi !== ansi) continue;
     const p = commonPrefix(e.text, text);
     const s = commonSuffix(e.text, text, Math.min(e.text.length, text.length) - p);
     // The new text is the old one's tail (an unclosed PostgreSQL `$$` body beside the document holding it): it matches
@@ -670,10 +719,10 @@ export function getStream(text: string, dialect: Dialect): TokenStream {
     try {
       stream = incremental(old, text, bestP, bestS);
     } catch {
-      stream = fullLex(text, dialect);
+      stream = fullLex(text, dialect, ansi);
     }
   } else {
-    stream = fullLex(text, dialect);
+    stream = fullLex(text, dialect, ansi);
   }
   cache.unshift(stream);
   trimCache();

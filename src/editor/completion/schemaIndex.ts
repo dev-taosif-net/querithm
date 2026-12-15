@@ -34,6 +34,8 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
   const serverPath = d === "tsql" || d === "pg" ? (snapshot?.searchPath ?? []).filter((s): s is string => typeof s === "string" && s !== "") : [];
   const defaultSchema = serverPath[0] ?? traits.defaultSchema ?? (traits.loginSchema && loginSchema ? loginSchema : null) ?? snapshot?.database ?? "";
   const searchPath = d === "pg" ? serverPath.slice(1) : d === "tsql" && !eq(defaultSchema, "dbo") ? ["dbo"] : [];
+  // MySQL's ANSI_QUOTES, as the last refresh read it: tier 1 then lexes "…" as a name (lexer.ts withLexOptions).
+  const ansiQuotes = d === "mySql" && snapshot?.nameRules?.ansiQuotes === true;
   const dbs: string[] = [];
   const seen = new Set<string>();
   for (const d of databases ?? []) {
@@ -54,6 +56,7 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
     databases: dbs,
     defaultSchema,
     searchPath,
+    ...(ansiQuotes ? { ansiQuotes } : {}),
   };
 }
 

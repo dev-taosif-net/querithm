@@ -6,7 +6,7 @@ import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified,
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
-import { firstEndingAfter, getStream, type Token } from "./lexer";
+import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
   afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
@@ -200,8 +200,15 @@ const RULES: Record<Dialect, CompletionRules> = pgFamily({
     namedArguments: null,
   },
 });
-/** Tier-1 completion items for the cursor in `req` (§9). Never throws. */
+/**
+ * Tier-1 completion items for the cursor in `req` (§9). Never throws. MySQL under the server's ANSI_QUOTES (the schema's
+ * `ansiQuotes`) lexes `"…"` as a name throughout (lexer.ts withLexOptions); every other case lexes as before.
+ */
 export function complete(req: CompletionRequest): CompletionResult {
+  return req?.schema?.ansiQuotes ? withLexOptions({ ansiQuotes: true }, () => completeLexed(req)) : completeLexed(req);
+}
+
+function completeLexed(req: CompletionRequest): CompletionResult {
   const dialect: Dialect = knownDialect(req?.dialect);
   const text = typeof req?.text === "string" ? req.text : "";
   const offset = Math.max(0, Math.min(Number.isFinite(req?.offset) ? req.offset : 0, text.length));
@@ -246,7 +253,8 @@ export function openQuoteAt(text: string, prefixStart: number, dialect: Dialect)
  */
 export function openQuoteToken(text: string, prefixStart: number, dialect: Dialect): Token | undefined {
   const c = prefixStart > 0 ? text[prefixStart - 1] : "";
-  if (!c || !OPEN_QUOTES[dialect].includes(c)) return undefined;
+  // MySQL under ANSI_QUOTES (lexer.ts withLexOptions): `"` opens a name there too.
+  if (!c || !(OPEN_QUOTES[dialect].includes(c) || (c === '"' && ansiQuotesNow(dialect)))) return undefined;
   const T = getStream(text, dialect).code;
   const t = T[lastStartingBefore(T, prefixStart)];
   return t !== undefined && t.kind === "qident" && t.start === prefixStart - 1 ? t : undefined;

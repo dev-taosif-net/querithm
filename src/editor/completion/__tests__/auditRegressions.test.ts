@@ -190,3 +190,44 @@ describe("DuckDB: star modifiers in a CTE or derived table (audit low item)", ()
     for (const m of ["order_id", "customer_id", "total", "status"]) expect(has(items, m), labels(items)).toBe(true);
   });
 });
+
+// OPEN-ITEMS 2026-12-08: tier 1 lexed MySQL by dialect alone, so under the server's ANSI_QUOTES `"o"` read as a string
+// and no list opened inside or after a double-quoted name (tier 2 lexes by the snapshot's NameRules).
+describe("MySQL ANSI_QUOTES: tier 1 reads \"…\" as a name when the snapshot says so", () => {
+  const snapOf = (ansiQuotes: boolean): SchemaIndex => {
+    const base = indexFor("mySql");
+    const snap: SchemaSnapshot = { profileId: "p", database: "shop", status: "fresh", objects: base.objects, fks: [], nameRules: { ansiQuotes, tableNamesCaseSensitive: false } };
+    return buildSchemaIndex(snap, "mySql", ["shop"]);
+  };
+  const at = (sql: string, schema: SchemaIndex) => {
+    const i = sql.indexOf("|");
+    return complete({ text: sql.slice(0, i) + sql.slice(i + 1), offset: i, dialect: "mySql", schema });
+  };
+  it('"o".| lists the alias\'s columns under ANSI_QUOTES', () => {
+    const r = at('SELECT "o".| FROM orders "o"', snapOf(true));
+    expect(r.context.inStringOrComment).toBe(false);
+    for (const c of ["order_id", "total", "status"]) expect(has(r.items, c), labels(r.items)).toBe(true);
+    const unquoted = at('SELECT "o".| FROM orders o', snapOf(true));
+    expect(has(unquoted.items, "order_id"), labels(unquoted.items)).toBe(true);
+  });
+  it("still: without ANSI_QUOTES \"o\" is a string, and the same text lexes as before", () => {
+    const r = at('SELECT "o".| FROM orders o', snapOf(false));
+    expect(has(r.items, "order_id")).toBe(false);
+    expect(at('SELECT x FROM orders WHERE status = "o|"', snapOf(false)).context.inStringOrComment).toBe(true);
+    // The ANSI streams have their own cache key: the same text read both ways in a row keeps each answer.
+    const sql = 'SELECT "o".| FROM orders o';
+    expect(has(at(sql, snapOf(true)).items, "order_id")).toBe(true);
+    expect(has(at(sql, snapOf(false)).items, "order_id")).toBe(false);
+    expect(has(at(sql, snapOf(true)).items, "order_id")).toBe(true);
+  });
+  it("lexer: getStream reads the option per call, with its own cache entry", async () => {
+    const { getStream } = await import("../lexer");
+    const text = 'SELECT "a" FROM t';
+    expect(getStream(text, "mySql").code[1].kind).toBe("string");
+    expect(getStream(text, "mySql", { ansiQuotes: true }).code[1].kind).toBe("qident");
+    expect(getStream(text, "mySql").code[1].kind).toBe("string");
+    // Another dialect ignores it.
+    expect(getStream(text, "pg", { ansiQuotes: true }).code[1].kind).toBe("qident");
+    expect(getStream("SELECT 'a'", "pg", { ansiQuotes: true }).code[1].kind).toBe("string");
+  });
+});
