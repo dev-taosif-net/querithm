@@ -2207,6 +2207,53 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
     expect(entries()).toEqual([]);
   });
 
+  it("a database or connection switch while a run is being sent is refused: the run never lands on the new database", async () => {
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } }, order: ["ms1"] });
+    const q = hold("query.execute", { executionId: "e1" });
+    const id = A.newQueryTab({ profileId: "ms1", database: "master" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const run = A.runQuery(id);
+    await vi.waitFor(() => expect(q.count("query.execute")).toBe(1));
+    // The execute's answer is held: the run is still being sent, so the tab is not busy yet.
+    expect(tabOf(id).busy).toBe(false);
+    await A.changeDatabase(id, "sales");
+    await A.changeConnection(id, "pg1");
+    expect(q.count("session.changeDatabase")).toBe(0);
+    expect(q.count("session.close")).toBe(0);
+    expect(tabOf(id)).toMatchObject({ profileId: "ms1", database: "master", sessionId: "s1" });
+    expect(useUi.getState().toasts.find((t) => /still starting/.test(t.text))?.count).toBe(2); // one toast, said twice
+    q.release();
+    expect(await run).toBe("e1");
+  });
+
+  it("a switch queued behind another is not sent once a run started meanwhile", async () => {
+    let answerSwitch!: () => void;
+    let answerRun!: () => void;
+    const calls: string[] = [];
+    h.rpc.mockImplementation(async (m: string, p: any) => {
+      calls.push(m === "session.changeDatabase" ? `${m}:${p.database}` : m);
+      if (m === "session.changeDatabase") return new Promise((r) => (answerSwitch = () => r({ database: p.database })));
+      if (m === "query.execute") return new Promise((r) => (answerRun = () => r({ executionId: "e1" })));
+      return undefined;
+    });
+    const id = A.newQueryTab({ profileId: "pg1", database: "postgres" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    const first = A.changeDatabase(id, "a");
+    await vi.waitFor(() => expect(calls).toContain("session.changeDatabase:a"));
+    // B waits behind A; a run starts meanwhile and is sent.
+    const second = A.changeDatabase(id, "b");
+    const run = A.runQuery(id);
+    await vi.waitFor(() => expect(calls).toContain("query.execute"));
+    // A answers while the run's execute is still out: B's turn comes, and it is not sent.
+    answerSwitch();
+    await first;
+    await second;
+    expect(calls.filter((c) => c.startsWith("session.changeDatabase"))).toEqual(["session.changeDatabase:a"]);
+    expect(toasts().join()).toMatch(/Not switched to b: a query started in the tab meanwhile/);
+    answerRun();
+    await run;
+  });
+
   it("Compare with server: a failure is said, not lost (regression: no error handling)", async () => {
     useConnections.setState({ servers: {}, order: [], disconnected: { ms1: true } });
     const id = A.newQueryTab({

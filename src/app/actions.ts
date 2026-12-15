@@ -473,11 +473,16 @@ async function openTabSession(tabId: string, t: TabState, profile: Profile, sign
 export async function changeConnection(tabId: string, profileId: string, database?: string) {
   const t = tab(tabId);
   if (!t) return;
+  // A run still being sent (its session opening, a prompt, the execute's round trip) carries its text and any
+  // confirmation it was given for this connection: it is not moved under it (asked before and after the confirm).
+  const starting = () => startingRuns.has(tabId) && (toast("info", STILL_STARTING_SWITCH), true);
+  if (starting()) return;
   if (t.txState !== "none" && !(await confirmTxSwitch(tabId))) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching connection.");
     return;
   }
+  if (starting()) return;
   // Database switches still queued for the old session are void: none is sent on it while it closes, nor on the new one.
   dropDatabaseSwitches(tabId);
   if (t.sessionId) await rpc("session.close", { sessionId: t.sessionId, force: true }).catch(() => {});
@@ -508,6 +513,12 @@ export async function changeDatabase(tabId: string, database: string) {
   if ((queue ? queue.wanted : t.database) === database) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching database.");
+    return;
+  }
+  // The switch would change the database of the session in place, under a run still being sent (and any Prod or
+  // destructive confirmation it carries): no notFound would ever say it moved.
+  if (startingRuns.has(tabId)) {
+    toast("info", STILL_STARTING_SWITCH);
     return;
   }
   if (t.txState !== "none") {
@@ -549,8 +560,9 @@ async function switchDatabaseNow(tabId: string, database: string, q: { wanted: s
   const t = tab(tabId);
   // The tab closed, or moved to another server, while this waited: nothing to switch.
   if (!t || t.profileId !== q.profileId || t.database === database) return;
-  if (t.busy || t.txState !== "none") {
-    toast("warn", `Not switched to ${database}: ${t.busy ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
+  const running = t.busy || startingRuns.has(tabId);
+  if (running || t.txState !== "none") {
+    toast("warn", `Not switched to ${database}: ${running ? "a query started in the tab meanwhile" : "a transaction is open in the tab"}.`);
     return;
   }
   if (!t.sessionId) {
@@ -662,6 +674,8 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
 
 /** Tabs whose run is between F5 and the execution the sidecar accepted. */
 const startingRuns = new Set<string>();
+/** A database or connection switch asked for while the tab's run is still being sent. */
+const STILL_STARTING_SWITCH = "This tab's query is still starting. Switch once it has started and ended, or cancel it.";
 
 /** An execution the sidecar accepted. */
 export interface Executed {
