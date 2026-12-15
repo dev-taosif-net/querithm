@@ -754,7 +754,10 @@ public sealed class StatementScope
                 if (inner.Kind == ScopeItemKind.Table && !inner.InsertTarget) into.Add(inner);
                 else if (inner.Kind is ScopeItemKind.CteReference or ScopeItemKind.Derived && inner.Inner.Start >= 0 && seen.Add(inner.Inner))
                 {
-                    stack.Push((end, LowerBound(_positions, inner.Inner.End))); // the rest of this range, past the nested one
+                    // The rest of this range: past a derived table's body, which follows it; a CTE reference's body is elsewhere
+                    // in the text (before it, or after under WITH RECURSIVE), so the range goes on right after the reference.
+                    var resume = inner.Inner.Start > _positions[at] ? Math.Max(at + 1, LowerBound(_positions, inner.Inner.End)) : at + 1;
+                    stack.Push((end, resume));
                     stack.Push((inner.Inner.End, LowerBound(_positions, inner.Inner.Start)));
                     break;
                 }

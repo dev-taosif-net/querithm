@@ -115,7 +115,8 @@ public sealed class ClickHouseLanguageService : IDialectService
         }
         if (function == "REDIS")
             // Redis('h', db_index, 'pw'): a number second; redis('h', key | 'key', 'structure', db_index, 'pw').
-            return n < 2 ? [] : args[1].Literal == null && args[1].Word == null ? [2] : [4];
+            // Unsure (a quoted name, a query parameter second): both, as the table had them (fail closed).
+            return n < 2 ? [] : args[1].Number ? [2] : args[1].Literal != null || args[1].Word != null ? [4] : [2, 3, 4];
         return null;
     }
 

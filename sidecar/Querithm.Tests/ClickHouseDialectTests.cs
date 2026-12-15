@@ -253,6 +253,8 @@ public class ClickHouseDialectTests
     [InlineData("SELECT * FROM url('https://acct.blob.core.windows.net/c/x.csv?sv=2024&sig=Secr3tSig', CSV)", "Secr3tSig")]
     [InlineData("SELECT * FROM redis('h:6379', k, 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")]
     [InlineData("CREATE TABLE r (k String, v String) ENGINE = Redis('h:6379', 0, 'Secr3t!pw') PRIMARY KEY k", "Secr3t!pw")]
+    [InlineData("SELECT * FROM redis('h:6379', `k`, 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")] // review: a quoted key, unsure: masked
+    [InlineData("SELECT * FROM redis('h:6379', {key:String}, 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")]
     [InlineData("SELECT * FROM s3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'CSV')", "Secr3tKey/abc")]
     [InlineData("SELECT * FROM s3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'Secr3tSessionTok', 'CSV')", "Secr3tSessionTok")]
     [InlineData("SELECT * FROM s3Cluster('c', 'https://b/k', 'AKIAX', 'Secr3tKey/abc', 'CSV')", "Secr3tKey/abc")]

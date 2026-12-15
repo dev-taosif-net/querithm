@@ -610,6 +610,15 @@ public class ScopedReferenceTests
         Assert.Equal("orders", Assert.Single(tables!).Name);
     }
 
+    // Review of the iterative TablesThrough: after a CTE reference's body (elsewhere in the text) the range goes on right
+    // after the reference, never into another CTE's body.
+    [Theory, MemberData(nameof(Engines))]
+    public void A_cte_read_through_another_cte_sees_only_its_own_tables(Engine e)
+    {
+        const string sql = "WITH a AS (SELECT id FROM customers), b AS (SELECT id FROM orders), c AS (SELECT id FROM a) SELECT c.id FROM c";
+        Assert.Equal([(At(sql, "id", 1), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+    }
+
     // OPEN-ITEMS 2026-12-07: under #variable_conflict use_variable a bare name in ON CONFLICT … DO UPDATE's expression is
     // the variable; only the column list, the conflict target and the SET target are surely the column.
     [Fact]

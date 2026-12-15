@@ -63,7 +63,7 @@ public readonly record struct Redaction(string Text, IReadOnlyList<string> Secre
 /// One argument of a call, as <see cref="SecretRules.SecretPositions"/> reads it: the string literal's text when the
 /// argument is one (quotes included), and the first word when it starts with one (a format name, a nested call's name).
 /// </summary>
-public readonly record struct CallArgument(string? Literal, string? Word);
+public readonly record struct CallArgument(string? Literal, string? Word, bool Number = false);
 
 /// <summary>An engine's secret-bearing syntax, on top of the rules every engine shares (<see cref="SecretRedaction"/>).</summary>
 public sealed class SecretRules
@@ -151,7 +151,8 @@ public static class SecretRedaction
             {
                 var arguments = Arguments(tokens, i + 2, ")").ToList();
                 if (rules.SecretPositions?.Invoke(t.Name.ToUpperInvariant(), arguments.Select(a => new CallArgument(
-                        a.Single is { } lit ? tokens[lit].Text : null, tokens[a.Start] is { Kind: RedactTokenKind.Word } w ? w.Name : null)).ToList()) is { } own)
+                        a.Single is { } lit ? tokens[lit].Text : null, tokens[a.Start] is { Kind: RedactTokenKind.Word } w ? w.Name : null,
+                        tokens[a.Start].Kind == RedactTokenKind.Number)).ToList()) is { } own)
                     positions = own;
                 foreach (var a in arguments) if (positions.Contains(a.Position) && a.Single is { } s) AddRun(tokens, s, secret);
             }
