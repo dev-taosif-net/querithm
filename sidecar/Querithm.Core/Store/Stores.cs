@@ -115,7 +115,7 @@ public sealed class ProfileStore(LocalStore store)
         foreach (var table in new[] { "profile" })
             c.Cmd($"DELETE FROM {table} WHERE id = $id", tx, ("$id", id)).ExecuteNonQuery();
         // Everything recorded for the profile goes with it: metadata cache, query history (FTS rows via trigger), script bindings.
-        foreach (var table in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache", "history", "script", "completion_usage" })
+        foreach (var table in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache", "history", "script", "completion_usage", "monitor_alert_rule" })
             c.Cmd($"DELETE FROM {table} WHERE profile_id = $id", tx, ("$id", id)).ExecuteNonQuery();
         tx.Commit();
         Changed?.Invoke(id);

@@ -15,7 +15,9 @@ namespace Querithm.Core.Monitoring;
 /// </summary>
 public sealed class ActivityMonitor : IAsyncDisposable
 {
-    public const int MaxSessions = 1_000, MaxLocks = 2_000, MaxTopQueries = 100, MaxWaitCategories = 64, MaxDeadlocks = 200;
+    public const int MaxSessions = 1_000, MaxLocks = 2_000, MaxTopQueries = 100, MaxWaitCategories = 64, MaxDeadlocks = 200, MaxHealthCards = 500;
+    /// <summary>Server health changes slowly and reads several catalogs: every 30 s. Query Store states (an alert rule): every 5 minutes.</summary>
+    public const long HealthPeriodMs = 30_000, QueryStoreStatePeriodMs = 300_000;
     public const long ControlConnectTimeoutMs = 5_000, KillLockWaitMs = 5_000, PreemptBoundMs = 1_000;
 
     readonly SessionManager _sessions;
@@ -25,6 +27,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
     readonly ISchemaSource? _schema;
     readonly SemaphoreSlim _killLock;
     readonly bool _inline;
+    readonly ProfileAlerts? _alerts;
     readonly CancellationTokenSource _stop = new();
     readonly object _state = new();
     readonly TextStore _texts = new();
@@ -67,12 +70,15 @@ public sealed class ActivityMonitor : IAsyncDisposable
     LockRow[]? _pendingLocks;
     TopQueryRow[]? _pendingTop;
     List<DeadlockEvent>? _pendingDeadlocks;
+    HealthCard[]? _pendingHealth;
 
     public ActivityMonitor(string id, Profile profile, IDbProvider provider, SessionManager sessions, INotifier notifier, ILogger log,
         IMonitorClock clock, ISchemaSource? schema, SemaphoreSlim killLock, long intervalMs, IEnumerable<MonitorPane> panes, string? databaseFilter,
-        bool inlineScheduler = false, ConcurrentDictionary<SessionKey, byte>? terminated = null)
+        bool inlineScheduler = false, ConcurrentDictionary<SessionKey, byte>? terminated = null,
+        ProfileAlerts? alerts = null)
     {
         _terminated = terminated ?? new();
+        _alerts = alerts;
         Id = id;
         Profile = profile;
         Provider = provider;
@@ -184,6 +190,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             }
             ResetTrackers();
             Publish(statusOnly: true);
+            AlertConnectionLost();
             try { await _clock.WaitUntilAsync(_clock.NowMs + backoff, _stop.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
             backoff = Math.Min(backoff * 2, 30_000);
@@ -199,6 +206,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
     async Task StopWithReasonAsync(string reason)
     {
         await TeardownAsync().ConfigureAwait(false);
+        AlertStopped(); // before the state changes: a stopped monitor feeds no alerts
         lock (_state) { _connection = MonitorConnectionState.Stopped; _connectionError = reason; }
         Publish(statusOnly: true);
         _notifier.Notify("monitor.stopped", new MonitorStoppedEvent { MonitorId = Id, Reason = reason });
@@ -257,11 +265,13 @@ public sealed class ActivityMonitor : IAsyncDisposable
                 await conn.DisposeAsync().ConfigureAwait(false);
                 throw new MonitorRefusedException(refusal);
             }
-            var scheduler = new MonitorScheduler(_clock, TickAsync, _intervalMs, _inline);
+            var scheduler = new MonitorScheduler(_clock, TickAsync, _intervalMs, _inline) { TickTimeoutMs = TickTimeoutMs };
             scheduler.AddPeriodic("locks", 5 * _intervalMs, 5_000, LocksAsync, throttleRank: 2);
             scheduler.AddPeriodic("topQueries", 5 * _intervalMs, 5_000, TopQueriesAsync, throttleRank: 1);
             scheduler.AddPeriodic("deadlocks", 30_000, 10_000, DeadlockPollAsync, throttleRank: 0);
             scheduler.AddPeriodic("lockNames", 5 * _intervalMs, 5_000, ResolveNamesAsync, throttleRank: 3);
+            scheduler.AddPeriodic("health", HealthPeriodMs, 5_000, HealthAsync, throttleRank: 0);
+            scheduler.AddPeriodic("queryStoreState", QueryStoreStatePeriodMs, 10_000, QueryStoreStateAsync, throttleRank: 0);
             lock (_state)
             {
                 // StopAsync cancels first and then completes _lost under this lock: a stop that came during the probe must
@@ -276,6 +286,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
                 _connectionError = null;
                 _retryAt = null;
                 _capsDue = true;
+                _everConnected = true;
                 ApplyPanes();
             }
             scheduler.Start();
@@ -314,6 +325,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             _top.Reset();
             _sampler.Reset();
             _backoff.Clear();
+            Volatile.Write(ref _silentTicks, 0);
         }
     }
 
@@ -327,6 +339,9 @@ public sealed class ActivityMonitor : IAsyncDisposable
 
     bool ConnectionBroken => _conn is not { State: ConnectionState.Open };
 
+    /// <summary>The driver says the connection is gone, or (HTTP, whose connection object never closes) that this failure means the server was not reached.</summary>
+    bool IsLost(Exception ex) => ConnectionBroken || Activity.ServerUnreachable(ex);
+
     // ---------------------------------------------------------------- settings
 
     void ApplyPanes()
@@ -338,12 +353,20 @@ public sealed class ActivityMonitor : IAsyncDisposable
             {
                 "locks" or "lockNames" => _panes.Contains(MonitorPane.Locks),
                 "topQueries" => _panes.Contains(MonitorPane.TopQueries),
-                "deadlocks" => _panes.Contains(MonitorPane.Deadlocks),
+                "deadlocks" => _panes.Contains(MonitorPane.Deadlocks) || (AlertRules.DeadlocksAreEvents(Provider.Engine) && AlertNeeds(k => k == AlertRuleKind.Deadlock)),
+                "health" => _panes.Contains(MonitorPane.Health) || AlertNeeds(AlertRules.NeedsHealth),
+                "queryStoreState" => AlertNeeds(k => k == AlertRuleKind.QueryStoreReadOnly),
                 _ => job.Enabled,
             };
             if (job.Name is "locks" or "topQueries" or "lockNames") job.BasePeriodMs = 5 * _intervalMs;
         }
     }
+
+    /// <summary>An enabled alert rule needs this read, whatever panes are on (B9).</summary>
+    bool AlertNeeds(Func<AlertRuleKind, bool> what) => _alerts is { } a && a.Enabled.Any(what);
+
+    /// <summary>The profile's alert rules changed: the jobs they need start or stop with the next tick.</summary>
+    public void AlertRulesChanged() { lock (_state) ApplyPanes(); }
 
     public void SetPanes(IEnumerable<MonitorPane> panes)
     {
@@ -387,11 +410,18 @@ public sealed class ActivityMonitor : IAsyncDisposable
         lock (_state) _paused = true;
         ApplyPause();
         Publish(statusOnly: true);
+        AlertsWithoutData(_ => true, "The monitor is paused.");
     }
 
     public void Resume()
     {
-        lock (_state) _paused = false;
+        lock (_state)
+        {
+            if (!_paused) return;
+            _paused = false;
+        }
+        Volatile.Write(ref _silentTicks, 0);
+        if (FeedsAlerts) AlertsWithoutData(_ => true, "Not read yet."); // until each rule's next read (up to 5 minutes for some); before the first one can end
         ApplyPause();
     }
 
@@ -413,9 +443,9 @@ public sealed class ActivityMonitor : IAsyncDisposable
         }
     }
 
-    bool Due(MonitorPane pane)
+    bool Due(MonitorPane pane, bool alerts = false)
     {
-        if (!_panes.Contains(pane)) return false;
+        if (!alerts && !_panes.Contains(pane)) return false;
         return !_backoff.TryGetValue(pane, out var b) || _clock.NowMs >= b.RetryAt;
     }
 
@@ -443,6 +473,11 @@ public sealed class ActivityMonitor : IAsyncDisposable
 
     // ---------------------------------------------------------------- main tick
 
+    /// <summary>Timed-out ticks in a row after which a connection that cannot say it closed is given up and opened again: one or two may be a busy server.</summary>
+    const int SilentTicksLost = 3;
+    const long TickTimeoutMs = 5_000;
+    int _silentTicks;
+
     async Task TickAsync(CancellationToken ct)
     {
         IActivitySession session;
@@ -454,16 +489,21 @@ public sealed class ActivityMonitor : IAsyncDisposable
             session = _session;
             conn = _conn;
             var waits = Due(MonitorPane.Waits);
-            req = new TickRequest(Due(MonitorPane.Sessions) || (waits && session.WaitsFromSessions), waits, Due(MonitorPane.Metrics), Due(MonitorPane.Io),
+            req = new TickRequest(Due(MonitorPane.Sessions, AlertNeeds(AlertRules.NeedsSessions)) || (waits && session.WaitsFromSessions), waits,
+                Due(MonitorPane.Metrics, AlertNeeds(k => AlertRules.NeedsMetrics(Provider.Engine, k))), Due(MonitorPane.Io),
                 MaxSessions, DatabaseFilter);
         }
         TickResult result;
+        var started = _clock.NowMs;
         try { result = await session.TickAsync(conn, req, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
             // A sign-in rejected mid-run (ClickHouse signs in on every HTTP request): reconnect, where a rejected sign-in stops
             // the monitor instead of failing one every tick with the same secret.
-            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
+            // Only a tick that used up its limit: one cut short made way for a kill.
+            var timedOut = ex is OperationCanceledException && _clock.NowMs - started >= TickTimeoutMs * 9 / 10;
+            var silent = timedOut && Activity.ConnectionNeverCloses && Interlocked.Increment(ref _silentTicks) >= SilentTicksLost;
+            if (silent || IsLost(ex) || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             FailTick(req, ex is OperationCanceledException ? "The monitor query timed out (5 s); the server may be busy." : Describe(ex));
             return;
         }
@@ -475,8 +515,17 @@ public sealed class ActivityMonitor : IAsyncDisposable
             FailTick(req, "The monitor could not process the server's response this tick; retrying.");
             return;
         }
+        if (!Answered(req, result)) return;
         _tickedSinceConnect = true;
+        Volatile.Write(ref _silentTicks, 0);
     }
+
+    /// <summary>
+    /// The tick shows that the server is there. Between failed reads the panes back off, so a tick can have nothing to ask:
+    /// where the connection cannot say it closed, such a tick must not pass for an answer.
+    /// </summary>
+    bool Answered(TickRequest req, TickResult result) => !Activity.ConnectionNeverCloses
+        || (req.Sessions && result.Sessions is { State: not PaneState.Degraded }) || (req.Metrics && result.Metrics is { State: not PaneState.Degraded });
 
     /// <summary>Set by a tick that completed; a reconnect resets the back-off only after one (a server that accepts and then drops the monitor backs off).</summary>
     volatile bool _tickedSinceConnect;
@@ -490,6 +539,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
                     Fail(pane, message);
         }
         Publish(statusOnly: true);
+        AlertsWithoutData(k => (req.Sessions && AlertRules.NeedsSessions(k)) || (req.Metrics && AlertRules.NeedsMetrics(Provider.Engine, k)), message);
     }
 
     async Task AfterTickAsync(IActivitySession session, DbConnection conn, TickRequest req, TickResult result, CancellationToken ct)
@@ -640,6 +690,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             }
         }
         Publish(statusOnly: false, rows, waits, coverage, metrics, io, progress);
+        AlertsAfterTick(session, req, result, rows, metrics);
     }
 
     static WaitDelta[]? Cap(WaitDelta[]? w) => w is { Length: > MaxWaitCategories } ? w[..MaxWaitCategories] : w;
@@ -656,7 +707,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
         try { r = await session.LocksAsync(conn, MaxLocks, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            if (IsLost(ex)) { Lost(ex); return; }
             lock (_state) Fail(MonitorPane.Locks, JobFailure(ex));
             return;
         }
@@ -742,7 +793,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (ConnectionBroken) Lost(ex);
+            if (IsLost(ex)) Lost(ex);
         }
     }
 
@@ -794,7 +845,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
+            if (IsLost(ex) || Activity.CredentialsRejected(ex)) { Lost(ex); return; }
             lock (_state) Fail(MonitorPane.TopQueries, JobFailure(ex));
         }
     }
@@ -809,22 +860,162 @@ public sealed class ActivityMonitor : IAsyncDisposable
             // The poll reads what is new since its previous run (SQL Server resumes in the event files): re-reading the files
             // costs in proportion to their size every 30 s, and the ring buffer alone misses the newest when full (B0 row 15).
             var r = await session.DeadlocksAsync(conn, now - 24 * 3_600_000L, now, MaxDeadlocks, ct, recentOnly: true).ConfigureAwait(false);
+            lock (_state) Apply(MonitorPane.Deadlocks, r);
+            if (r.Value is not { } events)
+            {
+                AlertsWithoutData(k => k == AlertRuleKind.Deadlock, r.Reason ?? "The deadlock history could not be read.");
+                return;
+            }
+            var fresh = 0;
             lock (_state)
             {
-                Apply(MonitorPane.Deadlocks, r);
-                if (r.Value is not { } events) return;
                 // Each event is sent once (X16). The first poll also sends what it primed from (SQL Server: the last 24 h of the
                 // file being written); the webview treats that first batch as history and never toasts it.
                 foreach (var e in events.OrderBy(e => e.At))
-                    if (_deadlocksSeen.Add(e.Id)) (_pendingDeadlocks ??= []).Add(e);
+                    if (_deadlocksSeen.Add(e.Id)) { (_pendingDeadlocks ??= []).Add(e); fresh++; }
                 if (_deadlocksSeen.Count > 10_000) _deadlocksSeen.Clear();
+                if (!_deadlocksPrimed) (_deadlocksPrimed, fresh) = (true, 0); // the history that was there: no alert
             }
+            if (AlertsToJudge() is { } alerts) alerts.Observe(AlertRuleKind.Deadlock, _clock.NowMs, () => AlertReadings.Deadlocks(fresh));
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
         {
-            if (ConnectionBroken) { Lost(ex); return; }
+            if (IsLost(ex)) { Lost(ex); return; }
             lock (_state) Fail(MonitorPane.Deadlocks, JobFailure(ex));
+            AlertsWithoutData(k => k == AlertRuleKind.Deadlock, JobFailure(ex));
         }
+    }
+
+    /// <summary>The first deadlock read of this monitor is done: later events are new ones.</summary>
+    bool _deadlocksPrimed;
+
+    async Task HealthAsync(CancellationToken ct)
+    {
+        var (session, conn) = Current();
+        if (session == null || conn == null) return;
+        try
+        {
+            var r = await session.HealthAsync(conn, ct).ConfigureAwait(false);
+            lock (_state)
+            {
+                if (r.Value is { } samples)
+                {
+                    var (cards, total) = HealthRules.Cards(samples, MaxHealthCards);
+                    Succeed(MonitorPane.Health, total > cards.Length ? PaneState.Truncated : PaneState.Ok, r.Reason, total);
+                    if (_panes.Contains(MonitorPane.Health)) _pendingHealth = cards;
+                }
+                else Apply(MonitorPane.Health, r);
+            }
+            if (AlertsToJudge() is not { } alerts) return;
+            foreach (var kind in alerts.Enabled.Where(AlertRules.NeedsHealth))
+                if (r.Value is { } read) alerts.Observe(kind, _clock.NowMs, () => AlertReadings.Health(kind, read));
+                else alerts.NoData(kind, r.Reason ?? "Server health could not be read.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
+        {
+            if (IsLost(ex)) { Lost(ex); return; }
+            lock (_state) Fail(MonitorPane.Health, JobFailure(ex));
+            AlertsWithoutData(AlertRules.NeedsHealth, JobFailure(ex));
+        }
+    }
+
+    /// <summary>The Query Store rule's own read (B9): the state of the first 50 databases, only while the rule is on.</summary>
+    async Task QueryStoreStateAsync(CancellationToken ct)
+    {
+        var (session, conn) = Current();
+        if (session == null || conn == null || AlertsToFeed() is not { } alerts) return;
+        try
+        {
+            if (session.QueryStore is not { } store) { alerts.NoData(AlertRuleKind.QueryStoreReadOnly, PaneReason(session, MonitorPane.QueryStore)); return; }
+            var r = await store.DatabasesAsync(conn, null, MonitorService.MaxQueryStoreDatabases, MonitorService.QueryStoreProbeBudgetMs, ct).ConfigureAwait(false);
+            if (FeedsAlerts) alerts.Observe(AlertRuleKind.QueryStoreReadOnly, _clock.NowMs, () => AlertReadings.QueryStores(r.Databases));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !_stop.IsCancellationRequested)
+        {
+            if (IsLost(ex)) { Lost(ex); return; }
+            alerts.NoData(AlertRuleKind.QueryStoreReadOnly, JobFailure(ex));
+        }
+    }
+
+    static string PaneReason(IActivitySession s, MonitorPane pane) => Reason(s, pane) ?? "Not available on this server.";
+
+    // ---------------------------------------------------------------- alerts (B9)
+    // Never called under _state: ProfileAlerts asks this monitor whether it can feed it, which takes _state inside its own lock.
+
+    bool _everConnected;
+    int _lostWatch;
+
+    /// <summary>Connected and not paused: its readings are current.</summary>
+    public bool FeedsAlerts { get { lock (_state) return _connection == MonitorConnectionState.Connected && !_paused; } }
+
+    /// <summary>The profile's alerts when a rule is on and this monitor is the one that feeds them.</summary>
+    ProfileAlerts? AlertsToFeed() => _alerts is { Enabled.Count: > 0 } a && a.Owns(this) ? a : null;
+
+    /// <summary>For a read that just ended: not when the monitor was paused or lost its connection while it ran, or the rules would judge it after they were told so.</summary>
+    ProfileAlerts? AlertsToJudge() => FeedsAlerts ? AlertsToFeed() : null;
+
+    void AlertsWithoutData(Func<AlertRuleKind, bool> which, string reason)
+    {
+        if (AlertsToFeed() is not { } a) return;
+        foreach (var kind in a.Enabled.Where(which)) a.NoData(kind, reason);
+    }
+
+    void AlertsAfterTick(IActivitySession session, TickRequest req, TickResult result, ActivityRow[]? rows, MetricSample? metrics)
+    {
+        if (AlertsToJudge() is not { } a) return;
+        var now = _clock.NowMs;
+        if (Answered(req, result)) a.Observe(AlertRuleKind.ConnectionLost, now, static () => AlertInput.None);
+        if (rows != null)
+        {
+            var caps = session.Capabilities;
+            var hidden = caps.AllSessionsVisible ? null : caps.SessionsReason ?? "This login does not see other sessions.";
+            a.Observe(AlertRuleKind.BlockedSession, now, () => AlertReadings.Blocked(rows, hidden));
+            a.Observe(AlertRuleKind.IdleHeadBlocker, now, () => AlertReadings.IdleHeads(rows, hidden));
+        }
+        else if (req.Sessions) AlertsWithoutData(AlertRules.NeedsSessions, result.Sessions?.Reason ?? "The sessions could not be read.");
+        if (metrics != null)
+        {
+            a.Observe(AlertRuleKind.Cpu, now, () => AlertReadings.Cpu(metrics));
+            if (!AlertRules.DeadlocksAreEvents(Provider.Engine)) a.Observe(AlertRuleKind.Deadlock, now, () => AlertReadings.DeadlockCounter(metrics));
+        }
+        else if (req.Metrics) AlertsWithoutData(k => AlertRules.NeedsMetrics(Provider.Engine, k), result.Metrics?.Reason ?? "The metrics could not be read.");
+    }
+
+    /// <summary>
+    /// The connection is gone (only after it once worked: a first connect that fails is on the user's screen). Nothing ticks
+    /// now, so the rule's waiting time is watched by a timer of its own, one at a time, ended by the monitor's stop.
+    /// </summary>
+    void AlertConnectionLost()
+    {
+        if (!_everConnected || AlertsToFeed() is not { } a) return;
+        AlertsWithoutData(k => k != AlertRuleKind.ConnectionLost, "The monitor is not connected to the server.");
+        a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs, AlertReadings.ConnectionLost);
+        if (a.Enabled.Contains(AlertRuleKind.ConnectionLost) && Interlocked.Exchange(ref _lostWatch, 1) == 0) _ = WatchLostAsync(a);
+    }
+
+    async Task WatchLostAsync(ProfileAlerts a)
+    {
+        try
+        {
+            // Until it fired, the rule went off, another monitor took over or the connection is back. The rule's own start counts,
+            // so a wait that ends a moment early, or a connection lost again meanwhile, only waits on.
+            while (Connection != MonitorConnectionState.Connected && a.Owns(this))
+            {
+                a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs, AlertReadings.ConnectionLost);
+                if (a.DueAt(AlertRuleKind.ConnectionLost) is not { } due) return;
+                await _clock.WaitUntilAsync(Math.Max(due, _clock.NowMs + 1), _stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { /* stopped */ }
+        finally { Volatile.Write(ref _lostWatch, 0); }
+    }
+
+    /// <summary>The monitor gives up on its own (a rejected sign-in): that is a lost connection at once, whatever the rule's waiting time.</summary>
+    void AlertStopped()
+    {
+        if (!_everConnected || AlertsToFeed() is not { } a) return;
+        a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs, AlertReadings.ConnectionLost);
+        a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs + a.ForMs(AlertRuleKind.ConnectionLost), AlertReadings.ConnectionLost);
     }
 
     /// <summary>
@@ -887,11 +1078,13 @@ public sealed class ActivityMonitor : IAsyncDisposable
             var locks = _pendingLocks;
             var top = _pendingTop;
             var deadlocks = _pendingDeadlocks;
+            var health = _pendingHealth;
             if (!statusOnly)
             {
                 _pendingLocks = null;
                 _pendingTop = null;
                 _pendingDeadlocks = null;
+                _pendingHealth = null;
                 // Live texts: the latest rows' and the top queries on screen (kept until the next top-queries run, M10); the
                 // text store sends only ids it has not sent yet.
                 if (top != null) _latestTop = top;
@@ -921,6 +1114,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
                 Io = io,
                 TopQueries = statusOnly ? null : top,
                 NewDeadlocks = statusOnly ? null : deadlocks?.ToArray(),
+                Health = statusOnly ? null : health,
                 Status = [.. paneStatus],
                 Rollbacks = progress?.ToArray(),
                 LagMs = _scheduler?.LastLagMs ?? 0,
@@ -978,7 +1172,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             var (session, conn) = Current();
             if (session == null || conn == null) throw new QuerithmException("disconnected", "The monitor is disconnected.");
             try { return await job(session, conn, ct).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is not OperationCanceledException && ex is not QuerithmException && ConnectionBroken)
+            catch (Exception ex) when (ex is not OperationCanceledException && ex is not QuerithmException && IsLost(ex))
             {
                 Lost(ex);
                 throw new QuerithmException("disconnected", "The monitor connection was lost.");
@@ -1025,6 +1219,16 @@ public sealed class ActivityMonitor : IAsyncDisposable
 
     public Task<string?> DeadlockXmlAsync(string eventId) =>
         InteractiveAsync("deadlockXml", (s, c, ct) => s.DeadlockXmlAsync(c, eventId, Time.NowMs() - 7 * 86_400_000L, Time.NowMs(), ct), 10_000);
+
+    /// <summary>A Query Store read (B8): one at a time per kind, 10 s, read-only. Refused with the reason where the server has none.</summary>
+    public Task<T> QueryStoreAsync<T>(string kind, Func<IQueryStoreReader, DbConnection, CancellationToken, Task<T>> job) =>
+        InteractiveAsync(kind, async (s, c, ct) =>
+        {
+            if (s.QueryStore is not { } store) throw new QuerithmException("unsupported", PaneReason(s, MonitorPane.QueryStore));
+            try { return await job(store, c, ct).ConfigureAwait(false); }
+            // A driver can report its cancelled command as an error of its own: this is the job's time limit.
+            catch (DbException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
+        }, 10_000);
 
     public async Task<Diagnosis> DiagnoseAsync(SessionKey key, WaitDictionary dictionary)
     {

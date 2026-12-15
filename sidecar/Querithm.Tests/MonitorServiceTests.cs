@@ -19,7 +19,7 @@ namespace Querithm.Tests;
 [Collection("timing")]
 public class MonitorServiceTests
 {
-    sealed class Rig : IAsyncDisposable
+    internal sealed class Rig : IAsyncDisposable
     {
         public FakeDbProvider Provider { get; } = new();
         public FakeActivity Activity { get; } = new();
@@ -48,6 +48,8 @@ public class MonitorServiceTests
             Monitors.Start(new MonitorStartParams { ProfileId = Profile.Id, IntervalMs = interval, Panes = panes });
 
         public ActivityMonitor M(string id) => Monitors.Get(id);
+        /// <summary>The server ends the monitor's connection: its next command fails.</summary>
+        public void DropMonitorConnection() => Provider.Opened.Single(c => Sessions.Registry.KeyOf(c) == Activity.Session!.Self).Break();
         public IEnumerable<MonitorSnapshot> Snapshots(string id) => Notifier.Of<MonitorSnapshot>().Where(s => s.MonitorId == id);
 
         public async ValueTask DisposeAsync()

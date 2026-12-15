@@ -45,6 +45,15 @@ public interface IActivityProvider
     /// </summary>
     bool CredentialsRejected(Exception ex);
 
+    /// <summary>
+    /// True when a failed read means the server was not reached although the connection object still says Open: over HTTP each
+    /// request connects anew. The monitor then reconnects as after a dropped connection. Drivers that close theirs keep the default.
+    /// </summary>
+    bool ServerUnreachable(Exception ex) => false;
+
+    /// <summary>The connection object stays Open whatever happens to the server (HTTP): a server gone silent shows only as reads that time out.</summary>
+    bool ConnectionNeverCloses => false;
+
     /// <summary>The monitor category of a wait type as this provider names it in rows and counters.</summary>
     string WaitCategory(string waitType);
 
@@ -146,6 +155,30 @@ public sealed record TickResult(
 /// <summary>Rollback state of a session this monitor terminated (SQL Server); null where the engine has none.</summary>
 public sealed record RollbackStatus(bool InProgress, double? Percent);
 
+/// <summary>
+/// One server health measurement (B8) as the provider read it; Core's HealthRules turns it into a level. A null
+/// <paramref name="Value"/> is "not reported", with the reason in <paramref name="Note"/>.
+/// </summary>
+/// <param name="State">What the server itself says (a database or slot state), as a level; null = judged by the value.</param>
+public sealed record HealthSample(HealthKind Kind, string Subject, double? Value, string Unit, string? Note = null, HealthLevel? State = null);
+
+/// <summary>The read of one Query Store view, already validated at the RPC boundary. A null baseline: the reader picks it by the store's size.</summary>
+public sealed record QueryStoreRequest(string Database, QueryStoreView View, string OrderBy, int RecentMinutes, int? BaselineMinutes, int MaxRows);
+
+/// <summary>
+/// Query Store (B8). Read-only. A database is named by what the server's own list returned for the caller's name (bound as
+/// a parameter), quoted by the engine's quoting service: the caller's text never reaches a statement.
+/// </summary>
+public interface IQueryStoreReader
+{
+    /// <summary>Up to <paramref name="max"/> user databases after <paramref name="after"/>, each probed for at most 2 s and all within <paramref name="budgetMs"/>.</summary>
+    Task<QueryStoreDatabasesResult> DatabasesAsync(DbConnection connection, string? after, int max, long budgetMs, CancellationToken ct);
+
+    Task<QueryStoreResult> ReadAsync(DbConnection connection, QueryStoreRequest request, CancellationToken ct);
+
+    Task<QueryStorePlan> PlanAsync(DbConnection connection, string database, long planId, CancellationToken ct);
+}
+
 /// <summary>Per-connection monitor state returned by <see cref="IActivityProvider.ProbeAsync"/>.</summary>
 public interface IActivitySession
 {
@@ -198,4 +231,14 @@ public interface IActivitySession
     Task<KillPreview> KillPreviewAsync(DbConnection connection, SessionKey key, CancellationToken ct);
 
     Task<RequestDetail> RequestDetailAsync(DbConnection connection, SessionKey key, CancellationToken ct);
+
+    /// <summary>
+    /// Server health (B8), a secondary job. An engine without it keeps the default and says why in its Health pane
+    /// capability. One group of measurements that fails (a permission) is a sample without a value, never the whole read.
+    /// </summary>
+    Task<PaneResult<HealthSample[]>> HealthAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult(PaneResult<HealthSample[]>.Degraded(Capabilities.Panes.FirstOrDefault(p => p.Pane == MonitorPane.Health)?.Reason ?? "Server health is not read for this engine."));
+
+    /// <summary>Query Store reads; null where the engine has none (its QueryStore pane capability says why).</summary>
+    IQueryStoreReader? QueryStore => null;
 }

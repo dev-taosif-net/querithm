@@ -63,10 +63,10 @@ public class MonitorIntegrationTests
         protected async Task<DbConnection> OpenForeignAsync(string app, string? user = null, string? password = null, int pgPort = 54329, string pgDb = "postgres")
         {
             DbConnection c = Ms
-                ? new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=MonitorIT;User ID={user ?? "sa"};Password={password ?? TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name={app};ConnectRetryCount=0")
+                ? new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=MonitorIT;User ID={user ?? "sa"};Password={password ?? TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name={app};ConnectRetryCount=0")
                 : new NpgsqlConnection($"Host=127.0.0.1;Port={pgPort};Database={pgDb};Username={user ?? "postgres"};Password={password ?? TestHost.PgPassword};Pooling=false;Application Name={app}");
             await c.OpenAsync();
-            Foreign.Add(c);
+            lock (Foreign) Foreign.Add(c); // S2 opens many at once: a lost entry is a connection the collector closes
             return c;
         }
 
@@ -95,7 +95,7 @@ public class MonitorIntegrationTests
         protected async Task WaitBlockedAsync(DbConnection victim, DbConnection holder, int timeoutMs = 20_000)
         {
             await using var admin = Ms
-                ? (DbConnection)new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=it-blockcheck;ConnectRetryCount=0")
+                ? (DbConnection)new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=it-blockcheck;ConnectRetryCount=0")
                 : new NpgsqlConnection($"Host=127.0.0.1;Port=54329;Database=postgres;Username=postgres;Password={TestHost.PgPassword};Pooling=false;Application Name=it-blockcheck");
             await admin.OpenAsync();
             var sql = Ms

@@ -164,6 +164,8 @@ public sealed class SqlServerActivity(IPlanProvider plans, IDataEditDialect quot
                 Pane(MonitorPane.TopQueries, state, need),
                 Pane(MonitorPane.Deadlocks, state && !azure,
                     azure ? "Azure SQL Database does not expose the system_health session (sys.fn_xe_telemetry_blob_target_read_file is not available)." : need),
+                Pane(MonitorPane.QueryStore, true, null), // its permission is per database: each one says its own reason
+                Pane(MonitorPane.Health, state && !azure, azure ? "Querithm does not read server health on Azure SQL Database: it comes from server-wide views a database there does not show." : need),
             ],
         };
     }
@@ -383,7 +385,7 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
     bool Available(MonitorPane pane) => caps.Panes.FirstOrDefault(p => p.Pane == pane)?.Available == true;
     string Reason(MonitorPane pane) => caps.Panes.FirstOrDefault(p => p.Pane == pane)?.Reason ?? "not available";
 
-    static string Describe(Exception e) => e is SqlException sql ? sql.Number switch
+    internal static string Describe(Exception e) => e is SqlException sql ? sql.Number switch
     {
         300 or 297 => "Permission denied (VIEW SERVER STATE was revoked?).",
         1222 => "The server's lock timeout was reached.",
@@ -792,6 +794,13 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
         try { bytes = Convert.FromHexString(text.AsSpan(2)); return true; }
         catch (FormatException) { return false; }
     }
+
+    // ---- health and Query Store (B8) ----
+
+    public Task<PaneResult<HealthSample[]>> HealthAsync(DbConnection connection, CancellationToken ct) =>
+        Available(MonitorPane.Health) ? SqlServerHealth.ReadAsync(connection, ct) : Task.FromResult(PaneResult<HealthSample[]>.Degraded(Reason(MonitorPane.Health)));
+
+    public IQueryStoreReader QueryStore => field ??= new SqlServerQueryStore(plans, quoting, SqlServerActivity.IsAzureSqlDatabase(probe), ResolveObjectNamesAsync);
 
     // ---- deadlocks ----
 

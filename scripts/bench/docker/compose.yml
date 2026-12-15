@@ -32,6 +32,42 @@ services:
     environment:
       POSTGRES_PASSWORD: "Querithm_Dev_2026!"
     ports: ["127.0.0.1:54331:5432"]
+  # Activity monitor, opt-in (QUERITHM_IT_MONITOR_EXTRA=1, MonitorExtraTests): room for more than 1,000 sessions (S2) with a
+  # standby of its own (replication lag), and a server whose wall clock is 3 h 25 min ahead of this machine's, in another
+  # time zone (S11). Up only while they run:
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra up -d --build --wait postgres-many postgres-standby postgres-skewed
+  postgres-many:
+    image: postgres:16
+    profiles: ["monitor-extra"]
+    environment:
+      POSTGRES_PASSWORD: "Querithm_Dev_2026!"
+    command: ["postgres", "-c", "max_connections=1300", "-c", "shared_buffers=64MB"]
+    volumes: ["./postgres-standby/primary.sh:/docker-entrypoint-initdb.d/primary.sh:ro"]
+    ports: ["127.0.0.1:54332:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"], interval: 2s, timeout: 3s, retries: 30 }
+  postgres-standby:
+    image: postgres:16
+    profiles: ["monitor-extra"]
+    environment:
+      POSTGRES_PASSWORD: "Querithm_Dev_2026!"
+    entrypoint: ["bash", "/opt/querithm/standby.sh"]
+    volumes: ["./postgres-standby:/opt/querithm:ro"]
+    ports: ["127.0.0.1:54334:5432"]
+    depends_on: { postgres-many: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"], interval: 2s, timeout: 3s, retries: 60 }
+  postgres-skewed:
+    build:
+      context: .
+      dockerfile: skewed-clock.Dockerfile
+      args: { BASE: "postgres:16", BINARY: "/usr/lib/postgresql/16/bin/postgres" }
+    profiles: ["monitor-extra"]
+    environment:
+      POSTGRES_PASSWORD: "Querithm_Dev_2026!"
+      FAKETIME: "+205m"
+      TZ: "Asia/Kathmandu"
+    command: ["postgres", "-c", "timezone=Asia/Kathmandu"]
+    ports: ["127.0.0.1:54333:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"], interval: 2s, timeout: 3s, retries: 30 }
   # Phase D2: MySQL 8.4 LTS (the floor) and MariaDB 11.8 LTS, pinned by digest; fixture-only credentials.
   mysql84:
     image: mysql:8.4.13@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7

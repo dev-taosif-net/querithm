@@ -604,7 +604,7 @@ public class MonitorTests
     }
 
     [Fact]
-    public void Panes_are_distinct_names_and_reserved_ones_are_refused()
+    public void Panes_are_distinct_names()
     {
         var names = Enum.GetNames<MonitorPane>();
         Assert.Equal(names.Length, names.Distinct().Count());

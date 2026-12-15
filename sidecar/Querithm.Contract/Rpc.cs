@@ -166,6 +166,14 @@ public interface IQuerithmRpc
     [RpcMethod("monitor.history")] Task<HistoryResult> MonitorHistory(HistoryParams p);
     [RpcMethod("monitor.historySettings")] Task MonitorHistorySettings(HistorySettingsParams p);
     [RpcMethod("monitor.export")] Task<MonitorFileResult> MonitorExport(MonitorExportParams p);
+    /// <summary>Query Store (SQL Server), read on demand and read-only: at most 50 databases per call.</summary>
+    [RpcMethod("monitor.queryStoreDatabases")] Task<QueryStoreDatabasesResult> MonitorQueryStoreDatabases(QueryStoreDatabasesParams p);
+    [RpcMethod("monitor.queryStore")] Task<QueryStoreResult> MonitorQueryStore(QueryStoreParams p);
+    [RpcMethod("monitor.queryStorePlan")] Task<QueryStorePlan> MonitorQueryStorePlan(QueryStorePlanParams p);
+    /// <summary>Local alerts: the rules of the monitor's profile and its newest alerts.</summary>
+    [RpcMethod("monitor.alerts")] Task<MonitorAlertsResult> MonitorAlerts(MonitorRef p);
+    [RpcMethod("monitor.setAlertRules")] Task<MonitorAlertsResult> MonitorSetAlertRules(MonitorAlertRulesParams p);
+    [RpcMethod("monitor.snoozeAlert")] Task<MonitorAlertsResult> MonitorSnoozeAlert(MonitorAlertSnoozeParams p);
     /// <summary>A part of a staged export (schema model, monitor files) for the webview to append to the user's file.</summary>
     [RpcMethod("export.readChunk")] Task<ExportChunk> ExportReadChunk(ExportChunkParams p);
 
@@ -194,6 +202,7 @@ public interface IQuerithmNotifications
     [RpcNotification("dataCompare.progress")] void DataCompareProgress(DataCompareProgressEvent e);
     [RpcNotification("monitor.snapshot")] void MonitorSnapshot(MonitorSnapshot e);
     [RpcNotification("monitor.stopped")] void MonitorStopped(MonitorStoppedEvent e);
+    [RpcNotification("monitor.alert")] void MonitorAlert(MonitorAlertEvent e);
     [RpcNotification("session.blocking")] void SessionBlocking(SessionBlockingEvent e);
     [RpcNotification("dataPlane.state")] void DataPlaneState(DataPlaneStateEvent e);
     /// <summary>A notice was added after start (history retention deleting entries for the first time): the webview takes it with system.notices.</summary>

@@ -16,9 +16,11 @@ public sealed class MonitorService : IAsyncDisposable
     public const int MaxMonitors = 8;
     public const int MinIntervalMs = 1_000, MaxIntervalMs = 30_000, DefaultIntervalMs = 2_000;
     public const int MaxTextIds = 500;
+    /// <summary>Query Store (B8): databases per discovery call, that call's budget (inside its 10 s job), rows per view, the widest window.</summary>
+    public const int MaxQueryStoreDatabases = 50, QueryStoreProbeBudgetMs = 8_000, MaxQueryStoreRows = 50, MaxQueryStoreHours = 720;
 
     public static readonly MonitorPane[] DefaultPanes =
-        [MonitorPane.Sessions, MonitorPane.Locks, MonitorPane.Waits, MonitorPane.Metrics, MonitorPane.Io, MonitorPane.TopQueries, MonitorPane.Deadlocks];
+        [MonitorPane.Sessions, MonitorPane.Locks, MonitorPane.Waits, MonitorPane.Metrics, MonitorPane.Io, MonitorPane.TopQueries, MonitorPane.Deadlocks, MonitorPane.Health];
 
     readonly SessionManager _sessions;
     readonly INotifier _notifier;
@@ -31,9 +33,13 @@ public sealed class MonitorService : IAsyncDisposable
     readonly Timer _sweep;
     readonly ConcurrentDictionary<string, ConcurrentDictionary<SessionKey, byte>> _terminated = new();
     readonly object _startGate = new();
+    readonly AlertRuleStore? _alertStore;
+    readonly ConcurrentDictionary<string, ProfileAlerts> _alerts = new();
 
-    public MonitorService(SessionManager sessions, INotifier notifier, ILogger log, string dataDir, ISchemaSource? schema = null, IMonitorClock? clock = null)
+    public MonitorService(SessionManager sessions, INotifier notifier, ILogger log, string dataDir, ISchemaSource? schema = null, IMonitorClock? clock = null,
+        AlertRuleStore? alertRules = null)
     {
+        _alertStore = alertRules;
         _sessions = sessions;
         _notifier = notifier;
         _log = log;
@@ -76,6 +82,8 @@ public sealed class MonitorService : IAsyncDisposable
         if (provider.Activity == null) throw new QuerithmException("unsupported", $"The activity monitor is not available for {profile.Engine}.");
         FeatureGuard.Require(provider, Feature.Monitor);
         if (!_sessions.CanOpen(profile)) throw new QuerithmException("needsSecret", "Connect to the server first; the monitor uses the connection's credentials.");
+        var alerts = AlertsOf(profile);
+        alerts.Reload();
         ActivityMonitor m;
         lock (_startGate)
         {
@@ -85,10 +93,12 @@ public sealed class MonitorService : IAsyncDisposable
                 throw new QuerithmException("tooManyMonitors", $"Up to {MaxMonitors} activity monitors can run at once; close one first.");
             m = new ActivityMonitor(Ulid.NewId(), profile, provider, _sessions, _notifier, _log, _clock, _schema,
                 _killLocks.GetOrAdd(profile.Id, _ => new SemaphoreSlim(1, 1)), interval, panes, p.DatabaseFilter, InlineSchedulers,
-                _terminated.GetOrAdd(profile.Id, _ => new()));
+                _terminated.GetOrAdd(profile.Id, _ => new()), alerts);
             _monitors[m.Id] = m;
             m.StoppedItself += OnStoppedItself;
         }
+        // The rules may have been read only now (the store was busy before): the profile's other monitors run their jobs too.
+        foreach (var other in _monitors.Values.Where(o => o != m && o.Profile.Id == profile.Id)) other.AlertRulesChanged();
         MonitorStarted?.Invoke(m);
         m.Start();
         return new MonitorStartResult { MonitorId = m.Id, IntervalMs = interval, Panes = panes, Engine = profile.Engine };
@@ -100,7 +110,7 @@ public sealed class MonitorService : IAsyncDisposable
         foreach (var pane in panes)
         {
             if (!Enum.IsDefined(pane)) throw QuerithmException.Invalid("Unknown pane.");
-            if (pane is MonitorPane.QueryStore or MonitorPane.Health) throw QuerithmException.Invalid($"The {pane} pane is not available yet.");
+            if (pane is MonitorPane.QueryStore) throw QuerithmException.Invalid("Query Store is read on demand (monitor.queryStore), not by the monitor itself.");
         }
         return [.. panes.Distinct()];
     }
@@ -113,13 +123,73 @@ public sealed class MonitorService : IAsyncDisposable
     {
         if (!_monitors.TryRemove(monitorId, out var m)) return;
         await m.StopAsync().ConfigureAwait(false);
+        ReleaseAlerts(m);
         MonitorStopped?.Invoke(m);
     }
 
     /// <summary>H10: a monitor that stopped itself leaves the list at once (it had stayed until the next start).</summary>
     void OnStoppedItself(ActivityMonitor m)
     {
+        ReleaseAlerts(m);
         if (_monitors.TryRemove(new KeyValuePair<string, ActivityMonitor>(m.Id, m))) MonitorStopped?.Invoke(m);
+    }
+
+    // ---- local alerts (B9) ----
+
+    /// <summary>A profile edited to another engine keeps its id: its alerts start again with that engine's rules.</summary>
+    ProfileAlerts AlertsOf(Profile p) => _alerts.AddOrUpdate(p.Id, _ => NewAlerts(p), (_, a) => a.Engine == p.Engine ? a : NewAlerts(p));
+    ProfileAlerts NewAlerts(Profile p) => new(p.Id, p.Engine, _notifier, _log, _alertStore);
+
+    void ReleaseAlerts(ActivityMonitor m)
+    {
+        if (_alerts.TryGetValue(m.Profile.Id, out var a)) a.Released(m, last: !_monitors.Values.Any(o => o != m && o.Profile.Id == m.Profile.Id && !o.Stopped));
+    }
+
+    /// <summary>The profile was deleted: its alerts go (its stored rules go with its row).</summary>
+    public void ForgetAlerts(string profileId) => _alerts.TryRemove(profileId, out _);
+
+    public MonitorAlertsResult Alerts(string? monitorId) => AlertsOf(Get(monitorId).Profile).Current();
+
+    public MonitorAlertsResult SetAlertRules(MonitorAlertRulesParams p)
+    {
+        if (p?.Rules == null || p.Rules.Length is 0 or > 32) throw QuerithmException.Invalid("Give 1–32 alert rules.");
+        var profile = Get(p.MonitorId).Profile;
+        var r = AlertsOf(profile).SetRules(p.Rules);
+        foreach (var m in _monitors.Values.Where(m => m.Profile.Id == profile.Id)) m.AlertRulesChanged();
+        return r;
+    }
+
+    public MonitorAlertsResult SnoozeAlert(MonitorAlertSnoozeParams p) => AlertsOf(Get(p?.MonitorId).Profile).Snooze(p!.Kind, p.Minutes);
+
+    // ---- Query Store (B8) ----
+
+    static string DatabaseName(string? name) =>
+        name is { Length: > 0 and <= 128 } ? name : throw QuerithmException.Invalid("A database name has 1–128 characters.");
+
+    public Task<QueryStoreDatabasesResult> QueryStoreDatabasesAsync(QueryStoreDatabasesParams p)
+    {
+        var after = p?.After == null ? null : DatabaseName(p.After);
+        return Get(p?.MonitorId).QueryStoreAsync("queryStoreDatabases", (q, c, ct) => q.DatabasesAsync(c, after, MaxQueryStoreDatabases, QueryStoreProbeBudgetMs, ct));
+    }
+
+    public async Task<QueryStoreResult> QueryStoreAsync(QueryStoreParams p)
+    {
+        var database = DatabaseName(p?.Database);
+        if (!Enum.IsDefined(p!.View)) throw QuerithmException.Invalid("Unknown Query Store view.");
+        if (p.OrderBy is not (null or "cpu" or "duration" or "reads")) throw QuerithmException.Invalid("Order by cpu, duration or reads.");
+        if (p.RecentHours is < 1 or > MaxQueryStoreHours || p.BaselineHours is < 1 or > MaxQueryStoreHours)
+            throw QuerithmException.Invalid($"A Query Store window is 1–{MaxQueryStoreHours} hours.");
+        var m = Get(p.MonitorId);
+        var request = new QueryStoreRequest(database, p.View, p.OrderBy ?? "duration", (p.RecentHours ?? 1) * 60, p.BaselineHours * 60, MaxQueryStoreRows);
+        var r = await m.QueryStoreAsync("queryStore", (q, c, ct) => q.ReadAsync(c, request, ct)).ConfigureAwait(false);
+        return r with { Rows = [.. r.Rows.Select(row => row.Text == null ? row : row with { Text = m.Provider.Language.RedactSecrets(row.Text).Text })] };
+    }
+
+    public Task<QueryStorePlan> QueryStorePlanAsync(QueryStorePlanParams p)
+    {
+        var database = DatabaseName(p?.Database);
+        if (p!.PlanId < 1) throw QuerithmException.Invalid("Invalid plan id.");
+        return Get(p.MonitorId).QueryStoreAsync("queryStorePlan", (q, c, ct) => q.PlanAsync(c, database, p.PlanId, ct));
     }
 
     /// <summary>Profile disconnected, deleted, forgotten or edited: its monitors stop and say why (L3).</summary>
@@ -260,6 +330,8 @@ public sealed class MonitorService : IAsyncDisposable
                     Sessions = rows, Texts = null, Capabilities = null,
                     TopQueries = p.IncludeText ? s.TopQueries : s.TopQueries?.Select(q => q with { TextId = null }).ToArray(),
                     Locks = s.Locks, NewDeadlocks = null,
+                    // A replica's name is its host's (or a client's application name).
+                    Health = p.IncludeText ? s.Health : s.Health?.Select(h => h.Kind == HealthKind.ReplicaLag && h.Subject != "" ? h with { Subject = "replica" } : h).ToArray(),
                 };
                 JsonSerializer.Serialize(w, tick, Json.Monitor.MonitorSnapshot);
             }

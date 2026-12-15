@@ -299,6 +299,7 @@ describe("Deadlocks pane (B7)", () => {
     rpc.mockImplementation(async (method: string) => {
       if (method === "monitor.start") return { monitorId: "mon1", intervalMs: 2000, panes: [], engine: "mssql" };
       if (method === "monitor.deadlocks") return { events: [deadlock("d1", 1_000)], status: { pane: "deadlocks", state: "ok" }, truncated: false };
+      if (method === "monitor.alerts") return null;
       return { texts: {}, missing: [] };
     });
     render(<ActivityTab tool={tool} />);
@@ -749,6 +750,7 @@ describe("KillDialog server chip", () => {
     rpc.mockImplementation(async (method: string) => {
       if (method === "monitor.start") return { monitorId: "mon1", intervalMs: 2000, panes: [], engine: "mssql" };
       if (method === "monitor.killPreview") return { key: { id: 70, instance: "i70" }, risk: "none", blockedCount: 0, rollingBack: false, sessionEnded: false };
+      if (method === "monitor.alerts") return null;
       return { texts: {}, missing: [] };
     });
     render(<ActivityTab tool={tool} />);

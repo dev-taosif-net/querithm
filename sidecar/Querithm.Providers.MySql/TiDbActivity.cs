@@ -125,6 +125,8 @@ public sealed class TiDbActivity : IActivityProvider
                 Pane(MonitorPane.Deadlocks, p.Process, p.Process
                     ? "TiDB keeps the last deadlocks of each server (CLUSTER_DEADLOCKS; 10 by default, its pessimistic-txn.deadlock-history-capacity). It does not record which transaction it rolled back, nor the sessions."
                     : "TiDB's deadlock history (CLUSTER_DEADLOCKS) needs the PROCESS privilege."),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on TiDB, the statement summary feeds Top queries."),
+                Pane(MonitorPane.Health, false, "Querithm reads server health on SQL Server and PostgreSQL only."),
             ],
             Login = p.Login,
             OtherLoginsReason = p.KillOthers ? null : "Cancelling or terminating another account's session requires SUPER or CONNECTION_ADMIN.",

@@ -102,6 +102,18 @@ public sealed class ClickHouseActivity : IActivityProvider
     /// <summary>192 UNKNOWN_USER, 193 WRONG_PASSWORD, 194 REQUIRED_PASSWORD, 516 AUTHENTICATION_FAILED (what 26.x sends for each).</summary>
     public bool CredentialsRejected(Exception ex) => SignInRejected(ex);
 
+    public bool ConnectionNeverCloses => true;
+
+    /// <summary>A request that got no HTTP answer at all (refused, reset, no route, TLS). An answer with an error is the server's own.</summary>
+    public bool ServerUnreachable(Exception ex)
+    {
+        if (ex is OperationCanceledException) return false; // our own limit ended it, whatever the socket said meanwhile
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is ClickHouseServerException) return false;
+            else if (e is HttpRequestException { StatusCode: null }) return true;
+        return false;
+    }
+
     /// <summary>
     /// Over HTTP every request signs in again: a password changed while the monitor runs fails each read with one of these.
     /// The monitor's reads rethrow them, so the monitor stops instead of failing sign-ins every tick.
@@ -310,6 +322,8 @@ public sealed class ClickHouseActivity : IActivityProvider
                 Pane(MonitorPane.Io, false, IoReason),
                 Pane(MonitorPane.TopQueries, p.QueryLog == Access.Yes, TopQueriesReason(p)),
                 Pane(MonitorPane.Deadlocks, false, DeadlocksReason),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on ClickHouse, system.query_log feeds Top queries."),
+                Pane(MonitorPane.Health, false, "Querithm reads server health on SQL Server and PostgreSQL only."),
             ],
             Login = p.Login,
             // Who may cancel another user's query is the server's decision (KILL QUERY privilege): a refusal is reported as such.

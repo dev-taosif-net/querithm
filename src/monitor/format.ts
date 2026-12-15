@@ -21,6 +21,11 @@ export function ms(n: number | null | undefined): string {
   return `${Math.floor(h / 24)} d ${Math.round(h % 24)} h`;
 }
 
+/** Averages per execution are often under a millisecond: two decimals there, as `ms` from 10 ms up. */
+export function msFine(n: number | null | undefined): string {
+  return n == null || n >= 10 ? ms(n) : `${n.toFixed(2)} ms`;
+}
+
 export function bytes(n: number | null | undefined): string {
   if (n == null) return DASH;
   const u = ["B", "KB", "MB", "GB", "TB"];

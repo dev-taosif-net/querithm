@@ -19,7 +19,7 @@ public class PoolIntegrationTests
 
         Profile Profile => engine == "pg"
             ? new Profile { Id = "pool-pg", Name = "pool", Engine = Engine.Pg, Host = "localhost", Port = 54329, Auth = AuthKind.Password, Username = "postgres", TlsMode = TlsMode.Prefer, DatabaseDefault = "postgres" }
-            : new Profile { Id = "pool-ms", Name = "pool", Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = 14333, Auth = AuthKind.Sql, Username = "sa", TlsMode = TlsMode.Mandatory, TrustCert = true, DatabaseDefault = "master" };
+            : new Profile { Id = "pool-ms", Name = "pool", Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = TestHost.MssqlPort, Auth = AuthKind.Sql, Username = "sa", TlsMode = TlsMode.Mandatory, TrustCert = true, DatabaseDefault = "master" };
 
         Pool NewPool(int max, Func<System.Data.Common.DbConnection, bool>? alive = null)
         {

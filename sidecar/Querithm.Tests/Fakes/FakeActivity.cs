@@ -39,6 +39,9 @@ public sealed class FakeActivity : IActivityProvider
     /// <summary>The fake's sign-in rejection (a real provider maps its driver's error codes).</summary>
     public sealed class LoginRejectedException() : Exception("Login failed for the fake login.");
     public bool CredentialsRejected(Exception ex) => ex is LoginRejectedException;
+    public Func<Exception, bool>? Unreachable { get; set; }
+    public bool ConnectionNeverCloses { get; set; }
+    public bool ServerUnreachable(Exception ex) => Unreachable?.Invoke(ex) == true;
     public string WaitCategory(string waitType) => waitType.StartsWith("LCK", StringComparison.Ordinal) ? "Lock" : "Other";
     public bool IsBenignWait(string waitType) => waitType == "SLEEP_TASK";
     public bool IsValidInstance(string instance) => instance.StartsWith("1:", StringComparison.Ordinal) && long.TryParse(instance.AsSpan(2), out _);
@@ -108,7 +111,7 @@ public sealed class FakeActivitySession : IActivitySession
         return new TickResult(
             request.Sessions ? PaneResult<ActivityRow[]>.Ok(rows) : null, new Dictionary<string, string?>(),
             request.Waits ? WaitsError != null ? PaneResult<WaitCounter[]>.Error(WaitsError) : PaneResult<WaitCounter[]>.Ok([new WaitCounter("LCK_M_X", "Lock", 100L * Ticks, Ticks, 0)]) : null,
-            request.Metrics ? PaneResult<MetricCounter[]>.Ok([new MetricCounter("batchRequests", 10.0 * Ticks, true, "perSec")]) : null,
+            request.Metrics ? PaneResult<MetricCounter[]>.Ok([new MetricCounter("batchRequests", 10.0 * Ticks, true, "perSec"), .. Cpu is { } cpu ? new[] { new MetricCounter("cpu", cpu, false, "percent") } : []]) : null,
             request.Io ? PaneResult<IoCounter[]>.Ok([new IoCounter("file", "db", "f", null, null, null, 1000L * Ticks, 500L * Ticks, Ticks, Ticks)]) : null,
             "start-1");
     }
@@ -163,6 +166,40 @@ public sealed class FakeActivitySession : IActivitySession
         return Preview ?? new KillPreview { Key = key, TxCount = 0 };
     }
 
+    /// <summary>The CPU the metrics report; null = not reported.</summary>
+    public double? Cpu { get; set; }
+    /// <summary>Measurements the health job returns, and what runs inside it.</summary>
+    public HealthSample[] Health { get; set; } = [];
+    public Func<CancellationToken, Task>? OnHealth { get; set; }
+    public IQueryStoreReader? QueryStore { get; set; }
+
+    public async Task<PaneResult<HealthSample[]>> HealthAsync(DbConnection connection, CancellationToken ct)
+    {
+        await Owner.Run(connection, "health", ct);
+        if (OnHealth != null) await OnHealth(ct);
+        return PaneResult<HealthSample[]>.Ok(Health);
+    }
+
     public Task<RequestDetail> RequestDetailAsync(DbConnection connection, SessionKey key, CancellationToken ct) =>
         Task.FromResult(new RequestDetail { Key = key, Text = "SELECT 1" });
+}
+
+/// <summary>A Query Store that answers one row whose text holds a secret, and remembers what it was asked.</summary>
+public sealed class FakeQueryStore : IQueryStoreReader
+{
+    public QueryStoreRequest? Last { get; private set; }
+    static readonly QueryStoreDatabase App = new() { Name = "app", State = QueryStoreState.ReadWrite };
+    public QueryStoreDatabase[] Databases { get; set; } = [App];
+
+    public Task<QueryStoreDatabasesResult> DatabasesAsync(DbConnection connection, string? after, int max, long budgetMs, CancellationToken ct) =>
+        Task.FromResult(new QueryStoreDatabasesResult { Databases = Databases });
+
+    public Task<QueryStoreResult> ReadAsync(DbConnection connection, QueryStoreRequest request, CancellationToken ct)
+    {
+        Last = request;
+        return Task.FromResult(new QueryStoreResult { Store = App, Rows = [new QueryStoreRow { QueryId = 1, PlanId = 2, Text = "ALTER LOGIN app WITH PASSWORD = 'hunter2'" }] });
+    }
+
+    public Task<QueryStorePlan> PlanAsync(DbConnection connection, string database, long planId, CancellationToken ct) =>
+        Task.FromResult(new QueryStorePlan { PlanId = planId, Reason = "fake" });
 }

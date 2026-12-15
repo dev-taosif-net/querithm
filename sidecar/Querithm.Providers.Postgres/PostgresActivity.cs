@@ -218,6 +218,8 @@ public sealed class PostgresActivity(IDataEditDialect quoting) : IActivityProvid
                     : "Per-backend I/O statistics (pg_stat_io) need PostgreSQL 16 or later; block reads per database are in the overview."),
                 Pane(MonitorPane.TopQueries, pssReason == null, pssReason),
                 Pane(MonitorPane.Deadlocks, false, "PostgreSQL keeps no deadlock history; enable log_lock_waits and read the server log. The deadlocks counter is shown in the overview."),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on PostgreSQL, pg_stat_statements feeds Top queries."),
+                Pane(MonitorPane.Health, true, seesOthers ? null : "Standbys' positions and other roles' maintenance work require pg_read_all_stats."),
             ],
             Login = p.Login,
             OtherLoginsReason = p.Superuser || p.SignalBackend ? null : "Cancelling or terminating another role's session requires pg_signal_backend.",
@@ -298,11 +300,17 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
     bool Available(MonitorPane pane) => _caps.Panes.FirstOrDefault(p => p.Pane == pane)?.Available == true;
     string Reason(MonitorPane pane) => _caps.Panes.FirstOrDefault(p => p.Pane == pane)?.Reason ?? "not available";
 
+    /// <summary>
+    /// A lock wait's age comes from pg_locks (read once, and only when some session waits for a lock); before
+    /// PostgreSQL 14, which does not say, the statement's age stands in. From 14 on a missing start means the wait has just begun or
+    /// just ended: 0, never the age of a long statement that meets many short waits.
+    /// </summary>
     string SessionsSql => $"""
         WITH a AS (
           SELECT a.*, CASE WHEN a.wait_event_type = 'Lock' THEN pg_blocking_pids(a.pid) END AS blockers
           FROM pg_stat_activity a WHERE (@db::text IS NULL OR a.datname = @db)
-        ), b AS (SELECT DISTINCT unnest(blockers) AS pid FROM a WHERE blockers IS NOT NULL)
+        ), b AS (SELECT DISTINCT unnest(blockers) AS pid FROM a WHERE blockers IS NOT NULL
+        ), w AS MATERIALIZED (SELECT l.pid, {(probe.HasWaitStart ? "min(l.waitstart)" : "NULL::timestamptz")} AS since FROM pg_locks l WHERE NOT l.granted GROUP BY l.pid)
         SELECT a.pid, a.backend_start, a.usename::text, a.client_hostname, host(a.client_addr) AS client_addr, a.application_name, a.datname::text,
                a.state, a.backend_type, a.wait_event_type, a.wait_event, a.blockers, left(a.query, 4096) AS query, octet_length(a.query) AS query_bytes,
                {(probe.HasQueryId ? "a.query_id" : "NULL::bigint")} AS query_id,
@@ -310,6 +318,7 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
                (extract(epoch FROM clock_timestamp() - a.xact_start) * 1000)::bigint AS tx_ms,
                (extract(epoch FROM clock_timestamp() - a.state_change) * 1000)::bigint AS state_ms,
                CASE WHEN a.state = 'active' THEN a.query_start END AS query_start,
+               CASE WHEN a.wait_event_type = 'Lock'{(probe.HasWaitStart ? "" : " AND a.query_start IS NOT NULL")} THEN greatest(0, extract(epoch FROM clock_timestamp() - {(probe.HasWaitStart ? "coalesce((SELECT w.since FROM w WHERE w.pid = a.pid), clock_timestamp())" : "a.query_start")}) * 1000)::bigint END AS lock_wait_ms,
                count(*) OVER ()::int AS total
         FROM a LEFT JOIN b ON b.pid = a.pid
         ORDER BY CASE WHEN cardinality(a.blockers) > 0 THEN 0 WHEN b.pid IS NOT NULL THEN 1 WHEN a.state = 'active' THEN 2 ELSE 3 END, a.pid
@@ -370,13 +379,16 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
         }
     }
 
+    public async Task<PaneResult<HealthSample[]>> HealthAsync(DbConnection connection, CancellationToken ct) =>
+        await PostgresHealth.ReadAsync(connection, PostgresActivity.SeesOthers(probe), ct).ConfigureAwait(false) with { Reason = _caps.Panes.First(p => p.Pane == MonitorPane.Health).Reason };
+
     PaneResult<WaitCounter[]>? WaitsDegraded(TickRequest req) =>
         req.Waits && !Available(MonitorPane.Waits) ? PaneResult<WaitCounter[]>.Degraded(Reason(MonitorPane.Waits)) : null;
 
     PaneResult<IoCounter[]>? IoDegraded(TickRequest req) =>
         req.Io && !Available(MonitorPane.Io) ? PaneResult<IoCounter[]>.Degraded(Reason(MonitorPane.Io)) : null;
 
-    static string Describe(Exception e) => e is PostgresException pg ? pg.SqlState switch
+    internal static string Describe(Exception e) => e is PostgresException pg ? pg.SqlState switch
     {
         "57014" => "The query was cancelled by statement_timeout (the server is busy).",
         "55P03" => "The server's lock timeout was reached.",
@@ -515,6 +527,7 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
                 BackendType = backendType,
                 IsUserSession = backendType == "client backend",
                 WaitType = waitType == null ? null : PostgresWaits.Name(waitType, S("wait_event")),
+                WaitMs = L("lock_wait_ms"),
                 BlockedBy = blockedBy,
                 TextId = string.IsNullOrEmpty(query) ? null : textKey,
                 TextNote = note,

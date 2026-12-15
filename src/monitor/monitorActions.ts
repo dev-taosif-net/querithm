@@ -1,7 +1,7 @@
 // Activity monitor wiring: one notification router for every monitor, opening the tool tab, Go to tab, and stopping
 // monitors when their server is disconnected or the sidecar restarts.
 import { create } from "zustand";
-import type { SessionBlockingEvent } from "../ipc/contract";
+import type { MonitorAlertEvent, SessionBlockingEvent } from "../ipc/contract";
 import { onNotify, onSidecarStatus, rpc } from "../ipc/client";
 import { openTool } from "../app/toolActions";
 import { workspaceHooks, activeTabState } from "../app/actions";
@@ -11,6 +11,7 @@ import { useToolTabs } from "../store/toolTabs";
 import { useProfiles } from "../store/profiles";
 import { toast } from "../store/ui";
 import { MonitorModel } from "./model";
+import { escapeForDisplay } from "./format";
 
 const models = new Map<string, { model: MonitorModel; profileId: string }>();
 let routed = false;
@@ -20,11 +21,21 @@ function route() {
   routed = true;
   onNotify("monitor.snapshot", (s) => models.get(s.monitorId)?.model.apply(s));
   onNotify("monitor.stopped", (e) => models.get(e.monitorId)?.model.markStopped(e.reason));
+  onNotify("monitor.alert", onAlert);
   onNotify("session.blocking", (e) => useBlocking.getState().set(e));
   onSidecarStatus((s) => {
     if (s.state === "restarted" || s.state === "dead")
       for (const { model } of models.values()) model.markStopped("The sidecar restarted: the monitor stopped and its history is lost.");
   });
+}
+
+/** Every monitor of the profile shows its alerts; the user is told once, whichever tab is in front. */
+function onAlert(e: MonitorAlertEvent) {
+  for (const m of modelsFor(e.profileId)) m.setAlerts(e.alerts);
+  if (e.notify.length === 0) return;
+  const name = useProfiles.getState().byId(e.profileId)?.name ?? "server";
+  const more = e.notify.length > 1 ? ` (and ${e.notify.length - 1} more)` : "";
+  toast("warn", `${name}: ${escapeForDisplay(e.notify[0].message)}${more} See Activity → Alerts.`);
 }
 
 export function registerModel(model: MonitorModel, profileId: string) {

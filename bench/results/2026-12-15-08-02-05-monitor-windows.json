@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-15T08:02:05.9462469Z",
+  "os": "Microsoft Windows 10.0.26300",
+  "cores": 12,
+  "fixture": "scripts/bench/docker/compose.yml (SQL Server 2022, PostgreSQL 16, MySQL 8.4)",
+  "results": {
+    "28h.mssql": {
+      "median": 21.5144,
+      "p95": 27.6939,
+      "max": 34.0427,
+      "runs": 40
+    },
+    "28q.Top": {
+      "read": {
+        "median": 51.6111,
+        "p95": 1466.8661,
+        "max": 1601.7119,
+        "runs": 20
+      },
+      "rows": 50
+    },
+    "28q.Regressed": {
+      "read": {
+        "median": 28.9487,
+        "p95": 30.8746,
+        "max": 34.6316,
+        "runs": 20
+      },
+      "rows": 0
+    },
+    "28q.Forced": {
+      "read": {
+        "median": 4.3786,
+        "p95": 5.3937,
+        "max": 5.8241,
+        "runs": 20
+      },
+      "rows": 0
+    },
+    "28q.databases": {
+      "median": 6.6829,
+      "p95": 6.8551,
+      "max": 6.9372,
+      "runs": 20
+    },
+    "28h.pg": {
+      "median": 4.6872,
+      "p95": 5.8188,
+      "max": 7.0429,
+      "runs": 40
+    }
+  }
+}

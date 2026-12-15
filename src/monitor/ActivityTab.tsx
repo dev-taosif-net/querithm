@@ -18,6 +18,9 @@ import { BlockingTree } from "./BlockingTree";
 import { LocksPane, WaitsPane, IoPane, TopQueriesPane } from "./Tables";
 import { DeadlocksPane } from "./DeadlocksPane";
 import { HistoryPane } from "./HistoryPane";
+import { QueryStorePane } from "./QueryStorePane";
+import { HealthPane } from "./HealthPane";
+import { AlertsLabel, AlertsPane } from "./AlertsPane";
 import { OverviewStrip } from "./OverviewStrip";
 import { KillDialog } from "./KillDialog";
 import { SidePanel, type SideView } from "./SidePanel";
@@ -28,10 +31,11 @@ import { escapeForDisplay, ms } from "./format";
 /** Render counter for the "no tab-level re-render per snapshot" test (U1). */
 export const activityTabRenders = { count: 0 };
 
-type PaneId = "sessions" | "blocking" | "locks" | "waits" | "io" | "topQueries" | "deadlocks" | "history";
+type PaneId = "sessions" | "blocking" | "locks" | "waits" | "io" | "topQueries" | "deadlocks" | "queryStore" | "health" | "alerts" | "history";
 const PANES: { id: PaneId; title: string }[] = [
   { id: "sessions", title: "Sessions" }, { id: "blocking", title: "Blocking" }, { id: "locks", title: "Locks" }, { id: "waits", title: "Waits" },
-  { id: "io", title: "I/O" }, { id: "topQueries", title: "Top queries" }, { id: "deadlocks", title: "Deadlocks" }, { id: "history", title: "History" },
+  { id: "io", title: "I/O" }, { id: "topQueries", title: "Top queries" }, { id: "deadlocks", title: "Deadlocks" },
+  { id: "queryStore", title: "Query Store" }, { id: "health", title: "Health" }, { id: "alerts", title: "Alerts" }, { id: "history", title: "History" },
 ];
 
 export function ActivityTab({ tool }: { tool: ToolTab }) {
@@ -64,6 +68,8 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
           // the first read's history without comparing the server's clock with this machine's.
           (fresh) => toast("warn", `Deadlock in ${fresh[0].database != null ? escapeForDisplay(fresh[0].database) : "the server"} — see the Deadlocks pane.`));
         unregister = registerModel(m, profileId);
+        // The rules decide whether a deadlock is announced here or by its alert, and the tab shows what is firing.
+        rpc("monitor.alerts", { monitorId: started.monitorId }).then((a) => { if (a && !m.alerts) m.setAlerts(a); }, () => {});
         setModel(m);
       } catch (e) {
         if (!cancelled) setStartError(String((e as Error)?.message ?? e));
@@ -90,11 +96,11 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
     <div className="flex-1 min-h-0 flex flex-col" data-testid="activity-tab">
       <Header model={model} profileName={profile?.name ?? "server"} engine={engine} onRestart={restart} />
       <OverviewStrip model={model} engine={engine} />
-      <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[12px] shrink-0" role="tablist">
+      <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[12px] shrink-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none]" role="tablist">
         {PANES.map((p) => (
           <button key={p.id} role="tab" aria-selected={pane === p.id}
-            className={`px-2.5 h-full ${pane === p.id ? "text-fg font-semibold border-b-2 border-accent" : "text-muted hover:text-fg"}`} onClick={() => setPane(p.id)}>
-            {p.title}
+            className={`px-2 h-full shrink-0 whitespace-nowrap ${pane === p.id ? "text-fg font-semibold border-b-2 border-accent" : "text-muted hover:text-fg"}`} onClick={() => setPane(p.id)} onFocus={(e) => e.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}>
+            {p.id === "alerts" ? <AlertsLabel model={model} /> : p.title}
           </button>
         ))}
       </div>
@@ -107,6 +113,9 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
           {pane === "io" && <IoPane model={model} />}
           {pane === "topQueries" && <TopQueriesPane model={model} engine={engine} onOpenText={(t) => newQueryTab({ profileId, text: t })} />}
           {pane === "deadlocks" && <DeadlocksPane model={model} profileId={profileId} engine={engine} />}
+          {pane === "queryStore" && <QueryStorePane model={model} profileId={profileId} />}
+          {pane === "health" && <HealthPane model={model} />}
+          {pane === "alerts" && <AlertsPane model={model} />}
           {pane === "history" && <HistoryPane model={model} />}
         </div>
         {side && <SidePanel model={model} view={side} engine={engine} profileId={profileId} onClose={() => setSide(null)} />}

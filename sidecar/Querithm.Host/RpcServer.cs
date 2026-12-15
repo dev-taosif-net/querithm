@@ -76,7 +76,7 @@ public sealed class Services : IAsyncDisposable
         var tier2Log = logs.CreateLogger("tier2");
         Querithm.Intelligence.PgSql.Completion.PgTier2Completion.OnError = e =>
             tier2Log.LogDebug("Tier-2 completion answered nothing ({Type}) {Stack}", e.GetType().Name, e.StackTrace);
-        var monitors = new Core.Monitoring.MonitorService(sessions, notifier, logs.CreateLogger("monitor"), dir, cache);
+        var monitors = new Core.Monitoring.MonitorService(sessions, notifier, logs.CreateLogger("monitor"), dir, cache, alertRules: new Core.Monitoring.AlertRuleStore(store));
         var banner = new Core.Monitoring.BlockingBannerService(sessions, notifier, logs.CreateLogger("banner"), monitors.AnswersBannerFor);
         monitors.MonitorStarted += m => m.Snapshot += banner.OnSnapshot;
         var objects = new ObjectService(sessions, metadata);
@@ -375,6 +375,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         s.Sessions.ForgetProdConfirms(p.ProfileId);
         await s.Metadata.ForgetProfileAsync(p.ProfileId);
         s.Profiles.Delete(p.ProfileId);
+        s.Monitors.ForgetAlerts(p.ProfileId);
         s.Objects.InvalidateCapabilities();
     }
 
@@ -889,6 +890,12 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<HistoryResult> MonitorHistory(HistoryParams p) => Task.FromResult(s.Monitors.History(p));
     public Task MonitorHistorySettings(HistorySettingsParams p) { s.Monitors.HistorySettings(p); return Task.CompletedTask; }
     public Task<MonitorFileResult> MonitorExport(MonitorExportParams p) => Task.Run(() => s.Monitors.Export(p));
+    public Task<QueryStoreDatabasesResult> MonitorQueryStoreDatabases(QueryStoreDatabasesParams p) => s.Monitors.QueryStoreDatabasesAsync(p);
+    public Task<QueryStoreResult> MonitorQueryStore(QueryStoreParams p) => s.Monitors.QueryStoreAsync(p);
+    public Task<QueryStorePlan> MonitorQueryStorePlan(QueryStorePlanParams p) => s.Monitors.QueryStorePlanAsync(p);
+    public Task<MonitorAlertsResult> MonitorAlerts(MonitorRef p) => Task.FromResult(s.Monitors.Alerts(p?.MonitorId));
+    public Task<MonitorAlertsResult> MonitorSetAlertRules(MonitorAlertRulesParams p) => Task.Run(() => s.Monitors.SetAlertRules(p));
+    public Task<MonitorAlertsResult> MonitorSnoozeAlert(MonitorAlertSnoozeParams p) => Task.FromResult(s.Monitors.SnoozeAlert(p));
     public Task<ExportChunk> ExportReadChunk(ExportChunkParams p)
     {
         var req = Required(p, "export.readChunk");

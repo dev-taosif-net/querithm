@@ -1,0 +1,88 @@
+{
+  "date": "2026-12-15T08:15:52.9839952Z",
+  "os": "Microsoft Windows 10.0.26300",
+  "cores": 12,
+  "fixture": "scripts/bench/docker/compose.yml (SQL Server 2022, PostgreSQL 16, MySQL 8.4)",
+  "results": {
+    "28-mssql-idle": {
+      "sessions": 569,
+      "serverQueryMs": {
+        "median": 53.0104,
+        "p95": 55.5367,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.2627,
+        "p95": 1.5207,
+        "max": 16.377,
+        "samplesWithAGc": 6,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 201014,
+        "max": 205384,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 201014,
+        "max": 210092
+      },
+      "firstSnapshotBytes": {
+        "value": 197455,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 16,
+        "max": 16,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.22129514946325632,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    },
+    "28-mssql-active": {
+      "sessions": 588,
+      "serverQueryMs": {
+        "median": 132.4148,
+        "p95": 175.3195,
+        "target": 100
+      },
+      "sidecarProcessingMs": {
+        "median": 0.3906,
+        "p95": 0.5446,
+        "max": 0.6233,
+        "samplesWithAGc": 0,
+        "samples": 60,
+        "target": 10
+      },
+      "payloadBytesPerTickWithoutNewTexts": {
+        "median": 202747,
+        "max": 204375,
+        "target": 524288
+      },
+      "payloadBytesPerTick": {
+        "median": 204731,
+        "max": 219951
+      },
+      "firstSnapshotBytes": {
+        "value": 204033,
+        "target": 2560000
+      },
+      "tickLagMs": {
+        "p95": 14,
+        "max": 14,
+        "target": 200
+      },
+      "sidecarCpuPercent": {
+        "value": 0.15407331941475763,
+        "target": 2,
+        "note": "whole test process (sidecar services in-process), all cores"
+      },
+      "ticks": 30
+    }
+  }
+}

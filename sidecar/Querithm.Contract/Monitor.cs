@@ -3,7 +3,7 @@ namespace Querithm.Contract;
 // Server activity monitor (Phase B): one dedicated connection per monitor, one poll loop, JSON snapshots
 // (bounded server status, not query rows — §16). Values the server did not report are null, never zero.
 
-/// <summary>One pane of the Activity tab. QueryStore / Health are reserved for the deferred B8 and refused by monitor.start.</summary>
+/// <summary>One pane of the Activity tab. QueryStore is read on demand (monitor.queryStore…), so monitor.start / setPanes refuse it.</summary>
 public enum MonitorPane { Sessions, Locks, Waits, Metrics, Io, TopQueries, Deadlocks, QueryStore, Health }
 
 /// <summary>collecting = first sample of a delta pane (no deltas yet); resetDetected = a counter went backwards this tick.</summary>
@@ -25,7 +25,7 @@ public sealed record MonitorStartParams
     public required string ProfileId { get; init; }
     /// <summary>1,000–30,000 ms; default 2,000.</summary>
     public int? IntervalMs { get; init; }
-    /// <summary>Default: every Phase B pane.</summary>
+    /// <summary>Default: every pane the monitor reads by itself (all but QueryStore).</summary>
     public MonitorPane[]? Panes { get; init; }
     /// <summary>Filters rows by database name; never changes the monitor connection's database and is not a security boundary.</summary>
     public string? DatabaseFilter { get; init; }
@@ -361,6 +361,8 @@ public sealed record MonitorSnapshot
     public TopQueryRow[]? TopQueries { get; init; }
     /// <summary>Only events not sent before; the full list comes from monitor.deadlocks.</summary>
     public DeadlockEvent[]? NewDeadlocks { get; init; }
+    /// <summary>Server health (B8), when its job ran since the previous snapshot.</summary>
+    public HealthCard[]? Health { get; init; }
     public required PaneStatus[] Status { get; init; }
     public RollbackProgress[]? Rollbacks { get; init; }
     public long LagMs { get; init; }
@@ -609,4 +611,225 @@ public sealed record SessionBlockingEvent
     public required string Source { get; init; }
     /// <summary>Set when blocking cannot be seen on this profile (permission), instead of counts.</summary>
     public string? Unavailable { get; init; }
+}
+
+// ---- server health (B8) ----
+
+/// <summary>What a health card measures. The thresholds behind <see cref="HealthLevel"/> are HealthRules' (ARCHITECTURE §12).</summary>
+public enum HealthKind { ReplicaLag, ReplicationSlot, TransactionIdAge, LogSpace, TempdbSpace, Memory, Maintenance, DatabaseState }
+
+/// <summary>unknown = not readable or not reported (Note says why) — never shown as healthy.</summary>
+public enum HealthLevel { Ok, Info, Warning, Critical, Unknown }
+
+public sealed record HealthCard
+{
+    public HealthKind Kind { get; init; }
+    /// <summary>What is measured: a database, replica, slot or command; empty for the server itself.</summary>
+    public required string Subject { get; init; }
+    public HealthLevel Level { get; init; }
+    /// <summary>Null when the server does not report it (Note says why) — never zero.</summary>
+    public double? Value { get; init; }
+    /// <summary>percent | bytes | ms | count (transaction ids)</summary>
+    public required string Unit { get; init; }
+    /// <summary>The server's own state words, the limit the value is measured against, or why there is no value.</summary>
+    public string? Note { get; init; }
+}
+
+// ---- Query Store (B8, SQL Server) ----
+
+/// <summary>inaccessible = the login may not read it; notChecked = the discovery call ran out of time before this database.</summary>
+public enum QueryStoreState { ReadWrite, ReadOnly, Off, Error, Inaccessible, NotChecked }
+
+public sealed record QueryStoreDatabasesParams
+{
+    public required string MonitorId { get; init; }
+    /// <summary>Names after this one (the last of the previous page); null = from the start.</summary>
+    public string? After { get; init; }
+}
+
+public sealed record QueryStoreDatabase
+{
+    public required string Name { get; init; }
+    public QueryStoreState State { get; init; }
+    /// <summary>Why it cannot be read, or why it is read-only.</summary>
+    public string? Reason { get; init; }
+    public long? SizeMb { get; init; }
+    public long? MaxSizeMb { get; init; }
+    /// <summary>It should be read-write (its desired state) and is not: it collects nothing new.</summary>
+    public bool StoppedCollecting { get; init; }
+}
+
+public sealed record QueryStoreDatabasesResult
+{
+    /// <summary>At most 50, by name.</summary>
+    public required QueryStoreDatabase[] Databases { get; init; }
+    /// <summary>There are more: ask again with After = the last name.</summary>
+    public bool More { get; init; }
+}
+
+public enum QueryStoreView { Top, Regressed, Forced }
+
+public sealed record QueryStoreParams
+{
+    public required string MonitorId { get; init; }
+    public required string Database { get; init; }
+    public QueryStoreView View { get; init; }
+    /// <summary>cpu | duration | reads; default duration.</summary>
+    public string? OrderBy { get; init; }
+    /// <summary>The recent window, 1–720 h; default 1.</summary>
+    public int? RecentHours { get; init; }
+    /// <summary>The window before it that regressions compare to, 1–720 h; default 168, or 24 when the store exceeds 1 GB.</summary>
+    public int? BaselineHours { get; init; }
+}
+
+/// <summary>One query of a view. Times are per execution unless named Total.</summary>
+public sealed record QueryStoreRow
+{
+    public long QueryId { get; init; }
+    /// <summary>The plan that cost most in the recent window; the forced plan in the forced view.</summary>
+    public long PlanId { get; init; }
+    /// <summary>Regressed: the plan that cost most in the baseline.</summary>
+    public long? BaselinePlanId { get; init; }
+    /// <summary>The module the statement belongs to (schema.name), when it could be read.</summary>
+    public string? Object { get; init; }
+    /// <summary>4 KB preview with secrets masked.</summary>
+    public string? Text { get; init; }
+    public int Plans { get; init; }
+    public long Executions { get; init; }
+    public double? AvgCpuMs { get; init; }
+    public double? AvgDurationMs { get; init; }
+    public double? AvgReads { get; init; }
+    public double? TotalCpuMs { get; init; }
+    public double? TotalDurationMs { get; init; }
+    public double? TotalReads { get; init; }
+    /// <summary>Regressed: executions and the ordering measure's average per execution in the baseline (ms, or pages for reads).</summary>
+    public long? BaselineExecutions { get; init; }
+    public double? BaselineAvg { get; init; }
+    /// <summary>Regressed: recent average ÷ baseline average; null when the baseline average is 0.</summary>
+    public double? Ratio { get; init; }
+    /// <summary>Unix ms, the server's clock.</summary>
+    public long? LastExecutionAt { get; init; }
+    public long? ForceFailures { get; init; }
+    public string? ForceFailureReason { get; init; }
+}
+
+public sealed record QueryStoreResult
+{
+    public required QueryStoreDatabase Store { get; init; }
+    public required QueryStoreRow[] Rows { get; init; }
+    /// <summary>More rows qualified than are listed.</summary>
+    public bool Truncated { get; init; }
+    /// <summary>The windows read (the baseline's default depends on the store's size).</summary>
+    public int RecentMinutes { get; init; }
+    public int BaselineMinutes { get; init; }
+    /// <summary>Where the recent window really starts: the store keeps totals per interval, so it starts with a whole one (Unix ms).</summary>
+    public long? RecentFrom { get; init; }
+    /// <summary>Length of the store's intervals.</summary>
+    public int? IntervalMinutes { get; init; }
+}
+
+public sealed record QueryStorePlanParams
+{
+    public required string MonitorId { get; init; }
+    public required string Database { get; init; }
+    public required long PlanId { get; init; }
+}
+
+public sealed record QueryStorePlan
+{
+    public required long PlanId { get; init; }
+    public PlanResult? Plan { get; init; }
+    /// <summary>Why there is no plan.</summary>
+    public string? Reason { get; init; }
+    /// <summary>The full statement (≤ 1 MB).</summary>
+    public string? Text { get; init; }
+}
+
+// ---- local alerts (B9) ----
+
+/// <summary>One rule of each kind per profile.</summary>
+public enum AlertRuleKind
+{
+    BlockedSession, IdleHeadBlocker, Cpu, Deadlock, ReplicaLag, ReplicationSlot, TransactionIdAge, LogSpace, QueryStoreReadOnly, ConnectionLost,
+}
+
+/// <summary>pending = over the threshold, not yet for long enough; noData = nothing to judge by (Reason says why); error = the rule itself failed.</summary>
+public enum AlertRuleState { Off, Ok, Pending, Firing, NoData, Error }
+
+/// <summary>ended = not known to be over: nothing watches it any more (the last monitor of the profile stopped, the rule was switched off) or the server no longer reports what it was about.</summary>
+public enum AlertState { Firing, Resolved, Ended }
+
+public sealed record AlertRule
+{
+    public AlertRuleKind Kind { get; init; }
+    public bool Enabled { get; init; }
+    /// <summary>In the rule's unit (AlertRuleView.Unit); ignored by rules without one.</summary>
+    public double Threshold { get; init; }
+    /// <summary>How long the value must stay over the threshold first, 0–3,600 s.</summary>
+    public int ForSeconds { get; init; }
+}
+
+public sealed record AlertRuleView
+{
+    public required AlertRule Rule { get; init; }
+    /// <summary>seconds | percent | bytes | count; null = the rule has no threshold.</summary>
+    public string? Unit { get; init; }
+    public double Min { get; init; }
+    public double Max { get; init; }
+    /// <summary>The rule can wait ForSeconds before it fires.</summary>
+    public bool HasFor { get; init; }
+    /// <summary>Why this engine cannot have the rule; null = it can.</summary>
+    public string? Unavailable { get; init; }
+    public AlertRuleState State { get; init; }
+    /// <summary>Why the state is noData or error.</summary>
+    public string? Reason { get; init; }
+    /// <summary>Unix ms; null = not snoozed.</summary>
+    public long? SnoozedUntil { get; init; }
+}
+
+/// <summary>One firing episode. Built from ids, server object names (a replica as the server names it) and numbers: never query text, logins or client hosts.</summary>
+public sealed record MonitorAlert
+{
+    public required string Id { get; init; }
+    public AlertRuleKind Kind { get; init; }
+    public AlertState State { get; init; }
+    public long FiredAt { get; init; }
+    public long? EndedAt { get; init; }
+    public required string Message { get; init; }
+    public long? SessionId { get; init; }
+    /// <summary>It fired while the rule was snoozed, and nothing was shown.</summary>
+    public bool Silenced { get; init; }
+}
+
+public sealed record MonitorAlertsResult
+{
+    public required AlertRuleView[] Rules { get; init; }
+    /// <summary>The newest 100, newest first.</summary>
+    public required MonitorAlert[] Alerts { get; init; }
+    /// <summary>The stored rules could not be read: none is running.</summary>
+    public string? Error { get; init; }
+}
+
+public sealed record MonitorAlertRulesParams
+{
+    public required string MonitorId { get; init; }
+    /// <summary>The rules to store; kinds left out keep what they have.</summary>
+    public required AlertRule[] Rules { get; init; }
+}
+
+public sealed record MonitorAlertSnoozeParams
+{
+    public required string MonitorId { get; init; }
+    public AlertRuleKind Kind { get; init; }
+    /// <summary>1–1,440; 0 ends the snooze.</summary>
+    public int Minutes { get; init; }
+}
+
+/// <summary>An alert fired, resolved or ended, or a rule changed state: the profile's alerts as they are now.</summary>
+public sealed record MonitorAlertEvent
+{
+    public required string ProfileId { get; init; }
+    public required MonitorAlertsResult Alerts { get; init; }
+    /// <summary>Show these to the user now: one per firing episode, none while its rule is snoozed.</summary>
+    public required MonitorAlert[] Notify { get; init; }
 }

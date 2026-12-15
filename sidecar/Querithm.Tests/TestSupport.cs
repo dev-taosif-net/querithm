@@ -121,8 +121,8 @@ public sealed class TestHost : IAsyncDisposable
     /// <summary>The SQL Server fixture's host (default localhost); set QUERITHM_IT_MSSQL_HOST=127.0.0.1 where localhost does not reach Docker's IPv4-only port.</summary>
     public static string MssqlHost => Environment.GetEnvironmentVariable("QUERITHM_IT_MSSQL_HOST") is { Length: > 0 } h ? h : "localhost";
     /// <summary>
-    /// The SQL Server fixture's port for TestHost sessions (default 14333, the compose file's); QUERITHM_IT_MSSQL_PORT points
-    /// them at another server when 14333 is taken on the machine. Tests that dial 14333 themselves still need the fixture.
+    /// The SQL Server fixture's port (default 14333, the compose file's); QUERITHM_IT_MSSQL_PORT points every test at another
+    /// server when 14333 is taken on the machine.
     /// </summary>
     public static int MssqlPort => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_IT_MSSQL_PORT"), out var port) ? port : 14333;
     /// <summary>The PostgreSQL fixture host (default localhost); 127.0.0.1 avoids a slow localhost connect on some Windows/Docker setups (ARCHITECTURE §16).</summary>

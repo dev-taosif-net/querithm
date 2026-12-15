@@ -340,6 +340,25 @@ public class StoreMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_v16_file_gains_the_alert_rule_table_and_keeps_everything_else()
+    {
+        var path = Path.Combine(_dir, "v16.db");
+        _ = new LocalStore(path);
+        Exec(path, """
+            DROP TABLE monitor_alert_rule;
+            INSERT INTO profile (id, name, engine) VALUES ('p', 'kept', 'mssql');
+            PRAGMA user_version = 16;
+            """);
+        SqliteConnection.ClearAllPools();
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.Equal("kept", Scalar(path, "SELECT name FROM profile"));
+        var rules = new Querithm.Core.Monitoring.AlertRuleStore(store);
+        rules.Save("p", [Querithm.Core.Monitoring.AlertRules.Default(Querithm.Contract.AlertRuleKind.Cpu) with { Enabled = true }]);
+        Assert.True(Assert.Single(rules.Load("p")).Enabled);
+    }
+
+    [Fact]
     public void A_v15_file_gains_the_usage_score_seeded_from_its_counts()
     {
         // Completion audit low item: a decayed score replaces lifetime count x decay; existing rows rank as before.

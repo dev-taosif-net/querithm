@@ -242,6 +242,8 @@ public sealed class CockroachDbActivity : IActivityProvider
                 Pane(MonitorPane.Io, false, IoReason),
                 Pane(MonitorPane.TopQueries, p.StatementStats, p.StatementStats ? TopQueriesNote : "CockroachDB's statement statistics (crdb_internal.statement_statistics) cannot be read by this user."),
                 Pane(MonitorPane.Deadlocks, false, DeadlocksReason),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on CockroachDB, the statement statistics feed Top queries."),
+                Pane(MonitorPane.Health, false, "Querithm reads server health on SQL Server and PostgreSQL only."),
             ],
             Login = p.Login,
             OtherLoginsReason = p.Admin || p.CancelQuery ? null : "Cancelling or terminating another user's session needs the CANCELQUERY system privilege (or the admin role).",

@@ -49,6 +49,8 @@ public class MonitorBench
     /// <summary>MySQL's fixture product (MySqlIntegrationTests): mysql84, its port and test database.</summary>
     const string MySqlProduct = "mysql";
     const string MySqlContainer = "querithm-fixture-mysql84-1";
+    /// <summary>The container behind QUERITHM_IT_MSSQL_PORT when that is not the fixture's own (as in smoke-ui.mjs).</summary>
+    static string MssqlContainer => Environment.GetEnvironmentVariable("QUERITHM_SMOKE_MSSQL_CONTAINER") is { Length: > 0 } c ? c : "querithm-fixture-mssql-1";
 
     /// <summary>A direct fixture connection outside the sidecar (load, fill, idle sessions), unpooled.</summary>
     static DbConnection Connect(Engine engine, string? app = null, string? database = null)
@@ -56,7 +58,7 @@ public class MonitorBench
         var name = app == null ? "" : $";Application Name={app}";
         return engine switch
         {
-            Engine.Mssql => new SqlConnection($"Server={TestHost.MssqlHost},14333;Database={database ?? "master"};User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false{name}"),
+            Engine.Mssql => new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database={database ?? "master"};User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false{name}"),
             Engine.Pg => new NpgsqlConnection($"Host=127.0.0.1;Port=54329;Database={database ?? "postgres"};Username=postgres;Password={TestHost.PgPassword};Pooling=false{name}"),
             _ => new MySqlConnection($"Server=127.0.0.1;Port={MySqlIntegrationTests.Port(MySqlProduct)};User ID=root;Password={TestHost.MySqlPassword};SslMode=Required;Pooling=False;Database={database ?? MySqlIntegrationTests.Db(MySqlProduct)}{name}"),
         };
@@ -133,7 +135,7 @@ public class MonitorBench
         // Each loop ends after its current statement; the script kills only pgbench, its own child, and reaps everything.
         // MySQL (mysqld is PID 1 there) runs the same shape as SQL Server: `mysql` client loops over the local socket, one
         // connection per statement, and the blocked UPDATE gives up after InnoDB's 2 s lock wait.
-        var container = engine switch { Engine.Mssql => "querithm-fixture-mssql-1", Engine.Pg => "querithm-fixture-postgres-1", _ => MySqlContainer };
+        var container = engine switch { Engine.Mssql => MssqlContainer, Engine.Pg => "querithm-fixture-postgres-1", _ => MySqlContainer };
         var stopFile = $"/tmp/qchurn-{Guid.NewGuid():N}.stop";
         var sqlcmd = $"/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P '{TestHost.MssqlPassword}' -C -d MonitorIT";
         var mysql = $"mysql -uroot --comments {MySqlIntegrationTests.Db(MySqlProduct)}";
@@ -418,6 +420,52 @@ public class MonitorBench
         }
     }
 
+    /// <summary>
+    /// The reads B8 added: server health (a 30 s job between ticks, so its length is tick lag) and the Query Store views (on
+    /// request) over 5,000 distinct statements. Timed at the provider, on the monitor's own kind of connection.
+    /// </summary>
+    [OptInFact("QUERITHM_BENCH_MONITOR")]
+    public async Task M28h_M28q_health_and_query_store_reads()
+    {
+        async Task<object> TimeAsync(int n, Func<Task> read)
+        {
+            await read(); // plans compiled, JIT
+            var ms = new List<double>();
+            for (var i = 0; i < n; i++) { var sw = Stopwatch.StartNew(); await read(); ms.Add(sw.Elapsed.TotalMilliseconds); }
+            return new { median = P(ms, 0.5), p95 = P(ms, 0.95), max = ms.Max(), runs = n };
+        }
+        await using var host = new TestHost();
+        await host.EnsureDatabaseAsync(Engine.Mssql, "MonitorQsBench");
+        foreach (var (name, engine) in new[] { ("mssql", Engine.Mssql), ("pg", Engine.Pg) })
+        {
+            var provider = host.Services.Sessions.Providers.Get(engine);
+            await using var c = Connect(engine, "bench-health", engine == Engine.Mssql ? "MonitorQsBench" : null);
+            await c.OpenAsync();
+            provider.Activity!.PrepareMonitorConnection(c);
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = provider.Activity.MonitorSessionSetupSql;
+            await cmd.ExecuteNonQueryAsync();
+            var session = await provider.Activity.ProbeAsync(c, CancellationToken.None);
+            Results[$"28h.{name}"] = await TimeAsync(40, () => session.HealthAsync(c, CancellationToken.None));
+            if (session.QueryStore is not { } store) continue;
+            cmd.CommandTimeout = 600;
+            cmd.CommandText = """
+                ALTER DATABASE MonitorQsBench SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1, MAX_STORAGE_SIZE_MB = 1000);
+                ALTER DATABASE MonitorQsBench SET QUERY_STORE CLEAR;
+                DECLARE @i int = 0, @s nvarchar(200);
+                WHILE @i < 5000 BEGIN SET @s = CONCAT(N'SELECT COUNT(*) AS c', @i, N' FROM sys.objects WHERE object_id > ', @i); EXEC (@s); SET @i += 1; END;
+                """;
+            await cmd.ExecuteNonQueryAsync();
+            foreach (var view in Enum.GetValues<QueryStoreView>())
+            {
+                var rows = 0;
+                Results[$"28q.{view}"] = new { read = await TimeAsync(20, async () => rows = (await store.ReadAsync(c, new QueryStoreRequest("MonitorQsBench", view, "duration", 1, 60, 50), CancellationToken.None)).Rows.Length), rows };
+            }
+            Results["28q.databases"] = await TimeAsync(20, () => store.DatabasesAsync(c, null, 50, 8_000, CancellationToken.None));
+        }
+        Save();
+    }
+
     [OptInFact("QUERITHM_BENCH_MONITOR")]
     public void M29_history_of_10_minutes_at_2_s_with_500_sessions_stays_under_50MB_and_scrubs_fast()
     {
@@ -460,7 +508,7 @@ public class MonitorBench
         await using var host = new TestHost();
         await host.EnsureDatabaseAsync(Engine.Mssql, "MonitorIT");
         var (profile, _) = await host.OpenMssqlAsync("MonitorIT");
-        string Cs(string app) => $"Server={TestHost.MssqlHost},14333;Database=MonitorIT;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name={app}";
+        string Cs(string app) => $"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=MonitorIT;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name={app}";
         await using (var c = new SqlConnection(Cs("dl-setup")))
         {
             await c.OpenAsync();
@@ -636,7 +684,7 @@ public class MonitorBench
 
         // T10: a request that keeps running holds the incremental cutoff at its start, so every entry executed since is read
         // again on each run. 5,000 new statements stand in for ten minutes of activity under that request.
-        await using var longReq = new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=bench-long");
+        await using var longReq = new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=bench-long");
         await longReq.OpenAsync();
         var waiting = Task.Run(async () =>
         {
@@ -644,7 +692,7 @@ public class MonitorBench
             catch { /* ended by the dispose below */ }
         });
         await Task.Delay(500);
-        await using (var c = new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false"))
+        await using (var c = new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false"))
         {
             await c.OpenAsync();
             await using var cmd = c.CreateCommand();
@@ -655,7 +703,7 @@ public class MonitorBench
         // What the server holds that ran since the long request started: the incremental read must return at least that
         // (single-use plans get evicted under cache pressure, so not all 5,000 survive).
         long expected;
-        await using (var c = new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false"))
+        await using (var c = new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false"))
         {
             await c.OpenAsync();
             await using var cmd = c.CreateCommand();

@@ -865,6 +865,7 @@ public class MonitorCoverageTests
         ("application_name", typeof(string)), ("datname", typeof(string)), ("state", typeof(string)), ("backend_type", typeof(string)),
         ("wait_event_type", typeof(string)), ("wait_event", typeof(string)), ("blockers", typeof(int[])), ("query", typeof(string)), ("query_bytes", typeof(int)),
         ("query_id", typeof(long)), ("elapsed_ms", typeof(long)), ("tx_ms", typeof(long)), ("state_ms", typeof(long)), ("query_start", typeof(DateTime)), ("total", typeof(int)),
+        ("lock_wait_ms", typeof(long)), // last: rows that do not wait for a lock leave it out (NULL)
     ];
 
     /// <summary>
@@ -900,7 +901,7 @@ public class MonitorCoverageTests
         var rows = PgSessions(
             // A client backend waiting on a lock: pg_blocking_pids may name a pid twice and the backend itself (parallel workers).
             [201, start201, "app", null, "10.0.0.5", "billing", "sales", "active", "client backend", "Lock", "transactionid", new[] { 203, 202, 203, 201 },
-             "UPDATE t SET v = 1 WHERE id = 1", 31, 4242L, 9_000L, 9_500L, 9_000L, qs201, 7],
+             "UPDATE t SET v = 1 WHERE id = 1", 31, 4242L, 9_000L, 9_500L, 9_000L, qs201, 7, 8_000L],
             // Its blocker: idle in transaction, a statement the server cut at track_activity_query_size.
             [202, start202, "app", "laptop-7", "10.0.0.6", "psql", "sales", "idle in transaction", "client backend", "Client", "ClientRead", null,
              new string('x', 1023), 1023, null, null, 60_000L, 59_000L, null, 7],
@@ -922,6 +923,8 @@ public class MonitorCoverageTests
         Assert.Contains("LIMIT @max", sql);
         Assert.Contains("clock_timestamp() - a.query_start", sql); // S11: durations on the server clock
         var byId = r.Sessions.Value!.ToDictionary(x => x.Key.Id);
+        Assert.Equal((8_000L, null), (byId[201].WaitMs, byId[202].WaitMs)); // how long it has waited for the lock; not a wait for the client
+        Assert.Contains("min(l.waitstart)", sql);
 
         // Identity (K13/K4): pid + backend_start in microseconds, round-tripping exactly.
         var v = byId[201];

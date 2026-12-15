@@ -244,6 +244,8 @@ public sealed class OracleActivity : IActivityProvider
                 Pane(MonitorPane.Io, false, "File I/O per data file is not read for Oracle yet."),
                 Pane(MonitorPane.TopQueries, p.SqlStats, p.SqlStats ? "Cursors in the shared pool (V$SQLSTATS): a statement aged out of it is no longer counted." : $"Top queries need {Grant("V$SQLSTATS")}."),
                 Pane(MonitorPane.Deadlocks, false, "Oracle writes deadlocks (ORA-00060) to the alert log and a trace file, which Querithm does not read."),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on Oracle, V$SQLSTATS feeds Top queries."),
+                Pane(MonitorPane.Health, false, "Querithm reads server health on SQL Server and PostgreSQL only."),
             ],
             Login = p.Login,
             OtherLoginsReason = null, // ALTER SYSTEM reaches every session of the container

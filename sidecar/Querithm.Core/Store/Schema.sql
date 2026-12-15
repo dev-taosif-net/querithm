@@ -109,6 +109,13 @@ CREATE TABLE IF NOT EXISTS completion_usage (
   PRIMARY KEY (profile_id, database, item)
 );
 
+-- Activity monitor alert rules (v17): only the rules the user changed; numbers, no server data. Deleted with the profile.
+CREATE TABLE IF NOT EXISTS monitor_alert_rule (
+  profile_id TEXT NOT NULL, rule TEXT NOT NULL,                           -- EnumText of AlertRuleKind; unknown text = skipped
+  enabled INTEGER NOT NULL, threshold REAL NOT NULL, for_s INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (profile_id, rule)
+);
+
 -- Snippet library (v3). User data: bodies are never logged.
 CREATE TABLE IF NOT EXISTS snippet (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, prefix TEXT NOT NULL, body TEXT NOT NULL,

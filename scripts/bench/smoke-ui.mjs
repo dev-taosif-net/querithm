@@ -1914,6 +1914,38 @@ try {
     }
     if (scrubbed !== "ok") errors.push(`history scrub: ${scrubbed}`);
     await shot("21b-monitor-history");
+    // Health (B8): the job's first read is there, with this database's log.
+    const openPane = (title) => page.evaluate((t) => [...document.querySelectorAll('[role="tab"]')].find((b) => b.textContent.startsWith(t))?.click(), title);
+    await openPane("Health");
+    await page.waitForFunction(() => /Transaction log space[\s\S]*SalesDB/.test(document.querySelector('[data-testid="health"]')?.innerText ?? ""), { timeout: 40_000 })
+      .catch(() => errors.push("health did not show the log space of SalesDB"));
+    await shot("21c-monitor-health");
+    // Query Store (B8): the first readable database opens, its top queries list, and a row opens its plan.
+    sqlNow("ALTER DATABASE SalesDB SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);", "master");
+    sqlNow("SELECT COUNT(*) AS smoke_query_store FROM dbo.smoke_mon WHERE v > 0;");
+    sqlNow("SELECT COUNT(*) AS smoke_query_store FROM dbo.smoke_mon WHERE v > 0;");
+    await openPane("Query Store");
+    await page.waitForSelector('[data-testid="query-store"] select option[value="SalesDB"]', { timeout: 20_000 }).catch(() => errors.push("Query Store did not list SalesDB"));
+    if (await page.$('[data-testid="query-store"] select[aria-label="Database"]')) await page.select('[data-testid="query-store"] select[aria-label="Database"]', "SalesDB");
+    await page.waitForFunction(() => document.querySelector('[data-testid="qs-table"]')?.textContent.includes("SELECT"), { timeout: 20_000 }).catch(() => errors.push("Query Store showed no top queries"));
+    await page.evaluate(() => document.querySelector('[data-testid="qs-table"] .cursor-pointer')?.click());
+    await page.waitForSelector('[data-testid="qs-plan"] [data-q-plan]', { timeout: 20_000 }).catch(() => errors.push("a Query Store plan did not open"));
+    await shot("21d-monitor-query-store");
+    // Alerts (B9): a rule switched on fires once for a blocked session, and resolves after the blocker ends.
+    await openPane("Alerts");
+    await page.waitForSelector('[data-testid="rule-blockedSession"]', { timeout: 10_000 }).catch(() => errors.push("the alert rules did not show"));
+    await page.click('[data-testid="rule-blockedSession"] input[type="number"]', { count: 3 }).catch(() => {});
+    await page.keyboard.type("5");
+    await page.keyboard.press("Enter");
+    await page.click('[data-testid="rule-blockedSession"] input[type="checkbox"]').catch(() => {});
+    background.push(sqlBg("BEGIN TRAN; UPDATE dbo.smoke_mon SET v = v + 1 WHERE id = 2; WAITFOR DELAY '00:00:15'; ROLLBACK;"));
+    await sleep(1_500);
+    background.push(sqlBg("UPDATE dbo.smoke_mon SET v = v + 10 WHERE id = 2;"));
+    await page.waitForSelector('[data-alert-state="firing"]', { timeout: 25_000 }).catch(() => errors.push("the blocked-session alert did not fire"));
+    await waitText("See Activity → Alerts.", 5_000).catch(() => errors.push("the alert was not announced"));
+    await shot("21e-monitor-alerts");
+    await page.waitForSelector('[data-alert-state="resolved"]', { timeout: 45_000 }).catch(() => errors.push("the blocked-session alert did not resolve"));
+    if (/UPDATE|smoke_mon/.test(await page.evaluate(() => document.querySelector('[data-testid="alert-list"]')?.textContent ?? ""))) errors.push("an alert held query text");
     // Tab close stops the monitor and closes its connection on the server.
     await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label")?.startsWith("Close Activity"))?.click());
     await sleep(4000);

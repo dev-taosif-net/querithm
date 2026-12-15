@@ -2,12 +2,13 @@
 // sessions grid repaints only the cells that changed (no tab-level re-render per tick — plan B1a, U1).
 import type {
   ActivityRow, BlockingInfo, DeadlockEvent, DeadlocksResult, Engine, IoDelta, LockRow, MetricSample, MonitorCapabilities, MonitorConnectionState, MonitorPane,
-  MonitorSnapshot, PaneStatus, RollbackProgress, TopQueryRow, WaitCoverage, WaitDelta,
+  HealthCard, MonitorAlertsResult, MonitorSnapshot, PaneStatus, RollbackProgress, TopQueryRow, WaitCoverage, WaitDelta,
 } from "../ipc/contract";
 import { TextCache, type FetchTexts } from "./textCache";
+import { QueryStoreState } from "./queryStoreState";
 import { DASH, escapeForDisplay, isRunning, isSleepingWithTx, keyOf, ms, num, kb, text } from "./format";
 
-export type Topic = "rows" | "counts" | "status" | "connection" | "locks" | "waits" | "metrics" | "io" | "top" | "deadlocks" | "selection" | "texts" | "blocking";
+export type Topic = "rows" | "counts" | "status" | "connection" | "locks" | "waits" | "metrics" | "io" | "top" | "deadlocks" | "selection" | "texts" | "blocking" | "health" | "alerts" | "queryStore";
 
 export interface Column {
   id: string;
@@ -125,6 +126,10 @@ export class MonitorModel {
   deadlocks: DeadlockEvent[] = [];
   rollbacks: RollbackProgress[] = [];
   metrics: MetricSample[] = [];
+  health: HealthCard[] | null = null;
+  /** The profile's alert rules and newest alerts (B9): shared by its monitors, sent whole with every change. */
+  alerts: MonitorAlertsResult | null = null;
+  readonly queryStore: QueryStoreState;
   filters: Filters = { hideIdle: false, hideSystem: true };
   sort: { column: string; desc: boolean } | null = null;
   selectedKey: string | null = null;
@@ -137,6 +142,7 @@ export class MonitorModel {
 
   constructor(readonly monitorId: string, fetchTexts: FetchTexts, readonly onNewDeadlocks?: (events: DeadlockEvent[]) => void) {
     this.texts = new TextCache(fetchTexts, () => this.emit("texts"));
+    this.queryStore = new QueryStoreState(monitorId, () => this.emit("queryStore"));
   }
 
   subscribe(topic: Topic, fn: () => void): () => void {
@@ -211,12 +217,14 @@ export class MonitorModel {
       this.emit("top");
       void this.texts.ensure(s.topQueries.map((q) => q.textId));
     }
+    if (s.health) { this.health = s.health; this.emit("health"); }
     if (s.newDeadlocks?.length) {
       const seen = new Set(this.deadlocks.map((d) => d.id));
       const fresh = s.newDeadlocks.filter((d) => !seen.has(d.id));
       if (fresh.length) {
         this.deadlocks = [...fresh, ...this.deadlocks].sort((a, b) => b.at - a.at).slice(0, 200);
-        if (!this.deadlockBaseline) this.onNewDeadlocks?.(fresh);
+        // The Deadlocks alert rule tells the user itself: one message for one deadlock.
+        if (!this.deadlockBaseline && !this.deadlockRuleOn()) this.onNewDeadlocks?.(fresh);
         this.emit("deadlocks");
       }
     }
@@ -230,6 +238,15 @@ export class MonitorModel {
     if (reconnected && this.deadlockRead?.error != null && this.deadlockReader) void this.readDeadlocks(this.deadlockReader, true);
     return true;
   }
+  setAlerts(a: MonitorAlertsResult) {
+    this.alerts = a;
+    this.emit("alerts");
+  }
+
+  private deadlockRuleOn() {
+    return this.alerts?.rules.some((r) => r.rule.kind === "deadlock" && r.rule.enabled && !r.unavailable) ?? false;
+  }
+
   /** True until the deadlock history has arrived: deadlocks seen until then are not announced (X16). */
   private deadlockBaseline = true;
   private lastConn = "";

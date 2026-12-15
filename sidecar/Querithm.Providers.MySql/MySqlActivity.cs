@@ -142,6 +142,8 @@ public sealed class MySqlActivity : IActivityProvider
                 Pane(MonitorPane.Io, false, "File I/O per instrument is not read for MySQL / MariaDB yet."),
                 Pane(MonitorPane.TopQueries, UsesPerformanceSchema(p), UsesPerformanceSchema(p) ? null : $"Top queries come from performance_schema statement digests: {(p.MariaDb ? "read on MySQL only" : noPs)}."),
                 Pane(MonitorPane.Deadlocks, false, "MySQL / MariaDB keep only the latest deadlock (SHOW ENGINE INNODB STATUS); it is not read here. The deadlocks counter is in the overview where the server reports one."),
+                Pane(MonitorPane.QueryStore, false, "Query Store is a SQL Server feature; on MySQL, statement digests feed Top queries."),
+                Pane(MonitorPane.Health, false, "Querithm reads server health on SQL Server and PostgreSQL only."),
             ],
             Login = p.Login,
             OtherLoginsReason = p.KillOthers ? null : "Cancelling or terminating another account's session requires CONNECTION_ADMIN or SUPER.",

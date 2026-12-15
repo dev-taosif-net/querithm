@@ -5,6 +5,12 @@ export const CONTRACT_VERSION = "1.29.0";
 /** The limits the sidecar enforces on every group method (GroupLimits). */
 export const GROUP_LIMITS = { maxNameLength: 256, maxStored: 1000, maxAssign: 1000 } as const;
 
+export type AlertRuleKind = "blockedSession" | "idleHeadBlocker" | "cpu" | "deadlock" | "replicaLag" | "replicationSlot" | "transactionIdAge" | "logSpace" | "queryStoreReadOnly" | "connectionLost";
+export const AlertRuleKindValues = ["blockedSession", "idleHeadBlocker", "cpu", "deadlock", "replicaLag", "replicationSlot", "transactionIdAge", "logSpace", "queryStoreReadOnly", "connectionLost"] as const;
+export type AlertRuleState = "off" | "ok" | "pending" | "firing" | "noData" | "error";
+export const AlertRuleStateValues = ["off", "ok", "pending", "firing", "noData", "error"] as const;
+export type AlertState = "firing" | "resolved" | "ended";
+export const AlertStateValues = ["firing", "resolved", "ended"] as const;
 export type AuthKind = "sql" | "windows" | "kerberos" | "entraInteractive" | "entraDeviceCode" | "entraToken" | "password" | "none";
 export const AuthKindValues = ["sql", "windows", "kerberos", "entraInteractive", "entraDeviceCode", "entraToken", "password", "none"] as const;
 export type CompareClass = "identical" | "different" | "sourceOnly" | "targetOnly";
@@ -33,6 +39,10 @@ export type FileAccessMode = "readOnly" | "readWrite";
 export const FileAccessModeValues = ["readOnly", "readWrite"] as const;
 export type GuardReason = "prodFirstRun" | "destructive" | "prodWrite";
 export const GuardReasonValues = ["prodFirstRun", "destructive", "prodWrite"] as const;
+export type HealthKind = "replicaLag" | "replicationSlot" | "transactionIdAge" | "logSpace" | "tempdbSpace" | "memory" | "maintenance" | "databaseState";
+export const HealthKindValues = ["replicaLag", "replicationSlot", "transactionIdAge", "logSpace", "tempdbSpace", "memory", "maintenance", "databaseState"] as const;
+export type HealthLevel = "ok" | "info" | "warning" | "critical" | "unknown";
+export const HealthLevelValues = ["ok", "info", "warning", "critical", "unknown"] as const;
 export type ImportFormat = "auto" | "csv" | "tsv" | "json" | "ndjson" | "xlsx";
 export const ImportFormatValues = ["auto", "csv", "tsv", "json", "ndjson", "xlsx"] as const;
 export type ImportKind = "empty" | "bool" | "int32" | "int64" | "decimal" | "double" | "date" | "dateTime" | "dateTimeOffset" | "time" | "uuid" | "text";
@@ -63,6 +73,10 @@ export type PaneState = "ok" | "collecting" | "truncated" | "degraded" | "error"
 export const PaneStateValues = ["ok", "collecting", "truncated", "degraded", "error", "resetDetected"] as const;
 export type PlanMode = "estimated" | "actual";
 export const PlanModeValues = ["estimated", "actual"] as const;
+export type QueryStoreState = "readWrite" | "readOnly" | "off" | "error" | "inaccessible" | "notChecked";
+export const QueryStoreStateValues = ["readWrite", "readOnly", "off", "error", "inaccessible", "notChecked"] as const;
+export type QueryStoreView = "top" | "regressed" | "forced";
+export const QueryStoreViewValues = ["top", "regressed", "forced"] as const;
 export type RefactorKind = "table" | "view" | "procedure" | "function" | "column" | "type" | "sequence";
 export const RefactorKindValues = ["table", "view", "procedure", "function", "column", "type", "sequence"] as const;
 export type RollbackRisk = "none" | "low" | "high" | "unknown";
@@ -122,6 +136,23 @@ export interface ActivityRow {
   grantedMemoryKb?: number | null;
   requestedMemoryKb?: number | null;
   dop?: number | null;
+}
+export interface AlertRule {
+  kind: AlertRuleKind;
+  enabled: boolean;
+  threshold: number;
+  forSeconds: number;
+}
+export interface AlertRuleView {
+  rule: AlertRule;
+  unit?: string | null;
+  min: number;
+  max: number;
+  hasFor: boolean;
+  unavailable?: string | null;
+  state: AlertRuleState;
+  reason?: string | null;
+  snoozedUntil?: number | null;
 }
 export interface AuthPromptEvent {
   message: string;
@@ -725,6 +756,14 @@ export interface GuardBlock {
   environment: EnvironmentKind;
   findings: DestructiveFinding[];
 }
+export interface HealthCard {
+  kind: HealthKind;
+  subject: string;
+  level: HealthLevel;
+  value?: number | null;
+  unit: string;
+  note?: string | null;
+}
 export interface HistoryEntry {
   id: number;
   profileId?: string | null;
@@ -1032,6 +1071,35 @@ export interface MissingIndex {
   includeColumns: string[];
   createStatement: string;
 }
+export interface MonitorAlert {
+  id: string;
+  kind: AlertRuleKind;
+  state: AlertState;
+  firedAt: number;
+  endedAt?: number | null;
+  message: string;
+  sessionId?: number | null;
+  silenced: boolean;
+}
+export interface MonitorAlertEvent {
+  profileId: string;
+  alerts: MonitorAlertsResult;
+  notify: MonitorAlert[];
+}
+export interface MonitorAlertRulesParams {
+  monitorId: string;
+  rules: AlertRule[];
+}
+export interface MonitorAlertSnoozeParams {
+  monitorId: string;
+  kind: AlertRuleKind;
+  minutes: number;
+}
+export interface MonitorAlertsResult {
+  rules: AlertRuleView[];
+  alerts: MonitorAlert[];
+  error?: string | null;
+}
 export interface MonitorCapabilities {
   serverVersion: string;
   panes: PaneCapability[];
@@ -1097,6 +1165,7 @@ export interface MonitorSnapshot {
   io?: IoDelta[] | null;
   topQueries?: TopQueryRow[] | null;
   newDeadlocks?: DeadlockEvent[] | null;
+  health?: HealthCard[] | null;
   status: PaneStatus[];
   rollbacks?: RollbackProgress[] | null;
   lagMs: number;
@@ -1385,6 +1454,71 @@ export interface QueryStartedEvent {
   sessionId: string;
   batchCount: number;
   startedAt: number;
+}
+export interface QueryStoreDatabase {
+  name: string;
+  state: QueryStoreState;
+  reason?: string | null;
+  sizeMb?: number | null;
+  maxSizeMb?: number | null;
+  stoppedCollecting: boolean;
+}
+export interface QueryStoreDatabasesParams {
+  monitorId: string;
+  after?: string | null;
+}
+export interface QueryStoreDatabasesResult {
+  databases: QueryStoreDatabase[];
+  more: boolean;
+}
+export interface QueryStoreParams {
+  monitorId: string;
+  database: string;
+  view: QueryStoreView;
+  orderBy?: string | null;
+  recentHours?: number | null;
+  baselineHours?: number | null;
+}
+export interface QueryStorePlan {
+  planId: number;
+  plan?: PlanResult | null;
+  reason?: string | null;
+  text?: string | null;
+}
+export interface QueryStorePlanParams {
+  monitorId: string;
+  database: string;
+  planId: number;
+}
+export interface QueryStoreResult {
+  store: QueryStoreDatabase;
+  rows: QueryStoreRow[];
+  truncated: boolean;
+  recentMinutes: number;
+  baselineMinutes: number;
+  recentFrom?: number | null;
+  intervalMinutes?: number | null;
+}
+export interface QueryStoreRow {
+  queryId: number;
+  planId: number;
+  baselinePlanId?: number | null;
+  object?: string | null;
+  text?: string | null;
+  plans: number;
+  executions: number;
+  avgCpuMs?: number | null;
+  avgDurationMs?: number | null;
+  avgReads?: number | null;
+  totalCpuMs?: number | null;
+  totalDurationMs?: number | null;
+  totalReads?: number | null;
+  baselineExecutions?: number | null;
+  baselineAvg?: number | null;
+  ratio?: number | null;
+  lastExecutionAt?: number | null;
+  forceFailures?: number | null;
+  forceFailureReason?: string | null;
 }
 export interface RefactorTarget {
   kind: RefactorKind;
@@ -2010,6 +2144,12 @@ export interface RpcMap {
   "monitor.history": { params: HistoryParams; result: HistoryResult };
   "monitor.historySettings": { params: HistorySettingsParams; result: void };
   "monitor.export": { params: MonitorExportParams; result: MonitorFileResult };
+  "monitor.queryStoreDatabases": { params: QueryStoreDatabasesParams; result: QueryStoreDatabasesResult };
+  "monitor.queryStore": { params: QueryStoreParams; result: QueryStoreResult };
+  "monitor.queryStorePlan": { params: QueryStorePlanParams; result: QueryStorePlan };
+  "monitor.alerts": { params: MonitorRef; result: MonitorAlertsResult };
+  "monitor.setAlertRules": { params: MonitorAlertRulesParams; result: MonitorAlertsResult };
+  "monitor.snoozeAlert": { params: MonitorAlertSnoozeParams; result: MonitorAlertsResult };
   "export.readChunk": { params: ExportChunkParams; result: ExportChunk };
   "bench.synthetic": { params: SyntheticParams; result: QueryExecuteResult };
 }
@@ -2034,6 +2174,7 @@ export interface NotificationMap {
   "dataCompare.progress": DataCompareProgressEvent;
   "monitor.snapshot": MonitorSnapshot;
   "monitor.stopped": MonitorStoppedEvent;
+  "monitor.alert": MonitorAlertEvent;
   "session.blocking": SessionBlockingEvent;
   "dataPlane.state": DataPlaneStateEvent;
   "system.noticeAdded": SystemNotice;

@@ -100,8 +100,8 @@ export function PaneNotice({ model, pane }: { model: MonitorModel; pane: Monitor
   );
 }
 
-/** The sidecar's per-pane caps (ActivityMonitor.MaxSessions / MaxLocks / MaxTopQueries / MaxDeadlocks). */
-const capOf = (pane: MonitorPane) => (pane === "locks" ? 2_000 : pane === "topQueries" ? 100 : pane === "deadlocks" ? 200 : 1_000);
+/** The sidecar's per-pane caps (ActivityMonitor.MaxSessions / MaxLocks / MaxTopQueries / MaxDeadlocks / MaxHealthCards). */
+const capOf = (pane: MonitorPane) => (pane === "locks" ? 2_000 : pane === "topQueries" ? 100 : pane === "deadlocks" ? 200 : pane === "health" ? 500 : 1_000);
 
 /** Deadlocks keep the newest events (B7, X13); the other panes keep their rows in priority order. */
 const truncatedText = (pane: MonitorPane, total: number) => {

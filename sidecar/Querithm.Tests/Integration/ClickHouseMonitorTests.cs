@@ -58,6 +58,43 @@ public sealed class ClickHouseMonitorTests
         return (h, p.Id);
     }
 
+    /// <summary>
+    /// The fixture's container is paused (it accepts nothing and refuses nothing: requests time out) or stopped (refused): the
+    /// monitor says it is disconnected and the connection-lost rule fires; once the server is back it reconnects and the alert
+    /// resolves. Opt-in: other runs share the container.
+    /// </summary>
+    [IntegrationTheory("QUERITHM_IT_DISRUPTIVE")]
+    [InlineData("pause", "unpause")]
+    [InlineData("stop", "start")]
+    public async Task A_server_that_goes_silent_or_away_is_a_lost_connection_and_its_alert_resolves_when_it_is_back(string down, string up)
+    {
+        static void Docker(string verb)
+        {
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("docker", $"{verb} querithm-fixture-clickhouse-1") { RedirectStandardOutput = true, RedirectStandardError = true })!;
+            Assert.True(p.WaitForExit(60_000) && p.ExitCode == 0, $"docker {verb} failed");
+        }
+        var (h, profileId) = await HostAsync(TestClickHouse.Http());
+        await using var owned = h;
+        var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = profileId, IntervalMs = 1_000 });
+        await h.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 10 }] });
+        await SnapshotAsync(h, m.MonitorId, s => s.Sessions != null);
+        async Task AlertAsync(AlertState state, int seconds)
+        {
+            for (var i = 0; i < seconds * 10; i++, await Task.Delay(100))
+                if (h.Services.Monitors.Alerts(m.MonitorId).Alerts.FirstOrDefault()?.State == state) return;
+            throw new Xunit.Sdk.XunitException($"no {state} alert after {seconds} s; the monitor is {h.Services.Monitors.Get(m.MonitorId).Connection}");
+        }
+        Docker(down);
+        try
+        {
+            await AlertAsync(AlertState.Firing, 90);
+            Assert.NotEqual(MonitorConnectionState.Connected, h.Services.Monitors.Get(m.MonitorId).Connection);
+        }
+        finally { Docker(up); }
+        await AlertAsync(AlertState.Resolved, 150);
+        Assert.Equal(MonitorConnectionState.Connected, h.Services.Monitors.Get(m.MonitorId).Connection);
+    }
+
     [IntegrationFact]
     public async Task A_running_query_is_a_row_named_by_its_query_id_and_cancel_stops_it_on_the_server()
     {

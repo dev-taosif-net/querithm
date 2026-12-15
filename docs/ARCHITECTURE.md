@@ -372,6 +372,9 @@ returns a DTO; ids are opaque strings (ULIDs).
 | `monitor.requestDetail` / `monitor.diagnose` / `monitor.waitInfo` | `{monitorId, key}` / `{engine, waitType}` | `RequestDetail` / `Diagnosis` / `WaitInfo` | Interactive jobs (one pending per kind, 5 s queue limit); wait descriptions from the offline dictionary |
 | `monitor.deadlocks` / `monitor.deadlockXml` | `{monitorId, fromMs?, toMs?}` / `{monitorId, eventId, confirmedText}` | `DeadlocksResult` / `MonitorFileResult` | Read-only (`system_health`; never creates an event session); the .xdl is written under `<data dir>/exports` |
 | `monitor.history` / `monitor.historySettings` / `monitor.export` | `{monitorId, seq?}` / `{monitorId, minutes}` / `{monitorId, fromSeq?, toSeq?, includeText}` | `HistoryResult` / – / `MonitorFileResult` | In-memory history (1–60 min, ≤ 50 MB); export without text, login or host unless asked, under `<data dir>/exports` |
+| `monitor.queryStoreDatabases` | `{monitorId, after?}` | `{databases, more}` | Query Store (B8, SQL Server), read on demand and read-only: user databases by name, at most 50 per call, each state read for at most 2 s and all within 8 s; one not reached says `notChecked` |
+| `monitor.queryStore` / `monitor.queryStorePlan` | `{monitorId, database, view, orderBy?, recentHours?, baselineHours?}` / `{monitorId, database, planId}` | `QueryStoreResult` / `QueryStorePlan` | Views `top`, `regressed`, `forced`, 50 rows, 10 s per read; windows 1–720 h (default 1 h against the 7 days before it, 1 day when the store exceeds 1 GB). An engine without Query Store refuses with the reason (`unsupported`) |
+| `monitor.alerts` / `monitor.setAlertRules` / `monitor.snoozeAlert` | `{monitorId}` / `{monitorId, rules}` / `{monitorId, kind, minutes}` | `MonitorAlertsResult` | Local alerts (B9) of the monitor's profile: its rules with their state, and the newest 100 alerts; changes arrive as `monitor.alert` (§12) |
 | `script.*` | | | Local script files via Rust fs plugin, not sidecar |
 | `bench.synthetic` | `{rows, columns}` | `{executionId}` | The bench harness's synthetic result stream (metrics 11–13); registered only in a sidecar started with `QUERITHM_BENCH=1` (L10) |
 
@@ -410,7 +413,8 @@ single-message `query.message` stays in the contract and the webview reads both)
 rowCountHint}`), `query.resultEdit` (`{executionId, resultIndex, edit}`: the final grid-edit verdict of a result set whose
 first one was `rechecking`, §7 Grid editing; sent after `query.done`), `query.plan`, `query.done` (`{executionId, affectedRows, elapsedMs,
 serverElapsedMs?, error?}`), `session.stateChanged`, `meta.updated`, `trace.event`,
-`debug.event`, `monitor.snapshot` (full session rows each tick, new texts only), `monitor.stopped`, `session.blocking`
+`debug.event`, `monitor.snapshot` (full session rows each tick, new texts only), `monitor.stopped`, `monitor.alert` (the profile's
+alerts as they are now, and which of them to announce), `session.blocking`
 (the own-tab blocking banner), `dataPlane.state` (`{connected}`: the data plane lost or regained its reader),
 `system.noticeAdded` (a `SystemNotice` met after start — history retention's first deletion — waiting in `system.notices`), `auth.prompt`
 (`{message, verificationUrl?, userCode?}`: a device-code or browser sign-in waiting for the user, §6).
@@ -938,9 +942,10 @@ spec's tables: `profile` (no password column, ever), `schema_snapshot`, `obj`, `
 (the snippet library, user data never logged), `completion_usage` (accepted completion items per database for ranking:
 uses and the last use, at most 2,000 rows per database, deleted with the profile, never logged), and `profile_group`
 (stored connection groups: `name_key` = `GroupNames.Key`, the display name; a group is also any name a profile carries in
-`profile.group_name`, §5).
+`profile.group_name`, §5), and `monitor_alert_rule` (the activity monitor's alert rules a user changed, per profile: numbers
+only, deleted with the profile).
 
-**Schema versions.** `PRAGMA user_version` is `LocalStore.Version` (16). Opening a file written by an
+**Schema versions.** `PRAGMA user_version` is `LocalStore.Version` (17). Opening a file written by an
 older build runs the migration steps first (v1 → v2: `obj.parent_object_id` added and every
 `schema_snapshot` marked `stale`, so the next refresh lists triggers; v2 → v3: the `snippet` table; v3 → v4:
 `profile.location` and `profile.file_grant_id`, NULL — a server — for every existing profile, Phase D0a; v4 → v5:
@@ -961,7 +966,8 @@ rename — and every DuckDB `schema_snapshot` not in error marked `empty` so its
 `completion_usage.score`, seeded from the count, and `schema_snapshot.ansi_quotes` / `table_names_case_sensitive`, NULL until
 the next refresh — additive and downgrade-safe (uses an older build records count in `uses` only: after the upgrade back,
 those uses are not in the score, and the score is decayed from the newer `last_used_at`, so the gap is not applied — a
-ranking difference only), completion audit low items 2026-12-08), then
+ranking difference only), completion audit low items 2026-12-08; v16 → v17: the `monitor_alert_rule` table, created by
+Schema.sql, 2026-12-15), then
 `Schema.sql`, all in one transaction: a crash mid-migration leaves the file at its old version and the
 next open runs the steps again. A file from a newer build keeps its version, and an `obj` row whose kind this build does not
 know is left out of the snapshot and of search, never read as another kind (D4 S08).
@@ -2191,6 +2197,33 @@ loop starts before notifications that arrived ahead of the view are applied, so 
 well (W3). A data compare's run is a view under its tool tab's id (W6): a restart marks it failed like any run, the
 banner names the compare, and the tab says it was interrupted (Compare again) instead of "Reading…".
 
+**Activity monitor: health, Query Store and alerts (B8, B9, 2026-12-15).** *Health* is a secondary monitor job (every 30 s, 5 s
+limit, first to be throttled) on SQL Server and PostgreSQL; other engines' Health pane says that it is not read. The provider
+returns measurements, `HealthRules` (Core) gives the level; what the server says about itself (a suspect database, a lost slot,
+an unhealthy replica) goes first, and a value the server does not report is "Not known" with the reason, never a zero:
+
+| Measurement | Source | Warning | Critical |
+|---|---|---|---|
+| Replication lag | `dm_hadr_database_replica_states` (none for a copy the server calls unhealthy or suspended: it then reports 0 s); `pg_stat_replication.replay_lag`, on a standby the age of the last replayed commit (0 once all it received is replayed, while it still receives) | 30 s | 5 min; unhealthy or suspended |
+| Replication slot (PG) | WAL kept (`restart_lsn`), `wal_status` | 1 GB | 10 GB; `unreserved` or `lost` |
+| Transaction-ID age (PG) | `age(datfrozenxid)` per database | 500 million | 1.5 billion |
+| Log space, tempdb space (SQL Server) | used size against what the files can reach: their maximum size or the free space of their volume, whichever is less | 80 % | 95 % |
+| Memory (SQL Server) | queries waiting for a memory grant; `process_physical_memory_low` | 1 waiting; low | – |
+| Databases | SQL Server states other than ONLINE; PG databases an interrupted DROP left invalid | RECOVERING | SUSPECT, EMERGENCY, RECOVERY_PENDING; invalid |
+
+Maintenance in progress (backup, restore, DBCC; VACUUM, CREATE INDEX) is listed without a level. *Query Store* is read only when
+its pane asks, one database at a time, on the monitor connection as an interactive job; the answer stays on the monitor's model,
+so switching panes reads nothing again. Regressed = at least 1.5 times the baseline's average per execution, ordered by what the
+slowdown cost. *Alerts*: ten rules, one of each kind per profile (`AlertRules`, all off until switched on), stored in
+`store.db`, judged in the sidecar by one `ProfileAlerts` per profile. Its monitors share it and one feeds it at a time (another
+takes over when that one stops, is paused or loses its connection), so two Activity tabs announce once. A value at or over the
+threshold for the rule's waiting time fires, per database, replica or slot (at most 50 each); it resolves under 80 % of the
+threshold for 10 s; a failed read, or a database that could not be read this time, changes nothing and the rule says so; a rule that throws is marked failed and the others go
+on. An alert whose database, replica or slot the server no longer reports
+ends, which is not "resolved". A snoozed alert is listed, and announced when the snooze ends if it still fires. The last monitor's stop ends open alerts.
+Messages hold numbers, session ids and server object names only. A rule makes the monitor read what it needs while the pane is
+off. Alerts run only while an Activity tab of the server is open.
+
 ## 13. Security rules
 
 Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Security`.
@@ -2389,6 +2422,7 @@ record loops, a temp table); a 1,000,000-row, 40-column result query. 5 runs, me
 | 30 | Deadlock history, 200 events (SQL Server) | `MonitorBench` seeds 200 real deadlocks one at a time (simultaneous ones share one report); `pnpm bench` metrics `30list` / `30graph` in the webview | server read ≤ 2 s, parse ≤ 200 ms total (≤ 5 ms median per event); first paint of the list ≤ 100 ms after the events arrive; graph of a 10-process deadlock ≤ 50 ms |
 | 31 | Top queries refresh, 50,000-entry plan cache (SQL Server) / full `pg_stat_statements` (PG) | `MonitorBench` fills the cache, then times incremental and full reads | incremental ≤ 300 ms SQL Server, ≤ 100 ms PG; full ≤ 1.5 s SQL Server; sidecar delta + top-100 ≤ 20 ms |
 | 32 | Scheduler overhead | `MonitorBench`, every Phase B pane at default intervals, idle server | ≤ 1 % sidecar CPU |
+| 28h, 28q | Server health read; Query Store views over 5,000 distinct statements (SQL Server) | `MonitorBench.M28h_M28q…` (`QUERITHM_BENCH_MONITOR=1`), timed at the provider on a monitor connection: 40 health reads, 20 of each view | health ≤ 200 ms p95 (it runs between ticks, so its length is tick lag: #28's limit); a view ≤ 2 s p95. Measured 2026-12-15 (`bench/results/2026-12-15-08-02-05-monitor-windows.json`): health 27.7 ms SQL Server, 5.8 ms PostgreSQL; top 1,467 ms (median 52), regressed 30.9 ms and forced 5.4 ms (read in full, with no row to list), database list 6.9 ms |
 | 11cold.sqlite, 15.sqlite, 9.sqlite, 10.sqlite, 5.sqlite, 20.sqlite, 23.sqlite | Phase D1 per-engine ids (SQLite) | `pnpm bench -- --sqlite` (or any engine run): temp-dir files with the grant injected by the harness; 11cold = a new tab's first execute (open, hardening, `SELECT 1`), 15 samples; 15 = interrupt of a recursive CTE; 9 / 10 on 600 tables × 15 columns, 150 views, 200 triggers | as #11b, #15, #9, #10 — first run 2026-10-31 (`2026-10-31-05-28-15-linux.json`): 1.9 ms, 1.1 ms, 47.2 ms, 23.3 ms. 5 / 20 / 23 (2026-10-31, `2026-10-31-15-19-41-linux.json`): 23.6 ms p95, 3.4 ms, 563 ms — #5 is tier 2 after `a.` at 60 places in a 10,000-line script of joins over the fixture (as #5), #20 as #20 on a 100-row keyed table, #23 the #23 CSV, median of 3; before the profiled fixes they read 179 ms (statements re-split per call) and 7,792 ms (multi-row INSERTs, `2026-10-31-15-12-53-linux.json`) |
 | 11cold.duckdb, 9.duckdb, 10.duckdb, 15.duckdb, 23.duckdb, 5.duckdb, 20.duckdb | Phase D3 per-engine ids (DuckDB) | `pnpm bench -- --duckdb` (or any engine run): temp-dir files with the grant injected by the harness, each an empty file that becomes a new database; 11cold = a new tab's first execute (create, open, policy, `SELECT 1`), 15 samples; 9 / 10 on 600 tables × 15 columns, 150 views (10 = 10 views replaced); 15 = interrupt of `count(*)` over `range(1e11)`; 23 = the #23 CSV into a new table through the appender, median of 3 | as #11b, #9, #10, #15, #23 — 2026-10-31 (`2026-10-31-13-12-21-linux.json`): 81.3 ms, 54.5 ms, 71.2 ms, 1.8 ms, 788 ms (batched INSERTs: 24,090 ms, `2026-10-31-13-07-01-linux.json`). 5 / 20 as the SQLite ids (`2026-10-31-15-33-37-linux.json`): 57.7 ms p95 (264 ms before the USE / SET schema scan was kept per document), 4.5 ms |
 | 21.sqlite, 22.sqlite, 22b.sqlite | Phase D1 SQLite compare | `pnpm bench -- --sqlite`, the #9.sqlite temp-dir fixture file opened in two tabs (two connections): 21 = `schemaCompare.run` of the file with itself, both sides read in parallel (median of 3 after a warm-up); 22 = `dataCompare.start` → final `dataCompare.progress` of `q_bench_dc_a` (100k × 10, INTEGER PRIMARY KEY: the key is proven from the catalog, no scan) against `q_bench_dc_b`, a copy with 1,000 changed rows, each read on its own tab; 22b = the same rows keyed on `code`, a text column no index serves (the key proof's GROUP BY and the read's ORDER BY each sort the table in the sidecar's memory, temp_store = MEMORY); sidecar RSS delta as #22 | as #21, #22 (≤ 2 s; ≤ 1.5 s and ≤ 64 MB); 22b ≤ 3 s and ≤ 64 MB — 2026-12-09 on Windows, quiet machine (`2026-12-08-18-51-40-windows.json`, every SQLite id in target, no regression): 250 ms; 745 ms, +8 MB; 853 ms, +29 MB. #22 before the read-ahead and synchronous NULL checks (profiled with `dotnet-trace`, §16 "SQLite compare follow-ups"): interleaved A/B, 25 samples each, median 1,515 → 785 ms |
@@ -2595,7 +2629,12 @@ without a UI stall.
 | Snippet prefixes | `prefix UNIQUE` | unique ignoring case per dialect, for user snippets and built-ins alike (a dialect-free snippet overlaps every dialect); checked in the save transaction, not by an index | Typing a prefix must pick one snippet |
 | Integration / bench fixture host | `localhost` | `QUERITHM_IT_MSSQL_HOST` overrides the SQL Server fixture's host for the integration tests and `pnpm bench`, `QUERITHM_IT_PG_HOST` the PostgreSQL one for the integration tests (default `localhost`; on the Windows dev box a PostgreSQL connect via localhost took 2.3 s, via 127.0.0.1 41 ms) | On a Windows dev machine `localhost` did not reach Docker's loopback-published 14333 through SqlClient while `127.0.0.1` / `::1` did; the default is unchanged |
 | Monitor payload (Phase B) | Arrow for row sets | `monitor.snapshot` is JSON: the full session list every tick (≤ 1,000 rows), statement texts once (content-hash `TextId`, 4 KB previews; `monitor.texts` refetches) | A few hundred small rows per tick that the webview diffs by `SessionKey`; metric 28 bounds the payload. Query result rows still travel only as Arrow |
-| Monitor panes | `MonitorPanes` `[Flags]` enum | `MonitorPane[]` (one camelCase name per pane); `queryStore` / `health` reserved and refused | The contract generator emits enums as string unions and the wire format writes names, so a flags value would not round-trip |
+| Monitor panes | `MonitorPanes` `[Flags]` enum | `MonitorPane[]` (one camelCase name per pane); `queryStore` is refused in `panes`: it is read on demand (2026-12-15) | The contract generator emits enums as string unions and the wire format writes names, so a flags value would not round-trip |
+| Monitor alerts (B9, 2026-12-15) | plan: rules in `store.db`, one notification per episode, snooze | Snoozes and the alert list live in the sidecar's memory and end with it; only the rules are stored. No background watcher and no OS notifications: alerts need an open Activity tab, and the pane says so. The Deadlocks rule replaces the built-in new-deadlock toast while it is on | Owner decision 2026-12-15: alerts stop with the tab, nothing runs in the background — a watcher would hold a connection to a server nobody looks at (Prod above all) |
+| Query Store summary over all databases (2026-12-15) | plan: a later, explicit action | Not built: one database at a time | Owner decision 2026-12-15: not needed for now. If it comes: at most 20 databases, cancellable, with progress and failure per database |
+| ClickHouse monitor when the server is gone (2026-12-15) | a dropped connection reconnects with back-off | `IActivityProvider.ServerUnreachable`: a request that got no HTTP answer, or three ticks in a row that time out (`ConnectionNeverCloses`), is a lost connection (reconnecting, 1 s → 30 s) | Over HTTP `DbConnection.State` stays Open, so a stopped server showed as a failing tick forever and the connection-lost alert could not fire |
+| PostgreSQL lock-wait age in session rows (2026-12-15) | rows carry the wait event only | `ActivityRow.WaitMs` of a session waiting for a lock = now − `pg_locks.waitstart` (its statement's start before PostgreSQL 14; 0 when 14 or later gives no start yet), from one read of `pg_locks` per tick, made only when a session waits | Without it the blocked-session rule had nothing to judge, and the own-tab banner never showed on PostgreSQL while an Activity tab was open: the monitor answered "0 ms", under the banner's 5 s |
+| Monitor fixtures of their own (2026-12-15) | one fixture | compose profile `monitor-extra` + `QUERITHM_IT_MONITOR_EXTRA=1` (`MonitorExtraTests`): PostgreSQL with room for 1,300 sessions and a streaming standby, and one whose clock libfaketime shifts by 3 h 25 min in another time zone. SQL Server ignores a shifted clock, so there the client moves: `node scripts/bench/skewed-client.mjs` runs the test process in a container that reads a shifted time of day | S2 and S11 could not be shown on one host clock and 600 connections |
 | Own-session marker | `ActivityRow.OwnTabId` | `OwnSessionId` (the webview maps it to its tab) | The sidecar knows sessions, not tabs |
 | SQL Server `KILL` | parameterised statements only | `KILL <n>` with a validated integer literal (1–32767) inside a parameterised identity check (`IF EXISTS(… login_time = @start AND is_user_process = 1) KILL n`) | `KILL` takes no variable; the literal is built only from a parsed integer, never from client text (K22) |
 | Monitor on Prod | Prod guards on every write | the monitor connects to Prod profiles without a prompt; its connection is read-only by settings (READ UNCOMMITTED, `LOCK_TIMEOUT 2000`, `DEADLOCK_PRIORITY LOW` / PG `statement_timeout 5s`, `lock_timeout 2s`); cancel and terminate on Prod need the typed confirm (`GuardReason.ProdWrite`) | Watching changes nothing; killing does |

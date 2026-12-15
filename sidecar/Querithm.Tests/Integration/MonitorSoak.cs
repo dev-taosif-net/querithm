@@ -22,7 +22,7 @@ public class MonitorSoak
     {
         if (engine == Engine.Mssql)
         {
-            await using var c = new SqlConnection($"Server={TestHost.MssqlHost},14333;Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=soak-count");
+            await using var c = new SqlConnection($"Server={TestHost.MssqlHost},{TestHost.MssqlPort};Database=master;User ID=sa;Password={TestHost.MssqlPassword};TrustServerCertificate=True;Encrypt=Optional;Pooling=false;Application Name=soak-count");
             await c.OpenAsync();
             await using var cmd = c.CreateCommand();
             cmd.CommandText = "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE program_name = N'Querithm Monitor'";
@@ -61,6 +61,10 @@ public class MonitorSoak
         foreach (var p in new[] { ms, ms, pg, pg })
             ids.Add((await host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000 })).MonitorId);
         foreach (var id in ids) await host.Rpc.MonitorHistorySettings(new HistorySettingsParams { MonitorId = id, RetentionMinutes = HistoryMinutes });
+        // Alerts (B9) run through the whole soak: the load's standing blocking pair keeps the rule firing on both engines.
+        foreach (var id in new[] { ids[0], ids[2] })
+            await host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules = [new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 5 },
+                new AlertRule { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 60 }, new AlertRule { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 30 }] });
         var loads = new[] { await MonitorBench.ActiveLoadAsync(Engine.Mssql), await MonitorBench.ActiveLoadAsync(Engine.Pg) };
         // P2 (PostgreSQL): a write transaction older than 10 min is a high rollback risk; the soak gives it the time.
         var writer = new NpgsqlConnection($"Host=127.0.0.1;Port=54329;Database=postgres;Username=postgres;Password={TestHost.PgPassword};Pooling=false;Application Name=soak-p2");

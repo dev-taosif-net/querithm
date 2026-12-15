@@ -124,7 +124,7 @@ public class MonitorSecurityTests
             Assert.Equal("invalid", (await Assert.ThrowsAsync<QuerithmException>(() => svc.KillAsync(Kill(id, 55, instance: inst)))).Code);
         Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => svc.Start(new MonitorStartParams { ProfileId = "p", IntervalMs = 500 })).Code);
         Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => svc.Texts(new MonitorTextsParams { MonitorId = id, Ids = ["zz"] })).Code);
-        Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => svc.SetPanes(new MonitorSetPanesParams { MonitorId = id, Panes = [MonitorPane.Health] })).Code);
+        Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => svc.SetPanes(new MonitorSetPanesParams { MonitorId = id, Panes = [MonitorPane.QueryStore] })).Code);
         Assert.Equal("invalid", (await Assert.ThrowsAsync<QuerithmException>(() => svc.DeadlocksAsync(new DeadlocksParams { MonitorId = id, FromMs = 0, ToMs = 9 * 86_400_000L }))).Code);
         Assert.Equal("invalid", Assert.Throws<QuerithmException>(() => svc.HistorySettings(new HistorySettingsParams { MonitorId = id, RetentionMinutes = 61 })).Code);
         await svc.DisposeAsync();
