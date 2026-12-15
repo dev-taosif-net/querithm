@@ -2,7 +2,7 @@
 // variable (§11: variable values are not available in Trace; this is the supported way to inspect state).
 import { editorForTab, focusedEditor, getModel } from "./editors";
 import type { monaco } from "./monaco";
-import { identifierAt, resolveObjectAt, wordSpanAt } from "./completion";
+import { columnsInsertion, identifierAt, resolveObjectAt } from "./completion";
 import { docContext, schemaAtOffset, useSchemaAt } from "./providers";
 import { openDefinition } from "../app/actions";
 import { useTabs } from "../store/tabs";
@@ -89,12 +89,13 @@ export function duplicateLine(tabId?: string) {
 
 /**
  * Completion audit Phase 1 item 8: the column picker at the cursor of `ed` (the focused editor: a notebook cell's too).
- * The picked columns, joined with ", ", replace the selection, else go in at the caret, as one undoable edit. Only from
- * the completion list (`replaceWord`) do they also replace the word being typed: from the command palette the word at
- * the caret is the user's text (`SELECT * FROM orders|` keeps `orders`), and is never split or joined to the columns:
+ * The picked columns, joined with ", ", replace the selection, else go in at the caret, as one undoable edit. The word
+ * at the caret is the user's text (`SELECT * FROM orders|` keeps `orders`), and is never split or joined to the columns:
  * with the caret inside a word (`Ord|ers`) they go in after it, and right before a word (`SELECT |FROM`) a space follows.
+ * From the completion list (`replaceWord`) the item has already replaced the word typed when this runs, so the same rule
+ * applies to what is left (the option says where the call came from; it no longer changes the place).
  */
-export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, o: { replaceWord?: boolean } = {}) {
+export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, _o: { replaceWord?: boolean } = {}) {
   const model = ed?.getModel();
   const pos = ed?.getPosition();
   if (!ed || !model || !pos) return;
@@ -113,21 +114,19 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, o
     : { startLineNumber: pos.lineNumber, startColumn: pos.column, endLineNumber: pos.lineNumber, endColumn: pos.column };
   let lead = "";
   let trail = "";
-  if (!selected && o.replaceWord) {
-    range = { ...range, startColumn: model.getWordUntilPosition(pos).startColumn };
-  } else if (!selected) {
-    // The name touching the caret is the user's (palette), read from the engine's tokens so a quoted or dotted name is
-    // one (`[Order Details]`, `dbo.Orders`): the columns go after it when the caret is inside it or at its end, with a
-    // space between (`SELECT|`, `WHERE Ord|`, `Ord|ers`: whether a comma belongs there depends on what the name is, which
-    // the user sees and the picker does not decide), and before it, with a space, at its start.
-    const span = wordSpanAt(text, at, ctx.dialect);
-    if (span && span.start < at) {
-      const end = model.getPositionAt(span.end);
-      range = { startLineNumber: end.lineNumber, startColumn: end.column, endLineNumber: end.lineNumber, endColumn: end.column };
-      lead = " ";
-    } else if (span) {
-      trail = " ";
-    }
+  if (!selected) {
+    // The name touching the caret is the user's, read from the engine's tokens so a quoted or dotted name is one
+    // (`[Order Details]`, `dbo.Orders`): the columns go after it when the caret is inside it or at its end, with a space
+    // between (`SELECT|`, `WHERE Ord|`, `Ord|ers`: whether a comma belongs there depends on what the name is, which the
+    // user sees and the picker does not decide), and before it, with a space, at its start; a space on each side that
+    // touches a token (sqlText.ts columnsInsertion). From the completion list (`replaceWord`) the item has already
+    // replaced the word typed (its token-aware range): the same rule then reads what is left around the caret, so
+    // `SELECT |FROM` no longer gives `TotalFROM` (Monaco's regex word was replaced up to the caret, OPEN-ITEMS 2026-12-08).
+    const place = columnsInsertion(text, at, ctx.dialect);
+    const p = model.getPositionAt(place.at);
+    range = { startLineNumber: p.lineNumber, startColumn: p.column, endLineNumber: p.lineNumber, endColumn: p.column };
+    if (place.lead) lead = " ";
+    if (place.trail) trail = " ";
   }
   const picked = await ask<string[] | null>((resolve) => ({ kind: "columnPicker", choices, resolve }));
   if (!picked?.length || model.isDisposed()) return;

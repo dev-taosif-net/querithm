@@ -6,7 +6,7 @@ import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { expressionStartsAt } from "./completion/expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions, type Token } from "./completion/lexer";
+import { getStream, isNameChar, isSpace, retainTokenStreams, withLexOptions, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
@@ -540,21 +540,29 @@ export function wordEndAt(text: string, offset: number, open = "", quotedEnd = -
 }
 
 /**
- * The closed quoted name `t` the cursor (at `offset`) is in ends at a closing quote of its own: what lies between the
- * cursor and that quote, lexed, holds no list or statement punctuation (`,` `;` `(` `)`), operator, string or quoted
- * name. `"Cust|, "Name"`: the lexer closes the name at the next name's opening quote, and `, ` is between.
- * `[Order| Details]` and `[a|]]b]` (a doubled quote) end at their own.
+ * The closed quoted name `t` the cursor (at `offset`) is in ends at a closing quote of its own. The lexer closes an
+ * unclosed name at the next name's opening quote: `"Cust|, "Name"` lexes `"Cust, "` as one name, `[Cust|, [Name]` as
+ * `[Cust, [Name]`. A bracketed name: not its own when a `[` lies between the cursor and the `]` (the next name's
+ * opening). A `"…"` or `` `…` `` name: not its own when a name follows that quote glued (it opens one: `"Name"`) and a
+ * list or statement sign, a space or an operator other than `-` lies between. A closed name may hold `-`, `(` or `,`
+ * itself (`[E|-mail]`, `"e|-mail"`, `"e|(x)"`): those were taken for the sign of an unclosed one, and the item replaced
+ * the name up to the cursor only (`[Email]-mail]`, OPEN-ITEMS 2026-12-08). `[Order| Details]` and `[a|]]b]` (a doubled
+ * quote) end at their own.
  */
 export function closesOwnName(text: string, offset: number, t: Token, dialect: Dialect): boolean {
+  void dialect; // the quote characters say it all; kept for the callers' shape
   if (t.open || t.end - 1 <= offset) return true;
   if (t.end - offset > 256) return false; // as wordEndAt: a quote that far is not this name's
   const close = text[t.end - 1];
-  for (const x of tokenize(text.slice(offset, t.end - 1), dialect)) {
-    // A doubled closing quote is the name's own character (`]]` lexes as two `]` operators, `""` as an empty name).
-    if (x.kind === "operator" && x.value === close) continue;
-    if (x.kind === "qident" && x.value === "" && x.end - x.start === 2 && text[offset + x.start] === close) continue;
-    if (x.kind === "operator" || x.kind === "string" || x.kind === "qident") return false;
-    if (x.kind === "punct" && (x.value === "," || x.value === ";" || x.value === "(" || x.value === ")")) return false;
+  const between = text.slice(offset, t.end - 1);
+  if (close === "]") return !between.includes("[");
+  // The closing quote followed by a name glued to it opens that name; otherwise it closes this one.
+  if (t.end >= text.length || !isNameChar(text.charCodeAt(t.end))) return true;
+  for (let i = 0; i < between.length; i++) {
+    const ch = between[i];
+    // A doubled quote is the name's own character (`"a""b"`).
+    if (ch === close && between[i + 1] === close) { i++; continue; }
+    if (ch === close || ",;()+*/=<>|&!%^~'".includes(ch) || isSpace(ch.charCodeAt(0))) return false;
   }
   return true;
 }

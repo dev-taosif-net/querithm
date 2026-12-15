@@ -2373,6 +2373,42 @@ describe("completion provider: code audit 2026-11-26", () => {
     expect(completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf)).not.toContain("CustomerId");
   });
 
+  // OPEN-ITEMS 2026-12-08: closesOwnName took a `-`, `(` or `,` inside a closed quoted name for the sign of an unclosed
+  // one, so the item replaced the name up to the caret only (`[Email]-mail]`).
+  it.each([
+    ["tsql", "select [E", "-mail] from dbo.Customers", "Email", "select [Email] from dbo.Customers"],
+    ["pg", 'select "e', '-mail" from public.customers', "email", 'select "email" from public.customers'],
+    ["pg", 'select "e', '(x)" from public.customers', "email", 'select "email" from public.customers'],
+    ["pg", 'select "e', ',x", 1 from public.customers', "email", 'select "email", 1 from public.customers'],
+    ["mySql", "select `S", "-x` from Customers", "Status", "select `Status` from Customers"],
+  ] as const)("%s: a closed quoted name holding - ( or , is replaced whole: %s|%s", (d, head, tail, label, want) => {
+    vi.useFakeTimers();
+    useSettings.setState({ tier2: false });
+    const text = head + tail;
+    const m = d === "mySql" ? mysqlDoc(text) : doc(d, text);
+    const item = completion(DIALECTS[d].language).provideCompletionItems(m, pos(m, head.length)).suggestions.find((s: any) => labelOf(s) === label);
+    expect(item, d).toBeDefined();
+    expect(apply(text, item)).toBe(want);
+  });
+  it("closesOwnName: on every quote, a name's own `-` ( , is no sign of an unclosed one; the next name's opening quote is", () => {
+    for (const [d, text] of [
+      ["tsql", "[E|-mail]"], ["sqlite", "[E|-mail]"], ["pg", '"e|-mail"'], ["oracle", '"E|-MAIL"'], ["duckDb", '"e|(1)"'], ["cockroachDb", '"e|,x"'],
+      ["mySql", "`e|-mail`"], ["clickHouse", "`e|-mail`"], ["clickHouse", '"e|-mail"'],
+    ] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const t = { kind: "qident", start: 0, end: src.length, value: src.slice(1, -1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(true);
+    }
+    // Still not its own: the lexer closed the name at the next one's opening quote.
+    for (const [d, text, end] of [["pg", '"Cust|, "Name"', 8], ["mySql", "`Cust|, `Name`", 8], ["pg", '"Cust|, upper("x")', 14]] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const t = { kind: "qident", start: 0, end, value: src.slice(1, end - 1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(false);
+    }
+  });
+
   it("R3-4: still, an opened quote around a name with a space is replaced up to its own closing quote", () => {
     vi.useFakeTimers();
     useSettings.setState({ tier2: false });

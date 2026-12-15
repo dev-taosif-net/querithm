@@ -473,6 +473,89 @@ function linkFollows(text: string, end: number, dialect: Dialect): boolean {
   return t !== undefined && t.start === end && t.kind === "operator" && t.value === "@";
 }
 
+/** A token a picked column list would join into one word with, glued before it (`Total[b]`, `'x'OrderId`, `COUNT(*)X`). */
+function gluesBefore(t: Token): boolean {
+  switch (t.kind) {
+    case "ident": case "qident": case "keyword": case "variable": case "param": case "number": case "string": return true;
+    case "punct": return t.value === ")";
+    case "operator": return t.value === "*"; // `t.*|`
+    default: return false;
+  }
+}
+
+/** A token a picked column list would join into one word with, glued after it (`Total[b]`, `TotalFROM`, `Total(…)`). */
+function gluesAfter(t: Token): boolean {
+  switch (t.kind) {
+    case "ident": case "qident": case "keyword": case "variable": case "param": case "number": case "string": return true;
+    case "punct": return t.value === "(";
+    default: return false;
+  }
+}
+
+/**
+ * Where a list of picked columns goes for a caret at `offset` ("Pick columns…", from the command palette or from the
+ * completion list once its item removed the word typed), and whether a space must come before (`lead`) or after it
+ * (`trail`). The name touching the caret is the user's, read on the engine's tokens (wordSpanAt): with the caret inside
+ * it or at its end the columns go after it, past a call's parentheses or a dangling dot glued to it (`COUNT|(*)`,
+ * `dbo|.`); at its start, at the caret. A space keeps them apart from any token they would join on either side: a name,
+ * a literal, `)` or `t.*` before, a name, a literal or `(` after (`[a]|[b]`, T-SQL `1|abc`). Inside a string, a comment
+ * or an unclosed quoted name the caret's place is kept as it is.
+ */
+export function columnsInsertion(text: string, offset: number, dialect: Dialect): { at: number; lead: boolean; trail: boolean } {
+  const plain = { at: offset, lead: false, trail: false };
+  if (typeof text !== "string" || !Number.isFinite(offset) || offset < 0 || offset > text.length) return plain;
+  try {
+    const d = norm(dialect);
+    const region = sqlRegionAtOffset(text, offset, d);
+    const src = region.text;
+    const T = getStream(src, d).code;
+    const span = wordSpanAt(text, offset, d);
+    let at = region.offset;
+    let pastGlued = false;
+    if (span && span.start < offset) {
+      at = span.end - region.base;
+      const k = firstStartingAtOrAfter(T, at);
+      const next = T[k];
+      if (next && next.start === at && isPunct(next, "(")) {
+        // `COUNT|(*)`: the call's arguments belong to the name (a list left open: up to what was typed).
+        let depth = 0;
+        let j = k;
+        for (; j < T.length; j++) {
+          if (isPunct(T[j], "(")) depth++;
+          else if (isPunct(T[j], ")") && --depth === 0) break;
+        }
+        at = j < T.length ? T[j].end : at;
+        pastGlued = j < T.length;
+      } else if (next && next.start === at && isPunct(next, ".")) {
+        at = next.end; // `dbo|. FROM`: a qualifier whose name is not typed yet
+        pastGlued = true;
+      }
+    }
+    const k = firstStartingAtOrAfter(T, at);
+    const before = T[k - 1];
+    const after = T[k];
+    // The caret inside a token (a string, an unclosed quoted name): its place is kept, nothing glued to it.
+    if (before && before.end > at) return plain;
+    return {
+      at: at + region.base,
+      lead: pastGlued || (!!before && before.end === at && gluesBefore(before)),
+      trail: !!after && after.start === at && gluesAfter(after),
+    };
+  } catch {
+    return plain;
+  }
+}
+
+/** First index in `T` whose token starts at or after `pos`. */
+function firstStartingAtOrAfter(T: Token[], pos: number): number {
+  let lo = 0, hi = T.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (T[mid].start < pos) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
 export interface ResolvedAt {
   object?: SnapObject;
   column?: { table: SnapObject; name: string };

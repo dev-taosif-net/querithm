@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { IDX, at } from "./fixture";
-import { detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters, wordSpanAt } from "../sqlText";
+import { columnsInsertion, detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters, wordSpanAt } from "../sqlText";
 import type { Dialect } from "../../../ipc/contract";
 
 const bounds = (sql: string, dialect: "tsql" | "pg" = "tsql") => {
@@ -302,5 +302,39 @@ describe("wordSpanAt: the name touching the caret, whole (Pick columns, 2026-12-
     expect(wordSpanAt("SELECT a", -1, "tsql")).toBeNull();
     expect(wordSpanAt("SELECT a", 99, "tsql")).toBeNull();
     expect(wordSpanAt("SELECT a", Number.NaN, "tsql")).toBeNull();
+  });
+});
+
+// OPEN-ITEMS 2026-12-08 ("Pick columns…" palette nits): where the picked columns go and the spaces around them, so
+// they neither split nor join a token, on every engine's tokens.
+describe("columnsInsertion: the place and the spaces for picked columns", () => {
+  const place = (sql: string, dialect: Dialect = "tsql") => {
+    const { text, offset } = at(sql);
+    const p = columnsInsertion(text, offset, dialect);
+    return `${text.slice(0, p.at)}${p.lead ? "␣" : ""}C${p.trail ? "␣" : ""}${text.slice(p.at)}`;
+  };
+  it.each([
+    ["tsql", "SELECT [a]|[b] FROM t", "SELECT [a]␣C␣[b] FROM t"],
+    ["tsql", "SELECT 1|abc", "SELECT 1␣C␣abc"],
+    ["tsql", "SELECT COUNT|(*) FROM t", "SELECT COUNT(*)␣C FROM t"],
+    ["pg", "SELECT count|(x, (1)) FROM t", "SELECT count(x, (1))␣C FROM t"],
+    ["tsql", "SELECT dbo|. FROM t", "SELECT dbo.␣C FROM t"],
+    ["tsql", "SELECT 'abc'| FROM t", "SELECT 'abc'␣C FROM t"],
+    ["pg", "SELECT t.*| FROM t", "SELECT t.*␣C FROM t"],
+    ["mySql", "SELECT `a`|b FROM t", "SELECT `a`␣C␣b FROM t"],
+    ["oracle", 'SELECT |"Name" FROM t', 'SELECT C␣"Name" FROM t'],
+    ["sqlite", "SELECT |(SELECT 1)", "SELECT C␣(SELECT 1)"],
+    ["duckDb", "SELECT a, |b FROM t", "SELECT a, C␣b FROM t"],
+    ["clickHouse", "SELECT a|, b FROM t", "SELECT a␣C, b FROM t"],
+    ["cockroachDb", "SELECT | FROM t", "SELECT C FROM t"],
+    // The caret's place is kept inside a string, a comment or a token the caret splits.
+    ["tsql", "SELECT 'ab|c'", "SELECT 'abC|c'".replace("|", "")],
+    ["tsql", "SELECT N|'abc'", "SELECT NC'abc'"],
+    ["pg", "SELECT 1 -- no|te", "SELECT 1 -- noCte"],
+  ] as const)("%s: %s", (dialect, sql, want) => {
+    expect(place(sql, dialect)).toBe(want);
+  });
+  it("an offset out of range is kept as given, with no space", () => {
+    expect(columnsInsertion("SELECT a", 99, "tsql")).toEqual({ at: 99, lead: false, trail: false });
   });
 });
