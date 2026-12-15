@@ -802,6 +802,13 @@ public class MonitorAlertsTests
         Assert.Equal(AlertRuleState.Ok, View(rig, id, AlertRuleKind.ConnectionLost).State);
         Assert.DoesNotContain("top", rig.Activity.Calls); // the smallest question, not the query log
         NoAnswer(rig);
+        if (noGrants) // the driver cuts its socket at the limit and reports that, not a cancel: no answer either
+            rig.Provider.Handler = async (cmd, ct) =>
+            {
+                if (cmd.CommandText != "SELECT 1") return FakeResult.None;
+                try { await Never(ct); } catch (OperationCanceledException) { throw new IOException("The response ended prematurely."); }
+                return FakeResult.None;
+            };
         rig.Activity.Session!.OnLocks = Never;
         rig.Provider.OnOpen = _ => throw new HttpRequestException("no route");
         rig.Clock.Run(60_000);

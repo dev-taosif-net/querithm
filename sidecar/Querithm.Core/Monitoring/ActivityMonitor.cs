@@ -970,6 +970,8 @@ public sealed class ActivityMonitor : IAsyncDisposable
             await cmd.ExecuteScalarAsync(bound.Token).ConfigureAwait(false);
             return null;
         }
+        // Cut short: no answer, however the driver words it (ClickHouse closes the socket under the read).
+        catch (Exception ex) when (bound.IsCancellationRequested) { return ex as OperationCanceledException ?? new OperationCanceledException(ex.Message, ex); }
         catch (Exception ex) { return ex is OperationCanceledException || IsLost(ex) || Activity.CredentialsRejected(ex) ? ex : null; }
     }
 
