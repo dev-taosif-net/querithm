@@ -57,5 +57,6 @@ describe("fill handle: 100,000 cells (§14 #40fill)", () => {
     const out = process.env.QUERITHM_TIMING_OUT;
     if (out) appendFileSync(out, `fill ${MAX_FILL_CELLS} cells: whole median ${median(whole).toFixed(1)} ms (min ${Math.min(...whole).toFixed(1)}, max ${Math.max(...whole).toFixed(1)}); setCells median ${median(set).toFixed(1)} ms (min ${Math.min(...set).toFixed(1)}, max ${Math.max(...set).toFixed(1)})\n`);
     expect(median(whole)).toBeLessThan(CEILING_MS);
-  });
+    // Seven fills of 100,000 cells and a 50,000-row set: past the default 5 s when the suite runs in parallel.
+  }, 30_000);
 });
