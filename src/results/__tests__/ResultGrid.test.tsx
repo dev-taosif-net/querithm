@@ -1769,11 +1769,111 @@ describe("Go to column and the footer's column readout", () => {
     const h = handle();
     render(<ResultGrid rs={rs} executionId="e1" handleRef={h} />);
     act(() => h.current!.goToColumn!(1));
-    expect(scrollTo).toHaveBeenCalledWith(1, 0);
     expect(P().gridSelection.current).toBeUndefined();
     scrollTo.mockClear();
     act(() => h.current!.goToColumn!(9));
     expect(scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("an empty 40-column set (or a filter that hides every row) scrolls by the summed column offsets", () => {
+    // Regression: Glide's scrollTo reads the bounds of row 0, which does not exist, and returns without scrolling.
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch(Array.from({ length: 40 }, (_, i) => ({ name: `column_${i}`, type: new Int32(), values: [] as number[] }))));
+    rs.finish(false);
+    const h = handle();
+    render(<ResultGrid rs={rs} executionId="e-empty" handleRef={h} />);
+    const scroll = screen.getByTestId("scroll");
+    const marker: number = P().rowMarkers.width;
+    const view = 400;
+    Object.defineProperty(scroll, "clientWidth", { configurable: true, value: marker + view });
+    const off = columnOffsets(P().columns.map((c: { width: number }) => c.width));
+    // Right of the view: its right edge lands on the view's right edge.
+    act(() => h.current!.goToColumn!(30));
+    expect(scroll.scrollLeft).toBe(off[31] - view);
+    // Left of the view: its left edge lands on the view's left edge.
+    act(() => h.current!.goToColumn!(2));
+    expect(scroll.scrollLeft).toBe(off[2]);
+    // Already in view: no scroll.
+    act(() => h.current!.goToColumn!(3));
+    expect(scroll.scrollLeft).toBe(off[2]);
+    expect(P().gridSelection.current).toBeUndefined();
+  });
+
+  /** Stubs for a band over a 1000 × 600 grid whose scroll area starts at x = 100, rows numbered in 44 px (scale 1). */
+  function bandStubs(frames: FrameRequestCallback[], boxLeft = 0) {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (frames.push(f), frames.length));
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const left = this.hasAttribute("data-q-grid-font") ? boxLeft : 0;
+      return { left, right: 1000, top: 0, bottom: 600, x: left, y: 0, width: 1000 - left, height: 600, toJSON: () => ({}) };
+    });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(990);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(590);
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(5000);
+    getBounds.mockImplementation((col?: number) => col === undefined ? { x: 100, y: 50, width: 5000, height: 2000 }
+      : col === -1 ? { x: 100, y: 50, width: 45, height: 28 } : { x: 0, y: 50, width: P().columns[col].width + 1, height: 28 });
+    return () => act(() => { for (const f of frames.splice(0)) f(0); });
+  }
+
+  it("the band lives in the grid's own stacking context, so the Explorer flyout and Glide's search box paint over it", () => {
+    const frames: FrameRequestCallback[] = [];
+    // The grid's box starts 60 px into the window (the Explorer beside it): the band is placed within the box.
+    const runFrames = bandStubs(frames, 60);
+    try {
+      const h = handle();
+      const { container } = render(<ResultGrid rs={wide()} executionId="e-stack" handleRef={h} />);
+      const box = container.querySelector<HTMLElement>("[data-q-grid-font]")!;
+      act(() => h.current!.goToColumn!(2));
+      runFrames();
+      const band = document.querySelector<HTMLElement>("[data-q-col-flash]")!;
+      // Regression: the band was the body's last child at z-30, over the flyout (also z-30, earlier in the body).
+      expect(band.parentElement).toBe(box);
+      expect(box.className).toMatch(/(^| )relative( |$)/);
+      expect(box.className).toMatch(/(^| )isolate( |$)/);
+      const [w0, w1] = [0, 1].map((c) => P().columns[c].width as number);
+      expect([band.style.left, band.style.top]).toEqual([`${144 + w0 + w1 - 60}px`, "50px"]);
+    } finally {
+      getBounds.mockReset();
+    }
+  });
+
+  it("the band follows a panel resize while it shows (the grid's ResizeObserver)", () => {
+    resized = [];
+    vi.stubGlobal("ResizeObserver", FakeRO);
+    const frames: FrameRequestCallback[] = [];
+    const runFrames = bandStubs(frames);
+    try {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e-resize" handleRef={h} />);
+      act(() => h.current!.goToColumn!(2));
+      runFrames();
+      const band = document.querySelector<HTMLElement>("[data-q-col-flash]")!;
+      expect(band.style.height).toBe("540px");
+      // The panel gets shorter: the scroller's client area is 290 px tall now, and the band ends there.
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(290);
+      act(() => resized.forEach((f) => f()));
+      runFrames();
+      expect(band.style.height).toBe("240px");
+    } finally {
+      getBounds.mockReset();
+    }
+  });
+
+  it("Reduce visual effects (Appearance) gives the band its calm variant: no pulse, as reduced motion does", () => {
+    const frames: FrameRequestCallback[] = [];
+    bandStubs(frames);
+    try {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e-calm" handleRef={h} />);
+      act(() => h.current!.goToColumn!(2));
+      expect(document.querySelector<HTMLElement>("[data-q-col-flash]")!.classList.contains("q-col-flash-calm")).toBe(false);
+      act(() => useSettings.setState({ reducedDecorations: true }));
+      act(() => h.current!.goToColumn!(1));
+      expect(document.querySelector<HTMLElement>("[data-q-col-flash]")!.className).toBe("q-col-flash q-col-flash-calm");
+    } finally {
+      useSettings.setState({ reducedDecorations: defaultSettings.reducedDecorations });
+      getBounds.mockReset();
+    }
   });
 
   it("a band pulses over the column it lands on: placed once the grid has drawn the scroll, follows it, gone on the next jump or unmount", () => {

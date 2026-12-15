@@ -1865,13 +1865,13 @@ stay; whole-row selections stay only when the cursor keeps its row, so Copy and 
 the cursor) and focuses the grid; Esc gives focus back to where it was, or to the grid when that control is gone (the
 palette, a menu item), and Tab leaves the box for the grid. The list shows at most 200 columns ("N more — keep
 typing"). Where the jump lands is marked: a band in the accent color covers the column, stronger over its header,
-pulses twice and fades out in 1.6 s (`columnFlash.ts`, plain DOM portaled to the body at z-30, under dialogs and the
-palette, so it renders no React). Its x comes from live DOM values (`getBounds()` without a cell reads `scrollLeft`
+pulses twice and fades out in 1.6 s (`columnFlash.ts`, plain DOM placed in the grid's own box, `relative isolate`, so
+the Explorer flyout, dialogs, the palette and Glide's search box paint over it, and it renders no React). Its x comes from live DOM values (`getBounds()` without a cell reads `scrollLeft`
 now; a cell's bounds use Glide's React state, a scheduler task behind the scroll event), so it follows the column if
 the grid scrolls meanwhile; it stays inside the scroller's client area (never over its scrollbars), right of the row
 numbers and down to the last row (header plus the rows' height under the live content top), moves when columns move
-without a scroll (a batch, the row numbers growing a digit, a resize, a font), and goes on the next jump or when the
-grid goes (a band that ended on its own is let go, so scrolling then schedules nothing). With reduced motion it does not pulse: it shows, then fades once. The readout reads only refs on scroll: column offsets are summed when widths change, the viewport width
+without a scroll (a batch, the row numbers growing a digit, a resize, a font, a panel resize), and goes on the next jump or when the
+grid goes (a band that ended on its own is let go, so scrolling then schedules nothing). With reduced motion, or the app's "Reduce visual effects", it does not pulse: it shows, then fades once. On a set with no rows (or a filter that hides them all) Glide's `scrollTo` cannot scroll (it reads row 0), so the jump scrolls by the summed column offsets. The readout reads only refs on scroll: column offsets are summed when widths change, the viewport width
 comes from a ResizeObserver, and a width change or a resize updates the readout without waiting for a scroll.
 
 Monaco models are created once per tab and disposed on close; switching tabs calls `editor.setModel()` on a shared

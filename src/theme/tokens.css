@@ -1822,11 +1822,13 @@ select {
 .monaco-editor :is(.monaco-hover .markdown-hover, .suggest-details .docs) td:last-child em { color: var(--q-muted); }
 
 /* Go to column's landing band (src/results/columnFlash.ts): over the column the grid scrolled to, stronger over its
-   header, two pulses in the accent color, then gone. Reduced motion: no pulse, one steady fade. */
+   header, two pulses in the accent color, then gone. Reduced motion or the app's "Reduce visual effects": no pulse, one
+   steady fade. */
 .q-col-flash {
-  position: fixed;
-  /* Under dialogs and the palette (z-40 in the app root, earlier in the body than this band). */
-  z-index: 30;
+  /* In the grid's box (relative, isolate: its own stacking context), so the auto-hide Explorer flyout (z-30), dialogs
+     and the palette paint over it. Above the grid's canvas; under Glide's search box (raised below). */
+  position: absolute;
+  z-index: 1;
   pointer-events: none;
   border-radius: 3px;
   background: linear-gradient(
@@ -1852,6 +1854,9 @@ select {
   0%, 55% { opacity: 1; }
   100% { opacity: 0; }
 }
+.q-col-flash.q-col-flash-calm { animation: q-col-flash-calm 1600ms linear forwards; box-shadow: inset 0 0 0 2px var(--q-accent); }
 @media (prefers-reduced-motion: reduce) {
   .q-col-flash { animation: q-col-flash-calm 1600ms linear forwards; box-shadow: inset 0 0 0 2px var(--q-accent); }
 }
+/* Glide's search box (Ctrl+F in the grid) stays over the band: its wrapper has no z-index of its own. */
+.q-grid-box :has(> .gdg-search-bar-inner) { z-index: 2; }

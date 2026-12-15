@@ -61,6 +61,22 @@ describe("startColumnFlash", () => {
     expect(byTimer).toHaveBeenCalledTimes(1);
   });
 
+  it("is placed in its host, at the host's offset, and takes the calm class when asked (Reduce visual effects)", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue({ left: 4, top: 7, right: 0, bottom: 0, x: 4, y: 7, width: 0, height: 0, toJSON: () => ({}) });
+    const f = startColumnFlash(() => rect, 3, undefined, { host, calm: true });
+    const el = bands()[0] as HTMLElement;
+    expect(el.parentElement).toBe(host);
+    expect(el.classList.contains("q-col-flash-calm")).toBe(true);
+    f.reposition();
+    expect([el.style.left, el.style.top]).toEqual(["6px", "13px"]);
+    f.stop();
+    expect(host.children).toHaveLength(0);
+    startColumnFlash(() => rect, 4, undefined, { host });
+    expect((bands()[0] as HTMLElement).className).toBe("q-col-flash");
+  });
+
   it("stop removes it at once, twice is safe, and a stopped band no longer measures", () => {
     const measure = vi.fn(() => rect);
     const ended = vi.fn();
@@ -98,5 +114,18 @@ describe("q-col-flash keyframes (tokens.css)", () => {
 
     expect(css).toMatch(new RegExp(`animation:\\s*q-col-flash\\s+${FLASH_MS}ms\\b`));
     expect(css).toMatch(new RegExp(`animation:\\s*q-col-flash-calm\\s+${FLASH_MS}ms\\b`));
+  });
+
+  it("the calm variant applies under the app's Reduce visual effects too, not only the system's reduced motion", () => {
+    // Outside the media block: the class alone (set from the setting) turns the pulse off.
+    const outside = css.replace(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\n\}/g, "");
+    expect(outside).toMatch(new RegExp(`\\.q-col-flash\\.q-col-flash-calm\\s*\\{[^}]*animation:\\s*q-col-flash-calm\\s+${FLASH_MS}ms`));
+  });
+
+  it("is placed within the grid's box (absolute, not fixed in the body), above the grid but under Glide's search box", () => {
+    const rule = css.match(/\.q-col-flash\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toMatch(/position:\s*absolute/);
+    expect(rule).toMatch(/z-index:\s*1\b/);
+    expect(css).toMatch(/:has\(>\s*\.gdg-search-bar-inner\)\s*\{[^}]*z-index:\s*2\b/);
   });
 });

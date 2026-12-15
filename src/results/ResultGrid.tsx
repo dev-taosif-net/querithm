@@ -13,6 +13,7 @@ import { rpc } from "../ipc/client";
 import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
 import { toast, useUi } from "../store/ui";
+import { useSettings } from "../store/settings";
 import { selectionStats, type SelectionStats } from "./selectionStats";
 export { formatStatNumber, type SelectionStats } from "./selectionStats";
 import { clampLeft } from "./tipPosition";
@@ -1529,10 +1530,12 @@ export function ResultGrid({
     const ro = new ResizeObserver(() => {
       viewportWidth.current = scroller.clientWidth;
       publishVisible();
+      // A panel resize moves the grid's edges under a band that shows (placeFlash returns at once when none does).
+      placeFlash();
     });
     ro.observe(scroller);
     return () => ro.disconnect();
-  }, [publishVisible]);
+  }, [publishVisible, placeFlash]);
 
   const handle: ResultGridHandle = {
     copySelection(formatOrHeaders = false) {
@@ -1609,7 +1612,19 @@ export function ResultGrid({
     goToColumn(col) {
       if (col < 0 || col >= rs.columns.length) return;
       const row = Math.min(selection.current?.cell[1] ?? region.current?.y ?? 0, Math.max(0, totalRows - 1));
-      ref.current?.scrollTo(col, row);
+      if (totalRows > 0) ref.current?.scrollTo(col, row);
+      else {
+        // No rows (or a filter hides them all): Glide's scrollTo reads row 0's bounds and returns, so scroll by the
+        // summed column offsets, the column's nearer edge onto the view's edge (as Glide's scrollTo does).
+        const scroller = box.current?.querySelector<HTMLElement>(".dvn-scroller");
+        const off = live.current.offsets;
+        if (scroller) {
+          const view = scroller.clientWidth - live.current.marker;
+          const x = scroller.scrollLeft;
+          if (off[col] < x) scroller.scrollLeft = off[col];
+          else if (off[col + 1] > x + view) scroller.scrollLeft = Math.max(0, Math.min(off[col], off[col + 1] - view));
+        }
+      }
       // A band pulses over the column so the eye finds where the jump landed (header and rows, then fades out).
       flash.current?.stop();
       const band: ColumnFlash = startColumnFlash(() => {
@@ -1642,7 +1657,7 @@ export function ResultGrid({
       }, col, () => {
         // Ended on its own: let it go (and its closure over this render), so scrolling no longer schedules frames.
         if (flash.current === band) flash.current = null;
-      });
+      }, { host: box.current ?? undefined, calm: useSettings.getState().reducedDecorations });
       flash.current = band;
       placeFlash();
       if (totalRows > 0) {
@@ -1720,7 +1735,8 @@ export function ResultGrid({
       ref={box}
       role="group"
       aria-label={`Results: result set ${rs.index + 1}, ${rowsText}`}
-      className="h-full w-full"
+      // Relative and its own stacking context: Go to column's band is placed in it, under the app's flyouts and dialogs.
+      className="q-grid-box relative isolate h-full w-full"
       data-q-grid-edit={staging ? "" : undefined}
       // The font string and row height drawn with (the UI smoke test reads them after a font change).
       data-q-grid-font={cellFont(gf.stack, gf.metrics)}
