@@ -1649,6 +1649,50 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
       useProfiles.setState({ profiles: [] });
     });
 
+    it("stays closed after an accepted row Monaco kept by a swapped pair of typed characters (a typo)", async () => {
+      const { editor, m } = await typeOn(["s_zz"]); // answered: s_zz_total
+      editor.triggered.length = 0;
+      useProfiles.setState({ profiles: [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never] });
+      const head = "select * from t where ";
+      for (const w of ["s", "stz"]) { // `stz`: Monaco's graceful filter tries `szt`, which s_zz_total holds in order
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "s_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(2);
+      expect(editor.triggered).toEqual([]);
+      useProfiles.setState({ profiles: [] });
+    });
+
+    it("stays closed after Tab accepted a row the cache answered for the longer word while the shorter one was asked", async () => {
+      const { editor, m } = await typeOn(["s_zz"]); // cached: s_zz_total for `s_zz`
+      const profiles = [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never];
+      useProfiles.setState({ profiles });
+      const head = "select * from t where ";
+      // A newer answer at the same place for another word: what `s` and `s_` show meanwhile (none of it matches `s_`).
+      rpc.mockResolvedValue([{ ...item, label: "w_qq_total" }]);
+      m.setValue(head + "w");
+      editor.position = m.getPositionAt(m.text.length);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      editor.triggered.length = 0;
+      rpc.mockResolvedValue([item]);
+      for (const w of ["s", "s_", "s_zz"]) { // `s` is asked; `s_zz` is answered from the cache (no request)
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "s_zz_total"); // accepted with Tab before `s`'s answer
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(3);
+      expect(editor.triggered).toEqual([]);
+      useProfiles.setState({ profiles: [] });
+    });
+
     it("stays closed while tier 1 still lists items for the word (the user closed or accepted that list), and after Escape", async () => {
       expect((await typeOn(["s", "su"])).editor.triggered).toEqual([]);
       fake.created.length = 0;
@@ -1689,9 +1733,85 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(at("vtotal", "v", 1)).toBe(true); // one character typed right before a word
   });
 
-  it("holdsInOrder: the characters of the word in order, ignoring case", () => {
-    for (const [label, word] of [["OrderDetail", "odl"], ["v_total", ""], ["V_Total", "v_t"]]) expect(P.holdsInOrder(label, word)).toBe(true);
-    for (const [label, word] of [["OrderDetail", "ldo"], ["s_zz_total", "w_qq"], ["aa", "aaa"], ["", "a"]]) expect(P.holdsInOrder(label, word)).toBe(false);
+  it("holdsInOrder: the characters of the word in order, ignoring case, or with one neighbouring pair swapped as Monaco does", () => {
+    for (const [label, word] of [["OrderDetail", "odl"], ["v_total", ""], ["V_Total", "v_t"], ["s_zz_total", "stz"], ["OrderDetail", "oerd"]]) {
+      expect(P.holdsInOrder(label, word), `${label} ${word}`).toBe(true);
+    }
+    // Monaco swaps no pair in a word under three characters, never the first character, and one pair only.
+    for (const [label, word] of [["OrderDetail", "ldo"], ["s_zz_total", "w_qq"], ["aa", "aaa"], ["", "a"], ["ab", "ba"], ["s_zz_total", "tsz"], ["abcd", "badc"]]) {
+      expect(P.holdsInOrder(label, word), `${label} ${word}`).toBe(false);
+    }
+  });
+
+  // L31: PostgreSQL / CockroachDB routine bodies, the two places that said wrongly whether a list showed.
+  describe.each(["pg", "cockroachDb"] as const)("%s routine bodies: what shows before the late answer", (dialect) => {
+    const lang = DIALECTS[dialect].language;
+    function bodyEditor(text: string) {
+      vi.useFakeTimers();
+      P.resetTier2Cache();
+      const m = doc("pg", text);
+      m.lang = lang;
+      const editor = new FakeEditor(null, {});
+      editor.model = m;
+      editor.focus = true;
+      editor.position = m.getPositionAt(text.length);
+      fake.created.push(editor);
+      return { m, editor };
+    }
+    afterEach(() => { fake.created.length = 0; });
+
+    it("a lone `$` lists no keyword (Monaco filters them out against `$`), so the late `$1` answer opens the list", async () => {
+      const text = "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN $";
+      const { m, editor } = bodyEditor(text);
+      rpc.mockResolvedValue([{ label: "$1", kind: "parameter", detail: "int", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(1);
+      expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    });
+
+    it("a DO body: after Tab accepted a row of an older answer, the shorter word's answer opens no list", async () => {
+      const head = "DO LANGUAGE plpgsql $$ DECLARE v_zz_total numeric; BEGIN "; // tier 1 reads this body as a string
+      const { m, editor } = bodyEditor(head + "v_zz");
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", detail: "numeric", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // cached for `v_zz`
+      editor.triggered.length = 0;
+      m.setValue(head + "v"); // the older answer shows meanwhile (v_zz_total holds `v`), and `v` is asked
+      editor.position = m.getPositionAt(m.text.length);
+      const shown = completion(lang).provideCompletionItems(m, pos(m, m.text.length)).suggestions;
+      expect(shown.map((s: any) => s.label.label ?? s.label)).toContain("v_zz_total");
+      m.setValue(head + "v_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(2);
+      expect(editor.triggered).toEqual([]);
+    });
+
+    it("a DO body: a word answered from the cache marks the shorter word's request in flight as listed", async () => {
+      const head = "DO LANGUAGE plpgsql $$ DECLARE v_zz_total numeric; BEGIN "; // tier 1 reads this body as a string
+      const { m, editor } = bodyEditor(head + "v_zz");
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", detail: "numeric", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // cached for `v_zz`
+      rpc.mockResolvedValue([{ label: "w_qq", kind: "variable", isSnippet: false }]);
+      m.setValue(head + "w");
+      editor.position = m.getPositionAt(m.text.length);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // a newer answer at the same place
+      editor.triggered.length = 0;
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", isSnippet: false }]);
+      for (const w of ["v", "v_zz"]) { // `v` shows w_qq (filtered out) and is asked; `v_zz` comes from the cache
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "v_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(3);
+      expect(editor.triggered).toEqual([]);
+    });
   });
 });
 

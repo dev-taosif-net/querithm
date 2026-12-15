@@ -289,15 +289,40 @@ export function cursorInWord(editor: monaco.editor.ICodeEditor, model: monaco.ed
 
 /**
  * Whether `label` holds the characters of `word` in order, ignoring case, as the rows Monaco's fuzzy filter still shows
- * for the word do (`OrderDetail` for `odl`), except one it keeps by swapping two neighbouring characters (a typo).
+ * for the word do (`OrderDetail` for `odl`), or with one pair of neighbouring characters swapped (a typo), as Monaco's
+ * graceful filter tries (filters.js `fuzzyScoreWithPermutations`: words of three characters or more, never the first
+ * character, the first six positions).
  */
 export function holdsInOrder(label: string, word: string): boolean {
   const l = label.toLowerCase(), w = word.toLowerCase();
-  let at = 0;
-  for (let i = 0; i < w.length; i++) {
-    at = l.indexOf(w[i], at) + 1;
-    if (!at) return false;
+  const inOrder = (p: string) => {
+    let at = 0;
+    for (let i = 0; i < p.length; i++) {
+      at = l.indexOf(p[i], at) + 1;
+      if (!at) return false;
+    }
+    return true;
+  };
+  if (inOrder(w)) return true;
+  if (w.length < 3) return false;
+  const tries = Math.min(7, w.length - 1);
+  for (let p = 1; p < tries; p++) {
+    if (w[p] !== w[p + 1] && inOrder(w.slice(0, p) + w[p + 1] + w[p] + w.slice(p + 2))) return true;
   }
+  return false;
+}
+
+/**
+ * A request in flight for a shorter form of `typed` at `base` serves this word too: it takes the word's `listed` (whether
+ * the list provided for it had rows to show). True when there is one; scheduleTier2 then sends nothing. A word answered
+ * from the cache calls this too (L32): the shorter word's request is still out, and with the older `listed` its answer
+ * opened a list right after Tab accepted the cached word's row.
+ */
+function noteListed(ctx: DocContext, base: string, typed: string, listed: boolean): boolean {
+  const inFlight = tier2Pending.get(ctx.docId ?? ctx.tabId);
+  if (!inFlight || inFlight.base !== base || !typed.startsWith(inFlight.typed)) return false;
+  // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
+  inFlight.listed = listed;
   return true;
 }
 
@@ -308,13 +333,8 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
   // cached under (an offset from now with the text 120 ms later could point past a shortened document). `text` is the
   // keystroke's own model.getValue(): a second copy cost a full read, and prefixHash then compared the two whole (M18).
   const typed = text.slice(wordStart, offset).toLowerCase();
-  const inFlight = tier2Pending.get(m);
   // A request for a shorter form of this word covers it (unless its answer hits the cap: then the next keystroke asks).
-  if (inFlight && inFlight.base === base && typed.startsWith(inFlight.typed)) {
-    // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
-    inFlight.listed = listed;
-    return;
-  }
+  if (noteListed(ctx, base, typed, listed)) return;
   const pending = { base, typed, listed };
   tier2Pending.set(m, pending);
   clearTimeout(tier2Timers.get(m));
@@ -636,14 +656,17 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   // Whether Monaco may have a row to show for the word before the answer asked for below: an older answer's items that do
   // not match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.
   const word = result.context.prefix;
-  let listed = result.items.length > 0;
+  // The word Monaco filters on is the range's text: tier 1's word, or a `$` typed in a routine body that tier 1's word
+  // leaves out (`RETURN $|`, L31): no keyword holds a `$`, so Monaco shows none of tier 1's items there.
+  const shownWord = typedWord ? word : typed;
+  let listed = shownWord === word ? result.items.length > 0 : result.items.some((i) => holdsInOrder(i.label, shownWord));
   if (t2) {
     // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
     // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
     // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
     for (const i of t2) {
       const k = mergeKey(i.kind, i.label);
-      if (ask && !listed) listed = holdsInOrder(i.label, word);
+      if (!listed) listed = holdsInOrder(i.label, shownWord);
       const prev = merged.get(k);
       if (prev && described.has(k)) continue;
       const next = toMonaco(i, range, 2, scope);
@@ -690,7 +713,9 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
     const m = bestMatch(word, [s.filterText!]);
     return m === MATCH_PREFIX || m === MATCH_HUMP;
   };
-  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, listed || !!status || snippets.some(showsSnippet));
+  const shows = listed || !!status || snippets.some(showsSnippet);
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, shows);
+  else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
 }
 
@@ -760,9 +785,14 @@ function dollarBodyCompletion(model: monaco.editor.ITextModel, ctx: DocContext, 
   // where the body's statement ends here.
   const wordEnd = wordEndAt(text, offset);
   const key = tier2Key(model, ctx, text, start, wordEnd, Math.max(wordEnd, body.end));
-  const { exact, stale } = lookupTier2(key, text.slice(start, offset).toLowerCase());
-  if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start);
+  const typed = text.slice(start, offset);
+  const { exact, stale } = lookupTier2(key, typed.toLowerCase());
   const t2 = exact ?? stale;
+  // Whether Monaco shows a row before the answer asked for: an older answer's item that holds the word (L31). Said
+  // "nothing" before, so accepting such a row while the request was out let its answer open the list again.
+  const listed = !!t2?.some((i) => holdsInOrder(i.label, typed));
+  if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start, listed);
+  else noteListed(ctx, key, typed.toLowerCase(), listed);
   return { suggestions: t2 ? t2.map((i) => toMonaco(i, range, 2)) : [], incomplete: true };
 }
 
