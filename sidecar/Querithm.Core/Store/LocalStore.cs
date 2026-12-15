@@ -562,9 +562,28 @@ public sealed class LocalStore
                 AfterMigrationStep?.Invoke(Path, to);
             }
         c.Cmd(reader.ReadToEnd(), tx).ExecuteNonQuery();
+        if (current >= 1) RereadUnknownConstraintFlags(c, tx);
         // A file from a newer build keeps its version.
         if (current < Version) c.Cmd($"PRAGMA user_version = {Version};", tx).ExecuteNonQuery();
         tx.Commit();
+    }
+
+    /// <summary>
+    /// A DuckDB index row whose constraint flag is NULL was written by a build older than step 15 into a newer file (a
+    /// downgrade, then this build again: no step runs, the file already says 15). NULL is "unknown", not "an index": the
+    /// table's marker is cleared, so the next refresh reads its details again (OPEN-ITEMS 2026-12-07). Every open; a
+    /// file without such rows changes nothing.
+    /// </summary>
+    static void RereadUnknownConstraintFlags(SqliteConnection c, SqliteTransaction tx)
+    {
+        if (!HasTable(c, tx, "idx") || !HasColumn(c, tx, "idx", "from_constraint") || !HasTable(c, tx, "obj") || !HasTable(c, tx, "profile")) return;
+        c.Cmd("""
+            UPDATE obj SET modify_date = NULL
+            WHERE modify_date IS NOT NULL
+              AND (profile_id, database, object_id) IN (
+                SELECT i.profile_id, i.database, i.object_id FROM idx i JOIN profile p ON p.id = i.profile_id
+                WHERE i.from_constraint IS NULL AND lower(p.engine) = 'duckdb');
+            """, tx).ExecuteNonQuery();
     }
 
     public SqliteConnection Open()
