@@ -77,7 +77,8 @@ describe("Appearance → Readability", () => {
     expect(preview.querySelector<HTMLElement>("[data-font-preview-editor]")!.style.fontSize).toBe("15px");
     const grid = preview.querySelector<HTMLElement>("[data-font-preview-grid]")!;
     expect(grid.dataset.rowHeight).toBe(String(gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "compact" }).row));
-    expect(within(grid).getByText("NULL")).toBeInTheDocument();
+    // The NULL chip's word is drawn at the cell font, as the grid's chip is (it was 1 px smaller).
+    expect(within(grid).getByText("NULL").style.fontSize).toBe(`${gridMetrics({ gridFontSize: 14, gridFontWeight: "400", gridRowDensity: "compact" }).font}px`);
     expect(grid.textContent).toContain("Left at the front desk");
   });
 
