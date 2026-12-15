@@ -111,9 +111,9 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
 
     int _lostTransactions;
     /// <summary>
-    /// How many open transactions of this tab ended without being asked to (its connection broke, a stopped read rolled it
-    /// back). A run that had to wait for the tab compares it: what was meant for that transaction must not run, and commit on
-    /// its own, after it is gone.
+    /// How many open transactions of this tab ended without being asked to (its connection broke, the server rolled it back
+    /// on a cancel or an error). A run that had to wait for the tab compares it with the count when it was sent: what was
+    /// meant for that transaction must not run, and commit on its own, after it is gone. A run sent later is not concerned.
     /// </summary>
     internal int LostTransactions => Volatile.Read(ref _lostTransactions);
     internal void TransactionLost() => Interlocked.Increment(ref _lostTransactions);

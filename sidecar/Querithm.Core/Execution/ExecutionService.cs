@@ -799,6 +799,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     // returned to the pool for the next borrower.
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     stateRead = conn.IsOpen;
+                    if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
                     // never does, but the user is told that the transaction they had open is gone.
                     if (txWasOpen && (cancelled || hadError) && conn.IsOpen && session.TxState == TxState.None)
@@ -1417,11 +1418,20 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     /// <summary>
+    /// After the state read that follows a run: the transaction open before it is gone although the run stopped early — the
+    /// server rolled it back (a deadlock, XACT_ABORT ON) or the connection broke during that read. A run that ended it
+    /// itself and then failed counts as well: the runs already waiting (no others, see <see cref="Session.LostTransactions"/>)
+    /// were sent into that transaction all the same.
+    /// </summary>
+    static bool TransactionEndedUnder(bool wasOpen, bool stoppedEarly, Session session, PhysicalConnection conn) =>
+        wasOpen && session.TxState == TxState.None && (stoppedEarly || !conn.IsOpen);
+
+    /// <summary>
     /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
     /// statements would commit one by one.
     /// </summary>
     static QuerithmException TransactionLostWhileQueued() => new("txLost",
-        "The transaction that was open on this tab was lost while this run waited, so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+        "The transaction that was open on this tab ended while this run waited (its connection was lost, or an error or a cancel ended it), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
 
     /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
@@ -1438,6 +1448,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var lockTaken = false;
         string? error = null;
         long? affected = null;
+        var txWasOpen = false;
         var lostBefore = session.LostTransactions;
         try
         {
@@ -1454,6 +1465,7 @@ public sealed class ExecutionService : IAsyncDisposable
             _notifier.Notify("session.stateChanged", session.State());
             (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             exec.Hold(conn);
+            txWasOpen = session.TxState == TxState.Open;
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
                 new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log, DriverCancelDelay, StopSettleLimit);
             var result = await body(ctx).ConfigureAwait(false);
@@ -1489,6 +1501,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     catch (Exception ex) { _log.LogWarning("Identifying the connection again after the write failed: {Message}", ex.Message); }
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
+                    if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
                 var aborted = exec.LetGo();

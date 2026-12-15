@@ -990,8 +990,9 @@ public sealed class SessionManager : IAsyncDisposable
         await s.ExecLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (op == "commit" && s.LostTransactions != lostBefore)
-                throw new QuerithmException("txLost", "The transaction that was open on this tab was lost before this COMMIT could run: nothing was committed, and the server rolled its changes back.");
+            // Not after a COMMIT whose outcome is unknown: the transaction it lost may be committed (NoTransaction below says so).
+            if (op == "commit" && s.LostTransactions != lostBefore && !s.CommitOutcomeUnknown)
+                throw new QuerithmException("txLost", "The transaction that was open on this tab ended before this COMMIT could run, so nothing was committed now: unless the run before it committed it, the server rolled its changes back.");
             if (!end)
             {
                 if (s.TxState == TxState.Open) return s.State();
@@ -1157,6 +1158,8 @@ public sealed class SessionManager : IAsyncDisposable
         try { result = await work().ConfigureAwait(false); }
         catch (Exception ex)
         {
+            // The tab is closing and takes the connection, and what is open on it, with it: nothing to undo or read.
+            if (s.Closed) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             if (!guarded && !cancelled) throw;
             using var limit = Cleanup.Start();
