@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 using Querithm.Contract.Providers;
 
 namespace Querithm.Core.Sessions;
@@ -43,15 +44,20 @@ public sealed class DriverToken : IAsyncDisposable
         _late = new CancellationTokenSource();
         Token = _late.Token;
         // Registered first, so it runs last: the fallback is armed before the stop is queued (callbacks run newest first).
-        if (stop && !ct.IsCancellationRequested) _stop = ct.Register(() => Volatile.Write(ref _stopping, Task.Run(() =>
+        if (stop && !ct.IsCancellationRequested) _stop = ct.Register(() =>
         {
-            try
+            var stopping = Task.Run(() =>
             {
-                using var cmd = connection.CreateCommand();
-                provider.Cancel(cmd); // a connection-wide stop: TiDB's KILL QUERY names the connection, not the command
-            }
-            catch { /* the fallback below still ends the call */ }
-        })));
+                try
+                {
+                    using var cmd = connection.CreateCommand();
+                    provider.Cancel(cmd); // a connection-wide stop: TiDB's KILL QUERY names the connection, not the command
+                }
+                catch { /* the fallback below still ends the call */ }
+            });
+            Volatile.Write(ref _stopping, stopping);
+            Pending(connection, stopping);
+        });
         var late = _late;
         _fallback = ct.Register(() =>
         {
@@ -105,6 +111,43 @@ public sealed class DriverToken : IAsyncDisposable
     {
         try { return await Run(work(Token)).ConfigureAwait(false); }
         finally { await DisposeAsync().ConfigureAwait(false); }
+    }
+
+    /// <summary>
+    /// The stops sent for each connection and maybe still on their way (weak: a closed connection is not kept). A read on a
+    /// tab's pinned connection takes no ExecLock, so while its token waits for its stop (<see cref="DisposeAsync"/>) the
+    /// tab's next run could start there and meet that stop (TiDB: 1317 on the run); <see cref="StopsSettledOnAsync"/> is
+    /// how a run (<see cref="SessionManager.AcquireAsync"/>) waits for them first.
+    /// </summary>
+    static readonly ConditionalWeakTable<DbConnection, Task> PendingStops = new();
+    static readonly Lock PendingGate = new();
+
+    static void Pending(DbConnection connection, Task stopping)
+    {
+        lock (PendingGate)
+            PendingStops.AddOrUpdate(connection, PendingStops.TryGetValue(connection, out var before) && !before.IsCompleted
+                ? Task.WhenAll(before, stopping) : stopping);
+    }
+
+    /// <summary>
+    /// Waits for the stops sent for <paramref name="connection"/> that are still on their way, at most <see cref="StopWaitLimit"/>
+    /// (or until <paramref name="ct"/>): what runs next on it is then never stopped by them. Nothing to wait for on providers
+    /// whose stop is the driver's own (no stop is queued for them).
+    /// </summary>
+    public static async Task StopsSettledOnAsync(DbConnection connection, CancellationToken ct)
+    {
+        Task? pending;
+        lock (PendingGate)
+        {
+            if (!PendingStops.TryGetValue(connection, out pending)) return;
+            if (pending.IsCompleted)
+            {
+                PendingStops.Remove(connection);
+                return;
+            }
+        }
+        try { await pending.WaitAsync(StopWaitLimit, ct).ConfigureAwait(false); }
+        catch (TimeoutException) { /* bounded: a stop past its own timeouts is not waited for longer */ }
     }
 
     Task? _disposal;

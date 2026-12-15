@@ -708,7 +708,13 @@ public sealed class SessionManager : IAsyncDisposable
             // writing the old file. Like a server tab (below) it is refused once no transaction holds the connection.
             if (s.SessionOwned && s.TxState == TxState.None && Stored(s.Profile.Id) is { } edited && !SameConnectionSettings(s.Profile, edited))
                 throw ProfileChanged();
-            return (s.Pinned, false);
+            // A read on this connection takes no ExecLock: a stop sent for a read the deadline cancelled (TiDB's KILL QUERY,
+            // a side-connection round trip) may still be on its way and would stop what runs next (OPEN-ITEMS 2026-12-09).
+            var pinned = s.Pinned;
+            await DriverToken.StopsSettledOnAsync(pinned.Db, ct).ConfigureAwait(false);
+            // Unpinned meanwhile (the read's transaction ended, its connection broke): acquire as the session is now.
+            if (s.Pinned != pinned) return await AcquireAsync(s, onQueued, ct).ConfigureAwait(false);
+            return (pinned, false);
         }
         if (s.SessionOwned)
         {

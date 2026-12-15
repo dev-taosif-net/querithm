@@ -960,6 +960,55 @@ public class CancelRecoveryTests
         Assert.Equal(TxState.Open, s.TxState); // read as it is, not "unknown"
     }
 
+    /// <summary>
+    /// D7: a read on the tab's pinned connection takes no ExecLock, so while the stop sent for it at its deadline is still on
+    /// its way (TiDB: KILL QUERY over a side connection), the tab's next run could start there and be stopped by it (1317).
+    /// The run waits for the connection's pending stops before its first statement (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    [Fact]
+    public async Task A_run_waits_for_the_stop_sent_for_a_cancelled_pinned_read_before_its_first_statement()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        long stopEnded = 0, runAt = 0;
+        rig.Provider.OnCancel = _ =>
+        {
+            stopStarted.TrySetResult();
+            Thread.Sleep(600);
+            Interlocked.Exchange(ref stopEnded, System.Diagnostics.Stopwatch.GetTimestamp());
+        };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        Assert.Equal(TxState.Open, s.TxState);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT") return FakeResult.Value(1);
+            if (cmd.CommandText == "UPDATE t SET v = 1")
+            {
+                Interlocked.CompareExchange(ref runAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+                return FakeResult.None;
+            }
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            await stopStarted.Task;
+            throw new InvalidOperationException("Query execution was interrupted");
+        };
+        var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        var read = objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOW READ";
+            return await cmd.ExecuteScalarAsync(dct);
+        }, deadline.Token);
+        await stopStarted.Task.WaitAsync(Wait);
+        var id = rig.Run(s, "UPDATE t SET v = 1"); // the tab's next run, while the read's stop is still on its way
+        Assert.Equal(ExecState.Done, (await rig.Done(id)).State);
+        await Assert.ThrowsAnyAsync<Exception>(() => read);
+        Assert.True(Interlocked.Read(ref stopEnded) > 0 && Interlocked.Read(ref runAt) > Interlocked.Read(ref stopEnded),
+            "the run's statement started while the read's stop was still on its way");
+    }
+
     [Fact]
     public async Task Cancel_ends_an_actual_plan_on_a_server_that_never_acknowledges_the_cancel()
     {

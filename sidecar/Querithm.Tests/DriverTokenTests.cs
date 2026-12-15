@@ -108,6 +108,24 @@ public sealed class DriverTokenTests
         Assert.Equal(1, ran);
     }
 
+    [Fact]
+    public async Task Once_a_wait_for_the_runs_stops_timed_out_the_later_waits_do_not_wait_again()
+    {
+        // A grid save or import waits for stops up to three times (its driver token, the tool's settle, the run's cleanup): a
+        // stop past its own timeouts costs the limit once, so the run's "at most" stays true (OPEN-ITEMS 2026-12-09 (b)).
+        var exec = new Querithm.Core.Execution.Execution(Querithm.Core.Ulid.New(), null, "", new Querithm.Contract.ExecuteOptions());
+        using var release = new ManualResetEventSlim();
+        exec.QueueStop(() => release.Wait(TimeSpan.FromSeconds(10)));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await exec.StopsSettledAsync(TimeSpan.FromMilliseconds(300));
+        Assert.True(sw.ElapsedMilliseconds >= 250, $"{sw.ElapsedMilliseconds} ms");
+        sw.Restart();
+        await exec.StopsSettledAsync(TimeSpan.FromSeconds(5));
+        await exec.StopsSettledAsync(TimeSpan.FromSeconds(5));
+        Assert.True(sw.ElapsedMilliseconds < 1_000, $"waited again: {sw.ElapsedMilliseconds} ms");
+        release.Set();
+    }
+
     static async Task Until(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(5);

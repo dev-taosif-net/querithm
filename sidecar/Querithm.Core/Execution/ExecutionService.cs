@@ -59,10 +59,14 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
             _stopsFenced = true;
             stops = _stops;
         }
-        if (stops.IsCompleted) return;
+        // A wait that timed out once is not repeated: a grid save or import settles up to three times (its driver token, the
+        // tool's settle, the run's cleanup), and the stops are fenced, so nothing new can come; the run's bound stays one limit.
+        if (stops.IsCompleted || Volatile.Read(ref _stopsTimedOut)) return;
         try { await stops.WaitAsync(limit).ConfigureAwait(false); }
-        catch (TimeoutException) { /* bounded */ }
+        catch (TimeoutException) { Volatile.Write(ref _stopsTimedOut, true); /* bounded */ }
     }
+
+    bool _stopsTimedOut;
     public ExecState State { get; set; } = ExecState.Queued;
     public TruncatedCellStore Cells { get; } = new(TruncatedCellBudget.Shared);
     public long LastTouchedMs { get; set; } = Time.NowMs();
