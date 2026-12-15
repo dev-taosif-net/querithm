@@ -847,7 +847,7 @@ public sealed class SessionManager : IAsyncDisposable
         if (!s.Connected && s.ActiveExecutionId == null)
         {
             await using var lease = await LeaseAsync(s, ct).ConfigureAwait(false);
-            s.Spid = await s.Provider.GetSpidAsync(lease.Conn.Db, ct).ConfigureAwait(false);
+            s.Spid = await s.Provider.GetSpidAsync(lease.Conn.Db, lease.Token).ConfigureAwait(false);
         }
         return s.State();
     }
@@ -1225,7 +1225,13 @@ public sealed class SessionManager : IAsyncDisposable
         if (state == TxState.Open)
         {
             if (s.Pinned != conn) Pin(s, conn);
-            if (s.TxState != TxState.Open) s.TxStartedAt = Time.NowMs();
+            if (s.TxState != TxState.Open)
+            {
+                s.TxStartedAt = Time.NowMs();
+                // A transaction is open: one begun in the editor since, or the one whose COMMIT did not go through after all.
+                // Either way an earlier COMMIT's unknown outcome says nothing about it.
+                s.CommitOutcomeUnknown = false;
+            }
             s.TxState = TxState.Open;
         }
         else if (state == TxState.None)

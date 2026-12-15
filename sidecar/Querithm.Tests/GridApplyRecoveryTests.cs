@@ -27,6 +27,46 @@ public class GridApplyRecoveryTests
     /// <summary>A server-side error on a working connection (what a driver raises for a refused statement).</summary>
     sealed class ServerError(string message) : DbException(message);
 
+    /// <summary>
+    /// The grid reads its row tokens on the tab's connection and holds the tab meanwhile: closing the tab stops that read
+    /// instead of waiting for its deadline, and the connection closes after it, not under it.
+    /// </summary>
+    [Theory]
+    [InlineData("mssql", false)]
+    [InlineData("pg", false)]
+    [InlineData("crdb", false)]
+    [InlineData("mysql", false)]
+    [InlineData("mssql", true)] // a file engine's tab, as SQLite and DuckDB have: one connection of its own
+    public async Task Closing_the_tab_stops_a_row_token_read(string engine, bool sessionOwned)
+    {
+        await using var rig = new Rig(engine);
+        if (sessionOwned) rig.Provider.Lifetime = Querithm.Contract.Providers.ConnectionLifetime.SessionOwned;
+        rig.Sessions.CloseWaitLimit = Wait;
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var openWhenStopped = false;
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (!cmd.CommandText.StartsWith("SELECT v.qi", StringComparison.Ordinal)) return await handle(cmd, ct);
+            started.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            finally { openWhenStopped = cmd.Fake.State == System.Data.ConnectionState.Open; }
+            return FakeResult.None;
+        };
+        var (edit, _) = rig.Inserts(s, 0);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var read = rig.Editor.ReadRowTokensAsync(s, edit, new RowTokensParams { SessionId = s.Id, ExecutionId = "x", Keys = [[new GridValue { Text = "1" }]] }, deadline.Token);
+        await started.Task.WaitAsync(Wait);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = s.Id, Force = true }).WaitAsync(Wait * 2);
+        Assert.True(sw.Elapsed < Wait / 2, $"the close took {sw.Elapsed}");
+        await Assert.ThrowsAnyAsync<Exception>(() => read.WaitAsync(Wait));
+        Assert.True(openWhenStopped);
+        Assert.Equal(1, Assert.Single(rig.Provider.Opened).DisposeCount);
+    }
+
     sealed class Rig : IAsyncDisposable
     {
         public FakeDbProvider Provider { get; } = new();
