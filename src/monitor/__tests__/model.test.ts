@@ -168,7 +168,9 @@ describe("text cache", () => {
     expect(c.get("a")).toBe("t");
   });
 
-  it("M8: sustained churn keeps the cache within 5,000 texts and 8 MB", () => {
+  // Its own time limit: 90,000 puts plus 3,000 4 KB texts take about 0.45 s alone (3 runs, 2026-12-15) but passed the
+  // default 5 s in full runs on a loaded machine. Not a timing test, so the limit is about 30x the alone time.
+  it("M8: sustained churn keeps the cache within 5,000 texts and 8 MB", { timeout: 15_000 }, () => {
     const c = new TextCache(noFetch);
     for (let tick = 0; tick < 1_800; tick++) for (let s = 0; s < 50; s++) c.put(`${tick}-${s}`, "x".repeat(400));
     expect(c.size).toBeLessThanOrEqual(MAX_TEXTS);

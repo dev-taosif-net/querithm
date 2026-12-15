@@ -4,7 +4,7 @@
 // cannot run here (Intel macOS, O6) shown disabled with its reason. Mocks as in ProfileEditor.test.tsx.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent from "../../testing/userEvent";
 import type { Engine, EngineInfo, Profile } from "../../ipc/contract";
 
 const m = vi.hoisted(() => ({

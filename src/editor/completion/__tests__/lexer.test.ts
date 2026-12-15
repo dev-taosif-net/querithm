@@ -185,7 +185,9 @@ describe("lexer: token stream cache", () => {
     expect(getStream("a", "tsql")).toBe(a);
     expect(getStream("b", "tsql")).not.toBe(b);
   });
-  it("M4: a large text no longer typed in is not kept behind the newest one (total character cap)", () => {
+  // Its own time limit: lexing a text past CACHE_MAX_CHARS three times takes about 1.0-1.1 s alone (3 runs,
+  // 2026-12-15) and timed out at the default 5 s in full runs on a loaded machine. Not a timing test: about 27x.
+  it("M4: a large text no longer typed in is not kept behind the newest one (total character cap)", { timeout: 30_000 }, () => {
     const big = "SELECT 1; ".repeat(Math.ceil(CACHE_MAX_CHARS / 10) + 10);
     const a = getStream(big, "tsql");
     expect(getStream(big, "tsql")).toBe(a); // the newest entry is kept whatever its size
