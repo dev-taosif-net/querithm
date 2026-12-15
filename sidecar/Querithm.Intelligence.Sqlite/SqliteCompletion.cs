@@ -218,6 +218,9 @@ public static class SqliteCompletion
         OrConflictClause = true,
         // WITH t(n) AS (… FROM t): recursive without the RECURSIVE keyword.
         CteSelfReference = true,
+        // WITH RECURSIVE a AS (… FROM b), b AS (…): a later CTE of the list (OPEN-ITEMS 2026-12-07: measured on the bundled
+        // SQLite by ScopedReferenceTests, which runs the query; DuckDB refuses it there).
+        RecursiveForwardReference = true,
         // SELECT x AS 'n'; CREATE TABLE aux.c (… REFERENCES p) reads aux.p (OPEN-ITEMS 2026-12-06).
         StringAliases = true, RelatedTablesInObjectSchema = true,
         // FROM t INDEXED BY ix: INDEXED is no fallback name in SQLite's grammar, so never the alias (audit H10).

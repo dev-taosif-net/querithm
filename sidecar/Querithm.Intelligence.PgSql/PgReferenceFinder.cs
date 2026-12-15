@@ -203,7 +203,8 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         }
                         break;
                     case RefKind.Type:
-                        if (cast && last.Name == target.Name && !Elsewhere(toks, chain, ctx) && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
+                        // A cast, or a type a function's column definition list names (OPEN-ITEMS 2026-12-07).
+                        if ((cast || (target.Name == last.Name && Scope().IsDefinitionType(i))) && last.Name == target.Name && !Elsewhere(toks, chain, ctx) && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
                     case RefKind.Column:
                         if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || cast || Scope().Declares(chain[^1])) break;
@@ -213,7 +214,27 @@ public sealed class PgReferenceFinder : IReferenceFinder
                             if (i > start && toks[i - 1].Is("AS")) break;
                             if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
-                                if (IsTable(insertTable)) Hit(last, RefConfidence.Exact);
+                                if (!IsTable(insertTable)) break;
+                                // PL/pgSQL (OPEN-ITEMS 2026-12-07): in ON CONFLICT … DO UPDATE only a SET target, a column list's or
+                                // the conflict target's name is surely the column; a bare name in an expression there may be a
+                                // variable (under #variable_conflict use_variable it is), as anywhere else in the body.
+                                var prev = i > start ? toks[i - 1].Text : "";
+                                var next = i + 1 < end ? toks[i + 1].Text : "";
+                                // The list in parentheses right after the target (its alias) or after ON CONFLICT.
+                                bool InTargetList()
+                                {
+                                    var depth = 0;
+                                    for (var j = i - 1; j > start; j--)
+                                    {
+                                        if (toks[j].Text == ")") depth++;
+                                        else if (toks[j].Text == "(" && depth-- == 0)
+                                            return toks[j - 1].Is("CONFLICT") || j - 1 == insertTable.NameIndex || j - 1 == insertTable.AliasIndex;
+                                    }
+                                    return false;
+                                }
+                                var columnSlot = (prev == "," || (i > start && toks[i - 1].Is("SET"))) && next == "=" || (prev is "(" or "," && next is "," or ")" && InTargetList());
+                                if (t.Plpgsql && t.Body && !columnSlot) Hit(last, RefConfidence.Possible, "PL/pgSQL: an unqualified name may also be a variable");
+                                else Hit(last, RefConfidence.Exact);
                                 break;
                             }
                             if (Scope().Unqualified(i, target.Column!, IsTable, Has(target.Column!, ctx, Scope())) is not var (confidence, reason)) break;
@@ -335,7 +356,17 @@ public sealed class PgReferenceFinder : IReferenceFinder
         if (i < 2 || toks[i - 1].Text != "(" || !(toks[i - 2].Is("nextval") || toks[i - 2].Is("currval") || toks[i - 2].Is("setval"))) return null;
         var t = toks[i];
         var inner = t.Text.Length >= 2 ? t.Text[1..^1] : "";
-        var dot = inner.LastIndexOf('.');
+        // The last dot outside a "quoted" part (OPEN-ITEMS 2026-12-08: nextval('"a.b"') was split at the quoted dot).
+        var dot = -1;
+        for (var k = 0; k < inner.Length; k++)
+        {
+            if (inner[k] == '"')
+            {
+                for (k++; k < inner.Length; k++)
+                    if (inner[k] == '"') { if (k + 1 < inner.Length && inner[k + 1] == '"') k++; else break; }
+            }
+            else if (inner[k] == '.') dot = k;
+        }
         // As nextval reads its text: a "quoted" part keeps its case, an unquoted one folds (Gemini review 2026-12-08: the
         // schema was always folded, the name never).
         static string Part(string p) => p.Length >= 2 && p[0] == '"' && p[^1] == '"' ? p[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(p);
@@ -376,6 +407,9 @@ public sealed class PgReferenceFinder : IReferenceFinder
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name) : null;
         if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
+        // A type of a function's column definition list (`AS x (a app.money)`): the type (OPEN-ITEMS 2026-12-07).
+        if (scope.IsDefinitionType(first) && pos == chain.Count - 1)
+            return new RefTarget(RefKind.Type, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (call && pos == chain.Count - 1)
             return new RefTarget(RefKind.Function, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (pos == chain.Count - 1)

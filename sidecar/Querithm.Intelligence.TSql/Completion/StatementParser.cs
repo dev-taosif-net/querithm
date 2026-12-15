@@ -195,14 +195,18 @@ sealed class ParseCache(int maxEntries, long maxChars, int maxText, TimeSpan sta
         return removed;
     }
 
-    /// <summary>Drops the entries of these texts; returns how many went.</summary>
+    /// <summary>
+    /// Drops the entries stored under these instances (<see cref="Stored"/>); returns how many went. An entry for an equal
+    /// text stored as another instance stays (OPEN-ITEMS 2026-12-08: a closed tab whose recorded instance was swept and
+    /// parsed again by another tab dropped that tab's entry).
+    /// </summary>
     public int Remove(IEnumerable<string> texts)
     {
         var removed = 0;
         lock (_gate)
         {
             foreach (var key in texts)
-                if (_entries.TryRemove(key, out var e))
+                if (_entries.TryGetValue(key, out var e) && ReferenceEquals(e.Key, key) && _entries.TryRemove(new KeyValuePair<string, Entry>(key, e)))
                 {
                     Interlocked.Add(ref _chars, -e.Chars);
                     removed++;

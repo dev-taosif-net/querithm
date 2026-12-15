@@ -28,6 +28,23 @@ public class CompletionCacheTests
     }
 
     [Fact]
+    public void Remove_drops_only_the_instance_it_was_given()
+    {
+        // OPEN-ITEMS 2026-12-08: a closed tab's recorded instance, swept and parsed again for another tab, is another
+        // instance of the same text: removing the old one leaves the new entry.
+        long now = 0;
+        var cache = new ParseCache(maxEntries: 1_000, maxChars: 10 * 100, maxText: 100, TimeSpan.FromSeconds(10), () => now);
+        var text = Decl(1, 100);
+        StatementParser.Parse(text, cache);
+        var stored = cache.Stored(text)!;
+        var copy = new string(stored.AsSpan());
+        Assert.Equal(0, cache.Remove([copy]));
+        Assert.Equal(1, cache.Count);
+        Assert.Equal(1, cache.Remove([stored]));
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Fact]
     public void A_full_cache_of_entries_in_use_is_not_walked_on_every_miss()
     {
         // Review 2026-11-26: each miss of a full cache walked all its entries under the lock, finding nothing to drop.

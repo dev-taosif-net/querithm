@@ -435,6 +435,17 @@ public class ScopedReferenceTests
         // Review 2026-12-07: also after a WITH list.
         const string with = "WITH w AS (SELECT id FROM customers) DELETE a FROM orders a JOIN w ON w.id = a.customer_id";
         Assert.Equal([(At(with, "a "), 1), (At(with, "orders a", 0, 7), 1), (At(with, "a.customer_id"), 1)], e.Finder.LocalOccurrences(with, At(with, "a "))!.OrderBy(x => x.Offset));
+        // OPEN-ITEMS 2026-12-07: also a stored program's first statement (after BEGIN) and one after THEN.
+        foreach (var body in new[]
+                 {
+                     "CREATE PROCEDURE p() BEGIN DELETE a FROM orders a JOIN customers c ON c.id = a.customer_id; END",
+                     "CREATE PROCEDURE p() BEGIN IF 1 THEN DELETE a FROM orders a JOIN customers c ON c.id = a.customer_id; END IF; END",
+                 })
+        {
+            Assert.Empty(Hits(e, body, e.Table("a")));
+            Assert.Contains((At(body, "orders a"), RefConfidence.Exact), Hits(e, body, e.Table("orders")));
+            Assert.Contains((At(body, "DELETE a", 0, 7), 1), e.Finder.LocalOccurrences(body, At(body, "orders a", 0, 7))!);
+        }
     }
 
     [Theory, MemberData(nameof(Engines))]
@@ -465,11 +476,11 @@ public class ScopedReferenceTests
 
     public static TheoryData<Engine, string> LaterCteIsTheTable => new()
     {
-        // MySQL: "a CTE can refer only to CTEs defined earlier", RECURSIVE or not. Oracle and SQLite: no forward reference
-        // either; DuckDB not measured, read as before (OPEN-ITEMS).
+        // MySQL: "a CTE can refer only to CTEs defined earlier", RECURSIVE or not. Oracle: no forward reference either.
+        // DuckDB: refuses it (measured on the bundled engine, A_recursive_list_s_later_cte_is_read_as_the_bundled_engines_read_it);
+        // SQLite runs it, so there the later CTE is the CTE (OPEN-ITEMS 2026-12-07).
         { MySql, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
         { Oracle, "WITH a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
-        { Sqlite, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
         { DuckDb, "WITH RECURSIVE a AS (SELECT id FROM customers), customers AS (SELECT id FROM orders) SELECT id FROM a" },
     };
 
@@ -556,6 +567,100 @@ public class ScopedReferenceTests
         const string sql = "SELECT x.id, x.union, x.minus FROM orders x";
         // Before: x.union split the statement into two operands, and x.id saw no x.
         Assert.Equal([(At(sql, "x.id", 0, 2), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "id")));
+    }
+
+    // OPEN-ITEMS 2026-12-07 (review round 3): FROM / JOIN / UPDATE after a dot is a column name, as the set-operator words are.
+    // Not Oracle: FROM, INTO, UPDATE … are reserved there, also after a dot (ORA-01747).
+    public static TheoryData<Engine> EnginesButOracle => new() { Postgres, MySql, Sqlite, DuckDb };
+
+    [Theory, MemberData(nameof(EnginesButOracle))]
+    public void A_clause_word_after_a_dot_is_a_column_name(Engine e)
+    {
+        foreach (var word in new[] { "from", "join", "update", "using", "into" })
+        {
+            var sql = $"SELECT o.{word}, order_date FROM orders o";
+            // Before: o.from opened a FROM clause, so order_date read as a table and orders.order_date had no hit.
+            Assert.Equal([(At(sql, "order_date"), RefConfidence.Exact)], Hits(e, sql, e.Column("orders", "order_date")));
+        }
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: TablesThrough walked one recursion per nested derived table; it is iterative now. 3,000 nested
+    /// levels are read on a thread with a 128 KiB stack (the recursion needs more, and an overflow ends the process).
+    /// </summary>
+    [Fact]
+    public void Deeply_nested_derived_tables_are_read_without_a_deep_stack()
+    {
+        const int levels = 3_000;
+        var sql = string.Concat(Enumerable.Repeat("SELECT * FROM (", levels)) + "SELECT order_date FROM orders" + string.Concat(Enumerable.Repeat(") d", levels));
+        var toks = PgTokenizer.Tokenize(sql).Where(t => !t.IsTrivia).ToList();
+        var scope = Querithm.Intelligence.PgSql.Structure.StatementScope.Read(toks, 0, toks.Count, Querithm.Intelligence.PgSql.Completion.PgCompletionRules.Postgres,
+            i => toks[i].Text, StringComparer.Ordinal, StringComparer.Ordinal);
+        var outer = scope.Items.Where(x => x.Kind == Querithm.Intelligence.PgSql.Structure.ScopeItemKind.Derived).MinBy(x => x.AliasIndex == -1 ? int.MaxValue : -x.AliasIndex)!;
+        IReadOnlyList<Querithm.Intelligence.PgSql.Structure.ScopeItem>? tables = null;
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { tables = scope.TablesThrough(outer); }
+            catch (Exception ex) { failure = ex; }
+        }, 128 * 1024);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failure);
+        Assert.Equal("orders", Assert.Single(tables!).Name);
+    }
+
+    // OPEN-ITEMS 2026-12-07: under #variable_conflict use_variable a bare name in ON CONFLICT … DO UPDATE's expression is
+    // the variable; only the column list, the conflict target and the SET target are surely the column.
+    [Fact]
+    public void A_plpgsql_upsert_s_expression_names_are_only_possible()
+    {
+        const string sql = """
+            CREATE FUNCTION f(order_date date) RETURNS void LANGUAGE plpgsql AS $$
+            #variable_conflict use_variable
+            BEGIN
+              INSERT INTO orders (id, order_date) VALUES (1, order_date) ON CONFLICT (id) DO UPDATE SET order_date = coalesce(order_date, now());
+            END $$
+            """;
+        var hits = Hits(Postgres, sql, Postgres.Column("orders", "order_date"));
+        Assert.Contains((At(sql, "order_date", 1), RefConfidence.Exact), hits); // INSERT INTO orders (id, order_date)
+        Assert.Contains((At(sql, "order_date = "), RefConfidence.Exact), hits); // SET order_date =
+        Assert.Contains((At(sql, "coalesce(order_date", 0, "coalesce(".Length), RefConfidence.Possible), hits);
+        Assert.DoesNotContain(hits, h => h.Offset == At(sql, "coalesce(order_date", 0, "coalesce(".Length) && h.Confidence == RefConfidence.Exact);
+    }
+
+    // OPEN-ITEMS 2026-12-07: a function's column definition list declares its names; its types are type references.
+    [Fact]
+    public void A_column_definition_list_s_types_are_types()
+    {
+        const string sql = "SELECT x.a FROM f() AS x (a app_money, b numeric(10, 2))";
+        var money = new RefTarget(RefKind.Type, "public", "app_money");
+        Assert.Equal([(At(sql, "app_money"), RefConfidence.Exact)], Hits(Postgres, sql, money));
+        Assert.Equal(money, Postgres.Finder.TargetAt(sql, At(sql, "app_money", 0, 2), Postgres.Ctx));
+        Assert.Null(Postgres.Finder.TargetAt(sql, At(sql, "a app_money"), Postgres.Ctx)); // the declared name
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: under WITH RECURSIVE a CTE may name one defined later in the list on some engines. The query
+    /// runs on the bundled DuckDB and SQLite here, and each finder reads it as its engine does: where it runs, b in a's body
+    /// is the CTE (no table hit); where the engine refuses it, b is a table.
+    /// </summary>
+    [Fact]
+    public void A_recursive_list_s_later_cte_is_read_as_the_bundled_engines_read_it()
+    {
+        const string sql = "WITH RECURSIVE a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a";
+        static bool Runs(System.Data.Common.DbConnection c)
+        {
+            c.Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            try { using var r = cmd.ExecuteReader(); while (r.Read()) { } return true; }
+            catch (System.Data.Common.DbException) { return false; }
+        }
+        using var duck = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:");
+        using var lite = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        foreach (var (e, runs) in new[] { (DuckDb, Runs(duck)), (Sqlite, Runs(lite)) })
+            Assert.True(runs == (Hits(e, sql, e.Table("b")).Count == 0), $"{e.Name}: the engine {(runs ? "runs" : "refuses")} the forward reference");
     }
 
     [Theory, MemberData(nameof(Engines))]

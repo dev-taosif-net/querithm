@@ -171,6 +171,10 @@ public class Tier2LowItemsTests
         Assert.Equal(0, Hits("SELECT nextval('Sales.my_seq')", "Sales", "my_seq")); // unquoted: the schema sales
         Assert.Equal(1, Hits("SELECT nextval('My_Seq')", "public", "my_seq"));
         Assert.Equal(1, Hits("SELECT nextval('\"My_Seq\"')", "public", "My_Seq"));
+        // OPEN-ITEMS 2026-12-08: a dot inside a quoted part is the name's own (the split was at it).
+        Assert.Equal(1, Hits("SELECT nextval('\"a.b\"')", "public", "a.b"));
+        Assert.Equal(1, Hits("SELECT nextval('\"Sales\".\"x.y\"')", "Sales", "x.y"));
+        Assert.Equal(0, Hits("SELECT nextval('\"a.b\"')", "a", "b"));
     }
 
     // ------------------------------------------------------------------------------------------- PostgreSQL folding
