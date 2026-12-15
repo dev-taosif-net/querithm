@@ -157,6 +157,57 @@ public class CockroachDbCompareTests
         }
     }
 
+    /// <summary>
+    /// A column a computed key column reads is renamed and made nullable under it (CockroachDB rewrites the expression), so the
+    /// script runs and the two compare equal; its type change is held back with the reason, and that script runs too.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_column_read_by_a_computed_key_is_renamed_and_its_type_change_is_held_back()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (_, admin) = await TestCockroach.OpenAsync(h);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        string src = $"q_cmp_ck_src_{suffix}", tgt = $"q_cmp_ck_tgt_{suffix}";
+        await Ok(h, admin, $"CREATE DATABASE {src}; CREATE DATABASE {tgt}");
+        try
+        {
+            var (_, s) = await TestCockroach.OpenAsync(h, database: src);
+            var (_, t) = await TestCockroach.OpenAsync(h, database: tgt);
+            await Ok(h, s, "CREATE TABLE t (a2 INT8, v STRING, k INT8 NOT NULL AS (a2 + 1) STORED, PRIMARY KEY (k), INDEX t_a_idx (a2), CONSTRAINT a_ok CHECK (a2 > 0))");
+            await Ok(h, t, "CREATE TABLE t (a INT8 NOT NULL, v STRING, k INT8 NOT NULL AS (a + 1) STORED, PRIMARY KEY (k), INDEX t_a_idx (a), CONSTRAINT a_ok CHECK (a > 0)); INSERT INTO t (a, v) VALUES (1, 'x')");
+            async Task<SchemaCompareResult> Compare() => await h.Rpc.SchemaCompareRun(new SchemaCompareParams
+            {
+                Source = new CompareSide { SessionId = s, Database = src, Schema = "public" }, Target = new CompareSide { SessionId = t, Database = tgt, Schema = "public" },
+            });
+            async Task<SchemaMigrationResult> Migrate(params PossibleRename[] renames)
+            {
+                var cmp = await Compare();
+                var m = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams
+                {
+                    CompareId = cmp.CompareId, Keys = [cmp.Items.Single(i => i.Name == "t").Key], IncludeDataLoss = true,
+                    Renames = renames.Select(r => r with { TableKey = cmp.Items.Single(i => i.Name == "t").Key }).ToArray(),
+                });
+                Assert.DoesNotContain("DROP COLUMN", m.Sql);
+                var run = await RunLongAsync(h, t, m.Sql);
+                Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{m.Sql}");
+                return m;
+            }
+            var renamed = await Migrate(new PossibleRename { TableKey = "", From = "a", To = "a2", Type = "bigint" });
+            Assert.Contains("RENAME COLUMN \"a\" TO \"a2\"", renamed.Sql);
+            var after = (await Compare()).Items.Single(i => i.Name == "t");
+            Assert.True(after.Class == CompareClass.Identical, string.Join("; ", after.Changes) + "\n" + renamed.Sql);
+
+            await Ok(h, s, "DROP TABLE t; CREATE TABLE t (a2 INT4, v STRING(5), k INT8 NOT NULL AS (a2 + 1) STORED, PRIMARY KEY (k), INDEX t_a_idx (a2), CONSTRAINT a_ok CHECK (a2 > 0))");
+            var held = await Migrate();
+            Assert.Contains(held.Warnings, w => w.Contains("the primary key column k is computed from it", StringComparison.Ordinal));
+            Assert.Contains("ALTER COLUMN \"v\" TYPE string(5)", held.Sql); // the rest of the table still changes
+        }
+        finally
+        {
+            await Ok(h, admin, $"DROP DATABASE IF EXISTS {src} CASCADE; DROP DATABASE IF EXISTS {tgt} CASCADE");
+        }
+    }
+
     /// <summary>Key values each type's comparer must see in the server's own order (ties and look-alikes included).</summary>
     public static TheoryData<string, string[]> KeyTypes => new()
     {

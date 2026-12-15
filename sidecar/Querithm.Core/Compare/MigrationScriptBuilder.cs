@@ -344,15 +344,37 @@ public sealed class MigrationScriptBuilder
         var alter = new List<(ModelColumn From, ModelColumn To)>();
         // The target's key under the confirmed renames' new names, as `was` names its column below.
         var keyed = t.PrimaryKey is { } tk ? t with { PrimaryKey = tk with { Columns = tk.Columns.Select(c => newNames.GetValueOrDefault(c, c)).ToArray() } } : t;
+        // Computed key columns where a key changes only in place (CockroachDB): they cannot be dropped and added again, so
+        // what they read keeps its type and stays; its rename, nullability, default and visibility change under them, and a
+        // rename rewrites their expression on the server (measured v26.2.13).
+        var computedKeys = _d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } held
+            ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _names)).ToList() : [];
+        // The computed key column that reads a target column, by the name that column has after the confirmed renames.
+        ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _names.Equals(newNames.GetValueOrDefault(u, u), column)));
+        // One goes only after a new key took over from it (below), with the computed key column that reads it.
+        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
+        {
+            _warnings.Add($"{name}.{c.Name} is not dropped: the primary key column {KeyReading(c.Name)!.Name} is computed from it.");
+            dropped.Remove(c);
+        }
         foreach (var (was, now) in altered)
         {
+            if (computedKeys.Any(k => _names.Equals(newNames.GetValueOrDefault(k.Name, k.Name), was.Name)))
+            {
+                // Only the confirmed renames differ: the server rewrites the expression with them.
+                var expression = newNames.Aggregate(was.Computed!, (e, r) => _d.RenameIdentifier(e, r.Key, r.Value));
+                if (now.Computed != null && _d.NormalizeExpression(expression) == _d.NormalizeExpression(now.Computed) && was with { Computed = now.Computed, Uses = now.Uses } == now) continue;
+                _warnings.Add($"{name}.{now.Name} is computed and part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
+                continue;
+            }
+            if (KeyReading(was.Name) is { } reader
+                && (now.Computed != null || SchemaComparer.TypeChanged(was, now) || !string.Equals(was.Collation, now.Collation, StringComparison.OrdinalIgnoreCase)))
+            {
+                _warnings.Add($"{name}.{now.Name} is not changed to {now.Type}{(now.Computed != null ? " (computed)" : "")}: the primary key column {reader.Name} is computed from it, and neither can be dropped and added again.");
+                continue;
+            }
             if (was.Computed != null || now.Computed != null)
             {
-                if (_d.ReplacesPrimaryKeyInPlace && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
-                {
-                    _warnings.Add($"{name}.{now.Name} is computed and part of the primary key, so it cannot be dropped and added again: it is unchanged.");
-                    continue;
-                }
                 if (was.Computed == null && !includeDataLoss) { _skipped.Add($"make {name}.{now.Name} computed (its stored values are lost)"); continue; }
                 replace.Add((was, now));
                 continue;
@@ -381,7 +403,7 @@ public sealed class MigrationScriptBuilder
             more = false;
             foreach (var c in t.Columns)
             {
-                if (c.Computed == null || touched.Contains(c.Name) || !(c.Uses ?? []).Any(u => touched.Contains(u) || renameBlocks.Contains(u))) continue;
+                if (c.Computed == null || touched.Contains(c.Name) || computedKeys.Contains(c) || !(c.Uses ?? []).Any(u => touched.Contains(u) || renameBlocks.Contains(u))) continue;
                 var wanted = s.Columns.FirstOrDefault(x => _names.Equals(x.Name, c.Name));
                 if (wanted == null) continue; // dropped anyway
                 replace.RemoveAll(r => _names.Equals(r.From.Name, c.Name));
@@ -429,7 +451,8 @@ public sealed class MigrationScriptBuilder
         }
         (string Sql, string OldKeyNote)? replacePk = addPk != null && _d.ReplacesPrimaryKeyInPlace ? _d.ReplacePrimaryKey(t, addPk) : null;
         if (replacePk != null && dropPk != null)
-            foreach (var c in dropped.Where(c => dropPk.Columns.Contains(c.Name, _names)).ToList())
+            // Computed ones first: what they read goes after them.
+            foreach (var c in dropped.Where(c => dropPk.Columns.Contains(c.Name, _names) || KeyReading(c.Name) != null).OrderBy(c => c.Computed == null).ToList())
             {
                 keyColumnsDropped.Add(c);
                 dropped.Remove(c);
@@ -494,7 +517,7 @@ public sealed class MigrationScriptBuilder
         if (replacePk != null)
         {
             Step(MigrationPhase.Keys, replacePk.Value.Sql, $"make ({string.Join(", ", addPk!.Columns)}) the primary key of {name}");
-            foreach (var c in keyColumnsDropped) Step(MigrationPhase.Keys, _d.DropColumn(t, c), $"drop column {name}.{c.Name} (data loss), no longer part of the key");
+            foreach (var c in keyColumnsDropped) Step(MigrationPhase.Keys, _d.DropColumn(t, c), $"drop column {name}.{c.Name} (data loss), which the old key held");
             if (dropPk != null && keyColumnsDropped.Count == 0) _warnings.Add($"{name}: {replacePk.Value.OldKeyNote}.");
         }
         else if (addPk != null) Step(MigrationPhase.Keys, _d.AddKey(s, addPk, true), $"add primary key {addPk.Name} on {name}");
