@@ -109,6 +109,15 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
         lock (_deferredDatabases) return _refreshDeferred && (_deferredDatabases.Contains(database) || string.Equals(Database, database, StringComparison.Ordinal));
     }
 
+    int _lostTransactions;
+    /// <summary>
+    /// How many open transactions of this tab ended without being asked to (its connection broke, a stopped read rolled it
+    /// back). A run that had to wait for the tab compares it: what was meant for that transaction must not run, and commit on
+    /// its own, after it is gone.
+    /// </summary>
+    internal int LostTransactions => Volatile.Read(ref _lostTransactions);
+    internal void TransactionLost() => Interlocked.Increment(ref _lostTransactions);
+
     /// <summary>One execution at a time per session; later ones queue (§7).</summary>
     public SemaphoreSlim ExecLock { get; } = new(1, 1);
     /// <summary>Cancelled when the session starts closing: helpers waiting for or holding its lease stop (Phase D0d).</summary>

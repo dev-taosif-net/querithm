@@ -18,7 +18,8 @@ public sealed class PostgresActivity(IDataEditDialect quoting) : IActivityProvid
 {
     public const int MinVersionNum = 120000;
     static readonly long PgEpochTicks = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
-    static readonly ConcurrentDictionary<string, bool> WaitStartColumn = new();
+    /// <summary>Whether pg_locks has waitstart, per server version (internal: tests pin it for the fake's version).</summary>
+    internal static readonly ConcurrentDictionary<string, bool> WaitStartColumn = new();
 
     public async Task<SessionKey> IdentityAsync(DbConnection connection, CancellationToken ct)
     {
@@ -241,7 +242,9 @@ public sealed class PostgresActivity(IDataEditDialect quoting) : IActivityProvid
             c.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pg_catalog.pg_locks'::regclass AND attname = 'waitstart')";
             WaitStartColumn[key] = hasWaitStart = await c.ExecuteScalarAsync(ct).ConfigureAwait(false) is true;
         }
-        var since = hasWaitStart ? "coalesce((SELECT min(l.waitstart) FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted), a.query_start)" : "a.query_start";
+        // waitstart stays NULL for the first deadlock_timeout of a wait: such a wait has only just begun, so it counts from now
+        // (as the monitor's rows do), not from the statement's start, which could flash the banner for a long statement.
+        var since = hasWaitStart ? "coalesce((SELECT min(l.waitstart) FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted), clock_timestamp())" : "a.query_start";
         await using var cmd = connection.CreateCommand();
         cmd.CommandTimeout = BannerCommandTimeoutS; // a pool connection has none
         cmd.CommandText = $"""

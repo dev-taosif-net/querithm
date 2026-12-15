@@ -979,6 +979,34 @@ public class MonitorCoverageTests
         Assert.Equal("identityHidden", refusal!.Code);
     }
 
+    [Theory]
+    [InlineData(true, "coalesce((SELECT min(l.waitstart) FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted), clock_timestamp())")]
+    [InlineData(false, "clock_timestamp() - a.query_start")]
+    public async Task The_postgresql_banners_own_check_counts_a_wait_without_waitstart_from_now_not_from_the_statements_start(bool hasWaitStart, string expected)
+    {
+        // waitstart is NULL for the first deadlock_timeout of a wait: falling back to query_start made a long statement caught
+        // in a millisecond wait flash the banner (OPEN-ITEMS 2026-12-15). Only a server without the column counts from the start.
+        string sql = "";
+        await using var conn = new FakeDbConnection((cmd, _) =>
+        {
+            sql = cmd.CommandText;
+            return Task.FromResult(new FakeResult([
+                FakeResult.Table([("ok", typeof(bool))], [true]),
+                FakeResult.Table([("blocker", typeof(long)), ("n", typeof(int)), ("ms", typeof(long))], [7L, 1, 3L])]));
+        }, 1);
+        await conn.OpenAsync();
+        PostgresActivity.WaitStartColumn[conn.ServerVersion] = hasWaitStart;
+        try
+        {
+            var (rows, unavailable) = await new PostgresActivity(new PostgresDataEdit()).BlockedByAsync(conn, [7], CancellationToken.None);
+            Assert.Null(unavailable);
+            Assert.Equal(new BlockedBySummary(7, 1, 3), Assert.Single(rows!));
+            Assert.Contains(expected, sql);
+            if (hasWaitStart) Assert.DoesNotContain("a.query_start", sql);
+        }
+        finally { PostgresActivity.WaitStartColumn.TryRemove(conn.ServerVersion, out _); }
+    }
+
     [Fact]
     public async Task S1_S2_postgresql_sessions_read_under_the_cap_is_ok_and_the_database_filter_is_a_typed_parameter()
     {

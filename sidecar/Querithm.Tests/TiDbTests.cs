@@ -376,6 +376,16 @@ public sealed class TiDbProviderRulesTests
     }
 
     [Fact]
+    public void The_kills_side_connection_is_bounded_and_never_cancels_its_own_kill_through_another_connection()
+    {
+        // CancellationTimeout -1: a KILL that hits its 3 s command timeout closes its socket there; MySqlConnector's default
+        // would send a KILL for it over yet another connection (OPEN-ITEMS 2026-12-09, TiDB cancel-wait leftovers (a)).
+        var b = TiDbProvider.KillConnectionString("Server=tidb.example.test;Port=4000;User ID=app;Password=pw;Pooling=true;Cancellation Timeout=2");
+        Assert.Equal((false, 3u, 3u, -1), (b.Pooling, b.ConnectionTimeout, b.DefaultCommandTimeout, b.CancellationTimeout));
+        Assert.Equal("tidb.example.test", b.Server);
+    }
+
+    [Fact]
     public void A_pasted_connection_string_is_read_as_a_tidb_profile()
     {
         var basis = new Profile { Id = "", Name = "", Engine = Engine.TiDb, Auth = AuthKind.Password };
@@ -614,13 +624,43 @@ public sealed class TiDbMonitorRulesTests
         await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
             Querithm.Tests.Fakes.FakeResult.Table(cols, Row(7, "Sleep", null, null), Row(8, "Query", "UPDATE t SET v = 1", "LockWaiting"), Row(9, "Sleep", null, "Idle"),
                 Row(10, "Sleep", null, "LockWaiting")),
-            Querithm.Tests.Fakes.FakeResult.Table([("w", typeof(long)), ("b", typeof(long))], [7L, 9L], [8L, 9L], [10L, 9L])])));
+            Querithm.Tests.Fakes.FakeResult.Table(PairColumns, Pair(7, 9), Pair(8, 9), Pair(10, 9))])));
         await conn.OpenAsync();
         var s = new TiDbActivitySession(probe, TiDbActivity.Capabilities(probe), new SessionKey { Id = 1, Instance = "10.0.0.1:10080" });
         var rows = (await s.TickAsync(conn, new TickRequest(true, false, false, false, 100), CancellationToken.None)).Sessions!.Value!;
         Assert.Empty(rows.Single(r => r.Key.Id == 7).BlockedBy);
         Assert.Equal([9L], rows.Single(r => r.Key.Id == 8).BlockedBy); // a running statement keeps its blocker
         Assert.Equal([9L], rows.Single(r => r.Key.Id == 10).BlockedBy); // its transaction already shows the lock wait
+    }
+
+    /// <summary>The wait pairs as WaitPairs reads them: waiter, blocker, since, waiter's server.</summary>
+    static readonly (string, Type)[] PairColumns = [("w", typeof(long)), ("b", typeof(long)), ("since", typeof(DateTime)), ("wi", typeof(string))];
+
+    static object?[] Pair(long waiter, long blocker, string waiterInstance = "10.0.0.1:10080") => [waiter, blocker, DateTime.UtcNow, waiterInstance];
+
+    [Fact]
+    public async Task A_lock_wait_marks_only_the_waiter_on_its_own_server_when_two_servers_share_an_id()
+    {
+        // Without global kill two TiDB servers can hand out the same connection id: a waiter with id 8 on one server must not
+        // mark the running session with id 8 on the other as blocked (OPEN-ITEMS 2026-12-14).
+        static object?[] Row(string instance, long id) =>
+            [instance, id, "app", "h", "db", "Query", null, 1L, "UPDATE t SET v = 1", 18L, null, null, "LockWaiting", null, null, null, 3L];
+        var cols = Enumerable.Range(0, 17).Select(i => ($"c{i}", i is 1 or 7 or 9 or 11 or 13 or 14 or 15 or 16 ? typeof(long) : typeof(string))).ToArray();
+        var probe = new TiDbActivity.Probe("8.5.8", Process: true, KillOthers: true, Login: "root@%", StatementSummary: true);
+        string sql = "";
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
+        {
+            sql = cmd.CommandText;
+            return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
+                Querithm.Tests.Fakes.FakeResult.Table(cols, Row("10.0.0.1:10080", 8), Row("10.0.0.2:10080", 8), Row("10.0.0.2:10080", 9)),
+                Querithm.Tests.Fakes.FakeResult.Table(PairColumns, Pair(8, 9, "10.0.0.2:10080"))]));
+        });
+        await conn.OpenAsync();
+        var s = new TiDbActivitySession(probe, TiDbActivity.Capabilities(probe), new SessionKey { Id = 1, Instance = "10.0.0.1:10080" });
+        var rows = (await s.TickAsync(conn, new TickRequest(true, false, false, false, 100), CancellationToken.None)).Sessions!.Value!;
+        Assert.Empty(rows.Single(r => r.Key is { Id: 8, Instance: "10.0.0.1:10080" }).BlockedBy);
+        Assert.Equal([9L], rows.Single(r => r.Key is { Id: 8, Instance: "10.0.0.2:10080" }).BlockedBy);
+        Assert.Contains("wx.INSTANCE AS waiter_instance", sql);
     }
 
     [Fact]
@@ -633,7 +673,6 @@ public sealed class TiDbMonitorRulesTests
         {
             (text, timeout) = (cmd.CommandText, cmd.CommandTimeout);
             return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
-                Querithm.Tests.Fakes.FakeResult.Table([("p", typeof(long))], [1L]),
                 Querithm.Tests.Fakes.FakeResult.Table([("blocker", typeof(long)), ("n", typeof(int)), ("ms", typeof(long))], [7L, 2, 1500L])]));
         });
         var (rows, unavailable) = await A.BlockedByAsync(conn, [7], CancellationToken.None);
@@ -641,8 +680,73 @@ public sealed class TiDbMonitorRulesTests
         Assert.Equal(new BlockedBySummary(7, 2, 1500), Assert.Single(rows!));
         Assert.Equal(0, timeout);
         Assert.Contains($"/*+ MAX_EXECUTION_TIME({TiDbActivity.BannerReadLimitMs}) */", text);
+        Assert.DoesNotContain("USER_PRIVILEGES", text); // PROCESS through a role is not listed there: the read itself decides
+        Assert.Contains("COUNT(DISTINCT x.waiter_instance, x.waiter)", text); // a waiter is (server, id)
         // The server stops it before Core's own bound for the check fires (that cancel would close the connection).
         Assert.True(TiDbActivity.BannerReadLimitMs < Querithm.Core.Monitoring.BlockingBannerService.CheckTimeoutMs);
+    }
+
+    [Theory]
+    [InlineData(1227)]
+    [InlineData(1142)]
+    public async Task A_banner_read_refused_for_want_of_PROCESS_names_the_privilege(int number)
+    {
+        var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => throw TiDbProviderRulesTests.MySqlExceptionFor(number, "Access denied; you need (at least one of) the PROCESS privilege(s) for this operation"));
+        var (rows, unavailable) = await A.BlockedByAsync(conn, [7], CancellationToken.None);
+        Assert.Null(rows);
+        Assert.Equal("Seeing other accounts' sessions requires the PROCESS privilege.", unavailable);
+    }
+
+    /// <summary>
+    /// PROCESS granted through a (default) role is not in USER_PRIVILEGES: the probe reads DATA_LOCK_WAITS to find it, so the
+    /// lock and deadlock panes are on (OPEN-ITEMS 2026-12-09); without it TiDB refuses the read (1227 / 1142).
+    /// </summary>
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(1227, false)]
+    [InlineData(1142, false)]
+    [InlineData(3024, true)] // the server's time limit: the privilege check had passed
+    [InlineData(1105, true, "context canceled")] // the same limit, as TiDB's memory tables say it
+    [InlineData(1105, false, "other")] // any other refusal costs the lock panes, not the monitor
+    public async Task PROCESS_through_a_role_is_found_by_reading_the_lock_waits(int? error, bool process, string message = "denied")
+    {
+        var asked = new List<string>();
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
+        {
+            asked.Add(cmd.CommandText);
+            if (cmd.CommandText.Contains("USER_PRIVILEGES", StringComparison.Ordinal))
+                return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([Querithm.Tests.Fakes.FakeResult.Table(
+                    [("v", typeof(string)), ("u", typeof(string)), ("p", typeof(long)), ("k", typeof(long)), ("s", typeof(string))],
+                    ["8.0.11-TiDB-v8.5.8", "app@%", 0L, 0L, "1"])]));
+            if (cmd.CommandText == TiDbActivity.ReadsLockWaitsSql)
+                return error is { } n ? throw TiDbProviderRulesTests.MySqlExceptionFor(n, message) : Task.FromResult(Querithm.Tests.Fakes.FakeResult.Value(null));
+            return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([Querithm.Tests.Fakes.FakeResult.Table([("id", typeof(long)), ("inst", typeof(string))], [5L, "10.0.0.1:10080"])]));
+        });
+        await conn.OpenAsync();
+        var s = await A.ProbeAsync(conn, CancellationToken.None);
+        Assert.Equal(process, s.Capabilities.AllSessionsVisible);
+        Assert.Equal(process, s.Capabilities.Panes.Single(p => p.Pane == MonitorPane.Locks).Available);
+        Assert.Equal(process, s.Capabilities.Panes.Single(p => p.Pane == MonitorPane.Deadlocks).Available);
+        Assert.Contains(TiDbActivity.ReadsLockWaitsSql, asked);
+        Assert.Contains("LIMIT 1", TiDbActivity.ReadsLockWaitsSql); // LIMIT 0 is planned without reading the table: no privilege check
+    }
+
+    [Fact]
+    public async Task A_direct_PROCESS_grant_needs_no_extra_read()
+    {
+        var asked = new List<string>();
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
+        {
+            asked.Add(cmd.CommandText);
+            if (cmd.CommandText.Contains("USER_PRIVILEGES", StringComparison.Ordinal))
+                return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([Querithm.Tests.Fakes.FakeResult.Table(
+                    [("v", typeof(string)), ("u", typeof(string)), ("p", typeof(long)), ("k", typeof(long)), ("s", typeof(string))],
+                    ["8.0.11-TiDB-v8.5.8", "app@%", 1L, 0L, "1"])]));
+            return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([Querithm.Tests.Fakes.FakeResult.Table([("id", typeof(long)), ("inst", typeof(string))], [5L, "10.0.0.1:10080"])]));
+        });
+        await conn.OpenAsync();
+        Assert.True((await A.ProbeAsync(conn, CancellationToken.None)).Capabilities.AllSessionsVisible);
+        Assert.DoesNotContain(TiDbActivity.ReadsLockWaitsSql, asked);
     }
 
     [Fact]

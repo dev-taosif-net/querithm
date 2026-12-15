@@ -176,6 +176,11 @@ public class EngineRegistryTests
     [InlineData("postgresql://app@crdb.example.test/defaultdb?port=26257&sslmode=verify-full", Engine.CockroachDb)]
     [InlineData("postgresql://app@h:26257/db?port=5432", Engine.Pg)]
     [InlineData("postgresql://app:p%3Aw@[::1]:26257/defaultdb", Engine.CockroachDb)]
+    [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257&user=app", Engine.CockroachDb)] // host in the query, as libpq allows
+    [InlineData("postgresql:///app?host=pg.example.test&user=app", Engine.Pg)]
+    [InlineData("postgresql://app@h:26257/db?port", Engine.CockroachDb)] // no "=": not applied by either reader
+    [InlineData("postgresql://app@h/db?port=+26257", Engine.CockroachDb)] // a sign, as libpq and Npgsql read it
+    [InlineData("postgresql://app@h:26257/db?port=abc", Engine.CockroachDb)] // not a port: not applied by either reader
     [InlineData("Server=h;Port=3306;User ID=u;Password=pw", Engine.MySql)]
     public async Task The_shipped_build_reads_pasted_strings_for_the_engine_they_name(string connectionString, Engine expected)
     {
@@ -197,11 +202,85 @@ public class EngineRegistryTests
     [InlineData("POSTGRESQL://u@h/db?PORT=5433&port=26257", "26257")]
     [InlineData("postgresql://u:p@ss@h:26257/db", null)] // an unescaped @ in the password: not a URI either reader takes
     [InlineData("postgresql://h1:5432,h2:5432/db", null)]
+    [InlineData("postgresql:///db?host=h&port=26257", "26257")]
+    [InlineData("postgresql://u@h:26257/db?port", "26257")]
+    [InlineData("postgresql://u@h/db?port=+26257", "26257")]
+    [InlineData("postgresql://u@h:5432/db?port=%2026257%20", "26257")]
+    [InlineData("postgresql://u@h:5432/db?port=x", "5432")]
+    [InlineData("postgresql://u@h:5432/db?port=0", "5432")]
     public void A_postgres_uri_gives_only_its_port(string uri, string? port)
     {
         var keys = Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(uri);
         Assert.Equal(port, keys.GetValueOrDefault("Port"));
         Assert.True(keys.Count == (port == null ? 0 : 1));
+    }
+
+    /// <summary>
+    /// SSH on macOS (owner decision 2026-12-15): the forward admits only the connections made while connecting, so engines that
+    /// open another connection later (TiDB's KILL, CockroachDB's cancel request, ClickHouse's HTTP) refuse the profile with the
+    /// reason, on save and on open; elsewhere, and without SSH, the profile is fine.
+    /// </summary>
+    [Theory]
+    [InlineData(Engine.TiDb)]
+    [InlineData(Engine.CockroachDb)]
+    [InlineData(Engine.ClickHouse)]
+    public void SSH_on_macOS_is_refused_with_the_reason_for_engines_whose_cancel_opens_another_connection(Engine engine)
+    {
+        var ssh = new SshSettings { Host = "bastion.example.test", Port = 22, Username = "u", Auth = SshAuthKind.Password };
+        var profile = new Profile { Id = "p", Name = "n", Engine = engine, Host = "db.example.test", Auth = AuthKind.Password, Ssh = ssh };
+        Func<Profile, bool, string?> refusal = engine switch
+        {
+            Engine.TiDb => Querithm.Providers.MySql.TiDbProvider.SshRefusal,
+            Engine.CockroachDb => Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider.SshRefusal,
+            _ => Querithm.Providers.ClickHouse.ClickHouseProvider.SshRefusal,
+        };
+        Querithm.Contract.Providers.IDbProvider provider = engine switch
+        {
+            Engine.TiDb => new Querithm.Providers.MySql.TiDbProvider(),
+            Engine.CockroachDb => new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider(),
+            _ => new Querithm.Providers.ClickHouse.ClickHouseProvider(),
+        };
+        var why = refusal(profile, true);
+        Assert.NotNull(why);
+        Assert.Contains("through an SSH tunnel is not available on macOS", why);
+        Assert.StartsWith(provider.Traits.Name, why);
+        Assert.Null(refusal(profile, false));
+        Assert.Null(refusal(profile with { Ssh = null }, true));
+        // The provider applies it on this computer's OS, and the profile rules pass it on as the reason.
+        Assert.Equal(OperatingSystem.IsMacOS() ? why : null, provider.ValidateProfile(profile));
+        Assert.Equal(OperatingSystem.IsMacOS() ? why : null, ProfileRules.Check(profile, provider)?.Message);
+    }
+
+    /// <summary>libpq reads host and port from the query too, overriding the authority (OPEN-ITEMS 2026-12-14): pasted as such.</summary>
+    [Theory]
+    [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])]
+    [InlineData("postgresql://old.example.test:5432/db?host=new.example.test", "new.example.test", 5432, new string[0])]
+    [InlineData("postgresql://app:pw@/defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])] // user info before no host: .NET's Uri refuses it
+    [InlineData("postgresql://app@:26257/db?host=h", "h", 26257, new string[0])]
+    [InlineData("postgresql://h:26257/db?port&sslmode", "h", 26257, new[] { "port (no value)", "sslmode (no value)" })]
+    [InlineData("postgresql://h:26257/db?port=70000", "h", 26257, new[] { "port (invalid value)" })]
+    public void A_postgres_uri_reads_host_and_port_from_its_query(string uri, string host, int port, string[] notApplied)
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
+        var parsed = new PostgresProvider().ParseConnectionString(uri, basis);
+        Assert.Equal((host, port), (parsed.Profile.Host, parsed.Profile.Port));
+        foreach (var n in notApplied) Assert.Contains(n, parsed.Unknown);
+        Assert.Equal(port.ToString(System.Globalization.CultureInfo.InvariantCulture), Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(uri)["Port"]);
+    }
+
+    [Fact]
+    public void A_postgres_uri_with_no_host_anywhere_is_refused_with_the_reason()
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
+        foreach (var uri in new[] { "postgresql:///db?port=5432", "postgresql://app:pw@/db", "postgresql://app@" })
+        {
+            var ex = Assert.Throws<ArgumentException>(() => new PostgresProvider().ParseConnectionString(uri, basis));
+            Assert.Contains("names no host", ex.Message);
+            Assert.DoesNotContain("pw", ex.Message);
+        }
+        var user = new PostgresProvider().ParseConnectionString("postgresql://app:p%40w@/db?host=h", basis);
+        Assert.Equal(("app", "p@w", "db"), (user.Profile.Username, user.Secret, user.Profile.DatabaseDefault));
+        Assert.Null(Querithm.Contract.Providers.ConnectionStringKeywords.PostgresUri("postgresql://h1:5432,h2:5432/db"));
     }
 
     static async Task ReadsPastedStringAs(string connectionString, Engine expected)

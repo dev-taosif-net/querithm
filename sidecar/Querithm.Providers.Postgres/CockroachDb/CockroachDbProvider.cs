@@ -80,8 +80,20 @@ public sealed class CockroachDbProvider : IDbProvider
     {
         if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A CockroachDB profile connects to a server; it has no file or memory location.";
         // Sql is accepted as the same password sign-in (connection strings and older profiles say so).
-        return p.Auth is AuthKind.Password or AuthKind.Sql ? null : "CockroachDB signs in with a user name and password (SCRAM); certificate and single sign-on logins are not supported in Querithm yet.";
+        if (p.Auth is not (AuthKind.Password or AuthKind.Sql))
+            return "CockroachDB signs in with a user name and password (SCRAM); certificate and single sign-on logins are not supported in Querithm yet.";
+        return SshRefusal(p, OperatingSystem.IsMacOS());
     }
+
+    /// <summary>
+    /// Owner decision (2026-12-15), as ClickHouse does: macOS cannot say which process opened a loopback connection, so the SSH
+    /// forward admits only the connections made while a connection opens. Npgsql sends a cancel request over a connection of
+    /// its own later, which the forward would refuse; the driver's fallback then closes the tab's connection.
+    /// </summary>
+    internal static string? SshRefusal(Profile p, bool macOS) => p.Ssh != null && macOS ? MacSshRefusal : null;
+
+    internal const string MacSshRefusal =
+        "CockroachDB through an SSH tunnel is not available on macOS yet: the tunnel accepts only the connection made while connecting, and Cancel stops a query over a second connection, which the tunnel would refuse (the tab would lose its connection and any open transaction).";
 
     /// <summary>The profile as the PostgreSQL transport reads it: CockroachDB's port and database when the profile names none.</summary>
     static Profile WithDefaults(Profile p) => p with
@@ -114,17 +126,7 @@ public sealed class CockroachDbProvider : IDbProvider
         var conn = await _pg.OpenAsync(WithDefaults(profile), secret, database, file, ct).ConfigureAwait(false);
         try
         {
-            // Product detection (§6): one round trip at open. The server must be CockroachDB: PostgreSQL wire compatibility
-            // is not CockroachDB's catalog, plans or transaction rules.
-            string? text;
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = "SELECT version()";
-                text = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
-            }
-            var (crdb, version) = ParseVersion(text);
-            if (!crdb) throw new NotCockroachDbException(NotCockroachRefusal);
-            Products.AddOrUpdate(conn, new ProductInfo { Name = "CockroachDB", Version = version });
+            Products.AddOrUpdate(conn, await DetectAsync(conn, (conn as NpgsqlConnection)?.PostgresParameters, ct).ConfigureAwait(false));
             return conn;
         }
         catch
@@ -132,6 +134,27 @@ public sealed class CockroachDbProvider : IDbProvider
             await conn.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Product detection (§6). The server must be CockroachDB: PostgreSQL wire compatibility is not CockroachDB's catalog,
+    /// plans or transaction rules. CockroachDB names its product and version in the <c>crdb_version</c> run-time parameter
+    /// at sign-in (measured on v26.2.13), so no round trip is needed; without it, or in a shape not read
+    /// as CockroachDB's, one <c>SELECT version()</c> decides (a PostgreSQL server is refused there).
+    /// </summary>
+    internal static async Task<ProductInfo> DetectAsync(DbConnection conn, IReadOnlyDictionary<string, string>? parameters, CancellationToken ct)
+    {
+        if (parameters?.GetValueOrDefault("crdb_version") is { } reported && ParseVersion(reported) is (true, var fromParameter))
+            return new ProductInfo { Name = "CockroachDB", Version = fromParameter };
+        string? text;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT version()";
+            text = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        var (crdb, version) = ParseVersion(text);
+        if (!crdb) throw new NotCockroachDbException(NotCockroachRefusal);
+        return new ProductInfo { Name = "CockroachDB", Version = version };
     }
 
     /// <summary>The server answered as PostgreSQL, not CockroachDB.</summary>

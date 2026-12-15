@@ -9,6 +9,7 @@ import type { MonitorModel } from "./model";
 import { goToSession } from "./monitorActions";
 import { escapeBlock, escapeForDisplay, keyOf, ms } from "./format";
 import { useTopics } from "./useModel";
+import { sessionLabel } from "./KillDialog";
 
 export type SideView = { kind: "detail" | "diagnose"; row: ActivityRow };
 
@@ -20,6 +21,8 @@ export function SidePanel({ model, view, engine, profileId, onClose }: { model: 
   useTopics(model, ["rows"]);
   const ended = model.byKey.size > 0 && !model.byKey.has(keyOf(view.row.key));
   const query = ROWS_ARE_QUERIES[engine];
+  // CockroachDB's number is a hash of its session id, which two sessions can share: the header names the session id too.
+  const idLabel = engine === "cockroachDb" ? sessionLabel(engine, view.row.key) : String(view.row.key.id);
   return (
     <div className="shrink-0 border-l border-line bg-panel flex flex-col min-h-0 relative" style={{ width }} data-testid="side-panel">
       <div
@@ -35,7 +38,7 @@ export function SidePanel({ model, view, engine, profileId, onClose }: { model: 
       <div className="h-[30px] px-2 border-b border-line flex items-center gap-1 text-[11px]">
         <button className={`px-2 h-full ${tab === "detail" ? "text-fg font-semibold border-b-2 border-accent" : "text-muted"}`} onClick={() => setTab("detail")}>Detail</button>
         <button className={`px-2 h-full ${tab === "diagnose" ? "text-fg font-semibold border-b-2 border-accent" : "text-muted"}`} onClick={() => setTab("diagnose")}>Why is it slow?</button>
-        <span className="flex-1 text-right text-muted truncate">{query ? "query" : "session"} {view.row.key.id}</span>
+        <span className="flex-1 text-right text-muted truncate" title={idLabel}>{query ? "query" : "session"} {idLabel}</span>
         <button className="q-icon-btn w-5 h-5" onClick={onClose} aria-label="Close panel">×</button>
       </div>
       {ended && (

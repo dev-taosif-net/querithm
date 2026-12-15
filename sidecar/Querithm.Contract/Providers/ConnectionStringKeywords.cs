@@ -35,16 +35,13 @@ public static class ConnectionStringKeywords
         var text = connectionString.Trim();
         if (text.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
         {
-            if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return map;
+            if (PostgresUri(text) is not { } uri) return map;
             // An unknown scheme has no default port: Port is -1 unless the URI names one.
             if (uri.Port > 0) map["Port"] = uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            // A port= query parameter overrides it, the last one winning, as the PostgreSQL provider reads the URI.
-            foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var eq = pair.IndexOf('=');
-                if (eq > 0 && string.Equals(Uri.UnescapeDataString(pair[..eq]), "port", StringComparison.OrdinalIgnoreCase))
-                    map["Port"] = Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
-            }
+            // A port= query parameter overrides it, the last one winning, read as the PostgreSQL provider reads it.
+            foreach (var (name, value) in PostgresUriQuery(uri))
+                if (string.Equals(name, "port", StringComparison.OrdinalIgnoreCase) && PostgresUriPort(value) is { } port)
+                    map["Port"] = port;
             return map;
         }
         try
@@ -55,6 +52,48 @@ public static class ConnectionStringKeywords
         catch (ArgumentException) { map.Clear(); }
         return map;
     }
+
+    /// <summary>The host <see cref="PostgresUri"/> puts where the URI names none; never a server (RFC 2606 "invalid").</summary>
+    public const string NoHost = "no-host.invalid";
+
+    /// <summary>
+    /// The postgres:// URI, or null when it is none. .NET refuses user info before an empty host
+    /// (<c>postgresql://user@/db?host=h</c>), which libpq allows: such a URI is read with <see cref="NoHost"/> in its place.
+    /// </summary>
+    public static Uri? PostgresUri(string text)
+    {
+        if (Uri.TryCreate(text, UriKind.Absolute, out var uri)) return uri;
+        var start = text.IndexOf("://", StringComparison.Ordinal) + 3;
+        if (start < 3) return null;
+        var end = text.IndexOfAny(['/', '?', '#'], start);
+        if (end < 0) end = text.Length;
+        var at = text.LastIndexOf('@', end - 1, end - start);
+        // Only an empty host, or a port alone: anything else .NET refused is malformed (a list of hosts, a bad port).
+        return at >= 0 && (at + 1 == end || text[at + 1] == ':') && Uri.TryCreate(text.Insert(at + 1, NoHost), UriKind.Absolute, out uri) ? uri : null;
+    }
+
+    /// <summary>
+    /// A postgres:// URI's query parameters as libpq reads them, in order: names and values only percent-decoded (a "+" is
+    /// a plus sign, not a space). A parameter without "=" has a null value: libpq refuses it, so it is never applied. Shared
+    /// by the PostgreSQL provider's reading and <see cref="Tokenize"/>, so the profile and the ranking read the same URI.
+    /// </summary>
+    public static IEnumerable<(string Name, string? Value)> PostgresUriQuery(Uri uri)
+    {
+        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = pair.IndexOf('=');
+            yield return eq < 0 ? (Uri.UnescapeDataString(pair), null) : (Uri.UnescapeDataString(pair[..eq]), Uri.UnescapeDataString(pair[(eq + 1)..]));
+        }
+    }
+
+    /// <summary>
+    /// A port query parameter's value as a port number in canonical form ("+26257" and " 26257 " read as 26257, as libpq and
+    /// Npgsql read them), or null when it is missing or not a port (1-65535): such a value is not applied.
+    /// </summary>
+    public static string? PostgresUriPort(string? value) =>
+        int.TryParse(value, System.Globalization.NumberStyles.AllowLeadingWhite | System.Globalization.NumberStyles.AllowTrailingWhite | System.Globalization.NumberStyles.AllowLeadingSign,
+            System.Globalization.CultureInfo.InvariantCulture, out var n) && n is > 0 and <= 65535
+            ? n.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
 
     /// <summary>Counts the keys of <paramref name="keywords"/> that are in <paramref name="names"/>.</summary>
     public static int CountKeys(IReadOnlyDictionary<string, string> keywords, IReadOnlySet<string> names) => keywords.Keys.Count(names.Contains);

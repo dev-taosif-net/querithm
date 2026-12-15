@@ -960,6 +960,112 @@ public class CancelRecoveryTests
         Assert.Equal(TxState.Open, s.TxState); // read as it is, not "unknown"
     }
 
+    /// <summary>
+    /// D7: a read on the tab's pinned connection is stopped at its deadline (TiDB: KILL QUERY over a side connection, which
+    /// names the connection). What the tab does next there — a run, COMMIT, a database switch — starts only after that stop
+    /// and the read's own state read are over: nothing is stopped in its place (1317), and no two commands overlap on the
+    /// connection, which the driver refuses (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    [Theory]
+    [InlineData("run")]
+    [InlineData("commit")]
+    [InlineData("use")]
+    public async Task What_the_tab_does_next_waits_for_a_stopped_pinned_read_to_be_over(string next)
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        long stopEnded = 0, nextAt = 0;
+        int running = 0, overlaps = 0;
+        rig.Provider.OnCancel = _ =>
+        {
+            stopStarted.TrySetResult();
+            Thread.Sleep(600);
+            Interlocked.Exchange(ref stopEnded, System.Diagnostics.Stopwatch.GetTimestamp());
+        };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (Interlocked.Increment(ref running) > 1) Interlocked.Increment(ref overlaps);
+            try
+            {
+                if (cmd.CommandText == "SELECT @@TRANCOUNT") { await Task.Delay(100); return FakeResult.Value(Volatile.Read(ref nextAt) != 0 && next == "commit" ? 0 : 1); }
+                if (cmd.CommandText == "SLOW READ") { await stopStarted.Task; throw new InvalidOperationException("Query execution was interrupted"); }
+                if (cmd.CommandText == "UPDATE t SET v = 1" || cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal) || cmd.CommandText.StartsWith("USE", StringComparison.Ordinal))
+                    Interlocked.CompareExchange(ref nextAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+                return FakeResult.None;
+            }
+            finally { Interlocked.Decrement(ref running); }
+        };
+        var read = SlowRead(rig, s);
+        await stopStarted.Task.WaitAsync(Wait);
+        if (next == "run") Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State);
+        else if (next == "commit") await rig.Sessions.TxAsync(s.Id, "commit", default);
+        else
+        {
+            await rig.Sessions.ChangeDatabaseAsync(new ChangeDatabaseParams { SessionId = s.Id, Database = "other" }, default);
+            Interlocked.CompareExchange(ref nextAt, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+        }
+        await Assert.ThrowsAnyAsync<Exception>(() => read);
+        Assert.True(Interlocked.Read(ref stopEnded) > 0 && Interlocked.Read(ref nextAt) > Interlocked.Read(ref stopEnded), $"{next} started while the read's stop was still on its way");
+        Assert.Equal(0, overlaps);
+        Assert.Equal(1, s.ExecLock.CurrentCount);
+    }
+
+    static Task<object?> SlowRead(Rig rig, Session s)
+    {
+        var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
+        var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        return objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SLOW READ";
+            return await cmd.ExecuteScalarAsync(dct);
+        }, deadline.Token);
+    }
+
+    /// <summary>
+    /// D7: the stopped read took the connection and the open transaction with it while the tab's next statement waited. Sent
+    /// on a fresh connection it would commit on its own, so it is refused: nothing runs, and a COMMIT is not called done.
+    /// </summary>
+    [Theory]
+    [InlineData("run")]
+    [InlineData("commit")]
+    public async Task A_statement_that_waited_for_a_transaction_that_was_lost_is_not_run_on_its_own(string next)
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnCancel = _ => { stopStarted.TrySetResult(); Thread.Sleep(400); };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var ran = 0;
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "UPDATE t SET v = 1") Interlocked.Increment(ref ran);
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            await stopStarted.Task;
+            cmd.Fake.Break(); // the driver closed it: the KILL did not land
+            throw new InvalidOperationException("Connection was closed");
+        };
+        var read = SlowRead(rig, s);
+        await stopStarted.Task.WaitAsync(Wait);
+        if (next == "run")
+        {
+            var done = await rig.Done(rig.Run(s, "UPDATE t SET v = 1"));
+            Assert.Equal(ExecState.Failed, done.State);
+            Assert.Contains("nothing was run", done.Error!.Message);
+        }
+        else
+            Assert.Contains("nothing was committed", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default))).Message);
+        Assert.Contains("transaction", (await Assert.ThrowsAsync<QuerithmException>(() => read)).Message);
+        Assert.Equal((0, TxState.None), (ran, s.TxState));
+        // Asked for again, it runs.
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State);
+        Assert.Equal(1, ran);
+    }
+
     [Fact]
     public async Task Cancel_ends_an_actual_plan_on_a_server_that_never_acknowledges_the_cancel()
     {

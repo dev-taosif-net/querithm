@@ -92,10 +92,13 @@ public sealed class ClickHouseProvider : IDbProvider
             return "ClickHouse serves HTTPS and HTTP on different ports, so there is no \"prefer TLS\": choose Verify full (the default), Verify CA, Require or Disable.";
         // macOS cannot say which process opened a loopback connection, so the SSH forward admits only the connections made while
         // a connection opens; HTTP opens new ones later (after an idle pause, for a cancel), which it would refuse.
-        if (p.Ssh != null && OperatingSystem.IsMacOS())
-            return "ClickHouse through an SSH tunnel is not available on macOS yet: the tunnel accepts only the connection made while connecting, and ClickHouse over HTTP opens new ones later.";
-        return null;
+        return SshRefusal(p, OperatingSystem.IsMacOS());
     }
+
+    internal static string? SshRefusal(Profile p, bool macOS) => p.Ssh != null && macOS ? MacSshRefusal : null;
+
+    internal const string MacSshRefusal =
+        "ClickHouse through an SSH tunnel is not available on macOS yet: the tunnel accepts only the connection made while connecting, and ClickHouse over HTTP opens new ones later.";
 
     public ProductInfo Product(DbConnection connection) => new() { Name = "ClickHouse", Version = (connection as ClickHouseHttpConnection)?.Version };
     public ConnectionLifetime LifetimeFor(Profile profile) => ConnectionLifetime.Pooled;

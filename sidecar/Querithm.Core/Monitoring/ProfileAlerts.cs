@@ -201,9 +201,15 @@ public sealed class ProfileAlerts
     /// Judges one rule's readings: every subject there is now (none = nothing is wrong). A rule that throws — while its
     /// readings are built or judged — is marked failed; the other rules are judged as usual.
     /// </summary>
-    public void Observe(AlertRuleKind kind, long nowMs, Func<AlertInput> read)
+    /// <param name="current">
+    /// Asked under the lock: false = the monitor was paused since this reading began, so it changes nothing. A pause first
+    /// makes this false and then clears the waiting (<see cref="NoData"/>, same lock): whichever comes first, no wait that
+    /// began before a pause survives it.
+    /// </param>
+    /// <returns>False when <paramref name="current"/> refused the reading.</returns>
+    public bool Observe(AlertRuleKind kind, long nowMs, Func<AlertInput> read, Func<bool>? current = null)
     {
-        if (!_enabled.Contains(kind)) return;
+        if (!_enabled.Contains(kind)) return true;
         AlertInput? input = null;
         string? error = null;
         try { input = read(); }
@@ -212,18 +218,19 @@ public sealed class ProfileAlerts
             _log.LogWarning("Alert rule {Rule} failed ({Type})", kind, ex.GetType().Name);
             error = "This rule could not be checked; the other rules are not affected.";
         }
-        if (input?.NoData is { } missing) { NoData(kind, missing); return; }
+        if (input?.NoData is { } missing) return NoData(kind, missing, current);
         lock (_gate)
         {
+            if (current?.Invoke() == false) return false;
             var rule = _rules[kind];
-            if (!_enabled.Contains(kind)) return; // switched off meanwhile
+            if (!_enabled.Contains(kind)) return true; // switched off meanwhile
             if (error != null)
             {
                 var first = rule.Error == null;
                 rule.Error = error;
                 ForgetPending(rule);
                 if (first) SendLocked([]);
-                return;
+                return true;
             }
             var (noData, note) = input!.Blind ? (input.Note, (string?)null) : (null, input.Note);
             var changed = rule.Error != null || rule.NoData != noData || rule.Note != note;
@@ -247,21 +254,25 @@ public sealed class ProfileAlerts
             foreach (var gone in rule.Tracks.Keys.Where(k => !seen.Contains(k)).ToList())
                 changed |= JudgeLocked(rule, new AlertReading(gone, 0, "", Over: false), nowMs, notify, vanishes);
             if (changed || pending != rule.Tracks.Count > 0) SendLocked(notify); // also ok ↔ over, waiting
+            return true;
         }
     }
 
     /// <summary>The rule's measurement is missing (a failed or refused read): its alerts stay as they are and the reason is shown.</summary>
-    public void NoData(AlertRuleKind kind, string reason)
+    /// <returns>False when <paramref name="current"/> refused it (<see cref="Observe"/>).</returns>
+    public bool NoData(AlertRuleKind kind, string reason, Func<bool>? current = null)
     {
-        if (!_enabled.Contains(kind)) return;
+        if (!_enabled.Contains(kind)) return true;
         lock (_gate)
         {
+            if (current?.Invoke() == false) return false;
             var rule = _rules[kind];
-            if (rule.NoData == reason && rule.Error == null) return;
+            if (rule.NoData == reason && rule.Error == null) return true;
             rule.NoData = reason;
             rule.Error = rule.Note = null;
             ForgetPending(rule);
             SendLocked([]);
+            return true;
         }
     }
 

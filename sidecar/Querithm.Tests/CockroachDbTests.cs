@@ -189,6 +189,37 @@ public class CockroachDbTests
         Assert.Equal(major, CockroachDbProvider.Major(version));
     }
 
+    /// <summary>The open reads the product from the crdb_version sign-in parameter and runs <c>version()</c> only without it.</summary>
+    [Theory]
+    [InlineData("CockroachDB CCL v26.2.13 (x86_64-pc-linux-gnu, built 2026/12/03 00:26:40, go1.25.13)", "CockroachDB CCL v25.4.1 (x86_64)", "26.2.13", false)]
+    [InlineData(null, "CockroachDB CCL v25.4.1 (x86_64)", "25.4.1", true)] // no parameter: one round trip
+    [InlineData("26.2.13", "CockroachDB CCL v26.2.13 (x86_64)", "26.2.13", true)] // a shape not read as CockroachDB's: version() decides
+    public async Task Product_detection_reads_the_sign_in_parameter_before_any_round_trip(string? parameter, string versionText, string expected, bool roundTrip)
+    {
+        var asked = new List<string>();
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
+        {
+            asked.Add(cmd.CommandText);
+            return Task.FromResult(Querithm.Tests.Fakes.FakeResult.Value(versionText));
+        });
+        await conn.OpenAsync();
+        var parameters = new Dictionary<string, string> { ["server_version"] = "13.0.0" };
+        if (parameter != null) parameters["crdb_version"] = parameter;
+        var product = await CockroachDbProvider.DetectAsync(conn, parameters, CancellationToken.None);
+        Assert.Equal(("CockroachDB", expected), (product.Name, product.Version));
+        Assert.Equal(roundTrip ? new[] { "SELECT version()" } : [], asked);
+    }
+
+    [Fact]
+    public async Task Product_detection_without_the_parameter_still_refuses_a_postgresql_server()
+    {
+        await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => Task.FromResult(Querithm.Tests.Fakes.FakeResult.Value("PostgreSQL 17.2 on x86_64-pc-linux-gnu")));
+        await conn.OpenAsync();
+        var ex = await Assert.ThrowsAsync<CockroachDbProvider.NotCockroachDbException>(() =>
+            CockroachDbProvider.DetectAsync(conn, new Dictionary<string, string> { ["server_version"] = "17.2" }, CancellationToken.None));
+        Assert.Equal(CockroachDbProvider.NotCockroachRefusal, ex.Message);
+    }
+
     static PostgresException Pg(string sqlState, string text = "restart transaction: TransactionRetryWithProtoRefreshError") =>
         new(text, "ERROR", "ERROR", sqlState);
 

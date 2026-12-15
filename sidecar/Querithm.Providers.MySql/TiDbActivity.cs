@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using MySqlConnector;
@@ -90,9 +91,34 @@ public sealed class TiDbActivity : IActivityProvider
                 Convert.ToInt64(r.GetValue(3), CultureInfo.InvariantCulture) == 1, r.IsDBNull(1) ? null : r.GetString(1),
                 !r.IsDBNull(4) && Convert.ToString(r.GetValue(4), CultureInfo.InvariantCulture) is "1" or "ON");
         }
+        // USER_PRIVILEGES lists the account's own grants only: PROCESS granted through a (default) role is found by reading.
+        if (!p.Process && await ReadsLockWaitsAsync(connection, ct).ConfigureAwait(false)) p = p with { Process = true };
         var self = await IdentityAsync(connection, ct).ConfigureAwait(false);
         return new TiDbActivitySession(p, Capabilities(p), self);
     }
+
+    /// <summary>
+    /// Whether this account may read DATA_LOCK_WAITS, which TiDB allows with PROCESS however it was granted (directly or
+    /// through an active role). LIMIT 1, not 0: TiDB plans LIMIT 0 as an empty result without reading the table, so the
+    /// privilege check would not run. Bounded on the server (the driver's timeout cancel breaks a TiDB connection).
+    /// </summary>
+    internal static async Task<bool> ReadsLockWaitsAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandTimeout = 0;
+        cmd.CommandText = ReadsLockWaitsSql;
+        try
+        {
+            await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+        // The server's time limit (TiDB's memory tables may say 1105 "context canceled" instead): the check had passed.
+        catch (MySqlException ex) when (ex.Number == 3024 || TiDbErrors.ExplainText(ex.Number, ex.Message) != null) { return true; }
+        // No PROCESS (1227 / 1142), or another refusal: the lock panes say what they need, and the monitor runs without them.
+        catch (MySqlException) when (!ct.IsCancellationRequested && connection.State == ConnectionState.Open) { return false; }
+    }
+
+    internal static readonly string ReadsLockWaitsSql = $"SELECT /*+ MAX_EXECUTION_TIME({BannerReadLimitMs}) */ 1 FROM information_schema.DATA_LOCK_WAITS LIMIT 1";
 
     public const string NoCpu = "TiDB reports CPU and query rates through its Prometheus metrics, which Querithm does not read.";
 
@@ -135,9 +161,14 @@ public sealed class TiDbActivity : IActivityProvider
 
     // ---- own-tab blocking banner ----
 
-    /// <summary>The row-lock waits as (waiting session, holding session) pairs: DATA_LOCK_WAITS keys by transaction start ts.</summary>
+    /// <summary>
+    /// The row-lock waits as (waiting session, holding session) pairs: DATA_LOCK_WAITS keys by transaction start ts. Each
+    /// side carries its TiDB server (INSTANCE): without global kill two servers can hand out the same connection id, so the
+    /// waiting row is found by (instance, id). A blocker is still named by its id alone: ActivityRow.BlockedBy, and with it
+    /// the blocking tree and the banner, carry no server.
+    /// </summary>
     internal const string WaitPairs = """
-        SELECT wx.SESSION_ID AS waiter, hx.SESSION_ID AS blocker, wx.WAITING_START_TIME AS since
+        SELECT wx.SESSION_ID AS waiter, hx.SESSION_ID AS blocker, wx.WAITING_START_TIME AS since, wx.INSTANCE AS waiter_instance
         FROM information_schema.DATA_LOCK_WAITS w
         JOIN information_schema.CLUSTER_TIDB_TRX wx ON wx.ID = w.TRX_ID
         JOIN information_schema.CLUSTER_TIDB_TRX hx ON hx.ID = w.CURRENT_HOLDING_TRX_ID
@@ -162,24 +193,26 @@ public sealed class TiDbActivity : IActivityProvider
             names.Add("@b" + i.ToString(CultureInfo.InvariantCulture));
             cmd.Parameters.Add(new MySqlParameter(names[^1], ids[i]));
         }
+        // No check of USER_PRIVILEGES first: it lists the account's own grants only, not PROCESS through a role. Reading
+        // DATA_LOCK_WAITS without PROCESS is refused (1227), which says the same.
         cmd.CommandText = $"""
-            SELECT EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p WHERE p.GRANTEE = CONCAT('''', SUBSTRING_INDEX(CURRENT_USER(), '@', 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AND p.PRIVILEGE_TYPE = 'PROCESS');
-            SELECT /*+ MAX_EXECUTION_TIME({BannerReadLimitMs}) */ x.blocker, COUNT(DISTINCT x.waiter), MAX(TIMESTAMPDIFF(MICROSECOND, x.since, NOW(6)) DIV 1000)
+            SELECT /*+ MAX_EXECUTION_TIME({BannerReadLimitMs}) */ x.blocker, COUNT(DISTINCT x.waiter_instance, x.waiter), MAX(TIMESTAMPDIFF(MICROSECOND, x.since, NOW(6)) DIV 1000)
             FROM ({WaitPairs}) x WHERE x.blocker IN ({string.Join(", ", names)}) GROUP BY x.blocker
             """;
         try
         {
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            await r.ReadAsync(ct).ConfigureAwait(false);
-            if (Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture) != 1) return (null, "Seeing other accounts' sessions requires the PROCESS privilege.");
-            await r.NextResultAsync(ct).ConfigureAwait(false);
             var rows = new List<BlockedBySummary>();
             while (await r.ReadAsync(ct).ConfigureAwait(false))
                 rows.Add(new BlockedBySummary(Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture),
                     r.IsDBNull(2) ? 0 : Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture)));
             return (rows.ToArray(), null);
         }
-        catch (MySqlException ex) when (ex.Number is 1142 or 1146 or 1227)
+        catch (MySqlException ex) when (ex.Number is 1227 or 1142)
+        {
+            return (null, "Seeing other accounts' sessions requires the PROCESS privilege.");
+        }
+        catch (MySqlException ex) when (ex.Number == 1146)
         {
             return (null, $"TiDB's lock-wait tables cannot be read by this account ({ex.Number}).");
         }
@@ -247,7 +280,7 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
         cmd.Parameters.Add(new MySqlParameter("@max", Math.Max(1, request.MaxSessions)));
         var rows = new List<Raw>();
         var total = 0;
-        var blockers = new Dictionary<long, HashSet<long>>();
+        var blockers = new Dictionary<(string Instance, long Id), HashSet<long>>();
         await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
             while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -261,7 +294,7 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
                 while (await r.ReadAsync(ct).ConfigureAwait(false))
                 {
                     if (r.IsDBNull(0) || r.IsDBNull(1)) continue;
-                    var waiter = Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture);
+                    var waiter = (Convert.ToString(r.GetValue(3), CultureInfo.InvariantCulture) ?? "", Convert.ToInt64(r.GetValue(0), CultureInfo.InvariantCulture));
                     var blocker = Convert.ToInt64(r.GetValue(1), CultureInfo.InvariantCulture);
                     (blockers.TryGetValue(waiter, out var b) ? b : blockers[waiter] = []).Add(blocker);
                 }
@@ -287,7 +320,7 @@ sealed class TiDbActivitySession(TiDbActivity.Probe probe, MonitorCapabilities c
                 WaitType = lockWait ? TiDbActivity.LockWait : null, WaitResource = lockWait ? "row lock (pessimistic transaction)" : null, WaitMs = lockWait ? x.WaitMs : null,
                 // The lock waits are read after the sessions: a session read asleep is not blocked in this tick, unless its
                 // transaction already shows LockWaiting (see MySqlActivity).
-                BlockedBy = (!sleeping || lockWait) && blockers.TryGetValue(x.Id, out var b) ? [.. b.Order()] : [],
+                BlockedBy = (!sleeping || lockWait) && blockers.TryGetValue((x.Instance, x.Id), out var b) ? [.. b.Order()] : [],
                 TextId = textId, TextNote = x.InfoLength > 4096 ? $"First 4,096 of {x.InfoLength:N0} characters." : null,
                 QueryHash = digest, ElapsedMs = sleeping ? null : x.Seconds * 1000, TxElapsedMs = x.TxMs,
                 StateChangeMs = x.Seconds * 1000, StatementStart = digest, RowCount = x.RowsAffected,

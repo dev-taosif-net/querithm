@@ -362,6 +362,30 @@ public sealed class OracleTunnelTests : IDisposable
         Assert.False(TunnelForward.StayedOnForward(before, port));
     }
 
+    [Theory]
+    [InlineData("127.0.0.1", "127.0.0.1", 5000, true)]
+    [InlineData("::1", "::1", 5000, true)]
+    [InlineData("::ffff:127.0.0.1", "::ffff:127.0.0.1", 5000, true)] // a dual-mode socket, as /proc/net/tcp6 lists it
+    [InlineData("::ffff:127.0.0.1", "127.0.0.1", 5000, true)]
+    [InlineData("::ffff:10.0.0.5", "::ffff:127.0.0.1", 5000, false)] // a mapped address that is not loopback stays off
+    [InlineData("127.0.0.1", "10.0.0.5", 5000, false)]
+    [InlineData("127.0.0.1", "127.0.0.1", 5001, false)]
+    public void An_ipv4_mapped_loopback_end_counts_as_on_the_forward(string remote, string local, int remotePort, bool expected) =>
+        Assert.Equal(expected, TunnelForward.IsOnForward(new IPEndPoint(IPAddress.Parse(remote), remotePort), new IPEndPoint(IPAddress.Parse(local), 40000), 5000));
+
+    [Fact]
+    public async Task A_dual_mode_connection_to_the_forward_is_listed()
+    {
+        // The forward listens on IPv4 loopback; the driver's socket is dual-mode, so its ends may show as ::ffff:127.0.0.1.
+        using var forward = new TcpListener(IPAddress.Loopback, 0);
+        forward.Start();
+        var port = ((IPEndPoint)forward.LocalEndpoint).Port;
+        using var client = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp) { DualMode = true };
+        await client.ConnectAsync(IPAddress.Loopback.MapToIPv6(), port);
+        using var accepted = await forward.AcceptTcpClientAsync();
+        Assert.Contains(((IPEndPoint)client.LocalEndPoint!).Port, TunnelForward.OnForward(port));
+    }
+
     [Fact]
     public void A_connection_listing_the_computer_refuses_fails_the_open_with_the_reason()
     {

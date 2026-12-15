@@ -400,6 +400,42 @@ public sealed class OracleProviderIntegrationTests
         Assert.Equal(1, await CountFromOutsideAsync(table));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a cancel during the probe's SET TRANSACTION (here before it reached the server) leaves it unknown
+    /// whether the probe began a transaction. Nothing is rolled back blindly: the probe is asked again. With the user's
+    /// read-only transaction still open the answer is Unknown and that transaction stays; with it ended by a typed COMMIT the
+    /// second probe is accepted, rolled back, and the tab can write again.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_cancel_during_the_read_only_probe_never_ends_the_users_transaction()
+    {
+        const string table = "q_qa_ro_probe_cancel";
+        await FreshTableAsync(table);
+        var provider = TestOracle.Supported(Directory.CreateTempSubdirectory("qora-ro-").FullName);
+        await using var c = await provider.OpenAsync(Tcp(), AppPassword, null, null, CancellationToken.None);
+        var ora = (Oracle.ManagedDataAccess.Client.OracleConnection)c;
+        var tx = provider.Transactions;
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+
+        Assert.True(await tx.BeginReadOnlyAsync(c, CancellationToken.None));
+        Assert.Null(await OracleTransactions.ReadOnlyStillOpenAsync(ora, cancelled.Token)); // the user's is open: whose, unknown
+        Assert.Equal(TxState.Open, await tx.StateAsync(c, CancellationToken.None)); // still the user's, not rolled back
+        var write = await Assert.ThrowsAsync<Oracle.ManagedDataAccess.Client.OracleException>(async () =>
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = $"INSERT INTO {table} VALUES (1)";
+            await cmd.ExecuteNonQueryAsync();
+        });
+        Assert.Equal(1456, write.Number); // read-only, as the user began it
+
+        await using (var cmd = c.CreateCommand()) { cmd.CommandText = "COMMIT"; await cmd.ExecuteNonQueryAsync(); }
+        Assert.False(await OracleTransactions.ReadOnlyStillOpenAsync(ora, cancelled.Token)); // nothing open: the second probe rolled back
+        Assert.Equal(TxState.None, await tx.StateAsync(c, CancellationToken.None));
+        await using (var cmd = c.CreateCommand()) { cmd.CommandText = $"INSERT INTO {table} VALUES (1)"; await cmd.ExecuteNonQueryAsync(); }
+        Assert.Equal(1, await CountFromOutsideAsync(table));
+    }
+
     [IntegrationFact]
     public async Task An_app_owned_commit_or_rollback_still_ends_a_read_only_transaction()
     {

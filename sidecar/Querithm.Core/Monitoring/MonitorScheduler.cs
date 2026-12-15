@@ -112,6 +112,15 @@ public sealed class MonitorScheduler : IAsyncDisposable
         return p;
     }
 
+    /// <summary>The job runs at the next chance instead of at the end of its period (another monitor's work was taken over).</summary>
+    public void MakeDue(string name)
+    {
+        lock (_gate)
+            foreach (var p in _periodic)
+                if (p.Name == name) p.NextDueMs = Math.Min(p.NextDueMs, _clock.NowMs);
+        Signal();
+    }
+
     public void Start()
     {
         lock (_gate)

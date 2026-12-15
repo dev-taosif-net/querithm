@@ -68,7 +68,8 @@ public sealed class OracleTransactions : ITransactionControl
     public async Task CommitAsync(DbConnection connection, CancellationToken ct)
     {
         var c = Ora(connection);
-        if (await ScalarAsync(c, IdSql, ct).ConfigureAwait(false) == null && !await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false))
+        // Unknown (a cancelled probe, null): the COMMIT goes ahead; it ends whichever read-only transaction is open.
+        if (await ScalarAsync(c, IdSql, ct).ConfigureAwait(false) == null && await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false) == false)
         {
             Forget(c);
             throw new NoTransactionOpenException("No transaction was open on this connection, so nothing was committed.");
@@ -109,7 +110,11 @@ public sealed class OracleTransactions : ITransactionControl
             // driver-side failure): adopted as open, so Core pins the connection and the user ends it.
             return TxState.Open;
         }
-        if (await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false)) return TxState.Open;
+        switch (await ReadOnlyStillOpenAsync(c, ct).ConfigureAwait(false))
+        {
+            case true: return TxState.Open;
+            case null: return TxState.Unknown; // a cancel during the probe: kept pinned, the user ends it (nothing rolled back blindly)
+        }
         Forget(c);
         return TxState.None;
     }
@@ -123,18 +128,48 @@ public sealed class OracleTransactions : ITransactionControl
     /// one is open, and the refusal leaves that transaction as it was. Accepted, it began a new read-only transaction
     /// because a typed COMMIT, ROLLBACK or DDL had ended Querithm's; that probe is rolled back at once (it holds nothing).
     /// </summary>
-    internal static async Task<bool> ReadOnlyStillOpenAsync(OracleConnection c, CancellationToken ct, Action? accepted = null)
+    /// <returns>True (open), false (none), or null when a cancel during the probe left it unknown (see <see cref="ReadOnlyProbeAsync"/>).</returns>
+    internal static async Task<bool?> ReadOnlyStillOpenAsync(OracleConnection c, CancellationToken ct, Action? accepted = null)
     {
         if (!ReadOnlyBegun(c)) return false;
-        try { await ExecuteAsync(c, "SET TRANSACTION READ ONLY", ct).ConfigureAwait(false); }
-        catch (OracleException ex) when (ex.Number == SetTransactionNotFirst) { return true; }
+        return await ReadOnlyProbeAsync((sql, t) => ExecuteAsync(c, sql, t), ex => (ex as OracleException)?.Number, ct, accepted).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The probe itself (<see cref="ReadOnlyStillOpenAsync"/>), over <paramref name="execute"/> so a fake can drive it;
+    /// <paramref name="oraNumber"/> reads an error's ORA- number.
+    /// <para>
+    /// A cancel while SET TRANSACTION runs leaves it unknown whether the server accepted it (a probe transaction is open) or
+    /// not (the user's read-only transaction is, or none). A ROLLBACK then could end the user's own transaction, so it is not
+    /// sent blindly: the probe is asked again under the cleanup bound. Accepted, nothing was open (the cancelled one never
+    /// began a transaction): that new probe is rolled back and the answer is false. Refused (ORA-01453), a read-only
+    /// transaction is open but it cannot be told whose: both would be read-only, and before 23ai such a transaction has
+    /// no id and allocates no undo, so neither LOCAL_TRANSACTION_ID nor V$TRANSACTION tells them apart; the answer is null — the state is Unknown and the user ends it.
+    /// </para>
+    /// </summary>
+    internal static async Task<bool?> ReadOnlyProbeAsync(Func<string, CancellationToken, Task> execute, Func<Exception, int?> oraNumber, CancellationToken ct, Action? accepted = null)
+    {
+        try { await execute("SET TRANSACTION READ ONLY", ct).ConfigureAwait(false); }
+        catch (Exception ex) when (oraNumber(ex) == SetTransactionNotFirst) { return true; }
+        catch (Exception ex) when (ct.IsCancellationRequested && (ex is OperationCanceledException || oraNumber(ex) == UserRequestedCancel))
+        {
+            using var again = Cleanup.Start();
+            try { await execute("SET TRANSACTION READ ONLY", again.Token).ConfigureAwait(false); }
+            catch (Exception ex2) when (oraNumber(ex2) == SetTransactionNotFirst) { return null; }
+            catch (Exception ex2) when (ex2 is OperationCanceledException || oraNumber(ex2) is not null) { return null; } // not re-read: unknown
+            await execute("ROLLBACK", again.Token).ConfigureAwait(false); // ends only this second probe: nothing else was open
+            return false;
+        }
         accepted?.Invoke(); // tests: the caller's token fires here
         // The probe's own transaction is ended whatever the caller's token does now: left open, it would keep the tab read-only
         // (ORA-01456 on its next write) while the state read reports Unknown (QA 2026-12-09). Bounded by the cleanup limit.
         using var cleanup = Cleanup.Start();
-        await ExecuteAsync(c, "ROLLBACK", cleanup.Token).ConfigureAwait(false);
+        await execute("ROLLBACK", cleanup.Token).ConfigureAwait(false);
         return false;
     }
+
+    /// <summary>ORA-01013: user requested cancel of current operation (ODP.NET's cancel).</summary>
+    internal const int UserRequestedCancel = 1013;
 
     /// <summary>ORA-01453: SET TRANSACTION must be first statement of transaction.</summary>
     internal const int SetTransactionNotFirst = 1453;
