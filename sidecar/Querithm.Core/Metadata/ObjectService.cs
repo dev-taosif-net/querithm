@@ -25,9 +25,10 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal))
                 throw new QuerithmException("unsupported", "This connection reaches one database; open the other one in a tab of its own.");
             await using var lease = await sessions.LeaseAsync(s, ct, lockHeld).ConfigureAwait(false);
-            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
+            // The lease's token: closing the tab stops the read too, or the close waited for it (up to CloseWaitLimit).
+            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, lease.Token);
             // Ended before PinnedReadAsync reads the state again after a stopped read: no stop meets that read.
-            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), ct).ConfigureAwait(false);
+            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), lease.Token).ConfigureAwait(false);
         }
         if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal) && s.Pinned == null)
         {
@@ -46,8 +47,9 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         {
             // TiDB: a read on the tab's pinned connection holds the tab until its stop and what follows it are over (LeaseAsync).
             await using var lease = await sessions.LeaseAsync(s, ct, lockHeld).ConfigureAwait(false);
-            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
-            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), ct).ConfigureAwait(false);
+            // The lease's token: closing the tab stops the read too, or the close waited for it (up to CloseWaitLimit).
+            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, lease.Token);
+            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), lease.Token).ConfigureAwait(false);
         }
         var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
         try

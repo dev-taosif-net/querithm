@@ -808,6 +808,33 @@ public class MonitorAlertsTests
         Assert.Equal(AlertRuleKind.ConnectionLost, Assert.Single(Told(rig)).Kind);
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AL52_a_refused_connection_or_sign_in_is_a_lost_connection_at_once_with_the_pane_off(bool signIn) => Sim(async () =>
+    {
+        // As with the pane on: only silence needs three questions without an answer.
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        rig.Activity.Unreachable = ex => ex is HttpRequestException;
+        rig.Activity.NewSession = () => new FakeActivitySession { NoGrants = true };
+        var (asked, refused) = (0, false);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText != "SELECT 1") return Task.FromResult(FakeResult.None);
+            asked++;
+            return !refused ? Task.FromResult(FakeResult.None) : throw (signIn ? new FakeActivity.LoginRejectedException() : new HttpRequestException("refused"));
+        };
+        var id = rig.Start(panes: [MonitorPane.Locks]).MonitorId;
+        Rule(rig, id, AlertRuleKind.ConnectionLost, forS: 10);
+        rig.Clock.Run(12_000);
+        Assert.Equal(AlertRuleState.Ok, View(rig, id, AlertRuleKind.ConnectionLost).State);
+        (refused, asked) = (true, 0);
+        for (var i = 0; asked == 0 && i < 30_000; i += 10) rig.Clock.Run(10);
+        Assert.Equal(1, asked);
+        Assert.Contains(rig.Snapshots(id), s => s.Connection == MonitorConnectionState.Reconnecting);
+    });
+
     [Fact]
     public Task AL47_a_query_log_that_is_only_slow_is_not_a_lost_connection() => Sim(async () =>
     {

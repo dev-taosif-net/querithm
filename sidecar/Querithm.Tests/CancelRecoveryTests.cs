@@ -1013,10 +1013,144 @@ public class CancelRecoveryTests
         Assert.Equal(1, s.ExecLock.CurrentCount);
     }
 
-    static Task<object?> SlowRead(Rig rig, Session s)
+    /// <summary>
+    /// A tab closed while a background read (a definition, row counts) holds it: the close stops the read instead of waiting
+    /// for its deadline, and closes the connection after it, not under it. TiDB's pinned read and a file database's read.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Closing_the_tab_stops_the_read_that_holds_it(bool sessionOwned)
+    {
+        await using var rig = new Rig();
+        if (sessionOwned) rig.Provider.Lifetime = ConnectionLifetime.SessionOwned;
+        else rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Sessions.CloseWaitLimit = Wait;
+        var (started, stopped) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        rig.Provider.OnCancel = _ => stopped.TrySetResult(); // the provider's stop ends the statement (TiDB)
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (openWhenRead, stateReads) = (false, 0);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT") stateReads++;
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            started.TrySetResult();
+            using var _ = ct.Register(() => stopped.TrySetResult());
+            await stopped.Task;
+            openWhenRead = cmd.Fake.State == ConnectionState.Open;
+            throw new InvalidOperationException("Query execution was interrupted");
+        };
+        var read = SlowRead(rig, s, deadlineMs: 60_000);
+        await started.Task.WaitAsync(Wait);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = s.Id, Force = true }).WaitAsync(Wait);
+        Assert.True(sw.Elapsed < Wait / 2, $"the close took {sw.Elapsed}");
+        await Assert.ThrowsAnyAsync<Exception>(() => read.WaitAsync(Wait));
+        Assert.True(openWhenRead);
+        Assert.Equal(0, stateReads); // the connection goes: nothing is read on it any more
+        Assert.Equal(1, Assert.Single(rig.Provider.Opened).DisposeCount);
+    }
+
+    /// <summary>
+    /// The server ended the open transaction and the connection lives (a deadlock: SQL Server 1205, MySQL / TiDB 1213;
+    /// XACT_ABORT ON). A run that waited behind the failed one was meant for that transaction: it is refused, not committed
+    /// on its own. A run sent afterwards is not concerned, also when the failed run ended the transaction itself.
+    /// </summary>
+    [Theory]
+    [InlineData("query", "DEADLOCK")]
+    [InlineData("query", "COMMIT; DEADLOCK")]
+    [InlineData("tool", "DEADLOCK")]
+    public async Task A_run_that_waited_behind_one_whose_transaction_the_server_ended_is_not_run_on_its_own(string kind, string sql)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (started, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var ran = 0;
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "UPDATE t SET v = 1") Interlocked.Increment(ref ran);
+            if (!cmd.CommandText.Contains("DEADLOCK")) return FakeResult.None;
+            started.TrySetResult();
+            await go.Task;
+            cmd.Fake.TxDepth = 0; // rolled back by the server; the connection stays
+            throw new InvalidOperationException("deadlock victim");
+        };
+        Task first;
+        if (kind == "query") first = rig.Done(rig.Run(s, sql));
+        else
+            first = rig.Executions.RunToolAsync(s, "grid save", async ctx =>
+            {
+                await using var cmd = ctx.Connection.Db.CreateCommand();
+                cmd.CommandText = sql;
+                return await cmd.ExecuteNonQueryAsync();
+            }, r => (r, null));
+        await started.Task.WaitAsync(Wait);
+        var waiting = rig.Run(s, "UPDATE t SET v = 1");
+        await rig.Until(() => rig.Notifier.Of<QueryQueuedEvent>().Any(q => q.ExecutionId == waiting));
+        go.SetResult();
+        Assert.Equal(kind == "tool", await Record.ExceptionAsync(() => first.WaitAsync(Wait)) is InvalidOperationException);
+        var done = await rig.Done(waiting);
+        Assert.Equal(ExecState.Failed, done.State);
+        Assert.Contains("nothing was run", done.Error!.Message);
+        Assert.Equal((0, TxState.None, ConnectionState.Open), (ran, s.TxState, Assert.Single(rig.Provider.Opened).State));
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State);
+        Assert.Equal(1, ran);
+    }
+
+    [Fact]
+    public async Task A_run_that_waited_behind_one_that_failed_and_left_the_transaction_open_runs_in_it()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText != "BAD") return FakeResult.None;
+            await go.Task;
+            throw new InvalidOperationException("syntax error");
+        };
+        var bad = rig.Run(s, "BAD");
+        var waiting = rig.Run(s, "UPDATE t SET v = 1");
+        await rig.Until(() => rig.Notifier.Of<QueryQueuedEvent>().Any(q => q.ExecutionId == waiting));
+        go.SetResult();
+        Assert.Equal(ExecState.Failed, (await rig.Done(bad)).State);
+        Assert.Equal((ExecState.Done, TxState.Open), ((await rig.Done(waiting)).State, s.TxState));
+    }
+
+    /// <summary>A COMMIT whose connection broke may have committed: a second one that waited behind it must not say it did not.</summary>
+    [Fact]
+    public async Task A_commit_that_waited_behind_one_with_an_unknown_outcome_does_not_say_the_changes_were_rolled_back()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (started, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (!cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) return FakeResult.None;
+            started.TrySetResult();
+            await go.Task;
+            cmd.Fake.Break();
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        var first = rig.Sessions.TxAsync(s.Id, "commit", default);
+        await started.Task.WaitAsync(Wait);
+        var second = rig.Sessions.TxAsync(s.Id, "commit", default); // waits for the tab
+        Assert.False(second.IsCompleted);
+        go.SetResult();
+        await Assert.ThrowsAsync<QuerithmException>(() => first);
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => second);
+        Assert.Equal("txNone", ex.Code);
+        Assert.Contains("either committed it or the server rolled it back", ex.Message);
+    }
+
+    static Task<object?> SlowRead(Rig rig, Session s, int deadlineMs = 200)
     {
         var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
-        var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        var deadline = new CancellationTokenSource(deadlineMs);
         return objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
         {
             await using var cmd = c.CreateCommand();

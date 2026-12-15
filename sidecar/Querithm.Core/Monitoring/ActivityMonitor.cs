@@ -875,7 +875,10 @@ public sealed class ActivityMonitor : IAsyncDisposable
         if (!shown)
         {
             // The pane is off: the job runs for the connection-lost rule only, with the smallest question there is.
-            if (await StillThereAsync(conn, ct).ConfigureAwait(false)) TopQueriesAnswered(current);
+            var silence = await SilenceAsync(conn, ct).ConfigureAwait(false);
+            if (silence == null) TopQueriesAnswered(current);
+            // Refused or not signed in: lost at once, as in a tick; only a question without an answer is asked again.
+            else if (silence is not OperationCanceledException) Lost(silence);
             else if (ct.IsCancellationRequested) return; // it made way for a kill
             else if (Interlocked.Increment(ref _silentTicks) >= SilentTicksLost) Lost(new TimeoutException("The server did not answer."));
             return;
@@ -935,7 +938,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             {
                 // The query log of a busy server can take longer than the limit every time: only a server that does not
                 // answer the smallest question either is gone.
-                if (!await StillThereAsync(conn, _stop.Token).ConfigureAwait(false)) { Lost(ex); return; }
+                if (await SilenceAsync(conn, _stop.Token).ConfigureAwait(false) is { } silence) { Lost(silence); return; }
                 TopQueriesAnswered(current);
             }
             lock (_state) Fail(MonitorPane.TopQueries, JobFailure(ex));
@@ -951,8 +954,12 @@ public sealed class ActivityMonitor : IAsyncDisposable
         if (AlertsToJudge() is { } a) a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs, static () => AlertInput.None, current);
     }
 
+    /// <summary>
+    /// Asks the server the smallest question. Null: it answered (a refusal is an answer too). Else why not: no answer in time
+    /// (<see cref="OperationCanceledException"/>), or the server cannot be reached or rejects the sign-in.
+    /// </summary>
     /// <param name="ct">Ends the question early (the job's token while it has not run out).</param>
-    async Task<bool> StillThereAsync(DbConnection conn, CancellationToken ct)
+    async Task<Exception?> SilenceAsync(DbConnection conn, CancellationToken ct)
     {
         using var limit = _clock.After(2_000);
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
@@ -961,9 +968,9 @@ public sealed class ActivityMonitor : IAsyncDisposable
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT 1";
             await cmd.ExecuteScalarAsync(bound.Token).ConfigureAwait(false);
-            return true;
+            return null;
         }
-        catch (Exception ex) { return ex is not OperationCanceledException && !IsLost(ex) && !Activity.CredentialsRejected(ex); } // a refusal is an answer too
+        catch (Exception ex) { return ex is OperationCanceledException || IsLost(ex) || Activity.CredentialsRejected(ex) ? ex : null; }
     }
 
     async Task DeadlockPollAsync(CancellationToken ct)
