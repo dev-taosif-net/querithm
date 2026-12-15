@@ -179,18 +179,21 @@ public class MonitorExtraTests
                 await WaitFor(AlertState.Firing);
             }
             finally { await ExecAsync(SecondaryPort, "ALTER DATABASE qag_db SET HADR RESUME;"); }
-            await WaitFor(AlertState.Resolved);
+            // secondary_lag_seconds of a resumed copy can keep counting (5, 8 s seen) until the primary commits again, so an idle
+            // primary may hold the alert over its 5 s threshold: keep committing, as a server in use does.
+            await WaitFor(AlertState.Resolved, () => ExecAsync(PrimaryPort, "INSERT INTO dbo.monitor_he6 VALUES (0);", "qag_db"));
             var told = Assert.Single(_host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify));
             Assert.Contains("mssql-ag-2", told.Message);
 
-            async Task WaitFor(AlertState state)
+            async Task WaitFor(AlertState state, Func<Task>? meanwhile = null)
             {
                 var limit = TestTime.Of(TimeSpan.FromSeconds(150)); // a health read every 30 s; resolving takes two
                 var sw = Stopwatch.StartNew();
                 while (sw.Elapsed < limit)
                 {
                     if (_host.Notifier.Of<MonitorAlertEvent>().Any(e => e.Alerts.Alerts.Any(a => a.State == state))) return;
-                    await Task.Delay(100);
+                    if (meanwhile != null) await meanwhile();
+                    await Task.Delay(meanwhile == null ? 100 : 1_000);
                 }
                 throw new Xunit.Sdk.XunitException($"the replication alert never became {state} within {limit.TotalSeconds:0} s");
             }
