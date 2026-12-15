@@ -43,6 +43,27 @@ export function suggestListManual(editor: monaco.editor.ICodeEditor): boolean {
 }
 
 /**
+ * Asks the providers again for the suggest list open now, keeping it shown and of its own kind (auto or Ctrl+Space):
+ * `SuggestController.model.trigger({ auto, retrigger: true })`, the call Monaco itself makes for an open list
+ * (suggestModel.js `_updateActiveSuggestSession`). `editor.action.triggerSuggest` cannot do it: its precondition holds
+ * `!suggestWidgetVisible`, so `editor.trigger` refuses it while a list is open; and the controller's `triggerSuggest`
+ * cancels without `retrigger`, which hides the list before the new one shows. False (nothing done) when no list is open
+ * or Monaco's internals are not what this build expects.
+ */
+export function retriggerOpenSuggest(editor: monaco.editor.ICodeEditor): boolean {
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as
+      { model?: { state?: unknown; trigger?(o: { auto: boolean; retrigger: boolean }): void } } | null;
+    const model = ctrl?.model;
+    if (typeof model?.trigger !== "function" || (model.state !== 1 && model.state !== 2)) return false;
+    model.trigger({ auto: model.state === 2, retrigger: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Drops a model's applied semantic tokens (App Themes V7): they hold colour ids of the colour map they were styled with,
  * so after a palette change they would show old colours until the next request. The same call Monaco makes when semantic
  * colouring is off (viewportSemanticTokens.js), through `TextModel.tokenization` (tokenizationTextModelPart.js

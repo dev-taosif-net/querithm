@@ -203,8 +203,10 @@ describe("completion provider", () => {
     expect(rpc).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(130);
     expect(rpc).toHaveBeenCalledWith("lang.complete", expect.objectContaining({ docId: m.tabId, dialect: "tsql", profileId: "p1", database: "SalesDB", offset: text.length }));
-    // changed items while the popup is visible re-trigger suggest
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    // changed items while the popup is visible re-trigger suggest: in place, through the suggest model (L277: the action
+    // is refused while a list shows)
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
+    expect(editor.refused).toEqual([]);
     const second = completion("tsql").provideCompletionItems(m, pos(m, text.length));
     const orders = second.suggestions.find((s: any) => s.label.label === "Orders");
     // A table keeps tier 1's description (columns, rows; the schema is typed): the sidecar's wording says less (§9).
@@ -384,7 +386,7 @@ describe("completion provider", () => {
     expect(first.incomplete).toBe(true);
     await vi.advanceTimersByTimeAsync(130);
     expect(rpc).toHaveBeenCalledWith("lang.complete", expect.objectContaining({ docId: m.tabId, dialect: "pg", profileId: "p2", database: "shop", offset: text.length }));
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
     const second = completion("pgsql").provideCompletionItems(m, pos(m, text.length));
     const v = second.suggestions.find((s: any) => s.label.label === "v_total");
     expect(v.detail).toBe("numeric");
@@ -1438,12 +1440,22 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(editor.triggerArgs).toEqual([{ auto: true }]);
   });
 
-  it("a schema arriving refreshes an open list as an auto list", () => {
+  it("a schema arriving refreshes an open list in place, keeping it an auto list (L277: not through the refused action)", () => {
     const { editor } = setup();
     editor.suggestVisible = true;
     useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
-    expect(editor.triggered).toContain("schema:editor.action.triggerSuggest");
-    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: true }))).toBe(true);
+    expect(editor.triggered).toContain("suggestModel:trigger");
+    expect(editor.refused).toEqual([]);
+    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: true, retrigger: true }))).toBe(true);
+  });
+
+  it("a schema arriving refreshes an open Ctrl+Space list in place and keeps it a Ctrl+Space list", () => {
+    const { editor } = setup();
+    editor.suggestVisible = true;
+    editor.suggestManual = true;
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
+    expect(editor.triggered).toContain("suggestModel:trigger");
+    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: false, retrigger: true }))).toBe(true);
   });
 
   it("tier 2 does not open a list after the user pressed Escape", async () => {
@@ -1547,7 +1559,7 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     editor.pressKey(fake.monaco.KeyCode.UpArrow);
     completion("pgsql").provideCompletionItems(m, pos(m, DO.pg.length)); // a keystroke: Monaco asked for a new list
     await vi.advanceTimersByTimeAsync(130);
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
   });
 
   // Regression (2026-12-15, found by smoke-ui): the request sent for `v` covers the longer word typed meanwhile. Tier 1

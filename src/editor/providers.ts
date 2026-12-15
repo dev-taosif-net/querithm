@@ -14,7 +14,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
-import { suggestListManual, suggestWidgetVisible } from "./monacoInternals";
+import { retriggerOpenSuggest, suggestListManual, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
@@ -206,11 +206,14 @@ function findEditor(model: monaco.editor.ITextModel) {
 }
 
 /**
- * Re-opens or refreshes an editor's suggest list from code (a late tier-2 answer, a schema or row counts arriving) as an
- * *auto* list, like one opened by typing: no row focused (`suggest.selectionMode: "never"`), so Enter starts a new line
- * and Tab or an arrow key picks an item.
+ * Re-opens or refreshes an editor's suggest list from code (a late tier-2 answer, a schema or row counts arriving). A
+ * list that is open is asked again in place and keeps its kind (monacoInternals `retriggerOpenSuggest`: the action below
+ * is refused while a list shows). Otherwise one opens as an *auto* list, like one opened by typing: no row focused
+ * (`suggest.selectionMode: "never"`), so Enter starts a new line and Tab or an arrow key picks an item. Callers check
+ * `mayRefresh` first, so a list whose selection the user moved is left alone.
  */
 export function refreshSuggest(editor: monaco.editor.ICodeEditor, source: string) {
+  if (suggestWidgetVisible(editor) && retriggerOpenSuggest(editor)) return;
   editor.trigger(source, "editor.action.triggerSuggest", { auto: true });
 }
 
