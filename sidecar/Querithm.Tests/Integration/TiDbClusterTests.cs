@@ -22,23 +22,46 @@ public sealed class TiDbClusterTests
     /// before that commit, refuses the password (1045, CI run 48287445340) until TiDB's 10-minute full reload. FLUSH
     /// PRIVILEGES through the server that signs in makes every server reload. Each test starts with this.
     /// </summary>
-    static async Task BothSignInAsync()
+    static Task BothSignInAsync() => SignInAsync(First, Second);
+
+    /// <summary>
+    /// Until root signs in on every server in <paramref name="ports"/> (a test that uses one server waits for that one only).
+    /// A failing reopen or FLUSH PRIVILEGES (a server still starting, the other one restarting) is retried to the deadline
+    /// like a refused sign-in, never ends the test at once. The 90 s deadline scales with <see cref="TestTime"/>.
+    /// </summary>
+    static async Task SignInAsync(params int[] ports)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(90);
+        var limit = TestTime.Of(TimeSpan.FromSeconds(90));
+        var deadline = DateTime.UtcNow + limit;
+        string? flushWhy = null;
         while (true)
         {
-            var (first, firstWhy) = await SignsInAsync(First);
-            var (second, secondWhy) = await SignsInAsync(Second);
-            if (first && second) return;
-            if (DateTime.UtcNow >= deadline)
-                Assert.Fail($"root does not sign in on both TiDB servers after 90 s: first: {firstWhy ?? "ok"}; second: {secondWhy ?? "ok"}");
-            if (first || second)
+            var results = new List<(int Port, bool Ok, string? Why)>();
+            foreach (var port in ports)
             {
-                await using var c = new MySqlConnection(Cs(first ? First : Second, null));
-                await c.OpenAsync();
-                await using var flush = c.CreateCommand();
-                flush.CommandText = "FLUSH PRIVILEGES";
-                await flush.ExecuteNonQueryAsync();
+                var (ok, why) = await SignsInAsync(port);
+                results.Add((port, ok, why));
+            }
+            if (results.All(r => r.Ok)) return;
+            if (DateTime.UtcNow >= deadline)
+                Assert.Fail($"root does not sign in on every TiDB server after {limit.TotalSeconds:0} s: "
+                    + string.Join("; ", results.Select(r => $"{r.Port}: {r.Why ?? "ok"}")) + (flushWhy == null ? "" : $"; last FLUSH PRIVILEGES: {flushWhy}"));
+            // Through a server that signs in (any of the two, so one test's wait also helps the other server).
+            int? through = results.Where(r => r.Ok).Select(r => (int?)r.Port).FirstOrDefault();
+            foreach (var other in new[] { First, Second }.Except(ports))
+                if (through == null && (await SignsInAsync(other)).Item1) through = other;
+            if (through is { } port2)
+            {
+                try
+                {
+                    await using var c = new MySqlConnection(Cs(port2, null));
+                    await c.OpenAsync();
+                    await using var flush = c.CreateCommand();
+                    flush.CommandText = "FLUSH PRIVILEGES";
+                    await flush.ExecuteNonQueryAsync();
+                    flushWhy = null;
+                }
+                catch (MySqlException ex) { flushWhy = $"{ex.ErrorCode}: {ex.Message}"; }
             }
             await Task.Delay(1000);
         }
@@ -120,7 +143,7 @@ public sealed class TiDbClusterTests
     [IntegrationFact("QUERITHM_IT_TIDB_CLUSTER")]
     public async Task Cancel_through_querithm_reaches_a_statement_whose_id_is_past_two_to_the_31()
     {
-        await BothSignInAsync();
+        await SignInAsync(First); // only the first server is used here
         await ExecAsync($"CREATE DATABASE IF NOT EXISTS {Db}", First, null);
         var (h, _, sid) = await OpenAsync(ProfileFor(port: First));
         await using var _ = h;

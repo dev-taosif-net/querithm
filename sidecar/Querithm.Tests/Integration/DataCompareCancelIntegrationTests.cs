@@ -9,7 +9,8 @@ namespace Querithm.Tests.Integration;
 /// connection), the cancel RPC and a closing tab stop the run off their own thread, and a read still running 5 s later
 /// has its pool connection closed. On each server fixture a compare whose source sorts tens of millions of generated
 /// rows is cancelled: the cancel RPC answers at once, the compare ends Cancelled without an error, and the session runs
-/// a query right after.
+/// a query right after. TiDB and CockroachDB (2026-12-15) run their own cases: they compare through the MySQL and
+/// PostgreSQL code but cancel through their own providers.
 /// </summary>
 [Collection("datacompare")]
 public class DataCompareCancelIntegrationTests
@@ -28,16 +29,16 @@ public class DataCompareCancelIntegrationTests
         {
             // The compare ended before the cancel (CI run 48287445340, Oracle): say how, not only that.
             // Done is set before the done event is sent: wait for the event (bounded) so the message carries the error.
-            DataCompareProgressEvent? ended = null;
-            for (var i = 0; i < 200 && (ended = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done)) == null; i++)
-                await Task.Delay(50);
-            Assert.Fail($"the compare had already ended before the cancel: {ended?.Error ?? "without an error"}");
+            var eventLimit = TestTime.Of(TimeSpan.FromSeconds(10));
+            var ended = await DoneEventAsync(notifier, start.CompareId, eventLimit);
+            Assert.Fail("the compare had already ended before the cancel: " + (ended == null
+                ? $"its done event was not seen within {eventLimit.TotalSeconds:0} s"
+                : ended.Error ?? "without an error"));
         }
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"the cancel RPC took {sw.ElapsedMilliseconds} ms");
-        DataCompareProgressEvent? done = null;
-        for (var i = 0; i < 1800 && (done = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == start.CompareId && e.Done)) == null; i++)
-            await Task.Delay(50);
-        Assert.NotNull(done);
+        var doneLimit = TestTime.Of(TimeSpan.FromSeconds(90));
+        var done = await DoneEventAsync(notifier, start.CompareId, doneLimit);
+        Assert.True(done != null, $"the compare's done event was not seen within {doneLimit.TotalSeconds:0} s of the cancel");
         Assert.True(done!.Cancelled, $"not cancelled: {done.Error}");
         Assert.Null(done.Error);
         // The read cancels its command before its reader is disposed: SqlClient drained the rest of this stream (34 s to
@@ -46,6 +47,18 @@ public class DataCompareCancelIntegrationTests
         Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10)), $"the compare stopped after {sw.ElapsedMilliseconds} ms");
         var after = await rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = runAfter });
         Assert.Equal(ExecState.Done, (await notifier.WaitDone(after.ExecutionId!)).State);
+    }
+
+    /// <summary>The compare's done event, polled every 50 ms until <paramref name="limit"/>; null when it never came.</summary>
+    static async Task<DataCompareProgressEvent?> DoneEventAsync(CapturingNotifier notifier, string compareId, TimeSpan limit)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            var done = notifier.Of<DataCompareProgressEvent>().FirstOrDefault(e => e.CompareId == compareId && e.Done);
+            if (done != null || sw.Elapsed >= limit) return done;
+            await Task.Delay(50);
+        }
     }
 
     [IntegrationFact]
@@ -87,5 +100,28 @@ public class DataCompareCancelIntegrationTests
         // (cause not captured; suspected: it holds the hierarchy in the session's memory, which a small server refuses at once).
         await CancelAsync(h.Rpc, h.Notifier, h.Sid, OracleS11Host.Db,
             "SELECT ROWNUM AS id FROM all_objects a CROSS JOIN all_objects b CROSS JOIN all_objects c", "SELECT 1 FROM dual", "SELECT 1 AS id FROM dual");
+    }
+
+    /// <summary>
+    /// TiDB compares through the MySQL code (TiDbProvider over MySqlConnector) but cancels its own way (§16 "TiDB cancel"):
+    /// the same cross join of information_schema.COLUMNS as MySQL's case, sorted by the compare's ORDER BY.
+    /// </summary>
+    [IntegrationFact]
+    public async Task TiDb()
+    {
+        var (h, _, sid) = await TiDbIntegrationTests.OpenAsync();
+        await using var _h = h;
+        await CancelAsync(h.Rpc, h.Notifier, sid, null,
+            "SELECT a.ORDINAL_POSITION AS id FROM information_schema.COLUMNS a CROSS JOIN information_schema.COLUMNS b CROSS JOIN information_schema.COLUMNS c",
+            "SELECT 1");
+    }
+
+    /// <summary>CockroachDB compares through the PostgreSQL code (Npgsql) on its own provider: generate_series as PostgreSQL's case.</summary>
+    [IntegrationFact]
+    public async Task CockroachDb()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (_, sid) = await TestCockroach.OpenAsync(h);
+        await CancelAsync(h.Rpc, h.Notifier, sid, null, "SELECT g AS id FROM generate_series(1, 50000000) g", "SELECT 1");
     }
 }
