@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 using Querithm.Contract;
@@ -340,12 +341,14 @@ public sealed partial class SqlServerProvider : IDbProvider
     /// </summary>
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
-        if (TunnelOf(profile) is not { } via) return await OpenDirectAsync(profile, secret, database, ct).ConfigureAwait(false);
-        var onForward = TunnelForward.Before(profile.Port!.Value);
-        var conn = await OpenDirectAsync(profile, secret, database, ct).ConfigureAwait(false);
+        if (TunnelOf(profile) is not { } via) return await OpenDirectAsync(profile, secret, database, null, ct).ConfigureAwait(false);
+        // Listed again before each attempt: the first (Strict) attempt's connection to the forward may still be established
+        // when the second one opens, and must not count as the second one's session (that would hide a bypass).
+        var onForward = new StrongBox<HashSet<int>>([]);
+        var conn = await OpenDirectAsync(profile, secret, database, onForward, ct).ConfigureAwait(false);
         try
         {
-            if (!TunnelForward.StayedOnForward(onForward, profile.Port.Value)) throw new InvalidOperationException(TunnelBypassed(via.Host, via.Port));
+            if (!TunnelForward.StayedOnForward(onForward.Value!, profile.Port!.Value)) throw new InvalidOperationException(TunnelBypassed(via.Host, via.Port));
             return conn;
         }
         catch
@@ -355,7 +358,8 @@ public sealed partial class SqlServerProvider : IDbProvider
         }
     }
 
-    async Task<DbConnection> OpenDirectAsync(Profile profile, string? secret, string? database, CancellationToken ct)
+    /// <param name="onForward">Through a tunnel: set to the forward's connections listed just before the attempt that opened.</param>
+    async Task<DbConnection> OpenDirectAsync(Profile profile, string? secret, string? database, StrongBox<HashSet<int>>? onForward, CancellationToken ct)
     {
         var budgetS = Math.Max(0, profile.TimeoutS ?? 15); // 0: no limit of our own (SqlClient's meaning); ct still ends it
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -366,6 +370,7 @@ public sealed partial class SqlServerProvider : IDbProvider
         {
             try
             {
+                if (onForward != null) onForward.Value = TunnelForward.Before(profile.Port!.Value);
                 return await OpenOnceAsync(profile, secret, database, tryStrict, budgetS, limit.Token).ConfigureAwait(false);
             }
             catch (SqlException ex) when (tryStrict && !limit.IsCancellationRequested && !IsLoginFailure(ex) && !IsNotReachable(ex))
@@ -374,6 +379,7 @@ public sealed partial class SqlServerProvider : IDbProvider
                 // in the time left, and remember only when that works, so a passing outage never costs a profile Strict.
                 var left = budgetS == 0 ? 0 : budgetS - (int)started.Elapsed.TotalSeconds;
                 if (budgetS > 0 && left < 1) throw;
+                if (onForward != null) onForward.Value = TunnelForward.Before(profile.Port!.Value);
                 var conn = await OpenOnceAsync(profile, secret, database, false, left, limit.Token).ConfigureAwait(false);
                 MarkStrictUnsupported(profile.Id, DateTime.UtcNow);
                 return conn;
@@ -440,8 +446,12 @@ public sealed partial class SqlServerProvider : IDbProvider
     /// <summary>Connect or pre-login timeouts (258, -2, 10060).</summary>
     static bool IsTimeout(SqlException ex) => ex.Number is 258 or -2 or 10060;
 
+    /// <summary>Test seam: replaces the driver's open (given whether it is the Strict attempt) for the calling flow.</summary>
+    internal static readonly AsyncLocal<Func<bool, CancellationToken, Task<DbConnection>>?> OpenOnceSeam = new();
+
     async Task<DbConnection> OpenOnceAsync(Profile profile, string? secret, string? database, bool strict, int connectTimeoutS, CancellationToken ct)
     {
+        if (OpenOnceSeam.Value is { } seam) return await seam(strict, ct).ConfigureAwait(false);
         var conn = new SqlConnection(Build(profile with { TimeoutS = connectTimeoutS }, secret, database, strict).ConnectionString)
         {
             // Errors up to severity 16 arrive as messages, so later statements' results are still read (SSMS behaviour).
@@ -462,7 +472,8 @@ public sealed partial class SqlServerProvider : IDbProvider
         catch when (!open.IsCompleted)
         {
             // Given up while the dial still runs: the connection closes when it ends, whichever way.
-            _ = open.ContinueWith(_ => conn.Dispose(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // Its error is read here, or it would surface later as an unobserved task exception.
+            _ = open.ContinueWith(t => { _ = t.Exception; conn.Dispose(); }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             throw;
         }
         catch

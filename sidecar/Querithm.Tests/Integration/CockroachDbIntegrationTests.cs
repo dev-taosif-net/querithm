@@ -36,6 +36,9 @@ public class CockroachDbIntegrationTests
         var state = await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid });
         Assert.Equal("CockroachDB", state.Product?.Name);
         Assert.StartsWith("26.2.", state.Product?.Version);
+        // Read from the crdb_version sign-in parameter (no round trip): the same version version() reports.
+        var (_, vb, _) = await Ok(h, sid, "SELECT version()");
+        Assert.Equal(CockroachDbProvider.ParseVersion(((StringArray)vb[0].Column(0)).GetString(0)).Version, state.Product?.Version);
         var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = sid });
         Assert.Equal((26, "CockroachDB"), (caps.MajorVersion, caps.EngineEdition));
         Assert.True(caps.EstimatedPlan.Available && caps.ActualPlan.Available && caps.Transactions.Available);

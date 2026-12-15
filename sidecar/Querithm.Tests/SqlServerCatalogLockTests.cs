@@ -110,7 +110,7 @@ public class SqlServerCatalogLockTests
     static SqlException LockTimeout() => SqlError(1222, "Lock request time out period exceeded.");
 
     /// <summary>SqlException has no public constructor: built the way the driver builds one.</summary>
-    static SqlException SqlError(int number, string message)
+    internal static SqlException SqlError(int number, string message)
     {
         var ctor = typeof(SqlError).GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).OrderByDescending(x => x.GetParameters().Length).First();
         var args = ctor.GetParameters().Select(p => p.ParameterType switch

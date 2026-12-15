@@ -302,6 +302,54 @@ public class SignInMatrixSqlServerTests
         finally { silent.Stop(); }
     }
 
+    // Before: the forward's connections were listed once for both attempts, so the abandoned Strict dial's connection (still
+    // established when Mandatory opened) counted as the second attempt's session and hid a routing bypass (OPEN-ITEMS 2026-12-09).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Through_a_tunnel_each_open_attempt_is_checked_against_its_own_listing(bool secondStaysOnForward)
+    {
+        const int forward = 41433;
+        var established = new HashSet<int>();
+        var opened = new Querithm.Tests.Fakes.FakeDbConnection((_, _) => Task.FromResult(Querithm.Tests.Fakes.FakeResult.None));
+        var attempts = new List<bool>();
+        var profile = P(AuthKind.Sql) with
+        {
+            Id = "p-tunnel-" + Guid.NewGuid().ToString("N"), Host = "127.0.0.1", Port = forward, TlsMode = TlsMode.Default, TrustCert = false,
+            Options = new() { [SqlServerProvider.TunnelHostOption] = "sql.example.test", [SqlServerProvider.TunnelPortOption] = "1433" },
+        };
+        Querithm.Contract.Providers.TunnelForward.ListSeam.Value = port => { Assert.Equal(forward, port); return [.. established]; };
+        SqlServerProvider.OpenOnceSeam.Value = (strict, _) =>
+        {
+            attempts.Add(strict);
+            if (strict)
+            {
+                established.Add(50001); // the Strict dial reached the forward and stays established while Mandatory opens
+                throw SqlServerCatalogLockTests.SqlError(0, "The certificate chain was issued by an authority that is not trusted.");
+            }
+            if (secondStaysOnForward) established.Add(50002);
+            return Task.FromResult<System.Data.Common.DbConnection>(opened);
+        };
+        try
+        {
+            if (secondStaysOnForward)
+                Assert.Same(opened, await Provider.OpenAsync(profile, Secret, null, null, CancellationToken.None));
+            else
+            {
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => Provider.OpenAsync(profile, Secret, null, null, CancellationToken.None));
+                Assert.Equal(SqlServerProvider.TunnelBypassed("sql.example.test", 1433), ex.Message);
+                Assert.Equal(1, opened.DisposeCount); // closed before it is used
+            }
+            Assert.Equal([true, false], attempts);
+        }
+        finally
+        {
+            Querithm.Contract.Providers.TunnelForward.ListSeam.Value = null;
+            SqlServerProvider.OpenOnceSeam.Value = null;
+            Provider.ForgetConnections(profile.Id);
+        }
+    }
+
     // Regression: SqlClient's OpenAsync (pooling off) runs only 2 x CPU opens at once per process and queues the rest, so
     // dials to a server that never answers made every other SQL Server open fail with "too many simultaneous non-pooled
     // connection attempts" (CI: MonitorMatrixTests C2/C3). Here the slots are taken by dials to a silent server; an open to

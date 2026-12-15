@@ -25,10 +25,17 @@ public static class TunnelForward
     {
         var ports = new HashSet<int>();
         foreach (var t in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections())
-            if (t.State == TcpState.Established && t.RemoteEndPoint.Port == forwardPort && IPAddress.IsLoopback(t.RemoteEndPoint.Address) && IPAddress.IsLoopback(t.LocalEndPoint.Address))
+            if (t.State == TcpState.Established && IsOnForward(t.RemoteEndPoint, t.LocalEndPoint, forwardPort))
                 ports.Add(t.LocalEndPoint.Port);
         return ports;
     }
+
+    /// <summary>A connection from loopback to loopback:<paramref name="forwardPort"/>. A dual-mode socket lists its ends as
+    /// IPv4-mapped (<c>::ffff:127.0.0.1</c>, as Linux's /proc/net/tcp6 shows them): compared as IPv4.</summary>
+    internal static bool IsOnForward(IPEndPoint remote, IPEndPoint local, int forwardPort) =>
+        remote.Port == forwardPort && Loopback(remote.Address) && Loopback(local.Address);
+
+    static bool Loopback(IPAddress a) => IPAddress.IsLoopback(a.IsIPv4MappedToIPv6 ? a.MapToIPv4() : a);
 
     /// <summary>Before the driver opens: what is already connected to the forward.</summary>
     public static HashSet<int> Before(int forwardPort) => Listed(forwardPort);

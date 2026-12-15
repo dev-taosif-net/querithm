@@ -114,17 +114,7 @@ public sealed class CockroachDbProvider : IDbProvider
         var conn = await _pg.OpenAsync(WithDefaults(profile), secret, database, file, ct).ConfigureAwait(false);
         try
         {
-            // Product detection (§6): one round trip at open. The server must be CockroachDB: PostgreSQL wire compatibility
-            // is not CockroachDB's catalog, plans or transaction rules.
-            string? text;
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = "SELECT version()";
-                text = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
-            }
-            var (crdb, version) = ParseVersion(text);
-            if (!crdb) throw new NotCockroachDbException(NotCockroachRefusal);
-            Products.AddOrUpdate(conn, new ProductInfo { Name = "CockroachDB", Version = version });
+            Products.AddOrUpdate(conn, await DetectAsync(conn, (conn as NpgsqlConnection)?.PostgresParameters, ct).ConfigureAwait(false));
             return conn;
         }
         catch
@@ -132,6 +122,27 @@ public sealed class CockroachDbProvider : IDbProvider
             await conn.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Product detection (§6). The server must be CockroachDB: PostgreSQL wire compatibility is not CockroachDB's catalog,
+    /// plans or transaction rules. CockroachDB names its product and version in the <c>crdb_version</c> run-time parameter
+    /// at sign-in (measured on v26.2.13), so no round trip is needed; without it, or in a shape not read
+    /// as CockroachDB's, one <c>SELECT version()</c> decides (a PostgreSQL server is refused there).
+    /// </summary>
+    internal static async Task<ProductInfo> DetectAsync(DbConnection conn, IReadOnlyDictionary<string, string>? parameters, CancellationToken ct)
+    {
+        if (parameters?.GetValueOrDefault("crdb_version") is { } reported && ParseVersion(reported) is (true, var fromParameter))
+            return new ProductInfo { Name = "CockroachDB", Version = fromParameter };
+        string? text;
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT version()";
+            text = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        }
+        var (crdb, version) = ParseVersion(text);
+        if (!crdb) throw new NotCockroachDbException(NotCockroachRefusal);
+        return new ProductInfo { Name = "CockroachDB", Version = version };
     }
 
     /// <summary>The server answered as PostgreSQL, not CockroachDB.</summary>
