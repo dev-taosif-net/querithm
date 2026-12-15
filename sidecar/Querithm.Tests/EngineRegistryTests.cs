@@ -176,6 +176,11 @@ public class EngineRegistryTests
     [InlineData("postgresql://app@crdb.example.test/defaultdb?port=26257&sslmode=verify-full", Engine.CockroachDb)]
     [InlineData("postgresql://app@h:26257/db?port=5432", Engine.Pg)]
     [InlineData("postgresql://app:p%3Aw@[::1]:26257/defaultdb", Engine.CockroachDb)]
+    [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257&user=app", Engine.CockroachDb)] // host in the query, as libpq allows
+    [InlineData("postgresql:///app?host=pg.example.test&user=app", Engine.Pg)]
+    [InlineData("postgresql://app@h:26257/db?port", Engine.CockroachDb)] // no "=": not applied by either reader
+    [InlineData("postgresql://app@h/db?port=+26257", Engine.CockroachDb)] // a sign, as libpq and Npgsql read it
+    [InlineData("postgresql://app@h:26257/db?port=abc", Engine.CockroachDb)] // not a port: not applied by either reader
     [InlineData("Server=h;Port=3306;User ID=u;Password=pw", Engine.MySql)]
     public async Task The_shipped_build_reads_pasted_strings_for_the_engine_they_name(string connectionString, Engine expected)
     {
@@ -197,11 +202,40 @@ public class EngineRegistryTests
     [InlineData("POSTGRESQL://u@h/db?PORT=5433&port=26257", "26257")]
     [InlineData("postgresql://u:p@ss@h:26257/db", null)] // an unescaped @ in the password: not a URI either reader takes
     [InlineData("postgresql://h1:5432,h2:5432/db", null)]
+    [InlineData("postgresql:///db?host=h&port=26257", "26257")]
+    [InlineData("postgresql://u@h:26257/db?port", "26257")]
+    [InlineData("postgresql://u@h/db?port=+26257", "26257")]
+    [InlineData("postgresql://u@h:5432/db?port=%2026257%20", "26257")]
+    [InlineData("postgresql://u@h:5432/db?port=x", "5432")]
+    [InlineData("postgresql://u@h:5432/db?port=0", "5432")]
     public void A_postgres_uri_gives_only_its_port(string uri, string? port)
     {
         var keys = Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(uri);
         Assert.Equal(port, keys.GetValueOrDefault("Port"));
         Assert.True(keys.Count == (port == null ? 0 : 1));
+    }
+
+    /// <summary>libpq reads host and port from the query too, overriding the authority (OPEN-ITEMS 2026-12-14): pasted as such.</summary>
+    [Theory]
+    [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])]
+    [InlineData("postgresql://old.example.test:5432/db?host=new.example.test", "new.example.test", 5432, new string[0])]
+    [InlineData("postgresql://h:26257/db?port&sslmode", "h", 26257, new[] { "port (no value)", "sslmode (no value)" })]
+    [InlineData("postgresql://h:26257/db?port=70000", "h", 26257, new[] { "port (invalid value)" })]
+    public void A_postgres_uri_reads_host_and_port_from_its_query(string uri, string host, int port, string[] notApplied)
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
+        var parsed = new PostgresProvider().ParseConnectionString(uri, basis);
+        Assert.Equal((host, port), (parsed.Profile.Host, parsed.Profile.Port));
+        foreach (var n in notApplied) Assert.Contains(n, parsed.Unknown);
+        Assert.Equal(port.ToString(System.Globalization.CultureInfo.InvariantCulture), Querithm.Contract.Providers.ConnectionStringKeywords.Tokenize(uri)["Port"]);
+    }
+
+    [Fact]
+    public void A_postgres_uri_with_no_host_anywhere_is_refused_with_the_reason()
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
+        var ex = Assert.Throws<ArgumentException>(() => new PostgresProvider().ParseConnectionString("postgresql:///db?port=5432", basis));
+        Assert.Contains("names no host", ex.Message);
     }
 
     static async Task ReadsPastedStringAs(string connectionString, Engine expected)

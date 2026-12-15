@@ -391,12 +391,21 @@ public sealed class PostgresProvider : IDbProvider
             : new TracedOrigins(origins, $"{missing} is not in this database's cached metadata as the server has it now", Stale: true);
     }
 
-    /// <summary>postgres://user:password@host:port/database?param=value → Npgsql keywords (single host only).</summary>
+    /// <summary>
+    /// postgres://user:password@host:port/database?param=value → Npgsql keywords (single host only). As in libpq, host and
+    /// port may also come from the query (<c>postgresql:///db?host=h&amp;port=26257</c>), which overrides the authority; a
+    /// parameter without a value, or a port that is not one, is listed as not applied (<see cref="ConnectionStringKeywords.Tokenize"/>
+    /// skips it the same way, so the ranking and the profile read one port).
+    /// </summary>
     static string FromUri(string text, List<string> unknown)
     {
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
             throw new ArgumentException("Not a valid postgres:// URI (multi-host URIs are not supported).");
-        var b = new DbConnectionStringBuilder { ["Host"] = uri.Host.Trim('[', ']') };
+        var query = ConnectionStringKeywords.PostgresUriQuery(uri).ToList();
+        if (string.IsNullOrEmpty(uri.Host) && !query.Any(q => string.Equals(q.Name, "host", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(q.Value)))
+            throw new ArgumentException("Not a valid postgres:// URI: it names no host (multi-host URIs are not supported).");
+        var b = new DbConnectionStringBuilder();
+        if (!string.IsNullOrEmpty(uri.Host)) b["Host"] = uri.Host.Trim('[', ']');
         if (uri.Port > 0) b["Port"] = uri.Port.ToString(CultureInfo.InvariantCulture);
         if (uri.UserInfo.Length > 0)
         {
@@ -406,13 +415,15 @@ public sealed class PostgresProvider : IDbProvider
         }
         var db = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
         if (db.Length > 0) b["Database"] = db;
-        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var (name, value) in query)
         {
-            var eq = pair.IndexOf('=');
-            var name = Uri.UnescapeDataString(eq < 0 ? pair : pair[..eq]);
-            // libpq only percent-decodes: a "+" is a plus sign, not a space (form encoding does not apply).
-            var value = eq < 0 ? "" : Uri.UnescapeDataString(pair[(eq + 1)..]);
             if (!UriParams.TryGetValue(name, out var keyword)) unknown.Add(name);
+            else if (value == null) unknown.Add($"{name} (no value)");
+            else if (keyword == "Port")
+            {
+                if (ConnectionStringKeywords.PostgresUriPort(value) is { } port) b[keyword] = port;
+                else unknown.Add($"{name} (invalid value)");
+            }
             // libpq spells modes verify-full / verify-ca; Npgsql's enum has no hyphen.
             else b[keyword] = keyword == "SSL Mode" ? value.Replace("-", "") : value;
         }
