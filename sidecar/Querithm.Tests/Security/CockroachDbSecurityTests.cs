@@ -61,6 +61,11 @@ public sealed class CockroachDbSecurityTests
     [InlineData("EXPLAIN ANALYZE (\"debug\") DELETE FROM t", "deleteWithoutWhere")]
     [InlineData("SELECT * FROM [UPDATE between SET a = 1 RETURNING a]", "updateWithoutWhere")]
     [InlineData("SELECT * FROM [UPDATE [460 AS t] SET a = 1 RETURNING a]", "updateWithoutWhere")] // a numeric table reference
+    // OPEN-ITEMS 2026-12-09: SET must follow a table reference; each form of one still reads as a statement.
+    [InlineData("SELECT * FROM [UPDATE app.t@{FORCE_INDEX=t_pkey} AS x SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE t@t_pkey x SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE \"T\" SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE ONLY db.app.t SET a = 1 RETURNING a]", "updateWithoutWhere")]
     [InlineData("(WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)", "deleteWithoutWhere")] // a parenthesized query
     // Review round 5: CockroachDB upper-cases option names, so a quoted one in any case is ANALYZE.
     [InlineData("EXPLAIN (\"ANALYZE\") DELETE FROM t", "deleteWithoutWhere")]

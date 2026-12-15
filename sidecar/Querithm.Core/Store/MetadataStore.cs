@@ -444,6 +444,15 @@ public sealed class MetadataStore(LocalStore store)
         tx.Commit();
     }
 
+    /// <summary>One object's cached definition, or null when it is not cached or not available.</summary>
+    public string? Definition(string profileId, string database, long objectId)
+    {
+        using var c = store.Open();
+        using var cmd = c.Cmd("SELECT definition FROM definition_cache WHERE profile_id=$p AND database=$d AND object_id=$o", null,
+            ("$p", profileId), ("$d", database), ("$o", objectId));
+        return cmd.ExecuteScalar() as string;
+    }
+
     /// <summary>Cached definitions by object id (null: encrypted / not available).</summary>
     public Dictionary<long, string?> Definitions(string profileId, string database)
     {

@@ -219,6 +219,13 @@ public interface IRenameScripts
     /// <summary>Renames a table, view, routine, type or sequence; <see cref="NotSupportedException"/> with the reason where the engine cannot.</summary>
     string RenameObject(RefKind kind, string schema, string name, string newName);
 
+    /// <summary>
+    /// <see cref="RenameObject(RefKind, string, string, string)"/> for the snapshot's object with its explorer note
+    /// (<c>SnapObject.Note</c>: "materialized view", …), for an engine whose statement depends on it (CockroachDB:
+    /// ALTER MATERIALIZED VIEW, OPEN-ITEMS 2026-12-09). Default: the note is not needed.
+    /// </summary>
+    string RenameObject(RefKind kind, string schema, string name, string newName, string? note) => RenameObject(kind, schema, name, newName);
+
     /// <summary>The finished script: one transaction with the engine's guards; BeforeTransaction steps ahead of it.</summary>
     string Wrap(IReadOnlyList<MigrationStep> steps, string header);
 }

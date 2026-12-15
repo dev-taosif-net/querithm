@@ -107,6 +107,21 @@ public sealed class OracleRefactorTests
         Assert.Contains(r.Unchecked, u => u.Object.Name == "Q_S11R_DYN" && u.Reason.Contains("EXECUTE IMMEDIATE", StringComparison.Ordinal));
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-06: Oracle has no RENAME COLUMN for a view: the preview refuses it, as the server does.</summary>
+    [IntegrationFact]
+    public async Task A_view_s_column_rename_is_refused_as_the_server_refuses_it()
+    {
+        await SetupAsync();
+        await using var h = await OracleS11Host.OpenAsync();
+        var ex = await Assert.ThrowsAsync<Core.QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = h.Sid, Database = OracleS11Host.Db, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = Schema, Name = "Q_S11R_V", Column = "PRICE" }, NewName = "COST",
+        }));
+        Assert.Contains("cannot rename a column of a view", ex.Message);
+        await using var c = await OpenAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => ExecAsync(c, "ALTER TABLE q_s11r_v RENAME COLUMN price TO cost"));
+    }
+
     [IntegrationFact]
     public async Task A_column_rename_runs_and_every_rewritten_unit_compiles()
     {

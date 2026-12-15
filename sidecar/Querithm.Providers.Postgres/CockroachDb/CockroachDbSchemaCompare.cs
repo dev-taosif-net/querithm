@@ -83,7 +83,7 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             };
         }).ToArray();
         var modules = model.Modules.Select(m => m with { Definition = m.Definition == null ? null : StripDatabase(m.Definition, db) }).ToList();
-        modules = WithReferences(modules, tables, model.Sequences);
+        modules = WithReferences(modules, tables, model.Sequences, db);
         var keyNotes = shardedKeys.Count == 0 ? Array.Empty<string>() : new[]
         {
             $"{shardedKeys.Count} table(s) with a hash-sharded primary key ({string.Join(", ", shardedKeys.Take(5))}{(shardedKeys.Count > 5 ? ", …" : "")}): the key is compared by its columns, and a key the script creates or changes has no USING HASH",
@@ -143,9 +143,10 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
 
     /// <summary>
     /// What each view and routine reads, from its text (CockroachDB leaves <c>pg_depend</c> empty): tables, views,
-    /// sequences and routines it names, found on tokens. A cheap whole-word check comes first.
+    /// sequences and routines it names, found on tokens. A cheap whole-word check comes first. A name with another
+    /// database's part (<c>otherdb.public.t</c>) is no reference to this database's object (OPEN-ITEMS 2026-12-09).
     /// </summary>
-    static List<ModelModule> WithReferences(List<ModelModule> modules, ModelTable[] tables, ModelSequence[] sequences)
+    static List<ModelModule> WithReferences(List<ModelModule> modules, ModelTable[] tables, ModelSequence[] sequences, string database)
     {
         var finder = new CockroachDbReferenceFinder();
         var targets = tables.Select(t => (t.Schema, t.Name, Kind: RefKind.Table))
@@ -160,7 +161,7 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             if (m.Kind == ModuleKind.Trigger || m.Definition is not { } def) return m;
             var ctx = new RefContext
             {
-                DefaultSchema = m.Schema,
+                DefaultSchema = m.Schema, Database = database,
                 Columns = (s, t) => columns.GetValueOrDefault((s, t)),
                 SchemasOf = n => bySchema.GetValueOrDefault(n) ?? [],
             };

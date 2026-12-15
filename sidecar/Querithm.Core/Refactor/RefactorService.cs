@@ -53,7 +53,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// </param>
     /// <param name="TableColumnsOnly">
     /// Review of slice 1b (SQLite, DuckDB): RENAME COLUMN takes a table only; a view's columns come from its definition, so
-    /// a rename of one is refused up front instead of a script that always fails.
+    /// a rename of one is refused up front instead of a script that always fails. OPEN-ITEMS 2026-12-06: so do MySQL /
+    /// MariaDB and TiDB (ALTER TABLE refuses a view, and there is no ALTER VIEW … RENAME COLUMN), Oracle (ALTER TABLE …
+    /// RENAME COLUMN refuses a view, ORA-00942 / ORA-01702) and SQL Server, whose sp_rename renames a view's column in the
+    /// catalog only: the view's text keeps the old name and gives it back when the view is refreshed or altered (documented:
+    /// sp_rename does not change the text of modules, and sp_refreshview reads the view's columns from its text again).
     /// </param>
     /// <param name="RoutinesLeftAsTheyAre">
     /// Review of slice 1b (DuckDB 1.5.6, measured): duckdb_functions() gives a macro's parameters without their defaults
@@ -81,18 +85,23 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// while one of them reads it (2BP01; a routine they call: 0A000), so the rename is refused up front with their names
     /// (<see cref="IReferenceFinder.BlocksRename"/>) and no module is ever rewritten.
     /// </param>
+    /// <param name="DependenciesFromText">
+    /// CockroachDB (v26.2): <c>pg_depend</c> is empty, so the catalog's dependencies name only triggers; the views and
+    /// routines an object is used by, and what a view or routine uses, are read from the cached definitions with the finder
+    /// (<see cref="DependenciesAsync"/>, OPEN-ITEMS 2026-12-09).
+    /// </param>
     sealed record RenameRules(
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
         bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
         bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
         bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false,
-        bool MaterializedViewDependents = false, bool DependentsBlockRename = false);
+        bool MaterializedViewDependents = false, bool DependentsBlockRename = false, bool DependenciesFromText = false);
 
     static RenameRules RulesFor(Engine e) => e switch
     {
         // SQL Server: sp_rename leaves module text alone; schema-bound modules block; one name space per schema (types apart).
         Engine.Mssql => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: false, SchemaBinding: true, ColumnRenameNeedsModel: true,
-            RoutineOverloads: false, RelationsShareNamespace: false),
+            RoutineOverloads: false, RelationsShareNamespace: false, TableColumnsOnly: true),
         // PostgreSQL: ALTER … RENAME rewrites the header; routines overload by arguments; relations and types share pg_class / pg_type.
         Engine.Pg => new(ModuleNamesResolveInOwnSchema: false, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: true, RelationsShareNamespace: true),
@@ -100,11 +109,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // space), leaving every definition that names them alone; routines cannot be renamed (the dialect refuses).
         // TiDB (Phase D7): MySQL's statements and name rules; it has no routines or triggers, only views to recreate.
         Engine.MySql or Engine.TiDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true), // no CREATE OR REPLACE for routines and triggers
+            RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true, TableColumnsOnly: true), // no CREATE OR REPLACE for routines and triggers
         // Oracle (D4 S11): a unit's bare names resolve in its owner's schema; view and PL/SQL text is stored as written and
         // only becomes invalid on a rename; ALTER TABLE … RENAME [COLUMN] exists, views and routines are recreated.
         Engine.Oracle => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: false, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: false, RelationsShareNamespace: true, RenameRecreates: true, OneNamespace: true),
+            RoutineOverloads: false, RelationsShareNamespace: true, RenameRecreates: true, OneNamespace: true, TableColumnsOnly: true),
         // SQLite (slice 1b): a view or trigger reads its own schema's objects; ALTER TABLE … RENAME [COLUMN] rewrites every
         // view, trigger and foreign key that names the table or column (the finder reports them as server-updated).
         Engine.Sqlite => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
@@ -123,7 +132,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // CockroachDB (D6): PostgreSQL's names and name spaces; views and routines block a rename of what they read, triggers
         // follow it; a view's columns cannot be renamed (no ALTER VIEW … RENAME COLUMN).
         Engine.CockroachDb => new(ModuleNamesResolveInOwnSchema: false, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: true, RelationsShareNamespace: true, TableColumnsOnly: true, DependentsBlockRename: true),
+            RoutineOverloads: true, RelationsShareNamespace: true, TableColumnsOnly: true, DependentsBlockRename: true, DependenciesFromText: true),
         _ => throw new QuerithmException("refactorUnsupported", $"Rename is not available for {ProfileRules.EngineName(e)} yet."),
     };
 
@@ -136,13 +145,15 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         ByQualified = s.Objects.Where(o => IsRefactorIndexable(o.Kind)).GroupBy(o => (o.Schema, o.Name), new NamePairComparer(names)).ToDictionary(g => g.Key, g => g.First(), new NamePairComparer(names)),
     });
 
-    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names)
+    /// <param name="database">The database the text runs in: a three-part name with another database's name is not its object.</param>
+    /// <param name="ct">The request's token: the finders check it while they walk a text.</param>
+    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names, string? database, CancellationToken ct = default)
     {
-        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [] };
+        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [], Database = database, Cancel = ct };
         var idx = IndexOf(snap, names);
         return new RefContext
         {
-            DefaultSchema = defaultSchema,
+            DefaultSchema = defaultSchema, Database = database, Cancel = ct,
             Columns = (s, t) => idx.ByQualified.TryGetValue((s, t), out var o) && o.Columns is { } c ? c.Select(x => x.Name).ToArray() : null,
             SchemasOf = n => idx.ByName.TryGetValue(n, out var list) ? list.Select(o => o.Schema).Distinct(names).ToArray() : [],
         };
@@ -182,7 +193,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var snap = db == null ? null : metadata.Cache.Get(s.Profile.Id, db, s.Id);
         if (snap == null) return new SymbolAtResult();
         var names = NamesFor(provider);
-        var t = f.TargetAt(p.Text, p.Offset, Context(snap, DefaultSchema(s, provider, db), names));
+        var t = f.TargetAt(p.Text, p.Offset, Context(snap, DefaultSchema(s, provider, db), names, db));
         if (t == null) return new SymbolAtResult();
         var resolved = Resolve(snap, names, new RefactorTarget { Kind = Map(t.Kind), Schema = t.Schema, Name = t.Name, Column = t.Column }, out _);
         return new SymbolAtResult { Target = resolved };
@@ -266,7 +277,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // Packages too (Oracle, D4 S11): a body that reads the target breaks with it like any routine.
         var modules = snap.Objects.Where(o => o.Kind is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Trigger
             or ObjectKind.Package or ObjectKind.PackageBody).ToList();
-        Parallel.ForEach(modules, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, o =>
+        ParallelCancellable(ct, () => Parallel.ForEach(modules, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, o =>
         {
             if (!defs.TryGetValue(o.Id, out var def)) return;
             if (def == null)
@@ -276,7 +287,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             }
             Interlocked.Increment(ref r.Scanned);
             // Unqualified names in a module resolve against the module's schema (SQL Server) or the default one.
-            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names);
+            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names, db, ct);
             // The snapshot's modify marker changes with the object, so a cached scan never outlives its definition.
             var key = $"{s.Profile.Id}|{db}|{o.Id}|{o.ModifyDate}|{def.Length}|{rt}";
             var scan = _scans.GetOrAdd(key, _ => f.Find(def, rt, ctx));
@@ -285,19 +296,32 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (scan.Hits.Count == 0) return;
             if (f.ServerTracked(def, o.Kind)) r.ServerUpdated.Add(o);
             foreach (var h in scan.Hits) found.Add(new Found(o, null, def, h));
-        });
+        }));
         // Only the modules with a hit are read again (the rename preview rewrites those, and only those).
         foreach (var hit in found) if (hit.Object is { } o && !r.Definitions.ContainsKey(o.Id)) r.Definitions[o.Id] = hit.Text;
         if (_scans.Count > 20_000) _scans.Clear();
         var mentioned = (tabs ?? []).Where(t => t.Text.Length <= 4_000_000 && RefText.ContainsWord(t.Text, needle) &&
                                                 (resolved.Column == null || RefText.ContainsWord(t.Text, resolved.Name)));
-        Parallel.ForEach(mentioned, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, tab =>
+        ParallelCancellable(ct, () => Parallel.ForEach(mentioned, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, tab =>
         {
-            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names));
+            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names, db, ct));
             foreach (var h in scan.Hits) found.Add(new Found(null, tab.TabId, tab.Text, h));
-        });
+        }));
         r.Found.AddRange(found.OrderBy(x => x.TabId == null ? 1 : 0).ThenBy(x => x.TabId).ThenBy(x => x.Object?.Schema).ThenBy(x => x.Object?.Name).ThenBy(x => x.Hit.Offset));
         return r;
+    }
+
+    /// <summary>
+    /// A parallel loop whose bodies may stop on the request's token (the finders check it): their cancellations come out as
+    /// one <see cref="OperationCanceledException"/>, not an <see cref="AggregateException"/> the caller would report as a failure.
+    /// </summary>
+    internal static void ParallelCancellable(CancellationToken ct, Action loop)
+    {
+        try { loop(); }
+        catch (AggregateException e) when (e.InnerExceptions.All(x => x is OperationCanceledException))
+        {
+            throw new OperationCanceledException(e.InnerExceptions[0].Message, e, ct);
+        }
     }
 
     static string HitId(Found f) => f.TabId != null ? $"t:{f.TabId}:{f.Hit.Offset}" : $"o:{f.Object!.Id}:{f.Hit.Offset}";
@@ -330,6 +354,72 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             Unchecked = r.Unchecked.OrderBy(u => u.Object.Schema).ThenBy(u => u.Object.Name).ToArray(),
             ServerUpdated = r.ServerUpdated.Distinct().Select(o => Ref(r, o)).ToArray(), ObjectsScanned = r.Scanned, ElapsedMs = sw.Elapsed.TotalMilliseconds,
         };
+    }
+
+    /// <summary>Why a view's column cannot be renamed here (see <see cref="RenameRules.TableColumnsOnly"/>).</summary>
+    internal static string ViewColumnRefusal(Engine engine) => engine == Engine.Mssql
+        ? "SQL Server cannot rename a column of a view for good: sp_rename changes only the catalog's name, and the view's definition keeps the old one, which comes back when the view is refreshed or altered. Name it with AS in the view's definition (Modify)."
+        : $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.";
+
+    // ---------------------------------------------------------------------------------------------- dependencies
+
+    /// <summary>
+    /// meta.dependencies: the catalog's list, and where the engine's catalog does not record what views and routines read
+    /// (<see cref="RenameRules.DependenciesFromText"/>), the ones read from the cached definitions on tokens: the modules that
+    /// use the object, and what the object (a view or routine) uses.
+    /// </summary>
+    public async Task<Dependency[]> DependenciesAsync(DefinitionParams p, CancellationToken ct)
+    {
+        var catalog = await objects.DependenciesAsync(p, ct).ConfigureAwait(false);
+        var s = sessions.Get(p.SessionId);
+        if (!RulesFor(s.Provider.Engine).DependenciesFromText || s.Provider.References is not { } finder)
+            return catalog;
+        var db = p.Object.Database ?? s.Database;
+        if (db == null) return catalog;
+        await definitions.EnsureAsync(s.Id, db, ct).ConfigureAwait(false);
+        var snap = metadata.Cache.Get(s.Profile.Id, db, s.Id);
+        if (snap == null) return catalog;
+        var names = NamesFor(s.Provider);
+        var self = snap.Objects.FirstOrDefault(o => (p.Object.ObjectId is { } id ? o.Id == id : names.Equals(o.Schema, p.Object.Schema) && names.Equals(o.Name, p.Object.Name))
+                                                   && IsRefactorIndexable(o.Kind));
+        if (self == null) return catalog;
+        var list = new List<Dependency>(catalog);
+        var seen = catalog.Select(d => (d.Direction, d.Object.ObjectId)).ToHashSet();
+        ObjectRef RefOf(SnapObject o) => new() { ProfileId = s.Profile.Id, Database = db, Schema = o.Schema, Name = o.Name, Kind = o.Kind, ObjectId = o.Id };
+        void Add(DependencyDirection d, SnapObject o)
+        {
+            if (seen.Add((d, o.Id))) list.Add(new Dependency { Direction = d, Object = RefOf(o), Note = o.Note });
+        }
+        static RefKind? Kind(ObjectKind k) => k switch
+        {
+            ObjectKind.Table => RefKind.Table, ObjectKind.View => RefKind.View, ObjectKind.Proc => RefKind.Procedure, ObjectKind.Func or ObjectKind.Tvf => RefKind.Function,
+            ObjectKind.Sequence => RefKind.Sequence, ObjectKind.Type => RefKind.Type, _ => null,
+        };
+        static bool Module(ObjectKind k) => k is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf;
+        RefContext Ctx() => Context(snap, DefaultSchema(s, s.Provider, db), names, db, ct);
+        // Used by: the views and routines whose text reads it.
+        if (Kind(self.Kind) is { } selfKind)
+        {
+            var target = new RefTarget(selfKind, self.Schema, self.Name);
+            var defs = metadata.Store.DefinitionsContaining(s.Profile.Id, db, self.Name, d => RefText.ContainsWord(d, self.Name));
+            foreach (var o in snap.Objects)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (o.Id == self.Id || !Module(o.Kind) || !defs.TryGetValue(o.Id, out var def) || def == null) continue;
+                if (finder.Find(def, target, Ctx()).Hits.Any(h => !h.Definition)) Add(DependencyDirection.UsedBy, o);
+            }
+        }
+        // Uses: what its own text reads.
+        if (Module(self.Kind) && metadata.Store.Definition(s.Profile.Id, db, self.Id) is { } own)
+        {
+            foreach (var o in snap.Objects)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (o.Id == self.Id || Kind(o.Kind) is not { } kind || !RefText.ContainsWord(own, o.Name)) continue;
+                if (finder.Find(own, new RefTarget(kind, o.Schema, o.Name), Ctx()).Hits.Any(h => !h.Definition)) Add(DependencyDirection.Uses, o);
+            }
+        }
+        return list.ToArray();
     }
 
     // ---------------------------------------------------------------------------------------------- rename
@@ -505,12 +595,42 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// </summary>
     internal static string Rewrite(IReferenceFinder finder, string text, IEnumerable<RefHit> hits, string newName, bool keepOutputNames, out int kept)
     {
+        var result = Rewrite(finder, text, hits, newName, keepOutputNames, out var keptAt, out _);
+        kept = keptAt.Count;
+        return result;
+    }
+
+    /// <summary>
+    /// <see cref="Rewrite(IReferenceFinder, string, IEnumerable{RefHit}, string, bool, out int)"/>, giving the hits written
+    /// <c>new AS old</c> and the text's select-list facts (null when not asked or the finder cannot tell). A set operation's
+    /// ORDER BY hit whose name the first branch already gives an output column with AS (MySQL stores every item so) names
+    /// that output column, which keeps its name: it is left as written (OPEN-ITEMS 2026-12-07: <c>order by amount</c> named
+    /// no output column).
+    /// </summary>
+    internal static string Rewrite(IReferenceFinder finder, string text, IEnumerable<RefHit> hits, string newName, bool keepOutputNames,
+        out IReadOnlySet<int> kept, out SelectListFacts? facts)
+    {
         var result = text;
-        kept = 0;
+        var keptAt = new HashSet<int>();
+        kept = keptAt;
+        facts = null;
         var ordered = hits.OrderByDescending(h => h.Offset).ToList();
         // Each question reads the text once for all its hits (a T-SQL view is parsed once per question, not once per hit).
         var offsets = keepOutputNames ? ordered.Select(h => h.Offset).ToHashSet() : null;
-        var bare = offsets != null && finder.SetOperationOrderItems(text, offsets).Count == 0 ? finder.UnaliasedSelectItems(text, offsets) : null;
+        IReadOnlySet<int>? bare = null;
+        if (offsets != null)
+        {
+            facts = finder.SelectList(text, offsets);
+            var orderItems = finder.SetOperationOrderItems(text, offsets);
+            if (orderItems.Count > 0 && facts != null && orderItems.All(facts.OrderByAlias.Contains))
+            {
+                var named = orderItems;
+                ordered.RemoveAll(h => named.Contains(h.Offset));
+                offsets.ExceptWith(named);
+                orderItems = new HashSet<int>();
+            }
+            if (orderItems.Count == 0) bare = finder.UnaliasedSelectItems(text, offsets);
+        }
         foreach (var h in ordered)
         {
             // Never rewrite what the finder marks as text, not a name (a defence beside the preview's refusal).
@@ -520,7 +640,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (bare?.Contains(h.Offset) == true)
             {
                 renamed += " AS " + original;
-                kept++;
+                keptAt.Add(h.Offset);
             }
             result = result[..h.Offset] + renamed + result[(h.Offset + h.Length)..];
         }
@@ -606,7 +726,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
                 }
                 // A definition this user cannot read is taken as one that reads it: refused, never waved on. The finder reads the
                 // attributes and a SOURCE(… QUERY '…') string on tokens (review: no raw word match here).
-                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names)).Hits.Count > 0)
+                if (def == null || r.Finder.Find(def, rt, Context(r.Snapshot, o.Schema, r.Names, r.Database)).Hits.Count > 0)
                     reads.Add($"{o.Schema}.{o.Name}");
             }
             if (reads.Count > 0)
@@ -651,7 +771,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var rules = RulesFor(engine);
         if (rules.TableColumnsOnly && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.Any(o => o.Kind == ObjectKind.View && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
-            throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.");
+            throw new QuerithmException("refactorUnsupported", ViewColumnRefusal(engine));
         if (rules.DictionariesUnchecked && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.Any(o => o.Note == "dictionary" && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
             throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename an attribute of a dictionary: create the dictionary again with the new name (Script as → Create).");
@@ -682,18 +802,28 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if (!r.Unchecked.IsEmpty) warnings.Add($"{r.Unchecked.Count} object(s) cannot be checked (dynamic SQL or encrypted): review them by hand.");
 
         // A view created again from its rewritten text names a bare `col` item by the new name; `new AS old` keeps its
-        // output column, so whatever reads `col` from the view keeps working (review of slice 1b).
+        // output column, so whatever reads `col` from the view keeps working (review of slice 1b). Named only where such an
+        // item names the output (the first branch of its own list) and no column list names it (OPEN-ITEMS 2026-12-07).
         var aliased = new HashSet<long>();
-        // Views with a hit that got no alias: one in an expression, or a column a `*` over a subquery passes on, may still
-        // change an output column's name, so the review line below asks the user to check them.
+        // Views with a select-list item that got no alias (a derived table's, a CTE's, under a `*`), or whose finder cannot
+        // tell: such an item may still change an output column's name, so the review line below asks the user to check them.
+        // A WHERE, JOIN or GROUP BY hit changes none (OPEN-ITEMS 2026-12-07: the line showed for nearly every view).
         var partly = new HashSet<long>();
         string Apply(string text, List<Found> hits, bool keepOutputNames)
         {
-            var result = Rewrite(r.Finder, text, hits.Select(h => h.Hit), newName, keepOutputNames, out var kept);
+            var result = Rewrite(r.Finder, text, hits.Select(h => h.Hit), newName, keepOutputNames, out var kept, out var facts);
             if (keepOutputNames && hits.Count > 0 && hits[0].Object is { } owner)
             {
-                if (kept > 0) aliased.Add(owner.Id);
-                if (kept < hits.Count) partly.Add(owner.Id);
+                if (facts == null)
+                {
+                    if (kept.Count > 0) aliased.Add(owner.Id);
+                    if (kept.Count < hits.Count) partly.Add(owner.Id);
+                }
+                else
+                {
+                    if (!facts.ColumnList && kept.Any(facts.Naming.Contains)) aliased.Add(owner.Id);
+                    if (facts.Items.Any(at => !kept.Contains(at))) partly.Add(owner.Id);
+                }
             }
             return result;
         }
@@ -743,7 +873,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         foreach (var m in leftAlone)
         {
             var caller = rewritten.FirstOrDefault(x => RefText.ContainsWord(r.Definitions[x.Obj.Id], m.Obj.Name)
-                && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names)).Hits.Any(h => !h.Definition));
+                && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names, r.Database)).Hits.Any(h => !h.Definition));
             if (caller.Obj != null)
                 throw new QuerithmException("refactorUnsupported",
                     $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
@@ -764,7 +894,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             : null;
         var (dropOrder, createOrder) = ordered ? Ordered(r, rewritten, model!, warnings) : (rewritten, rewritten);
         if ((rules.RenameRecreates || rules.CreateOrderFromText) && rewritten.Count > 1)
-            createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names), warnings);
+            createOrder = OrderedByText(r, rewritten, schema => Context(r.Snapshot, schema, r.Names, r.Database), warnings);
         if (rules.ForeignKeysBlockRename && t.Kind is RefactorKind.Table or RefactorKind.Column) ForeignKeyBlocks(r, t, warnings);
         warnings.AddRange(dependentWarnings);
         foreach (var (o, _, sb) in dropOrder.Where(x => x.SchemaBound))
@@ -823,7 +953,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             {
                 // An engine that cannot rename this kind says why (SQLite views, MySQL routines, DuckDB macros).
                 string sql;
-                try { sql = d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName); }
+                // The object's note (CockroachDB: a materialized view takes ALTER MATERIALIZED VIEW).
+                var note = r.Snapshot.Objects.FirstOrDefault(o => isSelf(o) && KindOf(o.Kind) == t.Kind)?.Note;
+                try { sql = d.RenameObject(Map(t.Kind), t.Schema, t.Name, newName, note); }
                 catch (NotSupportedException ex) { throw new QuerithmException("refactorUnsupported", ex.Message); }
                 Step(MigrationPhase.Tables, sql, $"rename {t.Kind.ToString().ToLowerInvariant()} {t.Schema}.{t.Name} to {newName}");
             }

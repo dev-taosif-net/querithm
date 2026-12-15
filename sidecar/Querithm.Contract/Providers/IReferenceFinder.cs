@@ -19,6 +19,15 @@ public sealed record RefHit(int Offset, int Length, RefConfidence Confidence, st
 
 public sealed record RefScan(IReadOnlyList<RefHit> Hits, bool DynamicSql = false, bool ParseFailed = false);
 
+/// <summary>
+/// What a column rename's review lines read about one view's text (OPEN-ITEMS 2026-12-07), for the given hit offsets.
+/// </summary>
+/// <param name="Items">The hits that are a whole item, with no alias, of any select list (the view's own, a derived table's, a CTE's, a subquery's): where an output column may take the column's name.</param>
+/// <param name="Naming">The hits that are such an item of the first branch of the view's own select list: those name its output columns.</param>
+/// <param name="ColumnList">The view's header lists its columns (<c>CREATE VIEW v (a, b) AS …</c>): they name its output, not the items.</param>
+/// <param name="OrderByAlias">The hits in the ORDER BY of the view's set operation whose name an item of the first branch gives its output column with AS: they name that output column, which the rename leaves as it is.</param>
+public sealed record SelectListFacts(IReadOnlySet<int> Items, IReadOnlySet<int> Naming, bool ColumnList, IReadOnlySet<int> OrderByAlias);
+
 /// <summary>What the finder may ask about the database: an object's columns, and the schemas holding a name.</summary>
 public sealed class RefContext
 {
@@ -28,6 +37,18 @@ public sealed class RefContext
     public required Func<string, string, IReadOnlyCollection<string>?> Columns { get; init; }
     /// <summary>The schemas that have an object with this name (for unqualified references).</summary>
     public required Func<string, IReadOnlyCollection<string>> SchemasOf { get; init; }
+    /// <summary>
+    /// The database the text runs in, in the catalog's spelling, or null when unknown. The PostgreSQL family reads a
+    /// three-part name (<c>db.schema.t</c>) as an object of the current database only when its first part is this one
+    /// (OPEN-ITEMS 2026-12-09: CockroachDB writes every name in a definition that way, and another database's table of the
+    /// same schema and name counted as a usage).
+    /// </summary>
+    public string? Database { get; init; }
+    /// <summary>
+    /// The request's token: a finder that walks a large text checks it as it goes (OPEN-ITEMS 2026-12-08: a T-SQL find over
+    /// 50,000 JOINs ran 16 s with no way to stop it). Throws <see cref="OperationCanceledException"/> when it fires.
+    /// </summary>
+    public CancellationToken Cancel { get; init; }
 }
 
 public static class RefText
@@ -99,6 +120,12 @@ public interface IReferenceFinder
     /// <c>new AS old</c> in that text (which output names stay would depend on every branch). Default: none.
     /// </summary>
     IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) => new HashSet<int>();
+
+    /// <summary>
+    /// The select-list facts of <paramref name="text"/> for <paramref name="offsets"/> (see <see cref="SelectListFacts"/>), or
+    /// null when the finder cannot tell: the rename's review lines then count every hit. Default: null.
+    /// </summary>
+    SelectListFacts? SelectList(string text, IReadOnlyCollection<int> offsets) => null;
 
     /// <summary>
     /// Phase D5 (ClickHouse): why renaming <paramref name="target"/> cannot be scripted safely because of this module

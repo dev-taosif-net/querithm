@@ -59,6 +59,12 @@ public readonly record struct Redaction(string Text, IReadOnlyList<string> Secre
     }
 }
 
+/// <summary>
+/// One argument of a call, as <see cref="SecretRules.SecretPositions"/> reads it: the string literal's text when the
+/// argument is one (quotes included), and the first word when it starts with one (a format name, a nested call's name).
+/// </summary>
+public readonly record struct CallArgument(string? Literal, string? Word, bool Number = false);
+
 /// <summary>An engine's secret-bearing syntax, on top of the rules every engine shares (<see cref="SecretRedaction"/>).</summary>
 public sealed class SecretRules
 {
@@ -66,6 +72,12 @@ public sealed class SecretRules
     public IReadOnlySet<string> SecretNames { get; init; } = new HashSet<string>();
     /// <summary>Functions whose argument at each 0-based position is a secret when it is a string literal; upper case.</summary>
     public IReadOnlyDictionary<string, int[]> SecretArguments { get; init; } = new Dictionary<string, int[]>();
+    /// <summary>
+    /// For a function of <see cref="SecretArguments"/> whose secret positions depend on the call (ClickHouse's
+    /// <c>s3(url, format, structure)</c> holds none, <c>s3(url, key_id, secret)</c> holds two): the positions for this call,
+    /// given the function's upper-case name and its arguments; null keeps the table's. OPEN-ITEMS 2026-12-08.
+    /// </summary>
+    public Func<string, IReadOnlyList<CallArgument>, int[]?>? SecretPositions { get; init; }
     /// <summary>
     /// Functions whose argument at each 0-based position is a connection string (OPENROWSET, dblink …): masked whole when it
     /// is a string literal that holds a credential (<see cref="SecretRedaction.HoldsCredential"/>); upper case.
@@ -136,7 +148,14 @@ public static class SecretRedaction
             if (t.Named && NamesSecret(t.Name, rules) && ValueAfterName(tokens, i) is var v and >= 0) AddRun(tokens, v, secret);
             if (t.Kind == RedactTokenKind.Word && i + 1 < tokens.Count && tokens[i + 1].IsP("(")
                 && rules.SecretArguments.TryGetValue(t.Name.ToUpperInvariant(), out var positions))
-                foreach (var a in Arguments(tokens, i + 2, ")")) if (positions.Contains(a.Position) && a.Single is { } s) AddRun(tokens, s, secret);
+            {
+                var arguments = Arguments(tokens, i + 2, ")").ToList();
+                if (rules.SecretPositions?.Invoke(t.Name.ToUpperInvariant(), arguments.Select(a => new CallArgument(
+                        a.Single is { } lit ? tokens[lit].Text : null, tokens[a.Start] is { Kind: RedactTokenKind.Word } w ? w.Name : null,
+                        tokens[a.Start].Kind == RedactTokenKind.Number)).ToList()) is { } own)
+                    positions = own;
+                foreach (var a in arguments) if (positions.Contains(a.Position) && a.Single is { } s) AddRun(tokens, s, secret);
+            }
             if (t.Kind == RedactTokenKind.Word && i + 1 < tokens.Count && tokens[i + 1].IsP("(")
                 && rules.ConnectionArguments.TryGetValue(t.Name.ToUpperInvariant(), out var connections))
                 foreach (var a in Arguments(tokens, i + 2, ")"))
@@ -243,7 +262,8 @@ public static class SecretRedaction
         }
     }
 
-    readonly record struct Argument(int Position, string? Parameter, int? Single);
+    /// <param name="Start">The argument's first token (its end when the argument is empty).</param>
+    readonly record struct Argument(int Position, string? Parameter, int? Single, int Start);
 
     /// <summary>
     /// The arguments from <paramref name="start"/>: comma-separated at depth 0, up to <paramref name="close"/> (a call) or,
@@ -267,7 +287,7 @@ public static class SecretRedaction
                 if (k - begin >= 2 && tokens[begin].Kind == RedactTokenKind.Variable && tokens[begin + 1].IsP("=")) { parameter = tokens[begin].Name; from = begin + 2; }
                 var literals = k > from;
                 for (var m = from; m < k && literals; m++) literals = tokens[m].Kind == RedactTokenKind.String;
-                yield return new Argument(position++, parameter, literals ? from : null);
+                yield return new Argument(position++, parameter, literals ? from : null, Math.Min(from, tokens.Count - 1));
                 if (end) yield break;
                 begin = k + 1;
                 continue;

@@ -143,7 +143,18 @@ public sealed partial class MySqlReferenceFinder(MySqlLexMode? mode = null) : IR
     static int DeleteVerb(List<Tok> toks, int start, int end)
     {
         if (toks[start].Is("DELETE")) return start;
-        if (!toks[start].Is("WITH")) return -1;
+        if (!toks[start].Is("WITH"))
+        {
+            // A stored program's statement after BEGIN, a label or a control word (CREATE PROCEDURE p() BEGIN DELETE a FROM t a …,
+            // IF x THEN DELETE a FROM …): the first statement of a body shares its ';'-split piece with the header (OPEN-ITEMS
+            // 2026-12-07: the multi-table form there read its targets as tables).
+            for (var i = start + 1; i < end; i++)
+                if (toks[i].Body && toks[i].Is("DELETE")
+                    && (toks[i - 1].Is("BEGIN") || toks[i - 1].Is("THEN") || toks[i - 1].Is("ELSE") || toks[i - 1].Is("DO") || toks[i - 1].Is("LOOP")
+                        || toks[i - 1].Is("REPEAT") || toks[i - 1].Text == ":"))
+                    return i;
+            return -1;
+        }
         var depth = 0;
         for (var i = start + 1; i < end; i++)
         {

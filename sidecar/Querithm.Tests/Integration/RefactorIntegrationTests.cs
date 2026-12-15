@@ -255,6 +255,34 @@ public class RefactorIntegrationTests
         await Ok(h, sid, probe);
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-06: a view's column. PostgreSQL renames it (ALTER VIEW … RENAME COLUMN, the script runs and the
+    /// view answers under the new name); SQL Server's sp_rename changes only the catalog's name, which a refresh of the view
+    /// takes back from its definition (measured here), so the preview refuses it with that reason.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Engines))]
+    public async Task A_view_s_column_is_renamed_where_it_lasts_and_refused_where_it_does_not(string engine)
+    {
+        var (h, _, sid) = await SetupAsync(engine);
+        await using var _h = h;
+        var schema = engine == "mssql" ? "dbo" : "public";
+        var target = new RefactorTarget { Kind = RefactorKind.Column, Schema = schema, Name = "q_rf_v", Column = "order_date" };
+        if (engine == "mssql")
+        {
+            var ex = await Assert.ThrowsAsync<Core.QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Database = Db, Target = target, NewName = "placed_at" }));
+            Assert.Contains("cannot rename a column of a view", ex.Message);
+            // The documented behaviour the refusal rests on: sp_rename renames the view's column in the catalog, and the view's
+            // definition gives the old name back when the view is refreshed.
+            await Ok(h, sid, "EXEC sp_rename 'dbo.q_rf_v.order_date', 'placed_at', 'COLUMN'");
+            await Ok(h, sid, "EXEC sp_refreshview 'dbo.q_rf_v'");
+            Assert.Equal(1, await Scalar(h, sid, "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID('dbo.q_rf_v') AND name = 'order_date'"));
+            return;
+        }
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Database = Db, Target = target, NewName = "placed_at" });
+        await Ok(h, sid, preview.Sql);
+        Assert.Equal(1, await Scalar(h, sid, "SELECT COUNT(*) FROM q_rf_v WHERE placed_at IS NOT NULL"));
+    }
+
     [IntegrationTheory, MemberData(nameof(Engines))]
     public async Task A_rename_onto_a_taken_name_is_refused_before_any_script(string engine)
     {

@@ -283,8 +283,12 @@ static class PgScopeBuilder
             // anything below: skip every other token before the case-insensitive compares (about 15 per token cost 16 µs
             // on a 101-token view, more than the rest of a reference search — Phase 2 slice 1a, measured in xUnit).
             if (t.Kind != PgTokenKind.Word || t.Text.Length is not (4 or 5 or 6 or 13)) continue;
-            if (t.Is("WITH")) { Ctes(s, i, match, Span(), ctes); continue; }
             var prev = i > 0 ? s[i - 1] : default;
+            // A word after a dot is a name (`o.from`, `t.update`), never a clause (OPEN-ITEMS 2026-12-07, review round 3: it
+            // made the next column a source), as for the set-operator words.
+            // Only right after the dot: in `d. FROM t` the name is still being typed before the clause (completion).
+            if (i > 0 && prev.IsP(".") && prev.Offset + prev.Length == t.Offset) continue;
+            if (t.Is("WITH")) { Ctes(s, i, match, Span(), ctes); continue; }
             var insert = false;
             // THEN UPDATE SET is MERGE's WHEN MATCHED action; THEN UPDATE t is a procedural IF … THEN UPDATE t SET …, whose
             // table both completion and Rename need (review 2026-12-06: the finders' own UPDATE check had covered it).

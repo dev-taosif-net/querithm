@@ -68,6 +68,106 @@ public static class SelectItems
     }
 
     /// <summary>
+    /// The select-list facts a column rename's review lines read (OPEN-ITEMS 2026-12-07, see
+    /// <c>Querithm.Contract.Providers.SelectListFacts</c>): items of any select list, items that name the output (the first
+    /// branch of the statement's own list), a view header's column list, and set operation ORDER BY items whose name the
+    /// first branch gives an output column with AS.
+    /// </summary>
+    public static (IReadOnlySet<int> Items, IReadOnlySet<int> Naming, bool ColumnList, IReadOnlySet<int> OrderByAlias) Facts(IReadOnlyList<PgToken> toks, IReadOnlyCollection<int> offsets)
+    {
+        var items = new HashSet<int>();
+        var naming = new HashSet<int>();
+        var orderByAlias = new HashSet<int>();
+        var wanted = offsets as IReadOnlySet<int> ?? offsets.ToHashSet();
+        HashSet<string>? aliases = null;
+        for (var i = 0; i < toks.Count; i++)
+        {
+            if (!wanted.Contains(toks[i].Offset) || !IsIdent(toks[i])) continue;
+            if (EndsItem(toks, i + 1))
+            {
+                var first = i;
+                while (first >= 2 && P(toks, first - 1, ".") && IsIdent(toks[first - 2])) first -= 2;
+                if (StartsItem(toks, first - 1))
+                {
+                    items.Add(toks[i].Offset);
+                    if (InOutputQuery(toks, first) && InFirstBranch(toks, first)) naming.Add(toks[i].Offset);
+                }
+            }
+            if (InSetOperationOrderBy(toks, i) is var order and >= 0 && InOutputQuery(toks, order))
+            {
+                aliases ??= FirstBranchAliases(toks);
+                if (aliases.Contains(Unquote(toks[i]))) orderByAlias.Add(toks[i].Offset);
+            }
+        }
+        return (items, naming, ViewNamesColumns(toks), orderByAlias);
+    }
+
+    /// <summary>An identifier's name without its quotes (`x`, "x", [x]).</summary>
+    static string Unquote(PgToken t) =>
+        t.Kind == PgTokenKind.QuotedIdent && t.Text.Length >= 2 ? t.Text[1..^1].Replace(new string(t.Text[^1], 2), t.Text[^1].ToString(), StringComparison.Ordinal) : t.Text;
+
+    /// <summary>
+    /// Whether the item starting at <paramref name="at"/> (in the statement's own select list) is in its first branch: no set
+    /// operator before it at its level, nor before a parenthesised branch holding it.
+    /// </summary>
+    static bool InFirstBranch(IReadOnlyList<PgToken> toks, int at)
+    {
+        var depth = 0;
+        for (var q = at - 1; q >= 0; q--)
+        {
+            if (P(toks, q, ";")) break;
+            if (P(toks, q, ")")) { depth++; continue; }
+            if (P(toks, q, "("))
+            {
+                if (depth > 0) { depth--; continue; }
+                var b = q - 1;
+                if (b >= 0 && toks[b].Kind == PgTokenKind.Word && SetOperators.Contains(toks[b].Text)) return false;
+                if ((W(toks, b, "ALL") || W(toks, b, "DISTINCT")) && b >= 1 && toks[b - 1].Kind == PgTokenKind.Word && SetOperators.Contains(toks[b - 1].Text)) return false;
+                continue;
+            }
+            if (depth == 0 && toks[q].Kind == PgTokenKind.Word && SetOperators.Contains(toks[q].Text)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>The output names the first branch of the statement's own select list gives with AS (MySQL stores every item so).</summary>
+    static HashSet<string> FirstBranchAliases(IReadOnlyList<PgToken> toks)
+    {
+        var names = new HashSet<string>(Words);
+        var select = -1;
+        for (var i = 0; i < toks.Count && select < 0; i++)
+            if (toks[i].Is("SELECT") && InOutputQuery(toks, i) && InFirstBranch(toks, i)) select = i;
+        if (select < 0) return names;
+        var depth = 0;
+        for (var k = select + 1; k < toks.Count; k++)
+        {
+            if (P(toks, k, "(")) { depth++; continue; }
+            if (P(toks, k, ")")) { if (--depth < 0) break; continue; }
+            if (depth > 0) continue;
+            if (P(toks, k, ";") || (toks[k].Kind == PgTokenKind.Word && Ends.Contains(toks[k].Text))) break;
+            if (W(toks, k, "AS") && k + 1 < toks.Count && IsIdent(toks[k + 1]) && (k + 2 >= toks.Count || P(toks, k + 2, ",") || EndsItem(toks, k + 2)))
+                names.Add(Unquote(toks[k + 1]));
+        }
+        return names;
+    }
+
+    /// <summary>The statement is CREATE … VIEW name (columns) AS …: the list names the view's output columns.</summary>
+    static bool ViewNamesColumns(IReadOnlyList<PgToken> toks)
+    {
+        for (var i = 0; i < Math.Min(toks.Count, 32); i++)
+        {
+            if (toks[i].Is("SELECT") || toks[i].Is("AS")) return false;
+            if (!toks[i].Is("VIEW")) continue;
+            var k = i + 1;
+            if (W(toks, k, "IF") && W(toks, k + 1, "NOT") && W(toks, k + 2, "EXISTS")) k += 3;
+            if (k >= toks.Count || !IsIdent(toks[k])) return false;
+            while (k + 2 < toks.Count && P(toks, k + 1, ".") && IsIdent(toks[k + 2])) k += 2;
+            return P(toks, k + 1, "(");
+        }
+        return false;
+    }
+
+    /// <summary>
     /// DuckDB's <c>UNION [ALL] BY NAME</c> matches branches by their output names, so an alias on one branch and not on
     /// another (a <c>*</c>) would split the column in two: a text with it gets no alias (review of 2026-12-07).
     /// </summary>
@@ -91,39 +191,45 @@ public static class SelectItems
         if (offsets.Count == 0) return found;
         var wanted = offsets as IReadOnlySet<int> ?? offsets.ToHashSet();
         for (var i = 0; i < toks.Count; i++)
-            if (wanted.Contains(toks[i].Offset) && IsIdent(toks[i]) && InSetOperationOrderBy(toks, i) && InOutputQuery(toks, i)) found.Add(toks[i].Offset);
+            if (wanted.Contains(toks[i].Offset) && IsIdent(toks[i]) && InSetOperationOrderBy(toks, i) is var order and >= 0 && InOutputQuery(toks, order)) found.Add(toks[i].Offset);
         return found;
     }
 
-    static bool InSetOperationOrderBy(IReadOnlyList<PgToken> toks, int at)
+    /// <summary>
+    /// The index of the ORDER whose set operation's ORDER BY holds <paramref name="at"/>, or -1. A call's or a grouping
+    /// parenthesis inside the ORDER BY (<c>ORDER BY lower(col)</c>) is walked out of (OPEN-ITEMS 2026-12-07); a query's
+    /// opening parenthesis ends the walk.
+    /// </summary>
+    static int InSetOperationOrderBy(IReadOnlyList<PgToken> toks, int at)
     {
         var depth = 0;
-        var order = false;
+        var order = -1;
         for (var q = at - 1; q >= 0; q--)
         {
             if (P(toks, q, ";")) break;
             if (P(toks, q, ")"))
             {
                 // ( … UNION … ) ORDER BY col: the parenthesised query the ORDER BY follows is a set operation.
-                if (order && depth == 0 && W(toks, q + 1, "ORDER") && SetOperationInside(toks, q)) return true;
+                if (order >= 0 && depth == 0 && W(toks, q + 1, "ORDER") && SetOperationInside(toks, q)) return order;
                 depth++;
                 continue;
             }
             if (P(toks, q, "("))
             {
-                if (depth == 0) break; // the start of the query holding it
-                depth--;
+                if (depth > 0) { depth--; continue; }
+                // The start of the query holding it; a call's or an expression's parenthesis before ORDER BY is met is left.
+                if (order >= 0 || W(toks, q + 1, "SELECT") || W(toks, q + 1, "WITH") || P(toks, q + 1, "(")) break;
                 continue;
             }
             if (depth != 0 || toks[q].Kind != PgTokenKind.Word) continue;
-            if (!order)
+            if (order < 0)
             {
-                if (toks[q].Is("BY") && W(toks, q - 1, "ORDER")) order = true;
-                else if (toks[q].Is("SELECT") || toks[q].Is("WHERE") || toks[q].Is("FROM")) return false; // not in a trailing ORDER BY
+                if (toks[q].Is("BY") && W(toks, q - 1, "ORDER")) order = q - 1;
+                else if (toks[q].Is("SELECT") || toks[q].Is("WHERE") || toks[q].Is("FROM")) return -1; // not in a trailing ORDER BY
             }
-            else if (SetOperators.Contains(toks[q].Text)) return true;
+            else if (SetOperators.Contains(toks[q].Text)) return order;
         }
-        return false;
+        return -1;
     }
 
     /// <summary>A set operator directly inside the parentheses that close at <paramref name="close"/> (not in a deeper subquery).</summary>

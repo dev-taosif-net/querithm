@@ -125,4 +125,50 @@ public class CockroachDbRefactorTests
         Assert.Contains($"{s}.v_cheap", column?.Message); // id is in the view
         await DropAsync(h, sid, s);
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: another database's table of the same schema and name is no usage; a materialized view is
+    /// renamed with ALTER MATERIALIZED VIEW (the server refuses ALTER VIEW for one); dependencies come from the definitions
+    /// (pg_depend is empty on CockroachDB).
+    /// </summary>
+    [IntegrationFact]
+    public async Task Another_database_s_name_is_no_usage_a_materialized_view_renames_and_dependencies_come_from_text()
+    {
+        var (h, p, sid, s) = await SetupAsync();
+        await using var _ = h;
+        var mv = await h.RunAsync(sid, $"CREATE MATERIALIZED VIEW {s}.mv AS SELECT id, qty FROM {s}.item");
+        // (The tab's other database need not exist: the text is read, never run.)
+        Assert.True(mv.Done.State == ExecState.Done, mv.Done.Error?.Message);
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+
+        var usages = await h.Rpc.RefactorFindUsages(new FindUsagesParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = s, Name = "lone" },
+            Tabs = [new OpenTabText { TabId = "t1", Title = "Query 1", Text = $"SELECT x.id FROM querithm_other.{s}.lone AS x;\nSELECT y.id FROM {TestCockroach.Database}.{s}.lone AS y" }],
+        });
+        var tab = usages.Hits.Where(x => x.TabId == "t1").ToList();
+        Assert.Single(tab); // the second line's table only
+        Assert.Equal(2, tab[0].Line);
+
+        var deps = await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = s, Name = "item", Kind = ObjectKind.Table } });
+        var usedBy = deps.Where(d => d.Direction == DependencyDirection.UsedBy).Select(d => d.Object.Name).ToHashSet();
+        Assert.Contains("v_cheap", usedBy);
+        Assert.Contains("total", usedBy);
+        Assert.Contains("mv", usedBy);
+        var uses = await h.Rpc.MetaDependencies(new DefinitionParams { SessionId = sid, Object = new ObjectRef { Schema = s, Name = "v_cheap", Kind = ObjectKind.View } });
+        Assert.Contains(uses, d => d.Direction == DependencyDirection.Uses && d.Object.Name == "item");
+
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.View, Schema = s, Name = "mv" }, NewName = "mv2",
+        });
+        Assert.Contains($"ALTER MATERIALIZED VIEW \"{s}\".\"mv\" RENAME TO \"mv2\";", preview.Sql);
+        var run = await h.RunAsync(sid, preview.Sql);
+        Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{preview.Sql}");
+        var read = await h.RunAsync(sid, $"SELECT count(*) FROM {s}.mv2");
+        Assert.True(read.Done.State == ExecState.Done, read.Done.Error?.Message);
+        await DropAsync(h, sid, s);
+    }
 }

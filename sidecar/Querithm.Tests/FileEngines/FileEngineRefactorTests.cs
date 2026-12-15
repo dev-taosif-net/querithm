@@ -304,6 +304,37 @@ public class FileEngineRefactorTests
         Assert.Equal(20, Long(batches[1]));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: the review lines name only the views they are about. "Check what reads it" names a view with a
+    /// select-list item left without an alias (a derived table under *), not one whose hit is only in WHERE (v_big) or that
+    /// got its aliases; "keeps the name" skips a view whose column list names its output and a union whose bare item is in a
+    /// later branch. The script still runs.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_the_rename_review_lines_name_only_the_views_they_are_about()
+    {
+        var (h, sid) = await DuckDbAsync("""
+            CREATE VIEW v_cols (i, a) AS SELECT id, amount FROM orders;
+            CREATE VIEW v_star AS SELECT * FROM (SELECT id, amount FROM orders) d;
+            CREATE VIEW v_later AS SELECT id AS x FROM orders UNION ALL SELECT amount FROM orders;
+            CREATE VIEW v_own AS SELECT id, amount FROM orders;
+            """);
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        var check = preview.Warnings.Where(w => w.Contains("created again from the rewritten text", StringComparison.Ordinal)).ToList();
+        Assert.Contains(check, w => w.Contains("main.v_star", StringComparison.Ordinal));
+        foreach (var name in new[] { "main.v_big", "main.v_cols", "main.v_later", "main.v_own" })
+            Assert.DoesNotContain(check, w => w.Contains(name, StringComparison.Ordinal));
+        var kept = preview.Warnings.Where(w => w.Contains("without an alias", StringComparison.Ordinal)).ToList();
+        Assert.Contains(kept, w => w.Contains("main.v_own", StringComparison.Ordinal));
+        Assert.DoesNotContain(kept, w => w.Contains("main.v_cols", StringComparison.Ordinal) || w.Contains("main.v_later", StringComparison.Ordinal));
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+    }
+
     [Fact]
     public async Task Duckdb_a_preview_shows_every_overload_of_a_left_out_macro()
     {

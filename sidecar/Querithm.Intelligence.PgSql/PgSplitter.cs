@@ -100,21 +100,49 @@ sealed class PgSplitter
         // unclosed '[' must not join the statements after it into one batch.
         var brackets = 0;
         var s = new PgSplitter(tokens, cockroach);
+        // OPEN-ITEMS 2026-12-09: the statement inside the outermost depth-0 bracket, read with its own state, so an unclosed
+        // bracket's hold ends at a line that starts with a statement keyword (`SELECT a[` typed above the next statement)
+        // while a source's own clauses (`[UPDATE t⏎SET a = 1 …]`, `[INSERT INTO t⏎SELECT …]`) keep it. Null: no hold at depth 0.
+        PgSplitter? inner = null;
         for (var i = 0; i < tokens.Count; i++)
         {
             Tier2Cancellation.Check(i);
             var t = tokens[i];
             if (t.Kind == PgTokenKind.Punct && t.Text == "(") depth++;
             else if (t.Kind == PgTokenKind.Punct && t.Text == ")") depth = Math.Max(0, depth - 1);
-            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "[") brackets++;
-            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "]") brackets = Math.Max(0, brackets - 1);
+            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "[")
+            {
+                if (brackets++ == 0 && depth == 0) inner = s.Hold(i);
+            }
+            else if (cockroach && t.Kind == PgTokenKind.Punct && t.Text == "]")
+            {
+                brackets = Math.Max(0, brackets - 1);
+                if (brackets == 0) inner = null;
+            }
             if (t.Kind == PgTokenKind.Punct && t.Text == ";" && depth == 0)
             {
                 if (cur.Any(x => !x.IsTrivia)) result.Add(cur);
                 cur = [];
                 s.Reset();
                 brackets = 0;
+                inner = null;
                 continue;
+            }
+            if (inner != null && brackets == 1 && depth == 0 && t.Kind == PgTokenKind.Word)
+            {
+                if (inner._started && s.LineStart(i) && inner.Starts(i, lineStartInHold: true))
+                {
+                    // The bracket was left open: the line is the next statement.
+                    brackets = 0;
+                    inner = null;
+                    result.Add(cur);
+                    cur = [];
+                    s.Reset();
+                    s.Observe(i);
+                    cur.Add(t);
+                    continue;
+                }
+                inner.Observe(i);
             }
             if (depth == 0 && brackets == 0 && t.Kind == PgTokenKind.Word)
             {
@@ -132,6 +160,34 @@ sealed class PgSplitter
         }
         if (cur.Any(x => !x.IsTrivia)) result.Add(cur);
         return result;
+    }
+
+    /// <summary>
+    /// The state the statement inside the '[' at <paramref name="i"/> is read with: a statement source (after FROM, JOIN, ',',
+    /// '(' or at the start) begins its own statement; a subscript or an ARRAY literal holds an expression, read as a SELECT
+    /// list is (so a line starting with SELECT, UPDATE … ends its hold).
+    /// </summary>
+    PgSplitter Hold(int i)
+    {
+        var inner = new PgSplitter(_t, _crdb);
+        var prev = Near(i, -1, 1);
+        var expression = prev is { Kind: PgTokenKind.QuotedIdent or PgTokenKind.String or PgTokenKind.Number or PgTokenKind.Param }
+                         || prev is { Kind: PgTokenKind.Punct, Text: ")" or "]" }
+                         || (prev is { Kind: PgTokenKind.Word } w && (!Reserved.Contains(w.Text) || w.Text.Equals("ARRAY", StringComparison.OrdinalIgnoreCase)));
+        if (expression)
+        {
+            inner._started = true;
+            inner._kind = "SELECT";
+        }
+        return inner;
+    }
+
+    /// <summary>The token at <paramref name="i"/> is the first one on its line (a line break in the whitespace before it).</summary>
+    bool LineStart(int i)
+    {
+        for (var j = i - 1; j >= 0 && _t[j].IsTrivia; j--)
+            if (_t[j].Kind == PgTokenKind.Whitespace && _t[j].Text.Contains('\n')) return true;
+        return false;
     }
 
     void Reset()
@@ -192,6 +248,8 @@ sealed class PgSplitter
         }
         // CockroachDB's UPSERT INTO is the main verb after WITH / EXPLAIN as INSERT is (not a CTE named upsert: INTO follows).
         var upsert = _crdb && u == "UPSERT" && U(Near(i, 1, 1)) == "INTO";
+        // OPEN-ITEMS 2026-12-09: the statement a PREPARE … AS holds is an INSERT (UPSERT) whose SELECT is its source.
+        if (_kind == "PREPARE" && (u == "INSERT" || upsert) && U(Near(i, -1, 1)) == "AS") _insertPending = true;
         if ((upsert || u is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "MERGE" or "VALUES" or "TABLE" or "EXECUTE") && (_withPending || _explainPending))
         {
             _withPending = _explainPending = false;
@@ -212,14 +270,15 @@ sealed class PgSplitter
 
     bool Pending => _insertPending || _withPending || _explainPending;
 
-    bool Starts(int i)
+    /// <param name="lineStartInHold">The word opens a line inside an unclosed bracket's hold: a '[' just before it is the bracket left open.</param>
+    bool Starts(int i, bool lineStartInHold = false)
     {
         var u = U(_t[i]);
         var prev = Near(i, -1, 1);
         switch (prev?.Kind)
         {
             case null: return false;
-            case PgTokenKind.Punct when prev.Value.Text is "," or "[": return false;
+            case PgTokenKind.Punct when prev.Value.Text == "," || (prev.Value.Text == "[" && !lineStartInHold): return false;
             case PgTokenKind.Operator when prev.Value.Text != "*": return false;
             case PgTokenKind.Word:
                 var pw = prev.Value.Text;

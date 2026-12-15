@@ -12,7 +12,7 @@ namespace Querithm.Intelligence.ClickHouse;
 /// parser in the sidecar, so diagnostics stay empty and the server reports syntax errors when it runs.
 /// <para>
 /// The classifier finds destructive statements (DROP, TRUNCATE, DELETE / UPDATE without WHERE, ALTER … DELETE / UPDATE
-/// mutations, DETACH, EXCHANGE, OPTIMIZE … DEDUPLICATE, KILL, SYSTEM), DDL, and refuses outright what the HTTP interface
+/// mutations, DETACH, EXCHANGE, OPTIMIZE … DEDUPLICATE / FINAL, KILL, SYSTEM), DDL, and refuses outright what the HTTP interface
 /// cannot keep or Querithm cannot read (<see cref="Refused"/>): it keeps no session between requests, so SET, USE and
 /// temporary tables would silently do nothing for the next statement, and it has no transactions.
 /// </para>
@@ -62,10 +62,63 @@ public sealed class ClickHouseLanguageService : IDialectService
             // A URI with user:password@ (url, mongodb's connection-string form).
             ["ODBC"] = [0], ["JDBC"] = [0], ["URL"] = [0], ["MONGODB"] = [0],
         },
+        SecretPositions = CallSecretPositions,
         Extra = AuthMethodSecret,
         Triggers = ["MYSQL", "POSTGRES", "MONGO", "REDIS", "REMOTE", "S3", "GCS", "OSS", "COSN", "AZURE", "ODBC", "JDBC", "KEY", "TOKEN", "CONNECTION", "URL", "_HASH",
             "ICEBERG", "DELTA", "HUDI", "ARROW", "YTSAURUS", "EXTERNALDISTRIBUTED", "AUTHORIZATION", "COOKIE", "://"],
     };
+
+    /// <summary>
+    /// The S3-shaped functions and engines (the URL, then keys): their url's index. A call whose arguments after the URL are
+    /// a format and the like holds no key (OPEN-ITEMS 2026-12-08: <c>s3('url', 'CSV', 'a String')</c> lost its format and
+    /// structure in history).
+    /// </summary>
+    static readonly Dictionary<string, int> KeyedUrlFunctions = new(StringComparer.Ordinal)
+    {
+        ["S3"] = 0, ["GCS"] = 0, ["OSS"] = 0, ["COSN"] = 0, ["S3QUEUE"] = 0, ["ICEBERG"] = 0, ["ICEBERGS3"] = 0, ["DELTALAKE"] = 0, ["HUDI"] = 0,
+        ["S3CLUSTER"] = 1, ["GCSCLUSTER"] = 1, ["ICEBERGS3CLUSTER"] = 1, ["ICEBERGCLUSTER"] = 1, ["DELTALAKECLUSTER"] = 1, ["HUDICLUSTER"] = 1,
+    };
+
+    /// <summary>The input / output formats a call names after its URL, as ClickHouse's own secret finder tells them from keys (and 'auto').</summary>
+    static readonly HashSet<string> Formats = Set(
+        "auto", "CSV", "CSVWithNames", "CSVWithNamesAndTypes", "TSV", "TSVRaw", "TSVWithNames", "TSVWithNamesAndTypes", "TabSeparated",
+        "TabSeparatedRaw", "TabSeparatedWithNames", "TabSeparatedWithNamesAndTypes", "TSKV", "Template", "TemplateIgnoreSpaces",
+        "CustomSeparated", "CustomSeparatedWithNames", "CustomSeparatedWithNamesAndTypes", "Values", "JSON", "JSONAsString", "JSONAsObject",
+        "JSONStrings", "JSONColumns", "JSONColumnsWithMetadata", "JSONCompact", "JSONCompactStrings", "JSONCompactColumns", "JSONEachRow",
+        "JSONEachRowWithProgress", "JSONStringsEachRow", "JSONCompactEachRow", "JSONCompactEachRowWithNames", "JSONCompactEachRowWithNamesAndTypes",
+        "JSONCompactStringsEachRow", "JSONCompactStringsEachRowWithNames", "JSONCompactStringsEachRowWithNamesAndTypes", "JSONObjectEachRow",
+        "JSONLines", "NDJSON", "BSONEachRow", "TSVWithNames", "Native", "RowBinary", "RowBinaryWithNames", "RowBinaryWithNamesAndTypes",
+        "RowBinaryWithDefaults", "Parquet", "ParquetMetadata", "Arrow", "ArrowStream", "ORC", "Avro", "AvroConfluent", "Protobuf",
+        "ProtobufSingle", "ProtobufList", "CapnProto", "LineAsString", "LineAsStringWithNames", "LineAsStringWithNamesAndTypes", "RawBLOB",
+        "Regexp", "MsgPack", "MySQLDump", "Npy", "One", "Form", "DWARF", "Markdown", "XML", "SQLInsert", "Prometheus", "Null", "Hash");
+
+    /// <summary>
+    /// The secret positions of one call (<see cref="SecretRules.SecretPositions"/>), as ClickHouse's own
+    /// <c>FunctionSecretArgumentsFinder</c> decides: for the S3-shaped calls the key id, the secret and a session token only
+    /// when the call has keys (more than one argument after the URL, the first of them neither NOSIGN nor a format); a
+    /// session token is the argument after the secret when it is no format. The redis table function's password is its fifth
+    /// argument, the engine's its third (a number, the database index, comes second in the engine form). Null: the table's.
+    /// </summary>
+    static int[]? CallSecretPositions(string function, IReadOnlyList<CallArgument> args)
+    {
+        // Named-collection forms and trailing maps are no positional arguments.
+        var n = args.Count;
+        while (n > 0 && args[n - 1].Literal == null && args[n - 1].Word is { } w && (w.Equals("headers", StringComparison.OrdinalIgnoreCase) || w.Equals("extra_credentials", StringComparison.OrdinalIgnoreCase))) n--;
+        static string? Text(CallArgument a) => a.Literal is { Length: >= 2 } l && l[0] == '\'' && l[^1] == '\'' ? l[1..^1] : null;
+        static bool FormatLike(CallArgument a) =>
+            Text(a) is { } t ? Formats.Contains(t) || t.Equals("NOSIGN", StringComparison.OrdinalIgnoreCase)
+                             : a.Literal == null && a.Word is { } w && (Formats.Contains(w) || w.Equals("NOSIGN", StringComparison.OrdinalIgnoreCase));
+        if (KeyedUrlFunctions.TryGetValue(function, out var url))
+        {
+            if (n <= url + 2 || FormatLike(args[url + 1])) return [];
+            return n > url + 3 && !FormatLike(args[url + 3]) ? [url + 1, url + 2, url + 3] : [url + 1, url + 2];
+        }
+        if (function == "REDIS")
+            // Redis('h', db_index, 'pw'): a number second; redis('h', key | 'key', 'structure', db_index, 'pw').
+            // Unsure (a quoted name, a query parameter second): both, as the table had them (fail closed).
+            return n < 2 ? [] : args[1].Number ? [2] : args[1].Literal != null || args[1].Word != null ? [4] : [2, 3, 4];
+        return null;
+    }
 
     /// <summary>
     /// <c>IDENTIFIED WITH plaintext_password BY 'a', bcrypt_password BY 'b'</c> (several sign-in methods, 24.9+) and
@@ -89,16 +142,30 @@ public sealed class ClickHouseLanguageService : IDialectService
             ? i : -1;
     }
 
-    /// <summary>A literal holding scheme://user:password@host — the user part between "://" and the first "/" holds ':' and '@'.</summary>
+    /// <summary>
+    /// A literal holding a URI with a credential: <c>scheme://user:password@host</c>, the password possibly holding an
+    /// unencoded '/', '?' or '#' (the part before the first '@' holds a ':'; a URL with a port and an '@' further on is masked
+    /// too, history only), or a query parameter that names a credential (<c>?api_key=…</c>, <c>&amp;access_token=…</c>,
+    /// <c>password=</c>, <c>sig=</c>). OPEN-ITEMS 2026-12-08: both reached history unmasked. A check on one literal's own text.
+    /// </summary>
     internal static bool UriWithCredentials(string literal)
     {
         var at = literal.IndexOf("://", StringComparison.Ordinal);
         if (at < 0) return false;
         var rest = literal[(at + 3)..];
-        var slash = rest.IndexOfAny(['/', '?', '#']);
-        var authority = slash < 0 ? rest : rest[..slash];
-        var userEnd = authority.LastIndexOf('@');
-        return userEnd > 0 && authority[..userEnd].Contains(':');
+        var userEnd = rest.IndexOf('@');
+        if (userEnd > 0 && rest[..userEnd].Contains(':')) return true;
+        var query = rest.IndexOf('?');
+        if (query < 0) return false;
+        foreach (var pair in rest[(query + 1)..].Split('&', '#', ';'))
+        {
+            var eq = pair.IndexOf('=');
+            var name = (eq < 0 ? pair : pair[..eq]).Trim('\'', '"', ' ');
+            if (name.Length > 0 && (CredentialHeader(name) || name.Equals("sig", StringComparison.OrdinalIgnoreCase) || name.Equals("key", StringComparison.OrdinalIgnoreCase)
+                                    || name.Contains("Signature", StringComparison.OrdinalIgnoreCase) || name.Contains("Credential", StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -206,6 +273,9 @@ public sealed class ClickHouseLanguageService : IDialectService
         else if (verb.Is("CREATE") && code.Count > verbAt + 2 && code[verbAt + 1].Is("OR") && code[verbAt + 2].Is("REPLACE"))
             Add("alter", "CREATE OR REPLACE replaces an existing object (a table's rows with it).");
         else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "DEDUPLICATE")) Add("deduplicate", "OPTIMIZE … DEDUPLICATE removes rows it finds duplicated; they cannot be brought back.");
+        // OPEN-ITEMS 2026-12-09 (owner's decision): OPTIMIZE … FINAL merges and rewrites every part of the table (or partition),
+        // and a ReplacingMergeTree / CollapsingMergeTree / AggregatingMergeTree drops or folds rows while doing it.
+        else if (verb.Is("OPTIMIZE") && HasTopLevel(code, verbAt, "FINAL")) Add("optimizeFinal", "OPTIMIZE … FINAL rewrites every part of the table (heavy on a large table), and a Replacing, Collapsing or Aggregating table drops or folds rows while merging; they cannot be brought back.");
         else if (verb.Is("KILL")) Add("kill", $"KILL {Word(code, verbAt + 1)} stops work running on the server, also work of other users.");
         // QA 2026-12-09: data copied out of the server, and tables written from a backup (CockroachDB's crdbExport / crdbRestore).
         else if (verb.Is("BACKUP")) Add("backup", "BACKUP copies data out of the server to storage outside it.");

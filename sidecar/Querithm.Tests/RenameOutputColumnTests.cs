@@ -69,6 +69,57 @@ public sealed class RenameOutputColumnTests
     [InlineData("CREATE VIEW v AS SELECT total FROM orders ORDER BY total", "CREATE VIEW v AS SELECT amount AS total FROM orders ORDER BY amount")]
     public void Mysql_only_the_views_own_select_list_gets_an_alias(string sql, string expected) => Assert.Equal(expected, Renamed(My, sql, MyTotal, MyCtx, "amount"));
 
+    // OPEN-ITEMS 2026-12-07: MySQL stores a view with an alias on every item, so a union's ORDER BY names that alias, an
+    // output column the rename leaves as it is: the ORDER BY stays as written (it named no output column as `amount`).
+    [Theory]
+    [InlineData("select `t`.`total` AS `total` from `shop`.`orders` `t` union select `t`.`total` AS `total` from `shop`.`orders` `t` order by `total`",
+        "select `t`.`amount` AS `total` from `shop`.`orders` `t` union select `t`.`amount` AS `total` from `shop`.`orders` `t` order by `total`")]
+    [InlineData("select `t`.`id` AS `id`,`t`.`total` AS `total` from `shop`.`orders` `t` union all select `t`.`id` AS `id`,`t`.`total` AS `total` from `shop`.`orders` `t` order by `total` desc limit 5",
+        "select `t`.`id` AS `id`,`t`.`amount` AS `total` from `shop`.`orders` `t` union all select `t`.`id` AS `id`,`t`.`amount` AS `total` from `shop`.`orders` `t` order by `total` desc limit 5")]
+    // A call in the set operation's ORDER BY is told apart too: no alias, renamed throughout, as for a bare column.
+    [InlineData("CREATE VIEW v AS SELECT total FROM orders UNION ALL SELECT total FROM orders ORDER BY lower(total)",
+        "CREATE VIEW v AS SELECT amount FROM orders UNION ALL SELECT amount FROM orders ORDER BY lower(amount)")]
+    public void Mysql_a_union_view_ordered_by_its_own_alias_keeps_the_order(string sql, string expected) => Assert.Equal(expected, Renamed(My, sql, MyTotal, MyCtx, "amount"));
+
+    /// <summary>OPEN-ITEMS 2026-12-07: what the rename's review lines read (only select-list items, the first branch, a column list).</summary>
+    [Theory]
+    [InlineData("CREATE VIEW v AS SELECT id, total FROM orders WHERE total > 0 GROUP BY total", "total", "total", false)]
+    [InlineData("CREATE VIEW v (a, b) AS SELECT id, total FROM orders", "total", "total", true)]
+    [InlineData("CREATE VIEW v AS SELECT id FROM orders UNION SELECT total FROM orders", "total", "", false)]
+    [InlineData("CREATE VIEW v AS SELECT * FROM (SELECT total FROM orders) d", "total", "", false)]
+    [InlineData("CREATE VIEW v AS SELECT total + 1 AS x, total AS y FROM orders WHERE total > 0", "", "", false)]
+    public void Mysql_select_list_facts(string sql, string items, string naming, bool columnList)
+    {
+        var hits = My.Find(sql, MyTotal, MyCtx).Hits.Select(h => h.Offset).ToHashSet();
+        var facts = My.SelectList(sql, hits)!;
+        Assert.Equal(items.Length == 0 ? 0 : 1, facts.Items.Count);
+        Assert.Equal(naming.Length == 0 ? 0 : 1, facts.Naming.Count);
+        Assert.Equal(columnList, facts.ColumnList);
+    }
+
+    [Theory]
+    [InlineData("CREATE VIEW dbo.v AS SELECT Id, Total FROM dbo.Orders WHERE Total > 0", 1, 1, false)]
+    [InlineData("CREATE VIEW dbo.v (a, b) AS SELECT Id, Total FROM dbo.Orders", 1, 1, true)]
+    [InlineData("CREATE VIEW dbo.v AS SELECT Id FROM dbo.Orders UNION SELECT Total FROM dbo.Orders", 1, 0, false)]
+    [InlineData("CREATE VIEW dbo.v AS SELECT * FROM (SELECT Total FROM dbo.Orders) d", 1, 0, false)]
+    [InlineData("CREATE VIEW dbo.v AS SELECT Total + 1 AS x, y = Total FROM dbo.Orders", 0, 0, false)]
+    public void Sql_server_select_list_facts(string sql, int items, int naming, bool columnList)
+    {
+        var hits = Ts.Find(sql, TsTotal, TsCtx).Hits.Select(h => h.Offset).ToHashSet();
+        var facts = Ts.SelectList(sql, hits)!;
+        Assert.Equal(items, facts.Items.Count);
+        Assert.Equal(naming, facts.Naming.Count);
+        Assert.Equal(columnList, facts.ColumnList);
+    }
+
+    [Fact]
+    public void Sql_server_a_set_operations_order_by_inside_a_call_is_told_apart()
+    {
+        const string sql = "CREATE VIEW dbo.v AS SELECT o.Total FROM dbo.Orders o UNION SELECT o.Total FROM dbo.Orders o ORDER BY lower(o.Total) OFFSET 0 ROWS";
+        var at = sql.LastIndexOf("Total", StringComparison.Ordinal);
+        Assert.Contains(at, Ts.SetOperationOrderItems(sql, new HashSet<int> { at, sql.IndexOf("Total", StringComparison.Ordinal) }));
+    }
+
     [Fact]
     public void Without_keep_output_names_nothing_is_added()
     {
@@ -151,4 +202,21 @@ public sealed class RenameOutputColumnTests
     [InlineData("CREATE VIEW dbo.v AS SELECT o.Total FROM dbo.Orders o UNION SELECT o.Total FROM dbo.Orders o ORDER BY o.Total OFFSET 0 ROWS",
         "CREATE VIEW dbo.v AS SELECT o.Amount FROM dbo.Orders o UNION SELECT o.Amount FROM dbo.Orders o ORDER BY o.Amount OFFSET 0 ROWS")]
     public void Sql_server_keeps_a_bare_items_output_name(string sql, string expected) => Assert.Equal(expected, Renamed(Ts, sql, TsTotal, TsCtx, "Amount"));
+
+    // OPEN-ITEMS 2026-12-07: the rename follows a derived table's column into the query that reads it (the recreated view
+    // failed with an unknown d.Total); a derived table that names its columns, or an aliased inner item, keeps the name.
+    [Theory]
+    [InlineData("CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Total FROM dbo.Orders) d", "CREATE VIEW dbo.v AS SELECT d.Amount AS Total FROM (SELECT Amount FROM dbo.Orders) d")]
+    [InlineData("CREATE VIEW dbo.v AS SELECT Total FROM (SELECT o.Total FROM dbo.Orders o) AS d", "CREATE VIEW dbo.v AS SELECT Amount AS Total FROM (SELECT o.Amount FROM dbo.Orders o) AS d")]
+    [InlineData("CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT e.Total FROM (SELECT Total FROM dbo.Orders) e) d",
+        "CREATE VIEW dbo.v AS SELECT d.Amount AS Total FROM (SELECT e.Amount FROM (SELECT Amount FROM dbo.Orders) e) d")]
+    [InlineData("CREATE VIEW dbo.v AS SELECT d.Total, d.Id FROM (SELECT Total, Id FROM dbo.Orders UNION ALL SELECT Total, Id FROM dbo.Orders) d",
+        "CREATE VIEW dbo.v AS SELECT d.Amount AS Total, d.Id FROM (SELECT Amount, Id FROM dbo.Orders UNION ALL SELECT Amount, Id FROM dbo.Orders) d")]
+    [InlineData("CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Total AS Total FROM dbo.Orders) d", "CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Amount AS Total FROM dbo.Orders) d")]
+    [InlineData("CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Id FROM dbo.Orders) d (Total)", "CREATE VIEW dbo.v AS SELECT d.Total FROM (SELECT Id FROM dbo.Orders) d (Total)")]
+    public void Sql_server_follows_a_derived_tables_column(string sql, string expected)
+    {
+        var hits = Ts.Find(sql, TsTotal, TsCtx).Hits;
+        Assert.Equal(expected, RefactorService.Rewrite(Ts, sql, hits, "Amount", true, out _));
+    }
 }

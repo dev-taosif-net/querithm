@@ -39,8 +39,9 @@ export function duplicateProfile(p: Profile): Profile {
 /** Everything a saved secret is bound to: where it is sent, as whom, and how the connection is protected. */
 export function endpointKey(p: Profile): string {
   const rawHost = (p.host ?? "").trim();
-  // PostgreSQL also accepts filesystem and abstract Unix sockets. Their names are case sensitive.
-  const socket = p.engine === "pg" && rawHost.split(",").some((h) => /^[\/@]/.test(h.trimStart()));
+  // PostgreSQL (and CockroachDB, through the same driver) also accepts filesystem and abstract Unix sockets. Their names
+  // are case sensitive.
+  const socket = (p.engine === "pg" || p.engine === "cockroachDb") && rawHost.split(",").some((h) => /^[\/@]/.test(h.trimStart()));
   const host = (socket ? rawHost : rawHost.toLowerCase()) || null;
   return JSON.stringify([
     p.engine, isLocal(p) ? null : host, p.port ?? null, p.username ?? null, p.auth, p.tlsMode, !!p.trustCert, p.caPath ?? null,

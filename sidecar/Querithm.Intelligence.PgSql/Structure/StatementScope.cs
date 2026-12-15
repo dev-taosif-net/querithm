@@ -205,20 +205,46 @@ public sealed class StatementScope
             _bySource[s.Id] = item;
             // JOIN (…) x (a, b) / f() AS x (a int): the list after the alias declares the item's columns (OPEN-ITEMS 2026-12-06:
             // each name there was a possible reference to a table of the same level).
-            if ((s.ColumnAliases != null || s.ColumnDefs != null) && alias >= 0) Declare(alias + 1);
+            if ((s.ColumnAliases != null || s.ColumnDefs != null) && alias >= 0) Declare(alias + 1, definitions: s.ColumnDefs != null);
         }
     }
 
     readonly HashSet<int> _declared = [];
 
-    /// <summary>Marks the identifiers of the parenthesized list at <paramref name="open"/> as declared names.</summary>
-    void Declare(int open)
+    /// <summary>The first token of each type a function's column definition list names (<c>AS x (a int, b app.money)</c>).</summary>
+    readonly HashSet<int> _definitionTypes = [];
+
+    /// <summary>
+    /// Marks the identifiers of the parenthesized list at <paramref name="open"/> as declared names. In a column definition
+    /// list (<paramref name="definitions"/>) only each element's first word is a name; the words after it are its type, a
+    /// reference to a type (OPEN-ITEMS 2026-12-07: they were declared names, so F2 on a type there did nothing).
+    /// </summary>
+    void Declare(int open, bool definitions = false)
     {
         if (open >= End || !T(open).IsP("(")) return;
         var close = Match(open);
+        if (!definitions)
+        {
+            for (var k = open + 1; k < close; k++)
+                if (T(k).IsIdent) _declared.Add(k);
+            return;
+        }
+        var expect = 0; // 0: the element's name, 1: its type's first word, 2: the rest of the element
+        var depth = 0;
         for (var k = open + 1; k < close; k++)
-            if (T(k).IsIdent) _declared.Add(k);
+        {
+            if (T(k).IsP("(")) { depth++; continue; }
+            if (T(k).IsP(")")) { depth--; continue; }
+            if (depth > 0) continue;
+            if (T(k).IsP(",")) { expect = 0; continue; }
+            if (!T(k).IsIdent) continue;
+            if (expect == 0) { _declared.Add(k); expect = 1; }
+            else if (expect == 1) { _definitionTypes.Add(k); expect = 2; }
+        }
     }
+
+    /// <summary>The token starts a type in a function's column definition list (a type reference, not a column).</summary>
+    public bool IsDefinitionType(int index) => _definitionTypes.Contains(index);
 
     /// <summary>
     /// The token is a name a column alias list or a CTE column list declares (<c>JOIN (…) x (a, b)</c>,
@@ -699,6 +725,11 @@ public sealed class StatementScope
 
     static int StartOf(ScopeItem item) => item.Chain.Count > 0 ? item.Chain[0] : item.Inner.Start - 1;
 
+    /// <summary>
+    /// The table items of <paramref name="range"/> in text order, nested ranges in place, each once. Iterative, with its own
+    /// stack (OPEN-ITEMS 2026-12-07: one recursion per nested derived table, so 100,000 levels could overflow the stack and
+    /// end the sidecar; and each level read the items of the levels inside it again).
+    /// </summary>
     void TablesThrough((int Start, int End) range, HashSet<(int, int)> seen, List<ScopeItem> into)
     {
         if (!seen.Add(range)) return;
@@ -711,13 +742,26 @@ public sealed class StatementScope
             Array.Sort(keys, items);
             (_byPosition, _positions) = (items, keys);
         }
-        var at = LowerBound(_positions!, range.Start);
-        for (; at < _positions!.Length && _positions[at] < range.End; at++)
+        // Each frame: a range and the next position to read in it.
+        var stack = new Stack<(int End, int At)>();
+        stack.Push((range.End, LowerBound(_positions!, range.Start)));
+        while (stack.Count > 0)
         {
-            var inner = _byPosition[at];
-            if (inner.Kind == ScopeItemKind.Table && !inner.InsertTarget) into.Add(inner);
-            else if (inner.Kind is ScopeItemKind.CteReference or ScopeItemKind.Derived && inner.Inner.Start >= 0)
-                TablesThrough(inner.Inner, seen, into);
+            var (end, at) = stack.Pop();
+            for (; at < _positions!.Length && _positions[at] < end; at++)
+            {
+                var inner = _byPosition[at];
+                if (inner.Kind == ScopeItemKind.Table && !inner.InsertTarget) into.Add(inner);
+                else if (inner.Kind is ScopeItemKind.CteReference or ScopeItemKind.Derived && inner.Inner.Start >= 0 && seen.Add(inner.Inner))
+                {
+                    // The rest of this range: past a derived table's body, which follows it; a CTE reference's body is elsewhere
+                    // in the text (before it, or after under WITH RECURSIVE), so the range goes on right after the reference.
+                    var resume = inner.Inner.Start > _positions[at] ? Math.Max(at + 1, LowerBound(_positions, inner.Inner.End)) : at + 1;
+                    stack.Push((end, resume));
+                    stack.Push((inner.Inner.End, LowerBound(_positions, inner.Inner.Start)));
+                    break;
+                }
+            }
         }
     }
 

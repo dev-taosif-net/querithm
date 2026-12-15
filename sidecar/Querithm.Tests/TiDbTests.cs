@@ -46,6 +46,22 @@ public sealed class TiDbLanguageTests
         Assert.True(Ti.Classify(sql).Destructive.All(f => f.Description.Length > 0));
     }
 
+    // OPEN-ITEMS 2026-12-09 (owner's decision): SET GLOBAL is read as the MySQL service reads it (no confirmation); SET
+    // CONFIG, which changes the nodes' own configuration, keeps its finding.
+    [Theory]
+    [InlineData("SET GLOBAL tidb_mem_quota_query = 1073741824")]
+    [InlineData("SET @@GLOBAL.max_connections = 100")]
+    [InlineData("SET GLOBAL sql_mode = ''")]
+    [InlineData("GRANT SELECT ON db.* TO u")]
+    [InlineData("REVOKE ALL ON *.* FROM u")]
+    public void Set_global_grant_and_revoke_are_read_as_on_mysql(string sql)
+    {
+        var my = new MySqlLanguageService().Classify(sql);
+        var ti = Ti.Classify(sql);
+        Assert.Equal(my.Destructive.Select(f => f.Rule).Order(), ti.Destructive.Select(f => f.Rule).Order());
+        Assert.Equal(my.HasDdl, ti.HasDdl);
+    }
+
     [Theory]
     // Review 2026-12-08: TiDB's own statements in the readings of other sql_modes — under NO_BACKSLASH_ESCAPES the quote
     // ends at the backslash, under ANSI_QUOTES "x\" is a name, and what follows runs.

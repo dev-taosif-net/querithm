@@ -131,6 +131,15 @@ public sealed class PgReferenceFinder : IReferenceFinder
         return schemas.Count == 1 ? schemas.First() : ctx.DefaultSchema;
     }
 
+    /// <summary>
+    /// Whether the dotted name <paramref name="chain"/>[0..<paramref name="count"/>) (its last part the object's name) names
+    /// another database's object: a part before the schema that is not the context's database (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    static bool Elsewhere(List<Tok> toks, IReadOnlyList<int> chain, int count, RefContext ctx) =>
+        count >= 3 && ctx.Database is { } db && !string.Equals(toks[chain[count - 3]].Name, db, StringComparison.Ordinal);
+
+    static bool Elsewhere(List<Tok> toks, IReadOnlyList<int> chain, RefContext ctx) => Elsewhere(toks, chain, chain.Count, ctx);
+
     // ---------------------------------------------------------------------------------------------- find
 
     public RefScan Find(string text, RefTarget target, RefContext ctx)
@@ -140,7 +149,8 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var dynamic = false;
         void Hit(Tok t, RefConfidence c, string? reason = null, bool definition = false) =>
             hits.TryAdd(t.Offset, new RefHit(t.Offset, t.Length, c, reason, definition));
-        bool IsTable(ScopeItem r) => r.Kind == ScopeItemKind.Table && r.Name == target.Name && Resolve(r.Schema, r.Name, ctx) == target.Schema;
+        bool IsTable(ScopeItem r) => r.Kind == ScopeItemKind.Table && r.Name == target.Name && Resolve(r.Schema, r.Name, ctx) == target.Schema
+                                     && !Elsewhere(toks, r.Chain, ctx);
 
         foreach (var (start, end) in Statements(toks))
         {
@@ -170,6 +180,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         if (Scope().IsSourceName(chain[^1]) || chain[^1] == objectWord)
                         {
                             if (Scope().ItemAt(chain[^1]) is { Kind: ScopeItemKind.CteReference }) break; // a CTE, not the table
+                            if (Elsewhere(toks, chain, ctx)) break; // otherdb.public.t
                             var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
                             if (last.Name == target.Name && Resolve(schema, last.Name, ctx) == target.Schema)
                                 Hit(last, schema == null && ctx.SchemasOf(target.Name).Count > 1 ? RefConfidence.Possible : RefConfidence.Exact,
@@ -179,20 +190,21 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         {
                             // A table name used as a column qualifier: t.col / schema.t.col.
                             var tq = toks[chain[^2]];
-                            if (tq.Name != target.Name) break;
+                            if (tq.Name != target.Name || Elsewhere(toks, chain, chain.Count - 1, ctx)) break;
                             if (chain.Count >= 3 ? toks[chain[^3]].Name == target.Schema : Scope().Qualifier(chain[^2]) is { AliasIndex: < 0 } q && IsTable(q))
                                 Hit(tq, RefConfidence.Exact);
                         }
                         break;
                     case RefKind.Function or RefKind.Procedure:
-                        if ((call || chain[^1] == objectWord) && last.Name == target.Name)
+                        if ((call || chain[^1] == objectWord) && last.Name == target.Name && !Elsewhere(toks, chain, ctx))
                         {
                             var schema = chain.Count >= 2 ? toks[chain[^2]].Name : null;
                             if (Resolve(schema, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact, null, chain[^1] == objectWord);
                         }
                         break;
                     case RefKind.Type:
-                        if (cast && last.Name == target.Name && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
+                        // A cast, or a type a function's column definition list names (OPEN-ITEMS 2026-12-07).
+                        if ((cast || (target.Name == last.Name && Scope().IsDefinitionType(i))) && last.Name == target.Name && !Elsewhere(toks, chain, ctx) && Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, last.Name, ctx) == target.Schema) Hit(last, RefConfidence.Exact);
                         break;
                     case RefKind.Column:
                         if (last.Name != target.Column || call || Scope().IsSourceName(chain[^1]) || cast || Scope().Declares(chain[^1])) break;
@@ -202,7 +214,27 @@ public sealed class PgReferenceFinder : IReferenceFinder
                             if (i > start && toks[i - 1].Is("AS")) break;
                             if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
-                                if (IsTable(insertTable)) Hit(last, RefConfidence.Exact);
+                                if (!IsTable(insertTable)) break;
+                                // PL/pgSQL (OPEN-ITEMS 2026-12-07): in ON CONFLICT … DO UPDATE only a SET target, a column list's or
+                                // the conflict target's name is surely the column; a bare name in an expression there may be a
+                                // variable (under #variable_conflict use_variable it is), as anywhere else in the body.
+                                var prev = i > start ? toks[i - 1].Text : "";
+                                var next = i + 1 < end ? toks[i + 1].Text : "";
+                                // The list in parentheses right after the target (its alias) or after ON CONFLICT.
+                                bool InTargetList()
+                                {
+                                    var depth = 0;
+                                    for (var j = i - 1; j > start; j--)
+                                    {
+                                        if (toks[j].Text == ")") depth++;
+                                        else if (toks[j].Text == "(" && depth-- == 0)
+                                            return toks[j - 1].Is("CONFLICT") || j - 1 == insertTable.NameIndex || j - 1 == insertTable.AliasIndex;
+                                    }
+                                    return false;
+                                }
+                                var columnSlot = (prev == "," || (i > start && toks[i - 1].Is("SET"))) && next == "=" || (prev is "(" or "," && next is "," or ")" && InTargetList());
+                                if (t.Plpgsql && t.Body && !columnSlot) Hit(last, RefConfidence.Possible, "PL/pgSQL: an unqualified name may also be a variable");
+                                else Hit(last, RefConfidence.Exact);
                                 break;
                             }
                             if (Scope().Unqualified(i, target.Column!, IsTable, Has(target.Column!, ctx, Scope())) is not var (confidence, reason)) break;
@@ -213,7 +245,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
                         {
                             if (Scope().Qualified(chain[0], IsTable).Hit is var (confidence, reason)) Hit(last, confidence, reason);
                         }
-                        else if (toks[chain[^2]].Name == target.Name && toks[chain[^3]].Name == target.Schema) Hit(last, RefConfidence.Exact);
+                        else if (toks[chain[^2]].Name == target.Name && toks[chain[^3]].Name == target.Schema && !Elsewhere(toks, chain, chain.Count - 1, ctx)) Hit(last, RefConfidence.Exact);
                         break;
                 }
                 i = chain[^1];
@@ -284,14 +316,14 @@ public sealed class PgReferenceFinder : IReferenceFinder
     {
         string? SchemaOf(List<int> chain) => chain.Count >= 2 ? toks[chain[^2]].Name : null;
         var tableName = toks[p.Table[^1]].Name;
-        var onTarget = tableName == target.Name && Resolve(SchemaOf(p.Table), tableName, ctx) == target.Schema;
+        var onTarget = tableName == target.Name && Resolve(SchemaOf(p.Table), tableName, ctx) == target.Schema && !Elsewhere(toks, p.Table, ctx);
         switch (target.Kind)
         {
             case RefKind.Table or RefKind.View:
                 if (onTarget) hit(toks[p.Table[^1]], RefConfidence.Exact, null, false);
                 break;
             case RefKind.Function or RefKind.Procedure:
-                if (p.Function is { } f && toks[f[^1]].Name == target.Name && Resolve(SchemaOf(f), target.Name, ctx) == target.Schema)
+                if (p.Function is { } f && toks[f[^1]].Name == target.Name && !Elsewhere(toks, f, ctx) && Resolve(SchemaOf(f), target.Name, ctx) == target.Schema)
                     hit(toks[f[^1]], RefConfidence.Exact, null, false);
                 break;
             case RefKind.Column when onTarget:
@@ -324,7 +356,17 @@ public sealed class PgReferenceFinder : IReferenceFinder
         if (i < 2 || toks[i - 1].Text != "(" || !(toks[i - 2].Is("nextval") || toks[i - 2].Is("currval") || toks[i - 2].Is("setval"))) return null;
         var t = toks[i];
         var inner = t.Text.Length >= 2 ? t.Text[1..^1] : "";
-        var dot = inner.LastIndexOf('.');
+        // The last dot outside a "quoted" part (OPEN-ITEMS 2026-12-08: nextval('"a.b"') was split at the quoted dot).
+        var dot = -1;
+        for (var k = 0; k < inner.Length; k++)
+        {
+            if (inner[k] == '"')
+            {
+                for (k++; k < inner.Length; k++)
+                    if (inner[k] == '"') { if (k + 1 < inner.Length && inner[k + 1] == '"') k++; else break; }
+            }
+            else if (inner[k] == '.') dot = k;
+        }
         // As nextval reads its text: a "quoted" part keeps its case, an unquoted one folds (Gemini review 2026-12-08: the
         // schema was always folded, the name never).
         static string Part(string p) => p.Length >= 2 && p[0] == '"' && p[^1] == '"' ? p[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(p);
@@ -350,6 +392,10 @@ public sealed class PgReferenceFinder : IReferenceFinder
         var pos = chain.IndexOf(at);
         var call = chain[^1] + 1 < end && toks[chain[^1] + 1].Text == "(";
         var header = toks[start].Is("CREATE") ? Header(toks, start, end) : -1;
+        // A part of another database's name (otherdb.public.t, otherdb.public.t.col): no object of this one (OPEN-ITEMS
+        // 2026-12-09). The chain ends in an object's name (a source, a header, a call) or in a column after its table's name.
+        var objectName = call || chain[^1] == header || scope.IsSourceName(chain[^1]);
+        if (Elsewhere(toks, chain, objectName ? chain.Count : chain.Count - 1, ctx)) return null;
         if (chain[^1] == header && pos == chain.Count - 1)
         {
             var kind = Enumerable.Range(start, header - start).Any(k => toks[k].Is("VIEW")) ? RefKind.View
@@ -361,6 +407,9 @@ public sealed class PgReferenceFinder : IReferenceFinder
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1])?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name) : null;
         if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
+        // A type of a function's column definition list (`AS x (a app.money)`): the type (OPEN-ITEMS 2026-12-07).
+        if (scope.IsDefinitionType(first) && pos == chain.Count - 1)
+            return new RefTarget(RefKind.Type, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (call && pos == chain.Count - 1)
             return new RefTarget(RefKind.Function, Resolve(chain.Count >= 2 ? toks[chain[^2]].Name : null, toks[at].Name, ctx), toks[at].Name);
         if (pos == chain.Count - 1)
@@ -374,14 +423,14 @@ public sealed class PgReferenceFinder : IReferenceFinder
                 owner = scope.InsertColumnListAt(at) ?? (owners.Count == 1 ? owners[0] : null); // INSERT INTO t (|col): the target's
             }
             else owner = scope.Qualifier(chain[0]);
-            return owner is { Kind: ScopeItemKind.Table, Name: { } name } ? new RefTarget(RefKind.Column, Resolve(owner.Schema, name, ctx), name, toks[at].Name) : null;
+            return owner is { Kind: ScopeItemKind.Table, Name: { } name } && !Elsewhere(toks, owner.Chain, ctx) ? new RefTarget(RefKind.Column, Resolve(owner.Schema, name, ctx), name, toks[at].Name) : null;
         }
         if (pos == chain.Count - 2 && chain.Count >= 2)
         {
             var q = toks[at].Name;
             if (chain.Count >= 3) return new RefTarget(RefKind.Table, toks[chain[^3]].Name, q);
             // name == q: not excluded.c, whose qualifier stands for the INSERT target's row, not its name.
-            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner && name == q ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
+            return scope.Qualifier(at) is { Kind: ScopeItemKind.Table, AliasIndex: < 0, Name: { } name } owner && name == q && !Elsewhere(toks, owner.Chain, ctx) ? new RefTarget(RefKind.Table, Resolve(owner.Schema, name, ctx), name) : null;
         }
         return null;
     }

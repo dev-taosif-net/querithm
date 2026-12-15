@@ -34,6 +34,21 @@ public sealed class TiDbRefactorTests
         return (h, p, sid);
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-06: TiDB, as MySQL, has no RENAME COLUMN for a view: the preview refuses it, as the server does.</summary>
+    [IntegrationFact]
+    public async Task A_view_s_column_rename_is_refused_as_the_server_refuses_it()
+    {
+        var db = RfDb + "_vc";
+        var (h, _, sid) = await SetupAsync(db);
+        await using var _ = h;
+        var ex = await Assert.ThrowsAsync<Core.QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = db, Name = "v_cheap", Column = "price" }, NewName = "cost",
+        }));
+        Assert.Contains("cannot rename a column of a view", ex.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => ExecAsync("ALTER TABLE v_cheap RENAME COLUMN price TO cost", database: db));
+    }
+
     [IntegrationFact]
     public async Task Usages_of_a_column_are_found_in_views_and_tabs_and_dependencies_are_the_real_references()
     {

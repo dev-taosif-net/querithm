@@ -1,3 +1,4 @@
+using Querithm.Contract.Providers;
 using Querithm.Intelligence.PgSql;
 using Querithm.Intelligence.PgSql.Structure;
 
@@ -12,6 +13,13 @@ public sealed partial class OracleReferenceFinder
     /// <summary>On the same tokens: see <see cref="SelectItems.SetOperationOrderItems"/>.</summary>
     public IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) =>
         offsets.Count == 0 ? new HashSet<int>() : SelectItems.SetOperationOrderItems(Code(text), offsets);
+
+    /// <summary>On the same tokens: see <see cref="SelectItems.Facts"/>.</summary>
+    public SelectListFacts? SelectList(string text, IReadOnlyCollection<int> offsets)
+    {
+        var (items, naming, columnList, orderByAlias) = SelectItems.Facts(Code(text), offsets);
+        return new SelectListFacts(items, naming, columnList, orderByAlias);
+    }
 
     static List<PgToken> Code(string text)
     {
