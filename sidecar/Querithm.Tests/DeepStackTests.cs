@@ -256,3 +256,98 @@ public class DeepStackTests
         Assert.Equal("kept", ex.Message);
     }
 }
+
+/// <summary>
+/// OPEN-ITEMS 2026-12-08 "stack per level on Linux not measured": a probe that runs on every OS in CI's test job. It
+/// parses a long chain on <see cref="DeepStack"/>, then walks the tree with ScriptDom's visitor on a thread with a small
+/// stack, stopping (never overflowing: an overflow ends the process) when
+/// <see cref="System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack"/> says the stack is nearly
+/// used up. The depth reached gives the bytes a level takes on this OS and build, and from them how deep a walk gets on the
+/// 256 MiB deep stack; the limits must leave at least 30 % of that unused. It prints the numbers (ubuntu-24.04 overflowed
+/// at about 668,000 ORs, about 400 B a level; Windows about 160 B).
+/// </summary>
+public class DeepStackProbeTests(Xunit.Abstractions.ITestOutputHelper output)
+{
+    const int ProbeStackBytes = 8 * 1024 * 1024;
+    const double Headroom = 0.30;
+
+    /// <summary>Counts how far down the left spine of a chain the walk got (each <typeparamref name="TLink"/> is one level).</summary>
+    sealed class SpineProbe<TLink> : Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragmentVisitor where TLink : Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragment
+    {
+        public int Depth;
+        public bool Stopped;
+
+        public override void Visit(Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragment node)
+        {
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) { Stopped = true; throw new StopWalk(); }
+            if (node is TLink) Depth++;
+        }
+    }
+
+    sealed class StopWalk : Exception;
+
+    /// <summary>How deep the walk got on a <see cref="ProbeStackBytes"/> stack, and whether it stopped for lack of stack.</summary>
+    static (int Depth, bool Stopped) WalkOnSmallStack<TLink>(Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragment tree) where TLink : Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragment
+    {
+        var probe = new SpineProbe<TLink>();
+        Exception? failure = null;
+        var t = new Thread(() =>
+        {
+            try { tree.Accept(probe); }
+            catch (StopWalk) { /* stopped before the stack ran out */ }
+            catch (Exception e) { failure = e; }
+        }, ProbeStackBytes) { IsBackground = true, Name = "deep-stack-probe" };
+        t.Start();
+        t.Join(); // CPU work in this process, bounded by the chain's size
+        Assert.Null(failure);
+        return (probe.Depth, probe.Stopped);
+    }
+
+    static Microsoft.SqlServer.TransactSql.ScriptDom.TSqlFragment ParseDeep(string sql) => DeepStack.Run(() =>
+    {
+        var tree = TSqlParsing.ParseText(TSqlParsing.NewParser(), sql, out var errors);
+        Assert.Empty(errors);
+        return tree!;
+    });
+
+    void Check(string what, int depth, bool stopped, int terms, double allowedLevels)
+    {
+        // Stopped at depth d on the probe stack: a level takes about ProbeStackBytes / d bytes, so the deep stack holds
+        // about d * (StackBytes / ProbeStackBytes) levels.
+        var bytesPerLevel = (double)ProbeStackBytes / Math.Max(1, depth);
+        var capacity = (double)depth * DeepStack.StackBytes / ProbeStackBytes;
+        var line = $"{what} on {System.Runtime.InteropServices.RuntimeInformation.OSDescription} ({System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}): "
+            + $"{(stopped ? "stopped at" : "walked all")} {depth:N0} levels of {terms:N0} on {ProbeStackBytes / 1024 / 1024} MiB, "
+            + $"about {bytesPerLevel:0} B a level, about {capacity:N0} levels on the {DeepStack.StackBytes / 1024 / 1024} MiB deep stack; "
+            + $"the limit allows {allowedLevels:N0} ({allowedLevels / capacity:P0} of it)";
+        output.WriteLine(line);
+        // CI's test job shows passed tests' output nowhere else: each OS's numbers go into the run's summary page.
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+            try { File.AppendAllText(summary, $"- Deep stack probe: {line}{Environment.NewLine}"); }
+            catch (IOException) { /* the summary is a nicety */ }
+        // A chain that fit whole on the probe stack measures nothing: the probe needs a longer chain or a smaller stack.
+        Assert.True(stopped, $"{what}: all {terms:N0} levels fit on {ProbeStackBytes / 1024 / 1024} MiB ({depth:N0} walked); lengthen the probe's chain");
+        Assert.True(allowedLevels <= (1 - Headroom) * capacity,
+            $"{what}: the limit allows {allowedLevels:N0} levels, more than {1 - Headroom:P0} of the {capacity:N0} the deep stack holds at {bytesPerLevel:0} B a level");
+    }
+
+    [Fact]
+    public void An_or_chain_at_the_limit_leaves_30_percent_of_the_deep_stack()
+    {
+        const int terms = 150_000; // more than 8 MiB holds at 160–400 B a level
+        var tree = ParseDeep("SELECT a FROM t WHERE " + string.Join(" OR ", Enumerable.Repeat("a = 1", terms)));
+        var (depth, stopped) = WalkOnSmallStack<Microsoft.SqlServer.TransactSql.ScriptDom.BooleanBinaryExpression>(tree);
+        Check("OR chain", depth, stopped, terms, TSqlParsing.MaxChainOperators);
+    }
+
+    [Fact]
+    public void A_join_chain_at_the_limit_leaves_30_percent_of_the_deep_stack()
+    {
+        // ScriptDom's walk only: Querithm's own walks over a FROM clause take more a level (about 600 B in Release on
+        // Windows), which is what FromItemWeight is for; this checks the weighted limit against ScriptDom's share.
+        const int joins = 60_000;
+        var tree = ParseDeep("SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, joins).Select(i => $" JOIN dbo.t t{i} ON 1=1")));
+        var (depth, stopped) = WalkOnSmallStack<Microsoft.SqlServer.TransactSql.ScriptDom.QualifiedJoin>(tree);
+        Check("JOIN chain", depth, stopped, joins, (double)TSqlParsing.MaxChainOperators / TSqlParsing.FromItemWeight);
+    }
+}
