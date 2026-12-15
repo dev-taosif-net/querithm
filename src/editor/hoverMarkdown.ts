@@ -18,11 +18,26 @@ export function mdText(s: string): string {
   return oneLine(s).replace(/[\\`*_[\]()<>|~&!:@]/g, (c) => `\\${c}`).replace(/(www)\./gi, "$1\\.");
 }
 
+/**
+ * The longest run of backticks in the text. A loop, not `Math.max(...runs)`: a spread of about 150,000 runs (a SQLite or
+ * DuckDB name or type has no length cap) overflows the call stack.
+ */
+function longestBacktickRun(text: string): number {
+  let longest = 0;
+  let run = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 96) {
+      run++;
+      if (run > longest) longest = run;
+    } else run = 0;
+  }
+  return longest;
+}
+
 /** Inline code: the fence is one backtick longer than any run in the text, so the text cannot close it. */
 export function mdCode(s: string): string {
   const text = oneLine(s);
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
-  const fence = "`".repeat(longest + 1);
+  const fence = "`".repeat(longestBacktickRun(text) + 1);
   const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
   return `${fence}${pad}${text}${pad}${fence}`;
 }
@@ -42,8 +57,7 @@ export function mdCell(s: string, code = false): string {
 
 /** A fenced code block: the fence is longer than any backtick run in the content, so a line of backticks cannot end it. */
 export function mdFence(lang: string, content: string): string {
-  const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((r) => r.length));
-  const fence = "`".repeat(Math.max(3, longest + 1));
+  const fence = "`".repeat(Math.max(3, longestBacktickRun(content) + 1));
   return `${fence}${lang}\n${content}\n${fence}`;
 }
 

@@ -23,6 +23,16 @@ describe("hover markdown escaping (L10)", () => {
     expect(mdFence("sql", "a\nb")).toBe("```sql\na\nb\n```");
     expect(mdFence("sql", "a ``` b")).toBe("````sql\na ``` b\n````");
   });
+
+  it("finds the longest backtick run of 150,000 separate runs without overflowing the stack (a name has no length cap)", () => {
+    const name = "`a".repeat(150_000);
+    const code = mdCode(name);
+    expect(code.startsWith("`` `a")).toBe(true);
+    expect(code.endsWith("`a ``")).toBe(true);
+    const fenced = mdFence("sql", `${name}\`\`\`\``);
+    expect(fenced.startsWith("`````sql\n")).toBe(true);
+    expect(fenced.endsWith("\n`````")).toBe(true);
+  });
 });
 
 describe("descriptions, indexes, enum values and parameter defaults (completion audit Phase 1 item 7)", () => {
