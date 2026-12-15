@@ -1,4 +1,4 @@
-// Settings → Appearance fonts (docs/plans/font-picker.md §5): the Readability presets, line spacing choices, the
+// Settings → Appearance fonts (ARCHITECTURE §12 "Fonts"): the Readability presets, line spacing choices, the
 // missing-font check the Settings rows use, and the actions the command palette shares with the page. No React.
 import { create } from "zustand";
 import { defaultSettings, settingLimits, useSettings, type Settings } from "../store/settings";

@@ -639,11 +639,11 @@ function ErrorCard({ tab, item }: { tab: TabState; item: Extract<LedgerItem, { k
   return (
     <div className="flex-1 overflow-auto p-4" data-q-error-card>
       <div className="max-w-3xl rounded-md border border-err/40 border-l-2 border-l-err bg-err/(--q-err-row-alpha) q-hl p-3 space-y-2">
-        <div className="text-[12.5px] font-semibold text-err flex items-center gap-1.5">
+        <div className="text-[13px] font-semibold text-err flex items-center gap-1.5">
           <Icon name="errorCircle" size={14} strokeWidth={2} />
           Error{lineOf(m) ? ` at line ${lineOf(m)}` : ""}
         </div>
-        {head && <div className="q-mono text-[11.5px] text-muted">{head}</div>}
+        {head && <div className="q-mono text-[12px] text-muted">{head}</div>}
         <div className="q-mono text-[12px] text-fg whitespace-pre-wrap select-text">{m.message}</div>
         <div className="flex gap-2 pt-1">
           {m.editorLine && (
@@ -667,7 +667,7 @@ function InlineError({ tab, item, selected, onShow }: { tab: TabState; item: Ext
   const line = lineOf(m);
   return (
     <div
-      className={`mx-2 my-1 h-[26px] px-2 rounded border q-hl flex items-center gap-2 text-[11.5px] text-err min-w-0 ${selected ? "border-err bg-err/(--q-err-row-sel-alpha)" : "border-err/40 bg-err/(--q-err-row-alpha)"}`}
+      className={`mx-2 my-1 h-[26px] px-2 rounded border q-hl flex items-center gap-2 text-[12px] text-err min-w-0 ${selected ? "border-err bg-err/(--q-err-row-sel-alpha)" : "border-err/40 bg-err/(--q-err-row-alpha)"}`}
       role="group" aria-label={`Error${line ? ` at line ${line}` : ""}`} data-q-stack-error
     >
       <Icon name="errorCircle" size={13} strokeWidth={2} />
@@ -696,7 +696,7 @@ function RunSummary({ tab, view }: { tab: TabState; view: ExecutionView }) {
   return (
     <div className="flex-1 overflow-auto p-4" data-q-run-summary>
       <div className="max-w-3xl space-y-2">
-        <div className="text-[12.5px] text-fg font-semibold">{head}</div>
+        <div className="text-[13px] text-fg font-semibold">{head}</div>
         {info.length > 0 && (
           <div className="q-mono text-[12px] text-fg whitespace-pre-wrap select-text space-y-0.5">
             {info.map((m, i) => (
@@ -945,11 +945,11 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
         </span>
       )}
       {width !== "narrow" && (
-        <span className="text-[11.5px] text-fg truncate min-w-0">
+        <span className="text-[12px] text-fg truncate min-w-0">
           Editing <b className="q-mono font-semibold">{staging.edit.schema}.{staging.edit.table}</b>
         </span>
       )}
-      <span className="text-[11.5px] shrink-0" data-q-edit-counts aria-live="polite">
+      <span className="text-[12px] shrink-0" data-q-edit-counts aria-live="polite">
         {any ? (
           <>
             {c.updates > 0 && <span className="text-warn">{c.updates} changed </span>}
@@ -964,7 +964,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
       {/* Always mounted and filled when shown, so a screen reader hears it once (as the status bar's busy item). */}
       <span role="status" className="sr-only">{preparingShown ? "Preparing the SQL…" : ""}</span>
       {preparingShown && (
-        <span aria-hidden="true" className="text-[11.5px] text-muted flex items-center gap-1 shrink-0" data-q-review-preparing>
+        <span aria-hidden="true" className="text-[12px] text-muted flex items-center gap-1 shrink-0" data-q-review-preparing>
           <BusySpinner />Preparing the SQL…
         </span>
       )}
@@ -1029,7 +1029,7 @@ function FilterField({ rs, filter, setFilter, compact }: { rs: ArrowResultSet; f
       <FilterColumns rs={rs} filter={filter} compact={compact} />
       <Icon name="filter" size={12} strokeWidth={2} className="text-muted ml-1.5" />
       <input
-        className="flex-1 min-w-0 h-full bg-transparent px-1.5 text-[11.5px] text-fg placeholder:text-muted outline-none"
+        className="flex-1 min-w-0 h-full bg-transparent px-1.5 text-[12px] text-fg placeholder:text-muted outline-none"
         placeholder={`Filter ${fmt(rs.rowCount)} rows…`}
         aria-label="Filter rows"
         value={filter}

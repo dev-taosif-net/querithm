@@ -1330,7 +1330,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                 <span className="text-accent shrink-0"><Icon d={ICON.clipboard} size={18} /></span>
                 <span className="flex-1 min-w-0">
                   <span className="block text-[13px] font-medium text-fg">Paste a connection string</span>
-                  <span className="block text-[11.5px] text-muted truncate">Server=…;Database=… or postgres://… — the server type is read from it; the string is never stored</span>
+                  <span className="block text-[12px] text-muted truncate">Server=…;Database=… or postgres://… — the server type is read from it; the string is never stored</span>
                 </span>
               </button>
             )}
@@ -1471,7 +1471,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                     ))}
                   </select>
                 ) : (
-                  <span id={`${fid}-auth`} className="h-8 flex items-center text-[12.5px] text-fg">{AUTH[p.engine][0].label}</span>
+                  <span id={`${fid}-auth`} className="h-8 flex items-center text-[13px] text-fg">{AUTH[p.engine][0].label}</span>
                 )}
               </Row>
               {AUTH_UNAVAILABLE[knownEngine(p.engine)].length > 0 && (
@@ -1568,7 +1568,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                 after={
                   <>
                     {envChosen && p.environment === "prod" && (
-                      <p className="q-profile-reveal flex items-start gap-2 text-[11.5px] text-fg leading-snug">
+                      <p className="q-profile-reveal flex items-start gap-2 text-[12px] text-fg leading-snug">
                         <span className="mt-px shrink-0" style={{ color: "var(--q-env-prod)" }}><Icon d={ICON.shield} size={14} /></span>
                         {prodEnvHint(prodConfirmMode)}
                       </p>
@@ -1933,7 +1933,7 @@ function EngineTiles({ options, unavailable, recent, infoOf, onPick }: {
             <EngineMark engine={e} size={28} />
             <span className="min-w-0">
               <span className="block text-[13px] font-medium text-fg truncate">{ENGINE_TRAITS[e].label}</span>
-              <span id={`${id}-${e}-sub`} className="block text-[11.5px] text-muted leading-snug" data-q-engine-unavailable={unavailable[e] ? true : undefined}>{unavailable[e] ?? sub(e)}</span>
+              <span id={`${id}-${e}-sub`} className="block text-[12px] text-muted leading-snug" data-q-engine-unavailable={unavailable[e] ? true : undefined}>{unavailable[e] ?? sub(e)}</span>
             </span>
           </button>
         ))}
@@ -1987,7 +1987,7 @@ function Disclosure({ id, title, summary, tone = "muted", open, onToggle, childr
           type="button" aria-expanded={open} aria-controls={open ? `${id}-panel` : undefined} aria-describedby={`${id}-summary`} onClick={onToggle}
           className="w-full grid grid-cols-[132px_minmax(0,1fr)_16px] items-center gap-x-4 min-h-[36px] text-left rounded hover:bg-hover"
         >
-          <span className="text-[12.5px] font-semibold text-fg">{title}</span>
+          <span className="text-[13px] font-semibold text-fg">{title}</span>
           {/* Out of the name (the title alone names the button), read as its description. */}
           <span id={`${id}-summary`} aria-hidden className={`flex items-center gap-1.5 min-w-0 text-[12px] ${tone === "warn" ? "text-warn" : tone === "ok" ? "text-ok" : "text-muted"}`}>
             {tone === "warn" && <><span className="shrink-0"><Icon d={ICON.triangleAlert} size={13} /></span><span className="sr-only">⚠ </span></>}
@@ -2004,7 +2004,7 @@ function Disclosure({ id, title, summary, tone = "muted", open, onToggle, childr
 /** A one-line note under Server type (a switch to undo, a pasted string's result). */
 function Note({ children, action, onDismiss }: { children: ReactNode; action?: ReactNode; onDismiss?: () => void }) {
   return (
-    <div className="q-profile-reveal flex items-start gap-2 mt-1.5 text-[11.5px] text-muted leading-snug">
+    <div className="q-profile-reveal flex items-start gap-2 mt-1.5 text-[12px] text-muted leading-snug">
       <span className="mt-px shrink-0 text-accent"><Icon d={ICON.info} size={14} /></span>
       <div className="flex-1 min-w-0 space-y-0.5 select-text">{children}</div>
       {action}
@@ -2019,7 +2019,7 @@ function Note({ children, action, onDismiss }: { children: ReactNode; action?: R
 
 function Offer({ children, warn = false }: { children: ReactNode; warn?: boolean }) {
   return (
-    <div className={`q-profile-reveal flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1.5 rounded-md border border-dashed text-[11.5px] text-muted ${warn ? "border-warn" : "border-line-strong"}`}>
+    <div className={`q-profile-reveal flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1.5 rounded-md border border-dashed text-[12px] text-muted ${warn ? "border-warn" : "border-line-strong"}`}>
       {children}
     </div>
   );
@@ -2041,7 +2041,7 @@ function Row({ label, htmlFor, hint, hintId, children }: { label: string; htmlFo
 
 function Check({ checked, onChange, describedBy, children }: { checked: boolean; onChange: (v: boolean) => void; describedBy?: string; children: ReactNode }) {
   return (
-    <label className="inline-flex items-center gap-2 min-h-8 text-[12.5px] text-fg cursor-pointer">
+    <label className="inline-flex items-center gap-2 min-h-8 text-[13px] text-fg cursor-pointer">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} aria-describedby={describedBy} /> {children}
     </label>
   );

@@ -110,7 +110,7 @@ function RawText({ text, wrap }: { text: string; wrap: boolean }) {
     <>
       {cut && <Note>Showing the first {RAW_DISPLAY_CHARS.toLocaleString("en-US")} of {text.length.toLocaleString("en-US")} characters; Copy copies all of them.</Note>}
       <pre
-        className={`flex-1 min-h-0 overflow-auto m-0 p-2 q-mono text-[11.5px] leading-[18px] text-fg ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"} focus:outline-none focus-visible:ring-2 focus-visible:ring-accent`}
+        className={`flex-1 min-h-0 overflow-auto m-0 p-2 q-mono text-[12px] leading-[18px] text-fg ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"} focus:outline-none focus-visible:ring-2 focus-visible:ring-accent`}
         tabIndex={0}
         aria-label="Value"
       >
@@ -214,7 +214,7 @@ function BytesValue({ bytes }: { bytes: Uint8Array }) {
           <img src={src} alt={`Image preview (${mime!.slice(6).toUpperCase()}, ${byteSize(bytes.length)})`} className="max-w-full h-auto block" draggable={false} />
         </div>
       ) : (
-        <pre className="flex-1 min-h-0 overflow-auto m-0 p-2 q-mono text-[11.5px] leading-[18px] text-fg whitespace-pre focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" tabIndex={0} aria-label="Hex dump">
+        <pre className="flex-1 min-h-0 overflow-auto m-0 p-2 q-mono text-[12px] leading-[18px] text-fg whitespace-pre focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" tabIndex={0} aria-label="Hex dump">
           {lines.join("\n")}
         </pre>
       )}

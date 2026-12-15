@@ -58,6 +58,10 @@ function isIdentStart(c: number, tsql: boolean, dollarStart = false): boolean {
 function isIdentPart(c: number, tsql: boolean, hash = false): boolean {
   return isAlpha(c) || isDigit(c) || c === 95 || c === 36 || (tsql && (c === 64 || c === 35)) || (hash && c === 35) || (c > 127 && !isSpace(c));
 }
+/** Whether a UTF-16 unit can be part of an unquoted name or variable in some dialect (`$ # @`, any letter or mark above 127). */
+export function isNameChar(c: number): boolean {
+  return isIdentPart(c, true);
+}
 
 /** Oracle `q'X` / `nq'X`: the length of the prefix up to and including the delimiter X, else 0. */
 function alternativeQuote(text: string, pos: number): number {

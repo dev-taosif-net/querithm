@@ -116,7 +116,7 @@ export function KillDialog({ model, row, mode, prod, profileId, engine, onClose,
       }
     >
       <div className="space-y-3">
-        <div className="grid grid-cols-[170px_1fr] gap-x-3 gap-y-1 text-[11.5px]">
+        <div className="grid grid-cols-[170px_1fr] gap-x-3 gap-y-1 text-[12px]">
           {/* Which server first: the same session id can exist on every server the user monitors. */}
           {profileId && (
             <div className="contents">

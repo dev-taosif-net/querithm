@@ -404,6 +404,22 @@ describe.each<Engine>(["mssql", "pg"])("Explorer tree (%s)", (engine) => {
     expect(m.rpc.mock.calls.filter((c) => c[0] === "meta.objectDetails")).toHaveLength(1); // one read serves both folders
   });
 
+  it("object and column names are in the UI font at the tree's size, like the rows around them; a column's type stays monospace", () => {
+    seed(engine);
+    render(<Explorer />);
+    click("Database AppDb");
+    click("Tables, 2");
+    click(`table ${dflt}.Orders`);
+    click("Columns");
+    const spans = (row: HTMLElement, text: string) => [...row.querySelectorAll("span")].filter((e) => e.textContent === text);
+    for (const [row, text] of [[item(`table ${dflt}.Orders`), "Orders"], [item("table sales.Weird Name]"), "sales.Weird Name]"], [item("Total, money"), "Total"]] as const) {
+      const found = spans(row, text);
+      expect(found.length).toBeGreaterThan(0);
+      for (const e of found) expect(e.className).not.toMatch(/q-mono|font-mono|text-\[\d/);
+    }
+    expect(spans(item("Total, money"), "money")[0].className).toContain("q-mono");
+  });
+
   it("a details failure shows the reason and a Retry row that reads again", async () => {
     seed(engine);
     m.rpc.mockRejectedValueOnce(new Error("permission denied"));

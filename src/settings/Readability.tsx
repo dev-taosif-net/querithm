@@ -1,4 +1,4 @@
-// Settings → Appearance → Readability (docs/plans/font-picker.md §5): the Compact / Comfortable / Large text size
+// Settings → Appearance → Readability (ARCHITECTURE §12 "Fonts"): the Compact / Comfortable / Large text size
 // presets with Custom chosen by itself when the sizes match none, the live preview, and "Reset fonts to defaults".
 // Also the editor's Line spacing choice, which has a Custom state for the same reason.
 import { useEffect, useRef, useState } from "react";

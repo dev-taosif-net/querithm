@@ -90,7 +90,7 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
     <div className="flex-1 min-h-0 flex flex-col" data-testid="activity-tab">
       <Header model={model} profileName={profile?.name ?? "server"} engine={engine} onRestart={restart} />
       <OverviewStrip model={model} engine={engine} />
-      <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[11.5px] shrink-0" role="tablist">
+      <div className="h-[30px] px-2 border-b border-line flex items-center gap-0.5 text-[12px] shrink-0" role="tablist">
         {PANES.map((p) => (
           <button key={p.id} role="tab" aria-selected={pane === p.id}
             className={`px-2.5 h-full ${pane === p.id ? "text-fg font-semibold border-b-2 border-accent" : "text-muted hover:text-fg"}`} onClick={() => setPane(p.id)}>
@@ -135,7 +135,7 @@ function Header({ model, profileName, engine, onRestart }: { model: MonitorModel
   const [interval, setIntervalMs] = useState(2_000);
   const conn = model.connection;
   return (
-    <div className="h-[34px] px-3 border-b border-line flex items-center gap-3 text-[11.5px] shrink-0 whitespace-nowrap [&>*]:shrink-0" data-testid="monitor-header">
+    <div className="h-[34px] px-3 border-b border-line flex items-center gap-3 text-[12px] shrink-0 whitespace-nowrap [&>*]:shrink-0" data-testid="monitor-header">
       <span className="font-semibold text-fg max-w-[200px] truncate">{profileName}</span>
       <span className="text-muted !shrink min-w-0 truncate" title="Connections this monitor holds: 1 while running, +1 while a kill runs on its own connection.">
         monitor: {model.connectionCount} connection{model.connectionCount === 1 ? "" : "s"}, 2 during a kill

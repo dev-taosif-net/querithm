@@ -6,9 +6,9 @@ import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { expressionStartsAt } from "./completion/expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
+import { getStream, isNameChar, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
-import { MATCH_NONE, bestMatch, sortText } from "./completion/rank";
+import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
 import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
@@ -126,9 +126,13 @@ const tier2Cache = new Map<string, Tier2Entry>();
 const TIER2_CACHE_MAX = 8;
 /** The sidecar's cap on one answer (CompletionFilter.MaxItems). */
 const TIER2_CAP = 500;
-/** Per model: its debounce timer, the request in flight, and the newest request (an older answer is never cached over it). */
+/**
+ * Per model: its debounce timer, the request in flight, and the newest request (an older answer is never cached over it).
+ * A request in flight also serves the longer word typed meanwhile, so `listed` follows the keystrokes: whether the list
+ * last provided for that word had rows to show before tier 2's answer.
+ */
 const tier2Timers = new Map<string, ReturnType<typeof setTimeout>>();
-const tier2Pending = new Map<string, { base: string; typed: string }>();
+const tier2Pending = new Map<string, { base: string; typed: string; listed: boolean }>();
 const tier2Latest = new Map<string, number>();
 let tier2Seq = 0;
 let lastTier1Ms = 0;
@@ -260,20 +264,41 @@ export function acceptTopSuggestion(editor: monaco.editor.ICodeEditor | undefine
 }
 
 /**
- * Whether the cursor is still in the word a tier-2 request was made for: after `wordStart`, on the same line, with only
- * the word typed since (`typed` extended, no whitespace). Enter or a space moves past it, and a list opened there would
- * take the next Enter.
+ * Whether the cursor is still at the end of the word a tier-2 request was made for: after `wordStart`, on the same line,
+ * with only the word typed since (`typed` extended). Enter or a space moves past it, and a list opened there would take
+ * the next Enter; so do `;`, `,` or an operator (a list for the empty place after them would take the next Tab), and the
+ * cursor moved back into the word is not typing it (one character typed right before a word is: Monaco asks there too).
+ * In an opened quote (`[Ord`, `"a-b`) any character but a space or the closing quote belongs to the name.
  */
 export function cursorInWord(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel, wordStart: number, typed: string): boolean {
   const p = editor.getPosition();
   if (!p) return false;
   const at = model.getOffsetAt(p);
   if (at < wordStart) return false;
-  const word = model.getValue().slice(wordStart, at);
-  return !/\s/.test(word) && word.toLowerCase().startsWith(typed);
+  const text = model.getValue();
+  const word = text.slice(wordStart, at);
+  if (/\s/.test(word) || !word.toLowerCase().startsWith(typed)) return false;
+  if (word[0] === "[" || word[0] === '"' || word[0] === "`") return !word.includes(closeQuoteOf(word[0]), 1);
+  // The lexer's rule, not wordEndAt's letters and digits: a name may hold combining marks (`নাম`).
+  for (let i = 0; i < word.length; i++) if (!isNameChar(word.charCodeAt(i))) return false;
+  return word.length <= 1 || at >= text.length || !isNameChar(text.charCodeAt(at));
 }
 
-function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: string, offset: number, base: string, tier1Labels: Set<string>, wordStart = offset) {
+/**
+ * Whether `label` holds the characters of `word` in order, ignoring case, as the rows Monaco's fuzzy filter still shows
+ * for the word do (`OrderDetail` for `odl`), except one it keeps by swapping two neighbouring characters (a typo).
+ */
+export function holdsInOrder(label: string, word: string): boolean {
+  const l = label.toLowerCase(), w = word.toLowerCase();
+  let at = 0;
+  for (let i = 0; i < w.length; i++) {
+    at = l.indexOf(w[i], at) + 1;
+    if (!at) return false;
+  }
+  return true;
+}
+
+function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: string, offset: number, base: string, tier1Labels: Set<string>, wordStart = offset, listed = tier1Labels.size > 0) {
   if (!useSettings.getState().tier2) return;
   const m = ctx.docId ?? ctx.tabId; // the model key (a notebook cell's own)
   // The text and the offset are sent as they are now, together: the word the sidecar filters on is the word the entry is
@@ -282,8 +307,12 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
   const typed = text.slice(wordStart, offset).toLowerCase();
   const inFlight = tier2Pending.get(m);
   // A request for a shorter form of this word covers it (unless its answer hits the cap: then the next keystroke asks).
-  if (inFlight && inFlight.base === base && typed.startsWith(inFlight.typed)) return;
-  const pending = { base, typed };
+  if (inFlight && inFlight.base === base && typed.startsWith(inFlight.typed)) {
+    // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
+    inFlight.listed = listed;
+    return;
+  }
+  const pending = { base, typed, listed };
   tier2Pending.set(m, pending);
   clearTimeout(tier2Timers.get(m));
   const before = prefixHash(model, text, wordStart);
@@ -308,12 +337,13 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
       // A capped answer re-triggers too: the word typed meanwhile may need its own request.
       const changed = items.length >= TIER2_CAP || items.some((i) => !tier1Labels.has(mergeKey(i.kind, i.label)) || i.detail);
       // Replace the open popup's items in place (§9): re-trigger only while the user is still on the same word (the text
-      // before it unchanged) — or, when tier 1 had nothing to show (so no popup opened), open it with tier 2's items.
+      // before it unchanged) — or, when tier 1 had nothing to show for the word as it is now (so no popup is open, or
+      // Monaco closed it when its last item stopped matching), open it with tier 2's items.
       // A new list opens only while the cursor is still in that word and the user has not closed a list with Escape
       // since: a list opened on the next line (Enter typed meanwhile) or after Escape would take the next Enter.
       const curText = model.getValue();
       const sameWord = curText.length >= wordStart && prefixHash(model, curText, wordStart) === before;
-      const mayOpen = () => !!editor && tier1Labels.size === 0 && items.length > 0 && editor.hasTextFocus()
+      const mayOpen = () => !!editor && !pending.listed && items.length > 0 && editor.hasTextFocus()
         && escapesOf(model) === escapesBefore && cursorInWord(editor, model, wordStart, typed);
       if (editor && changed && sameWord && (suggestWidgetVisible(editor) ? mayRefresh(editor) : mayOpen())) refreshSuggest(editor, "tier2");
     } catch {
@@ -599,12 +629,18 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   const special = sp !== undefined && !(sp.kind === "objects" && sp.tier2);
   const { exact, stale } = special ? { exact: undefined, stale: undefined } : lookupTier2(baseKey, typed.toLowerCase());
   const t2 = exact ?? stale;
+  const ask = !exact && !special;
+  // Whether Monaco may have a row to show for the word before the answer asked for below: an older answer's items that do
+  // not match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.
+  const word = result.context.prefix;
+  let listed = result.items.length > 0;
   if (t2) {
     // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
     // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
     // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
     for (const i of t2) {
       const k = mergeKey(i.kind, i.label);
+      if (ask && !listed) listed = holdsInOrder(i.label, word);
       const prev = merged.get(k);
       if (prev && described.has(k)) continue;
       const next = toMonaco(i, range, 2, scope);
@@ -624,7 +660,6 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
         // the same filter text scheme (so Monaco's fuzzy score is equal) and a sort key by how the word matches it, so
         // a prefix match no longer falls below every tier-1 substring match. Group 4: after tier 1's columns and
         // objects, before keywords. One that does not match (an older word's answer) keeps Monaco's own filtering.
-        const word = result.context.prefix;
         const m = bestMatch(word, [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)]);
         if (m !== MATCH_NONE) {
           // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
@@ -638,7 +673,7 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
       merged.set(k, out);
     }
   }
-  if (!exact && !special) scheduleTier2(model, ctx, text, offset, baseKey, new Set(merged.keys()), startOffset);
+  const answered = ask ? new Set(merged.keys()) : undefined; // without the snippets and the status row below
   // Library snippets only where a statement or an expression may start: never where a new name is typed (an alias
   // after AS, a column definition), in a context-breadth slot, or inside an opened quote, whose name they would replace
   // (completion audit, low).
@@ -647,6 +682,12 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   for (const item of snippets) merged.set(`snippet:${item.filterText}`, item);
   const status = schemaStatusItem(ctx, result.context, text.slice(startOffset, offset), insert);
   if (status) merged.set("status:", status);
+  // Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`).
+  const showsSnippet = (s: monaco.languages.CompletionItem) => {
+    const m = bestMatch(word, [s.filterText!]);
+    return m === MATCH_PREFIX || m === MATCH_HUMP;
+  };
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, listed || !!status || snippets.some(showsSnippet));
   return { suggestions: [...merged.values()], incomplete: true };
 }
 

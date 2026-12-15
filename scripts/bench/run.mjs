@@ -56,7 +56,7 @@ const TARGETS = {
   "7b": ["Tab switch 1 ↔ 30 with 30 tabs open (p95)", "ms", 50],
   // App Themes (docs/app-themes): a theme card's setting change → the frame showing the theme rendered, all nine in turn.
   "39switch": ["App Theme switch with 30 tabs open: theme card → frame rendered (p95)", "ms", 50],
-  // Fonts (docs/plans/font-picker.md §10): a font setting change → the frame showing the new editor and grid fonts, after
+  // Fonts (ARCHITECTURE §14 row 42): a font setting change → the frame showing the new editor and grid fonts, after
   // the font has loaded (the first load of each font is reported apart). "42long": long tasks (> 50 ms) while switching.
   42: ["Font switch with 30 tabs, the 12k-line proc in front and a 1M-row grid: setting → frame rendered (p95, font loaded)", "ms", 100],
   "42long": ["Font switch: long tasks over 50 ms while switching", "tasks", 0],

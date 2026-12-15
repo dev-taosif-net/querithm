@@ -141,7 +141,7 @@ function Identity({ f, line }: { f: TabFacts; line?: string }) {
     <div className="q-list-identity min-w-0 flex-1 flex flex-col gap-[1px]">
       <TabLine1 f={f} />
       <TabLine2 f={f} surfaces={OVERLAY_SURFACES} />
-      {line && <span className="q-mono text-[10.5px] leading-[15px] text-muted truncate">{line}</span>}
+      {line && <span className="q-mono text-[11px] leading-[15px] text-muted truncate">{line}</span>}
     </div>
   );
 }
@@ -241,7 +241,7 @@ export function TabList({ onClose, only }: { onClose: () => void; only?: string[
                     onMouseDown={(e) => { if (e.button === 0) { e.preventDefault(); open(r); } }}
                   >
                     <Identity f={f} line={r.tool ? (displayTitle(r.tool.kind, r.tool.title) !== r.tool.title ? r.tool.title : undefined) : previewOf(r.id, r.profile?.engine)} />
-                    {meta && <span className="text-[10.5px] leading-[17px] text-muted shrink-0">{meta}</span>}
+                    {meta && <span className="text-[11px] leading-[17px] text-muted shrink-0">{meta}</span>}
                     <button
                       className={`q-icon-btn shrink-0 ${k === cur ? "" : "opacity-0 group-hover/row:opacity-100"}`}
                       title="Close tab"
@@ -288,7 +288,7 @@ export function TabList({ onClose, only }: { onClose: () => void; only?: string[
                     ) : (
                       <Identity f={f} />
                     )}
-                    <span className="text-[10.5px] leading-[17px] text-muted shrink-0">{closedAgo(r.snap.closedAt)}</span>
+                    <span className="text-[11px] leading-[17px] text-muted shrink-0">{closedAgo(r.snap.closedAt)}</span>
                     <button
                       className={`q-icon-btn shrink-0 ${k === cur ? "" : "opacity-0 group-hover/row:opacity-100"}`}
                       title="Forget"
@@ -305,7 +305,7 @@ export function TabList({ onClose, only }: { onClose: () => void; only?: string[
           )}
         </div>
         <div role="status" className="sr-only">{q ? `${flat.length} tab${flat.length === 1 ? "" : "s"} match` : ""}</div>
-        <div className="px-3 py-1.5 border-t border-line bg-panel flex items-center gap-3 text-[10.5px] text-muted">
+        <div className="px-3 py-1.5 border-t border-line bg-panel flex items-center gap-3 text-[11px] text-muted">
           <label className="flex items-center gap-1.5 text-muted cursor-default">
             <input type="checkbox" checked={grouped} onChange={(e) => useSettings.getState().set({ tabListGroupByConnection: e.target.checked })} />
             Group by connection

@@ -25,12 +25,12 @@ export function RunNotice({ tab, view, data, skip = [] }: { tab: TabState; view:
     <div
       role="status"
       data-q-notice={n.kind}
-      className={`h-[24px] pl-2 pr-1 flex items-center gap-2 text-[11.5px] shrink-0 whitespace-nowrap overflow-hidden border-b q-hl ${tone === "err" ? "bg-err/(--q-err-row-alpha) border-err/35 border-l-2 border-l-err text-fg" : "bg-warn/(--q-warn-row-alpha) border-warn/35 border-l-2 border-l-warn text-fg"}`}
+      className={`h-[24px] pl-2 pr-1 flex items-center gap-2 text-[12px] shrink-0 whitespace-nowrap overflow-hidden border-b q-hl ${tone === "err" ? "bg-err/(--q-err-row-alpha) border-err/35 border-l-2 border-l-err text-fg" : "bg-warn/(--q-warn-row-alpha) border-warn/35 border-l-2 border-l-warn text-fg"}`}
     >
       <NoticeBody tab={tab} notice={n} />
       <span className="flex-1" />
       {list.length > 1 && (
-        <button type="button" className="q-mono text-[10.5px] text-muted hover:text-fg flex items-center gap-0.5 shrink-0" title="Next notice" onClick={() => setAt((at + 1) % list.length)}>
+        <button type="button" className="q-mono text-[11px] text-muted hover:text-fg flex items-center gap-0.5 shrink-0" title="Next notice" onClick={() => setAt((at + 1) % list.length)}>
           {(at % list.length) + 1} of {list.length}
           <Icon name="chevron" size={11} strokeWidth={2} />
         </button>

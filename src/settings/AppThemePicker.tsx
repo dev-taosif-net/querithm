@@ -25,7 +25,7 @@ function MiniWindow({ t }: { t: AppTheme }) {
       <span className="flex h-[14px]" style={{ background: u.panel }}>
         <span className="px-2 text-[8px] leading-[14px]" style={{ color: u.fg, background: u.bg, boxShadow: `inset 0 2px 0 ${u.accent}` }}>report.sql</span>
       </span>
-      <span className="q-mono block text-[9.5px] leading-[14px] py-1 whitespace-pre">
+      <span className="q-mono block text-[9px] leading-[14px] py-1 whitespace-pre">
         <span className="block"><span style={{ color: u.muted }}> 1 </span><span style={kw}>SELECT</span> <span style={{ color: s.ident }}>o.id</span><span style={{ color: u.fg }}>, </span><span style={{ color: s.function }}>COUNT</span><span style={{ color: s.bracket1 }}>(</span><span style={{ color: s.operator }}>*</span><span style={{ color: s.bracket1 }}>)</span></span>
         <span className="block" style={{ background: u.panel }}><span style={{ color: u.fg }}> 2 </span><span style={kw}>FROM</span> <span style={{ color: s.schema }}>sales.</span><span style={{ color: s.ident }}>orders</span> <span style={{ color: s.ident }}>o</span></span>
         <span className="block"><span style={{ color: u.muted }}> 3 </span><span style={kw}>WHERE</span> <span style={{ color: s.ident }}>total</span> <span style={{ color: s.operator }}>&gt;</span> <span style={{ color: s.number }}>100</span> <span style={{ color: s.comment, fontStyle: comment }}>-- big</span></span>

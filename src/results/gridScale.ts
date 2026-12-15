@@ -1,4 +1,4 @@
-// The results grid's font (docs/plans/font-picker.md §4): the stack, the whole-pixel sizes and whether NULL may slant,
+// The results grid's font (ARCHITECTURE §12 "Fonts"): the stack, the whole-pixel sizes and whether NULL may slant,
 // in its own module so layout code can size panes without loading the grid (Glide stays out of the startup bundle).
 // src/app/fontEffects.ts publishes a new value only once its font has loaded: Glide caches text metrics and vertical
 // offsets per font string and never clears the offset cache, so a string drawn before its font arrived stays wrong.

@@ -90,7 +90,7 @@ export function OverviewStrip({ model, engine }: { model: MonitorModel; engine: 
               <span className={`text-[13px] font-semibold q-mono ${paused ? "text-muted" : "text-fg"}`}>{formatMetric(v)}</span>
             </div>
             <Spark points={series} color={paused ? "--q-muted" : "--q-accent"} />
-            <div className="text-[9.5px] text-muted truncate h-3">{v?.value == null ? (v?.note ?? "") : v.note ?? ""}</div>
+            <div className="text-[10px] leading-3 text-muted truncate h-3">{v?.value == null ? (v?.note ?? "") : v.note ?? ""}</div>
           </div>
         );
       })}

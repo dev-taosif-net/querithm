@@ -72,7 +72,7 @@ export function StatusBar() {
           // Prod and Staging keep it down to 1280 px (a wrong server costs most there); the rest drop it below 1440 px.
           // Narrower, it stays in the connection's tooltip.
           <span
-            className={`text-muted q-mono text-[10.5px] whitespace-nowrap truncate max-w-[240px] min-w-0 ${risky ? "max-[1279px]:hidden" : "max-[1439px]:hidden"}`}
+            className={`text-muted q-mono text-[11px] whitespace-nowrap truncate max-w-[240px] min-w-0 ${risky ? "max-[1279px]:hidden" : "max-[1439px]:hidden"}`}
             title={addressLine}
             data-q-server-address
           >
@@ -89,7 +89,7 @@ export function StatusBar() {
         )}
         {tab?.sessionError && <span className="text-err truncate">{tab.sessionError}</span>}
         {tab?.sessionError && needsFile && (
-          <button type="button" className="q-btn h-[18px] px-1.5 text-[10.5px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
+          <button type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
       </div>
       <div className="flex items-center gap-4 text-muted whitespace-nowrap min-w-0">

@@ -2390,7 +2390,7 @@ describe("float columns are read in time-bounded slices (B1 follow-up)", () => {
   });
 });
 
-// ---- Fonts and readability (docs/plans/font-picker.md §4): whole-pixel sizes from the grid font, applied by
+// ---- Fonts and readability (ARCHITECTURE §12 "Fonts"): whole-pixel sizes from the grid font, applied by
 // src/app/fontEffects.ts once the font has loaded.
 describe("grid font", () => {
   const STACK = '"JetBrains Mono Variable", ' + MONO_FALLBACK;

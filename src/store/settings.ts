@@ -34,7 +34,7 @@ export interface Settings {
   /** Line comment prefix used on MySQL connections (`-- ` or `# `). */
   mysqlLineCommentStyle: "-- " | "# ";
   editorFontSize: number;
-  /** Editor font (docs/plans/font-picker.md): a preset id of src/theme/fonts.ts MONO_PRESETS. */
+  /** Editor font (ARCHITECTURE §12 "Fonts"): a preset id of src/theme/fonts.ts MONO_PRESETS. */
   editorFontFamily: string;
   /** The family name typed for the "custom" preset (sanitizeFontFamily: letters, digits, spaces and . _ - + & ' only, never a double quote or backslash). */
   editorFontCustom: string;

@@ -26,7 +26,7 @@ export function BusyStatus() {
           </span>
           {first.cancellable && (
             <button
-              type="button" className="q-btn h-[18px] px-1.5 text-[10.5px] shrink-0" data-q-busy-cancel
+              type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" data-q-busy-cancel
               aria-label={`Cancel: ${first.label}`} title="Stop it (nothing opens)"
               onClick={() => cancelBusy(first.id)}
             >

@@ -202,7 +202,7 @@ export function SettingsDialog({ close, page: initialPage, focus }: { close: () 
                   <Icon name={ICONS[p.id]} size={14} className="text-muted" />
                   <span className="truncate">{p.title}</span>
                   {searching && n !== undefined && (
-                    <span className="ml-auto text-[10.5px] text-muted tabular-nums" aria-label={n === 1 ? "1 result" : `${n} results`}>
+                    <span className="ml-auto text-[11px] text-muted tabular-nums" aria-label={n === 1 ? "1 result" : `${n} results`}>
                       {n || "·"}
                     </span>
                   )}

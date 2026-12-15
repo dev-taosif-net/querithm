@@ -153,7 +153,7 @@ export function StructuredLines({ view, label }: { view: StructuredView; label: 
       </div>
       <div
         ref={box}
-        className="flex-1 min-h-0 overflow-auto q-mono text-[11.5px] leading-[18px] text-fg relative focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        className="flex-1 min-h-0 overflow-auto q-mono text-[12px] leading-[18px] text-fg relative focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         tabIndex={0}
         role="region"
         aria-label={`Formatted ${label}`}

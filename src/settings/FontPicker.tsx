@@ -1,4 +1,4 @@
-// Settings → Appearance → Editor font / Results grid font → Font (docs/plans/font-picker.md §5). A select-only combobox
+// Settings → Appearance → Editor font / Results grid font → Font (ARCHITECTURE §12 "Fonts"). A select-only combobox
 // (WAI-ARIA APG pattern: focus stays on the combobox, the active option is aria-activedescendant), each option drawn in
 // its own face. Fonts that are not on this computer show "— not installed" and cannot be chosen; that is checked when
 // the list opens, never at start. "Other installed font…" shows a field for a typed family name, which is stored only

@@ -1,8 +1,9 @@
 # Font & Typography Audit — Cross-check — 2026-12-07
 
-**What this checks:** [docs/plans/font-typography-audit.md](../plans/font-typography-audit.md) (2026-12-02, written by
+**What this checks:** the font & typography audit (`docs/plans/font-typography-audit.md`, removed 2026-12-15, in git history; 2026-12-02, written by
 another AI against `9b7aa91`), re-checked against `dev` `f3fc9c2`.
-**Plan that follows from it:** [docs/plans/font-picker.md](../plans/font-picker.md).
+**Plan that follows from it:** the font picker plan (`docs/plans/font-picker.md`, finished and removed 2026-12-15). What was built:
+[ARCHITECTURE](../ARCHITECTURE.md) §12 "Fonts" and §16.
 
 **Method**
 - Static review of every claim (file:line, `rg` counts) on current `dev`.
@@ -110,4 +111,4 @@ window size and the same display scale.
 | Slice 2 "redraw on font load" | Keep, but the reason is font *switching* (Glide's caches), not first load. |
 | Slices 2–4 | Merged into the font-picker plan, with integer grid metrics derived from the chosen size. |
 
-All of this is planned in [font-picker.md](../plans/font-picker.md). Nothing was fixed in this change.
+All of this was planned in the font picker plan (see the top). Nothing was fixed in this change.

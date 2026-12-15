@@ -1,8 +1,8 @@
-// Applies the editor and results-grid font settings (docs/plans/font-picker.md §4, §6). Run by SettingsEffects (App.tsx)
+// Applies the editor and results-grid font settings (ARCHITECTURE §12 "Fonts"). Run by SettingsEffects (App.tsx)
 // whenever fontKey() changes: loads the chosen face(s) under a time limit, checks that an installed font is really there,
 // then sets the CSS variables, tells the Monaco editors (editors.ts, onFontsApplied) and publishes the grid's font
 // (results/gridScale.ts). Only the latest request applies. No Monaco import here: the Settings page reads useFontStatus.
-// The fonts last applied are also kept in the webview's own storage (querithm.fontBoot, plan §2) and drawn at start,
+// The fonts last applied are also kept in the webview's own storage (querithm.fontBoot) and drawn at start,
 // before the settings arrive from the engine, so a user with another font sees no switch at start.
 import { create } from "zustand";
 import { sanitizeSettings, useSettings } from "../store/settings";

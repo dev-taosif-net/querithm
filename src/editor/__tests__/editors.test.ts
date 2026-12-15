@@ -310,7 +310,7 @@ describe("models owned by another tab (notebook cells, Phase C3)", () => {
   });
 });
 
-// docs/plans/font-picker.md §4: one font for every Monaco editor, applied once the font has loaded (src/app/fontEffects.ts).
+// ARCHITECTURE §12 "Fonts": one font for every Monaco editor, applied once the font has loaded (src/app/fontEffects.ts).
 describe("editor font", () => {
   it("every editor follows the applied editor font — shared, spare, diff and viewer — then Monaco re-measures", async () => {
     const fx = await import("../../app/fontEffects");

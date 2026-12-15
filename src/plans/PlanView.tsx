@@ -46,7 +46,7 @@ const PlanNodeCard = memo(function PlanNodeCard({ data }: NodeProps<Node<PlanNod
         )}
       </div>
       <div className="text-[13px] font-bold text-fg mt-0.5 truncate" title={n.operator}>{n.operator}</div>
-      {n.objectName && <div className={`q-mono text-[10.5px] truncate ${hot ? "text-fg" : "text-ident"}`} title={n.objectName}>{n.objectName}</div>}
+      {n.objectName && <div className={`q-mono text-[11px] truncate ${hot ? "text-fg" : "text-ident"}`} title={n.objectName}>{n.objectName}</div>}
       <div className="mt-1 flex justify-between text-muted">
         <span>
           {n.actualRows != null ? (
@@ -285,7 +285,7 @@ function PlanTable({ nodes, selected, onSelect, label }: { nodes: { node: PlanNo
                 </td>
                 <td role="gridcell" className="px-3 py-1 text-right">{fmt(n.estRows)}</td>
                 <td role="gridcell" className="px-3 py-1 text-right">{n.actualRows != null ? fmt(n.actualRows) : "—"}</td>
-                <td role="gridcell" className="px-3 py-1 font-sans text-[11.5px]">
+                <td role="gridcell" className="px-3 py-1 font-sans text-[12px]">
                   {skew && <span className="text-err font-semibold mr-2">{skew} {(n.actualRows ?? 0) > n.estRows ? "more" : "fewer"} rows than estimated</span>}
                   {n.warnings.length > 0 && <span className="text-warn">{n.warnings.map((w) => w.message).join("; ")}</span>}
                 </td>

@@ -1,5 +1,5 @@
-// Settings → Appearance → Readability: a live preview of the editor and results-grid fonts (docs/plans/font-picker.md
-// §5). No Monaco instance: pre-split text in the current syntax colors, as SyntaxThemePicker draws its cards. Below it a
+// Settings → Appearance → Readability: a live preview of the editor and results-grid fonts (ARCHITECTURE §12 "Fonts"
+// and §16). No Monaco instance: pre-split text in the current syntax colors, as SyntaxThemePicker draws its cards. Below it a
 // DOM mini grid sized by gridMetrics and drawn with the grid's font stack. aria-hidden: the controls carry the meaning.
 import { useSyncExternalStore } from "react";
 import { useShallow } from "zustand/react/shallow";

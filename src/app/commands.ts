@@ -201,7 +201,7 @@ export const commands: Command[] = [
   { id: "view.zoomIn", title: "Interface scale: larger", keys: ["Ctrl+=", "Ctrl+Shift+="], category: "View", run: () => stepUiScale(1) },
   { id: "view.zoomOut", title: "Interface scale: smaller", keys: ["Ctrl+-"], category: "View", run: () => stepUiScale(-1) },
   { id: "view.zoomReset", title: "Interface scale: back to 100 %", keys: ["Ctrl+0"], category: "View", run: () => stepUiScale(0) },
-  // Fonts (docs/plans/font-picker.md §5): palette only. Ctrl+= / Ctrl+- / Ctrl+0 stay the interface scale above.
+  // Fonts (ARCHITECTURE §12 "Fonts"): palette only. Ctrl+= / Ctrl+- / Ctrl+0 stay the interface scale above.
   { id: "view.editorFontLarger", title: "Editor font: larger", category: "View", run: () => stepFontSize("editor", 1) },
   { id: "view.editorFontSmaller", title: "Editor font: smaller", category: "View", run: () => stepFontSize("editor", -1) },
   { id: "view.editorFontReset", title: "Editor font: reset", category: "View", run: () => stepFontSize("editor", 0) },

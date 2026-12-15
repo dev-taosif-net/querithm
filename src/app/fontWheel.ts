@@ -1,5 +1,5 @@
 // Ctrl+wheel over the SQL editor changes the editor font size, over a results grid the grid font size, one pixel per
-// wheel notch (docs/plans/font-picker.md §5). Elsewhere Ctrl+wheel does nothing in the desktop app: Tauri leaves
+// wheel notch (ARCHITECTURE §12 "Fonts"). Elsewhere Ctrl+wheel does nothing in the desktop app: Tauri leaves
 // zoomHotkeysEnabled off, so WebView2 is built with its zoom control off and never page-zooms on Ctrl+wheel; the
 // window's own scale stays Ctrl+= / Ctrl+- / Ctrl+0 (Interface scale). In a browser (dev bridge) the browser would zoom
 // the page, so the handled event is cancelled; that needs a non-passive listener, which React's onWheel is not.

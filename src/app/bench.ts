@@ -279,7 +279,7 @@ async function themeSwitch30(rounds = 3) {
 }
 
 /**
- * Metric 42 (docs/plans/font-picker.md §10): with 30 tabs open, the 12k-line procedure in front and (when the harness
+ * Metric 42 (ARCHITECTURE §14 row 42): with 30 tabs open, the 12k-line procedure in front and (when the harness
  * has run bigResult) a 1M-row grid below it, a font setting change (`set({...})`, Settings closed) → the frame showing
  * the new --font-editor and, on every mounted grid, the new data-q-grid-font and data-q-grid-row. Steps through the
  * bundled fonts, a size step and a row density step. Round 0 loads each font once and is reported apart (`firstLoad`):

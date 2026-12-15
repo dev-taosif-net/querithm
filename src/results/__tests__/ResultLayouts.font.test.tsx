@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// A stacked pane's fitted height follows a new results grid font at once (docs/plans/font-picker.md;
+// A stacked pane's fitted height follows a new results grid font at once (ARCHITECTURE §12 "Fonts";
 // formerly open item "font picker" (6)): the panes are memoized, so the row size is one of the props they compare.
 import { afterEach, describe, expect, it } from "vitest";
 import { act, cleanup, render } from "@testing-library/react";

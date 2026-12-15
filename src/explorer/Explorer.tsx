@@ -944,7 +944,7 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
         </>
       )}
       {kind !== "all" && (
-        <button className="shrink-0 h-4 pl-1.5 pr-1 rounded flex items-center gap-[3px] bg-accent/15 text-accent text-[10.5px]" aria-label={`Clear kind filter ${kindLabel(kind)}`} onClick={() => useExplorer.getState().set({ kind: "all" })}>
+        <button className="shrink-0 h-4 pl-1.5 pr-1 rounded flex items-center gap-[3px] bg-accent/15 text-accent text-[11px]" aria-label={`Clear kind filter ${kindLabel(kind)}`} onClick={() => useExplorer.getState().set({ kind: "all" })}>
           {kindLabel(kind)}
           <Icon name="close" size={9} />
         </button>
@@ -975,7 +975,7 @@ function Message({ icon, title, sub, action, tone = "muted" }: { icon: IconName;
     <div className="flex flex-col items-center gap-2 px-4 pt-7 pb-3 text-center">
       <Icon name={icon} size={22} className={tone === "err" ? "text-err" : "text-muted"} />
       <div className="text-[12px] font-semibold text-fg">{title}</div>
-      {sub && <div className="text-[11.5px] leading-snug text-muted max-w-[230px] break-words">{sub}</div>}
+      {sub && <div className="text-[12px] leading-snug text-muted max-w-[230px] break-words">{sub}</div>}
       {action && (
         <button className="q-btn mt-1" onClick={action.run}>
           {action.label}
@@ -1024,7 +1024,7 @@ function FirstRun() {
         {ENGINES_BY_PLACE.map((e) => <EngineLogo key={e} engine={e} size={26} mono />)}
       </div>
       <div className="text-[13px] font-semibold text-fg">No connections yet</div>
-      <div className="text-[11.5px] leading-snug text-muted max-w-[240px] text-balance">{FIRST_RUN_TEXT}</div>
+      <div className="text-[12px] leading-snug text-muted max-w-[240px] text-balance">{FIRST_RUN_TEXT}</div>
       <button className="q-btn q-btn-primary h-[28px] px-3.5 text-[12px]" onClick={() => useUi.getState().openDialog({ kind: "profile" })}>
         New connection…
       </button>
@@ -1256,7 +1256,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
           <span aria-hidden className="shrink-0 text-muted"><Icon name="folder" size={13} /></span>
           <span className="flex-1 min-w-0 truncate font-semibold text-fg">{r.name}</span>
           {r.prod > 0 && (
-            <span className="shrink-0 flex items-center gap-0.5 text-[10.5px]" style={{ color: "var(--q-env-prod)" }} title={`${r.prod} Production`}>
+            <span className="shrink-0 flex items-center gap-0.5 text-[11px]" style={{ color: "var(--q-env-prod)" }} title={`${r.prod} Production`}>
               <Icon name="shield" size={11} strokeWidth={2.25} />
               {r.prod}
             </span>
@@ -1269,7 +1269,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <span aria-hidden className="w-[7px] h-[7px] rounded-full shrink-0" style={{ background: `var(--q-env-${r.env})` }} />
-          <span className="text-[10.5px] font-bold tracking-wider flex-1 truncate">{ENV_TEXT[r.env]}</span>
+          <span className="text-[11px] font-bold tracking-wider flex-1 truncate">{ENV_TEXT[r.env]}</span>
           <span className="text-[10px] text-muted q-mono shrink-0">{r.count}</span>
         </>
       );
@@ -1308,8 +1308,8 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
         <>
           <Icon name="database" size={14} className={r.active ? "text-accent" : "text-muted"} />
           <span className={`flex-1 min-w-0 truncate ${r.active ? "font-bold text-fg" : r.state === "offline" ? "text-muted" : "text-fg"}`}>{r.db}</span>
-          {r.active && !view.narrow && <span className="shrink-0 h-4 px-[5px] rounded text-[9.5px] font-bold tracking-wide leading-4 text-accent bg-accent/15">ACTIVE</span>}
-          {r.state === "offline" && <span className="shrink-0 text-[10.5px] text-muted">{(r.dbState ?? "offline").toUpperCase()}</span>}
+          {r.active && !view.narrow && <span className="shrink-0 h-4 px-[5px] rounded text-[10px] font-bold tracking-wide leading-4 text-accent bg-accent/15">ACTIVE</span>}
+          {r.state === "offline" && <span className="shrink-0 text-[11px] text-muted">{(r.dbState ?? "offline").toUpperCase()}</span>}
           {(r.state === "loading" || r.state === "refreshing") && (
             <span className="shrink-0 flex items-center gap-1 text-[11px] text-muted">
               {!view.compact && (r.state === "loading" ? "Loading…" : "Refreshing…")}
@@ -1354,9 +1354,9 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="server" size={14} className="text-obj-synonym" />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg" title={r.server.note ? `${r.server.name} · ${r.server.note}` : r.server.name}>{r.server.name}</span>
+          <span className="flex-1 min-w-0 truncate text-fg" title={r.server.note ? `${r.server.name} · ${r.server.note}` : r.server.name}>{r.server.name}</span>
           {r.loading && <Icon name="spinner" size={12} className="shrink-0 text-muted animate-spin motion-reduce:animate-none" />}
-          {!r.loading && r.server.note && <span className="shrink-0 max-w-[45%] truncate text-[10.5px] text-muted">{r.server.note}</span>}
+          {!r.loading && r.server.note && <span className="shrink-0 max-w-[45%] truncate text-[11px] text-muted">{r.server.note}</span>}
           <RowBusy source={busySource.linkedServer(r.profileId, r.server.name)} compact={view.compact} />
         </>
       );
@@ -1365,7 +1365,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="database" size={14} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg" title={r.catalog.description ? `${catLabel} · ${r.catalog.description}` : catLabel}>{catLabel}</span>
+          <span className="flex-1 min-w-0 truncate text-fg" title={r.catalog.description ? `${catLabel} · ${r.catalog.description}` : catLabel}>{catLabel}</span>
           {r.loading && <Icon name="spinner" size={12} className="shrink-0 text-muted animate-spin motion-reduce:animate-none" />}
         </>
       );
@@ -1374,7 +1374,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={r.table.kind === "view" ? "view" : "table"} size={14} className={r.table.kind === "view" ? "text-obj-view" : "text-obj-table"} />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg" title={linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name)}>
+          <span className="flex-1 min-w-0 truncate text-fg" title={linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name)}>
             {r.table.schema && <span className="text-muted">{r.table.schema}.</span>}
             {r.table.name}
           </span>
@@ -1384,7 +1384,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="schema" size={14} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg">{r.schema}</span>
+          <span className="flex-1 min-w-0 truncate text-fg">{r.schema}</span>
           <span className="shrink-0 text-[10px] text-muted q-mono">{r.count.toLocaleString("en-US")}</span>
         </>
       );
@@ -1402,8 +1402,8 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <span className="flex-1 min-w-0 h-5 flex items-center gap-[5px] pl-1.5 pr-1 rounded border border-accent bg-bg">
           <Icon name="filter" size={11} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg">{r.text}</span>
-          <span className="shrink-0 text-[10.5px] text-muted">{`${r.shown.toLocaleString("en-US")} of ${r.total.toLocaleString("en-US")}`}</span>
+          <span className="flex-1 min-w-0 truncate text-fg">{r.text}</span>
+          <span className="shrink-0 text-[11px] text-muted">{`${r.shown.toLocaleString("en-US")} of ${r.total.toLocaleString("en-US")}`}</span>
           <span aria-hidden className="shrink-0 text-muted hover:text-fg" title="Clear filter (Esc)" onClick={(e) => { e.stopPropagation(); handlers.clearFilter(r.catKey); }}>
             <Icon name="close" size={10} />
           </span>
@@ -1413,12 +1413,12 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={ICON_OF[r.obj.kind] ?? "table"} size={14} className={OBJ_COLOR[r.obj.kind]} />
-          <span className="flex-1 min-w-0 truncate q-mono text-[11.5px] text-fg" title={`${r.obj.schema ? `${r.obj.schema}.` : ""}${r.obj.name} (${r.obj.kind})`}>
+          <span className="flex-1 min-w-0 truncate text-fg" title={`${r.obj.schema ? `${r.obj.schema}.` : ""}${r.obj.name} (${r.obj.kind})`}>
             {!r.bare && r.obj.schema && <span className="text-muted">{r.obj.schema}.</span>}
             {r.obj.name}
           </span>
-          {r.obj.kind === "packageBody" && <span className="shrink-0 text-[10.5px] text-muted">body</span>}
-          {r.obj.note && <span className={`shrink-0 max-w-[45%] truncate text-[10.5px] ${/\binvalid\b/.test(r.obj.note) ? "text-warn" : "text-muted"}`} title={r.obj.note}>{r.obj.note}</span>}
+          {r.obj.kind === "packageBody" && <span className="shrink-0 text-[11px] text-muted">body</span>}
+          {r.obj.note && <span className={`shrink-0 max-w-[45%] truncate text-[11px] ${/\binvalid\b/.test(r.obj.note) ? "text-warn" : "text-muted"}`} title={r.obj.note}>{r.obj.note}</span>}
           <RowBusy source={busySource.object(r.profileId, r.db, r.obj)} compact={view.compact} />
         </>
       );
@@ -1428,8 +1428,8 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={r.icon as IconName} size={12} className={TONE[r.tone] ?? "text-muted"} />
-          <span className="shrink-0 max-w-[70%] truncate q-mono text-[11.5px] text-fg" title={`${r.text} ${r.detail ?? ""}`}>{r.text}</span>
-          {r.detail && <span className="min-w-0 truncate q-mono text-[10.5px] text-muted" title={`${r.text} ${r.detail}`}>{r.detail}</span>}
+          <span className="shrink-0 max-w-[70%] truncate text-fg" title={`${r.text} ${r.detail ?? ""}`}>{r.text}</span>
+          {r.detail && <span className="min-w-0 truncate q-mono text-[11px] text-muted" title={`${r.text} ${r.detail}`}>{r.detail}</span>}
         </>
       );
     case "note":

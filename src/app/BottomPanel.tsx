@@ -129,7 +129,7 @@ function PanelHeader({ tab, width }: { tab: TabState; width: PanelWidth }) {
                 <Icon name={v.icon} size={14} strokeWidth={2} />
                 {!iconOnly && <span>{v.label}</span>}
                 {b && (
-                  <span className={`px-[5px] rounded-full q-mono text-[10.5px] leading-4 font-semibold flex items-center gap-0.5 ${b.tone === "err" ? "bg-err/(--q-toast-alpha) text-err" : b.tone === "ok" ? "bg-ok/(--q-toast-alpha) text-ok" : "bg-raised text-muted"}`}>
+                  <span className={`px-[5px] rounded-full q-mono text-[11px] leading-4 font-semibold flex items-center gap-0.5 ${b.tone === "err" ? "bg-err/(--q-toast-alpha) text-err" : b.tone === "ok" ? "bg-ok/(--q-toast-alpha) text-ok" : "bg-raised text-muted"}`}>
                     {b.tone === "err" && <Icon name="errorCircle" size={10} strokeWidth={2.25} />}
                     {b.text}
                   </span>
@@ -176,7 +176,7 @@ function RunPicker({ tab, compact }: { tab: TabState; compact: boolean }) {
       <button
         ref={btn}
         type="button"
-        className={`self-center h-[22px] px-1.5 mr-1 flex items-center gap-1.5 rounded border text-[11.5px] shrink-0 ${older ? "border-warn/60" : "border-line"} ${toolView ? "text-muted" : "text-fg hover:bg-hover"}`}
+        className={`self-center h-[22px] px-1.5 mr-1 flex items-center gap-1.5 rounded border text-[12px] shrink-0 ${older ? "border-warn/60" : "border-line"} ${toolView ? "text-muted" : "text-fg hover:bg-hover"}`}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Shown run: ${label}`}
@@ -187,10 +187,10 @@ function RunPicker({ tab, compact }: { tab: TabState; compact: boolean }) {
       >
         <Icon name="history" size={13} strokeWidth={2} />
         <span>{compact ? `${pos}/${total}` : `Run ${pos} of ${total}`}</span>
-        {!compact && cur && <span className="q-mono text-[10.5px] text-muted">{clock(cur.startedAt)}</span>}
+        {!compact && cur && <span className="q-mono text-[11px] text-muted">{clock(cur.startedAt)}</span>}
         {older && <span className="px-1 rounded bg-warn/(--q-toast-alpha) text-warn text-[10px] font-semibold">older</span>}
         {errs > 0 && (
-          <span className="flex items-center gap-0.5 text-err text-[10.5px] font-semibold">
+          <span className="flex items-center gap-0.5 text-err text-[11px] font-semibold">
             <Icon name="errorCircle" size={10} strokeWidth={2.25} />
             {errs}
           </span>

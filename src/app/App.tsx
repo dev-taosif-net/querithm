@@ -182,7 +182,7 @@ function SettingsEffects() {
   useLayoutEffect(() => void (document.documentElement.dataset.tabLayout = tabLayout), [tabLayout]);
   const display = useSettings((s) => `${s.minimap}|${s.wordWrap}|${s.reducedDecorations}`);
   useEffect(() => refreshEditorOptions(), [display]);
-  // Editor and grid fonts (docs/plans/font-picker.md §4): applied once the chosen font has loaded (at most 3 s), the
+  // Editor and grid fonts (ARCHITECTURE §12 "Fonts"): applied once the chosen font has loaded (at most 3 s), the
   // latest change winning. One primitive key, so nothing else re-renders on a font change. Before the settings load,
   // the fonts of the last run (querithm.fontBoot), so the loaded ones change nothing; kept again only once loaded.
   const fonts = useSettings((s) => fontKey(shownFonts(s)));

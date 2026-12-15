@@ -225,7 +225,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
 
   if (locked) {
     return (
-      <span className="flex items-center gap-1.5 h-[22px] px-2 rounded border border-line text-[11.5px] text-muted shrink-0" title={locked} data-q-ledger-locked>
+      <span className="flex items-center gap-1.5 h-[22px] px-2 rounded border border-line text-[12px] text-muted shrink-0" title={locked} data-q-ledger-locked>
         <Icon name="lock" size={12} strokeWidth={2} />
         {cur.text}
       </span>
@@ -239,7 +239,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
         <button
           ref={listBtn}
           type="button"
-          className="flex items-center gap-1.5 h-[22px] pl-1 pr-1.5 rounded border border-accent bg-row-sel text-[11.5px] font-semibold text-fg min-w-0"
+          className="flex items-center gap-1.5 h-[22px] pl-1 pr-1.5 rounded border border-accent bg-row-sel text-[12px] font-semibold text-fg min-w-0"
           aria-haspopup="menu"
           aria-expanded={listOpen}
           aria-label={`${label}: ${cur.aria}. ${chips.length} in all`}
@@ -250,7 +250,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           <Icon name="chevron" size={11} strokeWidth={2} />
         </button>
         {firstError && (
-          <button type="button" className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[11.5px] shrink-0" aria-label={firstError.aria} title={firstError.title ?? firstError.aria} onClick={() => onSelect(firstError.key, { ctrl: false })}>
+          <button type="button" className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[12px] shrink-0" aria-label={firstError.aria} title={firstError.title ?? firstError.aria} onClick={() => onSelect(firstError.key, { ctrl: false })}>
             <Icon name="errorCircle" size={12} strokeWidth={2} />
             {chips.filter((c) => c.error).length}
           </button>
@@ -298,7 +298,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
             aria-label={c.aria + (cmp ? ", compared" : "")}
             title={c.title}
             data-q-chip={c.key}
-            className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[11.5px] shrink-0 ${cmp ? "border-dashed" : ""} ${
+            className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
               c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
             }`}
             onClick={(e) => click(e, c.key)}
@@ -313,7 +313,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
             <Icon name={c.icon} size={12} strokeWidth={2} />
             <span>{c.text}</span>
             {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
-            {c.delta && <span className="text-muted font-normal q-mono text-[10.5px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
+            {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
           </button>
         );
       })}

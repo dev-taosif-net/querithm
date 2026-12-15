@@ -89,7 +89,7 @@ export function GoToColumnPopover({ columns, anchor, inside, onPick, onClose }: 
       ref={pop}
       role="dialog"
       aria-label="Go to column"
-      className="q-popover-in fixed z-50 bg-raised border border-line rounded shadow-xl flex flex-col text-[11.5px]"
+      className="q-popover-in fixed z-50 bg-raised border border-line rounded shadow-xl flex flex-col text-[12px]"
       style={{ ...pos, width: WIDTH, maxWidth: "calc(100vw - 8px)" }}
       data-q-goto-column-box
       onBlur={(e) => {
@@ -181,7 +181,7 @@ export function GoToColumnPopover({ columns, anchor, inside, onPick, onClose }: 
           </div>
         )}
       </div>
-      <div className="px-2.5 h-[22px] border-t border-line flex items-center gap-2 text-[10.5px] text-muted shrink-0">
+      <div className="px-2.5 h-[22px] border-t border-line flex items-center gap-2 text-[11px] text-muted shrink-0">
         <span>{q.trim() ? `${NUMBER.format(matches.length)} of ${NUMBER.format(total)} columns match` : `${NUMBER.format(total)} columns`}</span>
         <span aria-hidden className="ml-auto">↑↓ choose · Enter go · Esc close</span>
       </div>

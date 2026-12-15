@@ -289,7 +289,7 @@ describe("UI colors the syntax theme never touches", () => {
   });
 });
 
-// docs/plans/font-picker.md §2: a font without an italic face (JetBrains Mono) draws no token slanted.
+// ARCHITECTURE §12 "Fonts": a font without an italic face (JetBrains Mono) draws no token slanted.
 describe("italic off for a font without an italic face", () => {
   it("withoutItalic keeps bold and underline, drops italic", async () => {
     const { withoutItalic } = await import("../syntaxTheme");

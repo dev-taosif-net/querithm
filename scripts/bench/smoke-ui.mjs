@@ -1073,7 +1073,7 @@ try {
     await page.keyboard.press("Escape"); // clears the search, keeps the dialog
     if (!(await page.evaluate(() => !!document.querySelector('[role="dialog"] [role="tablist"]')))) errors.push("Escape in the settings search closed the dialog");
   }
-  // Fonts (docs/plans/font-picker.md §5): Appearance → Readability → Large reaches the editor (15 px) and, once a grid
+  // Fonts (ARCHITECTURE §12 "Fonts"): Appearance → Readability → Large reaches the editor (15 px) and, once a grid
   // is drawn with the new metrics, the grid's rows; a typed font that is not installed is reported; Reset fonts puts the
   // defaults back so the rest of the run sees the usual sizes.
   {

@@ -56,7 +56,7 @@ export function HistoryPane({ model }: { model: MonitorModel }) {
   };
   const tick = index != null ? ticks[index] : undefined;
   return (
-    <div className="flex-1 min-h-0 flex flex-col text-[11.5px]">
+    <div className="flex-1 min-h-0 flex flex-col text-[12px]">
       <div className="px-3 py-2 border-b border-line flex items-center gap-3 flex-wrap">
         <span className="text-muted">History: {ticks.length} ticks{hist ? `, ${bytes(hist.bytes)}` : ""}{hist?.capHit ? " (memory cap reached: oldest dropped)" : ""}</span>
         <select className="q-input h-[22px] py-0" value={hist?.retentionMinutes ?? 10}

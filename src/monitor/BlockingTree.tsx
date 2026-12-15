@@ -53,7 +53,7 @@ export function BlockingTree({ model, actions }: { model: MonitorModel; actions:
   return (
     <div
       ref={box}
-      className="flex-1 min-h-0 overflow-auto outline-none text-[11.5px] q-mono"
+      className="flex-1 min-h-0 overflow-auto outline-none text-[12px] q-mono"
       tabIndex={0}
       role="tree"
       aria-label="Blocking tree"

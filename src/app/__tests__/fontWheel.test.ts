@@ -1,4 +1,4 @@
-// docs/plans/font-picker.md §5: Ctrl+wheel over the editor or a grid steps that surface's font size, one pixel per
+// ARCHITECTURE §12 "Fonts": Ctrl+wheel over the editor or a grid steps that surface's font size, one pixel per
 // notch, and is cancelled so neither the page (a browser's zoom) nor Monaco / Glide (scrolling) also reacts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fontWheelHandler, installFontWheel, WHEEL_GESTURE_MS, WHEEL_STEP_PX } from "../fontWheel";

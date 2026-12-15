@@ -89,7 +89,7 @@ function Card({ icon, title, text, action }: { icon: "plug" | "step" | "unavaila
       <span className="text-muted pt-0.5"><Icon name={icon} size={26} strokeWidth={1.75} /></span>
       <div className="space-y-2">
         <div className="text-[13px] font-semibold text-fg">{title}</div>
-        <p className="text-[12.5px] text-muted leading-relaxed m-0">{text}</p>
+        <p className="text-[13px] text-muted leading-relaxed m-0">{text}</p>
         {action && (
           <button type="button" className="q-btn q-btn-primary h-[24px]" onClick={action.run}>
             {action.label}

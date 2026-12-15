@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// docs/plans/font-picker.md §4 and §6: fonts are applied once loaded, the latest request wins, and a font that is not
+// ARCHITECTURE §12 "Fonts": fonts are applied once loaded, the latest request wins, and a font that is not
 // there or does not load is drawn with the default stack while its status says so.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {

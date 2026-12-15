@@ -126,7 +126,7 @@ export const settingDefs: SettingDef[] = [
     // The layout is laid out for windows of at least 960 × 560; scaled up, the window needs as much more room.
     note: (s) => (s.uiScale > 100 ? `At ${s.uiScale} % the layout has the room of the smallest window (960 × 560) only in a window of at least ${Math.round(9.6 * s.uiScale)} × ${Math.round(5.6 * s.uiScale)}.` : null),
   },
-  // Appearance › Readability, Editor font, Results grid font (docs/plans/font-picker.md §5).
+  // Appearance › Readability, Editor font, Results grid font (ARCHITECTURE §12 "Fonts").
   {
     id: "readability", keys: [], page: "appearance", group: "Readability", label: "Text size",
     description: "Sets the editor and results grid sizes, line spacing and grid density together. Fonts and weight stay as they are. The preview shows the result.",

@@ -166,7 +166,7 @@ function EditorStrip({ tabId, vertical }: { tabId: string; vertical: boolean }) 
     );
   }
   return (
-    <div className="absolute inset-0 z-10 bg-panel border-b border-line px-3 flex items-center gap-3 text-[11.5px]" data-q-editor-strip>
+    <div className="absolute inset-0 z-10 bg-panel border-b border-line px-3 flex items-center gap-3 text-[12px]" data-q-editor-strip>
       <span className="text-muted shrink-0">Editor</span>
       <span className="q-mono text-fg truncate min-w-0">{first || "(empty)"}</span>
       <button type="button" className="q-btn h-[20px] ml-auto shrink-0" onClick={() => toggleMaximize(tabId)} title="Restore the editor (Ctrl+Shift+R)">

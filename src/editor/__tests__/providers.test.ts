@@ -8,7 +8,7 @@ import { useConnections } from "../../store/connections";
 import { snapKey, useSnapshots } from "../../store/snapshots";
 import { useSnippets } from "../../snippets/snippetStore";
 import { buildSchemaIndex } from "../completion/schemaIndex";
-import { DIALECTS, DIALECT_LIST } from "../../engines";
+import { dialectOf, DIALECTS, DIALECT_LIST, ENGINE_LIST } from "../../engines";
 import { scan } from "../completion/scanner";
 import { expressionStartsAt } from "../completion/expressionStart";
 
@@ -1550,6 +1550,102 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
   });
 
+  // Regression (2026-12-15, found by smoke-ui): the request sent for `v` covers the longer word typed meanwhile. Tier 1
+  // listed a few keywords for `v` and nothing for `v_enter`, so Monaco had closed the list by itself; the answer then
+  // still went by `v`'s keywords, took the list for one the user had closed, and the variable was never offered.
+  describe.each(DIALECT_LIST)("%s: an answer asked for with a shorter word", (dialect) => {
+    const lang = DIALECTS[dialect].language;
+    const item = { label: "s_zz_total", kind: "variable", detail: "numeric", isSnippet: false };
+    /** Types each word after `where ` (Monaco asks for a list each time), does `then`, and lets the answer arrive. */
+    async function typeOn(words: string[], then?: (editor: FakeEditor, m: FakeModel) => void) {
+      P.resetTier2Cache();
+      const { editor } = setup();
+      rpc.mockResolvedValue([item]);
+      const head = "select * from t where ";
+      const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+      const tabId = `cover-${dialect}`;
+      useProfiles.setState({ profiles: [{ id: "cov", engine, environment: "dev" } as never] });
+      useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "cov", database: "d" } as never } });
+      const m = new FakeModel(head, lang, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+      m.tabId = tabId;
+      const idx = buildSchemaIndex({ profileId: "cov", database: "d", status: "fresh", fks: [], objects: [
+        { id: 1, schema: "x", name: "t", kind: "table", columns: [{ name: "id", type: "int", nullable: false, identity: false, computed: false, pk: true, ordinal: 1 }] }] }, dialect, ["d"]);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("cov", "d")]: { key: snapKey("cov", "d"), profileId: "cov", database: "d", status: "fresh", index: idx, version: 1 } } });
+      editor.model = m;
+      const listed: number[] = [];
+      for (const w of words) {
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        listed.push(completion(lang).provideCompletionItems(m, pos(m, m.text.length)).suggestions.length);
+      }
+      then?.(editor, m);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(1);
+      useProfiles.setState({ profiles: [] });
+      return { editor, listed, m };
+    }
+
+    it("opens the list when the word typed since has nothing from tier 1", async () => {
+      const { editor, listed } = await typeOn(["s", "s_", "s_zz"]);
+      expect(listed[0]).toBeGreaterThan(0);
+      expect(listed[2]).toBe(0);
+      expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    });
+
+    it.each([";", ",", ")", "=", "\n", " "])("stays closed when %j was typed after the word", async (after) => {
+      const { editor } = await typeOn(["s", "s_zz"], (e, m) => {
+        m.setValue(m.text + after);
+        e.position = m.getPositionAt(m.text.length);
+      });
+      expect(editor.triggered).toEqual([]);
+    });
+
+    it("stays closed when the cursor moved back into the word", async () => {
+      const { editor } = await typeOn(["s", "s_zz"], (e, m) => { e.position = m.getPositionAt(m.text.length - 2); });
+      expect(editor.triggered).toEqual([]);
+    });
+
+    it("opens the list over an older answer whose items do not match the word", async () => {
+      const { editor, m } = await typeOn(["s"]); // answered: s_zz_total
+      expect(editor.triggered).toEqual([]);
+      rpc.mockResolvedValue([{ ...item, label: "w_qq_total" }]);
+      m.setValue("select * from t where w_qq");
+      editor.position = m.getPositionAt(m.text.length);
+      useProfiles.setState({ profiles: [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never] });
+      const shown = completion(lang).provideCompletionItems(m, pos(m, m.text.length)).suggestions;
+      expect(shown.map((x: any) => x.label.label ?? x.label)).toEqual(["s_zz_total"]); // Monaco filters it out
+      await vi.advanceTimersByTimeAsync(130);
+      expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+      useProfiles.setState({ profiles: [] });
+    });
+
+    it("stays closed after an accepted row that only Monaco's fuzzy filter kept from an older answer", async () => {
+      const { editor, m } = await typeOn(["s_zz"]); // answered: s_zz_total
+      editor.triggered.length = 0;
+      useProfiles.setState({ profiles: [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never] });
+      const head = "select * from t where ";
+      for (const w of ["s", "szl"]) {
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "s_zz_total"); // accepted with Tab: Monaco asks for nothing
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(2);
+      expect(editor.triggered).toEqual([]);
+      useProfiles.setState({ profiles: [] });
+    });
+
+    it("stays closed while tier 1 still lists items for the word (the user closed or accepted that list), and after Escape", async () => {
+      expect((await typeOn(["s", "su"])).editor.triggered).toEqual([]);
+      fake.created.length = 0;
+      P.cancelTier2();
+      rpc.mockReset();
+      expect((await typeOn(["s", "s_zz"], (e) => e.pressKey(fake.monaco.KeyCode.Escape))).editor.triggered).toEqual([]);
+    });
+  });
+
   it("an Escape before the request does not block the next word's list", async () => {
     const { m, editor } = setup();
     editor.pressKey(fake.monaco.KeyCode.Escape);
@@ -1570,6 +1666,20 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(P.cursorInWord(e as never, m as never, 14, "ord")).toBe(false);
     e.position = null;
     expect(P.cursorInWord(e as never, m as never, 14, "ord")).toBe(false);
+    const at = (text: string, typed: string, off = text.length) => {
+      const q = doc("tsql", text);
+      e.position = q.getPositionAt(off);
+      return P.cursorInWord(e as never, q as never, 0, typed);
+    };
+    for (const [text, typed] of [["@v1", "@"], ["#tmp", "#t"], ["$1", "$"], ["[a-b", "[a"], ['"a-b', '"a'], ["`a-b", "`"], ["été", "é"], ["e\u0301te\u0301", "e"], ["নাম", "ন"], ["", ""]]) expect(at(text, typed), text).toBe(true);
+    for (const [text, typed] of [["v1;", "v"], ["v1,", "v"], ["v1.x", "v"], ["[a]", "[a"], ['"a"', '"a']]) expect(at(text, typed), text).toBe(false);
+    expect(at("v_zz", "v", 2)).toBe(false); // moved back into the word
+    expect(at("vtotal", "v", 1)).toBe(true); // one character typed right before a word
+  });
+
+  it("holdsInOrder: the characters of the word in order, ignoring case", () => {
+    for (const [label, word] of [["OrderDetail", "odl"], ["v_total", ""], ["V_Total", "v_t"]]) expect(P.holdsInOrder(label, word)).toBe(true);
+    for (const [label, word] of [["OrderDetail", "ldo"], ["s_zz_total", "w_qq"], ["aa", "aaa"], ["", "a"]]) expect(P.holdsInOrder(label, word)).toBe(false);
   });
 });
 

@@ -320,7 +320,7 @@ function TlsCertDialog({ d }: { d: Extract<Dialog, { kind: "tlsCert" }> }) {
           {c.detail && <div className="break-words"><span className="text-muted">Detail:</span> {escapeForDisplay(c.detail)}</div>}
         </div>
         {canRecover && (
-          <p className="text-[11.5px] text-muted" style={isProd ? { color: "var(--q-env-prod)" } : undefined}>
+          <p className="text-[12px] text-muted" style={isProd ? { color: "var(--q-env-prod)" } : undefined}>
             {isProd
               ? "This is a Production connection. Continuing keeps TLS encryption on, but skips certificate verification."
               : "Traffic stays encrypted with TLS, but the server's identity is not verified against a trusted CA."}
@@ -945,8 +945,8 @@ function HistoryDialog({ close }: { close: () => void }) {
               aria-busy={opening === h.id || undefined}
               onClick={() => void openEntry(h)}
             >
-              {opening === h.id && <div aria-hidden className="text-[10.5px] text-muted mb-1">Opening the full statement…</div>}
-              <div className="flex justify-between text-[10.5px] text-muted mb-1">
+              {opening === h.id && <div aria-hidden className="text-[11px] text-muted mb-1">Opening the full statement…</div>}
+              <div className="flex justify-between text-[11px] text-muted mb-1">
                 <span className="flex items-start gap-1.5 min-w-0">
                   {p && <span className="mt-[1px] flex shrink-0"><EngineLogo engine={p.engine} size={12} /></span>}
                   <span className="min-w-0">
@@ -957,8 +957,8 @@ function HistoryDialog({ close }: { close: () => void }) {
                   {h.status} · {h.elapsedMs} ms{h.rowsAffected != null ? ` · ${h.rowsAffected} rows` : ""}
                 </span>
               </div>
-              <div className="q-mono text-[11.5px] text-fg whitespace-pre-wrap line-clamp-3">{h.sql}</div>
-              {h.sqlTruncated && <div className="text-[10.5px] text-muted mt-0.5">… {h.sqlLength.toLocaleString()} characters in all</div>}
+              <div className="q-mono text-[12px] text-fg whitespace-pre-wrap line-clamp-3">{h.sql}</div>
+              {h.sqlTruncated && <div className="text-[11px] text-muted mt-0.5">… {h.sqlLength.toLocaleString()} characters in all</div>}
             </button>
           );
         })}
@@ -1005,7 +1005,7 @@ function DependenciesDialog({ d, close }: { d: Extract<Dialog, { kind: "dependen
               <div className="text-[10px] font-bold uppercase text-muted mb-1">{k === "uses" ? "Uses" : "Used by"} ({groups[k].length})</div>
               <div className="space-y-0.5">
                 {groups[k].map((x, i) => (
-                  <button key={i} className="w-full text-left px-2 py-1 rounded hover:bg-raised q-mono text-[11.5px]" onClick={() => open(x)}>
+                  <button key={i} className="w-full text-left px-2 py-1 rounded hover:bg-raised q-mono text-[12px]" onClick={() => open(x)}>
                     <span className="text-muted">{x.object.kind}</span> {x.object.database ? `${x.object.database}.` : ""}{x.object.schema}.{x.object.name}
                   </button>
                 ))}

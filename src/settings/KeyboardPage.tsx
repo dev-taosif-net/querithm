@@ -200,7 +200,7 @@ export function KeyboardPage({ query, setQuery, announce }: { query: string; set
                         {keys.map((k, i) => (
                           <Fragment key={i}>
                             {i > 0 && (
-                              <span className="text-[10.5px] text-muted" aria-hidden>
+                              <span className="text-[11px] text-muted" aria-hidden>
                                 or
                               </span>
                             )}

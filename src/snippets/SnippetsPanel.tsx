@@ -82,7 +82,7 @@ export function SnippetsPanel({ close }: { close: () => void }) {
                 onClick={() => setSelected(s.id)}
                 onDoubleClick={() => insertSnippet(s) && close()}
               >
-                <span className="q-mono text-[11.5px] text-fg">{s.prefix}</span>
+                <span className="q-mono text-[12px] text-fg">{s.prefix}</span>
                 <span className="text-muted truncate">{s.title}</span>
                 <span className="ml-auto text-[10px] text-muted">{s.builtIn ? "built-in" : dialectLabel(s.dialect)}</span>
               </button>
@@ -106,7 +106,7 @@ export function SnippetsPanel({ close }: { close: () => void }) {
                   )}
                 </span>
               </div>
-              <pre className="flex-1 overflow-auto p-3 q-mono text-[11.5px] text-fg/90 whitespace-pre-wrap" aria-label="Snippet body">{current.body}</pre>
+              <pre className="flex-1 overflow-auto p-3 q-mono text-[12px] text-fg/90 whitespace-pre-wrap" aria-label="Snippet body">{current.body}</pre>
             </>
           ) : (
             <div className="p-4 text-muted">Select a snippet.</div>

@@ -113,7 +113,7 @@ function RetentionHelp({ policy }: { policy: string }) {
     {open && createPortal(
       <div
         ref={pop} id={`${id}-help`} role="region" aria-labelledby={`${id}-title`}
-        className="q-popover-in fixed z-50 overflow-y-auto rounded-md border border-line bg-panel shadow-xl p-3 text-[11.5px] leading-snug" style={pos}
+        className="q-popover-in fixed z-50 overflow-y-auto rounded-md border border-line bg-panel shadow-xl p-3 text-[12px] leading-snug" style={pos}
         onMouseDown={(e) => e.preventDefault()}
       >
         <div id={`${id}-title`} className="text-[12px] font-semibold text-fg mb-2">How long Querithm remembers your password</div>
@@ -123,7 +123,7 @@ function RetentionHelp({ policy }: { policy: string }) {
               <dt className="flex items-center gap-2 text-fg font-medium">
                 {o.label}
                 <span className="px-1.5 rounded-full border border-line text-[10px] font-normal text-muted">{o.where}</span>
-                {o.value === policy && <span className="ml-auto text-[10.5px] font-normal text-accent">Selected</span>}
+                {o.value === policy && <span className="ml-auto text-[11px] font-normal text-accent">Selected</span>}
               </dt>
               <dd className="m-0 mt-0.5 text-muted">{o.details}</dd>
             </div>
@@ -214,6 +214,6 @@ export function PasswordRetention({ profile, onChange, compact = false, describe
         </label>
       </div>}
     </div>}
-    <p className="text-[10.5px] text-muted">{explain(policy)}</p>
+    <p className="text-[11px] text-muted">{explain(policy)}</p>
   </div>;
 }

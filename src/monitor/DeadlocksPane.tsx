@@ -48,7 +48,7 @@ export function DeadlocksPane({ model, profileId, engine }: { model: MonitorMode
         {refresh}
       </div>
       <div className="flex-1 min-h-0 flex">
-        <div className="w-[300px] shrink-0 border-r border-line overflow-auto text-[11.5px]" data-testid="deadlock-list">
+        <div className="w-[300px] shrink-0 border-r border-line overflow-auto text-[12px]" data-testid="deadlock-list">
           {all.map((e) => (
             <button key={e.id} className={`block w-full text-left px-3 py-1.5 border-b border-line/50 ${ev?.id === e.id ? "bg-accent/15 q-hl" : "hover:bg-hover"}`} onClick={() => setSelected(e.id)}>
               <div className="text-fg">{new Date(e.at).toLocaleString()}</div>
@@ -108,7 +108,7 @@ function DeadlockDetail({ event, model, profileId, engine }: { event: DeadlockEv
       </div>
       <div className="flex-1 min-h-0 overflow-auto">
         <DeadlockGraph event={event} engine={engine} />
-        <div className="p-3 space-y-2 text-[11.5px]">
+        <div className="p-3 space-y-2 text-[12px]">
           {event.processes.map((p) => <ProcessCard key={p.id} p={p} profileId={profileId} engine={engine} />)}
         </div>
       </div>

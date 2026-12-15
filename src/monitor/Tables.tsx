@@ -48,7 +48,7 @@ export function VirtualTable<T>({ rows, columns, rowKey, initialSort, onRowClick
   const last = Math.min(sorted.length, Math.ceil((scroll + height) / ROW) + 5);
   const total = columns.reduce((s, c) => s + c.width, 0);
   return (
-    <div ref={box} className="flex-1 min-h-0 overflow-auto text-[11.5px]" onScroll={(e) => setScroll((e.target as HTMLDivElement).scrollTop)} data-testid={testId}>
+    <div ref={box} className="flex-1 min-h-0 overflow-auto text-[12px]" onScroll={(e) => setScroll((e.target as HTMLDivElement).scrollTop)} data-testid={testId}>
       <div style={{ minWidth: total }}>
         <div className="flex sticky top-0 z-10 bg-panel border-b border-line font-semibold text-muted" style={{ height: ROW }}>
           {columns.map((c) => (

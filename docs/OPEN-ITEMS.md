@@ -9,6 +9,15 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-14 · App icons test · three small gaps (review round 3 nits; the review loop's 3-round cap was reached).** In `scripts/__tests__/appIcons.test.ts`: (1) the PNG signature check has no message, so an ICO packed with BMP frames (ImageMagick's default below 256 px) fails as a bare "expected false to be true"; (2) the loose-PNG loop does not check the image is square, while `expectWholeMark` uses the width for the vertical limits; (3) `icoFrames` / `icnsPngFrames` call `expect` while the tests are collected, so a bad header is a file-level error, not a named failure. And `docs/brand/README.md` says "any tool that packs PNGs into an ICO will do", but the test needs 8-bit RGBA PNG frames. Next: add the message and the square check, move the parsing into a test, reword the README; `npx vitest run scripts/__tests__/appIcons.test.ts` stays green.
 - **2026-12-14 · Vitest gate · UI tests timed out at 5 s in one full run (machine load).** In a full `pnpm vitest run` (Docker fixture up), `ProfileEditor.oracle.test.tsx`, `profileEditor.ssh-paste.test.tsx`, `profileEditor.tls-recovery.test.tsx` and `FontSettingsPage.test.tsx` timed out (plus `perf.test.ts` #4b mySql at 28 ms vs 15, see the bench/test gate entry below); all 200 tests of those files passed when run alone. Next: re-run the full Vitest suite with the Docker fixture stopped; if they still time out, profile the slowest case.
 
+## Suggestion list after fast typing (2026-12-15)
+
+Left open by the fix that opens the list when the answer for a shorter word arrives late (`scheduleTier2` / `cursorInWord`, `src/editor/providers.ts`).
+
+- **2026-12-15 · PostgreSQL / CockroachDB routine bodies · two narrow cases of the late answer (pre-existing, found by the review).** (1) A lone `$` (`RETURN $`): the empty prefix counts tier 1's keywords as listed although Monaco filters them all out against `$`, so the late `$1` / `$2` answer opens no list until the next key. (2) `dollarBodyCompletion` always says nothing is listed, so accepting a row of an older answer while a request is in flight can open a list again. Next: a `providers.test.ts` case each ("shorter word" block), then pass `listed` for both.
+- **2026-12-15 · All engines · the list can open again right after Tab accepted a row, in two narrow cases (review round 3 nits; the review loop's 3-round cap was reached).** Both need an older cached answer at the same place and Tab before the new answer arrives; Enter is not affected. (1) A typo Monaco forgives by swapping two characters: an older answer holds `s_zz_total`, type `s` then `stz`, Tab; `holdsInOrder` does not see that row as listed. (2) The longer word is answered from the cache: `scheduleTier2` is then not called, so the request in flight for the shorter word keeps its own `listed`. Next: accept one swapped pair in `holdsInOrder`, set the in-flight entry's `listed` on an exact hit, and a `providers.test.ts` case for each ("shorter word" block).
+
+- **2026-12-15 · Vitest gate · no full run was green after the suggestion fix (machine load).** With the Docker fixture up, 7 and 16 tests failed (5 s timeouts, and time budgets in `perf.test.ts`, `semanticProviderPerf.test.ts`, `erdLayout.test.ts`); with the fixture stopped, 1 of 8,952 (`monitor/__tests__/model.test.ts` "M8", 5 s timeout). Every failed file passed when run alone. Same pattern as the 2026-12-14 Vitest gate entries. Next: a green CI run on this change; then give M8 and `lexer.test.ts` M4 their own time limit, as they are the two that keep timing out.
+
 ## CI run fixes: monitor blocked rows and the 1 MB cancel test (2026-12-14)
 
 Left open by the change that fixed CI run 49264482470 (`integration-and-bench`: `MonitorIntegrationTests+SqlServer.B1…`; `test (macos-15-intel)`: `Tier2CancellationTests…(mysql)`).
@@ -44,7 +53,7 @@ Left open by the change that draws a key / link sign in place of the P / F / PF 
 Left open by the change that turns the grid's "Row height" into "Density" (Comfortable / Compact), with narrower Compact columns and the sort arrow over the end of the name (ARCHITECTURE §16 "Compact grid density"; review rounds 1–2).
 
 - **2026-12-14 · Results grid · §14 #12 (grid scroll) and #42 (font switch) not measured for this change.** Header drawing changed (one `compactArrow` call per header, a canvas clip on a hovered or sorted Compact header), and bench #42's density step now toggles Comfortable ↔ Compact (was Roomy ↔ Compact), which also refits every column, so its numbers are not comparable with the earlier `bench/results/` runs. `pnpm bench -- --ui` needs the SQL Server fixture, and a running dev engine held the sidecar build. Next: on a quiet machine with the fixture, run `pnpm bench -- --ui`; #12 within 20 % of the previous run, and note #42's new step in its §14 row.
-- **2026-12-14 · Results grid / UI smoke · the smoke-ui font step was not run.** `scripts/bench/smoke-ui.mjs` now expects 25 px rows after Readability "Large" (Comfortable at 14 px; was 29 with Roomy). Next: `node scripts/bench/smoke-ui.mjs out/` with the ports in the Windows notes; the "Settings fonts" step passes.
+- **2026-12-15 · Results grid / UI smoke · the 25 px row check is skipped.** The "Settings fonts" step ran and passed, but printed `[skip] fonts: no grid with data-q-grid-row on screen`: it runs before any query has drawn a grid, so the rows after Readability "Large" (Comfortable at 14 px, 25 px) are never measured. Next: in `scripts/bench/smoke-ui.mjs` run that check with a result on screen, and make a missing grid an error.
 - **2026-12-14 · Results grid (all engines) · Compact: a narrow header has a small select area, and a press on the arrow shows the column selected until release (design trade-off).** In a 28 px Compact column at 12 px, a click selects only in about 5 px (the arrow's hit zone, `compactArrow().hit` in `src/results/ResultGrid.tsx`, and Glide's 5 px resize edges take the rest); Compact columns have no Glide menu, so Glide selects on mousedown and the sort clears it on mouseup. On touch, tapping the right ~13 px sorts with no arrow shown (Comfortable's 30 px slot does the same). Next: ask the owner whether the floor should rise (for example to 36 px) or the hit zone shrink; check by clicking `id` in a Compact grid.
 - **2026-12-14 · Results grid · Compact: a name drawn wider than its counted advances is always cut (nit).** A Compact header keeps only 1 px past the name's counted advances (`labelWidth`), so an emoji or a fallback CJK / bold face that draws wider than two advances is shown with "…" all the time; Comfortable's 30 px slot hides that overrun except on hover. Next: measure the header name with `measureText` once per column at fit time when it is not all Latin; a `ResultGrid.test.tsx` case with an emoji name.
 - **2026-12-14 · Results grid · Comfortable: a right-to-left column name disappears on hover or while sorted (pre-existing).** Glide puts the menu box on the left for an RTL title (`getHeaderMenuBounds`), so `end: menuBounds.x` equals the header's left edge and `drawHeaderTitle` has no room; the sort click is then the left 30 px while `labelWidth` keeps the slot on the right. Compact is not affected (its arrow and hit zone are always on the right). Next: in Comfortable, stop the title at the right-side slot whatever the direction, or turn the menu off and hit-test like Compact; a `ResultGrid.test.tsx` case with a Hebrew name.
@@ -530,8 +539,6 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   Sessions (listeners only while Ctrl is held), the `querithm.fontBoot` start cache, stacked panes and the Sessions grid
   following the grid font, measured character widths, the review nits of rounds 1–3 (ARCHITECTURE §12 "Fonts", §16).
   Open:
-  (1) presets IBM Plex Mono, Fira Mono and a hinted JetBrains Mono NL (the official release, vendored and SHA-256
-  pinned) need a download: the "JetBrains Mono" preset is still the unhinted Fontsource build;
   (3) proportional grid fonts, not done: `fitText` / `fitMiddle` (`src/results/ResultGrid.tsx`) cut Latin text by one
   fixed advance so a scroll frame never calls `measureText`, and fit-to-data widths count characters at batch time; a
   proportional font needs a measured cut for every overflowing cell on every scroll frame and per-value widths, a §14
@@ -543,9 +550,8 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   `bench/results/2026-12-07-17-10-16-font42-windows.json`. The full `pnpm bench -- --ui` needs the fixture
   (`setupFixture`). Next: on a quiet machine with the fixture, run it; if long tasks remain, profile a font switch
   (Performance panel: Monaco `remeasureFonts` and the grid re-theme are the likely ones) before changing code;
-  (7) the smoke-ui font steps (`scripts/bench/smoke-ui.mjs`, Settings section) were written but not run (needs a web
-  build and the fixture); Ctrl+wheel and the start cache have Vitest cases only. Next: run the smoke with the fixture;
-  (8) UI text: 340 sizes under 12 px (plan slice S4, owner decision);
+  (7) the smoke-ui font steps ran 2026-12-15 and passed (Large gives a 15 px editor, missing-font warning, reset), but
+  Ctrl+wheel and the start cache have Vitest cases only. Next: a smoke step for each;
   (11) not checked in the installed app (no Rust toolchain or installed build of this branch here): that WebView2 does
   not page-zoom on Ctrl+wheel with `zoomHotkeysEnabled` off, and that a user with another font sees no switch at start.
   Next: on the next installed build, Ctrl+wheel over the editor, the grid and the Explorer (nothing there), restart with
@@ -564,8 +570,7 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   change in the grid's first frames, before Glide's scroller has a size, is undone when Glide then applies the first
   render's `scrollOffsetX` (the old `initialScroll.x` did the same). Next: clear `restoring` when the effect returns
   early; a case in `ResultGrid.test.tsx` "grid font".
-  Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md),
-  plan [font-picker.md](plans/font-picker.md).
+  Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md).
 - **2026-12-07 · macOS, Linux · web vs installed text look not measured.** On Windows WebView2 and Chrome render
   pixel-identically and the gap was traced to two settings stores (dev bridge `~/.local/share/querithm-dev`, app
   `%APPDATA%\querithm`); WKWebView / WebKitGTK differences

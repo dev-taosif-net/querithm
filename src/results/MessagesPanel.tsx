@@ -195,7 +195,7 @@ function MessageLog({ tab, view, data, errorsOnly, selected }: { tab: TabState; 
         </div>
       )}
       {done && !errorsOnly && view.released && !data && (
-        <div className="px-3 py-0.5 font-sans text-[11.5px] text-muted" data-q-released>
+        <div className="px-3 py-0.5 font-sans text-[12px] text-muted" data-q-released>
           The rows of this run were cleared to save memory while the tab was in the background. Run the query again to see them.
         </div>
       )}
@@ -209,7 +209,7 @@ const EntryLine = memo(function EntryLine({ tabId, entry: e, rows = 0, marked }:
   const base = `px-3 py-0.5 border-l-2 ${marked ? "border-accent bg-accent/10 q-hl" : "border-transparent"}`;
   if (e.kind === "set") {
     return (
-      <div className={`${base} flex items-center gap-2 text-muted font-sans text-[11.5px]`} data-q-entry={e.key}>
+      <div className={`${base} flex items-center gap-2 text-muted font-sans text-[12px]`} data-q-entry={e.key}>
         <Icon name="results" size={12} strokeWidth={2} />
         <span>Result set {e.index + 1} began</span>
         <span className="q-mono">· {rows.toLocaleString()} {rows === 1 ? "row" : "rows"}</span>
@@ -273,7 +273,7 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
   const cpu = totals?.cpuMs ?? times.reduce((n, s) => n + (s.cpuMs ?? 0), 0);
   const sets = data?.resultSets ?? [];
   const batches = sets.reduce((n, s) => n + s.batches.length, 0);
-  const summary = "px-3 py-0.5 font-sans text-[11.5px] text-muted cursor-pointer select-none hover:text-fg";
+  const summary = "px-3 py-0.5 font-sans text-[12px] text-muted cursor-pointer select-none hover:text-fg";
   // A section whose rows the engine did not all keep says how many it shows; each section counts its own.
   const more = (total: number, shown: number) => total > shown && (
     <div className="ml-3 mb-1 font-sans text-[11px] text-muted" data-q-stats-omitted>
@@ -334,7 +334,7 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
         </LazyDetails>
       )}
       {!traits.statisticsIo && !view.notRun && (
-        <div className="px-3 py-0.5 font-sans text-[11.5px] text-muted" data-q-capability="statistics">
+        <div className="px-3 py-0.5 font-sans text-[12px] text-muted" data-q-capability="statistics">
           Read statistics are SQL Server only (STATISTICS IO / TIME); on {traits.shortLabel}, Plan › Actual shows the work per operator.
         </div>
       )}

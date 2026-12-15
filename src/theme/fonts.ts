@@ -1,4 +1,4 @@
-// Fonts for the SQL editor and the results grid (docs/plans/font-picker.md): the presets, the stacks Monaco and the
+// Fonts for the SQL editor and the results grid (ARCHITECTURE §12 "Fonts"): the presets, the stacks Monaco and the
 // grid's canvas draw with, and the grid's whole-pixel metrics. Pure: no DOM at import, so the settings store, the grid
 // and the Settings page share it. Monaco options and canvas font strings cannot read CSS variables, so every surface
 // gets a concrete stack from here.
