@@ -170,6 +170,63 @@ public class CockroachDbSchemaCompareRulesTests
         Assert.Contains(r.Warnings, w => w.Contains("computed and part of the primary key", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// A key column computed from another column is never dropped and added again (CockroachDB refuses to drop a key column,
+    /// 42P10, after the script already dropped indexes and checks). Measured v26.2.13: a rename and a nullability change of
+    /// the column it reads run under it, a type change (2BP01) and a drop (42P10) do not.
+    /// </summary>
+    [Theory]
+    [InlineData("rename")]
+    [InlineData("rename and nullable")]
+    [InlineData("nullable")]
+    [InlineData("type")]
+    [InlineData("rename and type")]
+    [InlineData("drop")]
+    public void A_computed_key_column_is_never_dropped_for_a_column_it_reads(string change)
+    {
+        ModelColumn K(string reads) => C("k", "bigint", false) with { Computed = $"{reads} + 1", Persisted = true, Uses = [reads] };
+        var target = new ModelTable
+        {
+            Schema = "public", Name = "t", Columns = [C("a", "bigint", false), C("v", "text"), K("a")], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["k"] },
+            Indexes = [new ModelIndex { Name = "t_a_idx", Columns = ["a"], Definition = "CREATE INDEX t_a_idx ON public.t USING btree (a ASC)" }],
+        };
+        var renamed = change.StartsWith("rename", StringComparison.Ordinal);
+        var a = C(renamed ? "a2" : "a", change.EndsWith("type", StringComparison.Ordinal) ? "text" : "bigint", change.EndsWith("nullable", StringComparison.Ordinal));
+        var source = target with
+        {
+            Columns = change == "drop" ? [target.Columns[1], K("v")] : [a, target.Columns[1], K(a.Name)],
+            Indexes = change == "drop" ? [] : [target.Indexes[0] with { Columns = [a.Name], Definition = $"CREATE INDEX t_a_idx ON public.t USING btree ({a.Name} ASC)" }],
+        };
+        var cmp = SchemaComparer.Compare(M(source), M(target), D);
+        var item = cmp.Items.Single(i => i.Name == "t");
+        var r = new MigrationScriptBuilder(cmp).Build([item.Key], renamed ? [new PossibleRename { TableKey = item.Key, From = "a", To = "a2", Type = "bigint" }] : [], includeDataLoss: true, "-- h");
+
+        Assert.DoesNotContain("DROP COLUMN", r.Sql);
+        Assert.DoesNotContain("ADD COLUMN", r.Sql);
+        Assert.DoesNotContain("PRIMARY KEY", r.Sql);
+        Assert.Equal(renamed, r.Sql.Contains("RENAME COLUMN \"a\" TO \"a2\"", StringComparison.Ordinal));
+        Assert.Equal(change.EndsWith("nullable", StringComparison.Ordinal), r.Sql.Contains($"ALTER COLUMN \"{a.Name}\" DROP NOT NULL", StringComparison.Ordinal));
+        Assert.DoesNotContain(" TYPE ", r.Sql);
+        switch (change)
+        {
+            case "type" or "rename and type": Assert.Contains("the primary key column k is computed from it", Assert.Single(r.Warnings)); break;
+            case "drop": Assert.Contains(r.Warnings, w => w.Contains("public.t.a is not dropped: the primary key column k is computed from it", StringComparison.Ordinal)); break;
+            default: Assert.Empty(r.Warnings); break; // everything asked for runs, the key's expression included
+        }
+    }
+
+    [Theory]
+    [InlineData("k")]
+    [InlineData("a", "k")] // both in the key: still the computed one first
+    public void A_computed_key_column_and_what_it_reads_are_dropped_after_the_new_key(params string[] oldKey)
+    {
+        var k = C("k", "bigint", false) with { Computed = "a + 1", Persisted = true, Uses = ["a"] };
+        var target = new ModelTable { Schema = "public", Name = "t", Columns = [C("a", "bigint", false), k, C("id", "bigint", false)], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = oldKey } };
+        var r = Migrate(M(target with { Columns = [target.Columns[2]], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } }), M(target));
+        int At(string part) => r.Sql.IndexOf(part, StringComparison.Ordinal);
+        Assert.True(At("ALTER PRIMARY KEY USING COLUMNS (\"id\")") is var key and > 0 && At("DROP COLUMN \"k\"") is var first && first > key && At("DROP COLUMN \"a\"") > first, r.Sql);
+    }
+
     [Fact]
     public void A_renamed_key_column_is_not_rewritten_even_when_the_key_changes()
     {
