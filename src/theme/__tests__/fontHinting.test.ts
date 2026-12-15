@@ -1,5 +1,5 @@
 // The default editor and grid font is Cascadia Mono because its hinting keeps text crisp at 10–11 px on Windows
-// (docs/AuditReport/font-typography-crosscheck-2026-12-07.md §1). A package upgrade or a re-subset that drops the hint
+// (ARCHITECTURE §16 "Grid scale and default font"). A package upgrade or a re-subset that drops the hint
 // tables would make it as blurry as the unhinted JetBrains Mono build: this reads the shipped WOFF2 table directories
 // and fails without fpgm, cvt and a real prep (an empty prep is 7 bytes or less, as in the unhinted JetBrains build).
 import { readFileSync } from "node:fs";

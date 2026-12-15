@@ -19,7 +19,7 @@ export interface MonoPreset {
 }
 
 export const MONO_PRESETS: readonly MonoPreset[] = [
-  // Hinted: crispest of the measured fonts at 10–11 px on Windows (docs/AuditReport/font-typography-crosscheck-2026-12-07.md §1).
+  // Hinted: crispest of the measured fonts at 10–11 px on Windows (ARCHITECTURE §16 "Grid scale and default font").
   { id: "cascadia-mono", label: "Cascadia Mono", family: "Cascadia Mono Variable", bundled: true, italic: true },
   // The font Querithm shipped before 0.1.9 (unhinted variable build, upright only).
   { id: "jetbrains-mono", label: "JetBrains Mono", family: "JetBrains Mono Variable", bundled: true, italic: false },

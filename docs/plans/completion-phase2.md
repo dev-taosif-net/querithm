@@ -1,6 +1,7 @@
 # Completion Phase 2 — beyond parity
 
-Source: [completion audit, §3 Phase 2](../AuditReport/completion-audit-2026-11-25.md#phase-2--beyond-parity).
+Source: §3 Phase 2 and §4 of the completion audit (`docs/AuditReport/completion-audit-2026-11-25.md`, removed
+2026-12-15, in git history). What it said about the open slices is in [Detail](#detail-from-the-audit) below.
 Phase 0 and Phase 1 are done (commit `ddc5472`). The Phase 1 follow-ups still open are listed in
 [OPEN-ITEMS.md](../OPEN-ITEMS.md#completion-and-metadata).
 
@@ -15,7 +16,7 @@ before done, `/review-fix`, and open items written down.
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
 | 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
-| 0 | Completion benchmark (audit §4): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Planned, before item 2 |
+| 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Planned, before item 2 |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Planned |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
@@ -25,6 +26,20 @@ before done, `/review-fix`, and open items written down.
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
+
+### Detail from the audit
+
+- **0, benchmark.** Real-world queries per engine, replayed one keystroke at a time, next to `pnpm bench`. Measures: the
+  share of positions where the intended item is first and in the top 5; the share of characters the user did not have to
+  type; accepted items that would make the statement invalid (must be 0); positions with no list where one was expected;
+  tier 1 and tier 2 p95 on the §14 fixture plus the 5,000-table and chained-CTE fixtures. A regression over 20 % fails
+  the change.
+- **1, parser.** Completion, the reference finders, result-source tracing and light diagnostics share one error-tolerant
+  reader for the non-T-SQL dialects; ScriptDom stays for T-SQL. Not libpg_query: native code, PostgreSQL only, and it
+  fails on incomplete SQL.
+- **2, ranking.** Typo tolerance means edit distance 1 and snake_case humps. Everything local, no network.
+- **7, large schemas.** Table names first, then columns per object on demand (or columnar arrays); a session's own view of
+  a file database sends only its own objects.
 
 ## Slice 1a — shared scope, scoped references
 

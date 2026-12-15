@@ -81,7 +81,7 @@ RPC: `ai.settings.get/set`, `ai.models` (list from Ollama `/api/tags`), `ai.run`
 
 ## E6 — Verified AI completion (ghost text)
 Optional, opt-in, after E1–E3. Moved here from Phase 3 of the
-[completion audit](../AuditReport/completion-audit-2026-11-25.md) (2026-12-07).
+completion audit of 2026-11-25 (2026-12-07; the audit is in git history).
 
 - Schema-grounded ghost text from a **local** model by default. A cloud model is possible only through the
   PII scrubber (E2), with explicit opt-in (E5, CLAUDE.md §3).

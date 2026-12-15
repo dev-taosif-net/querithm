@@ -123,8 +123,8 @@ Left open by the change that sizes headers to their whole name and marks where G
 ## QA of v0.1.8 → dev (2026-12-09)
 
 Found by the multi-agent QA of everything since v0.1.8 and judged real, but not fixed in that change (out of scope, a
-design decision, or needs a server or platform this machine lacks). Detail and the fixed findings:
-[2026-12-09-qa-v0.1.8-to-dev.md](AuditReport/2026-12-09-qa-v0.1.8-to-dev.md).
+design decision, or needs a server or platform this machine lacks). The report with the fixed findings
+(`docs/AuditReport/2026-12-09-qa-v0.1.8-to-dev.md`) was removed 2026-12-15; it is in git history.
 
 - **2026-12-09 · CockroachDB · a three-part name in another database counts as the current database's object.**
   `PgReferenceFinder` takes `chain[^2]` as the schema and ignores the database part, so find usages / rename of
@@ -316,14 +316,13 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   written into `sidecar/Querithm.Intelligence.Catalog/Data/pg.json` as the changed `SystemCatalogGenerator.Pg` would
   write them (its description filter now keeps `DocumentedOperatorFunctions`); the PostgreSQL generator needs the Docker
   fixture, which was not running. Next: `QUERITHM_IT=1 QUERITHM_GEN_CATALOGS=1 dotnet test sidecar --filter
-  "FullyQualifiedName~SystemCatalogGenerator.Pg"` on the fixture; `git diff` of `pg.json` must show no change. Detail:
-  [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 4.
+  "FullyQualifiedName~SystemCatalogGenerator.Pg"` on the fixture; `git diff` of `pg.json` must show no change.
 - **2026-12-07 · PostgreSQL · domain scripting fix not run against a server.** `PostgresScripter.DomainScript` now writes a
   NOT VALID CHECK as `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` after the CREATE and keeps a named NOT NULL (PostgreSQL
   17+); unit tests in `sidecar/Querithm.Tests/PgDomainScriptTests.cs` pass, but the integration case
   `PgMetadataDepthIntegrationTests.A_domain_with_a_NOT_VALID_check_and_a_named_NOT_NULL_scripts_as_it_was` was not run
   (no Docker), and the fixture's `postgres` is 16, so the named NOT NULL path needs the `postgres17` service. Next: run
-  that test with `QUERITHM_IT=1` on both. Detail: [external-review-2026-12-03.md](AuditReport/external-review-2026-12-03.md) item 5.
+  that test with `QUERITHM_IT=1` on both.
 - **2026-12-07 · DuckDB · a 1 MB UTF-8 copy per keystroke when a script holds a U+00A0-like character (unmeasured GC cost).**
   `DuckDbTokenizer.SameInPart` (via `WholeOffsets` → `MappedOffsets`) encodes the whole new text with
   `Encoding.UTF8.GetBytes` on each keystroke of such a script: a large-object-heap array freed only by gen-2 collections.
@@ -570,12 +569,23 @@ design decision, or needs a server or platform this machine lacks). Detail and t
   change in the grid's first frames, before Glide's scroller has a size, is undone when Glide then applies the first
   render's `scrollOffsetX` (the old `initialScroll.x` did the same). Next: clear `restoring` when the effect returns
   early; a case in `ResultGrid.test.tsx` "grid font".
-  Evidence: [font-typography-crosscheck-2026-12-07.md](AuditReport/font-typography-crosscheck-2026-12-07.md).
+  Evidence: ARCHITECTURE §16 "Grid scale and default font"; the full measurements are in git history
+  (`docs/AuditReport/font-typography-crosscheck-2026-12-07.md`, removed 2026-12-15).
 - **2026-12-07 · macOS, Linux · web vs installed text look not measured.** On Windows WebView2 and Chrome render
   pixel-identically and the gap was traced to two settings stores (dev bridge `~/.local/share/querithm-dev`, app
   `%APPDATA%\querithm`); WKWebView / WebKitGTK differences
   (`system-ui`, fontconfig hinting, `-webkit-font-smoothing`) are unverified. Next: on each OS, compare the installed
-  build and Chrome with the same `ui.settings`, same window and scale; record in the cross-check report.
+  build and Chrome with the same `ui.settings`, same window and scale; record the result here or in ARCHITECTURE §12 "Fonts".
+- **2026-12-07 · Windows (UI) · medium-weight text looks like regular text.** The UI font is `system-ui`
+  (`--font-sans`, `src/theme/tokens.css:57`), which is the static Segoe UI on Windows: it has no 500 weight, so CSS
+  falls back to 400 and the emphasis of `font-medium` (23 uses in `src/**/*.tsx`) and of 12 `font-weight: 500` CSS rules
+  does not show. Found by the typography cross-check from the font tables. The owner decided on 2026-12-15 not to
+  change the UI font (ARCHITECTURE §16 "UI text sizes and Explorer names"), so only the weight is open. Next (owner
+  decision): use 600 where the emphasis matters, or accept it; check by eye on Windows in both themes.
+- **2026-12-07 · Windows · font sharpness measured at one display scale and weight only.** Cascadia Mono was chosen as
+  the default from screenshots at 125 % display scale (ARCHITECTURE §16 "Grid scale and default font"); 100 % scale
+  and weight 500 at 10–12 px were not measured. Next: repeat the solid-ink-pixel count (luminance < 90 against 90–215)
+  for Cascadia Mono and JetBrains Mono at `devicePixelRatio` 1, and at weight 500.
 
 ## Editor tab strip
 
