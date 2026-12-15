@@ -1537,10 +1537,11 @@ const applying = new Set<string>();
 
 type Bound = NonNullable<TabState["boundObject"]>;
 
-/** The objects of the loaded schema snapshot with a bound object's schema, name and kind (several: overloads, triggers). */
+/** The objects of the schema snapshot with a bound object's schema, name and kind (several: overloads, triggers); undefined while none is loaded. */
 function sameNamed(tabId: string, b: Bound) {
   const entry = tabSnapshot({ profileId: b.profileId, database: b.database, sessionId: tab(tabId)?.sessionId });
-  return (entry?.snapshot?.objects ?? []).filter((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind);
+  const objects = entry?.snapshot?.objects;
+  return objects?.length ? objects.filter((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind) : undefined;
 }
 
 /**
@@ -1551,10 +1552,14 @@ function sharesName(b: Bound): boolean {
   return (b.kind === "func" || b.kind === "proc" || b.kind === "tvf" || b.kind === "trigger") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
 }
 
-/** A bound object's definition by id (undefined: by schema and name), or undefined where the server has none. */
+/** A bound object's definition by id (undefined: by schema and name); rejects with the reason where the server has none. */
+const definitionOf = (sessionId: string, b: Bound, objectId: number | null | undefined) =>
+  rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
+
+/** definitionOf, with undefined where the server has none. */
 async function readBound(sessionId: string, b: Bound, objectId: number | null | undefined) {
   try {
-    return await rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
+    return await definitionOf(sessionId, b, objectId);
   } catch (e) {
     if (e instanceof RpcError && e.appCode === "noDefinition") return undefined;
     throw e;
@@ -1568,13 +1573,26 @@ const NEW_ID_WAIT_MS = 30_000;
  * The apply itself made the object anew (DROP and CREATE in the script), so its id is gone, and its name cannot say which
  * one it is (sharesName): once the refreshed snapshot shows exactly one object of that name that was not there before, the
  * tab is bound to it. Without this the next Apply would compare with the old hash and report a change nobody made.
+ * `before`: the ids of that name before the run, undefined when no snapshot was loaded; `wasThere`: the bound id still
+ * found its object then. Where neither can tell a new object from another of that name, the tab stays as it is.
  */
-function bindNewId(tabId: string, sessionId: string, b: Bound, before: ReadonlySet<number>) {
+function bindNewId(tabId: string, sessionId: string, b: Bound, before: ReadonlySet<number> | undefined, wasThere: boolean) {
+  let known = before;
   const stop = () => { clearTimeout(timer); off(); };
   const timer = setTimeout(() => off(), NEW_ID_WAIT_MS);
   const look = () => {
-    const fresh = sameNamed(tabId, b).filter((o) => !before.has(o.id));
-    if (tab(tabId)?.boundObject && !fresh.length) return;
+    if (!tab(tabId)?.boundObject) return stop();
+    const same = sameNamed(tabId, b);
+    if (!same) return;
+    if (!known) {
+      // The first snapshot to arrive. With the old id in it, it was read before the run: what it holds is not new. Without
+      // it, it was read after the run only if the object was still there when the run was checked.
+      if (same.some((o) => o.id === b.objectId)) return void (known = new Set(same.map((o) => o.id)));
+      if (!wasThere) return stop();
+      known = new Set();
+    }
+    const fresh = same.filter((o) => !known!.has(o.id) && o.id !== b.objectId);
+    if (!fresh.length) return;
     stop();
     if (fresh.length !== 1) return;
     void readBound(sessionId, b, fresh[0].id).then((def) => {
@@ -1593,18 +1611,29 @@ async function applyBound(tabId: string, bound: Bound) {
   const shared = sharesName(b);
   let sessionId: string;
   let current: { sql: string; definitionHash: string } | undefined;
+  let wasThere = false;
+  // The server's only object of a shared name, when the bound id finds nothing: the tab's object made again by someone, or
+  // another one (an overload, another table's trigger) that was always there. Shown to compare with, never taken as the
+  // tab's own until the apply has changed it.
+  let candidate: { id: number; definitionHash: string } | undefined;
   try {
     [sessionId, current] = await trackBusy(applyBusyKey(tabId), `Checking ${busyName(b.profileId, b)} on the server…`, async () => {
       const sid = await useConnections.getState().sessionFor(b.profileId);
       const def = shared && b.objectId == null ? undefined : await readBound(sid, b, b.objectId);
+      wasThere = !!def;
       if (def || (b.objectId == null && !shared)) return [sid, def] as const;
       // The id finds nothing: it is from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash
       // changed), or the object was dropped and created again. Look it up by the id the schema snapshot has for it now,
       // then by schema and name. The tab keeps the snapshot's id, or none: the stale one finds nothing again. (The answer's
-      // own objectId only echoes the request.) Where objects share names, only the snapshot's one object of that name.
-      const same = sameNamed(tabId, b);
-      const now = shared && same.length > 1 ? undefined : same[0]?.id;
-      for (const objectId of [...(now != null && now !== b.objectId ? [now] : []), ...(shared ? [] : [undefined])]) {
+      // own objectId only echoes the request.)
+      const same = sameNamed(tabId, b) ?? [];
+      const now = same[0]?.id;
+      if (shared) {
+        const only = same.length === 1 && now !== b.objectId ? await readBound(sid, b, now) : undefined;
+        if (only) candidate = { id: now, definitionHash: only.definitionHash };
+        return [sid, only] as const;
+      }
+      for (const objectId of [...(now != null && now !== b.objectId ? [now] : []), undefined]) {
         const found = await readBound(sid, b, objectId);
         if (!found) continue;
         b = { ...b, objectId };
@@ -1632,13 +1661,20 @@ async function applyBound(tabId: string, bound: Bound) {
   const local = getModel(tabId)!.getValue();
   if (current && current.definitionHash !== b.definitionHash) {
     const ok = await ask<boolean>((resolve) => ({
-      kind: "diff", title: `Server definition changed: ${b.schema}.${b.name} was modified on the server since you opened this tab`,
-      left: current!.sql, right: local, leftTitle: "SERVER DEFINITION", rightTitle: "YOUR LOCAL EDITS", okLabel: "Overwrite Server Version",
+      kind: "diff",
+      ...(candidate
+        ? {
+            title: `${b.schema}.${b.name} as you opened it is gone. The server has one object of that name, which may be another ${b.kind === "trigger" ? "table's trigger" : "overload"}`,
+            leftTitle: "SERVER: MAY BE ANOTHER OBJECT", okLabel: "Apply Anyway",
+          }
+        : { title: `Server definition changed: ${b.schema}.${b.name} was modified on the server since you opened this tab`, leftTitle: "SERVER DEFINITION", okLabel: "Overwrite Server Version" }),
+      left: current!.sql, right: local, rightTitle: "YOUR LOCAL EDITS",
       language: getModel(tabId)!.getLanguageId(), resolve,
     }));
     if (!ok) return;
   }
-  const before = new Set(sameNamed(tabId, b).map((o) => o.id));
+  const loaded = sameNamed(tabId, b);
+  const before = loaded && new Set([...loaded.map((o) => o.id), ...(candidate ? [candidate.id] : [])]);
   const execId = await runQuery(tabId, { sql: local, lineOffset: 1, bottomTab: "messages" });
   if (!execId) return;
   const applied = async (state: string) => {
@@ -1652,8 +1688,16 @@ async function applyBound(tabId: string, bound: Bound) {
         objectId = undefined;
         after = await readBound(sessionId, b, undefined);
       }
+      if (!after && candidate) {
+        // The apply changed the candidate: it is the tab's object. Left as it was, the apply made another one.
+        const now = await readBound(sessionId, b, candidate.id);
+        if (now && now.definitionHash !== candidate.definitionHash) {
+          objectId = candidate.id;
+          after = now;
+        }
+      }
       if (after) useTabs.getState().update(tabId, { boundObject: { ...b, definitionHash: after.definitionHash, objectId: after.objectId ?? objectId } });
-      else if (shared) bindNewId(tabId, sessionId, b, before);
+      else if (shared) bindNewId(tabId, sessionId, b, before, wasThere);
       else return; // renamed or dropped
       // A session-owned engine's tab refreshes its own view (temporary objects, an in-memory database).
       const own = tabScope(tab(tabId));
@@ -1692,19 +1736,26 @@ export async function compareWithServer(tabId: string) {
   const b = t?.boundObject;
   // Already reading for this tab: that read opens the one diff (a second would open a second dialog and toast twice).
   if (!t || !b || isBusy(compareBusyKey(tabId))) return;
-  let current: { sql: string };
+  let current: { sql: string } | undefined;
   try {
     current = await trackBusy(compareBusyKey(tabId), `Reading ${busyName(b.profileId, b)} from the server…`, async () => {
       const sessionId = await useConnections.getState().sessionFor(b.profileId);
-      return rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, database: b.database, profileId: b.profileId } });
+      const def = b.objectId == null ? undefined : await readBound(sessionId, b, b.objectId);
+      // By name only where no other object can have it: an overload's name would show another one.
+      return def || sharesName(b) ? def : definitionOf(sessionId, b, undefined);
     }, { short: "Reading…", source: busySource.tab(tabId) });
   } catch (e) {
     toast("error", (e as Error).message);
     return;
   }
   if (!tab(tabId) || !getModel(tabId)) return;
+  if (!current) {
+    toast("warn", `${b.schema}.${b.name} was not found on the server: it was dropped, or dropped and created again. Other objects can have its name, so there is nothing certain to compare with.`);
+    return;
+  }
+  const server = current.sql;
   await ask<boolean>((resolve) => ({
-    kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: current.sql, right: getModel(tabId)!.getValue(),
+    kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: server, right: getModel(tabId)!.getValue(),
     leftTitle: "SERVER DEFINITION", rightTitle: "THIS TAB", language: getModel(tabId)!.getLanguageId(), resolve,
   }));
 }
