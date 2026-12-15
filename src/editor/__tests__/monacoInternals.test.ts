@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 import {
   SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens,
-  detailsVisibleKey, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
+  detailsVisibleKey, setOpenSuggestDetails, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
   type DetailsStorage,
 } from "../monacoInternals";
 
@@ -176,6 +176,26 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
       set(true);
       expect(order).toEqual(["widget", "key"]);
       expect(keys).toEqual([[SUGGEST_DETAILS_VISIBLE_KEY, false], [SUGGEST_DETAILS_VISIBLE_KEY, true]]);
+    });
+
+    it("hides or shows an open list's pane through the widget's own toggle, only when a list is open and the state differs", () => {
+      const calls: string[] = [];
+      const ed = (visible: boolean, ctrl: unknown = { widget: { value: { toggleDetails: () => calls.push("toggle") } } }) => ({
+        _contextKeyService: { getContextKeyValue: (k: string) => (k === SUGGEST_VISIBLE_KEY ? visible : undefined) },
+        getContribution: () => ctrl,
+      }) as never;
+      expect(setOpenSuggestDetails(ed(true), false, true)).toBe(true);
+      expect(calls).toEqual(["toggle"]);
+      expect(setOpenSuggestDetails(ed(true), false, false)).toBe(false); // already hidden
+      expect(setOpenSuggestDetails(ed(false), false, true)).toBe(false); // no list open: the storage does it
+      expect(setOpenSuggestDetails(ed(true, { widget: { value: {} } }), false, true)).toBe(false);
+      expect(setOpenSuggestDetails(ed(true, null), true, false)).toBe(false);
+      expect(setOpenSuggestDetails({ ...(ed(true) as object), getContribution: () => { throw new Error("disposed"); } } as never, true, false)).toBe(false);
+      expect(calls).toEqual(["toggle"]);
+      // The bundled widget's toggle reads the storage key and hides the pane when it is on (a rename fails here first).
+      const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+      const widget = readFileSync(new URL("editor/contrib/suggest/browser/suggestWidget.js", root), "utf8");
+      expect(widget).toMatch(/toggleDetails\(\) \{\s+if \(this\._isDetailsVisible\(\)\) \{\s+\/\/ hide details widget/);
     });
 
     it("gives no label setter when the internals are not there or throw", () => {

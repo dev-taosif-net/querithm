@@ -149,3 +149,23 @@ export function detailsVisibleKey(editor: monaco.editor.ICodeEditor): ((shown: b
     return undefined;
   }
 }
+
+/**
+ * Shows or hides the details pane of the editor's open suggest list now, through the widget's own toggle
+ * (suggestWidget.js `toggleDetails`: it hides or shows the pane, sets the label key and writes the storage key). Writing
+ * the storage key alone leaves an open list's pane as it is until the next list. `current` is the storage's state, which
+ * the toggle flips. False (nothing done) when no list is open, the state already matches, or Monaco's internals are not
+ * what this build expects. A pane that cannot show (no focused row) stays hidden; the caller still writes the storage.
+ */
+export function setOpenSuggestDetails(editor: monaco.editor.ICodeEditor, shown: boolean, current: boolean): boolean {
+  if (shown === current || !suggestWidgetVisible(editor)) return false;
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as { widget?: { value?: { toggleDetails?(): void } } } | null;
+    const widget = ctrl?.widget?.value;
+    if (typeof widget?.toggleDetails !== "function") return false;
+    widget.toggleDetails();
+    return true;
+  } catch {
+    return false;
+  }
+}
