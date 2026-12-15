@@ -34,6 +34,7 @@ vi.mock("../../refactor/refactorActions", () => ({ findUsagesOf: m.findUsagesOf,
 vi.mock("../../monitor/monitorActions", () => ({ openActivityMonitor: vi.fn() }));
 
 import { Explorer, generateDmlTemplate, modifyTrigger } from "../Explorer";
+import { ENGINE_LIST } from "../../engines";
 import { cancelBusy, useBusy } from "../../app/busy";
 import { explorerHooks } from "../explorerWindow";
 import { useExplorer } from "../explorerState";
@@ -49,7 +50,7 @@ const col = (name: string, over: object = {}) => ({ name, type: "int", nullable:
 const obj = (id: number, schema: string, name: string, kind: ObjectKind, over: Partial<SnapObject> = {}): SnapObject => ({ id, schema, name, kind, ...over });
 
 function objectsFor(engine: Engine): SnapObject[] {
-  const s = engine === "pg" ? "public" : "dbo";
+  const s = engine === "pg" || engine === "cockroachDb" ? "public" : "dbo";
   return [
     obj(1, s, "Orders", "table", { columns: [col("Id", { pk: true, nullable: false }), col("Total", { type: "money" })] }),
     obj(2, s, "orders_view", "view", { columns: [col("Id")] }),
@@ -194,8 +195,8 @@ describe("Explorer: first run and empty states", () => {
   });
 });
 
-// Collapse all (plan 2026-12-03): the header button, Ctrl+← in the tree, on every engine's tree shape.
-describe.each<Engine>(["mssql", "pg", "mySql", "oracle", "sqlite", "duckDb"])("Explorer collapse all (%s)", (engine) => {
+// Collapse all: the header button, Ctrl+← in the tree, for every engine (same seeded objects).
+describe.each(ENGINE_LIST)("Explorer collapse all (%s)", (engine) => {
   const server = /^DEV, Srv-p1,/;
   const openDeep = async () => {
     click(/^Database AppDb/);

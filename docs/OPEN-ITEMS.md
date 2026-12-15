@@ -574,11 +574,13 @@ design decision, or needs a server or platform this machine lacks). Detail and t
 
 ## Editor tab strip
 
-- **2026-12-03 · All engines · auto-title still leaves `QueryNN` (tab distinction, Slice B not built).** The owner
-  chose option A (Slice A, the strip's look) only. `statementTitle` still gives up on semicolon-less T-SQL
-  (`DECLARE … EXEC dbo.spr…`), on `SELECT 1; UPDATE …`, and Explain names no tab. Plan §4:
-  [2026-12-03-tab-distinction.md](plans/2026-12-03-tab-distinction.md). Next: per-engine failing cases in
-  `statementTitle.test.ts`, then the Splitter loop.
+- **2026-12-03 · All engines · auto-title still leaves `QueryNN`.** Only the strip's look was changed (v0.1.9); the owner
+  dropped the old plan on 2026-12-15 and will write a new one. `statementTitle`
+  (`src/editor/completion/statementTitle.ts`) still gives up on semicolon-less T-SQL (`DECLARE … EXEC dbo.spr…`) and on
+  `SELECT 1; UPDATE …`; it has no case for `CALL`, `FROM dual`, a `PRAGMA` / `ATTACH` / `INSTALL` preamble, a CTE's real
+  table or a PL/SQL block. Explain names no tab, and `autoTitle` (`src/app/actions.ts`) has no `filePath` check, so a
+  file named `SQLQuery7.sql` can be renamed on Run. Next: the owner's new plan, then failing cases for each active
+  engine in `statementTitle.test.ts` and for Explain and file tabs in `actions.test.ts`.
 - **2026-12-03 · All engines · tab strip: no separator after the last tab (option A review nit (f), owner's call).**
   Separators sit on each tab's left edge (`.q-tab-sep`, `src/theme/tokens.css`), so the last tab has none on its right.
   The other nits, (a)–(e) and (g)–(k), were fixed on 2026-12-07. Next: the owner decides whether the last tab gets a right
@@ -1037,7 +1039,7 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   one more strip measure (rAF-coalesced). Next: `node scripts/bench/smoke-ui.mjs out/` with the fixture up, then look at
   both new screenshots and check the console for "ResizeObserver loop" errors; then `pnpm bench -- --ui` (7b, 39switch)
   against the last `bench/results/` run.
-- **2026-12-03 · Tab strip option A ([plan](plans/2026-12-03-tab-distinction.md) §3).** Not run: the new
+- **2026-12-03 · Tab strip option A (ARCHITECTURE §16 "Active tab surface").** Not run: the new
   `scripts/bench/smoke-ui.mjs` tab-strip check (after `03c-erd`) and `pnpm bench -- --ui`. The Docker fixture was down and
   another project's container holds port 14333. A scratch harness drove `__bench.tabSwitch30` / `themeSwitch30` without
   a connection, before vs after, under heavy machine load. 7b p95 (median of runs): 86.3 → 31.1 ms and 175.6 → 133 ms.
@@ -1050,7 +1052,7 @@ Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release 
   (1035/1035). The first run's other failing files were not listed (its output was cut to the last lines). Next:
   re-run the full suite on an idle machine and name any test that still fails.
 
-- **2026-12-03 · Explorer Collapse all ([plan](plans/2026-12-03-explorer-collapse-all.md)).** Not run: the new
+- **2026-12-03 · Explorer Collapse all.** Not run: the new
   `scripts/bench/smoke-ui.mjs` step (click Collapse all, no row left open) and the full `pnpm bench`. The Docker fixture
   was down and another project's container holds port 14333. `33collapse` was measured through `window.__bench.explorerTree`
   with a scratch harness (median 16.6–16.7 ms over 3 runs, target ≤ 33 ms). Next: `node scripts/bench/smoke-ui.mjs out/`

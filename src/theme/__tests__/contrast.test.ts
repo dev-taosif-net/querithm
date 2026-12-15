@@ -190,7 +190,7 @@ describe("button contrast (tokens.css)", () => {
   });
 });
 
-// ---- Editor tab strip (owner revision 4 of D1/D2/D27, docs/plans/2026-12-03-tab-distinction.md §3.3): tabs side
+// ---- Editor tab strip (owner revision 4 of D1/D2/D27, ARCHITECTURE §16 "Active tab surface"): tabs side
 // by side must be told apart in every App Theme. Fills alone cannot do it (every theme's surfaces are within 1.4:1 of
 // each other), so edges and text carry the difference.
 describe("editor tab strip (tokens.css)", () => {

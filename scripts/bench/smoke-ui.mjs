@@ -1171,7 +1171,7 @@ try {
     await page.keyboard.press("Backspace");
     await page.focus('[data-q-explorer] input');
     await page.keyboard.press("Escape");
-    // Collapse all (plan 2026-12-03): the header button folds every row in one click; then the run reopens the path
+    // Collapse all: the header button folds every row in one click; then the run reopens the path
     // it opened above, so the steps after see the same tree.
     {
       const openRows = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"][aria-expanded="true"]')].length);
