@@ -90,10 +90,10 @@ describe("Palette", () => {
     expect(screen.getByPlaceholderText("Type a command…")).toHaveValue(">");
     expect(screen.getByText("Format document")).toBeInTheDocument();
     expect(screen.getByText("Ctrl+K")).toBeInTheDocument();
-    await user.type(screen.getByRole("textbox"), "qu");
+    await user.type(screen.getByRole("combobox"), "qu");
     expect(screen.queryByText("Format document")).toBeNull();
-    await user.clear(screen.getByRole("textbox"));
-    await user.type(screen.getByRole("textbox"), ">fmt");
+    await user.clear(screen.getByRole("combobox"));
+    await user.type(screen.getByRole("combobox"), ">fmt");
     expect(screen.getByText("Format document")).toBeInTheDocument(); // subsequence match
     await user.keyboard("{Enter}");
     expect(h.cmdRun).toHaveBeenCalledWith("a");
@@ -127,7 +127,7 @@ describe("Palette", () => {
     const user = userEvent.setup();
     render(<Palette />);
     open({ mode: "commands" });
-    await user.type(screen.getByRole("textbox"), "zzzz");
+    await user.type(screen.getByRole("combobox"), "zzzz");
     expect(screen.getByText("No matches.")).toBeInTheDocument();
   });
 
@@ -156,7 +156,7 @@ describe("Palette", () => {
       open({ mode: "objects" });
       expect(screen.getByText("dbo.Thing")).toBeInTheDocument();
       expect(screen.getByText(hint)).toBeInTheDocument();
-      await user.type(screen.getByRole("textbox"), "thing{Enter}");
+      await user.type(screen.getByRole("combobox"), "thing{Enter}");
       const call = (h.actions as any)[fn];
       expect(call).toHaveBeenCalled();
       const args = call.mock.calls[0];
@@ -186,7 +186,7 @@ describe("Palette", () => {
       render(<Palette />);
       open({ mode: "objects" });
       expect(screen.getByPlaceholderText("Go to object in Sales (type > for commands)")).toBeInTheDocument();
-      await user.type(screen.getByRole("textbox"), "thing{Enter}");
+      await user.type(screen.getByRole("combobox"), "thing{Enter}");
       const call = (h.actions as any)[fn];
       expect(call).toHaveBeenCalled();
       expect(call.mock.calls[0].slice(0, 2)).toEqual(["ms1", "Sales"]);
@@ -439,6 +439,111 @@ describe("Palette", () => {
       await user.clear(screen.getByPlaceholderText("Switch connection…"));
       await user.type(screen.getByPlaceholderText("Switch connection…"), "postgres");
       expect(rows()).toEqual(["Dev - Postgres mirror", "Dev - Shop"]); // the label match first; CockroachDB's names don't say PostgreSQL
+    });
+
+    const typeIn = async (typed: string) => {
+      const input = screen.getByPlaceholderText("Switch connection…");
+      await userEvent.setup().clear(input);
+      if (typed) await userEvent.setup().type(input, typed);
+    };
+    const shown = () => screen.getAllByRole("option").map((o) => o.querySelector(".q-mono")!.textContent!).filter((t) => !t.startsWith("+ New"));
+    it("\"post\": a match of the row's own label, even letters in order, ranks above a match of the engine's name", async () => {
+      useProfiles.setState({ profiles: [
+        { ...pg, id: "a", name: "Orders", environment: "prod", host: undefined },
+        { ...ms, id: "b", name: "Pos totals", environment: "dev", host: undefined, port: undefined },
+      ] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      await typeIn("post");
+      // "Dev - Pos totals" has p-o-s-t in order; the PostgreSQL row matches only through its engine's name.
+      expect(shown()).toEqual(["Dev - Pos totals", "Prod - Orders"]);
+    });
+    it("\"se\": a word under 3 characters never matches an engine's name (SQL Server, SQLite, ClickHouse rows stay out)", async () => {
+      useProfiles.setState({ profiles: [
+        { ...ms, id: "a", name: "Orders", host: undefined, port: undefined },
+        { ...pg, id: "b", name: "Billing", engine: "sqlite", host: undefined },
+        { ...pg, id: "c", name: "Billing2", engine: "clickHouse", host: undefined },
+        { ...pg, id: "d", name: "Users", host: undefined },
+      ] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      for (const typed of ["s", "se"]) {
+        await typeIn(typed);
+        expect(shown(), typed).toEqual(typed === "s" ? ["Dev - Users", "Prod - Orders"] : ["Dev - Users"]);
+      }
+      // From 3 characters on the engine's name counts again: "sql" finds the SQL Server, SQLite and PostgreSQL rows
+      // (shorter labels first, then in profile order), never ClickHouse's.
+      await typeIn("sql");
+      expect(shown()).toEqual(["Dev - Users", "Prod - Orders", "Dev - Billing"]);
+    });
+    it("\"pg\": a label holding \"pg\" ranks above the PostgreSQL rows, which the old badge still finds", async () => {
+      useProfiles.setState({ profiles: [
+        { ...pg, id: "a", name: "Analytics", host: undefined },
+        { ...ms, id: "b", name: "Shop", environment: "dev", host: undefined, port: undefined },
+        { ...ms, id: "c", name: "pgbouncer logs", environment: "dev", host: undefined, port: undefined },
+        { ...pg, id: "d", name: "Warehouse staging", host: undefined },
+      ] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      await typeIn("pg");
+      // Badge matches rank among themselves by label length, as prefix matches do.
+      expect(shown()).toEqual(["Dev - pgbouncer logs", "Dev - Analytics", "Dev - Warehouse staging"]);
+    });
+    it("searches a profile whose engine this build does not know as an unknown engine, never as SQL Server", async () => {
+      useProfiles.setState({ profiles: [{ ...ms, id: "x", name: "Future", engine: "someFutureEngine", host: undefined, port: undefined }, { ...ms, id: "m", name: "Sales" }] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      expect(markOf("Prod - Future")).toBe("Unknown engine");
+      for (const typed of ["microsoft", "sql server", "[[ms]"]) {
+        await typeIn(typed);
+        expect(shown(), typed).toEqual(["Prod - Sales"]);
+      }
+      await typeIn("unknown");
+      expect(shown()).toEqual(["Prod - Future"]);
+    });
+    it("lays a connection row out so the label never loses a sliver to its detail: label shrink-0 with a max width, detail truncates", () => {
+      useProfiles.setState({ profiles: [{ ...pg, host: "a-very-long-host-name.example.internal" }] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      const label = screen.getByText("Dev - Analytics");
+      expect(label.className.split(" ")).toEqual(expect.arrayContaining(["shrink-0", "max-w-[75%]", "truncate"]));
+      const detail = screen.getByText("a-very-long-host-name.example.internal");
+      expect(detail.className).not.toMatch(/shrink-\[/);
+      expect(detail.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "truncate"]));
+      // A row with no detail lets its label shrink instead (a long object name or tab title).
+      expect(screen.getByText("+ New connection profile…").className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "truncate"]));
+      expect(screen.getByText("+ New connection profile…").className).not.toContain("max-w-");
+    });
+  });
+
+  describe("ranking and screen readers", () => {
+    it("a match 700 characters into a long title still ranks above letters in order, and is never dropped", async () => {
+      const far = `${"x".repeat(700)} orders`;
+      useSnippets.setState({ loaded: true, snippets: [
+        { id: "1", title: "o r d e r s spread out", prefix: "aa", body: "", dialect: null, tags: [], updatedAt: 0, builtIn: false },
+        { id: "2", title: far, prefix: "bb", body: "", dialect: null, tags: [], updatedAt: 0, builtIn: false },
+      ] as any });
+      render(<Palette />);
+      open({ mode: "snippets" });
+      await userEvent.setup().type(screen.getByRole("combobox"), "orders");
+      expect(screen.getAllByRole("option").map((o) => o.textContent!.slice(0, 2))).toEqual(["bb", "aa"]);
+    });
+    it("is a listbox of options; the input points at the selected one, which is named with its engine's mark", async () => {
+      render(<Palette />);
+      open({ mode: "connections" });
+      const box = screen.getByRole("combobox", { name: "Switch connection…" });
+      const list = screen.getByRole("listbox");
+      expect(box.getAttribute("aria-controls")).toBe(list.id);
+      const options = within(list).getAllByRole("option");
+      expect(options[0]).toHaveAttribute("aria-selected", "true");
+      expect(options[1]).toHaveAttribute("aria-selected", "false");
+      expect(box.getAttribute("aria-activedescendant")).toBe(options[0].id);
+      expect(options[0]).toHaveAccessibleName(/^Microsoft SQL Server\s*Prod - Sales/);
+      await userEvent.setup().keyboard("{ArrowDown}");
+      expect(box.getAttribute("aria-activedescendant")).toBe(options[1].id);
+      expect(options[1]).toHaveAttribute("aria-selected", "true");
+      // The mark is named once (aria-label), with no <title> to read twice.
+      expect(options[0].querySelector("svg title")).toBeNull();
     });
   });
 
