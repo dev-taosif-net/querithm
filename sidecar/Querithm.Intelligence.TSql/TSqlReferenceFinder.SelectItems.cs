@@ -1,4 +1,5 @@
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using Querithm.Contract.Providers;
 
 namespace Querithm.Intelligence.TSql;
 
@@ -53,25 +54,122 @@ public sealed partial class TSqlReferenceFinder
             QueryExpression last = b;
             while (last is BinaryQueryExpression lb) last = lb.SecondQueryExpression;
             if (last is QuerySpecification { OrderByClause: { } trailing }) orders.Add(trailing);
+            // A column anywhere in the item (ORDER BY lower(col) too, OPEN-ITEMS 2026-12-07), not only a bare one.
             foreach (var e in orders.SelectMany(o => o.OrderByElements))
-                if (e.Expression is ColumnReferenceExpression { MultiPartIdentifier.Identifiers: { Count: > 0 } ids } && wanted.Contains(ids[^1].StartOffset))
-                    found.Add(ids[^1].StartOffset);
+                foreach (var r in ColumnsIn(e.Expression))
+                    if (r.MultiPartIdentifier?.Identifiers is { Count: > 0 } ids && wanted.Contains(ids[^1].StartOffset))
+                        found.Add(ids[^1].StartOffset);
         }
         return found;
     });
 
-    /// <summary>The select elements whose names are the query's output columns.</summary>
-    static IEnumerable<SelectElement> Outputs(QueryExpression? q) => q switch
+    /// <summary>The column references inside an expression (not inside a subquery's own query).</summary>
+    static List<ColumnReferenceExpression> ColumnsIn(TSqlFragment? e)
     {
-        QuerySpecification s => s.SelectElements,
-        BinaryQueryExpression b => Outputs(b.FirstQueryExpression).Concat(Outputs(b.SecondQueryExpression)),
-        QueryParenthesisExpression p => Outputs(p.QueryExpression),
-        _ => [],
-    };
+        var v = new ColumnRefs();
+        e?.Accept(v);
+        return v.Found;
+    }
+
+    sealed class ColumnRefs : TSqlFragmentVisitor
+    {
+        public readonly List<ColumnReferenceExpression> Found = [];
+        public override void ExplicitVisit(ColumnReferenceExpression node) => Found.Add(node);
+        public override void ExplicitVisit(ScalarSubquery node) { }
+    }
+
+    /// <summary>
+    /// The select-list facts of a view's text (OPEN-ITEMS 2026-12-07, see <see cref="SelectListFacts"/>), on the ScriptDom AST:
+    /// the hits that are a bare unaliased item of any query's select list, those of the first branch of the view's own query,
+    /// whether the view lists its columns, and the set operation ORDER BY hits whose name the first branch gives with an alias.
+    /// </summary>
+    public SelectListFacts? SelectList(string text, IReadOnlyCollection<int> offsets) => offsets.Count == 0
+        ? new SelectListFacts(new HashSet<int>(), new HashSet<int>(), false, new HashSet<int>())
+        : DeepStack.Run<SelectListFacts?>(() =>
+        {
+            var wanted = offsets as IReadOnlySet<int> ?? offsets.ToHashSet();
+            var fragment = Parse(text, out _);
+            if (fragment == null) return null;
+            static int? Bare(SelectElement e) =>
+                e is SelectScalarExpression { ColumnName: null, Expression: ColumnReferenceExpression { MultiPartIdentifier.Identifiers: { Count: > 0 } ids } } ? ids[^1].StartOffset : null;
+            var all = new Specifications();
+            fragment.Accept(all);
+            var items = new HashSet<int>();
+            foreach (var q in all.Found)
+                foreach (var e in q.SelectElements)
+                    if (Bare(e) is { } at && wanted.Contains(at)) items.Add(at);
+            var naming = new HashSet<int>();
+            var aliases = new HashSet<string>(Names);
+            var v = new Views();
+            fragment.Accept(v);
+            foreach (var q in v.Queries)
+            {
+                var first = q;
+                while (first is BinaryQueryExpression or QueryParenthesisExpression)
+                    first = first is BinaryQueryExpression b ? b.FirstQueryExpression : ((QueryParenthesisExpression)first).QueryExpression;
+                if (first is not QuerySpecification s) continue;
+                foreach (var e in s.SelectElements)
+                {
+                    if (Bare(e) is { } at && wanted.Contains(at)) naming.Add(at);
+                    if (e is SelectScalarExpression { ColumnName: { } name }) aliases.Add(name.Value);
+                }
+            }
+            var orderByAlias = new HashSet<int>();
+            foreach (var at in SetOperationOrderItems(text, offsets))
+                if (Identifier(fragment, at) is { } id && aliases.Contains(id)) orderByAlias.Add(at);
+            return new SelectListFacts(items, naming, v.ColumnList, orderByAlias);
+        });
+
+    /// <summary>The identifier that starts at <paramref name="offset"/> in the tree's tokens, unquoted.</summary>
+    static string? Identifier(TSqlFragment fragment, int offset)
+    {
+        foreach (var t in fragment.ScriptTokenStream ?? [])
+            if (t.Offset == offset && t.TokenType is TSqlTokenType.Identifier or TSqlTokenType.QuotedIdentifier)
+                return t.TokenType == TSqlTokenType.QuotedIdentifier && t.Text.Length >= 2
+                    ? t.Text[1..^1].Replace(t.Text[^1] == ']' ? "]]" : "\"\"", t.Text[^1] == ']' ? "]" : "\"", StringComparison.Ordinal)
+                    : t.Text;
+        return null;
+    }
+
+    sealed class Specifications : TSqlFragmentVisitor
+    {
+        public readonly List<QuerySpecification> Found = [];
+        public override void ExplicitVisit(QuerySpecification node)
+        {
+            Found.Add(node);
+            base.ExplicitVisit(node);
+        }
+    }
+
+    /// <summary>
+    /// The select elements whose names are the query's output columns, in branch order. Iterative, into one list
+    /// (OPEN-ITEMS 2026-12-08: nested Concats over a long UNION chain cost a step per level for every element).
+    /// </summary>
+    static List<SelectElement> Outputs(QueryExpression? root)
+    {
+        var list = new List<SelectElement>();
+        var stack = new Stack<QueryExpression?>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            switch (stack.Pop())
+            {
+                case QuerySpecification s: list.AddRange(s.SelectElements); break;
+                case BinaryQueryExpression b:
+                    stack.Push(b.SecondQueryExpression);
+                    stack.Push(b.FirstQueryExpression);
+                    break;
+                case QueryParenthesisExpression p: stack.Push(p.QueryExpression); break;
+            }
+        }
+        return list;
+    }
 
     sealed class Views : TSqlFragmentVisitor
     {
         public readonly List<QueryExpression> Queries = [];
+        /// <summary>A view's header lists its columns.</summary>
+        public bool ColumnList;
 
         public override void ExplicitVisit(CreateViewStatement node) => Add(node);
         public override void ExplicitVisit(AlterViewStatement node) => Add(node);
@@ -79,6 +177,7 @@ public sealed partial class TSqlReferenceFinder
 
         void Add(ViewStatementBody v)
         {
+            if (v.Columns.Count > 0) ColumnList = true;
             if (v.SelectStatement?.QueryExpression is { } q) Queries.Add(q);
         }
     }

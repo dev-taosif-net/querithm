@@ -15,11 +15,13 @@ public static class Classifier
     /// <summary>Literal dynamic SQL inside literal dynamic SQL is classified this deep; deeper counts as unknown.</summary>
     const int MaxDynamicDepth = 4;
 
-    public static Classification Classify(ParsedScript parsed) => Classify(parsed, 0);
+    public static Classification Classify(ParsedScript parsed) => Classify(parsed, 0, TSqlParsing.MaxChainOperators, TSqlParsing.MaxNesting);
 
-    static Classification Classify(ParsedScript parsed, int depth)
+    /// <param name="chainBudget">What is left of the chain limit for this text: the whole limit for the script, less for dynamic SQL.</param>
+    /// <param name="nestingBudget">What is left of the nesting limit for this text.</param>
+    static Classification Classify(ParsedScript parsed, int depth, long chainBudget, int nestingBudget)
     {
-        var v = new Visitor(parsed.Text, depth);
+        var v = new Visitor(parsed, depth, chainBudget, nestingBudget);
         parsed.Script?.Accept(v);
         return new Classification
         {
@@ -36,8 +38,12 @@ public static class Classifier
         };
     }
 
-    sealed class Visitor(string text, int depth) : TSqlFragmentVisitor
+    sealed class Visitor(ParsedScript parsed, int depth, long chainBudget, int nestingBudget) : TSqlFragmentVisitor
     {
+        readonly string text = parsed.Text;
+        /// <summary>This text's own peak against the parse's limits, read once when a dynamic SQL literal needs it.</summary>
+        (long Chain, int Nesting)? _peak;
+
         public List<DestructiveFinding> Findings { get; } = [];
         public bool HasDdl { get; private set; }
         public bool Begins { get; private set; }
@@ -206,7 +212,12 @@ public static class Classifier
             if (_module == 0 && node.Query != null) Add(node, "dynamicSql", "OPENROWSET runs its query text on another server, which cannot be checked for destructive statements.");
         }
 
-        /// <summary>Literal text is classified as a script of its own; text built at run time (or nested too deep) is unknown.</summary>
+        /// <summary>
+        /// Literal text is classified as a script of its own; text built at run time (or nested too deep) is unknown. The
+        /// literal is parsed and walked while this walk is open on the same stack, so it gets only what this text leaves of
+        /// the parse's limits (OPEN-ITEMS 2026-12-08: each literal got the whole limit, so four nested EXECs could take four
+        /// times the stack the limits allow); a literal past what is left counts as unparsed (destructive on production).
+        /// </summary>
         void Dynamic(TSqlFragment node, string? literal, string how)
         {
             if (literal == null || depth >= MaxDynamicDepth)
@@ -214,7 +225,15 @@ public static class Classifier
                 Add(node, "dynamicSql", $"{how} runs SQL text built at run time, which cannot be checked for destructive statements.");
                 return;
             }
-            var inner = Classify(TSqlParsing.ParseUncached(literal), depth + 1);
+            var (chainPeak, nestingPeak) = _peak ??= TSqlParsing.Peak(parsed.Tokens);
+            var chainLeft = chainBudget - chainPeak;
+            var nestingLeft = nestingBudget - nestingPeak;
+            if (chainLeft <= 0 || nestingLeft <= 0)
+            {
+                Add(node, "dynamicSql", $"The SQL text {how} runs sits in a statement too large to analyse it too, so it cannot be checked for destructive statements.");
+                return;
+            }
+            var inner = Classify(TSqlParsing.ParseUncached(literal, nestingLeft, chainLeft), depth + 1, chainLeft, nestingLeft);
             HasDdl |= inner.HasDdl;
             if (inner.ParseErrors.Length > 0 && inner.Destructive.Length == 0)
                 Add(node, "dynamicSql", $"The SQL text {how} runs could not be parsed, so it cannot be checked for destructive statements.");

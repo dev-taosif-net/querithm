@@ -207,6 +207,42 @@ public class DeepStackTests
         Assert.NotNull(ResultSources.Trace(sql, Empty, 0));
     }
 
+    static string Exec(string inner) => "EXEC('" + inner.Replace("'", "''", StringComparison.Ordinal) + "')";
+
+    static string Nested(int depth) => "SELECT " + new string('(', depth) + "1" + new string(')', depth);
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-08: dynamic SQL is parsed and walked while the walk of the text holding it is open, so each
+    /// literal gets only what the text around it leaves of the limits (chain terms and nesting alike, Peak). Four nested
+    /// EXEC literals, the outer text and the first three nesting 2,600 parentheses each (each fits the 10,000 limit alone):
+    /// the third is past what is left, so it is counted as unparsed (before, it was parsed with the whole limit and its
+    /// DROP read on a stack already three walks deep).
+    /// </summary>
+    [Fact]
+    public void Nested_exec_literals_share_the_analysis_limits()
+    {
+        var level4 = "DROP TABLE dbo.d4";
+        var level3 = Nested(2_600) + "; DROP TABLE dbo.d3; " + Exec(level4);
+        var level2 = Nested(2_600) + "; " + Exec(level3);
+        var level1 = Nested(2_600) + "; " + Exec(level2);
+        var sql = Nested(2_600) + "; " + Exec(level1);
+        var c = new TSqlLanguageService().Classify(sql);
+        Assert.Contains(c.Destructive, f => f.Rule == "dynamicSql" && f.Description.Contains("could not be parsed", StringComparison.Ordinal));
+        Assert.DoesNotContain(c.Destructive, f => f.Rule == "drop");
+        // Small literals still nest to the depth limit and are read there.
+        var small = "SELECT 1; " + Exec("SELECT 2; " + Exec("SELECT 3; " + Exec("DROP TABLE dbo.d3")));
+        Assert.Contains(new TSqlLanguageService().Classify(small).Destructive, f => f.Rule == "drop");
+    }
+
+    [Fact]
+    public void The_peak_counts_what_the_limits_count()
+    {
+        var parsed = TSqlParsing.ParseUncached("SELECT 1 WHERE 1=1 OR 1=1 OR (1=1 AND 1=1); IF 1=1 SELECT 2");
+        var (chain, nesting) = TSqlParsing.Peak(parsed.Tokens);
+        Assert.Equal(4, chain); // two ORs and an AND, then the IF (4) in a new statement's chain
+        Assert.Equal(1, nesting);
+    }
+
     static string JoinChain(int joins) =>
         "SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, joins).Select(i => $" JOIN dbo.t t{i} ON 1=1"));
 

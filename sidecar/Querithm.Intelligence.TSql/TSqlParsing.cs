@@ -103,7 +103,12 @@ public static class TSqlParsing
         ParseText(parser, text, out errors, out _, out _);
 
     /// <summary><see cref="ParseText(TSqlParser, string, out IList{ParseError})"/>, also giving the tokens it lexed and whether it refused them.</summary>
-    static TSqlFragment? ParseText(TSqlParser parser, string text, out IList<ParseError> errors, out IList<TSqlParserToken> tokens, out bool refused)
+    static TSqlFragment? ParseText(TSqlParser parser, string text, out IList<ParseError> errors, out IList<TSqlParserToken> tokens, out bool refused) =>
+        ParseText(parser, text, out errors, out tokens, out refused, MaxNesting, MaxChainOperators);
+
+    /// <param name="maxNesting">The nesting limit (<see cref="MaxNesting"/>, less for dynamic SQL inside an open walk).</param>
+    /// <param name="maxChain">The chain limit (<see cref="MaxChainOperators"/>, less for dynamic SQL inside an open walk).</param>
+    static TSqlFragment? ParseText(TSqlParser parser, string text, out IList<ParseError> errors, out IList<TSqlParserToken> tokens, out bool refused, int maxNesting, long maxChain)
     {
         if (Lex(parser, text, out var lexErrors) is not { } lexed)
         {
@@ -113,7 +118,7 @@ public static class TSqlParsing
             return null;
         }
         tokens = lexed;
-        if (TooDeep(lexed) is { } why)
+        if (TooDeep(lexed, maxNesting, maxChain) is { } why)
         {
             errors = [new ParseError(0, 0, 1, 1, why)];
             refused = true;
@@ -216,8 +221,24 @@ public static class TSqlParsing
     /// </param>
     /// <param name="fromItemWeight">Chain terms a JOIN / APPLY / PIVOT / set operator counts for: <see cref="FromItemWeight"/> for
     /// the parse, 1 for format (its cost is the chain's length).</param>
-    internal static string? TooDeep(IList<TSqlParserToken> tokens, int maxNesting, long maxChain, int controlWeight = ControlFlowWeight, int fromItemWeight = FromItemWeight)
+    internal static string? TooDeep(IList<TSqlParserToken> tokens, int maxNesting, long maxChain, int controlWeight = ControlFlowWeight, int fromItemWeight = FromItemWeight) =>
+        Measure(tokens, maxNesting, maxChain, controlWeight, fromItemWeight, out _, out _);
+
+    /// <summary>
+    /// The most chain terms (IFs weighed in) and nesting levels the parse's limits count anywhere in
+    /// <paramref name="tokens"/> (OPEN-ITEMS 2026-12-08): a dynamic SQL literal is parsed and walked while the walk of
+    /// the text holding it is still open on the same stack, so the literal gets only what that text leaves of each limit.
+    /// </summary>
+    public static (long Chain, int Nesting) Peak(IList<TSqlParserToken> tokens)
     {
+        Measure(tokens, int.MaxValue, long.MaxValue, ControlFlowWeight, FromItemWeight, out var chain, out var nesting);
+        return (chain, nesting);
+    }
+
+    static string? Measure(IList<TSqlParserToken> tokens, int maxNesting, long maxChain, int controlWeight, int fromItemWeight, out long peakChain, out int peakNesting)
+    {
+        peakChain = 0;
+        peakNesting = 0;
         // Open frames: parentheses, CASE and BEGIN blocks (both closed by END), and the current run of NOT / ~.
         int parens = 0, blocks = 0, unary = 0;
         // The current statement's chain terms, and the batch's IF / WHILE count.
@@ -271,6 +292,8 @@ public static class TSqlParsing
                     chain += fromItemWeight;
                     break;
             }
+            if (parens + blocks + unary > peakNesting) peakNesting = parens + blocks + unary;
+            if (chain + controlWeight * control > peakChain) peakChain = chain + controlWeight * control;
             if (parens + blocks + unary > maxNesting)
                 return $"This script nests parentheses, CASE, BEGIN … END and NOT more than {maxNesting:N0} levels deep, too deep to analyse.";
             if (chain + controlWeight * control > maxChain)
@@ -377,12 +400,18 @@ public static class TSqlParsing
     /// A parse no cache keeps: the literal text of dynamic SQL inside a script (8a review: each one took a cache slot, so a
     /// script with many EXEC('…') pushed every editor's parse out).
     /// </summary>
-    public static ParsedScript ParseUncached(string text)
+    public static ParsedScript ParseUncached(string text) => ParseUncached(text, MaxNesting, MaxChainOperators);
+
+    /// <summary>
+    /// <see cref="ParseUncached(string)"/> under smaller limits: dynamic SQL parsed while the walk of the text holding it is
+    /// open (<see cref="Peak"/>).
+    /// </summary>
+    public static ParsedScript ParseUncached(string text, int maxNesting, long maxChain)
     {
         var parser = NewParser();
         // One tokenization: the parse's own token stream also drives batch splitting (also when the parse failed or was
         // refused: before 2026-11-25 the text was lexed a second time then).
-        var script = ParseText(parser, text, out var errors, out var tokens, out var refused) as TSqlScript;
+        var script = ParseText(parser, text, out var errors, out var tokens, out var refused, maxNesting, maxChain) as TSqlScript;
         if (script?.ScriptTokenStream is { } stream) tokens = stream;
         // Text the lexer refused (comments nested too deep) has no tokens: it runs as one batch, unsplit.
         var batches = refused && tokens.Count == 0 ? WholeBatch(text) : SplitBatches(text, tokens);
@@ -402,7 +431,7 @@ public static class TSqlParsing
                     break;
                 }
             }
-            script = ParseText(parser, new string(chars), out errors) as TSqlScript;
+            script = ParseText(parser, new string(chars), out errors, out _, out _, maxNesting, maxChain) as TSqlScript;
             tokens = script?.ScriptTokenStream ?? tokens;
         }
         return new ParsedScript { Text = text, Script = script, Tokens = tokens, Errors = errors, Batches = batches };

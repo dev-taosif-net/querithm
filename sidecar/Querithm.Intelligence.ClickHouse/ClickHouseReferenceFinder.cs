@@ -402,6 +402,8 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
     public IReadOnlySet<int> SetOperationOrderItems(string text, IReadOnlyCollection<int> offsets) =>
         offsets.Count == 0 ? new HashSet<int>() : _base.SetOperationOrderItems(Read(text).Masked, offsets);
 
+    public SelectListFacts? SelectList(string text, IReadOnlyCollection<int> offsets) => ((IReferenceFinder)_base).SelectList(Read(text).Masked, offsets);
+
     /// <summary>
     /// Measured on 26.8: RENAME TABLE of a materialized view's TO table leaves the view writing to the old name (inserts into
     /// its source then fail), and ALTER … MODIFY QUERY changes only the view's SELECT, so it cannot follow; a column renamed in

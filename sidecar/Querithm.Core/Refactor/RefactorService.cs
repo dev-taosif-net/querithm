@@ -142,13 +142,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     });
 
     /// <param name="database">The database the text runs in: a three-part name with another database's name is not its object.</param>
-    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names, string? database)
+    /// <param name="ct">The request's token: the finders check it while they walk a text.</param>
+    RefContext Context(SchemaSnapshot? snap, string defaultSchema, StringComparer names, string? database, CancellationToken ct = default)
     {
-        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [], Database = database };
+        if (snap == null) return new RefContext { DefaultSchema = defaultSchema, Columns = (_, _) => null, SchemasOf = _ => [], Database = database, Cancel = ct };
         var idx = IndexOf(snap, names);
         return new RefContext
         {
-            DefaultSchema = defaultSchema, Database = database,
+            DefaultSchema = defaultSchema, Database = database, Cancel = ct,
             Columns = (s, t) => idx.ByQualified.TryGetValue((s, t), out var o) && o.Columns is { } c ? c.Select(x => x.Name).ToArray() : null,
             SchemasOf = n => idx.ByName.TryGetValue(n, out var list) ? list.Select(o => o.Schema).Distinct(names).ToArray() : [],
         };
@@ -272,7 +273,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // Packages too (Oracle, D4 S11): a body that reads the target breaks with it like any routine.
         var modules = snap.Objects.Where(o => o.Kind is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Trigger
             or ObjectKind.Package or ObjectKind.PackageBody).ToList();
-        Parallel.ForEach(modules, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, o =>
+        ParallelCancellable(ct, () => Parallel.ForEach(modules, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, o =>
         {
             if (!defs.TryGetValue(o.Id, out var def)) return;
             if (def == null)
@@ -282,7 +283,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             }
             Interlocked.Increment(ref r.Scanned);
             // Unqualified names in a module resolve against the module's schema (SQL Server) or the default one.
-            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names, db);
+            var ctx = Context(snap, RulesFor(s.Provider.Engine).ModuleNamesResolveInOwnSchema ? o.Schema : DefaultSchema(s, s.Provider, db), names, db, ct);
             // The snapshot's modify marker changes with the object, so a cached scan never outlives its definition.
             var key = $"{s.Profile.Id}|{db}|{o.Id}|{o.ModifyDate}|{def.Length}|{rt}";
             var scan = _scans.GetOrAdd(key, _ => f.Find(def, rt, ctx));
@@ -291,19 +292,32 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (scan.Hits.Count == 0) return;
             if (f.ServerTracked(def, o.Kind)) r.ServerUpdated.Add(o);
             foreach (var h in scan.Hits) found.Add(new Found(o, null, def, h));
-        });
+        }));
         // Only the modules with a hit are read again (the rename preview rewrites those, and only those).
         foreach (var hit in found) if (hit.Object is { } o && !r.Definitions.ContainsKey(o.Id)) r.Definitions[o.Id] = hit.Text;
         if (_scans.Count > 20_000) _scans.Clear();
         var mentioned = (tabs ?? []).Where(t => t.Text.Length <= 4_000_000 && RefText.ContainsWord(t.Text, needle) &&
                                                 (resolved.Column == null || RefText.ContainsWord(t.Text, resolved.Name)));
-        Parallel.ForEach(mentioned, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, tab =>
+        ParallelCancellable(ct, () => Parallel.ForEach(mentioned, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = Environment.ProcessorCount }, tab =>
         {
-            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names, db));
+            var scan = f.Find(tab.Text, rt, Context(snap, DefaultSchema(s, s.Provider, db), names, db, ct));
             foreach (var h in scan.Hits) found.Add(new Found(null, tab.TabId, tab.Text, h));
-        });
+        }));
         r.Found.AddRange(found.OrderBy(x => x.TabId == null ? 1 : 0).ThenBy(x => x.TabId).ThenBy(x => x.Object?.Schema).ThenBy(x => x.Object?.Name).ThenBy(x => x.Hit.Offset));
         return r;
+    }
+
+    /// <summary>
+    /// A parallel loop whose bodies may stop on the request's token (the finders check it): their cancellations come out as
+    /// one <see cref="OperationCanceledException"/>, not an <see cref="AggregateException"/> the caller would report as a failure.
+    /// </summary>
+    internal static void ParallelCancellable(CancellationToken ct, Action loop)
+    {
+        try { loop(); }
+        catch (AggregateException e) when (e.InnerExceptions.All(x => x is OperationCanceledException))
+        {
+            throw new OperationCanceledException(e.InnerExceptions[0].Message, e, ct);
+        }
     }
 
     static string HitId(Found f) => f.TabId != null ? $"t:{f.TabId}:{f.Hit.Offset}" : $"o:{f.Object!.Id}:{f.Hit.Offset}";
@@ -373,7 +387,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             ObjectKind.Sequence => RefKind.Sequence, ObjectKind.Type => RefKind.Type, _ => null,
         };
         static bool Module(ObjectKind k) => k is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf;
-        RefContext Ctx() => Context(snap, DefaultSchema(s, s.Provider, db), names, db);
+        RefContext Ctx() => Context(snap, DefaultSchema(s, s.Provider, db), names, db, ct);
         // Used by: the views and routines whose text reads it.
         if (Kind(self.Kind) is { } selfKind)
         {
@@ -572,12 +586,42 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// </summary>
     internal static string Rewrite(IReferenceFinder finder, string text, IEnumerable<RefHit> hits, string newName, bool keepOutputNames, out int kept)
     {
+        var result = Rewrite(finder, text, hits, newName, keepOutputNames, out var keptAt, out _);
+        kept = keptAt.Count;
+        return result;
+    }
+
+    /// <summary>
+    /// <see cref="Rewrite(IReferenceFinder, string, IEnumerable{RefHit}, string, bool, out int)"/>, giving the hits written
+    /// <c>new AS old</c> and the text's select-list facts (null when not asked or the finder cannot tell). A set operation's
+    /// ORDER BY hit whose name the first branch already gives an output column with AS (MySQL stores every item so) names
+    /// that output column, which keeps its name: it is left as written (OPEN-ITEMS 2026-12-07: <c>order by amount</c> named
+    /// no output column).
+    /// </summary>
+    internal static string Rewrite(IReferenceFinder finder, string text, IEnumerable<RefHit> hits, string newName, bool keepOutputNames,
+        out IReadOnlySet<int> kept, out SelectListFacts? facts)
+    {
         var result = text;
-        kept = 0;
+        var keptAt = new HashSet<int>();
+        kept = keptAt;
+        facts = null;
         var ordered = hits.OrderByDescending(h => h.Offset).ToList();
         // Each question reads the text once for all its hits (a T-SQL view is parsed once per question, not once per hit).
         var offsets = keepOutputNames ? ordered.Select(h => h.Offset).ToHashSet() : null;
-        var bare = offsets != null && finder.SetOperationOrderItems(text, offsets).Count == 0 ? finder.UnaliasedSelectItems(text, offsets) : null;
+        IReadOnlySet<int>? bare = null;
+        if (offsets != null)
+        {
+            facts = finder.SelectList(text, offsets);
+            var orderItems = finder.SetOperationOrderItems(text, offsets);
+            if (orderItems.Count > 0 && facts != null && orderItems.All(facts.OrderByAlias.Contains))
+            {
+                var named = orderItems;
+                ordered.RemoveAll(h => named.Contains(h.Offset));
+                offsets.ExceptWith(named);
+                orderItems = new HashSet<int>();
+            }
+            if (orderItems.Count == 0) bare = finder.UnaliasedSelectItems(text, offsets);
+        }
         foreach (var h in ordered)
         {
             // Never rewrite what the finder marks as text, not a name (a defence beside the preview's refusal).
@@ -587,7 +631,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (bare?.Contains(h.Offset) == true)
             {
                 renamed += " AS " + original;
-                kept++;
+                keptAt.Add(h.Offset);
             }
             result = result[..h.Offset] + renamed + result[(h.Offset + h.Length)..];
         }
@@ -749,18 +793,28 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         if (!r.Unchecked.IsEmpty) warnings.Add($"{r.Unchecked.Count} object(s) cannot be checked (dynamic SQL or encrypted): review them by hand.");
 
         // A view created again from its rewritten text names a bare `col` item by the new name; `new AS old` keeps its
-        // output column, so whatever reads `col` from the view keeps working (review of slice 1b).
+        // output column, so whatever reads `col` from the view keeps working (review of slice 1b). Named only where such an
+        // item names the output (the first branch of its own list) and no column list names it (OPEN-ITEMS 2026-12-07).
         var aliased = new HashSet<long>();
-        // Views with a hit that got no alias: one in an expression, or a column a `*` over a subquery passes on, may still
-        // change an output column's name, so the review line below asks the user to check them.
+        // Views with a select-list item that got no alias (a derived table's, a CTE's, under a `*`), or whose finder cannot
+        // tell: such an item may still change an output column's name, so the review line below asks the user to check them.
+        // A WHERE, JOIN or GROUP BY hit changes none (OPEN-ITEMS 2026-12-07: the line showed for nearly every view).
         var partly = new HashSet<long>();
         string Apply(string text, List<Found> hits, bool keepOutputNames)
         {
-            var result = Rewrite(r.Finder, text, hits.Select(h => h.Hit), newName, keepOutputNames, out var kept);
+            var result = Rewrite(r.Finder, text, hits.Select(h => h.Hit), newName, keepOutputNames, out var kept, out var facts);
             if (keepOutputNames && hits.Count > 0 && hits[0].Object is { } owner)
             {
-                if (kept > 0) aliased.Add(owner.Id);
-                if (kept < hits.Count) partly.Add(owner.Id);
+                if (facts == null)
+                {
+                    if (kept.Count > 0) aliased.Add(owner.Id);
+                    if (kept.Count < hits.Count) partly.Add(owner.Id);
+                }
+                else
+                {
+                    if (!facts.ColumnList && kept.Any(facts.Naming.Contains)) aliased.Add(owner.Id);
+                    if (facts.Items.Any(at => !kept.Contains(at))) partly.Add(owner.Id);
+                }
             }
             return result;
         }

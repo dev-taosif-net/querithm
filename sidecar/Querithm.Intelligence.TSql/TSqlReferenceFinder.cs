@@ -33,6 +33,7 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
 
     static RefScan FindWhole(string text, RefTarget target, RefContext ctx)
     {
+        ctx.Cancel.ThrowIfCancellationRequested();
         var fragment = Parse(text, out var failed);
         if (fragment == null) return new RefScan([], false, true);
         var v = new Finder(target, ctx);
@@ -73,14 +74,21 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
         var failed = 0;
         // Each chunk runs on a thread-pool thread: parse and walk it on a deep stack too (about 130 µs a chunk, 2026-11-25),
         // but only a chunk that can hold a hit — the word check needs no deep stack, and skips the thread start (~90 µs).
-        Parallel.ForEach(chunks, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, c =>
+        try
         {
-            var length = c.End - c.Start;
-            // Chunks end at statement boundaries, so a column of the target table is only in a chunk that names the table.
-            var named = RefText.ContainsWord(text, needle, c.Start, length) && (target.Column == null || RefText.ContainsWord(text, target.Name, c.Start, length));
-            if (!named && !RefText.ContainsWord(text, "exec", c.Start, length) && !RefText.ContainsWord(text, "execute", c.Start, length)) return;
-            DeepStack.Run(() => FindInChunk(c, length));
-        });
+            Parallel.ForEach(chunks, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount, CancellationToken = ctx.Cancel }, c =>
+            {
+                var length = c.End - c.Start;
+                // Chunks end at statement boundaries, so a column of the target table is only in a chunk that names the table.
+                var named = RefText.ContainsWord(text, needle, c.Start, length) && (target.Column == null || RefText.ContainsWord(text, target.Name, c.Start, length));
+                if (!named && !RefText.ContainsWord(text, "exec", c.Start, length) && !RefText.ContainsWord(text, "execute", c.Start, length)) return;
+                DeepStack.Run(() => FindInChunk(c, length));
+            });
+        }
+        catch (AggregateException e) when (e.InnerExceptions.All(x => x is OperationCanceledException))
+        {
+            throw new OperationCanceledException(e.InnerExceptions[0].Message, e, ctx.Cancel);
+        }
         return new RefScan(hits.OrderBy(h => h.Offset).ToList(), dynamic == 1, failed == 1);
 
         void FindInChunk(ChunkedDiagnostics.Chunk c, int length)
@@ -142,14 +150,56 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
 
     // ---------------------------------------------------------------------------------------------- scopes
 
-    /// <summary>A table in a query's FROM (or a DML target): the alias it goes by, and the real table when it is one.</summary>
-    sealed record ScopeTable(string? Alias, string? Schema, string? Name, Identifier? NameId, bool Unknown);
+    /// <summary>
+    /// A table in a query's FROM (or a DML target): the alias it goes by, and the real table when it is one.
+    /// <paramref name="Derived"/>: the derived table's query, whose output columns a column rename follows (OPEN-ITEMS 2026-12-07).
+    /// </summary>
+    sealed record ScopeTable(string? Alias, string? Schema, string? Name, Identifier? NameId, bool Unknown, QueryDerivedTable? Derived = null);
+
+    /// <summary>
+    /// One query's tables, with its alias and name lookups built on first use when it holds many (OPEN-ITEMS 2026-12-08: a
+    /// qualifier was looked up by a walk over every table, so a long JOIN chain whose ON clauses name them went quadratic).
+    /// </summary>
+    sealed class QueryScope(List<ScopeTable> tables)
+    {
+        const int Indexed = 16;
+        public readonly List<ScopeTable> Tables = tables;
+        Dictionary<string, ScopeTable>? _byAlias;
+        Dictionary<string, ScopeTable>? _byName;
+
+        /// <summary>The first table with this alias, else the first unaliased table with this name (as a walk in order finds them).</summary>
+        public ScopeTable? Find(string q)
+        {
+            if (Tables.Count < Indexed)
+                return Tables.FirstOrDefault(t => t.Alias != null && Names.Equals(t.Alias, q))
+                       ?? Tables.FirstOrDefault(t => t.Alias == null && t.Name != null && Names.Equals(t.Name, q));
+            if (_byAlias == null)
+            {
+                _byAlias = new(Names);
+                _byName = new(Names);
+                foreach (var t in Tables)
+                {
+                    if (t.Alias != null) _byAlias.TryAdd(t.Alias, t);
+                    else if (t.Name != null) _byName.TryAdd(t.Name, t);
+                }
+            }
+            return _byAlias.GetValueOrDefault(q) ?? _byName!.GetValueOrDefault(q);
+        }
+    }
 
     /// <summary>Shared walk: query scopes (FROM, DML targets) pushed before their children are visited; CTE names per statement.</summary>
     abstract class ScopedVisitor(RefContext ctx) : TSqlFragmentVisitor
     {
         protected readonly RefContext Ctx = ctx;
-        protected readonly List<List<ScopeTable>> Scopes = [];
+        protected readonly List<QueryScope> Scopes = [];
+        int _visited;
+
+        /// <summary>The request's token, checked every few thousand nodes of the walk.</summary>
+        public override void Visit(TSqlFragment node)
+        {
+            if ((++_visited & 4095) == 0) Ctx.Cancel.ThrowIfCancellationRequested();
+            base.Visit(node);
+        }
         protected readonly HashSet<string> Ctes = new(Names);
         /// <summary>Inside a DML trigger: its table, which the inserted / deleted pseudo-tables stand for.</summary>
         protected (string Schema, string Name)? TriggerTable;
@@ -183,17 +233,41 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
             return new ScopeTable(n.Alias?.Value, schema, name, o.BaseIdentifier, false);
         }
 
-        protected IEnumerable<ScopeTable> Collect(TableReference? t) => t switch
+        /// <summary>
+        /// The tables of a FROM item, in order, into <paramref name="into"/>: iterative (OPEN-ITEMS 2026-12-08: nested Concats
+        /// over a left-deep JOIN chain cost a step per level for every table, 50,000 JOINs took 16 s).
+        /// </summary>
+        protected List<ScopeTable> Collect(TableReference? root, List<ScopeTable>? into = null)
         {
-            null => [],
-            NamedTableReference n => [Table(n)],
-            JoinTableReference j => Collect(j.FirstTableReference).Concat(Collect(j.SecondTableReference)),
-            JoinParenthesisTableReference p => Collect(p.Join),
-            TableReferenceWithAlias a => [new ScopeTable(a.Alias?.Value, null, null, null, true)],
-            _ => [],
-        };
+            into ??= [];
+            var stack = new Stack<TableReference?>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                switch (stack.Pop())
+                {
+                    case NamedTableReference n: into.Add(Table(n)); break;
+                    case JoinTableReference j:
+                        stack.Push(j.SecondTableReference);
+                        stack.Push(j.FirstTableReference);
+                        break;
+                    case JoinParenthesisTableReference p: stack.Push(p.Join); break;
+                    case QueryDerivedTable d: into.Add(new ScopeTable(d.Alias?.Value, null, null, null, true, d)); break;
+                    case TableReferenceWithAlias a: into.Add(new ScopeTable(a.Alias?.Value, null, null, null, true)); break;
+                }
+            }
+            return into;
+        }
 
-        protected void Push(IEnumerable<ScopeTable> tables) => Scopes.Add(tables.ToList());
+        /// <summary>The tables of a FROM clause's items, in order.</summary>
+        protected List<ScopeTable> Collect(IList<TableReference>? items, List<ScopeTable>? into = null)
+        {
+            into ??= [];
+            foreach (var t in items ?? []) Collect(t, into);
+            return into;
+        }
+
+        protected void Push(List<ScopeTable> tables) => Scopes.Add(new QueryScope(tables));
         protected void Pop() => Scopes.RemoveAt(Scopes.Count - 1);
 
         /// <summary>CTE names hold for one statement; ScriptDom visits the query before its WITH clause, so they are taken here.</summary>
@@ -207,21 +281,21 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
 
         public override void ExplicitVisit(QuerySpecification node)
         {
-            Push(node.FromClause?.TableReferences.SelectMany(Collect) ?? []);
+            Push(Collect(node.FromClause?.TableReferences));
             base.ExplicitVisit(node);
             Pop();
         }
 
         public override void ExplicitVisit(UpdateSpecification node)
         {
-            Push(Collect(node.Target).Concat(node.FromClause?.TableReferences.SelectMany(Collect) ?? []));
+            Push(Collect(node.FromClause?.TableReferences, Collect(node.Target)));
             base.ExplicitVisit(node);
             Pop();
         }
 
         public override void ExplicitVisit(DeleteSpecification node)
         {
-            Push(Collect(node.Target).Concat(node.FromClause?.TableReferences.SelectMany(Collect) ?? []));
+            Push(Collect(node.FromClause?.TableReferences, Collect(node.Target)));
             base.ExplicitVisit(node);
             Pop();
         }
@@ -229,8 +303,8 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
         public override void ExplicitVisit(MergeSpecification node)
         {
             // The MERGE target's alias hangs off the merge itself, not off the table reference.
-            var target = Collect(node.Target).Select(t => node.TableAlias != null ? t with { Alias = node.TableAlias.Value } : t);
-            Push(target.Concat(Collect(node.TableReference)));
+            var target = Collect(node.Target).Select(t => node.TableAlias != null ? t with { Alias = node.TableAlias.Value } : t).ToList();
+            Push(Collect(node.TableReference, target));
             base.ExplicitVisit(node);
             Pop();
         }
@@ -251,12 +325,7 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
         protected ScopeTable? Qualifier(string q)
         {
             for (var i = Scopes.Count - 1; i >= 0; i--)
-            {
-                var byAlias = Scopes[i].FirstOrDefault(t => t.Alias != null && Names.Equals(t.Alias, q));
-                if (byAlias != null) return byAlias;
-                var byName = Scopes[i].FirstOrDefault(t => t.Alias == null && t.Name != null && Names.Equals(t.Name, q));
-                if (byName != null) return byName;
-            }
+                if (Scopes[i].Find(q) is { } found) return found;
             return null;
         }
 
@@ -268,7 +337,7 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
         {
             for (var i = Scopes.Count - 1; i >= 0; i--)
             {
-                var owners = Scopes[i].Where(t => t.Unknown || (t.Schema != null && (Ctx.Columns(t.Schema, t.Name!)?.Contains(column, Names) ?? true))).ToList();
+                var owners = Scopes[i].Tables.Where(t => t.Unknown || (t.Schema != null && (Ctx.Columns(t.Schema, t.Name!)?.Contains(column, Names) ?? true))).ToList();
                 if (owners.Count > 0) return owners;
             }
             return null;
@@ -285,6 +354,7 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
         void Hit(Identifier? id, RefConfidence c, string? reason = null, bool definition = false)
         {
             if (id == null) return;
+            if (c == RefConfidence.Possible && reason == null) reason = "through a derived table: more than one table may have the column";
             Hits.TryAdd(id.StartOffset, new RefHit(id.StartOffset, id.FragmentLength, c, reason, definition));
         }
 
@@ -403,18 +473,67 @@ public sealed partial class TSqlReferenceFinder : IReferenceFinder
             if (ids.Count == 1)
             {
                 var owners = Owners(col.Value);
-                if (owners == null || !owners.Any(IsTarget)) return;
+                if (owners == null) return;
+                // A derived table whose output column is the target's (its unaliased item): d's Total is the table's.
+                if (owners is [{ Derived: { } only }] && FromTarget(only, col.Value, 0) is { } through)
+                {
+                    Hit(col, through);
+                    return;
+                }
+                if (!owners.Any(IsTarget)) return;
                 if (owners.Count == 1) Hit(col, RefConfidence.Exact);
                 else Hit(col, RefConfidence.Possible, $"{owners.Count} tables in scope may have a column {col.Value}");
                 return;
             }
             if (ids.Count == 2)
             {
-                if (Qualifier(ids[0].Value) is { } t && IsTarget(t)) Hit(col, RefConfidence.Exact);
+                if (Qualifier(ids[0].Value) is { } t)
+                {
+                    if (IsTarget(t)) Hit(col, RefConfidence.Exact);
+                    else if (t.Derived is { } d && FromTarget(d, col.Value, 0) is { } c) Hit(col, c);
+                }
                 return;
             }
             // schema.table.column (or db.schema.table.column in the current database)
             if (Names.Equals(ids[^2].Value, target.Name) && Names.Equals(ids[^3].Value, target.Schema)) Hit(col, RefConfidence.Exact);
+        }
+
+        /// <summary>
+        /// Whether the derived table's output column <paramref name="column"/> is the target column: the item of its first
+        /// branch's select list named so is the target's column with no alias (a rename then renames that output too, so
+        /// a reader of <c>d.column</c> must change with it; OPEN-ITEMS 2026-12-07, as the MySQL finder does). Null when it is
+        /// not, or the table names its columns itself (<c>AS d (x, y)</c>); nested derived tables are followed a few levels.
+        /// </summary>
+        RefConfidence? FromTarget(QueryDerivedTable d, string column, int depth)
+        {
+            if (depth > 8 || d.Columns.Count > 0) return null;
+            var first = d.QueryExpression;
+            while (first is BinaryQueryExpression b) first = b.FirstQueryExpression;
+            while (first is QueryParenthesisExpression p) first = p.QueryExpression;
+            while (first is BinaryQueryExpression b2) first = b2.FirstQueryExpression;
+            if (first is not QuerySpecification q) return null;
+            ColumnReferenceExpression? item = null;
+            foreach (var e in q.SelectElements)
+                if (e is SelectScalarExpression { ColumnName: null, Expression: ColumnReferenceExpression { MultiPartIdentifier.Identifiers: { Count: > 0 } ids } r }
+                    && Names.Equals(ids[^1].Value, column))
+                {
+                    item = r;
+                    break;
+                }
+            if (item == null) return null;
+            var parts = item.MultiPartIdentifier.Identifiers;
+            var tables = Collect(q.FromClause?.TableReferences);
+            if (parts.Count >= 3) return Names.Equals(parts[^2].Value, target.Name) && Names.Equals(parts[^3].Value, target.Schema) ? RefConfidence.Exact : null;
+            if (parts.Count == 2)
+            {
+                var owner = tables.FirstOrDefault(t => t.Alias != null && Names.Equals(t.Alias, parts[0].Value))
+                            ?? tables.FirstOrDefault(t => t.Alias == null && t.Name != null && Names.Equals(t.Name, parts[0].Value));
+                return owner == null ? null : IsTarget(owner) ? RefConfidence.Exact : owner.Derived is { } inner ? FromTarget(inner, column, depth + 1) : null;
+            }
+            var owners = tables.Where(t => t.Unknown || (t.Schema != null && (Ctx.Columns(t.Schema, t.Name!)?.Contains(column, Names) ?? true))).ToList();
+            if (owners is [{ Derived: { } nested }]) return FromTarget(nested, column, depth + 1);
+            if (!owners.Any(IsTarget)) return null;
+            return owners.Count == 1 ? RefConfidence.Exact : RefConfidence.Possible;
         }
 
         void TableQualifier(IList<Identifier> ids)
