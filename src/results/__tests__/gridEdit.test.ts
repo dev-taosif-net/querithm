@@ -119,6 +119,27 @@ describe("ensureTokens", () => {
   });
 });
 
+describe("scheduleTokens on a closed tab", () => {
+  it("a read stopped by closing the tab shows no toast", async () => {
+    vi.useFakeTimers();
+    try {
+      const { staging } = setup();
+      staging.setCell(ex(0), 1, { value: "uno" });
+      let stop!: (e: Error) => void;
+      rpc.mockReturnValue(new Promise((_, reject) => { stop = reject; }));
+      scheduleTokens(EX, staging);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      useExecutions.setState({ views: {} });
+      stop(new Error("The operation was cancelled."));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(toast).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("reviewChanges", () => {
   for (const engine of ["mssql", "pg"] as const) {
     it(`shows the generated SQL for the tab's engine (${engine})`, async () => {

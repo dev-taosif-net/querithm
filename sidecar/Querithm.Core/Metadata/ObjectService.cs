@@ -120,7 +120,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         var def = await WithConnectionAsync(s, (c, dct) => s.Provider.Metadata.GetDefinitionAsync(c.Db, p.Object, dct), ct, p.Object.Database).ConfigureAwait(false)
                   ?? throw new QuerithmException("noDefinition", $"No definition is available for {p.Object.Schema}.{p.Object.Name}: it may be encrypted, not visible to this login (VIEW DEFINITION), or not a module.");
         if (p.Object.ObjectId is { } oid && (p.Object.Database ?? s.Database) is { } db)
-            metadata.Store.CacheDefinition(s.Profile.Id, db, oid, def);
+            metadata.Store.CacheDefinition(s.Profile.Id, db, oid, p.Object.Schema, p.Object.Name, def);
         return new DefinitionResult { Sql = def, DefinitionHash = Hash(def), ObjectId = p.Object.ObjectId };
     }
 

@@ -397,10 +397,12 @@ public sealed class PostgresMetadata : IMetadataProvider
     public async Task<string?> GetDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
     {
         await using var cmd = (NpgsqlCommand)c.CreateCommand();
+        // An oid outlives its name: after ALTER … RENAME and a new object under the old name, the renamed one's text must not
+        // pass for this one's. So an oid only picks among the objects of this name (overloads, a trigger name on two tables).
         if (obj.Kind is ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf)
         {
-            cmd.CommandText = obj.ObjectId is { } id
-                ? "SELECT pg_get_functiondef(@oid::oid)"
+            cmd.CommandText = obj.ObjectId != null
+                ? "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.oid = @oid::oid AND n.nspname = @s AND p.proname = @n"
                 : "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = @s AND p.proname = @n LIMIT 1";
         }
         else if (obj.Kind == ObjectKind.Trigger)
@@ -409,7 +411,7 @@ public sealed class PostgresMetadata : IMetadataProvider
             cmd.CommandText = $"""
                 SELECT pg_get_triggerdef(t.oid, true) || ';'
                 FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE NOT t.tgisinternal AND {NotPartitionClone} AND ((@oid::bigint IS NOT NULL AND t.oid = @oid::oid) OR (@oid::bigint IS NULL AND n.nspname = @s AND t.tgname = @n))
+                WHERE NOT t.tgisinternal AND {NotPartitionClone} AND n.nspname = @s AND t.tgname = @n AND (@oid::bigint IS NULL OR t.oid = @oid::oid)
                 ORDER BY t.oid LIMIT 1
                 """;
         }
@@ -419,7 +421,7 @@ public sealed class PostgresMetadata : IMetadataProvider
                 SELECT CASE c.relkind WHEN 'm' THEN 'CREATE MATERIALIZED VIEW ' ELSE 'CREATE OR REPLACE VIEW ' END
                        || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || E' AS\n' || pg_get_viewdef(c.oid, true)
                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE (@oid::bigint IS NOT NULL AND c.oid = @oid::oid) OR (@oid::bigint IS NULL AND n.nspname = @s AND c.relname = @n)
+                WHERE n.nspname = @s AND c.relname = @n
                 """;
         }
         else return null;

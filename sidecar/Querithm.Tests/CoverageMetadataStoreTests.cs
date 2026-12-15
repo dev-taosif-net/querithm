@@ -92,15 +92,20 @@ public class MetadataStoreSearchAndDetailsTests
     {
         var store = Filled();
         Assert.Equal([4L, 5L, 7L], store.MissingDefinitionIds("p", "db").Order());
-        store.CacheDefinition("p", "db", 4, "CREATE VIEW ...");
+        store.CacheDefinition("p", "db", 4, "dbo", "vw_Orders", "CREATE VIEW ...");
         store.CacheDefinitions("p", "db", [(5, "CREATE PROCEDURE ..."), (7, null)]);
         Assert.Empty(store.MissingDefinitionIds("p", "db"));
         var cached = store.Definitions("p", "db");
         Assert.Equal("CREATE VIEW ...", cached[4]);
         Assert.Null(cached[7]);
         Assert.Contains(5L, cached.Keys);
-        store.CacheDefinition("p", "db", 4, "CREATE VIEW v2");
+        store.CacheDefinition("p", "db", 4, "dbo", "vw_Orders", "CREATE VIEW v2");
         Assert.Equal("CREATE VIEW v2", store.Definitions("p", "db")[4]);
+        // Under another name the id is not this object's: its text is not kept (nor for an id the snapshot does not have).
+        store.CacheDefinition("p", "db", 4, "dbo", "vw_Renamed", "CREATE VIEW other");
+        store.CacheDefinition("p", "db", 4000, "dbo", "vw_Orders", "CREATE VIEW other");
+        Assert.Equal("CREATE VIEW v2", store.Definitions("p", "db")[4]);
+        Assert.DoesNotContain(4000L, store.Definitions("p", "db").Keys);
     }
 
     [Fact]

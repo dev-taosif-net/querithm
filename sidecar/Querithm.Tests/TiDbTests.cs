@@ -1,5 +1,6 @@
 using MySqlConnector;
 using Querithm.Contract;
+using Querithm.Core.Compare;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.MySql;
 using Querithm.Providers.MySql;
@@ -517,6 +518,31 @@ public sealed class TiDbCompareRulesTests
         Assert.Contains("AUTO_RANDOM", D.AlterColumnRefusal(plain, plain with { Identity = "auto_random(5)" }));
         Assert.Contains("AUTO_RANDOM", D.AlterColumnRefusal(plain with { Identity = "auto_random(5)" }, plain with { Identity = "auto_random(4)" }));
         Assert.Null(D.AlterColumnRefusal(plain, plain with { Type = "int" }));
+    }
+
+    /// <summary>
+    /// A clustered key column that becomes computed, or stops being so, stays: it cannot be dropped (8200), and the script
+    /// used to drop its indexes and checks first, outside any transaction (review 2026-12-15).
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_clustered_key_column_whose_computed_expression_changes_stays_and_nothing_is_dropped(bool becomesComputed)
+    {
+        var plain = new ModelTable
+        {
+            Schema = "db", Name = "t", Columns = [new ModelColumn { Name = "x", Type = "bigint" }, new ModelColumn { Name = "id", Type = "bigint", Nullable = false }],
+            PrimaryKey = new ModelKey { Name = "PRIMARY", Columns = ["id"], Kind = "CLUSTERED" },
+            Indexes = [new ModelIndex { Name = "i", Columns = ["id"], Definition = "CREATE INDEX `i` ON `db`.`t` (`id`)" }],
+            Checks = [new ModelCheck { Name = "ck", Expression = "(`id` > 0)", Columns = ["id"] }],
+        };
+        var computed = plain with { Columns = [plain.Columns[0], plain.Columns[1] with { Computed = "`x` + 1", Persisted = true, Uses = ["x"] }] };
+        SchemaModel M(ModelTable t) => new() { Engine = Engine.TiDb, ServerVersion = "8.5.8", MajorVersion = 8, Database = "db", Schemas = ["db"], Tables = [t], Modules = [] };
+        var cmp = SchemaComparer.Compare(M(becomesComputed ? computed : plain), M(becomesComputed ? plain : computed), D);
+        var r = new MigrationScriptBuilder(cmp).Build([cmp.Items.Single(i => i.Name == "t").Key], [], includeDataLoss: true, "-- h");
+        Assert.DoesNotContain("DROP ", r.Sql);
+        Assert.DoesNotContain("ADD ", r.Sql);
+        Assert.Contains("part of the primary key, so it cannot be dropped and added again", Assert.Single(r.Warnings));
     }
 
     [Fact]

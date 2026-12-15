@@ -316,7 +316,9 @@ public sealed class SqlServerMetadata : IMetadataProvider
     async Task<string?> ReadDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT OBJECT_DEFINITION(COALESCE(@id, OBJECT_ID(@name)))";
+        // The name first: an id outlives its name (sp_rename, then a new object under the old name), and the renamed object's
+        // text must not pass for this one's. The id is for what OBJECT_ID does not find by name.
+        cmd.CommandText = "SELECT OBJECT_DEFINITION(COALESCE(OBJECT_ID(@name), @id))";
         cmd.Parameters.Add(Param(cmd, "@id", obj.ObjectId is { } id ? (int)id : DBNull.Value));
         cmd.Parameters.Add(Param(cmd, "@name", ObjectNameSql(obj)));
         var v = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);

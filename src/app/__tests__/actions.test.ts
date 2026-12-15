@@ -1743,6 +1743,21 @@ describe("objects", () => {
         snapshot(obj(12));
         await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 12, definitionHash: "mine" }));
       });
+      it("a loaded snapshot without any object is loaded: after Apply anyway the tab takes the object the run made", async () => {
+        defs = {};
+        snapshot();
+        useSnapshots.setState((s) => ({ entries: Object.fromEntries(Object.entries(s.entries).map(([k, e]) => [k, { ...e, status: "fresh" }])) as any }));
+        const p = A.applyProcedure(bound);
+        await vi.waitFor(() => expect(dialogOf("confirm")).toBeTruthy());
+        answer("confirm", true);
+        await p;
+        defs[12] = "mine";
+        done();
+        await vi.waitFor(() => expect(reads).toEqual([7, 7]));
+        await tick();
+        snapshot(obj(12));
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toEqual({ ...own, objectId: 12, definitionHash: "mine" }));
+      });
       it("no snapshot loaded and the id already lost: one left of that name is never taken for the new one", async () => {
         defs = { 5: "h5" };
         const p = A.applyProcedure(bound);

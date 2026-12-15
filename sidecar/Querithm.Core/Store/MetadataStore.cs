@@ -406,11 +406,18 @@ public sealed class MetadataStore(LocalStore store)
         return list.ToArray();
     }
 
-    public void CacheDefinition(string profileId, string database, long objectId, string definition)
+    /// <summary>
+    /// Keeps a definition for an object of the snapshot that still has this name: an id the webview sends may be another
+    /// object's by now (renamed away), or no object's, and its text must not be found under that id later.
+    /// </summary>
+    public void CacheDefinition(string profileId, string database, long objectId, string schema, string name, string definition)
     {
         using var c = store.Open();
-        c.Cmd("INSERT OR REPLACE INTO definition_cache (profile_id, database, object_id, definition, fetched_at) VALUES ($p,$d,$o,$def,$t)", null,
-            ("$p", profileId), ("$d", database), ("$o", objectId), ("$def", definition), ("$t", Time.NowMs())).ExecuteNonQuery();
+        c.Cmd("""
+            INSERT OR REPLACE INTO definition_cache (profile_id, database, object_id, definition, fetched_at)
+            SELECT $p,$d,$o,$def,$t WHERE EXISTS (SELECT 1 FROM obj WHERE profile_id=$p AND database=$d AND object_id=$o AND schema_name=$s AND name=$n)
+            """, null,
+            ("$p", profileId), ("$d", database), ("$o", objectId), ("$def", definition), ("$t", Time.NowMs()), ("$s", schema), ("$n", name)).ExecuteNonQuery();
     }
 
     /// <summary>Views, routines and triggers of the snapshot whose definition is not cached yet.</summary>

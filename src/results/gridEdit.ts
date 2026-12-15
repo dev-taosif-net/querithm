@@ -73,7 +73,8 @@ export function scheduleTokens(executionId: string, staging: GridStaging) {
   clearTimeout(tokenTimers.get(staging));
   tokenTimers.set(staging, setTimeout(() => {
     tokenTimers.delete(staging);
-    void ensureTokens(executionId, staging).catch((e) => toast("error", (e as Error).message));
+    // Closing the tab stops the read: nobody is left to tell.
+    void ensureTokens(executionId, staging).catch((e) => { if (sessionOf(executionId)) toast("error", (e as Error).message); });
   }, 300));
 }
 

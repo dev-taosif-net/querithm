@@ -375,10 +375,11 @@ public sealed class MigrationScriptBuilder
             }
             if (was.Computed != null || now.Computed != null)
             {
-                // A plain key column that becomes computed (computedKeys holds only those computed already).
-                if (_d.ReplacesPrimaryKeyInPlace && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
+                // A plain key column that becomes computed (computedKeys holds only those computed already), and any column of
+                // a key the engine cannot drop and add (TiDB's clustered keys): the column cannot go without it.
+                if ((_d.ReplacesPrimaryKeyInPlace || _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null) && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
                 {
-                    _warnings.Add($"{name}.{now.Name} becomes computed and is part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
+                    _warnings.Add($"{name}.{now.Name} {(was.Computed == null ? "becomes computed and is" : now.Computed == null ? "is no longer computed and is" : "is computed and")} part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
                     continue;
                 }
                 if (was.Computed == null && !includeDataLoss) { _skipped.Add($"make {name}.{now.Name} computed (its stored values are lost)"); continue; }
