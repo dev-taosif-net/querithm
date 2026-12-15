@@ -215,6 +215,42 @@ public class EngineRegistryTests
         Assert.True(keys.Count == (port == null ? 0 : 1));
     }
 
+    /// <summary>
+    /// SSH on macOS (owner decision 2026-12-15): the forward admits only the connections made while connecting, so engines that
+    /// open another connection later (TiDB's KILL, CockroachDB's cancel request, ClickHouse's HTTP) refuse the profile with the
+    /// reason, on save and on open; elsewhere, and without SSH, the profile is fine.
+    /// </summary>
+    [Theory]
+    [InlineData(Engine.TiDb)]
+    [InlineData(Engine.CockroachDb)]
+    [InlineData(Engine.ClickHouse)]
+    public void SSH_on_macOS_is_refused_with_the_reason_for_engines_whose_cancel_opens_another_connection(Engine engine)
+    {
+        var ssh = new SshSettings { Host = "bastion.example.test", Port = 22, Username = "u", Auth = SshAuthKind.Password };
+        var profile = new Profile { Id = "p", Name = "n", Engine = engine, Host = "db.example.test", Auth = AuthKind.Password, Ssh = ssh };
+        Func<Profile, bool, string?> refusal = engine switch
+        {
+            Engine.TiDb => Querithm.Providers.MySql.TiDbProvider.SshRefusal,
+            Engine.CockroachDb => Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider.SshRefusal,
+            _ => Querithm.Providers.ClickHouse.ClickHouseProvider.SshRefusal,
+        };
+        Querithm.Contract.Providers.IDbProvider provider = engine switch
+        {
+            Engine.TiDb => new Querithm.Providers.MySql.TiDbProvider(),
+            Engine.CockroachDb => new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider(),
+            _ => new Querithm.Providers.ClickHouse.ClickHouseProvider(),
+        };
+        var why = refusal(profile, true);
+        Assert.NotNull(why);
+        Assert.Contains("through an SSH tunnel is not available on macOS", why);
+        Assert.StartsWith(provider.Traits.Name, why);
+        Assert.Null(refusal(profile, false));
+        Assert.Null(refusal(profile with { Ssh = null }, true));
+        // The provider applies it on this computer's OS, and the profile rules pass it on as the reason.
+        Assert.Equal(OperatingSystem.IsMacOS() ? why : null, provider.ValidateProfile(profile));
+        Assert.Equal(OperatingSystem.IsMacOS() ? why : null, ProfileRules.Check(profile, provider)?.Message);
+    }
+
     /// <summary>libpq reads host and port from the query too, overriding the authority (OPEN-ITEMS 2026-12-14): pasted as such.</summary>
     [Theory]
     [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])]

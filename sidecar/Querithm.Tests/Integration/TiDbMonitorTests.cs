@@ -177,6 +177,49 @@ public sealed class TiDbMonitorTests
         await rig.H.Rpc.MonitorStop(new MonitorRef { MonitorId = m.MonitorId });
     }
 
+    /// <summary>
+    /// PROCESS granted through a default role is not in USER_PRIVILEGES (which lists the account's own grants): the probe and
+    /// the banner find it by reading DATA_LOCK_WAITS (OPEN-ITEMS 2026-12-09). An account without it is told what it needs.
+    /// </summary>
+    [IntegrationFact]
+    public async Task PROCESS_granted_through_a_default_role_counts_as_PROCESS()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var (role, user, plain, pw) = ($"q_role_{suffix}", $"q_viarole_{suffix}", $"q_noproc_{suffix}", Guid.NewGuid().ToString("N"));
+        await ExecAsync($"CREATE ROLE '{role}'; GRANT PROCESS ON *.* TO '{role}'; CREATE USER '{user}'@'%' IDENTIFIED BY '{pw}'; GRANT '{role}' TO '{user}'@'%'; " +
+            $"SET DEFAULT ROLE '{role}' TO '{user}'@'%'; CREATE USER '{plain}'@'%' IDENTIFIED BY '{pw}';", database: null);
+        try
+        {
+            static string As(string name, string password) =>
+                $"Server=127.0.0.1;Port={Port};User ID={name};Password={password};SslMode=Required;Pooling=False;Allow User Variables=true";
+            await using (var viaRole = new MySqlConnection(As(user, pw)))
+            {
+                await viaRole.OpenAsync();
+                var a = new Querithm.Providers.MySql.TiDbActivity();
+                var session = await a.ProbeAsync(viaRole, CancellationToken.None);
+                Assert.True(session.Capabilities.AllSessionsVisible);
+                Assert.True(session.Capabilities.Panes.Single(p => p.Pane == MonitorPane.Locks).Available);
+                var (_, why) = await a.BlockedByAsync(viaRole, [await IdAsync(viaRole)], CancellationToken.None);
+                Assert.Null(why);
+            }
+            await using (var without = new MySqlConnection(As(plain, pw)))
+            {
+                await without.OpenAsync();
+                var a = new Querithm.Providers.MySql.TiDbActivity();
+                var session = await a.ProbeAsync(without, CancellationToken.None);
+                Assert.False(session.Capabilities.AllSessionsVisible);
+                Assert.False(session.Capabilities.Panes.Single(p => p.Pane == MonitorPane.Locks).Available);
+                var (rows, why) = await a.BlockedByAsync(without, [await IdAsync(without)], CancellationToken.None);
+                Assert.Null(rows);
+                Assert.Contains("PROCESS", why);
+            }
+        }
+        finally
+        {
+            await ExecAsync($"DROP USER IF EXISTS '{user}'@'%', '{plain}'@'%'; DROP ROLE IF EXISTS '{role}';", database: null);
+        }
+    }
+
     [IntegrationFact]
     public async Task A_running_statement_is_cancelled_by_its_digest_and_its_session_stays()
     {

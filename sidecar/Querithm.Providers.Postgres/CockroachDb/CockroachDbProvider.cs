@@ -80,8 +80,20 @@ public sealed class CockroachDbProvider : IDbProvider
     {
         if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A CockroachDB profile connects to a server; it has no file or memory location.";
         // Sql is accepted as the same password sign-in (connection strings and older profiles say so).
-        return p.Auth is AuthKind.Password or AuthKind.Sql ? null : "CockroachDB signs in with a user name and password (SCRAM); certificate and single sign-on logins are not supported in Querithm yet.";
+        if (p.Auth is not (AuthKind.Password or AuthKind.Sql))
+            return "CockroachDB signs in with a user name and password (SCRAM); certificate and single sign-on logins are not supported in Querithm yet.";
+        return SshRefusal(p, OperatingSystem.IsMacOS());
     }
+
+    /// <summary>
+    /// Owner decision (2026-12-15), as ClickHouse does: macOS cannot say which process opened a loopback connection, so the SSH
+    /// forward admits only the connections made while a connection opens. Npgsql sends a cancel request over a connection of
+    /// its own later, which the forward would refuse; the driver's fallback then closes the tab's connection.
+    /// </summary>
+    internal static string? SshRefusal(Profile p, bool macOS) => p.Ssh != null && macOS ? MacSshRefusal : null;
+
+    internal const string MacSshRefusal =
+        "CockroachDB through an SSH tunnel is not available on macOS yet: the tunnel accepts only the connection made while connecting, and Cancel stops a query over a second connection, which the tunnel would refuse (the tab would lose its connection and any open transaction).";
 
     /// <summary>The profile as the PostgreSQL transport reads it: CockroachDB's port and database when the profile names none.</summary>
     static Profile WithDefaults(Profile p) => p with

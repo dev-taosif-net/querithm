@@ -105,6 +105,18 @@ public sealed class TiDbProvider : MySqlProvider
 
     protected internal override string? RefuseServer(string serverVersion) => ServerRefusal(serverVersion);
 
+    public override string? ValidateProfile(Profile p) => base.ValidateProfile(p) ?? SshRefusal(p, OperatingSystem.IsMacOS());
+
+    /// <summary>
+    /// Owner decision (2026-12-15), as ClickHouse does: macOS cannot say which process opened a loopback connection, so the SSH
+    /// forward admits only the connections made while a connection opens. Cancel's KILL goes over a connection of its own
+    /// later, which the forward would refuse, and a failed KILL costs the tab its connection and open transaction.
+    /// </summary>
+    internal static string? SshRefusal(Profile p, bool macOS) => p.Ssh != null && macOS ? MacSshRefusal : null;
+
+    internal const string MacSshRefusal =
+        "TiDB through an SSH tunnel is not available on macOS yet: the tunnel accepts only the connection made while connecting, and Cancel stops a query over a second connection, which the tunnel would refuse (the tab would lose its connection and any open transaction).";
+
     public override string BuildConnectionString(Profile p, string? secret, string? database)
     {
         // No command timeout in the driver: its timeout cancel breaks a TiDB connection (max_execution_time instead).
@@ -188,7 +200,7 @@ public sealed class TiDbProvider : MySqlProvider
     static void SendKill(MySqlConnection c)
     {
         var id = ConnectionIdOf(c);
-        var b = new MySqlConnectionStringBuilder(c.ConnectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3 };
+        var b = KillConnectionString(c.ConnectionString);
         b.Remove("Password"); // CloneWith takes this connection's own
         using var side = c.CloneWith(b.ConnectionString);
         side.RemoteCertificateValidationCallback = c.RemoteCertificateValidationCallback;
@@ -198,6 +210,14 @@ public sealed class TiDbProvider : MySqlProvider
         kill.CommandTimeout = 3;
         kill.ExecuteNonQuery();
     }
+
+    /// <summary>
+    /// The KILL's side connection: unpooled, 3 s to connect, 3 s for the KILL. CancellationTimeout -1: a KILL that reaches
+    /// its own command timeout closes its socket there, and MySqlConnector sends no cancel for it through yet another
+    /// connection (its default would, adding up to 2 s plus another handshake per failed KILL; OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    internal static MySqlConnectionStringBuilder KillConnectionString(string connectionString) =>
+        new(connectionString) { Pooling = false, ConnectionTimeout = 3, DefaultCommandTimeout = 3, CancellationTimeout = -1 };
 
     /// <summary>The commands a KILL was sent for (see <see cref="Cancel"/>); weak, so a finished command is not kept.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbCommand, object> Killed = new();
