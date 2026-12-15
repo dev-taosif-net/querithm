@@ -399,13 +399,14 @@ public sealed class PostgresProvider : IDbProvider
     /// </summary>
     static string FromUri(string text, List<string> unknown)
     {
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
+        if (ConnectionStringKeywords.PostgresUri(text) is not { } uri)
             throw new ArgumentException("Not a valid postgres:// URI (multi-host URIs are not supported).");
+        var authorityHost = uri.Host == ConnectionStringKeywords.NoHost ? "" : uri.Host;
         var query = ConnectionStringKeywords.PostgresUriQuery(uri).ToList();
-        if (string.IsNullOrEmpty(uri.Host) && !query.Any(q => string.Equals(q.Name, "host", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(q.Value)))
+        if (authorityHost.Length == 0 && !query.Any(q => string.Equals(q.Name, "host", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(q.Value)))
             throw new ArgumentException("Not a valid postgres:// URI: it names no host (multi-host URIs are not supported).");
         var b = new DbConnectionStringBuilder();
-        if (!string.IsNullOrEmpty(uri.Host)) b["Host"] = uri.Host.Trim('[', ']');
+        if (authorityHost.Length > 0) b["Host"] = authorityHost.Trim('[', ']');
         if (uri.Port > 0) b["Port"] = uri.Port.ToString(CultureInfo.InvariantCulture);
         if (uri.UserInfo.Length > 0)
         {

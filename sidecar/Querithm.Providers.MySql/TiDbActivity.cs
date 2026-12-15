@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Globalization;
 using MySqlConnector;
@@ -111,8 +112,10 @@ public sealed class TiDbActivity : IActivityProvider
             await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             return true;
         }
-        catch (MySqlException ex) when (ex.Number is 1227 or 1142) { return false; } // no PROCESS: access denied
-        catch (MySqlException ex) when (ex.Number == 3024) { return true; } // the server's time limit: the check had passed
+        // The server's time limit (TiDB's memory tables may say 1105 "context canceled" instead): the check had passed.
+        catch (MySqlException ex) when (ex.Number == 3024 || TiDbErrors.ExplainText(ex.Number, ex.Message) != null) { return true; }
+        // No PROCESS (1227 / 1142), or another refusal: the lock panes say what they need, and the monitor runs without them.
+        catch (MySqlException) when (!ct.IsCancellationRequested && connection.State == ConnectionState.Open) { return false; }
     }
 
     internal static readonly string ReadsLockWaitsSql = $"SELECT /*+ MAX_EXECUTION_TIME({BannerReadLimitMs}) */ 1 FROM information_schema.DATA_LOCK_WAITS LIMIT 1";
@@ -160,11 +163,12 @@ public sealed class TiDbActivity : IActivityProvider
 
     /// <summary>
     /// The row-lock waits as (waiting session, holding session) pairs: DATA_LOCK_WAITS keys by transaction start ts. Each
-    /// side carries its TiDB server (INSTANCE): without global kill two servers can hand out the same connection id, so a
-    /// session is named by (instance, id), never by its id alone (OPEN-ITEMS 2026-12-14).
+    /// side carries its TiDB server (INSTANCE): without global kill two servers can hand out the same connection id, so the
+    /// waiting row is found by (instance, id). A blocker is still named by its id alone: ActivityRow.BlockedBy, and with it
+    /// the blocking tree and the banner, carry no server.
     /// </summary>
     internal const string WaitPairs = """
-        SELECT wx.SESSION_ID AS waiter, hx.SESSION_ID AS blocker, wx.WAITING_START_TIME AS since, wx.INSTANCE AS waiter_instance, hx.INSTANCE AS blocker_instance
+        SELECT wx.SESSION_ID AS waiter, hx.SESSION_ID AS blocker, wx.WAITING_START_TIME AS since, wx.INSTANCE AS waiter_instance
         FROM information_schema.DATA_LOCK_WAITS w
         JOIN information_schema.CLUSTER_TIDB_TRX wx ON wx.ID = w.TRX_ID
         JOIN information_schema.CLUSTER_TIDB_TRX hx ON hx.ID = w.CURRENT_HOLDING_TRX_ID

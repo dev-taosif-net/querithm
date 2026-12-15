@@ -784,6 +784,30 @@ public class MonitorAlertsTests
         Assert.Single(Told(rig));
     });
 
+    [Theory]
+    [InlineData(true)]  // no grant but the query log
+    [InlineData(false)] // every grant, only panes whose data is no answer
+    public Task AL51_the_connection_lost_rule_asks_the_server_itself_where_no_open_pane_does(bool noGrants) => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        rig.Activity.ConnectionNeverCloses = true;
+        rig.Activity.NewSession = () => new FakeActivitySession { NoGrants = noGrants };
+        var asked = 0;
+        rig.Provider.Handler = (cmd, _) => { if (cmd.CommandText == "SELECT 1") asked++; return Task.FromResult(FakeResult.None); };
+        var id = rig.Start(panes: [MonitorPane.Locks]).MonitorId;
+        rig.Clock.Run(30_000);
+        Assert.Equal(0, asked); // no rule, no question
+        Rule(rig, id, AlertRuleKind.ConnectionLost, forS: 10);
+        rig.Clock.Run(12_000);
+        Assert.Equal(AlertRuleState.Ok, View(rig, id, AlertRuleKind.ConnectionLost).State);
+        Assert.DoesNotContain("top", rig.Activity.Calls); // the smallest question, not the query log
+        NoAnswer(rig);
+        rig.Activity.Session!.OnLocks = Never;
+        rig.Provider.OnOpen = _ => throw new HttpRequestException("no route");
+        rig.Clock.Run(60_000);
+        Assert.Equal(AlertRuleKind.ConnectionLost, Assert.Single(Told(rig)).Kind);
+    });
+
     [Fact]
     public Task AL47_a_query_log_that_is_only_slow_is_not_a_lost_connection() => Sim(async () =>
     {

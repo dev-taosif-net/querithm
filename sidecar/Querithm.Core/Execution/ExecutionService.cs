@@ -577,6 +577,7 @@ public sealed class ExecutionService : IAsyncDisposable
         // the run stopped at an error), a cancel that lands in the remaining steps changes nothing the server did.
         var workDone = false;
         var cancelled = false;
+        var lostBefore = session.LostTransactions;
 
         try
         {
@@ -586,6 +587,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 await session.ExecLock.WaitAsync(ct).ConfigureAwait(false);
             }
             lockTaken = true;
+            if (session.LostTransactions != lostBefore) throw TransactionLostWhileQueued();
             session.ActiveExecutionId = exec.IdText;
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = batches.Length, StartedAt = Time.NowMs() });
@@ -1415,6 +1417,13 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     /// <summary>
+    /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
+    /// statements would commit one by one.
+    /// </summary>
+    static QuerithmException TransactionLostWhileQueued() => new("txLost",
+        "The transaction that was open on this tab was lost while this run waited, so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+
+    /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
     /// webview reads the run like a query's (a plan), so the data plane gets its end-of-execution frame.
     /// </summary>
@@ -1429,6 +1438,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var lockTaken = false;
         string? error = null;
         long? affected = null;
+        var lostBefore = session.LostTransactions;
         try
         {
             if (!session.ExecLock.Wait(0))
@@ -1437,6 +1447,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 await session.ExecLock.WaitAsync(ct).ConfigureAwait(false);
             }
             lockTaken = true;
+            if (session.LostTransactions != lostBefore) throw TransactionLostWhileQueued();
             session.ActiveExecutionId = exec.IdText;
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = 1, StartedAt = Time.NowMs() });

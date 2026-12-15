@@ -633,11 +633,10 @@ public sealed class TiDbMonitorRulesTests
         Assert.Equal([9L], rows.Single(r => r.Key.Id == 10).BlockedBy); // its transaction already shows the lock wait
     }
 
-    /// <summary>The wait pairs as WaitPairs reads them: waiter, blocker, since, waiter's server, blocker's server.</summary>
-    static readonly (string, Type)[] PairColumns = [("w", typeof(long)), ("b", typeof(long)), ("since", typeof(DateTime)), ("wi", typeof(string)), ("bi", typeof(string))];
+    /// <summary>The wait pairs as WaitPairs reads them: waiter, blocker, since, waiter's server.</summary>
+    static readonly (string, Type)[] PairColumns = [("w", typeof(long)), ("b", typeof(long)), ("since", typeof(DateTime)), ("wi", typeof(string))];
 
-    static object?[] Pair(long waiter, long blocker, string waiterInstance = "10.0.0.1:10080", string blockerInstance = "10.0.0.1:10080") =>
-        [waiter, blocker, DateTime.UtcNow, waiterInstance, blockerInstance];
+    static object?[] Pair(long waiter, long blocker, string waiterInstance = "10.0.0.1:10080") => [waiter, blocker, DateTime.UtcNow, waiterInstance];
 
     [Fact]
     public async Task A_lock_wait_marks_only_the_waiter_on_its_own_server_when_two_servers_share_an_id()
@@ -654,14 +653,14 @@ public sealed class TiDbMonitorRulesTests
             sql = cmd.CommandText;
             return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([
                 Querithm.Tests.Fakes.FakeResult.Table(cols, Row("10.0.0.1:10080", 8), Row("10.0.0.2:10080", 8), Row("10.0.0.2:10080", 9)),
-                Querithm.Tests.Fakes.FakeResult.Table(PairColumns, Pair(8, 9, "10.0.0.2:10080", "10.0.0.2:10080"))]));
+                Querithm.Tests.Fakes.FakeResult.Table(PairColumns, Pair(8, 9, "10.0.0.2:10080"))]));
         });
         await conn.OpenAsync();
         var s = new TiDbActivitySession(probe, TiDbActivity.Capabilities(probe), new SessionKey { Id = 1, Instance = "10.0.0.1:10080" });
         var rows = (await s.TickAsync(conn, new TickRequest(true, false, false, false, 100), CancellationToken.None)).Sessions!.Value!;
         Assert.Empty(rows.Single(r => r.Key is { Id: 8, Instance: "10.0.0.1:10080" }).BlockedBy);
         Assert.Equal([9L], rows.Single(r => r.Key is { Id: 8, Instance: "10.0.0.2:10080" }).BlockedBy);
-        Assert.Contains("wx.INSTANCE AS waiter_instance, hx.INSTANCE AS blocker_instance", sql);
+        Assert.Contains("wx.INSTANCE AS waiter_instance", sql);
     }
 
     [Fact]
@@ -707,7 +706,9 @@ public sealed class TiDbMonitorRulesTests
     [InlineData(1227, false)]
     [InlineData(1142, false)]
     [InlineData(3024, true)] // the server's time limit: the privilege check had passed
-    public async Task PROCESS_through_a_role_is_found_by_reading_the_lock_waits(int? error, bool process)
+    [InlineData(1105, true, "context canceled")] // the same limit, as TiDB's memory tables say it
+    [InlineData(1105, false, "other")] // any other refusal costs the lock panes, not the monitor
+    public async Task PROCESS_through_a_role_is_found_by_reading_the_lock_waits(int? error, bool process, string message = "denied")
     {
         var asked = new List<string>();
         await using var conn = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) =>
@@ -718,7 +719,7 @@ public sealed class TiDbMonitorRulesTests
                     [("v", typeof(string)), ("u", typeof(string)), ("p", typeof(long)), ("k", typeof(long)), ("s", typeof(string))],
                     ["8.0.11-TiDB-v8.5.8", "app@%", 0L, 0L, "1"])]));
             if (cmd.CommandText == TiDbActivity.ReadsLockWaitsSql)
-                return error is { } n ? throw TiDbProviderRulesTests.MySqlExceptionFor(n, "denied") : Task.FromResult(Querithm.Tests.Fakes.FakeResult.Value(null));
+                return error is { } n ? throw TiDbProviderRulesTests.MySqlExceptionFor(n, message) : Task.FromResult(Querithm.Tests.Fakes.FakeResult.Value(null));
             return Task.FromResult(new Querithm.Tests.Fakes.FakeResult([Querithm.Tests.Fakes.FakeResult.Table([("id", typeof(long)), ("inst", typeof(string))], [5L, "10.0.0.1:10080"])]));
         });
         await conn.OpenAsync();

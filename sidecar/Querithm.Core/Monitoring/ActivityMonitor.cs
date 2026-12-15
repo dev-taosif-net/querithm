@@ -352,7 +352,8 @@ public sealed class ActivityMonitor : IAsyncDisposable
             job.Enabled = job.Name switch
             {
                 "locks" or "lockNames" => _panes.Contains(MonitorPane.Locks),
-                "topQueries" => _panes.Contains(MonitorPane.TopQueries),
+                // The connection-lost rule needs something the server answers, where this login's ticks ask it nothing.
+                "topQueries" => _panes.Contains(MonitorPane.TopQueries) || (_feeding && _asksForAnswer && AlertNeeds(k => k == AlertRuleKind.ConnectionLost)),
                 "deadlocks" => _panes.Contains(MonitorPane.Deadlocks) || (AlertRules.DeadlocksAreEvents(Provider.Engine) && AlertNeeds(k => k == AlertRuleKind.Deadlock)),
                 // Only the monitor that feeds the alerts reads for them. Not so the deadlock poll above: it tells the events
                 // that were there from new ones, and a monitor that began it at a takeover would take the last ones for old.
@@ -374,13 +375,17 @@ public sealed class ActivityMonitor : IAsyncDisposable
     /// After a tick: the jobs only alert rules need run on the monitor that feeds them, and are due at once when it takes
     /// over (the Query Store rule otherwise waited out this monitor's own 5 minutes).
     /// </summary>
-    void ApplyFeeding()
+    void ApplyFeeding(TickRequest req, TickResult result)
     {
         var feeding = AlertsToFeed() != null;
+        var answered = Answered(req, result);
         MonitorScheduler? s;
         lock (_state)
         {
-            if (_feeding == feeding) return;
+            var asks = !answered && !_backoff.ContainsKey(MonitorPane.Sessions) && !_backoff.ContainsKey(MonitorPane.Metrics);
+            if (_feeding == feeding && _asksForAnswer == asks) return;
+            _asksForAnswer = asks;
+            if (_feeding == feeding) { ApplyPanes(); return; }
             _feeding = feeding;
             ApplyPanes();
             s = _scheduler;
@@ -567,6 +572,12 @@ public sealed class ActivityMonitor : IAsyncDisposable
         if (_ticksAnswer) ServerAnswered();
     }
 
+    /// <summary>
+    /// The ticks ask nothing the server answers (<see cref="Answered"/>): the login may read none of it, or the panes are off.
+    /// Not where a pane only backs off after a failure: it asks again. Under _state.
+    /// </summary>
+    bool _asksForAnswer;
+
     /// <summary>The last tick showed that the server is there; false where this login's ticks have nothing to ask.</summary>
     volatile bool _ticksAnswer;
 
@@ -746,7 +757,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             }
         }
         Publish(statusOnly: false, rows, waits, coverage, metrics, io, progress);
-        ApplyFeeding();
+        ApplyFeeding(req, result);
         AlertsAfterTick(session, req, result, rows, metrics, current);
     }
 
@@ -859,6 +870,16 @@ public sealed class ActivityMonitor : IAsyncDisposable
         var (session, conn) = Current();
         if (session == null || conn == null) return;
         var current = Reading();
+        bool shown;
+        lock (_state) shown = _panes.Contains(MonitorPane.TopQueries);
+        if (!shown)
+        {
+            // The pane is off: the job runs for the connection-lost rule only, with the smallest question there is.
+            if (await StillThereAsync(conn, ct).ConfigureAwait(false)) TopQueriesAnswered(current);
+            else if (ct.IsCancellationRequested) return; // it made way for a kill
+            else if (Interlocked.Increment(ref _silentTicks) >= SilentTicksLost) Lost(new TimeoutException("The server did not answer."));
+            return;
+        }
         var started = _clock.NowMs;
         try
         {
@@ -914,7 +935,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             {
                 // The query log of a busy server can take longer than the limit every time: only a server that does not
                 // answer the smallest question either is gone.
-                if (!await StillThereAsync(conn).ConfigureAwait(false)) { Lost(ex); return; }
+                if (!await StillThereAsync(conn, _stop.Token).ConfigureAwait(false)) { Lost(ex); return; }
                 TopQueriesAnswered(current);
             }
             lock (_state) Fail(MonitorPane.TopQueries, JobFailure(ex));
@@ -930,10 +951,11 @@ public sealed class ActivityMonitor : IAsyncDisposable
         if (AlertsToJudge() is { } a) a.Observe(AlertRuleKind.ConnectionLost, _clock.NowMs, static () => AlertInput.None, current);
     }
 
-    async Task<bool> StillThereAsync(DbConnection conn)
+    /// <param name="ct">Ends the question early (the job's token while it has not run out).</param>
+    async Task<bool> StillThereAsync(DbConnection conn, CancellationToken ct)
     {
         using var limit = _clock.After(2_000);
-        using var bound = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, limit.Token);
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
         try
         {
             await using var cmd = conn.CreateCommand();
@@ -941,7 +963,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
             await cmd.ExecuteScalarAsync(bound.Token).ConfigureAwait(false);
             return true;
         }
-        catch (Exception) { return false; } // no answer, whatever the reason: the reconnect finds out
+        catch (Exception ex) { return ex is not OperationCanceledException && !IsLost(ex) && !Activity.CredentialsRejected(ex); } // a refusal is an answer too
     }
 
     async Task DeadlockPollAsync(CancellationToken ct)

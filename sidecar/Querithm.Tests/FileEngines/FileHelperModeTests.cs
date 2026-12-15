@@ -58,10 +58,13 @@ public sealed class FileHelperModeTests
         await using var _ = h;
         await using var __ = helper;
         h.Services.Sessions.HelperWaitLimit = TimeSpan.FromMilliseconds(200);
+        var opens = 0;
+        h.Services.Sessions.AfterHelperWaitSeam = () => { opens++; return Task.CompletedTask; };
         var ro = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = DuckDbHost.Grant(path) });
         var (done, _, _) = await h.RunAsync(ro.SessionId, "SELECT 1");
         Assert.Contains("A metadata read in the background still holds this database file with writes allowed", done.Error?.Message ?? "");
         Assert.DoesNotContain("Close the tabs", done.Error?.Message ?? "");
+        Assert.Equal(1, opens); // the limit is one for the whole open: a wait that ran out is not followed by a second one
     }
 
     [Fact]

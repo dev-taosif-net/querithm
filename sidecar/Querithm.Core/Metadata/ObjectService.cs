@@ -42,6 +42,13 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             }
             finally { await pool.ReturnAsync(c).ConfigureAwait(false); }
         }
+        if (s.Provider.Traits.CancelsOnlyThroughProvider)
+        {
+            // TiDB: a read on the tab's pinned connection holds the tab until its stop and what follows it are over (LeaseAsync).
+            await using var lease = await sessions.LeaseAsync(s, ct, lockHeld).ConfigureAwait(false);
+            await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, ct);
+            return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), ct).ConfigureAwait(false);
+        }
         var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
         try
         {

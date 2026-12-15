@@ -35,7 +35,7 @@ public static class ConnectionStringKeywords
         var text = connectionString.Trim();
         if (text.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
         {
-            if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return map;
+            if (PostgresUri(text) is not { } uri) return map;
             // An unknown scheme has no default port: Port is -1 unless the URI names one.
             if (uri.Port > 0) map["Port"] = uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
             // A port= query parameter overrides it, the last one winning, read as the PostgreSQL provider reads it.
@@ -51,6 +51,25 @@ public static class ConnectionStringKeywords
         }
         catch (ArgumentException) { map.Clear(); }
         return map;
+    }
+
+    /// <summary>The host <see cref="PostgresUri"/> puts where the URI names none; never a server (RFC 2606 "invalid").</summary>
+    public const string NoHost = "no-host.invalid";
+
+    /// <summary>
+    /// The postgres:// URI, or null when it is none. .NET refuses user info before an empty host
+    /// (<c>postgresql://user@/db?host=h</c>), which libpq allows: such a URI is read with <see cref="NoHost"/> in its place.
+    /// </summary>
+    public static Uri? PostgresUri(string text)
+    {
+        if (Uri.TryCreate(text, UriKind.Absolute, out var uri)) return uri;
+        var start = text.IndexOf("://", StringComparison.Ordinal) + 3;
+        if (start < 3) return null;
+        var end = text.IndexOfAny(['/', '?', '#'], start);
+        if (end < 0) end = text.Length;
+        var at = text.LastIndexOf('@', end - 1, end - start);
+        // Only an empty host, or a port alone: anything else .NET refused is malformed (a list of hosts, a bad port).
+        return at >= 0 && (at + 1 == end || text[at + 1] == ':') && Uri.TryCreate(text.Insert(at + 1, NoHost), UriKind.Absolute, out uri) ? uri : null;
     }
 
     /// <summary>

@@ -36,11 +36,12 @@ const textOf = (r: ActivityRow, m: MonitorModel) => {
 
 const blockers = (r: ActivityRow) => (r.blockedByNote ? `${r.blockedByNote}` : r.blockedBy.length ? r.blockedBy.join(", ") : "");
 
-/** A session number with its instance: CockroachDB's 32-hex session id shortened to its first 8 digits, else as reported. */
+/** A session number with its instance. CockroachDB's 32-hex session id is a time and the node: sessions opened together share
+ *  its start, those on one node its end, so the middle stays and only the node's leading zeros go. */
 export function idWithInstance(r: ActivityRow): string {
   const inst = r.key.instance;
   if (!inst) return String(r.key.id);
-  return `${r.key.id} · ${escapeForDisplay(/^[0-9a-f]{32}$/.test(inst) ? `${inst.slice(0, 8)}…` : inst)}`;
+  return `${r.key.id} · ${escapeForDisplay(/^[0-9a-f]{32}$/.test(inst) ? `${inst.slice(0, 16)}:${inst.slice(16).replace(/^0+(?=.)/, "")}` : inst)}`;
 }
 
 /** The character width the COLUMNS widths were set for: 12 px text at 0.6 em (SessionsPane scales them by the grid font). */

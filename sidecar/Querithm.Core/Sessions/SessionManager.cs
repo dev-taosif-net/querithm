@@ -257,10 +257,11 @@ public sealed class SessionManager : IAsyncDisposable
             var oneMode = provider.Traits.OneAccessModePerFile;
             if (oneMode && helper) held = HoldForHelper(file);
             System.Data.Common.DbConnection opened;
+            var waited = Stopwatch.StartNew(); // one limit for every wait of this open
             for (var attempt = 0; ; attempt++)
             {
                 var helperStarts = Interlocked.Read(ref _helperStarts);
-                var stillHeld = oneMode && !helper && await WaitForHelpersAsync(file, ct).ConfigureAwait(false);
+                var stillHeld = oneMode && !helper && await WaitForHelpersAsync(file, waited, ct).ConfigureAwait(false);
                 if (oneMode && !helper && AfterHelperWaitSeam is { } seam) await seam().ConfigureAwait(false);
                 try
                 {
@@ -276,8 +277,8 @@ public sealed class SessionManager : IAsyncDisposable
                 {
                     // A helper that started after the wait (or a second one after the first closed) took the file in the
                     // other mode: wait for it and open once more. Past the wait the reason is that read, not other tabs.
-                    if (attempt == 0 && (Interlocked.Read(ref _helperStarts) != helperStarts || OtherModeHelper(file) != null)) continue;
-                    if ((stillHeld || attempt > 0) && OtherModeHelper(file) is { } mode) throw HelperHoldsFile(mode);
+                    if (attempt == 0 && !stillHeld && (Interlocked.Read(ref _helperStarts) != helperStarts || OtherModeHelper(file) != null)) continue;
+                    if (OtherModeHelper(file) is { } mode) throw HelperHoldsFile(mode);
                     throw;
                 }
             }
@@ -367,9 +368,8 @@ public sealed class SessionManager : IAsyncDisposable
     /// Waits again for a helper that started after the one waited for closed (one limit in all). A helper that starts after
     /// this returns is met by the open's single retry (<see cref="OpenPhysicalAsync"/>, OPEN-ITEMS 2026-12-07).
     /// </remarks>
-    async Task<bool> WaitForHelpersAsync(FileGrant file, CancellationToken ct)
+    async Task<bool> WaitForHelpersAsync(FileGrant file, Stopwatch waited, CancellationToken ct)
     {
-        var waited = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             Task released;
@@ -681,6 +681,12 @@ public sealed class SessionManager : IAsyncDisposable
     /// execution lock, so helpers (definitions, metadata refresh, compare reads) never run a command beside an execution
     /// and wait for it instead; <paramref name="lockHeld"/> = the caller already holds it. Pooled sessions borrow as before.
     /// Closing the session cancels the wait and <see cref="SessionLease.Token"/>.
+    /// <para>
+    /// So does a read on the pinned connection of a tab with an open transaction where a stop names the connection
+    /// (<see cref="EngineTraits.CancelsOnlyThroughProvider"/>: TiDB's KILL QUERY, a side-connection round trip): the lock is
+    /// held until the read's stop, its undo and the state read are over, so none of them meets the tab's next run, COMMIT or
+    /// database switch (OPEN-ITEMS 2026-12-09).
+    /// </para>
     /// </summary>
     public async Task<SessionLease> LeaseAsync(Session s, CancellationToken ct, bool lockHeld = false)
     {
@@ -688,14 +694,22 @@ public sealed class SessionManager : IAsyncDisposable
         var locked = false;
         try
         {
-            if (s.SessionOwned && !lockHeld)
+            async Task LockAsync()
             {
                 await s.ExecLock.WaitAsync(linked.Token).ConfigureAwait(false);
                 locked = true;
                 // Granted as the close began: the close is waiting for this lock to close the connection.
                 if (s.Closed) throw QuerithmException.NotFound("Session", s.Id);
             }
+            var pinnedNeedsLock = s.Provider.Traits.CancelsOnlyThroughProvider;
+            if (!lockHeld && (s.SessionOwned || (pinnedNeedsLock && s.Pinned != null))) await LockAsync().ConfigureAwait(false);
             var (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+            if (pinnedNeedsLock && !borrowed && !locked && !lockHeld)
+            {
+                // A BEGIN pinned the connection in between: wait for the tab, then take what it has by then.
+                await LockAsync().ConfigureAwait(false);
+                (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+            }
             return new SessionLease(this, s, conn, borrowed, locked, linked);
         }
         catch
@@ -732,6 +746,7 @@ public sealed class SessionManager : IAsyncDisposable
     {
         if (s.Pinned == conn) s.Pinned = null;
         var ended = s.TxState != TxState.None;
+        if (ended && !s.InMemory) s.TransactionLost(); // a lost in-memory database says so itself
         s.TxState = TxState.None;
         s.TxStartedAt = null;
         // Marked lost before anyone hears the transaction ended: a deferred refresh must not start against the lost
@@ -756,13 +771,7 @@ public sealed class SessionManager : IAsyncDisposable
             // writing the old file. Like a server tab (below) it is refused once no transaction holds the connection.
             if (s.SessionOwned && s.TxState == TxState.None && Stored(s.Profile.Id) is { } edited && !SameConnectionSettings(s.Profile, edited))
                 throw ProfileChanged();
-            // A read on this connection takes no ExecLock: a stop sent for a read the deadline cancelled (TiDB's KILL QUERY,
-            // a side-connection round trip) may still be on its way and would stop what runs next (OPEN-ITEMS 2026-12-09).
-            var pinned = s.Pinned;
-            await DriverToken.StopsSettledOnAsync(pinned.Db, ct).ConfigureAwait(false);
-            // Unpinned meanwhile (the read's transaction ended, its connection broke): acquire as the session is now.
-            if (s.Pinned != pinned) return await AcquireAsync(s, onQueued, ct).ConfigureAwait(false);
-            return (pinned, false);
+            return (s.Pinned, false);
         }
         if (s.SessionOwned)
         {
@@ -849,14 +858,26 @@ public sealed class SessionManager : IAsyncDisposable
         FeatureGuard.Require(s.Provider, Feature.ChangeDatabase);
         if (s.ActiveExecutionId != null) throw new QuerithmException("busy", "The session is executing a query.");
         var sw = Stopwatch.StartNew();
+        var switched = false;
         if (s.Pinned != null)
         {
             if (s.Provider.DatabaseScopedConnections)
                 throw new QuerithmException("txOpen", "Commit or roll back the open transaction before switching database.");
-            await s.Provider.ChangeDatabaseAsync(s.Pinned.Db, p.Database, ct).ConfigureAwait(false);
-            s.Database = s.Provider.CurrentDatabase(s.Pinned.Db) ?? p.Database;
+            // Behind a read on this connection and the stop sent for it (LeaseAsync): that stop must not meet the USE.
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, s.Closing.Token);
+            await s.ExecLock.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
+            {
+                if (s.Pinned is { } pinned) // else its transaction ended meanwhile: switched as a tab without one, below
+                {
+                    await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false);
+                    s.Database = s.Provider.CurrentDatabase(pinned.Db) ?? p.Database;
+                    switched = true;
+                }
+            }
+            finally { s.ExecLock.Release(); }
         }
-        else
+        if (!switched)
         {
             var old = s.Database;
             s.Database = p.Database;
@@ -965,9 +986,12 @@ public sealed class SessionManager : IAsyncDisposable
         using var bound = new CancellationTokenSource(end ? TxEndLimit : Timeout.InfiniteTimeSpan);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, s.Closing.Token, bound.Token);
         var token = linked.Token;
+        var lostBefore = s.LostTransactions;
         await s.ExecLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
+            if (op == "commit" && s.LostTransactions != lostBefore)
+                throw new QuerithmException("txLost", "The transaction that was open on this tab was lost before this COMMIT could run: nothing was committed, and the server rolled its changes back.");
             if (!end)
             {
                 if (s.TxState == TxState.Open) return s.State();
@@ -1156,7 +1180,10 @@ public sealed class SessionManager : IAsyncDisposable
             catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
             _notifier.Notify("session.stateChanged", s.State());
             if (wasOpen && s.TxState == TxState.None)
+            {
+                s.TransactionLost();
                 throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server (a cancel rolls it back with XACT_ABORT ON): its changes were rolled back.");
+            }
             if (!undone)
                 throw new QuerithmException("txAborted", $"{what}, and Querithm could not undo it inside your transaction: the transaction may now refuse every statement until it is rolled back.");
             throw;

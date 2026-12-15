@@ -255,6 +255,8 @@ public class EngineRegistryTests
     [Theory]
     [InlineData("postgresql:///defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])]
     [InlineData("postgresql://old.example.test:5432/db?host=new.example.test", "new.example.test", 5432, new string[0])]
+    [InlineData("postgresql://app:pw@/defaultdb?host=crdb.example.test&port=26257", "crdb.example.test", 26257, new string[0])] // user info before no host: .NET's Uri refuses it
+    [InlineData("postgresql://app@:26257/db?host=h", "h", 26257, new string[0])]
     [InlineData("postgresql://h:26257/db?port&sslmode", "h", 26257, new[] { "port (no value)", "sslmode (no value)" })]
     [InlineData("postgresql://h:26257/db?port=70000", "h", 26257, new[] { "port (invalid value)" })]
     public void A_postgres_uri_reads_host_and_port_from_its_query(string uri, string host, int port, string[] notApplied)
@@ -270,8 +272,15 @@ public class EngineRegistryTests
     public void A_postgres_uri_with_no_host_anywhere_is_refused_with_the_reason()
     {
         var basis = new Profile { Id = "", Name = "", Engine = Engine.Pg, Auth = AuthKind.Password };
-        var ex = Assert.Throws<ArgumentException>(() => new PostgresProvider().ParseConnectionString("postgresql:///db?port=5432", basis));
-        Assert.Contains("names no host", ex.Message);
+        foreach (var uri in new[] { "postgresql:///db?port=5432", "postgresql://app:pw@/db", "postgresql://app@" })
+        {
+            var ex = Assert.Throws<ArgumentException>(() => new PostgresProvider().ParseConnectionString(uri, basis));
+            Assert.Contains("names no host", ex.Message);
+            Assert.DoesNotContain("pw", ex.Message);
+        }
+        var user = new PostgresProvider().ParseConnectionString("postgresql://app:p%40w@/db?host=h", basis);
+        Assert.Equal(("app", "p@w", "db"), (user.Profile.Username, user.Secret, user.Profile.DatabaseDefault));
+        Assert.Null(Querithm.Contract.Providers.ConnectionStringKeywords.PostgresUri("postgresql://h1:5432,h2:5432/db"));
     }
 
     static async Task ReadsPastedStringAs(string connectionString, Engine expected)

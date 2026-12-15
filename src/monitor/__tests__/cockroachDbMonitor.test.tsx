@@ -87,7 +87,8 @@ describe("CockroachDB activity monitor (D6)", () => {
     } as never);
     const spid = COLUMNS.find((c) => c.id === "spid")!;
     const shown = m.rows.map((r) => spid.display(r, m));
-    expect(shown).toContain("1234567 · 18ef60c2…");
+    expect(new Set(shown).size).toBe(3); // opened within the same moment on one server, and still told apart
+    expect(shown).toContain("1234567 · 18ef60c2273f5be2:1");
     expect(shown.filter((s) => s.startsWith("1234567 · "))).toHaveLength(2);
     expect(shown).toContain("42");
     expect(idWithInstance(row({ key: { id: 8, instance: "10.0.0.2:10080" } }))).toBe("8 · 10.0.0.2:10080"); // TiDB: the server
