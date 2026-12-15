@@ -257,6 +257,29 @@ describe("an in-memory session that vanished", () => {
     expect(calls("query.execute")).toHaveLength(1);
   });
 
+  it.each(["sqlite", "duckDb"] as const)("%s: a late notFound for an older in-memory session leaves the session a newer run opened alone (only the session that failed)", async (engine) => {
+    useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...mem, id: `mem-${engine}`, engine }] });
+    let lose!: () => void;
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "query.execute") return new Promise((_r, reject) => (lose = () => reject(new RpcError("Session not found", -32004, "notFound"))));
+      return undefined;
+    });
+    const id = mkTab(`mem-${engine}`, "select 1", "s1");
+    const refused = vi.fn();
+    const run = A.executeOnTab(id, "select 1", 1, undefined, undefined, refused);
+    await vi.waitFor(() => expect(lose).toBeTypeOf("function"));
+    // Meanwhile a newer run (another notebook cell) found s1 gone and opened s2, a new database it already uses.
+    useTabs.getState().update(id, { sessionId: "s2", memoryLost: undefined });
+    lose();
+    expect(await run).toBeUndefined();
+    expect(tabOf(id)).toMatchObject({ sessionId: "s2" });
+    expect(tabOf(id).memoryLost).toBeUndefined();
+    expect(calls("session.close")).toEqual([]);
+    expect(calls("query.execute")).toHaveLength(1);
+    // The run's text was for the lost database: it did not run, and its cell says why.
+    expect(refused).toHaveBeenCalledWith(A.MEMORY_GONE);
+  });
+
   it("a server or file session that vanished still reopens once (unchanged)", async () => {
     let first = true;
     h.rpc.mockImplementation(async (m: string) => {

@@ -769,8 +769,10 @@ export async function executeOnTab(
           return;
         }
         // An in-memory database went with its session: never run the text on a new, empty one as if it were the old one.
+        // Only the session that failed is marked lost: one a newer run (another notebook cell) opened meanwhile is
+        // the tab's new database, neither cleared nor left open without the tab.
         if (inMemory(now)) {
-          markMemoryLost(tabId, MEMORY_GONE);
+          if (!now.sessionId || now.sessionId === sessionId) markMemoryLost(tabId, MEMORY_GONE);
           onRefused?.(MEMORY_GONE);
           return;
         }
