@@ -1094,6 +1094,7 @@ public class CancelRecoveryTests
         var done = await rig.Done(waiting);
         Assert.Equal(ExecState.Failed, done.State);
         Assert.Contains("nothing was run", done.Error!.Message);
+        Assert.Contains("the run before this one stopped early and left no transaction open", done.Error.Message); // true also where that run committed it
         Assert.Equal((0, TxState.None, ConnectionState.Open), (ran, s.TxState, Assert.Single(rig.Provider.Opened).State));
         Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State);
         Assert.Equal(1, ran);
@@ -1118,6 +1119,100 @@ public class CancelRecoveryTests
         go.SetResult();
         Assert.Equal(ExecState.Failed, (await rig.Done(bad)).State);
         Assert.Equal((ExecState.Done, TxState.Open), ((await rig.Done(waiting)).State, s.TxState));
+    }
+
+    /// <summary>Calls <see cref="OnClassify"/> before the engine's classification, which takes a moment on a large script.</summary>
+    public class SlowClassify : System.Reflection.DispatchProxy
+    {
+        internal IDialectService Inner = null!;
+        internal Action OnClassify = null!;
+        protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+        {
+            if (method!.Name == nameof(IDialectService.Classify)) OnClassify();
+            return method.Invoke(Inner, args);
+        }
+    }
+
+    /// <summary>
+    /// The transaction is lost after a run was asked for and before it waits for the tab (its text is being classified, its
+    /// task not started): it was still meant for that transaction, so it is refused as one that waited is.
+    /// </summary>
+    [Theory]
+    [InlineData("query")]
+    [InlineData("plan")]
+    [InlineData("tool")]
+    public async Task A_transaction_lost_while_a_run_is_being_prepared_counts_as_lost_while_it_waited(string kind)
+    {
+        await using var rig = new Rig();
+        rig.Provider.PlansImpl = new CommandPlans();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var lost = false;
+        void Lose()
+        {
+            if (lost) return;
+            lost = true;
+            rig.Sessions.ConnectionLostAsync(s, s.Pinned!).GetAwaiter().GetResult();
+        }
+        var language = System.Reflection.DispatchProxy.Create<IDialectService, SlowClassify>();
+        ((SlowClassify)(object)language).Inner = rig.Provider.Language;
+        ((SlowClassify)(object)language).OnClassify = Lose;
+        rig.Provider.Language = language;
+        const string sql = "UPDATE t SET v = 1 WHERE id = 1";
+        string message;
+        if (kind == "tool")
+            message = (await Assert.ThrowsAsync<QuerithmException>(() => rig.Executions.RunToolAsync(s, "grid save", _ => Task.FromResult(1), r => (r, null), _ => Lose()))).Message;
+        else
+        {
+            var id = kind == "query" ? rig.Run(s, sql)
+                : rig.Executions.Plan(new PlanParams { SessionId = s.Id, Sql = sql, Mode = PlanMode.Actual, ConfirmedRun = true }).ExecutionId!;
+            var done = await rig.Done(id);
+            Assert.Equal(ExecState.Failed, done.State);
+            message = done.Error!.Message;
+        }
+        Assert.True(lost);
+        Assert.Contains("nothing was run", message);
+        Assert.DoesNotContain(rig.Provider.Opened, c => c.Log.Contains(sql));
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, sql))).State); // asked for afterwards: not concerned
+    }
+
+    /// <summary>
+    /// A COMMIT's unknown outcome is about that transaction. One begun in the editor afterwards and lost for certain is
+    /// reported as that: its changes were rolled back.
+    /// </summary>
+    [Fact]
+    public async Task An_unknown_commit_outcome_does_not_outlive_the_next_transaction_begun_in_the_editor()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnCancel = _ => { stopStarted.TrySetResult(); Thread.Sleep(400); };
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default));
+        Assert.True(s.CommitOutcomeUnknown);
+
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "BEGIN TRANSACTION"))).State);
+        Assert.Equal((TxState.Open, false), (s.TxState, s.CommitOutcomeUnknown));
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText != "SLOW READ") return FakeResult.None;
+            await stopStarted.Task;
+            cmd.Fake.Break();
+            throw new InvalidOperationException("Connection was closed");
+        };
+        var read = SlowRead(rig, s);
+        await stopStarted.Task.WaitAsync(Wait);
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default));
+        Assert.Equal("txLost", ex.Code);
+        Assert.Contains("rolled its changes back", ex.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => read);
     }
 
     /// <summary>A COMMIT whose connection broke may have committed: a second one that waited behind it must not say it did not.</summary>

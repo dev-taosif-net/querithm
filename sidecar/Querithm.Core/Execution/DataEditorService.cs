@@ -76,6 +76,14 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     public async Task<RowTokensResult> RowTokensAsync(RowTokensParams p, CancellationToken ct)
     {
         var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
+        return await ReadRowTokensAsync(session, edit, p, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The tokens of a result already resolved. It holds the tab, so closing the tab stops it as its deadline does (ObjectService's reads the same).</summary>
+    internal async Task<RowTokensResult> ReadRowTokensAsync(Session session, ResultEditInfo edit, RowTokensParams p, CancellationToken deadline)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline, session.Closing.Token);
+        var ct = linked.Token;
         var d = session.Provider.DataEdit;
         var byName = edit.Columns.Where(c => c.Column != null).GroupBy(c => c.Column!).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         var keyCols = edit.KeyColumns.Select(k => byName[k]).ToArray();
@@ -86,6 +94,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         await session.ExecLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // Granted as the close began: the close is waiting for this lock to close the connection.
+            if (session.Closed) throw QuerithmException.NotFound("Session", session.Id);
             var (conn, borrowed) = await sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             try
             {

@@ -19,6 +19,11 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     public ExecuteOptions Options { get; private set; } = options;
     public CancellationTokenSource Cts { get; } = new();
     public volatile DbCommand? CurrentCommand;
+    /// <summary>
+    /// <see cref="Session.LostTransactions"/> as the run was asked for, before its text was classified or its task started: a
+    /// transaction lost since then is the one it was meant for.
+    /// </summary>
+    internal int LostTransactionsBefore { get; init; } = session?.LostTransactions ?? 0;
 
     /// <summary>
     /// The provider's stops of this run's statements (TiDB: KILL QUERY on a side connection, up to 3 s + 3 s; elsewhere the
@@ -374,12 +379,13 @@ public sealed class ExecutionService : IAsyncDisposable
         // RPC input is untrusted: a negative row limit used to mean "unlimited" by accident (§7 Row fetch limits).
         if (options.MaxRows is < 0) throw QuerithmException.Invalid("The row limit must be 0 (no limit) or a positive number of rows.");
         var session = _sessions.Get(p.SessionId);
+        var lostBefore = session.LostTransactions; // before the classification: a large script takes a moment
         var classification = session.Provider.Language.Classify(p.Sql);
         // §13 rule 7: the sidecar enforces the guards, not only the UI (the same check as plan.get and debug.attach).
         if (Guard.Check(session, classification, options.ConfirmedProd, options.ConfirmedDestructive) is { } block)
             return new QueryExecuteResult { Blocked = block };
 
-        var exec = new Execution(Ulid.New(), session, p.Sql, options);
+        var exec = new Execution(Ulid.New(), session, p.Sql, options) { LostTransactionsBefore = lostBefore };
         _executions[exec.IdText] = exec;
         _ = Task.Run(() => RunAsync(exec, classification));
         return new QueryExecuteResult { ExecutionId = exec.IdText };
@@ -404,6 +410,7 @@ public sealed class ExecutionService : IAsyncDisposable
     public QueryExecuteResult Plan(PlanParams p)
     {
         var session = _sessions.Get(p.SessionId);
+        var lostBefore = session.LostTransactions;
         var actual = p.Mode == PlanMode.Actual;
         if (actual && !p.ConfirmedRun) throw new QuerithmException("confirmRun", "An actual plan executes the query. Confirm to continue.");
         var plans = session.Provider.Plans;
@@ -420,7 +427,7 @@ public sealed class ExecutionService : IAsyncDisposable
         if (Guard.Check(session, classification, p.ConfirmedProd, p.ConfirmedDestructive) is { } block) return new QueryExecuteResult { Blocked = block };
 
         var history = actual ? $"-- actual plan (the statements ran, then were rolled back)\n{p.Sql}" : p.Sql;
-        var exec = new Execution(Ulid.New(), session, history, new ExecuteOptions { NoHistory = !actual });
+        var exec = new Execution(Ulid.New(), session, history, new ExecuteOptions { NoHistory = !actual }) { LostTransactionsBefore = lostBefore };
         _executions[exec.IdText] = exec;
         _ = Task.Run(async () =>
         {
@@ -577,7 +584,6 @@ public sealed class ExecutionService : IAsyncDisposable
         // the run stopped at an error), a cancel that lands in the remaining steps changes nothing the server did.
         var workDone = false;
         var cancelled = false;
-        var lostBefore = session.LostTransactions;
 
         try
         {
@@ -587,7 +593,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 await session.ExecLock.WaitAsync(ct).ConfigureAwait(false);
             }
             lockTaken = true;
-            if (session.LostTransactions != lostBefore) throw TransactionLostWhileQueued();
+            if (session.LostTransactions != exec.LostTransactionsBefore) throw TransactionLostWhileQueued();
             session.ActiveExecutionId = exec.IdText;
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = batches.Length, StartedAt = Time.NowMs() });
@@ -1431,7 +1437,7 @@ public sealed class ExecutionService : IAsyncDisposable
     /// statements would commit one by one.
     /// </summary>
     static QuerithmException TransactionLostWhileQueued() => new("txLost",
-        "The transaction that was open on this tab ended while this run waited (its connection was lost, or an error or a cancel ended it), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+        "The transaction that was open on this tab ended while this run waited (its connection was lost, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
 
     /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
@@ -1449,7 +1455,6 @@ public sealed class ExecutionService : IAsyncDisposable
         string? error = null;
         long? affected = null;
         var txWasOpen = false;
-        var lostBefore = session.LostTransactions;
         try
         {
             if (!session.ExecLock.Wait(0))
@@ -1458,7 +1463,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 await session.ExecLock.WaitAsync(ct).ConfigureAwait(false);
             }
             lockTaken = true;
-            if (session.LostTransactions != lostBefore) throw TransactionLostWhileQueued();
+            if (session.LostTransactions != exec.LostTransactionsBefore) throw TransactionLostWhileQueued();
             session.ActiveExecutionId = exec.IdText;
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = 1, StartedAt = Time.NowMs() });

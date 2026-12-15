@@ -267,7 +267,7 @@ public sealed class FakeDbProvider : IDbProvider
     public bool DatabaseScopedConnections { get; set; }
     /// <summary>How the fake server names a database it switched to (SQL Server's case-insensitive collations return their own spelling).</summary>
     public Func<string, string> CanonicalDatabase { get; set; } = d => d;
-    public IDialectService Language { get; private set; } = new Querithm.Intelligence.TSql.TSqlLanguageService();
+    public IDialectService Language { get; set; } = new Querithm.Intelligence.TSql.TSqlLanguageService();
     public bool StopOnBatchError => false;
     public bool CloseAbortsCommand { get; set; } = true;
     public IMetadataProvider Metadata => MetadataImpl ?? throw new NotSupportedException();
