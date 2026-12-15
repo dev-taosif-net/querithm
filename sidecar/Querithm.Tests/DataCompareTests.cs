@@ -175,6 +175,54 @@ public class DataCompareTests
         Assert.Contains("SYS_EXTRACT_UTC", region.Message);
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a date/time key or value with "Z" or an offset at the very ends of the calendar is the label
+    /// minus the offset. DateTime moved "0001-01-01T00:00:00+06:00" into the same day (a day off) and refused
+    /// "9999-12-31T23:00:00-06:00", which stopped the compare with "not a date/time".
+    /// </summary>
+    [Fact]
+    public void Offset_text_at_the_very_ends_of_the_date_range_is_the_label_minus_the_offset()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTime, t, false, "d");
+        Assert.Equal(K("0001-01-01 00:00:00") - 6 * TimeSpan.TicksPerHour, K("0001-01-01T00:00:00+06:00"));
+        Assert.Equal(K("0001-01-01 00:00:00"), K("0001-01-01T00:00:00Z"));
+        Assert.Equal(K("9999-12-31 23:00:00") + 6 * TimeSpan.TicksPerHour, K("9999-12-31T23:00:00-06:00"));
+        Assert.True(K("9999-12-31T23:00:00-06:00") > K("9999-12-31 23:59:59.9999999"));
+        Assert.Equal(K("9999-12-31 23:00:00"), K("9999-12-31T23:00:00Z"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTimeOffset, "0001-01-01T00:00:00+06:00", "0001-01-01 00:00:00 +06:00", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTimeOffset, "9999-12-31T23:00:00-06:00", "9999-12-31 23:00:00 -06:00", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "0001-01-01T00:00:00+06:00", "0001-01-01 00:00:00", O));
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: TIME as <c>[-]H+:MM:SS[.F…]</c>. TimeSpan's parser read "24:00:00" (PostgreSQL) as 24 days,
+    /// refused "100:30:00" (MySQL / TiDB TIME spans ±838:59:59) and 9 fractional digits, and "100:00:00" and "100:00:00.0"
+    /// compared different. As keys they order by value, negative ones first.
+    /// </summary>
+    [Fact]
+    public void Time_values_of_24_hours_and_more_are_read_as_hours_as_keys_and_values()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.Time, t, false, "t");
+        Assert.Equal(24 * TimeSpan.TicksPerHour, K("24:00:00"));
+        Assert.Equal(100 * TimeSpan.TicksPerHour + 30 * TimeSpan.TicksPerMinute, K("100:30:00"));
+        Assert.Equal(K("100:00:00"), K("100:00:00.0"));
+        Assert.Equal(K("838:59:59.000000"), K("838:59:59"));
+        Assert.Equal(-(TimeSpan.TicksPerHour + TimeSpan.TicksPerSecond / 2), K("-01:00:00.5"));
+        Assert.Equal(K("10:00:00.1234568"), K("10:00:00.123456789")); // 9 digits, rounded to the 100 ns tick
+        var ordered = new[] { "-838:59:59", "-00:00:00.5", "00:00:00", "23:59:59.9999999", "24:00:00", "100:00:00", "838:59:59" };
+        var keys = ordered.Select(t => (IComparable)K(t)).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, ordered[i]);
+        foreach (var bad in new[] { "", "-", "10", "10:5:00", "10:00:60", "10:60:00", "1.02:00:00", "10:00:00.", "10:00:00.1234567890", "1234567890:00:00" })
+            Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.Time, bad, false, "t")).Code);
+
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "100:00:00", "100:00:00.0", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "24:00:00", "24:00:00.000000", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "24:00:00", "00:00:00", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "-10:00:00", "10:00:00", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "10:00:00.000000", "10:00:00.0000000", O)); // MySQL vs SQL Server
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "10:00:00.123456789", "10:00:00.123456", O with { TimeToleranceMs = 1 }));
+    }
+
     [Fact]
     public void Numbers_dates_and_offsets_order_by_value()
     {

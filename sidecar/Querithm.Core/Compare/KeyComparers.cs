@@ -91,6 +91,9 @@ public static class KeyComparers
             }
             return FromLabel(year, month, day, time, out ticks);
         }
+        // A label with "Z" or a numeric offset: the label minus the offset, as an offset key reads it. DateTime moved
+        // "0001-01-01T00:00:00+06:00" into the same day and refused "9999-12-31T23:00:00-06:00" (OPEN-ITEMS 2026-12-09).
+        if (TryShifted(s.Trim(), out ticks)) return true;
         return TryDateTime(s, out var dt) && FromLabel(dt.Year, dt.Month, dt.Day, dt.TimeOfDay.Ticks, out ticks);
     }
 
@@ -234,12 +237,26 @@ public static class KeyComparers
                 return false;
             }
         }
-        // "label+05:30" with no space before the offset (PostgreSQL).
-        var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
-        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
-        if (t.EndsWith('Z') && TryTicks(t[..^1], out var z)) { ticks = z; return true; }
+        if (TryShifted(t, out ticks)) return true;
         if (TryTicks(t, out var utc)) { ticks = utc; return true; }
         if (TryOffset(t, out var o)) return FromLabel(o.UtcDateTime.Year, o.UtcDateTime.Month, o.UtcDateTime.Day, o.UtcDateTime.TimeOfDay.Ticks, out ticks);
+        return false;
+    }
+
+    /// <summary>
+    /// "label offset", "label+05:30" (no space, PostgreSQL) or "labelZ" as the label's number minus the offset (no
+    /// <see cref="DateTime"/> range: the first and last days of the calendar shift like any other). Only shorter text is read
+    /// through <see cref="TryTicks"/>, so the two never call each other on the same text.
+    /// </summary>
+    static bool TryShifted(string t, out long ticks)
+    {
+        ticks = 0;
+        var space = t.LastIndexOf(' ');
+        if (space > 0 && t.IndexOf(' ') != space && OffsetSeconds(t[(space + 1)..]) is { } m && TryTicks(t[..space], out var local))
+            return Shift(local, m, out ticks);
+        var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
+        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
+        if (t.Length > 1 && t.EndsWith('Z') && TryTicks(t[..^1], out var z)) { ticks = z; return true; }
         return false;
     }
 
@@ -281,6 +298,62 @@ public static class KeyComparers
         if (minutes < 0 || seconds < 0 || rest.Length != 0 || hours > 18 || minutes > 59 || seconds > 59) return null;
         var total = (hours * 60 + minutes) * 60 + seconds;
         return tail[0] == '-' ? -total : total;
+    }
+
+    /// <summary>
+    /// A TIME value as signed ticks: <c>[-]H+:MM[:SS[.F…]]</c>, nothing around it but blanks — hours past 23 (MySQL / TiDB TIME
+    /// spans ±838:59:59, PostgreSQL's time reaches 24:00:00), at most 9 fractional digits rounded to the 100 ns tick as
+    /// <see cref="TryLabel"/> rounds them. <see cref="TimeSpan"/>'s parser read "24:00:00" as 24 days and refused
+    /// "100:30:00" and 9 fractional digits (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    internal static bool TryTimeTicks(string text, out long ticks)
+    {
+        ticks = 0;
+        var s = text.AsSpan().Trim();
+        var i = s.Length > 0 && s[0] == '-' ? 1 : 0;
+        var negative = i == 1;
+        long hours = 0;
+        var hourDigits = 0;
+        while (i < s.Length && char.IsAsciiDigit(s[i]))
+        {
+            if (++hourDigits > 9) return false;
+            hours = hours * 10 + (s[i] - '0');
+            i++;
+        }
+        if (hourDigits == 0) return false;
+        int Two(ReadOnlySpan<char> t, ref int at)
+        {
+            if (at + 3 > t.Length || t[at] != ':' || !char.IsAsciiDigit(t[at + 1]) || !char.IsAsciiDigit(t[at + 2])) return -1;
+            var v = (t[at + 1] - '0') * 10 + (t[at + 2] - '0');
+            at += 3;
+            return v;
+        }
+        var minutes = Two(s, ref i);
+        if (minutes is < 0 or > 59) return false;
+        var seconds = 0;
+        long fraction = 0;
+        if (i < s.Length)
+        {
+            seconds = Two(s, ref i);
+            if (seconds is < 0 or > 59) return false;
+            if (i < s.Length)
+            {
+                if (s[i] != '.') return false;
+                var digits = 0;
+                long nanos = 0;
+                for (i++; i < s.Length; i++, digits++)
+                {
+                    if (!char.IsAsciiDigit(s[i]) || digits >= 9) return false;
+                    nanos = nanos * 10 + (s[i] - '0');
+                }
+                if (digits == 0) return false;
+                for (var d = digits; d < 9; d++) nanos *= 10;
+                fraction = (nanos + 50) / 100;
+            }
+        }
+        var value = ((hours * 60 + minutes) * 60 + seconds) * TimeSpan.TicksPerSecond + fraction;
+        ticks = negative ? -value : value;
+        return true;
     }
 
     static bool TryBool(string s, out bool v)
@@ -333,7 +406,7 @@ public static class KeyComparers
                     : why != null ? throw new QuerithmException("compareKey", $"Key column {column} cannot be compared: {why}.")
                     : throw Bad(column, text, "a date/time with offset");
             case ValueKind.Time:
-                return TimeSpan.TryParse(text, CultureInfo.InvariantCulture, out var ts) ? ts.Ticks : throw Bad(column, text, "a time");
+                return TryTimeTicks(text, out var ts) ? ts : throw Bad(column, text, "a time");
             case ValueKind.Binary:
                 return new CodePointString(Hex(text));
             default:
@@ -446,8 +519,7 @@ public static class KeyComparers
         if (fs == "datetime" && ft == "datetime")
             return TryTicks(a, out var p) && TryTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (ks == ValueKind.Time && kt == ValueKind.Time)
-            return TimeSpan.TryParse(a, CultureInfo.InvariantCulture, out var p) && TimeSpan.TryParse(b, CultureInfo.InvariantCulture, out var q) &&
-                   Math.Abs((p - q).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryTimeTicks(a, out var p) && TryTimeTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (o.TrimCharPadding && (ks == ValueKind.PaddedText || kt == ValueKind.PaddedText)) { a = a.TrimEnd(' '); b = b.TrimEnd(' '); }
         return string.Equals(a, b, o.IgnoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
     }
