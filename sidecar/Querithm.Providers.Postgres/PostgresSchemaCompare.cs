@@ -15,6 +15,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 {
     static string Q(string s) => PostgresImport.Q(s);
     static string N(string schema, string name) => $"{Q(schema)}.{Q(name)}";
+    internal static string QuoteName(string name) => Q(name);
+    internal static string QualifiedName(string schema, string name) => N(schema, name);
     static string Lit(string s) => PostgresDataEdit.Literal(s);
 
     /// <summary>CockroachDB's catalog (Phase D6): <see cref="CockroachModelSql"/>, and the model says <see cref="Engine.CockroachDb"/>.</summary>
@@ -162,10 +164,9 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         col AS MATERIALIZED (SELECT co.oid, quote_ident(cn.nspname) || '.' || quote_ident(co.collname) AS name FROM pg_collation co JOIN pg_namespace cn ON cn.oid = co.collnamespace)
         SELECT a.attrelid::bigint, a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid),
                a.attidentity::text, a.attgenerated::text,
-               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END
+               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation THEN col.name END, a.attishidden IS TRUE
         FROM att a JOIN rel ON rel.oid = a.attrelid LEFT JOIN def d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
         JOIN typ t ON t.oid = a.atttypid LEFT JOIN col ON col.oid = a.attcollation
-        WHERE a.attishidden IS NOT TRUE
         ORDER BY a.attrelid, a.attnum
         """;
 
@@ -243,10 +244,14 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         {
             var identity = r.GetString(5) switch { "a" => "always", "d" => "by default", _ => null };
             var generated = r.GetString(6) == "s";
+            // CockroachDB: a hidden column is a user's NOT VISIBLE one, or one CockroachDB makes itself (rowid, a hash-shard
+            // or expression-index column), which is left out as before (OPEN-ITEMS 2026-12-09).
+            var hidden = _cockroach && r.GetBoolean(8);
+            if (hidden && CockroachDb.CockroachDbSchemaCompare.CockroachHiddenColumn(r.GetString(1))) return;
             List(cols, r.GetInt64(0)).Add(new ModelColumn
             {
                 Name = r.GetString(1), Type = r.GetString(2), Nullable = r.GetBoolean(3), Identity = identity,
-                Default = generated ? null : S(4), Computed = generated ? S(4) : null, Persisted = generated, Collation = S(7),
+                Default = generated ? null : S(4), Computed = generated ? S(4) : null, Persisted = generated, Collation = S(7), Hidden = hidden,
             });
         });
 
@@ -436,6 +441,9 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
         if (!text.Contains('\\')) return null;
+        // The parts the script writes through EscapeStrings are checked as it writes them; every other part as it is.
+        if (part is ExpressionPart.Expression or ExpressionPart.Check or ExpressionPart.TypeDefinition or ExpressionPart.Module or ExpressionPart.Index)
+            text = EscapeStrings(text);
         var tokens = PgTokenizer.Tokenize(text, standardStrings: false);
         // Every token closed at the end in this reading too: a '\' that opens a string here would take in what the
         // script puts after it (review round 8).
@@ -565,7 +573,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     public string CreateType(ModelType type) => type.Kind == "enum"
         ? $"CREATE TYPE {N(type.Schema, type.Name)} AS ENUM ({string.Join(", ", (type.Values ?? []).Select(Lit))});"
-        : $"CREATE DOMAIN {N(type.Schema, type.Name)} AS {type.Definition};";
+        : $"CREATE DOMAIN {N(type.Schema, type.Name)} AS {EscapeStrings(type.Definition ?? "")};";
 
     public string DropType(ModelType type) => $"DROP {(type.Kind == "enum" ? "TYPE" : "DOMAIN")} {N(type.Schema, type.Name)};";
 
@@ -587,10 +595,11 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     {
         var sb = new StringBuilder($"{Q(c.Name)} {c.Type}");
         if (c.Collation != null) sb.Append($" COLLATE {c.Collation}");
-        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({c.Computed}) STORED");
+        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({EscapeStrings(c.Computed)}) STORED");
         if (c.Identity != null) sb.Append($" GENERATED {(c.Identity == "always" ? "ALWAYS" : "BY DEFAULT")} AS IDENTITY");
         if (!c.Nullable) sb.Append(" NOT NULL");
-        if (c.Default != null) sb.Append($" DEFAULT {c.Default}");
+        if (c.Default != null) sb.Append($" DEFAULT {EscapeStrings(c.Default)}");
+        if (c.Hidden) sb.Append(" NOT VISIBLE"); // CockroachDB only (the model reader sets it there; a file check refuses it elsewhere)
         return sb.ToString();
     }
 
@@ -602,7 +611,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         var parts = t.Columns.Select(ColumnDef).ToList();
         if (t.PrimaryKey is { } pk) parts.Add(KeyDef(pk, true));
         parts.AddRange(t.Uniques.Select(u => KeyDef(u, false)));
-        parts.AddRange(t.Checks.Select(c => $"CONSTRAINT {Q(c.Name)} {c.Expression}"));
+        parts.AddRange(t.Checks.Select(c => $"CONSTRAINT {Q(c.Name)} {EscapeStrings(c.Expression)}"));
         return $"CREATE TABLE {N(t.Schema, t.Name)} (\n    {string.Join(",\n    ", parts)}\n);";
     }
 
@@ -625,17 +634,59 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
             else list.Add($"ALTER TABLE {table} ALTER COLUMN {col} SET GENERATED {(to.Identity == "always" ? "ALWAYS" : "BY DEFAULT")};");
         }
         if (from.Nullable != to.Nullable) list.Add($"ALTER TABLE {table} ALTER COLUMN {col} {(to.Nullable ? "DROP" : "SET")} NOT NULL;");
+        if (from.Hidden != to.Hidden) list.Add($"ALTER TABLE {table} ALTER COLUMN {col} SET {(to.Hidden ? "NOT VISIBLE" : "VISIBLE")};");
         return list.ToArray();
     }
 
     public string? AlterColumnRefusal(ModelColumn from, ModelColumn to) => null;
     public string? DropDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} DROP DEFAULT;";
-    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} SET DEFAULT {c.Default};";
+    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} SET DEFAULT {EscapeStrings(c.Default)};";
     public string AddKey(ModelTable t, ModelKey k, bool primary) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD {KeyDef(k, primary)};";
     public string DropConstraint(ModelTable t, string name) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP CONSTRAINT {Q(name)};";
-    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {c.Expression};";
+    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {EscapeStrings(c.Expression)};";
 
-    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim(), ";");
+    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated(EscapeStrings((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim()), ";");
+
+    /// <summary>
+    /// <paramref name="text"/> with each plain <c>'…'</c> literal that holds a backslash written as <c>E'…'</c>, its
+    /// backslashes doubled (on tokens): it then reads the same whether the server reads strings with backslash escapes
+    /// (<c>standard_conforming_strings = off</c>) or not, where <c>'\'</c> would be an open string there (a default such as
+    /// <c>split_part(path, '\'::text, 1)</c>, OPEN-ITEMS 2026-12-09). Left as it is where the literal follows a word (N'…',
+    /// U&amp;'…') or stands next to another string: a literal on the next line continues the first in its reading, so an E
+    /// here would change how the second one ends. Such text is still refused by <see cref="ExpressionRefusal"/>.
+    /// </summary>
+    internal static string EscapeStrings(string text)
+    {
+        if (!text.Contains('\\')) return text;
+        var tokens = PgTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
+        StringBuilder? sb = null;
+        var copied = 0;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var t = tokens[i];
+            if (t.Kind == PgTokenKind.String && t.Text[0] == '\'' && t.Text.Contains('\\') && ClosedPlainString(t.Text)
+                && (t.Offset == 0 || !(SqlChars.IsIdentPart(text[t.Offset - 1]) || text[t.Offset - 1] is '&' or '\''))
+                && !(i > 0 && tokens[i - 1].Kind == PgTokenKind.String) && !(i + 1 < tokens.Count && tokens[i + 1].Kind == PgTokenKind.String))
+            {
+                sb ??= new StringBuilder(text.Length + 8);
+                sb.Append(text, copied, t.Offset - copied).Append('E').Append(t.Text.Replace("\\", "\\\\", StringComparison.Ordinal));
+                copied = t.Offset + t.Length;
+            }
+        }
+        return sb == null ? text : sb.Append(text, copied, text.Length - copied).ToString();
+    }
+
+    /// <summary>A plain literal's token closed by its last quote ('' inside is a quote).</summary>
+    static bool ClosedPlainString(string token)
+    {
+        for (var i = 1; i < token.Length; i++)
+        {
+            if (token[i] != '\'') continue;
+            if (i + 1 < token.Length && token[i + 1] == '\'') { i++; continue; }
+            return i == token.Length - 1;
+        }
+        return false;
+    }
 
     /// <summary>
     /// <paramref name="sql"/> ended by <paramref name="terminator"/>, on a line of its own when the text ends in a line
@@ -656,7 +707,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     public string CreateModule(ModelModule m, int targetMajor)
     {
-        var def = (m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim();
+        var def = EscapeStrings((m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim());
         if (m.Kind == ModuleKind.Trigger && targetMajor >= 14)
         {
             // CREATE OR REPLACE TRIGGER (PostgreSQL 14+), on the token stream.

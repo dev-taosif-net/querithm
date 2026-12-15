@@ -250,15 +250,37 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var open = false;
         try
         {
-            if (inTx)
+            // BEGIN / SAVEPOINT are no Execution.CurrentCommand: a cancel stops them through the provider (TiDB: KILL QUERY,
+            // as a row statement is stopped), not only through the driver's own cancel, which breaks a TiDB connection and
+            // with it the user's open transaction (OPEN-ITEMS 2026-12-09). Disposed before the row statements, waiting for
+            // a stop still on its way (bounded), so that stop never reaches them.
+            await using (var opening = ctx.DriverScope())
             {
-                await tx.SavepointAsync(db, Savepoint, ct).ConfigureAwait(false);
-                open = true;
-            }
-            else
-            {
-                open = true; // a BEGIN cut short may still have opened one; the rollback is a no-op when it did not
-                await tx.BeginAsync(db, ct).ConfigureAwait(false);
+                if (inTx)
+                {
+                    try { await tx.SavepointAsync(db, Savepoint, opening.Token).ConfigureAwait(false); }
+                    catch (Exception ex) when (ctx.Ct.IsCancellationRequested && ex is not QuerithmException)
+                    {
+                        // Stopped before the savepoint existed (TiDB's KILL ends it with an error): nothing to undo.
+                        throw new QuerithmException("cancelled", "The grid changes were cancelled: nothing was written.");
+                    }
+                    catch (DbException ex) when (tx.Traits.FailedStatementAbortsTransaction && ctx.Connection.IsOpen)
+                    {
+                        // PostgreSQL / CockroachDB: a statement of the user's transaction already failed (25P02), so the
+                        // server refuses every statement, this SAVEPOINT too, until the transaction is rolled back. Nothing
+                        // was written; the user's transaction stays as it is (OPEN-ITEMS 2026-12-09).
+                        var why = session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+                        throw new QuerithmException("txAborted",
+                            $"Your open transaction refuses new statements (an earlier statement in it failed), so the grid changes were not applied. Roll back your transaction first, then apply them again. ({why})");
+                    }
+                    open = true;
+                }
+                else
+                {
+                    open = true; // a BEGIN cut short may still have opened one; the rollback is a no-op when it did not
+                    await tx.BeginAsync(db, opening.Token).ConfigureAwait(false);
+                }
+                opening.ThrowIfStopped(); // a KILL may end the statement without an error: still a cancel
             }
             foreach (var s in statements)
             {

@@ -75,5 +75,11 @@ describe("classMark (Phase D1, SQLite values)", () => {
     expect(classMark(BLOB, "0x0A")).toBeNull();
     expect(classMark(null, "7")).toBeNull(); // not a dynamic column
     expect(classMark(TEXT, null)).toBeNull();
+    // OPEN-ITEMS 2026-12-09: Number() reads these as an infinity, but SQLite prints a real infinity as Inf / -Inf.
+    expect(classMark(TEXT, "Infinity")).toBeNull();
+    expect(classMark(TEXT, "-Infinity")).toBeNull();
+    expect(classMark(TEXT, "1e999")).toBeNull();
+    expect(classMark(TEXT, "Inf")).toBe("‹text›");
+    expect(classMark(TEXT, "-Inf")).toBe("‹text›");
   });
 });

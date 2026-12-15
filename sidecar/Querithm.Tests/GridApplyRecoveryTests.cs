@@ -217,6 +217,110 @@ public class GridApplyRecoveryTests
             "the undo or commit started before the stop sent for the statement ended");
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (TiDB): a Cancel while the patch's SAVEPOINT (or BEGIN) runs stops it through the provider (TiDB's
+    /// KILL QUERY), as a row statement is stopped. Before, only the driver's own cancel (4 s later; on TiDB it breaks the
+    /// connection) ended it, so the user's open transaction was lost. The fake SAVEPOINT returns only when the provider's stop
+    /// reaches it, well before the driver's cancel would.
+    /// </summary>
+    [Fact]
+    public async Task TiDB_a_cancel_during_the_patch_savepoint_stops_it_through_the_provider_and_keeps_the_users_transaction()
+    {
+        await using var rig = new Rig("mysql");
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        using var killed = new ManualResetEventSlim();
+        rig.Provider.OnCancel = _ => killed.Set();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (edit, patch) = rig.Inserts(s, 2);
+        var stoppedByProvider = false;
+        rig.BeforeTx = (sql, ct) =>
+        {
+            if (sql != "SAVEPOINT querithm_grid") return;
+            rig.Executions.Cancel(rig.Id!);
+            // TiDB's KILL QUERY ends the statement with an error; the driver's own cancel would come 4 s after the run's.
+            stoppedByProvider = killed.Wait(TimeSpan.FromSeconds(3));
+            if (stoppedByProvider) throw new ServerError("Query execution was interrupted");
+            ct.WaitHandle.WaitOne(Wait);
+            ct.ThrowIfCancellationRequested();
+        };
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+
+        Assert.Equal("cancelled", (await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait))).Code);
+        await rig.Notifier.WaitDone(id);
+        Assert.True(stoppedByProvider, "the SAVEPOINT was not stopped through the provider");
+        Assert.Equal(1, rig.Provider.CancelCount);
+        Assert.Equal(0, rig.Writes);
+        Assert.Equal(TxState.Open, s.TxState); // the user's transaction is still theirs
+        Assert.NotNull(s.Pinned);
+        Assert.True(s.Pinned!.IsOpen);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (CockroachDB's bounded COPY abort): when a write breaks the pinned connection and its close then
+    /// never finishes (Npgsql's close of a connector that never answered), the lost-connection path's discard is bounded by
+    /// the pool's close limit, so the run ends and the tab's ExecLock is free. Before, the discard awaited the close forever.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // a driver that closes synchronously: the bound covers it too
+    public async Task A_lost_connection_whose_close_never_finishes_still_frees_the_tab(bool blocks)
+    {
+        await using var rig = new Rig("pg");
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var pinned = s.Pinned!;
+        pinned.Pool.CloseLimit = TimeSpan.FromMilliseconds(300);
+        var neverClosed = new TaskCompletionSource();
+        ((FakeDbConnection)pinned.Db).DisposeGate = neverClosed;
+        ((FakeDbConnection)pinned.Db).DisposeBlocks = blocks;
+        var (edit, patch) = rig.Inserts(s, 2);
+        rig.OnWrite = (n, cmd, _) =>
+        {
+            if (n < 2) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            throw new InvalidOperationException("The connection is broken.");
+        };
+        try
+        {
+            var (run, id) = await rig.ApplyAsync(s, edit, patch);
+            await Assert.ThrowsAnyAsync<Exception>(() => run.WaitAsync(Wait));
+            await rig.Notifier.WaitDone(id).WaitAsync(Wait);
+            Assert.Equal(1, s.ExecLock.CurrentCount);
+            Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
+            Assert.Equal(ConnLifecycle.Discarded, pinned.State);
+        }
+        finally { neverClosed.TrySetResult(); }
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (found on CockroachDB): inside a transaction a failed statement already aborted (25P02), the
+    /// patch's SAVEPOINT is refused. Before, the driver's text reached the grid; now it says to roll back first, nothing is
+    /// written, and the user's transaction is left for them to end.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("crdb")]
+    public async Task Inside_an_aborted_transaction_apply_says_roll_back_your_transaction_first(string engine)
+    {
+        await using var rig = new Rig(engine);
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (edit, patch) = rig.Inserts(s, 2);
+        rig.FailTx = sql => sql == "SAVEPOINT querithm_grid"
+            ? new ServerError("current transaction is aborted, commands ignored until end of transaction block")
+            : null;
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
+        Assert.Equal("txAborted", ex.Code);
+        Assert.Contains("Roll back your transaction first", ex.Message, StringComparison.Ordinal);
+        await rig.Notifier.WaitDone(id);
+        Assert.Equal(0, rig.Writes);
+        Assert.DoesNotContain(RollbackSql(engine), rig.Statements()); // the user's transaction is theirs to end
+        Assert.NotNull(s.Pinned);
+    }
+
     [Theory, MemberData(nameof(Engines))]
     public async Task A_cancel_inside_the_users_transaction_goes_back_to_the_savepoint_and_keeps_that_transaction(string engine)
     {

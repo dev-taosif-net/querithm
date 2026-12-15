@@ -46,6 +46,8 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         public CompareCounts Counts { get; } = new();
         /// <summary>Each side's key proof (source, target): the second to arrive checks the pair (SQLite ↔ SQLite numbers).</summary>
         public readonly KeyProof?[] Proofs = new KeyProof?[2];
+        /// <summary>The target's columns no INSERT can write (<see cref="IDataCompareDialect.NeverInsertableAsync"/>), read before its first row.</summary>
+        public volatile IReadOnlyList<string> NeverInsertable = [];
         /// <summary>The pool connections this compare's reads hold right now (the stop's escalation closes them).</summary>
         public ConcurrentDictionary<PhysicalConnection, ReadEntry> Reads { get; } = new();
         /// <summary>Starts the escalation when the compare's execution is cancelled (query.close); disposed when the run ends.</summary>
@@ -502,8 +504,12 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         return new DataCompareStart { CompareId = state.Id, ExecutionId = exec.IdText, Key = keyPairs, Columns = valuePairs, Notes = notes.ToArray() };
     }
 
-    /// <summary>SELECT of one side: every column as the grid's text form, ordered by the key in the compare's order.</summary>
-    static string SelectSql(Resolved r, ColumnPair[] key, ColumnPair[] values, bool source, DbConnection connection)
+    /// <summary>
+    /// SELECT of one side: every column as the grid's text form, ordered by the key in the compare's order. Where the plan
+    /// pads (<paramref name="paddedKeys"/>: either side is SQL Server or TiDB), the merge trims every text key, so a side
+    /// that orders a text key untrimmed is asked for its padded order (<see cref="OrderKind"/>).
+    /// </summary>
+    static string SelectSql(Resolved r, ColumnPair[] key, ColumnPair[] values, bool source, DbConnection connection, bool paddedKeys)
     {
         var q = r.Edit;
         string Expr(string col) => r.Table != null ? q.Quote(col) : $"q.{q.Quote(col)}";
@@ -512,11 +518,18 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         // Phase D1: a dynamic column (SQLite) is read with its storage class, so the merge and the sync script keep it.
         string Value(string col) => r.Compare.KindOf(Type(col)) == ValueKind.Dynamic ? r.Compare.TaggedValueText(Expr(col)) : q.ValueText(Expr(col), Type(col));
         var list = key.Concat(values).Select((c, i) => $"{Value(Name(c))} AS {q.Quote($"c{i}")}");
-        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), r.Compare.KindOf(Type(Name(c))), Type(Name(c)), connection));
+        var order = key.Select(c => r.Compare.OrderExpression(Expr(Name(c)), OrderKind(r.Compare.KindOf(Type(Name(c))), paddedKeys), Type(Name(c)), connection));
         var (prefix, body) = r.Table != null ? ("", "") : r.Compare.DerivedQuery(r.Query!);
         var from = r.Table != null ? $"{q.Quote(r.Schema!)}.{q.Quote(r.Table)}" : $"(\n{body}\n) q";
         return $"{prefix}SELECT {string.Join(", ", list)} FROM {from} ORDER BY {string.Join(", ", order)}";
     }
+
+    /// <summary>
+    /// The kind a key column is ordered as: a text key is ordered as padded text when the plan pads, so the server trims its
+    /// trailing blanks as the merge does (Oracle's VARCHAR2 under RTRIM(col, ' '); OPEN-ITEMS 2026-12-09). Every other
+    /// dialect orders text and padded text alike.
+    /// </summary>
+    internal static ValueKind OrderKind(ValueKind kind, bool paddedKeys) => paddedKeys && kind == ValueKind.Text ? ValueKind.PaddedText : kind;
 
     async Task RunAsync(State st)
     {
@@ -547,7 +560,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         Func<DbConnection, string> Select(Resolved r, bool source) => db =>
         {
             foreach (var c in KeyOrderCaveats(r, st.Key, source, db)) caveats.Enqueue((source ? "source" : "target", c));
-            return SelectSql(r, st.Key, st.Columns, source, db);
+            return SelectSql(r, st.Key, st.Columns, source, db, st.Plan.PaddedKeys);
         };
         try
         {
@@ -640,12 +653,15 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     static async Task ProveAsync(State st, bool source, DbConnection c, CancellationToken ct)
     {
         var r = source ? st.Source : st.Target;
+        if (!source && r.Table != null) st.NeverInsertable = await r.Compare.NeverInsertableAsync(c, r.Schema!, r.Table, ct).ConfigureAwait(false);
         var mine = source ? st.Plan.SourceKeyKinds : st.Plan.TargetKeyKinds;
         var partner = source ? st.Plan.TargetKeyKinds : st.Plan.SourceKeyKinds;
         var columns = st.Key.Select(k => source ? k.Source : k.Target).ToArray();
         var wantClasses = mine.Select((k, i) => k == ValueKind.Dynamic && partner[i] != ValueKind.Dynamic).ToArray();
+        // A dynamic (SQLite) text key the merge trims: against a padding engine, or fixed-length text (KeyComparers.Normalize).
+        var trimmed = mine.Select((k, i) => k == ValueKind.Dynamic && (partner[i] == ValueKind.PaddedText || partner[i] == ValueKind.Text && st.Plan.PaddedKeys)).ToArray();
         var (prefix, body) = r.Table != null ? ((string?)null, (string?)null) : r.Compare.DerivedQuery(r.Query!);
-        var proof = await r.Compare.ProveKeyAsync(c, new KeyProofRequest(r.Schema, r.Table, prefix, body, columns, wantClasses), ct).ConfigureAwait(false);
+        var proof = await r.Compare.ProveKeyAsync(c, new KeyProofRequest(r.Schema, r.Table, prefix, body, columns, wantClasses, trimmed), ct).ConfigureAwait(false);
         if (proof == null) return;
         var role = source ? "source" : "target";
         if (proof.Refusal != null) throw new QuerithmException("compareKey", $"The {role}'s key cannot match rows exactly: {proof.Refusal}");
@@ -1063,6 +1079,11 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             if (inserts.Count > 0 && cols.Count > 0)
             {
                 var identity = cols.Any(c => col[c.Target].Identity);
+                // Refused here, before the script runs: the server would refuse its INSERT and roll the whole sync back.
+                var never = cols.Select(c => c.Target).Where(st.NeverInsertable.Contains).ToList();
+                if (never.Count > 0)
+                    throw new QuerithmException("compareIdentity",
+                        $"The sync cannot insert rows: {string.Join(", ", never)} in {t.Schema}.{t.Table} is GENERATED ALWAYS AS IDENTITY, and {t.Session.Provider.Traits.Name} accepts no value for such a column. Script the updates and deletes only, or make the column GENERATED BY DEFAULT first.");
                 var wrap = identity ? t.Compare.IdentityInsert(table) : null;
                 if (wrap is { } w1) { Append(w1.On); Append("\n"); }
                 var overriding = identity && t.Compare.InsertOverriding is { } o ? $" {o}" : "";

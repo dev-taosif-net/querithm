@@ -182,6 +182,27 @@ public sealed class ImportOutcomeTests : IDisposable
         Assert.True(done.CommittedRows is > 0, $"committed {done.CommittedRows}");
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (MySQL batched INSERTs): in batches mode each INSERT commits on its own, so one cut short by a
+    /// lost connection may have committed. Before, it was reported as a plain error and the committed count left it out;
+    /// now that batch's outcome is unknown and the batches before it are committed.
+    /// </summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task In_batches_mode_a_self_committing_insert_cut_short_leaves_that_batch_unknown(string engine)
+    {
+        var inserts = 0;
+        var done = await ImportAsync(engine, cmd =>
+        {
+            if (!cmd.CommandText.Contains("INSERT INTO", StringComparison.Ordinal) || ++inserts != 2) return null;
+            cmd.Fake.Break();
+            return new InvalidOperationException("The connection is broken.");
+        }, new ImportRunOptions { TransactionMode = ImportTransactionMode.Batches, CommitEvery = 1 }, rows: 1200);
+        Assert.Equal("outcomeUnknown", done.ErrorCode);
+        Assert.False(done.Cancelled);
+        Assert.Contains("whether the batch after them was written is unknown", done.Error);
+        Assert.Equal(500, done.CommittedRows); // the first INSERT's 500 rows (1,000 parameters of 2 columns, at most 500 rows)
+    }
+
     [Fact]
     public async Task InCommit_is_set_while_the_commit_runs_and_stays_set_when_it_throws()
     {

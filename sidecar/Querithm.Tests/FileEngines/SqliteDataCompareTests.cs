@@ -566,6 +566,29 @@ public sealed class SqliteDataCompareTests
         Assert.Empty(Diffs(p.H, start.ExecutionId));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (compare minor 7): against SQL Server (which pads) the merge trims a text key's trailing spaces
+    /// while SQLite orders it with them, so 'ab ' and 'ab' || char(9) arrive in an order the merge cannot reproduce. Such a
+    /// SQLite key is refused up front with the reason; keys without trailing spaces (a tab inside is fine) still compare.
+    /// </summary>
+    [Fact]
+    public async Task A_sqlite_text_key_ending_in_a_space_against_a_padding_engine_is_refused_up_front()
+    {
+        var (p, fakeSid) = await CrossAsync([["a", "1"], ["ab\t", "2"]],
+            "CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO t VALUES ('ab ', '1'), ('ab' || char(9), '2');", "nvarchar(10)");
+        await using var _ = p;
+        var (start, done) = await CrossCompareAsync(p, fakeSid);
+        Assert.Equal("The target's key cannot match rows exactly: id holds text ending in a space, which the other side ignores at the end of a key while SQLite orders by it, so the two cannot line such keys up. Trim the key values, or choose another key.", done.Error);
+        Assert.Empty(Diffs(p.H, start.ExecutionId));
+
+        var (q, fakeSid2) = await CrossAsync([["a", "1"], ["ab\t", "2"]],
+            "CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO t VALUES ('a', '1'), ('ab' || char(9), '2');", "nvarchar(10)");
+        await using var __ = q;
+        var (_, ok) = await CrossCompareAsync(q, fakeSid2);
+        Assert.Null(ok.Error);
+        Assert.Equal(2L, ok.Identical);
+    }
+
     // ------------------------------------------------------------------ units
 
     [Fact]

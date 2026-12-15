@@ -289,6 +289,7 @@ public static class SchemaComparer
             if (Norm(sc.Default) != Norm(tc.Default)) what.Add($"default: {tc.Default ?? "none"} → {sc.Default ?? "none"}");
             if (sc.Identity != tc.Identity) what.Add($"identity: {tc.Identity ?? "no"} → {sc.Identity ?? "no"}");
             if (!string.Equals(sc.Collation, tc.Collation, StringComparison.OrdinalIgnoreCase)) what.Add($"collation: {tc.Collation ?? "default"} → {sc.Collation ?? "default"}");
+            if (sc.Hidden != tc.Hidden) what.Add(sc.Hidden ? "VISIBLE → NOT VISIBLE" : "NOT VISIBLE → VISIBLE");
             if (what.Count == 0) continue;
             diff.Altered.Add((tc, sc));
             changes.Add($"column {sc.Name}: {string.Join("; ", what)}");
@@ -342,7 +343,7 @@ public static class SchemaComparer
         return (diff, changes, tags.Order().ToList());
     }
 
-    static string Describe(ModelColumn c) => c.Computed != null ? $"AS {c.Computed}" : $"{c.Type}{(c.Nullable ? "" : " NOT NULL")}";
+    static string Describe(ModelColumn c) => (c.Computed != null ? $"AS {c.Computed}" : $"{c.Type}{(c.Nullable ? "" : " NOT NULL")}") + (c.Hidden ? " NOT VISIBLE" : "");
 
     static void Describe<T>(List<string> changes, string what, Matched<T> m, Func<T, string> name)
     {

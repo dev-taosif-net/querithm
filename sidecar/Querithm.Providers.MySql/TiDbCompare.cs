@@ -197,6 +197,17 @@ public sealed class TiDbSchemaCompare : MySqlSchemaCompare
         return null;
     }
 
+    /// <summary>
+    /// TiDB's options as <see cref="OptionsText"/> writes them, and only so: read back and written again they are the same
+    /// text (a collation name, SHARD_ROW_ID_BITS 1–15, a quoted placement policy), so nothing else reaches a script.
+    /// </summary>
+    public override string? TableOptionsRefusal(string options)
+    {
+        var (collation, shard, policy) = ReadOptions(options);
+        if (shard is < 0 or > 15) return "SHARD_ROW_ID_BITS is not 0–15";
+        return OptionsText(collation, shard, policy) == options ? null : "not TiDB's form: COLLATE=name SHARD_ROW_ID_BITS=n PLACEMENT POLICY=`name`";
+    }
+
     public override string? AlterTableOptions(ModelTable target, ModelTable source)
     {
         var (fromCollation, fromShard, fromPolicy) = ReadOptions(target.Options);

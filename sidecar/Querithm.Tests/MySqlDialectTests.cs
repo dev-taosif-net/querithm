@@ -343,7 +343,8 @@ public sealed class MySqlDataCompareTests
     [InlineData("double", Querithm.Contract.Providers.ValueKind.Float)]
     [InlineData("datetime(3)", Querithm.Contract.Providers.ValueKind.DateTime)]
     [InlineData("varbinary(16)", Querithm.Contract.Providers.ValueKind.Binary)]
-    [InlineData("time", Querithm.Contract.Providers.ValueKind.Unordered)]
+    [InlineData("time", Querithm.Contract.Providers.ValueKind.Time)]
+    [InlineData("time(6)", Querithm.Contract.Providers.ValueKind.Time)]
     [InlineData("json", Querithm.Contract.Providers.ValueKind.Unordered)]
     [InlineData("point", Querithm.Contract.Providers.ValueKind.Unordered)]
     public void Column_types_compare_by_their_kind(string type, Querithm.Contract.Providers.ValueKind kind) => Assert.Equal(kind, Dc.KindOf(type));

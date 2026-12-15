@@ -169,6 +169,7 @@ public sealed class PgLanguageService : IDialectService
     {
         var sb = new System.Text.StringBuilder(LiteralValue(words[i].Text, standardStrings));
         last = i;
+        if (words[i].Text[0] is 'E' or 'e') standardStrings = false; // a continued E'…' escapes throughout
         while (last + 1 < words.Count && words[last + 1].Kind == PgTokenKind.String && !UnicodeEscaped(words, last + 1)
                && words[last + 1].Line > words[last].Line + words[last].Text.Count(c => c == '\n'))
             sb.Append(LiteralValue(words[++last].Text, standardStrings));

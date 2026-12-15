@@ -93,9 +93,11 @@ public static class StorageValue
 /// <summary>
 /// Phase D1: what one side's read must prove about its key in its own snapshot, before its first row: the table (or the
 /// custom query's body) and the key columns, and for each column whether the storage classes it holds are wanted (the
-/// other side's column is a typed engine's).
+/// other side's column is a typed engine's). <paramref name="Trimmed"/>: the merge compares that column's text without its
+/// trailing spaces (the other side pads, or is fixed-length text), while the server orders it untrimmed.
 /// </summary>
-public sealed record KeyProofRequest(string? Schema, string? Table, string? QueryPrefix, string? QueryBody, IReadOnlyList<string> KeyColumns, IReadOnlyList<bool> WantClasses);
+public sealed record KeyProofRequest(string? Schema, string? Table, string? QueryPrefix, string? QueryBody, IReadOnlyList<string> KeyColumns, IReadOnlyList<bool> WantClasses,
+    IReadOnlyList<bool>? Trimmed = null);
 
 /// <summary>
 /// Phase D1: whether a dynamic key column holds integers, and reals of 2^53 or more (whose order against integers the
@@ -165,6 +167,14 @@ public interface IDataCompareDialect
 
     /// <summary>Phase D7: a line the sync script's header adds about the engine's transaction limits (TiDB's memory quota), or null.</summary>
     string? SyncNote => null;
+
+    /// <summary>
+    /// The columns of a target table no INSERT can give a value (CockroachDB's GENERATED ALWAYS identity: it has no OVERRIDING
+    /// SYSTEM VALUE), read on the compare's own connection to it; a sync script that inserts into one is refused. None on
+    /// an engine whose script can write them (<see cref="IdentityInsert"/>, <see cref="InsertOverriding"/>).
+    /// </summary>
+    Task<IReadOnlyList<string>> NeverInsertableAsync(System.Data.Common.DbConnection connection, string schema, string table, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<string>>([]);
 
     /// <summary>
     /// Phase D4 S11: the engine stores an empty string as NULL (Oracle), so a compare with it on either side counts '' and

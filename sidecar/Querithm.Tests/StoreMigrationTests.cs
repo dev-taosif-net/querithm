@@ -665,6 +665,34 @@ public class StoreMigrationTests : IDisposable
         var meta = new MetadataStore(store);
         Assert.False(Assert.Single(meta.Details("duck", "shop", 1).Indexes).Constraint);
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: a build older than step 15 writes DuckDB index rows without the constraint flag into a newer
+    /// file; opened by this build again no step runs (the file already says 15+). A NULL flag is "unknown": that table's
+    /// marker is cleared, so the next refresh reads its details again. Other DuckDB tables and other engines keep theirs.
+    /// </summary>
+    [Fact]
+    public void A_duckdb_index_row_without_its_constraint_flag_after_a_downgrade_has_its_table_read_again()
+    {
+        var path = Path.Combine(_dir, $"downgrade-{Guid.NewGuid():N}.db");
+        _ = new LocalStore(path);
+        SqliteConnection.ClearAllPools();
+        Exec(path, """
+            INSERT INTO profile (id, name, engine) VALUES ('duck', 'd', 'duckDb'), ('pg', 'p', 'pg');
+            INSERT INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date) VALUES
+              ('duck', 'shop', 1, 'main', 'coupons', 'table', 5), ('duck', 'shop', 2, 'main', 'orders', 'table', 6), ('pg', 'db', 1, 'public', 't', 'table', 7);
+            INSERT INTO idx (profile_id, database, object_id, name, is_unique, is_primary, columns_json, not_key, from_constraint) VALUES
+              ('duck', 'shop', 1, 'coupons_code_key', 1, 0, '["code"]', 0, NULL),
+              ('duck', 'shop', 2, 'orders_pkey', 1, 1, '["id"]', 0, 1),
+              ('pg', 'db', 1, 't_pkey', 1, 1, '["id"]', 0, NULL);
+            """);
+        SqliteConnection.ClearAllPools();
+        _ = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.IsType<DBNull>(Scalar(path, "SELECT modify_date FROM obj WHERE profile_id = 'duck' AND object_id = 1"));
+        Assert.Equal(6L, Scalar(path, "SELECT modify_date FROM obj WHERE profile_id = 'duck' AND object_id = 2"));
+        Assert.Equal(7L, Scalar(path, "SELECT modify_date FROM obj WHERE profile_id = 'pg'"));
+    }
 }
 
 /// <summary>

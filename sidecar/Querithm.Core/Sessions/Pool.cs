@@ -291,13 +291,32 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         Return(conn);
     }
 
-    /// <summary>Closes the connection and frees its slot, exactly once however often it is called.</summary>
+    /// <summary>
+    /// How long <see cref="DiscardAsync"/> waits for a connection's close (No unbounded waits, CLAUDE.md §4). A close is
+    /// normally milliseconds; Npgsql's close of a connection whose COPY never answered can block (the bounded abort of
+    /// <c>PostgresImport</c> ends in a discard), and the run awaiting it holds the tab's ExecLock. Settable for tests.
+    /// </summary>
+    internal TimeSpan CloseLimit { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Closes the connection and frees its slot, exactly once however often it is called. The close is awaited at most
+    /// <see cref="CloseLimit"/>: past that it goes on by itself (its error observed), and the slot is freed anyway.
+    /// </summary>
     public async Task DiscardAsync(PhysicalConnection conn)
     {
         if (!conn.MoveToDiscarded()) return;
         lock (_gate) _idle.Remove(conn);
         conn.LeasedBy = null;
-        try { await conn.Db.DisposeAsync().ConfigureAwait(false); } catch { /* already broken */ }
+        // On a task of its own: SqlClient, Oracle and DuckDB close synchronously inside DisposeAsync, so the wait below could
+        // not start before such a close returned.
+        var closing = Task.Run(async () => await conn.Db.DisposeAsync().ConfigureAwait(false));
+        try { await closing.WaitAsync(CloseLimit).ConfigureAwait(false); }
+        catch (TimeoutException)
+        {
+            log.LogWarning("Pool {Key}: closing a discarded connection did not finish in {Seconds:0} s; it goes on in the background", Key, CloseLimit.TotalSeconds);
+            _ = closing.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the limit
+        }
+        catch { /* already broken */ }
         ReleaseSlot();
     }
 

@@ -33,4 +33,30 @@ public class ObjectIdSafetyTests
         // Still distinct across the 2,005 names (53 bits).
         Assert.Equal(Names.Length, Names.Select(n => IdOf(engine, n)).Distinct().Count());
     }
+
+    static long HashOf(string engine, params string?[] parts) => engine switch
+    {
+        "mysql" => Querithm.Providers.MySql.MySqlMetadata.Hash(parts),
+        "sqlite" => Querithm.Providers.Sqlite.SqliteMetadata.Hash(parts),
+        "duckdb" => Querithm.Providers.DuckDb.DuckDbMetadata.Hash(parts),
+        _ => Querithm.Providers.ClickHouse.ClickHouseMetadata.Hash(parts),
+    };
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: the parts were joined by a 0x1F byte, so a name holding U+001F could take another object's
+    /// id. Each part is now length-prefixed; a null part differs from the text "\0null" and from "".
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public void Hashed_ids_of_different_parts_never_share_their_bytes(string engine)
+    {
+        Assert.NotEqual(HashOf(engine, "a\u001F", "b"), HashOf(engine, "a", "\u001Fb"));
+        Assert.NotEqual(HashOf(engine, "ab", ""), HashOf(engine, "a", "b"));
+        Assert.NotEqual(HashOf(engine, (string?)null), HashOf(engine, "\0null"));
+        Assert.NotEqual(HashOf(engine, (string?)null), HashOf(engine, ""));
+        Assert.Equal(HashOf(engine, "db", "table", "t"), HashOf(engine, "db", "table", "t"));
+        var longName = new string('x', 300) + "日本語"; // past the stack buffer
+        Assert.NotEqual(HashOf(engine, longName, "a"), HashOf(engine, longName + "a"));
+        Assert.True(HashOf(engine, longName) >= 0);
+    }
 }

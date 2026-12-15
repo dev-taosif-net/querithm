@@ -175,6 +175,66 @@ public class DataCompareTests
         Assert.Contains("SYS_EXTRACT_UTC", region.Message);
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a date/time key or value with "Z" or an offset at the very ends of the calendar is the label
+    /// minus the offset. DateTime moved "0001-01-01T00:00:00+06:00" into the same day (a day off) and refused
+    /// "9999-12-31T23:00:00-06:00", which stopped the compare with "not a date/time".
+    /// </summary>
+    [Fact]
+    public void Offset_text_at_the_very_ends_of_the_date_range_is_the_label_minus_the_offset()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTime, t, false, "d");
+        Assert.Equal(K("0001-01-01 00:00:00") - 6 * TimeSpan.TicksPerHour, K("0001-01-01T00:00:00+06:00"));
+        Assert.Equal(K("0001-01-01 00:00:00"), K("0001-01-01T00:00:00Z"));
+        Assert.Equal(K("9999-12-31 23:00:00") + 6 * TimeSpan.TicksPerHour, K("9999-12-31T23:00:00-06:00"));
+        Assert.True(K("9999-12-31T23:00:00-06:00") > K("9999-12-31 23:59:59.9999999"));
+        Assert.Equal(K("9999-12-31 23:00:00"), K("9999-12-31T23:00:00Z"));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTimeOffset, "0001-01-01T00:00:00+06:00", "0001-01-01 00:00:00 +06:00", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTimeOffset, "9999-12-31T23:00:00-06:00", "9999-12-31 23:00:00 -06:00", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.DateTime, ValueKind.DateTime, "0001-01-01T00:00:00+06:00", "0001-01-01 00:00:00", O));
+    }
+
+    /// <summary>One offset only: text with several is no date, and reading it takes no longer than its length (it doubled per offset).</summary>
+    [Fact]
+    public void Text_with_many_offsets_is_refused_at_once()
+    {
+        foreach (var bad in new[] { "2024-01-01 10:00:00 +01 +01", "2024-01-01T10:00:00ZZ", "2024-01-01T10:00:00+05:30Z" })
+            Assert.False(KeyComparers.TryTicks(bad, out _), bad);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(KeyComparers.TryTicks("abcdefghijkl" + string.Concat(Enumerable.Repeat(" +01", 24)), out _)); // seconds before
+        Assert.False(KeyComparers.TryInstantTicks("abcdefghijkl" + string.Concat(Enumerable.Repeat(" +01", 2_000)), out _, out _));
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(1)), $"took {sw.Elapsed}");
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: TIME as <c>[-]H+:MM:SS[.F…]</c>. TimeSpan's parser read "24:00:00" (PostgreSQL) as 24 days,
+    /// refused "100:30:00" (MySQL / TiDB TIME spans ±838:59:59) and 9 fractional digits, and "100:00:00" and "100:00:00.0"
+    /// compared different. As keys they order by value, negative ones first.
+    /// </summary>
+    [Fact]
+    public void Time_values_of_24_hours_and_more_are_read_as_hours_as_keys_and_values()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.Time, t, false, "t");
+        Assert.Equal(24 * TimeSpan.TicksPerHour, K("24:00:00"));
+        Assert.Equal(100 * TimeSpan.TicksPerHour + 30 * TimeSpan.TicksPerMinute, K("100:30:00"));
+        Assert.Equal(K("100:00:00"), K("100:00:00.0"));
+        Assert.Equal(K("838:59:59.000000"), K("838:59:59"));
+        Assert.Equal(-(TimeSpan.TicksPerHour + TimeSpan.TicksPerSecond / 2), K("-01:00:00.5"));
+        Assert.Equal(K("10:00:00.1234568"), K("10:00:00.123456789")); // 9 digits, rounded to the 100 ns tick
+        var ordered = new[] { "-838:59:59", "-00:00:00.5", "00:00:00", "23:59:59.9999999", "24:00:00", "100:00:00", "838:59:59" };
+        var keys = ordered.Select(t => (IComparable)K(t)).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0, ordered[i]);
+        foreach (var bad in new[] { "", "-", "10", "10:5:00", "10:00:60", "10:60:00", "1.02:00:00", "10:00:00.", "10:00:00.1234567890", "1234567890:00:00" })
+            Assert.Equal("compareKey", Assert.Throws<QuerithmException>(() => KeyComparers.Normalize(ValueKind.Time, bad, false, "t")).Code);
+
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "100:00:00", "100:00:00.0", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "24:00:00", "24:00:00.000000", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "24:00:00", "00:00:00", O));
+        Assert.False(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "-10:00:00", "10:00:00", O));
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "10:00:00.000000", "10:00:00.0000000", O)); // MySQL vs SQL Server
+        Assert.True(KeyComparers.ValuesEqual(ValueKind.Time, ValueKind.Time, "10:00:00.123456789", "10:00:00.123456", O with { TimeToleranceMs = 1 }));
+    }
+
     [Fact]
     public void Numbers_dates_and_offsets_order_by_value()
     {
@@ -455,10 +515,11 @@ public class DataCompareTests
     /// side's ORDER BY read (the source's text names [s]).
     /// </summary>
     static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, Fakes.FakeDbProvider Provider, DataCompareStart Start, string Sid)> StartFakeCompare(
-        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read)
+        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit(), CloseAbortsCommand = true };
         provider.Handler = (cmd, ct) => cmd.CommandText.Contains("ORDER BY") ? read(cmd, cmd.CommandText.Contains("[s]"), ct) : Task.FromResult(Fakes.FakeResult.None);
+        setup?.Invoke(provider);
         var notifier = new CapturingNotifier();
         var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), new StalledBatches(), notifier,
             Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
@@ -539,6 +600,56 @@ public class DataCompareTests
         }, CancellationToken.None);
         Assert.False((await CompareDone(notifier, again.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
         Assert.DoesNotContain(stuck, used);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (compare minor 6): on Oracle the cancel of an unread rest (CancelUnread) may make the read's
+    /// ROLLBACK fail, leaving its read-only transaction open. The pool reads the state on return and discards such a
+    /// connection, so it is never handed to the next borrower inside that transaction; when the rollback works, the
+    /// connection goes back to the pool and is used again.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cancelled_read_whose_rollback_fails_is_discarded_and_one_whose_rollback_works_is_kept(bool rollbackFails)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Fakes.FakeDbConnection? reader = null;
+        var (services, notifier, provider, start, sid) = await StartFakeCompare(async (cmd, source, ct) =>
+        {
+            if (!source) return Table([]);
+            reader = cmd.Fake;
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return Fakes.FakeResult.None;
+        }, p => p.Transactions = new Fakes.FakePgTransactions()); // read-only transactions, as Oracle's reads have
+        await using var _ = services;
+        await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var inner = provider.Handler;
+        provider.Handler = (cmd, ct) => rollbackFails && cmd.CommandText == "ROLLBACK"
+            ? throw new InvalidOperationException("ORA-01013: user requested cancel of current operation")
+            : inner(cmd, ct);
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        var end = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(5));
+        while (rollbackFails && reader!.DisposeCount == 0 && DateTime.UtcNow < end) await Task.Delay(10);
+        Assert.Equal(rollbackFails ? 1 : 0, reader!.DisposeCount);
+
+        // The next compare reads on the kept connection, never on the discarded one.
+        var used = new System.Collections.Concurrent.ConcurrentBag<Fakes.FakeDbConnection>();
+        provider.Handler = (cmd, ct) =>
+        {
+            used.Add(cmd.Fake);
+            return Task.FromResult(cmd.CommandText.Contains("ORDER BY") ? Table([]) : Fakes.FakeResult.None);
+        };
+        var again = await services.DataCompare.StartAsync(new DataCompareParams
+        {
+            Source = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "s" },
+            Target = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "t" },
+            Key = ["id"],
+        }, CancellationToken.None);
+        Assert.False((await CompareDone(notifier, again.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        Assert.Equal(!rollbackFails, used.Contains(reader));
     }
 
     [Fact]
@@ -909,8 +1020,10 @@ public class DataCompareTests
     }
 
     /// <summary>SQL Server's dialect whose server may sort the key differently from the compare (as Oracle on WE8MSWIN1252).</summary>
-    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string why) : IDataCompareDialect
+    sealed class KeyOrderCaveatDialect(IDataCompareDialect inner, string? why, params string[] never) : IDataCompareDialect
     {
+        public Task<IReadOnlyList<string>> NeverInsertableAsync(System.Data.Common.DbConnection connection, string schema, string table, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>>(table == "t" ? never : throw new InvalidOperationException("asked for the target only"));
         public System.Collections.Concurrent.ConcurrentQueue<string?> Asked { get; } = new();
         public ValueKind KindOf(string? columnType) => inner.KindOf(columnType);
         public string OrderExpression(string columnExpr, ValueKind kind) => inner.OrderExpression(columnExpr, kind);
@@ -927,6 +1040,24 @@ public class DataCompareTests
             Asked.Enqueue(columnType);
             return why;
         }
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (CockroachDB: no OVERRIDING SYSTEM VALUE): a sync that would insert into a GENERATED ALWAYS
+    /// identity column is refused with the column named, before a script exists; updates and deletes alone are scripted.
+    /// </summary>
+    [Fact]
+    public async Task A_sync_that_inserts_into_a_generated_always_identity_column_is_refused_by_name()
+    {
+        var (services, notifier, sid) = await FakeCompareAsync(new CapturingFrames(), Rows(3, 2), Rows(2, 2), p =>
+            p.DataCompareImpl = new KeyOrderCaveatDialect(p.DataCompareImpl!, null, "id"));
+        await using var _ = services;
+        var (start, done) = await CompareAsync(services, notifier, sid);
+        Assert.Equal(1, done.SourceOnly);
+        var ex = Assert.Throws<QuerithmException>(() => services.DataCompare.SyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = true }));
+        Assert.Equal("compareIdentity", ex.Code);
+        Assert.Contains("id in dbo.t is GENERATED ALWAYS AS IDENTITY", ex.Message);
+        Assert.DoesNotContain("INSERT", services.DataCompare.SyncSql(new DataSyncSqlParams { CompareId = start.CompareId, Insert = false, Update = true, Delete = true }).Sql);
     }
 
     /// <summary>

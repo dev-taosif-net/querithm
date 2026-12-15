@@ -87,6 +87,27 @@ public class ArchitectureRulesTests
     }
 
     /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (CockroachDB COPY abort): a pooled connection's close can block (Npgsql's close of a connector
+    /// whose COPY never answered), and a run awaiting it holds the tab's ExecLock. So a pooled connection is closed only
+    /// through <c>Pool.DiscardAsync</c>, which awaits the close at most <c>Pool.CloseLimit</c>.
+    /// </summary>
+    [Fact]
+    public void A_pooled_connection_is_closed_only_through_the_pool_s_bounded_discard()
+    {
+        var root = RepoRoot();
+        var direct = new Regex(@"\.Db\.DisposeAsync\(\)", RegexOptions.Compiled);
+        var offenders = Directory.EnumerateFiles(Path.Combine(root, "sidecar"), "*.cs", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
+            .Where(rel => !rel.StartsWith("sidecar/Querithm.Tests/", StringComparison.Ordinal) && !rel.Contains("/bin/") && !rel.Contains("/obj/"))
+            .Where(rel => rel != "sidecar/Querithm.Core/Sessions/Pool.cs" && direct.IsMatch(File.ReadAllText(Path.Combine(root, rel))))
+            .ToList();
+        Assert.True(offenders.Count == 0, "Close a pooled connection with Pool.DiscardAsync (bounded): " + string.Join(", ", offenders));
+        var pool = File.ReadAllText(Path.Combine(root, "sidecar", "Querithm.Core", "Sessions", "Pool.cs"));
+        Assert.Single(direct.Matches(pool));
+        Assert.Contains("closing.WaitAsync(CloseLimit)", pool);
+    }
+
+    /// <summary>
     /// M5: an RPC handler that waits on a server either has a deadline or is listed with its own bound. A new handler
     /// passing <c>OwnBound</c> (an unbounded token) fails here until it is listed with the reason.
     /// </summary>

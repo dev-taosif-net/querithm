@@ -1,3 +1,5 @@
+using System.Data.Common;
+using Npgsql;
 using Querithm.Contract.Providers;
 
 namespace Querithm.Providers.Postgres.CockroachDb;
@@ -15,7 +17,7 @@ namespace Querithm.Providers.Postgres.CockroachDb;
 /// text are left to PostgreSQL's rules) are refused as keys by <see cref="ValueKind.Unordered"/>.</item>
 /// </list>
 /// CockroachDB has no <c>OVERRIDING SYSTEM VALUE</c>: a sync script cannot insert into a GENERATED ALWAYS identity
-/// column (the server refuses the insert and the script's transaction rolls back). A custom query runs as a derived table,
+/// column (the server refuses the insert), so such a sync is refused with the column named (<see cref="NeverInsertableAsync"/>). A custom query runs as a derived table,
 /// where CockroachDB refuses AS OF SYSTEM TIME (a syntax error there, measured), so the hint does not offer it.
 /// </summary>
 public sealed class CockroachDbDataCompare : IDataCompareDialect
@@ -42,6 +44,23 @@ public sealed class CockroachDbDataCompare : IDataCompareDialect
 
     public (string On, string Off)? IdentityInsert(string table) => null;
     public string? InsertOverriding => null;
+
+    /// <summary>The table's GENERATED ALWAYS identity columns: one small catalog read on the compare's connection.</summary>
+    public async Task<IReadOnlyList<string>> NeverInsertableAsync(DbConnection connection, string schema, string table, CancellationToken ct)
+    {
+        await using var cmd = (NpgsqlCommand)connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped AND a.attidentity = 'a' ORDER BY a.attnum
+            """;
+        cmd.Parameters.Add(new NpgsqlParameter { Value = schema });
+        cmd.Parameters.Add(new NpgsqlParameter { Value = table });
+        var names = new List<string>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false)) names.Add(r.GetString(0));
+        return names;
+    }
+
     public int InsertBatch => _pg.InsertBatch;
     public (string Begin, string Commit) SyncTransaction => _pg.SyncTransaction;
 }

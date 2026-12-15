@@ -535,8 +535,10 @@ public class MySqlDataCompare : IDataCompareDialect
             "date" => ValueKind.Date,
             "datetime" or "timestamp" => ValueKind.DateTime,
             "binary" or "varbinary" or "tinyblob" or "blob" or "mediumblob" or "longblob" => ValueKind.Binary,
-            // TIME spans ±838 hours (not a time of day); JSON compares as a document: no shared order.
-            "time" or "json" => ValueKind.Unordered,
+            // TIME spans ±838 hours (not a time of day): it orders by value, as KeyComparers.TryTimeTicks reads it
+            // ("[-]H+:MM:SS[.F…]", CAST AS CHAR). JSON compares as a document: no shared order.
+            "time" => ValueKind.Time,
+            "json" => ValueKind.Unordered,
             _ => ValueKind.Text, // varchar, text types, enum and set (ordered by their text below, not by member index)
         };
     }

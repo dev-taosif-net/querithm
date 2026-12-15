@@ -434,4 +434,60 @@ public sealed class OracleCompareTests
         var clob = await Assert.ThrowsAsync<Core.QuerithmException>(() => h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_s11d_src"), Target = Table(h, "q_s11d_tgt"), Key = ["DOC"] }));
         Assert.Equal("compareKey", clob.Code);
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: against SQL Server (which pads) the merge trims every text key, so Oracle now orders its VARCHAR2
+    /// keys trimmed too (RTRIM(col, ' ')). Before, 'ab' || CHR(9) came before 'ab ' from Oracle while the merge puts 'ab'
+    /// first, and the compare stopped as out of order. Needs the SQL Server fixture too.
+    /// </summary>
+    [IntegrationFact]
+    public async Task VARCHAR2_keys_with_trailing_blanks_line_up_against_SQL_Server()
+    {
+        await using (var c = await OpenAsync())
+        {
+            await DropAsync(c, "TABLE", "q_s11d_pad");
+            await RunScriptAsync(c, """
+                CREATE TABLE q_s11d_pad (k VARCHAR2(10) PRIMARY KEY, v NUMBER);
+                INSERT INTO q_s11d_pad VALUES (' ', 1);
+                INSERT INTO q_s11d_pad VALUES ('ab ', 2);
+                INSERT INTO q_s11d_pad VALUES ('ab' || CHR(9), 3);
+                INSERT INTO q_s11d_pad VALUES ('b', 4);
+                COMMIT;
+                """);
+        }
+        await using var h = await OracleS11Host.OpenAsync();
+        var mp = await h.Rpc.ProfileSave(new Profile
+        {
+            Id = "", Name = "Fixture MSSQL", Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = TestHost.MssqlPort, Auth = AuthKind.Sql, Username = "sa",
+            Environment = EnvironmentKind.Dev, TlsMode = TlsMode.Mandatory, TrustCert = true, DatabaseDefault = "master",
+        });
+        var master = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = mp.Id, Secret = TestHost.MssqlPassword, Database = "master" })).SessionId;
+        async Task Mssql(string sid, string sql)
+        {
+            var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql });
+            Assert.Equal(ExecState.Done, (await h.Notifier.WaitDone(r.ExecutionId!, 60_000)).State);
+        }
+        await Mssql(master, "IF DB_ID('querithm_edit') IS NULL CREATE DATABASE querithm_edit");
+        var ms = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = mp.Id, Secret = TestHost.MssqlPassword, Database = "querithm_edit" })).SessionId;
+        await Mssql(ms, """
+            DROP TABLE IF EXISTS dbo.q_s11d_pad;
+            CREATE TABLE dbo.q_s11d_pad (k nvarchar(10) NOT NULL PRIMARY KEY, v int NOT NULL);
+            INSERT dbo.q_s11d_pad VALUES (N' ', 1), (N'ab ', 2), (N'ab' + NCHAR(9), 3), (N'b', 4);
+            """);
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = mp.Id, Database = "querithm_edit", SessionId = ms, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(mp.Id, "querithm_edit");
+
+        foreach (var (source, target) in new[]
+        {
+            (Table(h, "q_s11d_pad"), new DataCompareSide { SessionId = ms, Database = "querithm_edit", Schema = "dbo", Table = "q_s11d_pad" }),
+            (new DataCompareSide { SessionId = ms, Database = "querithm_edit", Schema = "dbo", Table = "q_s11d_pad" }, Table(h, "q_s11d_pad")),
+        })
+        {
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = source, Target = target });
+            var done = await WaitAsync(h, start.CompareId);
+            Assert.True(done.Error == null, done.Error);
+            Assert.Equal((4L, 0L, 0L, 0L), (done.Identical, done.Different, done.SourceOnly, done.TargetOnly));
+        }
+    }
 }

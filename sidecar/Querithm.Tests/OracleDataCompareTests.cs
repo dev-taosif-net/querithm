@@ -116,6 +116,28 @@ public sealed class OracleDataCompareTests
         Assert.Equal(5, Pieces(D.OrderExpression("\"V\"", ValueKind.Text, "VARCHAR2(32767 BYTE)", extended)));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: against SQL Server (or TiDB) the plan pads and the merge trims every text key, so a VARCHAR2 /
+    /// NVARCHAR2 key is ordered trimmed too: Core asks for the padded order (DataCompareService.OrderKind), which is
+    /// RTRIM(col, ' ') with an all-blank value (NULL) first. Without padding the key keeps its untrimmed order.
+    /// </summary>
+    [Fact]
+    public void A_varchar2_key_is_ordered_trimmed_when_the_other_side_pads()
+    {
+        Assert.Equal(ValueKind.PaddedText, DataCompareService.OrderKind(ValueKind.Text, paddedKeys: true));
+        Assert.Equal(ValueKind.Text, DataCompareService.OrderKind(ValueKind.Text, paddedKeys: false));
+        Assert.Equal(ValueKind.Integer, DataCompareService.OrderKind(ValueKind.Integer, paddedKeys: true));
+        Assert.Equal(ValueKind.Dynamic, DataCompareService.OrderKind(ValueKind.Dynamic, paddedKeys: true));
+        using var cp1252 = new global::Oracle.ManagedDataAccess.Client.OracleConnection();
+        OracleCharsets.Set(cp1252, "WE8MSWIN1252", "AL16UTF16");
+        var kind = DataCompareService.OrderKind(D.KindOf("VARCHAR2(10 BYTE)"), paddedKeys: true);
+        Assert.Equal("NLSSORT(RTRIM(\"K\", ' '), 'NLS_SORT=BINARY') NULLS FIRST", D.OrderExpression("\"K\"", kind, "VARCHAR2(10 BYTE)", cp1252));
+        Assert.Equal("NLSSORT(\"K\", 'NLS_SORT=BINARY')", D.OrderExpression("\"K\"", D.KindOf("VARCHAR2(10 BYTE)"), "VARCHAR2(10 BYTE)", cp1252));
+        // The merge's order on the trimmed keys: ' ' (empty) first, then 'ab' before 'ab' + TAB, as RTRIM orders them.
+        var keys = new[] { " ", "ab ", "ab\t", "b" }.Select(k => KeyComparers.Normalize(ValueKind.Text, k, padded: true, "K")).ToList();
+        for (var i = 1; i < keys.Count; i++) Assert.True(KeyComparers.CompareKeys([keys[i - 1]], [keys[i]]) < 0);
+    }
+
     /// <summary>ORDER BY items: the head, then one guarded piece each.</summary>
     static int Pieces(string order) => 1 + order.Split("CASE WHEN").Length - 1;
 

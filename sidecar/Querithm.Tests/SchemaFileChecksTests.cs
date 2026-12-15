@@ -73,6 +73,22 @@ public class SchemaFileChecksTests
     public void A_default_must_be_one_expression(string engine, string dflt, string? refusal) =>
         Refused(refusal, Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Default = dflt })])));
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (compare minor 1): a SQL Server part is parsed with ScriptDom's newest grammar (SQL Server 2025),
+    /// so syntax newer than 2022's (the || operator) is no longer refused; a second statement still is.
+    /// </summary>
+    [Fact]
+    public void A_sql_server_check_in_sql_server_2025_syntax_is_accepted()
+    {
+        const string regex = "(REGEXP_LIKE([c], N'^[a-z]+$'))";
+        new Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser(true).Parse(new StringReader($"SELECT 1 WHERE {regex};"), out var old);
+        Assert.NotEmpty(old); // the 2022 grammar does not know it
+        var col = new ModelColumn { Name = "c", Type = "nvarchar(10)" };
+        Assert.Null(Check("mssql", Model([Table(col, checks: [new ModelCheck { Name = "ck", Expression = regex }])])));
+        Assert.StartsWith("check ck of table s.t is not one expression",
+            Check("mssql", Model([Table(col, checks: [new ModelCheck { Name = "ck", Expression = regex + " EXEC sp_who" }])])));
+    }
+
     [Theory]
     [InlineData("mssql", ModuleKind.Procedure, "CREATE PROCEDURE dbo.p AS BEGIN SELECT 1; SELECT 2; END", false)]
     [InlineData("mssql", ModuleKind.View, "CREATE VIEW dbo.v AS SELECT 1\nGO\nDROP TABLE dbo.x", true)]
@@ -172,6 +188,11 @@ public class SchemaFileChecksTests
     [InlineData("pg", "pg_catalog.\"default\"", null)]
     [InlineData("pg", "\"C\") , y int (", "the collation of column c of table s.t is not a name")]
     [InlineData("mysql", "utf8mb4_0900_ai_ci", null)]
+    // Compare minor 2 (OPEN-ITEMS 2026-12-09): SQLite's script quotes the collation, so a custom one with punctuation is a name.
+    [InlineData("sqlite", "en-US", null)]
+    [InlineData("sqlite", "a\" ) DROP TABLE x --", null)] // quoted as one name: "a"" ) DROP TABLE x --"
+    [InlineData("sqlite", "nocase\n", "the collation of column c of table s.t is not a name")]
+    [InlineData("mysql", "en-US", "the collation of column c of table s.t is not a name")]
     public void A_collation_must_be_a_name(string engine, string collation, string? refusal) =>
         Refused(refusal, Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Collation = collation })])));
 
@@ -198,6 +219,15 @@ public class SchemaFileChecksTests
     [InlineData("tidb", "auto_random(5) -- x", "the identity of column c of table s.t is not an identity")]
     [InlineData("tidb", "auto_random/**/(5)", "the identity of column c of table s.t is not an identity")]
     [InlineData("tidb", "auto_increment", null)]
+    // OPEN-ITEMS 2026-12-09: TiDB's bounds, shard bits 1–15 and range bits 32–64 (a script with others is refused when run).
+    [InlineData("tidb", "auto_random(1)", null)]
+    [InlineData("tidb", "auto_random(15, 32)", null)]
+    [InlineData("tidb", "auto_random(1, 64)", null)]
+    [InlineData("tidb", "auto_random(0)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(16)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(999, 999)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5, 31)", "the identity of column c of table s.t is not an identity")]
+    [InlineData("tidb", "auto_random(5, 65)", "the identity of column c of table s.t is not an identity")]
     // AUTO_RANDOM is TiDB's alone: elsewhere it would make a broken script (or a different column).
     [InlineData("mysql", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
     [InlineData("mssql", "auto_random(5)", "the identity of column c of table s.t is not an identity")]
@@ -320,27 +350,95 @@ public class SchemaFileChecksTests
     public void Postgres_begin_atomic_routines_as_the_reader_writes_them_are_one_module(ModuleKind kind, string definition) =>
         Assert.Null(Check("pg", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
 
-    // A server with standard_conforming_strings = off reads '\' as an open string (review round 7): text holding a backslash
-    // must be one module or one expression in that reading too.
+    /// <summary>Token texts of a PostgreSQL script in the standard reading or with backslash escapes (standard_conforming_strings = off).</summary>
+    static string[] PgReading(string script, bool standardStrings) =>
+        PgTokenizer.Tokenize(script, standardStrings).Where(t => !t.IsTrivia).Select(t => t.Text).ToArray();
+
+    // A server with standard_conforming_strings = off reads '\' as an open string (review round 7). The script writes a plain
+    // literal holding a backslash as E'…' with its backslashes doubled (OPEN-ITEMS 2026-12-09): it reads the same both
+    // ways, so such a module is accepted, and the module the script holds is one statement in either reading.
     [Theory]
     [InlineData("CREATE FUNCTION s.m() RETURNS text LANGUAGE sql RETURN '\\' BEGIN ATOMIC SELECT 1 '; INSERT INTO t VALUES (1); --';\nEND")]
     [InlineData("CREATE FUNCTION s.m() RETURNS text LANGUAGE sql RETURN '\\' || '; INSERT INTO t VALUES (1); --'")]
-    public void A_postgres_module_must_be_one_statement_when_backslashes_escape(string definition) =>
-        Assert.StartsWith("the definition of function s.m is ",
-            Check("pg", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = definition }])));
+    public void A_postgres_module_holding_a_backslash_literal_reads_the_same_when_backslashes_escape(string definition)
+    {
+        var module = new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = definition };
+        Assert.Null(Check("pg", Model(modules: [module])));
+        var script = Engine("pg").D.CreateModule(module, 16);
+        Assert.Contains("RETURN E'\\\\'", script);
+        Assert.Equal(PgReading(script, true), PgReading(script, false));
+    }
 
     [Theory]
-    [InlineData("'\\' || '; INSERT INTO t VALUES (1); --'", "the default of column c of table s.t is not one expression")]
+    [InlineData("'\\' || '; INSERT INTO t VALUES (1); --'", null)] // written E'\\' || '…': two strings both ways
     [InlineData("'C:\\temp'", null)] // a backslash that reads as one string both ways
     [InlineData("E'a\\'b'", null)]
-    [InlineData("'\\'", "the default of column c of table s.t is not one expression (a string is left open when strings are read with backslash escapes)")]
+    [InlineData("'\\'", null)]
+    [InlineData("split_part(path, '\\'::text, 1)", null)]
+    // Not rewritten after a word or U& (N'…', U&'…' are no plain literals): still refused.
+    [InlineData("U&'\\'", "the default of column c of table s.t is not one expression (a string is left open when strings are read with backslash escapes)")]
+    [InlineData("N'\\'", "the default of column c of table s.t is not one expression (a string is left open when strings are read with backslash escapes)")]
     public void A_postgres_expression_must_be_one_expression_when_backslashes_escape(string dflt, string? refusal) =>
         Refused(refusal, Check("pg", Model([Table(new ModelColumn { Name = "c", Type = "text", Default = dflt })])));
 
-    // Review round 8: each part alone was one string, but the script joins parts; a part that leaves a string, quoted
-    // name, dollar quote or comment open at its end takes in what follows it (a GRANT between two defaults).
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a saved file from an ordinary server whose default is <c>split_part(path, '\'::text, 1)</c> was
+    /// refused. The script now holds <c>E'\\'</c>, which reads as one backslash whatever standard_conforming_strings says.
+    /// </summary>
     [Fact]
-    public void Two_defaults_that_together_make_a_statement_are_refused()
+    public void A_postgres_default_with_a_string_ending_in_a_backslash_is_written_as_an_escape_string()
+    {
+        var table = Table(new ModelColumn { Name = "c", Type = "text", Default = "split_part(path, '\\'::text, 1)" });
+        Assert.Null(Check("pg", Model([table])));
+        var d = Engine("pg").D;
+        var create = d.CreateTable(table);
+        Assert.Contains("DEFAULT split_part(path, E'\\\\'::text, 1)", create);
+        Assert.Equal(PgReading(create, true), PgReading(create, false));
+        Assert.EndsWith("SET DEFAULT split_part(path, E'\\\\'::text, 1);", d.AddDefault(table, table.Columns[0]));
+        // A literal without a backslash, and one already an escape string, are left as they are.
+        Assert.Equal("'a''b' || E'x\\y'", PostgresSchemaCompare.EscapeStrings("'a''b' || E'x\\y'"));
+        Assert.Equal("E'it''s \\\\'", PostgresSchemaCompare.EscapeStrings("'it''s \\'"));
+    }
+
+    /// <summary>
+    /// A literal on the next line continues an E'…' as an escape string (scan.l), so two literals read one by one hid the
+    /// DROP from the checks and from the destructive guard; and the script writes a type as it is, so it is checked as it
+    /// is (both found by the review of this change).
+    /// </summary>
+    [Theory]
+    [InlineData("'\\'\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    [InlineData("E'x'\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    [InlineData("E'x' -- c\n'\\'' || N'\\'); DROP TABLE x; --'")]
+    public void A_continued_escape_string_hides_no_statement(string dflt)
+    {
+        var table = Table(new ModelColumn { Name = "c", Type = "text", Default = dflt });
+        if (dflt[0] != 'E')
+        {
+            // Two plain literals stay plain, so no server reads them in a mix of the two: DROP is inside a string in both readings.
+            var create = Engine("pg").D.CreateTable(table);
+            Assert.Contains($"DEFAULT {dflt}", create);
+            Assert.DoesNotContain("DROP", PgReading(create, true));
+            Assert.DoesNotContain("DROP", PgReading(create, false));
+            return;
+        }
+        Assert.NotNull(Check("pg", Model([table])));
+        foreach (var l in new IDialectService[] { new PgLanguageService(), new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider().Language })
+            Assert.NotEmpty(l.Classify($"SELECT ({dflt}").Destructive);
+    }
+
+    [Fact]
+    public void A_type_holding_a_backslash_literal_is_checked_as_the_script_writes_it() =>
+        Assert.StartsWith("the type of column a of table s.t is not one expression", Check("pg", Model([new ModelTable
+        {
+            Schema = "s", Name = "t",
+            Columns = [new ModelColumn { Name = "a", Type = "text DEFAULT '\\'" }, new ModelColumn { Name = "b", Type = "text", Default = "'); DROP TABLE x; --'" }],
+        }])));
+
+    // Review round 8: each part alone was one string, but the script joins parts; a part that leaves a string, quoted
+    // name, dollar quote or comment open at its end takes in what follows it (a GRANT between two defaults). With the
+    // backslash literal written as E'\\' (OPEN-ITEMS 2026-12-09) the joined script reads the same both ways.
+    [Fact]
+    public void Two_defaults_that_together_would_make_a_statement_are_written_so_they_cannot()
     {
         var table = new ModelTable
         {
@@ -351,7 +449,10 @@ public class SchemaFileChecksTests
                 new ModelColumn { Name = "b", Type = "text", Default = "'); GRANT ALL ON ALL TABLES IN SCHEMA public TO PUBLIC; SELECT (1 --'" },
             ],
         };
-        Assert.StartsWith("the default of column a of table s.t is not one expression", Check("pg", Model([table])));
+        Assert.Null(Check("pg", Model([table])));
+        var create = Engine("pg").D.CreateTable(table);
+        Assert.Equal(PgReading(create, true), PgReading(create, false));
+        Assert.Single(PgTokenizer.Statements(PgTokenizer.Tokenize(create, standardStrings: false)), st => st.Any(t => !t.IsTrivia));
     }
 
     [Theory]
@@ -406,6 +507,84 @@ public class SchemaFileChecksTests
         Assert.Null(Check(engine, Model(modules: [module])));
         Assert.EndsWith(end, Engine(engine).D.CreateModule(module, 8));
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a saved file's table options were not checked. Only TiDB writes them, and only in its own
+    /// canonical form (a collation name, SHARD_ROW_ID_BITS 0–15, a quoted placement policy); every other engine refuses any,
+    /// which a hand-edited file would otherwise show as a difference whose script step is empty.
+    /// </summary>
+    [Theory]
+    [InlineData("tidb", "canonical", null)]
+    [InlineData("tidb", "COLLATE=utf8mb4_bin", null)]
+    [InlineData("tidb", "SHARD_ROW_ID_BITS=4", null)]
+    [InlineData("tidb", "COLLATE=utf8mb4_bin; DROP TABLE x", "the table options of table s.t are not usable")]
+    [InlineData("tidb", "SHARD_ROW_ID_BITS=99", "the table options of table s.t are not usable (SHARD_ROW_ID_BITS is not 0–15)")]
+    [InlineData("tidb", "ENGINE=InnoDB", "the table options of table s.t are not usable (not TiDB's form")]
+    [InlineData("tidb", "COLLATE = utf8mb4_bin", "the table options of table s.t are not usable (not TiDB's form")]
+    [InlineData("mysql", "COLLATE=utf8mb4_bin", "the table options of table s.t are not usable (this engine compares no table options)")]
+    [InlineData("pg", "COLLATE=x", "the table options of table s.t are not usable (this engine compares no table options)")]
+    [InlineData("mssql", "COLLATE=x", "the table options of table s.t are not usable (this engine compares no table options)")]
+    [InlineData("oracle", "COLLATE=x", "the table options of table s.t are not usable (this engine compares no table options)")]
+    [InlineData("sqlite", "WITHOUT ROWID", "the table options of table s.t are not usable (this engine compares no table options)")]
+    public void Table_options_are_read_only_by_a_dialect_that_writes_them_in_its_own_form(string engine, string options, string? refusal)
+    {
+        if (options == "canonical") options = TiDbSchemaCompare.OptionsText("utf8mb4_bin", 4, "p1")!;
+        Refused(refusal, Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int" }) with { Options = options }])));
+    }
+
+    [Fact]
+    public void An_auto_random_identity_outside_tidbs_bounds_is_not_written_as_auto_random()
+    {
+        var d = new TiDbSchemaCompare();
+        ModelTable T(string identity) => new() { Schema = "s", Name = "t", Columns = [new ModelColumn { Name = "id", Type = "bigint", Identity = identity }] };
+        Assert.Contains("AUTO_RANDOM(5, 54)", d.CreateTable(T("auto_random(5, 54)")));
+        Assert.DoesNotContain("AUTO_RANDOM", d.CreateTable(T("auto_random(0)")));
+        Assert.DoesNotContain("AUTO_RANDOM", d.CreateTable(T("auto_random(16, 64)")));
+        Assert.DoesNotContain("AUTO_RANDOM", d.CreateTable(T("auto_random(5, 999)")));
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (Oracle): a column default or check condition read from the server that ends in a line comment
+    /// went into <c>MODIFY (c DEFAULT … )</c> / <c>CHECK (…)</c> on one line, where the comment took in the rest. Such a part
+    /// now ends its line in the script, whether or not Oracle keeps the comment.
+    /// </summary>
+    [Fact]
+    public void An_oracle_default_or_check_ending_in_a_line_comment_ends_its_line_in_the_script()
+    {
+        var d = Engine("oracle").D;
+        var col = new ModelColumn { Name = "C", Type = "NUMBER", Nullable = true, Default = "0 -- zero" };
+        var virt = new ModelColumn { Name = "V", Type = "NUMBER", Nullable = true, Computed = "\"C\" + 1 -- one more" };
+        var check = new ModelCheck { Name = "CK", Expression = "\"C\" > 0 --+ a hint is a line comment too" };
+        var t = new ModelTable { Schema = "S", Name = "T", Columns = [col, virt], Checks = [check] };
+        var create = d.CreateTable(t);
+        Assert.Contains("DEFAULT 0 -- zero\n,", create);
+        Assert.Contains("GENERATED ALWAYS AS (\"C\" + 1 -- one more\n) VIRTUAL", create);
+        Assert.Contains("CHECK (\"C\" > 0 --+ a hint is a line comment too\n)", create);
+        Assert.EndsWith("DEFAULT 0 -- zero\n);", d.AddDefault(t, col));
+        Assert.EndsWith("--+ a hint is a line comment too\n);", d.AddCheck(t, check));
+        foreach (var sql in new[] { create, d.AddDefault(t, col)!, d.AddCheck(t, check) })
+        {
+            var code = OracleTokenizer.Tokenize(sql).Where(x => !x.IsTrivia).Select(x => x.Text).ToList();
+            Assert.Equal(";", code[^1]); // the ';' and the ')' before it are code, not comment
+            Assert.Equal(code.Count(x => x == "("), code.Count(x => x == ")"));
+        }
+        // Without a trailing comment nothing changes; a comment mid-part is no line comment at the end.
+        Assert.EndsWith("DEFAULT 1);", d.AddDefault(t, col with { Default = "1" }));
+        Assert.EndsWith("DEFAULT /* x */ 1);", d.AddDefault(t, col with { Default = "/* x */ 1" }));
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (compare minor 8): a hand-made file's PL/SQL unit ending in <c>/ -- x</c> got a second <c>/</c>
+    /// and compiled with an error; it is refused. A unit ending in a <c>/</c> alone (spaces around it) and a division at a
+    /// line's start inside the body are fine.
+    /// </summary>
+    [Theory]
+    [InlineData("CREATE OR REPLACE PROCEDURE m AS BEGIN NULL; END;\n/ -- x", "the definition of procedure s.m is not one CREATE PROCEDURE (its last line holds a / with other text")]
+    [InlineData("CREATE OR REPLACE PROCEDURE m AS BEGIN NULL; END;\n  /  ", null)]
+    [InlineData("CREATE OR REPLACE PROCEDURE m AS BEGIN NULL; END;", null)]
+    [InlineData("CREATE OR REPLACE PROCEDURE m AS x NUMBER; BEGIN x := 4\n/ 2; END;", null)]
+    public void An_oracle_unit_whose_last_line_holds_a_slash_with_other_text_is_refused(string definition, string? refusal) =>
+        Refused(refusal, Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Procedure, Definition = definition }])));
 
     [Theory]
     [InlineData("B) -- x")] // closes the column list early and comments out the rest

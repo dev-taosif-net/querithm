@@ -81,6 +81,8 @@ public sealed class FakeDbConnection : DbConnection
     public ConcurrentQueue<string> Log { get; } = new();
     /// <summary>Set by tests: the next DisposeAsync waits for this.</summary>
     public TaskCompletionSource? DisposeGate { get; set; }
+    /// <summary>DisposeAsync blocks its thread on the gate, as a driver whose close is synchronous (SqlClient, Oracle, DuckDB).</summary>
+    public bool DisposeBlocks { get; set; }
 
     public void Break() => _state = ConnectionState.Broken;
 
@@ -113,6 +115,7 @@ public sealed class FakeDbConnection : DbConnection
     public override async ValueTask DisposeAsync()
     {
         _sink?.CheckNoLock("dispose");
+        if (DisposeBlocks) DisposeGate?.Task.Wait();
         if (DisposeGate is { } g) await g.Task.ConfigureAwait(false);
         if (Interlocked.Increment(ref _disposed) > 1) _sink?.Violations.Enqueue($"spid {Spid} disposed twice");
         _state = ConnectionState.Closed;

@@ -76,21 +76,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return list;
     }
 
-    /// <summary>FNV-1a over UTF-8, 63 bits: a stable, positive id or marker.</summary>
-    internal static long Hash(params string?[] parts)
-    {
-        var h = 14695981039346656037UL;
-        foreach (var part in parts)
-        {
-            foreach (var b in Encoding.UTF8.GetBytes(part ?? "\0null"))
-            {
-                h ^= b;
-                h *= 1099511628211UL;
-            }
-            h ^= 0x1F; h *= 1099511628211UL;
-        }
-        return (long)(h & long.MaxValue);
-    }
+    /// <summary>Stable ids and markers: <see cref="ObjectIds.Hash"/> (length-prefixed parts, FNV-1a, 63 bits).</summary>
+    internal static long Hash(params string?[] parts) => ObjectIds.Hash(parts);
 
     static string Group(string type) => type switch { "view" => "table", "table_macro" => "macro", _ => type };
 
