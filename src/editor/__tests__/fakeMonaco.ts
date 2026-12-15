@@ -65,7 +65,10 @@ export class FakeEditor {
   suggestManual = false;
   _contextKeyService = { getContextKeyValue: (k: string) => (k === "suggestWidgetVisible" ? this.suggestVisible : undefined) };
   getContribution(id: string) {
-    return id === "editor.contrib.suggestController" ? { model: { state: !this.suggestVisible ? 0 : this.suggestManual ? 1 : 2 } } : null;
+    if (id !== "editor.contrib.suggestController") return null;
+    const state = !this.suggestVisible ? 0 : this.suggestManual ? 1 : 2;
+    // SuggestModel.trigger: what Monaco itself calls to re-ask the providers for an open list (retrigger keeps it shown).
+    return { model: { state, trigger: (o: unknown) => { this.triggered.push("suggestModel:trigger"); this.triggerArgs.push(o); } } };
   }
   layout = vi.fn();
   createDecorationsCollection = vi.fn(() => ({ set: vi.fn(), clear: vi.fn() }));
@@ -87,7 +90,13 @@ export class FakeEditor {
   executeEdits(source: string, edits: Array<{ range: unknown; text: string }>) { this.edits.push({ source, edits }); return true; }
   pushUndoStop() { this.undoStops++; }
   triggerArgs: unknown[] = [];
-  trigger(source: string, id: string, args?: unknown) { this.triggered.push(`${source}:${id}`); this.triggerArgs.push(args); }
+  /** Actions `trigger` refused on their precondition, as Monaco's EditorAction does (common/editorAction.js). */
+  refused: string[] = [];
+  trigger(source: string, id: string, args?: unknown) {
+    // editor.action.triggerSuggest's precondition holds `!suggestWidgetVisible` (suggestController.js TriggerSuggestAction).
+    if (id === "editor.action.triggerSuggest" && this.suggestVisible) { this.refused.push(`${source}:${id}`); return; }
+    this.triggered.push(`${source}:${id}`); this.triggerArgs.push(args);
+  }
   keyDownCbs: Array<(e: { keyCode: number }) => void> = [];
   onKeyDown(cb: (e: { keyCode: number }) => void) { this.keyDownCbs.push(cb); return { dispose() {} }; }
   /** Simulates a key typed in the editor (Monaco's KeyCode numbers). */

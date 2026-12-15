@@ -3,7 +3,8 @@ using Querithm.Contract;
 
 namespace Querithm.Intelligence.TSql.Completion;
 
-sealed record Col(string Name, string? Type, string? Note = null);
+/// <param name="Pk">A primary-key column of a snapshot table (the webview lists key columns first, CompletionItem.Pk).</param>
+sealed record Col(string Name, string? Type, string? Note = null, bool Pk = false);
 
 enum SourceKind { Table, View, Tvf, Synonym, Cte, Derived, TempTable, TableVar, Pseudo, Values, Pivot, Function, Unknown }
 
@@ -309,7 +310,7 @@ sealed class Resolver(Env env)
             if (c.Identity) notes.Add("identity");
             if (c.Computed) notes.Add("computed");
             notes.Add(c.Nullable ? "null" : "not null");
-            return new Col(c.Name, c.Type, string.Join(", ", notes));
+            return new Col(c.Name, c.Type, string.Join(", ", notes), c.Pk);
         }).ToList();
     }
 

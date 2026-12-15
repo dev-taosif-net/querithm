@@ -6,7 +6,7 @@ import type { SchemaIndex, Tier1Item } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { expressionStartsAt } from "./completion/expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, isNameChar, retainTokenStreams, tokenize, type Token } from "./completion/lexer";
+import { getStream, isNameChar, isSpace, retainTokenStreams, withLexOptions, type Token } from "./completion/lexer";
 import { prefixHash, tailHash } from "./prefixHash";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
@@ -14,7 +14,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
-import { suggestListManual, suggestWidgetVisible } from "./monacoInternals";
+import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
@@ -26,7 +26,7 @@ import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
-import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText } from "./hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
@@ -206,11 +206,14 @@ function findEditor(model: monaco.editor.ITextModel) {
 }
 
 /**
- * Re-opens or refreshes an editor's suggest list from code (a late tier-2 answer, a schema or row counts arriving) as an
- * *auto* list, like one opened by typing: no row focused (`suggest.selectionMode: "never"`), so Enter starts a new line
- * and Tab or an arrow key picks an item.
+ * Re-opens or refreshes an editor's suggest list from code (a late tier-2 answer, a schema or row counts arriving). A
+ * list that is open is asked again in place and keeps its kind (monacoInternals `retriggerOpenSuggest`: the action below
+ * is refused while a list shows). Otherwise one opens as an *auto* list, like one opened by typing: no row focused
+ * (`suggest.selectionMode: "never"`), so Enter starts a new line and Tab or an arrow key picks an item. Callers check
+ * `mayRefresh` first, so a list whose selection the user moved is left alone.
  */
 export function refreshSuggest(editor: monaco.editor.ICodeEditor, source: string) {
+  if (suggestWidgetVisible(editor) && retriggerOpenSuggest(editor)) return;
   editor.trigger(source, "editor.action.triggerSuggest", { auto: true });
 }
 
@@ -244,18 +247,26 @@ const mayRefresh = (editor: monaco.editor.ICodeEditor) => {
  */
 export const TAB_ACCEPTS_TOP_ROW = {
   command: "querithm.acceptTopSuggestion",
-  when: "suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion && textInputFocus && !hasNextTabstop && !editorTabMovesFocus",
+  when: `${SUGGEST_VISIBLE_KEY} && !${SUGGEST_FOCUSED_KEY} && textInputFocus && !hasNextTabstop && !editorTabMovesFocus`,
 } as const;
+
+/**
+ * Models whose last list holds the schema status row: its filter text is the word typed (or the whole label with none),
+ * and its sort text sorts first, so it is the top row. Set by every list the provider returns.
+ */
+const statusOnTop = new WeakSet<monaco.editor.ITextModel>();
 
 /**
  * The Tab rule's command. A visible list with no focused row is an auto list, which always has rows (Monaco cancels an
  * auto list without items) — or a Ctrl+Space list still loading or empty ("No suggestions."), which has none: Monaco's
  * `focusAndAcceptSuggestion` would close that message and swallow the key, so Tab closes it and indents as it would
- * have (review 2026-12-14).
+ * have (review 2026-12-14). So does a list topped by the schema status row ("Loading schema…", "Not connected"): it
+ * inserts nothing, and Tab indented there before the auto list took it (OPEN-ITEMS 2026-12-14 (7)).
  */
 export function acceptTopSuggestion(editor: monaco.editor.ICodeEditor | undefined) {
   if (!editor) return;
-  if (suggestListManual(editor)) {
+  const model = editor.getModel();
+  if (suggestListManual(editor) || (model && statusOnTop.has(model))) {
     editor.trigger("keyboard", "hideSuggestWidget", {});
     editor.trigger("keyboard", "tab", {});
     return;
@@ -286,15 +297,40 @@ export function cursorInWord(editor: monaco.editor.ICodeEditor, model: monaco.ed
 
 /**
  * Whether `label` holds the characters of `word` in order, ignoring case, as the rows Monaco's fuzzy filter still shows
- * for the word do (`OrderDetail` for `odl`), except one it keeps by swapping two neighbouring characters (a typo).
+ * for the word do (`OrderDetail` for `odl`), or with one pair of neighbouring characters swapped (a typo), as Monaco's
+ * graceful filter tries (filters.js `fuzzyScoreWithPermutations`: words of three characters or more, never the first
+ * character, the first six positions).
  */
 export function holdsInOrder(label: string, word: string): boolean {
   const l = label.toLowerCase(), w = word.toLowerCase();
-  let at = 0;
-  for (let i = 0; i < w.length; i++) {
-    at = l.indexOf(w[i], at) + 1;
-    if (!at) return false;
+  const inOrder = (p: string) => {
+    let at = 0;
+    for (let i = 0; i < p.length; i++) {
+      at = l.indexOf(p[i], at) + 1;
+      if (!at) return false;
+    }
+    return true;
+  };
+  if (inOrder(w)) return true;
+  if (w.length < 3) return false;
+  const tries = Math.min(7, w.length - 1);
+  for (let p = 1; p < tries; p++) {
+    if (w[p] !== w[p + 1] && inOrder(w.slice(0, p) + w[p + 1] + w[p] + w.slice(p + 2))) return true;
   }
+  return false;
+}
+
+/**
+ * A request in flight for a shorter form of `typed` at `base` serves this word too: it takes the word's `listed` (whether
+ * the list provided for it had rows to show). True when there is one; scheduleTier2 then sends nothing. A word answered
+ * from the cache calls this too (L32): the shorter word's request is still out, and with the older `listed` its answer
+ * opened a list right after Tab accepted the cached word's row.
+ */
+function noteListed(ctx: DocContext, base: string, typed: string, listed: boolean): boolean {
+  const inFlight = tier2Pending.get(ctx.docId ?? ctx.tabId);
+  if (!inFlight || inFlight.base !== base || !typed.startsWith(inFlight.typed)) return false;
+  // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
+  inFlight.listed = listed;
   return true;
 }
 
@@ -305,13 +341,8 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
   // cached under (an offset from now with the text 120 ms later could point past a shortened document). `text` is the
   // keystroke's own model.getValue(): a second copy cost a full read, and prefixHash then compared the two whole (M18).
   const typed = text.slice(wordStart, offset).toLowerCase();
-  const inFlight = tier2Pending.get(m);
   // A request for a shorter form of this word covers it (unless its answer hits the cap: then the next keystroke asks).
-  if (inFlight && inFlight.base === base && typed.startsWith(inFlight.typed)) {
-    // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
-    inFlight.listed = listed;
-    return;
-  }
+  if (noteListed(ctx, base, typed, listed)) return;
   const pending = { base, typed, listed };
   tier2Pending.set(m, pending);
   clearTimeout(tier2Timers.get(m));
@@ -401,7 +432,25 @@ const lazyDocs = new WeakMap<monaco.languages.CompletionItem, () => string>();
 export function resolveCompletionItem(item: monaco.languages.CompletionItem): monaco.languages.CompletionItem {
   const doc = lazyDocs.get(item);
   if (doc && !item.documentation) item.documentation = untrusted(doc());
+  // Monaco resolves the focused item, then (details pane open) reads its documentation in the list's label for a screen
+  // reader (suggestWidget.js getAriaLabel), raw: a table read as "| Column | Type |…" (OPEN-ITEMS 2026-12-08 (2)). With
+  // a screen reader on, plain text instead; the pane shows it as text.
+  if (item.documentation && typeof item.documentation !== "string" && screenReaderOn()) item.documentation = plainText(item.documentation.value);
   return item;
+}
+
+/** Whether the editor with text focus has Monaco's screen-reader mode on (accessibilitySupport, detected or set). */
+function screenReaderOn(): boolean {
+  const E = monaco.editor as Partial<typeof monaco.editor>;
+  const option = E.EditorOption?.accessibilitySupport;
+  const enabled = E.AccessibilitySupport?.Enabled;
+  if (option === undefined || enabled === undefined) return false;
+  const editor = monaco.editor.getEditors().find((e) => e.hasTextFocus());
+  try {
+    return typeof editor?.getOption === "function" && editor.getOption(option) === enabled;
+  } catch {
+    return false;
+  }
 }
 
 function toMonaco(item: Tier1Item | CompletionItem, range: monaco.IRange | monaco.languages.CompletionItemRanges, tier: 1 | 2, usageScope?: [string, string]): monaco.languages.CompletionItem {
@@ -491,21 +540,32 @@ export function wordEndAt(text: string, offset: number, open = "", quotedEnd = -
 }
 
 /**
- * The closed quoted name `t` the cursor (at `offset`) is in ends at a closing quote of its own: what lies between the
- * cursor and that quote, lexed, holds no list or statement punctuation (`,` `;` `(` `)`), operator, string or quoted
- * name. `"Cust|, "Name"`: the lexer closes the name at the next name's opening quote, and `, ` is between.
- * `[Order| Details]` and `[a|]]b]` (a doubled quote) end at their own.
+ * The closed quoted name `t` the cursor (at `offset`) is in ends at a closing quote of its own. The lexer closes an
+ * unclosed name at the next name's opening quote: `"Cust|, "Name"` lexes `"Cust, "` as one name, `[Cust|, [Name]` as
+ * `[Cust, [Name]`. A bracketed name: not its own when a `[` lies between the cursor and the `]` (the next name's
+ * opening). A `"…"` or `` `…` `` name: not its own when a name follows that quote glued (it opens one: `"Name"`) and a
+ * list or statement sign, a space or an operator other than `-` lies between. A closed name may hold `-`, `(` or `,`
+ * itself (`[E|-mail]`, `"e|-mail"`, `"e|(x)"`): those were taken for the sign of an unclosed one, and the item replaced
+ * the name up to the cursor only (`[Email]-mail]`, OPEN-ITEMS 2026-12-08). `[Order| Details]` and `[a|]]b]` (a doubled
+ * quote) end at their own.
  */
 export function closesOwnName(text: string, offset: number, t: Token, dialect: Dialect): boolean {
   if (t.open || t.end - 1 <= offset) return true;
   if (t.end - offset > 256) return false; // as wordEndAt: a quote that far is not this name's
   const close = text[t.end - 1];
-  for (const x of tokenize(text.slice(offset, t.end - 1), dialect)) {
-    // A doubled closing quote is the name's own character (`]]` lexes as two `]` operators, `""` as an empty name).
-    if (x.kind === "operator" && x.value === close) continue;
-    if (x.kind === "qident" && x.value === "" && x.end - x.start === 2 && text[offset + x.start] === close) continue;
-    if (x.kind === "operator" || x.kind === "string" || x.kind === "qident") return false;
-    if (x.kind === "punct" && (x.value === "," || x.value === ";" || x.value === "(" || x.value === ")")) return false;
+  const between = text.slice(offset, t.end - 1);
+  if (close === "]") return !between.includes("[");
+  // The closing quote opens the next name when a plain name is glued to it and the same quote follows that name
+  // (`"Cust|, "Name"`, `"Cust|, upper("x")`), as wordSpanAt reads a leftover quote; otherwise it closes this one (a
+  // keyword or `@` glued to it: `"Order| Details"AS"x"`, Oracle `"My| Table"@remote`).
+  const code = getStream(text, dialect).code;
+  const next = code[lastStartingBefore(code, t.end) + 1];
+  if (!next || next.start !== t.end || next.kind !== "ident" || text[next.end] !== close) return true;
+  for (let i = 0; i < between.length; i++) {
+    const ch = between[i];
+    // A doubled quote is the name's own character (`"a""b"`).
+    if (ch === close && between[i + 1] === close) { i++; continue; }
+    if (ch === close || ",;()+*/=<>|&!%^~'".includes(ch) || isSpace(ch.charCodeAt(0))) return false;
   }
   return true;
 }
@@ -553,8 +613,17 @@ export function schemaAtOffset(ctx: DocContext, text: string, offset: number): S
 
 function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Position, trigger?: monaco.languages.CompletionContext): monaco.languages.CompletionList {
   navigated.delete(model); // Monaco asks again: the list it shows next is focused anew anyway
+  statusOnTop.delete(model); // set again below when this list holds the status row
   const ctx = docContext(model);
   if (!ctx) return { suggestions: [] };
+  // MySQL under the server's ANSI_QUOTES: every token read for this list (tier 1, the quote and range checks below)
+  // takes `"…"` for a name (lexer.ts withLexOptions); the default lexing otherwise, at no cost.
+  return ctx.schema?.ansiQuotes
+    ? withLexOptions({ ansiQuotes: true }, () => provideCompletionIn(model, position, trigger, ctx))
+    : provideCompletionIn(model, position, trigger, ctx);
+}
+
+function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.Position, trigger: monaco.languages.CompletionContext | undefined, ctx: DocContext): monaco.languages.CompletionList {
   // No schema cached for a connected tab (never loaded, or the load failed): load it now, so the next request —
   // `incomplete: true` re-asks on every keystroke — has its tables. ensure() is a no-op while a load is in flight. An
   // index without objects counts as none: a failed answer builds an empty one (second audit review: the retry never ran).
@@ -633,14 +702,17 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   // Whether Monaco may have a row to show for the word before the answer asked for below: an older answer's items that do
   // not match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.
   const word = result.context.prefix;
-  let listed = result.items.length > 0;
+  // The word Monaco filters on is the range's text: tier 1's word, or a `$` typed in a routine body that tier 1's word
+  // leaves out (`RETURN $|`, L31): no keyword holds a `$`, so Monaco shows none of tier 1's items there.
+  const shownWord = typedWord ? word : typed;
+  let listed = shownWord === word ? result.items.length > 0 : result.items.some((i) => holdsInOrder(i.label, shownWord));
   if (t2) {
     // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
     // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
     // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
     for (const i of t2) {
       const k = mergeKey(i.kind, i.label);
-      if (ask && !listed) listed = holdsInOrder(i.label, word);
+      if (!listed) listed = holdsInOrder(i.label, shownWord);
       const prev = merged.get(k);
       if (prev && described.has(k)) continue;
       const next = toMonaco(i, range, 2, scope);
@@ -655,16 +727,20 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
         next.detail = description;
         next.filterText ??= i.label; // Monaco still filters on `schema.name`, as before
       }
-      if (!prev && typedWord) {
+      if (!prev && (typedWord || (!shownWord && i.kind === "column"))) {
         // An item only tier 2 offers, matching the word, is ranked like tier 1's (completion audit 2026-11-25, M17):
         // the same filter text scheme (so Monaco's fuzzy score is equal) and a sort key by how the word matches it, so
         // a prefix match no longer falls below every tier-1 substring match. Group 4: after tier 1's columns and
         // objects, before keywords. One that does not match (an older word's answer) keeps Monaco's own filtering.
-        const m = bestMatch(word, [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)]);
+        // A key column first (the sidecar's `pk`, OPEN-ITEMS 2026-12-14 (4)), with a word typed or not (`o.|`, a table
+        // the snapshot does not hold yet), one named as typed before it, as tier 1 ranks its own (rank.ts keyRank).
+        const bare = i.label.slice(i.label.lastIndexOf(".") + 1);
+        const m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
         if (m !== MATCH_NONE) {
           // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
-          next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
-          next.sortText = sortText({ tier: 0, match: m, group: 4, usage: 0, order: 0, rest: Math.max(0, i.label.length - word.length), label: i.label });
+          if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
+          const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
+          next.sortText = sortText({ tier: 0, match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
         }
       }
       const out = prev ? { ...prev, detail: next.detail ?? prev.detail, label: { label: (prev.label as monaco.languages.CompletionItemLabel).label, description: i.detail ?? (prev.label as monaco.languages.CompletionItemLabel).description } } : next;
@@ -681,13 +757,18 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   const snippets = nameSlot || open || sp !== undefined ? [] : snippetSuggestions(ctx.dialect, text, result.context.prefixStart, offset, insert);
   for (const item of snippets) merged.set(`snippet:${item.filterText}`, item);
   const status = schemaStatusItem(ctx, result.context, text.slice(startOffset, offset), insert);
-  if (status) merged.set("status:", status);
+  if (status) {
+    merged.set("status:", status);
+    statusOnTop.add(model);
+  }
   // Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`).
   const showsSnippet = (s: monaco.languages.CompletionItem) => {
     const m = bestMatch(word, [s.filterText!]);
     return m === MATCH_PREFIX || m === MATCH_HUMP;
   };
-  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, listed || !!status || snippets.some(showsSnippet));
+  const shows = listed || !!status || snippets.some(showsSnippet);
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, shows);
+  else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
 }
 
@@ -757,9 +838,14 @@ function dollarBodyCompletion(model: monaco.editor.ITextModel, ctx: DocContext, 
   // where the body's statement ends here.
   const wordEnd = wordEndAt(text, offset);
   const key = tier2Key(model, ctx, text, start, wordEnd, Math.max(wordEnd, body.end));
-  const { exact, stale } = lookupTier2(key, text.slice(start, offset).toLowerCase());
-  if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start);
+  const typed = text.slice(start, offset);
+  const { exact, stale } = lookupTier2(key, typed.toLowerCase());
   const t2 = exact ?? stale;
+  // Whether Monaco shows a row before the answer asked for: an older answer's item that holds the word (L31). Said
+  // "nothing" before, so accepting such a row while the request was out let its answer open the list again.
+  const listed = !!t2?.some((i) => holdsInOrder(i.label, typed));
+  if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start, listed);
+  else noteListed(ctx, key, typed.toLowerCase(), listed);
   return { suggestions: t2 ? t2.map((i) => toMonaco(i, range, 2)) : [], incomplete: true };
 }
 
@@ -947,7 +1033,7 @@ export function installProviders() {
     acceptTopSuggestion(monaco.editor.getEditors().find((e) => e.hasTextFocus()) ?? focusedEditor()));
   monaco.editor.addKeybindingRule({ keybinding: monaco.KeyCode.Tab, ...TAB_ACCEPTS_TOP_ROW });
   // Uses still waiting for their batch are written before the window goes.
-  if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage());
+  if (typeof window !== "undefined") window.addEventListener("beforeunload", () => void flushUsage({ atQuit: true }));
   // A schema that arrives (or fails) while the list is open replaces the "Loading schema…" row with the real names;
   // row counts arriving add themselves to the open list's table items.
   const refreshOpenLists = () => {

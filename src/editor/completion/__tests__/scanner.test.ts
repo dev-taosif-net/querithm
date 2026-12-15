@@ -342,3 +342,31 @@ it.each(["tsql", "pg"] as const)("GROUP BY suggestions use the current SELECT an
   expect(ctxOf("SELECT CAST(x AS int) AS n, t.*, x + SUM(y), z AS label FROM t GROUP BY |", dialect).nonAggregatedColumns).toEqual(["z"]);
   expect(ctxOf("SELECT a FROM t WHERE EXISTS (SELECT b, COUNT(*) FROM u GROUP BY |)", dialect).nonAggregatedColumns).toEqual(["b"]);
 });
+
+// OPEN-ITEMS 2026-12-14 (8): these dialect clauses filter rows like WHERE; they were read as FROM, so a space after them
+// listed tables. In a dialect where the word is a plain name it stays one (an alias, a column).
+describe("scanner: dialect row-filter clauses read as WHERE", () => {
+  it.each([
+    ["duckDb", "SELECT a, row_number() OVER (ORDER BY a) rn FROM t x QUALIFY |"],
+    ["clickHouse", "SELECT a FROM t x QUALIFY |"],
+    ["clickHouse", "SELECT a FROM t x PREWHERE |"],
+    ["clickHouse", "SELECT a FROM t x PREWHERE x.a = 1 AND |"],
+    ["oracle", "SELECT * FROM emp e START WITH |"],
+    ["oracle", "SELECT * FROM emp e START WITH e.mgr IS NULL CONNECT BY |"],
+    ["oracle", "SELECT * FROM emp e CONNECT BY PRIOR e.empno = e.mgr START WITH |"],
+  ] as const)("%s: %s", (dialect, sql) => {
+    const c = ctxOf(sql, dialect);
+    expect(c.clause).toBe("where");
+    expect(names(c)).toContain(sql.includes("emp") ? "emp e" : "t x");
+  });
+  it.each([
+    ["pg", "SELECT * FROM t qualify WHERE |", "where"],
+    ["tsql", "SELECT start.| FROM dbo.Orders start", "select"],
+    ["pg", "SELECT * FROM t start JOIN |", "join"],
+    ["mySql", "SELECT * FROM t prewhere JOIN |", "join"],
+    ["clickHouse", "SELECT prewhere, | FROM t", "select"],
+    ["clickHouse", "SELECT qualify, | FROM t", "select"],
+  ] as const)("%s: the word is a name there: %s", (dialect, sql, clause) => {
+    expect(ctxOf(sql, dialect).clause).toBe(clause);
+  });
+});

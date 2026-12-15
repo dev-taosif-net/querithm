@@ -43,6 +43,27 @@ export function suggestListManual(editor: monaco.editor.ICodeEditor): boolean {
 }
 
 /**
+ * Asks the providers again for the suggest list open now, keeping it shown and of its own kind (auto or Ctrl+Space):
+ * `SuggestController.model.trigger({ auto, retrigger: true })`, the call Monaco itself makes for an open list
+ * (suggestModel.js `_updateActiveSuggestSession`). `editor.action.triggerSuggest` cannot do it: its precondition holds
+ * `!suggestWidgetVisible`, so `editor.trigger` refuses it while a list is open; and the controller's `triggerSuggest`
+ * cancels without `retrigger`, which hides the list before the new one shows. False (nothing done) when no list is open
+ * or Monaco's internals are not what this build expects.
+ */
+export function retriggerOpenSuggest(editor: monaco.editor.ICodeEditor): boolean {
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as
+      { model?: { state?: unknown; trigger?(o: { auto: boolean; retrigger: boolean }): void } } | null;
+    const model = ctrl?.model;
+    if (typeof model?.trigger !== "function" || (model.state !== 1 && model.state !== 2)) return false;
+    model.trigger({ auto: model.state === 2, retrigger: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Drops a model's applied semantic tokens (App Themes V7): they hold colour ids of the colour map they were styled with,
  * so after a palette change they would show old colours until the next request. The same call Monaco makes when semantic
  * colouring is off (viewportSemanticTokens.js), through `TextModel.tokenization` (tokenizationTextModelPart.js
@@ -147,5 +168,25 @@ export function detailsVisibleKey(editor: monaco.editor.ICodeEditor): ((shown: b
     return (shown) => key.set(shown);
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Shows or hides the details pane of the editor's open suggest list now, through the widget's own toggle
+ * (suggestWidget.js `toggleDetails`: it hides or shows the pane, sets the label key and writes the storage key). Writing
+ * the storage key alone leaves an open list's pane as it is until the next list. `current` is the storage's state, which
+ * the toggle flips. False (nothing done) when no list is open, the state already matches, or Monaco's internals are not
+ * what this build expects. A pane that cannot show (no focused row) stays hidden; the caller still writes the storage.
+ */
+export function setOpenSuggestDetails(editor: monaco.editor.ICodeEditor, shown: boolean, current: boolean): boolean {
+  if (shown === current || !suggestWidgetVisible(editor)) return false;
+  try {
+    const ctrl = editor.getContribution("editor.contrib.suggestController") as { widget?: { value?: { toggleDetails?(): void } } } | null;
+    const widget = ctrl?.widget?.value;
+    if (typeof widget?.toggleDetails !== "function") return false;
+    widget.toggleDetails();
+    return true;
+  } catch {
+    return false;
   }
 }

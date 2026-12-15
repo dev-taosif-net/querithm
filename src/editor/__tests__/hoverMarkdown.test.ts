@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { columnLines, columnsTable, commentLine, mdCell, mdCode, mdFence, mdText, objectExtras, objectHeader, paramText } from "../hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCell, mdCode, mdFence, mdText, objectExtras, objectHeader, paramText, plainText } from "../hoverMarkdown";
 
 describe("hover markdown escaping (L10)", () => {
   it("escapes what would make a link, an image, HTML, emphasis or a cell, on one line", () => {
@@ -22,6 +22,28 @@ describe("hover markdown escaping (L10)", () => {
   it("fences a code block so a line of backticks inside cannot end it", () => {
     expect(mdFence("sql", "a\nb")).toBe("```sql\na\nb\n```");
     expect(mdFence("sql", "a ``` b")).toBe("````sql\na ``` b\n````");
+  });
+
+  it("plainText reads the markdown it built as plain text: a table's rows as lines, no marks, escapes undone", () => {
+    const col = (name: string, pk = false) => ({ name, type: "int|x", nullable: !pk, identity: pk, computed: false, pk, ordinal: 1, comment: pk ? "the *key*" : undefined });
+    const md = [objectHeader({ schema: "dbo", name: "Orders_[1]", kind: "table", columns: [col("OrderId", true), col("Total")] }), ...columnsTable([col("OrderId", true), col("Total")]), mdFence("sql", "select `a` from t")].join("\n\n");
+    const plain = plainText(md);
+    expect(plain.split("\n")).toEqual([
+      "dbo.Orders_[1] · table · 2 columns",
+      "key OrderId, int|x, not null · identity, the *key*",
+      "Total, int|x, null",
+      "select `a` from t",
+    ]);
+  });
+
+  it("finds the longest backtick run of 150,000 separate runs without overflowing the stack (a name has no length cap)", () => {
+    const name = "`a".repeat(150_000);
+    const code = mdCode(name);
+    expect(code.startsWith("`` `a")).toBe(true);
+    expect(code.endsWith("`a ``")).toBe(true);
+    const fenced = mdFence("sql", `${name}\`\`\`\``);
+    expect(fenced.startsWith("`````sql\n")).toBe(true);
+    expect(fenced.endsWith("\n`````")).toBe(true);
   });
 });
 

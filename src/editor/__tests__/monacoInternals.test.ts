@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 import {
   SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens,
-  detailsVisibleKey, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
+  detailsVisibleKey, retriggerOpenSuggest, setOpenSuggestDetails, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
   type DetailsStorage,
 } from "../monacoInternals";
 
@@ -69,6 +69,27 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
     expect(suggestListManual({} as never)).toBe(false);
     expect(suggestListManual({ getContribution: () => null } as never)).toBe(false);
     expect(suggestListManual({ getContribution: () => { throw new Error("disposed"); } } as never)).toBe(false);
+  });
+
+  it("asks an open list's providers again in place, keeping its kind; nothing when no list is open (L277)", () => {
+    const calls: unknown[] = [];
+    const withState = (state: unknown) => ({
+      getContribution: (id: string) => (id === "editor.contrib.suggestController" ? { model: { state, trigger: (o: unknown) => calls.push(o) } } : null),
+    }) as never;
+    expect(retriggerOpenSuggest(withState(2))).toBe(true);
+    expect(retriggerOpenSuggest(withState(1))).toBe(true);
+    expect(retriggerOpenSuggest(withState(0))).toBe(false);
+    expect(calls).toEqual([{ auto: true, retrigger: true }, { auto: false, retrigger: true }]);
+    expect(retriggerOpenSuggest({ getContribution: () => ({ model: { state: 2 } }) } as never)).toBe(false);
+    expect(retriggerOpenSuggest({ getContribution: () => { throw new Error("disposed"); } } as never)).toBe(false);
+    // Why not the action: its precondition refuses while a list shows; and the model's own retrigger keeps the list.
+    const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+    const ctrl = readFileSync(new URL("editor/contrib/suggest/browser/suggestController.js", root), "utf8");
+    expect(ctrl).toContain("precondition: ContextKeyExpr.and(EditorContextKeys.writable, EditorContextKeys.hasCompletionItemProvider, SuggestContext.Visible.toNegated()),");
+    expect(ctrl).toMatch(/this\.model\.onDidCancel\(e => \{\s*if \(!e\.retrigger\) \{\s*this\.widget\.value\.hideWidget\(\);/);
+    const model = readFileSync(new URL("editor/contrib/suggest/browser/suggestModel.js", root), "utf8");
+    expect(model).toContain("this.trigger({ auto: this._triggerState.auto, retrigger: true });");
+    expect(model).toMatch(/trigger\(options\) \{[\s\S]{0,400}this\.cancel\(options\.retrigger\);/);
   });
 
   it("the bundled Monaco still has the focused-row key, the controller's model and its Manual state (a rename fails here first)", () => {
@@ -176,6 +197,26 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
       set(true);
       expect(order).toEqual(["widget", "key"]);
       expect(keys).toEqual([[SUGGEST_DETAILS_VISIBLE_KEY, false], [SUGGEST_DETAILS_VISIBLE_KEY, true]]);
+    });
+
+    it("hides or shows an open list's pane through the widget's own toggle, only when a list is open and the state differs", () => {
+      const calls: string[] = [];
+      const ed = (visible: boolean, ctrl: unknown = { widget: { value: { toggleDetails: () => calls.push("toggle") } } }) => ({
+        _contextKeyService: { getContextKeyValue: (k: string) => (k === SUGGEST_VISIBLE_KEY ? visible : undefined) },
+        getContribution: () => ctrl,
+      }) as never;
+      expect(setOpenSuggestDetails(ed(true), false, true)).toBe(true);
+      expect(calls).toEqual(["toggle"]);
+      expect(setOpenSuggestDetails(ed(true), false, false)).toBe(false); // already hidden
+      expect(setOpenSuggestDetails(ed(false), false, true)).toBe(false); // no list open: the storage does it
+      expect(setOpenSuggestDetails(ed(true, { widget: { value: {} } }), false, true)).toBe(false);
+      expect(setOpenSuggestDetails(ed(true, null), true, false)).toBe(false);
+      expect(setOpenSuggestDetails({ ...(ed(true) as object), getContribution: () => { throw new Error("disposed"); } } as never, true, false)).toBe(false);
+      expect(calls).toEqual(["toggle"]);
+      // The bundled widget's toggle reads the storage key and hides the pane when it is on (a rename fails here first).
+      const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+      const widget = readFileSync(new URL("editor/contrib/suggest/browser/suggestWidget.js", root), "utf8");
+      expect(widget).toMatch(/toggleDetails\(\) \{\s+if \(this\._isDetailsVisible\(\)\) \{\s+\/\/ hide details widget/);
     });
 
     it("gives no label setter when the internals are not there or throw", () => {

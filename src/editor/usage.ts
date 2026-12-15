@@ -6,7 +6,15 @@ import { rpc } from "../ipc/client";
 
 /** The decayed score as it stood at `last` (the sidecar keeps the same: CompletionUsageStore.Record). */
 interface Entry { score: number; last: number }
-interface Db { items: Map<string, Entry>; loaded: boolean; loading?: Promise<void>; scores?: Map<string, number>; scoresAt?: number }
+interface Db {
+  items: Map<string, Entry>;
+  loaded: boolean;
+  loading?: Promise<void>;
+  scores?: Map<string, number>;
+  scoresAt?: number;
+  /** Items written while the list was still in flight: the list may already hold those uses (see flushUsage). */
+  writtenEarly?: Set<string>;
+}
 
 /** Scores are decayed to the moment they are built; a tab open for days builds them again at least hourly. */
 const SCORES_TTL_MS = 3600 * 1000;
@@ -19,6 +27,8 @@ export function decayed(score: number, at: number, now: number): number {
   return score * Math.pow(0.5, Math.max(0, now - at) / HALF_LIFE_MS);
 }
 const FLUSH_MS = 1500;
+/** How long a flush waits for the database's list before writing anyway (a list that never answers holds no writes). */
+export const LIST_WAIT_MS = 5000;
 const MAX_PER_CALL = 64;
 
 const dbs = new Map<string, Db>();
@@ -47,8 +57,14 @@ function db(profileId: string, database: string): Db {
           const stored = Number.isFinite(u.score) && u.score > 0 ? u.score : u.uses;
           // Uses recorded in this session before the list arrived are kept on top, both decayed to the later stamp.
           const last = Math.max(u.lastUsedAt, prev?.last ?? 0);
-          target.items.set(u.item, { score: decayed(stored, u.lastUsedAt, last) + (prev ? decayed(prev.score, prev.last, last) : 0), last });
+          const listed = decayed(stored, u.lastUsedAt, last);
+          const local = prev ? decayed(prev.score, prev.last, last) : 0;
+          // Written before the list answered (flushUsage's bounded wait): the list may hold those uses already or not,
+          // so the larger of the two is kept. Never counted twice; at worst one early write's uses are missed.
+          const early = target.writtenEarly?.has(u.item);
+          target.items.set(u.item, { score: early ? Math.max(listed, local) : listed + local, last });
         }
+        target.writtenEarly = undefined;
         target.scores = undefined;
       })
       .catch(() => { /* best effort: ranking without history */ })
@@ -90,20 +106,45 @@ export function recordUsage(item: string, profileId?: string, database?: string,
   flushTimer = setTimeout(() => void flushUsage(), FLUSH_MS);
 }
 
-/** Writes the batched uses now (also on quit). */
-export async function flushUsage() {
+/** True once `loading` settles, false after `ms` if it has not: the wait never outlasts the limit. */
+function settledWithin(loading: Promise<void>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((r) => { timer = setTimeout(() => r(false), ms); });
+  return Promise.race([loading.then(() => true), late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Writes the batched uses now. At quit (`atQuit`) every batch is sent at once, without waiting for a database's list
+ * still in flight: the window is going, and any await before the write would leave the uses unwritten.
+ */
+export async function flushUsage(opts: { atQuit?: boolean } = {}) {
   clearTimeout(flushTimer);
   flushTimer = undefined;
   const batches = [...pending.values()];
   pending.clear();
+  const write = (b: (typeof batches)[number], items: string[]) =>
+    rpc("lang.usage.record", { profileId: b.profileId, database: b.database, items }).then(() => undefined, () => { /* best effort */ });
+  const chunks = (items: string[]) => {
+    const out: string[][] = [];
+    for (let i = 0; i < items.length; i += MAX_PER_CALL) out.push(items.slice(i, i + MAX_PER_CALL));
+    return out;
+  };
+  if (opts.atQuit) {
+    await Promise.all(batches.flatMap((b) => chunks([...b.items]).map((c) => write(b, c))));
+    return;
+  }
   for (const b of batches) {
-    // Written only once this database's list has arrived: written before, the list would hold these uses and the merge
-    // with the ones counted here would add them twice (Gemini review 2026-12-08).
-    await dbs.get(keyOf(b.profileId, b.database))?.loading;
+    // Written once this database's list has arrived: written before, the list would hold these uses and the merge with
+    // the ones counted here would add them twice (Gemini review 2026-12-08). The wait is bounded: a list that never
+    // answers would hold this write and every later flush's. Past the limit the items are written anyway and marked,
+    // so the late list's merge keeps the larger score instead of adding them up.
+    const d = dbs.get(keyOf(b.profileId, b.database));
     const items = [...b.items];
-    for (let i = 0; i < items.length; i += MAX_PER_CALL) {
-      try { await rpc("lang.usage.record", { profileId: b.profileId, database: b.database, items: items.slice(i, i + MAX_PER_CALL) }); } catch { /* best effort */ }
+    if (d?.loading && !(await settledWithin(d.loading, LIST_WAIT_MS)) && !d.loaded) {
+      d.writtenEarly ??= new Set();
+      for (const item of items) d.writtenEarly.add(item);
     }
+    for (const c of chunks(items)) await write(b, c);
   }
 }
 
@@ -112,7 +153,7 @@ export async function flushUsage() {
  * completion there). Uses not yet written stay batched and are still written.
  */
 export function forgetUsage(profileId: string) {
-  const prefix = `${profileId}`;
+  const prefix = keyOf(profileId, ""); // the separator included, so `a` does not drop `ab`
   for (const k of [...dbs.keys()]) if (k.startsWith(prefix)) dbs.delete(k);
 }
 

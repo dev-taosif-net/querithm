@@ -6,7 +6,7 @@ import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified,
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
-import { firstEndingAfter, getStream, type Token } from "./lexer";
+import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
   afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
@@ -200,8 +200,15 @@ const RULES: Record<Dialect, CompletionRules> = pgFamily({
     namedArguments: null,
   },
 });
-/** Tier-1 completion items for the cursor in `req` (§9). Never throws. */
+/**
+ * Tier-1 completion items for the cursor in `req` (§9). Never throws. MySQL under the server's ANSI_QUOTES (the schema's
+ * `ansiQuotes`) lexes `"…"` as a name throughout (lexer.ts withLexOptions); every other case lexes as before.
+ */
 export function complete(req: CompletionRequest): CompletionResult {
+  return req?.schema?.ansiQuotes ? withLexOptions({ ansiQuotes: true }, () => completeLexed(req)) : completeLexed(req);
+}
+
+function completeLexed(req: CompletionRequest): CompletionResult {
   const dialect: Dialect = knownDialect(req?.dialect);
   const text = typeof req?.text === "string" ? req.text : "";
   const offset = Math.max(0, Math.min(Number.isFinite(req?.offset) ? req.offset : 0, text.length));
@@ -246,7 +253,8 @@ export function openQuoteAt(text: string, prefixStart: number, dialect: Dialect)
  */
 export function openQuoteToken(text: string, prefixStart: number, dialect: Dialect): Token | undefined {
   const c = prefixStart > 0 ? text[prefixStart - 1] : "";
-  if (!c || !OPEN_QUOTES[dialect].includes(c)) return undefined;
+  // MySQL under ANSI_QUOTES (lexer.ts withLexOptions): `"` opens a name there too.
+  if (!c || !(OPEN_QUOTES[dialect].includes(c) || (c === '"' && ansiQuotesNow(dialect)))) return undefined;
   const T = getStream(text, dialect).code;
   const t = T[lastStartingBefore(T, prefixStart)];
   return t !== undefined && t.kind === "qident" && t.start === prefixStart - 1 ? t : undefined;
@@ -936,6 +944,15 @@ class Builder {
         const cols: ColInfo[] = [];
         const drop = new Set((t.starMods?.exclude ?? []).map((n) => n.toLowerCase()));
         const rename = new Map((t.starMods?.rename ?? []).map(([a, b]) => [a.toLowerCase(), b]));
+        // Named items beside the star (`SELECT total AS y, * …`): their own columns, where they were written.
+        const extra = (after: boolean) => {
+          for (const x of t.starExtra ?? []) {
+            if (!!x.after !== after || seen.has(x.name.toLowerCase())) continue;
+            seen.add(x.name.toLowerCase());
+            cols.push({ name: x.name, fromSource: true, quoted: !!x.quoted });
+          }
+        };
+        extra(false);
         for (const src of t.starSources) {
           for (const c of this.columnsOf(src).cols) {
             const key = c.name.toLowerCase();
@@ -946,6 +963,7 @@ class Builder {
             cols.push(to === undefined ? c : { name: to, fromSource: true });
           }
         }
+        extra(true);
         return { cols, display: t.name };
       }
       const quoted = new Set(t.quotedColumns ?? []);
@@ -1413,14 +1431,15 @@ class Builder {
     const t = this.ctx.insertTarget;
     if (t) {
       return this.ctx.tablesInScope.find((x) => eq(x.name, t.name) && (t.schema === undefined || eq(x.schema, t.schema)))
-        ?? { name: t.name, ...(t.schema !== undefined ? { schema: t.schema } : {}), isCte: false, isDerived: false };
+        ?? { name: t.name, ...(t.schema !== undefined ? { schema: t.schema } : {}), ...(t.remote ? { remote: true } : {}), isCte: false, isDerived: false };
     }
     return this.ctx.tablesInScope.find((x) => !x.isDerived);
   }
 
   private insertTargetObject(): SnapObject | undefined {
     const t = this.ctx.insertTarget;
-    if (!t || !this.idx) return undefined;
+    // Oracle `INSERT INTO emp@remote (|`: another database's table, whose columns are unknown, never the local EMP.
+    if (!t || !this.idx || t.remote) return undefined;
     const cte = t.schema === undefined ? this.ctx.ctes.find((c) => eq(c.name, t.name)) : undefined;
     if (cte) return { id: -1, schema: "", name: cte.name, kind: "view", columns: (cte.columns ?? []).map((name, i) => ({ name, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: i + 1 })) };
     return findObject(this.idx, t.name, t.schema, KIND_SETS.dml);
@@ -1605,6 +1624,8 @@ class Builder {
       let low: string;
       let u = 0;
       let shortest: number;
+      // Whether a match string is the word typed, whole (`Status` for `status`).
+      let typedWhole = false;
       if (o) {
         m = c.m ?? this.objectMatch(o, !!c.bare);
         if (m === MATCH_NONE) continue;
@@ -1623,12 +1644,17 @@ class Builder {
         seen.add(dedupe);
         if (usage) for (const key of c.usageKeys ?? [low]) u = Math.max(u, usage.get(key) ?? 0);
         shortest = Infinity;
-        for (const x of match) if (x.length < shortest) shortest = x.length;
+        for (const x of match) {
+          if (x.length < shortest) shortest = x.length;
+          if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
+        }
       }
       const tier = c.kind === "keyword" && objectContext ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
-      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && rest === 0;
+      // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the
+      // bare `No` is as long as `or`, which ranked it above the key (OPEN-ITEMS 2026-12-14 (9)).
+      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && typedWhole;
       // sortText's fields in its order, widths and caps: tier, match, group, key rank, usage (most first), order, rest.
       const uc = Math.max(0, Math.min(999999, Math.floor(u)));
       // keyRank inlined (no object per candidate on this per-keystroke loop); rank.ts keyRank gives the same digit.

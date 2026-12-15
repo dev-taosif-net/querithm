@@ -151,6 +151,35 @@ describe("Oracle: a table over a database link is not the local table (audit low
   it("still: the local table resolves", () => {
     expect(has(run("SELECT o.| FROM orders o", "oracle"), "ORDER_ID")).toBe(true);
   });
+  // OPEN-ITEMS 2026-12-08: two places still read `emp@remote` as the local table.
+  it("INSERT INTO a remote table lists no local column, and neither does the column picker", async () => {
+    for (const sql of ["INSERT INTO orders@remote (|", "INSERT INTO app.orders@remote.example.com (|", "INSERT INTO orders@remote (order_id, |"]) {
+      const items = run(sql, "oracle");
+      expect(has(items, "TOTAL"), `${sql}: ${labels(items)}`).toBe(false);
+      expect(has(items, "(all columns)"), sql).toBe(false);
+    }
+    expect(scan("INSERT INTO orders@remote (", 26, "oracle").insertTarget?.remote).toBe(true);
+    const { columnChoices } = await import("../../columnPicker");
+    expect(columnChoices("INSERT INTO orders@remote (", 26, "oracle", IDX.oracle)).toBeNull();
+    // Still: the local table's list.
+    expect(has(run("INSERT INTO orders (|", "oracle"), "TOTAL")).toBe(true);
+    expect(columnChoices("INSERT INTO orders (", 19, "oracle", IDX.oracle)).not.toBeNull();
+  });
+  it("hover and go-to-definition do not take a remote name for the local table", async () => {
+    const { resolveObjectAt } = await import("../sqlText");
+    const at = (sql: string) => {
+      const i = sql.indexOf("|");
+      return resolveObjectAt(sql.slice(0, i) + sql.slice(i + 1), i, "oracle", IDX.oracle);
+    };
+    expect(at("SELECT * FROM ord|ers@remote")).toBeNull();
+    expect(at("SELECT * FROM app.ord|ers@remote")).toBeNull();
+    expect(at("SELECT * FROM orders@remote WHERE tot|al = 1")).toBeNull();
+    expect(at("SELECT o.tot|al FROM orders@remote o")).toBeNull();
+    expect(at("SELECT orders.tot|al FROM orders@remote")).toBeNull();
+    // Still: the local table and its columns.
+    expect(at("SELECT * FROM ord|ers")?.object?.name).toBe("ORDERS");
+    expect(at("SELECT o.tot|al FROM orders o")?.column?.name).toBe("TOTAL");
+  });
   it("scan keeps the alias after the link and marks the reference remote", () => {
     const text = "SELECT o.x FROM orders@remote o WHERE ";
     const s = scan(text, text.length, "oracle");
@@ -188,5 +217,84 @@ describe("DuckDB: star modifiers in a CTE or derived table (audit low item)", ()
   it("still: a plain star gives every column", () => {
     const items = run("WITH x AS (SELECT * FROM orders) SELECT x.| FROM x", "duckDb");
     for (const m of ["order_id", "customer_id", "total", "status"]) expect(has(items, m), labels(items)).toBe(true);
+  });
+  // OPEN-ITEMS 2026-12-08 (3): a named item beside the star was lost, so only the star's columns were offered.
+  it.each([
+    ["WITH x AS (SELECT total * 2 AS y, * EXCLUDE (status) FROM orders) SELECT x.| FROM x", ["y", "order_id", "total"], ["status"]],
+    ["WITH x AS (SELECT * EXCLUDE (status), total * 2 AS y FROM orders) SELECT x.| FROM x", ["y", "order_id"], ["status"]],
+    ["SELECT d.| FROM (SELECT upper(status) AS s, * EXCLUDE (status) FROM orders) d", ["s", "order_id"], ["status"]],
+  ])("a named item beside a modified star keeps its column: %s", (sql, must, mustNot) => {
+    const items = run(sql, "duckDb");
+    for (const m of must) expect(has(items, m), `${m} in ${labels(items)}`).toBe(true);
+    for (const m of mustNot) expect(has(items, m), `${m} in ${labels(items)}`).toBe(false);
+  });
+});
+
+describe("a named select item beside the star keeps its column in a CTE or derived table, every engine", () => {
+  for (const d of ENGINES) {
+    it(d, () => {
+      const cte = run("WITH x AS (SELECT total AS y, * FROM orders) SELECT x.| FROM x", d);
+      for (const m of ["y", N(d, "order_id"), N(d, "status")]) expect(has(cte, m), `${m} in ${labels(cte)}`).toBe(true);
+      const derived = run("SELECT q.| FROM (SELECT *, total AS y FROM orders) q", d);
+      for (const m of ["y", N(d, "order_id")]) expect(has(derived, m), `${m} in ${labels(derived)}`).toBe(true);
+    });
+  }
+});
+
+// OPEN-ITEMS 2026-12-08: tier 1 lexed MySQL by dialect alone, so under the server's ANSI_QUOTES `"o"` read as a string
+// and no list opened inside or after a double-quoted name (tier 2 lexes by the snapshot's NameRules).
+describe("MySQL ANSI_QUOTES: tier 1 reads \"…\" as a name when the snapshot says so", () => {
+  const snapOf = (ansiQuotes: boolean): SchemaIndex => {
+    const base = indexFor("mySql");
+    const snap: SchemaSnapshot = { profileId: "p", database: "shop", status: "fresh", objects: base.objects, fks: [], nameRules: { ansiQuotes, tableNamesCaseSensitive: false } };
+    return buildSchemaIndex(snap, "mySql", ["shop"]);
+  };
+  const at = (sql: string, schema: SchemaIndex) => {
+    const i = sql.indexOf("|");
+    return complete({ text: sql.slice(0, i) + sql.slice(i + 1), offset: i, dialect: "mySql", schema });
+  };
+  it('"o".| lists the alias\'s columns under ANSI_QUOTES', () => {
+    const r = at('SELECT "o".| FROM orders "o"', snapOf(true));
+    expect(r.context.inStringOrComment).toBe(false);
+    for (const c of ["order_id", "total", "status"]) expect(has(r.items, c), labels(r.items)).toBe(true);
+    const unquoted = at('SELECT "o".| FROM orders o', snapOf(true));
+    expect(has(unquoted.items, "order_id"), labels(unquoted.items)).toBe(true);
+  });
+  it("still: without ANSI_QUOTES \"o\" is a string, and the same text lexes as before", () => {
+    const r = at('SELECT "o".| FROM orders o', snapOf(false));
+    expect(has(r.items, "order_id")).toBe(false);
+    expect(at('SELECT x FROM orders WHERE status = "o|"', snapOf(false)).context.inStringOrComment).toBe(true);
+    // The ANSI streams have their own cache key: the same text read both ways in a row keeps each answer.
+    const sql = 'SELECT "o".| FROM orders o';
+    expect(has(at(sql, snapOf(true)).items, "order_id")).toBe(true);
+    expect(has(at(sql, snapOf(false)).items, "order_id")).toBe(false);
+    expect(has(at(sql, snapOf(true)).items, "order_id")).toBe(true);
+  });
+  it("lexer: getStream reads the option per call, with its own cache entry", async () => {
+    const { getStream } = await import("../lexer");
+    const text = 'SELECT "a" FROM t';
+    expect(getStream(text, "mySql").code[1].kind).toBe("string");
+    expect(getStream(text, "mySql", { ansiQuotes: true }).code[1].kind).toBe("qident");
+    expect(getStream(text, "mySql").code[1].kind).toBe("string");
+    // Another dialect ignores it.
+    expect(getStream(text, "pg", { ansiQuotes: true }).code[1].kind).toBe("qident");
+    expect(getStream("SELECT 'a'", "pg", { ansiQuotes: true }).code[1].kind).toBe("string");
+  });
+  // Review: completion lexes the ANSI variant, highlighting and the rest the default one, on the same keystroke. With
+  // one character cap for the cache, a script over half of it evicted the other variant each time: two full lexes.
+  it("lexer: the newest stream of each variant stays cached, whatever its size (no full re-lex per keystroke)", async () => {
+    const { clearTokenCache, getStream, tokenCacheSize, CACHE_MAX_CHARS } = await import("../lexer");
+    clearTokenCache();
+    const big = "SELECT \"a\", b FROM t WHERE c = 1;\n".repeat(Math.ceil((CACHE_MAX_CHARS * 0.6) / 34));
+    const plain = getStream(big, "mySql");
+    const ansi = getStream(big, "mySql", { ansiQuotes: true });
+    expect(tokenCacheSize()).toBe(2);
+    expect(getStream(big, "mySql")).toBe(plain); // a cache hit, not a fresh lex
+    expect(getStream(big, "mySql", { ansiQuotes: true })).toBe(ansi);
+    // Still: a third large text of the default variant evicts the older default one.
+    getStream(big + "x", "mySql");
+    expect(getStream(big, "mySql", { ansiQuotes: true })).toBe(ansi);
+    expect(tokenCacheSize()).toBeLessThanOrEqual(2);
+    clearTokenCache();
   });
 });

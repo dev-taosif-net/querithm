@@ -115,6 +115,52 @@ describe("completion usage", () => {
     await expect(U.flushUsage()).resolves.toBeUndefined();
   });
 
+  it("a list that never answers holds a flush for a bounded time only, and its uses are not counted twice later", async () => {
+    vi.useFakeTimers();
+    const now = 100 * DAY;
+    let release!: (v: unknown) => void;
+    const calls: string[] = [];
+    rpc.mockImplementation((method: string) => {
+      calls.push(method);
+      if (method === "lang.usage.list") return new Promise((r) => { release = r; });
+      return Promise.resolve();
+    });
+    U.recordUsage("orders", "p", "db", now);
+    const flushed = U.flushUsage();
+    await vi.advanceTimersByTimeAsync(U.LIST_WAIT_MS - 1);
+    expect(calls).toEqual(["lang.usage.list"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushed;
+    expect(calls).toEqual(["lang.usage.list", "lang.usage.record"]);
+    // The list answers late and already holds the write: 3 stored (2 + the one written early) + 0, not 3 + 1.
+    release([{ item: "orders", uses: 3, lastUsedAt: now, score: 3 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(U.usageScores("p", "db", now).get("orders")).toBe(30);
+  });
+
+  it("uses batched at quit are written at once, even while the database's list is in flight", async () => {
+    const calls: string[] = [];
+    rpc.mockImplementation((method: string) => {
+      calls.push(method);
+      return method === "lang.usage.list" ? new Promise(() => {}) : Promise.resolve();
+    });
+    U.recordUsage("orders", "p", "db");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls).toEqual(["lang.usage.list"]); // in flight, never answers
+    void U.flushUsage({ atQuit: true });
+    // Sent before anything awaits: the window may be gone by the next tick.
+    expect(calls).toEqual(["lang.usage.list", "lang.usage.record"]);
+  });
+
+  it("forgetUsage drops only the named profile, not another whose id starts with it", () => {
+    rpc.mockResolvedValue([]);
+    U.usageScores("a", "db");
+    U.usageScores("ab", "db");
+    expect(U.usageDbCount()).toBe(2);
+    U.forgetUsage("a");
+    expect(U.usageDbCount()).toBe(1);
+  });
+
   it("L2: forgetUsage drops a profile's rankings from memory but still writes its batched uses", async () => {
     vi.useFakeTimers();
     rpc.mockResolvedValue([]);

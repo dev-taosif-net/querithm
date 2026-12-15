@@ -3,7 +3,7 @@
 import { applyMonacoTheme, initMonaco, isMonacoReady, monaco } from "./monaco";
 import { semanticWanted, setPaletteChangeHook } from "./themeState";
 import { setSemanticEnabled } from "./semanticTokens";
-import { bindSuggestDetails, clearSemanticTokens, detailsVisibleKey, suggestDetailsStorage } from "./monacoInternals";
+import { bindSuggestDetails, clearSemanticTokens, detailsVisibleKey, setOpenSuggestDetails, suggestDetailsStorage } from "./monacoInternals";
 import { useSettings } from "../store/settings";
 import { createOverflowHost, pruneOverflowHost } from "./overflowHost";
 import { installTextDrop } from "./textDrop";
@@ -366,6 +366,9 @@ function bindDetailsOnce(editor: monaco.editor.ICodeEditor) {
   useSettings.subscribe((s, prev) => {
     if (s.suggestDetails === prev.suggestDetails) return;
     try {
+      // A list open now shows or hides its pane at once (its widget's own toggle, which writes the storage too); the
+      // storage alone would change it only at the next list. The storage is one for every editor: one toggle does.
+      for (const e of monaco.editor.getEditors()) if (setOpenSuggestDetails(e, s.suggestDetails, binding.shown())) break;
       binding.apply();
     } catch (e) {
       console.error("applying the suggest details setting failed", e);

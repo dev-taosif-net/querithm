@@ -301,6 +301,7 @@ export interface CompletionItem {
   isSnippet: boolean;
   sortText?: string | null;
   documentation?: string | null;
+  pk?: boolean | null;
 }
 export interface CompletionUsage {
   item: string;

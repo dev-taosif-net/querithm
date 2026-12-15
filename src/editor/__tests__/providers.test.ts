@@ -203,8 +203,10 @@ describe("completion provider", () => {
     expect(rpc).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(130);
     expect(rpc).toHaveBeenCalledWith("lang.complete", expect.objectContaining({ docId: m.tabId, dialect: "tsql", profileId: "p1", database: "SalesDB", offset: text.length }));
-    // changed items while the popup is visible re-trigger suggest
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    // changed items while the popup is visible re-trigger suggest: in place, through the suggest model (L277: the action
+    // is refused while a list shows)
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
+    expect(editor.refused).toEqual([]);
     const second = completion("tsql").provideCompletionItems(m, pos(m, text.length));
     const orders = second.suggestions.find((s: any) => s.label.label === "Orders");
     // A table keeps tier 1's description (columns, rows; the schema is typed): the sidecar's wording says less (§9).
@@ -384,7 +386,7 @@ describe("completion provider", () => {
     expect(first.incomplete).toBe(true);
     await vi.advanceTimersByTimeAsync(130);
     expect(rpc).toHaveBeenCalledWith("lang.complete", expect.objectContaining({ docId: m.tabId, dialect: "pg", profileId: "p2", database: "shop", offset: text.length }));
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
     const second = completion("pgsql").provideCompletionItems(m, pos(m, text.length));
     const v = second.suggestions.find((s: any) => s.label.label === "v_total");
     expect(v.detail).toBe("numeric");
@@ -760,6 +762,32 @@ describe("hover provider", () => {
     const fence = md(hover("tsql")(m2, pos(m2, t.indexOf("fn_") + 2)));
     // The parameter's type stays on its line inside the code block: its backticks cannot close the fence.
     expect(fence).toMatch(/^````sql\n@p int ``` \[x\]\(https:\/\/evil\.example\)\nRETURNS int\n````$/m);
+  });
+
+  // OPEN-ITEMS 2026-12-08 (4): the column hover was tested on SQL Server and PostgreSQL only; each engine resolves the
+  // alias and folds names its own way (Oracle upper case, ClickHouse exact).
+  it.each(DIALECT_LIST)("%s: a column's hover shows its type, nullability and key, through the alias", (dialect) => {
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `hov-${dialect}-${++seq}`;
+    const N = (s: string) => (dialect === "oracle" ? s.toUpperCase() : s);
+    useProfiles.setState({ profiles: [{ id: "hov", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "hov", database: "d" } as never } });
+    const col = (name: string, type: string, pk: boolean, ordinal: number) => ({ name: N(name), type, nullable: !pk, identity: false, computed: false, pk, ordinal });
+    const idx = buildSchemaIndex({ profileId: "hov", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: N("s"), name: N("orders"), kind: "table", columns: [col("order_no", "int", true, 1), col("note", "text", false, 2)] }] }, dialect, ["d"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("hov", "d")]: { key: snapKey("hov", "d"), profileId: "hov", database: "d", status: "fresh", index: idx, version: 1 } } });
+    const text = "select o.order_no, o.note from s.orders o";
+    const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+    m.tabId = tabId;
+    try {
+      const key = md(hover(DIALECTS[dialect].language)(m, pos(m, text.indexOf("order_no") + 2)));
+      expect(key).toContain(`**${N("s")}.${N("orders")}.${N("order")}\\_${N("no")}** · *column*`);
+      expect(key).toContain(`| **🔑 ${N("order")}\\_${N("no")}** | \`int\` | not null |`);
+      const other = md(hover(DIALECTS[dialect].language)(m, pos(m, text.indexOf("note") + 2)));
+      expect(other).toContain(`| ${N("note")} | \`text\` | *null* |`);
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
   });
 
   it("returns nothing for variables, unknown words, and unmapped models", () => {
@@ -1320,9 +1348,102 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       expect(opens("tsql", "select top 10 ")).toBe(true);
       expect(opens("tsql", "select top (10) ")).toBe(true);
       expect(opens("tsql", "select top 10 ebi.EmployeeId ")).toBe(false);
+      expect(opens("tsql", "select top (@n) ")).toBe(true); // OPEN-ITEMS 2026-12-14 (9)
+      expect(opens("tsql", "select top (@n) ebi.EmployeeId ")).toBe(false);
     });
-    // The token check alone: the scanner reads these clauses as FROM (a gap recorded in OPEN-ITEMS), so through the
-    // provider the list after them is a FROM list, opened by the FROM rule (review 2026-12-14).
+
+    // OPEN-ITEMS 2026-12-14 (7): THEN / ELSE open a list inside a CASE expression only; a statement or a MERGE clause
+    // comes after the others. Every dialect that has them.
+    it.each(DIALECT_LIST)("%s: THEN / ELSE inside a CASE open a list; after IF … THEN, a statement-level ELSE or MERGE's WHEN … THEN none", (d) => {
+      for (const text of [
+        "select case when a = 1 then ", "select case when a = 1 then 1 else ", "select case a when 1 then ",
+        "select case when a = 1 then case when b = 2 then ", "select case when (a) = 1 then ",
+        "select case when exists (select 1 from t where t.x = case when 1 = 1 then 1 else 0 end) then ",
+        "select case when a = 1 then 1 else case when b = 2 then 2 else ",
+        "select x, case when a in (1, 2) then ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(true);
+      for (const text of [
+        "merge into t using s on t.id = s.id when matched then ", "merge into t using s on (case when 1 = 1 then 1 end) = s.id when not matched then ",
+        "if a = 1 then ", "begin if a = 1 then x := 1; else ", "if a = 1 then select 1; end if; if b = 2 then ",
+        "select case when a = 1 then 1 end; if b = 2 then ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(false);
+    });
+    it.each(["pg", "mySql", "oracle"] as const)("%s: a procedure's CASE statement takes statements after THEN / ELSE", (d) => {
+      expect(opens(d, "begin case when a = 1 then ")).toBe(false);
+      expect(opens(d, "begin x := 1; case v when 1 then y := 2; else ")).toBe(false);
+      if (d === "mySql") expect(opens(d, "begin repeat case when a = 1 then ")).toBe(false);
+      expect(opens(d, "begin return case when a = 1 then ")).toBe(true);
+    });
+    it("T-SQL: an IF … ELSE without semicolons opens no list after ELSE, a CASE inside it does", () => {
+      expect(opens("tsql", "if @a = 1 select 1 else ")).toBe(false);
+      expect(opens("tsql", "if @a = 1 begin select 1 end else ")).toBe(false);
+      expect(opens("tsql", "if @a = 1 select case when @b = 1 then ")).toBe(true);
+    });
+    it.each(["pg", "cockroachDb", "duckDb"] as const)("%s: SELECT DISTINCT ON ( comes next: no list", (d) => {
+      expect(opens(d, "select distinct on ")).toBe(false);
+      expect(opens(d, "select distinct on (a) ")).toBe(false);
+      expect(opens(d, "select distinct on (")).toBe(true);
+    });
+    it("T-SQL: a DECLARE default opens no list (its top row was the variable itself)", () => {
+      for (const text of ["declare @x int = ", "declare @x as int = ", "declare @a int = 1, @x varchar(10) = ", "declare @a int = (select max(x) from t), @x int = "]) {
+        expect(opens("tsql", text), text).toBe(false);
+      }
+      for (const text of ["set @x = ", "select @x = ", "update t set a = ", "declare @a int; set @a = ", "select * from t where a = "]) {
+        expect(opens("tsql", text), text).toBe(true);
+      }
+    });
+    // OPEN-ITEMS 2026-12-14 (9): a keyword comes next after these, never a column.
+    it.each(DIALECT_LIST)("%s: no list after OVER (, ROWS / RANGE BETWEEN, a foreign key's REFERENCES … ON, ON CONFLICT (", (d) => {
+      for (const text of [
+        "select row_number() over ( ", "select sum(a) over (order by a rows between ", "select sum(a) over (order by a range between ",
+        "create table t (a int references u(b) on ", "create table t (a int, foreign key (a) references s.u (b) on ", "create table t (a int references u on ", "create table t (a int references u (b) match full on ",
+        "insert into t (a) values (1) on conflict ( ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(false);
+      // Still: BETWEEN in a condition, ON in a join, a call's or a list's parenthesis.
+      for (const text of ["select * from t where a between ", "select * from t join u on ", "select count( ", "select * from t where a in ( "]) {
+        expect(opens(d, text), `${d}: ${text}`).toBe(true);
+      }
+    });
+    it("dialect operators after which an operand comes: MySQL && and :=, Oracle ^=, T-SQL !< !> += -=", () => {
+      for (const [d, text] of [
+        ["mySql", "select * from t where a = 1 && "], ["mySql", "set @x := "], ["mySql", "select @x := "],
+        ["oracle", "select * from t where a ^= "],
+        ["tsql", "select * from t where a !< "], ["tsql", "select * from t where a !> "], ["tsql", "set @x += "], ["tsql", "set @x -= "],
+      ] as const) expect(opens(d, text), `${d}: ${text}`).toBe(true);
+    });
+    it.each(DIALECT_LIST)("%s: SELECT ALL starts the select list (like SELECT DISTINCT)", (d) => {
+      expect(opens(d, "select all ")).toBe(true);
+      expect(opens(d, "select a, all ")).toBe(false); // ALL after anything but SELECT or ( is no select-list start
+    });
+    // The scanner reads these clauses as WHERE (scanner.ts): through the provider a space after them lists the FROM
+    // item's columns, not the tables (OPEN-ITEMS 2026-12-14 (8)).
+    it.each([
+      ["duckDb", "select a from t x qualify "],
+      ["clickHouse", "select a from t x prewhere "],
+      ["clickHouse", "select a from t x qualify "],
+      ["oracle", "select * from t x start with "],
+      ["oracle", "select * from t x start with x.a is null connect by "],
+    ] as const)("%s: a space after the dialect's row filter lists the columns, not the tables: %s", (dialect, text) => {
+      vi.useFakeTimers();
+      const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+      const tabId = `rowfilter-${dialect}-${++seq}`;
+      useProfiles.setState({ profiles: [{ id: "rf", engine, environment: "dev" } as never] });
+      useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "rf", database: "d" } as never } });
+      const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+      m.tabId = tabId;
+      const col = (name: string, ordinal: number) => ({ name, type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal });
+      const idx = buildSchemaIndex({ profileId: "rf", database: "d", status: "fresh", fks: [], objects: [
+        { id: 1, schema: "s", name: "t", kind: "table", columns: [col("a", 1), col("b", 2)] }] }, dialect, ["s"]);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("rf", "d")]: { key: snapKey("rf", "d"), profileId: "rf", database: "d", status: "fresh", index: idx, version: 1 } } });
+      try {
+        const r = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.length), space);
+        const kinds = r.suggestions.map((s: any) => s.kind);
+        expect(kinds).toContain(fake.monaco.languages.CompletionItemKind.Field);
+        expect(kinds).not.toContain(fake.monaco.languages.CompletionItemKind.Struct);
+      } finally {
+        useProfiles.setState({ profiles: [] });
+      }
+    });
     it("dialect words on the tokens: Oracle CONNECT BY / START WITH, ClickHouse PREWHERE, DuckDB QUALIFY", () => {
       const starts = (d: string, text: string) => expressionStartsAt(text, text.length, d as never);
       expect(starts("oracle", "select * from emp start with ")).toBe(true);
@@ -1376,6 +1497,39 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       expect(P.resolveCompletionItem({ label: "x", insertText: "x", kind: 0 } as any).documentation).toBeUndefined();
     } finally {
       useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: before } });
+    }
+  });
+
+  // OPEN-ITEMS 2026-12-08 (2): with the details pane open Monaco's list label (getAriaLabel) appends the focused item's
+  // raw documentation, so a screen reader read a table as "| Column | Type | Nullability | |:---|…".
+  it("with a screen reader on, the focused item's documentation is plain text (no table pipes or marks read aloud)", () => {
+    vi.useFakeTimers();
+    const text = "select * from dbo.Ord";
+    const m = doc("tsql", text);
+    const ed = new FakeEditor(null, {});
+    ed.model = m;
+    ed.focus = true;
+    fake.created.push(ed);
+    const E = fake.monaco.editor as any;
+    E.EditorOption = { accessibilitySupport: 2 };
+    E.AccessibilitySupport = { Enabled: 2 };
+    let support = 2;
+    (ed as any).getOption = (o: number) => (o === 2 ? support : undefined);
+    try {
+      const orders = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.label.label === "Orders");
+      expect(orders.documentation.value).toContain("| Column |"); // markdown for the pane until Monaco focuses it
+      const plain = P.resolveCompletionItem(orders).documentation;
+      expect(typeof plain).toBe("string");
+      expect(plain).toContain("OrderId");
+      for (const mark of ["|", "**", "`", ":---", "\\"]) expect(plain, mark).not.toContain(mark);
+      // Without a screen reader the pane keeps its table.
+      support = 1;
+      const again = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.label.label === "Orders");
+      expect((P.resolveCompletionItem(again).documentation as { value: string }).value).toContain("| Column |");
+    } finally {
+      delete E.EditorOption;
+      delete E.AccessibilitySupport;
+      fake.created.length = 0;
     }
   });
 
@@ -1438,12 +1592,22 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(editor.triggerArgs).toEqual([{ auto: true }]);
   });
 
-  it("a schema arriving refreshes an open list as an auto list", () => {
+  it("a schema arriving refreshes an open list in place, keeping it an auto list (L277: not through the refused action)", () => {
     const { editor } = setup();
     editor.suggestVisible = true;
     useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
-    expect(editor.triggered).toContain("schema:editor.action.triggerSuggest");
-    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: true }))).toBe(true);
+    expect(editor.triggered).toContain("suggestModel:trigger");
+    expect(editor.refused).toEqual([]);
+    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: true, retrigger: true }))).toBe(true);
+  });
+
+  it("a schema arriving refreshes an open Ctrl+Space list in place and keeps it a Ctrl+Space list", () => {
+    const { editor } = setup();
+    editor.suggestVisible = true;
+    editor.suggestManual = true;
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries } });
+    expect(editor.triggered).toContain("suggestModel:trigger");
+    expect(editor.triggerArgs.every((a) => JSON.stringify(a) === JSON.stringify({ auto: false, retrigger: true }))).toBe(true);
   });
 
   it("tier 2 does not open a list after the user pressed Escape", async () => {
@@ -1532,6 +1696,34 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(() => P.acceptTopSuggestion(undefined)).not.toThrow();
   });
 
+  // OPEN-ITEMS 2026-12-14 (7): on a tab whose schema is loading or disconnected, a space after WHERE opened a list whose
+  // top row is the status row, and Tab took it (inserting nothing) where it indented before.
+  it.each([["loading"], ["disconnected"]] as const)("Tab on an auto list topped by the schema status row (%s) closes it and indents", (state) => {
+    vi.useFakeTimers();
+    const text = "select * from dbo.Orders o where ";
+    const m = doc("tsql", text);
+    const key = snapKey("p1", "SalesDB");
+    if (state === "loading") useSnapshots.setState({ entries: { [key]: { key, profileId: "p1", database: "SalesDB", status: "loading", version: 1 } } });
+    else {
+      useSnapshots.setState({ entries: {} });
+      useConnections.setState({ disconnected: { p1: true } as never });
+    }
+    const editor = new FakeEditor(null, {});
+    editor.model = m;
+    editor.suggestVisible = true;
+    const r = completion("tsql").provideCompletionItems(m, pos(m, text.length), { triggerKind: 1, triggerCharacter: " " });
+    expect(r.suggestions.some((s: any) => s.sortText === "!")).toBe(true);
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:hideSuggestWidget", "keyboard:tab"]);
+    // Once the names are there the status row goes, and Tab takes the top row again.
+    useConnections.setState({ disconnected: {} });
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "p1", database: "SalesDB", status: "fresh", index: IDX, version: 2 } } });
+    completion("tsql").provideCompletionItems(m, pos(m, text.length), { triggerKind: 1, triggerCharacter: " " });
+    editor.triggered.length = 0;
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:focusAndAcceptSuggestion"]);
+  });
+
   it("a schema or row counts arriving leave an open list alone once the user moved its selection", () => {
     const { m, editor } = setup();
     completion("pgsql").provideCompletionItems(m, pos(m, DO.pg.length));
@@ -1547,7 +1739,7 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     editor.pressKey(fake.monaco.KeyCode.UpArrow);
     completion("pgsql").provideCompletionItems(m, pos(m, DO.pg.length)); // a keystroke: Monaco asked for a new list
     await vi.advanceTimersByTimeAsync(130);
-    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    expect(editor.triggered).toEqual(["suggestModel:trigger"]);
   });
 
   // Regression (2026-12-15, found by smoke-ui): the request sent for `v` covers the longer word typed meanwhile. Tier 1
@@ -1637,6 +1829,50 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
       useProfiles.setState({ profiles: [] });
     });
 
+    it("stays closed after an accepted row Monaco kept by a swapped pair of typed characters (a typo)", async () => {
+      const { editor, m } = await typeOn(["s_zz"]); // answered: s_zz_total
+      editor.triggered.length = 0;
+      useProfiles.setState({ profiles: [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never] });
+      const head = "select * from t where ";
+      for (const w of ["s", "stz"]) { // `stz`: Monaco's graceful filter tries `szt`, which s_zz_total holds in order
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "s_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(2);
+      expect(editor.triggered).toEqual([]);
+      useProfiles.setState({ profiles: [] });
+    });
+
+    it("stays closed after Tab accepted a row the cache answered for the longer word while the shorter one was asked", async () => {
+      const { editor, m } = await typeOn(["s_zz"]); // cached: s_zz_total for `s_zz`
+      const profiles = [{ id: "cov", engine: ENGINE_LIST.find((e) => dialectOf(e) === dialect)!, environment: "dev" } as never];
+      useProfiles.setState({ profiles });
+      const head = "select * from t where ";
+      // A newer answer at the same place for another word: what `s` and `s_` show meanwhile (none of it matches `s_`).
+      rpc.mockResolvedValue([{ ...item, label: "w_qq_total" }]);
+      m.setValue(head + "w");
+      editor.position = m.getPositionAt(m.text.length);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      editor.triggered.length = 0;
+      rpc.mockResolvedValue([item]);
+      for (const w of ["s", "s_", "s_zz"]) { // `s` is asked; `s_zz` is answered from the cache (no request)
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "s_zz_total"); // accepted with Tab before `s`'s answer
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(3);
+      expect(editor.triggered).toEqual([]);
+      useProfiles.setState({ profiles: [] });
+    });
+
     it("stays closed while tier 1 still lists items for the word (the user closed or accepted that list), and after Escape", async () => {
       expect((await typeOn(["s", "su"])).editor.triggered).toEqual([]);
       fake.created.length = 0;
@@ -1677,9 +1913,128 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     expect(at("vtotal", "v", 1)).toBe(true); // one character typed right before a word
   });
 
-  it("holdsInOrder: the characters of the word in order, ignoring case", () => {
-    for (const [label, word] of [["OrderDetail", "odl"], ["v_total", ""], ["V_Total", "v_t"]]) expect(P.holdsInOrder(label, word)).toBe(true);
-    for (const [label, word] of [["OrderDetail", "ldo"], ["s_zz_total", "w_qq"], ["aa", "aaa"], ["", "a"]]) expect(P.holdsInOrder(label, word)).toBe(false);
+  it("holdsInOrder: the characters of the word in order, ignoring case, or with one neighbouring pair swapped as Monaco does", () => {
+    for (const [label, word] of [["OrderDetail", "odl"], ["v_total", ""], ["V_Total", "v_t"], ["s_zz_total", "stz"], ["OrderDetail", "oerd"]]) {
+      expect(P.holdsInOrder(label, word), `${label} ${word}`).toBe(true);
+    }
+    // Monaco swaps no pair in a word under three characters, never the first character, and one pair only.
+    for (const [label, word] of [["OrderDetail", "ldo"], ["s_zz_total", "w_qq"], ["aa", "aaa"], ["", "a"], ["ab", "ba"], ["s_zz_total", "tsz"], ["abcd", "badc"]]) {
+      expect(P.holdsInOrder(label, word), `${label} ${word}`).toBe(false);
+    }
+  });
+
+  // L31: PostgreSQL / CockroachDB routine bodies, the two places that said wrongly whether a list showed.
+  describe.each(["pg", "cockroachDb"] as const)("%s routine bodies: what shows before the late answer", (dialect) => {
+    const lang = DIALECTS[dialect].language;
+    function bodyEditor(text: string) {
+      vi.useFakeTimers();
+      P.resetTier2Cache();
+      const m = doc("pg", text);
+      m.lang = lang;
+      const editor = new FakeEditor(null, {});
+      editor.model = m;
+      editor.focus = true;
+      editor.position = m.getPositionAt(text.length);
+      fake.created.push(editor);
+      return { m, editor };
+    }
+    afterEach(() => { fake.created.length = 0; });
+
+    it("a lone `$` lists no keyword (Monaco filters them out against `$`), so the late `$1` answer opens the list", async () => {
+      const text = "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN $";
+      const { m, editor } = bodyEditor(text);
+      rpc.mockResolvedValue([{ label: "$1", kind: "parameter", detail: "int", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(1);
+      expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    });
+
+    it("a DO body: after Tab accepted a row of an older answer, the shorter word's answer opens no list", async () => {
+      const head = "DO LANGUAGE plpgsql $$ DECLARE v_zz_total numeric; BEGIN "; // tier 1 reads this body as a string
+      const { m, editor } = bodyEditor(head + "v_zz");
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", detail: "numeric", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // cached for `v_zz`
+      editor.triggered.length = 0;
+      m.setValue(head + "v"); // the older answer shows meanwhile (v_zz_total holds `v`), and `v` is asked
+      editor.position = m.getPositionAt(m.text.length);
+      const shown = completion(lang).provideCompletionItems(m, pos(m, m.text.length)).suggestions;
+      expect(shown.map((s: any) => s.label.label ?? s.label)).toContain("v_zz_total");
+      m.setValue(head + "v_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(2);
+      expect(editor.triggered).toEqual([]);
+    });
+
+    it("a DO body: a word answered from the cache marks the shorter word's request in flight as listed", async () => {
+      const head = "DO LANGUAGE plpgsql $$ DECLARE v_zz_total numeric; BEGIN "; // tier 1 reads this body as a string
+      const { m, editor } = bodyEditor(head + "v_zz");
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", detail: "numeric", isSnippet: false }]);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // cached for `v_zz`
+      rpc.mockResolvedValue([{ label: "w_qq", kind: "variable", isSnippet: false }]);
+      m.setValue(head + "w");
+      editor.position = m.getPositionAt(m.text.length);
+      completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      await vi.advanceTimersByTimeAsync(130); // a newer answer at the same place
+      editor.triggered.length = 0;
+      rpc.mockResolvedValue([{ label: "v_zz_total", kind: "variable", isSnippet: false }]);
+      for (const w of ["v", "v_zz"]) { // `v` shows w_qq (filtered out) and is asked; `v_zz` comes from the cache
+        m.setValue(head + w);
+        editor.position = m.getPositionAt(m.text.length);
+        completion(lang).provideCompletionItems(m, pos(m, m.text.length));
+      }
+      m.setValue(head + "v_zz_total"); // accepted with Tab
+      editor.position = m.getPositionAt(m.text.length);
+      await vi.advanceTimersByTimeAsync(130);
+      expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(3);
+      expect(editor.triggered).toEqual([]);
+    });
+  });
+});
+
+// OPEN-ITEMS 2026-12-14 (4): a column only tier 2 lists (a table the snapshot does not hold yet) is ordered key first,
+// as tier 1 orders the snapshot's, through the sidecar's `pk` flag. Every dialect: the merge is shared, the tabs differ.
+describe.each(DIALECT_LIST)("%s: tier-2-only columns, key first", (dialect) => {
+  const lang = DIALECTS[dialect].language;
+  async function listAt(text: string) {
+    vi.useFakeTimers();
+    P.resetTier2Cache();
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `pk2-${dialect}-${++seq}`;
+    useProfiles.setState({ profiles: [{ id: "pk2", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "pk2", database: "d" } as never } });
+    const m = new FakeModel(text, lang, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+    m.tabId = tabId;
+    // The snapshot holds another table only: these columns come from tier 2 alone.
+    const idx = buildSchemaIndex({ profileId: "pk2", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: "s", name: "other", kind: "table", columns: [{ name: "x", type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 }] }] }, dialect, ["s"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("pk2", "d")]: { key: snapKey("pk2", "d"), profileId: "pk2", database: "d", status: "fresh", index: idx, version: 1 } } });
+    rpc.mockResolvedValue([
+      { label: "amount", kind: "column", detail: "int", isSnippet: false, sortText: "0amount" },
+      { label: "nameid", kind: "column", detail: "int", isSnippet: false, sortText: "0nameid", pk: true },
+      { label: "name", kind: "column", detail: "text", isSnippet: false, sortText: "0name" },
+    ]);
+    try {
+      completion(lang).provideCompletionItems(m, pos(m, text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      const r = completion(lang).provideCompletionItems(m, pos(m, text.length));
+      return r.suggestions.filter((s: any) => s.kind === fake.monaco.languages.CompletionItemKind.Field)
+        .sort((a: any, b: any) => (a.sortText < b.sortText ? -1 : a.sortText > b.sortText ? 1 : 0)).map((s: any) => s.label.label ?? s.label);
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  }
+
+  it("after a qualifier with nothing typed", async () => {
+    expect(await listAt("select * from s.fresh f where f.")).toEqual(["nameid", "amount", "name"]);
+  });
+
+  it("with a word typed: the key among those it matches, a column named as typed before it", async () => {
+    expect(await listAt("select * from s.fresh f where f.n")).toEqual(["nameid", "name", "amount"]);
+    expect((await listAt("select * from s.fresh f where f.name")).slice(0, 2)).toEqual(["name", "nameid"]);
   });
 });
 
@@ -1988,6 +2343,82 @@ describe("completion provider: code audit 2026-11-26", () => {
       expect(got, d).toBe(want);
     }
   });
+  // OPEN-ITEMS 2026-12-08: MySQL under ANSI_QUOTES (the snapshot's name rules): `"…"` is a name for the whole list,
+  // the provider's own quote and range reading included.
+  it("MySQL ANSI_QUOTES: \"c\".| lists the alias's columns, and an opened \"Cust is completed as a quoted name", () => {
+    vi.useFakeTimers();
+    useSettings.setState({ tier2: false });
+    const ansi = (text: string) => {
+      const m = mysqlDoc(text);
+      const key = snapKey("my", "shop");
+      const e = useSnapshots.getState().entries[key];
+      const idx = buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", fks: [], objects: e.index!.objects, nameRules: { ansiQuotes: true, tableNamesCaseSensitive: false } }, "mySql", ["shop"]);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index: idx, version: e.version + 1 } } });
+      return m;
+    };
+    const lang = DIALECTS.mySql.language;
+    let text = 'select "c". from Customers "c"';
+    let m = ansi(text);
+    const cols = completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf);
+    expect(cols).toEqual(expect.arrayContaining(["CustomerId", "Status"]));
+    const head = 'select * from Customers order by "Cust';
+    text = head;
+    m = ansi(text);
+    const item = completion(lang).provideCompletionItems(m, pos(m, head.length)).suggestions.find((s: any) => labelOf(s) === "CustomerId");
+    expect(item, "an opened \"Cust lists the column").toBeDefined();
+    expect(apply(text, item)).toBe('select * from Customers order by "CustomerId"');
+    expect(apply(text, item)).not.toContain('""');
+    // Still, without ANSI_QUOTES "c" is a string: nothing listed after it.
+    text = 'select "c". from Customers c';
+    m = mysqlDoc(text);
+    expect(completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf)).not.toContain("CustomerId");
+  });
+
+  // OPEN-ITEMS 2026-12-08: closesOwnName took a `-`, `(` or `,` inside a closed quoted name for the sign of an unclosed
+  // one, so the item replaced the name up to the caret only (`[Email]-mail]`).
+  it.each([
+    ["tsql", "select [E", "-mail] from dbo.Customers", "Email", "select [Email] from dbo.Customers"],
+    ["pg", 'select "e', '-mail" from public.customers', "email", 'select "email" from public.customers'],
+    ["pg", 'select "e', '(x)" from public.customers', "email", 'select "email" from public.customers'],
+    ["pg", 'select "e', ',x", 1 from public.customers', "email", 'select "email", 1 from public.customers'],
+    ["mySql", "select `S", "-x` from Customers", "Status", "select `Status` from Customers"],
+  ] as const)("%s: a closed quoted name holding - ( or , is replaced whole: %s|%s", (d, head, tail, label, want) => {
+    vi.useFakeTimers();
+    useSettings.setState({ tier2: false });
+    const text = head + tail;
+    const m = d === "mySql" ? mysqlDoc(text) : doc(d, text);
+    const item = completion(DIALECTS[d].language).provideCompletionItems(m, pos(m, head.length)).suggestions.find((s: any) => labelOf(s) === label);
+    expect(item, d).toBeDefined();
+    expect(apply(text, item)).toBe(want);
+  });
+  it("closesOwnName: on every quote, a name's own `-` ( , is no sign of an unclosed one; the next name's opening quote is", () => {
+    for (const [d, text] of [
+      ["tsql", "[E|-mail]"], ["sqlite", "[E|-mail]"], ["pg", '"e|-mail"'], ["oracle", '"E|-MAIL"'], ["duckDb", '"e|(1)"'], ["cockroachDb", '"e|,x"'],
+      ["mySql", "`e|-mail`"], ["clickHouse", "`e|-mail`"], ["clickHouse", '"e|-mail"'],
+    ] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const t = { kind: "qident", start: 0, end: src.length, value: src.slice(1, -1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(true);
+    }
+    // Review: a keyword or a sign glued to the closing quote does not make it the next name's opening one.
+    for (const [d, text] of [["pg", '"Order| Details"AS"x" FROM t'], ["oracle", 'SELECT "My| Table"@remote'], ["pg", `"a| b"#>>'{x}'`]] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const start = src.indexOf('"');
+      const end = src.indexOf('"', start + 1) + 1;
+      const t = { kind: "qident", start, end, value: src.slice(start + 1, end - 1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(true);
+    }
+    // Still not its own: the lexer closed the name at the next one's opening quote.
+    for (const [d, text, end] of [["pg", '"Cust|, "Name"', 8], ["mySql", "`Cust|, `Name`", 8], ["pg", '"Cust|, upper("x")', 14]] as const) {
+      const caret = text.indexOf("|");
+      const src = text.replace("|", "");
+      const t = { kind: "qident", start: 0, end, value: src.slice(1, end - 1), upper: "" } as any;
+      expect(P.closesOwnName(src, caret, t, d as never), `${d} ${text}`).toBe(false);
+    }
+  });
+
   it("R3-4: still, an opened quote around a name with a space is replaced up to its own closing quote", () => {
     vi.useFakeTimers();
     useSettings.setState({ tier2: false });

@@ -195,10 +195,48 @@ describe("pickColumnsIn: where the picked columns go (review 2026-12-03)", () =>
     expect(ed.position).toEqual({ lineNumber: 3, column: 13 + " OrderId, Total".length });
   });
 
-  it("from the completion list they replace the word being typed", async () => {
-    const { ed } = at("SELECT * FROM dbo.Orders WHERE Ord|");
+  // The item ("Pick columns…", insert text "") has already replaced the word typed with its token-aware range when the
+  // command runs: the text the picker reads has no word left at the caret.
+  it("from the completion list the columns go where the item left the caret (the word typed is gone already)", async () => {
+    const { ed } = at("SELECT * FROM dbo.Orders WHERE |");
     await pickColumnsIn(ed as never, { replaceWord: true });
-    expect(ed.edits[0].edits[0]).toEqual({ range: { startLineNumber: 1, startColumn: 32, endLineNumber: 1, endColumn: 35 }, text: "OrderId, Total" });
+    expect(ed.edits[0].edits[0]).toEqual(insert(32, "OrderId, Total"));
+  });
+
+  // OPEN-ITEMS 2026-12-08: Ctrl+Space at `SELECT |FROM` and "Pick columns…" gave `SELECT OrderId, TotalFROM` (Monaco's
+  // regex word up to the caret was replaced and no space added). Every engine's lexer reads the word after the caret.
+  it.each([
+    ["tsql", "SELECT |FROM dbo.Orders", 8],
+    ["pg", "SELECT |FROM orders", 8],
+    ["mySql", "SELECT |`orders`.id FROM orders", 8],
+    ["oracle", 'SELECT |"Name" FROM t', 8],
+    ["sqlite", "SELECT |[name] FROM t", 8],
+    ["duckDb", "SELECT |FROM t", 8],
+    ["clickHouse", "SELECT |FROM t", 8],
+    ["cockroachDb", "SELECT |FROM t", 8],
+  ] as const)("%s: from the completion list right before a word, a space keeps the columns apart from it", async (dialect, src, column) => {
+    const { ed } = at(src, dialect);
+    await pickColumnsIn(ed as never, { replaceWord: true });
+    expect(ed.edits[0].edits[0]).toEqual(insert(column, "OrderId, Total "));
+    expect(ed.position).toEqual({ lineNumber: 1, column: column + "OrderId, Total".length });
+  });
+
+  // Palette nits from the same review: two tokens touching the caret get a space each, and a call's parentheses or a
+  // dangling dot glued to the name stay with it.
+  it.each([
+    ["tsql", "SELECT [a]|[b] FROM t", 11, " OrderId, Total "],
+    ["tsql", "SELECT 1|abc FROM t", 9, " OrderId, Total "],
+    ["tsql", "SELECT COUNT|(*) FROM t", 16, " OrderId, Total"],
+    ["pg", "SELECT count|(*) FROM t", 16, " OrderId, Total"],
+    ["tsql", "SELECT dbo|. FROM t", 12, " OrderId, Total"],
+    ["tsql", "SELECT 'abc'| FROM t", 13, " OrderId, Total"],
+    ["tsql", "SELECT t.*| FROM t", 11, " OrderId, Total"],
+    ["tsql", "SELECT COUNT(*)| FROM t", 16, " OrderId, Total"],
+    ["pg", "SELECT a|\"b\" FROM t", 9, " OrderId, Total "],
+  ] as const)("%s: %s", async (dialect, src, column, inserted) => {
+    const { ed } = at(src, dialect);
+    await pickColumnsIn(ed as never);
+    expect(ed.edits[0].edits[0]).toEqual(insert(column, inserted));
   });
 
   it("a selection is replaced as it is, whatever word touches the caret", async () => {

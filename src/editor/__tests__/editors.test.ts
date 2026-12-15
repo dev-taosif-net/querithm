@@ -435,7 +435,11 @@ describe("the suggest list's details pane follows the suggestDetails setting", (
     const proto = FakeEditor.prototype as unknown as Record<string, unknown>;
     proto.invokeWithinContext = (fn: (a: { get(): unknown }) => unknown) => fn({ get: () => storage });
     proto.onDidFocusEditorText = function (this: unknown, cb: () => void) { focusCbs.set(this, cb); return { dispose: () => {} }; };
-    proto.getContribution = () => ({ widget: { value: {} } });
+    // The open list's widget: its own toggle flips the storage key (suggestWidget.js toggleDetails) and hides the pane.
+    const toggled: unknown[] = [];
+    proto.getContribution = function (this: unknown) {
+      return { widget: { value: { toggleDetails: () => { toggled.push(this); storage.store(SUGGEST_DETAILS_KEY, !values.get(SUGGEST_DETAILS_KEY)); } } } };
+    };
     proto.createContextKey = function (this: unknown, k: string, d: boolean) {
       expect(k).toBe(SUGGEST_DETAILS_VISIBLE_KEY);
       labelKeys.set(this, d);
@@ -455,9 +459,14 @@ describe("the suggest list's details pane follows the suggestDetails setting", (
       expect(labelKeys.has(second)).toBe(false);
       focusCbs.get(second)!();
       expect(labelKeys.get(second)).toBe(true);
+      second.suggestVisible = true; // a list is open, its pane showing
       useSettings.setState({ suggestDetails: false }); // the saved value arriving, or the Settings page
       expect(values.get(SUGGEST_DETAILS_KEY)).toBe(false);
       expect(labelKeys.get(second)).toBe(false);
+      // The open list's pane is hidden now, through the widget's own toggle (the storage alone hides it at the next list).
+      expect(toggled).toEqual([second]);
+      expect(useSettings.getState().suggestDetails).toBe(false);
+      second.suggestVisible = false;
       storage.store(SUGGEST_DETAILS_KEY, true); // Ctrl+Space in the open list
       expect(useSettings.getState().suggestDetails).toBe(true);
       expect(labelKeys.get(second)).toBe(true);
