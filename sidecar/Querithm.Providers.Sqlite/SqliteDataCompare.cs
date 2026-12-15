@@ -155,7 +155,8 @@ public sealed class SqliteDataCompare : IDataCompareDialect
         // One scan for what the catalog cannot tell: NULLs in a nullable key column, the classes each key column holds, text
         // in a column that folds it (or in a UTF-16 file).
         StorageClass[][]? classes = null;
-        var scan = Enumerable.Range(0, keys.Count).Where(i => !notNull[i] || request.WantClasses[i] || folding[i] != null || utf16 || mixable[i]).ToList();
+        var trimmed = Enumerable.Range(0, keys.Count).Select(i => request.Trimmed is { } t && i < t.Count && t[i]).ToArray();
+        var scan = Enumerable.Range(0, keys.Count).Where(i => !notNull[i] || request.WantClasses[i] || folding[i] != null || utf16 || mixable[i] || trimmed[i]).ToList();
         if (scan.Count > 0)
         {
             var list = scan.SelectMany(i => new[]
@@ -163,6 +164,7 @@ public sealed class SqliteDataCompare : IDataCompareDialect
                 $"max({exprs[i]} IS NULL)", $"max(typeof({exprs[i]}) = 'integer')", $"max(typeof({exprs[i]}) = 'real')",
                 $"max(typeof({exprs[i]}) = 'text')", $"max(typeof({exprs[i]}) = 'blob')",
                 $"max(typeof({exprs[i]}) = 'real' AND abs({exprs[i]}) >= 9007199254740992.0)",
+                $"max(typeof({exprs[i]}) = 'text' AND substr({exprs[i]}, -1) = ' ')",
             });
             var row = (await RowsAsync(connection, $"{prefix}SELECT {string.Join(", ", list)} FROM {from}", ct).ConfigureAwait(false))[0];
             bool Has(int at) => row[at] != null && Convert.ToInt64(row[at], CultureInfo.InvariantCulture) == 1;
@@ -170,12 +172,16 @@ public sealed class SqliteDataCompare : IDataCompareDialect
             for (var n = 0; n < scan.Count; n++)
             {
                 var i = scan[n];
-                var at = n * 6;
+                var at = n * 7;
                 if (Has(at)) return new KeyProof($"{keys[i]} is NULL in some rows, and a row with a NULL key cannot be matched. Choose key columns that are never NULL.");
                 if (folding[i] != null && Has(at + 3))
                     return new KeyProof($"{keys[i]} compares text with the {folding[i]} collation, under which different text can be one key; the compare matches keys by their exact text.");
                 if (utf16 && Has(at + 3))
                     return new KeyProof($"{keys[i]} holds text, and this file stores text as {encoding}, which SQLite orders by its bytes rather than by character; choose a numeric or blob key.");
+                // The merge trims trailing spaces from this key (the other side pads, or is fixed-length) while SQLite orders it
+                // with them: 'a' and 'a ' would be one key, 'ab' || char(9) would come before 'ab ' (OPEN-ITEMS 2026-12-09).
+                if (trimmed[i] && Has(at + 6))
+                    return new KeyProof($"{keys[i]} holds text ending in a space, which the other side ignores at the end of a key while SQLite orders by it, so the two cannot line such keys up. Trim the key values, or choose another key.");
                 // A real of 2^53 or more beside integers (or against a typed number) has no exact order in its text form.
                 if (Has(at + 5) && (Has(at + 1) || request.WantClasses[i]))
                     return new KeyProof(BigReals(keys[i], Has(at + 1) ? "integers" : "the other side's exact numbers"));

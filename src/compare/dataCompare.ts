@@ -70,7 +70,9 @@ export function diffTone(kind: number, mask: Uint8Array | null, meta: { bit: num
 export function classMark(cls: number | null, text: string | null): string | null {
   if (cls !== 3 || text == null) return null; // StorageClass.Text
   const t = text.trim();
-  const numeric = t !== "" && !Number.isNaN(Number(t));
+  // A real's text as the grid shows it: a finite number, or SQLite's own "Inf" / "-Inf". "Infinity" or "1e999" (which
+  // Number() reads as an infinity) is no form SQLite prints a number in.
+  const numeric = (t !== "" && Number.isFinite(Number(t))) || t === "Inf" || t === "-Inf";
   return numeric || /^0x[0-9a-f]*$/i.test(t) ? "‹text›" : null;
 }
 

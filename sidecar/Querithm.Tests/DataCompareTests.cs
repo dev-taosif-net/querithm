@@ -503,10 +503,11 @@ public class DataCompareTests
     /// side's ORDER BY read (the source's text names [s]).
     /// </summary>
     static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, Fakes.FakeDbProvider Provider, DataCompareStart Start, string Sid)> StartFakeCompare(
-        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read)
+        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit(), CloseAbortsCommand = true };
         provider.Handler = (cmd, ct) => cmd.CommandText.Contains("ORDER BY") ? read(cmd, cmd.CommandText.Contains("[s]"), ct) : Task.FromResult(Fakes.FakeResult.None);
+        setup?.Invoke(provider);
         var notifier = new CapturingNotifier();
         var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), new StalledBatches(), notifier,
             Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
@@ -587,6 +588,56 @@ public class DataCompareTests
         }, CancellationToken.None);
         Assert.False((await CompareDone(notifier, again.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
         Assert.DoesNotContain(stuck, used);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09 (compare minor 6): on Oracle the cancel of an unread rest (CancelUnread) may make the read's
+    /// ROLLBACK fail, leaving its read-only transaction open. The pool reads the state on return and discards such a
+    /// connection, so it is never handed to the next borrower inside that transaction; when the rollback works, the
+    /// connection goes back to the pool and is used again.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cancelled_read_whose_rollback_fails_is_discarded_and_one_whose_rollback_works_is_kept(bool rollbackFails)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Fakes.FakeDbConnection? reader = null;
+        var (services, notifier, provider, start, sid) = await StartFakeCompare(async (cmd, source, ct) =>
+        {
+            if (!source) return Table([]);
+            reader = cmd.Fake;
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return Fakes.FakeResult.None;
+        }, p => p.Transactions = new Fakes.FakePgTransactions()); // read-only transactions, as Oracle's reads have
+        await using var _ = services;
+        await entered.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var inner = provider.Handler;
+        provider.Handler = (cmd, ct) => rollbackFails && cmd.CommandText == "ROLLBACK"
+            ? throw new InvalidOperationException("ORA-01013: user requested cancel of current operation")
+            : inner(cmd, ct);
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        var end = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(5));
+        while (rollbackFails && reader!.DisposeCount == 0 && DateTime.UtcNow < end) await Task.Delay(10);
+        Assert.Equal(rollbackFails ? 1 : 0, reader!.DisposeCount);
+
+        // The next compare reads on the kept connection, never on the discarded one.
+        var used = new System.Collections.Concurrent.ConcurrentBag<Fakes.FakeDbConnection>();
+        provider.Handler = (cmd, ct) =>
+        {
+            used.Add(cmd.Fake);
+            return Task.FromResult(cmd.CommandText.Contains("ORDER BY") ? Table([]) : Fakes.FakeResult.None);
+        };
+        var again = await services.DataCompare.StartAsync(new DataCompareParams
+        {
+            Source = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "s" },
+            Target = new DataCompareSide { SessionId = sid, Database = "db", Schema = "dbo", Table = "t" },
+            Key = ["id"],
+        }, CancellationToken.None);
+        Assert.False((await CompareDone(notifier, again.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        Assert.Equal(!rollbackFails, used.Contains(reader));
     }
 
     [Fact]
