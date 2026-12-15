@@ -143,7 +143,8 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
 
     /// <summary>
     /// What each view and routine reads, from its text (CockroachDB leaves <c>pg_depend</c> empty): tables, views,
-    /// sequences and routines it names, found on tokens. A cheap whole-word check comes first. A name with another
+    /// sequences and routines it names, found on tokens. A cheap whole-word check comes first: each definition's words are
+    /// read once and every name is looked up in them (before, each name scanned the whole text). A name with another
     /// database's part (<c>otherdb.public.t</c>) is no reference to this database's object (OPEN-ITEMS 2026-12-09).
     /// </summary>
     static List<ModelModule> WithReferences(List<ModelModule> modules, ModelTable[] tables, ModelSequence[] sequences, string database)
@@ -166,9 +167,10 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
                 SchemasOf = n => bySchema.GetValueOrDefault(n) ?? [],
             };
             var refs = new List<ModelRef>(m.References);
+            var words = RefText.Words(def);
             foreach (var (schema, name, kind) in targets)
             {
-                if ((schema == m.Schema && name == m.Name) || !RefText.ContainsWord(def, name)) continue;
+                if ((schema == m.Schema && name == m.Name) || !RefText.MayContain(def, words, name)) continue;
                 if (finder.Find(def, new RefTarget(kind, schema, name), ctx).Hits.Any(h => !h.Definition)) refs.Add(new ModelRef(schema, name));
             }
             return m with { References = refs.Distinct().ToArray() };

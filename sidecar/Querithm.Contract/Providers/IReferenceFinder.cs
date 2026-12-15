@@ -73,6 +73,31 @@ public static class RefText
     }
 
     public static bool ContainsWord(string text, string name) => ContainsWord(text, name, 0, text.Length);
+
+    /// <summary>
+    /// The whole words of <paramref name="text"/> (runs of the characters <see cref="ContainsWord(string, string)"/> counts
+    /// as part of a word), case-insensitive: read once, a name made only of word characters is then looked up instead of
+    /// scanned for (<see cref="MayContain"/>), with the same answer.
+    /// </summary>
+    public static HashSet<string> Words(string text)
+    {
+        var words = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < text.Length;)
+        {
+            if (!Part(text[i])) { i++; continue; }
+            var start = i;
+            while (i < text.Length && Part(text[i])) i++;
+            words.Add(text[start..i]);
+        }
+        return words;
+    }
+
+    /// <summary>
+    /// <see cref="ContainsWord(string, string)"/> through <paramref name="words"/> (<see cref="Words"/> of the same text) for a
+    /// name made only of word characters; any other name is scanned for as before.
+    /// </summary>
+    public static bool MayContain(string text, HashSet<string> words, string name) =>
+        name.Length > 0 && name.All(Part) ? words.Contains(name) : ContainsWord(text, name);
 }
 
 public interface IReferenceFinder
