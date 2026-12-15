@@ -1,4 +1,4 @@
-// Phase D5 (hidden engine): the ClickHouse highlighter and editor configuration, as the sidecar's ClickHouseTokenizer reads
+// Phase D5: the ClickHouse highlighter and editor configuration, as the sidecar's ClickHouseTokenizer reads
 // the text: '' strings with backslash escapes, `` and "" names (backslash escapes too), $tag$ heredocs, {name:Type}
 // parameters, nesting block comments, `--` and `# ` comments. Names are case-sensitive; keywords are not.
 import type * as Monaco from "monaco-editor";

@@ -127,7 +127,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # D4 S13: --profile oracle adds Oracle Free (about 2 GB RAM, a few minutes to its first healthy check): the Oracle
       # integration suites and the bench's Oracle metrics need it, and without it every one of them failed to connect.
-      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite; the hidden engine's).
+      # Phase D6: --profile cockroach adds the CockroachDB single node (its integration suite).
       # D7: --profile tidb adds the TiDB 8.5 single server (unistore, about 300 MB RAM) for the TiDB suites; the PD / TiKV
       # cluster (--profile tidb-cluster) runs in the opt-in tidb-cluster job below.
       # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and

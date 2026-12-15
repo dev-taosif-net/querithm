@@ -16,8 +16,8 @@ namespace Querithm.Tests.Integration;
 
 /// <summary>
 /// Phase D7 against the pinned TiDB 8.5.8 single server (QUERITHM_IT=1; <c>docker compose -p querithm-fixture -f
-/// scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb</c>): the hidden engine exposed by the dev setting,
-/// as the shipped build would expose it. Each test owns its tables (prefix per test), so the classes run in parallel.
+/// scripts/bench/docker/compose.yml --profile tidb up -d --wait tidb</c>), registered as the shipped build registers it
+/// (exposed since 2026-12-14). Each test owns its tables (prefix per test), so the classes run in parallel.
 /// </summary>
 public sealed class TiDbIntegrationTests
 {
