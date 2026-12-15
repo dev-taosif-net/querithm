@@ -19,16 +19,8 @@ namespace Querithm.Providers.ClickHouse;
 /// </summary>
 public sealed class ClickHouseMetadata : IMetadataProvider
 {
-    internal static long Hash(params string?[] parts)
-    {
-        var h = 14695981039346656037UL;
-        foreach (var part in parts)
-        {
-            foreach (var b in Encoding.UTF8.GetBytes(part ?? "\0null")) { h ^= b; h *= 1099511628211UL; }
-            h ^= 0x1F; h *= 1099511628211UL;
-        }
-        return (long)(h & long.MaxValue);
-    }
+    /// <summary>Stable ids and markers: <see cref="ObjectIds.Hash"/> (length-prefixed parts, FNV-1a, 63 bits).</summary>
+    internal static long Hash(params string?[] parts) => ObjectIds.Hash(parts);
 
     /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
     internal static long IdOf(string database, string name) => ObjectIds.Safe(Hash(database, "rel", name));
