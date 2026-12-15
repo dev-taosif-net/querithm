@@ -1245,8 +1245,10 @@ try {
   // in the status bar, then opens exactly one tab; a second time, Cancel on the status item stops it and no tab opens.
   {
     console.log("[step] Script as ▸ CREATE: Scripting…, then one tab; Cancel opens none");
-    const title = "CREATE Customers"; // the strip hides ".sql"
-    const scriptTabs = () => page.evaluate((t) => [...document.querySelectorAll("[data-q-tab-title]")].filter((x) => x.textContent?.trim().replace(/\.sql$/, "") === t).length, title);
+    // The strip writes the verb in its own element before the name, and no ".sql".
+    const title = "CREATE Customers";
+    const scriptTabs = () => page.evaluate((t) => [...document.querySelectorAll(".dv-tab .q-tab-l1")].filter((l) =>
+      [".q-tab-verb", "[data-q-tab-title]"].map((s) => l.querySelector(s)?.textContent?.trim() ?? "").join(" ") === t).length, title);
     // Sch-M on dbo.Customers until ROLLBACK: catalog reads of the table wait on it (the sidecar's lock limit is 10 s).
     const holdCustomers = (seconds) => sqlBg(`BEGIN TRAN; ALTER TABLE dbo.Customers ADD smoke_script_hold int NULL; WAITFOR DELAY '00:00:0${seconds}'; ROLLBACK;`);
     const scriptCreate = async () => {
