@@ -151,6 +151,35 @@ describe("Oracle: a table over a database link is not the local table (audit low
   it("still: the local table resolves", () => {
     expect(has(run("SELECT o.| FROM orders o", "oracle"), "ORDER_ID")).toBe(true);
   });
+  // OPEN-ITEMS 2026-12-08: two places still read `emp@remote` as the local table.
+  it("INSERT INTO a remote table lists no local column, and neither does the column picker", async () => {
+    for (const sql of ["INSERT INTO orders@remote (|", "INSERT INTO app.orders@remote.example.com (|", "INSERT INTO orders@remote (order_id, |"]) {
+      const items = run(sql, "oracle");
+      expect(has(items, "TOTAL"), `${sql}: ${labels(items)}`).toBe(false);
+      expect(has(items, "(all columns)"), sql).toBe(false);
+    }
+    expect(scan("INSERT INTO orders@remote (", 26, "oracle").insertTarget?.remote).toBe(true);
+    const { columnChoices } = await import("../../columnPicker");
+    expect(columnChoices("INSERT INTO orders@remote (", 26, "oracle", IDX.oracle)).toBeNull();
+    // Still: the local table's list.
+    expect(has(run("INSERT INTO orders (|", "oracle"), "TOTAL")).toBe(true);
+    expect(columnChoices("INSERT INTO orders (", 19, "oracle", IDX.oracle)).not.toBeNull();
+  });
+  it("hover and go-to-definition do not take a remote name for the local table", async () => {
+    const { resolveObjectAt } = await import("../sqlText");
+    const at = (sql: string) => {
+      const i = sql.indexOf("|");
+      return resolveObjectAt(sql.slice(0, i) + sql.slice(i + 1), i, "oracle", IDX.oracle);
+    };
+    expect(at("SELECT * FROM ord|ers@remote")).toBeNull();
+    expect(at("SELECT * FROM app.ord|ers@remote")).toBeNull();
+    expect(at("SELECT * FROM orders@remote WHERE tot|al = 1")).toBeNull();
+    expect(at("SELECT o.tot|al FROM orders@remote o")).toBeNull();
+    expect(at("SELECT orders.tot|al FROM orders@remote")).toBeNull();
+    // Still: the local table and its columns.
+    expect(at("SELECT * FROM ord|ers")?.object?.name).toBe("ORDERS");
+    expect(at("SELECT o.tot|al FROM orders o")?.column?.name).toBe("TOTAL");
+  });
   it("scan keeps the alias after the link and marks the reference remote", () => {
     const text = "SELECT o.x FROM orders@remote o WHERE ";
     const s = scan(text, text.length, "oracle");
@@ -189,6 +218,27 @@ describe("DuckDB: star modifiers in a CTE or derived table (audit low item)", ()
     const items = run("WITH x AS (SELECT * FROM orders) SELECT x.| FROM x", "duckDb");
     for (const m of ["order_id", "customer_id", "total", "status"]) expect(has(items, m), labels(items)).toBe(true);
   });
+  // OPEN-ITEMS 2026-12-08 (3): a named item beside the star was lost, so only the star's columns were offered.
+  it.each([
+    ["WITH x AS (SELECT total * 2 AS y, * EXCLUDE (status) FROM orders) SELECT x.| FROM x", ["y", "order_id", "total"], ["status"]],
+    ["WITH x AS (SELECT * EXCLUDE (status), total * 2 AS y FROM orders) SELECT x.| FROM x", ["y", "order_id"], ["status"]],
+    ["SELECT d.| FROM (SELECT upper(status) AS s, * EXCLUDE (status) FROM orders) d", ["s", "order_id"], ["status"]],
+  ])("a named item beside a modified star keeps its column: %s", (sql, must, mustNot) => {
+    const items = run(sql, "duckDb");
+    for (const m of must) expect(has(items, m), `${m} in ${labels(items)}`).toBe(true);
+    for (const m of mustNot) expect(has(items, m), `${m} in ${labels(items)}`).toBe(false);
+  });
+});
+
+describe("a named select item beside the star keeps its column in a CTE or derived table, every engine", () => {
+  for (const d of ENGINES) {
+    it(d, () => {
+      const cte = run("WITH x AS (SELECT total AS y, * FROM orders) SELECT x.| FROM x", d);
+      for (const m of ["y", N(d, "order_id"), N(d, "status")]) expect(has(cte, m), `${m} in ${labels(cte)}`).toBe(true);
+      const derived = run("SELECT q.| FROM (SELECT *, total AS y FROM orders) q", d);
+      for (const m of ["y", N(d, "order_id")]) expect(has(derived, m), `${m} in ${labels(derived)}`).toBe(true);
+    });
+  }
 });
 
 // OPEN-ITEMS 2026-12-08: tier 1 lexed MySQL by dialect alone, so under the server's ANSI_QUOTES `"o"` read as a string

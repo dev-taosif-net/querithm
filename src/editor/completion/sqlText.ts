@@ -466,6 +466,13 @@ export function wordSpanAt(text: string, offset: number, dialect: Dialect): { st
   }
 }
 
+/** Whether a database link's `@` follows the name ending at `end` (Oracle `emp@remote`). */
+function linkFollows(text: string, end: number, dialect: Dialect): boolean {
+  const T = getStream(text, dialect).code;
+  const t = T[lastStartingBefore(T, end) + 1];
+  return t !== undefined && t.start === end && t.kind === "operator" && t.value === "@";
+}
+
 export interface ResolvedAt {
   object?: SnapObject;
   column?: { table: SnapObject; name: string };
@@ -482,6 +489,8 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
     const cur = parts[parts.length - 1];
     if (VARIABLE_PREFIXES[d].some((p) => cur.startsWith(p))) return { variable: cur };
     if (!schema) return null;
+    // Oracle `emp@remote` / `app.emp@remote.domain`: the name of another database's object, never the local one.
+    if (d === "oracle" && linkFollows(text, id.end, d)) return null;
     const ctx = scan(text, id.start, d);
     const tables = ctx.tablesInScope;
     const findInScope = (q: string) =>
@@ -497,9 +506,11 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       if (t) {
         const o = resolveTable(schema, t);
         if (o) return { object: o };
-        if (t.isCte || t.isDerived) return null;
+        if (t.isCte || t.isDerived || t.remote) return null;
       }
       for (const tt of tables) {
+        // A remote table's columns are unknown: a bare name is no column of the local table of its name.
+        if (tt.remote) continue;
         const r = colOf(resolveTable(schema, tt), p);
         if (r) return r;
       }
@@ -512,7 +523,7 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       if (t) {
         const r = colOf(resolveTable(schema, t), b);
         if (r) return r;
-        if (t.isCte || t.isDerived) return null;
+        if (t.isCte || t.isDerived || t.remote) return null;
       }
       const o = findObject(schema, b, a, ALL_KINDS);
       if (o) return { object: o };

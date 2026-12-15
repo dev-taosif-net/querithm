@@ -1524,7 +1524,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       // Without a screen reader the pane keeps its table.
       support = 1;
       const again = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.label.label === "Orders");
-      expect(P.resolveCompletionItem(again).documentation.value).toContain("| Column |");
+      expect((P.resolveCompletionItem(again).documentation as { value: string }).value).toContain("| Column |");
     } finally {
       delete E.EditorOption;
       delete E.AccessibilitySupport;

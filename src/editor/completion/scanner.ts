@@ -2,7 +2,7 @@
 // Work per call: one cached/incremental token stream, a backward boundary search from the cursor, a forward
 // statement split over the enclosing statement only, and one analysis pass over that statement.
 import type { Dialect } from "../../ipc/contract";
-import type { Clause, CursorContext, SchemaIndex, StarMods, TableInScope } from "./types";
+import type { Clause, CursorContext, SchemaIndex, StarExtra, StarMods, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
 import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
 import {
@@ -810,7 +810,8 @@ const SET_OPERATORS = new Set(["UNION", "EXCEPT", "INTERSECT", "MINUS"]);
 
 interface InsertInfo {
   kw: number;
-  target?: { name: string; schema?: string };
+  /** `remote`: Oracle `emp@remote`, another database's table (never the local one of the same name). */
+  target?: { name: string; schema?: string; remote?: boolean };
   targetEnd: number;
   colsOpen: number;
   colsClose: number;
@@ -840,6 +841,10 @@ class Analyzer {
   private readonly starMods = new Map<number, StarMods>();
   /** Set by projection: the modifiers of the `*` that made it return undefined (DuckDB), else undefined. */
   private projStarMods: StarMods | undefined;
+  /** Set by projection when it returns undefined for a star: the named items beside it (TableInScope.starExtra). */
+  private projStarExtra: StarExtra[] | undefined;
+  /** The named items beside a derived table's or CTE body's `*`, by the same key as starMods. */
+  private readonly starExtra = new Map<number, StarExtra[]>();
   readonly refs: Ref[] = [];
   /** Every named reference parseRef read, in order; a PIVOT's source stays here after it leaves `refs`. */
   readonly named: Ref[] = [];
@@ -927,6 +932,22 @@ class Analyzer {
     items.push([itemStart, i]);
     const cols: string[] = [];
     this.projStarMods = undefined;
+    this.projStarExtra = undefined;
+    // A star item makes the list unknown here (its columns are its sources'); the named items beside it are kept as
+    // extras (projStarExtra), so `SELECT y, * …` still offers y.
+    let star = false;
+    const extra: StarExtra[] = [];
+    const named = (nm: string) => {
+      if (star) extra.push({ name: nm, after: true, ...(this.itemQuoted ? { quoted: true } : {}) });
+      else { cols.push(nm); if (this.itemQuoted) quoted?.push(nm); }
+    };
+    const unknown = () => {
+      // The items before the star were pushed to `cols` (and `quoted`): they are extras too.
+      const quotedBefore = new Set(quoted ?? []);
+      this.projStarExtra = [...cols.map((name) => (quotedBefore.has(name) ? { name, quoted: true } : { name })), ...extra];
+      if (quoted) for (const name of cols) { const k = quoted.lastIndexOf(name); if (k >= 0) quoted.splice(k, 1); }
+      return undefined;
+    };
     for (const [x, y] of items) {
       if (this.skip >= x && this.skip < y) continue;
       // DuckDB `* EXCLUDE (a)`, `t.* RENAME (a AS b)`, `* REPLACE (expr AS a)`: the star's columns, changed by the
@@ -939,15 +960,16 @@ class Analyzer {
           // b.*`), they would drop b's columns too, so the list is left to tier 2, which reads each item (review 2026-12-08).
           if (items.some(([u, v]) => u !== x && (this.starModifiers(u, v) !== undefined || this.isStarItem(u, v)))) return [];
           this.projStarMods = mods;
-          return undefined;
+          star = true;
+          continue;
         }
       }
       this.itemQuoted = false;
       const nm = this.itemName(x, y);
-      if (nm === "*") return undefined;
-      if (nm) { cols.push(nm); if (this.itemQuoted) quoted?.push(nm); }
+      if (nm === "*") { star = true; continue; }
+      if (nm) named(nm);
     }
-    return cols;
+    return star ? unknown() : cols;
   }
 
   /**
@@ -1159,6 +1181,7 @@ class Analyzer {
             if (!cols) {
               this.cteStar.set(name.toLowerCase(), i);
               if (this.projStarMods) this.starMods.set(i, this.projStarMods);
+              if (this.projStarExtra?.length) this.starExtra.set(i, this.projStarExtra);
             }
             break;
           }
@@ -1195,7 +1218,7 @@ class Analyzer {
     const ref = this.parseRef(j, "insert", true);
     const targetEnd = ref ? ref.endIdx : -1;
     const colsOpen = ref && isPunct(T[targetEnd + 1], "(") && W(T[targetEnd + 2]) !== "SELECT" ? targetEnd + 1 : -1;
-    this.setInsert(i, ref ? { name: ref.name, schema: ref.schema } : undefined, targetEnd, colsOpen);
+    this.setInsert(i, ref ? { name: ref.name, schema: ref.schema, ...(ref.remote ? { remote: true } : {}) } : undefined, targetEnd, colsOpen);
   }
 
   private parseAlias(n: number): { alias?: string; aliasQuoted?: boolean; cols?: string[]; qcols?: string[]; next: number } {
@@ -1328,7 +1351,8 @@ class Analyzer {
       let cols: string[] | undefined;
       const qcols: string[] = [];
       let starMods: StarMods | undefined;
-      if (inner === "SELECT") { cols = this.projection(j + 1, m, qcols); starMods = this.projStarMods; }
+      let starExtra: StarExtra[] | undefined;
+      if (inner === "SELECT") { cols = this.projection(j + 1, m, qcols); starMods = this.projStarMods; starExtra = this.projStarExtra; }
       else if (inner === "WITH") {
         for (let x = j + 2; x < m; x++) {
           if (isPunct(T[x], "(")) { const mm = this.match(x); if (mm < 0) break; x = mm; continue; }
@@ -1350,6 +1374,7 @@ class Analyzer {
       if (inner === "SELECT" && !cols && !al.cols) {
         ref.starOpen = j;
         if (starMods) this.starMods.set(j, starMods);
+        if (starExtra?.length) this.starExtra.set(j, starExtra);
       }
       ref.derivedOpen = j;
       ref.derivedClose = m;
@@ -1660,6 +1685,8 @@ class Analyzer {
         if (sources.length) t.starSources = sources;
         const mods = this.starMods.get(star);
         if (mods) t.starMods = mods;
+        const extra = this.starExtra.get(star);
+        if (extra) t.starExtra = extra;
       }
       out.push(t);
     }
@@ -1978,6 +2005,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
   const ins = an.insert;
   if (ins?.target) {
     ctx.insertTarget = ins.target.schema !== undefined ? { name: ins.target.name, schema: ins.target.schema } : { name: ins.target.name };
+    if (ins.target.remote) ctx.insertTarget.remote = true;
     if (ins.colsOpen >= 0) ctx.insertColumnList = ins.cols;
   }
   if (k < loc.start || loc.afterCursor) return ctx;

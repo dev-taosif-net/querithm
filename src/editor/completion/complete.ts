@@ -944,6 +944,15 @@ class Builder {
         const cols: ColInfo[] = [];
         const drop = new Set((t.starMods?.exclude ?? []).map((n) => n.toLowerCase()));
         const rename = new Map((t.starMods?.rename ?? []).map(([a, b]) => [a.toLowerCase(), b]));
+        // Named items beside the star (`SELECT total AS y, * …`): their own columns, where they were written.
+        const extra = (after: boolean) => {
+          for (const x of t.starExtra ?? []) {
+            if (!!x.after !== after || seen.has(x.name.toLowerCase())) continue;
+            seen.add(x.name.toLowerCase());
+            cols.push({ name: x.name, fromSource: true, quoted: !!x.quoted });
+          }
+        };
+        extra(false);
         for (const src of t.starSources) {
           for (const c of this.columnsOf(src).cols) {
             const key = c.name.toLowerCase();
@@ -954,6 +963,7 @@ class Builder {
             cols.push(to === undefined ? c : { name: to, fromSource: true });
           }
         }
+        extra(true);
         return { cols, display: t.name };
       }
       const quoted = new Set(t.quotedColumns ?? []);
@@ -1421,14 +1431,15 @@ class Builder {
     const t = this.ctx.insertTarget;
     if (t) {
       return this.ctx.tablesInScope.find((x) => eq(x.name, t.name) && (t.schema === undefined || eq(x.schema, t.schema)))
-        ?? { name: t.name, ...(t.schema !== undefined ? { schema: t.schema } : {}), isCte: false, isDerived: false };
+        ?? { name: t.name, ...(t.schema !== undefined ? { schema: t.schema } : {}), ...(t.remote ? { remote: true } : {}), isCte: false, isDerived: false };
     }
     return this.ctx.tablesInScope.find((x) => !x.isDerived);
   }
 
   private insertTargetObject(): SnapObject | undefined {
     const t = this.ctx.insertTarget;
-    if (!t || !this.idx) return undefined;
+    // Oracle `INSERT INTO emp@remote (|`: another database's table, whose columns are unknown, never the local EMP.
+    if (!t || !this.idx || t.remote) return undefined;
     const cte = t.schema === undefined ? this.ctx.ctes.find((c) => eq(c.name, t.name)) : undefined;
     if (cte) return { id: -1, schema: "", name: cte.name, kind: "view", columns: (cte.columns ?? []).map((name, i) => ({ name, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: i + 1 })) };
     return findObject(this.idx, t.name, t.schema, KIND_SETS.dml);

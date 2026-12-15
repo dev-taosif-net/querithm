@@ -8,6 +8,9 @@ export type Clause =
 
 export interface StarMods { exclude: string[]; rename: [string, string][] }
 
+/** A named select item beside a `*` (TableInScope.starExtra): its name, written quoted or not, after the star or before. */
+export interface StarExtra { name: string; quoted?: boolean; after?: boolean }
+
 export interface TableInScope {
   name: string;
   schema?: string;
@@ -33,6 +36,11 @@ export interface TableInScope {
   starSources?: TableInScope[];
   /** DuckDB modifiers of that `*`: the columns EXCLUDE drops, and RENAME's old → new names. */
   starMods?: StarMods;
+  /**
+   * The named items beside that `*` (`SELECT total AS y, * …`): columns of their own, before or after the star's as
+   * written (OPEN-ITEMS 2026-12-08 (3): they were lost, only the star's columns were offered).
+   */
+  starExtra?: StarExtra[];
   /** How deeply nested the query level that names it is (0: the statement's own); an inner name hides an outer one. */
   depth?: number;
   /** Oracle `name@link`: an object of another database, whose columns are unknown; never resolved locally. */
@@ -58,8 +66,8 @@ export interface CursorContext {
   execTarget?: string;
   /** Parameter names already written in the EXEC argument list. */
   execArgsUsed?: string[];
-  /** INSERT INTO target for insertColumns/values. */
-  insertTarget?: { name: string; schema?: string };
+  /** INSERT INTO target for insertColumns/values; `remote`: Oracle `emp@remote` (its columns are unknown). */
+  insertTarget?: { name: string; schema?: string; remote?: boolean };
   /** Cursor is inside a string or comment: offer nothing. */
   inStringOrComment: boolean;
   /**

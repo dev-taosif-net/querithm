@@ -46,6 +46,8 @@ export function columnChoices(text: string, offset: number, dialect: Dialect, sc
   const col = (c: SnapColumn, insert: string): PickerColumn => ({ name: c.name, insert, type: c.type, nullable: c.nullable, pk: c.pk });
 
   if (ctx.clause === "insertColumns" && ctx.insertTarget) {
+    // Oracle `emp@remote`: another database's table, whose columns the snapshot does not hold.
+    if (ctx.insertTarget.remote) return null;
     const found = findObject(schema, ctx.insertTarget.name, ctx.insertTarget.schema);
     const obj = found && synonymTarget(schema, found);
     if (!obj?.columns?.length) return null;
