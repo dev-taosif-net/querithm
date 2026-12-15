@@ -36,12 +36,20 @@ const textOf = (r: ActivityRow, m: MonitorModel) => {
 
 const blockers = (r: ActivityRow) => (r.blockedByNote ? `${r.blockedByNote}` : r.blockedBy.length ? r.blockedBy.join(", ") : "");
 
+/** A session number with its instance: CockroachDB's 32-hex session id shortened to its first 8 digits, else as reported. */
+export function idWithInstance(r: ActivityRow): string {
+  const inst = r.key.instance;
+  if (!inst) return String(r.key.id);
+  return `${r.key.id} · ${escapeForDisplay(/^[0-9a-f]{32}$/.test(inst) ? `${inst.slice(0, 8)}…` : inst)}`;
+}
+
 /** The character width the COLUMNS widths were set for: 12 px text at 0.6 em (SessionsPane scales them by the grid font). */
 export const SESSIONS_DESIGN_ADVANCE = 7.2;
 
 export const COLUMNS: Column[] = [
   // ClickHouse: a row is one running query (HTTP keeps no session); its number is derived from the query id.
-  { id: "spid", title: "Session", width: 70, value: (r) => r.key.id, display: (r) => String(r.key.id), titles: { clickHouse: "Query" } },
+  // Two rows with one number (CockroachDB's id is a hash of its session id) also show what tells them apart.
+  { id: "spid", title: "Session", width: 70, value: (r) => r.key.id, display: (r, m) => (m.sharesId(r) ? idWithInstance(r) : String(r.key.id)), titles: { clickHouse: "Query" } },
   { id: "login", title: "Login", width: 110, value: (r) => r.login, display: (r) => escapeForDisplay(text(r.login)) },
   { id: "database", title: "Database", width: 110, value: (r) => r.database, display: (r) => escapeForDisplay(text(r.database)) },
   { id: "status", title: "Status", width: 110, value: (r) => r.status, display: (r) => (r.rollingBack ? `rolling back${r.rollbackPercent != null ? ` ${Math.round(r.rollbackPercent)}%` : ""}` : r.status) },
@@ -191,6 +199,7 @@ export class MonitorModel {
       this.received = true;
       this.byKey = new Map(s.sessions.map((r) => [keyOf(r.key), r]));
       this.blockerIds = null;
+      this.sharedIds = null;
       this.blocking = s.blocking ?? null;
       this.rows = this.view();
       if (this.selectedKey && !this.byKey.has(this.selectedKey)) {
@@ -291,6 +300,20 @@ export class MonitorModel {
       this.blockerIds = ids;
     }
     return this.blockerIds.has(r.key.id);
+  }
+
+  /** Session ids two rows of the latest snapshot share (CockroachDB's 31-bit hash of its session id, or the same
+   *  connection id on two TiDB servers): built once per snapshot, so the grid can tell those rows apart. */
+  private sharedIds: Set<number> | null = null;
+
+  sharesId(r: ActivityRow) {
+    if (!this.sharedIds) {
+      const seen = new Set<number>();
+      const shared = new Set<number>();
+      for (const o of this.byKey.values()) (seen.has(o.key.id) ? shared : seen).add(o.key.id);
+      this.sharedIds = shared;
+    }
+    return this.sharedIds.has(r.key.id);
   }
 
   setFilters(f: Partial<Filters>) {

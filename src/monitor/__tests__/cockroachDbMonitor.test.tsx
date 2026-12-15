@@ -6,9 +6,11 @@ import { cleanup, render, screen } from "@testing-library/react";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn(async () => ({})) }));
 vi.mock("../../ipc/client", () => ({ rpc, onNotify: () => () => {}, onSidecarStatus: () => () => {} }));
+vi.mock("../../plans/PlanView", () => ({ PlanDiagram: () => <div data-testid="plan" /> }));
 vi.mock("../../app/actions", () => ({ newQueryTab: vi.fn(), txAction: vi.fn(), workspaceHooks: { activate: vi.fn() }, activeTabState: () => undefined }));
 
-import { MonitorModel } from "../model";
+import { COLUMNS, MonitorModel, idWithInstance } from "../model";
+import { SidePanel } from "../SidePanel";
 import { TopQueriesPane } from "../Tables";
 import { OverviewStrip } from "../OverviewStrip";
 import { KillDialog, sessionLabel } from "../KillDialog";
@@ -73,6 +75,27 @@ describe("CockroachDB activity monitor (D6)", () => {
     expect(sessionLabel("pg", { id: 66, instance: SESSION })).toBe("66");
     render(<KillDialog model={model()} row={row()} mode="terminateSession" prod={false} engine="cockroachDb" onClose={() => {}} />);
     expect(screen.getByText(`Terminate session 1234567 (session ${SESSION})?`)).toBeTruthy();
+  });
+
+  it("two sessions whose ids collide show their session ids in the grid; a unique id stays a number", () => {
+    // The id is a 31-bit hash of the 128-bit session id (OPEN-ITEMS 2026-12-09): rows that share it are told apart.
+    const OTHER = "18ef60c2273f5be2000000000000aaaa";
+    const m = model();
+    m.apply({
+      monitorId: "m", at: Date.now(), seq: 2, lagMs: 0, connectionCount: 1, throttled: false, paused: false, connection: "connected", status: [],
+      sessions: [row(), row({ key: { id: 1234567, instance: OTHER } }), row({ key: { id: 42, instance: "18ef60c2273f5be2000000000000bbbb" } })],
+    } as never);
+    const spid = COLUMNS.find((c) => c.id === "spid")!;
+    const shown = m.rows.map((r) => spid.display(r, m));
+    expect(shown).toContain("1234567 · 18ef60c2…");
+    expect(shown.filter((s) => s.startsWith("1234567 · "))).toHaveLength(2);
+    expect(shown).toContain("42");
+    expect(idWithInstance(row({ key: { id: 8, instance: "10.0.0.2:10080" } }))).toBe("8 · 10.0.0.2:10080"); // TiDB: the server
+  });
+
+  it("the side panel header names CockroachDB's session id", () => {
+    render(<SidePanel model={model()} view={{ kind: "detail", row: row() }} engine="cockroachDb" profileId="p" onClose={() => {}} />);
+    expect(screen.getByText(`session 1234567 (session ${SESSION})`)).toBeTruthy();
   });
 
   it("cancel needs a running query; without CANCELQUERY the buttons say which privilege is missing", () => {

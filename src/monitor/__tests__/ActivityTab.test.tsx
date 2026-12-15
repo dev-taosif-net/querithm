@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { forwardRef, useImperativeHandle } from "react";
-import type { ActivityRow, DeadlockProcess, MonitorSnapshot, KillPreview } from "../../ipc/contract";
+import type { ActivityRow, DeadlockEvent, DeadlockProcess, MonitorSnapshot, KillPreview } from "../../ipc/contract";
 
 const { rpc, handlers, gridProps, updateCells, saveExport } = vi.hoisted(() => ({
   rpc: vi.fn(), handlers: new Map<string, (p: unknown) => void>(), gridProps: { current: null as any }, updateCells: vi.fn(), saveExport: vi.fn(),
@@ -349,6 +349,30 @@ describe("Deadlocks pane (B7)", () => {
     render(<DeadlocksPane model={m} profileId="p1" engine="mssql" />);
     await screen.findByTestId("deadlock-graph");
     expect(screen.getByRole("button", { name: /Export \.xdl/ })).toBeTruthy();
+  });
+
+  it("D7: a TiDB deadlock without sessions names its transactions in the rendered card and graph", async () => {
+    // TiDB records no session for a deadlock: the pane renders each process by its transaction id (OPEN-ITEMS 2026-12-09 (c)).
+    const tidb: DeadlockEvent = {
+      id: "10.0.0.1:10080#7", at: 1_000, database: "shop", partial: false, source: "CLUSTER_DEADLOCKS", victims: [],
+      processes: [
+        { id: "471011833050038272", victim: false, text: "UPDATE dl SET v = v + 1 WHERE id = 2" },
+        { id: "471011833050038999", victim: false, text: "UPDATE dl SET v = v + 1 WHERE id = 1" },
+      ],
+      resources: [{ id: "k1", kind: "row lock", object: "dl", owners: [{ processId: "471011833050038272", role: "waiter" }, { processId: "471011833050038999", role: "owner" }] }],
+    } as DeadlockEvent;
+    rpc.mockImplementation(async (method: string) =>
+      method === "monitor.deadlocks" ? { events: [tidb], status: { pane: "deadlocks", state: "ok" }, truncated: false } : null);
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(withDeadlocks()); });
+    render(<DeadlocksPane model={m} profileId="p1" engine="tiDb" />);
+    const graph = await screen.findByTestId("deadlock-graph");
+    expect(graph.textContent).toContain("transaction …50038272");
+    expect(graph.textContent).toContain("transaction …50038999");
+    expect(graph.textContent).not.toContain("session");
+    expect(screen.getByText("transaction 471011833050038272")).toBeTruthy(); // the card: the whole id
+    expect(screen.getByText("transaction 471011833050038999")).toBeTruthy();
+    expect(screen.queryByText(/session \?/)).toBeNull();
   });
 
   it("S4: a process's statement text is shown escaped in its card", async () => {
