@@ -3,7 +3,7 @@ import { Elapsed, useShowAfter } from "./LoadingStatus";
 import { cancelBusy, useBusy } from "./busy";
 
 /**
- * The status bar's "working…" item (plans/2026-12-03-busy-feedback.md): the oldest action that waits on the
+ * The status bar's "working…" item (ARCHITECTURE §16 "Busy feedback for actions"): the oldest action that waits on the
  * background service — the oldest one Cancel can stop, when any can — its seconds after the first one, and how many
  * more run. It appears 180 ms after the action starts, so a quick one never flashes, takes no room and is not spoken.
  * The live region is always mounted (empty when idle) and filled at the same moment, so screen readers hear each label

@@ -832,7 +832,7 @@ describe("Logo", () => {
   });
 });
 
-describe("TopBar and status bar: busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
+describe("TopBar and status bar: busy feedback (ARCHITECTURE §16)", () => {
   afterEach(() => resetBusy());
   /** Starts an action that waits until the returned function is called. */
   function pending(key: string, label: string, source?: string | string[], short?: string) {

@@ -1951,7 +1951,7 @@ describe("Oracle runs", () => {
 });
 
 
-describe("busy feedback (plans/2026-12-03-busy-feedback.md)", () => {
+describe("busy feedback (ARCHITECTURE §16)", () => {
   /** A call the test answers later: rpc(method) waits until `release()`. */
   function hold(method: string, answer: unknown) {
     let release!: () => void;

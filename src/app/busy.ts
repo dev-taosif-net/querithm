@@ -1,4 +1,4 @@
-// Busy feedback for actions that wait on the background service (plans/2026-12-03-busy-feedback.md). One tracker for
+// Busy feedback for actions that wait on the background service (ARCHITECTURE §16 "Busy feedback for actions"). One tracker for
 // every such action: it joins a second click on the same action to the first (one tab, one run), and it tells the
 // status bar and the row or tab the action started from that something is working. The store changes only when an
 // action starts or ends, never per frame; elapsed seconds tick inside the one component that shows them.

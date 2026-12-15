@@ -1,7 +1,7 @@
 namespace Querithm.Core;
 
 /// <summary>
-/// The metadata calls the user can stop (Script as, Modify, Count rows: the status bar's Cancel, busy-feedback plan).
+/// The metadata calls the user can stop (Script as, Modify, Count rows: the status bar's Cancel, §16).
 /// The webview names a call with a <c>CancelId</c>; <c>meta.cancel</c> with that id cancels its token, which the call
 /// passes to the driver like its deadline. A cancel that arrives before its call (the two requests can overtake each
 /// other) is remembered for a short while, so the call starts cancelled instead of running to the end.

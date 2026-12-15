@@ -1505,7 +1505,7 @@ describe.each<Engine>(["mssql", "pg"])("Explorer groups (%s)", (engine) => {
 
 const dbKeyOf = (id: string) => `db:${id}:AppDb`;
 
-describe.each<Engine>(["mssql", "pg"])("Explorer busy rows (%s, plans/2026-12-03-busy-feedback.md)", (engine) => {
+describe.each<Engine>(["mssql", "pg"])("Explorer busy rows (%s, ARCHITECTURE §16)", (engine) => {
   const dflt = engine === "pg" ? "public" : "dbo";
   afterEach(() => resetBusy());
 

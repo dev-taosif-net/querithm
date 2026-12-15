@@ -225,20 +225,21 @@ design decision, or needs a server or platform this machine lacks). The report w
 ## Completion and metadata
 
 - **2026-12-14 · All engines · column suggestions and Enter: what is left after slices 1, 2 and "primary key
-  first".** Plan: [2026-12-14-column-suggestions.md](plans/2026-12-14-column-suggestions.md). (1) The new smoke-ui
+  first".** Slices 1 and 2 are built (ARCHITECTURE §9 "Monaco wiring"); the rest
+  is in [completion-phase2.md](plans/completion-phase2.md#column-suggestions-what-is-left). (1) The new smoke-ui
   checks (`scripts/bench/smoke-ui.mjs`, after "04b-completion-details": WHERE + space opens a list, Enter starts a new
   line, Tab accepts the key, Ctrl+Space + Enter accepts; no focused row after `o.`, the key first) were written but not
   run: Docker was not running. Next: `node scripts/bench/smoke-ui.mjs out/` with the SQL Server fixture. (2) §14 #4b
   read 13–56 ms p95 with the change and 13–18 ms at HEAD in the same session (the machine's slow mode; 2.64 ms in one
   quiet run): no regression shown, none measured either. Next: `dotnet build-server shutdown`, then alternate HEAD and
   new `pnpm bench -- --tier1` on a quiet machine. (3) A space at an expression start now sends a `lang.complete`
-  request (120 ms debounce) where none went before; the count per typed script is not measured (plan slice 2,
-  "Performance"). (4) A column only tier 2 lists (a table the snapshot does not hold yet) is not ordered key first:
+  request (120 ms debounce) where none went before; the count is not measured. Next: count `lang.complete`
+  requests per 1,000 typed characters of a recorded script in `pnpm bench`, as a new §14 row. (4) A column only tier 2 lists (a table the snapshot does not hold yet) is not ordered key first:
   the contract's `CompletionItem` has no key flag (`providers.ts` tier-2 merge, group 4). (5) Release notes for the
   next version need, under Editor: "The column list now opens by itself after WHERE, AND, OR, ON, ORDER BY, GROUP BY
   and in the select list." / "Enter now always starts a new line while a suggestion list is open by itself. Press Tab
   to take the top suggestion, or the arrow keys to pick one." (changes a habit: its own line) / "Primary key columns
-  are listed first." (6) Slices 3–6 of the plan. (7) Review round 2 nits, left as they are (harmless for Enter, but Tab
+  are listed first." (6) Slices C3–C6 of completion-phase2.md. (7) Review round 2 nits, left as they are (harmless for Enter, but Tab
   now accepts the top row there): `src/editor/completion/expressionStart.ts` opens a list after MERGE `WHEN MATCHED
   THEN `, statement-level `IF … THEN ` / `ELSE `, PostgreSQL `SELECT DISTINCT ON ` (a `(` comes next) and T-SQL
   `DECLARE @x int = ` (the scanner reads clause `select`; the top row is `@x` itself); on a tab whose schema is loading

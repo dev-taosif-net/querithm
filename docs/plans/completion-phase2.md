@@ -23,6 +23,7 @@ before done, `/review-fix`, and open items written down.
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
+| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | Planned; C5 partly done |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
@@ -40,6 +41,36 @@ anything.
 - **2, ranking.** Typo tolerance means edit distance 1 and snake_case humps. Everything local, no network.
 - **7, large schemas.** Table names first, then columns per object on demand (or columnar arrays); a session's own view of
   a file database sends only its own objects.
+
+## Column suggestions: what is left
+
+From the column suggestions plan of 2026-12-14 (removed 2026-12-15, in git history). Its slices 1 (Enter starts a new
+line) and 2 (the list opens where an expression starts) and "primary key first" are done: ARCHITECTURE §9 "Monaco
+wiring". Their leftovers are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). C3 and C4 are independent; C6 is
+last.
+
+- **C3, tier-2 column tests per engine.** Sidecar tests only, unless one finds a bug. In `Tier2CorpusTests.cs`: a table
+  with an alias in a schema that is not the default (`FROM saas.t ebi`), bare slots `WHERE |`, `AND |`, `ON |`,
+  `GROUP BY |`, `ORDER BY |`, `SELECT |`, and names typed in upper case, for the six corpus engines. Run the same cases
+  once through `CompletionFilter.Apply` (the corpus skips it), so the 500-item cut is covered. ClickHouse, CockroachDB
+  and TiDB have no tier-2 column test at all: add their first ones, unit level with a fake snapshot.
+- **C4, resolve names as strictly as the server.** Tier 1's `findObject` (`src/editor/completion/schemaIndex.ts`) falls
+  back to a case-folded match the server would refuse. ClickHouse (exact names): `SAAS.T` must not find `saas.t`; offer
+  no columns, and the name as it is stored if it exists. PostgreSQL family: an unquoted `empEmployeeBasicInfo` is not the
+  table stored as `"empEmployeeBasicInfo"`; offer no columns, and the quoted name where the list shows objects. Check
+  that tier 2 does the same (`PgSchema.Find`, `SameSchema`). Cases for every engine, also where folding is right (SQL
+  Server, MySQL by `lower_case_table_names`, SQLite, DuckDB, Oracle's upper-case fold).
+- **C5, column rows.** Primary key first is done. Left: (1) in a subquery, the columns of its own FROM rank above the
+  outer query's (`IN (SELECT | FROM d)` lists the outer ones first today), tier 1 and tier 2. (2) The same detail on
+  every engine: type, `NULL` / `NOT NULL`, PK, and the source as `ebi: saas.empEmployeeBasicInfo`. The PostgreSQL family
+  shows the type only (`PgResolver.cs`), SQL Server has the rest only in the documentation (`Scope.cs`). Run
+  `pnpm bench` (§14 typing / completion path).
+- **C6, a table in another database (MySQL / MariaDB, TiDB, ClickHouse).** `FROM otherdb.t a WHERE |` has no tier-2
+  columns: a request reads one snapshot, the current database's (`PgTier2Completion.cs`, `MySqlCatalog.cs`,
+  `ClickHouseMetadata.cs`). When the qualifier names a known database of the same connection, read that database's
+  snapshot (`SchemaCache`) for the columns; when it is not loaded, the list says so ("Columns of otherdb load after its
+  schema is read") instead of showing nothing, with a test for that path. Integration tests on the MySQL / MariaDB
+  fixture (`QUERITHM_IT=1`).
 
 ## Slice 1a — shared scope, scoped references
 

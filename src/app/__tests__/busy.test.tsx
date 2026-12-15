@@ -19,7 +19,7 @@ afterEach(() => {
   resetBusy();
 });
 
-describe("trackBusy (plans/2026-12-03-busy-feedback.md)", () => {
+describe("trackBusy (ARCHITECTURE §16)", () => {
   it("shows an entry while the work runs and removes it when it ends", async () => {
     const d = deferred<number>();
     const p = trackBusy("k", "Scripting CREATE Orders…", () => d.promise, { short: "Scripting…", source: "src" });
