@@ -142,6 +142,8 @@ public class ProfileModelTests
         var read = store.Get(saved.Id)!;
         Assert.NotNull(read.Unsupported);
         Assert.Contains(value, read.Unsupported);
+        // Only an unknown engine makes Engine a placeholder; an unknown sign-in or location keeps the real one.
+        Assert.Equal(column == "engine" ? true : null, read.UnknownEngine);
         Assert.Throws<ArgumentException>(() => store.Save(read));
     }
 

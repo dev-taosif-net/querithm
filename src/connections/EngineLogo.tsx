@@ -1,6 +1,6 @@
 // Engine marks for connection rows. Inline SVG so the app stays offline (no remote assets).
-import type { Engine, Profile } from "../ipc/contract";
-import { assertNever, DEFAULT_ENGINE, ENGINES, isEngine } from "../engines";
+import type { Engine } from "../ipc/contract";
+import { assertNever, DEFAULT_ENGINE, ENGINES, isEngine, type MarkEngine } from "../engines";
 
 /** The name of the mark drawn for an engine this build does not know (a newer store, a dev-flag engine). */
 export const UNKNOWN_ENGINE_NAME = "Unknown engine";
@@ -31,7 +31,7 @@ export const ENGINE_MARK_COLORS: Record<Engine | "unknown", readonly string[]> =
  * assistive technology, where the engine is said elsewhere or not needed (tab strip). A named mark carries its name in
  * `aria-label` only: a `<title>` as well is read twice by some screen readers.
  */
-export function EngineLogo({ engine, size = 14, mono = false, decorative = false }: { engine: Profile["engine"] | undefined; size?: number; mono?: boolean; decorative?: boolean }) {
+export function EngineLogo({ engine, size = 14, mono = false, decorative = false }: { engine: MarkEngine | undefined; size?: number; mono?: boolean; decorative?: boolean }) {
   const cut = mono ? "var(--q-row-bg, var(--q-panel))" : "#fff";
   // No engine (no connection) shows the default engine's mark, as before engines had traits. A value this build does
   // not know draws a neutral mark under its own name, never another engine's.

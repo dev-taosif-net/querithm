@@ -47,7 +47,7 @@ export const searchTerms = (text: string): string[] => text.toLowerCase().split(
 function haystack(p: Profile): string {
   return [
     p.name, p.host, p.port != null ? String(p.port) : "", p.host && p.port ? `${p.host}:${p.port}` : "", p.file?.displayName,
-    p.groupName, p.username, p.databaseDefault, p.environment, envLabel[p.environment], ...(ENV_WORDS[p.environment] ?? []), ...ENGINE_TERMS[p.engine],
+    p.groupName, p.username, p.databaseDefault, p.environment, envLabel[p.environment], ...(ENV_WORDS[p.environment] ?? []), ...(p.unknownEngine ? ["unknown engine"] : ENGINE_TERMS[p.engine]),
   ].filter(Boolean).join("\n").toLowerCase();
 }
 

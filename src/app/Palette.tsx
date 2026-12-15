@@ -4,8 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useUi, toast, type Toast } from "../store/ui";
 import { useActiveTab } from "../store/tabs";
 import { engineBadge, envColor, envLabel, useProfiles } from "../store/profiles";
-import { dialectOf, engineTraits, isEngine } from "../engines";
-import type { Engine } from "../ipc/contract";
+import { dialectOf, engineTraits, markEngine, type MarkEngine } from "../engines";
 import { EngineLogo, UNKNOWN_ENGINE_NAME } from "../connections/EngineLogo";
 import { useConnections } from "../store/connections";
 import { ensureTabSnapshot, tabSnapKey, useSnapshots } from "../store/snapshots";
@@ -24,7 +23,7 @@ interface Item {
   hint?: string;
   color?: string;
   /** A connection's engine: its mark shows before the label. */
-  engine?: Engine;
+  engine?: MarkEngine;
   /**
    * Lower-case text a query word of 3+ characters may also match, which may repeat the label (a connection: "[pg] dev -
    * sales postgresql …", its old badge, label and engine names, so "postgresql sales" still finds it). A row whose
@@ -178,12 +177,13 @@ export function Palette() {
       list = profiles.map((p) => {
         const label = `${envLabel[p.environment]} - ${p.name}`;
         // An engine this build does not know is searched as "unknown engine", never as the default engine (SQL Server).
-        const traits = isEngine(p.engine) ? engineTraits(p.engine) : undefined;
+        const mark = markEngine(p);
+        const traits = mark === "unknown" ? undefined : engineTraits(p.engine);
         const badge = traits ? engineBadge(p).toLowerCase() : undefined;
         const oldLabel = badge ? `[${badge}] ${label}`.toLowerCase() : label.toLowerCase();
         const names = traits ? `${traits.label} ${traits.shortLabel}` : UNKNOWN_ENGINE_NAME;
         return {
-        id: p.id, label, engine: p.engine, alsoMatches: `${oldLabel} ${names}`.toLowerCase(), alsoWords: badge ? [badge] : undefined, alsoFuzzy: oldLabel,
+        id: p.id, label, engine: mark, alsoMatches: `${oldLabel} ${names}`.toLowerCase(), alsoWords: badge ? [badge] : undefined, alsoFuzzy: oldLabel,
         detail: `${p.host ?? ""}${p.port ? `:${p.port}` : ""}`, color: envColor(p),
         hint: servers[p.id]?.status === "connected" ? "connected" : undefined,
         run: () => {

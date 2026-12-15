@@ -27,7 +27,7 @@ import { tabForNewConnection } from "./tabActions";
 import { useConnections } from "../store/connections";
 import { GridConflictsDialog, GridPendingDialog, GridPreviewDialog } from "../results/GridDialogs";
 import { UpdateDialog } from "./UpdateDialog";
-import { assertNever, dialectOf, DIALECTS, engineTraits, pgFamily } from "../engines";
+import { assertNever, dialectOf, DIALECTS, engineTraits, markEngine, pgFamily } from "../engines";
 
 // The wizard (and its grid preview) loads when first opened.
 const ImportWizardDialog = lazyDialog(async () => { const m = await import("../import/ImportWizardDialog"); return { default: m.ImportWizardDialog }; });
@@ -948,7 +948,7 @@ function HistoryDialog({ close }: { close: () => void }) {
               {opening === h.id && <div aria-hidden className="text-[11px] text-muted mb-1">Opening the full statement…</div>}
               <div className="flex justify-between text-[11px] text-muted mb-1">
                 <span className="flex items-start gap-1.5 min-w-0">
-                  {p && <span className="mt-[1px] flex shrink-0"><EngineLogo engine={p.engine} size={12} /></span>}
+                  {p && <span className="mt-[1px] flex shrink-0"><EngineLogo engine={markEngine(p)} size={12} /></span>}
                   <span className="min-w-0">
                     {p ? `${envLabel[p.environment]} - ${p.name}` : "(deleted profile)"} · {h.database} · {new Date(h.executedAt).toLocaleString()}
                   </span>

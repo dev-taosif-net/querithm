@@ -19,6 +19,11 @@ describe("connect dialog: search", () => {
     for (const q of ["bench", "FIXTURE", "db.int", "14333", "db.internal:14333", "analytics", "reporter", "sales"]) expect(matchesProfile(p, q)).toBe(true);
     expect(matchesProfile(p, "nope")).toBe(false);
   });
+  it("finds a profile of an engine this build does not know as an unknown engine, not by its placeholder", () => {
+    const p = prof("a", { engine: "mssql", unknownEngine: true, unsupported: "newer" });
+    expect(matchesProfile(p, "unknown engine")).toBe(true);
+    expect(matchesProfile(p, "sqlserver")).toBe(false);
+  });
   it("needs every term to match, in any field", () => {
     const p = prof("a", { name: "Acme", host: "203.0.113.10", environment: "prod" });
     expect(matchesProfile(p, "acme prod")).toBe(true);

@@ -501,6 +501,14 @@ describe("Palette", () => {
       await typeIn("unknown");
       expect(shown()).toEqual(["Prod - Future"]);
     });
+    it("reads the sidecar's unknownEngine flag: the row keeps no trace of the placeholder engine", async () => {
+      useProfiles.setState({ profiles: [{ ...ms, id: "x", name: "Future", engine: "mssql", unknownEngine: true, unsupported: "newer", host: undefined, port: undefined }, { ...ms, id: "m", name: "Sales" }] as any });
+      render(<Palette />);
+      open({ mode: "connections" });
+      expect(markOf("Prod - Future")).toBe("Unknown engine");
+      await typeIn("sql server");
+      expect(shown()).toEqual(["Prod - Sales"]);
+    });
     it("lays a connection row out so the label never loses a sliver to its detail: label shrink-0 with a max width, detail truncates", () => {
       useProfiles.setState({ profiles: [{ ...pg, host: "a-very-long-host-name.example.internal" }] as any });
       render(<Palette />);

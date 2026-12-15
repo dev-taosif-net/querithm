@@ -660,6 +660,12 @@ export function isEngine(x: unknown): x is Engine {
   return typeof x === "string" && Object.prototype.hasOwnProperty.call(ENGINES, x);
 }
 
+/** What `EngineLogo` draws for a profile: undefined for none, "unknown" when this build does not know its engine. */
+export type MarkEngine = Engine | "unknown";
+export function markEngine(p: { engine: Engine; unknownEngine?: boolean | null } | undefined): MarkEngine | undefined {
+  return p && (p.unknownEngine || !isEngine(p.engine) ? "unknown" : p.engine);
+}
+
 /** An engine from untyped input; anything else (or none) is the default engine. */
 export function knownEngine(e: unknown): Engine {
   return isEngine(e) ? e : DEFAULT_ENGINE;

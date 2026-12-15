@@ -135,7 +135,8 @@ public sealed class ProfileStore(LocalStore store)
         // A row whose options no longer parse is listed as unsupported (it can be deleted), never failing the whole list.
         try { opts = r.Str(14) is { } json ? JsonSerializer.Deserialize(json, StoreJsonContext.Default.StoredOptions) : null; }
         catch (JsonException) { unsupported = "This profile's stored settings cannot be read (they were changed outside Querithm). Delete it and create it again."; }
-        if (!EnumText.TryParse<Engine>(r.Str(2), out var engine))
+        var engineKnown = EnumText.TryParse<Engine>(r.Str(2), out var engine);
+        if (!engineKnown)
             unsupported = $"This profile is for an engine this version of Querithm does not know ('{Clip(r.Str(2))}'). It was probably saved by a newer version.";
         // Legacy rows may have no auth: they were SQL logins (the enum default) before auth kinds existed.
         AuthKind auth = AuthKind.Sql;
@@ -163,6 +164,7 @@ public sealed class ProfileStore(LocalStore store)
             Location = location,
             File = r.Str(18) is { } grant ? new FileLocation { GrantId = grant, DisplayName = opts?.FileDisplayName } : null,
             Unsupported = unsupported,
+            UnknownEngine = engineKnown ? null : true,
             Host = r.Str(3),
             Port = r.Int(4),
             Auth = auth,

@@ -42,6 +42,11 @@ public sealed record Profile
     /// opened, tested or overwritten; it can be deleted.
     /// </summary>
     public string? Unsupported { get; init; }
+    /// <summary>
+    /// Set by the sidecar with <see cref="Unsupported"/> when it is the engine this build does not know: <see cref="Engine"/>
+    /// is then only a placeholder, and the webview draws the neutral mark instead of that engine's.
+    /// </summary>
+    public bool? UnknownEngine { get; init; }
 }
 
 /// <summary>A database file as a profile knows it: the shell's grant id and the file's display name, never its path (§13 rule 6).</summary>

@@ -15,7 +15,7 @@ import { useTabs } from "../store/tabs";
 import { ask, toast, useUi } from "../store/ui";
 import { reorderList } from "../connections/order";
 import { EngineLogo } from "../connections/EngineLogo";
-import { DEFAULT_ENGINE, engineNames, engineTraits, ENGINES, ENGINES_BY_PLACE, LOCAL_ENGINES, SERVER_ENGINES } from "../engines";
+import { DEFAULT_ENGINE, engineNames, engineTraits, ENGINES, ENGINES_BY_PLACE, LOCAL_ENGINES, markEngine, SERVER_ENGINES } from "../engines";
 import { Icon, type IconName } from "../app/icons";
 import { DropMenu, type MenuEntry } from "../app/ToolbarMenu";
 import { readableOnAll, useThemeKey } from "../app/tabStyle";
@@ -937,7 +937,7 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
           {scope.state === "loading" && <Icon name="spinner" size={12} className="animate-spin motion-reduce:animate-none" />}
           <span className="shrink-0">in</span>
           {p && <EnvTag env={p.environment} color={envText.get(p.id) ?? `var(--q-env-${p.environment})`} />}
-          {p && <span className="shrink-0 text-muted"><EngineLogo engine={p.engine} size={12} mono /></span>}
+          {p && <span className="shrink-0 text-muted"><EngineLogo engine={markEngine(p)} size={12} mono /></span>}
           <span className="min-w-[3ch] truncate">{p?.name ?? ("profileId" in scope ? scope.profileId : "")}</span>
           {"db" in scope && <span className="shrink-0">›</span>}
           {"db" in scope && <span className="min-w-[3ch] truncate font-semibold">{scope.db}</span>}
@@ -1277,7 +1277,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       const p = view.profiles.get(r.profileId);
       return (
         <>
-          <span aria-hidden className="shrink-0 text-muted"><EngineLogo engine={p?.engine} mono /></span>
+          <span aria-hidden className="shrink-0 text-muted"><EngineLogo engine={markEngine(p)} mono /></span>
           <span className={`flex-1 min-w-0 truncate font-semibold ${r.status === "off" ? "text-muted" : "text-fg"}`}>{p?.name ?? r.profileId}</span>
           {r.status === "off" && (
             <span aria-hidden className={`shrink-0 h-[18px] px-1.5 rounded border border-line-strong text-fg text-[11px] items-center gap-1 ${view.wide ? "flex" : "hidden group-hover:flex group-aria-selected:flex"}`} onClick={(e) => { e.stopPropagation(); void connectFromExplorer(r.profileId); }}>

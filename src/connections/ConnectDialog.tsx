@@ -9,7 +9,7 @@ import { Modal } from "../app/Modal";
 import { DropMenu, type MenuEntry } from "../app/ToolbarMenu";
 import { activateTab, changeConnection, disconnectServer, newQueryTab } from "../app/actions";
 import { tabForNewConnection } from "../app/tabActions";
-import { ENGINES, knownEngine, LOCAL_ENGINES, SERVER_ENGINES } from "../engines";
+import { ENGINES, knownEngine, markEngine, LOCAL_ENGINES, SERVER_ENGINES } from "../engines";
 import { announce } from "../store/announce";
 import { useConnections } from "../store/connections";
 import { envLabel, useProfiles } from "../store/profiles";
@@ -18,7 +18,7 @@ import { useTabs } from "../store/tabs";
 import { ask, toast, useUi } from "../store/ui";
 import { locationOf } from "./auth";
 import { confirmDeleteProfile } from "./deleteProfile";
-import { EngineLogo } from "./EngineLogo";
+import { EngineLogo, UNKNOWN_ENGINE_NAME } from "./EngineLogo";
 import { plural } from "../app/plural";
 import {
   buildSections, defaultActiveId, ENV_FILTERS, ENV_NAMES, envCounts, filterProfiles, matchParts, nameSuffix, prodNameHint,
@@ -503,7 +503,8 @@ function ProfileRow({ p, id, state, error, active, suffix, hint, terms, selectin
   onPick: () => void; onRun: () => void; onCancel: () => void; onEdit: () => void; onMenu: (at: { x: number; y: number }) => void;
 }) {
   const address = profileAddress(p);
-  const engine = ENGINES[knownEngine(p.engine)].label;
+  const mark = markEngine(p);
+  const engine = mark === "unknown" ? UNKNOWN_ENGINE_NAME : ENGINES[knownEngine(p.engine)].label;
   const action = state === "connecting" ? "Cancel" : ROW_ACTION[state];
   const word = state === "connected" ? "Connected" : state === "failed" ? "Failed" : state === "connecting" ? "Connecting…" : null;
   const label = [ENV_NAMES[p.environment], p.name, suffix, engine, address.full, word ?? (state === "unavailable" ? "not available" : null), hint ? "name suggests Production" : null].filter(Boolean).join(", ");
@@ -542,7 +543,7 @@ function ProfileRow({ p, id, state, error, active, suffix, hint, terms, selectin
           />
         ) : (
           <span title={engine} className="inline-flex">
-            <EngineLogo engine={p.engine} size={14} mono decorative />
+            <EngineLogo engine={mark} size={14} mono decorative />
           </span>
         )}
       </span>
