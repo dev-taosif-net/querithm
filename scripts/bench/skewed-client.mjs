@@ -4,6 +4,10 @@
 // libfaketime as for PostgreSQL: it also shifts the runtime's timed waits, which then end at once. The shim below shifts
 // only what the process reads as the time of day.
 //   node scripts/bench/skewed-client.mjs            the SQL Server fixture on its published port (QUERITHM_IT_MSSQL_PORT)
+// Reaching that port from the container: Docker Desktop (Windows, macOS) routes host.docker.internal to the host's
+// loopback, where the fixture publishes its ports (127.0.0.1:…). On Linux host.docker.internal is the bridge's gateway,
+// which a port bound to 127.0.0.1 does not listen on, so there the container shares the host's network and dials
+// 127.0.0.1 (the CI monitor-extra job). QUERITHM_SKEWED_NETWORK=host|bridge overrides the choice.
 // Development fixture only. The sources are copied into the container: nothing is written into the working tree.
 import { spawnSync } from "node:child_process";
 import path from "node:path";
@@ -11,6 +15,10 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const port = Number(process.env.QUERITHM_IT_MSSQL_PORT || 14333);
+const hostNetwork = (process.env.QUERITHM_SKEWED_NETWORK || (process.platform === "linux" ? "host" : "bridge")) === "host";
+const network = hostNetwork
+  ? ["--network", "host", "-e", "QUERITHM_IT_MSSQL_HOST=127.0.0.1"]
+  : ["--add-host", "host.docker.internal:host-gateway", "-e", "QUERITHM_IT_MSSQL_HOST=host.docker.internal"];
 const shim = `#define _GNU_SOURCE
 #include <time.h>
 #include <sys/time.h>
@@ -48,8 +56,8 @@ const files = run("git", ["ls-files", "-co", "--exclude-standard", "-z", "sideca
 if (files.status !== 0) throw new Error(`git ls-files failed: ${files.stderr}`);
 const tar = run("tar", ["--null", "-T", "-", "-c", "-f", "-"], { input: files.stdout });
 if (tar.status !== 0) throw new Error(`tar failed: ${tar.stderr}`);
-const test = run("docker", ["run", "--rm", "-i", "--add-host", "host.docker.internal:host-gateway",
+const test = run("docker", ["run", "--rm", "-i", ...network,
   "-e", "QUERITHM_IT=1", "-e", "QUERITHM_IT_MONITOR_EXTRA=1", "-e", "QUERITHM_IT_CLIENT_SKEWED=1",
-  "-e", "QUERITHM_IT_MSSQL_HOST=host.docker.internal", "-e", `QUERITHM_IT_MSSQL_PORT=${port}`,
+  "-e", `QUERITHM_IT_MSSQL_PORT=${port}`,
   "mcr.microsoft.com/dotnet/sdk:10.0", "bash", "-c", script], { input: tar.stdout, stdio: ["pipe", "inherit", "inherit"] });
 process.exit(test.status ?? 1);
