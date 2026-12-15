@@ -22,11 +22,8 @@ public sealed class GroupStoreTests : IDisposable
     readonly GroupStore _groups;
     readonly string _dir = Directory.CreateTempSubdirectory("qgroups-").FullName;
 
-    readonly Xunit.Abstractions.ITestOutputHelper output;
-
-    public GroupStoreTests(Xunit.Abstractions.ITestOutputHelper output)
+    public GroupStoreTests()
     {
-        this.output = output;
         _profiles = new ProfileStore(_store);
         _groups = new GroupStore(_store, _profiles);
     }
@@ -422,6 +419,27 @@ public sealed class GroupStoreTests : IDisposable
         });
     }
 
+    object? Scalar(string sql)
+    {
+        using var c = _store.Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd.ExecuteScalar();
+    }
+
+    void Exec(string sql)
+    {
+        using var c = _store.Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+}
+
+/// <summary>A wall-clock limit: alone, not beside the other tests.</summary>
+[Collection("timing")]
+public sealed class GroupStoreTimingTests(Xunit.Abstractions.ITestOutputHelper output)
+{
     /// <summary>
     /// §14 #41c: a group change on 500 profiles, as the RPC runs it (the write, then every changed profile read again),
     /// on a store file. The manager's buttons say "Renaming…" and the like for what this does not cover: a store another
@@ -430,7 +448,14 @@ public sealed class GroupStoreTests : IDisposable
     [Fact]
     public void A_group_change_on_500_profiles_takes_under_200_ms()
     {
-        var store = new LocalStore(Path.Combine(_dir, "groups500.db"));
+        var dir = Directory.CreateTempSubdirectory("q-groups-").FullName;
+        try { Run(dir); }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); try { Directory.Delete(dir, true); } catch (IOException) { /* a temp folder */ } }
+    }
+
+    void Run(string dir)
+    {
+        var store = new LocalStore(Path.Combine(dir, "groups500.db"));
         var profiles = new ProfileStore(store);
         var groups = new GroupStore(store, profiles);
         var ids = Enumerable.Range(0, 500)
@@ -452,21 +477,5 @@ public sealed class GroupStoreTests : IDisposable
         }
         Timed("rename", i => groups.Rename(i % 2 == 0 ? "A" : "B", i % 2 == 0 ? "B" : "A"));
         Timed("assign", i => groups.Assign(ids, i % 2 == 0 ? "C" : null));
-    }
-
-    object? Scalar(string sql)
-    {
-        using var c = _store.Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = sql;
-        return cmd.ExecuteScalar();
-    }
-
-    void Exec(string sql)
-    {
-        using var c = _store.Open();
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.ExecuteNonQuery();
     }
 }

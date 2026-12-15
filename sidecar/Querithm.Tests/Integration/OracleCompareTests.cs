@@ -450,7 +450,7 @@ public sealed class OracleCompareTests
                 CREATE TABLE q_s11d_pad (k VARCHAR2(10) PRIMARY KEY, v NUMBER);
                 INSERT INTO q_s11d_pad VALUES (' ', 1);
                 INSERT INTO q_s11d_pad VALUES ('ab ', 2);
-                INSERT INTO q_s11d_pad VALUES ('ab' || CHR(9), 3);
+                INSERT INTO q_s11d_pad VALUES ('ab!', 3);
                 INSERT INTO q_s11d_pad VALUES ('b', 4);
                 COMMIT;
                 """);
@@ -472,7 +472,7 @@ public sealed class OracleCompareTests
         await Mssql(ms, """
             DROP TABLE IF EXISTS dbo.q_s11d_pad;
             CREATE TABLE dbo.q_s11d_pad (k nvarchar(10) NOT NULL PRIMARY KEY, v int NOT NULL);
-            INSERT dbo.q_s11d_pad VALUES (N' ', 1), (N'ab ', 2), (N'ab' + NCHAR(9), 3), (N'b', 4);
+            INSERT dbo.q_s11d_pad VALUES (N' ', 1), (N'ab ', 2), (N'ab!', 3), (N'b', 4);
             """);
         await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = mp.Id, Database = "querithm_edit", SessionId = ms, Full = true });
         await Task.Delay(100);
@@ -489,5 +489,12 @@ public sealed class OracleCompareTests
             Assert.True(done.Error == null, done.Error);
             Assert.Equal((4L, 0L, 0L, 0L), (done.Identical, done.Different, done.SourceOnly, done.TargetOnly));
         }
+
+        // Still refused, with the reason: SQL Server pads the shorter text with spaces when it sorts, so 'ab' + TAB comes
+        // before 'ab ' there, and no ORDER BY of ours gives the merge's order. It never pairs rows wrongly.
+        await using (var c = await OpenAsync()) await RunScriptAsync(c, "INSERT INTO q_s11d_pad VALUES ('ab' || CHR(9), 5);\nCOMMIT;");
+        await Mssql(ms, "INSERT dbo.q_s11d_pad VALUES (N'ab' + NCHAR(9), 5)");
+        var tab = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_s11d_pad"), Target = new DataCompareSide { SessionId = ms, Database = "querithm_edit", Schema = "dbo", Table = "q_s11d_pad" } });
+        Assert.Contains("characters below space", (await WaitAsync(h, tab.CompareId)).Error);
     }
 }
