@@ -66,8 +66,8 @@ public sealed class CockroachDbLanguageService : IDialectService
 
     /// <summary>
     /// SET right after a table reference at <paramref name="from"/> (before <paramref name="to"/>): <c>[ONLY] name[.name…]</c>
-    /// or <c>[n AS t]</c>, then an index hint (<c>@idx</c>, <c>@{…}</c>), then an alias (<c>[AS] a</c>). OPEN-ITEMS 2026-12-09:
-    /// any SET at the bracket's level read <c>ARRAY[update = set]</c> (two columns and an operator) as a statement.
+    /// or <c>[n AS t]</c>, then an index hint (<c>@idx</c>, <c>@[n]</c>, <c>@{…}</c>), PostgreSQL's <c>*</c> and an alias
+    /// (<c>[AS] a</c>); each form ran on v26.2.13. OPEN-ITEMS 2026-12-09: any SET at the bracket's level read <c>ARRAY[update = set]</c> (two columns and an operator) as a statement.
     /// </summary>
     static bool UpdateSetFollows(List<PgToken> words, int from, int to)
     {
@@ -101,9 +101,11 @@ public sealed class CockroachDbLanguageService : IDialectService
         if (i < to && words[i].Text == "@")
         {
             if (i + 1 < to && words[i + 1].Text == "{") { if ((i = Past(i + 1, "{", "}")) < 0) return false; }
+            else if (i + 1 < to && words[i + 1].Text == "[") { if ((i = Past(i + 1, "[", "]")) < 0) return false; }
             else if (i + 1 < to && Name(words[i + 1])) i += 2;
             else return false;
         }
+        if (i < to && words[i].Text == "*" && words[i].Kind == PgTokenKind.Operator) i++;
         if (i < to && words[i].Is("AS")) i++;
         if (i < to && Name(words[i])) i++;
         return i < to && words[i].Is("SET");

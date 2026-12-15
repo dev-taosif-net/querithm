@@ -216,7 +216,7 @@ public sealed class PostgresScripter : IObjectScripter
     /// CREATE TYPE … AS ENUM / CREATE DOMAIN … / CREATE TYPE … AS (…), DROP with the matching word. Other kinds (range,
     /// base) and ALTER are refused with the reason.
     /// </summary>
-    static async Task<string> ScriptTypeAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)
+    async Task<string> ScriptTypeAsync(DbConnection c, ObjectRef o, ScriptKind kind, CancellationToken ct)
     {
         var name = PostgresMetadata.Qualified(o);
         if (kind is ScriptKind.Enable or ScriptKind.Disable) throw new InvalidOperationException("Only triggers can be scripted as ENABLE / DISABLE.");
@@ -277,7 +277,7 @@ public sealed class PostgresScripter : IObjectScripter
             case "c":
                 await using (var cmd = c.CreateCommand())
                 {
-                    cmd.CommandText = "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = @r::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+                    cmd.CommandText = $"SELECT a.attname, {(_cockroach ? PostgresSchemaCompare.CockroachColumnType : "format_type(a.atttypid, a.atttypmod)")} FROM pg_attribute a WHERE a.attrelid = @r::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum";
                     Param(cmd, "r", relOid);
                     await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
                     while (await r.ReadAsync(ct).ConfigureAwait(false)) lines.Add($"    {PostgresMetadata.QuoteIdent(r.GetString(0))} {r.GetString(1)}");

@@ -406,6 +406,11 @@ public class CockroachDbIntegrationTests
         Assert.Contains($"{s}.unnamed(", call);
         Assert.Equal(2, call.Split('\n').Count(l => l.Contains("NULL", StringComparison.Ordinal)));
         Assert.Contains("CALL", await Script("p", ObjectKind.Proc, ScriptKind.Execute));
+        // format_type calls STRING(40) "text(44)", which the server does not parse: the script has the type it takes.
+        await Ok(h, sid, $"CREATE TYPE {s}.ct AS (a STRING(40), b INT8)");
+        var type = await Script("ct", ObjectKind.Type, ScriptKind.Create);
+        Assert.Contains("string(40)", type);
+        await Ok(h, sid, $"DROP TYPE {s}.ct; {type}");
         // Script as ALTER of a trigger uses CockroachDB's CREATE OR REPLACE TRIGGER.
         await Ok(h, sid, $"CREATE FUNCTION {s}.tf() RETURNS TRIGGER LANGUAGE PLpgSQL AS $$ BEGIN RETURN NEW; END $$; CREATE TRIGGER trg BEFORE INSERT ON {s}.\"User\" FOR EACH ROW EXECUTE FUNCTION {s}.tf()");
         Assert.Contains("CREATE OR REPLACE TRIGGER", await Script("trg", ObjectKind.Trigger, ScriptKind.Alter));

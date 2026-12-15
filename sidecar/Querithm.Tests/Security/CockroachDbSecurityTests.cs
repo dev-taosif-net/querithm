@@ -60,6 +60,10 @@ public sealed class CockroachDbSecurityTests
     // Review round 4: a quoted option name; a table named like an expression word inside a source.
     [InlineData("EXPLAIN ANALYZE (\"debug\") DELETE FROM t", "deleteWithoutWhere")]
     [InlineData("SELECT * FROM [UPDATE between SET a = 1 RETURNING a]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE [104 AS t]@[1] SET v = 0 RETURNING 1]", "updateWithoutWhere")] // an index by its number (review 2026-12-15)
+    [InlineData("SELECT * FROM [UPDATE between@[1] SET v = 0 RETURNING 1]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE between * SET v = 0 RETURNING 1]", "updateWithoutWhere")]
+    [InlineData("SELECT * FROM [UPDATE between@[1]* AS b SET v = 0 RETURNING 1]", "updateWithoutWhere")]
     [InlineData("SELECT * FROM [UPDATE [460 AS t] SET a = 1 RETURNING a]", "updateWithoutWhere")] // a numeric table reference
     // OPEN-ITEMS 2026-12-09: SET must follow a table reference; each form of one still reads as a statement.
     [InlineData("SELECT * FROM [UPDATE app.t@{FORCE_INDEX=t_pkey} AS x SET a = 1 RETURNING a]", "updateWithoutWhere")]
