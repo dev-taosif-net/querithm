@@ -48,6 +48,21 @@ public sealed class MySqlRefactorTests
         return (h, p, sid);
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-06: MySQL and MariaDB have no RENAME COLUMN for a view: the preview refuses it, as the server does.</summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task A_view_s_column_rename_is_refused_as_the_server_refuses_it(string product)
+    {
+        var (h, _, sid) = await SetupAsync(product);
+        await using var _ = h;
+        var ex = await Assert.ThrowsAsync<Core.QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = Db2(product), Name = "v_cheap", Column = "price" }, NewName = "cost",
+        }));
+        Assert.Contains("cannot rename a column of a view", ex.Message);
+        await Assert.ThrowsAsync<MySqlException>(() => ExecAsync(product, "ALTER TABLE v_cheap RENAME COLUMN price TO cost", Db2(product)));
+    }
+
     [IntegrationTheory]
     [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
     public async Task Usages_of_a_column_are_found_in_views_routines_triggers_and_tabs(string product)

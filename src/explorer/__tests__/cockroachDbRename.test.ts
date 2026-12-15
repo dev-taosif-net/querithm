@@ -24,4 +24,14 @@ describe("CockroachDB rename in the explorer", () => {
     expect(COLUMN_RENAME_REFUSAL.cockroachDb?.("view")).toContain("cannot rename a column of a view");
     expect(COLUMN_RENAME_REFUSAL.cockroachDb?.("table")).toBeUndefined();
   });
+
+  // OPEN-ITEMS 2026-12-06: the engines without a lasting RENAME COLUMN for a view refuse it as the sidecar does; PostgreSQL has one.
+  it.each(["mssql", "mySql", "tiDb", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"] as const)("refuses a view's column on %s", (engine) => {
+    expect(COLUMN_RENAME_REFUSAL[engine]?.("view")).toContain("cannot rename a column of a view");
+    expect(COLUMN_RENAME_REFUSAL[engine]?.("table")).toBeUndefined();
+  });
+
+  it("offers a view's column on PostgreSQL", () => {
+    expect(COLUMN_RENAME_REFUSAL.pg?.("view")).toBeUndefined();
+  });
 });

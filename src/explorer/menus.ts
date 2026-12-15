@@ -74,8 +74,10 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
 
 /**
  * Why the engine cannot rename a column of an object of this kind (the sidecar refuses with the same reason). SQLite and
- * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so do ClickHouse (Phase D5) and
- * CockroachDB (Phase D6).
+ * DuckDB rename only a table's columns: a view's come from its definition (review of slice 1b); so do ClickHouse (Phase D5),
+ * CockroachDB (Phase D6), and (OPEN-ITEMS 2026-12-06) MySQL / MariaDB, TiDB and Oracle, which have no RENAME COLUMN for a view,
+ * and SQL Server, whose sp_rename renames a view's column in the catalog only (the definition gives the old name back).
+ * PostgreSQL renames a view's column (ALTER VIEW … RENAME COLUMN). The sidecar refuses the same (RefactorService).
  */
 export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
   sqlite: (kind) => (kind === "view" ? "SQLite cannot rename a column of a view; name it with AS in the view's definition" : undefined),
@@ -84,6 +86,13 @@ export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) =>
   clickHouse: (kind) => (kind === "view" ? "ClickHouse cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   // Phase D6: no ALTER VIEW … RENAME COLUMN on CockroachDB (measured v26.2).
   cockroachDb: (kind) => (kind === "view" ? "CockroachDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  mySql: (kind) => (kind === "view" ? "MySQL and MariaDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  tiDb: (kind) => (kind === "view" ? "TiDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  oracle: (kind) => (kind === "view" ? "Oracle cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  mssql: (kind) =>
+    kind === "view"
+      ? "SQL Server cannot rename a column of a view for good (sp_rename leaves the view's definition, which gives the old name back); name it with AS in the view's definition"
+      : undefined,
 };
 
 /**

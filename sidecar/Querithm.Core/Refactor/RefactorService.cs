@@ -53,7 +53,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// </param>
     /// <param name="TableColumnsOnly">
     /// Review of slice 1b (SQLite, DuckDB): RENAME COLUMN takes a table only; a view's columns come from its definition, so
-    /// a rename of one is refused up front instead of a script that always fails.
+    /// a rename of one is refused up front instead of a script that always fails. OPEN-ITEMS 2026-12-06: so do MySQL /
+    /// MariaDB and TiDB (ALTER TABLE refuses a view, and there is no ALTER VIEW … RENAME COLUMN), Oracle (ALTER TABLE …
+    /// RENAME COLUMN refuses a view, ORA-00942 / ORA-01702) and SQL Server, whose sp_rename renames a view's column in the
+    /// catalog only: the view's text keeps the old name and gives it back when the view is refreshed or altered (documented:
+    /// sp_rename does not change the text of modules, and sp_refreshview reads the view's columns from its text again).
     /// </param>
     /// <param name="RoutinesLeftAsTheyAre">
     /// Review of slice 1b (DuckDB 1.5.6, measured): duckdb_functions() gives a macro's parameters without their defaults
@@ -97,7 +101,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     {
         // SQL Server: sp_rename leaves module text alone; schema-bound modules block; one name space per schema (types apart).
         Engine.Mssql => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: false, SchemaBinding: true, ColumnRenameNeedsModel: true,
-            RoutineOverloads: false, RelationsShareNamespace: false),
+            RoutineOverloads: false, RelationsShareNamespace: false, TableColumnsOnly: true),
         // PostgreSQL: ALTER … RENAME rewrites the header; routines overload by arguments; relations and types share pg_class / pg_type.
         Engine.Pg => new(ModuleNamesResolveInOwnSchema: false, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
             RoutineOverloads: true, RelationsShareNamespace: true),
@@ -105,11 +109,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // space), leaving every definition that names them alone; routines cannot be renamed (the dialect refuses).
         // TiDB (Phase D7): MySQL's statements and name rules; it has no routines or triggers, only views to recreate.
         Engine.MySql or Engine.TiDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true), // no CREATE OR REPLACE for routines and triggers
+            RoutineOverloads: false, RelationsShareNamespace: true, RecreateDropsFirst: true, TableColumnsOnly: true), // no CREATE OR REPLACE for routines and triggers
         // Oracle (D4 S11): a unit's bare names resolve in its owner's schema; view and PL/SQL text is stored as written and
         // only becomes invalid on a rename; ALTER TABLE … RENAME [COLUMN] exists, views and routines are recreated.
         Engine.Oracle => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: false, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: false, RelationsShareNamespace: true, RenameRecreates: true, OneNamespace: true),
+            RoutineOverloads: false, RelationsShareNamespace: true, RenameRecreates: true, OneNamespace: true, TableColumnsOnly: true),
         // SQLite (slice 1b): a view or trigger reads its own schema's objects; ALTER TABLE … RENAME [COLUMN] rewrites every
         // view, trigger and foreign key that names the table or column (the finder reports them as server-updated).
         Engine.Sqlite => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
@@ -351,6 +355,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             ServerUpdated = r.ServerUpdated.Distinct().Select(o => Ref(r, o)).ToArray(), ObjectsScanned = r.Scanned, ElapsedMs = sw.Elapsed.TotalMilliseconds,
         };
     }
+
+    /// <summary>Why a view's column cannot be renamed here (see <see cref="RenameRules.TableColumnsOnly"/>).</summary>
+    internal static string ViewColumnRefusal(Engine engine) => engine == Engine.Mssql
+        ? "SQL Server cannot rename a column of a view for good: sp_rename changes only the catalog's name, and the view's definition keeps the old one, which comes back when the view is refreshed or altered. Name it with AS in the view's definition (Modify)."
+        : $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.";
 
     // ---------------------------------------------------------------------------------------------- dependencies
 
@@ -762,7 +771,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var rules = RulesFor(engine);
         if (rules.TableColumnsOnly && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.Any(o => o.Kind == ObjectKind.View && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
-            throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename a column of a view: name it with AS in the view's definition.");
+            throw new QuerithmException("refactorUnsupported", ViewColumnRefusal(engine));
         if (rules.DictionariesUnchecked && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.Any(o => o.Note == "dictionary" && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)))
             throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename an attribute of a dictionary: create the dictionary again with the new name (Script as → Create).");

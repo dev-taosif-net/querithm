@@ -137,6 +137,7 @@ public class CockroachDbRefactorTests
         var (h, p, sid, s) = await SetupAsync();
         await using var _ = h;
         var mv = await h.RunAsync(sid, $"CREATE MATERIALIZED VIEW {s}.mv AS SELECT id, qty FROM {s}.item");
+        // (The tab's other database need not exist: the text is read, never run.)
         Assert.True(mv.Done.State == ExecState.Done, mv.Done.Error?.Message);
         h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
         await Task.Delay(100);
