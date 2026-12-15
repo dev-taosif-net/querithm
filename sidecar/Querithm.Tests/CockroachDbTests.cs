@@ -85,6 +85,21 @@ public class CockroachDbTests
         Directory.Delete(dir, true);
     }
 
+    // OPEN-ITEMS 2026-12-08 (nits (4)): a pasted Kerberos Service Name leaves a CockroachDB profile on its password sign-in.
+    [Theory]
+    [InlineData("Host=h;Port=26257;Username=app;Kerberos Service Name=postgres")]
+    [InlineData("Host=h;Port=26257;Username=app;Password=pw;Kerberos Service Name=postgres")]
+    [InlineData("postgresql://app@h:26257/defaultdb?krbsrvname=postgres")]
+    public void A_pasted_Kerberos_service_name_keeps_the_password_sign_in(string text)
+    {
+        var basis = new Profile { Id = "", Name = "", Engine = Engine.CockroachDb, Auth = AuthKind.Password };
+        var r = _crdb.ParseConnectionString(text, basis);
+        Assert.Equal(AuthKind.Password, r.Profile.Auth);
+        Assert.False(r.Profile.Options?.ContainsKey("kerberosServiceName") ?? false);
+        Assert.Contains("Kerberos Service Name", r.NotApplied);
+        Assert.Null(_crdb.ValidateProfile(r.Profile with { Name = "crdb", Host = "h" }));
+    }
+
     public static TheoryData<Feature> Features
     {
         get

@@ -142,8 +142,21 @@ public sealed class CockroachDbProvider : IDbProvider
     public (Profile Profile, string? Note) RouteThrough(Profile profile, string host, int port) => _pg.RouteThrough(WithDefaults(profile), host, port);
     public (string Host, int Port, string? Refusal) TunnelTarget(Profile profile) => _pg.TunnelTarget(WithDefaults(profile));
 
-    /// <summary>libpq keywords and URIs as PostgreSQL reads them (CockroachDB's own connection strings are postgresql:// URIs).</summary>
-    public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) => _pg.ParseConnectionString(connectionString, basis);
+    /// <summary>
+    /// libpq keywords and URIs as PostgreSQL reads them (CockroachDB's own connection strings are postgresql:// URIs). A
+    /// Kerberos Service Name is not applied (OPEN-ITEMS 2026-12-08): CockroachDB signs in by password here, and PostgreSQL's
+    /// reading turned the profile to Kerberos, which saving then refused.
+    /// </summary>
+    public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis)
+    {
+        var r = _pg.ParseConnectionString(connectionString, basis);
+        var named = r.Profile.Options?.ContainsKey("kerberosServiceName") == true;
+        if (r.Profile.Auth != AuthKind.Kerberos && !named) return r;
+        var options = r.Profile.Options is { } o ? new Dictionary<string, string>(o) : null;
+        options?.Remove("kerberosServiceName");
+        var profile = r.Profile with { Auth = r.Profile.Auth == AuthKind.Kerberos ? AuthKind.Password : r.Profile.Auth, Options = options };
+        return r with { Profile = profile, NotApplied = r.NotApplied.Contains("Kerberos Service Name") ? r.NotApplied : [.. r.NotApplied, "Kerberos Service Name"] };
+    }
 
     /// <summary>The PostgreSQL keywords; the default port says CockroachDB (26257) rather than PostgreSQL (5432).</summary>
     public ConnectionStringAffinity ConnectionStringAffinity(IReadOnlyDictionary<string, string> keywords)

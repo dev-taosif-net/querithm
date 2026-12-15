@@ -454,8 +454,9 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     {
         var local = Core.Sessions.ProfileRules.LocationOf(p) != LocationKind.Server;
         var host = local || string.IsNullOrWhiteSpace(p.Host) ? null : p.Host.Trim();
-        // DNS names ignore case; PostgreSQL filesystem and abstract socket names do not.
-        var socket = p.Engine == Engine.Pg && host != null && host.Split(',').Any(h => h.TrimStart().StartsWith('/') || h.TrimStart().StartsWith('@'));
+        // DNS names ignore case; PostgreSQL's (and CockroachDB's, through the same driver) filesystem and abstract socket
+        // names do not (OPEN-ITEMS 2026-12-08: a CockroachDB socket path differing in case shared a saved secret).
+        var socket = p.Engine is Engine.Pg or Engine.CockroachDb && host != null && host.Split(',').Any(h => h.TrimStart().StartsWith('/') || h.TrimStart().StartsWith('@'));
         if (!socket) host = host?.ToLowerInvariant();
         var ssh = p.Ssh is { } t ? new object?[] { t.Host?.Trim().ToLowerInvariant(), t.Port ?? 22, t.Username, t.Auth, t.KeyPath } : null;
         return System.Text.Json.JsonSerializer.Serialize(new object?[]

@@ -245,6 +245,17 @@ public class ClickHouseDialectTests
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('AccessToken' = 'Secr3tTok'))", "Secr3tTok")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('Passphrase' = 'Secr3tPhrase'))", "Secr3tPhrase")]
     [InlineData("SELECT * FROM url('https://h/x.csv', CSV, 'a String', headers('X-Client-Credentials' = 'Secr3tCred'))", "Secr3tCred")]
+    // OPEN-ITEMS 2026-12-08: a password with an unencoded '/', '?' or '#', credentials in a URL's query, the redis forms.
+    [InlineData("CREATE DICTIONARY d (k UInt64) PRIMARY KEY k SOURCE(HTTP(url 'https://u:Se/cr3t@h/d' format 'TSV')) LAYOUT(FLAT()) LIFETIME(0)", "Se/cr3t")]
+    [InlineData("CREATE NAMED COLLECTION c AS url = 'https://u:Se?cr#3t@h/x'", "Se?cr#3t")]
+    [InlineData("CREATE NAMED COLLECTION c AS url = 'https://h/x?api_key=Secr3tKey'", "Secr3tKey")]
+    [InlineData("SELECT * FROM url('https://h/x.csv?a=1&access_token=Secr3tTok', CSV)", "Secr3tTok")]
+    [InlineData("SELECT * FROM url('https://acct.blob.core.windows.net/c/x.csv?sv=2024&sig=Secr3tSig', CSV)", "Secr3tSig")]
+    [InlineData("SELECT * FROM redis('h:6379', k, 'k String, v String', 0, 'Secr3t!pw')", "Secr3t!pw")]
+    [InlineData("CREATE TABLE r (k String, v String) ENGINE = Redis('h:6379', 0, 'Secr3t!pw') PRIMARY KEY k", "Secr3t!pw")]
+    [InlineData("SELECT * FROM s3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'CSV')", "Secr3tKey/abc")]
+    [InlineData("SELECT * FROM s3('https://b/k', 'AKIAX', 'Secr3tKey/abc', 'Secr3tSessionTok', 'CSV')", "Secr3tSessionTok")]
+    [InlineData("SELECT * FROM s3Cluster('c', 'https://b/k', 'AKIAX', 'Secr3tKey/abc', 'CSV')", "Secr3tKey/abc")]
     public void Secrets_are_masked_on_clickhouse_tokens(string sql, string secret)
     {
         var r = Lang.RedactSecrets(sql);
@@ -262,6 +273,16 @@ public class ClickHouseDialectTests
     [InlineData("SELECT * FROM hits WHERE URL = 'https://h/?email=a@b.com'")]
     [InlineData("SELECT * FROM hits WHERE URL LIKE 'https://%/reset-password%'")]
     [InlineData("SELECT * FROM t WHERE map['monkey'] = 'x'")]
+    // OPEN-ITEMS 2026-12-08: a call without keys keeps its format and structure (masked by position before).
+    [InlineData("SELECT * FROM s3('https://b/k.csv', 'CSV', 'a String')")]
+    [InlineData("SELECT * FROM s3('https://b/k.csv', 'CSVWithNames')")]
+    [InlineData("SELECT * FROM s3('https://b/k.csv', NOSIGN, 'CSV', 'a String')")]
+    [InlineData("SELECT * FROM s3('https://b/k.csv', 'NOSIGN', 'CSV')")]
+    [InlineData("SELECT * FROM gcs('https://b/k.parquet', 'Parquet', 'a String', 'gzip')")]
+    [InlineData("SELECT * FROM s3Cluster('c', 'https://b/k.csv', 'TSV', 'a String')")]
+    [InlineData("SELECT * FROM s3('https://b/k.csv', 'CSV', 'a String', headers('X-Trace' = 'abc'))")]
+    [InlineData("SELECT * FROM redis('h:6379', 'k', 'k String, v String')")]
+    [InlineData("SELECT * FROM url('https://h/x.csv?a=1&format=csv', CSV)")]
     public void Urls_and_values_without_credentials_are_kept(string sql) => Assert.Equal(sql, Lang.RedactSecrets(sql).Text);
 
     [Fact]
