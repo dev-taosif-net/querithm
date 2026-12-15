@@ -695,7 +695,8 @@ sealed record ScriptTable(string Name, int Offset, List<Tok> Definition)
 }
 
 /// <summary>A column as completion shows it.</summary>
-sealed record Col(string Name, string? Type);
+/// <param name="Pk">A primary-key column of a snapshot table (the webview lists key columns first, CompletionItem.Pk).</param>
+sealed record Col(string Name, string? Type, bool Pk = false);
 
 /// <summary>Name lookups over one snapshot (PostgreSQL names are exact), built once per snapshot instance.</summary>
 sealed class PgSchema

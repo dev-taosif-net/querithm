@@ -1605,6 +1605,8 @@ class Builder {
       let low: string;
       let u = 0;
       let shortest: number;
+      // Whether a match string is the word typed, whole (`Status` for `status`).
+      let typedWhole = false;
       if (o) {
         m = c.m ?? this.objectMatch(o, !!c.bare);
         if (m === MATCH_NONE) continue;
@@ -1623,12 +1625,17 @@ class Builder {
         seen.add(dedupe);
         if (usage) for (const key of c.usageKeys ?? [low]) u = Math.max(u, usage.get(key) ?? 0);
         shortest = Infinity;
-        for (const x of match) if (x.length < shortest) shortest = x.length;
+        for (const x of match) {
+          if (x.length < shortest) shortest = x.length;
+          if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
+        }
       }
       const tier = c.kind === "keyword" && objectContext ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
-      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && rest === 0;
+      // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the
+      // bare `No` is as long as `or`, which ranked it above the key (OPEN-ITEMS 2026-12-14 (9)).
+      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && typedWhole;
       // sortText's fields in its order, widths and caps: tier, match, group, key rank, usage (most first), order, rest.
       const uc = Math.max(0, Math.min(999999, Math.floor(u)));
       // keyRank inlined (no object per candidate on this per-keystroke loop); rank.ts keyRank gives the same digit.

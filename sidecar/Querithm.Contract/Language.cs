@@ -73,6 +73,11 @@ public sealed record CompletionItem
     public bool IsSnippet { get; init; }
     public string? SortText { get; init; }
     public string? Documentation { get; init; }
+    /// <summary>
+    /// A primary-key column of a snapshot table: true, else left out (null). The webview lists key columns first, as tier 1
+    /// does, for a column only tier 2 offers too (a table the snapshot does not hold yet, §9).
+    /// </summary>
+    public bool? Pk { get; init; }
 }
 
 /// <summary>

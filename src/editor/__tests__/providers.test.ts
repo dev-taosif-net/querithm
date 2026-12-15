@@ -1322,6 +1322,71 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       expect(opens("tsql", "select top 10 ")).toBe(true);
       expect(opens("tsql", "select top (10) ")).toBe(true);
       expect(opens("tsql", "select top 10 ebi.EmployeeId ")).toBe(false);
+      expect(opens("tsql", "select top (@n) ")).toBe(true); // OPEN-ITEMS 2026-12-14 (9)
+      expect(opens("tsql", "select top (@n) ebi.EmployeeId ")).toBe(false);
+    });
+
+    // OPEN-ITEMS 2026-12-14 (7): THEN / ELSE open a list inside a CASE expression only; a statement or a MERGE clause
+    // comes after the others. Every dialect that has them.
+    it.each(DIALECT_LIST)("%s: THEN / ELSE inside a CASE open a list; after IF … THEN, a statement-level ELSE or MERGE's WHEN … THEN none", (d) => {
+      for (const text of [
+        "select case when a = 1 then ", "select case when a = 1 then 1 else ", "select case a when 1 then ",
+        "select case when a = 1 then case when b = 2 then ", "select case when (a) = 1 then ",
+        "select case when exists (select 1 from t where t.x = case when 1 = 1 then 1 else 0 end) then ",
+        "select case when a = 1 then 1 else case when b = 2 then 2 else ",
+        "select x, case when a in (1, 2) then ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(true);
+      for (const text of [
+        "merge into t using s on t.id = s.id when matched then ", "merge into t using s on (case when 1 = 1 then 1 end) = s.id when not matched then ",
+        "if a = 1 then ", "begin if a = 1 then x := 1; else ", "if a = 1 then select 1; end if; if b = 2 then ",
+        "select case when a = 1 then 1 end; if b = 2 then ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(false);
+    });
+    it.each(["pg", "mySql", "oracle"] as const)("%s: a procedure's CASE statement takes statements after THEN / ELSE", (d) => {
+      expect(opens(d, "begin case when a = 1 then ")).toBe(false);
+      expect(opens(d, "begin x := 1; case v when 1 then y := 2; else ")).toBe(false);
+      expect(opens(d, "begin return case when a = 1 then ")).toBe(true);
+    });
+    it("T-SQL: an IF … ELSE without semicolons opens no list after ELSE, a CASE inside it does", () => {
+      expect(opens("tsql", "if @a = 1 select 1 else ")).toBe(false);
+      expect(opens("tsql", "if @a = 1 begin select 1 end else ")).toBe(false);
+      expect(opens("tsql", "if @a = 1 select case when @b = 1 then ")).toBe(true);
+    });
+    it.each(["pg", "cockroachDb", "duckDb"] as const)("%s: SELECT DISTINCT ON ( comes next: no list", (d) => {
+      expect(opens(d, "select distinct on ")).toBe(false);
+      expect(opens(d, "select distinct on (a) ")).toBe(false);
+      expect(opens(d, "select distinct on (")).toBe(true);
+    });
+    it("T-SQL: a DECLARE default opens no list (its top row was the variable itself)", () => {
+      for (const text of ["declare @x int = ", "declare @x as int = ", "declare @a int = 1, @x varchar(10) = ", "declare @a int = (select max(x) from t), @x int = "]) {
+        expect(opens("tsql", text), text).toBe(false);
+      }
+      for (const text of ["set @x = ", "select @x = ", "update t set a = ", "declare @a int; set @a = ", "select * from t where a = "]) {
+        expect(opens("tsql", text), text).toBe(true);
+      }
+    });
+    // OPEN-ITEMS 2026-12-14 (9): a keyword comes next after these, never a column.
+    it.each(DIALECT_LIST)("%s: no list after OVER (, ROWS / RANGE BETWEEN, a foreign key's REFERENCES … ON, ON CONFLICT (", (d) => {
+      for (const text of [
+        "select row_number() over ( ", "select sum(a) over (order by a rows between ", "select sum(a) over (order by a range between ",
+        "create table t (a int references u(b) on ", "create table t (a int, foreign key (a) references s.u (b) on ", "create table t (a int references u on ",
+        "insert into t (a) values (1) on conflict ( ",
+      ]) expect(opens(d, text), `${d}: ${text}`).toBe(false);
+      // Still: BETWEEN in a condition, ON in a join, a call's or a list's parenthesis.
+      for (const text of ["select * from t where a between ", "select * from t join u on ", "select count( ", "select * from t where a in ( "]) {
+        expect(opens(d, text), `${d}: ${text}`).toBe(true);
+      }
+    });
+    it("dialect operators after which an operand comes: MySQL && and :=, Oracle ^=, T-SQL !< !> += -=", () => {
+      for (const [d, text] of [
+        ["mySql", "select * from t where a = 1 && "], ["mySql", "set @x := "], ["mySql", "select @x := "],
+        ["oracle", "select * from t where a ^= "],
+        ["tsql", "select * from t where a !< "], ["tsql", "select * from t where a !> "], ["tsql", "set @x += "], ["tsql", "set @x -= "],
+      ] as const) expect(opens(d, text), `${d}: ${text}`).toBe(true);
+    });
+    it.each(DIALECT_LIST)("%s: SELECT ALL starts the select list (like SELECT DISTINCT)", (d) => {
+      expect(opens(d, "select all ")).toBe(true);
+      expect(opens(d, "select a, all ")).toBe(false); // ALL after anything but SELECT or ( is no select-list start
     });
     // The scanner reads these clauses as WHERE (scanner.ts): through the provider a space after them lists the FROM
     // item's columns, not the tables (OPEN-ITEMS 2026-12-14 (8)).
@@ -1569,6 +1634,34 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
     P.acceptTopSuggestion(editor as never);
     expect(editor.triggered).toEqual(["keyboard:hideSuggestWidget", "keyboard:tab"]);
     expect(() => P.acceptTopSuggestion(undefined)).not.toThrow();
+  });
+
+  // OPEN-ITEMS 2026-12-14 (7): on a tab whose schema is loading or disconnected, a space after WHERE opened a list whose
+  // top row is the status row, and Tab took it (inserting nothing) where it indented before.
+  it.each([["loading"], ["disconnected"]] as const)("Tab on an auto list topped by the schema status row (%s) closes it and indents", (state) => {
+    vi.useFakeTimers();
+    const text = "select * from dbo.Orders o where ";
+    const m = doc("tsql", text);
+    const key = snapKey("p1", "SalesDB");
+    if (state === "loading") useSnapshots.setState({ entries: { [key]: { key, profileId: "p1", database: "SalesDB", status: "loading", version: 1 } } });
+    else {
+      useSnapshots.setState({ entries: {} });
+      useConnections.setState({ disconnected: { p1: true } as never });
+    }
+    const editor = new FakeEditor(null, {});
+    editor.model = m;
+    editor.suggestVisible = true;
+    const r = completion("tsql").provideCompletionItems(m, pos(m, text.length), { triggerKind: 1, triggerCharacter: " " });
+    expect(r.suggestions.some((s: any) => s.sortText === "!")).toBe(true);
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:hideSuggestWidget", "keyboard:tab"]);
+    // Once the names are there the status row goes, and Tab takes the top row again.
+    useConnections.setState({ disconnected: {} });
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "p1", database: "SalesDB", status: "fresh", index: IDX, version: 2 } } });
+    completion("tsql").provideCompletionItems(m, pos(m, text.length), { triggerKind: 1, triggerCharacter: " " });
+    editor.triggered.length = 0;
+    P.acceptTopSuggestion(editor as never);
+    expect(editor.triggered).toEqual(["keyboard:focusAndAcceptSuggestion"]);
   });
 
   it("a schema or row counts arriving leave an open list alone once the user moved its selection", () => {
@@ -1839,6 +1932,49 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
       expect(rpc.mock.calls.filter((c) => c[0] === "lang.complete")).toHaveLength(3);
       expect(editor.triggered).toEqual([]);
     });
+  });
+});
+
+// OPEN-ITEMS 2026-12-14 (4): a column only tier 2 lists (a table the snapshot does not hold yet) is ordered key first,
+// as tier 1 orders the snapshot's, through the sidecar's `pk` flag. Every dialect: the merge is shared, the tabs differ.
+describe.each(DIALECT_LIST)("%s: tier-2-only columns, key first", (dialect) => {
+  const lang = DIALECTS[dialect].language;
+  async function listAt(text: string) {
+    vi.useFakeTimers();
+    P.resetTier2Cache();
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `pk2-${dialect}-${++seq}`;
+    useProfiles.setState({ profiles: [{ id: "pk2", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "pk2", database: "d" } as never } });
+    const m = new FakeModel(text, lang, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+    m.tabId = tabId;
+    // The snapshot holds another table only: these columns come from tier 2 alone.
+    const idx = buildSchemaIndex({ profileId: "pk2", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: "s", name: "other", kind: "table", columns: [{ name: "x", type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 }] }] }, dialect, ["s"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("pk2", "d")]: { key: snapKey("pk2", "d"), profileId: "pk2", database: "d", status: "fresh", index: idx, version: 1 } } });
+    rpc.mockResolvedValue([
+      { label: "amount", kind: "column", detail: "int", isSnippet: false, sortText: "0amount" },
+      { label: "nameid", kind: "column", detail: "int", isSnippet: false, sortText: "0nameid", pk: true },
+      { label: "name", kind: "column", detail: "text", isSnippet: false, sortText: "0name" },
+    ]);
+    try {
+      completion(lang).provideCompletionItems(m, pos(m, text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      const r = completion(lang).provideCompletionItems(m, pos(m, text.length));
+      return r.suggestions.filter((s: any) => s.kind === fake.monaco.languages.CompletionItemKind.Field)
+        .sort((a: any, b: any) => (a.sortText < b.sortText ? -1 : a.sortText > b.sortText ? 1 : 0)).map((s: any) => s.label.label ?? s.label);
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  }
+
+  it("after a qualifier with nothing typed", async () => {
+    expect(await listAt("select * from s.fresh f where f.")).toEqual(["nameid", "amount", "name"]);
+  });
+
+  it("with a word typed: the key among those it matches, a column named as typed before it", async () => {
+    expect(await listAt("select * from s.fresh f where f.n")).toEqual(["nameid", "name", "amount"]);
+    expect((await listAt("select * from s.fresh f where f.name")).slice(0, 2)).toEqual(["name", "nameid"]);
   });
 });
 

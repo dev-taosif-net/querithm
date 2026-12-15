@@ -181,7 +181,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         var defined = Defined(schemaName, name);
         if (defined is { Change: TableChange.Drop }) return null;
         var snap = schema?.Find(schemaName, name, schema.IsRowset) is { } o && schema.Resolve(o) is { Columns: { } cols }
-            ? cols.Select(c => new Col(c.Name, c.Type)).ToList() : null;
+            ? cols.Select(c => new Col(c.Name, c.Type, c.Pk)).ToList() : null;
         if (defined != null)
         {
             // A definition this reader cannot follow (PARTITION OF, OF type, …) reads as no columns: the snapshot's, if any,

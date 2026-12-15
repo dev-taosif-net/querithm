@@ -57,12 +57,13 @@ public static class PgTier2Completion
     sealed class Items
     {
         readonly Dictionary<string, CompletionItem> _items = new(StringComparer.Ordinal);
-        public void Add(string label, CompletionKind kind, string? detail, string sort, string? insert = null, string? doc = null)
+        public void Add(string label, CompletionKind kind, string? detail, string sort, string? insert = null, string? doc = null, bool pk = false)
         {
             if (label.Length == 0 || label.EndsWith(PgResolver.Unnamed, StringComparison.Ordinal) || _items.ContainsKey(label)) return;
             _items[label] = new CompletionItem
             {
                 Label = label, Kind = kind, Detail = detail, SortText = sort + label, InsertText = insert == label ? null : insert, Documentation = doc,
+                Pk = pk ? true : null,
             };
         }
         public CompletionItem[] ToArray() => _items.Values.ToArray();
@@ -113,14 +114,14 @@ public static class PgTier2Completion
         var argStart = open >= 0 && (prev.IsP("(") || prev.IsP(","));
         if (open >= 1 && argStart && ListColumns(b, open, scope, r) is { } columnList)
         {
-            foreach (var c in columnList.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{columnList.Label}.{c.Name}");
+            foreach (var c in columnList.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{columnList.Label}.{c.Name}", pk: c.Pk);
             return items.ToArray();
         }
         if (open >= 1 && argStart && InsertTarget(b, open) is { } target)
         {
             var listed = new HashSet<string>(b.Skip(open + 1).Where(t => t.IsIdent).Select(t => t.Name), PgCompletionRules.Current.Names);
             foreach (var c in r.Relation(target.Schema, target.Name, scope, b[open].Offset) ?? [])
-                if (!listed.Contains(c.Name)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Name}.{c.Name}");
+                if (!listed.Contains(c.Name)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Name}.{c.Name}", pk: c.Pk);
             return items.ToArray();
         }
         if (open >= 1 && argStart && PgCompletionRules.Current.NamedArguments && Call(b, open, schema) is { Count: > 0 } routines)
@@ -159,12 +160,12 @@ public static class PgTier2Completion
             if ((visible.FirstOrDefault(s => labels.Equals(s.Label, q) && !s.InsertTarget) ?? visible.FirstOrDefault(s => labels.Equals(s.Label, q))) is { } src &&
                 !(src is { Kind: SourceKind.Relation, Alias: null } && !r.IsRelation(src.Schema, src.Name, scope, src.Offset)))
             {
-                foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}");
+                foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
                 return;
             }
             if (vars.LastOrDefault(v => names.Equals(v.Name, q)) is { Fields: { } fields } rec) // MySQL / MariaDB names ignore case
             {
-                foreach (var c in fields()) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{rec.Name}.{c.Name}");
+                foreach (var c in fields()) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{rec.Name}.{c.Name}", pk: c.Pk);
                 return;
             }
             // NEW.| / OLD.| in a trigger (SQLite, MySQL / MariaDB, Oracle; audit M12), excluded.| in ON CONFLICT … DO UPDATE
@@ -172,12 +173,12 @@ public static class PgTier2Completion
             // x = new.|): the rows of the table the statement writes.
             if (RowOf(q, ctx, scope, r) is { } row)
             {
-                foreach (var c in row.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{row.Label}.{c.Name}");
+                foreach (var c in row.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{row.Label}.{c.Name}", pk: c.Pk);
                 return;
             }
             if (r.Relation(null, q, scope, ctx.WordStart) is { } cols)
             {
-                foreach (var c in cols) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{q}.{c.Name}");
+                foreach (var c in cols) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{q}.{c.Name}", pk: c.Pk);
                 return;
             }
             // A table INSERT / UPDATE / DELETE / MERGE writes is never a system view (INSERT INTO information_schema.|),
@@ -200,7 +201,7 @@ public static class PgTier2Completion
             var rel = PgCompletionRules.Current.RelationNames;
             if (visible.Any(s => s.Remote && rel.Equals(s.Name, chain[1]) && (s.Schema == null || rel.Equals(s.Schema, chain[0])))) return;
             foreach (var c in r.Relation(chain[0], chain[1], scope, ctx.WordStart) ?? [])
-                items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{chain[0]}.{chain[1]}.{c.Name}");
+                items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{chain[0]}.{chain[1]}.{c.Name}", pk: c.Pk);
         }
     }
 
@@ -219,7 +220,7 @@ public static class PgTier2Completion
         // source's column can be set (audit M9). The value after '=' sees every source, below.
         if (SetTargetSlot(ctx.Before) is { } set && SetTarget(ctx.Before, set, scope) is { } target)
         {
-            foreach (var c in r.Columns(target, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Label}.{c.Name}");
+            foreach (var c in r.Columns(target, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Label}.{c.Name}", pk: c.Pk);
             return;
         }
         var visible = scope.VisibleAt(ctx.WordStart).Where(s => !s.InsertTarget || ctx.Statement.Any(t => t.Is("RETURNING") && t.Offset < ctx.WordStart)).ToList();
@@ -231,8 +232,8 @@ public static class PgTier2Completion
         foreach (var src in visible)
             foreach (var c in r.Columns(src, scope))
             {
-                if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}");
-                else items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}");
+                if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk);
+                else items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
             }
         foreach (var v in vars)
             items.Add(v.Name, v.Kind, v.Type, v.Kind == CompletionKind.Parameter ? "1" : "2", v.Name.StartsWith('$') ? v.Name : PgIdent.Quote(v.Name), v.Origin);

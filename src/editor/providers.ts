@@ -14,7 +14,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
-import { retriggerOpenSuggest, suggestListManual, suggestWidgetVisible } from "./monacoInternals";
+import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
@@ -247,18 +247,26 @@ const mayRefresh = (editor: monaco.editor.ICodeEditor) => {
  */
 export const TAB_ACCEPTS_TOP_ROW = {
   command: "querithm.acceptTopSuggestion",
-  when: "suggestWidgetVisible && !suggestWidgetHasFocusedSuggestion && textInputFocus && !hasNextTabstop && !editorTabMovesFocus",
+  when: `${SUGGEST_VISIBLE_KEY} && !${SUGGEST_FOCUSED_KEY} && textInputFocus && !hasNextTabstop && !editorTabMovesFocus`,
 } as const;
+
+/**
+ * Models whose last list holds the schema status row: its filter text is the word typed (or the whole label with none),
+ * and its sort text sorts first, so it is the top row. Set by every list the provider returns.
+ */
+const statusOnTop = new WeakSet<monaco.editor.ITextModel>();
 
 /**
  * The Tab rule's command. A visible list with no focused row is an auto list, which always has rows (Monaco cancels an
  * auto list without items) — or a Ctrl+Space list still loading or empty ("No suggestions."), which has none: Monaco's
  * `focusAndAcceptSuggestion` would close that message and swallow the key, so Tab closes it and indents as it would
- * have (review 2026-12-14).
+ * have (review 2026-12-14). So does a list topped by the schema status row ("Loading schema…", "Not connected"): it
+ * inserts nothing, and Tab indented there before the auto list took it (OPEN-ITEMS 2026-12-14 (7)).
  */
 export function acceptTopSuggestion(editor: monaco.editor.ICodeEditor | undefined) {
   if (!editor) return;
-  if (suggestListManual(editor)) {
+  const model = editor.getModel();
+  if (suggestListManual(editor) || (model && statusOnTop.has(model))) {
     editor.trigger("keyboard", "hideSuggestWidget", {});
     editor.trigger("keyboard", "tab", {});
     return;
@@ -576,6 +584,7 @@ export function schemaAtOffset(ctx: DocContext, text: string, offset: number): S
 
 function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Position, trigger?: monaco.languages.CompletionContext): monaco.languages.CompletionList {
   navigated.delete(model); // Monaco asks again: the list it shows next is focused anew anyway
+  statusOnTop.delete(model); // set again below when this list holds the status row
   const ctx = docContext(model);
   if (!ctx) return { suggestions: [] };
   // No schema cached for a connected tab (never loaded, or the load failed): load it now, so the next request —
@@ -681,16 +690,20 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
         next.detail = description;
         next.filterText ??= i.label; // Monaco still filters on `schema.name`, as before
       }
-      if (!prev && typedWord) {
+      if (!prev && (typedWord || (!shownWord && i.kind === "column"))) {
         // An item only tier 2 offers, matching the word, is ranked like tier 1's (completion audit 2026-11-25, M17):
         // the same filter text scheme (so Monaco's fuzzy score is equal) and a sort key by how the word matches it, so
         // a prefix match no longer falls below every tier-1 substring match. Group 4: after tier 1's columns and
         // objects, before keywords. One that does not match (an older word's answer) keeps Monaco's own filtering.
-        const m = bestMatch(word, [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)]);
+        // A key column first (the sidecar's `pk`, OPEN-ITEMS 2026-12-14 (4)), with a word typed or not (`o.|`, a table
+        // the snapshot does not hold yet), one named as typed before it, as tier 1 ranks its own (rank.ts keyRank).
+        const bare = i.label.slice(i.label.lastIndexOf(".") + 1);
+        const m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
         if (m !== MATCH_NONE) {
           // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
-          next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
-          next.sortText = sortText({ tier: 0, match: m, group: 4, usage: 0, order: 0, rest: Math.max(0, i.label.length - word.length), label: i.label });
+          if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
+          const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
+          next.sortText = sortText({ tier: 0, match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
         }
       }
       const out = prev ? { ...prev, detail: next.detail ?? prev.detail, label: { label: (prev.label as monaco.languages.CompletionItemLabel).label, description: i.detail ?? (prev.label as monaco.languages.CompletionItemLabel).description } } : next;
@@ -707,7 +720,10 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
   const snippets = nameSlot || open || sp !== undefined ? [] : snippetSuggestions(ctx.dialect, text, result.context.prefixStart, offset, insert);
   for (const item of snippets) merged.set(`snippet:${item.filterText}`, item);
   const status = schemaStatusItem(ctx, result.context, text.slice(startOffset, offset), insert);
-  if (status) merged.set("status:", status);
+  if (status) {
+    merged.set("status:", status);
+    statusOnTop.add(model);
+  }
   // Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`).
   const showsSnippet = (s: monaco.languages.CompletionItem) => {
     const m = bestMatch(word, [s.filterText!]);

@@ -62,6 +62,23 @@ describe("primary-key columns come first in a column list, on every dialect", ()
     }
   });
 
+  // OPEN-ITEMS 2026-12-14 (3)/(9): "exact" came from the shortest match string (`No`, two letters like `or`), not the one
+  // that matched (`ord.No`), so a short column ranked above the key after a word that only matched its alias.
+  it("a word that matches only the alias ranks no column as typed exactly: the key stays first", () => {
+    for (const d of DIALECT_LIST) {
+      const n = (s: string) => named(d, s);
+      const idx = buildSchemaIndex({
+        profileId: "p", database: "db", status: "fresh", fks: [],
+        objects: [{ id: 1, schema: n("saas"), name: n("orders"), kind: "table", columns: [col(n("EmpId"), 1, true), col(n("No"), 2)] }],
+      }, d, ["db"]);
+      const cols = itemsOf("select * from saas.orders ord where or|", d, idx).filter((i) => i.kind === "column").map((i) => i.label);
+      expect(cols.slice(0, 2), d).toEqual([`ord.${n("EmpId")}`, `ord.${n("No")}`]);
+      // A column named as typed still comes first.
+      const no = itemsOf("select * from saas.orders ord where no|", d, idx).filter((i) => i.kind === "column").map((i) => i.label);
+      expect(no[0], d).toBe(`ord.${n("No")}`);
+    }
+  });
+
   it("not in an UPDATE's SET list: the key is the column least likely to be set", () => {
     const sets = itemsOf("update saas.emp set |", "tsql", indexFor("tsql")).filter((i) => i.kind === "column").map((i) => i.label);
     expect(sets.slice(0, 3)).toEqual(["Age", "EmpId", "Name"]);
