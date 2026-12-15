@@ -1,5 +1,5 @@
 import { tableFromArrays } from "apache-arrow";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => {
   const notify = new Map<string, ((p: any) => void)[]>();
@@ -1632,21 +1632,104 @@ describe("objects", () => {
       useSnapshots.setState({ entries: {} });
       expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(false);
     });
-    it.each((["pg", "cockroachDb"] as const).flatMap((e) => (["func", "trigger"] as const).map((kind) => [e, kind] as const)))("%s: a %s whose id misses is not looked up by name (others may share it)", async (engine, kind) => {
-      useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...pg, id: "e1", engine }] });
-      useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
-      const bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create function f()", boundObject: { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind, definitionHash: "h1" } });
-      const reads: unknown[] = [];
-      h.rpc.mockImplementation(async (m: string, p: any) => {
-        if (m === "meta.definition") {
-          reads.push(p.object.objectId);
-          throw new RpcError("none", -1, "noDefinition");
-        }
-        return { executionId: "ex1" };
+    describe.each((["pg", "cockroachDb"] as const).flatMap((e) => (["func", "trigger"] as const).map((kind) => [e, kind] as const)))("%s: a %s, whose name others may share", (engine, kind) => {
+      const own = { profileId: "e1", database: "db", objectId: 7, schema: "public", name: "f", kind, definitionHash: "h7" };
+      const obj = (objectId: number) => ({ id: objectId, schema: "public", name: "f", kind });
+      const snapshot = (...objects: unknown[]) => {
+        const key = tabSnapKey({ profileId: "e1", database: "db" })!;
+        useSnapshots.setState({ entries: { [key]: { key, profileId: "e1", database: "db", status: "ready", snapshot: { objects }, version: 1 } as any } });
+      };
+      let bound: string;
+      let reads: unknown[];
+      /** The server's definitions by id; by name it answers the first one, as PostgreSQL's reader does. */
+      let defs: Record<number, string>;
+      const ran = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute").length;
+      const done = () => (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "ex1", state: "done" }));
+      beforeEach(() => {
+        useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { ...pg, id: "e1", engine }] });
+        useConnections.setState({ servers: { ...useConnections.getState().servers, e1: { profileId: "e1", sessionId: "ex-e1", status: "connected", databases: [] } } });
+        bound = A.newQueryTab({ profileId: "e1", database: "db", text: "create f", boundObject: own });
+        useTabs.getState().update(bound, { sessionId: "s1" });
+        reads = [];
+        defs = {};
+        h.rpc.mockImplementation(async (m: string, p: any) => {
+          if (m === "query.execute") return { executionId: "ex1" };
+          if (m !== "meta.definition") return {};
+          const asked = p.object.objectId;
+          reads.push(asked);
+          const oid = asked ?? Object.keys(defs)[0];
+          if (!(oid in defs)) throw new RpcError("none", -1, "noDefinition");
+          return { sql: `def ${oid}`, definitionHash: defs[oid], objectId: asked ?? null };
+        });
       });
-      await A.applyProcedure(bound);
-      expect(reads).toEqual([7]);
-      expect(h.rpc.mock.calls.some((c) => c[0] === "query.execute")).toBe(true);
+      afterEach(() => useSnapshots.setState({ entries: {} }));
+
+      it("after an Apply the definition is read by its id, never another's by name; the next Apply sees no change", async () => {
+        defs = { 5: "h5", 7: "h7" };
+        await A.applyProcedure(bound);
+        defs[7] = "h7b"; // what the apply wrote
+        done();
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toMatchObject({ objectId: 7, definitionHash: "h7b" }));
+        expect(reads).toEqual([7, 7]);
+        useTabs.getState().update(bound, { busy: false });
+        await A.applyProcedure(bound);
+        expect(dialogOf("diff")).toBeUndefined();
+        expect(ran()).toBe(2);
+      });
+
+      it("dropped and created again by someone else: the snapshot's one object of that name is compared", async () => {
+        defs = { 8: "theirs" };
+        snapshot(obj(8), { ...obj(9), schema: "other" });
+        const p = A.applyProcedure(bound);
+        await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+        expect(dialogOf("diff")).toMatchObject({ left: "def 8" });
+        expect(reads).toEqual([7, 8]);
+        answer("diff", false);
+        await p;
+        expect(ran()).toBe(0);
+      });
+
+      it.each([["none", []], ["only the lost id", [7]], ["two", [8, 9]]] as const)("with %s of that name in the snapshot it says the original was not found, and applies only on a yes", async (_what, ids) => {
+        defs = { 8: "theirs", 9: "other" };
+        snapshot(...ids.map(obj));
+        for (const yes of [false, true]) {
+          const p = A.applyProcedure(bound);
+          await vi.waitFor(() => expect(dialogOf("confirm")).toBeTruthy());
+          expect(dialogOf("confirm")).toMatchObject({ title: "public.f was not found on the server", ok: "Apply anyway" });
+          expect(ran()).toBe(0);
+          answer("confirm", yes);
+          await p;
+          expect(ran()).toBe(yes ? 1 : 0);
+        }
+        expect(reads).toEqual([7, 7]); // never by name
+      });
+
+      it("an Apply that made it anew binds the tab to the one new object of the refreshed snapshot", async () => {
+        defs = { 5: "h5", 7: "h7" };
+        snapshot(obj(5), obj(7));
+        await A.applyProcedure(bound);
+        defs = { 5: "h5", 12: "mine" }; // DROP and CREATE in the script
+        done();
+        await vi.waitFor(() => expect(reads).toEqual([7, 7]));
+        snapshot(obj(5)); // not there yet: the other one is never taken for it
+        await tick();
+        expect(tabOf(bound).boundObject).toMatchObject({ objectId: 7, definitionHash: "h7" });
+        snapshot(obj(5), obj(12));
+        await vi.waitFor(() => expect(tabOf(bound).boundObject).toMatchObject({ objectId: 12, definitionHash: "mine" }));
+      });
+    });
+    it("after an Apply that dropped and created an object with a name of its own, it is read by name and the old id goes", async () => {
+      let made = false;
+      h.rpc.mockImplementation(async (m: string, p: any) => {
+        if (m === "query.execute") return { executionId: "ex1" };
+        if (m !== "meta.definition") return {};
+        if (made && p.object.objectId != null) throw new RpcError("none", -1, "noDefinition");
+        return { sql: "x", definitionHash: made ? "h2" : "h1", objectId: p.object.objectId ?? null };
+      });
+      await A.applyProcedure(id);
+      made = true;
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "ex1", state: "done" }));
+      await vi.waitFor(() => expect(tabOf(id).boundObject).toMatchObject({ definitionHash: "h2", objectId: undefined }));
     });
     it("compareWithServer opens a diff of server vs tab", async () => {
       h.rpc.mockResolvedValue({ sql: "server" });

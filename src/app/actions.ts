@@ -1535,48 +1535,84 @@ export async function applyProcedure(tabId: string) {
 
 const applying = new Set<string>();
 
-/** The id the loaded schema snapshot has for a bound object, by schema, name and kind. */
-function snapshotObjectId(tabId: string, b: NonNullable<TabState["boundObject"]>): number | undefined {
+type Bound = NonNullable<TabState["boundObject"]>;
+
+/** The objects of the loaded schema snapshot with a bound object's schema, name and kind (several: overloads, triggers). */
+function sameNamed(tabId: string, b: Bound) {
   const entry = tabSnapshot({ profileId: b.profileId, database: b.database, sessionId: tab(tabId)?.sessionId });
-  return (entry?.snapshot?.objects ?? []).find((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind)?.id;
+  return (entry?.snapshot?.objects ?? []).filter((o) => o.schema === b.schema && o.name === b.name && o.kind === b.kind);
 }
 
-async function applyBound(tabId: string, bound: NonNullable<TabState["boundObject"]>) {
+/**
+ * The PostgreSQL family lets two objects of a schema share a name: a routine's overloads, and triggers (unique per table
+ * only). Such an object is told apart by its id (the server's OID), never by its name.
+ */
+function sharesName(b: Bound): boolean {
+  return (b.kind === "func" || b.kind === "proc" || b.kind === "tvf" || b.kind === "trigger") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
+}
+
+/** A bound object's definition by id (undefined: by schema and name), or undefined where the server has none. */
+async function readBound(sessionId: string, b: Bound, objectId: number | null | undefined) {
+  try {
+    return await rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
+  } catch (e) {
+    if (e instanceof RpcError && e.appCode === "noDefinition") return undefined;
+    throw e;
+  }
+}
+
+/** How long an applied object's new id is waited for in the refreshed schema snapshot. */
+const NEW_ID_WAIT_MS = 30_000;
+
+/**
+ * The apply itself made the object anew (DROP and CREATE in the script), so its id is gone, and its name cannot say which
+ * one it is (sharesName): once the refreshed snapshot shows exactly one object of that name that was not there before, the
+ * tab is bound to it. Without this the next Apply would compare with the old hash and report a change nobody made.
+ */
+function bindNewId(tabId: string, sessionId: string, b: Bound, before: ReadonlySet<number>) {
+  const stop = () => { clearTimeout(timer); off(); };
+  const timer = setTimeout(() => off(), NEW_ID_WAIT_MS);
+  const look = () => {
+    const fresh = sameNamed(tabId, b).filter((o) => !before.has(o.id));
+    if (tab(tabId)?.boundObject && !fresh.length) return;
+    stop();
+    if (fresh.length !== 1) return;
+    void readBound(sessionId, b, fresh[0].id).then((def) => {
+      // A later Apply may have bound the tab meanwhile.
+      const now = tab(tabId)?.boundObject;
+      if (def && now && now.objectId === b.objectId && now.definitionHash === b.definitionHash)
+        useTabs.getState().update(tabId, { boundObject: { ...now, objectId: fresh[0].id, definitionHash: def.definitionHash } });
+    }, () => {});
+  };
+  const off = useSnapshots.subscribe(look);
+  look(); // the refresh can be in already
+}
+
+async function applyBound(tabId: string, bound: Bound) {
   let b = bound;
+  const shared = sharesName(b);
   let sessionId: string;
   let current: { sql: string; definitionHash: string } | undefined;
   try {
     [sessionId, current] = await trackBusy(applyBusyKey(tabId), `Checking ${busyName(b.profileId, b)} on the server…`, async () => {
       const sid = await useConnections.getState().sessionFor(b.profileId);
-      const read = (objectId: number | null | undefined) =>
-        rpc("meta.definition", { sessionId: sid, object: { schema: b.schema, name: b.name, kind: b.kind, objectId, database: b.database, profileId: b.profileId } });
-      try {
-        return [sid, await read(b.objectId)] as const;
-      } catch (e) {
-        if (!(e instanceof RpcError && e.appCode === "noDefinition")) throw e;
-        // An id from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash changed) finds nothing:
-        // look the object up by the id the schema snapshot has for it now, then by schema and name. The tab keeps the
-        // snapshot's id, or none: the stale one finds nothing again. (The answer's own objectId only echoes the request.)
-        // Never where the PostgreSQL family lets two objects of a schema share a name: a routine's overloads, and triggers
-        // (unique per table only). Their ids are the server's own OIDs.
-        const shared = (b.kind === "func" || b.kind === "proc" || b.kind === "tvf" || b.kind === "trigger") && grammarDialect(dialectOf(useProfiles.getState().byId(b.profileId)?.engine)) === "pg";
-        if (b.objectId != null && !shared) {
-          const now = snapshotObjectId(tabId, b);
-          for (const objectId of now != null && now !== b.objectId ? [now, undefined] : [undefined]) {
-            try {
-              const def = await read(objectId);
-              b = { ...b, objectId };
-              const t = tab(tabId);
-              if (t?.boundObject) useTabs.getState().update(tabId, { boundObject: { ...t.boundObject, objectId } });
-              return [sid, def] as const;
-            } catch (again) {
-              if (!(again instanceof RpcError && again.appCode === "noDefinition")) throw again;
-            }
-          }
-        }
-        // A new object (created by this apply) has no definition on the server yet.
-        return [sid, undefined] as const;
+      const def = shared && b.objectId == null ? undefined : await readBound(sid, b, b.objectId);
+      if (def || (b.objectId == null && !shared)) return [sid, def] as const;
+      // The id finds nothing: it is from before an upgrade (SQLite and DuckDB ids are hashes of the name, and the hash
+      // changed), or the object was dropped and created again. Look it up by the id the schema snapshot has for it now,
+      // then by schema and name. The tab keeps the snapshot's id, or none: the stale one finds nothing again. (The answer's
+      // own objectId only echoes the request.) Where objects share names, only the snapshot's one object of that name.
+      const same = sameNamed(tabId, b);
+      const now = shared && same.length > 1 ? undefined : same[0]?.id;
+      for (const objectId of [...(now != null && now !== b.objectId ? [now] : []), ...(shared ? [] : [undefined])]) {
+        const found = await readBound(sid, b, objectId);
+        if (!found) continue;
+        b = { ...b, objectId };
+        const t = tab(tabId);
+        if (t?.boundObject) useTabs.getState().update(tabId, { boundObject: { ...t.boundObject, objectId } });
+        return [sid, found] as const;
       }
+      return [sid, undefined] as const;
     }, { short: "Checking…", source: busySource.tab(tabId) });
   } catch (e) {
     toast("error", (e as Error).message);
@@ -1584,6 +1620,15 @@ async function applyBound(tabId: string, bound: NonNullable<TabState["boundObjec
   }
   // The tab was closed while the server was read.
   if (!getModel(tabId)) return;
+  // Nothing to compare with, and other objects may have the name: never applied as if nothing had changed.
+  if (!current && shared) {
+    const ok = await ask<boolean>((resolve) => ({
+      kind: "confirm", title: `${b.schema}.${b.name} was not found on the server`, ok: "Apply anyway", danger: true,
+      body: `The object this tab was opened from is gone: it was dropped, or dropped and created again. Other objects can have its name, so Querithm cannot tell whether it was changed. Applying runs your text as it is: it creates the object, or replaces the one ${b.kind === "trigger" ? "of that name on the same table" : "with the same parameters"}.`,
+      resolve,
+    }));
+    if (!ok || !getModel(tabId)) return;
+  }
   const local = getModel(tabId)!.getValue();
   if (current && current.definitionHash !== b.definitionHash) {
     const ok = await ask<boolean>((resolve) => ({
@@ -1593,20 +1638,30 @@ async function applyBound(tabId: string, bound: NonNullable<TabState["boundObjec
     }));
     if (!ok) return;
   }
+  const before = new Set(sameNamed(tabId, b).map((o) => o.id));
   const execId = await runQuery(tabId, { sql: local, lineOffset: 1, bottomTab: "messages" });
   if (!execId) return;
   const applied = async (state: string) => {
     if (state !== "done") return;
     try {
-      const after = await rpc("meta.definition", { sessionId, object: { schema: b.schema, name: b.name, kind: b.kind, database: b.database, profileId: b.profileId } });
-      useTabs.getState().update(tabId, { boundObject: { ...b, definitionHash: after.definitionHash, objectId: after.objectId ?? b.objectId } });
+      // By its id first: CREATE OR REPLACE and ALTER keep it, and an overload's name would find another one. By name only
+      // where the name is its own and the id is gone (DROP and CREATE).
+      let objectId = b.objectId ?? undefined;
+      let after = shared && objectId == null ? undefined : await readBound(sessionId, b, objectId);
+      if (!after && !shared && objectId != null) {
+        objectId = undefined;
+        after = await readBound(sessionId, b, undefined);
+      }
+      if (after) useTabs.getState().update(tabId, { boundObject: { ...b, definitionHash: after.definitionHash, objectId: after.objectId ?? objectId } });
+      else if (shared) bindNewId(tabId, sessionId, b, before);
+      else return; // renamed or dropped
       // A session-owned engine's tab refreshes its own view (temporary objects, an in-memory database).
       const own = tabScope(tab(tabId));
       const ownSession = own?.profileId === b.profileId && own.database === b.database ? own.sessionId : undefined;
       void rpc("meta.refresh", { profileId: b.profileId, database: b.database, full: false, ...sessionParam(ownSession) });
       toast("success", `${b.schema}.${b.name} applied.`);
     } catch {
-      /* object renamed or dropped */
+      /* the session is gone: the next Apply checks again */
     }
   };
   // A fast apply (a view on a session that is already open, e.g. SQLite) can end before runQuery returns: its done event
