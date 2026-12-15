@@ -217,9 +217,10 @@ jobs:
         with: { node-version: 24 }
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with: { dotnet-version: 10.0.x }
-      - run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra up -d --build --wait postgres postgres-many postgres-standby postgres-skewed mssql-ag-1 mssql-ag-2
+      - id: fixture
+        run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile monitor-extra up -d --build --wait postgres postgres-many postgres-standby postgres-skewed mssql-ag-1 mssql-ag-2
       - run: QUERITHM_IT=1 QUERITHM_IT_MONITOR_EXTRA=1 QUERITHM_IT_MSSQL_HOST=127.0.0.1 QUERITHM_IT_PG_HOST=127.0.0.1 dotnet test sidecar/Querithm.Tests --filter "FullyQualifiedName~MonitorExtraTests"
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
         name: SQL Server S11 with the client on a shifted clock
         run: QUERITHM_IT_MSSQL_PORT=14341 node scripts/bench/skewed-client.mjs
       - if: failure()
