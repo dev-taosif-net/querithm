@@ -47,6 +47,10 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const [step, setStep] = useState<Step>("file");
   const [file, setFile] = useState<PickedFile | null>(null);
   const [opts, setOpts] = useState<ImportReadOptions>({ format: "auto", delimiter: null, hasHeader: null, encoding: null, sheet: null, nullValues: null });
+  // The options last asked for, until their read of the file answers: the next change builds on them, not on the options
+  // of the answer still on screen (two quick changes lost the first).
+  const [asked, setAsked] = useState<ImportReadOptions | null>(null);
+  const shownOpts = asked ?? opts;
   const [ins, setIns] = useState<ImportInspectResult | null>(null);
   const [progress, setProgress] = useState<ImportProgressEvent | null>(null);
   // What the wizard waits on, each counted apart, so one's end never clears another's: file reads, target checks, and
@@ -55,7 +59,8 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const [checking, setChecking] = useState(0);
   const [running, setRunning] = useState(false);
   const busy = inspecting > 0 || checking > 0 || running;
-  const [sessionId, setSessionId] = useState<string>();
+  // What a running check or import was given stays as it is until that ends: an answer for table t1 never lands on t2.
+  const settling = checking > 0 || running;
   const [newTable, setNewTable] = useState(!d.table);
   // Where the sign-in owns a schema (Oracle, D4 S10) it is the default target; where the database is the schema (MySQL),
   // the database itself.
@@ -71,11 +76,24 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const [job, setJob] = useState<string | null>(null);
   const [result, setResult] = useState<ImportProgressEvent | null>(null);
   const sessionRef = useRef<string | undefined>(undefined);
-  sessionRef.current = sessionId;
   const preview = useExecutionStream(ins?.previewExecutionId);
   const rs = preview?.resultSets[0];
 
-  useEffect(() => () => void closeImportSession(sessionRef.current), []);
+  // The newest file read and the newest check, by number: an older one ending late applies nothing.
+  const inspects = useRef(0);
+  const checks = useRef(0);
+  // The dialog closed: whatever still answers is nobody's (a session that opens is closed, a preview is dropped).
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      inspects.current++;
+      checks.current++;
+      void closeImportSession(sessionRef.current);
+      sessionRef.current = undefined;
+    };
+  }, []);
   // Set when the request goes out, not after the next commit: progress can arrive before the listener would re-subscribe.
   const watch = useRef<{ token?: string; job?: string; target?: { schema: string; table: string; rows: number; file: string } }>({});
   // A small import can finish before import.run's reply names its job: keep the latest event of unknown jobs to replay.
@@ -108,7 +126,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
   const choose = async () => {
     try {
       const f = await pickImportFile();
-      if (!f) return;
+      if (!f || gone.current) return;
       watch.current.token = f.token;
       setFile(f);
       setIns(null);
@@ -117,10 +135,6 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       toast("error", (e as Error).message);
     }
   };
-
-  // The newest file read and the newest check, by number: an older one ending late applies nothing.
-  const inspects = useRef(0);
-  const checks = useRef(0);
 
   /** What the last check said no longer holds: Import waits for a new one. */
   const clearTarget = () => {
@@ -134,6 +148,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     // A check still running is for the file as it was read before.
     checks.current++;
     setInspecting((n) => n + 1);
+    setAsked(o);
     setProgress(null);
     try {
       const r = await rpc("import.inspect", { fileToken: f.token, filePath: null, options: o });
@@ -147,12 +162,13 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       setOpts({ ...o, format: r.format, delimiter: r.delimiter ?? null, hasHeader: r.hasHeader, encoding: r.encoding, sheet: r.sheet ?? null });
       setMapping(null);
       clearTarget();
-      if (!d.table && !table) setTable(r.fileName.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_]+/g, "_").replace(/^(\d)/, "t_$1"));
+      if (!d.table) setTable((t) => t || r.fileName.replace(/\.[^.]+$/, "").replace(/[^A-Za-z0-9_]+/g, "_").replace(/^(\d)/, "t_$1"));
       const key = r.columns.find((c) => c.candidateKey && (c.kind === "int32" || c.kind === "int64" || c.kind === "uuid"));
       setPk(key ? [key.name] : []);
     } catch (e) {
       if (seq === inspects.current) toast("error", (e as Error).message);
     } finally {
+      if (seq === inspects.current) setAsked(null);
       setInspecting((n) => n - 1);
     }
   };
@@ -164,9 +180,13 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     // in-memory database is refused by openImportSession (with the reason) rather than loaded into a new, empty one.
     const tabSession = heldSession(d);
     if (tabSession) return tabSession;
-    if (sessionId) return sessionId;
+    if (sessionRef.current) return sessionRef.current;
     const s = await openImportSession(d.profileId, d.database);
-    setSessionId(s);
+    if (gone.current) {
+      void closeImportSession(s);
+      throw new Error("The import was closed.");
+    }
+    sessionRef.current = s;
     return s;
   };
 
@@ -215,7 +235,10 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       // The wizard's DDL runs through the normal guarded execution first (CREATE TABLE, chosen ALTERs).
       const statements = [...(newTable ? [ddl] : []), ...[...fixes].map((i) => target.verdicts[i]?.suggestedSql).filter((x): x is string => !!x)];
       for (const sql of statements) {
+        // The dialog closed while a statement ran: nothing more is sent.
+        if (gone.current) return;
         const err = await executeGuarded(sid, sql);
+        if (gone.current) return;
         if (err) {
           toast("error", `DDL failed: ${err}`);
           setRunning(false);
@@ -225,6 +248,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       let confirmedProd = false;
       watch.current.target = { schema: schema.trim(), table: table.trim(), rows: ins.rowCount, file: file.name };
       for (let round = 0; round < 2; round++) {
+        if (gone.current) return;
         const r = await rpc("import.run", {
           sessionId: sid, inspectionId: ins.inspectionId, fileToken: file.token, filePath: null, schema: schema.trim(), table: table.trim(),
           mapping, options: runOpts, confirmedProd,
@@ -233,6 +257,11 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
           if (!(await ask<boolean>((resolve) => ({ kind: "guard", block: r.blocked!, resolve })))) return setRunning(false);
           confirmedProd = true;
           continue;
+        }
+        if (gone.current) {
+          // Started after its dialog closed, with nobody to see it end or stop it (a query tab's own session stays open).
+          void rpc("import.cancel", { jobId: r.jobId! }).catch(() => {});
+          return;
         }
         watch.current.job = r.jobId!;
         setJob(r.jobId!);
@@ -244,6 +273,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
       // Both rounds came back blocked: nothing started, so the button is usable again (never stuck on "Starting import…").
       setRunning(false);
     } catch (e) {
+      if (gone.current) return;
       const code = e instanceof RpcError ? e.appCode : undefined;
       toast("error", code === "fileToken" ? "The file can be imported once per pick. Pick it again to import it again." : (e as Error).message);
       setRunning(false);
@@ -308,27 +338,27 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
             <>
               <div className="grid grid-cols-5 gap-2">
                 <Field label="Format">
-                  <select className="q-input w-full" value={opts.format} onChange={(e) => void inspect(file, { ...opts, format: e.target.value as ImportFormat })}>
+                  <select className="q-input w-full" value={shownOpts.format} onChange={(e) => void inspect(file, { ...shownOpts, format: e.target.value as ImportFormat })}>
                     {["csv", "tsv", "json", "ndjson", "xlsx"].map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
                   </select>
                 </Field>
                 {(ins.format === "csv" || ins.format === "tsv") && (
                   <Field label="Delimiter">
-                    <select className="q-input w-full" value={opts.delimiter ?? ","} onChange={(e) => void inspect(file, { ...opts, delimiter: e.target.value })}>
+                    <select className="q-input w-full" value={shownOpts.delimiter ?? ","} onChange={(e) => void inspect(file, { ...shownOpts, delimiter: e.target.value })}>
                       {[",", ";", "\\t", "|"].map((x) => <option key={x} value={x}>{x === "\\t" ? "Tab" : x}</option>)}
                     </select>
                   </Field>
                 )}
                 {ins.format === "xlsx" && (
                   <Field label="Sheet">
-                    <select className="q-input w-full" value={opts.sheet ?? ""} onChange={(e) => void inspect(file, { ...opts, sheet: e.target.value })}>
+                    <select className="q-input w-full" value={shownOpts.sheet ?? ""} onChange={(e) => void inspect(file, { ...shownOpts, sheet: e.target.value })}>
                       {ins.sheets.map((s) => <option key={s} value={s}>{s}</option>)}
                     </select>
                   </Field>
                 )}
                 {ins.format !== "json" && ins.format !== "ndjson" && (
                   <Field label="First row">
-                    <select className="q-input w-full" value={String(opts.hasHeader)} onChange={(e) => void inspect(file, { ...opts, hasHeader: e.target.value === "true" })}>
+                    <select className="q-input w-full" value={String(shownOpts.hasHeader)} onChange={(e) => void inspect(file, { ...shownOpts, hasHeader: e.target.value === "true" })}>
                       <option value="true">Column names</option>
                       <option value="false">Data</option>
                     </select>
@@ -336,7 +366,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                 )}
                 {ins.format !== "xlsx" && (
                   <Field label="Encoding">
-                    <select className="q-input w-full" value={opts.encoding ?? "utf-8"} onChange={(e) => void inspect(file, { ...opts, encoding: e.target.value })}>
+                    <select className="q-input w-full" value={shownOpts.encoding ?? "utf-8"} onChange={(e) => void inspect(file, { ...shownOpts, encoding: e.target.value })}>
                       {["utf-8", "utf-16le", "utf-16be", "latin1"].map((x) => <option key={x}>{x}</option>)}
                     </select>
                   </Field>
@@ -358,7 +388,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                       <td>{c.nullCount.toLocaleString()}</td>
                       <td>{c.maxLength.toLocaleString()}</td>
                       <td>{c.distinctEstimate.toLocaleString()}{c.candidateKey ? " · unique" : ""}</td>
-                      {newTable && <td><input type="checkbox" checked={pk.includes(c.name)} onChange={(e) => setPk((s) => (e.target.checked ? [...s, c.name] : s.filter((x) => x !== c.name)))} /></td>}
+                      {newTable && <td><input type="checkbox" disabled={settling} checked={pk.includes(c.name)} onChange={(e) => setPk((s) => (e.target.checked ? [...s, c.name] : s.filter((x) => x !== c.name)))} /></td>}
                     </tr>
                   ))}
                 </tbody>
@@ -370,14 +400,14 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
               )}
               <div className="grid grid-cols-3 gap-2 items-end">
                 <Field label="Load into">
-                  <select className="q-input w-full" value={newTable ? "new" : "existing"} onChange={(e) => setNewTable(e.target.value === "new")}>
+                  <select className="q-input w-full" disabled={settling} value={newTable ? "new" : "existing"} onChange={(e) => setNewTable(e.target.value === "new")}>
                     <option value="new">A new table</option>
                     <option value="existing">An existing table</option>
                   </select>
                 </Field>
-                <Field label="Schema"><input className="q-input w-full" value={schema} onChange={(e) => setSchema(e.target.value)} /></Field>
+                <Field label="Schema"><input className="q-input w-full" disabled={settling} value={schema} onChange={(e) => setSchema(e.target.value)} /></Field>
                 <Field label="Table">
-                  <input className="q-input w-full" list="import-tables" value={table} onChange={(e) => {
+                  <input className="q-input w-full" disabled={settling} list="import-tables" value={table} onChange={(e) => {
                     const v = e.target.value;
                     const dot = v.indexOf(".");
                     if (!newTable && dot > 0 && tables.includes(v)) { setSchema(v.slice(0, dot)); setTable(v.slice(dot + 1)); } else setTable(v);
@@ -426,8 +456,8 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                   {(mapping ?? []).map((m) => (
                     <tr key={m.fileColumn} className="border-t border-line/50">
                       <td className="q-mono">{m.fileColumn}</td>
-                      <td><input className="q-input h-[20px]" value={m.targetColumn ?? ""} placeholder="(skip)" onChange={(e) => setMapping((mapping ?? []).map((x) => (x.fileColumn === m.fileColumn ? { ...x, targetColumn: e.target.value || null } : x)))} /></td>
-                      <td><input className="q-input h-[20px] q-mono" value={types[m.fileColumn] ?? target?.proposedTypes?.[m.fileColumn] ?? ""} onChange={(e) => setTypes({ ...types, [m.fileColumn]: e.target.value })} /></td>
+                      <td><input className="q-input h-[20px]" disabled={settling} value={m.targetColumn ?? ""} placeholder="(skip)" onChange={(e) => setMapping((mapping ?? []).map((x) => (x.fileColumn === m.fileColumn ? { ...x, targetColumn: e.target.value || null } : x)))} /></td>
+                      <td><input className="q-input h-[20px] q-mono" disabled={settling} value={types[m.fileColumn] ?? target?.proposedTypes?.[m.fileColumn] ?? ""} onChange={(e) => setTypes({ ...types, [m.fileColumn]: e.target.value })} /></td>
                     </tr>
                   ))}
                 </tbody>
@@ -435,7 +465,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
               <button className="q-btn" aria-disabled={busy || undefined} aria-busy={checking > 0 || undefined} onClick={() => !busy && void check()}>
                 <BusyButtonContent busy={checking > 0} label="Regenerate CREATE TABLE" busyLabel="Regenerating…" />
               </button>
-              <textarea className="q-input w-full h-40 q-mono text-[11px]" value={ddl} onChange={(e) => setDdl(e.target.value)} spellCheck={false} />
+              <textarea className="q-input w-full h-40 q-mono text-[11px]" disabled={settling} value={ddl} onChange={(e) => setDdl(e.target.value)} spellCheck={false} />
             </>
           ) : (
             <table className="w-full text-[11px]">
