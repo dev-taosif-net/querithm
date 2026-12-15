@@ -436,6 +436,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
         if (!text.Contains('\\')) return null;
+        // The script holds the part with its plain '…' literals as E'…' (EscapeStrings): that text is what both readings see.
+        text = EscapeStrings(text);
         var tokens = PgTokenizer.Tokenize(text, standardStrings: false);
         // Every token closed at the end in this reading too: a '\' that opens a string here would take in what the
         // script puts after it (review round 8).
@@ -565,7 +567,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     public string CreateType(ModelType type) => type.Kind == "enum"
         ? $"CREATE TYPE {N(type.Schema, type.Name)} AS ENUM ({string.Join(", ", (type.Values ?? []).Select(Lit))});"
-        : $"CREATE DOMAIN {N(type.Schema, type.Name)} AS {type.Definition};";
+        : $"CREATE DOMAIN {N(type.Schema, type.Name)} AS {EscapeStrings(type.Definition ?? "")};";
 
     public string DropType(ModelType type) => $"DROP {(type.Kind == "enum" ? "TYPE" : "DOMAIN")} {N(type.Schema, type.Name)};";
 
@@ -587,10 +589,10 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     {
         var sb = new StringBuilder($"{Q(c.Name)} {c.Type}");
         if (c.Collation != null) sb.Append($" COLLATE {c.Collation}");
-        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({c.Computed}) STORED");
+        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({EscapeStrings(c.Computed)}) STORED");
         if (c.Identity != null) sb.Append($" GENERATED {(c.Identity == "always" ? "ALWAYS" : "BY DEFAULT")} AS IDENTITY");
         if (!c.Nullable) sb.Append(" NOT NULL");
-        if (c.Default != null) sb.Append($" DEFAULT {c.Default}");
+        if (c.Default != null) sb.Append($" DEFAULT {EscapeStrings(c.Default)}");
         return sb.ToString();
     }
 
@@ -602,7 +604,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         var parts = t.Columns.Select(ColumnDef).ToList();
         if (t.PrimaryKey is { } pk) parts.Add(KeyDef(pk, true));
         parts.AddRange(t.Uniques.Select(u => KeyDef(u, false)));
-        parts.AddRange(t.Checks.Select(c => $"CONSTRAINT {Q(c.Name)} {c.Expression}"));
+        parts.AddRange(t.Checks.Select(c => $"CONSTRAINT {Q(c.Name)} {EscapeStrings(c.Expression)}"));
         return $"CREATE TABLE {N(t.Schema, t.Name)} (\n    {string.Join(",\n    ", parts)}\n);";
     }
 
@@ -630,12 +632,54 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     public string? AlterColumnRefusal(ModelColumn from, ModelColumn to) => null;
     public string? DropDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} DROP DEFAULT;";
-    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} SET DEFAULT {c.Default};";
+    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} ALTER COLUMN {Q(c.Name)} SET DEFAULT {EscapeStrings(c.Default)};";
     public string AddKey(ModelTable t, ModelKey k, bool primary) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD {KeyDef(k, primary)};";
     public string DropConstraint(ModelTable t, string name) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP CONSTRAINT {Q(name)};";
-    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {c.Expression};";
+    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD CONSTRAINT {Q(c.Name)} {EscapeStrings(c.Expression)};";
 
-    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim(), ";");
+    public string CreateIndex(ModelTable t, ModelIndex i) => Terminated(EscapeStrings((i.Definition ?? throw new InvalidOperationException($"Index {i.Name} has no definition.")).Trim()), ";");
+
+    /// <summary>
+    /// <paramref name="text"/> with each plain <c>'…'</c> literal that holds a backslash written as <c>E'…'</c>, its
+    /// backslashes doubled (on tokens): it then reads the same whether the server reads strings with backslash escapes
+    /// (<c>standard_conforming_strings = off</c>) or not, where <c>'\'</c> would be an open string there (a default such as
+    /// <c>split_part(path, '\'::text, 1)</c>, OPEN-ITEMS 2026-12-09). Left as it is where the literal follows a word or
+    /// another string (N'…', U&amp;'…', a continued string): such text is still refused by <see cref="ExpressionRefusal"/>.
+    /// </summary>
+    internal static string EscapeStrings(string text)
+    {
+        if (!text.Contains('\\')) return text;
+        var tokens = PgTokenizer.Tokenize(text);
+        StringBuilder? sb = null;
+        var copied = 0;
+        PgToken? before = null;
+        foreach (var t in tokens)
+        {
+            if (t.IsTrivia) continue;
+            if (t.Kind == PgTokenKind.String && t.Text[0] == '\'' && t.Text.Contains('\\') && ClosedPlainString(t.Text)
+                && (t.Offset == 0 || !(SqlChars.IsIdentPart(text[t.Offset - 1]) || text[t.Offset - 1] is '&' or '\''))
+                && before is not { Kind: PgTokenKind.String })
+            {
+                sb ??= new StringBuilder(text.Length + 8);
+                sb.Append(text, copied, t.Offset - copied).Append('E').Append(t.Text.Replace("\\", "\\\\", StringComparison.Ordinal));
+                copied = t.Offset + t.Length;
+            }
+            before = t;
+        }
+        return sb == null ? text : sb.Append(text, copied, text.Length - copied).ToString();
+    }
+
+    /// <summary>A plain literal's token closed by its last quote ('' inside is a quote).</summary>
+    static bool ClosedPlainString(string token)
+    {
+        for (var i = 1; i < token.Length; i++)
+        {
+            if (token[i] != '\'') continue;
+            if (i + 1 < token.Length && token[i + 1] == '\'') { i++; continue; }
+            return i == token.Length - 1;
+        }
+        return false;
+    }
 
     /// <summary>
     /// <paramref name="sql"/> ended by <paramref name="terminator"/>, on a line of its own when the text ends in a line
@@ -656,7 +700,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     public string CreateModule(ModelModule m, int targetMajor)
     {
-        var def = (m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim();
+        var def = EscapeStrings((m.Definition ?? throw new InvalidOperationException($"{m.Schema}.{m.Name} has no definition.")).Trim());
         if (m.Kind == ModuleKind.Trigger && targetMajor >= 14)
         {
             // CREATE OR REPLACE TRIGGER (PostgreSQL 14+), on the token stream.

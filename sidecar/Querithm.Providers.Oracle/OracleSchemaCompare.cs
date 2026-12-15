@@ -536,14 +536,26 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
     public static string ColumnDef(ModelColumn c)
     {
         var sb = new StringBuilder($"{Q(c.Name)} {c.Type}");
-        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({c.Computed}) VIRTUAL");
+        if (c.Computed != null) sb.Append($" GENERATED ALWAYS AS ({LineEnded(c.Computed)}) VIRTUAL");
         else if (c.Identity != null) sb.Append($" GENERATED {c.Identity} AS IDENTITY");
-        else if (c.Default != null) sb.Append($" DEFAULT {c.Default}");
+        else if (c.Default != null) sb.Append($" DEFAULT {LineEnded(c.Default)}");
         if (!c.Nullable && !ImpliesNotNull(c)) sb.Append(" NOT NULL");
         return sb.ToString();
     }
 
     static string Cols(IEnumerable<string> names) => string.Join(", ", names.Select(Q));
+
+    /// <summary>
+    /// A default, check condition or expression as the script puts it mid-line: one that ends in a line comment (a
+    /// <c>--</c> comment or <c>--+</c> hint, on tokens) gets a line break after it, so the comment never takes in the
+    /// <c>)</c>, <c>,</c> or <c>;</c> the script writes next. Fail-safe whether or not Oracle keeps such a comment in
+    /// DATA_DEFAULT / SEARCH_CONDITION (not checked on a server; OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    internal static string LineEnded(string part)
+    {
+        var last = OracleTokenizer.Tokenize(part).LastOrDefault();
+        return last.Kind is OracleTokenKind.Comment or OracleTokenKind.Hint && last.Text.StartsWith("--", StringComparison.Ordinal) ? part + "\n" : part;
+    }
     static string Named(string name, bool system) => system ? "" : $"CONSTRAINT {Q(name)} ";
 
     public string CreateTable(ModelTable t)
@@ -551,7 +563,7 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var parts = t.Columns.Select(ColumnDef).ToList();
         if (t.PrimaryKey is { } pk) parts.Add($"{Named(pk.Name, pk.SystemNamed)}PRIMARY KEY ({Cols(pk.Columns)})");
         parts.AddRange(t.Uniques.Select(u => $"{Named(u.Name, u.SystemNamed)}UNIQUE ({Cols(u.Columns)})"));
-        parts.AddRange(t.Checks.Select(c => $"{Named(c.Name, c.SystemNamed)}CHECK ({c.Expression})"));
+        parts.AddRange(t.Checks.Select(c => $"{Named(c.Name, c.SystemNamed)}CHECK ({LineEnded(c.Expression)})"));
         return $"CREATE TABLE {N(t.Schema, t.Name)} (\n    {string.Join(",\n    ", parts)}\n);";
     }
 
@@ -589,20 +601,20 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
             : null;
 
     public string? DropDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} MODIFY ({Q(c.Name)} DEFAULT NULL);";
-    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} MODIFY ({Q(c.Name)} DEFAULT {c.Default});";
+    public string? AddDefault(ModelTable t, ModelColumn c) => c.Default == null ? null : $"ALTER TABLE {N(t.Schema, t.Name)} MODIFY ({Q(c.Name)} DEFAULT {LineEnded(c.Default)});";
 
     public string AddKey(ModelTable t, ModelKey k, bool primary) =>
         $"ALTER TABLE {N(t.Schema, t.Name)} ADD {Named(k.Name, k.SystemNamed)}{(primary ? "PRIMARY KEY" : "UNIQUE")} ({Cols(k.Columns)});";
 
     public string DropConstraint(ModelTable t, string name) => $"ALTER TABLE {N(t.Schema, t.Name)} DROP CONSTRAINT {Q(name)};";
 
-    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD {Named(c.Name, c.SystemNamed)}CHECK ({c.Expression});";
+    public string AddCheck(ModelTable t, ModelCheck c) => $"ALTER TABLE {N(t.Schema, t.Name)} ADD {Named(c.Name, c.SystemNamed)}CHECK ({LineEnded(c.Expression)});";
 
     /// <summary>A key part that names one of the table's columns is quoted; anything else is a function-based expression written as Oracle keeps it.</summary>
     public string CreateIndex(ModelTable t, ModelIndex i)
     {
         var names = t.Columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
-        var parts = i.Columns.Select((c, n) => (names.Contains(c) ? Q(c) : c) + (i.Descending is { } d && n < d.Length && d[n] ? " DESC" : ""));
+        var parts = i.Columns.Select((c, n) => (names.Contains(c) ? Q(c) : LineEnded(c)) + (i.Descending is { } d && n < d.Length && d[n] ? " DESC" : ""));
         var kind = i.Kind ?? "NORMAL";
         var prefix = i.Unique ? "UNIQUE " : kind.StartsWith("BITMAP", StringComparison.Ordinal) ? "BITMAP " : "";
         return $"CREATE {prefix}INDEX {N(t.Schema, i.Name)} ON {N(t.Schema, t.Name)} ({string.Join(", ", parts)}){(kind.EndsWith("REVERSE", StringComparison.Ordinal) ? " REVERSE" : "")};";
@@ -628,6 +640,26 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var last = tokens.LastOrDefault();
         // A '--+' hint is a line comment too (review round 12).
         return def + (last.Kind is OracleTokenKind.Comment or OracleTokenKind.Hint && last.Text.StartsWith("--", StringComparison.Ordinal) ? "\n;" : ";");
+    }
+
+    /// <summary>
+    /// A module as the script holds it (<see cref="CreateModule"/>): a PL/SQL unit whose own last line is a <c>/</c> with
+    /// other text (<c>/ -- x</c>) is no terminator line, so the script's own <c>/</c> follows it and the unit compiles with an
+    /// error; refused on tokens (OPEN-ITEMS 2026-12-09). A <c>/</c> starting an earlier line may be a division and is not looked at.
+    /// </summary>
+    public string? ExpressionRefusal(string text, ExpressionPart part)
+    {
+        if (part != ExpressionPart.Module) return null;
+        var code = OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
+        if (code.Count < 2 || !code[^1].IsP("/") || !code[^2].IsP("/")) return null;
+        var slash = code[^2];
+        var before = slash.Offset - 1;
+        while (before >= 0 && text[before] is ' ' or '\t' or '\r') before--;
+        var after = slash.End;
+        while (after < text.Length && text[after] is ' ' or '\t' or '\r') after++;
+        var startsLine = before < 0 || text[before] == '\n';
+        var aloneOnLine = after >= text.Length || text[after] == '\n';
+        return startsLine && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

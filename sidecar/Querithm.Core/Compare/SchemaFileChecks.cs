@@ -63,10 +63,12 @@ public static class SchemaFileChecks
                 ? null : $"{what} is not an identity";
         }
         // TiDB's AUTO_RANDOM key column, exactly as its model reader writes it and MySqlSchemaCompare.IsAutoRandom reads
-        // it back: "auto_random(n)" or "auto_random(n, m)". Any other spelling would be scripted as AUTO_INCREMENT.
+        // it back: "auto_random(n)" or "auto_random(n, m)". Any other spelling would be scripted as AUTO_INCREMENT. The
+        // numbers within TiDB's bounds (shard bits 1–15, range bits 32–64): others make a script TiDB refuses.
         static bool AutoRandom(string text, IReadOnlyList<string> code) =>
             code.Count is 4 or 6 && code[0] == "auto_random" && code[1] == "(" && code[^1] == ")" && Digits(code[2])
-            && (code.Count == 4 ? text == $"auto_random({code[2]})" : code[3] == "," && Digits(code[4]) && text == $"auto_random({code[2]}, {code[4]})");
+            && (code.Count == 4 ? text == $"auto_random({code[2]})" : code[3] == "," && Digits(code[4]) && text == $"auto_random({code[2]}, {code[4]})")
+            && AutoRandomBounds.Within(int.Parse(code[2], CultureInfo.InvariantCulture), code.Count == 6 ? int.Parse(code[4], CultureInfo.InvariantCulture) : null);
         static bool Digits(string t) => t.Length is > 0 and <= 3 && t.All(char.IsAsciiDigit);
         string? Statement(string? text, string what) =>
             string.IsNullOrEmpty(text) || language.Classify(text).Batches.Length <= 1 ? null : $"{what} is more than one statement";
@@ -79,11 +81,13 @@ public static class SchemaFileChecks
             if (Statement(t.Definition, $"the definition of {at}") is { } why) return why;
             if (t.Definition != null && (!OneCreate(d.CodeTokens(t.Definition), ["TABLE"]) || !ClosedAtEnd(d, t.Definition, statement: true, built: () => d.CreateTable(t))))
                 return $"the definition of {at} is not one CREATE TABLE";
+            // Phase D7's table options: only a dialect that writes them reads them, in its own canonical form.
+            if (t.Options != null && d.TableOptionsRefusal(t.Options) is { } optionsWhy) return $"the table options of {at} are not usable ({optionsWhy})";
             foreach (var c in t.Columns)
             {
                 var col = $"column {c.Name} of {at}";
                 if ((Expression(c.Type, ExpressionPart.Type, $"the type of {col}") ?? Expression(c.Default, ExpressionPart.Expression, $"the default of {col}")
-                    ?? Expression(c.Computed, ExpressionPart.Expression, $"the expression of {col}") ?? Name(d, c.Collation, $"the collation of {col}")
+                    ?? Expression(c.Computed, ExpressionPart.Expression, $"the expression of {col}") ?? (d.QuotesCollationName ? QuotedName(c.Collation, $"the collation of {col}") : Name(d, c.Collation, $"the collation of {col}"))
                     ?? Identity(c.Identity, $"the identity of {col}")) is { } bad) return bad;
             }
             foreach (var k in t.PrimaryKey is { } pk ? [pk, .. t.Uniques] : t.Uniques)
@@ -173,6 +177,10 @@ public static class SchemaFileChecks
         return code.Count > 0 && ClosedAtEnd(d, text) && code.All(t => t == "." || t.Length > 0 && (char.IsLetter(t[0]) || t[0] is '_' or '"' or '`' or '['))
             ? null : $"{what} is not a name";
     }
+
+    /// <summary>A name the dialect quotes in the script: any text without control characters, at most 128 characters.</summary>
+    static string? QuotedName(string? text, string what) =>
+        string.IsNullOrEmpty(text) || text.Length <= 128 && !text.Any(char.IsControl) ? null : $"{what} is not a name";
 
     /// <summary>Every bracket closed, none closed before it was opened (round and square: PostgreSQL's ARRAY[…]).</summary>
     static bool Balanced(IReadOnlyList<string> code)

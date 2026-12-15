@@ -299,7 +299,9 @@ public sealed class SqlServerSchemaCompare : ISchemaCompareDialect
             ExpressionPart.Module or ExpressionPart.Index => text,
             _ => $"SELECT 1 WHERE {text};",
         };
-        var script = TSqlParsing.NewParser().Parse(new StringReader(probe), out var errors) as TSqlScript;
+        // The newest grammar ScriptDom has (SQL Server 2025): a file saved from a newer server is not refused for syntax the
+        // editor's SQL Server 2022 parser does not know (OPEN-ITEMS 2026-12-09, compare minor 1). Still one statement or none.
+        var script = new TSql170Parser(initialQuotedIdentifiers: true).Parse(new StringReader(probe), out var errors) as TSqlScript;
         var statements = script?.Batches.SelectMany(b => b.Statements).ToList();
         if (errors.Count > 0 || statements is not { Count: 1 }) return "not one statement";
         // A module or index script must be that one CREATE: the kind it names is checked on the shared header rule.

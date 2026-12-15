@@ -22,6 +22,9 @@ public sealed class SqliteSchemaCompare : ISchemaCompareDialect
     readonly SqliteRenameScripts _rename = new();
 
     static string Q(string name) => SqliteTokenizer.Quote(name);
+
+    /// <summary>A column's collation is written as a quoted name (<see cref="Q"/>), whatever it holds.</summary>
+    public bool QuotesCollationName => true;
     static string N(string schema, string name) => string.IsNullOrEmpty(schema) ? Q(name) : $"{Q(schema)}.{Q(name)}";
     static string Lit(string text) => "'" + text.Replace("'", "''") + "'";
 

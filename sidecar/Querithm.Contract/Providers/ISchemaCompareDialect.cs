@@ -303,6 +303,19 @@ public interface ISchemaCompareDialect : IRenameScripts
     string? AlterTableOptions(ModelTable target, ModelTable source) => null;
 
     /// <summary>
+    /// Why a saved file's <see cref="ModelTable.Options"/> cannot be used, or null: a dialect that compares no table options
+    /// refuses any (a hand-edited file would show a difference whose script step is empty); TiDB accepts its own canonical
+    /// form only (OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    string? TableOptionsRefusal(string options) => "this engine compares no table options";
+
+    /// <summary>
+    /// The script quotes a column's collation as a name (SQLite: <c>COLLATE "en-US"</c>), so a saved file's collation may hold
+    /// any printable text; elsewhere it is written as it is and must read as a name (compare minor 2, OPEN-ITEMS 2026-12-09).
+    /// </summary>
+    bool QuotesCollationName => false;
+
+    /// <summary>
     /// The dependent stops its dependencies from being dropped or their columns from being altered (SQL Server:
     /// schema-bound modules; PostgreSQL: anything the server records a dependency for).
     /// </summary>

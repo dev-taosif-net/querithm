@@ -492,7 +492,8 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
         const string Head = "auto_random(";
         if (!identity.StartsWith(Head, StringComparison.Ordinal) || !identity.EndsWith(')')) return false;
         var args = identity[Head.Length..^1].Split(", ");
-        return args.Length is 1 or 2 && args.All(a => a.Length is > 0 and <= 3 && a.All(char.IsAsciiDigit));
+        return args.Length is 1 or 2 && args.All(a => a.Length is > 0 and <= 3 && a.All(char.IsAsciiDigit))
+            && AutoRandomBounds.Within(int.Parse(args[0], CultureInfo.InvariantCulture), args.Length == 2 ? int.Parse(args[1], CultureInfo.InvariantCulture) : null);
     }
 
     public string CreateTable(ModelTable t)
@@ -523,6 +524,9 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     public virtual string? KeyChangeRefusal(ModelKey? from, ModelKey? to) => null;
 
     public virtual string? AlterTableOptions(ModelTable target, ModelTable source) => null;
+
+    /// <summary>MySQL / MariaDB compare no table options: a saved file's are refused (TiDB reads its own form).</summary>
+    public virtual string? TableOptionsRefusal(string options) => "this engine compares no table options";
 
     static bool HasOnUpdate(ModelColumn c) => c.Default?.Contains(" ON UPDATE ", StringComparison.OrdinalIgnoreCase) == true;
 
