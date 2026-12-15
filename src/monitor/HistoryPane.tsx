@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
 import { BusyButtonContent } from "../app/LoadingStatus";
+import { inFlightKeys, useInFlight } from "../app/inFlight";
 import type { HistoryResult, MonitorSnapshot } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { toast } from "../store/ui";
@@ -13,9 +14,9 @@ import { saveExport } from "./exportFile";
 /**
  * Exports running, from the click to the last part saved (by export key): the save dialog between the two busy steps is
  * not tracked, and a second export there would take the key the first one's copy is about to use. Module-wide, so a
- * pane shown again meanwhile still sees it.
+ * pane shown again meanwhile still sees it; observable, so the button shows busy while the dialog is open.
  */
-const exportsInFlight = new Set<string>();
+const exportsInFlight = inFlightKeys();
 
 export function HistoryPane({ model }: { model: MonitorModel }) {
   const [hist, setHist] = useState<HistoryResult | null>(null);
@@ -38,7 +39,9 @@ export function HistoryPane({ model }: { model: MonitorModel }) {
   const saveKey = busyKey("monitorExportSave", model.monitorId);
   const writing = useBusyKey(exportKey);
   const saving = useBusyKey(saveKey);
-  const exporting = writing || saving;
+  // The save dialog sits between the two busy steps: the button still says so, and a click there does nothing.
+  const held = useInFlight(exportsInFlight, exportKey);
+  const exporting = writing || saving || held;
   const exportJson = async () => {
     if (exportsInFlight.has(exportKey) || isBusy(exportKey) || isBusy(saveKey)) return;
     exportsInFlight.add(exportKey);

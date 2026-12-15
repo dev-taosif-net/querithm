@@ -1887,6 +1887,24 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     expect(h.rpc.mock.calls.some((c) => c[0] === "session.open")).toBe(false);
   });
 
+  it("a run whose profile was deleted while it was sent says the connection was removed, not that the tab moved", async () => {
+    useTabs.getState().add({ id: "t1", title: "q.sql", profileId: "ms1", database: "master", sessionId: "s1" });
+    let lose!: () => void;
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "query.execute") return new Promise((_r, reject) => (lose = () => reject(new RpcError("gone", -32000, "notFound"))));
+      return {};
+    });
+    const run = A.executeOnTab("t1", "select 1", 1);
+    await vi.waitFor(() => expect(lose).toBeTypeOf("function"));
+    // What deleteProfile does to the tab: the profile goes, the tab falls back to "Not connected".
+    useProfiles.setState({ profiles: [pg] });
+    useTabs.getState().update("t1", { profileId: undefined, database: undefined, sessionId: undefined });
+    lose();
+    expect(await run).toBeUndefined();
+    expect(toasts()).toEqual(["The tab's connection was removed while the query was sent: it was not run."]);
+    expect(h.rpc.mock.calls.some((c) => c[0] === "session.open")).toBe(false);
+  });
+
   it("two runs that both lose the session reopen it once: the later notFound keeps the session the first reopened", async () => {
     useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [] } } });
     useTabs.getState().add({ id: "t1", title: "a.sqlbook", notebook: true, profileId: "ms1", sessionId: "s1" });

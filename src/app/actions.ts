@@ -765,7 +765,10 @@ export async function executeOnTab(
         // and the new target's state (an in-memory database already open there) is left alone.
         const now = tab(tabId);
         if (!now || now.profileId !== target.profileId || now.database !== target.database) {
-          if (now) toast("info", "The tab moved to another connection or database while the query was sent: it was not run there. Run it again to run it on the new one.");
+          // Its profile deleted meanwhile (the tab fell back to "Not connected"): say that, not that it moved.
+          const removed = !!target.profileId && !useProfiles.getState().byId(target.profileId);
+          if (now && removed) toast("info", "The tab's connection was removed while the query was sent: it was not run.");
+          else if (now) toast("info", "The tab moved to another connection or database while the query was sent: it was not run there. Run it again to run it on the new one.");
           return;
         }
         // An in-memory database went with its session: never run the text on a new, empty one as if it were the old one.
