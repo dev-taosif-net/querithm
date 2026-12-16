@@ -112,7 +112,7 @@ export interface CursorContext {
   setTarget?: boolean;
   /** A column to set is named here, whatever is in scope (`SET |`, `SET a = 1, |`). */
   atSetTarget?: boolean;
-  /** Aliases the select list defines, for ORDER BY (and GROUP BY where the engine allows them). */
+  /** Aliases the select list defines, for ORDER BY (and GROUP BY and HAVING where the engine allows them). */
   selectAliases?: { name: string; quoted: boolean }[];
   /** Non-aggregated columns extracted from SELECT projection for GROUP BY. */
   nonAggregatedColumns?: string[];

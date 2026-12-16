@@ -110,6 +110,9 @@ const INSERT_MODIFIERS = new Set(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRI
 /** Engines whose GROUP BY may name a select-list alias. */
 const GROUP_BY_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true, clickHouse: true });
 
+/** Engines whose HAVING may name one. */
+const HAVING_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: false, mySql: true, sqlite: true, duckDb: true, clickHouse: true });
+
 const TABLE_CLAUSES = new Set<Clause>(["from", "join", "update", "insertInto", "delete"]);
 const PROC_WORDS = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]);
 const BEGIN_TX = new Set(["TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION", "WORK", "ISOLATION", "ATOMIC"]);
@@ -1265,6 +1268,13 @@ class Analyzer {
     return levels[levels.length - 1]?.open ?? this.a - 1;
   }
 
+  /** The same of the query token `k` is in: parentheses in an expression are none (`HAVING (a > 1 OR |`). */
+  queryOpen(k: number): number {
+    const levels = this.visibleScopes(k);
+    for (let i = levels.length - 1; i >= 0; i--) if (["SELECT", "WITH"].includes(W(this.T[levels[i].open + 1]))) return levels[i].open;
+    return this.a - 1;
+  }
+
   // ---- table references ----
 
   private skipTop(j: number): number {
@@ -2312,8 +2322,9 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
     else if (plain.length && an.isOwnOrderBy(frame.open, k)) ctx.selectedColumns = plain;
   }
   // After `x.` too in ORDER BY: postfix completion takes an alias there (`x.desc`).
-  if (clause === "orderBy" || (clause === "groupBy" && GROUP_BY_ALIASES[dialect] && qualifier === undefined)) {
-    const aliases = an.selectAliases(frame.open, k);
+  if (clause === "orderBy" || (qualifier === undefined && ((clause === "groupBy" && GROUP_BY_ALIASES[dialect]) || (clause === "having" && HAVING_ALIASES[dialect])))) {
+    // HAVING is an expression, so the query is looked for around its parentheses too (`HAVING (tot|`).
+    const aliases = an.selectAliases(clause === "having" ? an.queryOpen(k) : frame.open, k);
     if (aliases.length) ctx.selectAliases = aliases;
   }
   if (an.arrayAliases.length && EXPRESSION_CLAUSES.has(clause) && qualifier === undefined) {
@@ -2323,7 +2334,8 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   if (slot) ctx.slot = slot;
   if (qualifier === undefined && (clause === "from" || clause === "join") && isPunct(T[k], "(") && (["FROM", "JOIN", "APPLY", "LATERAL"].includes(W(T[k - 1])) || isPunct(T[k - 1], "(") || isPunct(T[k - 1], ","))) ctx.opensQuery = true;
   if (EXPRESSION_CLAUSES.has(clause) || clause === "set") {
-    const expected = expectedAt(T, loc.start, beforeQualifier, clause === "set");
+    // `HAVING load > (|` is compared with load as well as `> |` is.
+    const expected = expectedAt(T, loc.start, clause === "having" && isPunct(T[beforeQualifier], "(") && T[beforeQualifier - 1]?.kind === "operator" ? beforeQualifier - 1 : beforeQualifier, clause === "set");
     if (expected) ctx.expected = expected;
   }
   if (qualifier === undefined) ctx.follow = followAt(T, loc.start, k, dialect, frame.fn === "colDefs" ? "unknown" : clause);

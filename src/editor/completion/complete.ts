@@ -1858,8 +1858,13 @@ class Builder {
       });
       grouped = new Map(nonAgg.map((c) => [c.toLowerCase(), c]));
     }
-    for (const a of this.ctx.selectAliases ?? []) {
-      this.cands.push({ label: a.name, kind: "column", detail: "select-list alias", group: 0, order: 2, insertText: this.src(a.name, a.quoted) });
+    // Not inside an aggregate in HAVING (`HAVING SUM(|`): it reads the rows, before the select list is worked out.
+    const call = clause === "having" ? this.ctx.expected?.call?.name : undefined;
+    const compared = clause === "having" ? this.ctx.expected?.column : undefined;
+    for (const a of (call && isOfRows(call.toUpperCase(), this.dialect) ? undefined : this.ctx.selectAliases) ?? []) {
+      // (`tot > |`: anything but itself.)
+      const itself = compared && compared.qualifier === undefined && nameKey(compared.name, compared.quoted, this.dialect) === nameKey(a.name, a.quoted, this.dialect);
+      this.cands.push({ label: a.name, kind: "column", detail: "select-list alias", group: itself ? COMPARED.misfit : 0, order: 2, insertText: this.src(a.name, a.quoted) });
     }
     const first = this.cands.length;
     // The query's own FROM first; the columns and names of the queries around it after all of that and the variables (OUTER).

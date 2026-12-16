@@ -414,3 +414,18 @@ describe("the whole word typed", () => {
     }
   });
 });
+
+// Review of slices 2 to 4, finding 10: `HAVING tot|` listed the column `total` and not the select list's own `tot`.
+describe("the select list's names in HAVING", () => {
+  each("are listed, first, where the engine lets HAVING name them, and nowhere else", (e) => {
+    const named = ["mySql", "sqlite", "duckDb", "clickHouse"].includes(e.dialect);
+    const sql = (rest: string) => `SELECT doctor_id, SUM(cost) AS co FROM visits GROUP BY doctor_id HAVING ${rest}`;
+    const own = (marked: string) => items(e, marked).findIndex((i) => i.detail === "select-list alias");
+    for (const rest of ["co|", "co| > 5", "COUNT(*) > 1 AND co|", "(co|"]) expect(own(sql(rest)), rest).toBe(named ? 0 : -1);
+    expect(own(sql("|")) >= 0).toBe(named);
+    // Not inside an aggregate, which reads rows and not groups; nor the alias of a query around it, nor after a qualifier.
+    expect(own(sql("SUM(co|"))).toBe(-1);
+    expect(own(sql("visits.co|"))).toBe(-1);
+    expect(own(sql("EXISTS (SELECT 1 FROM wards GROUP BY id HAVING co|"))).toBe(-1);
+  });
+});

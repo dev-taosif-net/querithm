@@ -1239,6 +1239,8 @@ quantities. An upsert's `col = |` starts with the proposed row's own value (`exc
 (3) *The table at hand*: GROUP BY starts with the select list's
 plain columns it does not name yet, ORDER BY with the select list's names, then its columns. INSERT's columns stand in the
 table's order until a letter is typed.
+HAVING lists the select list's aliases first where the engine lets it name them (MySQL, TiDB, SQLite, DuckDB, ClickHouse), but not
+inside an aggregate.
 (4) *Use* (`usage.ts`, halved every two weeks) orders equals: inside a group, after the key. Counting it per clause as well
 was tried and left out: 0.01 points inside a word and 0.5 where one starts, for twice the rows of a history that keeps 2,000.
 (5) *Typos* (`typo.ts`): when neither tier matches a word of four letters or more as it stands, the names one edit away (a
