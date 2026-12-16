@@ -21,7 +21,7 @@ before done, `/review-fix`, and open items written down.
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
-| 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
+| 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
 | C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3, C4 and C6 done 2026-12-16; C5 partly done |
 

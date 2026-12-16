@@ -8,7 +8,7 @@ import { closeQuoteOf } from "./completion/complete";
 import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
-  offersSnippets, opensList, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
+  offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
 } from "./completion/list";
 import { prefixHash, tailHash } from "./prefixHash";
 import { lastStartingBefore } from "./completion/scanner";
@@ -134,7 +134,8 @@ const TIER2_CACHE_MAX = 8;
  * last provided for that word had rows to show before tier 2's answer.
  */
 const tier2Timers = new Map<string, ReturnType<typeof setTimeout>>();
-const tier2Pending = new Map<string, { base: string; typed: string; listed: boolean }>();
+/** `waits`: postfix words are shown once the answer is in. */
+const tier2Pending = new Map<string, { base: string; typed: string; listed: boolean; waits: boolean }>();
 const tier2Latest = new Map<string, number>();
 let tier2Seq = 0;
 let lastTier1Ms = 0;
@@ -307,15 +308,16 @@ export function cursorInWord(editor: monaco.editor.ICodeEditor, model: monaco.ed
  * from the cache calls this too (L32): the shorter word's request is still out, and with the older `listed` its answer
  * opened a list right after Tab accepted the cached word's row.
  */
-function noteListed(ctx: DocContext, base: string, typed: string, listed: boolean): boolean {
+function noteListed(ctx: DocContext, base: string, typed: string, listed: boolean, waits = false): boolean {
   const inFlight = tier2Pending.get(ctx.docId ?? ctx.tabId);
   if (!inFlight || inFlight.base !== base || !typed.startsWith(inFlight.typed)) return false;
   // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
   inFlight.listed = listed;
+  inFlight.waits = waits;
   return true;
 }
 
-function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: string, offset: number, base: string, tier1Labels: Set<string>, wordStart = offset, listed = tier1Labels.size > 0) {
+function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: string, offset: number, base: string, tier1Labels: Set<string>, wordStart = offset, listed = tier1Labels.size > 0, waits = false) {
   if (!useSettings.getState().tier2) return;
   const m = ctx.docId ?? ctx.tabId; // the model key (a notebook cell's own)
   // The text and the offset are sent as they are now, together: the word the sidecar filters on is the word the entry is
@@ -323,8 +325,8 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
   // keystroke's own model.getValue(): a second copy cost a full read, and prefixHash then compared the two whole (M18).
   const typed = text.slice(wordStart, offset).toLowerCase();
   // A request for a shorter form of this word covers it (unless its answer hits the cap: then the next keystroke asks).
-  if (noteListed(ctx, base, typed, listed)) return;
-  const pending = { base, typed, listed };
+  if (noteListed(ctx, base, typed, listed, waits)) return;
+  const pending = { base, typed, listed, waits };
   tier2Pending.set(m, pending);
   clearTimeout(tier2Timers.get(m));
   const before = prefixHash(model, text, wordStart);
@@ -347,7 +349,8 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
       if (tier2Pending.get(m) === pending) tier2Pending.delete(m);
       const editor = findEditor(model);
       // A capped answer re-triggers too: the word typed meanwhile may need its own request.
-      const changed = items.length >= TIER2_CAP || items.some((i) => !tier1Labels.has(mergeKey(i.kind, i.label)) || i.detail);
+      // Postfix rows wait for the answer, whatever is in it (list.ts postfixRows).
+      const changed = pending.waits || items.length >= TIER2_CAP || items.some((i) => !tier1Labels.has(mergeKey(i.kind, i.label)) || i.detail);
       // Replace the open popup's items in place (§9): re-trigger only while the user is still on the same word (the text
       // before it unchanged) — or, when tier 1 had nothing to show for the word as it is now (so no popup is open, or
       // Monaco closed it when its last item stopped matching), open it with tier 2's items.
@@ -355,7 +358,7 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
       // since: a list opened on the next line (Enter typed meanwhile) or after Escape would take the next Enter.
       const curText = model.getValue();
       const sameWord = curText.length >= wordStart && prefixHash(model, curText, wordStart) === before;
-      const mayOpen = () => !!editor && !pending.listed && items.length > 0 && editor.hasTextFocus()
+      const mayOpen = () => !!editor && !pending.listed && (items.length > 0 || pending.waits) && editor.hasTextFocus()
         && escapesOf(model) === escapesBefore && cursorInWord(editor, model, wordStart, typed);
       if (editor && changed && sameWord && (suggestWidgetVisible(editor) ? mayRefresh(editor) : mayOpen())) refreshSuggest(editor, "tier2");
     } catch {
@@ -441,7 +444,7 @@ function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.Completi
     detail: row.detail,
     documentation: row.documentation ? untrusted(row.documentation) : undefined,
     insertText: row.insertText,
-    insertTextRules: row.isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
+    insertTextRules: row.isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet | (row.keepWhitespace ? monaco.languages.CompletionItemInsertTextRule.KeepWhitespace : 0) : undefined,
     sortText: row.sortText,
     filterText: row.filterText,
     range,
@@ -542,6 +545,14 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const answered = ask ? new Set(merged.keys()) : undefined; // without the snippets and the status row below
   const snippets = offersSnippets(result.context, word) ? librarySnippets(ctx.dialect, text, result.context.prefixStart, offset) : [];
   for (const row of snippets) merged.set(`snippet:${row.filterText}`, snippetItem(row, insert));
+  const settings = useSettings.getState();
+  const answers = !ask || !settings.tier2; // tier 2's answer is here, or none comes
+  const words = settings.postfixCompletion ? postfixRows(result, ctx.dialect, keywordText) : [];
+  const postfix = answers ? words : [];
+  for (const row of postfix) {
+    const from = model.getPositionAt(row.replaceFrom!);
+    merged.set(`postfix:${row.label}`, { ...toMonaco(row, range), additionalTextEdits: [{ range: new monaco.Range(from.lineNumber, from.column, start.lineNumber, start.column), text: "" }] });
+  }
   const status = schemaStatusItem(ctx, result.context, typed, insert);
   if (status) {
     merged.set("status:", status);
@@ -555,8 +566,8 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
     others.forEach((row, n) => merged.set(`status:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
     if (!named) statusOnTop.add(model);
   }
-  const shows = listed || !!status || others.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
-  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows);
+  const shows = listed || !!status || others.length > 0 || postfix.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows, !answers && words.length > 0);
   else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
 }
@@ -1024,9 +1035,15 @@ export function installProviders() {
         ? {
             add: [keyMod.chord(keyMod.CtrlCmd | monaco.KeyCode.KeyK, keyMod.CtrlCmd | monaco.KeyCode.KeyC)],
             remove: [keyMod.chord(keyMod.CtrlCmd | monaco.KeyCode.KeyK, keyMod.CtrlCmd | monaco.KeyCode.KeyU)],
+            surround: [keyMod.chord(keyMod.CtrlCmd | monaco.KeyCode.KeyK, keyMod.CtrlCmd | monaco.KeyCode.KeyS)],
           }
         : undefined;
     addCommentMenu(editor, chords);
+    editor.addAction({
+      id: "querithm.surroundWith", label: "Surround With…", ...(chords ? { keybindings: chords.surround } : {}),
+      precondition: "!editorReadonly", contextMenuGroupId: "1_modification", contextMenuOrder: 9,
+      run: (ed) => void import("../snippets/snippetActions").then((m) => m.surroundWith(ed as monaco.editor.IStandaloneCodeEditor)),
+    });
 
     const pairDecos = editor.createDecorationsCollection([]);
     let pairTimer: ReturnType<typeof setTimeout> | undefined;

@@ -1152,6 +1152,7 @@ it("every editor gets the comment items in its right-click menu", () => {
     "querithm.sectionComment",
     "querithm.docHeaderComment",
     "querithm.stripComments",
+    "querithm.surroundWith",
   ]);
 });
 
@@ -1197,6 +1198,13 @@ describe("snippet completion (Phase A3)", () => {
       insertText: "SELECT TOP (${1:100}) *", insertTextRules: fake.monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
       sortText: "9selt", filterText: "selt", detail: "T-SQL top (built-in snippet)",
     });
+    // A built-in surround is for a selection (Surround With); a snippet of the user's that takes one is offered here too.
+    const around = { body: "IF ${1:x} $SELECTEDTEXT$", dialect: "tsql", tags: ["surround"], updatedAt: 0 };
+    useSnippets.setState({ loaded: true, snippets: [...lib, { ...around, id: "w", title: "IF", prefix: "selif", builtIn: true }, { ...around, id: "m", title: "Mine", prefix: "selmine", builtIn: false }] as never[] });
+    const more = completion("tsql").provideCompletionItems(ms, pos(ms, 3));
+    expect(snippetLabels(more)).toEqual(["selany", "selmine", "selt"]);
+    expect(more.suggestions.find((s: any) => s.label.label === "selmine").insertText).toBe("IF ${1:x} ${2}");
+    useSnippets.setState({ loaded: true, snippets: lib });
     const pg = doc("pg", "sel");
     expect(snippetLabels(completion("pgsql").provideCompletionItems(pg, pos(pg, 3)))).toEqual(["selany", "sell"]);
   });
@@ -1233,6 +1241,55 @@ describe("snippet completion (Phase A3)", () => {
     expect(rpc).toHaveBeenCalledWith("snippet.list");
     await vi.advanceTimersByTimeAsync(0);
     expect(snippetLabels(completion("tsql").provideCompletionItems(m, pos(m, 3)))).toEqual(["selany", "selt"]);
+  });
+});
+
+describe("postfix completion (completion Phase 2 slice 6)", () => {
+  const text = "SELECT OrderId.su FROM dbo.Orders", offset = "SELECT OrderId.su".length;
+  const ask = (m: FakeModel) => completion("tsql").provideCompletionItems(m, pos(m, offset)).suggestions;
+  const sum = (s: any[]) => s.find((i) => i.label.label === "sum" && i.additionalTextEdits);
+  const open = (m: FakeModel) => {
+    const editor = new FakeEditor(null, {});
+    Object.assign(editor, { model: m, suggestVisible: false, focus: true, position: m.getPositionAt(offset) });
+    fake.created.push(editor);
+    return editor;
+  };
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { fake.created.length = 0; });
+
+  it("waits for the sidecar's names, then replaces the operand and its dot", async () => {
+    const m = doc("tsql", text, "postfix1");
+    const editor = open(m);
+    rpc.mockResolvedValue([]); // nothing the sidecar knows either: the list opens for the postfix words
+    expect(sum(ask(m))).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(130);
+    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    const row = sum(ask(m));
+    expect(row).toMatchObject({ insertText: "SUM(OrderId)", filterText: "susum", kind: fake.monaco.languages.CompletionItemKind.Snippet });
+    expect(row.label.description).toBe("SUM(OrderId)");
+    const [edit] = row.additionalTextEdits;
+    expect(edit.text).toBe("");
+    expect(edit.range).toMatchObject({ startLineNumber: 1, startColumn: 8, endLineNumber: 1, endColumn: 16 });
+    expect(row.range.insert).toMatchObject({ startColumn: 16, endColumn: 18 });
+    expect(row.sortText > "9").toBe(true); // below every tier-1, tier-2 and library row
+  });
+
+  it("without deep completions there is no answer to wait for; the setting turns it off", () => {
+    useSettings.setState({ tier2: false });
+    const m = doc("tsql", text, "postfix2");
+    expect(sum(ask(m))).toBeDefined();
+    useSettings.setState({ postfixCompletion: false });
+    expect(sum(ask(m))).toBeUndefined();
+    useSettings.setState({ postfixCompletion: true });
+  });
+
+  it("a call over two lines keeps its own indentation", () => {
+    const sql = "SELECT ROUND(OrderId,\n  2).sum";
+    const m = doc("tsql", sql, "postfix3");
+    const row = sum(completion("tsql").provideCompletionItems(m, pos(m, sql.length)).suggestions);
+    const rule = fake.monaco.languages.CompletionItemInsertTextRule as Record<string, number>;
+    expect(row.insertTextRules).toBe(rule.InsertAsSnippet | rule.KeepWhitespace);
+    expect(row.additionalTextEdits[0].range).toMatchObject({ startLineNumber: 1, startColumn: 8, endLineNumber: 2, endColumn: 6 });
   });
 });
 

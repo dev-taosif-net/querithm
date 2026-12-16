@@ -65,6 +65,8 @@ export interface Settings {
   formatOnSave: boolean;
   /** Append a generated alias (`Orders ord`) to tables accepted in FROM/JOIN. */
   autoAlias: boolean;
+  /** After a finished operand or a table's name, `.` and a word rewrite it (`Total.sum`): completion Phase 2 slice 6. */
+  postfixCompletion: boolean;
   /** Completion audit Phase 1 item 8: the alias pattern (`t_{initials}`); empty: the automatic alias. */
   aliasMask: string;
   /** Ask the sidecar for tier-2 (AST) completions. */
@@ -205,6 +207,7 @@ export const defaultSettings: Settings = {
   newlineBeforeJoin: true,
   formatOnSave: false,
   autoAlias: true,
+  postfixCompletion: true,
   aliasMask: "",
   tier2: true,
   suggestDetails: true,

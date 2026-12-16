@@ -1,7 +1,8 @@
 // Tier-1 completion (§9 context table). Synchronous, from the cached SchemaIndex; never throws.
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
-import { lastStartingBefore, neverAlias, scan } from "./scanner";
+import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
+import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
@@ -224,6 +225,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   if (ctx.inStringOrComment || ctx.inNumber) return { context: ctx, items: [] };
   let items: Tier1Item[] = [];
   let unread: string[] = [];
+  let postfix: Postfix | undefined;
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
@@ -231,13 +233,14 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
     const builder = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine);
     if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
-    items = builder.build();
+    postfix = builder.postfix(region.text, region.base);
+    items = ctx.afterOperand ? [] : builder.build();
     unread = [...builder.unread];
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(unread.length ? { unread } : {}) };
+  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(postfix ? { postfix } : {}) };
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
@@ -987,6 +990,91 @@ class Builder {
     if (schema === undefined) for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5 });
   }
 
+  /** The table, alias or CTE in scope that a qualifier names; each name in it as the server reads it (CursorContext.qualifier). */
+  private sourceCalled(q: string): TableInScope | undefined {
+    const parts = q.split(".");
+    // Innermost query level first: an alias in a subquery hides the same alias outside it.
+    const tables = [...this.ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
+    // The qualifier is already as the server reads it (CursorContext.qualifier); the names in scope are as written.
+    const key = this.relKey(q, true);
+    const named = (x: TableInScope) => this.relKey(x.name, x.quoted) === key
+      || (!!x.schema && `${this.relKey(x.schema, x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key)
+      || (!!x.database && `${this.relKey(x.database, x.databaseQuoted)}.${this.relKey(x.schema ?? "", x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key);
+    let t = tables.find((x) => (x.alias !== undefined ? this.relKey(x.alias, x.aliasQuoted) === key : named(x)));
+    t ??= tables.find(named);
+    // `shop.dbo.orders.|` where a linked server's table has the same full name: this server's, if it is in scope too.
+    if (t?.remote && parts.length > 1) {
+      t = tables.find((x) => {
+        const h = x.alias === undefined && !x.remote ? this.table(x) : undefined;
+        return h && [h.idx.database, h.obj.schema, h.obj.name].slice(-parts.length).map((p) => this.relKey(p, true)).join(".") === key;
+      }) ?? t;
+    }
+    return t;
+  }
+
+  /**
+   * What postfix completion can make of what stands before the dot at the cursor: a column in scope, a variable, a call or
+   * a group where a value goes, or a table's name that is the whole statement so far. Undefined for a name it does not know.
+   */
+  postfix(text: string, base: number): Postfix | undefined {
+    const { ctx, dialect } = this;
+    const at = ctx.prefixStart - base;
+    if (ctx.special || ctx.slot === "alias" || ctx.slot === "name" || this.openQuote || text[at - 1] !== ".") return undefined;
+    const T = getStream(text, dialect).code;
+    const dot = lastStartingBefore(T, at);
+    if (!isPunct(T[dot], ".") || T[dot].end !== at) return undefined;
+    const o = operandBefore(T, dot);
+    if (!o) return undefined;
+    if (o.kind === "call" || o.kind === "group") ctx.afterOperand = true;
+    const glued = T[dot + 1]?.start === at ? T[dot + 1] : undefined;
+    const word = glued && glued.kind !== "punct" ? glued : undefined;
+    if (word && word.end !== at + ctx.prefix.length) return undefined; // inside a longer word
+    const next = word ? dot + 2 : dot + 1;
+    const start = T[o.from].start;
+    const result = (uses: Postfix["uses"], ended?: boolean): Postfix | undefined =>
+      (uses.length ? { start: start + base, operand: text.slice(start, T[dot].start), uses, ...(ended ? { ended } : {}) } : undefined);
+    if (o.kind === "variable" && ctx.tablesInScope.some((t) => this.relKey(t.name) === this.relKey(o.parts[0].value))) return undefined;
+    if (o.kind !== "name") return result(usesOf(T, o, next, ctx.clause, dialect));
+    if (!ctx.body && this.wholeStatement(T, o.from, next, word?.end ?? at, text)) return this.namesTable(o.parts) ? result(["select", "countrows"], isPunct(T[next], ";")) : undefined;
+    const column = this.columnNamed(o.parts);
+    return column && result(usesOf(T, o, next, ctx.clause, dialect, column === "alias"));
+  }
+
+  /** The tokens from `from` up to `next` are a statement of their own: it starts after `;`, GO or `/`, and ends the line. */
+  private wholeStatement(T: Token[], from: number, next: number, end: number, text: string): boolean {
+    const separates = (t: Token | undefined) => t === undefined || isPunct(t, ";") || t.kind === "go";
+    const before = T[from - 1], after = T[next];
+    return (separates(before) || (this.dialect === "oracle" && before.kind === "operator" && before.value === "/"))
+      && (separates(after) || text.slice(end, after.start).includes("\n"));
+  }
+
+  private namesTable(parts: Token[]): boolean {
+    const n = parts.length;
+    if (n > 3) return false;
+    const [name, schema, database] = [parts[n - 1], parts[n - 2], parts[n - 3]];
+    return !!this.table({
+      name: name.value, quoted: name.kind === "qident", isCte: false, isDerived: false,
+      ...(schema ? { schema: schema.value, schemaQuoted: schema.kind === "qident" } : {}),
+      ...(database ? { database: database.value, databaseQuoted: database.kind === "qident" } : {}),
+    }, KIND_SETS.from);
+  }
+
+  /** A written name that is a column of a table in scope, or (ORDER BY) a select-list alias; not one that names a table there. */
+  private columnNamed(parts: Token[]): "column" | "alias" | undefined {
+    const { ctx, dialect } = this;
+    const last = parts[parts.length - 1];
+    const key = nameKey(last.value, last.kind === "qident", dialect);
+    const has = (t: TableInScope) => this.columnsOf(t).cols.some((c) => (c.col ? this.colKey(c.name) : nameKey(c.name, !!c.quoted, dialect)) === key);
+    if (parts.length > 1) {
+      const t = this.sourceCalled(parts.slice(0, -1).map((p) => foldIdentifier(p.value, p.kind === "qident", dialect)).join("."));
+      return t && has(t) ? "column" : undefined;
+    }
+    const rel = this.relKey(last.value, last.kind === "qident");
+    if (ctx.tablesInScope.some((t) => (t.alias !== undefined ? this.relKey(t.alias, t.aliasQuoted) : this.relKey(t.name, t.quoted)) === rel)) return undefined;
+    if (ctx.tablesInScope.some(has)) return "column";
+    return ctx.clause === "orderBy" && ctx.selectAliases?.some((a) => nameKey(a.name, a.quoted, dialect) === key) ? "alias" : undefined;
+  }
+
   private columnsOf(t: TableInScope): { cols: ColInfo[]; display: string; obj?: SnapObject; idx?: SchemaIndex } {
     if (t.isCte || t.isDerived) {
       if (!t.columns?.length && t.starSources?.length) {
@@ -1565,22 +1653,8 @@ class Builder {
     const isTableCtx = clause === "from" || clause === "join" || clause === "update" || clause === "insertInto" || clause === "delete";
     if (!isTableCtx && clause !== "exec" && clause !== "declare" && clause !== "use") {
       // 1. alias / in-scope table name
-      // Innermost query level first: an alias in a subquery hides the same alias outside it.
-      const tables = [...this.ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
-      // The qualifier is already as the server reads it (CursorContext.qualifier); the names in scope are as written.
-      const key = this.relKey(q, true);
-      const named = (x: TableInScope) => this.relKey(x.name, x.quoted) === key
-        || (!!x.schema && `${this.relKey(x.schema, x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key)
-        || (!!x.database && `${this.relKey(x.database, x.databaseQuoted)}.${this.relKey(x.schema ?? "", x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key);
-      let t = tables.find((x) => (x.alias !== undefined ? this.relKey(x.alias, x.aliasQuoted) === key : named(x)));
-      t ??= tables.find(named);
-      // `shop.dbo.orders.|` where a linked server's table has the same full name: this server's, if it is in scope too.
-      if (t?.remote && parts.length > 1) {
-        t = tables.find((x) => {
-          const h = x.alias === undefined && !x.remote ? this.table(x) : undefined;
-          return h && [h.idx.database, h.obj.schema, h.obj.name].slice(-parts.length).map((p) => this.relKey(p, true)).join(".") === key;
-        }) ?? t;
-      }
+      const key = this.relKey(q, true); // already as the server reads it (CursorContext.qualifier)
+      const t = this.sourceCalled(q);
       if (t) {
         this.columnCands(t, 1);
         if (clause === "select") this.allColumnsCand(t, false, true);

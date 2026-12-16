@@ -81,7 +81,9 @@ export type Dialog =
     };
 
 /** `only` (tabs mode): list just these tab ids, e.g. the tabs scrolled out of a strip. */
-export type Palette = { mode: "commands" | "objects" | "databases" | "connections" | "tabs" | "snippets"; initial?: string; only?: string[] } | null;
+/** A row the opener of the palette gives it (Surround With). */
+export interface PaletteChoice { id: string; label: string; detail: string; run: () => void }
+export type Palette = { mode: "commands" | "objects" | "databases" | "connections" | "tabs" | "snippets" | "surround"; initial?: string; only?: string[]; choices?: PaletteChoice[] } | null;
 
 /** Ctrl+Tab switcher: tab ids in MRU order and the highlighted one. Open while Ctrl is held. */
 export type Switcher = { ids: string[]; index: number } | null;

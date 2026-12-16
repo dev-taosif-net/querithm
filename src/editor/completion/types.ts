@@ -1,6 +1,7 @@
 // Tier-1 completion contract (§9). Synchronous, in the webview, from the cached SchemaSnapshot. Never throws.
 import type { CompletionKind, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
 import type { Special } from "./breadth";
+import type { Postfix } from "./postfix";
 
 export type Clause =
   | "select" | "from" | "join" | "on" | "where" | "groupBy" | "having" | "orderBy" | "exec" | "execArgs"
@@ -113,6 +114,8 @@ export interface CursorContext {
   special?: Special;
   /** The special slot is inside a string literal or a comment (`nextval('|`, `SELECT /*+ |`). */
   specialInText?: boolean;
+  /** Right after the `.` of a call or a group (`f(x).|`): no name of the schema goes there, only postfix words. */
+  afterOperand?: boolean;
 }
 
 export type NameMatch = "exact" | "exactTables" | "ignoreCase";
@@ -227,6 +230,8 @@ export interface CompletionResult {
    * is not read yet: the list says so (completion Phase 2 C6).
    */
   unread?: string[];
+  /** The cursor follows the dot after a finished operand or a table's name: what postfix completion can make of it (postfix.ts). */
+  postfix?: Postfix;
 }
 
 export type { SchemaSnapshot };

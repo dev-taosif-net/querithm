@@ -2565,6 +2565,29 @@ try {
             await rowsOf(`SELECT * FROM smoke_import_${e.key};`, 3, "the imported table does not hold 3 rows");
           }
         } else errors.push(`${e.key}: editable grid canvas not found`);
+        // Postfix completion and Surround with (completion Phase 2 slice 6) in the real editor: a word after `v.` rewrites
+        // the column, and the selection goes into a snippet with its indentation.
+        const retype = async (sql) => {
+          await page.click(".monaco-editor .view-lines");
+          await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+          await page.keyboard.type(sql);
+        };
+        const editorHas = (want, what) => page.waitForFunction((w) => [...document.querySelectorAll(".monaco-editor .view-line")].sort((a, b) => parseInt(a.style.top) - parseInt(b.style.top))
+          .map((l) => l.textContent.replace(/\u00a0/g, " ")).join("\n") === w, { timeout: 5_000 }, want).catch(() => errors.push(`${e.key}: ${what}`));
+        await retype("SELECT * FROM t WHERE v.isn");
+        await page.waitForFunction(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")].some((r) => (r.getAttribute("aria-label") ?? "").startsWith("isnull")), { timeout: 5_000 })
+          .catch(() => errors.push(`${e.key}: postfix completion did not offer isnull`));
+        await page.keyboard.press("Tab");
+        await editorHas("SELECT * FROM t WHERE v IS NULL", "Tab on isnull did not rewrite the column");
+        await retype("SELECT id\n  FROM t;");
+        await page.keyboard.press("Escape");
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.press("K"); await page.keyboard.press("S"); await page.keyboard.up("Control");
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Surround the selection with…", { timeout: 5_000 }).catch(() => errors.push(`${e.key}: Surround with did not open`));
+        await page.keyboard.type("Subquery");
+        await sleep(200);
+        await page.keyboard.press("Enter");
+        await editorHas("SELECT *\nFROM (\n    SELECT id\n      FROM t\n) q", "Surround with did not put the selection in a subquery");
+        await page.keyboard.press("Escape");
         await page.click(".monaco-editor .view-lines");
         await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
         await page.keyboard.type(e.refused);

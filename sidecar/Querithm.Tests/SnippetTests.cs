@@ -181,4 +181,75 @@ public class SnippetTests
             Assert.EndsWith(";", text[st.Start..st.End].TrimEnd());
         Assert.DoesNotContain("${", text);
     }
+
+    // ------------------------------------------------------------------ surround with (completion Phase 2 slice 6)
+
+    /// <summary>The snippet as the editor inserts it around <paramref name="selection"/> (surround.ts lays the lines out; here one line).</summary>
+    static string Around(Snippet s, string selection) => Expanded(s.Body.Replace("$SELECTEDTEXT$", selection));
+
+    static Snippet[] Surrounds(Dialect d) => [.. BuiltInSnippets.All.Where(s => (s.Dialect == null || s.Dialect == d) && s.Tags.Contains("surround"))];
+
+    /// <summary>Each dialect has the surrounds its syntax has, and no other: ClickHouse has no transaction, Oracle starts one by itself, and MySQL's IF stands only in a routine (TiDB has none).</summary>
+    [Theory]
+    [InlineData(Dialect.Tsql, "swif swtran swtry swwhile")]
+    [InlineData(Dialect.Pg, "swexcept swif swtran")]
+    [InlineData(Dialect.CockroachDb, "swif swtran")]
+    [InlineData(Dialect.MySql, "swtran")]
+    [InlineData(Dialect.Oracle, "swexcept swif")]
+    [InlineData(Dialect.Sqlite, "swtran")]
+    [InlineData(Dialect.DuckDb, "swtran")]
+    [InlineData(Dialect.ClickHouse, "")]
+    public void Each_dialect_has_the_surrounds_its_syntax_has(Dialect d, string own)
+    {
+        var all = Surrounds(d);
+        Assert.Equal(["swcase", "swcoalesce", "swcte", "swexists", "swsub"], all.Where(s => s.Dialect == null).Select(s => s.Prefix).Order(StringComparer.Ordinal));
+        Assert.Equal(own, string.Join(' ', all.Where(s => s.Dialect == d).Select(s => s.Prefix).Order(StringComparer.Ordinal)));
+        Assert.All(all, s => Assert.Contains("$SELECTEDTEXT$", s.Body));
+    }
+
+    [Fact]
+    public void A_built_in_for_every_dialect_shares_its_prefix_with_none()
+    {
+        var any = BuiltInSnippets.All.Where(s => s.Dialect == null).Select(s => s.Prefix).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain(BuiltInSnippets.All, s => s.Dialect != null && any.Contains(s.Prefix));
+        Assert.Contains(BuiltInSnippets.All, s => s.Id == "builtin:any:swcase");
+    }
+
+    /// <summary>What is put around a statement (or a query, a value) parses: SQL Server by its parser.</summary>
+    [Fact]
+    public void Sql_server_surrounds_parse()
+    {
+        foreach (var s in Surrounds(Dialect.Tsql).Append(BuiltInSnippets.All.Single(b => b.Prefix == "trycatch")))
+        {
+            var sql = s.Prefix switch
+            {
+                "swcase" => $"SELECT {Around(s, "a").Replace("condition", "1 = 1")} FROM t;",
+                "swcoalesce" => $"SELECT {Around(s, "a")} FROM t;",
+                "swexists" => $"SELECT 1 WHERE {Around(s, "SELECT 1 AS a")};",
+                "swsub" or "swcte" => Around(s, "SELECT 1 AS a"),
+                _ => Around(s, "UPDATE t SET a = 1;").Replace("condition", "1 = 1"),
+            };
+            new Microsoft.SqlServer.TransactSql.ScriptDom.TSql170Parser(true).Parse(new StringReader(sql), out var errors);
+            Assert.True(errors.Count == 0, $"{s.Prefix}: {string.Join("; ", errors.Select(e => e.Message))}\n{sql}");
+        }
+    }
+
+    /// <summary>SQLite and DuckDB run them.</summary>
+    [Theory, InlineData(Dialect.Sqlite), InlineData(Dialect.DuckDb)]
+    public void File_engines_run_their_surrounds(Dialect d)
+    {
+        using System.Data.Common.DbConnection db = d == Dialect.Sqlite ? new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:") : new DuckDB.NET.Data.DuckDBConnection("DataSource=:memory:");
+        db.Open();
+        void Run(string sql) { using var cmd = db.CreateCommand(); cmd.CommandText = sql; cmd.ExecuteNonQuery(); }
+        Run("CREATE TABLE t (a INTEGER)");
+        foreach (var s in Surrounds(d))
+            Run(s.Prefix switch
+            {
+                "swcase" => $"SELECT {Around(s, "a").Replace("condition", "1 = 1")} FROM t",
+                "swcoalesce" => $"SELECT {Around(s, "a")} FROM t",
+                "swexists" => $"SELECT 1 WHERE {Around(s, "SELECT 1 AS a")}",
+                "swsub" or "swcte" => Around(s, "SELECT 1 AS a"),
+                _ => Around(s, "UPDATE t SET a = 1;"),
+            });
+    }
 }

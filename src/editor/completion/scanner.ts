@@ -2173,7 +2173,8 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   if (clause === "groupBy") {
     ctx.nonAggregatedColumns = an.nonAggregatedProjections(frame.open, k);
   }
-  if ((clause === "orderBy" || (clause === "groupBy" && GROUP_BY_ALIASES[dialect])) && qualifier === undefined) {
+  // After `x.` too in ORDER BY: postfix completion takes an alias there (`x.desc`).
+  if (clause === "orderBy" || (clause === "groupBy" && GROUP_BY_ALIASES[dialect] && qualifier === undefined)) {
     const aliases = an.selectAliases(frame.open, k);
     if (aliases.length) ctx.selectAliases = aliases;
   }

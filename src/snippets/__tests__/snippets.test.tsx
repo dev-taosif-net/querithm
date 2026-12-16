@@ -19,6 +19,7 @@ vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => h.rpc(...a), onNo
 vi.mock("../../editor/editors", () => ({
   languageFor: (e?: string) => (e === "pg" ? "pgsql" : "tsql"),
   editorForTab: () => h.editor,
+  focusedEditor: () => undefined,
   borrowEditor: (container: HTMLElement, text: string, language: string) => {
     Object.assign(h.borrowed, { container, value: text, language });
     return { editor: {}, getValue: () => h.borrowed.value, release: h.borrowed.release };
@@ -27,7 +28,7 @@ vi.mock("../../editor/editors", () => ({
 
 import { SNIPPET_RETRY_MS, blankSnippet, snippetsFor, useSnippets } from "../snippetStore";
 import { SnippetEditor, SnippetsPanel } from "../SnippetsPanel";
-import { activeDialect, escapeSnippetText, insertSnippet, saveSelectionAsSnippet } from "../snippetActions";
+import { activeDialect, escapeSnippetText, insertSnippet, saveSelectionAsSnippet, surroundChoices, surroundWith } from "../snippetActions";
 // @ts-expect-error -- Monaco ships no types for its internal snippet parser; the test uses it to check the real grammar.
 import { SnippetParser } from "monaco-editor/esm/vs/editor/contrib/snippet/browser/snippetParser.js";
 import { useUi } from "../../store/ui";
@@ -308,6 +309,58 @@ describe("snippet actions", () => {
     h.editor = { getContribution: () => null, getSelection: () => ({ r: 1 }), executeEdits, focus: vi.fn() };
     expect(insertSnippet(LIB[2])).toBe(true);
     expect(executeEdits).toHaveBeenCalledWith("snippet", [{ range: { r: 1 }, text: "SELECT 1;", forceMoveMarkers: true }]);
+  });
+
+  /** An editor with `text`, the part between the two `¦` selected, as far as the actions read it. */
+  function selecting(marked: string, o: { readOnly?: boolean } = {}) {
+    const a = marked.indexOf("¦"), b = marked.indexOf("¦", a + 1) - 1, text = marked.replaceAll("¦", "");
+    const insert = vi.fn(), setSelection = vi.fn();
+    const offsetOf = (p: { offset: number }) => p.offset;
+    const model = { getValue: () => text, getOffsetAt: offsetOf, getPositionAt: (offset: number) => ({ offset, lineNumber: 1, column: offset + 1 }), getLanguageId: () => "pgsql", normalizeIndentation: (s: string) => s, isDisposed: () => false };
+    const sel = { isEmpty: () => a === b, getStartPosition: () => ({ offset: a }), getEndPosition: () => ({ offset: b }) };
+    h.editor = { getModel: () => model, getSelection: () => sel, setSelection, getContribution: () => ({ insert }), getRawOptions: () => ({ readOnly: o.readOnly }), focus: vi.fn() };
+    return { insert, setSelection };
+  }
+  const wrap = sn({ id: "w", prefix: "w", title: "Wrap", body: "COALESCE($SELECTEDTEXT$, ${1:0})" });
+
+  it("a snippet that takes the selection goes around it; without one its place is an empty tab stop", () => {
+    const { insert, setSelection } = selecting("SELECT ¦ '$1' ¦ FROM t");
+    insertSnippet(wrap);
+    expect(setSelection).toHaveBeenCalledWith({ startLineNumber: 1, startColumn: 9, endLineNumber: 1, endColumn: 13 });
+    expect(insert).toHaveBeenCalledWith("COALESCE('\\$1', ${1:0})", { adjustWhitespace: false });
+    const none = selecting("SELECT ¦¦ FROM t");
+    insertSnippet(wrap);
+    expect(none.insert).toHaveBeenCalledWith("COALESCE(${2}, ${1:0})");
+  });
+
+  it("Surround with lists the dialect's snippets that take a selection, and a block comment", async () => {
+    h.rpc.mockResolvedValue([...LIB, wrap, sn({ id: "t", dialect: "tsql", body: "BEGIN $SELECTEDTEXT$ END", title: "T-SQL only" })]);
+    const { insert } = selecting("SELECT ¦a¦ FROM t");
+    await surroundWith();
+    const palette = useUi.getState().palette!;
+    expect(palette.mode).toBe("surround");
+    expect(palette.choices!.map((c) => c.label)).toEqual(["Wrap", "Block comment /* … */"]);
+    palette.choices![0].run();
+    expect(insert).toHaveBeenCalledWith("COALESCE(a, ${1:0})", { adjustWhitespace: false });
+    expect(surroundChoices(h.editor as never, []).map((c) => c.id)).toEqual(["blockComment"]);
+  });
+
+  it("Surround with says why it does nothing: no editor, read-only text, no selection; and a library that cannot be read", async () => {
+    const said = () => useUi.getState().toasts.at(-1)?.text;
+    await surroundWith();
+    expect(said()).toContain("Open a query tab");
+    selecting("¦a¦", { readOnly: true });
+    await surroundWith();
+    expect(said()).toContain("read-only");
+    selecting("¦¦a");
+    await surroundWith();
+    expect(said()).toContain("Select the SQL to surround");
+    expect(useUi.getState().palette).toBeNull();
+    selecting("¦a¦");
+    h.rpc.mockRejectedValue(new Error("sidecar down"));
+    await surroundWith();
+    expect(said()).toContain("sidecar down");
+    expect(useUi.getState().palette?.choices).toHaveLength(1);
   });
 
   it("with every tab closed, activeDialect follows the last tab's engine unless disconnected", () => {

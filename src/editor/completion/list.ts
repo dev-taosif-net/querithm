@@ -10,6 +10,8 @@ import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQ
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./rank";
 import { lastStartingBefore } from "./scanner";
+import { postfixBody, postfixLabel } from "./postfix";
+import { withoutSelection } from "./surround";
 import { sqlRegionAtOffset } from "./sqlRegion";
 
 // ---- when a list opens ----
@@ -209,6 +211,10 @@ export interface ListRow {
   isSnippet?: boolean;
   sortText?: string;
   filterText?: string;
+  /** Where the text it replaces starts, when that is before the word (a postfix word's operand and dot). */
+  replaceFrom?: number;
+  /** The inserted text keeps its own indentation: it holds the script's lines. */
+  keepWhitespace?: boolean;
   /** Opens the column picker instead of only inserting text. */
   pickColumns?: boolean;
   /** What accepting it counts as for usage ranking. */
@@ -273,6 +279,7 @@ export function holdsInOrder(label: string, word: string): boolean {
  */
 export function asksTier2(context: CompletionResult["context"]): boolean {
   const sp = context.special;
+  if (context.afterOperand) return false; // `f(x).|`: no name goes there
   return sp === undefined || (sp.kind === "objects" && !!sp.tier2);
 }
 
@@ -380,27 +387,75 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
  * name they would replace (completion audit, low).
  */
 export function offersSnippets(context: CompletionResult["context"], range: WordRange): boolean {
-  return context.slot !== "alias" && context.slot !== "name" && !range.open && context.special === undefined;
+  return context.slot !== "alias" && context.slot !== "name" && !range.open && context.special === undefined && !context.afterOperand;
 }
 
 /**
  * Library snippets for a dialect (Phase A3), matched by prefix while a word is typed — never after a qualifier (`o.|`).
- * Bodies use Monaco snippet syntax (`${1:name}`).
+ * Bodies use Monaco snippet syntax (`${1:name}`). The built-in surrounds are for a selection: the Surround With and Insert
+ * snippet lists have them, not the typed list, where they only took the top row (`ORDER SI|` → Oracle's `IF … END IF`,
+ * §14 `43tab`).
  */
 export function snippetRows(snippets: readonly Snippet[], text: string, wordStart: number, offset: number): ListRow[] {
   if (offset <= wordStart || text[wordStart - 1] === ".") return [];
-  return snippets.map((s) => ({
+  return snippets.filter((s) => !(s.builtIn && s.tags.includes("surround"))).map((s) => ({
     label: s.prefix,
     description: s.title,
     kind: "snippet",
     detail: s.builtIn ? `${s.title} (built-in snippet)` : `${s.title} (snippet)`,
     documentation: "```sql\n" + s.body + "\n```",
-    insertText: s.body,
+    insertText: withoutSelection(s.body),
     isSnippet: true,
     sortText: `9${s.prefix}`,
     filterText: s.prefix,
     usageKey: s.prefix,
   }));
+}
+
+/**
+ * Postfix completion's rows (completion Phase 2 slice 6): the words typed so far is a prefix of, below every other row of the
+ * list. The caller offers them once tier 2 has answered for this word, or is not asked: so a Tab meant for a name that is
+ * still on its way never takes one.
+ */
+export function postfixRows(result: CompletionResult, dialect: Dialect, keywordText: (label: string) => string): ListRow[] {
+  const p = result.postfix;
+  if (!p) return [];
+  const word = result.context.prefix;
+  return p.uses.flatMap((use, n): ListRow[] => {
+    const label = postfixLabel(use);
+    if (!label.startsWith(word.toLowerCase())) return [];
+    const insertText = postfixBody(use, p, dialect, keywordText);
+    const shown = postfixBody(use, { ...p, operand: p.operand.length > 40 ? "…" : p.operand }, dialect, keywordText);
+    return [{
+      label,
+      description: shownText(shown),
+      kind: "snippet",
+      detail: shownText(shown),
+      insertText,
+      isSnippet: true,
+      // As tier 1's rows (monacoFilterText), so Monaco scores them alike and the sort text decides: after all of them.
+      filterText: word + label,
+      sortText: `~${String(n).padStart(2, "0")}`,
+      replaceFrom: p.start,
+      keepWhitespace: p.operand.includes("\n"),
+      usageKey: `postfix:${label}`,
+    }];
+  });
+}
+
+/** A snippet as one line of text: its placeholders' hints in place. */
+function shownText(snippet: string): string {
+  let out = "";
+  for (let i = 0; i < snippet.length; i++) {
+    const c = snippet[i];
+    if (c === "\\") out += snippet[++i] ?? "";
+    else if (c === "$" && snippet[i + 1] === "{") {
+      const end = snippet.indexOf("}", i), hint = snippet.slice(i + 2, end);
+      out += hint.includes(":") ? hint.slice(hint.indexOf(":") + 1) : "…";
+      i = end;
+    } else out += c === "\n" ? " " : c;
+  }
+  return out;
 }
 
 /** Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`). */

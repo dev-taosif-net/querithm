@@ -158,6 +158,8 @@ export const commands: Command[] = [
   { id: "debug.stop", title: "Debugger: stop", keys: ["Shift+F5"], category: "Diagnostics", run: () => { const t = debugging(); if (t) void stopDebug(t.id); } },
   { id: "view.history", title: "Query history", keys: ["Ctrl+H"], category: "View", run: () => useUi.getState().openDialog({ kind: "history" }) },
   { id: "snippet.insert", title: "Insert snippet…", category: "Snippets", run: () => useUi.getState().setPalette({ mode: "snippets" }) },
+  // A chord of the editor's, as the comment ones above: listed for display.
+  { id: "snippet.surround", title: "Surround selection with…", keys: ["Ctrl+K Ctrl+S"], category: "Snippets", run: () => import("../snippets/snippetActions").then((m) => m.surroundWith()) },
   { id: "snippet.saveSelection", title: "Save selection as snippet", category: "Snippets", run: () => import("../snippets/snippetActions").then((m) => m.saveSelectionAsSnippet()) },
   { id: "snippet.manage", title: "Manage snippets…", category: "Snippets", run: () => useUi.getState().openDialog({ kind: "snippets" }) },
   { id: "erd.open", title: "ER diagram (current query's tables, else the database)", keys: ["Ctrl+Shift+E"], category: "View", run: () => openErdFromActiveTab() },

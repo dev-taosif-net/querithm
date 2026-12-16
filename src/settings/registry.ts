@@ -223,6 +223,11 @@ export const settingDefs: SettingDef[] = [
     disabledWhy: (s) => (s.autoAlias ? null : "Off while Add an alias when completing a table is off."),
   },
   {
+    id: "postfixCompletion", keys: ["postfixCompletion"], page: "editor", group: "IntelliSense", label: "Postfix completion",
+    description: "After a column, a variable or a call, type a dot and a word to wrap it: Total.sum gives SUM(Total), Status.isnull gives Status IS NULL. After a table's name on a line of its own: dbo.Orders.select.",
+    control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "postfix", "wrap", "dot", "template"],
+  },
+  {
     id: "commentInlineBlock", keys: ["commentInlineBlock"], page: "editor", group: "Commenting", label: "Block-comment inline selections",
     description: "Pressing Ctrl+/ on a partial selection within one line wraps or unwraps it with /* ... */ instead of commenting the whole line.",
     control: { kind: "switch" }, keywords: ["comment", "block", "inline", "ctrl+/"],

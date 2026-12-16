@@ -8,7 +8,7 @@ import { FuzzyScoreOptions } from "monaco-editor/esm/vs/base/common/filters.js";
 import type { CompletionItem, Dialect, Engine, Snippet } from "../../../src/ipc/contract";
 import { complete } from "../../../src/editor/completion/complete";
 import { buildSchemaIndex } from "../../../src/editor/completion/schemaIndex";
-import { asksTier2, covers, listOpensAt, mergeTiers, offersSnippets, snippetRows, triggerCharacters, wordRange, type ListRow } from "../../../src/editor/completion/list";
+import { asksTier2, covers, listOpensAt, mergeTiers, offersSnippets, postfixRows, snippetRows, triggerCharacters, wordRange, type ListRow } from "../../../src/editor/completion/list";
 import type { CompletionResult, SchemaIndex } from "../../../src/editor/completion/types";
 import type { EngineCorpus } from "./corpus";
 
@@ -89,13 +89,15 @@ export function listAt(e: ReplayEngine, a: Asked, tier2: CompletionItem[] | unde
   if (!a.open || !a.result) return [];
   const { text, offset, result } = a;
   const range = wordRange(text, offset, e.dialect, result.context);
+  // The default settings: keyword case "upper", applied as you type.
+  const keywordText = (label: string) => label.toUpperCase();
   const { rows } = mergeTiers({
     text, offset, result, range, tier2: asksTier2(result.context) ? tier2 : undefined, schema: e.index,
-    // The default settings: keyword case "upper", applied as you type.
-    keywordText: (label) => label.toUpperCase(),
+    keywordText,
   });
   const all = [...rows.values()];
   if (offersSnippets(result.context, range)) all.push(...snippetRows(e.snippets, text, result.context.prefixStart, offset));
+  if (tier2 !== undefined || !asksTier2(result.context)) all.push(...postfixRows(result, e.dialect, keywordText));
   return monacoOrder(all, text.slice(range.start, offset));
 }
 

@@ -173,6 +173,8 @@ export function Palette() {
         run: () => void import("../snippets/snippetActions").then((m) => m.insertSnippet(s)),
       }));
       if (!list.length) list = [{ id: "none", label: snippetLib.error ?? (snippetLib.loaded ? "No snippets yet: use \"Save selection as snippet\"" : "Loading snippets…"), run: () => {} }];
+    } else if (effective === "surround") {
+      list = (palette.choices ?? []).map((c) => ({ ...c, hint: "Enter: surround" }));
     } else if (effective === "connections") {
       list = profiles.map((p) => {
         const label = `${envLabel[p.environment]} - ${p.name}`;
@@ -205,7 +207,7 @@ export function Palette() {
   if (!palette) return null;
   if (palette.mode === "tabs") return <TabList onClose={close} only={palette.only} />;
   const placeholder =
-    mode === "commands" ? "Type a command…" : mode === "objects" ? `Go to object in ${objTarget?.database ?? "…"} (type > for commands)` : mode === "databases" ? "Switch database…" : mode === "snippets" ? "Insert snippet…" : "Switch connection…";
+    mode === "commands" ? "Type a command…" : mode === "objects" ? `Go to object in ${objTarget?.database ?? "…"} (type > for commands)` : mode === "databases" ? "Switch database…" : mode === "snippets" ? "Insert snippet…" : mode === "surround" ? "Surround the selection with…" : "Switch connection…";
   const run = (i: Item | undefined) => {
     if (!i) return;
     close();

@@ -159,7 +159,7 @@ export function SnippetEditor({ snippet, close }: { snippet: Snippet; close: () 
   return (
     <Modal
       title={snippet.id ? "Edit snippet" : "New snippet"}
-      subtitle="Monaco snippet syntax: ${1:name} is a placeholder, $0 the final cursor, \\$ a literal dollar sign."
+      subtitle="Monaco snippet syntax: ${1:name} is a placeholder, $0 the final cursor, \\$ a literal dollar sign. $SELECTEDTEXT$ takes the selection (Surround with)."
       onClose={close}
       width={760}
       footer={

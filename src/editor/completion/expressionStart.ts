@@ -151,7 +151,7 @@ function referencesOn(T: Token[], i: number): boolean {
  * A keyword, or a word the dialect's lexer reads as a name (Oracle's reserved list has no BY, WHEN or THEN), unless it
  * is the last part of a dotted name (`o.Case`: a column).
  */
-function isWord(T: Token[], i: number): boolean {
+export function isWord(T: readonly Token[], i: number): boolean {
   const t = T[i];
   if (t === undefined || (t.kind !== "keyword" && t.kind !== "ident")) return false;
   const before = T[i - 1];
@@ -180,7 +180,13 @@ export function expressionStartsAt(text: string, offset: number, dialect: Dialec
   const i = lastStartingBefore(T, offset);
   const prev = T[i];
   if (!prev || prev.end > offset) return false;
-  if (!lineEndsAt(text, T, i + 1, offset)) return false;
+  return lineEndsAt(text, T, i + 1, offset) && startsExpressionAfter(T, i, dialect);
+}
+
+/** Whether a value expression starts after the token at `i`, whatever follows. */
+export function startsExpressionAfter(T: Token[], i: number, dialect: Dialect): boolean {
+  const prev = T[i];
+  if (!prev) return false;
   if (prev.kind === "operator") {
     if (prev.value === "=" && dialect === "tsql" && declareDefault(T, i)) return false;
     return OPERATORS.has(prev.value) || !!DIALECT_OPERATORS[dialect]?.has(prev.value);
