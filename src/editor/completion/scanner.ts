@@ -2288,7 +2288,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   // named bare: PostgreSQL, SQLite and DuckDB reject `SET o.status`, and no engine sets another source's column (an
   // UPDATE … FROM's, a MERGE's USING, an INSERT … SELECT's) — completion audit M9. The value after `=` keeps every source.
   if (clause === "set" && qualifier === undefined && slot === undefined && (upsertValue || (frame.fn === "" && setTargetSlot(T, k)))) {
-    ctx.atSetTarget = true;
+    if (!upsertValue) ctx.atSetTarget = true;
     const target = an.setTarget(ctx.tablesInScope, T[k].start, k);
     if (target) {
       ctx.tablesInScope = [target];

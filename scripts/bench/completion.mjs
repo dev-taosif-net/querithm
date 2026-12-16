@@ -95,7 +95,16 @@ export function completionResults({ score, fixtures }) {
       statements: Object.values(score.holdout).reduce((n, h) => n + h.statements, 0), words: Object.values(score.holdout).reduce((n, h) => n + h.words, 0),
     }],
     exact("43empty", "empty"),
-    exact("43guess", "guessed", {}, "count"),
+    // Guesses at a word of the corpus (measure.ts) and at one of the engine's own words (extra.ts).
+    (() => {
+      const parts = Object.fromEntries(score.engines.map((e) => [e.file, e.summary.guessed + score.extra[e.file].wordsGuessed.length]));
+      const extras = Object.values(score.extra);
+      return ["43guess", Object.values(parts).reduce((a, b) => a + b, 0), { exact: "count", parts, words: extras.reduce((n, e) => n + e.words, 0), cases: extras.flatMap((e) => e.wordsGuessed).slice(0, 200) }];
+    })(),
+    ["43alias", Object.values(score.extra).reduce((n, e) => n + e.bareAliases.length, 0), {
+      exact: "count", parts: Object.fromEntries(Object.entries(score.extra).map(([file, e]) => [file, e.bareAliases.length])),
+      positions: Object.values(score.extra).reduce((n, e) => n + e.aliases, 0), cases: Object.values(score.extra).flatMap((e) => e.bareAliases).slice(0, 200),
+    }],
     exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }, "perThousand"),
     slowest("43tier1", times("tier1Ms"), { mergeAndMonacoOrder: times("listMs") }),
     slowest("43tier2", times("tier2Ms")),

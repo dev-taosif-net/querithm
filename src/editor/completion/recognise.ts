@@ -6,6 +6,10 @@ import type { Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
 import { builtinFunctions, clauseKeywords, dataTypes, queryTailKeywords, reservedWords, statementStartKeywords } from "./keywords";
 import { DIALECTS } from "../../engines";
+import { highlightedWords } from "../languages";
+import { BUILTIN_WORDS } from "./builtinWords";
+import { namesWithArguments } from "./typeFamily";
+import * as slots from "./wordLists";
 
 export interface Reading {
   /** `after`: a value, a name or a table is complete; `value`: one starts; `words`: a compound keyword is half written. */
@@ -40,11 +44,21 @@ const grammarWords = (): ReadonlySet<string> => {
 };
 
 const WORDS: Partial<Record<Dialect, string[]>> = {};
-/** `word` starts a word of the language: a keyword of any engine, or a function or a type of this one. */
+/** The labels of every list of wordLists.ts: one for all engines, or the engine's own of a list per engine. */
+function slotWords(dialect: Dialect): string[] {
+  const labels = (v: unknown): string[] => (Array.isArray(v) ? v.map((w: string | { label: string }) => (typeof w === "string" ? w : w.label)) : v instanceof Set ? [...v as Set<string>] : []);
+  return Object.values(slots).flatMap((v: unknown) => (v && typeof v === "object" && dialect in v ? labels((v as Record<string, unknown>)[dialect]) : labels(v)));
+}
+/**
+ * `word` starts a word of the language: a keyword of any engine, or a function or a type of this one, from every list the
+ * product has: tier 1's keywords and the words of its slots (hints, options, units: wordLists.ts), the highlighter's and
+ * the sidecar's built-ins (builtinWords.ts, generated).
+ */
 export function startsWord(word: string, dialect: Dialect): boolean {
   const sorted = (WORDS[dialect] ??= [...new Set([
     ...grammarWords(), ...builtinFunctions(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
     ...["select", "where", "on", "groupBy", "having", "orderBy", "set"].flatMap((c) => clauseKeywords(c, dialect)),
+    ...slotWords(dialect), ...namesWithArguments(), ...highlightedWords(dialect), BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect],
   ].flatMap((w) => w.toUpperCase().split(/[^\p{L}\p{N}_]+/u)).filter(Boolean))].sort());
   const key = word.toUpperCase();
   let lo = 0, hi = sorted.length;

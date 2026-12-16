@@ -28,9 +28,24 @@ const OWN: Partial<Record<Dialect, ReadonlyMap<string, Family | undefined>>> = {
   oracle: new Map([["LONG", "text"]]),
 };
 
+/** Families by type text, per engine: a schema has few types and many columns. The text is the server's, so the memo is bounded. */
+const FAMILIES: Partial<Record<Dialect, Map<string, Family | undefined>>> = {};
+
 /** The family of a column's type; undefined when it is not known (a user's type, an array, a struct). */
 export function typeFamily(type: string | null | undefined, dialect: Dialect): Family | undefined {
-  let t = (type ?? "").trim().toUpperCase();
+  if (!type) return undefined;
+  const memo = (FAMILIES[dialect] ??= new Map());
+  let f = memo.get(type);
+  if (f === undefined && !memo.has(type)) {
+    f = readFamily(type, dialect);
+    if (memo.size >= 2_000) memo.clear();
+    memo.set(type, f);
+  }
+  return f;
+}
+
+function readFamily(type: string, dialect: Dialect): Family | undefined {
+  let t = type.trim().toUpperCase();
   for (;;) { // ClickHouse: what the wrapper holds
     const inner = t.startsWith("NULLABLE(") ? 9 : t.startsWith("LOWCARDINALITY(") ? 15 : 0;
     if (!inner || !t.endsWith(")")) break;
@@ -75,6 +90,9 @@ const ARGUMENTS: ReadonlyMap<string, string> = new Map(Object.entries({
 }).flatMap(([args, names]) => names.split(" ").map((n): [string, string] => [n, args])));
 const LETTER: Readonly<Record<string, Family | undefined>> = { n: "number", t: "text", d: "date", j: "json" };
 
+/** The built-ins whose arguments are known here, of every engine. */
+export const namesWithArguments = (): string[] => [...ARGUMENTS.keys()];
+
 /** The family a built-in's argument takes; undefined when it takes any, or the function is not in the table. */
 export function argumentFamily(name: string, argument: number, dialect: Dialect): Family | undefined {
   // DATEDIFF names its unit first, but for MySQL's, which takes two dates.
@@ -85,3 +103,9 @@ export function argumentFamily(name: string, argument: number, dialect: Dialect)
 /** Aggregates of a quantity: a key is a number and adding keys up says nothing. */
 const OF_QUANTITY = new Set("SUM SUMIF AVG AVGIF TOTAL STDDEV STDDEV_POP STDDEV_SAMP STDEV STDEVP VARIANCE VAR VARP VAR_POP VAR_SAMP MEDIAN".split(" "));
 export const aggregatesQuantity = (name: string): boolean => OF_QUANTITY.has(name);
+
+/** Functions over the rows of a group, and over a window: none stands in WHERE, ON, GROUP BY or the value of a SET. */
+const OF_ROWS = new Set([...OF_QUANTITY, ...`COUNT COUNT_BIG COUNTIF MIN MAX ANY_VALUE ARRAY_AGG STRING_AGG GROUP_CONCAT LISTAGG JSON_AGG JSONB_AGG JSON_ARRAYAGG JSON_OBJECTAGG
+  BOOL_AND BOOL_OR EVERY BIT_AND BIT_OR ROW_NUMBER RANK DENSE_RANK PERCENT_RANK CUME_DIST NTILE LAG LEAD FIRST_VALUE LAST_VALUE NTH_VALUE`.split(/\s+/)]);
+/** SQLite's max(a, b) and min(a, b) are functions of one row as well. */
+export const isOfRows = (name: string, dialect: Dialect): boolean => OF_ROWS.has(name) && !(dialect === "sqlite" && (name === "MAX" || name === "MIN"));

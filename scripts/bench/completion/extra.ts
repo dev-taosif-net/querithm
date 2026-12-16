@@ -1,12 +1,15 @@
 // Two questions beside the corpus' measures (§14 #43): what a list is worth to a user who has worked in the database
 // (`43used*`: the earlier queries of the same file are what was accepted before), and whether one mistyped letter still
-// finds the name (`43typo`).
+// finds the name (`43typo`). And two that must not happen: a list that guesses at a typo in a word the product itself knows
+// (`43guess`), and the whole alias typed with the alias as its first row (`43alias`).
 import type { EngineCorpus } from "./corpus";
 import type { Snippet } from "../../../src/ipc/contract";
 import { Judge } from "./judge";
 import { corpusSpots, type Tier2Answers } from "./measure";
 import { answerFor, ask, listAt, replayEngine, type Tier2Answer } from "./replay";
 import { namedLater, readStatement } from "./statement";
+import { BUILTIN_WORDS } from "../../../src/editor/completion/builtinWords";
+import { highlightedWords } from "../../../src/editor/languages";
 
 export interface ExtraScore {
   /** Positions of a name being typed with history: all, the right row first, in the first five; `start`: nothing typed yet. */
@@ -18,7 +21,12 @@ export interface ExtraScore {
   typoFunctions: Shares;
   /** Names a typo hid: `mssql:3 custmers (customers)`. */
   typoMissed: string[];
+  /** Places where a whole alias is typed, and those whose first row is that alias: Tab would write what is there. */
+  aliases: number;
+  bareAliases: string[];
 }
+/** Starts of the engine's own words typed, and those whose list guesses at a typo. */
+export interface WordScore { words: number; wordsGuessed: string[] }
 export interface Shares { positions: number; first: number; top5: number }
 const shares = (): Shares => ({ positions: 0, first: 0, top5: 0 });
 
@@ -28,6 +36,24 @@ const USE = 10;
 const NAMES = new Set(["table", "joinTarget", "column", "qualifiedColumn", "joinCondition", "function"]);
 /** A typo in a shorter word is another word as often as not. */
 const TYPO_MIN = 4;
+
+/** Where the engine's words are typed, in turn: a value, a select item, after a table. */
+const WORD_PLACES: ((table: string) => [head: string, tail: string])[] = [(t) => [`SELECT * FROM ${t} t WHERE `, ""], (t) => ["SELECT ", ` FROM ${t} t`], (t) => [`SELECT * FROM ${t} t `, ""]];
+/** The words the highlighter and the sidecar's built-ins have for the engine: at every length from the first a typo is looked for. */
+export function scoreWords(corpus: EngineCorpus, snippets: Snippet[]): WordScore {
+  const { dialect, schema } = corpus, e = replayEngine(corpus, snippets), out: WordScore = { words: 0, wordsGuessed: [] };
+  const words = new Set([...highlightedWords(dialect), ...BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect].split(" ")].map((w) => w.toLowerCase()).filter((w) => /^[a-z_][a-z0-9_]{3,}$/.test(w)));
+  const tables = schema.snapshot.objects.filter((o) => o.kind === "table" && /^\w+$/.test(o.name));
+  for (const [i, w] of [...words].sort().entries()) {
+    const [head, tail] = WORD_PLACES[i % WORD_PLACES.length](tables[i % tables.length].name);
+    for (let k = TYPO_MIN; k <= w.length; k++) {
+      const a = ask(e, { head, typed: w.slice(0, k), tail });
+      out.words++;
+      if (a.open && listAt(e, a, undefined).length > 0 && a.result?.typos) out.wordsGuessed.push(`${corpus.file} ${head}${w.slice(0, k)} (${w})`);
+    }
+  }
+  return out;
+}
 
 /**
  * `word` with one letter left out, added, replaced or swapped with the next, never the first one (Monaco and every editor
@@ -50,7 +76,7 @@ export function withTypo(word: string, seed: number): { text: string; at: number
 export function scoreExtra(corpus: EngineCorpus, from: readonly number[], answers: Tier2Answers, snippets: Snippet[]): ExtraScore {
   const plain = replayEngine(corpus, snippets);
   const worked = { ...plain, usage: new Map<string, number>() };
-  const out: ExtraScore = { used: { start: shares(), typed: shares() }, unused: { start: shares(), typed: shares() }, typo: shares(), typoFunctions: shares(), typoMissed: [] };
+  const out: ExtraScore = { used: { start: shares(), typed: shares() }, unused: { start: shares(), typed: shares() }, typo: shares(), typoFunctions: shares(), typoMissed: [], aliases: 0, bareAliases: [] };
   let request = 0, spot = 0;
   for (const q of corpus.queries) {
     const st = readStatement(q.sql, corpus.dialect, corpus.schema);
@@ -60,6 +86,12 @@ export function scoreExtra(corpus: EngineCorpus, from: readonly number[], answer
     for (const s of corpusSpots(st)) {
       const w = s.word;
       const given: Tier2Answer[] = from[spot++] < 0 ? [] : (answers.answers[request++] ?? []).map((a) => ({ length: a.length, items: a.items.map((i) => answers.items[i]) }));
+      if (w.kind === "alias" && !namedLater(st, w)) {
+        const a = ask(plain, { head: s.head, typed: s.text, tail: s.tail });
+        out.aliases++;
+        const rows = a.open ? listAt(plain, a, answerFor(given, s.text, s.text.length)) : [];
+        if (rows.length > 1 && rows[0].label.toLowerCase() === s.text.toLowerCase()) out.bareAliases.push(`${q.id} ${s.head.slice(-30)}${s.text}`);
+      }
       if (s.mode !== "typing" || !NAMES.has(w.kind) || namedLater(st, w)) continue;
       let key: string | undefined;
       for (const [engine, into] of [[plain, out.unused], [worked, out.used]] as const) {

@@ -354,7 +354,7 @@ toStartOfInterval toYYYYMM toYear toMonth dateDiff dateAdd formatDateTime parseD
 toFloat64 toDecimal128 toTypeName coalesce ifNull nullIf if multiIf length lower upper substring position replaceAll trim
 concat splitByChar arrayJoin arrayMap arrayFilter has hasAny indexOf arrayElement tuple tupleElement map mapKeys mapValues
 JSONExtractString JSONExtractInt round abs floor ceil sqrt rand cityHash64 sipHash64 generateUUIDv4 row_number rank dense_rank
-lagInFrame leadInFrame numbers`;
+lagInFrame leadInFrame numbers greatest least empty notEmpty first_value last_value`;
 
 const FUNCS: Record<Dialect, string[]> = pgFamily({
   tsql: TSQL_FUNCS.split(/\s+/), pg: PG_FUNCS.split(/\s+/), sqlite: SQLITE_FUNCS.split(/\s+/), mySql: MYSQL_FUNCS.split(/\s+/),

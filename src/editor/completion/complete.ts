@@ -24,7 +24,7 @@ import {
 import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
-import { aggregatesQuantity, argumentFamily, fits, typeFamily, type Family } from "./typeFamily";
+import { aggregatesQuantity, argumentFamily, fits, isOfRows, typeFamily, type Family } from "./typeFamily";
 import { AFTER_ROWS, endsList, followRank, goesOn, isWritten, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
@@ -160,6 +160,8 @@ interface OtherColumn extends ShownColumn { t: TableInScope; name: string; col?:
 /** A column of a table in scope: its type, and the table column it is or (a CTE's, a derived table's) shows as it is. */
 interface ShownColumn { type?: string; obj?: SnapObject; idx?: SchemaIndex; column?: string }
 
+interface TableColumns { cols: ColInfo[]; display: string; obj?: SnapObject; idx?: SchemaIndex }
+
 interface ColInfo { name: string; col?: SnapColumn; fromSource?: boolean; quoted?: boolean }
 
 const SEQUENCE_KINDS = new Set<ObjectKind>(["sequence"]);
@@ -178,6 +180,21 @@ const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind =
  * that fit, then the tables' names, variables and parameters, functions, the columns less likely meant. Keywords are 8.
  */
 const COMPARED = { partner: 0, sameName: 1, fits: 2, unsure: 3, alias: 3, variables: 4, functions: 5, own: 5, misfit: 7 } as const;
+
+/**
+ * An item that gains nothing by being the whole word typed (both tiers): in an expression an alias or a table's name, which
+ * is there already when it is typed, and a function that cannot stand there. It ranks among what the word starts.
+ */
+export function isIdle(kind: CompletionKind, label: string, ctx: Pick<CursorContext, "clause" | "atSetTarget">, dialect: Dialect): boolean {
+  if (!EXPRESSIONS_OF_ROWS.has(ctx.clause)) return false;
+  if (kind === "alias" || kind === "cte" || kind === "table") return true;
+  return kind === "func" && (ctx.atSetTarget === true || (NO_AGGREGATE.has(ctx.clause) && isOfRows(label.toUpperCase(), dialect)));
+}
+const EXPRESSIONS_OF_ROWS = new Set(["select", "where", "on", "groupBy", "having", "orderBy", "set", "values"]);
+/** The group of an alias or a table's name typed whole: below every column and function the word starts. */
+export const IDLE = 7;
+/** Clauses read row by row: an aggregate or a window function has no place in them. */
+const NO_AGGREGATE = new Set(["where", "on", "groupBy", "set"]);
 
 /** The group of what the queries around the cursor's own give (C5): below its tables, their names and the variables. */
 const OUTER = 5;
@@ -287,8 +304,9 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
+    const columns = new Map<TableInScope, TableColumns>();
     const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo,
-      typo || req.foreignColumns === false ? "no" : req.manual ? "atOnce" : "letters");
+      typo || req.foreignColumns === false ? "no" : req.manual ? "atOnce" : "letters", columns);
     const builder = build(false);
     if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
     postfix = builder.postfix(region.text, region.base);
@@ -559,6 +577,7 @@ class Builder {
     private readonly typo = false,
     /** Columns of tables the statement does not read (foreignItems). */
     private readonly foreign: "no" | "letters" | "atOnce" = "letters",
+    private readonly columnsByTable = new Map<TableInScope, TableColumns>(),
   ) {
     this.region = region;
     const { text, base } = region;
@@ -1265,7 +1284,14 @@ class Builder {
     return ctx.clause === "orderBy" && ctx.selectAliases?.some((a) => nameKey(a.name, a.quoted, dialect) === key) ? "alias" : undefined;
   }
 
-  private columnsOf(t: TableInScope): { cols: ColInfo[]; display: string; obj?: SnapObject; idx?: SchemaIndex } {
+  /** A table's columns, worked out once for the list (and for the one of near names after it). */
+  private columnsOf(t: TableInScope): TableColumns {
+    let c = this.columnsByTable.get(t);
+    if (!c) this.columnsByTable.set(t, (c = this.readColumns(t)));
+    return c;
+  }
+
+  private readColumns(t: TableInScope): TableColumns {
     if (t.isCte || t.isDerived) {
       if (!t.columns?.length && t.starSources?.length) {
         const seen = new Set<string>();
@@ -1395,26 +1421,40 @@ class Builder {
    * assigned from itself (`n = n + 1`). An upsert's values come from the row that was to be inserted and from the stored one
    * (its own table), so there the query's tables come after.
    */
-  private comparedGroup(t: TableInScope, c: ColInfo, obj: SnapObject | undefined, idx: SchemaIndex | undefined): number {
+  private comparedGroup(t: TableInScope, obj: SnapObject | undefined, idx: SchemaIndex | undefined): (c: ColInfo) => number {
     const other = this.other()!;
-    const own = t === other.t;
+    const own = t === other.t, outer = this.isOuter(t);
     const { assigned, upsert } = this.ctx.expected!;
-    const is = this.shown(t, c, obj, idx), family = this.family(other.type);
+    const family = this.family(other.type), name = nameKey(other.name, true, this.dialect);
     const proposed = this.ctx.setTarget === true || this.proposedRow; // VALUES(|, excluded.|
-    if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.fits : COMPARED.misfit;
-    const same = !own && is.obj !== undefined && is.obj === other.obj && is.column === other.column;
-    // `recent.id = o.id`: a query joined back to the table whose key it shows.
-    if (same && (t.isCte || t.isDerived || other.t.isCte || other.t.isDerived) && singleKey(is.obj!) === is.column) return COMPARED.partner;
-    if (!own && is.obj && is.idx && is.idx === other.idx && this.partnersOf(is.obj).has(nameKey(is.column!, true, is.idx.dialect))) return COMPARED.partner;
-    const fit = fits(this.family(is.type), family, this.dialect);
-    if (fit === false) return COMPARED.misfit;
-    if (upsert) return own ? COMPARED.fits : COMPARED.own;
-    if (own) return this.oneTable ? COMPARED.fits : COMPARED.own;
-    // Two tables' own keys are no pair, whatever they are called (every table has its `id`), but for a declared one above.
-    if (is.obj && other.obj && singleKey(is.obj) === is.column && singleKey(other.obj) === other.column) return COMPARED.unsure;
-    if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
-    // What a query works out itself (`SUM(x) AS n`) has no known type: no worse a guess than its other columns.
-    return (fit === undefined && !t.isCte && !t.isDerived) || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+    const itself = proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.fits : COMPARED.misfit;
+    const rest = upsert ? (own ? COMPARED.fits : COMPARED.own) : own ? (this.oneTable ? COMPARED.fits : COMPARED.own) : undefined;
+    const written = t.isCte || t.isDerived, query = written || other.t.isCte || other.t.isDerived;
+    const otherIsKey = other.obj !== undefined && singleKey(other.obj) === other.column;
+    // The key of the table a column is of: worked out once, for a table's columns are all of it.
+    let of: SnapObject | undefined, key: string | undefined;
+    return (c) => {
+      if (own && c.name === other.name) return itself;
+      const is = this.shown(t, c, obj, idx);
+      if (is.obj && is.obj !== of) { of = is.obj; key = singleKey(of); }
+      const isKey = is.obj !== undefined && key === is.column;
+      const same = !own && is.obj !== undefined && is.obj === other.obj && is.column === other.column;
+      // `recent.id = o.id`: a query joined back to the table whose key it shows.
+      if (same && query && isKey) return COMPARED.partner;
+      if (!own && is.obj && is.idx && is.idx === other.idx) {
+        const partners = this.partnersOf(is.obj);
+        if (partners.size && partners.has(nameKey(is.column!, true, is.idx.dialect))) return COMPARED.partner;
+      }
+      const fit = fits(this.family(is.type), family, this.dialect);
+      if (fit === false) return COMPARED.misfit;
+      if (rest !== undefined) return rest;
+      // Two tables' own keys are no pair, whatever they are called (every table has its `id`), but for a declared one above;
+      // nor is a column the pair of itself in another reading of its table (`e.boss_id = m.boss_id`).
+      if ((isKey && otherIsKey) || (same && !query)) return COMPARED.unsure;
+      if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === name) return COMPARED.sameName;
+      // What a query works out itself (`SUM(x) AS n`) has no known type: no worse a guess than its other columns.
+      return (fit === undefined && !written) || outer ? COMPARED.unsure : COMPARED.fits;
+    };
   }
 
   /** The query at the cursor reads one table. */
@@ -1485,15 +1525,19 @@ class Builder {
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
     const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
+    const suits = compared ? this.comparedGroup(t, obj, idx) : undefined;
     /** The column's group, and its order in there: with a word typed all that is left of what suits the place less. */
     const place = (c: ColInfo, references: boolean): { group: number; order?: number } => {
-      const wanted = compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, t, c, references);
+      const wanted = suits ? suits(c) : this.argumentGroup(group, argument, t, c, references);
       if (!this.ctx.prefix || (!compared && argument === undefined)) return { group: wanted };
       const first = compared ? wanted <= COMPARED.fits : wanted <= group;
       return { group: wanted === COMPARED.partner ? 0 : group >= OUTER ? group : first ? 1 : this.below(group, wanted), order: wanted * 10 + group };
     };
+    const typed = this.ctx.prefix !== "";
     for (const c of cols) {
       const name = c.name;
+      // One the word does not match makes no item: of a wide table's that is nearly all of them.
+      if (typed && this.match(prefixWith ? [name, `${prefixWith}.${name}`] : [name]) === MATCH_NONE) continue;
       const fk = obj && c.col ? fkReference(idx ?? null, obj.id, name) : undefined;
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
@@ -1774,7 +1818,7 @@ class Builder {
       // Not key first: a key column is the one least likely to be set (updateExpansion leaves it out too).
       for (const t of tables) this.columnCands(t, 1, false, false);
       if (this.dialect === "tsql") this.variables(4);
-      this.updateExpansion();
+      if (this.ctx.atSetTarget) this.updateExpansion();
       return;
     }
     const multi = this.severalNames;
@@ -2241,7 +2285,8 @@ class Builder {
       let u = 0;
       let shortest: number;
       let twin: number | undefined;
-      // Whether a match string is the word typed, whole (`Status` for `status`): an action is no word.
+      // Whether a match string is the word typed, whole (`Status` for `status`), and accepting it says something: an action is
+      // no word, the alias or the table's name in an expression is there already, and a function must be able to stand there.
       let typedWhole = false;
       if (o) {
         m = c.m ?? this.objectMatch(o, !!c.bare);
@@ -2268,8 +2313,12 @@ class Builder {
         shortest = Infinity;
         for (const x of match) {
           if (x.length < shortest) shortest = x.length;
-          if (prefix && !c.action && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
+          if (prefix && x.length === prefix.length && !c.action && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
+      }
+      if (typedWhole && isIdle(c.kind, c.label, this.ctx, this.dialect)) {
+        typedWhole = false;
+        if (c.kind !== "func") c.group = Math.max(c.group, IDLE);
       }
       // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
       const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;

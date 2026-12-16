@@ -6,7 +6,7 @@ import type { CompletionItem, CompletionKind, Dialect, Snippet } from "../../ipc
 import type { AddedTable, CompletionResult, RowInfo, SchemaIndex, Tier1Item } from "./types";
 import { DIALECTS } from "../../engines";
 import { expressionStartsAt } from "./expressionStart";
-import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
+import { closeQuoteOf, IDLE, isIdle, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
 import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
@@ -418,8 +418,9 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
         named ||= i.kind === "column";
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
-        const exact = !!word && m === MATCH_PREFIX && names(i).some((n) => n.length === word.length && n.toLowerCase() === word.toLowerCase());
-        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
+        const whole = !!word && m === MATCH_PREFIX && names(i).some((n) => n.length === word.length && n.toLowerCase() === word.toLowerCase());
+        const idle = whole && isIdle(i.kind, bare, result.context, schema?.dialect ?? "pg"), exact = whole && !idle;
+        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: idle && i.kind !== "func" ? IDLE : i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
     // Tier 1 says more of a column both know alike (its foreign key, IDENTITY): type, NULL and source as tier 2 read them.

@@ -5,6 +5,7 @@ import { complete } from "../complete";
 import { mergeTiers, wordRange } from "../list";
 import { humpMatch } from "../rank";
 import { buildSchemaIndex } from "../schemaIndex";
+import { startsWord } from "../recognise";
 import { oneTypo, typoNames } from "../typo";
 
 describe("oneTypo", () => {
@@ -75,6 +76,12 @@ for (const [name, dialect, engine, schemaName] of ENGINES) {
       // Each is right as it stands, wherever a list does not offer it.
       for (const w of ["ILIKE", "RLIKE", "INNER", "DESC", "INTO", "NULLS", "CAST", "DISTINCT", "DIST", "INNE", "COALE", "BETW", "PARTI"]) expect(run(`SELECT * FROM patients p WHERE ${w}|`).typos, w).toBeUndefined();
       expect(run("SELECT COUNT(DISTINCT cust|").items.filter((i) => i.kind === "func")).toEqual([]);
+    });
+
+    it("knows every word the product does: the highlighter's and the sidecar's built-ins", () => {
+      const own: Record<string, string[]> = { tsql: ["GREATEST", "LEAST", "LAST_VALUE", "FIRST_VALUE", "SQUARE"], pg: ["quote_literal", "corr", "age"], mySql: ["GREATEST", "LAST_DAY", "NTH_VALUE"], oracle: ["GREATEST", "LAST_DAY", "NEXT_DAY"], sqlite: ["last_value", "unlikely"], duckDb: ["list_sort", "levenshtein"], clickHouse: ["greatest", "least", "empty", "last_value"], cockroachDb: ["quote_literal"] };
+      for (const w of own[dialect]) for (let n = Math.min(4, w.length); n <= w.length; n++) expect(startsWord(w.slice(0, n), dialect), w.slice(0, n)).toBe(true);
+      for (const w of ["custmer", "patinets", "oredr"]) expect(startsWord(w, dialect), w).toBe(false);
     });
 
     it("is not looked for where the word may be right: before the list's FROM, or written elsewhere in the statement", () => {

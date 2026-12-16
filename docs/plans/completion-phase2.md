@@ -196,7 +196,8 @@ The last but one left a join's ON to slice 3's join items altogether, which made
 tables), theirs go first. The last row also pays for two things on purpose: the whole word typed goes first (`left|` is LEFT,
 not `left_on`), and a column whose type does not fit no longer falls below the functions once a letter is typed. Since then
 `43typo` counts names only; of the functions 83.23 % are not corrected, by rule. Guesses had stood in 40 lists (positions) for a word
-typed right and made them look filled; `43guess` counts them, now 0. The benchmark also asks tier 2 a second time where the product
+typed right and made them look filled; `43guess` counts them, now 0. (The second review found 395 more at words tier 1's own
+lists lack, `greatest` or `last_day`: the words now come from every list the product has, and `43guess` types those too.) The benchmark also asks tier 2 a second time where the product
 does (the fourth letter of a word its first answer has nothing for): 152 requests per 1,000 characters, 126 before.
 
 Not done on purpose: use counted per clause (0.01 and 0.5 points, for twice the stored rows). JOIN items are slice 3's.

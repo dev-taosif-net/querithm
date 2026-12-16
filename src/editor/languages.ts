@@ -74,6 +74,17 @@ export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = pgFamily({
   clickHouse: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: ["INF", "NAN"], wordOperators: [...WORD_OPERATORS, "ILIKE", "GLOBAL"] },
 });
 
+/** Every word a dialect's highlighter knows: its keywords, types, functions and operators. */
+export function highlightedWords(d: Dialect): string[] {
+  const l = LISTS[d](), k = LEXICAL_KINDS[d];
+  return [...l.flat(), ...k.constantKeywords, ...k.wordOperators, ...k.constantIdents];
+}
+const LISTS: Record<Dialect, () => string[][]> = pgFamily({
+  tsql: () => [TSQL_KEYWORDS, TSQL_TYPES, TSQL_FUNCTIONS], pg: () => [PG_KEYWORDS, PG_TYPES, PG_FUNCTIONS], sqlite: () => [SQLITE_KEYWORDS, SQLITE_TYPES, SQLITE_FUNCTIONS],
+  mySql: () => [MYSQL_KEYWORDS, MYSQL_TYPES, MYSQL_FUNCTIONS], duckDb: () => [DUCKDB_KEYWORDS, DUCKDB_TYPES, DUCKDB_FUNCTIONS],
+  oracle: () => [ORACLE_KEYWORDS, ORACLE_TYPES, ORACLE_FUNCTIONS], clickHouse: () => [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
+});
+
 /** The Monarch word lists of one dialect: its keywords, types and functions, and its §5.2 kinds (lower case). */
 function wordLists(d: Dialect, keywords: string[], types: string[], functions: string[]) {
   const lower = (words: string[]) => words.map((w) => w.toLowerCase());

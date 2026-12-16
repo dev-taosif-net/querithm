@@ -51,9 +51,12 @@ function shown(s: Source): Pick<Origin, "idx" | "obj">[] {
 /** A source's columns by the key of another table that they hold (one-column links only). */
 function pointing(s: Source): Map<string, SourceColumn[]> {
   const m = new Map<string, SourceColumn[]>();
+  // A table's links, read once for its columns: they follow one another.
+  let of: SnapObject | undefined, links: Link[] = [];
   for (const c of s.columns) {
     const o = c.origin;
-    const l = o && joinGraph(o.idx).from(o.obj).find((x) => x.pairs.length === 1 && x.pairs[0][0] === o.column);
+    if (o && o.obj !== of) { of = o.obj; links = joinGraph(o.idx).from(of).filter((x) => x.pairs.length === 1); }
+    const l = o && links.find((x) => x.pairs[0][0] === o.column);
     if (!l) continue;
     const k = originKey(o.idx, l.parent, l.pairs[0][1]), list = m.get(k);
     if (list) list.push(c); else m.set(k, [c]);
@@ -66,7 +69,9 @@ function pointing(s: Source): Map<string, SourceColumn[]> {
  * names; and where nothing of these links them, a key of a third table that both hold.
  */
 export function conditions(a: Source, b: Source): Condition[] {
-  const A = byOrigin(a), B = byOrigin(b);
+  // Worked out for the first link: two tables have none as often as not, and a wide one has hundreds of columns.
+  let origins: [Map<string, SourceColumn>, Map<string, SourceColumn>] | undefined;
+  const byColumn = () => (origins ??= [byOrigin(a), byOrigin(b)]);
   const out: Condition[] = [];
   const seen = new Set<string>();
   const add = (kind: Condition["kind"], name: string, pairs: [SourceColumn, SourceColumn][], up: boolean) => {
@@ -76,7 +81,7 @@ export function conditions(a: Source, b: Source): Condition[] {
     out.push({ kind, name, pairs, up });
   };
   const byLink = (l: Link, idx: SchemaIndex, up: boolean) => {
-    const child = up ? A : B, parent = up ? B : A;
+    const [A, B] = byColumn(), child = up ? A : B, parent = up ? B : A;
     const pairs: [SourceColumn, SourceColumn][] = [];
     for (const [c, p] of l.pairs) {
       const x = child.get(originKey(idx, l.child, c)), y = parent.get(originKey(idx, l.parent, p));
@@ -104,6 +109,7 @@ export function conditions(a: Source, b: Source): Condition[] {
   byName(a, b, true);
   byName(b, a, false);
   if (!out.length && (!a.obj || !b.obj)) {
+    const [A, B] = byColumn();
     for (const [k, x] of A) {
       const y = B.get(k), o = x.origin!;
       if (y && singleKeys(o.obj).some((c) => c.name === o.column)) { add("key", "", [[x, y]], !!b.obj); break; }
@@ -735,9 +741,11 @@ export function onAnswer(right: readonly OnSource[], left: readonly OnSource[], 
       if (is(last, x)) columns.add(`${other.ref}.${y.text}`);
       else if (is(other, y)) columns.add(`${last.ref}.${x.text}`);
     }
-    // Nothing links it: the column of its name on the other side, the table being joined first.
+    // Nothing links it: the column of its name on the other side, the table being joined first; but a column of another
+    // reading of the same table is no pair of itself (`e.manager_id = m.manager_id`).
     const of = [...right, ...left].find((s) => s.columns.some((c) => is(s, c)));
     if (of) for (const s of [...(right.includes(of) ? left : right)].reverse()) {
+      if (s.obj && s.obj === of.obj) continue;
       const c = s.columns.find((x) => x.name.toLowerCase() === name.toLowerCase());
       if (c) columns.add(`${s.ref}.${c.text}`);
     }

@@ -1,8 +1,9 @@
 // What comes first in a list and why (completion Phase 2 slice 2), per engine, on a schema the benchmark does not have.
 // Nothing here hides an item: what is ranked down is still in the list.
 import { describe, expect, it } from "vitest";
-import type { Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../../ipc/contract";
+import type { CompletionItem, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../../ipc/contract";
 import { complete } from "../complete";
+import { mergeTiers, wordRange } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 
 type E = { name: string; dialect: Dialect; engine: Engine; schema: string; text: string; number: string; date: string };
@@ -313,6 +314,56 @@ describe("what is typed decides before any guess", () => {
       const at = sql.indexOf("|");
       const list = complete({ text: sql.slice(0, at), offset: at, dialect: e.dialect, engine: e.engine, schema: index(declared) }).items;
       expect(list[0].label.toLowerCase(), `${sql} ${declared}`).toBe(first);
+    }
+  });
+});
+
+// The second review of these rules (2026-12-16): the whole word typed goes first only where accepting it says something.
+describe("the whole word typed", () => {
+  each("an alias or a table's name in an expression: its columns and its join first, not what is there already", (e) => {
+    const first = (sql: string) => items(e, sql)[0];
+    expect(first("SELECT 1 FROM patients p JOIN visits v ON v|")).toMatchObject({ kind: "snippet" });
+    for (const sql of ["SELECT 1 FROM visits v WHERE v|", "SELECT v| FROM visits v", "SELECT 1 FROM visits v JOIN patients p ON p.id = v.patient_id WHERE p|", "SELECT 1 FROM visits v ORDER BY v|", "SELECT 1 FROM visits v, patients p WHERE v.code = p|", "WITH seen AS (SELECT code AS seen_code FROM visits) SELECT seen| FROM seen, visits v"]) {
+      expect(first(sql).kind, sql).toBe("column");
+      expect(items(e, sql).some((i) => i.kind === "alias" || i.kind === "cte"), sql).toBe(true); // it stays in the list
+    }
+    // Where a table is named, its whole name is what is meant.
+    expect(labels(e, "SELECT 1 FROM visits|")[0]).toBe("visits");
+  });
+
+  each("the same of the rows only tier 2 has", (e) => {
+    const text = "SELECT x.id FROM (SELECT 1 AS id) x WHERE ab";
+    const result = complete({ text, offset: text.length, dialect: e.dialect, engine: e.engine, schema: schemaOf(e) });
+    const tier2 = [{ label: "ab", kind: "alias" }, { label: "ab.abc", kind: "column" }, { label: "able", kind: "column" }] as CompletionItem[];
+    const { rows } = mergeTiers({ text, offset: text.length, result, range: wordRange(text, text.length, e.dialect, result.context), tier2, schema: schemaOf(e), keywordText: (l) => l });
+    const own = [...rows.values()].filter((r) => tier2.some((t) => t.label === r.label)).sort((x, y) => (x.sortText! < y.sortText! ? -1 : 1)).map((r) => r.label);
+    expect(own).toEqual(["able", "ab.abc", "ab"]);
+  });
+
+  each("a function only where it can stand: no aggregate in WHERE, ON or GROUP BY, none at a SET target", (e) => {
+    const N = (s: string) => (e.dialect === "oracle" ? s.toUpperCase() : s);
+    const columnsOf = ["id", "counted", "max_dose", "rank_no"].map((n, i) => ({ name: N(n), type: "int", nullable: i > 0, identity: false, computed: false, pk: i === 0, ordinal: i + 1 }));
+    const schema = buildSchemaIndex({ profileId: "p", database: "lab", status: "fresh", fks: [], objects: [{ id: 1, schema: e.schema, name: N("doses"), kind: "table", columns: columnsOf }] }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    const top = (marked: string) => { const at = marked.indexOf("|"); return complete({ text: marked.slice(0, at) + marked.slice(at + 1), offset: at, dialect: e.dialect, engine: e.engine, schema }).items[0].label.toLowerCase(); };
+    for (const [typed, column] of [["count", "counted"], ...(e.dialect === "sqlite" ? [] : [["max", "max_dose"]]), ["rank", "rank_no"]]) {
+      for (const sql of [`SELECT 1 FROM doses WHERE ${typed}|`, `SELECT 1 FROM doses WHERE id = 1 AND ${typed}|`, `SELECT 1 FROM doses GROUP BY ${typed}|`, `UPDATE doses SET ${typed}|`, `UPDATE doses SET id = ${typed}|`]) expect(top(sql), sql).toBe(column);
+      if (typed !== "rank") for (const sql of [`SELECT ${typed}| FROM doses`, `SELECT 1 FROM doses GROUP BY id HAVING ${typed}|`]) expect(top(sql), sql).toBe(typed);
+    }
+    // SQLite's max(a, b) is a function of its row.
+    if (e.dialect === "sqlite") expect(top("SELECT 1 FROM doses WHERE max|")).toBe("max");
+  });
+
+  each("the same column of the same table is no pair", (e) => {
+    const l = columns(e, "SELECT 1 FROM doctors e JOIN doctors m ON e.boss_id = m.|", { fks: false });
+    expect(l[0]).toBe("id");
+  });
+
+  it("an upsert's VALUES(|: one column, no template of them all", () => {
+    for (const e of ENGINES.filter((x) => x.dialect === "mySql")) {
+      const sql = "INSERT INTO wards (id, title) VALUES (1, 'a') ON DUPLICATE KEY UPDATE title = VALUES(|";
+      expect(columns(e, sql)[0]).toBe("title");
+      expect(labels(e, sql).filter((l) => l.startsWith("(all columns)"))).toEqual([]);
+      expect(labels(e, "INSERT INTO wards (id, title) VALUES (1, 'a') ON DUPLICATE KEY UPDATE |").some((l) => l.startsWith("(all columns)"))).toBe(true);
     }
   });
 });
