@@ -468,6 +468,51 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
         Assert.True(PgDocument.IncrementalBuilds - before >= 10, $"only {PgDocument.IncrementalBuilds - before} of 14 keystrokes read in part");
     }
 
+    /// <summary>
+    /// A document's tokens are kept for the lexer that read them: a tab moved from MySQL to TiDB (or to another server version)
+    /// kept MySQL's reading, in which TiDB's executable comment is a comment.
+    /// </summary>
+    [Fact]
+    public void A_tab_moved_to_a_server_that_lexes_otherwise_is_read_again()
+    {
+        const string text = "SELECT 1 /*T! , o.id */ FROM orders o;";
+        var docId = "moved-" + Guid.NewGuid();
+        List<string> Words(MySqlLexMode mode)
+        {
+            using var scope = PgCompletionRules.Use(MySqlCompletion.RulesFor(mode, "shop"));
+            return PgDocument.Get(text, docId).Raw.Where(t => t.Kind == PgTokenKind.Word).Select(t => t.Text).ToList();
+        }
+        Assert.DoesNotContain("id", Words(MySqlLexMode.Default));
+        Assert.Contains("id", Words(TiDbLanguageService.TiDbMode));
+        MySqlLexMode[] modes = [MySqlLexMode.Default, new(AnsiQuotes: true), new(NoBackslashEscapes: true), new(TiDb: true), new(MariaDb: true), new(CodeUpTo: 80000), new(CodeUpTo: 50700)];
+        Assert.Equal(modes.Length, modes.Select(m => MySqlCompletion.RulesFor(m, "shop").DocumentKey).Distinct().Count());
+    }
+
+    /// <summary>The text of a request answered from its open string is not kept: the cache counts one text a document.</summary>
+    [Fact]
+    public void The_text_of_a_request_in_an_open_string_is_not_kept()
+    {
+        var rules = Rules("pg");
+        var text = "SELECT  FROM orders;\n" + string.Concat(Enumerable.Range(0, 1_000).Select(i => $"SELECT id FROM orders WHERE status = 'open' AND id = {i};\n"));
+        var docId = "opaque-" + Guid.NewGuid();
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        WeakReference Ask()
+        {
+            using var scope = PgCompletionRules.Use(rules);
+            var typed = text.Insert(7, "'");
+            Assert.Null(PgDocument.At(typed, docId, 8));
+            Assert.Null(PgDocument.At(typed, docId, 8));
+            return new WeakReference(typed);
+        }
+        var asked = Ask();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(asked.IsAlive);
+        PgDocument.Forget(docId);
+    }
+
     [Fact]
     public void A_short_document_is_read_whole()
     {

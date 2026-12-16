@@ -69,7 +69,10 @@ sealed class DocumentBlock
         foreach (ref var t in to) t = Moved(t, offset, line);
     }
 
-    /// <summary>A token moved; one a dialect made up (line 0, MySQL's ';' after a statement) keeps line 0.</summary>
+    /// <summary>
+    /// A token moved; one a dialect made up (line 0, MySQL's ';' after a statement) keeps line 0. Completion asks a line only
+    /// for that 0: the others are as exact as the dialect's tokenizer and splitter count them, which is not every newline.
+    /// </summary>
     internal static PgToken Moved(PgToken t, int offset, int line) => new(t.Kind, t.Offset + offset, t.Length, t.Line == 0 ? 0 : t.Line + line, t.Text);
 
     // ------------------------------------------------------------------------------------------------------ building

@@ -77,11 +77,18 @@ public static class MySqlCompletion
     /// <summary>The one database the server reads in any case under lower_case_table_names = 0.</summary>
     static readonly IReadOnlySet<string> InformationSchema = new HashSet<string>(["information_schema"], StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Every fact the lexer reads text by: a document's tokens are kept per key, so a tab moved to a server that reads the
+    /// same text otherwise (TiDB's <c>/*T! … */</c> is code, a comment to MySQL) is read again.
+    /// </summary>
+    static string LexKey(MySqlLexMode m) =>
+        $"mysql:{(m.AnsiQuotes ? "ansi" : "std")}{(m.NoBackslashEscapes ? ":nbe" : "")}{(m.TiDb ? ":tidb" : "")}{(m.MariaDb ? ":maria" : "")}{(m.CodeUpTo == int.MaxValue ? "" : $":{m.CodeUpTo}")}";
+
     static PgCompletionRules Create((MySqlLexMode, string, bool) k) => new()
     {
-        Id = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}{(k.Item3 ? ":cs" : "")}:{k.Item2}",
+        Id = $"{LexKey(k.Item1)}{(k.Item3 ? ":cs" : "")}:{k.Item2}",
         ExactRelationNames = k.Item3, CaseInsensitiveSchemas = InformationSchema,
-        DocumentKey = $"mysql:{(k.Item1.AnsiQuotes ? "ansi" : "std")}{(k.Item1.NoBackslashEscapes ? ":nbe" : "")}",
+        DocumentKey = LexKey(k.Item1),
         Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = k.Item2,
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),

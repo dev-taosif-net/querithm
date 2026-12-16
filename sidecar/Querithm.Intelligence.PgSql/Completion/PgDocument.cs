@@ -117,7 +117,7 @@ sealed class PgDocument
             // a 1 MB script (most of it tokenizing, splitting and the collections they allocate).
             if (text.Length >= IncrementalMinChars)
             {
-                if (cursor >= 0 && d._opaque is { } known && known.Cursor == cursor && string.Equals(known.Text, text, StringComparison.Ordinal)) return null;
+                if (cursor >= 0 && d._opaque is { } known && known.Cursor == cursor && known.Text.TryGetTarget(out var asked) && ReferenceEquals(asked, text)) return null;
                 if (Incremental(d, text, rules, cursor, out var opaque) is { } changed)
                 {
                     BackgroundBuild.Supersede("doc:" + key);
@@ -126,7 +126,7 @@ sealed class PgDocument
                 }
                 if (opaque)
                 {
-                    d._opaque = new Opaque(text, cursor);
+                    d._opaque = new Opaque(new WeakReference<string>(text), cursor);
                     return null;
                 }
             }
@@ -158,8 +158,12 @@ sealed class PgDocument
         Querithm.Contract.Providers.CacheBudget.Trim(Cache, key, doc => doc.Text.Length);
     }
 
-    /// <summary>The last changed text whose cursor was in a string or comment that runs on (<see cref="At"/>): one request asks twice.</summary>
-    sealed record Opaque(string Text, int Cursor);
+    /// <summary>
+    /// The last changed text whose cursor was in a string or comment that runs on (<see cref="At"/>): one request asks twice,
+    /// with the same text. Held weakly: the request keeps it alive as long as it is asked about, and the cache keeps (and
+    /// counts) one text a document.
+    /// </summary>
+    sealed record Opaque(WeakReference<string> Text, int Cursor);
 
     volatile Opaque? _opaque;
 

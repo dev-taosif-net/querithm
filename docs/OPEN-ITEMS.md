@@ -86,7 +86,7 @@ Left open by the change that makes the grid's SQL review the Production confirma
   machine. (1) One statement that holds more than half of the script (a data load written as one `INSERT … VALUES`, an Oracle
   package body): 162–259 ms median, 229–438 ms p95 per key inside it at 2 MB (PostgreSQL, Oracle), because a document is read
   in part only from statement to statement (`PgDocument.Incremental`, `to - from > text.Length / 2`). (2) An edit that opens
-  something nothing after it closes: `(` on PostgreSQL / CockroachDB, a quoted name (`"`, a backtick), a `$$` body: 180–530 ms,
+  something nothing after it closes: `(` on PostgreSQL, CockroachDB, DuckDB and ClickHouse, a quoted name (`"`, a backtick), a `$$` body: 180–530 ms,
   once on the edit and once when it is closed; the editor closes brackets and quotes by itself, so it takes a paste or an
   undo. Next: (1) let a tokenizer be read from inside a statement, at a token outside strings, and only split again; (2)
   nothing until a user meets it.
