@@ -559,7 +559,8 @@ export const useSnapshots = create<SnapStore>((set, get) => {
           key: k, ...scope, status: "error", snapshot: now.snapshot, index: now.index, version: now.version + 1,
           error: e instanceof Error ? e.message : String(e), failedAt: Date.now(),
           retries: noRetry ? MAX_RETRIES : prev?.failedAt !== undefined ? (prev.retries ?? 0) + 1 : 0,
-          ...(holdsNothing(now) ? {} : { incomplete: ++seqCounter }),
+          // One that holds no objects too: an empty database's schema is cached as well, and what was created since is not in it.
+          incomplete: ++seqCounter,
         });
       }
     },

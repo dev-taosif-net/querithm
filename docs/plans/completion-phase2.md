@@ -141,7 +141,8 @@ Columns before their FROM did not move (97.5 / 97.5): slice 4. The targets for i
 met; the wrong top rows left are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). The first version of
 this compared every position of this corpus one by one and lost none, and was still wrong: a review typed 512 statements of
 its own and found 134 contexts where the right word was gone. The corpus cannot prove what it does not hold. Since then an
-item is left out only in a statement read to its last token, ranked lower anywhere else, and the review's statements are a
+item is left out only in a statement read to its last token, ranked lower anywhere else (since a third review the same day, a
+keyword not even there: it is only ranked), and the review's statements are a
 second set that is checked word by word (`43holdout`, `scripts/bench/completion/holdout/`).
 
 ### The goals by kind of position

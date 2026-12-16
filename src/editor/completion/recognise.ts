@@ -260,7 +260,7 @@ export function recognise(T: readonly Token[], from: number, k: number, dialect:
           if (word(j) !== "JOIN" && word(j) !== "APPLY") return undefined;
           j++;
         }
-        if (first !== "CROSS" && word(j - 1) === "JOIN") joins++;
+        if ((first !== "CROSS" || dialect === "mySql" || dialect === "sqlite") && word(j - 1) === "JOIN") joins++;
         clause = "FROM"; named = false; i = j; expectTable = true;
         continue;
       }

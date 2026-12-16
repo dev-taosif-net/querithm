@@ -224,3 +224,119 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY mv
 SELECT interval '1 day' AS d, date '2026-01-01' AS e, timestamp '2026-01-01' AS f FROM orders
 
 SELECT x AS "end", y AS "user" FROM orders WHERE "end" = 1 AND "user" = 2 ORDER BY "end" DESC
+
+SELECT DISTINCT ON (o.customer_id) o.customer_id, o.placed_at FROM orders o ORDER BY o.customer_id, o.placed_at DESC
+
+SELECT ARRAY[o.id, o.customer_id] AS ids, ARRAY(SELECT i.line_no FROM order_items i WHERE i.order_id = o.id) AS lines FROM orders o WHERE o.id = ANY (ARRAY[1, 2])
+
+SELECT o.status FROM orders o WHERE o.customer_id = ANY (SELECT id FROM customers WHERE is_vip) AND o.status NOT SIMILAR TO 'a%'
+
+SELECT o.status FROM orders o WHERE o.status ILIKE 'x%' ESCAPE '!' OR o.status ~ '^a' AND o.total_amount IS NOT DISTINCT FROM 4
+
+SELECT o.placed_at AT TIME ZONE 'UTC' AS utc, o.placed_at::date AS d FROM orders o WHERE o.placed_at::date = CURRENT_DATE GROUP BY o.placed_at
+
+SELECT o.placed_at::timestamp with time zone AS z, o.total_amount::double precision AS f FROM orders o
+
+SELECT o.total_amount::numeric(10, 2) AS n FROM orders o WHERE o.id::text LIKE '1%' AND o.id::bigint > 5 ORDER BY o.id::text DESC NULLS LAST
+
+SELECT e.payload -> 'a' ->> 'b' AS v FROM order_events e WHERE e.payload @> '{"a":1}' AND e.payload ? 'k' ORDER BY e.created_at USING >
+
+SELECT e.kind FROM order_events e WHERE e.payload IS JSON OBJECT AND e.kind IS NOT NULL
+
+SELECT status, COUNT(*) FILTER (WHERE tax_amount > 1) AS n, SUM(total_amount) FILTER (WHERE status = 'x') OVER (PARTITION BY status) AS s FROM orders GROUP BY status
+
+SELECT status FROM orders GROUP BY GROUPING SETS ((status), ()) HAVING COUNT(*) > 1 WINDOW w AS (ORDER BY status) ORDER BY status
+
+SELECT status FROM orders GROUP BY DISTINCT ROLLUP (status, customer_id) ORDER BY status LIMIT ALL
+
+SELECT status, rank() OVER w FROM orders WINDOW w AS (PARTITION BY status ORDER BY id DESC NULLS FIRST) LIMIT 5
+
+SELECT id FROM orders WHERE id = 1 FOR UPDATE OF orders NOWAIT
+
+SELECT id FROM orders ORDER BY id LIMIT 5 OFFSET 2 FOR SHARE SKIP LOCKED
+
+SELECT id FROM orders ORDER BY id FETCH FIRST 5 ROWS WITH TIES
+
+SELECT id FROM orders OFFSET 5 ROWS FETCH NEXT 1 ROW ONLY
+
+SELECT id FROM orders TABLESAMPLE BERNOULLI (10) REPEATABLE (1) WHERE status = 'x'
+
+SELECT a.id FROM orders a CROSS JOIN LATERAL (SELECT i.line_no FROM order_items i WHERE i.order_id = a.id LIMIT 1) l WHERE l.line_no = 1
+
+SELECT a.id FROM orders a JOIN LATERAL (SELECT 1 AS one) x ON TRUE NATURAL JOIN customers
+
+SELECT g.n FROM generate_series(1, 10) WITH ORDINALITY AS g (n, pos) WHERE g.n > 5
+
+SELECT x.a FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3)) AS x (a, b) ORDER BY x.a
+
+SELECT id FROM orders EXCEPT ALL SELECT id FROM customers
+
+SELECT id FROM orders INTERSECT DISTINCT SELECT id FROM customers
+
+SELECT id FROM orders UNION DISTINCT SELECT id FROM customers UNION ALL VALUES (1), (2)
+
+SELECT id FROM orders UNION ALL TABLE tags
+
+SELECT INTERVAL '1 day' * 2 AS d, TIMESTAMP '2026-01-01' AS t, DATE '2026-01-01' + 1 AS e FROM orders
+
+SELECT (o.updated_at - o.created_at) DAY TO SECOND AS span FROM orders o
+
+SELECT o.status COLLATE "C" AS s FROM orders o ORDER BY o.status COLLATE "C" ASC, o.id DESC
+
+SELECT (o.created_at, o.updated_at) OVERLAPS (o.placed_at, o.placed_at) AS ov FROM orders o
+
+SELECT o.status IS NULL AS a, o.total_amount BETWEEN SYMMETRIC 5 AND 1 AS b, o.status IN ('x') AS c FROM orders o
+
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY total_amount DESC) AS med, string_agg(status, ',' ORDER BY id) AS l FROM orders
+
+UPDATE orders o SET status = c.status FROM customers c WHERE c.id = o.customer_id RETURNING o.id, o.status
+
+UPDATE ONLY orders SET (status, tax_amount) = (SELECT 'x', 1) WHERE id = 1
+
+UPDATE orders SET status = DEFAULT, updated_at = now() WHERE id = 1 AND status <> 'x' RETURNING *
+
+WITH moved AS (DELETE FROM orders WHERE status = 'x' RETURNING id, status) INSERT INTO order_events (order_id, kind) SELECT id, status FROM moved ON CONFLICT (id) DO UPDATE SET kind = excluded.kind WHERE order_events.kind <> 'y' RETURNING id
+
+WITH RECURSIVE t (id, depth) AS (SELECT id, 1 FROM departments UNION ALL SELECT d.id, t.depth + 1 FROM departments d JOIN t ON t.id = d.parent_id) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM t ORDER BY ord
+
+WITH a AS MATERIALIZED (SELECT id FROM orders) SELECT id FROM a WHERE id > 1 ORDER BY id DESC LIMIT 1
+
+INSERT INTO tags (name) SELECT name FROM brands WHERE name IS NOT NULL ON CONFLICT DO NOTHING
+
+INSERT INTO settings AS s (key, value) VALUES ('a', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value
+
+MERGE INTO tags t USING brands b ON b.id = t.id WHEN MATCHED AND t.name IS DISTINCT FROM b.name THEN UPDATE SET name = b.name WHEN NOT MATCHED THEN INSERT (name) VALUES (b.name)
+
+SELECT status INTO TEMP TABLE st FROM orders WHERE id = 1
+
+EXPLAIN (ANALYZE, BUFFERS) SELECT status FROM orders WHERE id = 1 ORDER BY status
+
+CREATE MATERIALIZED VIEW mv AS SELECT status, COUNT(*) AS n FROM orders GROUP BY status WITH NO DATA
+
+COPY (SELECT id FROM orders WHERE status = 'x') TO STDOUT WITH (FORMAT csv)
+
+PREPARE q (int) AS SELECT id FROM orders WHERE id = $1 ORDER BY id
+
+DECLARE c CURSOR WITH HOLD FOR SELECT id FROM orders WHERE id > 1 FOR UPDATE
+
+DO $$ DECLARE r record; BEGIN FOR r IN SELECT id, status FROM orders WHERE id > 1 LOOP UPDATE orders SET status = 'x' WHERE id = r.id; END LOOP; END $$
+
+CREATE FUNCTION f1(a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF EXISTS (SELECT 1 FROM orders WHERE id = a) THEN RETURN 1; ELSIF a = 2 THEN RETURN 2; END IF; RETURN QUERY SELECT id FROM orders WHERE id = a; SELECT status INTO STRICT a FROM orders WHERE id = 1; END $$
+
+SELECT a."AccountId" AS k, a."DisplayName" FROM legacy."CustomerAccount" a WHERE a."IsClosed" IS NOT TRUE ORDER BY a."AccountId"
+
+SELECT m.name, m.channel FROM marketing.campaigns m WHERE m.budget_amount NOTNULL AND m.starts_on ISNULL
+
+INSERT INTO tags (id, name) SELECT b.id, b.name FROM brands b ON CONFLICT (id) DO UPDATE SET name = excluded.name
+
+INSERT INTO tags (id, name) SELECT id, name FROM brands ON CONFLICT ON CONSTRAINT tags_pkey DO NOTHING RETURNING id
+
+INSERT INTO tags (id, name) SELECT b.id, b.name FROM brands b JOIN roles r ON r.id = b.id ON CONFLICT DO NOTHING
+
+INSERT INTO tags (id, name) SELECT b.id, b.name FROM brands b JOIN roles r USING (id) ON CONFLICT DO NOTHING
+
+INSERT INTO tags (id, name) SELECT b.id, MAX(b.name) FROM brands b GROUP BY b.id ON CONFLICT DO NOTHING
+
+WITH a AS (SELECT id FROM brands) INSERT INTO tags (id) SELECT a.id FROM a RETURNING id
+
+SELECT o.id FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE c.id IS NULL FOR NO KEY UPDATE OF o

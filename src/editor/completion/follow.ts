@@ -5,9 +5,11 @@
 // `IS IS NULL`, found by the completion benchmark, ARCHITECTURE §14 #43). A place these rules do not know has no
 // `state`, and the list is as it was.
 //
-// Reading backwards guesses. So an item that does not fit is left out only where recognise.ts, which reads the statement
-// forwards and knows every token of it, says the same (`certain`) and the item cannot parse there; anywhere else it stays,
-// below the items that fit. Hiding a valid word is worse than showing a useless one.
+// A keyword is never left out, only ranked: one that cannot come there by these rules goes to the very bottom. The rules
+// were wrong about a valid word three times (reviews 2026-12-16), and no grammar this file could hold would be complete.
+// A name, a function or a statement template that does not fit is left out, but only where recognise.ts, which reads the
+// statement forwards and knows every token of it, says the same (`certain`); anywhere else it stays, below what fits.
+// Hiding a valid word is worse than showing a useless one.
 import type { CompletionKind, Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
 import { MATCH_PREFIX } from "./rank";
@@ -59,6 +61,17 @@ interface Place {
   call: string | null;
   /** ORDER BY stands in that parenthesis. */
   ordered: boolean;
+  /** FROMs at this level, and whether it has its GROUP BY. */
+  froms: number;
+  grouped: boolean;
+  /** Joins of this FROM whose ON or USING is still to come (`a JOIN b JOIN c ON … |` has one). */
+  openJoins: number;
+  /** The last token is a `,`: DuckDB and ClickHouse let a list end with one. */
+  comma: boolean;
+  /** `SELECT DISTINCT |`. */
+  distinct: boolean;
+  /** The condition at hand holds its comparison already (`WHERE a = 1 |`). */
+  compared: boolean;
   /** The name just written is an alias (`AS x`, `t x`). */
   named: boolean;
   /** The last token closes a function's call. */
@@ -85,7 +98,7 @@ const NOT_A_NAME = set(`AS BY IN IS NOT EXISTS ANY SOME CASE FROM INTO JOIN APPL
   UNBOUNDED PRECEDING FOLLOWING CURRENT RANGE GROUPS EXCLUDE SEPARATOR TO CREATE ALTER DROP TRUNCATE EXEC EXECUTE CALL DECLARE BEGIN IF WHILE RETURN OPTION
   SAMPLE TABLESAMPLE ARRAY PARTITION PIVOT UNPIVOT SETTINGS FORMAT MATCHED`);
 
-const CONDITION = set("AND OR XOR IS IN LIKE ILIKE RLIKE REGEXP GLOB BETWEEN NOT SIMILAR");
+const CONDITION = set("AND OR XOR IS IN LIKE ILIKE RLIKE REGEXP GLOB BETWEEN NOT SIMILAR SOUNDS");
 const CASE_WORDS = set("WHEN THEN ELSE END ELSIF ELSEIF");
 const SORT = set("ASC DESC NULLS");
 const JOINS = set("JOIN INNER LEFT RIGHT FULL CROSS NATURAL STRAIGHT_JOIN OUTER ASOF SEMI ANTI POSITIONAL GLOBAL ANY ARRAY");
@@ -249,6 +262,9 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "FETCH": return (expression || joins) && inQuery() ? words("FIRST | NEXT") : undefined;
     case "SYSTEM": return p === "OF" && dialect === "cockroachDb" ? words("TIME") : undefined;
     case "WITHIN": return endsValue(T, start, k - 1) ? words("GROUP") : undefined;
+    // PL/pgSQL.
+    case "QUERY": return p === "RETURN" && grammar === "pg" ? words("SELECT | WITH | EXECUTE | VALUES | TABLE | INSERT INTO | UPDATE | DELETE FROM") : undefined;
+    case "SOUNDS": return grammar === "mySql" && expression && endsValue(T, start, k - 1) ? words("LIKE") : undefined;
     case "DUPLICATE": return p === "ON" ? words("KEY UPDATE") : undefined;
     case "KEY": return p === "DUPLICATE" || (p === "NO" && word(T, k - 2) === "FOR") ? words("UPDATE") : undefined;
     // The verb and what it needs; some engines take the table right after it.
@@ -288,7 +304,7 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "ON": {
       // An upsert's ON: after the values or the query of an INSERT, never after a JOIN's table.
       const at = p === "DISTINCT" ? undefined : around();
-      if (!at?.insert || at.merge || at.call !== null || at.clause === "JOIN" || at.clause === "STRAIGHT_JOIN") return undefined;
+      if (!at?.insert || at.merge || at.call !== null || takesOn(at)) return undefined;
       return grammar === "mySql" ? words("DUPLICATE KEY UPDATE") : grammar === "pg" || grammar === "sqlite" || grammar === "duckDb" ? words("CONFLICT") : undefined;
     }
     // Not a constraint's `UNIQUE ON CONFLICT REPLACE` (SQLite).
@@ -317,6 +333,29 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "DO": return around()?.clause === "UPSERT" ? words("NOTHING | UPDATE SET") : undefined;
     default: return undefined;
   }
+}
+
+/** Operators and words that make a condition whole: what follows is another condition, not another comparison of this one. */
+const COMPARES = set("= == <> != < > <= >= <=> ^= !< !>");
+const COMPARES_WORDS = set("LIKE ILIKE RLIKE REGEXP GLOB BETWEEN IN IS");
+/** Where a condition starts. */
+const CONDITION_STARTS = set("WHEN AND OR XOR THEN ELSE CASE BY");
+
+/** The `=` at `i` gives a column its value (`SET a = `, `, b = `). */
+function assigns(T: readonly Token[], i: number): boolean {
+  if (T[i].value !== "=" || !isName(T[i - 1])) return false;
+  let first = i - 1;
+  while (isSign(T[first - 1], ".") && isName(T[first - 2])) first -= 2;
+  return isSign(T[first - 1], ",") || word(T, first - 1) === "SET" || word(T, first - 1) === "UPDATE";
+}
+
+/** The JOIN at `i` takes an ON or a USING: it has to on every engine, but for MySQL's and SQLite's CROSS JOIN, which may. */
+function joinCondition(T: readonly Token[], i: number, dialect: Dialect): "wants" | "may" | "none" {
+  const p = word(T, i - 1);
+  if (p === "CROSS") return dialect === "mySql" || dialect === "sqlite" ? "may" : "none";
+  if (p === "ARRAY" || p === "POSITIONAL") return "none";
+  for (let j = i - 1; j >= i - 3; j--) if (word(T, j) === "NATURAL") return "none";
+  return "wants";
 }
 
 /** What can follow NOT after a value. */
@@ -400,8 +439,8 @@ function openOf(T: readonly Token[], i: number): number {
 }
 
 function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect): Place | undefined {
-  const out: Place = { from: start, clause: "", clauseBefore: "", update: false, merge: false, insert: false, remove: false, selected: false, pivotList: false, inCase: "", call: null, opened: isSign(T[k], "("), ordered: false, named: false, afterCall: false, listStart: false, sorted: false, dialect };
-  let parens = 0, ends = 0, inner = "";
+  const out: Place = { from: start, clause: "", clauseBefore: "", update: false, merge: false, insert: false, remove: false, selected: false, pivotList: false, inCase: "", call: null, opened: isSign(T[k], "("), ordered: false, froms: 0, grouped: false, openJoins: 0, comma: isSign(T[k], ","), distinct: word(T, k) === "DISTINCT" && beforeList(T, k), compared: false, named: false, afterCall: false, listStart: false, sorted: false, dialect };
+  let parens = 0, ends = 0, inner = "", inJoins = true, inCondition = true;
   for (let i = k, n = 0; i >= start; i--, n++) {
     if (n > LOOK_BACK) return undefined;
     if (isSign(T[i], ")")) { parens++; continue; }
@@ -420,6 +459,10 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
     }
     if (parens > 0) continue;
     const w = word(T, i);
+    if (inCondition) {
+      if (T[i].kind === "operator" ? COMPARES.has(T[i].value) && !assigns(T, i) : COMPARES_WORDS.has(w)) out.compared = true;
+      else if (CONDITION_STARTS.has(w) || CLAUSE_WORDS.has(w) || isSign(T[i], ",")) inCondition = false;
+    }
     if (!w) continue;
     const p = word(T, i - 1);
     if (NAMES_TOO.has(w) && isNamePosition(T, i) && !(w === "WHEN" && p === "CASE")) continue; // a column of that name
@@ -433,6 +476,13 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
     }
     else if (CASE_WORDS.has(w) && ends === 0 && !inner) inner = w;
     if (w === "ORDER") out.ordered = true;
+    if (w === "GROUP" && p !== "WITHIN") out.grouped = true;
+    if (w === "FROM" && p !== "DISTINCT") out.froms++;
+    if (inJoins) {
+      if (w === "JOIN" || w === "STRAIGHT_JOIN") { if (joinCondition(T, i, dialect) === "wants" && !(w === "STRAIGHT_JOIN" && beforeList(T, i))) out.openJoins++; }
+      else if ((w === "ON" && p !== "DISTINCT" && !["CONFLICT", "DUPLICATE", "CLUSTER"].includes(word(T, i + 1))) || w === "USING") out.openJoins--;
+      else if (w === "FROM" || w === "SELECT" || w === "UPDATE" || SET_OPERATORS.has(w)) inJoins = false;
+    }
     if (w === "SELECT") out.selected = true;
     // A verb, not the function REPLACE(…) or the hint of an INNER MERGE JOIN.
     if (w === "MERGE" && word(T, i + 1) !== "JOIN") out.merge = true;
@@ -467,7 +517,7 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
 const KNOWN_CLAUSES: ReadonlySet<Clause> = new Set<Clause>(["select", "from", "join", "on", "where", "groupBy", "having", "orderBy", "set", "update", "delete", "insertInto"]);
 
 /** What an INSERT may go on with after its rows. */
-const AFTER_ROWS: Partial<Record<Dialect, readonly string[]>> = {
+export const AFTER_ROWS: Partial<Record<Dialect, readonly string[]>> = {
   pg: ["ON CONFLICT", "RETURNING"], cockroachDb: ["ON CONFLICT", "RETURNING"], sqlite: ["ON CONFLICT", "RETURNING"], duckDb: ["ON CONFLICT", "RETURNING"],
   mySql: ["ON DUPLICATE KEY UPDATE", "AS"], oracle: ["RETURNING"],
 };
@@ -557,6 +607,10 @@ export function missingWords(f: Follow, words: readonly string[]): readonly stri
   return words;
 }
 
+/** The keyword is written right before the cursor and cannot come twice (`UNION |`): an `END` after an `END` can. */
+export const isWritten = (f: Follow, fit: Fit, words: readonly string[]): boolean =>
+  fit !== "fits" && words.length <= f.written.length && words.every((w, i) => f.written[f.written.length - words.length + i] === w);
+
 /** How an item suits the place: it can come there, it is unlikely to, or it cannot parse there by these rules. */
 export type Fit = "fits" | "unlikely" | "cannot";
 
@@ -566,7 +620,11 @@ for (const w of ["INTO", "VALUES", "RETURNING", "OUTPUT", "ANY", "GLOBAL", "LIMI
 
 /** How a keyword suits the place. `words`: its words, upper case, the written ones taken off (missingWords). */
 export function keywordFit(f: Follow, words: readonly string[]): Fit {
-  if (f.state === undefined || canFollow(f, words)) return "fits";
+  if (f.state === undefined) return "fits";
+  // `WHERE a = 1 |`: one comparison is whole, so IN, IS NULL or LIKE would compare its result (no engine's habit, and an
+  // error on SQL Server and Oracle).
+  if (f.state === "after" && f.place!.compared && CONDITION.has(words[0]) && !JOINERS.has(words[0])) return "unlikely";
+  if (canFollow(f, words)) return "fits";
   if (f.state === "words") return "cannot";
   // Oracle 23 has boolean values.
   const p = f.place!;
@@ -582,15 +640,16 @@ export function itemFit(f: Follow, kind: CompletionKind): Fit {
   return "cannot";
 }
 
-/** The item has no place in the list. */
-export const isLeftOut = (f: Follow | undefined, fit: Fit): boolean => fit === "cannot" && f?.certain === true;
+/** The item has no place in the list: never a keyword, and only where the whole statement was understood. */
+export const isLeftOut = (f: Follow | undefined, fit: Fit, kind: CompletionKind): boolean => fit === "cannot" && kind !== "keyword" && f?.certain === true;
 
 /**
  * The first key an item is ranked by at a known place: what continues the statement and starts with the word typed, then
- * another statement that does (SQL Server writes none of the `;`), then the same two matched inside, then what does not fit.
+ * another statement that does (SQL Server writes none of the `;`), then the same two matched inside, then what is unlikely,
+ * then the names that do not fit, and last the keywords that cannot come there.
  */
-export function followRank(fit: Fit, next: boolean, match: number): number {
-  if (fit !== "fits") return 4;
+export function followRank(fit: Fit, next: boolean, match: number, keyword = false): number {
+  if (fit !== "fits") return fit === "unlikely" ? 4 : keyword ? 6 : 5;
   return (match === MATCH_PREFIX ? 0 : 2) + (next ? 1 : 0);
 }
 
@@ -598,12 +657,30 @@ export function followRank(fit: Fit, next: boolean, match: number): number {
 export function canFollow(f: Follow, words: readonly string[]): boolean {
   const k = words[0];
   if (f.state === "words") return f.words!.some((w) => w === words.join(" "));
-  if (f.state === "value") return valueWord(f.place!, k);
+  if (f.state === "value") return valueWord(f.place!, k) || endsList(f, k);
   return f.state !== "after" || afterValue(f.place!, words);
+}
+
+const JOINERS = set("AND OR XOR");
+
+/** A word that joins two queries, turns a table or goes on with a condition: across a blank line of SQL Server's, another statement is likelier. */
+export const goesOn = (k: string): boolean => SET_OPERATORS.has(k) || k === "PIVOT" || k === "UNPIVOT" || (CONDITION.has(k) && !JOINERS.has(k));
+
+/** A join before the cursor takes an ON there. */
+const takesOn = (p: Place): boolean => p.openJoins > 0 && ["JOIN", "STRAIGHT_JOIN", "ON", "USING"].includes(p.clause)
+  || (p.clause === "JOIN" && p.clauseBefore === "CROSS" && (p.dialect === "mySql" || p.dialect === "sqlite"));
+
+/** DuckDB and ClickHouse: the list's last `,` is written, and the keyword is the clause after it (`SELECT a, b, FROM t`). */
+export function endsList(f: Follow, k: string): boolean {
+  const p = f.place;
+  if (f.state !== "value" || !p?.comma || p.call !== null || (p.dialect !== "duckDb" && p.dialect !== "clickHouse")) return false;
+  if (p.clause === "SELECT") return k === "FROM";
+  return (p.clause === "GROUP" || p.clause === "ORDER") && (ORDER.get(k) ?? 0) > ORDER.get(p.clause)!;
 }
 
 /** A value can start with the keyword. */
 function valueWord(p: Place, k: string): boolean {
+  if (k === "ON") return p.distinct && (p.dialect === "pg" || p.dialect === "cockroachDb" || p.dialect === "duckDb" || p.dialect === "clickHouse"); // DISTINCT ON (a) b
   // `SELECT FROM t`: the columns are often written once their table is there.
   if (k === "FROM") return p.listStart;
   if (k === "WHEN") return p.inCase === "CASE"; // CASE |
@@ -655,7 +732,8 @@ function afterValue(p: Place, words: readonly string[]): boolean {
   }
 
   const table = ["FROM", "JOIN", "STRAIGHT_JOIN", "APPLY", "UPDATE"].includes(p.clause);
-  if (k === "FROM") return p.clause === "SELECT" || p.clause === "SET" || p.clause === "OUTPUT";
+  // T-SQL `DELETE FROM t FROM t JOIN …`: a second one.
+  if (k === "FROM") return p.clause === "SELECT" || p.clause === "SET" || p.clause === "OUTPUT" || (p.dialect === "tsql" && p.remove && p.clause === "FROM" && p.froms < 2);
   if (k === "INTO") return p.clause === "SELECT" || p.clause === "OUTPUT" || p.clause === "RETURNING" || p.dialect === "mySql";
   // T-SQL `INSERT INTO t OUTPUT inserted.id |`; DuckDB and ClickHouse `FROM t |`.
   if (k === "SELECT" || k === "VALUES") return (p.clause === "OUTPUT" && p.insert) || (k === "SELECT" && p.clause === "FROM" && !p.selected && (p.dialect === "duckDb" || p.dialect === "clickHouse"));
@@ -682,11 +760,11 @@ function afterValue(p: Place, words: readonly string[]): boolean {
     if (k === "OFFSET" || k === "FETCH" || (k === "FOR" && words[1] === "UPDATE")) return false;
   }
   if (k === "RETURNING") return p.insert || p.update || p.remove;
-  if (k === "USING") return (p.clause === "JOIN" && p.clauseBefore !== "CROSS" && p.clauseBefore !== "NATURAL") || (p.clause === "FROM" && (p.remove || words[1] === "SAMPLE"));
+  if (k === "USING") return takesOn(p) || (p.clause === "FROM" && (p.remove || words[1] === "SAMPLE"));
   if (k === "ON") {
     if (words[1] === "CLUSTER") return p.clause === "FROM" || p.clause === "UPDATE" || p.clause === "INTO";
-    if (words[1] === "CONFLICT" || words[1] === "DUPLICATE") return p.insert;
-    return (p.clause === "JOIN" && !["CROSS", "NATURAL", "ARRAY", "POSITIONAL"].includes(p.clauseBefore)) || p.clause === "STRAIGHT_JOIN";
+    if (words[1] === "CONFLICT" || words[1] === "DUPLICATE") return p.insert && p.openJoins <= 0;
+    return takesOn(p);
   }
   if (JOINS.has(k)) return (table && p.clause !== "UPDATE") || p.clause === "ON" || p.clause === "USING" || (p.clause === "UPDATE" && p.dialect === "mySql");
   // After ORDER BY or LIMIT a set operator needs parentheses around the query; ClickHouse's does not.
@@ -694,6 +772,7 @@ function afterValue(p: Place, words: readonly string[]): boolean {
   // `WITH ROLLUP`, `WITH (NOLOCK)`; WITH alone starts a statement.
   if (k === "WITH") return words.length > 1;
   if (VALUE_WORDS.has(k)) return false;
+  if (k === "GROUP" && p.clause === "HAVING") return p.dialect === "oracle" && !p.grouped; // Oracle takes the two in either order
   if (mine) return mine > rank || (mine === 7 && rank === 7) || (k === "CONNECT" || k === "START" ? rank <= 2 : false);
   return true;
 }

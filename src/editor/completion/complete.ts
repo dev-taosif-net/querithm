@@ -18,7 +18,7 @@ import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import { aggregatesQuantity, argumentFamily, fits, typeFamily, type Family } from "./typeFamily";
-import { followRank, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
+import { AFTER_ROWS, endsList, followRank, goesOn, isWritten, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
 
@@ -391,9 +391,12 @@ function quoteWith(open: string, name: string): string {
 
 const escSnippet = (s: string): string => s.replace(/[\\$}]/g, "\\$&");
 
+/** PostgreSQL and CockroachDB keep no NOT NULL for a view's columns: their catalog says every one takes NULL, which is not known. */
+export const knowsNull = (o: SnapObject | undefined, dialect: Dialect): boolean => !(o?.kind === "view" && (dialect === "pg" || dialect === "cockroachDb"));
+
 /** A column's one-line description: type, nullability, key and generation flags, and the table an FK column references. */
-export function columnDetail(c: SnapColumn, references?: string): string {
-  let d = `${c.type} ${c.nullable ? "NULL" : "NOT NULL"}`;
+export function columnDetail(c: SnapColumn, references?: string, nullKnown = true): string {
+  let d = nullKnown ? `${c.type} ${c.nullable ? "NULL" : "NOT NULL"}` : c.type;
   if (c.pk) d += " PK";
   if (references) d += ` FK→${references}`;
   if (c.identity) d += " IDENTITY";
@@ -569,6 +572,8 @@ class Builder {
   private ownDepth?: number;
   /** That statement would start on the line the one before it ends on. */
   private sameLine = false;
+  /** SQL Server: a blank line stands before the word. */
+  private blankLine = false;
 
   constructor(
     private readonly ctx: CursorContext,
@@ -597,13 +602,17 @@ class Builder {
     const f = ctx.follow;
     if (f && this.nextStatement && (!this.sameLine || this.dialect === "tsql")) f.nextStatement = true;
     // A bare name recognise.ts took for a column may be a word of the engine it does not know (`SELECT SQL_NO_CACHE |`).
-    if (f?.certain && f.names!.length > 0) f.certain = f.names!.every((n) => this.isColumnInScope(n));
+    if (f?.certain && f.names!.length > 0) {
+      const columns = this.columnsInScope();
+      f.certain = f.names!.every((n) => columns.has(n.toLowerCase()));
+    }
   }
 
-  /** A table in scope has a column of that name (an unquoted one). */
-  private isColumnInScope(name: string): boolean {
-    const low = name.toLowerCase();
-    return this.ctx.tablesInScope.some((t) => this.columnsOf(t).cols.some((c) => c.name.toLowerCase() === low));
+  /** The names of every column of the tables in scope, lower case: made once for all the names asked about. */
+  private columnsInScope(): ReadonlySet<string> {
+    const out = new Set<string>();
+    for (const t of this.ctx.tablesInScope) for (const c of this.columnsOf(t).cols) out.add(c.name.toLowerCase());
+    return out;
   }
 
   /**
@@ -630,7 +639,9 @@ class Builder {
       prev = t;
     }
     if (!prev || depth > 0) return false;
-    this.sameLine = !text.slice(prev.end, prefixStart).includes("\n");
+    const between = text.slice(prev.end, prefixStart);
+    this.sameLine = !between.includes("\n");
+    this.blankLine = this.dialect === "tsql" && between.split("\n").length > 2;
     if (!prefix && this.sameLine) return false;
     switch (prev.kind) {
       case "ident": case "qident": case "number": case "string": case "variable": case "param": return true;
@@ -682,10 +693,12 @@ class Builder {
       const f = this.ctx.follow;
       if (f?.state === "words") {
         // The rest of a compound (`GROUP |` → BY); a table where the engine lets INTO or FROM out (T-SQL `DELETE t`).
-        this.keywords(f.words!, 1);
+        this.keywords(f.words!, 1, true);
         if (f.objects) this.tableObjects();
       } else if (f?.state === "after") this.afterValue(clause);
       if (f?.state !== undefined) objectContext = false;
+      // Only names are certain to have no place there, never a word of the clause (follow.ts).
+      if (f?.certain && f.state !== "value") this.clauseWords(clause, slot);
       if (!f?.certain || f.state === "value") switch (clause) {
         case "from": case "join": case "update": case "insertInto": case "delete":
           if (slot === "afterReference") this.keywords(afterReferenceKeywords(clause, this.dialect), 1);
@@ -985,20 +998,37 @@ class Builder {
 
   // ---- item groups ----
 
-  /** Keywords that can come here (follow.ts), each without the words already written before the cursor. */
-  private keywords(list: readonly string[], group: number): void {
+  /** The keywords of a place, each without the words already written before the cursor and ranked by how it fits (follow.ts). `inOrder`: as listed. */
+  private keywords(list: readonly string[], group: number, inOrder = false): void {
     const f = this.ctx.follow;
-    for (const whole of list) {
+    for (const [order, whole] of list.entries()) {
       let label = whole;
       let fit: Fit = "fits";
       if (f && (f.state !== undefined || f.written.length > 0)) {
         const words = whole.split(" ");
         const rest = missingWords(f, words);
         fit = keywordFit(f, rest);
-        if (isLeftOut(f, fit)) continue;
+        if (isWritten(f, fit, words)) continue;
         if (rest !== words) label = rest.join(" ");
       }
-      this.cands.push({ fit, label, kind: "keyword", group, match: [label], usageKeys: [label.toLowerCase()] });
+      // The clause after a list that ends with a `,` (DuckDB, ClickHouse), DISTINCT's ON: before the functions once a letter
+      // of it is typed; until then another column is what comes.
+      const early = fit === "fits" && f !== undefined && this.ctx.prefix !== "" && (endsList(f, label.split(" ")[0]) || (label === "ON" && f.place?.distinct));
+      this.cands.push({ fit, label, kind: "keyword", group: early ? Math.min(group, 4) : group, ...(inOrder ? { order } : {}), match: [label], usageKeys: [label.toLowerCase()] });
+    }
+  }
+
+  /** The keywords the clause's list has anywhere else. */
+  private clauseWords(clause: string, slot: CursorContext["slot"]): void {
+    switch (clause) {
+      case "from": case "join": case "update": case "insertInto": case "delete":
+        this.keywords(afterReferenceKeywords(clause, this.dialect), 8);
+        if (slot !== "afterReference") this.keywords(tableContextKeywords(this.dialect), 8);
+        break;
+      case "select": case "where": case "on": case "groupBy": case "having": case "orderBy": case "set":
+        this.keywords(clauseKeywords(clause, this.dialect, this.engine), 8);
+        break;
+      case "unknown": this.keywords(statementStartKeywords(this.dialect, this.engine), 8);
     }
   }
 
@@ -1006,7 +1036,11 @@ class Builder {
   private afterValue(clause: string): void {
     const f = this.ctx.follow!;
     const table = clause === "from" || clause === "join" || clause === "update" || clause === "delete" || clause === "insertInto";
-    this.keywords(table ? afterReferenceKeywords(clause, this.dialect) : clauseKeywords(clause, this.dialect), 1);
+    this.keywords(table ? afterReferenceKeywords(clause, this.dialect) : clauseKeywords(clause, this.dialect, this.engine), 1);
+    // `a JOIN b JOIN c ON … |`: the other join's condition.
+    if (f.place!.openJoins > 0 && !table) this.keywords(afterReferenceKeywords("join", this.dialect).filter((w) => w === "ON" || w === "USING"), 1);
+    // `INSERT … SELECT … FROM t |`: the upsert.
+    if (f.place!.insert && !f.place!.merge && f.place!.call === null) this.keywords((AFTER_ROWS[this.dialect] ?? []).filter((w) => w !== "AS"), 1);
     const call = f.place!.call;
     if (call === "OVER") this.keywords(["ORDER BY", "ROWS BETWEEN", "RANGE BETWEEN"], 1);
     else if (call === "CAST" || call === "TRY_CAST") this.keywords(["AS"], 1);
@@ -1479,7 +1513,7 @@ class Builder {
       const cand: Cand = {
         label, kind: "column", group: place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
-        detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk))} · ${source}`,
+        detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk), knowsNull(obj, this.dialect))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
         // only for the rows the list shows first (EAGER_DOCS); the rest when Monaco shows their details, like an object's.
         ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
@@ -1768,7 +1802,7 @@ class Builder {
     // SQLite's `a IS |` takes any value, NULL before all.
     const written = this.ctx.follow?.written ?? [];
     if (this.ctx.follow?.state === "value" && (written.at(-1) === "IS" || (written.at(-1) === "NOT" && written.at(-2) === "IS"))) this.keywords(["NULL", "NOT NULL"], 0);
-    this.keywords(clauseKeywords(clause, this.dialect), 8);
+    this.keywords(clauseKeywords(clause, this.dialect, this.engine), 8);
     if (this.ctx.follow?.state === "value") this.keywords(["SELECT", "WITH", ...(this.dialect === "oracle" ? ["LEVEL", "ROWNUM", "PRIOR", "CONNECT_BY_ROOT"] : [])], 8);
   }
 
@@ -2135,7 +2169,7 @@ class Builder {
     for (const c of this.cands) {
       const o = c.obj;
       const fit = known ? c.fit ?? itemFit(f, c.kind) : "fits";
-      if (isLeftOut(f, fit)) continue;
+      if (isLeftOut(f, fit, c.kind)) continue;
       if (this.typo && c.kind === "snippet") continue; // a whole template is too much to write on a guess
       // Inside an opened quote only a name can follow: no keyword, template or call (a table function is one).
       if (this.typedOpenQuote && (c.kind === "keyword" || c.kind === "snippet" || c.isSnippet || o?.kind === "tvf")) continue;
@@ -2173,7 +2207,9 @@ class Builder {
           if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
       }
-      const tier = known ? followRank(fit, !!c.next, m) : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
+      // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
+      const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;
+      const tier = known ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
       // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the

@@ -474,6 +474,16 @@ describe("a patch or a reload that failed leaves the schema incomplete until it 
     expect(names()).toEqual(["Orders", "Added"]);
   });
 
+  it("and of a database that held no objects yet: what was created since is not missed", async () => {
+    await start();
+    rpc.mockImplementation(async (m: string) => { if (m === fails) throw new Error("the store is locked"); return m === "meta.snapshot" ? snapshot([]) : []; });
+    await s().load("p1", "Sales"); // an empty database, read whole
+    expect(s().get("p1", "Sales")!.incomplete).toBeUndefined();
+    fails = "meta.snapshot";
+    await emit({ full: true });
+    expect(s().get("p1", "Sales")).toMatchObject({ status: "error", incomplete: expect.any(Number) });
+  });
+
   it("a full reload that failed over a cached schema too", async () => {
     await start();
     fails = "meta.snapshot";

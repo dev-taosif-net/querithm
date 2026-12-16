@@ -89,7 +89,7 @@ public class NestedNameTests
             {
                 DocId = $"nested-{c.Id}", Text = c.Sql.Remove(at, 1), Offset = at, Dialect = dialect, ProfileId = "p", Database = "shop", Schema = name == "oracle" ? "APP" : null,
             }, source, CancellationToken.None).Where(i => i.Kind == CompletionKind.Column)
-                .ToDictionary(i => i.InsertText ?? i.Label, i => i.Detail is { } t && t.StartsWith("t_", StringComparison.Ordinal) ? t : "CTE");
+                .ToDictionary(i => i.InsertText ?? i.Label, i => i.TypeText() is { } t && t.StartsWith("t_", StringComparison.Ordinal) ? t : "CTE");
             var meant = c.Meanings.ToDictionary(x => x.Text, x => x.Type);
             var wrong = offered.Where(o => meant.GetValueOrDefault(o.Key) != o.Value).Select(o => $"{o.Key} is offered for {o.Value}, and means {meant.GetValueOrDefault(o.Key) ?? "nothing, or either of two"}")
                 .Concat(c.Means.SelectMany(m => m.Value.GroupBy(t => t[(t.LastIndexOf('.') + 1)..])).Where(g => g.Any(t => t.Contains('.')) && !g.Any(offered.ContainsKey)).Select(g => "no " + string.Join(" / ", g))).ToList();

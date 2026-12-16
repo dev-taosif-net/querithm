@@ -299,7 +299,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
 
     /// <summary>A found relation's columns (a synonym's are its target's); null where the snapshot lists none.</summary>
     static List<Col>? Named((PgSchema In, SnapObject Object) at) =>
-        at.In.Resolve(at.Object) is { Columns: { } cols } ? cols.Select(c => new Col(c.Name, c.Type, c.Pk, PgSchema.IsSystem(at.Object) ? null : c.Nullable)).ToList() : null;
+        at.In.Resolve(at.Object) is { Columns: { } cols } ? cols.Select(c => new Col(c.Name, c.Type, c.Pk, PgSchema.IsSystem(at.Object) || (at.Object.Kind == ObjectKind.View && PgCompletionRules.Current.ViewNullUnknown) ? null : c.Nullable)).ToList() : null;
 
     public bool IsRelation(string? schemaName, string name, Scope? scope, int at, string? database = null)
     {

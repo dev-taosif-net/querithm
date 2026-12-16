@@ -142,6 +142,9 @@ public sealed class PgCompletionRules
     /// </summary>
     public bool AsOfClause { get; init; }
 
+    /// <summary>The catalog keeps no NOT NULL for a view's columns and calls every one nullable (PostgreSQL, CockroachDB): not said.</summary>
+    public bool ViewNullUnknown { get; init; }
+
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
 
@@ -345,7 +348,7 @@ public sealed class PgCompletionRules
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
         DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
-        RecursiveForwardReference = true, AsOfClause = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
+        RecursiveForwardReference = true, ViewNullUnknown = true, AsOfClause = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
         BuiltinTypes =
         [
             "integer", "bigint", "smallint", "numeric", "real", "double precision", "text", "varchar", "char", "boolean", "date", "time",

@@ -10,7 +10,7 @@ import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQ
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
 import { oneTypo, TYPO_MIN } from "./typo";
-import { followRank, isLeftOut, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
+import { followRank, isLeftOut, isWritten, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
 import { lastStartingBefore } from "./scanner";
 import { postfixBody, postfixLabel } from "./postfix";
 import { withoutSelection } from "./surround";
@@ -380,7 +380,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   const f = result.context.special ? undefined : result.context.follow;
   for (const item of tier2 ?? []) {
     const { item: i, fit } = followed(item, f);
-    if (isLeftOut(f, fit)) continue;
+    if (isLeftOut(f, fit, i.kind) || (f && item.kind === "keyword" && isWritten(f, fit, item.label.toUpperCase().split(" ")))) continue;
     const k = mergeKey(i.kind, i.label);
     if (!listed) listed = holdsInOrder(i.label, shownWord);
     const prev = merged.get(k);
@@ -412,7 +412,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
         const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
-        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m), match: m, group: i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
+        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
     // Tier 1 says more of a column both know alike (its foreign key, IDENTITY): type, NULL and source as tier 2 read them.

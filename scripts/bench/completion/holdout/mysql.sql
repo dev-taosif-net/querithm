@@ -161,3 +161,95 @@ CREATE VIEW v3 AS SELECT id FROM orders WHERE id > 1 WITH CASCADED CHECK OPTION
 INSERT INTO tags (id, name) VALUES (1, 'a') RETURNING id
 
 DELETE FROM orders WHERE id = 1 RETURNING id
+
+SELECT o.id FROM orders o CROSS JOIN customers c ON c.id = o.customer_id WHERE c.status = 'x'
+
+SELECT o.id FROM orders o CROSS JOIN customers c USING (id) WHERE c.status = 'x'
+
+SELECT status, COUNT(*) FROM orders GROUP BY status DESC HAVING COUNT(*) > 1
+
+SELECT status, COUNT(*) FROM orders GROUP BY status ASC, customer_id DESC ORDER BY NULL
+
+SELECT id FROM orders INTERSECT ALL SELECT id FROM customers
+
+SELECT id FROM orders EXCEPT DISTINCT SELECT id FROM customers EXCEPT ALL SELECT id FROM tags
+
+SELECT id FROM orders UNION TABLE tags
+
+SELECT o.status SOUNDS LIKE 'x' AS s, o.status REGEXP 'a' AS r, o.id XOR 1 AS x, o.id DIV 2 AS d FROM orders o
+
+SELECT o.status IS TRUE AS a, o.status IS NOT UNKNOWN AS b, o.id IN (1, 2) AS c, o.status LIKE 'x' ESCAPE '!' AS d FROM orders o
+
+SELECT SQL_BIG_RESULT status, COUNT(*) FROM orders GROUP BY status
+
+SELECT ALL status FROM orders o WHERE o.status = 'a' COLLATE utf8mb4_bin OR o.id = 1
+
+SELECT o.id FROM orders o LEFT JOIN (customers c, tags t) ON (c.id = o.customer_id AND t.id = o.id) WHERE t.name IS NULL
+
+SELECT o.id FROM (orders o JOIN customers c ON c.id = o.customer_id) LEFT JOIN tags t ON t.id = o.id
+
+SELECT o.id FROM orders o NATURAL JOIN customers NATURAL RIGHT JOIN tags
+
+SELECT id, status FROM orders ORDER BY FIELD(status, 'a', 'b') DESC, id LIMIT 5, 10
+
+SELECT id FROM orders WHERE status = 'x' LIMIT 1 FOR SHARE OF orders SKIP LOCKED
+
+SELECT id FROM orders FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01 00:00:00' WHERE id = 1
+
+SELECT id FROM orders ORDER BY id LIMIT 5 INTO @a
+
+SELECT id, RANK() OVER (PARTITION BY status ORDER BY id DESC) r FROM orders WHERE id > 5 HAVING r = 1 ORDER BY r
+
+SELECT id FROM orders WHERE placed_at BETWEEN '2026-01-01' AND '2026-01-01' + INTERVAL 1 DAY AND status NOT IN ('a')
+
+SELECT post_title FROM wp_posts p INNER JOIN wp_users u ON u.ID = p.post_author WHERE p.post_status = 'publish' AND p.post_type NOT LIKE 'rev%' ORDER BY p.post_date DESC LIMIT 10 OFFSET 20
+
+SELECT JSON_OBJECT('a', id) AS j FROM orders WHERE status <=> NULL AND !(id = 1) OR id && 1
+
+UPDATE LOW_PRIORITY orders SET status = 'x' WHERE id = 1
+
+UPDATE IGNORE orders SET status = 'x' WHERE id = 1 LIMIT 1
+
+UPDATE orders INNER JOIN customers ON customers.id = orders.customer_id SET orders.status = 'x' WHERE customers.status = 'y'
+
+UPDATE orders SET status = IF(id = 1, 'a', 'b'), updated_at = NOW() WHERE id IN (1, 2) ORDER BY id DESC LIMIT 5
+
+DELETE QUICK FROM orders WHERE id = 1 LIMIT 1
+
+DELETE FROM orders FOR PORTION OF valid_period FROM '2026-01-01' TO '2026-02-01' WHERE id = 1
+
+DELETE FROM orders, customers USING orders INNER JOIN customers ON customers.id = orders.customer_id WHERE customers.status = 'x'
+
+INSERT INTO tags (name) SELECT name FROM brands WHERE id > 1 ON DUPLICATE KEY UPDATE name = VALUES(name)
+
+INSERT INTO tags (id, name) SELECT id, name FROM brands UNION SELECT id, name FROM roles
+
+INSERT HIGH_PRIORITY INTO tags (name) VALUES ('a'), (DEFAULT)
+
+WITH a AS (SELECT id FROM orders) UPDATE orders JOIN a ON a.id = orders.id SET status = 'x'
+
+WITH a AS (SELECT id FROM orders WHERE id > 1) DELETE FROM orders WHERE id IN (SELECT id FROM a)
+
+SELECT status, GROUP_CONCAT(id ORDER BY id SEPARATOR '-') ids FROM orders GROUP BY status ORDER BY status LIMIT 3
+
+SELECT id FROM orders PROCEDURE ANALYSE(10, 2000)
+
+CREATE TABLE copy1 AS SELECT id, status FROM orders WHERE id > 1 ORDER BY id
+
+CREATE PROCEDURE p9(IN a INT) BEGIN IF a = 1 THEN SELECT id FROM orders WHERE id = a; ELSEIF a = 2 THEN UPDATE orders SET status = 'x' WHERE id = a; ELSE DELETE FROM orders WHERE id = a; END IF; END
+
+CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO DELETE FROM carts WHERE updated_at < NOW() - INTERVAL 5 DAY
+
+HANDLER orders READ FIRST WHERE id > 1
+
+INSERT INTO tags (id, name) SELECT b.id, b.name FROM brands b ON DUPLICATE KEY UPDATE name = b.name
+
+INSERT INTO tags (id, name) SELECT id, name FROM brands ON DUPLICATE KEY UPDATE name = 'x'
+
+INSERT IGNORE INTO tags (id, name) SELECT b.id, b.name FROM brands b JOIN roles r ON r.id = b.id ON DUPLICATE KEY UPDATE name = r.name
+
+UPDATE orders o CROSS JOIN customers c ON c.id = o.customer_id SET o.status = 'x'
+
+SELECT o.id FROM orders o INNER JOIN customers c INNER JOIN tags t ON t.id = c.id ON c.id = o.customer_id
+
+SELECT o.id FROM orders AS o CROSS JOIN customers AS c ON c.id = o.customer_id AND c.status = 'x' ORDER BY o.id

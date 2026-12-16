@@ -411,10 +411,10 @@ const EXPR_INTERVAL_KW = EXPR_KW.concat("INTERVAL");
 const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
   select: pgFamily({
     tsql: kw(`FROM | AS | DISTINCT | TOP | INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL`),
-    pg: kw(`FROM | AS | DISTINCT | INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | LIMIT`),
+    pg: kw(`FROM | AS | DISTINCT | DISTINCT ON | INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | LIMIT`),
     sqlite: kw(`FROM | AS | DISTINCT | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | LIMIT`),
     mySql: kw(`FROM | AS | DISTINCT | INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | LIMIT`),
-    duckDb: kw(`FROM | AS | DISTINCT | EXCLUDE | REPLACE | OVER | PARTITION BY | WHERE | GROUP BY | GROUP BY ALL | ORDER BY | QUALIFY | UNION | UNION ALL | UNION BY NAME | LIMIT`),
+    duckDb: kw(`FROM | AS | DISTINCT | DISTINCT ON | EXCLUDE | REPLACE | OVER | PARTITION BY | WHERE | GROUP BY | GROUP BY ALL | ORDER BY | QUALIFY | UNION | UNION ALL | UNION BY NAME | LIMIT`),
     oracle: kw(`FROM | AS | DISTINCT | INTO | BULK COLLECT INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | MINUS | FETCH FIRST`),
     clickHouse: kw(`FROM | AS | DISTINCT | DISTINCT ON | EXCEPT | REPLACE | OVER | PARTITION BY | PREWHERE | WHERE | GROUP BY | ORDER BY | UNION ALL | LIMIT | SETTINGS`),
   }),
@@ -444,7 +444,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     clickHouse: kw(`HAVING | ORDER BY | WITH ROLLUP | WITH CUBE | WITH TOTALS | GROUPING SETS | LIMIT`),
   }),
   having: pgFamily({ tsql: kw(`ORDER BY | UNION`), pg: kw(`ORDER BY | UNION | LIMIT`), sqlite: kw(`ORDER BY | UNION | LIMIT`), mySql: kw(`ORDER BY | UNION | LIMIT`),
-    duckDb: kw(`QUALIFY | ORDER BY | UNION | LIMIT`), oracle: kw(`ORDER BY | UNION | MINUS`), clickHouse: kw(`QUALIFY | ORDER BY | UNION ALL | LIMIT`) }),
+    duckDb: kw(`QUALIFY | ORDER BY | UNION | LIMIT`), oracle: kw(`GROUP BY | ORDER BY | UNION | MINUS`), clickHouse: kw(`QUALIFY | ORDER BY | UNION ALL | LIMIT`) }),
   orderBy: pgFamily({
     tsql: kw(`ASC | DESC | OFFSET | FETCH NEXT | ROWS | ONLY | OPTION`),
     pg: kw(`ASC | DESC | NULLS FIRST | NULLS LAST | LIMIT | OFFSET | FETCH FIRST`),
@@ -539,10 +539,12 @@ export function statementStartKeywords(dialect: Dialect, engine?: Engine): strin
   return plus(STMT_KW[dialect], "stmt", dialect, engine, ENGINE_STMT_KW);
 }
 
-export function clauseKeywords(clause: string, dialect: Dialect): string[] {
+export function clauseKeywords(clause: string, dialect: Dialect, engine?: Engine): string[] {
   const c = CLAUSE_KW[clause];
   const own = c ? c[dialect] : [];
-  return clause === "orderBy" || clause === "groupBy" ? own : own.concat(dialect === "tsql" || dialect === "sqlite" ? EXPR_KW : EXPR_INTERVAL_KW);
+  if (clause === "orderBy" || clause === "groupBy") return own;
+  const list = own.concat(dialect === "tsql" || dialect === "sqlite" ? EXPR_KW : EXPR_INTERVAL_KW);
+  return dialect === "mySql" && engine !== "tiDb" ? list.concat("SOUNDS LIKE") : list; // TiDB does not have it
 }
 
 const TAIL: Record<Dialect, string[]> = pgFamily({

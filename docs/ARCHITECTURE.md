@@ -1183,14 +1183,17 @@ word only (`IS NU|` + `IS NULL` wrote `IS IS NULL`). (2) After a finished value,
 it there: the clauses in their order, WHEN inside a CASE, ON after a JOIN. (3) Where a value starts, no clause word. The
 rules differ by engine (SQLite's IS takes any value, ClickHouse names values in WHERE, CockroachDB's `AS OF SYSTEM TIME`
 comes after the alias). Both tiers' items are held to it (tier 1 as it builds them, tier 2's in `mergeTiers`).
-*Ranked, not removed.* Reading backwards guesses, so an item that does not suit the place is ranked below those that do and
-stays in the list: an unknown word (`SELECT SQL_NO_CACHE`, a column named `offset`), a missing `)` or END, and a statement
-these rules do not cover would otherwise hide what the user is typing. It is left out only when both hold: `recognise.ts`,
-which reads the statement forwards and stops at the first token it does not know, reaches the word and says the same, every
-bare name that could be such a word being a column in scope; and the item cannot parse there. Only then is tier 2 not asked
-either. The first version removed on the backward reading alone; a review with statements of its own found 134 contexts where
-the right word was gone (§14 #43's hold-out set is those statements). (4) Another statement without `;`: on SQL Server its
-words come right below what continues the statement and starts with the same letters, above what only contains them; on the
+*A keyword is ranked, never removed.* These rules are a guess at nine grammars, and three reviews in a row found valid words
+they called impossible (an upsert's ON after `INSERT … SELECT … FROM t`, ON after MySQL's CROSS JOIN, SQL Server's second
+FROM of a DELETE, the clause after DuckDB's trailing comma). So every keyword of the clause's lists stays in the list: one
+that cannot come there stands at the very bottom, below every name, and one written right before the cursor is the only one
+not repeated (`UNION |`). A name, a function or a statement template that does not suit the place is ranked below what does,
+and left out only when both hold: `recognise.ts`, which reads the statement forwards and stops at the first token it does not
+know, reaches the word and says the same, every bare name that could be such a word being a column in scope; and it cannot
+stand there. Only then is tier 2 not asked either. Both reviews' statements are §14 #43's hold-out set, checked word by word.
+One comparison is a whole condition: after `WHERE a = 1 |` come AND and OR, not IN or IS NULL. (4) Another statement without `;`: on SQL Server its
+words come right below what continues the statement and starts with the same letters, above what only contains them, and
+across a blank line above UNION, EXCEPT or IN (not above WHERE); on the
 other engines a new line ranks them the same and one on the same line last (a block's LOOP or BEGIN does come there). A place
 with no rule keeps the order it had. The benchmark's judge (`grammar.ts`) has its own rules on purpose, so that a mistake here
 is not also one there.
@@ -2589,10 +2592,10 @@ SQLite's and DuckDB's own parsers check their queries on every run, and `corpus.
   has the same positions without history beside them.
 - `43typo`: every name of four letters or more typed whole with one wrong letter (left out, doubled, replaced or swapped with
   the next; which and where follows from the word, never the first): the share not among the first five.
-- `43holdout`: a second set, apart from the corpus (`completion/holdout/*.sql`, 512 statements, the common ones on every
-  engine: 920 in all), written by a reviewer who had not seen the rules. Every word is typed at the end and edited inside the
+- `43holdout`: a second set, apart from the corpus (`completion/holdout/*.sql`, 905 statements, the common ones on every
+  engine: 1,489 in all), written by two reviewers who had not seen the rules. Every word is typed at the end and edited inside the
   finished statement; the one question is whether the list holds it at each length, never where. Many words no list can hold
-  (an alias, a column before its FROM), so the number has no goal and must only not grow (5,418 of 26,390 on 2026-12-16; against it, the version that hid 134 contexts loses 301 words). What fails a run is a single word
+  (an alias, a column before its FROM), so the number has no goal and must only not grow (7,874 of 44,222 on 2026-12-16; against the first reviewer's part, the version that hid 134 contexts loses 301 words). What fails a run is a single word
   that was in the list and is not any more, at any length, named with its place: `bench/completion-holdout.json` keeps per
   word what is missing, so a loss cannot hide behind a gain. It is never used to choose or to tune a ranking; a statement
   that shows a bug goes into a unit test in another shape.

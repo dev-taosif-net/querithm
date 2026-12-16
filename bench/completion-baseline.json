@@ -1,6 +1,6 @@
 {
-  "corpus": "dbcd52e7e18a48fe",
-  "scorer": "a881c4907f4a721b",
+  "corpus": "aba16d567dc0f1a6",
+  "scorer": "70622829c47d5115",
   "metrics": {
     "43start": {
       "value": 71.25,
@@ -31,31 +31,31 @@
       }
     },
     "43typed": {
-      "value": 18.1,
+      "value": 18.04,
       "parts": {
-        "mssql": 18.58,
-        "pg": 17.82,
+        "mssql": 18.55,
+        "pg": 17.79,
         "mysql": 18.06,
         "oracle": 17.17,
-        "sqlite": 16.63,
-        "duckdb": 18.39,
+        "sqlite": 16.51,
+        "duckdb": 18.12,
         "clickhouse": 22.99,
-        "cockroachdb": 16.35,
-        "tidb": 16.72
+        "cockroachdb": 16.22,
+        "tidb": 16.64
       }
     },
     "43typed5": {
-      "value": 3.69,
+      "value": 3.67,
       "parts": {
         "mssql": 3.84,
-        "pg": 4.24,
-        "mysql": 2.96,
+        "pg": 4.19,
+        "mysql": 2.93,
         "oracle": 4.67,
         "sqlite": 3.28,
         "duckdb": 3.66,
         "clickhouse": 5.07,
-        "cockroachdb": 2.78,
-        "tidb": 2.19
+        "cockroachdb": 2.73,
+        "tidb": 2.15
       }
     },
     "43before": {
@@ -87,17 +87,17 @@
       }
     },
     "43keys": {
-      "value": 61.72,
+      "value": 61.66,
       "parts": {
-        "mssql": 61.29,
-        "pg": 61.77,
-        "mysql": 59.3,
-        "oracle": 59.9,
-        "sqlite": 62.67,
-        "duckdb": 60.55,
-        "clickhouse": 67.05,
-        "cockroachdb": 64.4,
-        "tidb": 59.45
+        "mssql": 61.25,
+        "pg": 61.72,
+        "mysql": 59.26,
+        "oracle": 59.87,
+        "sqlite": 62.63,
+        "duckdb": 60.37,
+        "clickhouse": 67.07,
+        "cockroachdb": 64.3,
+        "tidb": 59.36
       }
     },
     "43wrong": {
@@ -171,17 +171,17 @@
       }
     },
     "43holdout": {
-      "value": 5418,
+      "value": 7874,
       "parts": {
-        "mssql": 859,
-        "pg": 898,
-        "mysql": 766,
-        "oracle": 760,
-        "sqlite": 446,
-        "duckdb": 447,
-        "clickhouse": 560,
-        "cockroachdb": 344,
-        "tidb": 338
+        "mssql": 1271,
+        "pg": 1262,
+        "mysql": 1015,
+        "oracle": 1230,
+        "sqlite": 643,
+        "duckdb": 705,
+        "clickhouse": 805,
+        "cockroachdb": 497,
+        "tidb": 446
       }
     },
     "43empty": {
@@ -195,7 +195,7 @@
         "duckdb": 0.68,
         "clickhouse": 0.9,
         "cockroachdb": 1.61,
-        "tidb": 0.1
+        "tidb": 0.07
       }
     },
     "43requests": {

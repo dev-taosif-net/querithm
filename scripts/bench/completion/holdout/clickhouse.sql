@@ -115,3 +115,95 @@ SELECT user_id, groupArray(url) AS urls FROM page_hits GROUP BY user_id HAVING l
 SELECT EventName FROM events WHERE EventDate BETWEEN '2026-01-01' AND today() AND UserID IN (1, 2) ORDER BY EventTime LIMIT 5 SETTINGS max_threads = 2 FORMAT Vertical
 
 SELECT DISTINCT UserID, URL FROM events QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC) = 1
+
+SELECT EventName, URL, FROM events WHERE UserID = 1
+
+SELECT EventName, count(), FROM events GROUP BY EventName, ORDER BY EventName
+
+SELECT id FROM orders INTERSECT DISTINCT SELECT id FROM customers
+
+SELECT id FROM orders EXCEPT DISTINCT SELECT id FROM customers
+
+SELECT id FROM orders UNION ALL WITH a AS (SELECT id FROM customers) SELECT id FROM a
+
+SELECT e.URL FROM events e INNER ANY JOIN customers c ON c.id = e.UserID
+
+SELECT e.URL FROM events e LEFT ALL JOIN customers c ON c.id = e.UserID
+
+SELECT e.URL FROM events e FULL OUTER JOIN customers c ON c.id = e.UserID AND c.status = 'x' WHERE e.UserID = 1
+
+SELECT e.URL FROM events e GLOBAL INNER JOIN customers c USING id WHERE e.UserID = 1
+
+SELECT e.URL FROM events e LEFT JOIN customers c USING id ORDER BY e.URL
+
+SELECT e.URL FROM events e PASTE JOIN customers c
+
+SELECT e.URL FROM events e RIGHT ANTI JOIN customers c ON c.id = e.UserID SETTINGS join_algorithm = 'hash'
+
+SELECT URL FROM events WHERE UserID IN orders AND UserID NOT IN customers
+
+SELECT URL FROM events WHERE (UserID, URL) IN ((1, 'a'), (2, 'b')) AND URL NOT LIKE '%x%' LIMIT 5, 10
+
+SELECT URL, DurationMs / 1000 AS sec, sec * 2 AS dbl, UserID AS u FROM events WHERE sec > 1 GROUP BY ALL
+
+SELECT URL FROM events ORDER BY ALL DESC
+
+SELECT URL FROM events ORDER BY EventTime DESC, UserID ASC NULLS LAST COLLATE 'en' LIMIT 2 OFFSET 1 BY UserID
+
+SELECT URL FROM events SAMPLE 1/10 OFFSET 1/2 WHERE UserID = 1
+
+SELECT host, metric, avg(value) AS v FROM metrics WHERE ts >= now() - INTERVAL 5 MINUTE GROUP BY host, metric HAVING v > 1 ORDER BY v DESC LIMIT 5 BY host
+
+SELECT host, value - lagInFrame(value, 1) OVER (PARTITION BY host ORDER BY ts ASC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS d FROM metrics
+
+SELECT host, argMax(value, ts) AS last_v FROM metrics GROUP BY GROUPING SETS ((host), (metric)) ORDER BY host
+
+SELECT metric FROM metrics WHERE value > 1 QUALIFY row_number() OVER (PARTITION BY host ORDER BY ts) = 1 ORDER BY metric
+
+SELECT metric FROM metrics WHERE value BETWEEN 1 AND 2 INTO OUTFILE 'x.csv' FORMAT CSV
+
+SELECT value IS NULL AS n, value IS NOT NULL AS m, metric ILIKE 'a' AS i, value DIV 2 AS d, value MOD 2 AS r FROM metrics
+
+SELECT CASE metric WHEN 'a' THEN 1 ELSE 2 END AS k, multiIf(value > 1, 'x', value > 2, 'y', 'z') AS l FROM metrics
+
+SELECT day, users FROM daily_active_users v WHERE v.day = yesterday() ORDER BY day WITH FILL FROM '2026-01-01' TO '2026-02-01' INTERPOLATE (users AS users + 1)
+
+FROM metrics SELECT host, value WHERE value > 1 ORDER BY value
+
+WITH 5 AS k SELECT host FROM metrics WHERE value > k
+
+WITH (SELECT max(value) FROM metrics) AS mx SELECT host FROM metrics WHERE value = mx
+
+WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT n FROM t
+
+SELECT * FROM numbers(5) n CROSS JOIN metrics m WHERE n.number = 1
+
+SELECT * FROM file('x.csv', CSV) f WHERE f.a = 1
+
+SELECT * FROM remote('h', db, t) AS r PREWHERE r.a = 1
+
+SELECT phrase, cid FROM search_queries ARRAY JOIN clicked_ids AS cid WHERE cid > 1 AND results_count = 0
+
+SELECT DISTINCT ON (phrase) phrase, query_time FROM search_queries ORDER BY phrase, query_time DESC
+
+INSERT INTO metrics (host, value) SELECT host, value FROM metrics WHERE value > 1 SETTINGS max_threads = 2
+
+INSERT INTO metrics SELECT * FROM metrics EXCEPT SELECT * FROM metrics
+
+UPDATE orders SET status = 'x' WHERE id = 1
+
+DELETE FROM orders ON CLUSTER main IN PARTITION '202601' WHERE id = 1
+
+DELETE FROM orders IN PARTITION '202601' WHERE id = 1
+
+CREATE TABLE c9 ENGINE = MergeTree ORDER BY host AS SELECT host, value FROM metrics WHERE value > 1
+
+CREATE VIEW v9 AS SELECT host FROM metrics WHERE value > 1 GROUP BY host
+
+EXPLAIN SYNTAX SELECT host FROM metrics WHERE value > 1
+
+DESCRIBE TABLE (SELECT host FROM metrics WHERE value > 1)
+
+SELECT e.URL, e.UserID, FROM events e PREWHERE e.UserID = 1
+
+SELECT e.URL FROM events e CROSS JOIN customers c WHERE c.id = e.UserID

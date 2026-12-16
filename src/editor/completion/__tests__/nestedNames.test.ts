@@ -28,11 +28,11 @@ function problems(c: NestedCase, offered: Map<string, string>): string[] {
   return out;
 }
 
-/** The columns tier 1 offers (text → type). */
+/** The columns tier 1 offers (text → type). A CTE's has none: its detail is `CTE column`, or where it comes from (`o: orders`). */
 function columns(engine: NestedEngine, c: NestedCase, idx: SchemaIndex): Map<string, string> {
   const offset = c.sql.indexOf("|"), text = c.sql.replace("|", "");
   const items = complete({ text, offset, dialect: dialectOfNested(engine), schema: idx }).items.filter((i) => i.kind === "column");
-  return new Map(items.map((i) => [i.insertText ?? i.label, i.detail === "CTE column" ? "CTE" : i.detail!.split(" ")[0]]));
+  return new Map(items.map((i) => [i.insertText ?? i.label, i.detail === "CTE column" || i.detail!.split(" ")[0].endsWith(":") ? "CTE" : i.detail!.split(" ")[0]]));
 }
 
 /** What the columns are qualified with ("" for none): tier 2 has to write the same, or a column is two rows. */

@@ -26,7 +26,7 @@ for (const e of ENGINES) {
   const snapshot: SchemaSnapshot = {
     profileId: "p", database: "shop", status: "fresh",
     fks: [{ name: "fk", parent: 1, referenced: 2, columns: [{ parent: N("customer_id"), referenced: N("id") }] }] as SchemaSnapshot["fks"],
-    objects: [table(1, "orders", ["id", "int", false], ["customer_id", "int", false], ["status", "text", true]), table(2, "customers", ["id", "int", false], ["email", "text", true])],
+    objects: [table(1, "orders", ["id", "int", false], ["customer_id", "int", false], ["status", "text", true]), table(2, "customers", ["id", "int", false], ["email", "text", true]), { ...table(3, "recent_orders", ["id", "int", true]), kind: "view" }],
   };
   const schema = buildSchemaIndex(snapshot, e.dialect, ["shop"], e.dialect === "oracle" ? "APP" : null);
   const run = (marked: string) => {
@@ -43,6 +43,12 @@ for (const e of ENGINES) {
       expect(detail("SELECT | FROM orders o", "o.customer_id")).toBe(`int NOT NULL FK→${N("customers")} · o: ${orders}`);
       expect(detail("SELECT | FROM orders", "status")).toBe(`text NULL · ${orders}`);
       expect(detail("SELECT o.| FROM orders o", "status")).toBe(`text NULL · o: ${orders}`);
+    });
+
+    it("says NULL of a view's column only where the catalog knows", () => {
+      const view = `v: ${N(`${e.schema === "APP" ? "app" : e.schema}.recent_orders`)}`;
+      // PostgreSQL and CockroachDB keep no NOT NULL for one.
+      expect(detail("SELECT | FROM recent_orders v", "v.id")).toBe(`${["pg", "cockroachDb"].includes(e.dialect) ? "int" : "int NULL"} PK · ${view}`);
     });
 
     it("says no NULL or NOT NULL of a CTE's or a derived table's column", () => {

@@ -39,8 +39,8 @@ function items(e: E, marked: string) {
   const at = marked.indexOf("|");
   return complete({ text: marked.slice(0, at) + marked.slice(at + 1), offset: at, dialect: e.dialect, engine: e.engine, schema: index(e) });
 }
-/** Those that suit the place: what does not is ranked below them (followRank 4), or left out where the place is certain. */
-const suiting = (e: E, marked: string) => items(e, marked).items.filter((i) => !i.sortText!.startsWith("4"));
+/** Those that suit the place: what does not is ranked below them (followRank 4 and more); names are left out where it is certain, keywords never. */
+const suiting = (e: E, marked: string) => items(e, marked).items.filter((i) => i.sortText! < "4");
 const labels = (e: E, marked: string) => suiting(e, marked).map((i) => i.label);
 const keywords = (e: E, marked: string) => suiting(e, marked).filter((i) => i.kind === "keyword").map((i) => i.label);
 /** Every item the list has, the unsuited ones too. */
@@ -128,7 +128,9 @@ describe("after a finished value, name or table", () => {
       expect(here("SELECT 1 FROM orders o |")).toEqual(expect.arrayContaining(["WHERE", "LEFT JOIN", "ORDER BY"]));
       for (const k of ["ON", "AND", "AS"]) expect(here("SELECT 1 FROM orders o |"), k).not.toContain(k);
       expect(here("SELECT 1 FROM orders o JOIN customers c |")).toContain("ON");
-      expect(here("SELECT 1 FROM orders o CROSS JOIN customers c |")).not.toContain("ON");
+      // MySQL and SQLite let a CROSS JOIN have a condition (review 2026-12-16).
+      if (["mySql", "sqlite"].includes(e.dialect)) expect(here("SELECT 1 FROM orders o CROSS JOIN customers c |")).toEqual(expect.arrayContaining(["ON", "USING"]));
+      else expect(here("SELECT 1 FROM orders o CROSS JOIN customers c |")).not.toContain("ON");
       expect(here("SELECT 1 FROM orders o ORDER BY o.id |")).toContain("DESC");
       expect(here("SELECT 1 FROM orders o ORDER BY o.id DESC |")).not.toContain("ASC");
       expect(here("SELECT CASE WHEN o.id = 1 |")).toContain("THEN");
@@ -178,7 +180,8 @@ describe("where a value starts", () => {
       }
       expect(keywords(e, "SELECT 1 FROM orders o WHERE |")).toEqual(expect.arrayContaining(["NOT", "EXISTS", "CASE", "NULL"]));
       expect(keywords(e, "SELECT |")).toEqual(expect.arrayContaining(["DISTINCT", "FROM"])); // the columns may come last
-      expect(keywords(e, "SELECT o.id, |")).not.toContain("FROM");
+      // DuckDB and ClickHouse let a list end with a `,`.
+      expect(keywords(e, "SELECT o.id, |").includes("FROM")).toBe(["duckDb", "clickHouse"].includes(e.dialect));
       expect(labels(e, "SELECT 1 FROM orders o WHERE o.id > o.total - INT|").filter((l) => l === "INTERSECT")).toEqual([]);
     });
   }
@@ -404,7 +407,7 @@ describe("an unknown or unfinished statement hides nothing", () => {
         "SELECT 1 FROM orders o JOIN customers c ON c.id = o.id |", "SELECT 1 FROM orders o GROUP |", "SELECT 1 FROM orders o LEFT |", "WITH a AS (SELECT 1 AS x) SELECT a.x FROM a WHERE a.x = 1 |",
         "SELECT CASE WHEN o.id = 1 THEN 2 ELSE 3 END |", "UPDATE orders SET status = 1 WHERE orders.id = 1 |", "DELETE FROM orders WHERE orders.id = 1 |", "INSERT INTO tags (id) SELECT o.id FROM orders o |"]) {
         expect(certain(e, sql), sql).toBe(true);
-        expect(items(e, sql).items.filter((i) => i.sortText!.startsWith("4") && i.kind === "column"), sql).toEqual([]);
+        expect(items(e, sql).items.filter((i) => i.sortText! >= "4" && i.kind === "column"), sql).toEqual([]);
       }
       // A bare name is a column when a table in scope has it; else it may be a word of the engine we do not know.
       expect(certain(e, "SELECT status | FROM orders")).toBe(true);
@@ -464,7 +467,7 @@ describe("an unknown or unfinished statement hides nothing", () => {
     });
 
     it(`${e.name}: UPDATE and DELETE have no GROUP BY, HAVING or UNION`, () => {
-      for (const sql of ["UPDATE orders SET status = 1 WHERE orders.id = 1 |", "DELETE FROM orders WHERE orders.id = 1 |"]) for (const k of ["GROUP BY", "HAVING", "UNION", "UNION ALL", "WINDOW", "FOR UPDATE"]) expect(all(e, sql), `${sql} ${k}`).not.toContain(k);
+      for (const sql of ["UPDATE orders SET status = 1 WHERE orders.id = 1 |", "DELETE FROM orders WHERE orders.id = 1 |"]) for (const k of ["GROUP BY", "HAVING", "UNION", "UNION ALL", "WINDOW", "FOR UPDATE"]) expect(keywords(e, sql), `${sql} ${k}`).not.toContain(k);
     });
   }
 
@@ -520,4 +523,115 @@ describe("an unknown or unfinished statement hides nothing", () => {
   });
 
   const one = (name: string) => by(name)[0];
+});
+
+// A second fresh reviewer's 392 statements (2026-12-16): the rules were wrong about a valid word once more. So a keyword is
+// never left out, only ranked, and one that cannot come there stands at the very bottom, below every name.
+describe("a keyword is ranked, never left out", () => {
+  const one = (name: string) => by(name)[0];
+  const top = (e: E, marked: string, n = 5) => all(e, marked).slice(0, n);
+
+  for (const e of ENGINES) {
+    it(`${e.name}: the clause's words stay wherever names may go, below all of them`, () => {
+      // [the place, a word that cannot come there by the rules, whether its names are left out]
+      for (const [sql, word, names] of [
+        ["SELECT o.id FROM orders o WHERE o.id = 1 |", "WHEN", false], ["SELECT 1 FROM orders o |", "ON", false], ["SELECT 1 FROM orders o ORDER BY o.id DESC |", "ASC", false],
+        ["UPDATE orders SET status = 1 WHERE orders.id = 1 |", "GROUP BY", false], ["SELECT 1 FROM orders o GROUP |", "HAVING", false], ["SELECT 1 FROM orders o LEFT |", "WHERE", false],
+        ["SELECT 1 FROM orders o WHERE |", "GROUP BY", true], ["SELECT 1 FROM orders o WHERE o.id = |", "ORDER BY", true],
+      ] as const) {
+        const rows = items(e, sql).items, at = rows.findIndex((i) => i.label === word);
+        expect(at, `${sql} ${word}`).toBeGreaterThanOrEqual(0);
+        expect(rows[at].sortText![0], sql).toBe("6");
+        expect(rows.slice(at).filter((i) => i.kind !== "keyword").map((i) => i.label), sql).toEqual([]);
+        expect(rows.some((i) => i.kind === "column"), sql).toBe(names);
+      }
+      // The whole list of the clause is there, however much of the statement is understood.
+      const anywhere = (sql: string) => all(e, sql);
+      for (const k of ["WHERE", "GROUP BY", "ORDER BY", "HAVING", "UNION ALL"]) expect(anywhere("SELECT 1 FROM orders o JOIN customers c ON c.id = o.id GROUP BY o.id ORDER BY o.id |").concat(anywhere("SELECT 1 FROM orders o |")), k).toContain(k);
+    });
+
+    it(`${e.name}: the condition of the other join, after the first one's`, () => {
+      for (const sql of ["SELECT 1 FROM orders o JOIN customers c JOIN tags t ON t.id = c.id O|", "SELECT 1 FROM orders o LEFT JOIN customers c INNER JOIN tags t ON t.id = c.id O|"]) expect(top(e, sql, 4), sql).toContain("ON");
+      expect(values(e, "SELECT 1 FROM orders o JOIN customers c JOIN tags t ON t.id = c.id ON |").map((l) => l.toLowerCase())).toContain("c.id");
+      // Every join has its condition: no third ON.
+      expect(keywords(e, "SELECT 1 FROM orders o JOIN customers c JOIN tags t ON t.id = c.id ON c.id = o.id |")).not.toContain("ON");
+    });
+
+    it(`${e.name}: one comparison is a whole condition`, () => {
+      for (const sql of ["SELECT 1 FROM orders o WHERE o.id = 1 |", "SELECT 1 FROM orders o JOIN customers c ON c.id = o.id |", "SELECT 1 FROM orders o WHERE o.id = 1 AND o.status LIKE 'x' |"]) {
+        expect(keywords(e, sql), sql).toEqual(expect.arrayContaining(["AND", "OR"]));
+        for (const k of ["IN", "LIKE", "BETWEEN", "IS NULL"]) expect([keywords(e, sql).includes(k), all(e, sql).includes(k)], `${sql} ${k}`).toEqual([false, true]);
+      }
+      for (const sql of ["SELECT 1 FROM orders o WHERE o.id = 1 AND o.status |", "SELECT 1 FROM orders o WHERE o.status |"]) expect(keywords(e, sql), sql).toEqual(expect.arrayContaining(["IN", "LIKE", "IS NULL"]));
+    });
+  }
+
+  it("the upsert after an INSERT's query", () => {
+    const heads = ["INSERT INTO tags (id, label) SELECT c.id, c.email FROM customers c ", "INSERT INTO tags (id, label) SELECT id, email FROM customers ", "INSERT INTO tags (id, label) SELECT c.id, c.email FROM customers c JOIN orders o ON o.id = c.id ", "INSERT INTO tags (id, label) SELECT c.id, c.email FROM customers c WHERE c.id = 1 "];
+    for (const [names, word, next] of [[["PostgreSQL", "CockroachDB", "SQLite", "DuckDB"], "ON CONFLICT", "CONFLICT"], [["MySQL", "TiDB"], "ON DUPLICATE KEY UPDATE", "DUPLICATE KEY UPDATE"]] as const) for (const e of by(...names)) for (const h of heads) {
+      expect(top(e, `${h}O|`), `${e.name} ${h}`).toContain(word);
+      expect(top(e, `${h}ON|`, 1), `${e.name} ${h}`).toEqual([word]);
+      expect(top(e, `${h}ON |`, 1), `${e.name} ${h}`).toEqual([next]);
+    }
+    // Where the join still wants its condition, that is the ON.
+    for (const e of by("PostgreSQL", "MySQL")) expect(keywords(e, "INSERT INTO tags (id) SELECT c.id FROM customers c JOIN orders o |").filter((l) => l.startsWith("ON")), e.name).toEqual(["ON"]);
+    for (const e of by("SQL Server", "Oracle", "ClickHouse")) expect(all(e, `${heads[0]}O|`).filter((l) => /CONFLICT|DUPLICATE/.test(l)), e.name).toEqual([]);
+  });
+
+  it("ON and USING after a CROSS JOIN (MySQL, TiDB, SQLite)", () => {
+    for (const e of by("MySQL", "TiDB", "SQLite")) {
+      for (const t of ["customers c", "customers AS c"]) {
+        expect(top(e, `SELECT 1 FROM orders o CROSS JOIN ${t} O|`, 2), e.name).toContain("ON");
+        expect(top(e, `SELECT 1 FROM orders o CROSS JOIN ${t} U|`, 3), e.name).toContain("USING");
+      }
+      expect(values(e, "SELECT 1 FROM orders o CROSS JOIN customers c ON |"), e.name).toContain("c.id");
+    }
+  });
+
+  it("SQL Server's DELETE has a second FROM", () => {
+    const ms = one("SQL Server");
+    for (const sql of ["DELETE FROM orders F|", "DELETE FROM o F|", "DELETE orders F|", "DELETE FROM orders OUTPUT deleted.id F|"]) expect(top(ms, sql, 2), sql).toContain("FROM");
+    expect(keywords(ms, "DELETE FROM orders FROM orders o |")).not.toContain("FROM");
+    expect(values(ms, "DELETE FROM orders FROM |")).toContain("customers");
+  });
+
+  it("the clause after a list that ends with a comma (DuckDB, ClickHouse)", () => {
+    for (const e of by("DuckDB", "ClickHouse")) {
+      expect(top(e, "SELECT o.id, o.status, F|", 2), e.name).toContain("FROM");
+      expect(top(e, "WITH a AS (SELECT id, status, F|", 2), e.name).toContain("FROM");
+      for (const k of ["HAVING", "ORDER BY", "LIMIT", "QUALIFY"]) if (k !== "QUALIFY" || e.dialect === "duckDb") expect(top(e, `SELECT status FROM orders GROUP BY status, ${k[0]}|`), `${e.name} ${k}`).toContain(k);
+      // Another column is still what a comma promises first, so nothing typed puts no clause on top (Tab takes the first row).
+      for (const sql of ["SELECT o.id, | FROM orders o", "SELECT 1, |", "SELECT id, |", "SELECT DISTINCT |"]) expect(items(e, sql).items[0].kind, `${e.name} ${sql}`).not.toBe("keyword");
+      expect(values(e, "SELECT o.s| FROM orders o"), e.name).toContain("status");
+      expect(all(e, "SELECT id, s| FROM orders")[0], e.name).toBe("status");
+    }
+    for (const e of but("DuckDB", "ClickHouse")) expect(keywords(e, "SELECT o.id, F|"), e.name).not.toContain("FROM");
+  });
+
+  it("what a PL/pgSQL RETURN QUERY returns", () => {
+    for (const e of by("PostgreSQL", "CockroachDB")) for (const at of ["S|", "SEL|", "\n  S|"]) expect(all(e, `CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN\n  RETURN QUERY ${at}`)[0], e.name).toBe("SELECT");
+    expect(all(one("PostgreSQL"), "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN\n  RETURN QUERY |")[0]).toBe("SELECT");
+  });
+
+  it("SQL Server: across a blank line another statement is likelier than UNION or IN, not than WHERE", () => {
+    const ms = one("SQL Server");
+    const before = (sql: string, first: string, second: string) => { const l = all(ms, sql); expect(l.indexOf(first), `${sql} ${first}`).toBeGreaterThanOrEqual(0); if (l.includes(second)) expect(l.indexOf(first), `${sql} ${first} < ${second}`).toBeLessThan(l.indexOf(second)); };
+    for (const [typed, first, second] of [["I", "INSERT INTO", "IN"], ["I", "IF", "IS NULL"], ["U", "UPDATE", "UNION"], ["U", "UPDATE", "UNION ALL"], ["E", "EXEC", "EXCEPT"], ["I", "INSERT INTO", "INTERSECT"]]) for (const q of ["SELECT id FROM orders WHERE id = 1", "SELECT id FROM orders"]) before(`${q}\n\n${typed}|`, first, second);
+    before("SELECT id FROM orders\n\nW|", "WHERE", "WHILE");
+    before("SELECT id FROM orders\nU|", "UNION", "UPDATE"); // the next line goes on
+  });
+
+  it("MySQL's SOUNDS LIKE, DISTINCT ON, Oracle's GROUP BY after HAVING", () => {
+    const my = one("MySQL"), tidb = one("TiDB"), ora = one("Oracle");
+    for (const sql of ["SELECT o.status SO|", "SELECT 1 FROM orders o WHERE o.status SO|"]) {
+      expect(all(my, sql)[0], sql).toBe("SOUNDS LIKE");
+      expect(all(tidb, sql), sql).not.toContain("SOUNDS LIKE"); // it has none
+    }
+    expect(all(my, "SELECT o.status SOUNDS L|")[0]).toBe("LIKE");
+    for (const e of by("PostgreSQL", "CockroachDB", "DuckDB", "ClickHouse")) expect(all(e, "SELECT DISTINCT O|")[0], e.name).toBe("ON");
+    for (const e of by("SQL Server", "MySQL", "Oracle", "SQLite", "TiDB")) expect(keywords(e, "SELECT DISTINCT O|"), e.name).not.toContain("ON");
+    expect(all(ora, "SELECT status FROM orders HAVING COUNT(*) > 1 G|")[0]).toBe("GROUP BY");
+    expect(keywords(ora, "SELECT status FROM orders GROUP BY status HAVING COUNT(*) > 1 |")).not.toContain("GROUP BY");
+    for (const e of but("Oracle")) expect(keywords(e, "SELECT status FROM orders HAVING COUNT(*) > 1 |"), e.name).not.toContain("GROUP BY");
+  });
 });

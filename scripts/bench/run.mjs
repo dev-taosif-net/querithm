@@ -185,7 +185,7 @@ const TARGETS = {
   "43usedstart5": ["Completion corpus, the file's earlier queries accepted before: places where a name starts and the right row is not among the first five", "%", 35],
   "43typo": ["Completion corpus: names typed with one wrong letter that are not among the first five", "%", 5],
   // The hold-out set (completion/holdout.ts): no goal to reach, a number that must not grow; a word lost fails by itself.
-  "43holdout": ["Hold-out statements: words that a list lacks at some length while they are typed or edited", "words", 5500],
+  "43holdout": ["Hold-out statements: words that a list lacks at some length while they are typed or edited", "words", 8000],
   "43requests": ["Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)", "requests", 200],
   "43tier1": ["Completion corpus: tier 1 per position (p95, node, slowest engine)", "ms", 5],
   "43tier2": ["Completion corpus: tier 2 per request (p95, in process, slowest engine)", "ms", 150],

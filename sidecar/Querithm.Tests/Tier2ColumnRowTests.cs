@@ -35,7 +35,7 @@ public class Tier2ColumnRowTests
         var snapshot = new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
-            Objects = [T(1, "orders", ("id", "int", false), ("status", "text", true)), T(2, "customers", ("id", "int", false), ("email", "text", true))],
+            Objects = [T(3, "recent_orders", ("id", "int", true)) with { Kind = ObjectKind.View }, T(1, "orders", ("id", "int", false), ("status", "text", true)), T(2, "customers", ("id", "int", false), ("email", "text", true))],
         };
         (IDialectService service, Dialect dialect) = engine switch
         {
@@ -62,6 +62,15 @@ public class Tier2ColumnRowTests
         Assert.Equal($"text NULL · o: {orders}", Detail(engine, "SELECT | FROM orders o", "o.status"), ignoreCase: engine == Engine.Oracle);
         Assert.Equal($"text NULL · {orders}", Detail(engine, "SELECT | FROM orders", "status"), ignoreCase: engine == Engine.Oracle);
         Assert.Equal($"text NULL · o: {orders}", Detail(engine, "SELECT o.| FROM orders o", "status"), ignoreCase: engine == Engine.Oracle);
+    }
+
+    /// <summary>PostgreSQL and CockroachDB keep no NOT NULL for a view's columns: it is not known, so it is not said.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public void A_views_column_says_null_only_where_the_catalog_knows(Engine engine)
+    {
+        var view = engine == Engine.Oracle ? "APP.RECENT_ORDERS" : SchemaName(engine) + ".recent_orders";
+        var type = engine is Engine.Pg or Engine.CockroachDb ? "int" : "int NULL PK";
+        Assert.Equal($"{type} · v: {view}", Detail(engine, "SELECT | FROM recent_orders v", "v.id"), ignoreCase: engine == Engine.Oracle);
     }
 
     [Theory, MemberData(nameof(Engines))]
