@@ -134,7 +134,47 @@ function hidesCode(text: string, T: readonly Token[], first: number, behind: num
   return false;
 }
 
-/** SQL Server: the query is in the recursive part of a CTE, at any depth of it, where no outer join may stand. */
+/**
+ * Nothing that takes the rows of the statement stands before it: `RETURN SELECT …` of a function, `SUMMARIZE SELECT …`, a
+ * view's AS. Only SQL Server's statements follow one another without a `;`, on a new line.
+ */
+function startsAlone(text: string, T: readonly Token[], first: number, dialect: Dialect): boolean {
+  const t = T[first - 1];
+  if (!t || isPunct(t, ";") || t.kind === "go" || (dialect === "oracle" && t.value === "/")) return true;
+  return dialect === "tsql" && text.slice(t.end, T[first].start).includes("\n") && (W(t) === "BEGIN" || W(t) === "ELSE" || W(t) === "ON" || (closes(T, first - 1) && !["RETURN", "RETURNS", "AS", "FOR"].includes(W(t))));
+}
+
+/** Words that end a FROM at its own depth. */
+const endsFrom = (T: readonly Token[], i: number): boolean => (ENDS.has(T[i].upper) && W(T[i + 1]) !== "SYSTEM_TIME") || T[i].upper === "SELECT";
+/**
+ * The tokens [from, to) read a table of this name (a name key): it stands where a FROM takes a table, also inside a
+ * parenthesised join, at any depth. A column, an alias and a name with its schema are none.
+ */
+function reads(T: readonly Token[], from: number, to: number, key: string, dialect: Dialect): boolean {
+  /** Per open parenthesis: in a FROM, and a table comes next there. */
+  const levels = [{ inFrom: false, table: false }];
+  for (let i = from; i < to; i++) {
+    const t = T[i], level = levels[levels.length - 1];
+    if (isPunct(t, "(")) { const joined = level.table && !["SELECT", "WITH", "VALUES"].includes(W(T[i + 1])); level.table = false; levels.push({ inFrom: joined, table: joined }); continue; }
+    if (isPunct(t, ")")) { if (levels.length > 1) levels.pop(); continue; }
+    if (isPunct(t, ",")) { level.table = level.inFrom; continue; }
+    if (isWord(T, i)) {
+      if (t.upper === "FROM" && W(T[i - 1]) !== "DISTINCT") { level.inFrom = level.table = true; continue; }
+      if (endsFrom(T, i)) { level.inFrom = level.table = false; continue; }
+      if (level.inFrom && (t.upper === "JOIN" || t.upper === "APPLY")) { level.table = true; continue; }
+    }
+    if (!level.table) continue;
+    level.table = false;
+    if (isName(t) && !isPunct(T[i + 1], ".") && nameKey(t.value, t.kind === "qident", dialect) === key) return true;
+    while (isPunct(T[i + 1], ".")) i += 2; // `dbo.orders`, `db..orders`
+  }
+  return false;
+}
+
+/**
+ * SQL Server: the query is in a recursive member of a CTE, at any depth of it, where no outer join may stand. The members
+ * are what UNION and the like part; one that does not read the CTE (the first) takes an outer join.
+ */
 function inRecursion(T: readonly Token[], select: number, start: number, dialect: Dialect): boolean {
   for (let i = select - 1, depth = 0; i >= 0 && T[i].start >= start; i--) {
     if (isPunct(T[i], ")")) { depth++; continue; }
@@ -142,12 +182,12 @@ function inRecursion(T: readonly Token[], select: number, start: number, dialect
     depth = 0;
     if (W(T[i - 1]) !== "AS") continue;
     const at = isPunct(T[i - 2], ")") ? opening(T, i - 2) - 1 : i - 2, name = T[at];
-    if (!isName(name)) continue;
-    const key = nameKey(name.value, name.kind === "qident", dialect);
-    for (let j = i + 1, d = 1; j < T.length && d > 0; j++) {
-      if (isPunct(T[j], "(")) d++; else if (isPunct(T[j], ")")) d--;
-      else if (isName(T[j]) && !isPunct(T[j + 1], ".") && (isPunct(T[j - 1], ",") || ["FROM", "JOIN", "APPLY"].includes(W(T[j - 1]))) && nameKey(T[j].value, T[j].kind === "qident", dialect) === key) return true;
+    if (!isName(name)) return true; // not read: nothing is offered
+    let from = i + 1, to = from;
+    for (let d = 0; to < T.length; to++) {
+      if (isPunct(T[to], "(")) d++; else if (isPunct(T[to], ")")) { if (d-- === 0) break; } else if (d === 0 && isWord(T, to) && SETS.has(T[to].upper)) { if (to > select) break; from = to + 1; }
     }
+    if (reads(T, from, to, nameKey(name.value, name.kind === "qident", dialect), dialect)) return true;
   }
   return false;
 }
@@ -174,6 +214,10 @@ export function placeFor(text: string, T: readonly Token[], at: number, word: nu
   if (select < 0 || past) return undefined;
   const first = lastStartingBefore(T as Token[], start) + 1;
   // Only SQL Server starts another statement without a `;`: elsewhere what follows is this one's, and was not read.
+  // Oracle: a `/` alone on its line ends the statement, as in SQL*Plus.
+  if (dialect === "oracle") for (let i = word + 1; i < T.length && T[i].start < end; i++) {
+    if (T[i].kind === "operator" && T[i].value === "/" && text.slice(text.lastIndexOf("\n", T[i].start) + 1, T[i].start).trim() === "" && text.slice(T[i].end).split("\n", 1)[0].trim() === "") { end = T[i].start; break; }
+  }
   let behind = lastStartingBefore(T as Token[], end) + 1;
   if (behind <= word) behind = word + 1;
   if (dialect === "mySql" && hidesCode(text, T, first, behind)) return undefined;
@@ -233,7 +277,7 @@ export function placeFor(text: string, T: readonly Token[], at: number, word: nu
     else if (from < 0 && d === 0 && isWord(T, stop) && T[stop].upper === "FROM" && W(T[stop - 1]) !== "DISTINCT") return undefined;
   }
   if (from >= 0 && dialect === "tsql" && inRecursion(T, select, start, dialect)) return undefined;
-  let outer = 0, alone = !set && (first === select || W(T[first]) === "WITH") && !isPunct(T[first - 1], "(") && !isPunct(T[stop], ")");
+  let outer = 0, alone = !set && (first === select || W(T[first]) === "WITH") && startsAlone(text, T, first, dialect) && !isPunct(T[stop], ")");
   for (let i = first; i < select && alone; i++) {
     if (isPunct(T[i], "(")) outer++; else if (isPunct(T[i], ")")) outer--;
     else if (outer === 0 && WRITES.has(W(T[i]))) alone = false; // `WITH c AS (…) INSERT INTO t SELECT …`
@@ -312,24 +356,41 @@ export function joinSides(T: readonly Token[], place: Place): readonly Side[] | 
 // ---- rows that are counted ----
 
 /**
- * Functions that give one value for one row. Any other may be an aggregate: each engine has its own (SQLite's `total`), and
- * a user may write one.
+ * Functions that give one value for one row, on whatever engine has them, and types, which are written like calls
+ * (`CONVERT(varchar(10), x)`). Any other name may be an aggregate: each engine has its own (SQLite's `total`), and a user
+ * may write one.
  */
 const OF_ONE_ROW = new Set([
   "UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "LENGTH", "LEN", "CHAR_LENGTH", "SUBSTRING", "SUBSTR", "REPLACE", "CONCAT", "CONCAT_WS", "LEFT", "RIGHT", "REVERSE", "LPAD", "RPAD", "COALESCE", "NULLIF", "IFNULL", "ISNULL", "NVL", "NVL2", "DECODE", "IF", "IIF", "GREATEST", "LEAST",
   "CAST", "TRY_CAST", "CONVERT", "TRY_CONVERT", "FORMAT", "TO_CHAR", "TO_DATE", "TO_NUMBER", "ABS", "ROUND", "FLOOR", "CEIL", "CEILING", "TRUNC", "TRUNCATE", "POWER", "SQRT", "SIGN", "MOD",
   "DATE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "EXTRACT", "DATEPART", "DATENAME", "DATEADD", "DATEDIFF", "DATE_TRUNC", "DATE_PART", "DATE_FORMAT", "STRFTIME", "NOW", "GETDATE",
+  // Texts.
+  "CHARINDEX", "PATINDEX", "STUFF", "REPLICATE", "REPEAT", "SPACE", "QUOTENAME", "TRANSLATE", "INITCAP", "INSTR", "LOCATE", "STRPOS", "POSITION", "SPLIT_PART", "SUBSTRING_INDEX", "BTRIM", "ASCII", "UNICODE", "CHR", "LCASE", "UCASE", "MID", "FIELD", "FIND_IN_SET", "HEX", "UNHEX", "TO_HEX", "MD5", "DATALENGTH", "OCTET_LENGTH", "CHARACTER_LENGTH", "PRINTF", "TYPEOF",
+  "REGEXP_REPLACE", "REGEXP_SUBSTR", "REGEXP_LIKE", "REGEXP_INSTR", "JSON_VALUE", "JSON_EXTRACT", "JSON_UNQUOTE", "ISJSON", "ISNUMERIC", "ISDATE", "CHOOSE", "TRY_PARSE", "PARSE",
+  // Numbers.
+  "EXP", "LN", "LOG", "LOG10", "LOG2", "SQUARE", "PI", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "DEGREES", "RADIANS",
+  // Dates.
+  "EOMONTH", "LAST_DAY", "DATEFROMPARTS", "DATETRUNC", "DATEDIFF_BIG", "DATE_DIFF", "DATE_ADD", "DATE_SUB", "AGE", "TO_TIMESTAMP", "MAKE_DATE", "ADD_MONTHS", "MONTHS_BETWEEN", "NEXT_DAY", "TIMESTAMPDIFF", "TIMESTAMPADD", "STR_TO_DATE", "UNIX_TIMESTAMP", "FROM_UNIXTIME", "QUARTER", "WEEK", "WEEKDAY",
+  "DAYOFWEEK", "DAYOFMONTH", "DAYOFYEAR", "DAYNAME", "MONTHNAME", "CURDATE", "CURTIME", "DATETIME", "JULIANDAY", "SYSDATETIME", "GETUTCDATE", "SYSUTCDATETIME", "SWITCHOFFSET",
+  // ClickHouse.
+  "TODATE", "TODATETIME", "TOSTRING", "TOINT32", "TOINT64", "TOFLOAT64", "TOYEAR", "TOMONTH", "TODAYOFMONTH", "TODAYOFWEEK", "TOSTARTOFDAY", "TOSTARTOFMONTH", "TOSTARTOFYEAR", "TOYYYYMM", "FORMATDATETIME", "MULTIIF", "LENGTHUTF8", "LOWERUTF8", "UPPERUTF8",
+  // Types.
+  "VARCHAR", "NVARCHAR", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "CHARACTER", "VARYING", "DECIMAL", "DEC", "NUMERIC", "NUMBER", "FLOAT", "TIME", "TIMESTAMP", "DATETIME2", "DATETIMEOFFSET", "BINARY", "VARBINARY", "FIXEDSTRING", "NULLABLE",
 ]);
 /** Words a parenthesis follows that are no function. */
 const opensGroup = (w: string): boolean => LEADS_ON.has(w) || EXPRESSION.has(w) || REFERENCE.has(w) || ENDS.has(w) || w === "EXISTS" || w === "WITH" || w === "BY";
 const PAGES = new Set(["TOP", "LIMIT", "OFFSET", "FETCH", "ROWNUM", "SAMPLE"]);
 
 /**
- * Something may count the query's rows, so that a join which repeats them changes what is said: GROUP BY, a function that is
- * not known to look at one row, a window, the first few rows, a variable that is set; and whatever reads this query.
+ * Something may count the query's rows, so that a join which repeats them changes what is said: a clause after its FROM other
+ * than WHERE, ORDER BY and SQL Server's OPTION (GROUP BY, LIMIT, CONNECT BY, …), a function that is not known to look at one
+ * row, a window, the first few rows, a variable that is set; and whatever reads this query.
  */
 export function countsRows(T: readonly Token[], place: Place, _dialect: Dialect): boolean {
   if (!place.alone) return true;
+  // What stands right behind the FROM, and then each word that ends what is before it.
+  const clause = (i: number) => ["WHERE", "ORDER", "OPTION"].includes(W(T[i]));
+  if (place.kind === "join" && place.after + 1 < place.end && !clause(place.after + 1)) return true;
   let query = 0;
   for (let i = place.select + 1, depth = 0; i < place.end; i++) {
     const t = T[i], next = T[i + 1];
@@ -341,6 +402,7 @@ export function countsRows(T: readonly Token[], place: Place, _dialect: Dialect)
     if (t.kind === "qident" && called) return true;
     if (!isWord(T, i)) { if (called && isPunct(T[i - 1], ".")) return true; continue; }
     const w = t.upper;
+    if (depth === 0 && i > place.after && !clause(i) && closes(T, i - 1) && (ENDS.has(w) || ENDS_AFTER.has(w) || w === "WITH")) return true;
     if (w === "OVER" || (depth === 0 && (w === "GROUP" || (PAGES.has(w) && !isPunct(next, ",") && W(T[i - 1]) !== "AS")))) return true;
     if (called && !OF_ONE_ROW.has(w) && !opensGroup(w) && W(T[i - 1]) !== "AS" && T[i - 1]?.value !== "::") return true;
   }

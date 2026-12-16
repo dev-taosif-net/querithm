@@ -347,6 +347,10 @@ class Reader {
 
   private call(f: string, one: boolean): boolean {
     const converts = one && this.dialect === "tsql" && (f === "CONVERT" || f === "TRY_CONVERT"); // its type comes first
+    if (one && this.dialect === "mySql" && f === "CONVERT") { // `CONVERT(total, CHAR(10))`, `CONVERT(name USING utf8mb4)`
+      this.i++;
+      return this.value() && (this.take("USING") || this.punct(",")) && this.type() && this.punct(")");
+    }
     if (one && !converts && OWN_ARGUMENTS.some((s) => f.startsWith(s))) return false;
     this.i++;
     if (this.punct(")")) return this.over();

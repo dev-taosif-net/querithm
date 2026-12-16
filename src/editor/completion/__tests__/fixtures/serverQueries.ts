@@ -6,7 +6,7 @@ import { expandSnippet } from "../../../../../scripts/bench/completion/judge";
 import { complete } from "../../complete";
 import { postfixRows } from "../../list";
 import { at } from "../fixture";
-import { accepted, index, ORDERS, shapes, WORDS } from "./addedJoins";
+import { accepted, index, ORDERS, shapes, withFunctions, WORDS } from "./addedJoins";
 
 /** TiDB runs MySQL's dialect, but keeps rows whose key points at nothing. */
 export const SERVER_ENGINES = ["tsql", "pg", "cockroachDb", "mySql", "tidb", "oracle", "clickHouse"] as const;
@@ -22,6 +22,8 @@ const NOT_THERE: Partial<Record<Dialect, RegExp>> = {
   oracle: /^SELECT \*,|WHERE i > 1|IS DISTINCT|LIMIT 3|id %|\) AS x|"total"/,
   clickHouse: /total \/ 10|UNION|~id/, // the ORDER BY after a UNION ALL is its last query's there
 };
+/** A column of a table that points at `orders`: rows of them repeat. */
+const CHILD: [string, string] = ["orders", "qt"];
 /** TiDB: refused unless a setting is on. */
 const TIDB_REFUSES = /LOCK IN/;
 
@@ -61,11 +63,11 @@ export interface AddedQuery { query: string; after: string[] }
 function addedTo(engine: ServerEngine): AddedQuery[] {
   const d = dialectOf(engine), idx = index(d), out: AddedQuery[] = [];
   const recursive = { tsql: "WITH", oracle: "WITH" }[d as string] ?? "WITH RECURSIVE";
-  shapes(OWN[d], true, recursive).filter(({ shape }) => !shape.includes("rowid") && (OWN[d].includes(shape) || !NOT_THERE[d]?.test(shape))).forEach(({ shape: s, options }, n) => {
+  shapes(d, OWN[d], true, recursive).filter(({ shape }) => !shape.includes("rowid") && (OWN[d].includes(shape) || !NOT_THERE[d]?.test(shape))).forEach(({ shape: s, options }, n) => {
     if (engine === "tidb" && TIDB_REFUSES.test(s)) return;
-    const own = OWN[d].includes(s), orders = own || ORDERS.includes(s);
+    const own = OWN[d].includes(s) || s === withFunctions(d), orders = own || ORDERS.includes(s);
     // Each shape with the first pair, and with another one in turn.
-    for (const [table, word] of [WORDS[0], orders ? WORDS[1 + (n % 4)] : WORDS[1 + (n % (WORDS.length - 1))]]) {
+    for (const [table, word] of [WORDS[0], s === withFunctions(d) ? CHILD : orders ? WORDS[1 + (n % 4)] : WORDS[1 + (n % (WORDS.length - 1))]]) {
       const shape = s.replace(/\bT\b/g, table).replace(/\bVARCHAR\b/g, own ? "VARCHAR" : TEXT[d]);
       const { text, offset } = at(shape.replace("#", `${word}|`));
       const rows = complete({ text, offset, dialect: d, schema: idx, ...options, ...(engine === "tidb" ? { engine: "tiDb" as const } : {}) }).items.filter((i) => i.adds);

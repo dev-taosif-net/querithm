@@ -275,9 +275,9 @@ checked against the statement's; and LEFT JOIN without exception, because a key 
 
 Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchemaModeTests` (`meta.columns`, every engine),
 cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. **With data, in the suite:** `addedJoins.test.ts`
-writes the rows offered for 205 shapes of a query (the reviewers' among them) into
+writes the rows offered for 207 shapes of a query (the reviewers' among them) into
 `sidecar/Querithm.Tests/FileEngines/added-joins.json`, and `AddedJoinsTests` runs each query before and after on SQLite and
-DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 2,649 and 2,979
+DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 2,664 and 3,000
 runs, the query's own values, rows and order the same in all; the rows the version before offered for the same shapes failed
 883 of 1,965 and 576 of 2,295. Outside the suite: the same shapes in the other six dialects on SQLite (14,670 runs, none
 changed but Oracle's `"total"`, which is no column there) and 3,836 rows over the corpus' foreign keys in 21 shapes a dialect
@@ -290,14 +290,14 @@ and ClickHouse 26.8. `serverQueries.test.ts` writes them to `sidecar/Querithm.Te
 
 | | Columns added, before and after | Nested names | JOIN and ON rows | Postfix words | Surrounds |
 |---|---|---|---|---|---|
-| SQL Server | 207 | 839 | 39 | 61 | 9 |
-| PostgreSQL | 221 | 669 | 39 | 61 | 8 |
-| CockroachDB | 221 | 825 | 39 | 61 | 7 |
-| MySQL | 215 | 691 | 39 | 61 | 6 |
-| MariaDB | 215 | 683 | 39 | 61 | 6 |
-| TiDB | 215 | 651 | 39 | 61 | 6 |
-| Oracle | 197 | 745 | 39 | 61 | 7 |
-| ClickHouse | 169 | 577 | 40 | 61 | 5 |
+| SQL Server | 213 | 839 | 39 | 61 | 9 |
+| PostgreSQL | 226 | 669 | 39 | 61 | 8 |
+| CockroachDB | 223 | 825 | 39 | 61 | 7 |
+| MySQL | 220 | 691 | 39 | 61 | 6 |
+| MariaDB | 220 | 683 | 39 | 61 | 6 |
+| TiDB | 220 | 651 | 39 | 61 | 6 |
+| Oracle | 200 | 745 | 39 | 61 | 7 |
+| ClickHouse | 170 | 577 | 37 | 61 | 5 |
 
 Every one right on the last run, about 50 s for all eight side by side on a busy laptop. Left out and counted: 40 names in a
 correlated subquery ClickHouse cannot run yet, and 8 (MariaDB) and 11 (ClickHouse) outside a derived table, which the test

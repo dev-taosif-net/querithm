@@ -16,7 +16,7 @@ function cases(): Case[] {
   const out: Case[] = [];
   for (const [engine, own] of [["sqlite", SQLITE], ["duckDb", DUCKDB]] as const) {
     const idx = index(engine);
-    for (const [table, word] of WORDS) for (const { shape, options } of shapes(own, table === "orders", "WITH RECURSIVE")) {
+    for (const [table, word] of WORDS) for (const { shape, options } of shapes(engine, own, table === "orders", "WITH RECURSIVE")) {
       const { text, offset } = at(shape.replace(/\bT\b/g, table).replace("#", `${word}|`));
       const rows = complete({ text, offset, dialect: engine, schema: idx, ...options }).items.filter((i) => i.adds);
       out.push({ engine, query: shape.replace(/\bT\b/g, table), after: rows.map((i) => accepted(text, offset - word.length, offset, i)) });

@@ -10,6 +10,7 @@ import { mergeTiers, wordRange } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { ColumnHit, ColumnQuery, CompletionRequest, SchemaIndex, Tier1Item } from "../types";
 import { at } from "./fixture";
+import { FUNCTIONS } from "./fixtures/addedJoins";
 import { countReads } from "./fixtures/countReads";
 import { largeSchema } from "./fixtures/largeSchema";
 
@@ -336,7 +337,7 @@ describe.each(DIALECTS)("%s: a join that repeats rows", (d) => {
   it("a foreign key on a column that is no primary key may point at several rows where the engine allows it", () => {
     const loose = schema(d, { towns: "id* code town_name", people: "id* town_code" }, [["people", "town_code", "towns", "code"]]);
     const row = list(d, "SELECT town_n| FROM people p", loose).items.find((i) => i.adds)!;
-    expect(/several rows per/.test(row.detail!)).toBe(["mySql", "sqlite", "clickHouse"].includes(d));
+    expect(/several rows per/.test(row.detail!)).toBe(["mySql", "sqlite"].includes(d)); // ClickHouse: LEFT ANY JOIN takes one
   });
 });
 
@@ -362,6 +363,44 @@ it("SQL Server: nothing that needs an outer join in the recursive part of a CTE,
   // A CTE that does not read itself is as ever.
   expect(foreign("tsql", "WITH r AS (SELECT id, full_n| FROM orders UNION ALL SELECT id, 'b' FROM orders) SELECT * FROM r", schema("tsql", { customers: "id* full_name", orders: "id* customer_id" }, [["orders", "customer_id", "customers", "id"]]))).toHaveLength(1);
   expect(foreign("tsql", "WITH q AS (SELECT o.id, full_n| FROM orders o) SELECT * FROM q", schema("tsql", SHOP, FKS))).toHaveLength(1);
+});
+
+it("SQL Server: a member of a CTE reads it where its FROM takes a table, in parentheses and behind a comma too, and nowhere else", () => {
+  const idx = schema("tsql", { agents: "id* nickname", customers: "id* email", orders: "id* agent_id? customer_id total", tags: "id* label" }, [["orders", "agent_id", "agents", "id"], ["orders", "customer_id", "customers", "id"]]);
+  const first = "SELECT id, 1 AS n FROM orders WHERE id = 1";
+  const cte = (member: string, name = "r") => foreign("tsql", `WITH ${name} AS (${first} UNION ALL ${member}) SELECT id FROM ${name}`, idx);
+  for (const from of [
+    "orders x JOIN (r JOIN tags g ON g.id = r.id) ON x.id = r.id + 1", "orders x JOIN ((tags g JOIN r ON g.id = r.id) JOIN tags h ON h.id = g.id) ON x.id = r.id + 1", "orders x JOIN (tags g CROSS JOIN r) ON x.id = r.id + 1", "tags g, r, orders x", "tags g CROSS JOIN r, orders x", "tags g JOIN r ON g.id IN (r.id, 1), orders x",
+    "orders x JOIN [R] q ON x.id = q.id + 1", "orders x JOIN\n -- the CTE\n r ON x.id = r.id", "orders FOR SYSTEM_TIME AS OF '2020-01-01' x, r", "orders x JOIN dbo.tags g ON g.id = x.id JOIN r ON x.id = r.id", "orders x WITH (NOLOCK) JOIN r WITH (NOLOCK) ON x.id = r.id", "tags g JOIN orders x ON g.id = ALL (SELECT 1) JOIN r ON r.id = x.id",
+    "orders x WHERE EXISTS (SELECT 1 FROM (r JOIN tags g ON g.id = r.id) WHERE r.id = x.id)", "orders x WHERE x.id IN (SELECT r.id FROM r)", "orders x CROSS APPLY (SELECT r.id AS i FROM tags, r) a",
+  ]) expect(cte(`SELECT x.id, nickn| FROM ${from}`), from).toEqual([]);
+  // Not the CTE: a column, an alias, a table with its schema called like it; the first member; a CTE that reads another.
+  for (const sql of [
+    "WITH total AS (SELECT id, total, emai| FROM orders) SELECT * FROM total", "WITH total AS (SELECT o.id, total, emai| FROM orders o WHERE o.id IN (1, total) UNION ALL SELECT id, total, 'x' FROM orders) SELECT * FROM total", "WITH r AS (SELECT r.id, emai| FROM orders r) SELECT * FROM r", "WITH orders AS (SELECT id, emai| FROM dbo.orders) SELECT * FROM orders",
+    "WITH r AS (SELECT o.id, emai| FROM orders o WHERE o.id = 1 UNION ALL SELECT x.id, 'b' FROM orders x JOIN r ON x.id = r.id + 1) SELECT * FROM r", "WITH r AS (SELECT id FROM orders), q AS (SELECT o.id, emai| FROM orders o JOIN r ON r.id = o.id) SELECT * FROM q",
+  ]) expect(foreign("tsql", sql, idx).length, sql).toBe(1);
+});
+
+it("Oracle: a `/` alone on its line ends the statement", () => {
+  const idx = schema("oracle", SHOP, FKS), of = (sql: string) => foreign("oracle", sql, idx).map((x) => x.toLowerCase());
+  expect(of("SELECT full_n| FROM orders o\n/")).toEqual(["select cus.full_name| from orders o left join customers cus on o.customer_id = cus.id\n/"]);
+  expect(of("SELECT full_n| FROM orders o WHERE o.id = 1\n  /  \nSELECT 1 FROM notes\n/\n")).toEqual(["select cus.full_name| from orders o left join customers cus on o.customer_id = cus.id where o.id = 1\n  /  \nselect 1 from notes\n/\n"]);
+  expect(of("SELECT id, quant| FROM orders\n/")).toHaveLength(1);
+  expect(of("SELECT full_n|\n/\nSELECT 1 FROM notes\n/")).toEqual(["select cus.full_name| from customers cus\n/\nselect 1 from notes\n/"]);
+  expect(of("SELECT o.total / 2, full_n| FROM orders o WHERE o.total /\n 2 > 1")).toHaveLength(1);
+});
+
+it("rows that repeat: not where a clause, a function's RETURN or DuckDB's SUMMARIZE takes them, but beside functions of one row and types", () => {
+  const tables: Tables = { orders: "id* total name made_on", order_lines: "id* order_id quantity" }, fks: Fk[] = [["order_lines", "order_id", "orders", "id"]];
+  const rows = (d: Dialect, sql: string) => foreign(d, sql, schema(d, tables, fks));
+  for (const [d, sql] of [
+    ["oracle", "SELECT id, quant| FROM orders START WITH id = 1 CONNECT BY PRIOR id = total"], ["oracle", "SELECT id, quant| FROM orders CONNECT BY PRIOR id = total"], ["oracle", "SELECT id, quant| FROM orders WHERE id > 1 CONNECT BY PRIOR id = total"],
+    ["tsql", "CREATE FUNCTION dbo.f() RETURNS TABLE AS RETURN SELECT id, quant| FROM orders"], ["tsql", "CREATE FUNCTION dbo.f() RETURNS TABLE AS RETURN\nSELECT id, quant| FROM orders"], ["tsql", "CREATE FUNCTION dbo.f() RETURNS TABLE AS RETURN (SELECT id, quant| FROM orders)"], ["tsql", "CREATE VIEW v AS\nSELECT id, quant| FROM orders"], ["tsql", "DECLARE c CURSOR FOR\nSELECT id, quant| FROM orders"],
+    ["duckDb", "SUMMARIZE SELECT id, quant| FROM orders"], ["duckDb", "SELECT id, quant| FROM orders USING SAMPLE 2"], ["clickHouse", "SELECT id, quant| FROM orders LIMIT 1 BY total"], ["clickHouse", "SELECT id, quant| FROM orders SETTINGS limit = 2"], ["mySql", "SELECT id, quant| FROM orders HAVING id > 1"], ["pg", "SELECT id, quant| FROM orders WHERE id > 1 FETCH FIRST 2 ROWS ONLY"], ["pg", "COPY (SELECT id, quant| FROM orders) TO STDOUT"],
+  ] as const) expect(rows(d, sql), `${d} ${sql}`).toEqual([]);
+  for (const [d, sql] of [["tsql", "SET NOCOUNT ON\nSELECT id, quant| FROM orders"], ["tsql", "DECLARE @x int = 1\nSELECT id, quant| FROM orders WHERE id = @x OPTION (RECOMPILE)"], ["tsql", "SELECT 1\nGO\nSELECT id, quant| FROM orders"], ["pg", "SELECT 1; SELECT id, quant| FROM orders WHERE id > 1 ORDER BY id"], ["oracle", "SELECT 1 FROM DUAL\n/\nSELECT id, quant| FROM orders"]] as const)
+    expect(rows(d, sql).length, `${d} ${sql}`).toBe(1);
+  for (const d of DIALECTS) expect(rows(d, `SELECT id, ${FUNCTIONS[d]}, quant| FROM orders`).length, d).toBe(1);
 });
 
 it("ClickHouse: no second join, which calls the query's columns otherwise; nor another row's key for one row's", () => {
@@ -399,7 +438,7 @@ describe.each(DIALECTS)("%s: only a query that is understood has its names told 
       ["SELECT id, (SELECT MAX(label) AS total FROM tags HAVING MAX(label) > 1 ORDER BY total), full_n| FROM orders", false], ["SELECT o.id, (SELECT label AS total FROM tags t ORDER BY total), full_n| FROM orders o", false],
       ["SELECT full_n| FROM orders o WHERE o.id IN (SELECT id FROM tags)", false], ["SELECT order_no AS total, full_n| FROM orders ORDER BY total + 1", false], ["SELECT order_no total, full_n| FROM orders WHERE order_no > 1 ORDER BY ABS(total)", false],
       ["SELECT EXTRACT(YEAR FROM made_on), full_n| FROM orders", false], ["SELECT EXTRACT(YEAR FROM order_no), full_n| FROM orders", true], ["SELECT TRIM(status FROM order_no), full_n| FROM orders", false], ["SELECT SUM(order_no) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), full_n| FROM orders", false],
-      ["SELECT something total, full_n| FROM orders", false], [`SELECT something ${n}, full_n| FROM orders`, true], ["SELECT full_n| FROM orders o(id, total)", false], ["SELECT CONVERT(order_no USING total), full_n| FROM orders", false],
+      ["SELECT something total, full_n| FROM orders", false], [`SELECT something ${n}, full_n| FROM orders`, true], ["SELECT full_n| FROM orders o(id, total)", false], ["SELECT CONVERT(order_no USING total), full_n| FROM orders", d === "mySql"],
       ["SELECT total.x, full_n| FROM orders", false], ["SELECT full_n| FROM orders GROUP BY total WITH ROLLUP HAVING status > 1", false], ["SELECT full_n| FROM orders WHERE order_no > 1 SOMETHING total", false],
     ] as const) {
       const row = of(sql);
@@ -444,11 +483,12 @@ it("each engine's own forms: read, or no row", () => {
     ["pg", "SELECT id, full_n| FROM orders UNION ALL SELECT id + 1, NULL FROM orders ORDER BY id", "SELECT orders.id, cus.full_name| FROM orders~ UNION ALL SELECT id + 1, NULL FROM orders ORDER BY id"],
     ["duckDb", "SELECT * EXCLUDE (total), full_n| FROM orders", "SELECT orders.* EXCLUDE (total), cus.full_name| FROM orders~"],
     ["mySql", "SELECT TIMESTAMPDIFF(MONTH, made_on, 1), made_on + INTERVAL 1 DAY, full_n| FROM orders", "SELECT TIMESTAMPDIFF(MONTH, orders.made_on, 1), orders.made_on + INTERVAL 1 DAY, cus.full_name| FROM orders~"],
+    ["mySql", "SELECT CONVERT(total, CHAR(10)), CONVERT(status USING utf8mb4), CONVERT(total, date), full_n| FROM orders", "SELECT CONVERT(orders.total, CHAR(10)), CONVERT(orders.status USING utf8mb4), CONVERT(orders.total, date), cus.full_name| FROM orders~"],
     ["pg", "SELECT id, full_n| FROM orders WHERE total IS DISTINCT FROM status", "SELECT orders.id, cus.full_name| FROM orders~ WHERE orders.total IS DISTINCT FROM orders.status"],
   ] as const) expect(of(d, sql), sql).toBe(out.replace("~", added(d)));
   for (const [d, sql] of [
     ["mySql", "SELECT SQL_NO_CACHE id, full_n| FROM orders"], ["mySql", "SELECT SQL_NO_CACHE *, full_n| FROM orders"], ["mySql", "SELECT BINARY status, full_n| FROM orders"], ["mySql", "SELECT made_on + INTERVAL total DAY, full_n| FROM orders"], ["mySql", "SELECT GROUP_CONCAT(status ORDER BY total SEPARATOR ','), full_n| FROM orders"],
-    ["mySql", "SELECT CONVERT(total, date), full_n| FROM orders"], ["mySql", "SELECT id, full_n| FROM orders USE INDEX FOR JOIN (total)"], ["mySql", "INSERT INTO agents (id) SELECT full_n| FROM orders ON DUPLICATE KEY UPDATE total = total + 1"],
+    ["mySql", "SELECT id, full_n| FROM orders USE INDEX FOR JOIN (total)"], ["mySql", "INSERT INTO agents (id) SELECT full_n| FROM orders ON DUPLICATE KEY UPDATE total = total + 1"],
     ["pg", "SELECT nickn| FROM orders FOR UPDATE"], ["pg", "SELECT full_n| FROM orders FOR SHARE OF orders"], ["oracle", "SELECT id, full_n| FROM orders FOR UPDATE OF total"], ["oracle", "SELECT full_n| FROM orders FOR UPDATE NOWAIT"], ["mySql", "SELECT full_n| FROM orders FOR UPDATE"], ["mySql", "SELECT full_n| FROM orders LOCK IN SHARE MODE"], ["pg", "SELECT ctid, full_n| FROM orders"], ["pg", "SELECT total AT TIME ZONE 'UTC', full_n| FROM orders"], ["pg", "SELECT ARRAY[total], full_n| FROM orders"], ["pg", "SELECT total::int, full_n| FROM orders ORDER BY total"],
     ["pg", "SELECT f(total => id), full_n| FROM orders"], ["pg", "SELECT order_no, full_n| FROM orders o(order_no)"], ["duckDb", "SELECT n, full_n| FROM orders AS o(n)"], ["pg", "SELECT SUM(id) FILTER (WHERE total > 1), full_n| FROM orders"],
     ["tsql", "SELECT NEXT VALUE FOR total, full_n| FROM orders"], ["tsql", "SELECT full_n|, NEXT VALUE FOR s FROM orders"], ["tsql", "SELECT full_n|, NEXT VALUE FOR s"], ["tsql", "SELECT order_no, full_n| FROM orders FOR XML AUTO"], ["tsql", "SELECT order_no, full_n| FROM orders FOR JSON PATH"],

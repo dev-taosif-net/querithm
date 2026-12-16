@@ -1402,7 +1402,7 @@ values, `OVER (PARTITION BY … ORDER BY …)`, TOP, DISTINCT ON, the plain form
 inside a call, INTERVAL with a name, a lambda, WITH ROLLUP, an alias inside an ORDER BY expression, a subquery that mentions
 the name bare, …) there is no row as soon as one of its words is a column of the new table, and the row stays where none is.
 Never a row: beside a natural join, `COLUMNS(…)`, a rowid, Oracle's `(+)`, under a FOR clause (UPDATE, SHARE, XML, …), LOCK IN
-SHARE MODE or a view's WITH CHECK OPTION, in a schema-bound view or the recursive part of a CTE on SQL Server (no outer join
+SHARE MODE or a view's WITH CHECK OPTION, in a schema-bound view or a member of a CTE that reads the CTE on SQL Server (no outer join
 there), where a comment is code (`/*! … */`, `/*M! … */`, `/*T! … */`), and where the statement goes on with something not read. The join is always
 a LEFT JOIN, so that no row of the query goes: a declared key may never have been checked, and the snapshot does not say. On
 ClickHouse, which holds no key to be one of its kind, a LEFT ANY JOIN, and only in a query of one table: with two joins it
@@ -1410,7 +1410,8 @@ calls the query's columns otherwise (`o.total`, not `total`). A table added goes
 wanted by its name, but by an alias where the statement has that name already. An expression without a name of its own is not
 changed where something reads the query and may call it by its text. To a child, over a link table, or over a key that is no
 primary key where the engine allows such (MySQL family, SQLite), the rows repeat: offered only in a query that is the whole
-statement, where every function is known to look at one row and there is no GROUP BY, window, TOP, LIMIT or variable set;
+statement, where every function is known to look at one row, nothing follows the FROM but WHERE, ORDER BY and OPTION (no GROUP BY,
+LIMIT, CONNECT BY, …) and there is no window, TOP or variable set;
 never the first row, and the detail says "several rows per order". *Order:* columns in scope stand above every one of these. A guess is the first row, which Tab takes, only
 after an alias, or when it is the only one, three letters are typed and they begin no function, and never where a column of
 the query holds the word (`stat` in `order_status`), whichever tier knows it; every other one stands below

@@ -95,15 +95,31 @@ export function index(d: Dialect): SchemaIndex {
   const type = { t: "varchar", d: "date" } as Record<string, string>;
   const objects: SnapObject[] = names.map((name) => ({
     id: id(name), schema: SCHEMA[d], name: stored(d, name), kind: "table" as const,
-    columns: TABLES[name].split(" ").map((c, i) => { const [n, t] = c.split(":"); return { name: stored(d, n.replace(/[*?]/, "")), type: type[t] ?? "bigint", nullable: n.endsWith("?"), identity: false, computed: false, pk: n.endsWith("*"), ordinal: i + 1 }; }),
+    columns: TABLES[name].split(" ").map((c, i) => { const [n, t] = c.split(":"); return { name: stored(d, n.replace(/[*?]/, "")), type: type[t] ?? "bigint", nullable: n.endsWith("?"), identity: false, computed: false, pk: n.endsWith("*") && d !== "clickHouse", ordinal: i + 1 }; }),
   }));
   const fks = KEYS.map(([c, col, p], i): SnapFk => ({ name: `fk${i}`, parent: id(c), referenced: id(p), columns: [{ parent: stored(d, col), referenced: stored(d, "id") }] }));
-  return buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects, fks: d === "clickHouse" ? [] : fks }, d, ["shop"], "APP");
+  const idx = buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects, fks: d === "clickHouse" ? [] : fks }, d, ["shop"], "APP");
+  // ClickHouse has no keys, neither these nor those the names are linked by: its joins are the ones the user has remembered.
+  if (d === "clickHouse") idx.declaredJoins = () => [...KEYS, ["notes", "agents_id", "agents"] as const].map(([c, col, p]) => ({ schema: "shop", table: c, columns: [col], refSchema: "shop", refTable: p, refColumns: ["id"] }));
+  return idx;
 }
 
+/** Functions of one row, beside which a column of a child table stands (addPlace.ts OF_ONE_ROW): on `orders`, each engine its own. */
+export const FUNCTIONS: Record<Dialect, string> = {
+  tsql: "CHARINDEX('o', name), STUFF(name, 1, 1, 'x'), EOMONTH(made_on), DATEFROMPARTS(2020, 1, id), CONVERT(varchar(10), total), CAST(total AS decimal(10, 2)), LOG10(total), REPLICATE('a', id)",
+  pg: "SPLIT_PART(name, 'n', 1), AGE(made_on, DATE '2020-01-01')::TEXT, INITCAP(name), STRPOS(name, 'n'), CAST(total AS NUMERIC(10, 2)), CHR(65), REPEAT(name, 2), SIN(id) > 0",
+  cockroachDb: "SPLIT_PART(name, 'n', 1), INITCAP(name), STRPOS(name, 'n'), CAST(total AS NUMERIC(10, 2)), CHR(65), REPEAT(name, 2), TRANSLATE(name, 'o', 'x')",
+  mySql: "SUBSTRING_INDEX(name, 'n', 1), LOCATE('n', name), LAST_DAY(made_on), DATE_ADD(made_on, INTERVAL 1 DAY), TIMESTAMPDIFF(DAY, '2020-01-01', made_on), CONVERT(total, CHAR(10)), DAYOFWEEK(made_on), HEX(id)",
+  oracle: "INSTR(name, 'n'), ADD_MONTHS(made_on, 1), ROUND(MONTHS_BETWEEN(made_on, DATE '2020-01-01'), 4), LAST_DAY(made_on), INITCAP(name), CAST(total AS VARCHAR2(20)), ROUND(LN(total), 4)",
+  sqlite: "INSTR(name, 'n'), HEX(name), JULIANDAY(made_on), UNICODE(name), TYPEOF(total), PRINTF('%d', id), CAST(total AS VARCHAR(10))",
+  duckDb: "SPLIT_PART(name, 'n', 1), DATE_DIFF('day', DATE '2020-01-01', made_on), LAST_DAY(made_on), DAYOFWEEK(made_on), CAST(total AS DECIMAL(10, 2)), CHR(65), REPEAT(name, 2), QUARTER(made_on)",
+  clickHouse: "toYear(made_on), toStartOfMonth(made_on), toString(id), position(name, 'n'), multiIf(id > 1, 1, 0), formatDateTime(made_on, '%Y'), CAST(id AS Nullable(Int64)), lengthUTF8(name)",
+};
+export const withFunctions = (d: Dialect): string => `SELECT id, ${FUNCTIONS[d]}, # FROM T ORDER BY T.id`;
+
 /** The shapes of a query with what each is completed with. */
-export const shapes = (own: readonly string[], orders: boolean, recursive: string | undefined): { shape: string; options: Partial<CompletionRequest> }[] => [
-  ...[...ANY, ...AROUND, ...(recursive ? [RECURSIVE.replace("R ", `${recursive} `)] : []), ...(orders ? [...ORDERS, ...own] : [])].map((shape) => ({ shape, options: {} })),
+export const shapes = (d: Dialect, own: readonly string[], orders: boolean, recursive: string | undefined): { shape: string; options: Partial<CompletionRequest> }[] => [
+  ...[...ANY, ...AROUND, ...(recursive ? [RECURSIVE.replace("R ", `${recursive} `)] : []), ...(orders ? [...ORDERS, withFunctions(d), ...own] : [])].map((shape) => ({ shape, options: {} })),
   ...WITHOUT_ALIAS.map((shape) => ({ shape, options: { autoAlias: false } })),
 ];
 

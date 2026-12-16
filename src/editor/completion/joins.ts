@@ -262,7 +262,8 @@ export function tableJoins(env: SourceEnv, sources: readonly Source[], wanted: (
       const ways = conditions(from, of(o)).filter((c) => c.kind !== "same");
       for (const condition of ways) {
         // A foreign key points at one row, but on MariaDB, TiDB and SQLite, which let it point at any column, and ClickHouse.
-        const sure = condition.kind === "fk" && condition.up && !["mySql", "sqlite", "clickHouse"].includes(env.dialect);
+        // There the join takes one of the rows it points at (LEFT ANY JOIN, columnFirst.ts).
+        const sure = condition.up && (env.dialect === "clickHouse" || (condition.kind === "fk" && env.dialect !== "mySql" && env.dialect !== "sqlite"));
         found.push({ from, to: of(o), condition, several: !sure && !tellsRow(o, condition.pairs.map(([, y]) => y.origin?.column ?? y.name)) });
         if (condition.up || condition.kind === "name" || !link || over.length >= MAX_THROUGH * MAX_BETWEEN) continue;
         for (const l of g.from(o)) {
