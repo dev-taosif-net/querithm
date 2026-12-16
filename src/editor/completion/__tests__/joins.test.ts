@@ -4,8 +4,9 @@ import { describe, expect, it } from "vitest";
 import type { Dialect, IndexInfo, SnapFk, SnapObject } from "../../../ipc/contract";
 import { expandSnippet } from "../../../../scripts/bench/completion/judge";
 import { complete } from "../complete";
-import { joinGraph, singular, typeFamily, warmJoins, wordsOf } from "../joinGraph";
+import { JoinGraph, joinGraph, singular, typeFamily, warmJoins, wordsOf } from "../joinGraph";
 import { aliasReads } from "../joins";
+import { mergeTiers } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { DeclaredJoin, SchemaIndex } from "../types";
 import { at } from "./fixture";
@@ -68,9 +69,85 @@ describe.each(DIALECTS)("%s", (d) => {
   it("JOIN: each foreign key is a row of its own, both ways, a composite one whole", () => {
     expect(texts(d, "SELECT * FROM orders o JOIN |", shop)).toEqual([
       "customers cus ON o.customer_id = cus.id", "customers cus ON o.billing_customer_id = cus.id", "order_lines ol ON o.id = ol.order_id",
+      // A column of shipments' composite key is named as another table's own key is: that link stays too.
+      "shipments shi ON o.id = shi.order_id",
       "order_lines ol ON o.id = ol.order_id\nJOIN products pro ON ol.product_id = pro.id",
     ]);
-    expect(texts(d, "SELECT * FROM shipments s JOIN |", shop)).toEqual(["order_lines ol ON s.order_id = ol.order_id AND s.line_no = ol.line_no"]);
+    expect(texts(d, "SELECT * FROM shipments s JOIN |", shop)).toEqual(["order_lines ol ON s.order_id = ol.order_id AND s.line_no = ol.line_no", "orders ord ON s.order_id = ord.id"]);
+  });
+
+  it("only what the JOIN sees is in its condition: after a comma, an opened parenthesis, DELETE's and MERGE's USING", () => {
+    const refs = (sql: string) => new Set(texts(d, sql, shop).flatMap((t) => [...t.matchAll(/\b(c|o|p)\.\w+ =/g)].map((m) => m[1])));
+    // SQLite alone takes a comma as a join like the others.
+    expect(refs("SELECT * FROM customers c, orders o JOIN |")).toEqual(new Set(d === "sqlite" ? ["o", "c"] : ["o"]));
+    expect(refs("SELECT * FROM products p JOIN (orders o JOIN |) ON 1 = 1")).toEqual(new Set(["o"]));
+    expect(refs("DELETE FROM orders o USING customers c JOIN |")).toEqual(new Set(["c"]));
+    expect(texts(d, "SELECT * FROM customers c, employees e JOIN orders o ON |", shop)).toEqual(d === "sqlite" ? ["o.customer_id = c.id", "o.billing_customer_id = c.id"] : []);
+    // The second ON belongs to the first JOIN: what it joins is all of the parentheses.
+    expect(texts(d, "SELECT * FROM customers c JOIN (orders o JOIN order_lines l ON l.order_id = o.id) ON |", shop)).toEqual(["o.customer_id = c.id", "o.billing_customer_id = c.id"]);
+    expect(texts(d, "SELECT * FROM customers c JOIN orders o JOIN order_lines l ON l.order_id = o.id ON |", shop)).toEqual(["o.customer_id = c.id", "o.billing_customer_id = c.id"]);
+  });
+
+  it("the join over a link table is put in only where the one written is a plain JOIN of one table", () => {
+    expect(texts(d, "SELECT * FROM users u JOIN (roles r JOIN roles q ON q.id = r.id) ON |", users)).toEqual([]);
+    expect(texts(d, "MERGE INTO users u USING roles r ON |", users)).toEqual([]);
+    expect(texts(d, "SELECT * FROM users u JOIN LATERAL roles r ON |", users)).toEqual([]);
+    for (const join of ["SEMI JOIN", "LEFT ANTI JOIN"]) if (d === "duckDb" || d === "clickHouse") {
+      expect(texts(d, `SELECT * FROM users u ${join} |`, users), join).toEqual(["user_roles ur ON u.id = ur.user_id"]);
+      expect(texts(d, `SELECT * FROM users u ${join} roles r ON |`, users), join).toEqual([]);
+    }
+  });
+
+  it("no join row where it cannot stand: after LATERAL, and an ASOF join's", () => {
+    expect(texts(d, "SELECT * FROM orders o JOIN LATERAL |", shop)).toEqual([]);
+    if (d === "duckDb" || d === "clickHouse") expect(texts(d, "SELECT * FROM orders o ASOF JOIN |", shop)).toEqual([]);
+  });
+
+  it("ON: a whole condition only where one can start", () => {
+    const sql = "SELECT * FROM orders o JOIN customers c ON ", whole = ["c.id = o.customer_id", "c.id = o.billing_customer_id"];
+    for (const start of ["|", "(|", "NOT |", "o.total > 5 AND |", "o.total > 5 AND (|", "o.total BETWEEN 1 AND 5 AND |"]) expect(texts(d, sql + start, shop), start).toEqual(whole);
+    for (const inside of ["o.customer_id <> |", "o.customer_id = COALESCE(|", "o.customer_id = 1 + |", "o.customer_id |", "o.total BETWEEN 1 AND |", "| = c.id"]) expect(texts(d, sql + inside, shop), inside).toEqual([]);
+    // The columns still come, the linked ones first.
+    expect(columns(d, `${sql}o.customer_id <> |`, shop)[0]).toBe("c.id");
+  });
+
+  it("two ways to one table over the same link table are two rows, and say their columns", () => {
+    const tables: Tables = { users: "id*", messages: "id* sender receiver channel", channels: "id*" };
+    const link = (c: string, p: string): DeclaredJoin => ({ schema: SCHEMA[d], table: N(d, "messages"), columns: [N(d, c)], refSchema: SCHEMA[d], refTable: N(d, p), refColumns: [N(d, "id")] });
+    const keys: Fk[] = [["messages", "sender", "users", "id"], ["messages", "receiver", "users", "id"], ["messages", "channel", "channels", "id"]];
+    for (const idx of [schema(d, tables, keys), schema(d, tables, [], { declared: [link("sender", "users"), link("receiver", "users"), link("channel", "channels")] })]) {
+      const { text, offset } = at("SELECT * FROM channels c JOIN |");
+      const result = complete({ text, offset, dialect: d, schema: idx });
+      const merged = [...mergeTiers({ text, offset, result, range: "", tier2: undefined, schema: idx, rowCounts: undefined, keywordText: (x: string) => x } as never).rows.values()];
+      expect(merged.map((r) => r.label.toLowerCase()).filter((l) => l.includes(" through "))).toEqual(["users through messages (channel, sender)", "users through messages (channel, receiver)"]);
+      expect(texts(d, "SELECT * FROM users u JOIN channels c ON |", idx).map((t) => /ur?\.id = mes\.(\w+)/.exec(t)?.[1])).toEqual(["sender", "receiver"]);
+    }
+  });
+
+  it("a CTE is no join in its own body before its UNION, nor in an earlier one's", () => {
+    const named = (sql: string, name: string) => texts(d, sql, shop).some((t) => t.startsWith(`${name} ON`));
+    expect(named("WITH t AS (SELECT o.id, o.customer_id FROM orders o JOIN |) SELECT * FROM t", "t")).toBe(false);
+    expect(named("WITH t AS (SELECT id, customer_id FROM orders UNION ALL SELECT o.id, o.customer_id FROM orders o JOIN |) SELECT * FROM t", "t")).toBe(true);
+    expect(named("WITH a AS (SELECT o.id FROM orders o JOIN |), b AS (SELECT customer_id FROM orders) SELECT * FROM a", "b")).toBe(false);
+    expect(named("WITH b AS (SELECT customer_id FROM orders), a AS (SELECT o.id FROM orders o JOIN |) SELECT * FROM a", "b")).toBe(true);
+  });
+
+  it("a query's column that has no name of its own, or shares one, is in no condition", () => {
+    expect(texts(d, "SELECT * FROM (SELECT o.total / customer_id, o.id FROM orders o) x JOIN |", shop).some((t) => t.includes("x.customer_id"))).toBe(false);
+    expect(texts(d, "SELECT * FROM (SELECT c.id, o.id FROM orders o JOIN customers c ON c.id = o.customer_id) x JOIN |", shop)).toEqual([]);
+    // A column list gives both a name.
+    expect(texts(d, "WITH x (c, o) AS (SELECT c.id, o.id FROM orders o JOIN customers c ON c.id = o.customer_id) SELECT * FROM x JOIN |", shop)).toEqual(expect.arrayContaining(["orders ord ON x.c = ord.customer_id", "order_lines ol ON x.o = ol.order_id"]));
+  });
+
+  it("a name written quoted in the statement, and a stored one that needs quotes, keep them on both sides", () => {
+    const { stored, quote } = { stored: "Customers", quote: (s: string) => (d === "tsql" ? `[${s}]` : d === "mySql" || d === "clickHouse" ? `\`${s}\`` : `"${s}"`) };
+    const idx = buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", fks: [{ name: "fk", parent: 2, referenced: 1, columns: [{ parent: "CustomerId", referenced: "Id" }] }],
+      objects: [[1, stored, "Id"], [2, "Orders", "Id CustomerId"]].map(([id, name, cols]) => ({ id: id as number, schema: SCHEMA[d], name: name as string, kind: "table" as const,
+        columns: (cols as string).split(" ").map((c, i) => ({ name: c, type: "bigint", nullable: true, identity: false, computed: false, pk: i === 0, ordinal: i + 1 })) })) }, d, ["shop"], "APP");
+    const sides = (sql: string) => { const { text, offset } = at(sql); const row = complete({ text, offset, dialect: d, schema: idx }).items.find((i) => i.kind === "snippet")!.insertText!; const name = row.slice(0, row.indexOf(" ON")); return [name, row.includes(`= ${name}.`)]; };
+    const needs = ["pg", "cockroachDb", "oracle"].includes(d);
+    expect(sides(`SELECT ${quote("Customers")}.${quote("Id")} FROM ${quote("Orders")} o JOIN |`)).toEqual([needs ? quote(stored) : stored, true]);
+    expect(sides(`WITH ${quote("My Recent")} AS (SELECT ${quote("CustomerId")} FROM ${quote("Orders")}) SELECT * FROM ${quote("Customers")} c JOIN My|`)).toEqual([quote("My Recent"), true]);
   });
 
   it("JOIN: a self reference in both directions, and the one the alias reads as first", () => {
@@ -228,6 +305,29 @@ describe("what the names say", () => {
     expect(link(tables, { indexes: { countries: unique(["code"], false) } })).toEqual([]);
     expect(link({ rooms: "house_id* id*", beds: "id* room_id" })).toEqual([]);
   });
+  it("plurals whose ending does not tell the singular", () => {
+    for (const [one, many] of [["status", "statuses"], ["movie", "movies"], ["size", "sizes"], ["cache", "caches"], ["bus", "buses"], ["cookie", "cookies"], ["prize", "prizes"], ["bonus", "bonuses"], ["campus", "campuses"],
+      ["virus", "viruses"], ["lens", "lenses"], ["gas", "gases"], ["tie", "ties"], ["axis", "axes"], ["analysis", "analyses"], ["category", "categories"], ["box", "boxes"], ["house", "houses"], ["person", "people"], ["news", "news"], ["series", "series"]])
+      expect(link({ [many]: "id*", t: `x* ${one}_id` }), many).toEqual([`t.${one}_id → ${many}.id`]);
+  });
+  it("a side table whose key has the column's name hides no entity: the one the words name is first", () => {
+    const idx = schema("pg", { customer_profiles: "customer_id* bio:text", customers: "id*", orders: "id* customer_id" });
+    expect(texts("pg", "SELECT * FROM orders o JOIN |", idx)).toEqual(["customers cus ON o.customer_id = cus.id", "customer_profiles cp ON o.customer_id = cp.customer_id"]);
+  });
+  it("the table's own schema wins, then the default one; a table of another schema is listed with it", () => {
+    const build = (schemas: string[], own: string) => {
+      const objects = schemas.flatMap((s, i) => [["customers", "id"], ...(s === own ? [["orders", "id customer_id"]] : [])].map(([name, cols], k): SnapObject => ({ id: i * 2 + k + 1, schema: s, name, kind: "table",
+        columns: cols.split(" ").map((c, n) => ({ name: c, type: "bigint", nullable: true, identity: false, computed: false, pk: n === 0, ordinal: n + 1 })) })));
+      return buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects, fks: [] }, "pg", ["shop"]);
+    };
+    const rows = (idx: SchemaIndex) => { const { text, offset } = at("SELECT * FROM sales.orders o JOIN |"); return complete({ text, offset, dialect: "pg", schema: idx }).items.filter((i) => i.kind === "snippet").map((i) => i.label); };
+    expect(rows(build(["archive", "sales"], "sales"))).toEqual(["customers ON o.customer_id = cus.id"]);
+    expect(rows(build(["t1", "t2", "t4", "t5", "t6", "sales"], "sales"))).toEqual(["customers ON o.customer_id = cus.id"]);
+    const other = build(["archive", "public", "sales"], "sales");
+    other.objects.splice(2, 1); // sales has no customers
+    const left = buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects: [...other.objects], fks: [] }, "pg", ["shop"]);
+    expect(rows(left)).toEqual(["public.customers ON o.customer_id = cus.id"]);
+  });
   it("nothing for a plain word, a name several tables could hold, or other types", () => {
     expect(link({ statuses: "id*", orders: "id* status total" })).toEqual([]);
     expect(link({ a: "site_id*", b: "site_id*", c: "site_id*", d: "site_id*", e: "id* site_id" }).filter((l) => l.startsWith("e."))).toEqual([]);
@@ -300,6 +400,33 @@ describe("where it stops", () => {
     const idx = schema("tsql", SHOP, SHOP_FKS);
     expect(texts("tsql", "MERGE INTO order_lines AS t USING products AS s ON |", idx)).toEqual(["s.id = t.product_id"]);
     expect(texts("mySql", "UPDATE orders o JOIN |", schema("mySql", SHOP, SHOP_FKS))[0]).toBe("customers cus ON o.customer_id = cus.id");
+  });
+  it("SQL Server: the MERGE of a join hint starts no statement, and FOR SYSTEM_TIME FROM no list of tables", () => {
+    const idx = schema("tsql", SHOP, SHOP_FKS);
+    for (const join of ["INNER MERGE JOIN", "LEFT MERGE JOIN", "INNER HASH JOIN", "LEFT OUTER LOOP JOIN"]) {
+      expect(texts("tsql", `SELECT * FROM orders o ${join} |`, idx)[0], join).toBe("customers cus ON o.customer_id = cus.id");
+      expect(texts("tsql", `SELECT * FROM orders o ${join} customers c ON |`, idx)[0], join).toBe("c.id = o.customer_id");
+    }
+    expect(texts("tsql", "SELECT * FROM orders FOR SYSTEM_TIME FROM '2020' TO '2021' o JOIN |", idx)[0]).toBe("customers cus ON o.customer_id = cus.id");
+  });
+  it("a schema whose every key has one name is worked out in time of its size", () => {
+    const tables: Tables = { }, wide: Tables = {};
+    for (let i = 0; i < 5000; i++) { tables[`entity${i}_rec`] = "row_id* parent_row_id a b"; wide[`entity${i}_rec`] = `row_id${i}* parent_x a b`; }
+    const ms = (t: Tables) => { const idx = schema("pg", t), g = new JoinGraph(idx), t0 = performance.now(); g.finish(); return performance.now() - t0; };
+    // 6-13 s before (review 2026-12-16): every table's column was compared with every table's key.
+    expect(ms(tables)).toBeLessThan(1500);
+    expect(ms(wide)).toBeLessThan(1500);
+  });
+  it.each([1, 2, 3])("forty CTEs that read one another %s times over are each read once", (refs) => {
+    const ctes = ["c0 AS (SELECT o.id, o.customer_id FROM orders o)"];
+    for (let i = 1; i < 40; i++) ctes.push(`c${i} AS (SELECT x0.id, x${Math.min(1, refs - 1)}.customer_id FROM ${Array.from({ length: refs }, (_, k) => `c${i - 1} x${k}${k ? " ON x0.id = x0.id" : ""}`).join(" JOIN ")})`);
+    const idx = schema("pg", SHOP, SHOP_FKS), sql = `WITH ${ctes.join(",\n")}\nSELECT * FROM c39 x JOIN `;
+    const t0 = performance.now();
+    expect(texts("pg", `${sql}|`, idx)).toContain("customers cus ON x.customer_id = cus.id"); // through all forty
+    const first = performance.now() - t0;
+    const t1 = performance.now();
+    for (let i = 0; i < 10; i++) texts("pg", `${sql}|${"x".repeat(i)}`, idx);
+    expect([first < 500, (performance.now() - t1) / 10 < 100]).toEqual([true, true]); // seconds before
   });
   it("a table with thousands of children lists a bounded number, and the statement's own first", () => {
     const tables: Tables = { customers: "id*" }, fks: Fk[] = [];

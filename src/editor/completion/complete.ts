@@ -2,9 +2,9 @@
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
-import { betweenRows, joinListStart, joinRows, joinWords, onAnswer, onPlace, wantedNames, writtenPairs, type OnSource } from "./joins";
+import { betweenRows, joinReach, joinRows, joinWords, onAnswer, onPlace, onReach, wantedNames, writtenPairs, type OnSource } from "./joins";
 import { joinGraph } from "./joinGraph";
-import { ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
+import { cteReadable, ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
@@ -1540,13 +1540,11 @@ class Builder {
     return { ref: this.refText(t), columns, key: t.alias !== undefined ? this.relKey(t.alias, t.aliasQuoted) : this.relKey(t.name, t.quoted), ...(hit ? { obj: hit.obj } : {}) };
   }
 
-  /** The tables before the cursor in the FROM it is in, first to last. */
-  private joinLevel(at: number): TableInScope[] {
-    // Not the table an INSERT writes: what comes after its FROM (an UPDATE's and a MERGE's own table joins).
-    const from = joinListStart(getStream(this.region.text, this.dialect).code, at) + this.region.base;
-    const before = this.ctx.tablesInScope.filter((t) => (t.offset ?? 0) > from && (t.offset ?? 0) < this.ctx.prefixStart && !this.hidden(t));
-    const level = this.nearestTable()?.depth ?? 0;
-    return before.filter((t) => (t.depth ?? 0) === level).sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0));
+  /** The tables of the query the cursor is in between two offsets of its text, before the cursor, first to last. */
+  private tablesBetween(from: number, to: number): TableInScope[] {
+    const { base } = this.region, level = this.nearestTable()?.depth ?? 0;
+    const at = (t: TableInScope) => (t.offset ?? 0) - base;
+    return this.ctx.tablesInScope.filter((t) => at(t) >= from && at(t) < Math.min(to, this.ctx.prefixStart - base) && (t.depth ?? 0) === level && !this.hidden(t)).sort((a, b) => at(a) - at(b));
   }
 
   /** `JOIN <table> <alias> ON <condition>` rows (joins.ts): the alias is one placeholder, so renaming it renames the condition too. */
@@ -1556,12 +1554,12 @@ class Builder {
     const T = getStream(this.region.text, dialect).code, { base } = this.region;
     let at = lastStartingBefore(T, ctx.prefixStart - base);
     while (isPunct(T[at], ".")) at -= 2; // `JOIN dbo.|`
-    const level = this.joinLevel(at);
+    const level = this.tablesBetween(joinReach(T, at, dialect).from, Infinity);
     if (!level.length) return;
     const here = new Set(level.filter((t) => t.isCte).map((t) => this.relKey(t.name, t.quoted)));
     const rows = joinRows({
       env: this.joinEnv, sources: level.map((t) => this.joinSource(t)), words: joinWords(T, at), schema, aliasMask: this.aliasMask,
-      ctes: ctx.ctes.filter((c) => !here.has(this.relKey(c.name, c.quoted))).map((c) => ({ name: c.name, source: this.joinSource({ ...c, isCte: true, isDerived: false }) })),
+      ctes: ctx.ctes.filter((c) => !here.has(this.relKey(c.name, c.quoted)) && cteReadable(T, c.bodyOpen, at)).map((c) => ({ name: c.name, quoted: !!c.quoted, source: this.joinSource({ ...c, isCte: true, isDerived: false }) })),
       taken: this.takenNames(),
       written: writtenPairs(T, ctx.statementStart - base, ctx.statementEnd - base, dialect),
       wanted: wantedNames(T, ctx.statementStart - base, ctx.statementEnd - base, dialect, ctx.references ?? new Set()),
@@ -1578,17 +1576,19 @@ class Builder {
     const T = getStream(this.region.text, dialect).code;
     let at = lastStartingBefore(T, ctx.prefixStart - this.region.base);
     while (isPunct(T[at], ".")) at -= 2; // `ON o.|`
-    const place = onPlace(T, at, dialect);
-    const level = this.joinLevel(at);
-    if (!place || level.length < 2) return [];
-    const sources = level.map((t) => this.joinSource(t));
-    const { rows, columns } = onAnswer(sources[sources.length - 1], sources.slice(0, -1), place, dialect);
+    const place = onPlace(T, at, dialect, T[lastStartingBefore(T, ctx.prefixStart - this.region.base + ctx.prefix.length) + 1]);
+    const reach = place && onReach(T, place.on, dialect);
+    if (!place || !reach) return [];
+    const joined = this.tablesBetween(T[reach.join].end, T[place.on].start), right = joined.map((t) => this.joinSource(t));
+    const left = this.tablesBetween(reach.from, T[reach.join].start).map((t) => this.joinSource(t));
+    if (!left.length || !right.length) return [];
+    const { rows, columns } = onAnswer(right, left, place, dialect);
     if (ctx.qualifier === undefined) for (const row of rows) this.cands.push({ ...row, kind: "snippet", isSnippet: false, group: 0 });
-    // Nothing links the two, right after ON: a table between them.
-    const last = level[level.length - 1], { base } = this.region, target = (last.offset ?? 0) - base;
-    if (ctx.qualifier === undefined && !rows.length && at === place.on) {
-      for (const row of betweenRows(sources[sources.length - 1], sources.slice(0, -1), {
-        env: this.joinEnv, taken: this.takenNames(), aliasMask: this.aliasMask, words: joinWords(T, lastStartingBefore(T, target)), table: (o) => this.joinTarget(o), target, on: T[at].start,
+    // Nothing links the two, right after ON: a table between them, where one table was written right after the JOIN.
+    const { base } = this.region, words = joinWords(T, reach.join), target = T[reach.join + 1].start;
+    if (ctx.qualifier === undefined && !rows.length && at === place.on && words.length && right.length === 1 && joined[0].offset === target + base) {
+      for (const row of betweenRows(right[0], left, {
+        env: this.joinEnv, taken: this.takenNames(), aliasMask: this.aliasMask, words, table: (o) => this.joinTarget(o), target, on: T[at].start,
       })) this.cands.push({ ...row, kind: "snippet", group: 0, replaceFrom: row.replaceFrom! + base });
     }
     return columns;

@@ -9,7 +9,7 @@ import { suggestAlias } from "./alias";
 import { isWord } from "./expressionStart";
 import type { Token } from "./lexer";
 import { W, isPunct, lastStartingBefore } from "./scanner";
-import { isLinkTable, joinGraph, singleKeys, singular, tableColumnsOf, wordsOf, type JoinGraph, type Link, type LinkKind } from "./joinGraph";
+import { isLinkTable, joinGraph, singleKeys, singulars, tableColumnsOf, wordsOf, type JoinGraph, type Link, type LinkKind } from "./joinGraph";
 import { chainAt, columnKey, isId, ownColumns, type Origin, type Source, type SourceColumn, type SourceEnv } from "./joinSources";
 import { escapeSnippetText } from "./surround";
 import type { SchemaIndex } from "./types";
@@ -155,7 +155,7 @@ export function wantedNames(T: Token[], from: number, to: number, dialect: Diale
 export function aliasReads(alias: string, name: string, role: readonly string[] = []): number {
   const a = alias.toLowerCase(), w = wordsOf(name), whole = w.join("");
   if (a === name.toLowerCase()) return 4;
-  if (a === w.map((x) => x[0]).join("") || a === suggestAlias(name) || singular(whole) === a || (role.length && a === role.map((x) => x[0]).join(""))) return 3;
+  if (a === w.map((x) => x[0]).join("") || a === suggestAlias(name) || singulars(whole).includes(a) || (role.length && a === role.map((x) => x[0]).join(""))) return 3;
   if (whole.startsWith(a) || w.some((x) => x.startsWith(a)) || role.some((x) => x.startsWith(a))) return 2;
   if (!w.some((x) => x[0] === a[0])) return 0;
   let at = 0;
@@ -212,7 +212,7 @@ export interface JoinPlace {
   /** The statement's pairs (writtenPairs): a table joined through one is not offered through it first again. */
   written: readonly [string, string][];
   /** The statement's CTEs that are not joined there yet, by name. */
-  ctes: readonly { name: string; source: Source }[];
+  ctes: readonly { name: string; quoted: boolean; source: Source }[];
   /** Names (lower case) no generated alias may take. */
   taken: ReadonlySet<string>;
   wanted: readonly Wanted[];
@@ -233,6 +233,8 @@ const JOIN_WORDS = new Set([
 ]);
 /** Joins that take no ON. */
 const NO_CONDITION = new Set(["CROSS", "NATURAL", "POSITIONAL", "APPLY", "ARRAY", "PASTE"]);
+/** Joins whose right table is not there for the next one: no second join hangs on it. */
+const HIDES_RIGHT = new Set(["SEMI", "ANTI"]);
 
 /** The words of the join that the token at `i` ends, first to last: `LEFT OUTER JOIN`, `ANY LEFT JOIN`. */
 export function joinWords(T: readonly Token[], i: number): string[] {
@@ -241,14 +243,70 @@ export function joinWords(T: readonly Token[], i: number): string[] {
   return out;
 }
 
-/** Where the list of tables that the token at `i` is in starts: the offset of its FROM, UPDATE or MERGE; -1 for none. */
-export function joinListStart(T: readonly Token[], i: number): number {
-  for (let depth = 0, n = 0; i >= 0 && n < 4096; i--, n++) {
-    if (isPunct(T[i], ")")) depth++;
-    else if (isPunct(T[i], "(")) { if (depth > 0) depth--; } else if (isPunct(T[i], ";")) break;
-    else if (depth === 0 && isWord(T, i) && (W(T[i]) === "UPDATE" || W(T[i]) === "MERGE" || (W(T[i]) === "FROM" && W(T[i - 1]) !== "DISTINCT"))) return T[i].start;
+/** `USING` before a table (MERGE, DELETE), not the columns of a join. */
+function usingTables(T: readonly Token[], i: number): boolean {
+  for (let j = i - 1, depth = 0, n = 0; j >= 0 && n < 4096; j--, n++) {
+    if (isPunct(T[j], ")")) depth++;
+    else if (isPunct(T[j], "(")) { if (depth-- === 0) return false; } else if (isPunct(T[j], ";")) return false;
+    else if (depth === 0 && isWord(T, j)) {
+      const w = W(T[j]);
+      if (w === "DELETE" || (w === "MERGE" && W(T[j + 1]) !== "JOIN")) return true;
+      if (w === "JOIN" || w === "STRAIGHT_JOIN" || w === "SELECT" || w === "ON") return false;
+    }
   }
-  return -1;
+  return false;
+}
+
+/** What a join sees: the tables between `from` and `join` on its left, those between `join` and `to` on its right (offsets). */
+export interface JoinReach {
+  from: number;
+  /** The token of the JOIN, or of the USING whose table a MERGE's ON is about. */
+  join: number;
+}
+
+/**
+ * The reach of the JOIN at `i` (a word after it, as LATERAL, counts as it). A comma, an opened parenthesis and a JOIN that
+ * waits for its own ON each start anew: a table before them has no meaning in this one's condition. Not so in SQLite, where
+ * a comma is a join like the others, nor for a JOIN without ON in MySQL, which takes it as CROSS JOIN.
+ */
+export function joinReach(T: readonly Token[], i: number, dialect: Dialect): JoinReach {
+  const join = i, loose = dialect === "sqlite" || dialect === "mySql";
+  while (i >= 0 && isWord(T, i) && (JOIN_WORDS.has(W(T[i])) || W(T[i]) === "LATERAL")) i--;
+  for (let depth = 0, open = 0, n = 0; i >= 0 && n < 4096; i--, n++) {
+    const t = T[i];
+    if (isPunct(t, ")")) depth++;
+    else if (isPunct(t, "(")) { if (depth-- === 0) return { from: t.end, join }; } else if (isPunct(t, ";")) break;
+    else if (depth > 0) continue;
+    else if (isPunct(t, ",")) { if (dialect !== "sqlite") return { from: t.end, join }; } else if (isWord(T, i)) {
+      const w = W(t);
+      if (w === "UPDATE" || (w === "MERGE" && W(T[i + 1]) !== "JOIN") || (w === "FROM" && W(T[i - 1]) !== "DISTINCT" && W(T[i - 1]) !== "SYSTEM_TIME")) return { from: t.end, join };
+      if (w === "USING" && usingTables(T, i)) return { from: t.end, join };
+      if (w === "ON" || w === "USING") open++;
+      else if ((w === "JOIN" || w === "STRAIGHT_JOIN") && !joinWords(T, i).some((x) => NO_CONDITION.has(x))) {
+        if (open > 0) open--; else if (!loose) return { from: t.end, join };
+      }
+    }
+  }
+  return { from: Infinity, join };
+}
+
+/** The reach of the join the ON at `on` belongs to: the nearest one before it that has no ON yet; undefined for none. */
+export function onReach(T: readonly Token[], on: number, dialect: Dialect): JoinReach | undefined {
+  for (let i = on - 1, depth = 0, open = 0, n = 0; i >= 0 && n < 4096; i--, n++) {
+    const t = T[i];
+    if (isPunct(t, ")")) depth++;
+    else if (isPunct(t, "(")) { if (depth-- === 0) return undefined; } else if (isPunct(t, ";")) return undefined;
+    else if (depth > 0) continue;
+    else if (isPunct(t, ",")) { if (dialect !== "sqlite") return undefined; } else if (isWord(T, i)) {
+      const w = W(t);
+      // `MERGE INTO t USING s ON`: the source with the target.
+      if (w === "USING" && open === 0 && usingTables(T, i)) return { from: 0, join: i };
+      if (w === "FROM" && W(T[i - 1]) !== "DISTINCT" && W(T[i - 1]) !== "SYSTEM_TIME") return undefined;
+      if (w === "ON" || w === "USING") open++;
+      else if ((w === "JOIN" || w === "STRAIGHT_JOIN") && !joinWords(T, i).some((x) => NO_CONDITION.has(x)) && open-- === 0) return joinReach(T, i, dialect);
+    }
+  }
+  return undefined;
 }
 
 /** Tables whose conditions with one source are worked out, and rows. */
@@ -261,11 +319,17 @@ const kindText = (c: Condition): string =>
 
 /** The rows of `JOIN |`: each table, view or CTE that links to the statement's, its alias and its condition, best first. */
 export function joinRows(p: JoinPlace): JoinRow[] {
-  if (!p.sources.length || p.words.some((w) => NO_CONDITION.has(w))) return [];
+  // An ASOF join's condition needs a `>=` no key tells; after LATERAL comes a query or a function (no words of a join).
+  if (!p.sources.length || !p.words.length || p.words.some((w) => NO_CONDITION.has(w) || w === "ASOF")) return [];
   return new JoinList(p).rows();
 }
 
-interface Ranked { row: JoinRow; key: number[] }
+interface Ranked {
+  row: JoinRow;
+  key: number[];
+  /** The columns of the table between that a row of two joins takes. */
+  over?: string;
+}
 interface Chosen { alias: string; quoted: boolean; reads: number }
 
 class JoinList {
@@ -292,15 +356,18 @@ class JoinList {
         for (const c of conditions(from, to)) if (c.kind !== "same" || !from.obj || this.chosen(o.name, to, c)) this.direct(from, at, o.name, to, c, o);
       }
       if (this.p.schema === undefined) {
-        for (const cte of this.p.ctes) for (const c of conditions(from, cte.source).slice(0, 2)) this.direct(from, at, cte.name, cte.source, c);
-        this.through(from, at);
+        for (const cte of this.p.ctes) for (const c of conditions(from, cte.source).slice(0, 2)) this.direct(from, at, cte.name, cte.source, c, undefined, cte.quoted);
+        if (!this.p.words.some((w) => HIDES_RIGHT.has(w))) this.through(from, at);
       }
     });
     this.ranked.sort((a, b) => {
       for (let i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return a.key[i] - b.key[i];
       return 0;
     });
-    return this.ranked.slice(0, MAX_ROWS).map((r, order) => ({ ...r.row, order }));
+    // The list shows one row of a label: two ways to the same table say which columns they take.
+    const labels = new Map<string, number>();
+    for (const { row } of this.ranked) labels.set(row.label, (labels.get(row.label) ?? 0) + 1);
+    return this.ranked.slice(0, MAX_ROWS).map(({ row, over }, order) => ({ ...row, order, ...(over && labels.get(row.label)! > 1 ? { label: `${row.label} (${over})` } : {}) }));
   }
 
   /** The ones that may be listed: of the typed schema and for the typed word; of more than MAX_NEAR, those the statement may mean. */
@@ -379,15 +446,15 @@ class JoinList {
     }));
   }
 
-  /** `o`: the table itself; without it a CTE. */
-  private direct(from: OnSource, at: number, name: string, to: Source, c: Condition, o?: SnapObject): void {
+  /** `o`: the table itself; without it a CTE (`quoted`: its name is written so). */
+  private direct(from: OnSource, at: number, name: string, to: Source, c: Condition, o?: SnapObject, quoted = false): void {
     const chosen = this.chosen(name, to, c);
-    const own = this.p.env.written(name, false);
+    const own = o ? this.p.env.stored(name) : this.p.env.written(name, quoted);
     // A CTE, and a table the statement calls by its name, take no alias.
     const bare = chosen?.reads === 4 || (!o && !chosen);
     const alias = bare ? own : this.alias(name, chosen);
     const target = o ? this.p.target(o) : own;
-    const label = `${name} ON ${c.pairs.map(([x, y]) => `${from.ref}.${x.text} = ${alias}.${y.text}`).join(" AND ")}`;
+    const label = `${this.called(o, from) ?? name} ON ${c.pairs.map(([x, y]) => `${from.ref}.${x.text} = ${alias}.${y.text}`).join(" AND ")}`;
     if (this.seen.has(`${target}|${label}`)) return;
     this.seen.add(`${target}|${label}`);
     const ph = bare ? escapeSnippetText(alias) : `\${1:${escapeSnippetText(alias)}}`;
@@ -404,6 +471,12 @@ class JoinList {
     });
   }
 
+  /** A table of another schema than the one it joins (or, to a query, not reached by its name) is listed with its schema. */
+  private called(o: SnapObject | undefined, from: Source): string | undefined {
+    if (!o || this.p.schema !== undefined) return o?.name;
+    return (from.obj ? from.obj.schema !== o.schema : this.p.target(o) !== this.p.env.stored(o.name)) ? `${o.schema}.${o.name}` : o.name;
+  }
+
   /** `JOIN user_roles ur ON … JOIN roles r ON …`: a table one link table away. */
   private through(from: Source, at: number): void {
     if (!from.obj) return;
@@ -416,8 +489,7 @@ class JoinList {
         const end = this.table(second.parent);
         const chosen = this.chosen(second.parent.name, end);
         if (this.joined.has(second.parent) && !chosen) continue;
-        const c1 = conditions(from, mid).find((c) => c.kind === first.kind && c.name === first.name && !c.up);
-        const c2 = conditions(mid, end).find((c) => c.kind === second.kind && c.name === second.name && c.up);
+        const c1 = linkCondition(first, mid, from, false), c2 = linkCondition(second, mid, end, true);
         if (!c1 || !c2) continue;
         rows++;
         const m = this.alias(first.child.name, undefined);
@@ -427,15 +499,30 @@ class JoinList {
           `${esc(this.p.target(first.child))} ${a} ON ${condition(c1, esc(from.ref), a, esc)}\n${this.p.words.join(" ") || "JOIN"} ${esc(this.p.target(second.parent))} ${b} ON ${condition(c2, a, b, esc)}`;
         this.ranked.push({
           row: {
-            label: `${second.parent.name} through ${first.child.name}`, detail: `2 JOINs · ${write(m, e, (s) => s).replace("\n", " ")}`, isSnippet: true, order: 0,
+            label: `${this.called(second.parent, from)} through ${this.called(first.child, from)}`, detail: `2 JOINs · ${write(m, e, (s) => s).replace("\n", " ")}`, isSnippet: true, order: 0,
             insertText: write(pm, pe, escapeSnippetText), match: [second.parent.name, `${second.parent.schema}.${second.parent.name}`], usageKeys: [second.parent.name.toLowerCase()],
           },
-          key: [...this.key(chosen, false, 9, c1, at)],
+          key: this.key(chosen, false, 9, c1, at),
+          over: over(first, second),
         });
       }
     }
   }
 }
+
+/** The condition a link says between two tables; `up`: the pointing one is the first. */
+function linkCondition(l: Link, child: Source, parent: Source, up: boolean): Condition | undefined {
+  const pairs: [SourceColumn, SourceColumn][] = [];
+  for (const [c, p] of l.pairs) {
+    const x = child.columns.find((k) => k.name === c), y = parent.columns.find((k) => k.name === p);
+    if (!x || !y) return undefined;
+    pairs.push(up ? [x, y] : [y, x]);
+  }
+  return { kind: l.kind, name: l.name, pairs, up };
+}
+
+/** The columns of a link table that two links take. */
+const over = (first: Link, second: Link): string => [...first.pairs, ...second.pairs].map(([c]) => c).join(", ");
 
 /** The condition as snippet text: `a` and `b` are written already, the column names are not. */
 const condition = (c: Condition, a: string, b: string, esc: (s: string) => string = escapeSnippetText): string =>
@@ -451,10 +538,30 @@ export interface OnPlace {
   written: [string, string][];
   /** The column before the `=` that ends the text before the cursor. */
   left?: string[];
+  /** A whole condition can start at the cursor: after ON, AND, OR, NOT and their parentheses, not after an operator or a column. */
+  starts: boolean;
 }
 
-/** The ON condition the token at `i` is the last of; undefined when it is in none. */
-export function onPlace(T: readonly Token[], i: number, dialect: Dialect): OnPlace | undefined {
+/** A condition starts after the token at `i`, in the ON condition from `on`. */
+function conditionStarts(T: readonly Token[], on: number, i: number): boolean {
+  while (i > on && isPunct(T[i], "(")) i--;
+  if (i === on) return true;
+  if (!isWord(T, i)) return false;
+  const w = W(T[i]);
+  if (w !== "AND") return w === "OR" || w === "NOT";
+  // `a BETWEEN 1 AND |`: the second bound.
+  for (let j = i - 1, depth = 0; j > on; j--) {
+    if (isPunct(T[j], ")")) depth++;
+    else if (isPunct(T[j], "(")) { if (depth-- === 0) break; } else if (depth === 0 && isWord(T, j)) {
+      if (W(T[j]) === "BETWEEN") return false;
+      if (W(T[j]) === "AND" || W(T[j]) === "OR") break;
+    }
+  }
+  return true;
+}
+
+/** The ON condition the token at `i` is the last of (`next`: what follows the cursor); undefined when it is in none. */
+export function onPlace(T: readonly Token[], i: number, dialect: Dialect, next?: Token): OnPlace | undefined {
   let on = -1;
   for (let j = i, depth = 0, n = 0; j >= 0 && n < 512; j--, n++) {
     if (isPunct(T[j], ")")) depth++;
@@ -467,7 +574,7 @@ export function onPlace(T: readonly Token[], i: number, dialect: Dialect): OnPla
     }
   }
   if (on < 0) return undefined;
-  const out: OnPlace = { on, written: [] };
+  const out: OnPlace = { on, written: [], starts: conditionStarts(T, on, i) && next?.kind !== "operator" && !isPunct(next, ".") };
   const keys = (parts: readonly Token[]) => parts.map((t) => nameKey(t.value, t.kind === "qident", dialect));
   for (let j = on + 1; j <= i; j++) {
     if (T[j].kind !== "operator" || T[j].value !== "=") continue;
@@ -490,26 +597,28 @@ export function betweenRows(
   last: OnSource, others: readonly OnSource[], p: { env: SourceEnv; taken: ReadonlySet<string>; aliasMask: string; words: readonly string[]; table(o: SnapObject): string; target: number; on: number },
 ): JoinRow[] {
   const { idx } = p.env, g = joinGraph(idx);
-  const rows: JoinRow[] = [];
-  if (!last.obj) return rows;
+  const rows: (JoinRow & { over: string })[] = [];
+  // Nothing hangs on the table between after a SEMI or ANTI join, and an ASOF join needs a condition no key tells.
+  if (!last.obj || p.words.some((w) => HIDES_RIGHT.has(w) || w === "ASOF")) return [];
   const ends = g.to(last.obj).filter((l) => l.kind !== "name" && isLinkTable(l.child, g)).slice(0, MAX_BETWEEN);
   for (const other of [...others].reverse()) for (const second of ends) {
-    const first = other.obj && g.to(other.obj).find((l) => l.child === second.child && l !== second && l.kind !== "name");
-    if (!first || rows.length >= MAX_THROUGH) continue;
-    const mid: Source = { ref: "", obj: second.child, columns: ownColumns({ obj: second.child, idx }, p.env) };
-    const c1 = conditions(other, mid).find((c) => c.kind === first.kind && c.name === first.name && !c.up);
-    const c2 = conditions(mid, last).find((c) => c.kind === second.kind && c.name === second.name && c.up);
-    if (!c1 || !c2) continue;
-    const alias = suggestAlias(second.child.name, p.taken, p.aliasMask);
-    const write = (a: string, esc: (s: string) => string) =>
-      `${esc(p.table(second.child))} ${a} ON ${condition(c1, esc(other.ref), a, esc)}\n${p.words.join(" ") || "JOIN"} ${esc(p.env.text.slice(p.target, p.on))}ON ${condition(c2, a, esc(last.ref), esc)}`;
-    const shownAs = write(alias, (s) => s).replace("\n", " ");
-    rows.push({
-      label: `through ${second.child.name}`, detail: `2 JOINs · ${shownAs}`, insertText: write(`\${1:${escapeSnippetText(alias)}}`, escapeSnippetText), isSnippet: true,
-      match: [`through ${second.child.name}`, second.child.name], order: rows.length, replaceFrom: p.target,
-    });
+    const firsts = other.obj ? g.to(other.obj).filter((l) => l.child === second.child && l !== second && l.kind !== "name") : [];
+    for (const first of firsts) {
+      if (rows.length >= MAX_THROUGH) break;
+      const mid: Source = { ref: "", obj: second.child, columns: ownColumns({ obj: second.child, idx }, p.env) };
+      const c1 = linkCondition(first, mid, other, false), c2 = linkCondition(second, mid, last, true);
+      if (!c1 || !c2) continue;
+      const alias = suggestAlias(second.child.name, p.taken, p.aliasMask);
+      const write = (a: string, esc: (s: string) => string) =>
+        `${esc(p.table(second.child))} ${a} ON ${condition(c1, esc(other.ref), a, esc)}\n${p.words.join(" ") || "JOIN"} ${esc(p.env.text.slice(p.target, p.on))}ON ${condition(c2, a, esc(last.ref), esc)}`;
+      const shownAs = write(alias, (s) => s).replace("\n", " ");
+      rows.push({
+        label: `through ${second.child.name}`, detail: `2 JOINs · ${shownAs}`, insertText: write(`\${1:${escapeSnippetText(alias)}}`, escapeSnippetText), isSnippet: true,
+        match: [`through ${second.child.name}`, second.child.name], order: rows.length, replaceFrom: p.target, over: over(first, second),
+      });
+    }
   }
-  return rows;
+  return rows.map(({ over: columns, ...row }) => (rows.some((x) => x.over !== columns && x.label === row.label) ? { ...row, label: `${row.label} (${columns})` } : row));
 }
 
 /** A source of an ON, with the key its columns' qualifier is compared by. */
@@ -523,25 +632,26 @@ export interface OnAnswer {
 }
 
 /**
- * After ON: `last` is the table being joined, `others` the ones before it. Where an operand starts: the conditions that are
- * not written yet. After `a.x =`: the columns it is equal to, and no whole condition, which cannot stand there.
+ * After ON: `right` are the tables being joined (several where the join is of a parenthesised one), `left` the ones before
+ * them. Where a condition starts: those that are not written yet. Elsewhere only columns: after `a.x =` the ones it is equal
+ * to.
  */
-export function onAnswer(last: OnSource, others: readonly OnSource[], place: OnPlace, dialect: Dialect): OnAnswer {
+export function onAnswer(right: readonly OnSource[], left: readonly OnSource[], place: OnPlace, dialect: Dialect): OnAnswer {
   const key = (s: OnSource, c: SourceColumn) => `${s.key}.${columnKey(c, dialect)}`;
-  const ways = others.flatMap((other, i) => conditions(last, other).map((c) => ({ c, other, at: others.length - i })));
-  const order = (w: (typeof ways)[number]) => (w.other.obj && w.other.obj === last.obj ? roleOrder(w.c, last.ref, w.other.ref) : 1);
+  const ways = [...right].reverse().flatMap((last) => left.flatMap((other, i) => conditions(last, other).map((c) => ({ c, last, other, at: left.length - i }))));
+  const order = (w: (typeof ways)[number]) => (w.other.obj && w.other.obj === w.last.obj ? roleOrder(w.c, w.last.ref, w.other.ref) : 1);
   ways.sort((a, b) => RANK[a.c.kind] - RANK[b.c.kind] || a.at - b.at || order(a) - order(b));
   const columns = new Set<string>();
   if (place.left) {
     const name = place.left[place.left.length - 1];
     const is = (s: OnSource, c: SourceColumn) => columnKey(c, dialect) === name && (place.left!.length === 1 || s.key === place.left![place.left!.length - 2]);
-    for (const { c, other } of ways) for (const [x, y] of c.pairs) {
+    for (const { c, last, other } of ways) for (const [x, y] of c.pairs) {
       if (is(last, x)) columns.add(`${other.ref}.${y.text}`);
       else if (is(other, y)) columns.add(`${last.ref}.${x.text}`);
     }
     // Nothing links it: the column of its name on the other side, the table being joined first.
-    const all = [last, ...others], of = all.find((s) => s.columns.some((c) => is(s, c)));
-    if (of) for (const s of of === last ? [...others].reverse() : [last]) {
+    const of = [...right, ...left].find((s) => s.columns.some((c) => is(s, c)));
+    if (of) for (const s of [...(right.includes(of) ? left : right)].reverse()) {
       const c = s.columns.find((x) => x.name.toLowerCase() === name.toLowerCase());
       if (c) columns.add(`${s.ref}.${c.text}`);
     }
@@ -549,7 +659,7 @@ export function onAnswer(last: OnSource, others: readonly OnSource[], place: OnP
   }
   const written = new Set(place.written.flatMap(([a, b]) => [`${a}=${b}`, `${b}=${a}`]));
   const rows = new Map<string, JoinRow>();
-  for (const { c, other } of ways) {
+  for (const { c, last, other } of ways) {
     const open = c.pairs.filter(([x, y]) => !written.has(`${key(last, x)}=${key(other, y)}`));
     // Another way to join the same two, once one is written, is no next condition.
     if (!open.length || (written.size && open.length === c.pairs.length)) continue;
@@ -557,5 +667,5 @@ export function onAnswer(last: OnSource, others: readonly OnSource[], place: OnP
     const text = open.map(([x, y]) => `${last.ref}.${x.text} = ${other.ref}.${y.text}`).join(" AND ");
     if (!rows.has(text)) rows.set(text, { label: text, detail: kindText(c), insertText: text, isSnippet: false, match: [text, `${other.ref}.${text}`], order: rows.size });
   }
-  return { rows: [...rows.values()], columns: [...columns] };
+  return { rows: place.starts ? [...rows.values()] : [], columns: [...columns] };
 }

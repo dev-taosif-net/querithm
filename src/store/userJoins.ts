@@ -3,7 +3,7 @@
 import { create } from "zustand";
 import type { UserJoin } from "../ipc/contract";
 import type { DeclaredJoin } from "../editor/completion/types";
-import { rpc } from "../ipc/client";
+import { RpcError, rpc } from "../ipc/client";
 
 /** After a failed read, completion's questions (one a keystroke) wait this long before another. */
 export const JOINS_RETRY_MS = 30_000;
@@ -21,6 +21,8 @@ interface UserJoinState {
 export const userJoinsKey = (profileId: string, database: string): string => `${profileId}|${database}`;
 const NONE: readonly UserJoin[] = [];
 const reading = new Map<string, Promise<void>>();
+/** Joins removed here while their list was read: the answer may still have them. */
+const removed = new Map<string, Set<string>>();
 
 export const useUserJoins = create<UserJoinState>((set, get) => {
   const put = (key: string, change: (e: Entry) => Entry) => set((s) => ({ entries: { ...s.entries, [key]: change(s.entries[key] ?? { joins: NONE, loaded: false }) } }));
@@ -31,11 +33,15 @@ export const useUserJoins = create<UserJoinState>((set, get) => {
       if (!force && (e?.loaded || (e?.failedAt !== undefined && Date.now() - e.failedAt < JOINS_RETRY_MS))) return Promise.resolve();
       const running = reading.get(key);
       if (running) return running;
+      const before = new Set(e?.joins.map((j) => j.id));
+      removed.set(key, new Set());
       const p = new Promise<UserJoin[]>((resolve) => resolve(rpc("join.list", { profileId, database })))
-        // One added while the list was read is in it, or kept beside it.
-        .then((joins) => put(key, (now) => ({ joins: [...(joins ?? []), ...now.joins.filter((j) => !joins?.some((x) => x.id === j.id))], loaded: true })))
+        // One added while the list was read is in it, or kept beside it; one another window removed goes.
+        .then((joins) => put(key, (now) => ({
+          joins: [...(joins ?? []).filter((j) => !removed.get(key)?.has(j.id)), ...now.joins.filter((j) => !before.has(j.id) && !joins?.some((x) => x.id === j.id))], loaded: true,
+        })))
         .catch((err: unknown) => put(key, (now) => ({ ...now, error: err instanceof Error ? err.message : String(err), failedAt: Date.now() })))
-        .finally(() => reading.delete(key));
+        .finally(() => { reading.delete(key); removed.delete(key); });
       reading.set(key, p);
       return p;
     },
@@ -45,8 +51,14 @@ export const useUserJoins = create<UserJoinState>((set, get) => {
       return saved;
     },
     async remove(join) {
-      await rpc("join.delete", { id: join.id });
-      put(userJoinsKey(join.profileId, join.database), (e) => ({ ...e, joins: e.joins.filter((j) => j.id !== join.id) }));
+      const key = userJoinsKey(join.profileId, join.database);
+      try {
+        await rpc("join.delete", { id: join.id });
+      } catch (e) {
+        if (!(e instanceof RpcError && e.appCode === "notFound")) throw e; // another window removed it: gone is gone
+      }
+      removed.get(key)?.add(join.id);
+      put(key, (e) => ({ ...e, joins: e.joins.filter((j) => j.id !== join.id) }));
     },
   };
 });

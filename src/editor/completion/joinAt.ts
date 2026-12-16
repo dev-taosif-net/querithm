@@ -4,7 +4,7 @@ import type { Dialect, SnapObject } from "../../ipc/contract";
 import { nameKey } from "../../engines";
 import { detailsPending } from "../../ipc/snapObject";
 import { isWord } from "./expressionStart";
-import { getStream } from "./lexer";
+import { getStream, type Token } from "./lexer";
 import { joinGraph, singleKeys, tableColumnsOf } from "./joinGraph";
 import { onPlace } from "./joins";
 import { chainAt, isId } from "./joinSources";
@@ -13,9 +13,52 @@ import { synonymTarget, tableHit } from "./schemaIndex";
 import { sqlRegionAtOffset } from "./sqlRegion";
 import type { DeclaredJoin, SchemaIndex, TableInScope } from "./types";
 
-/** Words that end an ON condition, and those that make it more than equalities. */
-const ENDS = new Set(["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "STRAIGHT_JOIN", "OUTER", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "EXCEPT", "INTERSECT", "LIMIT", "WHEN", "SET", "WINDOW", "QUALIFY", "PREWHERE"]);
-const NOT_PLAIN = new Set(["OR", "NOT"]);
+/** Words that go on with a condition after `a.x = b.y`: it is more than that comparison. */
+const GOES_ON = new Set([
+  "OR", "XOR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "COLLATE", "AT", "DIV", "MOD", "ISNULL", "NOTNULL", "SIMILAR", "REGEXP", "RLIKE", "GLOB", "MATCH", "ESCAPE", "OVERLAPS", "MEMBER", "SOUNDS",
+]);
+
+/** An `a.x = b.y` of a condition: where its names and the whole of it are (token indexes, the ends not in it). */
+interface Term { left: [number, number]; right: [number, number] }
+
+/**
+ * The comparisons of the condition after the token `on`; undefined unless it is nothing but `a.x = b.y` terms joined by AND
+ * (parentheses around them allowed): an OR, a NOT, a literal, arithmetic or a function make it another condition than the
+ * one that would be remembered.
+ */
+function plainTerms(T: readonly Token[], on: number): Term[] | undefined {
+  const out: Term[] = [];
+  let i = on + 1;
+  const name = (): [number, number] | undefined => {
+    if (!isId(T[i])) return undefined;
+    const from = i++;
+    while (isPunct(T[i], ".") && isId(T[i + 1])) i += 2;
+    return [from, i];
+  };
+  const terms = (): boolean => {
+    for (;;) {
+      if (isPunct(T[i], "(")) {
+        i++;
+        if (!terms() || !isPunct(T[i], ")")) return false;
+        i++;
+      } else {
+        const left = name();
+        if (!left || T[i]?.kind !== "operator" || T[i].value !== "=") return false;
+        i++;
+        const right = name();
+        if (!right) return false;
+        out.push({ left, right });
+      }
+      if (W(T[i]) !== "AND" || !isWord(T, i)) return true;
+      i++;
+    }
+  };
+  if (!terms()) return undefined;
+  const next = T[i];
+  if (!next) return out;
+  if (next.kind === "keyword" || next.kind === "ident") return GOES_ON.has(next.upper) ? undefined : out;
+  return next.kind === "go" || isPunct(next, ")") || isPunct(next, ";") || isPunct(next, ",") ? out : undefined;
+}
 
 interface Side { t: TableInScope; obj: SnapObject; column: string }
 
@@ -29,16 +72,8 @@ export function joinToRemember(docText: string, docOffset: number, dialect: Dial
   const T = getStream(text, dialect).code;
   const place = onPlace(T, lastStartingBefore(T, offset + 1), dialect);
   if (!place) return null;
-  let end = place.on + 1;
-  for (let depth = 0; end < T.length; end++) {
-    const t = T[end];
-    if (isPunct(t, "(")) depth++;
-    else if (isPunct(t, ")")) { if (depth-- === 0) break; } else if (isPunct(t, ";")) break;
-    else if (depth === 0 && isWord(T, end)) {
-      if (ENDS.has(t.upper)) break;
-      if (NOT_PLAIN.has(W(t))) return null;
-    }
-  }
+  const terms = plainTerms(T, place.on);
+  if (!terms) return null;
   const tables = [...scan(text, T[place.on].end, dialect, schema).tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
   const side = (a: number, b: number): Side | undefined => {
     const parts = chainAt(T, a, b);
@@ -52,13 +87,9 @@ export function joinToRemember(docText: string, docOffset: number, dialect: Dial
     return obj && column && t ? { t, obj, column: column.name } : undefined;
   };
   const pairs: { a: Side; b: Side; from: number; to: number }[] = [];
-  for (let i = place.on + 1; i < end; i++) {
-    if (T[i].kind !== "operator" || T[i].value !== "=") continue;
-    let s = i - 1, e = i + 1;
-    while (s - 2 > place.on && isPunct(T[s - 1], ".") && isId(T[s - 2])) s -= 2;
-    while (e + 2 < end && isPunct(T[e + 1], ".") && isId(T[e + 2])) e += 2;
-    const a = side(s, i), b = side(i + 1, e + 1);
-    if (a && b && a.t !== b.t) pairs.push({ a, b, from: T[s].start, to: T[e].end });
+  for (const { left, right } of terms) {
+    const a = side(...left), b = side(...right);
+    if (a && b && a.t !== b.t) pairs.push({ a, b, from: T[left[0]].start, to: T[right[1] - 1].end });
   }
   const at = pairs.find((p) => offset >= p.from && offset <= p.to) ?? pairs[0];
   if (!at) return null;
@@ -77,13 +108,13 @@ export function joinToRemember(docText: string, docOffset: number, dialect: Dial
   const g = joinGraph(schema);
   const known = (from: SnapObject, to: SnapObject, c: string[], p: string[]) =>
     g.from(from).some((x) => x.kind !== "name" && x.parent === to && pairKey(x.pairs.map(([a]) => a), x.pairs.map(([, b]) => b)) === pairKey(c, p));
-  if (new Set(columns).size !== columns.length || known(child, parent, columns, refColumns) || known(parent, child, refColumns, columns)) return null;
+  if (new Set(columns).size !== columns.length || new Set(refColumns).size !== columns.length || known(child, parent, columns, refColumns) || known(parent, child, refColumns, columns)) return null;
   return { schema: child.schema, table: child.name, columns, refSchema: parent.schema, refTable: parent.name, refColumns };
 }
 
-/** `tickets.opened_by → employees.id`, its schemas only where they differ. */
-export function joinText(j: DeclaredJoin): string {
-  const apart = j.schema !== j.refSchema;
+/** `tickets.opened_by → employees.id`, its schemas only where they differ (or `always`, to tell it from another one's). */
+export function joinText(j: DeclaredJoin, always = false): string {
+  const apart = always || j.schema !== j.refSchema;
   const side = (schema: string, table: string, columns: readonly string[]) => `${apart ? `${schema}.` : ""}${table}.${columns.length > 1 ? `(${columns.join(", ")})` : columns[0]}`;
   return `${side(j.schema, j.table, j.columns)} → ${side(j.refSchema, j.refTable, j.refColumns)}`;
 }

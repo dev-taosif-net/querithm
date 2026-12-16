@@ -395,9 +395,12 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
     idx.namesDatabases = (databases) => nameDatabases(profileId, databases);
   }
   if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), gaveUp: (o) => detailsGaveUp(key, o), load: (objects) => loadDetails(key, objects) };
-  if (idx.objects.length >= NAME_INDEX_MIN) warmSoon(key, idx);
+  if (idx.objects.length >= WARM_MIN) warmSoon(key, idx);
   return idx;
 }
+
+/** Below this many objects, what is worked out ahead takes a millisecond or two at the first key that needs it. */
+const WARM_MIN = 100;
 
 /**
  * Sorts a large schema's names (about 100 ms for 100,000) a moment after they came, so the first key typed after FROM does
@@ -409,7 +412,7 @@ function warmSoon(key: string, idx: SchemaIndex): void {
     if (!held()) return;
     void Promise.all([import("../editor/completion/complete"), import("../editor/completion/joinGraph")]).then(([names, joins]) => {
       if (!held()) return;
-      names.warmNames(idx);
+      if (idx.objects.length >= NAME_INDEX_MIN) names.warmNames(idx);
       return joins.warmJoins(idx, held);
     }).catch(() => { /* the first key sorts them; joins say what the foreign keys do */ });
   }, 200);

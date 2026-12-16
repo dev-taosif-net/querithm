@@ -378,6 +378,7 @@ export class Splitter {
       case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "UPSERT":
         if (u === "UPSERT" && (!this.crdb || nu !== "INTO")) return false; // as the sidecar's splitter: CockroachDB's UPSERT INTO starts one
         if (this.withPending || this.explainPending) return false;
+        if (u === "MERGE" && nu === "JOIN") return false; // SQL Server's join hint: INNER MERGE JOIN t
         if (pu === "ON" && FK_ACTION.has(nu)) return false;
         if (u === "UPDATE" && pu === "KEY") return false; // MySQL INSERT … ON DUPLICATE KEY UPDATE
         return pu !== "COMMIT";
@@ -505,6 +506,7 @@ function isAnchorAt(T: Token[], j: number): boolean {
   // `TRUNCATE (` is MySQL's function (no TRUNCATE statement has a parenthesis next), and `THEN IF (` / `ELSE IF (` may
   // be MySQL's IF() in a CASE: the restart point moves back further, which is always safe (M16: the split began at the
   // function, and the statement lost its FROM).
+  if (u === "MERGE" && W(T[j + 1]) === "JOIN") return false;
   if (isPunct(T[j + 1], "(") && (u === "TRUNCATE" || (u === "IF" && (pu === "THEN" || pu === "ELSE")))) return false;
   // CockroachDB `CANCEL QUERIES IF EXISTS SELECT …`: the statement began before (moving the restart back is always safe).
   if ((u === "IF" || u === "SELECT") && CONTROL_WORDS.has(pu)) return false;
@@ -1668,6 +1670,7 @@ class Analyzer {
           break;
         }
         case "MERGE": {
+          if (W(T[i + 1]) === "JOIN") break;
           let j = this.skipTop(i + 1);
           if (W(T[j]) === "INTO") j++;
           this.mergeTarget = this.parseRefWithHints(j, "merge");
@@ -1982,7 +1985,7 @@ class Analyzer {
         // MySQL `ON DUPLICATE KEY UPDATE a = VALUES(a), |`: the function, still the SET list.
         case "VALUES": if ((top.clause !== "set" && !(top.fn !== "" && this.insert)) || this.dialect !== "mySql" || !isPunct(next, "(")) top.clause = "values"; break;
         case "DELETE": if (this.updateOk(i)) top.clause = "delete"; break;
-        case "MERGE": top.clause = "from"; break;
+        case "MERGE": if (W(next) !== "JOIN") top.clause = "from"; break;
         case "EXEC": case "EXECUTE": case "CALL":
           if (!this.pg && isPunct(next, "(")) { top.clause = "unknown"; break; }
           if (i > this.a && CONTINUATION_PREV.has(W(T[i - 1]))) break;

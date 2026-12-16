@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { UserJoin } from "../../ipc/contract";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
-vi.mock("../../ipc/client", () => ({ rpc, onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
+vi.mock("../../ipc/client", () => ({ rpc, onNotify: () => () => {}, shell: {}, RpcError: class extends Error { appCode?: string } }));
 import { useUi } from "../../store/ui";
 import { useUserJoins } from "../../store/userJoins";
 import { JoinsDialog } from "../JoinsDialog";
@@ -21,6 +21,19 @@ it("lists the table's joins first and removes one", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Remove tickets.by → people.id" }));
   await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
   expect(rpc).toHaveBeenLastCalledWith("join.delete", { id: "2" });
+});
+
+it("reads the list again on opening, tells two that differ in their schema apart, and keeps the focus after Remove", async () => {
+  useUserJoins.setState({ entries: { "p|db": { joins: [join("old", "gone")], loaded: true } } });
+  const joins = [join("1", "orders"), { ...join("2", "orders"), schema: "hr", refSchema: "hr" }, join("3", "tickets")];
+  rpc.mockImplementation((method: string) => Promise.resolve(method === "join.list" ? joins : undefined));
+  render(<JoinsDialog profileId="p" database="db" onClose={() => {}} />);
+  const rows = () => screen.queryAllByRole("listitem").map((li) => li.textContent);
+  await waitFor(() => expect(rows()).toEqual(["dbo.orders.by → dbo.people.idRemove", "hr.orders.by → hr.people.idRemove", "tickets.by → people.idRemove"]));
+  for (const [name, next] of [["Remove hr.orders.by → hr.people.id", "Remove tickets.by → people.id"], ["Remove tickets.by → people.id", "Remove orders.by → people.id"], ["Remove orders.by → people.id", "Close"]]) {
+    fireEvent.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole("button", { name: next }).at(-1)));
+  }
 });
 
 it("says how to make one when there is none, why it could not be read, and what a refused removal said", async () => {

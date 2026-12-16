@@ -46,7 +46,12 @@ export interface SourceEnv {
   written(name: string, quoted: boolean): string;
   /** A stored name as it must be written. */
   stored(name: string): string;
+  /** The queries' columns worked out for this list (queryColumns). */
+  memo?: Map<string, Known>;
 }
+
+/** A query's columns, and whether they may be others at the next look at the same text (a table that is not read yet). */
+interface Known { columns?: SourceColumn[]; unsure: boolean }
 
 /** A table's columns, each its own origin; while a large schema's are not read, those its foreign keys name. */
 export function ownColumns(hit: TableHit, env: Pick<SourceEnv, "stored">): SourceColumn[] {
@@ -57,14 +62,80 @@ export function ownColumns(hit: TableHit, env: Pick<SourceEnv, "stored">): Sourc
 }
 
 /** CTEs read through CTEs: as far as this. */
-const MAX_DEPTH = 6;
+const MAX_DEPTH = 60;
+/** Queries remembered from one keystroke to the next per schema, and the longest text before a query's end that is. */
+const MAX_KEPT = 400, MAX_KEPT_TEXT = 50_000;
+const KEPT = new WeakMap<SchemaIndex, Map<string, SourceColumn[] | undefined>>();
 
 /**
  * The columns of a CTE, a derived or a temporary table, each with the table column it shows when it is one as it is.
- * Undefined where no query of its own is known.
+ * Undefined where no query of its own is known. Each query is read once per list, and not again while the text up to its
+ * end stays: forty CTEs that read one another took seconds at every key (review 2026-12-16).
  */
 export function queryColumns(t: TableInScope, env: SourceEnv, depth = 0): SourceColumn[] | undefined {
-  if (depth > MAX_DEPTH) return undefined;
+  return once(named(t, known(t, env, depth).columns, env), env.dialect);
+}
+
+function known(t: TableInScope, env: SourceEnv, depth: number): Known {
+  const memo = (env.memo ??= new Map());
+  const key = t.bodyOpen !== undefined ? String(t.bodyOpen) : `t${nameKey(t.name, !!t.quoted, env.dialect)}`;
+  const hit = memo.get(key);
+  if (hit) return hit;
+  if (depth > MAX_DEPTH) return { unsure: true };
+  // A query that reads itself (a recursive CTE): nothing more is known of it there.
+  memo.set(key, { unsure: true });
+  let kept: Map<string, SourceColumn[] | undefined> | undefined, text = "";
+  if (t.bodyOpen !== undefined) {
+    const T = getStream(env.text, env.dialect).code;
+    const end = closing(T, lastStartingBefore(T, t.bodyOpen + 1));
+    if (end >= 0 && T[end].end <= MAX_KEPT_TEXT) {
+      kept = KEPT.get(env.idx);
+      if (!kept) KEPT.set(env.idx, (kept = new Map()));
+      text = `${t.bodyOpen}\u0001${env.text.slice(0, T[end].end)}`;
+    }
+  }
+  let out: Known;
+  if (kept?.has(text)) out = { columns: kept.get(text), unsure: false };
+  else {
+    out = { unsure: false };
+    out.columns = read(t, env, depth, out);
+    if (kept && !out.unsure) {
+      if (kept.size >= MAX_KEPT) kept.delete(kept.keys().next().value!);
+      kept.set(text, out.columns);
+    }
+  }
+  memo.set(key, out);
+  return out;
+}
+
+/** The token that closes the parenthesis at `open`; -1 for none. */
+function closing(T: readonly Token[], open: number): number {
+  for (let i = open, depth = 0; i >= 0 && i < T.length; i++) {
+    if (isPunct(T[i], "(")) depth++;
+    else if (isPunct(T[i], ")") && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** `WITH c (a, b) AS (SELECT x, y …)`: the names are the list's, in its order. */
+function named(t: TableInScope, columns: SourceColumn[] | undefined, env: SourceEnv): SourceColumn[] | undefined {
+  const names = t.columns;
+  if (!columns || !names || names.length !== columns.length) return columns;
+  return columns.map((c, i) => {
+    const quoted = !!t.quotedColumns?.includes(names[i]);
+    return c.name === names[i] ? c : { ...c, name: names[i], exact: quoted, text: env.written(names[i], quoted) };
+  });
+}
+
+/** Without the columns that have no name, and those two of which have one: written after the query's name, it means neither. */
+function once(columns: SourceColumn[] | undefined, dialect: Dialect): SourceColumn[] | undefined {
+  if (!columns) return undefined;
+  const n = new Map<string, number>();
+  for (const c of columns) n.set(columnKey(c, dialect), (n.get(columnKey(c, dialect)) ?? 0) + 1);
+  return n.size === columns.length && columns.every((c) => c.name) ? columns : columns.filter((c) => c.name && n.get(columnKey(c, dialect)) === 1);
+}
+
+function read(t: TableInScope, env: SourceEnv, depth: number, as: Known): SourceColumn[] | undefined {
   const T = getStream(env.text, env.dialect).code;
   let select = -1;
   if (t.bodyOpen !== undefined) {
@@ -75,15 +146,25 @@ export function queryColumns(t: TableInScope, env: SourceEnv, depth = 0): Source
     if (typeof made !== "number") return made;
     select = made;
   }
-  if (select < 0) return undefined;
-  const columns = selectColumns(T, select, env, depth);
-  // `WITH c (a, b) AS (SELECT x, y …)`: the names are the list's, in its order.
-  const names = t.columns;
-  if (!names || names.length !== columns.length) return columns;
-  return columns.map((c, i) => {
-    const quoted = !!t.quotedColumns?.includes(names[i]);
-    return c.name === names[i] ? c : { ...c, name: names[i], exact: quoted, text: env.written(names[i], quoted) };
-  });
+  return select < 0 ? undefined : selectColumns(T, select, env, depth, as);
+}
+
+/**
+ * Whether the query at the token `at` can read the CTE whose body opens at `bodyOpen`: not one written further on, and its
+ * own only after a UNION in it (a recursive CTE's second part).
+ */
+export function cteReadable(T: readonly Token[], bodyOpen: number | undefined, at: number): boolean {
+  if (bodyOpen === undefined) return true;
+  if (at < 0 || bodyOpen > T[at].start) return false;
+  for (let i = at, depth = 0, union = false; i >= 0 && T[i].start >= bodyOpen; i--) {
+    if (isPunct(T[i], ")")) depth++;
+    else if (isPunct(T[i], "(") && depth-- === 0) {
+      if (T[i].start === bodyOpen) return union;
+      depth = 0;
+      union = false;
+    } else if (depth === 0 && W(T[i]) === "UNION") union = true;
+  }
+  return true;
 }
 
 /** The first SELECT at this level from `i` on; -1 when the level ends before one. */
@@ -140,10 +221,13 @@ function declaredColumns(T: readonly Token[], open: number, env: SourceEnv): Sou
   return out;
 }
 
+/** A column without a name: it keeps its place for a column list (`WITH c (a, b)`). */
+const NAMELESS: SourceColumn = { name: "", text: "", exact: true };
+
 const LIST_ENDS = new Set(["FROM", "INTO", "WHERE", "GROUP", "HAVING", "ORDER", "UNION", "EXCEPT", "INTERSECT", "MINUS", "LIMIT", "WINDOW", "QUALIFY", "PREWHERE", "OFFSET", "FETCH", "FOR"]);
 
 /** The columns the SELECT at `s` gives. */
-function selectColumns(T: readonly Token[], s: number, env: SourceEnv, depth: number): SourceColumn[] {
+function selectColumns(T: readonly Token[], s: number, env: SourceEnv, depth: number, as: Known): SourceColumn[] {
   if (!T[s + 1]) return [];
   let i = s + 1;
   if (W(T[i]) === "DISTINCT" || W(T[i]) === "ALL") i++;
@@ -159,12 +243,19 @@ function selectColumns(T: readonly Token[], s: number, env: SourceEnv, depth: nu
   const scope = scan(env.text, T[s + 1].start, env.dialect, env.idx).tablesInScope;
   const level = Math.max(0, ...scope.map((t) => t.depth ?? 0));
   const inner = scope.filter((t) => (t.depth ?? 0) === level);
-  const known = new Map<TableInScope, readonly SourceColumn[]>();
+  const found = new Map<TableInScope, readonly SourceColumn[]>();
   const columnsOf = (t: TableInScope): readonly SourceColumn[] => {
-    let c = known.get(t);
+    let c = found.get(t);
     if (!c) {
       const hit = t.isCte || t.isDerived ? undefined : env.resolve(t);
-      known.set(t, (c = hit ? ownColumns(hit, env) : queryColumns(t, env, depth + 1) ?? []));
+      // Of this schema, and read: the same at the next look. A table nobody knows may be one of a database not read yet.
+      if (hit) as.unsure ||= hit.idx !== env.idx || detailsPending(hit.obj);
+      else {
+        const query = known(t, env, depth + 1);
+        as.unsure ||= query.unsure || (!t.isCte && !t.isDerived);
+        c = named(t, query.columns, env);
+      }
+      found.set(t, (c = hit ? ownColumns(hit, env) : c ?? []));
     }
     return c;
   };
@@ -173,7 +264,7 @@ function selectColumns(T: readonly Token[], s: number, env: SourceEnv, depth: nu
   const find = (parts: readonly Token[]): SourceColumn | undefined => {
     const want = key(parts[parts.length - 1]);
     const from = parts.length > 1 ? inner.filter((t) => called(t, parts[parts.length - 2])) : inner;
-    const hits = from.flatMap((t) => columnsOf(t).filter((c) => columnKey(c, env.dialect) === want).slice(0, 1));
+    const hits = from.flatMap((t) => columnsOf(t).filter((c) => columnKey(c, env.dialect) === want));
     return hits.length === 1 ? hits[0] : undefined;
   };
   const out: SourceColumn[] = [];
@@ -188,14 +279,26 @@ function selectColumns(T: readonly Token[], s: number, env: SourceEnv, depth: nu
     let a = x, b = y, name = end;
     if (env.dialect === "tsql" && y - x > 2 && T[x + 1].kind === "operator" && T[x + 1].value === "=") { name = T[x]; a = x + 2; }
     else if (y - x > 2 && W(T[y - 2]) === "AS") b = y - 2;
-    else if (y - x > 1 && isId(end) && !isPunct(T[y - 2], ".")) b = y - 1;
-    if (!isId(name)) continue;
+    else if (y - x > 1 && isId(end) && !isPunct(T[y - 2], ".")) {
+      // `total / customer_id` has no name of its own.
+      if (!endsOperand(T[y - 2])) { out.push(NAMELESS); continue; }
+      b = y - 1;
+    }
+    if (!isId(name)) { out.push(NAMELESS); continue; }
     const parts = chainAt(T, a, b);
     const from = parts && find(parts);
     out.push({ ...(from ? { type: from.type, origin: from.origin } : {}), name: name.value, exact: name.kind === "qident", text: env.written(name.value, name.kind === "qident") });
   }
   return out;
 }
+
+/** Words that may end an operand or a table's reference. */
+const ENDS_OPERAND = new Set(["END", "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_USER", "FINAL"]);
+
+/** An operand or a table's reference may end with this token. */
+export const endsOperand = (t: Token | undefined): boolean =>
+  !!t && !t.open && (t.kind === "ident" || t.kind === "qident" || t.kind === "number" || t.kind === "string" || t.kind === "variable" || t.kind === "param" || isPunct(t, ")")
+    || (t.kind === "keyword" && ENDS_OPERAND.has(t.upper)));
 
 export const isId = (t: Token | undefined): t is Token => t !== undefined && (t.kind === "ident" || t.kind === "qident" || t.kind === "keyword");
 

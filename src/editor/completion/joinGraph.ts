@@ -6,7 +6,7 @@ import type { SnapColumn, SnapObject } from "../../ipc/contract";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { inSlices } from "./slices";
 import { NAME_INDEX_MIN } from "./nameIndex";
-import { fkLookup } from "./schemaIndex";
+import { fkLookup, isDefaultSchema } from "./schemaIndex";
 import type { SchemaIndex } from "./types";
 
 /** `fk` declared in the database, `user` declared by the user, `name` told by the names. */
@@ -74,6 +74,9 @@ export class JoinGraph {
     this.names.take(idx);
   }
 
+  /** Works the names out now, all of them. */
+  finish(): void { this.names.finish(); }
+
   warm(held: () => boolean = () => true): Promise<void> {
     return (this.building ??= inSlices(this.names.steps(), held).then((done) => { if (!done) this.building = undefined; }));
   }
@@ -83,7 +86,7 @@ export class JoinGraph {
     const told = this.user().from.get(o.id) ?? [], fks = this.fks(o, "from");
     const names = this.names.from.get(o.id);
     if (!told.length && !names) return fks;
-    const own = new Set(told.flatMap((l) => l.pairs.map(([c]) => c)));
+    const own = new Set(told.flatMap((l) => (l.pairs.length === 1 ? [l.pairs[0][0]] : [])));
     return [...fks, ...told, ...(names ?? []).filter((l) => !own.has(l.pairs[0][0]))];
   }
 
@@ -92,7 +95,7 @@ export class JoinGraph {
     const told = this.user().to.get(o.id) ?? [], fks = this.fks(o, "to"), names = this.names.to.get(o.id);
     if (!told.length && !names) return fks;
     const { from } = this.user();
-    return [...fks, ...told, ...(names ?? []).filter((l) => !from.get(l.child.id)?.some((x) => x.pairs.some(([c]) => c === l.pairs[0][0])))];
+    return [...fks, ...told, ...(names ?? []).filter((l) => !from.get(l.child.id)?.some((x) => x.pairs.length === 1 && x.pairs[0][0] === l.pairs[0][0]))];
   }
 
   /** The tables whose key a column of this name (and type, when known) holds. */
@@ -105,9 +108,9 @@ export class JoinGraph {
     return [...(this.names.waits.get(o.id) ?? [])];
   }
 
-  /** The columns a foreign key holds: their names are not asked. */
+  /** The columns that are a foreign key of their own: their names are not asked. One of a composite key may hold another's too. */
   private keyed(o: SnapObject): Set<string> {
-    return new Set(this.fks(o, "from").flatMap((l) => l.pairs.map(([c]) => c)));
+    return new Set(this.fks(o, "from").flatMap((l) => (l.pairs.length === 1 ? [l.pairs[0][0]] : [])));
   }
 
   private fks(o: SnapObject, way: "from" | "to"): readonly Link[] {
@@ -207,6 +210,24 @@ export function singular(word: string): string {
   return word.endsWith("s") ? word.slice(0, -1) : word;
 }
 
+/** Plurals no ending tells. */
+const IRREGULAR: Record<string, string> = { people: "person", children: "child", data: "datum", indices: "index" };
+
+/**
+ * The words a plural may be of, itself first: an ending alone does not say whether `statuses` is of status or of "statuse",
+ * `movies` of movie or of "movy", `axes` of axis or of axe. A form that is no word matches no name.
+ */
+export function singulars(word: string): string[] {
+  const out = [word];
+  if (word.length > 3 && word.endsWith("s") && !word.endsWith("ss")) {
+    out.push(word.slice(0, -1));
+    if (word.endsWith("ies")) out.push(`${word.slice(0, -3)}y`);
+    if (word.endsWith("es")) out.push(word.slice(0, -2), `${word.slice(0, -2)}is`);
+  }
+  if (word in IRREGULAR) out.push(IRREGULAR[word]);
+  return out;
+}
+
 export type TypeFamily = "number" | "text" | "uuid" | "time" | "other";
 const FAMILIES: [TypeFamily, string[]][] = [
   ["uuid", ["uuid", "uniqueidentifier"]],
@@ -247,14 +268,40 @@ export function singleKeys(o: SnapObject): SnapColumn[] {
 /** Tables looked at between two looks at the clock (slices.ts). */
 const STEP = 200;
 
+/** Tables that go by one word, read for a name: more of them say nothing. */
+const MAX_OF_A_WORD = 50;
+
+/** A list by name and schema: the same name in another schema is another tenant's, an archive's or a copy's. */
+class ByName<T> {
+  private readonly lists = new Map<string, { all: T[]; of: Map<string, T[]> }>();
+  add(name: string, schema: string, value: T): void {
+    let l = this.lists.get(name);
+    if (!l) this.lists.set(name, (l = { all: [], of: new Map() }));
+    l.all.push(value);
+    push(l.of, schema, value);
+  }
+  /** Those of the first schema that has some, then all of them; none of more than `most`, which says nothing. */
+  *near(name: string, schemas: readonly (string | undefined)[], most: number): Generator<readonly T[]> {
+    const l = this.lists.get(name);
+    if (!l) return;
+    for (const s of schemas) {
+      const own = s === undefined ? undefined : l.of.get(s);
+      if (own && own.length > most) return;
+      if (own) yield own;
+    }
+    if (l.all.length <= most) yield l.all;
+  }
+}
+
 interface Answer { found: NameTarget[]; waiting: SnapObject[] }
 const NOTHING: Answer = { found: [], waiting: [] };
 
 /**
  * What key-like column names refer to: another table's key by its own name (`customer_key`, `TrackId`), or a table by its
  * name's words, singular or plural, and the same kind of key (`customer_id` → customers.id, `CountryCode` → countries.code,
- * `billing_customer_id` → customers.id), the types alike. Nothing where more than three tables fit. A large schema's
- * tables come into it as their columns are read.
+ * `billing_customer_id` → customers.id), the types alike; where both are there, both, the one the words name first. The
+ * holder's own schema wins, then the default one. Nothing where more than three tables fit. A large schema's tables come
+ * into it as their columns are read.
  */
 class NameLinks {
   readonly from = new Map<number, Link[]>();
@@ -262,20 +309,22 @@ class NameLinks {
   /** Per table, those whose key is not read yet that a column of it may hold. */
   readonly waits = new Map<number, Set<SnapObject>>();
   ready = false;
-  /** Tables by their name's words, the last word singular, a prefix left out; and by the last word of several. */
-  private readonly byEntity = new Map<string, SnapObject[]>();
-  private readonly byLast = new Map<string, SnapObject[]>();
+  /** Tables by their name's words, the last word in each form (singulars), a prefix left out; and by the last word of several. */
+  private readonly byEntity = new ByName<SnapObject>();
+  private readonly byLast = new ByName<SnapObject>();
   /** Keys that say what they are the key of, by their words. */
-  private readonly byKeyName = new Map<string, NameTarget[]>();
-  private readonly entity = new Map<SnapObject, string>();
+  private readonly byKeyName = new ByName<NameTarget>();
+  private readonly entity = new Map<SnapObject, readonly string[]>();
+  private readonly defaultSchema: string | undefined;
   private readonly read = new Set<SnapObject>();
-  /** Tables with a column named by these words, none of whose tables has such a key (yet). */
+  /** Tables read with a column named by these words: a table read later may have such a key. */
   private readonly open = new Map<string, Set<SnapObject>>();
   private seen: SchemaIndex;
   private readonly run: Generator<void, void>;
 
   constructor(private readonly idx: SchemaIndex, private readonly keyed: (o: SnapObject) => ReadonlySet<string>) {
     this.seen = idx;
+    this.defaultSchema = idx.schemas.find((s) => isDefaultSchema(idx, s));
     this.run = this.build();
   }
 
@@ -295,19 +344,19 @@ class NameLinks {
       // `tblcustomers`, all in lower case: one word, the prefix glued to it.
       else if (words.length === 1 && words[0].length > 5 && words[0].startsWith("tbl")) words = [words[0].slice(3)];
       if (!words.length) continue;
-      words[words.length - 1] = singular(words[words.length - 1]);
       tables.push({ o, words });
-      if (words.length === 1) alone.add(words[0]);
+      if (words.length === 1) for (const w of singulars(words[0])) alone.add(w);
       else firstWords.set(words[0], (firstWords.get(words[0]) ?? 0) + 1);
     }
     for (const { o, words } of tables) {
       if (++n % STEP === 0) yield;
       // A word many tables start with that is no table itself (`wp_posts`, `wp_users`): the application's prefix.
       const own = words.length > 1 && (firstWords.get(words[0]) ?? 0) >= 3 && !alone.has(words[0]) ? words.slice(1) : words;
-      const key = own.join(" ");
-      this.entity.set(o, key);
-      push(this.byEntity, key, o);
-      if (own.length > 1) push(this.byLast, own[own.length - 1], o);
+      const before = own.slice(0, -1).map((w) => `${w} `).join(""), forms = singulars(own[own.length - 1]);
+      const keys = forms.map((w) => before + w);
+      this.entity.set(o, keys);
+      for (const key of keys) this.byEntity.add(key, o.schema, o);
+      if (own.length > 1) for (const w of forms) this.byLast.add(w, o.schema, o);
     }
     const known = this.idx.objects.filter((o) => (o.kind === "table" || o.kind === "view") && o.columns?.length);
     for (const o of known) { if (++n % STEP === 0) yield; this.addKeys(o); }
@@ -338,7 +387,7 @@ class NameLinks {
     for (const key of singleKeys(o)) {
       const words = wordsOf(key.name);
       if (words.length < 2) continue;
-      push(this.byKeyName, words.join(" "), { obj: o, key: key.name });
+      this.byKeyName.add(words.join(" "), o.schema, { obj: o, key: key.name });
       out.push(words.join(" "));
     }
     return out;
@@ -361,7 +410,7 @@ class NameLinks {
         pushId(this.from, o.id, l);
         pushId(this.to, t.obj.id, l);
       }
-      if (!waiting.length && (found.length || !this.idx.details)) continue;
+      if (!this.idx.details) continue;
       const words = wordsOf(c.name).join(" ");
       let open = this.open.get(words);
       if (!open) this.open.set(words, (open = new Set()));
@@ -380,41 +429,54 @@ class NameLinks {
     const last = w[w.length - 1];
     if (w.length < 2 || !KEY_WORDS.has(last)) return NOTHING;
     const what = w.slice(0, -1);
-    const typeOf = (t: NameTarget) => tableColumnsOf(t.obj).find((c) => c.name === t.key)?.type;
-    // The name of another table's key, as it is.
-    const named = (this.byKeyName.get(w.join(" ")) ?? []).filter((t) => !(t.obj === holder && t.key === column) && fits(type, typeOf(t)));
-    if (named.length) {
-      const own = named.filter((t) => this.entity.get(t.obj) === what.join(" "));
-      const found = own.length ? own : named;
-      return found.length <= MAX_TARGETS ? { found, waiting: [] } : NOTHING;
-    }
+    const schemas = holder && holder.schema !== this.defaultSchema ? [holder.schema, this.defaultSchema] : [this.defaultSchema];
     // `parent_id`, `parent_category_id`: the table's own key.
-    if (holder && w[0] === "parent") {
-      const key = singleKeys(holder)[0];
-      if (key && key.name !== column && fits(type, key.type)) return { found: [{ obj: holder, key: key.name }], waiting: [] };
+    const key = holder && w[0] === "parent" ? singleKeys(holder)[0] : undefined;
+    const own = key && key.name !== column && fits(type, key.type) ? { obj: holder!, key: key.name } : undefined;
+    if (own && what.length === 1) return { found: [own], waiting: [] };
+    const named = this.named(column, type, what, last, schemas, holder);
+    // Another table's key of this very name: a side table's (`customer_profiles.customer_id`), or the only one there is.
+    const same: NameTarget[] = [];
+    for (const near of this.byKeyName.near(w.join(" "), schemas, MAX_OF_A_WORD)) {
+      const hits = near.filter((t) => !(t.obj === holder && t.key === column) && fits(type, tableColumnsOf(t.obj).find((c) => c.name === t.key)?.type));
+      if (!hits.length) continue;
+      if (hits.length <= MAX_TARGETS) same.push(...hits);
+      break;
     }
-    const keys = (objects: readonly SnapObject[]): Answer | undefined => {
+    if (own && !named.found.length && !same.length) return { found: [own], waiting: named.waiting };
+    return { found: [...named.found, ...same.filter((t) => !named.found.some((x) => x.obj === t.obj))].slice(0, MAX_TARGETS), waiting: named.waiting };
+  }
+
+  /** The tables the words before the key word name, which have such a key. */
+  private named(column: string, type: string | undefined, what: readonly string[], last: string, schemas: readonly (string | undefined)[], holder?: SnapObject): Answer {
+    const keys = (objects: readonly SnapObject[]): Answer => {
       const found: NameTarget[] = [], waiting: SnapObject[] = [];
-      for (const obj of objects.length > 50 ? [] : objects) {
+      for (const obj of objects) {
         if (detailsPending(obj)) { waiting.push(obj); continue; }
         for (const key of singleKeys(obj)) {
           const words = wordsOf(key.name);
           if (obj === holder && key.name === column) continue;
-          if (words[words.length - 1] === last && (words.length === 1 || words.slice(0, -1).join(" ") === this.entity.get(obj)) && fits(type, key.type)) found.push({ obj, key: key.name });
+          if (words[words.length - 1] === last && (words.length === 1 || this.entity.get(obj)?.includes(words.slice(0, -1).join(" "))) && fits(type, key.type)) found.push({ obj, key: key.name });
         }
       }
-      if (!found.length && !waiting.length) return undefined;
-      return found.length + waiting.length <= MAX_TARGETS ? { found, waiting } : NOTHING;
+      return { found, waiting };
+    };
+    const first = (list: ByName<SnapObject>, before: string, most: number): Answer | undefined => {
+      for (const form of singulars(what[what.length - 1])) {
+        for (const near of list.near(before + form, schemas, MAX_OF_A_WORD)) {
+          const hit = keys(near), n = hit.found.length + hit.waiting.length;
+          if (n) return n <= most ? hit : NOTHING;
+        }
+      }
+      return undefined;
     };
     // The longest end of what stands before the key word that names a table: `billing_customer_id` → customers.
-    what[what.length - 1] = singular(what[what.length - 1]);
     for (let from = 0; from < what.length; from++) {
-      const hit = keys(this.byEntity.get(what.slice(from).join(" ")) ?? []);
+      const hit = first(this.byEntity, what.slice(from, -1).map((x) => `${x} `).join(""), MAX_TARGETS);
       if (hit) return hit;
     }
     // `shipping_address_id` → customer_addresses, when that is the only table of addresses.
-    const only = keys(this.byLast.get(what[what.length - 1]) ?? []);
-    return only && only.found.length + only.waiting.length === 1 ? only : NOTHING;
+    return first(this.byLast, "", 1) ?? NOTHING;
   }
 }
 

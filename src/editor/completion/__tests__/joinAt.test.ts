@@ -26,7 +26,7 @@ const said = (d: Dialect, sql: string, idx = index(d)) => {
 
 describe.each(Object.keys(SCHEMA) as Dialect[])("%s", (d) => {
   it("reads the columns compared, whichever side is written first, and points at the key", () => {
-    for (const cond of ["e.id = t.opened_by|", "t.opened_by| = e.id", "|e.id = t.opened_by", "e.id = t.opened_by AND t.id > 5|"])
+    for (const cond of ["e.id = t.opened_by|", "t.opened_by| = e.id", "|e.id = t.opened_by", "(e.id = t.opened_by)|"])
       expect(said(d, `SELECT * FROM tickets t JOIN employees e ON ${cond} WHERE t.id = 1`), cond).toBe("tickets.opened_by → employees.id");
     expect(said(d, "SELECT * FROM employees JOIN tickets ON employees.id = tickets.opened_by|")).toBe("tickets.opened_by → employees.id");
     expect(said(d, "SELECT * FROM tickets t JOIN teams m ON m.dept_no = t.dept_no AND m.team_no = t.team_no|")).toBe("tickets.(dept_no, team_no) → teams.(dept_no, team_no)");
@@ -35,6 +35,15 @@ describe.each(Object.keys(SCHEMA) as Dialect[])("%s", (d) => {
   it("keeps the names as they are stored", () => {
     const { text, offset } = at("SELECT * FROM tickets t JOIN employees e ON e.id = t.opened_by|");
     expect(joinToRemember(text, offset, d, index(d))).toEqual({ schema: SCHEMA[d], table: N(d, "tickets"), columns: [N(d, "opened_by")], refSchema: SCHEMA[d], refTable: N(d, "employees"), refColumns: [N(d, "id")] });
+  });
+  it("keeps nothing of a condition that is more than equal columns", () => {
+    for (const cond of [
+      "(e.id = t.opened_by OR e.id = t.id)", "(NOT e.id = t.opened_by)", "NOT (e.id = t.opened_by)", "e.id = t.opened_by + 1", "2 * t.opened_by = e.id", "e.id = COALESCE(t.opened_by, 0)", "ABS(e.id) = t.opened_by",
+      "e.id = t.opened_by AND t.id > 5", "e.id = t.opened_by AND t.dept_no IS NULL", "e.id = t.opened_by AND t.id IN (1, 2)", "e.id = t.opened_by AND e.id = t.id", "e.id = t.opened_by AND",
+      "e.id = CASE WHEN t.opened_by = e.boss THEN 1 END",
+    ]) expect(said(d, `SELECT * FROM tickets t JOIN employees e ON |${cond}`), cond).toBeNull();
+    for (const [after, pairs] of [["AND (t.team_no = e.boss)", "tickets.(opened_by, team_no) → employees.(id, boss)"], ["ORDER BY 1", "tickets.opened_by → employees.id"], ["JOIN teams m ON m.lead = e.id", "tickets.opened_by → employees.id"]])
+      expect(said(d, `SELECT * FROM tickets t JOIN employees e ON |e.id = t.opened_by ${after}`), after).toBe(pairs);
   });
   it("says nothing where there is nothing to keep", () => {
     for (const sql of [
@@ -53,4 +62,6 @@ describe.each(Object.keys(SCHEMA) as Dialect[])("%s", (d) => {
 
 it("schemas are shown only where they differ", () => {
   expect(joinText({ schema: "sales", table: "a", columns: ["x"], refSchema: "hr", refTable: "b", refColumns: ["y"] })).toBe("sales.a.x → hr.b.y");
+  const same: DeclaredJoin = { schema: "hr", table: "a", columns: ["x"], refSchema: "hr", refTable: "b", refColumns: ["y"] };
+  expect([joinText(same), joinText(same, true)]).toEqual(["a.x → b.y", "hr.a.x → hr.b.y"]);
 });

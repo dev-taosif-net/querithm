@@ -215,11 +215,18 @@ first (in the first five), in percent:
 The corpus writes the select list first, so most statements name the table they wait for (`c.first_name`): without that
 signal the join target is first in 40.0 (74.3) / 81.2 (96.4). The scorer learned to follow a row of two joins (7 of the
 210 join targets) and to judge a join row after a typed schema. All kinds together: keys per 100 characters 66.8 → 64.8,
-names that start 81.7 / 50.9 → 70.9 / 45.3 misses, wrong top rows 2,652 as before; no other kind changed.
+names that start 81.7 / 50.9 → 70.9 / 45.3 misses; no other kind changed. The wrong top rows cannot be compared with the
+2,652 before: that was counted by the scorer before this slice, which counts 2,717 now, and this slice's own counts 2,652.
 
 The user's own joins ("Remember this join") are kept in store.db (v18, contract 1.33.0) and count as foreign keys.
 
-Tests: `joins.test.ts` (137 cases: every engine, and what the names say), `joinAt.test.ts`, `userJoins.test.ts`,
+The review (2026-12-16) found wrong or missing rows in nine places, each fixed with a case in `joins.test.ts`,
+`joinAt.test.ts` or the dialog's and the store's tests: several schemas, side tables, plurals, quoting, what a JOIN sees,
+where a condition can start, two ways over one link table, and two that took seconds (one key name in every table, CTEs
+that read one another). 580 generated statements with the offered rows in them were run on SQLite and DuckDB; the only
+ones refused are those whose select list still names another table.
+
+Tests: `joins.test.ts` (227 cases: every engine, and what the names say), `joinAt.test.ts`, `userJoins.test.ts`,
 `JoinsDialog.test.tsx`, `UserJoinTests` and a migration test.
 
 ## Slice 1a — shared scope, scoped references

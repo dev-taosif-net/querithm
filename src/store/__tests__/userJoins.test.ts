@@ -2,10 +2,11 @@
 // one changes, which is how completion knows its join graph is still right.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserJoin } from "../../ipc/contract";
+import { RpcError } from "../../ipc/client";
 import { declaredJoinsOf, JOINS_RETRY_MS, useUserJoins } from "../userJoins";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
-vi.mock("../../ipc/client", () => ({ rpc }));
+vi.mock("../../ipc/client", () => ({ rpc, RpcError: class RpcError extends Error { constructor(m: string, readonly code: number, readonly appCode?: string) { super(m); } } }));
 
 const join = (id: string, o: Partial<UserJoin> = {}): UserJoin => ({ id, profileId: "p", database: "db", schema: "s", table: "tickets", columns: ["opened_by"], refSchema: "s", refTable: "employees", refColumns: ["id"], ...o });
 const settle = () => vi.advanceTimersByTimeAsync(0);
@@ -40,6 +41,31 @@ describe("the user's joins", () => {
     expect(useUserJoins.getState().entries["p|db"]).toMatchObject({ loaded: true, joins: [] });
     await useUserJoins.getState().load("p", "db", true);
     expect(rpc).toHaveBeenCalledTimes(3);
+  });
+
+  it("follows another window: one removed there goes at the next read, and removing it here too is no error", async () => {
+    rpc.mockResolvedValue([join("1"), join("2"), join("3")]);
+    await useUserJoins.getState().load("p", "db");
+    rpc.mockRejectedValue(new RpcError("Join not found", 0, "notFound"));
+    await useUserJoins.getState().remove(join("1"));
+    expect(declaredJoinsOf("p", "db").map((j) => j.id)).toEqual(["2", "3"]);
+    rpc.mockResolvedValue([join("3")]);
+    await useUserJoins.getState().load("p", "db", true);
+    expect(declaredJoinsOf("p", "db").map((j) => j.id)).toEqual(["3"]);
+  });
+
+  it("what is added or removed while the list is read is not undone by its answer", async () => {
+    rpc.mockResolvedValue([join("1")]);
+    await useUserJoins.getState().load("p", "db");
+    let answer!: (j: UserJoin[]) => void;
+    rpc.mockImplementation((method: string) => (method === "join.list" ? new Promise((r) => { answer = r; }) : Promise.resolve(method === "join.save" ? join("2") : undefined)));
+    const reading = useUserJoins.getState().load("p", "db", true);
+    const { id: _id, profileId: _p, database: _d, ...declared } = join("");
+    await useUserJoins.getState().add("p", "db", declared);
+    await useUserJoins.getState().remove(join("1"));
+    answer([join("1")]);
+    await reading;
+    expect(declaredJoinsOf("p", "db").map((j) => j.id)).toEqual(["2"]);
   });
 
   it("one added is there at once, once, and one removed is gone; a refusal changes nothing", async () => {
