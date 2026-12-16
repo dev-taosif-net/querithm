@@ -36,17 +36,28 @@ public static class MySqlCompletion
     /// The statements the mysql client would send, each ending in a ';' token where its delimiter (';' or the one a
     /// DELIMITER line chose) stood: the engine starts a new statement after it. DELIMITER lines belong to none.
     /// </summary>
-    static List<List<PgToken>> Statements(string text, MySqlLexMode mode)
+    static List<List<PgToken>> Statements(string text, MySqlLexMode mode, string delimiter = "")
     {
         var result = new List<List<PgToken>>();
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        foreach (var st in MySqlSplitter.Split(text, mode, delimiter.Length == 0 ? ";" : delimiter))
         {
             var list = Tier2Cancellation.Map(st.Tokens, ToPg);
+            if (st.InComment || st.Delimiter != ";") list = new Started(list, st.InComment ? null : st.Delimiter);
             var end = st.Tokens.Count > 0 ? st.Tokens[^1].Offset + st.Tokens[^1].Length : st.End;
             if (end < text.Length) list.Add(new PgToken(PgTokenKind.Punct, end, 1, 0, ";"));
             result.Add(list);
         }
         return result;
+    }
+
+    /// <summary>
+    /// A statement that does not start as the first one of a script does: after a DELIMITER line, or inside an executable
+    /// comment an earlier statement opened (<c>/*!50000 SELECT 1; SELECT 2; */</c>), where a part of the script cannot be
+    /// read on its own (<see cref="PgCompletionRules.StartState"/>, §14 #5f).
+    /// </summary>
+    sealed class Started(List<PgToken> tokens, string? delimiter) : List<PgToken>(tokens)
+    {
+        public string? Delimiter => delimiter;
     }
 
     /// <summary>INSERT / UPDATE / REPLACE modifiers before the target or INTO (reserved words in MySQL and MariaDB).</summary>
@@ -74,6 +85,7 @@ public static class MySqlCompletion
         Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = k.Item2,
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
+        StartState = static st => st is Started s ? s.Delimiter : "", StatementsFrom = (text, _, delimiter) => Statements(text, k.Item1, delimiter),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
         StringAliases = true, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true,
         // Phase 1 item 6: built-in functions (signature help) and information_schema / performance_schema / sys relations.
@@ -83,33 +95,21 @@ public static class MySqlCompletion
         EndsFromItem = static (word, _) => MySqlKeywords.IsReserved(word),
         // The types CAST(x AS …) and CONVERT(x, …) take.
         BuiltinTypes = ["BINARY", "CHAR", "DATE", "DATETIME", "DECIMAL", "DOUBLE", "FLOAT", "JSON", "NCHAR", "REAL", "SIGNED", "TIME", "UNSIGNED", "YEAR"],
-        CarriesState = CarriesState, InlineIndexes = true, PartitionClauses = true, TempTablesApart = false,
+        InlineIndexes = true, PartitionClauses = true, TempTablesApart = false,
     };
 
     /// <summary>
-    /// A DELIMITER line changes where every later statement ends, and an executable comment (<c>/*!50000 … */</c>) may span
-    /// a ';': a document with either is never read in part (§14 #5f), since a statement start does not reset them.
-    /// </summary>
-    static bool CarriesState(List<PgToken> raw)
-    {
-        foreach (var t in raw)
-            if (t.Is("DELIMITER") || t.Kind == PgTokenKind.Comment && (t.Text.StartsWith("/*!", StringComparison.Ordinal) || t.Text.StartsWith("/*M!", StringComparison.OrdinalIgnoreCase)))
-                return true;
-        return false;
-    }
-
-    /// <summary>
     /// The database the last <c>USE db</c> that ends before <paramref name="offset"/> chose, or null; the document's USE
-    /// statements are found once per text (<see cref="DocumentScan{T}"/>).
+    /// statements are found once per statement (<see cref="DocumentStatements"/>).
     /// </summary>
     /// <remarks>
     /// Read from the document completion reads next, with <paramref name="sessionDatabase"/>'s rules (one tokenization for
     /// both, read in part as it changes: §14 #5f); this scan used to lex and split the whole text again on every keystroke.
     /// </remarks>
     public static string? DatabaseAt(string? docId, string text, int offset, MySqlLexMode mode, string? sessionDatabase = null) =>
-        DatabaseAt(DocumentStatements.Scan(RulesFor(mode, sessionDatabase ?? ""), text, docId, "mysql-use", (sts, _) => UseSwitches(sts)), offset);
+        DatabaseAt(DocumentStatements.Scan(RulesFor(mode, sessionDatabase ?? ""), text, docId, offset, "use", UseSwitch), offset);
 
-    static string? DatabaseAt(List<(int End, string Database)> switches, int offset)
+    static string? DatabaseAt(IReadOnlyList<(int End, string Database)> switches, int offset)
     {
         string? database = null;
         foreach (var (end, db) in switches)
@@ -120,22 +120,15 @@ public static class MySqlCompletion
         return database;
     }
 
-    /// <summary>Each <c>USE db</c> of the document: where it ends (its delimiter excluded) and the database it chose.</summary>
-    static List<(int End, string Database)> UseSwitches(IReadOnlyList<List<PgToken>> statements)
+    /// <summary>A <c>USE db</c>: where it ends (its delimiter excluded) and the database it chose; null for any other statement.</summary>
+    static (int End, string Database)? UseSwitch(List<PgToken> st, bool startsUnit)
     {
-        var switches = new List<(int End, string Database)>();
-        for (var k = 0; k < statements.Count; k++)
-        {
-            Tier2Cancellation.Check(k);
-            var st = statements[k];
-            var first = st.FindIndex(t => !t.IsTrivia);
-            if (first < 0 || !st[first].Is("USE")) continue;
-            // The ';' Statements adds where the delimiter stood is not part of the statement.
-            var code = st.Where(t => !t.IsTrivia).ToList();
-            if (code.Count > 0 && code[^1] is { Kind: PgTokenKind.Punct, Text: ";" } && code[^1].Line == 0) code.RemoveAt(code.Count - 1);
-            if (code.Count == 2 && code[1].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent)
-                switches.Add((code[1].Offset + code[1].Length, code[1].Kind == PgTokenKind.QuotedIdent ? Unquote(code[1].Text) : code[1].Text));
-        }
-        return switches;
+        var first = st.FindIndex(t => !t.IsTrivia);
+        if (first < 0 || !st[first].Is("USE")) return null;
+        // The ';' Statements adds where the delimiter stood is not part of the statement.
+        var code = st.Where(t => !t.IsTrivia).ToList();
+        if (code.Count > 0 && code[^1] is { Kind: PgTokenKind.Punct, Text: ";" } && code[^1].Line == 0) code.RemoveAt(code.Count - 1);
+        if (code.Count != 2 || code[1].Kind is not (PgTokenKind.Word or PgTokenKind.QuotedIdent)) return null;
+        return (code[1].Offset + code[1].Length, code[1].Kind == PgTokenKind.QuotedIdent ? Unquote(code[1].Text) : code[1].Text);
     }
 }

@@ -29,8 +29,8 @@ static class PgIdent
 }
 
 /// <summary>
-/// One document's tokens, cached per docId while the text is unchanged: the outer statements, each dollar-quoted body
-/// (tokenized on first use), and the temp tables the script creates. Nothing here ever throws on malformed text.
+/// One document's tokens and statements, cached per docId while the text is unchanged, in blocks at offsets of their own
+/// (<see cref="DocumentBlock"/>) that the document's next version shares. Nothing here ever throws on malformed text.
 /// </summary>
 sealed class PgDocument
 {
@@ -39,40 +39,74 @@ sealed class PgDocument
     public PgCompletionRules Rules { get; }
 
     public string Text { get; }
-    public List<PgToken> Raw { get; }
-    readonly ConcurrentDictionary<int, List<PgToken>> _bodies = new();
-    List<ScriptTable>? _tables;
-    List<List<PgToken>>? _statements;
+
+    /// <summary>The blocks in text order (never none); for each, where it starts, the line before it, and the tokens and statements before it.</summary>
+    readonly DocumentBlock[] _blocks;
+    readonly int[] _offsets;
+    readonly int[] _lines;
+    readonly int[] _firstRaw;
+    readonly int[] _firstStatement;
+
+    /// <summary>The document's tokens, at their offsets in the whole text.</summary>
+    public IReadOnlyList<PgToken> Raw { get; }
 
     /// <summary>
     /// The outer statements, split once per document: re-splitting a 10,000-statement script on every completion call cost
-    /// 162 ms of a 182 ms median (Stopwatch profile, bench #5.sqlite, 2026-10-31).
+    /// 162 ms of a 182 ms median (Stopwatch profile, bench #5.sqlite, 2026-10-31). Each is a list made when it is asked
+    /// for: what reads them all keeps its answers with the blocks (<see cref="Facts{T}"/>).
     /// </summary>
-    // Published with a barrier (fourth round, M7): completion and signature share a document across threads.
-    public List<List<PgToken>> Statements => Volatile.Read(ref _statements) ?? Publish(ref _statements, Rules.Statements(Text, Raw));
+    public IReadOnlyList<List<PgToken>> Statements { get; }
 
     static T Publish<T>(ref T? field, T value) where T : class => Interlocked.CompareExchange(ref field, value, null) ?? value;
 
-    PgDocument(string text, PgCompletionRules rules)
+    PgDocument(string text, PgCompletionRules rules) : this(text, rules, ReadWhole(text, rules)) { }
+
+    PgDocument(string text, PgCompletionRules rules, DocumentBlock.Layout layout)
     {
         Text = text;
         Rules = rules;
-        Raw = rules.Tokenize(text);
+        _blocks = [.. layout.Blocks];
+        _offsets = [.. layout.Offsets];
+        _lines = [.. layout.Lines];
+        _firstRaw = new int[_blocks.Length];
+        _firstStatement = new int[_blocks.Length];
+        int raw = 0, statements = 0;
+        for (var b = 0; b < _blocks.Length; b++)
+        {
+            (_firstRaw[b], _firstStatement[b]) = (raw, statements);
+            raw += _blocks[b].Raw.Length;
+            statements += _blocks[b].Statements;
+        }
+        Raw = new RawView(this, raw);
+        Statements = new StatementView(this, statements);
+        _tablesByName = new ConcurrentDictionary<string, List<ScriptTable>>(rules.Names);
     }
 
-    /// <summary>A document read in part (<see cref="Incremental"/>): its tokens and statements are already known.</summary>
-    PgDocument(string text, PgCompletionRules rules, List<PgToken> raw, List<List<PgToken>> statements, bool[] units, int[] starts, bool carriesState)
+    static DocumentBlock.Layout ReadWhole(string text, PgCompletionRules rules)
     {
-        Text = text;
-        Rules = rules;
-        Raw = raw;
-        _statements = statements;
-        _units = units;
-        _starts = starts;
-        _carriesState = carriesState ? 2 : 1;
+        var raw = rules.Tokenize(text);
+        var statements = rules.Statements(text, raw);
+        var layout = new DocumentBlock.Layout(text.Length / DocumentBlock.MinChars + 1);
+        DocumentBlock.Cut(raw, raw.Count, statements, statements.Count, Starts(statements, rules), 0, text.Length, rules, layout);
+        return layout;
     }
 
-    public static PgDocument Get(string text, string docId)
+    /// <summary>Asked of the lists the dialect made (Oracle marks them), never of copies.</summary>
+    static DocumentBlock.Start[] Starts(List<List<PgToken>> statements, PgCompletionRules rules) => statements.Select(st =>
+    {
+        var unit = rules.StartsUnit?.Invoke(st) ?? true;
+        return new DocumentBlock.Start(unit, rules.StartState is { } state ? state(st) : unit ? "" : null);
+    }).ToArray();
+
+    public static PgDocument Get(string text, string docId) => At(text, docId, -1)!;
+
+    /// <summary>
+    /// The document a request with its cursor at <paramref name="cursor"/> reads, or null when the cursor is in a string or
+    /// comment an edit has just opened and that runs on into the text after it: the request has no answer there, so the rest
+    /// of the script, every token of which now reads otherwise, is not read for it. The cached document stays the one before
+    /// that edit, and the edit that closes the string is again a small change of it.
+    /// </summary>
+    public static PgDocument? At(string text, string docId, int cursor)
     {
         var rules = PgCompletionRules.Current;
         var key = (rules.DocumentKey ?? rules.Id) + "|" + docId;
@@ -81,11 +115,20 @@ sealed class PgDocument
             if (string.Equals(d.Text, text, StringComparison.Ordinal)) return d;
             // §14 #5f: a keystroke in a long script changes one statement; reading all of it again cost 150–650 ms a key on
             // a 1 MB script (most of it tokenizing, splitting and the collections they allocate).
-            if (text.Length >= IncrementalMinChars && Incremental(d, text, rules) is { } changed)
+            if (text.Length >= IncrementalMinChars)
             {
-                BackgroundBuild.Supersede("doc:" + key);
-                Store(key, changed);
-                return changed;
+                if (cursor >= 0 && d._opaque is { } known && known.Cursor == cursor && string.Equals(known.Text, text, StringComparison.Ordinal)) return null;
+                if (Incremental(d, text, rules, cursor, out var opaque) is { } changed)
+                {
+                    BackgroundBuild.Supersede("doc:" + key);
+                    Store(key, changed);
+                    return changed;
+                }
+                if (opaque)
+                {
+                    d._opaque = new Opaque(text, cursor);
+                    return null;
+                }
             }
         }
         if (text.Length >= BackgroundBuild.MinChars)
@@ -93,13 +136,12 @@ sealed class PgDocument
             {
                 using var scope = PgCompletionRules.Use(rules);
                 var doc = new PgDocument(text, rules);
-                _ = doc.Statements; // split here too, not on the next request
                 // And the script's table changes: a scan of the whole document, which a request on a long one could never
                 // finish within its deadline — cancelled before it was kept, it began again on every request and none ever
-                // answered (dev CI run 48219890129). Read here once; an edit then keeps them (Incremental).
+                // answered (dev CI run 48219890129). Read here once; an edit then keeps them with their blocks.
                 // A scan that fails (never seen: the code is written not to throw on any text) must not cost the document,
                 // as it did not before: it is kept, and a request that asks for the table changes meets the error then.
-                try { _ = doc.ScriptTablesNamed(""); }
+                try { foreach (var block in doc._blocks) _ = block.Tables(rules); }
                 catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { PgTier2Completion.Report(e); }
                 return doc;
             }, doc => Store(key, doc), doc => Cache.TryRemove(new KeyValuePair<string, PgDocument>(key, doc)), rules.ReleaseThread);
@@ -116,217 +158,213 @@ sealed class PgDocument
         Querithm.Contract.Providers.CacheBudget.Trim(Cache, key, doc => doc.Text.Length);
     }
 
+    /// <summary>The last changed text whose cursor was in a string or comment that runs on (<see cref="At"/>): one request asks twice.</summary>
+    sealed record Opaque(string Text, int Cursor);
+
+    volatile Opaque? _opaque;
+
     internal const int MaxDocuments = 64;
 
     /// <summary>A text this long is read again in part when it changes; a shorter one is read whole (a few milliseconds).</summary>
     internal const int IncrementalMinChars = 32_768;
 
     /// <summary>
-    /// Characters kept between a change and the statements read again around it: a token's kind or end may depend on a
-    /// few characters after it (<c>--</c>, <c>$tag$</c>, <c>/*!</c>), so one ending this close to the change is read again.
+    /// Characters kept between a change and the text read again around it: a token's kind or end may depend on a few
+    /// characters after it (<c>--</c>, <c>$tag$</c>, <c>/*!</c>), so one ending this close to the change is read again.
     /// </summary>
     const int Margin = 16;
 
-    /// <summary>Times a re-read region grows (four times as many statements after the change each time) before the whole text is read.</summary>
-    const int MaxWidenings = 4;
+    /// <summary>Times a re-read region grows (by 1, 4, then 16 blocks more after the change) before the whole text is read.</summary>
+    const int MaxWidenings = 3;
 
     /// <summary>Documents built in part since the start (tests).</summary>
     internal static int IncrementalBuilds => Volatile.Read(ref _incrementalBuilds);
     static int _incrementalBuilds;
 
-    bool[]? _units;
-    int[]? _starts;
-    /// <summary>0 not read yet, 1 false, 2 true: one int, read and written whole by threads that share the document.</summary>
-    int _carriesState;
-
-    /// <summary>Whether statement <paramref name="i"/> starts where the dialect reads afresh (<see cref="PgCompletionRules.StartsUnit"/>).</summary>
-    public bool StartsUnit(int i) => Units[i];
-
-    bool[] Units => Volatile.Read(ref _units) ?? Publish(ref _units, Statements.Select(s => Rules.StartsUnit?.Invoke(s) ?? true).ToArray());
-
-    /// <summary>Each statement's first token offset; -1 for an empty one.</summary>
-    int[] Starts => Volatile.Read(ref _starts) ?? Publish(ref _starts, Statements.Select(s => s.Count > 0 ? s[0].Offset : -1).ToArray());
-
-    bool CarriesState
-    {
-        get
-        {
-            var s = Volatile.Read(ref _carriesState);
-            if (s == 0) Volatile.Write(ref _carriesState, s = Rules.CarriesState?.Invoke(Raw) == true ? 2 : 1);
-            return s == 2;
-        }
-    }
+    /// <summary>How many blocks the document is kept in, and how many of them <paramref name="other"/> shares (tests).</summary>
+    internal (int Count, int Shared) BlocksSharedWith(PgDocument other) => (_blocks.Length, _blocks.Intersect(other._blocks).Count());
 
     /// <summary>
-    /// <paramref name="text"/> read as <paramref name="old"/> changed: the old tokens and statements before the change and
-    /// after it are kept (those after it moved by the change's length), and only the statements around the change are read
-    /// again — from a unit start before it to the end of a unit after it, which must come out as it was. Null when that
-    /// cannot be shown (the change opened a string or comment that runs on, a dialect whose state crosses statements, a
-    /// change in the first or last statements of a short script): the caller reads the whole text.
+    /// <paramref name="text"/> read as <paramref name="old"/> changed: the old blocks before the change and after it are kept
+    /// (those after it at their new offsets), and only the text around the change is read again — from the start of a block
+    /// before it to the end of one after it, which must come out as it was. Null when that cannot be shown (the change
+    /// opened a string, a comment or a parenthesis that runs on, or one statement holds most of the script): the caller reads
+    /// the whole text — or nothing, when the request's <paramref name="cursor"/> is in that string or comment
+    /// (<paramref name="opaque"/>).
     /// </summary>
-    static PgDocument? Incremental(PgDocument old, string text, PgCompletionRules rules)
+    static PgDocument? Incremental(PgDocument old, string text, PgCompletionRules rules, int cursor, out bool opaque)
     {
-        if (old.Text.Length < IncrementalMinChars || old.CarriesState) return null;
+        opaque = false;
+        if (old.Text.Length < IncrementalMinChars) return null;
         var o = old.Text;
-        var sts = old.Statements;
-        var starts = old.Starts;
-        if (sts.Count < 4 || starts.Contains(-1)) return null;
+        var blocks = old._blocks;
+        var offsets = old._offsets;
         var p = o.AsSpan().CommonPrefixLength(text);
-        var room = Math.Min(o.Length, text.Length) - p;
-        var s = 0;
-        while (s < room && o[o.Length - 1 - s] == text[text.Length - 1 - s]) s++;
+        var s = CommonSuffixLength(o.AsSpan(p), text.AsSpan(p));
         var delta = text.Length - o.Length;
-        var oldEditEnd = o.Length - s;
 
-        // Left: the last unit start at least Margin before the change, then one unit start further back.
-        var a = LastAtOrBefore(starts, p - Margin);
-        while (a >= 0 && !old.StartsUnit(a)) a--;
-        if (a >= 0) a--;
-        while (a >= 0 && !old.StartsUnit(a)) a--;
-        var from = a < 0 ? 0 : starts[a];
-        var leftStatements = a < 0 ? 0 : a;
-        var raw = old.Raw;
-        var leftRaw = a < 0 ? 0 : FirstAtOrAfter(raw, from);
-        if (a >= 0 && (leftRaw >= raw.Count || raw[leftRaw].Offset != from)) return null;
+        // Left: the last block start at least Margin before the change, then one block further back.
+        var a = Math.Max(0, LastAtOrBefore(offsets, p - Margin) - 1);
+        var from = offsets[a];
 
-        // Right: the first unit start at least Margin after the change; the statements up to the next unit start must be read
-        // again exactly as they were.
-        var b = FirstAtOrAfter(starts, oldEditEnd + Margin);
+        // Right: the first block start at least Margin after the change; that block must be read again exactly as it was.
+        var b = Math.Max(a + 1, FirstAtOrAfter(offsets, o.Length - s + Margin));
         for (var widen = 0; widen <= MaxWidenings; widen++)
         {
-            while (b < sts.Count && !old.StartsUnit(b)) b++;
-            var c = b + 1;
-            while (c < sts.Count && !old.StartsUnit(c)) c++;
-            if (b >= sts.Count) c = sts.Count;
-            var to = c < sts.Count ? starts[c] + delta : text.Length; // exclusive, in the new text
+            var to = b + 1 < blocks.Length ? offsets[b + 1] + delta : text.Length; // exclusive, in the new text
             if (to - from > text.Length / 2) return null; // as much as reading it whole
             // A pass over the whole text before tokenizing (DuckDB's Unicode spaces) must see the region and the text after it
             // as it did; checked first, as it is cheaper than the region's read (external review 2026-12-03 item 2).
             if (rules.SameInPart?.Invoke(o, text, from, to) == false) return null;
-            var middle = Read(text, from, to, a < 0 ? 0 : raw[leftRaw].Line, rules);
+            var middle = Read(text, from, to, old._lines[a] + 1, a == 0 ? "" : blocks[a].State(0)!, rules);
             if (middle == null) return null;
-            var (midRaw, midStatements, midUnits) = middle.Value;
-            if (rules.CarriesState?.Invoke(midRaw) == true) return null;
-            // The first unit read again must come out as it was (review 2026-12-02: read on its own, a region starting at an
+            var (raw, statements, starts) = middle.Value;
+            if (rules.ClosedBy is { } closedBy && Closes(text, from, to, blocks.AsSpan(0, a), raw, closedBy)) return null;
+            // The first statements read again must come out as they were (review 2026-12-02: read on its own, a region starting at an
             // Oracle statement that began mid-line made a client command of `SET …`, which a whole read keeps as SQL).
-            if (a >= 0)
+            if (a > 0 && !SameStart(blocks[a], from, raw, statements, starts)) return null;
+            int keepRaw = raw.Count, keepStatements = statements.Count;
+            if (b < blocks.Length)
             {
-                var aEnd = a + 1;
-                while (aEnd < sts.Count && !old.StartsUnit(aEnd)) aEnd++;
-                if (!SameRegion(old, a, aEnd, 0, midRaw, midStatements, midUnits, 0, toEnd: false)) return null;
-            }
-            if (b < sts.Count && !SameRegion(old, b, c, delta, midRaw, midStatements, midUnits, midStatements.Count - (c - b), toEnd: true))
-            {
-                b = Math.Min(sts.Count, c + (4 << (2 * widen)));
-                continue;
+                keepRaw -= blocks[b].Raw.Length;
+                keepStatements -= blocks[b].Statements;
+                if (!SameEnd(blocks[b], offsets[b] + delta, raw, keepRaw, statements, keepStatements, starts))
+                {
+                    // Tokens are read left to right, so whatever follows the region, the cursor is in the string or comment it
+                    // is in here: the request has its answer (nothing) without the rest of the script.
+                    if (cursor >= 0 && cursor + Margin < to && InOpaque(raw, cursor))
+                    {
+                        opaque = true;
+                        return null;
+                    }
+                    b = Math.Min(blocks.Length, b + 1 + (1 << (2 * widen)));
+                    continue;
+                }
             }
 
-            // The statements of the new text: before, read again, after (moved).
-            var oldRightRaw = c < sts.Count ? FirstAtOrAfter(raw, starts[c]) : raw.Count;
-            if (c < sts.Count && (oldRightRaw >= raw.Count || raw[oldRightRaw].Offset != starts[c])) return null;
-            // The tokenizer's own count (DuckDB's does not count every newline), from the first statement read again unchanged.
-            var lineDelta = b < sts.Count ? midStatements[midStatements.Count - (c - b)][0].Line - sts[b][0].Line : 0;
-            var newRaw = new List<PgToken>(leftRaw + midRaw.Count + raw.Count - oldRightRaw);
-            newRaw.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(raw)[..leftRaw]);
-            newRaw.AddRange(midRaw);
-            for (var i = oldRightRaw; i < raw.Count; i++)
+            // The blocks of the new text: before, read again, after (the block read again as it was is kept too).
+            var layout = new DocumentBlock.Layout(blocks.Length + 4);
+            for (var i = 0; i < a; i++) layout.Add(blocks[i], offsets[i], old._lines[i]);
+            if (b == blocks.Length) DocumentBlock.Cut(raw, keepRaw, statements, keepStatements, starts, from, text.Length, rules, layout);
+            else
             {
-                Tier2Cancellation.Check(i);
-                newRaw.Add(Moved(raw[i], delta, lineDelta));
-            }
-            var keepFrom = b < sts.Count ? midStatements.Count - (c - b) : midStatements.Count; // the re-read copies of b..c-1 are dropped for the moved old ones
-            var newStatements = new List<List<PgToken>>(leftStatements + keepFrom + sts.Count - b);
-            var units = new List<bool>(newStatements.Capacity);
-            var newStarts = new List<int>(newStatements.Capacity);
-            for (var i = 0; i < leftStatements; i++) { newStatements.Add(sts[i]); units.Add(old.StartsUnit(i)); newStarts.Add(starts[i]); }
-            for (var i = 0; i < keepFrom; i++)
-            {
-                var st = midStatements[i];
-                if (st.Count == 0) return null;
-                newStatements.Add(st);
-                units.Add(midUnits[i]);
-                newStarts.Add(st[0].Offset);
-            }
-            for (var i = b; i < sts.Count; i++)
-            {
-                Tier2Cancellation.Check(i);
-                var moved = new List<PgToken>(sts[i].Count);
-                foreach (var t in sts[i]) moved.Add(Moved(t, delta, lineDelta));
-                newStatements.Add(moved);
-                units.Add(old.StartsUnit(i));
-                newStarts.Add(starts[i] + delta);
+                if (keepRaw > 0) DocumentBlock.Cut(raw, keepRaw, statements, keepStatements, starts, from, offsets[b] + delta, rules, layout);
+                // The tokenizer's own count (DuckDB's does not count every newline), from the block read again unchanged.
+                var lineDelta = raw[keepRaw].Line - 1 - old._lines[b];
+                for (var i = b; i < blocks.Length; i++) layout.Add(blocks[i], offsets[i] + delta, old._lines[i] + lineDelta);
             }
             Interlocked.Increment(ref _incrementalBuilds);
-            var doc = new PgDocument(text, rules, newRaw, newStatements, units.ToArray(), newStarts.ToArray(), carriesState: false);
-            // The script's table changes outside the region read again are kept too (review 2026-12-02: scanning them again
-            // walked every token and tokenized every dollar-quoted body of the script on each keystroke).
-            // Only when the old document has them: else they stay lazy, never a scan of the whole old text on a keystroke
-            // whose requests do not ask for them (review 2026-12-03).
-            if (Volatile.Read(ref old._tables) is { } oldTables)
-                doc._tables = TablesAround(oldTables, from, c < sts.Count ? starts[c] : int.MaxValue, delta, doc.ScanTables(from, to));
-            return doc;
+            return new PgDocument(text, rules, layout);
         }
         return null;
     }
 
+    /// <summary>
+    /// A token kept before the region, or read in it, is another one in the whole text: what would close it
+    /// (<see cref="PgCompletionRules.ClosedBy"/>) stands in the region, or after it. (A token kept after the region was read
+    /// with the same text behind it.)
+    /// </summary>
+    static bool Closes(string text, int from, int to, ReadOnlySpan<DocumentBlock> before, List<PgToken> raw, Func<PgToken, string?> closedBy)
+    {
+        foreach (var block in before)
+            foreach (var close in block.ClosedBy ?? [])
+                if (text.AsSpan(0, to)[Math.Max(0, from - close.Length)..].Contains(close, StringComparison.Ordinal)) return true;
+        var seen = 0;
+        foreach (var t in raw)
+        {
+            if (closedBy(t) is not { } close) continue;
+            // Each looks through the rest of the text: a region with many reads the text whole, which looks no less.
+            if (++seen > 16 || text.AsSpan(Math.Max(t.Offset + close.Length, to - close.Length)).Contains(close, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The characters two texts share at their ends (compared in runs: the texts of a keystroke share megabytes).</summary>
+    static int CommonSuffixLength(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+    {
+        const int Run = 4_096;
+        var max = Math.Min(a.Length, b.Length);
+        var n = 0;
+        while (n + Run <= max && a.Slice(a.Length - n - Run, Run).SequenceEqual(b.Slice(b.Length - n - Run, Run))) n += Run;
+        while (n < max && a[a.Length - 1 - n] == b[b.Length - 1 - n]) n++;
+        return n;
+    }
+
+    /// <summary>The offset is in a string or comment as written (not in a client command's line, which Oracle's rules read as a comment).</summary>
+    static bool InOpaque(List<PgToken> raw, int offset)
+    {
+        var i = PgCompletionContext.Containing(raw, offset);
+        return i >= 0 && PgCompletionContext.Inside(raw[i], offset)
+               && (raw[i].Kind == PgTokenKind.String || raw[i].Kind == PgTokenKind.Comment && raw[i].Text[0] is '-' or '/' or '#');
+    }
+
     /// <summary>Tokens and statements of text[from..to), at their offsets in the whole text; null when it cannot be read.</summary>
     /// <param name="line">The line of the old token at <paramref name="from"/> (the text before it is unchanged).</param>
-    static (List<PgToken> Raw, List<List<PgToken>> Statements, bool[] Units)? Read(string text, int from, int to, int line, PgCompletionRules rules)
+    /// <param name="state">What the splitter knew there (<see cref="PgCompletionRules.StartState"/>).</param>
+    static (List<PgToken> Raw, List<List<PgToken>> Statements, DocumentBlock.Start[] Starts)? Read(string text, int from, int to, int line, string state, PgCompletionRules rules)
     {
         var part = text[from..to];
         var raw = rules.Tokenize(part);
-        var statements = rules.Statements(part, raw);
-        // Asked of the lists the dialect made (Oracle marks them), before they are replaced by moved copies.
-        var units = statements.Select(st => rules.StartsUnit?.Invoke(st) ?? true).ToArray();
-        if (from == 0) return (raw, statements, units);
+        var statements = rules.StatementsFrom?.Invoke(part, raw, state) ?? rules.Statements(part, raw);
+        var starts = Starts(statements, rules);
+        if (from == 0) return (raw, statements, starts);
         if (raw.Count == 0 || raw[0].Offset != 0) return null; // the part must start with the token the old text had there
         // Lines count from the part's first line: the whole text's line there is the old token's.
         var lineShift = line - raw[0].Line;
-        for (var i = 0; i < raw.Count; i++) raw[i] = Moved(raw[i], from, lineShift);
+        for (var i = 0; i < raw.Count; i++) raw[i] = DocumentBlock.Moved(raw[i], from, lineShift);
         for (var k = 0; k < statements.Count; k++)
         {
             var st = statements[k];
             // A statement may share the token list with raw (GetRange copies, but a dialect may hand back its own lists).
             var moved = new List<PgToken>(st.Count);
-            foreach (var t in st) moved.Add(Moved(t, from, lineShift));
+            foreach (var t in st) moved.Add(DocumentBlock.Moved(t, from, lineShift));
             statements[k] = moved;
         }
-        return (raw, statements, units);
+        return (raw, statements, starts);
+    }
+
+    /// <summary>What was read again starts with <paramref name="block"/>'s statements up to the next one that can be read from, as they were, at <paramref name="at"/>.</summary>
+    static bool SameStart(DocumentBlock block, int at, List<PgToken> raw, List<List<PgToken>> statements, DocumentBlock.Start[] starts)
+    {
+        var n = 1;
+        while (n < block.Statements && block.State(n) == null) n++;
+        if (n > statements.Count) return false;
+        for (var k = 0; k < n; k++)
+            if (!SameStatement(block, k, at, statements[k], starts[k])) return false;
+        var end = n < block.Statements && block.StatementLength(n) > 0 ? block.StatementToken(n, 0).Offset : int.MaxValue;
+        var was = block.Raw;
+        for (var i = 0; i < was.Length && was[i].Offset < end; i++)
+            if (i >= raw.Count || !Same(was[i], raw[i], at)) return false;
+        return true;
     }
 
     /// <summary>
-    /// Statements b..c-1 of the old document, moved by delta, are the ones read again from <paramref name="at"/> on — token
-    /// for token, each starting a unit where it did — and so are the tokens from statement b up to statement c (to the end
-    /// of the region when c is past the last statement); with <paramref name="toEnd"/>, the region ends there.
+    /// What was read again ends with <paramref name="block"/>, as it was, at <paramref name="at"/> — token for token, each
+    /// statement starting a unit where it did — and where it ends: the tokenizer and the splitter stand where they stood
+    /// when the next block starts. Its tokens and statements would be those from <paramref name="firstRaw"/> and <paramref
+    /// name="firstStatement"/> on.
     /// </summary>
-    static bool SameRegion(PgDocument old, int b, int c, int delta, List<PgToken> midRaw, List<List<PgToken>> midStatements, bool[] midUnits, int at, bool toEnd)
+    static bool SameEnd(DocumentBlock block, int at, List<PgToken> raw, int firstRaw, List<List<PgToken>> statements, int firstStatement, DocumentBlock.Start[] starts)
     {
-        var n = c - b;
-        if (at < 0 || at + n > midStatements.Count) return false;
-        for (var k = 0; k < n; k++)
-        {
-            var was = old.Statements[b + k];
-            var now = midStatements[at + k];
-            if (was.Count != now.Count || old.StartsUnit(b + k) != midUnits[at + k]) return false;
-            for (var i = 0; i < was.Count; i++)
-                if (!Same(was[i], now[i], delta)) return false;
-        }
-        var from = old.Starts[b];
-        var oldRaw = old.Raw;
-        var oi = FirstAtOrAfter(oldRaw, from);
-        var mi = FirstAtOrAfter(midRaw, from + delta);
-        var end = c < old.Statements.Count ? old.Starts[c] : int.MaxValue;
-        for (; oi < oldRaw.Count && oldRaw[oi].Offset < end; oi++, mi++)
-            if (mi >= midRaw.Count || !Same(oldRaw[oi], midRaw[mi], delta)) return false;
-        // The region ends here: the tokenizer stands where it stood when statement c starts.
-        return !toEnd || mi == midRaw.Count;
+        if (firstRaw < 0 || firstStatement < 0) return false;
+        var was = block.Raw;
+        for (var i = 0; i < was.Length; i++)
+            if (!Same(was[i], raw[firstRaw + i], at)) return false;
+        for (var k = 0; k < block.Statements; k++)
+            if (!SameStatement(block, k, at, statements[firstStatement + k], starts[firstStatement + k])) return false;
+        return true;
     }
 
-    static bool Same(PgToken was, PgToken now, int delta) =>
-        was.Kind == now.Kind && was.Offset + delta == now.Offset && was.Length == now.Length && string.Equals(was.Text, now.Text, StringComparison.Ordinal);
+    static bool SameStatement(DocumentBlock block, int k, int at, List<PgToken> now, DocumentBlock.Start start)
+    {
+        if (block.StatementLength(k) != now.Count || block.StartsUnit(k) != start.Unit || block.State(k) != start.State) return false;
+        for (var i = 0; i < now.Count; i++)
+            if (!Same(block.StatementToken(k, i), now[i], at)) return false;
+        return true;
+    }
 
-    /// <summary>A token moved by the change; a token a dialect made up (line 0, MySQL's ';' after a statement) keeps line 0.</summary>
-    static PgToken Moved(PgToken t, int delta, int lineDelta) => t with { Offset = t.Offset + delta, Line = t.Line == 0 ? 0 : t.Line + lineDelta };
+    static bool Same(PgToken was, PgToken now, int at) =>
+        was.Kind == now.Kind && was.Offset + at == now.Offset && was.Length == now.Length && string.Equals(was.Text, now.Text, StringComparison.Ordinal);
 
     /// <summary>The last index whose value is at or before <paramref name="offset"/> (values ascending), or -1.</summary>
     static int LastAtOrBefore(int[] values, int offset)
@@ -354,22 +392,101 @@ sealed class PgDocument
         return lo;
     }
 
-    static int FirstAtOrAfter(List<PgToken> tokens, int offset)
+    // ------------------------------------------------------------------------------------------ the blocks as one document
+
+    sealed class RawView(PgDocument doc, int count) : IReadOnlyList<PgToken>
     {
-        int lo = 0, hi = tokens.Count;
-        while (lo < hi)
+        public int Count => count;
+
+        public PgToken this[int index]
         {
-            var mid = (lo + hi) / 2;
-            if (tokens[mid].Offset < offset) lo = mid + 1;
-            else hi = mid;
+            get
+            {
+                ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)count, nameof(index));
+                var b = LastAtOrBefore(doc._firstRaw, index);
+                return DocumentBlock.Moved(doc._blocks[b].Raw[index - doc._firstRaw[b]], doc._offsets[b], doc._lines[b]);
+            }
         }
-        return lo;
+
+        public IEnumerator<PgToken> GetEnumerator()
+        {
+            for (var b = 0; b < doc._blocks.Length; b++)
+                for (var i = 0; i < doc._blocks[b].Raw.Length; i++)
+                    yield return DocumentBlock.Moved(doc._blocks[b].Raw[i], doc._offsets[b], doc._lines[b]);
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    readonly ConcurrentDictionary<string, object?> _memo = new(StringComparer.Ordinal);
+    sealed class StatementView(PgDocument doc, int count) : IReadOnlyList<List<PgToken>>
+    {
+        public int Count => count;
 
-    /// <summary>A fact a dialect reads from the whole document's statements (its USE / schema switches), once per text.</summary>
-    internal T Memo<T>(string key, Func<PgDocument, T> scan) => (T)_memo.GetOrAdd(key, (_, d) => scan(d), this)!;
+        public List<PgToken> this[int index]
+        {
+            get
+            {
+                var (b, k) = doc.Place(index);
+                var list = new List<PgToken>();
+                doc._blocks[b].Read(k, doc._offsets[b], doc._lines[b], list);
+                return list;
+            }
+        }
+
+        public IEnumerator<List<PgToken>> GetEnumerator()
+        {
+            for (var i = 0; i < count; i++) yield return this[i];
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    /// <summary>The block that holds a statement, and its index there.</summary>
+    (int Block, int Index) Place(int statement)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)statement, (uint)Statements.Count, nameof(statement));
+        // A block without statements has the first index of the one after it: the last block with that index is the one.
+        var b = LastAtOrBefore(_firstStatement, statement);
+        return (b, statement - _firstStatement[b]);
+    }
+
+    /// <summary>Whether statement <paramref name="i"/> starts where the dialect reads afresh (<see cref="PgCompletionRules.StartsUnit"/>).</summary>
+    public bool StartsUnit(int i)
+    {
+        var (b, k) = Place(i);
+        return _blocks[b].StartsUnit(k);
+    }
+
+    /// <summary>
+    /// The last statement whose first token that is no trivia starts before <paramref name="offset"/>; the first statement
+    /// with one when none does, -1 when no statement has one.
+    /// </summary>
+    public int StatementAt(int offset)
+    {
+        // Statements come in text order: it is in the last block that starts before the offset, or in one before that.
+        for (var b = LastAtOrBefore(_offsets, offset - 1); b >= 0; b--)
+            for (var k = _blocks[b].Statements - 1; k >= 0; k--)
+                if (_blocks[b].FirstCode(k) is >= 0 and var at && _offsets[b] + at < offset) return _firstStatement[b] + k;
+        for (var b = 0; b < _blocks.Length; b++)
+            for (var k = 0; k < _blocks[b].Statements; k++)
+                if (_blocks[b].FirstCode(k) >= 0) return _firstStatement[b] + k;
+        return -1;
+    }
+
+    /// <summary>
+    /// What <paramref name="read"/> finds in each statement — a value and the offset it stands at — in text order. Read once
+    /// per block and <paramref name="key"/>: after a keystroke only the statements read again are asked.
+    /// </summary>
+    internal List<(int At, T Value)> Facts<T>(string key, Func<List<PgToken>, bool, (int At, T Value)?> read)
+    {
+        var list = new List<(int At, T Value)>();
+        for (var b = 0; b < _blocks.Length; b++)
+        {
+            Tier2Cancellation.Check(b);
+            foreach (var (at, value) in _blocks[b].Facts(key, read)) list.Add((at + _offsets[b], value));
+        }
+        return list;
+    }
 
     internal static long CachedChars => Cache.Values.Sum(doc => (long)doc.Text.Length);
 
@@ -396,24 +513,28 @@ sealed class PgDocument
         return t.Text.Length >= 2 * tag && t.Text.EndsWith(t.Text[..tag], StringComparison.Ordinal);
     }
 
+    readonly ConcurrentDictionary<int, List<PgToken>> _bodies = new();
+
     /// <summary>The raw tokens of a dollar-quoted body, with absolute offsets.</summary>
-    public List<PgToken> Body(PgToken dollar) => _bodies.GetOrAdd(dollar.Offset, _ =>
+    public List<PgToken> Body(PgToken dollar) => _bodies.GetOrAdd(dollar.Offset, _ => ReadBody(Rules, dollar));
+
+    static List<PgToken> ReadBody(PgCompletionRules rules, PgToken dollar)
     {
         var tag = TagLength(dollar);
         var inner = Terminated(dollar) ? dollar.Text[tag..^tag] : dollar.Text[tag..];
         var shift = dollar.Offset + tag;
-        var list = Rules.Tokenize(inner);
+        var list = rules.Tokenize(inner);
         for (var i = 0; i < list.Count; i++) list[i] = list[i] with { Offset = list[i].Offset + shift };
         return list;
-    });
+    }
 
-    readonly ConcurrentDictionary<List<PgToken>, List<Tok>> _code = new(ReferenceEqualityComparer.Instance);
+    readonly ConcurrentDictionary<IReadOnlyList<PgToken>, List<Tok>> _code = new(ReferenceEqualityComparer.Instance);
 
     /// <summary>The code tokens of the document or of one of its bodies (raw lists from <see cref="Raw"/> / <see cref="Body"/>), converted once.</summary>
-    public List<Tok> CodeOf(List<PgToken> raw) => _code.GetOrAdd(raw, Code);
+    public List<Tok> CodeOf(IReadOnlyList<PgToken> raw) => _code.GetOrAdd(raw, Code);
 
     /// <summary>A dollar string that holds code: after AS (a routine) or DO (an anonymous block), where the dialect has such bodies.</summary>
-    public static bool IsBody(List<PgToken> raw, int index)
+    public static bool IsBody(IReadOnlyList<PgToken> raw, int index)
     {
         if (!PgCompletionRules.Current.DollarBodiesAreCode) return false;
         var seen = 0;
@@ -435,43 +556,40 @@ sealed class PgDocument
     /// or not), ALTER TABLE … ADD / DROP COLUMN and DROP TABLE. Completion audit M6 (Phase 1): before, only temporary
     /// tables counted, so a table the script had just created, or a column it had just added, was never offered.
     /// </summary>
-    public List<ScriptTable> ScriptTables => Volatile.Read(ref _tables) ?? Publish(ref _tables, ScanTables(0, int.MaxValue));
+    public List<ScriptTable> ScriptTables => Volatile.Read(ref _tables) ?? Publish(ref _tables, TablesNamed(null));
 
-    /// <summary>
-    /// This document's table changes before <paramref name="from"/> and from <paramref name="rightFrom"/> on (moved by
-    /// <paramref name="delta"/>), with <paramref name="middle"/> (those of the region read again) between them.
-    /// </summary>
-    static List<ScriptTable> TablesAround(List<ScriptTable> all, int from, int rightFrom, int delta, List<ScriptTable> middle)
+    List<ScriptTable>? _tables;
+
+    readonly ConcurrentDictionary<string, List<ScriptTable>> _tablesByName;
+
+    /// <summary>The script's changes to tables of this name, in text order (names compare by the dialect's rules).</summary>
+    public List<ScriptTable> ScriptTablesNamed(string name) => _tablesByName.GetOrAdd(name, static (n, doc) => doc.TablesNamed(n), this);
+
+    List<ScriptTable> TablesNamed(string? name)
     {
-        var list = new List<ScriptTable>(all.Count + middle.Count);
-        foreach (var t in all) if (t.Offset < from) list.Add(t);
-        list.AddRange(middle);
-        foreach (var t in all) if (t.Offset >= rightFrom) list.Add(t.Moved(delta));
+        var list = new List<ScriptTable>();
+        for (var b = 0; b < _blocks.Length; b++)
+        {
+            // No check of the request here: what is already read is answered (ReadTables checks while it reads a block).
+            foreach (var t in _blocks[b].Tables(Rules))
+                if (name == null || Rules.Names.Equals(t.Name, name)) list.Add(t.MovedTo(_offsets[b]));
+        }
         return list;
     }
 
-    Dictionary<string, List<ScriptTable>>? _tablesByName;
-
-    /// <summary>The script's changes to tables of this name, in text order (names compare by the dialect's rules).</summary>
-    public List<ScriptTable> ScriptTablesNamed(string name)
+    /// <summary>The table changes of a block's statements and of the bodies in them, in text order, at offsets from the block's start.</summary>
+    internal static List<ScriptTable> ReadTables(DocumentBlock block, PgCompletionRules documentRules)
     {
-        var byName = Volatile.Read(ref _tablesByName) ?? Publish(ref _tablesByName, ScriptTables.GroupBy(t => t.Name, Rules.Names).ToDictionary(g => g.Key, g => g.ToList(), Rules.Names));
-        return byName.TryGetValue(name, out var list) ? list : [];
-    }
-
-    /// <summary>The table changes of the outer text in [<paramref name="from"/>, <paramref name="to"/>) and of the bodies there, in text order.</summary>
-    List<ScriptTable> ScanTables(int from, int to)
-    {
-        // Names fold by this document's dialect, whoever asks first: the list is cached with the document.
-        using var rules = PgCompletionRules.Use(Rules);
+        // Names fold by the document's dialect, whoever asks first: the list is cached with the block.
+        using var rules = PgCompletionRules.Use(documentRules);
         var list = new List<ScriptTable>();
         // Fourth round (H5): bodies inside bodies are read at most 8 deep (DO $a0$ DO $a1$ … 5,000 deep recursed once per
         // level and re-tokenized each inner text); a table created deeper is not offered.
-        void Scan(List<PgToken> raw, int level, int start, int end, (int Start, int End) body)
+        void Scan(List<PgToken> raw, int level, (int Start, int End) body)
         {
             // Code tokens are made only from a CREATE / ALTER / DROP … TABLE on: converting a 1 MB script's tokens on every
             // keystroke to find a few cost about 4–8 % of each request (§14 #5f).
-            for (var r = start; r < end; r++)
+            for (var r = 0; r < raw.Count; r++)
             {
                 Tier2Cancellation.Check(r);
                 var t0 = raw[r];
@@ -498,28 +616,25 @@ sealed class PgDocument
                 for (var n = before; n < list.Count; n++) list[n] = list[n] with { Body = body };
                 if (list.Count > before) r = k;
             }
-            for (var i = start; i < end; i++)
+            for (var i = 0; i < raw.Count; i++)
                 if (level < 8 && raw[i].Kind == PgTokenKind.DollarString && IsBody(raw, i))
-                {
-                    var inner = Body(raw[i]);
-                    Scan(inner, level + 1, 0, inner.Count, level == 0 ? (raw[i].Offset, raw[i].Offset + raw[i].Length) : body);
-                }
+                    Scan(ReadBody(documentRules, raw[i]), level + 1, level == 0 ? (raw[i].Offset, raw[i].Offset + raw[i].Length) : body);
         }
         // Statement by statement: a change never reads past its statement's end (an unclosed '(' made a CREATE swallow the
         // statements after it, which a document read in part could not reproduce — review 2026-12-02).
-        var sts = Statements;
-        var starts = Starts;
-        for (var k = from <= 0 ? 0 : FirstAtOrAfter(starts, from); k < sts.Count && starts[k] < to; k++)
+        var st = new List<PgToken>();
+        for (var k = 0; k < block.Statements; k++)
         {
             Tier2Cancellation.Check(k);
+            block.Read(k, 0, 0, st);
             // A routine written as one statement (MySQL / MariaDB stored programs, SQLite triggers) is a body of its own:
             // its DDL runs with the routine (review 2026-12-02), as a PL/pgSQL body's does.
             // Only a statement that starts with CREATE can be one (IsRoutine): its leading tokens are built only then. Built
             // for every statement, the scan of a 1.9 MB script took 171–434 ms (MySQL, SQLite; local Debug runs, 2026-12-09),
             // now 30–56 ms; PostgreSQL skips the check (DollarBodiesAreCode).
-            var routine = !Rules.DollarBodiesAreCode && FirstCode(sts[k]) is { } first && first.Is("CREATE")
-                          && PgCompletionContext.IsRoutine(Code(sts[k].Where(t => !t.IsTrivia).Take(16)));
-            if (starts[k] >= 0) Scan(sts[k], 0, 0, sts[k].Count, routine ? (sts[k][0].Offset, sts[k][^1].Offset + sts[k][^1].Length) : (-1, -1));
+            var routine = !documentRules.DollarBodiesAreCode && FirstCode(st) is { } first && first.Is("CREATE")
+                          && PgCompletionContext.IsRoutine(Code(st.Where(t => !t.IsTrivia).Take(16)));
+            Scan(st, 0, routine ? (st[0].Offset, st[^1].Offset + st[^1].Length) : (-1, -1));
         }
         // Text order: a body's changes were read after the outer text's (review 2026-12-02: DROP TABLE t after a function
         // whose body creates t still found the body's CREATE last).
@@ -674,24 +789,54 @@ enum TableChange { Create, AddColumns, DropColumns, Drop }
 /// A table change the script makes: CREATE TABLE with its definition tokens after the name (column list, LIKE, or AS
 /// query), ALTER TABLE … ADD / DROP COLUMN with the column definitions (or names), or DROP TABLE.
 /// </summary>
-sealed record ScriptTable(string Name, int Offset, List<Tok> Definition)
+sealed record ScriptTable
 {
+    public ScriptTable(string name, int offset, List<Tok> definition) => (Name, Offset, _definition) = (name, offset, definition);
+
+    public string Name { get; }
+    public int Offset { get; private init; }
     public string? Schema { get; init; }
     public bool Temporary { get; init; }
     public TableChange Change { get; init; } = TableChange.Create;
-    /// <summary>ADD: each column definition; DROP COLUMN: each column name (its first token).</summary>
-    public List<List<Tok>> Columns { get; init; } = [];
     /// <summary>The routine body (its dollar-quoted text) the change is written in; (-1, -1) in the outer script.</summary>
     public (int Start, int End) Body { get; init; } = (-1, -1);
 
-    /// <summary>The same change after the text before it grew by <paramref name="delta"/>.</summary>
-    public ScriptTable Moved(int delta) => this with
+    public List<Tok> Definition => Volatile.Read(ref _definition) ?? Publish(ref _definition, Move(_inBlock!.Definition));
+    List<Tok>? _definition;
+
+    /// <summary>ADD: each column definition; DROP COLUMN: each column name (its first token).</summary>
+    public List<List<Tok>> Columns
     {
-        Offset = Offset + delta,
-        Definition = Definition.Select(t => t with { Offset = t.Offset + delta }).ToList(),
-        Columns = Columns.Select(c => c.Select(t => t with { Offset = t.Offset + delta }).ToList()).ToList(),
-        Body = Body.Start < 0 ? Body : (Body.Start + delta, Body.End + delta),
+        get => Volatile.Read(ref _columns) ?? Publish(ref _columns, _inBlock!.Columns.Select(Move).ToList());
+        init => _columns = value;
+    }
+    List<List<Tok>>? _columns = [];
+
+    /// <summary>The change as its block holds it, at offsets from the block's start (<see cref="MovedTo"/>); null for that one itself.</summary>
+    ScriptTable? _inBlock;
+
+    /// <summary>
+    /// The change a block holds, at its offsets in a document where the block stands at <paramref name="offset"/>. Its tokens
+    /// are moved when they are asked for: a request reads the columns of a few of a script's tables.
+    /// </summary>
+    public ScriptTable MovedTo(int offset) => this with
+    {
+        Offset = Offset + offset, Body = Body.Start < 0 ? Body : (Body.Start + offset, Body.End + offset),
+        _inBlock = this, _definition = null, _columns = null,
     };
+
+    List<Tok> Move(List<Tok> tokens)
+    {
+        var by = Offset - _inBlock!.Offset;
+        return tokens.Select(t => t with { Offset = t.Offset + by }).ToList();
+    }
+
+    static T Publish<T>(ref T? field, T value) where T : class => Interlocked.CompareExchange(ref field, value, null) ?? value;
+
+    /// <summary>The same change at the same place: the resolver keeps a table's columns under it, and no token has to be moved to compare.</summary>
+    public bool Equals(ScriptTable? other) => other != null && Offset == other.Offset && ReferenceEquals(_inBlock ?? this, other._inBlock ?? other);
+
+    public override int GetHashCode() => HashCode.Combine(Offset, Name);
 }
 
 /// <summary>A column as completion shows it.</summary>
@@ -784,24 +929,26 @@ sealed class PgSchema
 public static class DocumentStatements
 {
     /// <summary>
-    /// <paramref name="scan"/> over the statements of <paramref name="text"/> as <paramref name="rules"/> read it, once per
-    /// text and <paramref name="key"/>; the scan gets each statement and whether it starts a unit
-    /// (<see cref="PgCompletionRules.StartsUnit"/>).
+    /// What <paramref name="read"/> finds in the statements of <paramref name="text"/> as <paramref name="rules"/> read it, in
+    /// text order: a value and the offset it stands at, taken from the tokens it is given. It gets each statement's tokens
+    /// (in a list that is used again for the next one) and whether it starts a unit
+    /// (<see cref="PgCompletionRules.StartsUnit"/>), and its answer must depend on these and <paramref name="key"/> alone: it
+    /// is kept with the statement through every edit elsewhere. Nothing for a <paramref name="cursor"/> in a string or
+    /// comment that runs on (<see cref="PgDocument.At"/>), where completion answers with nothing.
     /// </summary>
-    public static T Scan<T>(PgCompletionRules rules, string text, string? docId, string key, Func<IReadOnlyList<List<PgToken>>, Func<int, bool>, T> scan)
+    public static IReadOnlyList<(int At, T Value)> Scan<T>(PgCompletionRules rules, string text, string? docId, int cursor, string key, Func<List<PgToken>, bool, (int At, T Value)?> read)
     {
         using var _ = PgCompletionRules.Use(rules);
         try
         {
-            var doc = PgDocument.Get(text, docId ?? "");
-            return doc.Memo(key, d => scan(d.Statements, d.StartsUnit));
+            return PgDocument.At(text, docId ?? "", Math.Clamp(cursor, 0, text.Length))?.Facts(key, read) ?? [];
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // Read outside completion's own catch: a fault here answers as if the document switched nothing (no schema
             // change), and completion goes on — never a failed request instead of a list (review 2026-12-02).
             PgTier2Completion.Report(e);
-            return scan([], _ => true);
+            return [];
         }
     }
 }

@@ -383,12 +383,18 @@ public static class MySqlTokenizer
 public static class MySqlSplitter
 {
     /// <summary>One statement: its tokens, and where its text starts and ends (the delimiter excluded).</summary>
-    public sealed record Statement(List<MySqlToken> Tokens, int Start, int End);
+    public sealed record Statement(List<MySqlToken> Tokens, int Start, int End)
+    {
+        /// <summary>What ends it: ";" or what the last DELIMITER line before it chose.</summary>
+        public string Delimiter { get; init; } = ";";
+        /// <summary>It starts inside an executable comment that an earlier statement opened.</summary>
+        public bool InComment { get; init; }
+    }
 
-    public static List<Statement> Split(string text, MySqlLexMode? mode = null)
+    /// <param name="delimiter">What ends a statement at the start of the text: ";", unless the text is a later part of a script.</param>
+    public static List<Statement> Split(string text, MySqlLexMode? mode = null, string delimiter = ";")
     {
         var result = new List<Statement>();
-        var delimiter = ";";
         var pos = 0;
         int line = 1, counted = 0;
         var statements = 0;
@@ -420,6 +426,7 @@ public static class MySqlSplitter
             var taken = new List<MySqlToken>();
             int? end = null, command = null;
             var startedCode = false;
+            var inComment = lexState.InExecutable > 0;
             foreach (var t in MySqlTokenizer.Lex(text, pos, line, mode ?? MySqlLexMode.Default, lexState))
             {
                 var abs = t;
@@ -450,7 +457,7 @@ public static class MySqlSplitter
             }
             if (!startedCode) break; // only trivia left
             var code = taken.Where(t => !t.IsTrivia).ToList();
-            if (code.Count > 0) result.Add(new Statement(taken, code[0].Offset, code[^1].Offset + code[^1].Length));
+            if (code.Count > 0) result.Add(new Statement(taken, code[0].Offset, code[^1].Offset + code[^1].Length) { Delimiter = delimiter, InComment = inComment });
             pos = end is { } e ? e + delimiter.Length : text.Length;
         }
         return result;

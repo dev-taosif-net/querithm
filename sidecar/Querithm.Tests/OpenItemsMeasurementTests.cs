@@ -35,7 +35,8 @@ public class OpenItemsMeasurementTests(Xunit.Abstractions.ITestOutputHelper outp
     /// <summary>
     /// OPEN-ITEMS 2026-12-09 (completion): a keystroke at the start of a schema dump of 5,000 CREATE TABLE statements
     /// (about 2.5 MB, over the 2 MB background-read threshold, so the table changes are read with it), §14 #5f's method:
-    /// a new text for the same docId per key, garbage collected before each. #5f's target is p95 ≤ 150 ms.
+    /// a new text for the same docId per key, garbage collected before each. #5f's target is p95 ≤ 150 ms; 201–552 ms
+    /// before the document's blocks (2026-12-16, §14 #5g).
     /// </summary>
     [Theory]
     [InlineData("pg")]
@@ -85,7 +86,7 @@ public class OpenItemsMeasurementTests(Xunit.Abstractions.ITestOutputHelper outp
         times.Sort();
         var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
         output.WriteLine($"{engine}: {text.Length / 1024} KB dump, keystroke at the start: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms");
-        Assert.True(p95 <= 1_500, $"{engine}: p95 {p95:F1} ms");
+        Assert.True(p95 <= 150, $"{engine}: p95 {p95:F1} ms");
     }
 
     /// <summary>

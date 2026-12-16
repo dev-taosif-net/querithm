@@ -88,8 +88,8 @@ public static class PgTier2Completion
     {
         if (string.IsNullOrEmpty(p.Text)) return [];
         ct.ThrowIfCancellationRequested();
-        var doc = PgDocument.Get(p.Text, p.DocId);
         var offset = Math.Clamp(p.Offset, 0, p.Text.Length);
+        if (PgDocument.At(p.Text, p.DocId, offset) is not { } doc) return []; // in a string or comment that runs on
         var ctx = PgCompletionContext.At(doc, offset);
         if (ctx == null) return [];
         var schema = SchemaOf(source, p.ProfileId, p.Database);
@@ -663,8 +663,9 @@ public static class PgTier2Completion
         var none = new SignatureHelp { Signatures = [] };
         if (string.IsNullOrEmpty(p.Text)) return none;
         ct.ThrowIfCancellationRequested();
-        var doc = PgDocument.Get(p.Text, p.DocId);
-        var ctx = PgCompletionContext.At(doc, Math.Clamp(p.Offset, 0, p.Text.Length));
+        var offset = Math.Clamp(p.Offset, 0, p.Text.Length);
+        if (PgDocument.At(p.Text, p.DocId, offset) is not { } doc) return none; // in a string or comment that runs on
+        var ctx = PgCompletionContext.At(doc, offset);
         var schema = SchemaOf(source, p.ProfileId, p.Database);
         if (ctx == null || schema == null) return none;
         var b = ctx.Before;

@@ -55,20 +55,22 @@ static class RoutineScope
     /// </summary>
     public static (string? Schema, string Table, string New, string Old)? TriggerRunning(PgDocument doc, string function)
     {
-        var k = 0;
-        foreach (var st in doc.Statements)
-        {
-            Tier2Cancellation.Check(k++);
-            var first = st.FindIndex(t => !t.IsTrivia);
-            if (first < 0 || !st[first].Is("CREATE") || !st.Take(first + 16).Any(t => t.Is("TRIGGER"))) continue;
-            var code = PgDocument.Code(st);
-            if (Trigger(code) is not { } trigger) continue;
-            var exec = code.FindIndex(t => t.Is("EXECUTE"));
-            if (exec < 0 || exec + 2 >= code.Count || !(code[exec + 1].Is("FUNCTION") || code[exec + 1].Is("PROCEDURE"))) continue;
-            var chain = PgScopeBuilder.Chain(code, exec + 2);
-            if (PgCompletionRules.Current.Names.Equals(code[chain[^1]].Name, function)) return trigger;
-        }
+        foreach (var (_, t) in doc.Facts("triggers", RunningTrigger))
+            if (PgCompletionRules.Current.Names.Equals(t.Function, function)) return t.Trigger;
         return null;
+    }
+
+    /// <summary>The trigger a statement creates and the function it runs; null for any other statement.</summary>
+    static (int At, ((string? Schema, string Table, string New, string Old) Trigger, string Function) Value)? RunningTrigger(List<PgToken> st, bool startsUnit)
+    {
+        var first = st.FindIndex(t => !t.IsTrivia);
+        if (first < 0 || !st[first].Is("CREATE") || !st.Take(first + 16).Any(t => t.Is("TRIGGER"))) return null;
+        var code = PgDocument.Code(st);
+        if (Trigger(code) is not { } trigger) return null;
+        var exec = code.FindIndex(t => t.Is("EXECUTE"));
+        if (exec < 0 || exec + 2 >= code.Count || !(code[exec + 1].Is("FUNCTION") || code[exec + 1].Is("PROCEDURE"))) return null;
+        var chain = PgScopeBuilder.Chain(code, exec + 2);
+        return (code[0].Offset, (trigger, code[chain[^1]].Name));
     }
 
     static readonly HashSet<string> Modes = new(["IN", "OUT", "INOUT", "NOCOPY"], StringComparer.OrdinalIgnoreCase);

@@ -22,6 +22,7 @@ before done, `/review-fix`, and open items written down.
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
+| 7a | A keystroke in a script of 2 MB or more within the 150 ms of §14 #5, on every engine ([detail](#slice-7a--a-keystroke-in-a-script-of-2-mb-or-more)) | Done 2026-12-16 (§14 #5g) |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
 | C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3, C4 and C6 done 2026-12-16; C5 partly done |
 
@@ -292,3 +293,21 @@ first run); `FileEngineReferenceTests` (22 cases after review round 4: triggers,
 `FileEngines/FileEngineRefactorTests` (15 cases after review round 4, real files over RPC: find usages in views / triggers / macros / tabs, each
 rename script runs and what read the old name works after it, the refusals, a failed DuckDB script changes nothing);
 `menus.test.ts` (Rename… availability per engine and kind). Bench: #24.sqlite and #24.duckdb (new).
+
+## Slice 7a — a keystroke in a script of 2 MB or more
+
+**Before.** An edit read only the statements around it again, but the new version of the document copied every token and
+statement after it at new offsets: 45 MB of allocations and 81–465 ms p95 per key at the top of a 2 MB script. A quote that
+opens a string, and any edit of a MySQL script with a DELIMITER line or mysqldump's `/*!40101 … */`, read all of it again.
+
+**Design.** ARCHITECTURE §16 "Tier-2 document kept in blocks": `DocumentBlock` holds about 2,000 characters of whole
+statements at offsets of its own; a version of `PgDocument` is the list of blocks and where each starts. What is read from
+every statement (schema switches, triggers, table changes) is kept with the block. MySQL's splitter can start under the
+delimiter a block starts under. A request with its cursor in a string that has just been opened is answered from the
+region around the edit.
+
+**Result.** 2 MB, all engines, letter / quote / `;` / Enter at the start, middle and end: p50 1.2–3.1 ms, p95 3.8–42 ms
+(before 45–202 / 182–699 ms); 4 MB p95 8–33 ms. A 2 MB document keeps 22–29 MB instead of 66–109 MB. The first read of a
+script is still whole (in the background from 2 MB on) and now also cuts the blocks: 2 MB median of three alternating runs
+PostgreSQL 227 → 254 ms, MySQL 388 → 415, Oracle 381 → 391, SQLite 266 → 311 (runs of one build varied by up to 45 %). SQL Server met the target already at 2 MB. What still
+reads the whole script is in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata).

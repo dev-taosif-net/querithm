@@ -149,13 +149,20 @@ public static class ClickHouseTokenizer
     /// <summary>Where a heredoc that opens at <paramref name="i"/> ends (after its closing tag), or null when it is none.</summary>
     static int? HeredocEnd(string s, int i)
     {
-        var j = i + 1;
-        while (j < s.Length && (SqlChars.IsAsciiLetter(s[j]) || SqlChars.IsDigit(s[j]) || s[j] == '_')) j++;
-        if (j >= s.Length || s[j] != '$') return null;
-        var tag = s.Substring(i, j - i + 1);
-        var close = s.IndexOf(tag, j + 1, StringComparison.Ordinal);
+        if (HeredocTag(s, i) is not { } tag) return null;
+        var close = s.IndexOf(tag, i + tag.Length, StringComparison.Ordinal);
         return close < 0 ? null : close + tag.Length;
     }
+
+    static string? HeredocTag(string s, int i)
+    {
+        var j = i + 1;
+        while (j < s.Length && (SqlChars.IsAsciiLetter(s[j]) || SqlChars.IsDigit(s[j]) || s[j] == '_')) j++;
+        return j < s.Length && s[j] == '$' ? s.Substring(i, j - i + 1) : null;
+    }
+
+    /// <summary>The closing tag whose absence made a name of a token that could open a heredoc (<c>$tag$</c>); null for any other token.</summary>
+    internal static string? OpenHeredoc(PgToken t) => t.Kind == PgTokenKind.Word && t.Text[0] == '$' ? HeredocTag(t.Text, 0) : null;
 
     /// <summary>
     /// The end of a <c>{name:Type}</c> query parameter opening at <paramref name="i"/>, or null: a name, ':' and a type up to the

@@ -458,6 +458,7 @@ public sealed class ClickHouseLanguageService : IDialectService
         Names = StringComparer.Ordinal, FoldsUnquoted = false, ExactRelationNames = true, DefaultSchema = database,
         IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = ClickHouseTokenizer.Tokenize, Statements = (_, tokens) => ClickHouseTokenizer.Split(tokens),
+        ClosedBy = ClickHouseTokenizer.OpenHeredoc,
         Unquote = ClickHouseTokenizer.UnquoteText, Delimit = ClickHouseTokenizer.Quote, NamedArguments = false,
         EndsFromItem = EndsFromItem, UnqualifiedSystemSchemas = NoUnqualified, TempTablesApart = false, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, AliasedKeepsName = true,
         Fold = static s => s,

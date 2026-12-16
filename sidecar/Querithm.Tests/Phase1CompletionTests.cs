@@ -200,8 +200,8 @@ public class Phase1CompletionTests
             DollarBodiesAreCode = false, BuiltinTypes = [],
             Tokenize = _ => throw new InvalidOperationException("tokenizer bug"), Statements = (_, _) => [],
         };
-        var seen = Querithm.Intelligence.PgSql.Completion.DocumentStatements.Scan(faulty, "USE x;", "faulty-" + Guid.NewGuid(), "k", (sts, _) => sts.Count);
-        Assert.Equal(0, seen);
+        var seen = Querithm.Intelligence.PgSql.Completion.DocumentStatements.Scan<string>(faulty, "USE x;", "faulty-" + Guid.NewGuid(), 6, "k", (_, _) => (0, "x"));
+        Assert.Empty(seen);
     }
 
     [Theory, MemberData(nameof(ReviewCases))]

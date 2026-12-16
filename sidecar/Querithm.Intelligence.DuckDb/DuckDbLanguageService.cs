@@ -417,7 +417,7 @@ public sealed class DuckDbLanguageService : IDialectService
         ],
     };
 
-    static string SchemaAt(List<(int End, string Schema)> switches, int offset)
+    static string SchemaAt(IReadOnlyList<(int End, string Schema)> switches, int offset)
     {
         var schema = "main";
         foreach (var (end, s) in switches)
@@ -428,45 +428,38 @@ public sealed class DuckDbLanguageService : IDialectService
         return schema;
     }
 
-    /// <summary>Each USE / SET schema statement of the document: where it ends and the schema unqualified names resolve to after it.</summary>
-    static List<(int End, string Schema)> SchemaSwitches(IReadOnlyList<List<PgToken>> statements, string? database)
+    /// <summary>A USE / SET schema statement: where it ends and the schema unqualified names resolve to after it; null for any other.</summary>
+    static (int End, string Schema)? SchemaSwitch(List<PgToken> st, string? database)
     {
-        var switches = new List<(int End, string Schema)>();
-        for (var k = 0; k < statements.Count; k++)
+        // Only a USE or SET statement is looked at closer (most of a long script is neither).
+        var lead = st.FirstOrDefault(t => !t.IsTrivia);
+        if (!(lead.Is("USE") || lead.Is("SET"))) return null;
+        var code = st.Where(t => !t.IsTrivia && t.Text != ";").ToList();
+        if (code.Count < 2) return null;
+        string? schema = null;
+        if (code[0].Is("USE"))
         {
-            Tier2Cancellation.Check(k);
-            var st = statements[k];
-            // Only a USE or SET statement is looked at closer (most of a long script is neither).
-            var lead = st.FirstOrDefault(t => !t.IsTrivia);
-            if (!(lead.Is("USE") || lead.Is("SET"))) continue;
-            var code = st.Where(t => !t.IsTrivia && t.Text != ";").ToList();
-            if (code.Count < 2) continue;
-            string? schema = null;
-            if (code[0].Is("USE"))
+            var parts = new List<string>();
+            for (var i = 1; i < code.Count; i += 2)
             {
-                var parts = new List<string>();
-                for (var i = 1; i < code.Count; i += 2)
-                {
-                    if (code[i].Kind is not (PgTokenKind.Word or PgTokenKind.QuotedIdent)) break;
-                    parts.Add(DuckDbTokenizer.Unquote(code[i]));
-                    if (i + 1 >= code.Count || code[i + 1].Text != ".") break;
-                }
-                if (parts.Count >= 2) schema = parts[^1];
-                else if (parts.Count == 1)
-                    schema = parts[0] is var p && (string.Equals(p, database, StringComparison.OrdinalIgnoreCase) || p.Equals("memory", StringComparison.OrdinalIgnoreCase)
-                                                    || p.Equals("temp", StringComparison.OrdinalIgnoreCase) || p.Equals("system", StringComparison.OrdinalIgnoreCase)) ? "main" : p;
+                if (code[i].Kind is not (PgTokenKind.Word or PgTokenKind.QuotedIdent)) break;
+                parts.Add(DuckDbTokenizer.Unquote(code[i]));
+                if (i + 1 >= code.Count || code[i + 1].Text != ".") break;
             }
-            else if (code[0].Is("SET") && SettingName(code, 0) is { } option && (option.Equals("schema", StringComparison.OrdinalIgnoreCase) || option.Equals("search_path", StringComparison.OrdinalIgnoreCase)))
-            {
-                var value = code.LastOrDefault(t => t.Kind is PgTokenKind.String or PgTokenKind.Word or PgTokenKind.QuotedIdent);
-                var name = value.Kind == PgTokenKind.String ? DuckDbTokenizer.StringValue(value) : DuckDbTokenizer.Unquote(value);
-                // search_path is a comma-separated list: its first entry (catalog.schema or schema) is where names resolve first.
-                var first = name?.Split(',')[0].Trim();
-                if (!string.IsNullOrEmpty(first)) schema = first.Contains('.') ? first[(first.LastIndexOf('.') + 1)..] : first;
-            }
-            if (schema != null) switches.Add((code[^1].Offset + code[^1].Length, schema));
+            if (parts.Count >= 2) schema = parts[^1];
+            else if (parts.Count == 1)
+                schema = parts[0] is var p && (string.Equals(p, database, StringComparison.OrdinalIgnoreCase) || p.Equals("memory", StringComparison.OrdinalIgnoreCase)
+                                                || p.Equals("temp", StringComparison.OrdinalIgnoreCase) || p.Equals("system", StringComparison.OrdinalIgnoreCase)) ? "main" : p;
         }
-        return switches;
+        else if (code[0].Is("SET") && SettingName(code, 0) is { } option && (option.Equals("schema", StringComparison.OrdinalIgnoreCase) || option.Equals("search_path", StringComparison.OrdinalIgnoreCase)))
+        {
+            var value = code.LastOrDefault(t => t.Kind is PgTokenKind.String or PgTokenKind.Word or PgTokenKind.QuotedIdent);
+            var name = value.Kind == PgTokenKind.String ? DuckDbTokenizer.StringValue(value) : DuckDbTokenizer.Unquote(value);
+            // search_path is a comma-separated list: its first entry (catalog.schema or schema) is where names resolve first.
+            var first = name?.Split(',')[0].Trim();
+            if (!string.IsNullOrEmpty(first)) schema = first.Contains('.') ? first[(first.LastIndexOf('.') + 1)..] : first;
+        }
+        return schema == null ? null : (code[^1].Offset + code[^1].Length, schema);
     }
 
     /// <summary>
@@ -479,7 +472,7 @@ public sealed class DuckDbLanguageService : IDialectService
     {
         text ??= "";
         // Read from the document completion reads next (one tokenization for both, read in part as it changes: §14 #5f).
-        var switches = DocumentStatements.Scan(RulesFor("main"), text, docId, "duckdb-schemas|" + database, (sts, _) => SchemaSwitches(sts, database));
+        var switches = DocumentStatements.Scan(RulesFor("main"), text, docId, offset, "schema|" + database, (st, _) => SchemaSwitch(st, database));
         return SchemaAt(switches, Math.Clamp(offset, 0, text.Length));
     }
 

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.Oracle;
@@ -14,17 +15,17 @@ namespace Querithm.Tests;
 /// <summary>
 /// §14 #5f: a changed long document is read again only around the change (PgDocument.Incremental). Whatever the edit,
 /// the document read in part must be the one a whole read gives — every token and statement, on every PostgreSQL-family
-/// engine — and a dialect whose state crosses statements (MySQL DELIMITER, executable comments) is always read whole.
+/// engine — also where state crosses statements (MySQL DELIMITER lines, executable comments).
 /// </summary>
 [Collection("timing")]
 public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     static PgCompletionRules Rules(string engine) => engine switch
     {
-        "pg" => PgCompletionRules.Postgres,
+        "pg" => PgCompletionRules.Postgres, "cockroach" => PgCompletionRules.Cockroach, "clickhouse" => ClickHouseLanguageService.RulesFor("shop"),
         "duckdb" => DuckDbLanguageService.RulesFor("main"),
         "sqlite" => SqliteCompletion.Rules,
-        "mysql" => MySqlCompletion.RulesFor(MySqlLexMode.Default, "shop"),
+        "mysql" or "mysqldump" => MySqlCompletion.RulesFor(MySqlLexMode.Default, "shop"), "tidb" => MySqlCompletion.RulesFor(TiDbLanguageService.TiDbMode, "shop"),
         _ => OracleCompletion.RulesFor("APP"),
     };
 
@@ -37,6 +38,41 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
             DO $b$ BEGIN PERFORM 1; END $b$;
             CREATE TEMP TABLE t{i} AS SELECT 1 AS a;
             INSERT INTO orders (id) VALUES ({i}) ON CONFLICT (id) DO UPDATE SET total = excluded.total;
+
+            """,
+        "cockroach" => $"""
+            SELECT o.id, 'a;b' AS s FROM [SHOW TABLES] o WHERE o.id > {i}; -- note; here
+            UPSERT INTO orders (id, note) VALUES ({i}, e'it\'s; {i}');
+            SET search_path = sales, public; CREATE TABLE t{i} (id INT8, b{i} STRING) LOCALITY GLOBAL;
+            CREATE FUNCTION f{i}(a int) RETURNS int AS $$ BEGIN RETURN a; END $$ LANGUAGE plpgsql;
+            ALTER TABLE t{i} ADD COLUMN c INT8; SHOW JOBS
+            SELECT 1;
+
+            """,
+        "clickhouse" => $"""
+            SELECT id, 'a\'b;c' AS s FROM orders FINAL PREWHERE id = {i} SETTINGS max_threads = 1;
+            INSERT INTO orders (id) VALUES ({i}); /* block; /* nested */ comment */
+            CREATE TABLE t{i} (id UInt64, s String) ENGINE = MergeTree ORDER BY id; # hash; comment
+            ALTER TABLE t{i} ADD COLUMN c UInt8; SELECT $$here;doc$$, `q;x` FROM t{i};
+
+            """,
+        // What mysqldump and procedure scripts hold: executable comments (one with a ';' inside), DELIMITER lines.
+        "mysqldump" => $"""
+            /*!40101 SET @saved_cs_client = @@character_set_client */;
+            CREATE TABLE `t{i}` (`id` int NOT NULL, `note` varchar(20)) ENGINE=InnoDB;
+            INSERT INTO `t{i}` VALUES ({i},'it\'s; x'),({i},'y');
+            DELIMITER ;;
+            /*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER tr{i} BEFORE INSERT ON t{i} FOR EACH ROW BEGIN
+              SET NEW.id = {i}; CREATE TEMPORARY TABLE x{i} (a int);
+            END */;;
+            DELIMITER ;
+            /*!50000 SELECT {i}; SELECT 2; */;
+            DELIMITER $$
+            CREATE PROCEDURE p{i}(IN a INT) BEGIN UPDATE t SET b = a WHERE c = {i}; END$$
+            SELECT {i} $$
+            CREATE PROCEDURE q{i}() SELECT 1; $$
+            DELIMITER ;
+            USE shop;
 
             """,
         "duckdb" => $"""
@@ -54,7 +90,7 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
             CREATE TEMP TABLE t{i} (a INT);
 
             """,
-        "mysql" => $"""
+        "mysql" or "tidb" => $"""
             USE shop;
             SELECT `id`, 'a\';b' FROM orders WHERE id = {i}; # hash comment;
             INSERT IGNORE INTO orders (id) VALUES ({i}) ON DUPLICATE KEY UPDATE total = VALUES(total);
@@ -103,18 +139,22 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
     static PgDocument Whole(PgCompletionRules rules, string text)
     {
         using var scope = PgCompletionRules.Use(rules);
-        var d = PgDocument.Get(text, "whole-" + Guid.NewGuid());
-        _ = d.Statements;
+        var docId = "whole-" + Guid.NewGuid();
+        var d = PgDocument.Get(text, docId);
+        PgDocument.Forget(docId); // the cache starts over at 64 documents, and the one under test would be read whole
         return d;
     }
 
     static void AssertSame(PgDocument expected, PgDocument actual, string what)
     {
         Assert.True(expected.Raw.Count == actual.Raw.Count, $"{what}: {expected.Raw.Count} tokens read whole, {actual.Raw.Count} in part");
-        for (var i = 0; i < expected.Raw.Count; i++)
-            Assert.True(expected.Raw[i] == actual.Raw[i], $"{what}: token {i}: {expected.Raw[i]} whole, {actual.Raw[i]} in part");
-        var es = expected.Statements;
-        var acts = actual.Statements;
+        // As one sequence (SequenceEqual), and each on its own only to name the first that differs.
+        if (!expected.Raw.SequenceEqual(actual.Raw))
+            for (var i = 0; i < expected.Raw.Count; i++)
+                Assert.True(expected.Raw[i] == actual.Raw[i], $"{what}: token {i}: {expected.Raw[i]} whole, {actual.Raw[i]} in part");
+        for (var i = 0; i < expected.Raw.Count; i += 97) Assert.Equal(expected.Raw[i], actual.Raw[i]);
+        var es = expected.Statements.ToList();
+        var acts = actual.Statements.ToList();
         Assert.True(es.Count == acts.Count, $"{what}: {es.Count} statements read whole, {acts.Count} in part");
         for (var k = 0; k < es.Count; k++)
         {
@@ -125,9 +165,39 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
         static string Table(ScriptTable x) =>
             $"{x.Change} {x.Schema}.{x.Name}@{x.Offset} body {x.Body} temp {x.Temporary} [{string.Join(" ", x.Definition.Select(d => $"{d.Text}@{d.Offset}"))}] "
             + $"[{string.Join(" | ", x.Columns.Select(c => string.Join(" ", c.Select(d => $"{d.Text}@{d.Offset}"))))}]";
-        var et = expected.ScriptTables.Select(Table).ToList();
-        var at = actual.ScriptTables.Select(Table).ToList();
-        Assert.True(et.SequenceEqual(at), $"{what}: script tables differ:\n whole:   {string.Join("\n          ", et.Take(8))}\n in part: {string.Join("\n          ", at.Take(8))}");
+        static bool Same(ScriptTable a, ScriptTable b) =>
+            (a.Change, a.Schema, a.Name, a.Offset, a.Body, a.Temporary) == (b.Change, b.Schema, b.Name, b.Offset, b.Body, b.Temporary)
+            && a.Definition.SequenceEqual(b.Definition) && a.Columns.Count == b.Columns.Count && a.Columns.Zip(b.Columns).All(c => c.First.SequenceEqual(c.Second));
+        static bool SameTables(IReadOnlyList<ScriptTable> a, IReadOnlyList<ScriptTable> b) => a.Count == b.Count && a.Zip(b).All(t => Same(t.First, t.Second));
+        var et = expected.ScriptTables;
+        if (!SameTables(et, actual.ScriptTables))
+            Assert.Fail($"{what}: script tables differ:\n whole:   {string.Join("\n          ", et.Select(Table).Take(8))}\n in part: {string.Join("\n          ", actual.ScriptTables.Select(Table).Take(8))}");
+        if (et.Count > 0)
+        {
+            var name = et[et.Count / 2].Name;
+            Assert.True(SameTables(et.Where(t => expected.Rules.Names.Equals(t.Name, name)).ToList(), actual.ScriptTablesNamed(name)), $"{what}: the changes to {name} differ");
+        }
+        // What is read from the statements block by block (the schema switches), and the statement around a cursor.
+        static (int, string)? Lead(List<PgToken> st, bool unit) =>
+            st.FindIndex(t => !t.IsTrivia) is >= 0 and var f && (st[f].Is("USE") || st[f].Is("SET") || st[f].Is("ALTER")) ? (st[f].Offset, $"{unit} {st[^1].Text}@{st.Count}") : null;
+        Assert.Equal(es.Select((st, k) => Lead(st, expected.StartsUnit(k))).OfType<(int, string)>(), actual.Facts("lead", Lead));
+        var firsts = es.Select(st => st.FindIndex(t => !t.IsTrivia) is >= 0 and var f ? st[f].Offset : -1).ToList();
+        for (var offset = 0; offset <= actual.Text.Length; offset += 1 + actual.Text.Length / 10)
+        {
+            var pick = firsts.FindIndex(f => f >= 0);
+            for (var k = 0; k < firsts.Count && (firsts[k] < 0 || firsts[k] < offset); k++) if (firsts[k] >= 0) pick = k;
+            Assert.True(pick == actual.StatementAt(offset), $"{what}: the statement at {offset} is {pick}, read as {actual.StatementAt(offset)}");
+        }
+    }
+
+    /// <summary>A request with its cursor there: the document as a whole read gives it, or none where a whole read has no answer either.</summary>
+    static void AssertSameAt(PgCompletionRules rules, string text, string docId, int cursor, string what)
+    {
+        var whole = Whole(rules, text);
+        using var scope = PgCompletionRules.Use(rules);
+        var doc = PgDocument.At(text, docId, cursor);
+        if (doc == null) Assert.True(PgCompletionContext.At(whole, cursor) == null, $"{what}: no document for a cursor outside a string or comment");
+        AssertSame(whole, doc ?? PgDocument.Get(text, docId), what);
     }
 
     [Theory]
@@ -140,6 +210,14 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
     [InlineData("oracle", 7)]
     [InlineData("oracle", 8)]
     [InlineData("pg", 9)]
+    [InlineData("cockroach", 10)]
+    [InlineData("clickhouse", 11)]
+    [InlineData("tidb", 12)]
+    [InlineData("mysqldump", 13)]
+    [InlineData("mysqldump", 18)]
+    [InlineData("mysqldump", 15)]
+    [InlineData("duckdb", 16)]
+    [InlineData("sqlite", 17)]
     public void Any_edit_reads_in_part_exactly_what_a_whole_read_gives(string engine, int seed)
     {
         var rules = Rules(engine);
@@ -151,8 +229,16 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
         for (var step = 0; step < 120; step++)
         {
             var at = random.Next(text.Length + 1);
-            switch (random.Next(4))
+            switch (random.Next(5))
             {
+                case 4: // a piece of the script moved: cut, then pasted
+                    var length = Math.Min(text.Length - at, 1 + random.Next(6_000));
+                    var piece = text.Substring(at, length);
+                    text = text.Remove(at, length);
+                    AssertSameAt(rules, text, docId, at, $"{engine} seed {seed} step {step} (cut {length} at {at})");
+                    at = random.Next(text.Length + 1);
+                    text = text.Insert(at, piece);
+                    break;
                 case 0 or 1: text = text.Insert(at, Inserts[random.Next(Inserts.Length)]); break;
                 case 2: text = text.Remove(Math.Min(at, text.Length - 1), Math.Min(1 + random.Next(6), text.Length - Math.Min(at, text.Length - 1))); break;
                 default:
@@ -160,35 +246,171 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
                     foreach (var ch in "orders")
                     {
                         text = text.Insert(at++, ch.ToString());
-                        PgDocument partial;
-                        using (PgCompletionRules.Use(rules)) partial = PgDocument.Get(text, docId);
-                        AssertSame(Whole(rules, text), partial, $"{engine} seed {seed} step {step} (typing at {at})");
+                        AssertSameAt(rules, text, docId, at, $"{engine} seed {seed} step {step} (typing at {at})");
                     }
                     continue;
             }
-            PgDocument doc;
-            using (PgCompletionRules.Use(rules)) doc = PgDocument.Get(text, docId);
-            AssertSame(Whole(rules, text), doc, $"{engine} seed {seed} step {step} (edit at {at})");
+            AssertSameAt(rules, text, docId, at, $"{engine} seed {seed} step {step} (edit at {at})");
         }
-        // Most edits were read in part (a DELIMITER or an executable comment typed into a MySQL script ends that).
-        Assert.True(PgDocument.IncrementalBuilds - before >= 20, $"{engine}: only {PgDocument.IncrementalBuilds - before} documents read in part");
+        // Most edits were read in part (a DELIMITER line or an opened executable comment typed into a script that has its own soon leaves
+        // nothing to start reading from).
+        Assert.True(PgDocument.IncrementalBuilds - before >= (engine == "mysqldump" ? 10 : 20), $"{engine}: only {PgDocument.IncrementalBuilds - before} documents read in part");
+    }
+
+    /// <summary>
+    /// Each kind of edit into an unchanged script, then taken back: the edits that open something running on (a string, a
+    /// comment, a parenthesis, a delimiter) are read from the script as it was, not from what the last one left.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("cockroach")]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("mysqldump")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void An_edit_and_its_undo_read_in_part_exactly_what_a_whole_read_gives(string engine)
+    {
+        var rules = Rules(engine);
+        var random = new Random(42);
+        var text = Script(engine, 48_000);
+        var docId = $"undo-{engine}-{Guid.NewGuid()}";
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId);
+        foreach (var insert in Inserts)
+            for (var round = 0; round < 2; round++)
+            {
+                var at = random.Next(text.Length + 1);
+                var edited = text.Insert(at, insert);
+                using (PgCompletionRules.Use(rules))
+                    foreach (var cursor in new[] { at, Math.Min(edited.Length, at + insert.Length + 40) })
+                        if (PgDocument.At(edited, docId, cursor) == null)
+                            Assert.True(PgCompletionContext.At(Whole(rules, edited), cursor) == null, $"{engine}: {insert} typed at {at}: no document for the cursor at {cursor}");
+                AssertSameAt(rules, edited, docId, at + insert.Length, $"{engine}: {insert.ReplaceLineEndings("\\n")} typed at {at}");
+                AssertSameAt(rules, text, docId, at, $"{engine}: {insert.ReplaceLineEndings("\\n")} at {at} taken back");
+            }
+    }
+
+    /// <summary>
+    /// What an opened string, comment or heredoc becomes may depend on its closing text far away, past anything read again
+    /// around the edit: ClickHouse reads <c>$$</c> as a name unless another <c>$$</c> follows anywhere (2026-12-16: a `$$`
+    /// typed at the top of such a script was read as a name, the text up to the far one as code). Each text is typed at the
+    /// top of a plain script with one of it at the end, then at the end of one with it at the top.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("cockroach")]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void A_closing_text_far_from_the_edit_reads_as_a_whole_read(string engine)
+    {
+        var rules = Rules(engine);
+        var plain = string.Concat(Enumerable.Range(0, 1_000).Select(i => $"SELECT id FROM orders WHERE id = {i};\n"));
+        foreach (var typed in Inserts.Append("$tag$").Append("{a: '").Append("[").Append("q'{"))
+        {
+            var what = $"{engine}: {typed.ReplaceLineEndings("\\n")}";
+            foreach (var (text, at) in new[] { (plain + "SELECT " + typed + "x;\n" + plain[..200], 40), ("SELECT " + typed + "x;\n" + plain, plain.Length - 100) })
+            {
+                var docId = $"far-{engine}-{Guid.NewGuid()}";
+                using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId);
+                AssertSameAt(rules, text.Insert(at, typed), docId, at + typed.Length, $"{what} typed at {at}");
+                using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId);
+                AssertSameAt(rules, text.Insert(at, " " + typed + " "), docId, at + 60, $"{what} typed as a word at {at}, the cursor after it");
+                AssertSameAt(rules, text, docId, at, $"{what} at {at} taken back");
+                PgDocument.Forget(docId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// An unclosed string typed near the top of a long script turns every later string inside out. The request at the cursor
+    /// has no answer in a string, so the rest of the script is not read for it, and the document stays the one the closing
+    /// quote returns to (before: read whole on the opening quote and again on the closing one).
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("cockroach")]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("mysqldump")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void A_string_typed_into_a_long_script_never_reads_the_rest_of_it(string engine)
+    {
+        var rules = Rules(engine);
+        const string head = "SELECT  FROM orders;\n";
+        // Strings that stay inside out to the end of the script: no comment or name with a quote of its own puts them right.
+        var text = head + string.Concat(Enumerable.Range(0, 1_500).Select(i => $"SELECT id FROM orders WHERE status = 'open' AND id = {i};\n"));
+        if (engine == "mysqldump") text = head + "DELIMITER $$\n" + text[head.Length..].Replace(";", " $$");
+        var docId = $"string-{engine}-{Guid.NewGuid()}";
+        using var scope = PgCompletionRules.Use(rules);
+        var before = PgDocument.Get(text, docId);
+        var at = "SELECT ".Length;
+        foreach (var ch in "'ope")
+        {
+            text = text.Insert(at++, ch.ToString());
+            Assert.Null(PgDocument.At(text, docId, at));
+            Assert.Null(PgCompletionContext.At(Whole(rules, text), at)); // as a whole read: the cursor is in a string
+        }
+        text = text.Insert(at++, "'");
+        var builds = PgDocument.IncrementalBuilds;
+        var closed = PgDocument.At(text, docId, at);
+        Assert.Equal(builds + 1, PgDocument.IncrementalBuilds);
+        Assert.NotNull(closed);
+        AssertSame(Whole(rules, text), closed, engine);
+        // Outside the string the open quote does change the rest, which is read then.
+        text = text.Remove(at - 1, 1);
+        AssertSame(Whole(rules, text), PgDocument.At(text, docId, 3)!, engine);
+        Assert.Same(before.Rules, closed.Rules);
+    }
+
+    /// <summary>A keystroke keeps the blocks around it: what the new version shares with the old is what it does not read, copy or keep twice.</summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("cockroach")]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("mysqldump")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void A_keystroke_shares_all_but_a_few_blocks_with_the_version_before(string engine)
+    {
+        var rules = Rules(engine);
+        using var scope = PgCompletionRules.Use(rules);
+        var text = Script(engine, 200_000);
+        var docId = $"blocks-{engine}-{Guid.NewGuid()}";
+        var old = PgDocument.Get(text, docId);
+        foreach (var at in new[] { 60, text.Length / 2, text.Length - 60 })
+        {
+            var now = PgDocument.Get(text = text.Insert(at, "x"), docId);
+            var (count, shared) = now.BlocksSharedWith(old);
+            Assert.True(count >= 40 && count - shared <= 5, $"{engine}: an edit at {at} of {text.Length} kept {shared} of {count} blocks");
+            old = now;
+        }
     }
 
     [Theory]
     [InlineData("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;\n")]
     [InlineData("/*!50000 SELECT 1; SELECT 2; */;\n")]
-    public void A_mysql_script_whose_state_crosses_statements_is_always_read_whole(string head)
+    [InlineData("DELIMITER $$\n")] // to the end: every ';' below is inside one statement, which is read whole
+    public void A_mysql_script_whose_state_crosses_statements_reads_as_a_whole_read(string head)
     {
         var rules = Rules("mysql");
         var text = head + Script("mysql", 48_000);
         var docId = "mysql-state-" + Guid.NewGuid();
         using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
-        var before = PgDocument.IncrementalBuilds;
-        text = text.Insert(text.Length - 100, "x");
-        PgDocument doc;
-        using (PgCompletionRules.Use(rules)) doc = PgDocument.Get(text, docId);
-        Assert.Equal(before, PgDocument.IncrementalBuilds);
-        AssertSame(Whole(rules, text), doc, "mysql");
+        TypeAndCompare(rules, ref text, docId, text.Length - 100, "x;'a'", "mysql, at the end");
+        TypeAndCompare(rules, ref text, docId, head.Length, "SELECT 1;\n", "mysql, after the head");
+        TypeAndCompare(rules, ref text, docId, 3, "x/* */", "mysql, in the head");
     }
 
     // External review 2026-12-03 item 2 (M13 g): DuckDB maps U+00A0 and similar characters to spaces by a state machine that
@@ -263,13 +485,27 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
     static IDialectService Service(string engine) => engine switch
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
-        "sqlite" => new SqliteLanguageService(), _ => new DuckDbLanguageService(),
+        "sqlite" => new SqliteLanguageService(), "cockroach" => new CockroachDbLanguageService(), "clickhouse" => new ClickHouseLanguageService(),
+        "tidb" => new TiDbLanguageService(), _ => new DuckDbLanguageService(),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
-        "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, _ => Dialect.DuckDb,
+        "pg" => Dialect.Pg, "mysql" or "tidb" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "cockroach" => Dialect.CockroachDb,
+        "clickhouse" => Dialect.ClickHouse, _ => Dialect.DuckDb,
     };
+
+    static SchemaSnapshot Orders(string engine)
+    {
+        string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
+        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "tidb" or "clickhouse" => "shop", "oracle" => "APP", _ => "main" };
+        return new SchemaSnapshot
+        {
+            ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
+            Objects = [new SnapObject { Id = 1, Schema = schema, Name = N("orders"), Kind = ObjectKind.Table,
+                Columns = [new SnapColumn { Name = N("id"), Type = "integer" }, new SnapColumn { Name = N("status"), Type = "text" }] }],
+        };
+    }
 
     /// <summary>
     /// §14 #5f: keystrokes in the last statement of a ~1 MB script (the Tier2CancellationTests document), each a new text
@@ -294,14 +530,7 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
         sb.Append(" FROM orders o");
         var text = sb.ToString();
         var svc = Service(engine);
-        string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
-        var snap = new SchemaSnapshot
-        {
-            ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
-            Objects = [new SnapObject { Id = 1, Schema = engine switch { "pg" => "public", "mysql" => "shop", "oracle" => "APP", _ => "main" }, Name = N("orders"), Kind = ObjectKind.Table,
-                Columns = [new SnapColumn { Name = N("id"), Type = "integer" }, new SnapColumn { Name = N("status"), Type = "text" }] }],
-        };
-        var schema = new FakeSchema(snap, "shop");
+        var schema = new FakeSchema(Orders(engine), "shop");
         var docId = "keys-" + Guid.NewGuid();
         CompleteParams At(string t, int o) => new()
         {
@@ -325,5 +554,72 @@ public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper outpu
         var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
         output.WriteLine($"{engine}: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms");
         Assert.True(p95 <= 150, $"{engine}: a keystroke in a 1 MB document took p95 {p95:F1} ms (median {times[times.Count / 2]:F1} ms)");
+    }
+
+    /// <summary>
+    /// §14 #5g: keystrokes in a 2 MB script, near its start, in its middle and at its end: a letter, a quote that opens a
+    /// string (every later string of the script turns inside out), a ';' and Enter, each taken back by the next one. Before
+    /// the blocks (2026-12-16, Release, dev machine) a letter at the start took p95 166–279 ms and the quote 507–2,257 ms.
+    /// </summary>
+    [Theory]
+    [InlineData("pg")]
+    [InlineData("cockroach")]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("oracle")]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    [InlineData("clickhouse")]
+    public void A_keystroke_anywhere_in_a_2_mb_document_is_answered_within_the_budget(string engine)
+    {
+        const string typedIn = "SELECT o. FROM orders o;\n";
+        var sb = new StringBuilder(2_100_000);
+        var cursors = new List<int>();
+        void Cursor()
+        {
+            cursors.Add(sb.Length + "SELECT o.".Length);
+            sb.Append(typedIn);
+        }
+        Cursor();
+        for (var i = 0; sb.Length < 2_000_000; i++)
+        {
+            if (cursors.Count == 1 && sb.Length >= 1_000_000) Cursor();
+            sb.Append("SELECT o.id, o.status, c.full_name FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.total > ")
+              .Append(i).Append(" AND o.status = 'open';\n");
+        }
+        Cursor();
+        var text = sb.ToString();
+        var svc = Service(engine);
+        var schema = new FakeSchema(Orders(engine), "shop");
+        var docId = "keys-2mb-" + Guid.NewGuid();
+        CompletionItem[] Ask(string t, int o) => svc.Complete(new CompleteParams
+        {
+            DocId = docId, Text = t, Offset = o, Dialect = DialectOf(engine), ProfileId = "p", Database = "shop", Schema = engine == "oracle" ? "APP" : null,
+        }, schema, CancellationToken.None);
+        Ask(text, cursors[0]); // the document's first read (cold: not this target)
+        var times = new List<double>();
+        foreach (var cursor in cursors)
+            foreach (var typed in new[] { "i", "'", ";", "\n" })
+                for (var k = 0; k < 2; k++)
+                {
+                    var edited = text.Insert(cursor, typed);
+                    var back = new string(text.AsSpan()); // the webview sends a new text each time
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    var sw = Stopwatch.StartNew();
+                    var items = Ask(edited, cursor + typed.Length);
+                    times.Add(sw.Elapsed.TotalMilliseconds);
+                    if (typed == "'") Assert.Empty(items);
+                    if (typed is "i" or "\n") Assert.Contains(items, i => i.Label.Equals("id", StringComparison.OrdinalIgnoreCase));
+                    sw.Restart();
+                    items = Ask(back, cursor);
+                    times.Add(sw.Elapsed.TotalMilliseconds);
+                    Assert.Contains(items, i => i.Label.Equals("id", StringComparison.OrdinalIgnoreCase));
+                }
+        svc.Forget(docId);
+        times.Sort();
+        var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
+        output.WriteLine($"{engine}: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms, max {times[^1]:F1} ms ({times.Count} keystrokes)");
+        Assert.True(p95 <= 150, $"{engine}: a keystroke in a 2 MB document took p95 {p95:F1} ms (median {times[times.Count / 2]:F1} ms)");
     }
 }

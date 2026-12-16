@@ -10,7 +10,7 @@ sealed class PgCompletionContext
     /// <summary>The code tokens of the region the cursor is in (only a body's are read: the whole script's are never needed).</summary>
     public List<Tok> Code => _code ??= Doc.CodeOf(_region);
     List<Tok>? _code;
-    List<PgToken> _region = [];
+    IReadOnlyList<PgToken> _region = [];
     public bool InBody { get; init; }
     /// <summary>In a body: the tokens of the CREATE FUNCTION / PROCEDURE / DO statement that holds it.</summary>
     public List<Tok> Header { get; init; } = [];
@@ -37,15 +37,14 @@ sealed class PgCompletionContext
     public static PgCompletionContext? At(PgDocument doc, int offset)
     {
         var raw = doc.Raw;
-        List<PgToken>? outerRaw = null;
+        IReadOnlyList<PgToken>? outerRaw = null;
         PgToken? dollar = null;
         while (true)
         {
             var i = Containing(raw, offset);
             if (i < 0) break;
             var t = raw[i];
-            var inside = offset > t.Offset && (offset < t.Offset + t.Length || (offset == t.Offset + t.Length && Open(t)));
-            if (!inside) break;
+            if (!Inside(t, offset)) break;
             if (t.Kind == PgTokenKind.DollarString)
             {
                 if (offset <= t.Offset + PgDocument.TagLength(t) || !PgDocument.IsBody(raw, i)) return null;
@@ -85,6 +84,10 @@ sealed class PgCompletionContext
         };
     }
 
+    /// <summary>The cursor is in the token, not at its edge (at the end of one still open it is).</summary>
+    internal static bool Inside(PgToken t, int offset) =>
+        offset > t.Offset && (offset < t.Offset + t.Length || (offset == t.Offset + t.Length && Open(t)));
+
     /// <summary>An unterminated string, quoted name or block comment, or a line comment, still holds the end of the text.</summary>
     static bool Open(PgToken t) => t.Kind switch
     {
@@ -95,7 +98,7 @@ sealed class PgCompletionContext
     };
 
     /// <summary>The last token starting before <paramref name="offset"/>.</summary>
-    static int Containing(List<PgToken> raw, int offset)
+    internal static int Containing(IReadOnlyList<PgToken> raw, int offset)
     {
         int lo = 0, hi = raw.Count - 1, found = -1;
         while (lo <= hi)
@@ -134,18 +137,8 @@ sealed class PgCompletionContext
 
     static List<Tok> OuterStatement(PgDocument doc, int offset, out int index)
     {
-        List<PgToken>? pick = null;
-        index = -1;
-        var k = -1;
-        foreach (var s in doc.Statements)
-        {
-            k++;
-            var first = s.FirstOrDefault(t => !t.IsTrivia);
-            if (first.Text == null) continue;
-            if (pick == null || first.Offset < offset) { pick = s; index = k; }
-            else break;
-        }
-        var code = PgDocument.Code(pick ?? []);
+        index = doc.StatementAt(offset);
+        var code = PgDocument.Code(index < 0 ? [] : doc.Statements[index]);
         // A ';' right before the cursor ends that statement: a new one starts here.
         return code.Count > 0 && code[^1].IsP(";") && code[^1].End <= offset ? [] : code.Where(t => !t.IsP(";")).ToList();
     }

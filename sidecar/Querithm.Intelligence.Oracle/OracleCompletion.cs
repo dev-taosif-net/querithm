@@ -321,7 +321,7 @@ public static class OracleCompletion
         string? schema = null;
         try
         {
-            foreach (var (start, s) in DocumentStatements.Scan(RulesFor(login ?? ""), text, docId, "oracle-schemas", Switches))
+            foreach (var (start, s) in DocumentStatements.Scan(RulesFor(login ?? ""), text, docId, offset, "schema", Switch))
             {
                 if (start >= offset) break;
                 schema = s;
@@ -336,26 +336,22 @@ public static class OracleCompletion
         return schema ?? login ?? "";
     }
 
-    /// <summary>Each top-level <c>ALTER SESSION SET CURRENT_SCHEMA = x</c>: where it starts and the schema, in dictionary spelling.</summary>
-    static List<(int Start, string Schema)> Switches(IReadOnlyList<List<PgToken>> statements, Func<int, bool> startsUnit)
+    /// <summary>A top-level <c>ALTER SESSION SET CURRENT_SCHEMA = x</c>: where it starts and the schema, in dictionary spelling; null for any other statement.</summary>
+    static (int Start, string Schema)? Switch(List<PgToken> statement, bool startsUnit)
     {
-        var list = new List<(int, string)>();
-        for (var k = 0; k < statements.Count; k++)
+        if (!startsUnit) return null; // a PL/SQL body's statement: no session switch
+        var c = new List<PgToken>(6);
+        foreach (var t in statement)
         {
-            Tier2Cancellation.Check(k);
-            if (!startsUnit(k)) continue; // a PL/SQL body's statement: no session switch
-            var c = new List<PgToken>(6);
-            foreach (var t in statements[k])
-            {
-                if (t.IsTrivia) continue;
-                c.Add(t);
-                if (c.Count == 6) break;
-            }
-            if (c.Count >= 6 && c[0].Is("ALTER") && c[1].Is("SESSION") && c[2].Is("SET") && c[3].Is("CURRENT_SCHEMA")
-                && c[4].Kind is PgTokenKind.Operator or PgTokenKind.Punct && c[4].Text == "=" && c[5].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent)
-                list.Add((c[0].Offset, c[5].Kind == PgTokenKind.QuotedIdent ? Unquote(c[5].Text) : c[5].Text.ToUpperInvariant()));
+            if (t.IsTrivia) continue;
+            c.Add(t);
+            if (c.Count == 1 && !t.Is("ALTER")) return null; // most statements
+            if (c.Count == 6) break;
         }
-        return list;
+        if (c.Count >= 6 && c[0].Is("ALTER") && c[1].Is("SESSION") && c[2].Is("SET") && c[3].Is("CURRENT_SCHEMA")
+            && c[4].Kind is PgTokenKind.Operator or PgTokenKind.Punct && c[4].Text == "=" && c[5].Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent)
+            return (c[0].Offset, c[5].Kind == PgTokenKind.QuotedIdent ? Unquote(c[5].Text) : c[5].Text.ToUpperInvariant());
+        return null;
     }
 
     // ------------------------------------------------------------------------------------------ package members

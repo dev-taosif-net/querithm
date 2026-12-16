@@ -261,17 +261,21 @@ public sealed class PgCompletionRules
     public Action? ReleaseThread { get; init; }
 
     /// <summary>
-    /// Whether a statement of <see cref="Statements"/> starts where the dialect's tokenizer and splitter can begin afresh
-    /// (§14 #5f: a changed document is read again only from such a statement before the change). Null: every statement
-    /// does. Oracle: a PL/SQL unit is cut into its body's statements, and only the unit's first one does.
+    /// Whether a statement of <see cref="Statements"/> is one of the script's own, not a part of one: Oracle's PL/SQL unit is
+    /// cut into its body's statements, and only the unit's first one is. Null: every statement is.
     /// </summary>
     public Func<List<PgToken>, bool>? StartsUnit { get; init; }
 
     /// <summary>
-    /// Whether a document's tokens hold something that carries tokenizer or splitter state from one statement into the
-    /// next (MySQL: a DELIMITER line, an executable comment), so it is never read again in part — always whole.
+    /// What the dialect's splitter knows where a statement of <see cref="Statements"/> starts, so that a changed document can
+    /// be read again from there (§14 #5f): "" when it starts afresh, another text for a state <see cref="StatementsFrom"/>
+    /// takes (MySQL: the delimiter a DELIMITER line chose), null when the text cannot be read on its own from there
+    /// (inside an executable comment). Null: "" where a statement starts a unit (<see cref="StartsUnit"/>), null elsewhere.
     /// </summary>
-    public Func<List<PgToken>, bool>? CarriesState { get; init; }
+    public Func<List<PgToken>, string?>? StartState { get; init; }
+
+    /// <summary><see cref="Statements"/> of a part of a document that starts in a state of <see cref="StartState"/>; null where "" is the only one.</summary>
+    public Func<string, List<PgToken>, string, List<List<PgToken>>>? StatementsFrom { get; init; }
 
     /// <summary>
     /// Whether a document read in part — new text [from..to) read on its own, the old document's tokens kept before and after
@@ -280,6 +284,13 @@ public sealed class PgCompletionRules
     /// block comments). Arguments: old text, new text, from, to (in the new text). Null: no such pass. False: read whole.
     /// </summary>
     public Func<string, string, int, int, bool>? SameInPart { get; init; }
+
+    /// <summary>
+    /// The text that, anywhere after a token, would make it another one — else null: ClickHouse reads <c>$tag$</c> as a name
+    /// only while no <c>$tag$</c> follows. A document read in part looks for it (§14 #5g). Null: no token depends on text
+    /// past its own end (an unclosed string or comment runs to the end of the text instead).
+    /// </summary>
+    public Func<PgToken, string?>? ClosedBy { get; init; }
 
     internal readonly ConditionalWeakTable<SchemaSnapshot, PgSchema> Schemas = new();
 

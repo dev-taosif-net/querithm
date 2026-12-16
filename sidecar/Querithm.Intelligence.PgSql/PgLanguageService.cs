@@ -620,7 +620,7 @@ public sealed class PgLanguageService : IDialectService
         if (string.IsNullOrEmpty(text)) return fallback;
         offset = Math.Clamp(offset, 0, text.Length);
         List<string>? path = null;
-        foreach (var (end, schemas) in DocumentStatements.Scan(base_, text, docId, _cockroach ? "crdb-search-path" : "pg-search-path", (sts, _) => SearchPaths(sts, base_)))
+        foreach (var (end, schemas) in DocumentStatements.Scan(base_, text, docId, offset, "search-path", SearchPath))
         {
             if (end > offset) break;
             path = schemas;
@@ -628,49 +628,43 @@ public sealed class PgLanguageService : IDialectService
         return path is { Count: > 0 } ? PgCompletionRules.PostgresFor(path[0], path.Skip(1).ToList(), _cockroach) : fallback;
     }
 
-    /// <summary>Each SET search_path / SET SCHEMA of the document: where it ends and its schemas, "$user" left out.</summary>
-    static List<(int End, List<string> Schemas)> SearchPaths(IReadOnlyList<List<PgToken>> statements, PgCompletionRules rules)
+    /// <summary>A SET search_path / SET SCHEMA: where it ends and its schemas, "$user" left out; null for any other statement.</summary>
+    static (int End, List<string> Schemas)? SearchPath(List<PgToken> statement, bool startsUnit)
     {
-        var list = new List<(int, List<string>)>();
-        for (var k = 0; k < statements.Count; k++)
+        var lead = statement.FirstOrDefault(t => !t.IsTrivia);
+        if (!lead.Is("SET") && !lead.Is("RESET")) return null;
+        var code = statement.Where(t => !t.IsTrivia && t.Text != ";").ToList();
+        // RESET search_path / RESET ALL: back to the default path (an empty entry).
+        if (lead.Is("RESET"))
         {
-            Tier2Cancellation.Check(k);
-            var lead = statements[k].FirstOrDefault(t => !t.IsTrivia);
-            if (!lead.Is("SET") && !lead.Is("RESET")) continue;
-            var code = statements[k].Where(t => !t.IsTrivia && t.Text != ";").ToList();
-            // RESET search_path / RESET ALL: back to the default path (an empty entry).
-            if (lead.Is("RESET"))
-            {
-                if (code.Count >= 2 && (code[1].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase) || code[1].Is("ALL")))
-                    list.Add((code[^1].Offset + code[^1].Length, []));
-                continue;
-            }
-            var i = 1;
-            if (i < code.Count && (code[i].Is("SESSION") || code[i].Is("LOCAL"))) i++;
-            if (i >= code.Count) continue;
-            var schemaOnly = code[i].Is("SCHEMA");
-            if (!schemaOnly && !code[i].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase)) continue;
-            i++;
-            if (!schemaOnly && i < code.Count && (code[i].Is("TO") || code[i].Text == "=")) i++;
-            var schemas = new List<string>();
-            for (; i < code.Count; i++)
-            {
-                var t = code[i];
-                if (t.Text == ",") continue;
-                // SET search_path TO DEFAULT: back to the default path (the empty entry added below).
-                if (t.Is("DEFAULT")) { schemas.Clear(); break; }
-                // Each entry as the server reads it (review 2026-12-03): a word folds to lower case, a quoted name keeps its
-                // case and its commas (an unclosed one too), and a string ('Sales, "Hr"') holds entries of either kind.
-                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, rules.Fold(t.Text));
-                else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, rules.Unquote(t.Text));
-                else if (t.Kind == PgTokenKind.String && t.Text.Length >= 2 && t.Text[0] == '\'' && t.Text[^1] == '\'')
-                    foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"), rules)) AddSchema(schemas, part);
-                else break;
-            }
-            // Only "$user" (or nothing yet): the default path again, not the one an earlier SET chose.
-            list.Add((code[^1].Offset + code[^1].Length, schemas));
+            return code.Count >= 2 && (code[1].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase) || code[1].Is("ALL"))
+                ? (code[^1].Offset + code[^1].Length, []) : null;
         }
-        return list;
+        var i = 1;
+        if (i < code.Count && (code[i].Is("SESSION") || code[i].Is("LOCAL"))) i++;
+        if (i >= code.Count) return null;
+        var schemaOnly = code[i].Is("SCHEMA");
+        if (!schemaOnly && !code[i].Text.Equals("search_path", StringComparison.OrdinalIgnoreCase)) return null;
+        i++;
+        if (!schemaOnly && i < code.Count && (code[i].Is("TO") || code[i].Text == "=")) i++;
+        var schemas = new List<string>();
+        var rules = PgCompletionRules.Current; // the document's (DocumentStatements.Scan)
+        for (; i < code.Count; i++)
+        {
+            var t = code[i];
+            if (t.Text == ",") continue;
+            // SET search_path TO DEFAULT: back to the default path (the empty entry added below).
+            if (t.Is("DEFAULT")) { schemas.Clear(); break; }
+            // Each entry as the server reads it (review 2026-12-03): a word folds to lower case, a quoted name keeps its
+            // case and its commas (an unclosed one too), and a string ('Sales, "Hr"') holds entries of either kind.
+            if (t.Kind == PgTokenKind.Word) AddSchema(schemas, rules.Fold(t.Text));
+            else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, rules.Unquote(t.Text));
+            else if (t.Kind == PgTokenKind.String && t.Text.Length >= 2 && t.Text[0] == '\'' && t.Text[^1] == '\'')
+                foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"), rules)) AddSchema(schemas, part);
+            else break;
+        }
+        // Only "$user" (or nothing yet): the default path again, not the one an earlier SET chose.
+        return (code[^1].Offset + code[^1].Length, schemas);
     }
 
     static void AddSchema(List<string> schemas, string name)
