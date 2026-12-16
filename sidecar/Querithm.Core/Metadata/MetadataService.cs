@@ -289,6 +289,7 @@ public sealed class MetadataService
     /// <summary>Cached rows immediately; stale (older than 10 min or not refreshed since launch) triggers a background refresh.</summary>
     public SchemaSnapshot Snapshot(SnapshotParams p)
     {
+        LanguageService.CheckNames(p.ProfileId, p.Database, p.SessionId); // §13 rule 7: they key caches
         var scope = ScopeOf(p.ProfileId, p.SessionId);
         if (scope is { InMemory: true }) return SessionSnapshot(scope, p.Database);
         // An in-memory profile has no shared snapshot: only a session holds its database.

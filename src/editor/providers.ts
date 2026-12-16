@@ -22,14 +22,14 @@ import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
-import { ensureTabSnapshot, loginSchemaOf, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry } from "../store/snapshots";
-import { isDisconnected } from "../store/connections";
+import { ensureTabSnapshot, loginSchemaOf, otherDatabaseOf, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry } from "../store/snapshots";
+import { isDisconnected, useConnections } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
-import { fkReference, sameSchema } from "./completion/schemaIndex";
+import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
 
@@ -454,20 +454,6 @@ function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.Completi
 }
 
 /**
- * Completion audit Phase 1 item 4: another database's index for a qualifier (`OtherDb.dbo.|`), loaded on first use; null
- * while it loads or when the load found nothing.
- */
-function otherDatabaseOf(profileId: string): (database: string) => SchemaIndex | null {
-  return (database) => {
-    const store = useSnapshots.getState();
-    // Every request: ensure() is a no-op while it is loaded or loading, and retries a failed load with its own backoff.
-    store.ensure(profileId, database);
-    const entry = store.entries[snapKey(profileId, database)];
-    return entry?.index?.objects.length ? entry.index : null;
-  };
-}
-
-/**
  * Completion audit M6: a T-SQL or MySQL / MariaDB `USE db` above the cursor that names another database than the tab's. Names then resolve
  * in that database: its cached snapshot, loaded on first use (none meanwhile — the tab's own objects would be wrong
  * there, and tier 2 answers from the sidecar's cache). A name the server's database list does not hold has no snapshot.
@@ -561,7 +547,15 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
     merged.set("status:", status);
     statusOnTop.add(model);
   }
-  const shows = listed || !!status || snippets.some((s) => showsSnippet(s, result.context.prefix));
+  // Another database the statement names is not read yet (completion Phase 2 C6): the list says so, above nothing else or
+  // below the columns it does have. Monaco asks again when the schema arrives (refreshOpenLists).
+  const others = typed || !ctx.profileId ? [] : (result.unread ?? []).flatMap((db) => otherDatabaseRow(ctx.profileId!, db, result.context, insert) ?? []);
+  if (others.length) {
+    const named = [...merged.values()].some((i) => i.kind === monaco.languages.CompletionItemKind.Field);
+    others.forEach((row, n) => merged.set(`status:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
+    if (!named) statusOnTop.add(model);
+  }
+  const shows = listed || !!status || others.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
   if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows);
   else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
@@ -600,6 +594,31 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
   return {
     // Not Text: the editors set `suggest.showWords: false` (editors.ts), which drops every item of that kind, so the row
     // never showed (found by smoke-ui, 2026-12-15).
+    label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
+    insertText: "", filterText: label, sortText: "!", range,
+  };
+}
+
+/**
+ * Why the columns of a table in another database are missing from the list (completion Phase 2 C6): its schema is being
+ * read, could not be read, or holds nothing this login can see. Like schemaStatusItem's row it inserts nothing.
+ */
+function otherDatabaseRow(profileId: string, database: string, c: { clause: string }, range: monaco.IRange): monaco.languages.CompletionItem | undefined {
+  const what = ["from", "join", "update", "insertInto", "delete", "exec"].includes(c.clause) ? "Tables" : "Columns";
+  const e = useSnapshots.getState().entries[snapKey(profileId, database)];
+  let label = `${what} of ${database} load after its schema is read`;
+  let detail = e ? "reading it now" : useConnections.getState().servers[profileId]?.status === "connected" ? "waiting for another database's" : "connect to the server to read it";
+  if (e && e.status !== "loading" && e.status !== "refreshing") {
+    if (e.failedAt || e.status === "error") {
+      label = `${what} of ${database} could not be read`;
+      const why = (e.error ?? "").split(/[\r\n]/, 1)[0].slice(0, 160);
+      detail = `${why ? `${why} · ` : ""}${willRetry(e) ? "trying again" : "refresh the database in the Explorer to try again"}`;
+    } else if (e.status === "fresh" || (e.status === "stale" && e.snapshot?.refreshedAt != null)) {
+      label = `${database} has no tables this login can see`;
+      detail = "";
+    }
+  }
+  return {
     label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
     insertText: "", filterText: label, sortText: "!", range,
   };
@@ -652,8 +671,8 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
   if (r.column) {
     const col = r.column.table.columns?.find((c) => c.name === r.column!.name);
     if (!col) return null;
-    const t = r.column.table;
-    lines.push(...columnLines(`${t.schema}.${t.name}.${col.name}`, col, fkReference(schema, t.id, col.name)));
+    const t = r.column.table, at = r.elsewhere ?? schema;
+    lines.push(...columnLines(`${at ? objectPath(schema, at, t) : `${t.schema}.${t.name}`}.${col.name}`, col, fkReference(at, t.id, col.name)));
   } else if (r.object) {
     const o = r.object;
     lines.push(objectHeader(o), ...commentLine(o.comment));

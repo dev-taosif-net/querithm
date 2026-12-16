@@ -3,7 +3,7 @@ import type { Dialect } from "../ipc/contract";
 import type { SchemaIndex } from "./completion/types";
 import { getStream } from "./completion/lexer";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
-import { resolveTable, sameSchema } from "./completion/schemaIndex";
+import { objectPath, sameSchema, tableHit } from "./completion/schemaIndex";
 import { columnDetail } from "./completion/complete";
 import type { Token } from "./completion/lexer";
 import { DIALECTS, foldIdentifier, nameKey } from "../engines";
@@ -188,7 +188,8 @@ function valuesHint(text: string, offset: number, dialect: Dialect, schema: Sche
   const ctx = scan(text, offset, dialect, schema);
   const target = ctx.insertTarget;
   if (!target) return null;
-  const obj = resolveTable(schema, { ...target, isCte: false, isDerived: false });
+  const hit = tableHit(schema, { ...target, isCte: false, isDerived: false });
+  const obj = hit?.obj;
   const listed = ctx.insertColumnList?.length ? ctx.insertColumnList : undefined;
   const cols = listed
     ? listed.map((n) => obj?.columns?.find((c) => nameKey(c.name, true, dialect) === nameKey(n, true, dialect)) ?? { name: n, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: 0 })
@@ -196,7 +197,7 @@ function valuesHint(text: string, offset: number, dialect: Dialect, schema: Sche
   if (!cols.length) return null;
   const parameters = cols.map((c) => ({ label: c.type ? `${c.name} ${c.type}` : c.name, ...(c.type ? { documentation: columnDetail(c) } : {}) }));
   return {
-    label: `${obj ? `${obj.schema}.${obj.name}` : target.name} (${parameters.map((p) => p.label).join(", ")})`,
+    label: `${hit ? objectPath(schema, hit.idx, hit.obj) : target.name} (${parameters.map((p) => p.label).join(", ")})`,
     documentation: "INSERT … VALUES: the column of the value at the cursor",
     parameters,
     // Past the last column: none is bold (too many values).

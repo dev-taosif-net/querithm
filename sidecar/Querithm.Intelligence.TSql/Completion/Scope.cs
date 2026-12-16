@@ -17,6 +17,8 @@ sealed class Source(string exposed, SourceKind kind, string display, Func<IReadO
     /// <summary>e.g. "dbo.Orders", "CTE recent", "derived table".</summary>
     public string Display { get; } = display;
     public bool HasAlias { get; init; }
+    /// <summary>A snapshot table's name in parts as the reference resolved: schema and name, after its database where the reference says one.</summary>
+    public string[]? Parts { get; init; }
     public IReadOnlyList<Col> Columns
     {
         get
@@ -254,6 +256,7 @@ sealed class Resolver(Env env)
     /// <summary>A named rowset: CTE, temp table, trigger pseudo-table, then the snapshot (dbo first, then any schema).</summary>
     public Source Named(string? db, string? schema, string name, string? alias, CteScope ctes)
     {
+        if (schema is { Length: 0 }) schema = null; // Db..t: the login's default schema there
         var exposed = alias ?? name;
         var hasAlias = alias != null;
         if (db == null && schema == null)
@@ -294,7 +297,10 @@ sealed class Resolver(Env env)
         var kind = obj.Kind switch { ObjectKind.View => SourceKind.View, ObjectKind.Tvf => SourceKind.Tvf, ObjectKind.Synonym => SourceKind.Synonym, _ => SourceKind.Table };
         // A synonym's columns are its target's (completion audit M5).
         var resolved = obj.Kind == ObjectKind.Synonym ? env.Schema.ForDatabase(db)?.Resolve(obj) ?? obj : obj;
-        return new Source(exposed, kind, (db != null ? db + "." : "") + obj.Schema + "." + obj.Name, () => db == null ? env.WithChanges(env.CreateKey(obj.Schema, obj.Name), SnapCols(resolved)) : SnapCols(resolved)) { HasAlias = hasAlias };
+        return new Source(exposed, kind, (db != null ? db + "." : "") + obj.Schema + "." + obj.Name, () => db == null ? env.WithChanges(env.CreateKey(obj.Schema, obj.Name), SnapCols(resolved)) : SnapCols(resolved))
+        {
+            HasAlias = hasAlias, Parts = db != null ? [db, obj.Schema, obj.Name] : [obj.Schema, obj.Name],
+        };
     }
 
     static string Qualified(string? db, string? schema, string name) =>
@@ -375,6 +381,37 @@ sealed class Resolver(Env env)
             }
         }
         finally { depth--; }
+    }
+
+    /// <summary>
+    /// The unaliased table a dotted qualifier names (<c>dbo.Orders.</c>, <c>Other.dbo.Orders.</c>): one of that name in
+    /// another schema or database is not it (completion Phase 2 C6: the first of the last name was taken).
+    /// </summary>
+    public static Source? FindSource(IReadOnlyList<Source> sources, IReadOnlyList<string> qualifier, string? currentDatabase)
+    {
+        bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        Source? unknown = null;
+        foreach (var s in sources)
+        {
+            if (!Same(s.Exposed, qualifier[^1])) continue;
+            if (s.HasAlias || s.Parts is not { } parts) { unknown ??= s; continue; }
+            var schema = qualifier[^2].Length == 0 || Same(qualifier[^2], parts[^2]);
+            var database = qualifier.Count < 3 || Same(qualifier[^3], parts.Length > 2 ? parts[^3] : currentDatabase);
+            if (schema && database) return s;
+        }
+        return unknown;
+    }
+
+    /// <summary>
+    /// What a source's columns are qualified with: its exposed name, or its full name where another unaliased table shares it
+    /// (<c>FROM dbo.Orders, Archive.dbo.Orders</c>), so the columns of the two never mix.
+    /// </summary>
+    public static string[] Reference(Source source, IReadOnlyList<Source> sources, string? currentDatabase)
+    {
+        if (source.HasAlias || source.Parts is not { } parts) return [source.Exposed];
+        var twins = sources.Where(s => !s.HasAlias && s.Parts != null && string.Equals(s.Exposed, source.Exposed, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (twins.Count < 2) return [source.Exposed];
+        return parts.Length == 2 && currentDatabase != null && twins.Any(s => s.Parts!.Length > 2) ? [currentDatabase, .. parts] : parts;
     }
 
     public static Source? FindSource(IEnumerable<Source> sources, string exposed)

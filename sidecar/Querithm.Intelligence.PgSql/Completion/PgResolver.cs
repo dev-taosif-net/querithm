@@ -6,7 +6,11 @@ namespace Querithm.Intelligence.PgSql.Completion;
 /// Columns of sources, CTEs, temp tables and subqueries: the snapshot for real relations, the script for the rest.
 /// Projection names follow PostgreSQL (an alias, else the column or function name; casts keep the inner name).
 /// </summary>
-sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, CancellationToken ct)
+/// <param name="others">
+/// The snapshot of another database of the connection by its name as the server reads it, or null: no such database, or
+/// nothing of it read yet (completion Phase 2 C6). Never loads from a server.
+/// </param>
+sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, CancellationToken ct, Func<string, PgSchema?>? others = null)
 {
     public PgSchema? Schema => schema;
     public PgDocument Doc => doc;
@@ -152,7 +156,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             SourceKind.Derived => GuardedMemo(src, scope, () => Projection(src.Query!, scope)),
             SourceKind.Function => src.ColumnDefs ?? FunctionColumns(src),
             _ when src.Remote => [],
-            _ => Relation(src.Schema, src.Name, scope, src.Offset) ?? [],
+            _ => Relation(src.Schema, src.Name, scope, src.Offset, src.Database) ?? [],
         };
         if (src.ColumnAliases is { Length: > 0 } names)
             cols = cols.Select((c, i) => i < names.Length && names[i].Length > 0 ? c with { Name = names[i] } : c).ToList();
@@ -161,27 +165,75 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
 
     List<Col> FunctionColumns(Source src)
     {
-        var routines = schema?.Routines(src.Schema, src.Name).ToList() ?? [];
+        var routines = src.Database != null && !IsCurrent(src.Database) ? [] : schema?.Routines(src.Schema, src.Name).ToList() ?? [];
         if (routines.FirstOrDefault(o => o.Columns is { Length: > 0 }) is { } tvf) return tvf.Columns!.Select(c => new Col(c.Name, c.Type)).ToList();
         // A scalar function in FROM yields one column named after the alias (or the function).
         var scalar = routines.FirstOrDefault();
         return scalar == null ? [] : [new Col(src.Alias ?? src.Name, TypeOf(scalar))];
     }
 
+    readonly Dictionary<string, PgSchema?> _others = [];
+
+    /// <summary>Another database's names, asked for once per request.</summary>
+    PgSchema? Other(string database) => _others.TryGetValue(database, out var hit) ? hit : _others[database] = others?.Invoke(database);
+
+    bool IsCurrent(string database) => schema == null || PgCompletionRules.Current.SchemaNames(database).Equals(database, schema.Snapshot.Database);
+
+    /// <summary>
+    /// The relation a name reaches, with the database that holds it: this one's, or the other one of the connection the name
+    /// says (<see cref="PgCompletionRules.OtherDatabases"/>) — never this database's table for another one's name.
+    /// </summary>
+    (PgSchema In, SnapObject Object)? Locate(string? database, string? schemaName, string name)
+    {
+        static (PgSchema, SnapObject)? Find(PgSchema? s, string? schemaName, string name) => s?.Find(schemaName, name, s.IsRowset) is { } o ? (s, o) : null;
+        var names = PgCompletionRules.Current.OtherDatabases;
+        if (database != null && !IsCurrent(database)) return names == OtherDatabaseNames.BeforeSchema ? Find(Other(database), schemaName, name) : null;
+        if (Find(schema, schemaName, name) is { } here) return here;
+        if (database != null || schemaName == null) return null;
+        return names switch
+        {
+            OtherDatabaseNames.AreSchemas => IsCurrent(schemaName) ? null : Find(Other(schemaName), schemaName, name),
+            OtherDatabaseNames.BeforeSchema => Find(IsCurrent(schemaName) ? schema : Other(schemaName), "public", name),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// The full names of the unaliased relations among <paramref name="visible"/> that share their name with another one
+    /// (<c>FROM orders, crm.orders</c>): <c>orders.id</c> is ambiguous there, so their columns are written
+    /// <c>shop.orders.id</c> and <c>crm.orders.id</c> and never mix (each engine takes them; tier 1: sharedNames).
+    /// </summary>
+    public Dictionary<Source, string[]> SharedNames(List<Source> visible)
+    {
+        var result = new Dictionary<Source, string[]>();
+        if (visible.Count < 2) return result;
+        foreach (var group in visible.Where(s => s is { Kind: SourceKind.Relation, Alias: null, Remote: false } && s.Name.Length > 0).GroupBy(s => s.Name, PgCompletionRules.Current.RelationNames))
+        {
+            var found = group.Select(s => (Source: s, At: Locate(s.Database, s.Schema, s.Name))).ToList();
+            if (found.Count < 2) continue;
+            var apart = found.Any(f => f.At is { } a && !ReferenceEquals(a.In, schema));
+            foreach (var (s, at) in found)
+                if (at is { } a)
+                    result[s] = [.. apart && a.Object.Schema != a.In.Snapshot.Database ? new[] { a.In.Snapshot.Database } : [], a.Object.Schema, a.Object.Name];
+        }
+        return result;
+    }
+
     /// <summary>
     /// A name in FROM: a CTE in scope, a table the script created (or dropped) before the cursor, then the snapshot — with
     /// the columns the script's ALTER TABLE statements added or dropped since (completion audit M6).
     /// </summary>
-    public List<Col>? Relation(string? schemaName, string name, Scope? scope, int at)
+    public List<Col>? Relation(string? schemaName, string name, Scope? scope, int at, string? database = null)
     {
+        // The script's own changes are to this database's tables; a three-part name may say another one.
+        if (database != null && !IsCurrent(database)) return Locate(database, schemaName, name) is { } far ? Named(far) : null;
         if (schemaName == null && scope?.CteAt(name, at) is { } cte) return CteColumns(cte, scope);
         // pg_temp.t: only a temp table the script created, never the snapshot or a permanent table.
         if (schemaName != null && string.Equals(schemaName, "pg_temp", StringComparison.OrdinalIgnoreCase))
             return TempDefined(name) is { Change: TableChange.Create } temp ? Altered(null, name, temp.Offset, TempColumns(temp)) : null;
         var defined = Defined(schemaName, name);
         if (defined is { Change: TableChange.Drop }) return null;
-        var snap = schema?.Find(schemaName, name, schema.IsRowset) is { } o && schema.Resolve(o) is { Columns: { } cols }
-            ? cols.Select(c => new Col(c.Name, c.Type, c.Pk)).ToList() : null;
+        var snap = Locate(null, schemaName, name) is { } near ? Named(near) : null;
         if (defined != null)
         {
             // A definition this reader cannot follow (PARTITION OF, OF type, …) reads as no columns: the snapshot's, if any,
@@ -192,12 +244,17 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         return snap == null ? null : Altered(schemaName, name, -1, snap);
     }
 
-    public bool IsRelation(string? schemaName, string name, Scope? scope, int at)
+    /// <summary>A found relation's columns (a synonym's are its target's); null where the snapshot lists none.</summary>
+    static List<Col>? Named((PgSchema In, SnapObject Object) at) =>
+        at.In.Resolve(at.Object) is { Columns: { } cols } ? cols.Select(c => new Col(c.Name, c.Type, c.Pk)).ToList() : null;
+
+    public bool IsRelation(string? schemaName, string name, Scope? scope, int at, string? database = null)
     {
+        if (database != null && !IsCurrent(database)) return Locate(database, schemaName, name) != null;
         if (schemaName == null && scope?.CteAt(name, at) != null) return true;
         if (schemaName != null && string.Equals(schemaName, "pg_temp", StringComparison.OrdinalIgnoreCase))
             return TempDefined(name) is { Change: TableChange.Create };
-        return Defined(schemaName, name) is { } d ? d.Change == TableChange.Create : schema?.Find(schemaName, name, schema.IsRowset) != null;
+        return Defined(schemaName, name) is { } d ? d.Change == TableChange.Create : Locate(null, schemaName, name) != null;
     }
 
     /// <summary>A CTE's columns; its body also sees the CTEs of <paramref name="scope"/> (a later CTE reading an earlier one).</summary>
@@ -622,6 +679,6 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             return Columns(q, scope).FirstOrDefault(c => doc.Rules.Names.Equals(c.Name, col))?.Type;
         var table = parts[^2];
         var sch = parts.Count >= 3 ? parts[^3] : null;
-        return Relation(sch, table, scope, at)?.FirstOrDefault(c => doc.Rules.Names.Equals(c.Name, col))?.Type;
+        return Relation(sch, table, scope, at, parts.Count >= 4 ? parts[^4] : null)?.FirstOrDefault(c => doc.Rules.Names.Equals(c.Name, col))?.Type;
     }
 }

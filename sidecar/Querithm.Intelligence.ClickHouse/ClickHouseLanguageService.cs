@@ -459,7 +459,7 @@ public sealed class ClickHouseLanguageService : IDialectService
         IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = ClickHouseTokenizer.Tokenize, Statements = (_, tokens) => ClickHouseTokenizer.Split(tokens),
         Unquote = ClickHouseTokenizer.UnquoteText, Delimit = ClickHouseTokenizer.Quote, NamedArguments = false,
-        EndsFromItem = EndsFromItem, UnqualifiedSystemSchemas = NoUnqualified, TempTablesApart = false,
+        EndsFromItem = EndsFromItem, UnqualifiedSystemSchemas = NoUnqualified, TempTablesApart = false, OtherDatabases = OtherDatabaseNames.AreSchemas,
         Fold = static s => s,
         BuiltinTypes =
         [

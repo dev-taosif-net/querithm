@@ -213,6 +213,75 @@ function isMemoryProfile(profileId: string): boolean {
   return !!p && locationOf(p) === "memory";
 }
 
+/**
+ * Databases read only because a script names a table of theirs (completion Phase 2 C6), by entry key, with when they were
+ * last asked for. Their snapshots can be large: one no tab reads and nobody asked for in OTHER_IDLE_MS is dropped
+ * (dropIdleDatabases). A plain ensure() (a tab, the Explorer, a tool) makes the database one of theirs, kept as before.
+ */
+const borrowed = new Map<string, { profileId: string; database: string; usedAt: number }>();
+/** How long a database read only for a script's names stays cached after the last time one was asked for. */
+export const OTHER_IDLE_MS = 30 * 60_000;
+/** The most such databases of one connection read at a time: a script that names fifty is read a few at a time. */
+export const MAX_OTHER_LOADS = 2;
+
+/** Whether the app holds an open session on this server: the Explorer's, or a tab's. */
+function hasSession(profileId: string): boolean {
+  return useConnections.getState().servers[profileId]?.status === "connected"
+    || Object.values(useTabs.getState().tabs).some((t) => t.profileId === profileId && !!t.sessionId);
+}
+
+/**
+ * The cached schema of another database of a connection that a script names (`otherdb.t`), read on first use. Called from
+ * a keystroke: it never waits, and without an open session on the server it starts nothing (a keystroke never connects
+ * one). The read runs once, MAX_OTHER_LOADS at a time; a failed one is retried with ensure()'s growing waits and limit.
+ */
+export function otherDatabase(profileId: string, database: string): SnapEntry | undefined {
+  const k = snapKey(profileId, database);
+  const store = useSnapshots.getState();
+  const e = store.entries[k];
+  const held = borrowed.get(k);
+  if (held) held.usedAt = Date.now();
+  if ((e && !willRetry(e)) || isDisconnected(profileId) || !hasSession(profileId)) return e;
+  if (!e) {
+    let reading = 0;
+    for (const [key, b] of borrowed) {
+      const x = b.profileId === profileId ? store.entries[key] : undefined;
+      if (x && holdsNothing(x) && x.status !== "error" && x.status !== "fresh") reading++;
+    }
+    if (reading >= MAX_OTHER_LOADS) return undefined; // asked again when one of them arrives (the open list refreshes)
+  }
+  store.ensure(profileId, database);
+  if (!e || held) borrowed.set(k, { profileId, database, usedAt: Date.now() });
+  return useSnapshots.getState().entries[k];
+}
+
+/** SchemaIndex.otherDatabase for a connection's indexes: null until something of the database is read. */
+export function otherDatabaseOf(profileId: string): NonNullable<SchemaIndex["otherDatabase"]> {
+  return (database) => {
+    const index = otherDatabase(profileId, database)?.index;
+    return index?.objects.length ? index : null;
+  };
+}
+
+/** Drops the databases read only for a script's names that nobody asked for in OTHER_IDLE_MS and no tab reads. */
+export function dropIdleDatabases(now = Date.now()): void {
+  const inTabs = new Set(Object.values(useTabs.getState().tabs).map(tabSnapKey));
+  const drop = [...borrowed].filter(([k, b]) => now - b.usedAt > OTHER_IDLE_MS && !inTabs.has(k)).map(([k]) => k);
+  if (!drop.length) return;
+  for (const k of drop) forgetKey(k);
+  useSnapshots.setState((s) => ({ entries: Object.fromEntries(Object.entries(s.entries).filter(([k]) => !drop.includes(k))) }));
+}
+
+/** Tests only: how many databases are held only for a script's names. */
+export const otherDatabasesHeld = () => borrowed.size;
+
+/** The completion index of a snapshot, with the way to the connection's other databases (none on a file's own session). */
+function indexOf(snap: SchemaSnapshot, profileId: string): SchemaIndex {
+  const idx = buildSchemaIndex(snap, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
+  if (!isLocalEngine(useProfiles.getState().byId(profileId)?.engine)) idx.otherDatabase = otherDatabaseOf(profileId);
+  return idx;
+}
+
 interface SnapStore {
   entries: Record<string, SnapEntry>;
   /** Loads a database's schema once; a server the user disconnected is skipped (nothing of it is shown). */
@@ -267,6 +336,7 @@ const forgetKey = (k: string) => {
   loadSeq.delete(k);
   refreshSeq.delete(k);
   updating.delete(k);
+  borrowed.delete(k);
 };
 
 /** Tests only: how many entries the load sequence remembers. */
@@ -280,13 +350,14 @@ const succeeded = (e: SnapEntry): SnapEntry => {
 
 export const useSnapshots = create<SnapStore>((set, get) => {
   const put = (e: SnapEntry) => set((s) => ({ entries: { ...s.entries, [e.key]: e } }));
-  const index = (snap: SchemaSnapshot) => buildSchemaIndex(snap, dialectOf(snap.profileId), databasesOf(snap.profileId), loginSchemaOf(snap.profileId));
+  const index = (snap: SchemaSnapshot) => indexOf(snap, snap.profileId);
 
   return {
     entries: {},
     ensure(profileId, database, sessionId) {
       const k = snapKey(profileId, database, sessionId);
       if (isDisconnected(profileId)) return;
+      borrowed.delete(k); // somebody's own now (otherDatabase)
       const e = get().entries[k];
       // A load that failed with nothing cached is retried, at most once per RETRY_MS (completion calls this per request).
       const retry = !!e && willRetry(e) && Date.now() - e.failedAt! >= retryDelay(e.retries);
@@ -389,6 +460,7 @@ export const useSnapshots = create<SnapStore>((set, get) => {
  * focus back (at most every FOCUS_CHECK_MS per database).
  */
 export function checkFreshness(minAge: number) {
+  dropIdleDatabases();
   // Nobody is looking: a catalog query on every connected server every 10 minutes, all night, helps no one.
   if (typeof document !== "undefined" && document.hidden) return;
   const now = Date.now();
@@ -402,8 +474,9 @@ export function checkFreshness(minAge: number) {
     if (sc) busy.add(snapKey(sc.profileId, sc.database, sc.sessionId));
   }
   const seen = new Set<string>();
-  for (const t of tabs) {
-    const sc = tabScope(t);
+  // And the other databases the scripts named since the last round (completion Phase 2 C6).
+  const named = [...borrowed.values()].filter((b) => now - b.usedAt < FRESHNESS_MS).map(({ profileId, database }): SnapScope => ({ profileId, database }));
+  for (const sc of [...tabs.map(tabScope), ...named]) {
     const k = sc && snapKey(sc.profileId, sc.database, sc.sessionId);
     if (!sc || !k || seen.has(k) || busy.has(k)) continue;
     seen.add(k);
@@ -510,7 +583,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
       const searchPath = pathOf(e, cur.snapshot?.searchPath);
       const snapshot = cur.snapshot && { ...cur.snapshot, notes: notesOf(e, cur.snapshot.notes), searchPath };
       const index = snapshot && !samePath(cur.snapshot?.searchPath, searchPath)
-        ? buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId))
+        ? indexOf(snapshot, profileId)
         : cur.index;
       return { entries: { ...s.entries, [k]: { ...succeeded(cur), status, snapshot, index, version: cur.version + 1 } } };
     });
@@ -548,7 +621,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   // removed table goes too.
   const fks = base.fks.filter((f) => !drop.has(f.parent) && !removed.has(f.referenced)).concat(changedFks);
   const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: notesOf(e, base.notes), searchPath: pathOf(e, base.searchPath) };
-  const idx = buildSchemaIndex(snapshot, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
+  const idx = indexOf(snapshot, profileId);
   useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: { ...succeeded(s.entries[k]), snapshot, index: idx, status, version: s.entries[k].version + 1 } } } : s));
 }
 

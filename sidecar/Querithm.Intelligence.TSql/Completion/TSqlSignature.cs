@@ -59,7 +59,7 @@ public static class TSqlSignature
                 if (nameEnd >= first && t[nameEnd].IsName())
                 {
                     var k = nameEnd;
-                    while (k - 2 >= first && doc.IsP(k - 1, '.') && t[k - 2].IsName()) k -= 2;
+                    k = TSqlCompletion.NameStart(doc, k, first);
                     var parts = TSqlCompletion.NameParts(doc, k, nameEnd);
                     if (Resolve(scope, parts, commas) is { } help) return help;
                 }

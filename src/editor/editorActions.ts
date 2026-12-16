@@ -41,8 +41,9 @@ export async function goToDefinition(tabId: string) {
   const offset = model.getOffsetAt(pos);
   // A USE above the name (M6): the object is that database's (review 2026-12-03).
   const used = useSchemaAt(ctx, text, offset);
-  const database = used ? used.database : ctx.database;
   const r = resolveObjectAt(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
+  // `otherdb.t` (completion Phase 2 C6): the object is that database's, whatever the tab's holds under the name.
+  const database = r?.elsewhere?.database ?? (used ? used.database : ctx.database);
   const obj = r?.object ?? r?.column?.table;
   if (!obj) return toast("info", "No database object under the cursor.");
   if (obj.kind === "table") {

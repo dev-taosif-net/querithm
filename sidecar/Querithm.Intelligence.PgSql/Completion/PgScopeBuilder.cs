@@ -12,6 +12,8 @@ sealed class Source
 {
     public required SourceKind Kind { get; init; }
     public string? Schema { get; init; }
+    /// <summary>The database of a three-part name (<c>db.schema.t</c>).</summary>
+    public string? Database { get; init; }
     public required string Name { get; init; }
     public string? Alias { get; set; }
     /// <summary>The alias token's offset (-1 without an alias).</summary>
@@ -413,10 +415,11 @@ static class PgScopeBuilder
             var chain = Chain(s, j);
             var last = chain[^1];
             var schema = chain.Count >= 2 ? s[chain[^2]].Name : null;
+            var database = chain.Count >= 3 ? s[chain[^3]].Name : null;
             after = last + 1;
             if (!insert && after < s.Count && s[after].IsP("("))
             {
-                src = new Source { Kind = SourceKind.Function, Schema = schema, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End };
+                src = new Source { Kind = SourceKind.Function, Schema = schema, Database = database, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End };
                 after = match[after] + 1;
                 if (after + 1 < s.Count && s[after].Is("WITH") && s[after + 1].Is("ORDINALITY")) after += 2;
             }
@@ -424,7 +427,7 @@ static class PgScopeBuilder
             {
                 var remote = after < s.Count && s[after].IsDbLink;
                 if (remote) after++;
-                src = new Source { Kind = SourceKind.Relation, Schema = schema, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End, InsertTarget = insert, Remote = remote };
+                src = new Source { Kind = SourceKind.Relation, Schema = schema, Database = database, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End, InsertTarget = insert, Remote = remote };
             }
         }
         else return j;

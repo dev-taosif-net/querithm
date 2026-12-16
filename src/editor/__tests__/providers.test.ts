@@ -2425,6 +2425,94 @@ describe("completion provider: code audit 2026-11-26", () => {
     expect(rows.map((x: any) => x.insertText.split(" ")[0]).sort()).toEqual(['"Logs"', "logs"]);
   });
 
+  describe("a table in another database (completion Phase 2 C6)", () => {
+    const key = snapKey("my", "crm");
+    /** The tab on shop, with crm in the server's list; `crm` its entry, if any. */
+    const onShop = (text: string, crm?: Record<string, unknown>) => {
+      const m = mysqlDoc(text);
+      const e = useSnapshots.getState().entries[snapKey("my", "shop")];
+      const objects = (database: string, name: string, col: string) => ({ profileId: "my", database, status: "fresh" as const, fks: [], objects: [
+        { id: 1, schema: database, name, kind: "table" as const, columns: [{ name: col, type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 }] }] });
+      const idx = buildSchemaIndex(objects("shop", "orders", "total"), "mySql", ["shop", "crm"]);
+      const entries = { ...useSnapshots.getState().entries, [snapKey("my", "shop")]: { ...e, index: idx, version: e.version + 1 } };
+      delete entries[key];
+      if (crm) entries[key] = { key, profileId: "my", database: "crm", version: 1, ...crm } as never;
+      useSnapshots.setState({ entries });
+      idx.otherDatabase = undefined; // the provider passes the store's
+      return { m, index: buildSchemaIndex(objects("crm", "orders", "region"), "mySql", ["shop", "crm"]) };
+    };
+    const lang = DIALECTS.mySql.language;
+    const list = (m: FakeModel, text: string, marker = text.length) => completion(lang).provideCompletionItems(m, pos(m, marker)).suggestions;
+    const rows = (s: any[]) => s.filter((i) => i.kind === fake.monaco.languages.CompletionItemKind.Issue);
+    beforeEach(() => {
+      vi.useFakeTimers();
+      rpc.mockImplementation(() => new Promise(() => {}));
+      useConnections.setState({ disconnected: {}, servers: { my: { profileId: "my", status: "connected", databases: [] } } } as never);
+    });
+    afterEach(() => useConnections.setState({ servers: {} } as never));
+
+    it("says its columns load, inserts nothing, and starts the read", () => {
+      const text = "select * from crm.orders a where ";
+      const { m } = onShop(text);
+      const s = list(m, text);
+      const [row] = rows(s);
+      expect(labelOf(row)).toBe("Columns of crm load after its schema is read");
+      expect(row).toMatchObject({ insertText: "", detail: "reading it now" });
+      expect(s.filter((i: any) => i.kind === fake.monaco.languages.CompletionItemKind.Field)).toEqual([]);
+      expect(rpc).toHaveBeenCalledWith("meta.snapshot", { profileId: "my", database: "crm" });
+      list(m, text);
+      expect(rpc.mock.calls.filter(([x]) => x === "meta.snapshot")).toHaveLength(1);
+    });
+
+    it("lists its columns once the schema is in", () => {
+      const text = "select * from crm.orders a where ";
+      const { m, index } = onShop(text, { status: "loading" });
+      expect(rows(list(m, text))).toHaveLength(1);
+      useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { key, profileId: "my", database: "crm", status: "fresh", index, version: 2 } } });
+      const s = list(m, text);
+      expect(rows(s)).toEqual([]);
+      expect(s.map(labelOf)).toContain("a.region");
+      expect(s.map(labelOf)).not.toContain("a.total");
+    });
+
+    it("stands below the columns the list has, and goes when a word is typed", () => {
+      const text = "select * from orders o join crm.orders a on ";
+      const { m } = onShop(text, { status: "loading" });
+      const s = list(m, text);
+      expect(s.map(labelOf)).toContain("o.total");
+      expect(rows(s)[0].sortText).toBe("~");
+      const typed = `${text}to`;
+      expect(rows(list(onShop(typed, { status: "loading" }).m, typed))).toEqual([]);
+    });
+
+    it("a read that failed says why, and whether it is tried again", () => {
+      const text = "select * from crm.orders a where ";
+      const failed = { status: "error", error: "Access denied for user 'ro' to database 'crm'\nat line 1", failedAt: Date.now() };
+      let [row] = rows(list(onShop(text, { ...failed, retries: 0 }).m, text));
+      expect(labelOf(row)).toBe("Columns of crm could not be read");
+      expect(row.detail).toBe("Access denied for user 'ro' to database 'crm' · trying again");
+      [row] = rows(list(onShop(text, { ...failed, retries: 8 }).m, text));
+      expect(row.detail).toContain("refresh the database in the Explorer to try again");
+      expect(rpc.mock.calls.filter(([x]) => x === "meta.snapshot")).toHaveLength(0); // neither is due
+    });
+
+    it("a database read without any table, one not connected, and a name that is no database", () => {
+      const text = "select * from crm.orders a where ";
+      expect(labelOf(rows(list(onShop(text, { status: "fresh" }).m, text))[0])).toBe("crm has no tables this login can see");
+      useConnections.setState({ servers: {} } as never);
+      const [row] = rows(list(onShop(text).m, text));
+      expect(row.detail).toBe("connect to the server to read it");
+      expect(rpc.mock.calls.filter(([x]) => x === "meta.snapshot")).toHaveLength(0);
+      const none = "select * from nowhere.orders a where ";
+      expect(rows(list(onShop(none).m, none))).toEqual([]);
+    });
+
+    it("its tables after its name", () => {
+      const text = "select * from crm.";
+      expect(labelOf(rows(list(onShop(text, { status: "loading" }).m, text))[0])).toBe("Tables of crm load after its schema is read");
+    });
+  });
+
   // OPEN-ITEMS 2026-12-08: closesOwnName took a `-`, `(` or `,` inside a closed quoted name for the sign of an unclosed
   // one, so the item replaced the name up to the caret only (`[Email]-mail]`).
   it.each([

@@ -274,6 +274,16 @@ describe("goToDefinition", () => {
     expect(openDefinition).toHaveBeenCalledWith("p1", "SalesDB", { schema: "dbo", name: "usp_GetOrderDetails", kind: "proc", objectId: 7 }, false);
   });
 
+  it("T-SQL: another database's table or procedure opens there, not this database's of the same name (completion Phase 2 C6)", async () => {
+    const schema = { ...IDX, otherDatabase: (db: string) => (db === "Archive" ? { ...IDX, database: "Archive" } : undefined) };
+    for (const [text, name] of [["exec Archive.dbo.usp_GetOrderDetails 1", "usp_"], ["select * from Archive.dbo.Orders", "Ord"]]) {
+      setup(text, text.indexOf(name) + 2, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema });
+      await goToDefinition("t");
+    }
+    expect(openDefinition).toHaveBeenCalledWith("p1", "Archive", expect.objectContaining({ name: "usp_GetOrderDetails" }), false);
+    expect(scriptObject).toHaveBeenCalledWith("p1", "Archive", expect.objectContaining({ name: "Orders" }), "create");
+  });
+
   it("T-SQL: a table is scripted as CREATE rather than opened", async () => {
     const text = "select * from dbo.Orders";
     setup(text, text.indexOf("Orders") + 2, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema: IDX });

@@ -8,7 +8,7 @@ import { CONTINUATION_PREV, statementKeywords } from "./keywords";
 import {
   collectVariables, isNameTok, isOp, isPunct, lastStartingBefore, locateStatement, scan, W,
 } from "./scanner";
-import { ALL_KINDS, findObject, resolveTable, sameSchema } from "./schemaIndex";
+import { ALL_KINDS, findObject, tableHit, type TableHit } from "./schemaIndex";
 import { assertNever, DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
@@ -564,6 +564,8 @@ export interface ResolvedAt {
   object?: SnapObject;
   column?: { table: SnapObject; name: string };
   variable?: string;
+  /** The index holding the object or the column's table when it is another database's (`otherdb.t`, completion Phase 2 C6). */
+  elsewhere?: SchemaIndex;
 }
 
 /** Resolve the identifier under the cursor to a snapshot object / column / variable (hover, go-to-definition). */
@@ -588,24 +590,31 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       const named = (t: TableInScope) => nameKey(t.name, !!t.quoted, d, exactTables) === key;
       return tables.find((t) => t.alias !== undefined && nameKey(t.alias, !!t.aliasQuoted, d, exactTables) === key) ?? tables.find((t) => !t.alias && named(t)) ?? tables.find(named);
     };
-    const colOf = (o: SnapObject | undefined, name: string): ResolvedAt | null => {
+    const where = (h: TableHit) => (h.idx === schema ? {} : { elsewhere: h.idx });
+    const colOf = (h: TableHit | undefined, name: string): ResolvedAt | null => {
       const key = nameKey(name, true, d);
-      const c = o?.columns?.find((x) => nameKey(x.name, true, d) === key);
-      return o && c ? { column: { table: o, name: c.name } } : null;
+      const c = h?.obj.columns?.find((x) => nameKey(x.name, true, d) === key);
+      return h && c ? { column: { table: h.obj, name: c.name }, ...where(h) } : null;
     };
+    const objectOf = (h: TableHit | undefined): ResolvedAt | null => (h ? { object: h.obj, ...where(h) } : null);
+    // A dotted name the statement spells out, as the server reads it: this database's, or another one's of the connection.
+    const named = (name: string, s?: string, database?: string, kinds?: typeof ALL_KINDS) => tableHit(schema, {
+      name, quoted: true, schemaQuoted: true, databaseQuoted: true, isCte: false, isDerived: false,
+      ...(s !== undefined ? { schema: s } : {}), ...(database !== undefined ? { database } : {}),
+    }, kinds);
     const n = parts.length;
     if (n === 1) {
       const p = parts[0];
       const t = findInScope(p);
       if (t) {
-        const o = resolveTable(schema, t);
-        if (o) return { object: o };
+        const o = objectOf(tableHit(schema, t));
+        if (o) return o;
         if (t.isCte || t.isDerived || t.remote) return null;
       }
       for (const tt of tables) {
         // A remote table's columns are unknown: a bare name is no column of the local table of its name.
         if (tt.remote) continue;
-        const r = colOf(resolveTable(schema, tt), p);
+        const r = colOf(tableHit(schema, tt), p);
         if (r) return r;
       }
       const o = findObject(schema, p, undefined, ALL_KINDS);
@@ -615,27 +624,22 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       const [a, b] = parts;
       const t = findInScope(a);
       if (t) {
-        const r = colOf(resolveTable(schema, t), b);
+        const r = colOf(tableHit(schema, t), b);
         if (r) return r;
         if (t.isCte || t.isDerived || t.remote) return null;
       }
-      const o = findObject(schema, b, a, ALL_KINDS);
-      if (o) return { object: o };
-      return colOf(findObject(schema, a), b);
+      const o = objectOf(named(b, a, undefined, ALL_KINDS));
+      if (o) return o;
+      return colOf(named(a), b);
     }
     if (n === 3) {
       const [a, b, c] = parts;
-      const r = colOf(findObject(schema, b, a), c);
+      const r = colOf(named(b, a), c);
       if (r) return r;
-      if (sameSchema(schema, a, schema.database)) {
-        const o = findObject(schema, c, b || schema.defaultSchema, ALL_KINDS);
-        return o ? { object: o } : null;
-      }
-      return null;
+      return objectOf(named(c, b, a, ALL_KINDS));
     }
     const [db, s, t, c] = parts.slice(-4);
-    if (!sameSchema(schema, db, schema.database)) return null;
-    return colOf(findObject(schema, t, s || schema.defaultSchema), c);
+    return colOf(named(t, s, db), c);
   } catch {
     return null;
   }

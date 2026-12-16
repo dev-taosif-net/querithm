@@ -64,6 +64,7 @@ sealed class SchemaIndex
     public SnapObject? Find(string? schema, string name, Func<SnapObject, bool>? filter = null)
     {
         if (!ByName.TryGetValue(name, out var list)) return null;
+        if (schema is { Length: 0 }) schema = null; // Db..t: the login's default schema there
         IEnumerable<SnapObject> candidates = filter == null ? list : list.Where(filter);
         if (schema != null) return candidates.FirstOrDefault(o => string.Equals(o.Schema, schema, StringComparison.OrdinalIgnoreCase));
         SnapObject? dbo = null, any = null;
@@ -148,7 +149,8 @@ sealed class SchemaScope(ISchemaSource source, string? profileId, string? databa
         SchemaIndex? idx = null;
         try
         {
-            if (Databases().Any(d => string.Equals(d, db, StringComparison.OrdinalIgnoreCase))) idx = SchemaIndex.For(source.Get(profileId, db));
+            // By the cache's own spelling: `archive.dbo.t` asked for a database "archive" it holds nothing of (Phase 2 C6).
+            if (Databases().FirstOrDefault(d => string.Equals(d, db, StringComparison.OrdinalIgnoreCase)) is { } known) idx = SchemaIndex.For(source.Get(profileId, known));
         }
         catch { idx = null; }
         others[db] = idx;

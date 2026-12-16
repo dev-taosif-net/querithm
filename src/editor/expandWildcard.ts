@@ -2,7 +2,7 @@ import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import type { Dialect } from "../ipc/contract";
 import type { SchemaIndex } from "./completion/types";
 import { getStream, type Token } from "./completion/lexer";
-import { resolveTable } from "./completion/schemaIndex";
+import { tableHit } from "./completion/schemaIndex";
 import { quoteIdentifier as q } from "./completion/quoteIdentifier";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
 import { DIALECTS, foldIdentifier, nameKey } from "../engines";
@@ -151,6 +151,9 @@ function expandWildcardAtOffsetInRegion(
   // USING/NATURAL joins merge output columns; expanding both tables would change the result shape.
   if (!qualifier && mergedJoin) return null;
   const multipleTables = tables.length > 1 || !!qualifier;
+  // Two unaliased tables of one name (`orders, crm.orders`): `orders.id` would be ambiguous, so nothing is written.
+  const shown = tables.map((t) => nameKey(t.alias ?? t.name, true, dialect, schema?.nameMatch === "exactTables"));
+  if (new Set(shown).size < shown.length) return null;
   const formattedCols: string[] = [];
 
   for (const table of targetTables) {
@@ -161,9 +164,10 @@ function expandWildcardAtOffsetInRegion(
       // The tolerant scanner does not retain quote provenance for projected names.
       if (folds && colNames.some((name) => name !== foldIdentifier(name, false, dialect))) return null;
     } else if (schema) {
-      // Undefined for a CTE, a table over a database link (Oracle) and another database's table, whatever is named so here.
-      let match = resolveTable(schema, table);
-      if (match && folds) {
+      // Undefined for a CTE, a table over a database link (Oracle) and a database not read yet, whatever is named so here.
+      const hit = tableHit(schema, table);
+      let match = hit?.obj;
+      if (match && folds && hit!.idx === schema) {
         const candidates = (schema.byName.get(table.name.toLowerCase()) ?? []).filter((o) =>
           o.name === table.name && (table.schema === undefined || o.schema === table.schema));
         const defaults = candidates.filter((o) => o.schema === schema.defaultSchema);

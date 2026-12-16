@@ -301,7 +301,7 @@ export function Explorer() {
         st.toggle(r.key, open);
         return;
       case "db":
-        if (st.toggle(r.key, open) && !useSnapshots.getState().get(r.profileId, r.db)) useSnapshots.getState().ensure(r.profileId, r.db);
+        if (st.toggle(r.key, open)) useSnapshots.getState().ensure(r.profileId, r.db);
         return;
       case "sub": {
         const now = st.toggle(r.key, open);

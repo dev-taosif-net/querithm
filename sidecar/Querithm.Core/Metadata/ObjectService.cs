@@ -423,7 +423,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
         if (offset is { } o && (o < 0 || o > text.Length)) throw QuerithmException.Invalid("The cursor offset is outside the document.");
     }
 
-    static void CheckNames(params string?[] names)
+    internal static void CheckNames(params string?[] names)
     {
         foreach (var n in names)
             if (n is { Length: > MaxNameLength }) throw QuerithmException.Invalid($"Names are at most {MaxNameLength} characters.");

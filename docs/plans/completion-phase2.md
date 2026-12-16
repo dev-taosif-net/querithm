@@ -23,7 +23,7 @@ before done, `/review-fix`, and open items written down.
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
-| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3 and C4 done 2026-12-16; C6 planned; C5 partly done |
+| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3, C4 and C6 done 2026-12-16; C5 partly done |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
@@ -71,12 +71,20 @@ last.
   every engine: type, `NULL` / `NOT NULL`, PK, and the source as `ebi: saas.empEmployeeBasicInfo`. The PostgreSQL family
   shows the type only (`PgResolver.cs`), SQL Server has the rest only in the documentation (`Scope.cs`). Run
   `pnpm bench` (§14 typing / completion path).
-- **C6, a table in another database (MySQL / MariaDB, TiDB, ClickHouse).** `FROM otherdb.t a WHERE |` has no tier-2
-  columns: a request reads one snapshot, the current database's (`PgTier2Completion.cs`, `MySqlCatalog.cs`,
-  `ClickHouseMetadata.cs`). When the qualifier names a known database of the same connection, read that database's
-  snapshot (`SchemaCache`) for the columns; when it is not loaded, the list says so ("Columns of otherdb load after its
-  schema is read") instead of showing nothing, with a test for that path. Integration tests on the MySQL / MariaDB
-  fixture (`QUERITHM_IT=1`).
+- **C6, a table in another database. Done 2026-12-16.** MySQL / MariaDB and TiDB `otherdb.t`, ClickHouse `db.t`, SQL Server
+  `Db.schema.t` and `Db..t`, CockroachDB `db.schema.t` and `db.t` (read as the schema's table first, then as
+  db.public.t; measured on v26.2.13) offer their columns in every slot, and in hover, go to definition, the column picker,
+  `*` expansion and the VALUES hint (`tableOf`, `src/editor/completion/schemaIndex.ts`; `PgResolver.Locate`). PostgreSQL
+  refuses such names, Oracle has database links, and SQLite and DuckDB attach files no snapshot lists: nothing is offered,
+  where tier 2 gave a three-part name this database's table before. Two unaliased tables of one name are written by their
+  full names, so their columns never mix. Tier 1 starts the read (`otherDatabase`, `src/store/snapshots.ts`): once, only
+  with a session open on the server, two at a time, retried with `ensure`'s waits; the list says "Columns of otherdb load
+  after its schema is read", or why they could not be read, and fills in when the snapshot arrives. Tier 2 reads only
+  snapshots the cache holds. Kept 30 minutes after the last use (ARCHITECTURE §16 "Tables in another database"). Tests:
+  `otherDatabase.test.ts` (29), `snapshots.otherDatabase.test.ts` (8), `OtherDatabaseCompletionTests` (35, 19 failed
+  before), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
+  CockroachDB; the SQL Server case is not run ([OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). §14 #4b fixture,
+  old and new code alternating: medians 0.2–4.3 ms before, 0.2–4.0 ms after.
 
 ## Slice 0 — the benchmark and its baseline
 

@@ -4,6 +4,20 @@ using Querithm.Contract;
 
 namespace Querithm.Intelligence.PgSql.Completion;
 
+/// <summary>How a script names a table in another database of the connection (<see cref="PgCompletionRules.OtherDatabases"/>).</summary>
+public enum OtherDatabaseNames
+{
+    /// <summary>
+    /// It cannot, or what it names is in no snapshot: PostgreSQL refuses a cross-database name, Oracle has database links,
+    /// SQLite and DuckDB attach files the snapshot does not list. Such a name offers nothing.
+    /// </summary>
+    None,
+    /// <summary><c>db.t</c>: the database is the schema (MySQL / MariaDB, TiDB, ClickHouse).</summary>
+    AreSchemas,
+    /// <summary><c>db.schema.t</c>, and <c>db.t</c> for db.public.t where no schema db has a t (CockroachDB, measured on v26.2.13).</summary>
+    BeforeSchema,
+}
+
 /// <summary>
 /// The dialect facts tier-2 completion depends on (Phase D3): PostgreSQL's by default, and DuckDB's — a PG-like grammar
 /// whose names keep their case but compare case-insensitively, whose dollar-quoted text is a plain string, and whose
@@ -109,6 +123,9 @@ public sealed class PgCompletionRules
     /// path (SQLite: <c>CREATE TABLE aux.c (x REFERENCES p)</c> reads aux.p).
     /// </summary>
     public bool RelatedTablesInObjectSchema { get; init; }
+
+    /// <summary>How a script names a table in another database of the connection (completion Phase 2 C6).</summary>
+    public OtherDatabaseNames OtherDatabases { get; init; }
 
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
@@ -302,7 +319,7 @@ public sealed class PgCompletionRules
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
         DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
-        RecursiveForwardReference = true,
+        RecursiveForwardReference = true, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
         BuiltinTypes =
         [
             "integer", "bigint", "smallint", "numeric", "real", "double precision", "text", "varchar", "char", "boolean", "date", "time",

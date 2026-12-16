@@ -132,6 +132,12 @@ export interface SchemaIndex {
    * and routines in any case). The maps above are keyed in lower case; schemaIndex.ts findObject checks the spelling.
    */
   nameMatch: NameMatch;
+  /**
+   * Another database of the connection by its name in `databases` (completion Phase 2 C6): its index, or null while nothing
+   * of it is read (asking starts that read once, store/snapshots.ts otherDatabase). Absent where a script cannot name
+   * another database's table, or the index belongs to no connection.
+   */
+  otherDatabase?: (database: string) => SchemaIndex | null | undefined;
   /** Distinct schema names present in the snapshot. */
   schemas: string[];
   fks: SnapFk[];
@@ -203,7 +209,7 @@ export interface CompletionRequest {
    * Completion audit Phase 1 item 4: another database's index on the same server, for `OtherDb.dbo.|` (T-SQL) and
    * `otherdb.|` (MySQL / MariaDB) — loaded on first use by the caller; null / undefined while it is not.
    */
-  otherDatabase?: (database: string) => SchemaIndex | null | undefined;
+  otherDatabase?: SchemaIndex["otherDatabase"];
   /** Row counts by object id, once loaded (table items show them; "rows n/a" where the engine has none). */
   rowCounts?: Map<number, RowInfo>;
 }
@@ -211,6 +217,11 @@ export interface CompletionRequest {
 export interface CompletionResult {
   context: CursorContext;
   items: Tier1Item[];
+  /**
+   * Other databases the statement names whose columns (or, after `otherdb.`, tables) belong in this list and whose schema
+   * is not read yet: the list says so (completion Phase 2 C6).
+   */
+  unread?: string[];
 }
 
 export type { SchemaSnapshot };

@@ -92,7 +92,7 @@ public static class TSqlCompletion
             var k = open - 1;
             if (k >= 0 && (t[k].IsName() || t[k].Kind == TK.Variable))
             {
-                while (k - 2 >= seg.First && doc.IsP(k - 1, '.') && t[k - 2].IsName()) k -= 2;
+                k = NameStart(doc, k, seg.First);
                 if (doc.Kw(k - 1) is "INTO" or "INSERT" && (doc.Kw(k - 1) == "INSERT" || doc.Kw(k - 2) == "INSERT"))
                 {
                     if (prev == open || doc.IsP(prev, ',')) { extra = open; return Ctx.InsertColumns; }
@@ -205,14 +205,29 @@ public static class TSqlCompletion
     internal static int NameEnd(DocModel doc, int j, int last)
     {
         if (j > last || j >= doc.Toks.Count || !doc.Toks[j].IsName()) return -1;
-        while (j + 2 <= last && doc.IsP(j + 1, '.') && doc.Toks[j + 2].IsName()) j += 2;
+        while (j + 2 <= last && doc.IsP(j + 1, '.'))
+            if (doc.Toks[j + 2].IsName()) j += 2;
+            else if (j + 3 <= last && doc.IsP(j + 2, '.') && doc.Toks[j + 3].IsName()) j += 3; // Db..t
+            else break;
         return j;
+    }
+
+    /// <summary>The first token of the dotted name that ends at <paramref name="k"/>, no further back than <paramref name="first"/>.</summary>
+    internal static int NameStart(DocModel doc, int k, int first)
+    {
+        while (k - 2 >= first && doc.IsP(k - 1, '.'))
+            if (doc.Toks[k - 2].IsName()) k -= 2;
+            else if (k - 3 >= first && doc.IsP(k - 2, '.') && doc.Toks[k - 3].IsName()) k -= 3; // Db..t
+            else break;
+        return k;
     }
 
     internal static List<string> NameParts(DocModel doc, int from, int to)
     {
         var parts = new List<string>();
-        for (var i = from; i <= to; i++) if (doc.Toks[i].IsName()) parts.Add(SqlLexer.Ident(doc.Text, doc.Toks[i]));
+        for (var i = from; i <= to; i++)
+            if (doc.Toks[i].IsName()) parts.Add(SqlLexer.Ident(doc.Text, doc.Toks[i]));
+            else if (i > from && doc.IsP(i, '.') && doc.IsP(i - 1, '.')) parts.Add(""); // Db..t: no schema written
         return parts;
     }
 
@@ -221,7 +236,7 @@ public static class TSqlCompletion
     {
         if (parts.Count == 0) return null;
         var name = parts[^1];
-        var schema = parts.Count >= 2 ? parts[^2] : null;
+        var schema = parts.Count >= 2 && parts[^2].Length > 0 ? parts[^2] : null;
         var db = parts.Count >= 3 ? parts[^3] : null;
         ModuleInfo? docMod = null;
         foreach (var seg in doc.Segs)
@@ -484,6 +499,9 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 // `UPDATE o SET … FROM dbo.Orders o`: the UPDATE names the alias before the FROM defines it, so the first
                 // source found is an unknown table "o" — the FROM item it stands for replaces it (review 2026-11-26).
                 else if (existing.Kind == SourceKind.Unknown && src.Kind != SourceKind.Unknown) sc.Inner[sc.Inner.IndexOf(existing)] = src;
+                // Another table of the same name, from another schema or database (FROM dbo.Orders, Archive.dbo.Orders).
+                else if (src is { HasAlias: false, Parts: not null } && sc.Inner.All(s => !string.Equals(s.Exposed, src.Exposed, StringComparison.OrdinalIgnoreCase)
+                             || s is { HasAlias: false, Parts: not null } && !string.Equals(s.Display, src.Display, StringComparison.OrdinalIgnoreCase))) sc.Inner.Add(src);
             }
         }
     }
@@ -507,10 +525,12 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             return;
         }
         var order = 0;
+        var everything = sc.Inner.Concat(sc.Outer).ToList();
+        string Ref(Source s) => string.Join('.', Resolver.Reference(s, everything, Schema.Database).Select(Quote));
         foreach (var s in sc.Inner)
             foreach (var c in s.Columns)
             {
-                var label = multi || (s.HasAlias && !inSet) ? $"{Quote(s.Exposed)}.{Quote(c.Name)}" : Quote(c.Name);
+                var label = multi || (s.HasAlias && !inSet) ? $"{Ref(s)}.{Quote(c.Name)}" : Quote(c.Name);
                 Add(label, CompletionKind.Column, c.Type, "1", doc: ColDoc(c, s), sortKey: (order++).ToString("D5"), pk: c.Pk);
             }
         if (sc.InOrderBy && sc.Spec != null)
@@ -520,7 +540,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         Variables("2");
         foreach (var s in sc.Outer)
             foreach (var c in s.Columns)
-                Add($"{Quote(s.Exposed)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
+                Add($"{Ref(s)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
         foreach (var s in sc.Inner.Concat(sc.Outer))
             if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
@@ -594,10 +614,10 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         }
         else if (q.Count >= 2)
         {
-            src = Resolver.FindSource(all, q[^1]);
+            src = Resolver.FindSource(all, q, Schema.Database);
             if (src == null)
             {
-                var obj = Schema.Find(q.Count >= 3 ? q[^3] : null, q[^2], q[^1], SchemaIndex.IsRowset);
+                var obj = Schema.Find(q.Count >= 3 ? q[^3] : null, q[^2].Length == 0 ? null : q[^2], q[^1], SchemaIndex.IsRowset);
                 if (obj != null) src = resolver.Named(q.Count >= 3 ? q[^3] : null, q[^2], q[^1], null, sc.Ctes);
             }
         }
@@ -843,7 +863,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             if (t[k].Kind == TK.Variable) target = resolver.Named(null, null, doc.TokText(k), null, CteScope.Empty);
             else
             {
-                while (k - 2 >= seg.First && doc.IsP(k - 1, '.') && t[k - 2].IsName()) k -= 2;
+                k = TSqlCompletion.NameStart(doc, k, seg.First);
                 var parts = TSqlCompletion.NameParts(doc, k, end);
                 target = resolver.Named(parts.Count >= 3 ? parts[^3] : null, parts.Count >= 2 ? parts[^2] : null, parts[^1], null, GetScopes().Ctes);
             }

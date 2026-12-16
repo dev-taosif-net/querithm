@@ -4,7 +4,7 @@
 import type { Dialect, SnapColumn } from "../ipc/contract";
 import type { SchemaIndex, TableInScope } from "./completion/types";
 import { scan } from "./completion/scanner";
-import { resolveTable, synonymTarget } from "./completion/schemaIndex";
+import { objectPath, sharedNames, synonymTarget, tableHit } from "./completion/schemaIndex";
 import { quoteIdentifier } from "./completion/quoteIdentifier";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { DIALECTS, nameKey } from "../engines";
@@ -48,32 +48,36 @@ export function columnChoices(text: string, offset: number, dialect: Dialect, sc
   if (ctx.clause === "insertColumns" && ctx.insertTarget) {
     // Oracle `emp@remote`: another database's table, whose columns the snapshot does not hold.
     if (ctx.insertTarget.remote) return null;
-    const found = resolveTable(schema, { ...ctx.insertTarget, isCte: false, isDerived: false });
-    const obj = found && synonymTarget(schema, found);
-    if (!obj?.columns?.length) return null;
+    const found = tableHit(schema, { ...ctx.insertTarget, isCte: false, isDerived: false });
+    const obj = found && synonymTarget(found.idx, found.obj);
+    if (!found || !obj?.columns?.length) return null;
     const listed = new Set((ctx.insertColumnList ?? []).map((n) => nameKey(n, true, dialect)));
     const columns = obj.columns.filter((c) => !c.computed && !listed.has(nameKey(c.name, true, dialect))).map((c) => col(c, quoteIdentifier(c.name, dialect)));
-    return columns.length ? { title: `Columns of ${obj.schema}.${obj.name}`, groups: [{ label: `${obj.schema}.${obj.name}`, columns }] } : null;
+    const path = objectPath(schema, found.idx, obj);
+    return columns.length ? { title: `Columns of ${path}`, groups: [{ label: path, columns }] } : null;
   }
 
+  // Two tables of one name, unaliased: each by its full name, the short one is ambiguous.
+  const full = sharedNames(schema, ctx.tablesInScope, (t) => tableHit(schema, t));
   const tables = ctx.tablesInScope.filter((t) => !t.isCte && !t.isDerived).slice(0, MAX_TABLES);
   const groups: PickerGroup[] = [];
   const qualifyAll = ctx.tablesInScope.length > 1;
   const seen = new Set<string>();
   for (const t of tables) {
-    const found = resolveTable(schema, t);
+    const found = tableHit(schema, t);
     // A synonym's columns are its target's (SQL Server, Oracle), as completion lists them.
-    const obj = found && synonymTarget(schema, found);
-    if (!obj?.columns?.length) continue;
-    const ref = quoteRef(t, dialect);
+    const obj = found && synonymTarget(found.idx, found.obj);
+    if (!found || !obj?.columns?.length) continue;
+    const ref = full.get(t)?.map((n) => quoteIdentifier(n, dialect)).join(".") ?? quoteRef(t, dialect);
     // The same table under the same name twice (invalid SQL, still typed) would offer the same inserts twice.
-    const key = `${obj.id}\u0001${nameKey(ref, true, dialect, schema.nameMatch === "exactTables")}`;
+    const path = objectPath(schema, found.idx, obj);
+    const key = `${path}\u0001${nameKey(ref, true, dialect, schema.nameMatch === "exactTables")}`;
     if (seen.has(key)) continue;
     seen.add(key);
     // UPDATE … SET |: the target's columns go bare (`o.status = …` is no valid SET target on PostgreSQL, SQLite, DuckDB).
     const qualify = !ctx.setTarget && (qualifyAll || t.alias !== undefined);
     groups.push({
-      label: t.alias !== undefined ? `${t.alias} → ${obj.schema}.${obj.name}` : `${obj.schema}.${obj.name}`,
+      label: t.alias !== undefined ? `${t.alias} → ${path}` : path,
       columns: obj.columns.map((c) => col(c, qualify ? `${ref}.${quoteIdentifier(c.name, dialect)}` : quoteIdentifier(c.name, dialect))),
     });
   }

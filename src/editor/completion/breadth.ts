@@ -10,7 +10,7 @@ import * as L from "./wordLists";
 import type { Word } from "./wordLists";
 
 export interface TableRef {
-  name: string; schema?: string; quoted?: boolean; schemaQuoted?: boolean;
+  name: string; schema?: string; database?: string; quoted?: boolean; schemaQuoted?: boolean; databaseQuoted?: boolean;
   /** Columns known from the script (a T-SQL #temp table or table variable): used when the snapshot has no such table. */
   columns?: string[];
 }
@@ -73,6 +73,9 @@ function chainAt(T: Token[], j: number, end: number): { ref: TableRef; next: num
   if (sch) ref.schema = sch.value;
   if (last.kind === "qident") ref.quoted = true;
   if (sch?.kind === "qident") ref.schemaQuoted = true;
+  const db = parts.length >= 3 ? parts[parts.length - 3] : undefined;
+  if (db) ref.database = db.value;
+  if (db?.kind === "qident") ref.databaseQuoted = true;
   return { ref, next: j };
 }
 

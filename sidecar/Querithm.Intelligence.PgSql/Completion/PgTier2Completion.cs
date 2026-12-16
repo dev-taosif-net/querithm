@@ -48,6 +48,21 @@ public static class PgTier2Completion
         catch (Exception e) when (e is not OperationCanceledException) { Report(e); return null; }
     }
 
+    /// <summary>
+    /// Another database of the connection (completion Phase 2 C6): only one whose snapshot the cache holds, so a name that is
+    /// no database — or one nothing was read of — never adds an entry, and nothing here asks a server. The webview starts
+    /// the read (store/snapshots.ts otherDatabase) and says in the list that it runs.
+    /// </summary>
+    static PgSchema? OtherDatabase(ISchemaSource source, string? profileId, string name)
+    {
+        try
+        {
+            var names = PgCompletionRules.Current.SchemaNames(name);
+            return source.Databases(profileId).FirstOrDefault(d => names.Equals(d, name)) is { } known ? PgSchema.For(source.Get(profileId, known)) : null;
+        }
+        catch (Exception e) when (e is not OperationCanceledException) { Report(e); return null; }
+    }
+
     static readonly SchemaSnapshot NoSnapshot = new() { ProfileId = "", Database = "", Objects = [], Fks = [] };
 
     /// <summary>The snapshot's names; without one, the dialect's built-in routines alone (SQLite's work before any connection).</summary>
@@ -78,7 +93,7 @@ public static class PgTier2Completion
         var ctx = PgCompletionContext.At(doc, offset);
         if (ctx == null) return [];
         var schema = SchemaOf(source, p.ProfileId, p.Database);
-        var r = new PgResolver(schema, doc, ctx.WordStart, ct);
+        var r = new PgResolver(schema, doc, ctx.WordStart, ct, name => OtherDatabase(source, p.ProfileId, name));
         var scope = PgScopeBuilder.Build(ctx.Statement);
         // A routine's names: PL/pgSQL's dollar-quoted bodies, a MySQL stored program, an Oracle PL/SQL unit (audit M12).
         var vars = ctx.InBody ? PlpgsqlBlockScanner.Scan(ctx.Header, ctx.Code, ctx.WordStart, r)
@@ -120,7 +135,7 @@ public static class PgTier2Completion
         if (open >= 1 && argStart && InsertTarget(b, open) is { } target)
         {
             var listed = new HashSet<string>(b.Skip(open + 1).Where(t => t.IsIdent).Select(t => t.Name), PgCompletionRules.Current.Names);
-            foreach (var c in r.Relation(target.Schema, target.Name, scope, b[open].Offset) ?? [])
+            foreach (var c in r.Relation(target.Schema, target.Name, scope, b[open].Offset, target.Database) ?? [])
                 if (!listed.Contains(c.Name)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Name}.{c.Name}", pk: c.Pk);
             return items.ToArray();
         }
@@ -158,7 +173,7 @@ public static class PgTier2Completion
             // is not `orders`, Gemini review 2026-12-08).
             var labels = PgCompletionRules.Current.RelationNames;
             if ((visible.FirstOrDefault(s => labels.Equals(s.Label, q) && !s.InsertTarget) ?? visible.FirstOrDefault(s => labels.Equals(s.Label, q))) is { } src &&
-                !(src is { Kind: SourceKind.Relation, Alias: null } && !r.IsRelation(src.Schema, src.Name, scope, src.Offset)))
+                !(src is { Kind: SourceKind.Relation, Alias: null } && !r.IsRelation(src.Schema, src.Name, scope, src.Offset, src.Database)))
             {
                 foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
                 return;
@@ -195,13 +210,17 @@ public static class PgTier2Completion
                         PgIdent.Quote(o.Name) + (PgSchema.IsSystem(o) && o.Kind == ObjectKind.Tvf ? "()" : ""));
             return;
         }
-        if (chain.Count == 2)
+        if (chain.Count is 2 or 3)
         {
+            var (database, schemaName, name) = chain.Count == 3 ? (chain[0], chain[1], chain[2]) : (null, chain[0], chain[1]);
             // `app.emp.| FROM app.emp@remote`: the remote table, whose columns are unknown (Gemini review 2026-12-08).
             var rel = PgCompletionRules.Current.RelationNames;
-            if (visible.Any(s => s.Remote && rel.Equals(s.Name, chain[1]) && (s.Schema == null || rel.Equals(s.Schema, chain[0])))) return;
-            foreach (var c in r.Relation(chain[0], chain[1], scope, ctx.WordStart) ?? [])
-                items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{chain[0]}.{chain[1]}.{c.Name}", pk: c.Pk);
+            if (visible.Any(s => s.Remote && rel.Equals(s.Name, name) && (s.Schema == null || rel.Equals(s.Schema, schemaName)))) return;
+            // A source written so is the one meant: with `FROM other.public.t`, public.t names other's table.
+            var written = visible.FirstOrDefault(s => s is { Kind: SourceKind.Relation, Alias: null, Schema: { } sch } && rel.Equals(s.Name, name) && rel.Equals(sch, schemaName)
+                && (database == null || s.Database == null || rel.Equals(s.Database, database)));
+            foreach (var c in (written != null ? r.Columns(written, scope) : r.Relation(schemaName, name, scope, ctx.WordStart, database)) ?? [])
+                items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{string.Join('.', chain)}.{c.Name}", pk: c.Pk);
         }
     }
 
@@ -225,14 +244,17 @@ public static class PgTier2Completion
         }
         var visible = scope.VisibleAt(ctx.WordStart).Where(s => !s.InsertTarget || ctx.Statement.Any(t => t.Is("RETURNING") && t.Offset < ctx.WordStart)).ToList();
         // UPDATE … SET | and INSERT … RETURNING | see the target's columns.
-        var labels = visible.Select(s => s.Label).Distinct().Count();
+        var shared = r.SharedNames(visible);
+        var labels = shared.Count > 1 ? 2 : visible.Select(s => s.Label).Distinct().Count();
         // A source the user aliased is referred to through its alias, also when it is the only one (tier 1 does the same,
         // complete.ts expression); never in a SET list, whose target columns cannot be qualified (PostgreSQL, SQLite, DuckDB).
         var aliased = !InSetList(ctx.Before);
         foreach (var src in visible)
             foreach (var c in r.Columns(src, scope))
             {
-                if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk);
+                if (shared.TryGetValue(src, out var full))
+                    items.Add($"{string.Join('.', full)}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{string.Join('.', full.Select(PgIdent.Quote))}.{PgIdent.Quote(c.Name)}", $"{string.Join('.', full)}.{c.Name}", pk: c.Pk);
+                else if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk);
                 else items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
             }
         foreach (var v in vars)
@@ -318,7 +340,7 @@ public static class PgTier2Completion
     }
 
     /// <summary>INSERT INTO t [AS x] ( — the target whose column list holds the cursor.</summary>
-    static (string? Schema, string Name)? InsertTarget(List<Tok> b, int open)
+    static (string? Database, string? Schema, string Name)? InsertTarget(List<Tok> b, int open)
     {
         var k = open - 1;
         if (k >= 1 && b[k].IsIdent && b[k - 1].Is("AS")) k -= 2;
@@ -327,7 +349,7 @@ public static class PgTier2Completion
         while (first - 2 >= 0 && b[first - 1].IsP(".") && b[first - 2].IsIdent) first -= 2;
         // INSERT IGNORE INTO / INSERT OR REPLACE INTO: the dialect's modifiers stand between the verb and INTO.
         if (first < 2 || !b[first - 1].Is("INTO") || !PgScopeBuilder.IsTargetInto(b, first - 1, out var insert) || !insert) return null;
-        return (first < k ? b[k - 2].Name : null, b[k].Name);
+        return (first < k - 2 ? b[k - 4].Name : null, first < k ? b[k - 2].Name : null, b[k].Name);
     }
 
     /// <summary>

@@ -152,6 +152,88 @@ export function resolveTable(idx: SchemaIndex | null, t: TableInScope, kinds: Re
   return findObject(idx, foldIdentifier(t.name, !!t.quoted, idx.dialect), t.schema && foldIdentifier(t.schema, !!t.schemaQuoted, idx.dialect), kinds);
 }
 
+/** An object and the index that holds it: the statement's own database, or another one the reference names. */
+export interface TableHit { obj: SnapObject; idx: SchemaIndex }
+/** The reference names a table of a database of the connection whose schema is not read yet. */
+export interface Unread { unread: string }
+
+/** Databases whose relations come with the sidecar's bundled catalog (tier 2), so no snapshot of them is ever read. */
+const BUNDLED_DATABASES = new Set(["information_schema", "performance_schema", "sys"]);
+
+/**
+ * Resolve a table reference in the statement's own database, or in the other database it names (completion Phase 2 C6),
+ * as the server reads the name: `db.t` on MySQL / MariaDB, TiDB and ClickHouse, `db.schema.t` and `db..t` on SQL Server,
+ * `db.schema.t` on CockroachDB, where `x.t` is the schema x's table first and then x.public.t (measured on v26.2.13).
+ * PostgreSQL refuses a name in another database, Oracle has database links, and SQLite and DuckDB attach files the
+ * snapshot does not list: there such a name resolves to nothing. `other` defaults to the index's own (SchemaIndex).
+ */
+export function tableOf(
+  idx: SchemaIndex | null, t: TableInScope, kinds: ReadonlySet<ObjectKind> = RELATION_KINDS, other = idx?.otherDatabase,
+): TableHit | Unread | undefined {
+  if (!idx || t.isCte || t.isDerived || t.remote) return undefined;
+  const d = knownDialect(idx.dialect);
+  const name = foldIdentifier(t.name, !!t.quoted, d), schema = t.schema && foldIdentifier(t.schema, !!t.schemaQuoted, d);
+  const inOther = (database: string, schemaThere: string | undefined): TableHit | Unread | undefined => {
+    const db = idx.databases.find((x) => sameSchema(idx, x, database));
+    const there = db === undefined || !other ? undefined : other(db);
+    if (there === null) return { unread: db! };
+    const obj = there && findObject(there, name, schemaThere, kinds);
+    return obj && { obj, idx: there };
+  };
+  if (t.database) {
+    const database = foldIdentifier(t.database, !!t.databaseQuoted, d);
+    if (!sameSchema(idx, database, idx.database)) return d === "tsql" || d === "cockroachDb" ? inOther(database, schema) : undefined;
+  }
+  const obj = findObject(idx, name, schema, kinds);
+  if (obj) return { obj, idx };
+  if (!schema || t.database) return undefined;
+  if (d === "mySql" || d === "clickHouse") {
+    return sameSchema(idx, schema, idx.database) || (d === "mySql" && BUNDLED_DATABASES.has(schema.toLowerCase())) ? undefined : inOther(schema, schema);
+  }
+  if (d !== "cockroachDb") return undefined;
+  if (!sameSchema(idx, schema, idx.database)) return inOther(schema, "public");
+  const own = findObject(idx, name, "public", kinds);
+  return own && { obj: own, idx };
+}
+
+/** tableOf's hit, where a schema not read yet says nothing (hover, the column picker, `*` expansion). */
+export function tableHit(idx: SchemaIndex | null, t: TableInScope, kinds?: ReadonlySet<ObjectKind>): TableHit | undefined {
+  const r = tableOf(idx, t, kinds);
+  return r && "obj" in r ? r : undefined;
+}
+
+/** How an object of `at` is named for a reader of `idx`: `schema.name`, with its database where the schema does not say it. */
+export function objectPath(idx: SchemaIndex | null, at: SchemaIndex, o: SnapObject): string {
+  return `${at !== idx && o.schema !== at.database ? `${at.database}.` : ""}${o.schema}.${o.name}`;
+}
+
+/**
+ * The full names, in parts, of the unaliased tables that share their name with another one in scope (`orders, crm.orders`):
+ * `orders.id` is ambiguous there, so columns are written `shop.orders.id` and `crm.orders.id` and never mix (each engine
+ * takes them; measured on MySQL, MariaDB and CockroachDB).
+ */
+export function sharedNames(idx: SchemaIndex | null, tables: TableInScope[], hitOf: (t: TableInScope) => TableHit | undefined): Map<TableInScope, string[]> {
+  const out = new Map<TableInScope, string[]>();
+  if (!idx || tables.length < 2) return out;
+  const byName = new Map<string, TableInScope[]>();
+  for (const t of tables) {
+    if (t.alias !== undefined || t.isCte || t.isDerived) continue;
+    const k = nameKey(t.name, !!t.quoted, idx.dialect, idx.nameMatch === "exactTables");
+    const list = byName.get(k);
+    if (list) list.push(t); else byName.set(k, [t]);
+  }
+  for (const list of byName.values()) {
+    if (list.length < 2) continue;
+    const hits = list.map(hitOf);
+    const apart = hits.some((h) => h && h.idx !== idx);
+    list.forEach((t, i) => {
+      const h = hits[i];
+      if (h) out.set(t, [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
+    });
+  }
+  return out;
+}
+
 /** A synonym's target object when the snapshot has it (its columns are the synonym's), else the object itself. */
 export function synonymTarget(idx: SchemaIndex | null, o: SnapObject): SnapObject {
   if (!idx || o.kind !== "synonym" || o.targetObjectId == null) return o;
