@@ -280,9 +280,69 @@ public class MySqlProvider : IDbProvider
     /// statement's text does not confirm is dropped (<see cref="MySqlResultShape"/>).
     /// One table read under two aliases (a self-join) gives no origins: a row key could name either row.
     /// </summary>
-    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        MySqlResultShape.Read(batchText, snapshot).Keep(Named(columns, snapshot),
-            [.. columns.Select(c => c is MySqlDbColumn m ? new DriverColumn(m.BaseSchemaName, m.BaseTableName, m.TableName) : default)]);
+    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
+    {
+        if (scope == IDbProvider.NamesUnknown) return new TracedOrigins(null, "this connection may have temporary tables of its own or use another database, and the server did not say what the table's name means there");
+        // The database an unqualified name is looked up in, then the tables of the statement that a TEMPORARY one hides.
+        var names = scope?.Split('\0') ?? [""];
+        return MySqlResultShape.Read(batchText, snapshot).Keep(Named(columns, snapshot),
+            [.. columns.Select(c => c is MySqlDbColumn m ? new DriverColumn(m.BaseSchemaName, m.BaseTableName, m.TableName, m.BaseColumnName, m.ColumnName) : default)], Reach);
+
+        string? Reach(string? schema, string name, int column)
+        {
+            var same = StringComparer.OrdinalIgnoreCase;
+            var database = schema ?? names[0];
+            if (names.Skip(1).Contains($"{database}.{name}", same)) return $"a TEMPORARY table hides {name}: these rows are its own, not the ones of {database}.{name}";
+            // MariaDB names the table under a view; a view of another database has its tables where that says.
+            return database.Length > 0 && !same.Equals((columns[column] as MySqlDbColumn)?.BaseSchemaName, database)
+                ? $"{name} is {database}.{name} here (USE), and its rows come from another database" : null;
+        }
+    }
+
+    public bool ChangesNames(string batchText) => MySqlResultShape.ChangesNames(batchText);
+
+    /// <summary>Tables of one statement the server is asked about; a statement with more is not edited on such a connection.</summary>
+    const int MaxAsked = 16;
+
+    /// <summary>
+    /// The database the connection is in, then each table of the statement that is a TEMPORARY one: no catalog lists those
+    /// (SHOW CREATE TABLE says it), and the protocol names them like the table they hide, even in another database's name.
+    /// </summary>
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        if (MySqlResultShape.Tables(batchText) is not { } tables || tables.Count > MaxAsked) return IDbProvider.NamesUnknown;
+        if (tables.Count == 0) return null;
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandTimeout = 10;
+        cmd.CommandText = "SELECT DATABASE()";
+        var database = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? "";
+        var found = new List<string> { database };
+        foreach (var (schema, name) in tables)
+            if (await IsTemporaryAsync(cmd, schema, name, ct).ConfigureAwait(false)) found.Add($"{schema ?? database}.{name}");
+        return string.Join('\0', found);
+    }
+
+    static async Task<bool> IsTemporaryAsync(DbCommand cmd, string? schema, string name, CancellationToken ct)
+    {
+        cmd.CommandText = $"SHOW CREATE TABLE {(schema == null ? "" : MySqlTokenizer.Quote(schema) + ".")}{MySqlTokenizer.Quote(name)}";
+        try
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            return await r.ReadAsync(ct).ConfigureAwait(false) && r.FieldCount > 1 && r.GetValue(1) is string text && text.StartsWith("CREATE TEMPORARY", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return false; /* the statement will say it itself */ }
+    }
+
+    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandTimeout = 10;
+        return await IsTemporaryAsync(cmd, schema, table, ct).ConfigureAwait(false)
+            ? $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again" : null;
+    }
+
+    /// <summary>What the server said of the names, else the database the driver knows the connection is in.</summary>
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names ?? connection.Database;
 
     /// <summary>The origins the server names.</summary>
     TracedOrigins Named(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)

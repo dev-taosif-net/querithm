@@ -52,7 +52,8 @@ public sealed class PostgresMetadata : IMetadataProvider
             SELECT c.oid::bigint, n.nspname, c.relname, c.relkind::text,
                    hashtextextended(concat_ws('|', {RelationMarker}, COALESCE(fs.srvname, '')), 0),
                    NULL::text, NULL::bigint,
-                   CASE WHEN c.relkind = 'f' THEN CASE WHEN fs.srvname IS NOT NULL THEN 'foreign table · ' || fs.srvname ELSE 'foreign table' END END,
+                   CASE WHEN c.relkind = 'f' THEN CASE WHEN fs.srvname IS NOT NULL THEN 'foreign table · ' || fs.srvname ELSE 'foreign table' END
+                        WHEN {IsParent} THEN '{ParentNote}' END,
                    NULL::text[]
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid AND c.relkind = 'f'
@@ -158,6 +159,13 @@ public sealed class PostgresMetadata : IMetadataProvider
     }
 
     /// <summary>
+    /// The note of a plain table other tables inherit from: a SELECT of it shows their rows too, and no key is unique across
+    /// them, so its rows are not edited (<see cref="PostgresProvider.Proven"/>). A partitioned table's key holds for every partition.
+    /// </summary>
+    internal const string ParentNote = "has child tables";
+    const string IsParent = "c.relkind = 'r' AND c.relhassubclass AND EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhparent = c.oid)";
+
+    /// <summary>
     /// Phase 1 item 7: the xmin of an object's own description (COMMENT ON), as a bigint or NULL; read through
     /// pg_description_o_c_o_index. COMMENT ON changes no other catalog row, so markers include it.
     /// </summary>
@@ -165,8 +173,8 @@ public sealed class PostgresMetadata : IMetadataProvider
         $"(SELECT ds.xmin::text::bigint FROM pg_description ds WHERE ds.objoid = {oid} AND ds.classoid = '{catalog}'::regclass AND ds.objsubid = 0)";
 
     /// <summary>What a relation's marker hashes (see <see cref="GetStampsAsync"/>); expects pg_class as c.</summary>
-    const string RelationMarker = """
-        concat_ws('|', COALESCE(c.xmin::text, ''),
+    const string RelationMarker = $"""
+        concat_ws('|', COALESCE(c.xmin::text, ''), CASE WHEN {IsParent} THEN 'parent' END,
             COALESCE((SELECT max(a.xmin::text::bigint)::text FROM pg_attribute a WHERE a.attrelid = c.oid), ''),
             COALESCE((SELECT string_agg(i.indexrelid::text || ':' || i.xmin::text || ':' || ic.xmin::text, ',' ORDER BY i.indexrelid)
                       FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid WHERE i.indrelid = c.oid), ''),

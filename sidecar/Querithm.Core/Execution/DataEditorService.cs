@@ -99,6 +99,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             var (conn, borrowed) = await sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             try
             {
+                await EnsureTheTableAsync(session, conn, edit.Schema!, edit.Table!, "The grid changes were not applied", ct).ConfigureAwait(false);
                 // On the pinned connection the reads run inside a savepoint where a failed or cancelled one would abort the
                 // user's transaction (PostgreSQL), and a stopped read re-reads the state. On TiDB a stopped read is stopped
                 // through the provider first (DriverToken), so the connection and that transaction stay.
@@ -120,6 +121,13 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         }
         finally { session.ExecLock.Release(); }
         return new RowTokensResult { Tokens = tokens };
+    }
+
+    /// <summary>The write would reach the table it names (the grid's Apply, an import): a pooled connection keeps the temporary tables an earlier run made on it.</summary>
+    internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, CancellationToken ct)
+    {
+        if (conn.NamesChanged && await session.Provider.HiddenTableAsync(conn.Db, schema, table, ct).ConfigureAwait(false) is { } hidden)
+            throw new QuerithmException("tableHidden", $"{said}: {hidden}.");
     }
 
     static string ExpectColumns(Dictionary<string, GridValue>[]? expect, int i, Dictionary<string, EditColumn> byName) =>
@@ -159,10 +167,13 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var token = edit.TokenKind != null ? d.TokenText("t", edit.TokenColumn!) : "''";
         cmd.CommandText = $"SELECT v.qi, {token} FROM {TableName(d, session, edit)} t JOIN {d.ValuesRelation(tuples, names, "v")} ON {string.Join(" AND ", on)}";
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        var seen = new HashSet<int>();
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var i = Convert.ToInt32(r.GetValue(0), CultureInfo.InvariantCulture);
-            if (i >= 0 && i < tokens.Length) tokens[i] = r.IsDBNull(1) ? "" : Convert.ToString(r.GetValue(1), CultureInfo.InvariantCulture) ?? "";
+            // Two rows for one key (a table others inherit from, a key the engine does not enforce): the token would be either's.
+            if (i >= 0 && i < tokens.Length && !seen.Add(i)) tokens[i] = null;
+            else if (i >= 0 && i < tokens.Length) tokens[i] = r.IsDBNull(1) ? "" : Convert.ToString(r.GetValue(1), CultureInfo.InvariantCulture) ?? "";
         }
     }
 
@@ -242,6 +253,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var db = ctx.Connection.Db;
         var tx = session.Provider.Transactions;
         var inTx = await ctx.InTransactionAsync("write the grid changes").ConfigureAwait(false);
+        await EnsureTheTableAsync(session, ctx.Connection, edit.Schema!, edit.Table!, "The grid changes were not applied", ctx.Ct).ConfigureAwait(false);
         // The statements' driver token (TiDB: the driver's own cancel only 4 s after the run's; the run's Cancel stops the
         // running statement itself, Execution.CurrentCommand, so no second stop is sent). Disposed before the commit or
         // undo; whether the patch was cancelled is read on the run's own token (ctx.Ct), checked before each statement.

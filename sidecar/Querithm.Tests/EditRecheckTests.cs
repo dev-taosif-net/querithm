@@ -412,4 +412,80 @@ public class EditRecheckTests
         Assert.Equal((false, false), (first.Editable, first.Rechecking));
         Assert.Equal("Read-only: Querithm could not check whether these rows can be edited — run the query again", first.Reason);
     }
+
+    // ------------------------------------------------------------------------------- whose result set it is (third review)
+
+    static FakeResult Rows(int sets) => new([.. Enumerable.Range(0, sets).Select(i => FakeResult.Table([("id", typeof(int)), ("v", typeof(int))], [1, i]))]);
+
+    /// <summary>A rig whose table is known, so that every result set traces to it.</summary>
+    static Rig Known(Func<string, int, BatchResults?> sets)
+    {
+        var rig = new Rig("mssql", rows: [[1, 10]]);
+        rig.Schema.Current = Snap(Other, TableT("mssql"));
+        rig.Provider.Sets = sets;
+        return rig;
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)] // a trigger's rows came first: the first set is not the SELECT's
+    public async Task A_set_an_earlier_statement_may_have_added_to_waits_for_the_batchs_count(int returned, bool editable)
+    {
+        await using var rig = Known((_, _) => new BatchResults(1, Firm: false));
+        rig.Provider.Handler = (_, _) => Task.FromResult(Rows(returned));
+        var id = await rig.RunAsync("UPDATE app.t SET v = 1; SELECT id, v FROM app.t");
+        Assert.Equal((false, true), (rig.First(id).Editable, rig.First(id).Rechecking));
+        var final = await rig.FinalAsync(id);
+        Assert.Equal((editable, false), (final.Editable, final.Rechecking));
+        if (!editable) Assert.StartsWith("Read-only: the batch did not return one result set for each of its statements", final.Reason);
+        // Apply resolves the same verdict, and the metadata was not read again for it.
+        Assert.Equal(editable, rig.Recorded(id).Editable);
+        Assert.Equal(editable, rig.Executions.Recorded(rig.SessionId, id, 0)!.Origins != null);
+        Assert.Equal(0, rig.Refreshes);
+        Assert.Single(rig.Notifier.Of<QueryResultEditEvent>(), e => e.ExecutionId == id && e.ResultIndex == 0);
+    }
+
+    [Fact]
+    public async Task After_a_statement_that_failed_no_later_set_of_the_batch_is_taken_for_its_statement()
+    {
+        await using var rig = Known((_, _) => new BatchResults(2, Firm: true));
+        rig.Provider.Handler = (_, _) => { rig.Provider.Emit!(new ProviderMessage(Severity.Error, "denied")); return Task.FromResult(Rows(1)); };
+        var run = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "SELECT * FROM app.other; SELECT id, v FROM app.t" }).ExecutionId!;
+        await rig.Notifier.WaitDone(run);
+        Assert.Equal((false, false), (rig.First(run).Editable, rig.First(run).Rechecking));
+        Assert.StartsWith("Read-only: a statement before it in the same batch failed", rig.First(run).Reason);
+        // One statement: whatever it reported, the rows are its own.
+        rig.Provider.Sets = (_, _) => new BatchResults(1, Firm: true);
+        run = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "SELECT id, v FROM app.t" }).ExecutionId!;
+        await rig.Notifier.WaitDone(run);
+        Assert.True(rig.First(run).Editable, rig.First(run).Reason);
+    }
+
+    [Fact]
+    public async Task A_batch_that_cannot_be_counted_gives_nothing_after_a_statement_that_may_return_rows_of_its_own()
+    {
+        await using var rig = Known((_, _) => new BatchResults(null, Firm: false));
+        var id = await rig.RunAsync();
+        Assert.Equal((false, false), (rig.First(id).Editable, rig.First(id).Rechecking));
+        Assert.StartsWith("Read-only: an earlier statement of the batch may have returned rows of its own", rig.First(id).Reason);
+    }
+
+    [Fact]
+    public async Task What_names_mean_is_asked_only_on_a_connection_where_a_run_may_have_changed_it()
+    {
+        await using var rig = Known((_, _) => null);
+        rig.Provider.Changes = sql => sql.StartsWith("USE", StringComparison.Ordinal);
+        rig.Provider.Names = _ => { rig.Provider.Emit?.Invoke(new ProviderMessage(Severity.Info, "Querithm's own question")); return Task.FromResult<string?>("here"); };
+        await rig.RunAsync();
+        Assert.Empty(rig.Provider.Asked);
+        await rig.RunAsync("USE x");
+        var id = await rig.RunAsync();
+        Assert.Equal(["SELECT id, v FROM app.t"], rig.Provider.Asked);
+        Assert.Equal("here", rig.Provider.Scopes.Last());
+        Assert.DoesNotContain(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message.Contains("own question", StringComparison.Ordinal));
+        // No answer is an answer too: not known, and the run goes on.
+        rig.Provider.Names = _ => throw new InvalidOperationException("gone");
+        await rig.RunAsync();
+        Assert.Equal(IDbProvider.NamesUnknown, rig.Provider.Scopes.Last());
+    }
 }

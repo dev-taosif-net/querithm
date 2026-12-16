@@ -27,10 +27,23 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         public string Session => session;
         public async Task<(string Id, ResultEditInfo? Edit)> Run(string sql)
         {
-            var r = await host.RunAsync(session, sql);
-            return (r.ExecutionId, host.Notifier.Of<QueryResultSetEvent>().FirstOrDefault(e => e.ExecutionId == r.ExecutionId)?.Edit);
+            var all = await RunAll(sql);
+            return all.Count == 0 ? ("", null) : (all[0].Id, all[0].Edit);
         }
         public Task<GridApplyResult> Apply(GridPatchParams p) => host.Rpc.DataApplyPatch(p);
+        /// <summary>The last word on each data result set of a run: the verdict sent with it, or the one after the batch or a metadata read.</summary>
+        public async Task<List<(string Id, int Index, ResultEditInfo Edit)>> RunAll(string sql)
+        {
+            var r = await host.RunAsync(session, sql);
+            var all = new List<(string, int, ResultEditInfo)>();
+            foreach (var set in host.Notifier.Of<QueryResultSetEvent>().Where(e => e.ExecutionId == r.ExecutionId).OrderBy(e => e.ResultIndex))
+            {
+                QueryResultEditEvent? Last() => host.Notifier.Of<QueryResultEditEvent>().LastOrDefault(e => e.ExecutionId == r.ExecutionId && e.ResultIndex == set.ResultIndex);
+                for (var i = 0; i < 600 && set.Edit!.Rechecking && Last() == null; i++) await Task.Delay(50);
+                all.Add((r.ExecutionId, set.ResultIndex, Last()?.Edit ?? set.Edit!));
+            }
+            return all;
+        }
         public Task<RowTokensResult> Tokens(RowTokensParams p) => host.Rpc.DataRowTokens(p);
         public async ValueTask DisposeAsync()
         {
@@ -97,7 +110,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
         Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
         Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
-        return new Opened(h, connection, new RightRow(provider, connection, snap), sid, () => Admin(engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+        return new Opened(h, connection, new RightRow(provider, connection, snap), sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
@@ -166,6 +179,103 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         output.WriteLine($"{engine}: {shown} statements read another time, none editable");
         var now = o.Check.Check("SELECT id, name FROM old_emp", now: true);
         Assert.True(now is { Editable: true, Wrong: null }, now.Wrong ?? now.Reason);
+    }
+
+    /// <summary>
+    /// Third review of the proof: a run that changes what a table's name means (USE, SET search_path, a temporary table, EXECUTE
+    /// AS, a renamed table whose name a view takes), or whose result sets are not one a statement (a trigger's SELECT, a
+    /// failed statement). Each was editable as the table of that name. <c>true</c>: an editable result beside them.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("pg17")]
+    [InlineData("crdb")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    [InlineData("mssql")]
+    [InlineData("oracle")]
+    public async Task What_a_run_makes_of_a_name_is_not_edited_as_the_table(string engine)
+    {
+        const string twice = "SELECT a.id, b.name, a.mgr FROM {0}emp a JOIN {0}emp b ON b.id = a.id + 1", temp = "(id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'temp', 1); SELECT * FROM dept; DROP TEMPORARY TABLE dept; SELECT * FROM dept";
+        string[] more = engine switch
+        {
+            "pg17" => ["CREATE TABLE arch (id INT PRIMARY KEY, name VARCHAR(50), st VARCHAR(50))", "INSERT INTO arch VALUES (1, 'n', 's')",
+                "CREATE TABLE part (id INT PRIMARY KEY, name VARCHAR(50)) PARTITION BY RANGE (id)", "CREATE TABLE part_1 PARTITION OF part FOR VALUES FROM (0) TO (100)", "INSERT INTO part VALUES (1, 'x')"],
+            "mssql" => ["CREATE SCHEMA s2",
+                "CREATE USER q_rr_u WITHOUT LOGIN WITH DEFAULT_SCHEMA = s2", "GRANT SELECT ON SCHEMA::dbo TO q_rr_u", "GRANT SELECT ON SCHEMA::s2 TO q_rr_u", "DENY SELECT ON dbo.aud TO q_rr_u"],
+            _ => [],
+        };
+        (string Sql, bool[] Editable)[] runs = engine switch
+        {
+            "pg17" =>
+            [
+                ("SELECT * FROM par", [false]), ("SELECT * FROM ONLY par", [false]), ("SELECT * FROM part", [true]),
+                ("SET standard_conforming_strings = off; SELECT e.id, '\\' , e.name /*' AS q, m.name FROM emp e JOIN emp m ON m.id = e.mgr -- */ FROM emp e JOIN emp m ON m.id = e.mgr\n; SET standard_conforming_strings = on; SELECT id, name FROM emp WHERE name <> '\\'", [false, true]),
+            ],
+            "crdb" => [($"CREATE SCHEMA early; CREATE VIEW early.emp AS {string.Format(twice, "public.")}; SET search_path = early, public; SELECT id, name FROM emp; SET search_path = public; SELECT id, name FROM emp; DROP SCHEMA early CASCADE", [false, true])],
+            "mysql" or "mariadb" or "tidb" =>
+            [
+                ($"CREATE DATABASE {Own}_b; CREATE VIEW {Own}_b.emp AS {string.Format(twice, Own + ".")}; USE {Own}_b; SELECT id, name FROM emp; USE {Own}; SELECT id, name FROM emp; DROP DATABASE {Own}_b", [false, true]),
+                ("CREATE TEMPORARY TABLE dept " + temp, [false, true]),
+                ($"CREATE TEMPORARY TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'temp', 1); SELECT * FROM {Own}.dept; DROP TEMPORARY TABLE dept", [false]),
+            ],
+            "mssql" =>
+            [
+                ("UPDATE aud SET name = name + '-new'; SELECT id, name FROM aud", [false, false]), ("UPDATE aud SET name = 'x'; SELECT id, name FROM emp", [false, false]),
+                ("SELECT id, name FROM emp; UPDATE dept SET title = title; SELECT id, title FROM dept", [true, true]),
+                ("EXECUTE AS USER = 'q_rr_u'; SELECT id, name FROM aud; SELECT id, name FROM emp; REVERT", [false]),
+                ("CREATE TABLE s2.emp (id INT PRIMARY KEY, name VARCHAR(50)); INSERT INTO s2.emp VALUES (101, 's2')\nGO\nEXECUTE AS USER = 'q_rr_u'\nGO\nSELECT id, name FROM emp; SELECT id, name FROM dbo.emp\nGO\nREVERT\nGO\nDROP TABLE s2.emp", [false, true]),
+                ($"CREATE DATABASE {Own}_b\nGO\nCREATE TABLE {Own}_b.dbo.emp (id INT PRIMARY KEY, name VARCHAR(50)); INSERT INTO {Own}_b.dbo.emp VALUES (101, 'b'); USE {Own}_b; SELECT id, name FROM emp; USE {Own}\nGO\nUSE {Own}_b\nGO\nSELECT id, name FROM emp\nGO\nUSE {Own}\nGO\nSELECT id, name FROM emp\nGO\nDROP DATABASE {Own}_b", [false, false, true]),
+                ("EXEC sp_rename 'dept', 'dept_old'\nGO\nCREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1\nGO\nSELECT id, title FROM dept\nGO\nDROP VIEW dept\nGO\nEXEC sp_rename 'dept_old', 'dept'", [false]),
+            ],
+            _ => [("ALTER TABLE dept RENAME TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept; DROP VIEW dept; ALTER TABLE dept_old RENAME TO dept", [false])],
+        };
+        await using var o = await OpenAsync(engine, more);
+        foreach (var (sql, editable) in runs)
+        {
+            var sets = await o.RunAll(sql);
+            output.WriteLine($"{sql.ReplaceLineEndings(" ")}\n    {string.Join("\n    ", sets.Select(s => $"{s.Edit.Editable} {s.Edit.Reason}"))}");
+            Assert.True(editable.SequenceEqual(sets.Select(s => s.Edit.Editable)), $"{sql}\n{string.Join("\n", sets.Select(s => $"{s.Edit.Editable} {s.Edit.Schema}.{s.Edit.Table} {s.Edit.Reason}"))}");
+            Assert.DoesNotContain(sets, s => s.Edit.Rechecking);
+        }
+        if (engine == "pg17")
+        {
+            // Columns renamed in the run: the cached names belong to other columns now, so those columns are locked.
+            var renamed = (await o.RunAll("ALTER TABLE arch RENAME COLUMN name TO x; ALTER TABLE arch RENAME COLUMN st TO name; ALTER TABLE arch RENAME COLUMN x TO st; SELECT id, name, st FROM arch; SELECT * FROM arch"));
+            foreach (var (_, _, edit) in renamed) Assert.True(!edit.Editable || edit.Columns!.Where(c => !c.Key).All(c => c.Locked), edit.Reason);
+        }
+        if (engine is "mysql" or "mariadb" or "tidb")
+        {
+            // The rows are the table's; the connection Apply gets has a temporary table of its name since.
+            var (id, _, edit) = (await o.RunAll("SELECT id, title FROM dept")).Single();
+            Assert.True(edit.Editable, edit.Reason);
+            await o.RunAll("CREATE TEMPORARY TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT)");
+            var patch = new GridPatchParams
+            {
+                SessionId = o.Session, ExecutionId = id,
+                Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "101" }], Changes = new() { ["title"] = new GridValue { Text = "edited" } }, Original = new() { ["title"] = new GridValue { Text = "dept.title.0" } } }],
+            };
+            string? refused = null;
+            try { Assert.True((await o.Apply(patch)).Ok); }
+            catch (Querithm.Core.QuerithmException e) { (refused, _) = (e.Message, Assert.IsType<string>(e.Code)); Assert.Equal("tableHidden", e.Code); }
+            await using var read = o.Connection.CreateCommand();
+            read.CommandText = "SELECT title FROM dept WHERE id = 101";
+            Assert.Equal(refused == null ? "edited" : "dept.title.0", (string?)await read.ExecuteScalarAsync());
+            output.WriteLine(refused ?? "another connection wrote it");
+
+            // In the user's transaction: the write is in the table once that is committed, or it was refused.
+            (id, _, edit) = (await o.RunAll("START TRANSACTION; SELECT id, title FROM dept")).Single();
+            if (edit.Editable)
+            {
+                var shown = refused == null ? "edited" : "dept.title.0";
+                var inside = patch with { ExecutionId = id, Updates = [patch.Updates[0] with { Changes = new() { ["title"] = new GridValue { Text = "in tx" } }, Original = new() { ["title"] = new GridValue { Text = shown } } }] };
+                var r = await o.Apply(inside);
+                Assert.True(r.Ok, r.Error);
+                await o.RunAll("COMMIT");
+                Assert.Equal("in tx", (string?)await read.ExecuteScalarAsync());
+            }
+            else Assert.Contains("TEMPORARY table hides dept", edit.Reason);
+        }
     }
 
     const string Family = "pg17 crdb";

@@ -296,7 +296,28 @@ public sealed class FakeDbProvider : IDbProvider
     /// <summary>Grid-edit tests: what this fake engine traces of a result set (batch text, result in batch, snapshot); null = nothing.</summary>
     public Func<string, int, SchemaSnapshot?, TracedOrigins>? Origins { get; set; }
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        Origins?.Invoke(batchText, resultInBatch, snapshot) ?? TracedOrigins.None;
+        Traced(scope, Origins?.Invoke(batchText, resultInBatch, snapshot) ?? TracedOrigins.None);
+
+    TracedOrigins Traced(string? scope, TracedOrigins origins)
+    {
+        Scopes.Enqueue(scope);
+        return origins;
+    }
+    /// <summary>Third review of the grid-edit proof: how a batch's result sets match its statements, which texts change what names mean, and what the server says of them then.</summary>
+    public Func<string, int, BatchResults?>? Sets { get; set; }
+    public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Sets?.Invoke(batchText, resultInBatch);
+    public Func<string, bool>? Changes { get; set; }
+    public bool ChangesNames(string batchText) => Changes?.Invoke(batchText) ?? false;
+    public Func<string, Task<string?>>? Names { get; set; }
+    public ConcurrentQueue<string> Asked { get; } = new();
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        Asked.Enqueue(batchText);
+        return Names == null ? null : await Names(batchText).ConfigureAwait(false);
+    }
+    /// <summary>The scope each reading of origins was given.</summary>
+    public ConcurrentQueue<string?> Scopes { get; } = new();
+
     /// <summary>Grid-edit audit tests: the statement-shape refusal this fake engine reports (null = none).</summary>
     public Func<string, int, string?>? EditRefusal { get; set; }
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => EditRefusal?.Invoke(batchText, resultInBatch);

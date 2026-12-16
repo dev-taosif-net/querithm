@@ -229,7 +229,33 @@ public sealed class OracleProvider : IDbProvider
     public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) => OracleConnectionStrings.Parse(connectionString, basis);
 
     /// <summary>The connection's current schema as last read (<see cref="OracleSessionSchema"/>): where an unqualified name is looked up.</summary>
-    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText) => OracleSessionSchema.Of(connection);
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
+        names == null ? OracleSessionSchema.Of(connection) : OracleSessionSchema.Of(connection) + "\0" + names;
+
+    public bool ChangesNames(string batchText) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText);
+
+    /// <summary>The table names of the statement that a view or synonym has now in its schema: an earlier statement may have renamed the table and given its name to a view or synonym.</summary>
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        if (OracleResultSources.Tables(batchText) is not { } tables || tables.Count > 32) return IDbProvider.NamesUnknown;
+        if (tables.Count == 0) return null;
+        await using var cmd = (OracleCommand)connection.CreateCommand();
+        cmd.BindByName = true;
+        cmd.CommandTimeout = 10;
+        cmd.CommandText = $"""
+            SELECT object_name, owner FROM all_objects WHERE object_type IN ('VIEW', 'SYNONYM') AND ({string.Join(" OR ", tables.Select((t, i) =>
+                $"object_name = :n{i} AND owner = {(t.Schema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : $":s{i}")}"))})
+            """;
+        for (var i = 0; i < tables.Count; i++)
+        {
+            cmd.Parameters.Add(new OracleParameter($"n{i}", tables[i].Name));
+            if (tables[i].Schema is { } s) cmd.Parameters.Add(new OracleParameter($"s{i}", s));
+        }
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        var moved = new List<string>();
+        while (await r.ReadAsync(ct).ConfigureAwait(false)) moved.Add(r.GetString(0));
+        return moved.Count == 0 ? null : string.Join('\0', moved);
+    }
 
     /// <summary>
     /// D4 S10: predicted from the statement's tokens and the snapshot (<see cref="OracleResultSources"/>): ODP.NET's schema
@@ -239,7 +265,12 @@ public sealed class OracleProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         snapshot == null || resultInBatch != 0 ? TracedOrigins.None
-            : OracleResultSources.Trace(batchText, snapshot, scope, columns.Select(c => c.ColumnName).ToList());
+            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n)) is { } moved ? Moved(moved)
+            // A view or synonym the metadata holds has its own answer (a synonym of a table is traced).
+            : OracleResultSources.Trace(batchText, snapshot, scope?.Split('\0')[0] is { Length: > 0 } schema ? schema : null, columns.Select(c => c.ColumnName).ToList());
+
+    static TracedOrigins Moved(string name) =>
+        new(null, name == IDbProvider.NamesUnknown ? "what the names of this query's tables mean now could not be read" : $"{name} is a view or synonym now", Stale: name != IDbProvider.NamesUnknown);
 
     /// <summary>A set operator (MINUS too), the same table twice, a database link, a synonym for a remote object.</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => OracleResultSources.EditRefusal(batchText, snapshot);

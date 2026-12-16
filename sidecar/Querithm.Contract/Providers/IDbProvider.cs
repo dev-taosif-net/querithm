@@ -22,6 +22,14 @@ public sealed record TracedOrigins(ColumnOrigin?[]? Columns, string? Why = null,
     public static readonly TracedOrigins None = new((ColumnOrigin?[]?)null);
 }
 
+/// <summary>
+/// How one data result set of a batch matches the batch's statements, where the driver gives no more than its number (SQL
+/// Server). <see cref="Count"/>: the data result sets the statements return when each runs; null when that cannot be counted.
+/// <see cref="Firm"/>: no earlier statement can have added one (a trigger that returns rows), so the number alone says which
+/// statement it is, as long as none failed. Otherwise only the count at the batch's end proves it.
+/// </summary>
+public sealed record BatchResults(int? Count, bool Firm);
+
 public interface IDbProvider
 {
     Engine Engine { get; }
@@ -152,10 +160,42 @@ public interface IDbProvider
     /// Phase D4 S10: the state of the connection a batch runs on that <see cref="ResultOrigins"/> depends on, read once
     /// when the result set starts (Oracle: the session's current schema, where an unqualified table name is looked up; SQLite: the
     /// temporary views, when <paramref name="columns"/> name a table; DuckDB: the current database and schema, and which of
-    /// <paramref name="batchText"/>'s tables a temporary one hides); null elsewhere. Must not touch the connection's network,
-    /// nor begin anything the user's statement had not: it reads what the provider already knows of it.
+    /// <paramref name="batchText"/>'s tables a temporary one hides; MySQL, MariaDB, TiDB, SQL Server: the database it is in); null
+    /// elsewhere. Must not touch the connection's network, nor begin anything the user's statement had not: it reads what the
+    /// provider already knows of it. <paramref name="names"/>: what <see cref="ReadNamesAsync"/> said before the batch ran.
     /// </summary>
-    string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText) => null;
+    string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names;
+
+    /// <summary>
+    /// The text may leave its connection reading table names another way than the metadata was read (USE, SET search_path, a
+    /// temporary table, EXECUTE AS, a routine that can do any of them): from then on <see cref="ReadNamesAsync"/> is asked
+    /// before each batch on that connection. False where the driver names every table beyond doubt. A false alarm costs a
+    /// round trip, a missed one may cost a wrong row (third review of the grid-edit proof, 2026-12-16).
+    /// </summary>
+    bool ChangesNames(string batchText) => false;
+
+    /// <summary>
+    /// What the names of <paramref name="batchText"/>'s tables mean on the connection now, asked of the server before the batch
+    /// runs (no reader is open then), for <see cref="OriginScope"/>; null when it reads no table. <see cref="NamesUnknown"/>
+    /// when it cannot be told. It must not fail inside the user's transaction where that would end it.
+    /// </summary>
+    Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection would reach another table than the
+    /// metadata's (MySQL, MariaDB, TiDB: a TEMPORARY table hides it, also under its full name), or null. Asked before the grid
+    /// writes on a connection where <see cref="ChangesNames"/> found something: it need not be the one the rows were read on.
+    /// </summary>
+    Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, CancellationToken ct) => Task.FromResult<string?>(null);
+
+    /// <summary>The answer of <see cref="ReadNamesAsync"/> when the server gave none: nothing of the result is edited.</summary>
+    const string NamesUnknown = "\u0001";
+
+    /// <summary>See <see cref="BatchResults"/>; null when a result set is its statement's beyond doubt (one statement a batch) or the batch is not read.</summary>
+    BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;
+
+    /// <summary>The reader's column schema, as the driver gives it.</summary>
+    IReadOnlyList<DbColumn> ColumnSchema(DbDataReader reader) => reader.GetColumnSchema();
 
     /// <summary>
     /// Phase D4 S11: the schema a tab's unqualified names resolve to when the engine has no fixed default schema but the

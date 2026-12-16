@@ -364,4 +364,54 @@ public class ResultSourcesTests
         Assert.Equal(two.Columns.Select(c => (c.Column, c.Locked)), three.Columns.Select(c => (c.Column, c.Locked)));
         Assert.False(three.Columns.Single(c => c.Column == "Status").Locked);
     }
+
+    // ------------------------------------------------------------------------------- third review of the grid-edit proof
+
+    [Theory]
+    [InlineData("SELECT * FROM Orders", 0, 1, true)]
+    [InlineData("SELECT * FROM Orders; SELECT * FROM Customers", 1, 2, true)]
+    [InlineData("DECLARE @x int = 1; SET NOCOUNT ON; SELECT * FROM Orders", 0, 1, true)]
+    [InlineData("UPDATE Orders SET CustomerId = 1; SELECT * FROM Orders", 0, 1, false)] // a trigger may return rows
+    [InlineData("SELECT * FROM Customers; DELETE FROM Orders; SELECT * FROM Orders", 0, 2, true)]
+    [InlineData("SELECT * FROM Customers; DELETE FROM Orders; SELECT * FROM Orders", 1, 2, false)]
+    [InlineData("IF 1 = 1 INSERT INTO Orders (CustomerId) VALUES (1); SELECT * FROM Orders", 0, 1, false)]
+    [InlineData("CREATE TABLE t (a int); SELECT * FROM Orders", 0, 1, false)] // a DDL trigger may
+    // Temporary tables and table variables have no triggers of either kind.
+    [InlineData("CREATE TABLE #t (a int); INSERT INTO #t VALUES (1); UPDATE #t SET a = 2; DELETE FROM #t; DROP TABLE #t; SELECT * FROM Orders", 0, 1, true)]
+    [InlineData("DECLARE @t TABLE (a int); INSERT INTO @t VALUES (1); SELECT * FROM Orders", 0, 1, true)]
+    [InlineData("IF OBJECT_ID('tempdb..#t') IS NOT NULL DROP TABLE #t; SELECT * FROM Orders; EXEC p", 0, null, true)]
+    [InlineData("DROP TABLE #t, t; SELECT * FROM Orders", 0, 1, false)]
+    [InlineData("SELECT * FROM Orders; EXEC p", 0, null, true)]
+    public void A_batch_says_how_its_result_sets_match_its_statements(string sql, int result, int? count, bool firm) =>
+        Assert.Equal(new BatchResults(count, firm), ResultSources.Results(sql, Sales, result));
+
+    [Fact]
+    public void Another_user_or_database_in_the_batch_gives_no_table_of_this_one()
+    {
+        string? Why(string sql, int result = 0) => ResultSources.Refusal(sql, Sales, result);
+        Assert.StartsWith("the batch runs as another user here (EXECUTE AS)", Why("EXECUTE AS USER = 'u'; SELECT * FROM Orders"));
+        Assert.Null(Why("EXECUTE AS USER = 'u'; SELECT * FROM dbo.Orders"));
+        Assert.StartsWith("the batch reads database Other here (USE)", Why("USE Other; SELECT * FROM dbo.Orders"));
+        Assert.Null(Why($"USE Other; SELECT * FROM Orders; USE {Sales.Database}; SELECT * FROM Orders", 1));
+        Assert.NotNull(ResultSources.Trace("IF 1 = 1 USE Other; SELECT * FROM Orders", Sales, 0).Why);
+        Assert.NotNull(ResultSources.Trace("CREATE SYNONYM Orders2 FOR dbo.Customers; SELECT * FROM Orders", Sales, 0).Why);
+    }
+
+    [Theory]
+    [InlineData("EXECUTE AS USER = 'u'", true)]
+    [InlineData("exec /* x */ as login = 'u'", true)]
+    [InlineData("EXEC sp_rename 'a', 'b'", true)]
+    [InlineData("CREATE VIEW v AS SELECT 1 AS a", true)]
+    [InlineData("ALTER SCHEMA s TRANSFER dbo.t", true)]
+    [InlineData("EXEC dbo.p @as = 1", false)]
+    [InlineData("SELECT a AS b FROM t -- EXECUTE AS", false)]
+    [InlineData("UPDATE t SET a = 'sp_rename'", true)] // a false alarm costs one question
+    public void A_batch_that_may_change_what_names_mean_is_known(string sql, bool may) => Assert.Equal(may, ResultSources.ChangesNames(sql));
+
+    [Fact]
+    public void The_tables_a_batch_names_are_listed_as_written()
+    {
+        Assert.Equal([(null, "Orders"), ("s", "T")], ResultSources.Tables("SELECT * FROM Orders o JOIN Db.s.T t ON 1 = 1 JOIN #x x ON 1 = 1 JOIN srv.d.s.U u ON 1 = 1")!.OrderBy(t => t.Schema));
+        Assert.Null(ResultSources.Tables("SELECT * FROM"));
+    }
 }

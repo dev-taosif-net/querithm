@@ -579,6 +579,19 @@ MySQL 8.4 1,890 / 689, MariaDB 1,794 / 716, TiDB 1,770 / 655, SQL Server 1,638 /
 40 edits written to their row and 40 read-only verdicts agreed on the way through the RPC. With the proof switched off
 the same run writes 435 wrong rows on SQLite.
 
+**Third review (2026-12-16).** Found, again silent wrong rows: a subquery's column read bare outside when its name was missed
+(nested LATERAL queries, a column list with a shorter alias list, string aliases, `name:1`, names over 63 bytes); a name that is
+another table on the connection (USE, SET search_path, temporary tables on DuckDB's `main.t` and the MySQL family,
+EXECUTE AS, a renamed table); SQL Server's result sets after a trigger's or a failed SELECT; PostgreSQL's inherited
+tables, columns renamed since the metadata was read and `standard_conforming_strings = off`. And one that is not about
+editing: a recursive query failed on SQLite with "no such table" since 0.1.0 (the driver looks up the table SQLite names for each column).
+Fixed by class (ARCHITECTURE §7 (4) and (6)), not by spelling. On the way: Apply could borrow a connection whose temporary
+table hides the real one. Given back: `SELECT e.id, e.name, count(d.id) … GROUP BY e.id, e.name`. The generator makes these
+families now (`Renamed`, `Moved`, inherited tables, a trigger before the SELECT); with the three guards against missed names off, the same run writes 11 wrong
+rows on SQLite. Runs of 3,000 statements, 0 wrong (run / editable): SQLite 2,302 / 859, DuckDB 2,009 / 692, PostgreSQL 16 and 17
+1,837 / 779 each, CockroachDB 1,895 / 801, MySQL 8.4 1,913 / 654, MariaDB 1,831 / 775, TiDB 1,787 / 589, SQL Server
+1,728 / 610, Oracle 1,601 / 704; 40 edits each through the RPC.
+
 **Tests.** `ResultProofTests` (each shape's proof), `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
 DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
 the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables),

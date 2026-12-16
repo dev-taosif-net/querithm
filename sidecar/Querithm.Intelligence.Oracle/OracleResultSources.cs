@@ -32,6 +32,10 @@ public static class OracleResultSources
         return OracleSplitter.Split(statement).Count(st => st.Code.Any()) > 1 ? null : code;
     }
 
+    /// <summary>The tables a statement names; null when it is not read (several statements, a PL/SQL block, a very long text).</summary>
+    public static IReadOnlyList<(string? Schema, string Name)>? Tables(string statement) =>
+        statement.Length > ResultProof.MaxText || Code(statement) is not { } code ? null : ResultProof.Tables(code, Facts);
+
     /// <summary>
     /// One origin per result column, or null when the statement's shape is not predicted, the current schema is unknown
     /// for an unqualified name, or no source is in the snapshot. A synonym is followed to the object it names; a view
@@ -86,8 +90,10 @@ public static class OracleResultSources
     /// Why a result of this statement cannot be edited whatever its origins say (without the "Read-only: " prefix), or null:
     /// a set operator (MINUS included), one table read twice, an object over a database link, a synonym naming a remote object.
     /// </summary>
+    /// <remarks>Read again for each result's columns; a statement past <see cref="ResultProof.MaxText"/> is refused unread.</remarks>
     public static string? EditRefusal(string statement, SchemaSnapshot? snapshot)
     {
+        if (statement.Length > ResultProof.MaxText) return ResultProof.TooLong;
         var all = OracleTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
         var link = all.FindIndex(t => t.Kind == OracleTokenKind.DbLink);
         if (link >= 0) return $"the query reads a remote object over a database link ({all[link].Text}): Querithm edits local tables only";

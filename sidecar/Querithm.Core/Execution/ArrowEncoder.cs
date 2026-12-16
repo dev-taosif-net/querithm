@@ -33,7 +33,7 @@ public sealed class ResultSetEncoder
     public ResultSetEncoder(DbDataReader reader, IDbProvider provider, TruncatedCellStore cells, int resultIndex,
         Func<IReadOnlyList<DbColumn>, ColumnOrigin?[]?>? origins = null, SchemaSnapshot? snapshot = null, CancellationToken ct = default)
     {
-        var dbColumns = reader.GetColumnSchema();
+        var dbColumns = provider.ColumnSchema(reader);
         var shapes = provider.DescribeColumns(reader);
         Origins = origins?.Invoke(dbColumns);
         var keys = Origins is { } o && snapshot != null ? new KeyLookup(snapshot, o) : null;

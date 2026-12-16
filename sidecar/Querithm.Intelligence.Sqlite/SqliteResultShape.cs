@@ -13,5 +13,9 @@ public static class SqliteResultShape
     /// </summary>
     /// <param name="hiding">The session's temporary views, which hide a table of the same name.</param>
     public static ResultProof Read(string statement, SchemaSnapshot? snapshot = null, IReadOnlySet<string>? hiding = null) =>
-        ResultProof.Read(SqliteTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).Select(SqliteCompletion.ToPg).ToList(), SqliteCompletion.Rules, ResultProof.Tracing.ByTable, snapshot, hiding);
+        statement.Length > ResultProof.MaxText ? ResultProof.Refused(ResultProof.TooLong)
+            : Last.Get(statement, snapshot, hiding == null ? null : string.Join('\n', hiding.Order(StringComparer.Ordinal)), () =>
+                ResultProof.Read(SqliteTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).Select(SqliteCompletion.ToPg).ToList(), SqliteCompletion.Rules, ResultProof.Tracing.ByTable, snapshot, hiding));
+
+    static readonly LastProof<ResultProof> Last = new();
 }

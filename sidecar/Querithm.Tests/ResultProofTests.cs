@@ -19,7 +19,7 @@ namespace Querithm.Tests;
 public sealed class ResultProofTests
 {
     const string Twice = "the same table (emp) appears more than once in the query",
-        Subquery = "its columns come through a subquery or CTE in FROM, and the server does not say which table's",
+        Subquery = "some of its columns come through a subquery or CTE in FROM, and the server does not say which table they are from",
         Beside = "the query reads a LATERAL subquery, whose columns may be those of a table beside it",
         Changes = "the statement also changes rows, so the ones shown may be as they were before it",
         Rollup = "ROLLUP, CUBE and GROUPING SETS show NULL where the row has a value";
@@ -152,7 +152,7 @@ public sealed class ResultProofTests
         Refused("SELECT * FROM emp AS OF TIMESTAMP '2026-01-01' e", ResultProof.AnotherTime, "tidb");
         Refused("SELECT * FROM emp FOR SYSTEM_TIME ALL", ResultProof.AnotherTime, "mysql");
         Refused("SELECT e.id, e.name FROM dept d JOIN emp FOR SYSTEM_TIME AS OF '2026-01-01' e ON e.id = d.head", ResultProof.AnotherTime, "mysql");
-        Refused("SELECT * FROM emp PARTITION (p_hist)", ResultProof.AnotherTime, "mysql");
+        Refused("SELECT * FROM emp PARTITION (p_hist)", "the query reads a partition by name, and a partition may hold old versions of rows (MariaDB) — leave PARTITION out to edit the rows", "mysql");
         Assert.Null(DuckDbTrace("SELECT id, name FROM emp AT (VERSION => 1)").Columns);
         Assert.Null(OracleResultSources.Trace("SELECT id, name FROM emp AS OF TIMESTAMP SYSDATE - 1", Snap, "MAIN", ["ID", "NAME"]).Columns);
         Refused("SELECT id, name FROM emp GROUP BY id, name WITH ROLLUP", Rollup, "mysql", "tidb");
@@ -169,7 +169,10 @@ public sealed class ResultProofTests
         string Lite(string sql) => SqliteResultShape.Read(sql, Snap).Describe();
         Assert.Equal("emp, emp, -", Lite("SELECT id, name, count(*) FROM emp GROUP BY id"));
         Assert.Equal("emp, -", Lite("SELECT e.id, count(*) FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id, d.id"));
-        Assert.StartsWith("GROUP BY does not name", Lite("SELECT e.id, d.title FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id"));
+        // Only the shown table's key is asked for: the other's columns may be any of the group's, and are locked.
+        Assert.Equal("emp, emp, -", Lite("SELECT e.id, e.name, count(d.id) FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id, e.name"));
+        Assert.Equal("emp, -", Lite("SELECT e.id, d.title FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id"));
+        Assert.StartsWith("GROUP BY does not name", Lite("SELECT e.name, d.title FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.name"));
         Assert.Null(Drivers["mysql"].ResultEditRefusal("SELECT id, name, count(*) FROM emp GROUP BY id", 0, Snap));
     }
 
@@ -223,8 +226,8 @@ public sealed class ResultProofTests
         // The driver's alias must be the statement's.
         var proof = MySql("SELECT e.id, e.name FROM emp e, dept d");
         var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name")]);
-        Assert.Equal(2, proof.Keep(origins, [new DriverColumn("db", "emp", "e"), new DriverColumn("db", "emp", "e")]).Columns!.Count(c => c != null));
-        Assert.Null(proof.Keep(origins, [new DriverColumn("db", "emp", "e"), new DriverColumn("db", "emp", "m")]).Columns);
+        Assert.Equal(2, proof.Keep(origins, [new DriverColumn("db", "emp", "e", "id", "id"), new DriverColumn("db", "emp", "e", "name", "name")]).Columns!.Count(c => c != null));
+        Assert.Null(proof.Keep(origins, [new DriverColumn("db", "emp", "e", "id", "id"), new DriverColumn("db", "emp", "m", "name", "name")]).Columns);
     }
 
     [Fact]
@@ -240,8 +243,8 @@ public sealed class ResultProofTests
     public void The_drivers_answer_is_held_against_the_text()
     {
         var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name"), new ColumnOrigin(1, "name")]);
-        DriverColumn emp = new("public", "emp", null);
-        TracedOrigins Keep(string sql) => PgResultShape.Read(sql).Keep(origins, [emp, emp, emp]);
+        DriverColumn Emp(string column) => new("public", "emp", null, column, column);
+        TracedOrigins Keep(string sql) => PgResultShape.Read(sql).Keep(origins, [Emp("id"), Emp("name"), Emp("name")]);
         string Kept(string sql) => string.Join(',', Keep(sql).Columns!.Select(c => c?.Column ?? "-"));
         // A column the text computes is dropped, the others stay.
         Assert.Equal("id,-,name", Kept("SELECT id, (name), name FROM emp"));
@@ -254,6 +257,77 @@ public sealed class ResultProofTests
         Assert.Equal(ResultProof.NotRead, PgResultShape.Read("TABLE emp UNION TABLE emp").Refusal);
     }
 
+    /// <summary>
+    /// The third review's shapes: a name the subquery gives and the reader misses is the outer table's for the text, and another
+    /// column of the same table for the driver. <c>boss</c> stands for emp.name of another row in each.
+    /// </summary>
+    [Fact]
+    public void A_column_is_the_tables_only_where_text_and_driver_name_the_same_one()
+    {
+        var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name")]);
+        DriverColumn[] Driver(string shown) => [new("main", "emp", null, "id", "id"), new("main", "emp", null, "name", shown)];
+        string Kept(ResultProof proof, string shown) => proof.Keep(origins, Driver(shown)) is { Columns: { } c } ? string.Join(',', c.Select(x => x?.Column ?? "-")) : "refused";
+        var longName = new string('a', 66);
+        foreach (var (sql, shown) in new[]
+        {
+            ("WITH d(k, x) AS (SELECT id, name FROM emp) SELECT e.id, x FROM emp e JOIN d AS z(p) ON p = e.mgr", "x"),
+            ("SELECT x.id, x.boss FROM (SELECT id AS k, name AS boss FROM emp) m CROSS JOIN LATERAL (SELECT q.id, q.boss FROM (SELECT z.id, boss FROM emp z WHERE z.id = m.k + 1) q) x", "boss"),
+            ("SELECT x.id, x.boss FROM (SELECT id AS k, name AS boss FROM emp) m CROSS JOIN LATERAL (WITH q AS (SELECT z.id, boss FROM emp z WHERE z.id = m.k + 1) SELECT q.id, q.boss FROM q) x", "boss"),
+            ($"SELECT e.id, {longName}_2 FROM emp e JOIN (SELECT id AS k, name AS {longName}_1 FROM emp) m ON m.k = e.mgr", longName[..63]),
+        })
+            Assert.True(Kept(PgResultShape.Read(sql), shown) is "id,-" or "refused", sql);
+        foreach (var (sql, shown) in new[]
+        {
+            ("SELECT e.id, \"a'b\" FROM emp e JOIN (SELECT id AS k, name AS 'a''b' FROM emp) m ON m.k = e.mgr", "a'b"),
+            ("SELECT e.id, \"name:1\" FROM emp e JOIN (SELECT id AS k, name, name FROM emp) m ON m.k = e.mgr", "name:1"),
+            ("SELECT x.id, [name:2] FROM emp x JOIN (SELECT id AS k, name, name, name FROM emp) y ON y.k = x.mgr", "name:2"),
+            ("WITH m(k, 'x''y') AS (SELECT id, name FROM emp) SELECT e.id, \"x'y\" FROM emp e JOIN m ON m.k = e.mgr", "x'y"),
+        })
+            foreach (var snapshot in new[] { null, Snap })
+                Assert.True(Kept(SqliteResultShape.Read(sql, snapshot), shown) is "id,-" or "refused", sql);
+        // The same column under another name in the result, and SQLite's other name of its key.
+        Assert.Equal("id,name", Kept(PgResultShape.Read("SELECT e.id, e.name AS boss FROM emp e JOIN emp m ON m.id = e.mgr"), "boss"));
+        Assert.Equal("id,name", Kept(PgResultShape.Read("SELECT q.k, q.boss FROM (SELECT id AS k, name AS boss FROM emp) q"), "boss"));
+        Assert.Equal("id,name", Kept(SqliteResultShape.Read("SELECT rowid, name FROM emp", Snap), "name"));
+        // A star shows the table's own names: another one is a column renamed since the metadata was read.
+        var renamed = PgResultShape.Read("SELECT * FROM emp").Keep(origins, Driver("title"));
+        Assert.Equal(("id,-", true), (string.Join(',', renamed.Columns!.Select(x => x?.Column ?? "-")), renamed.Stale));
+        // emp e (a, b): the names are the statement's.
+        Assert.Equal("the query gives the table's columns other names in FROM", PgResultShape.Read("SELECT a, b FROM emp AS e (a, b)").Refusal);
+    }
+
+    [Fact]
+    public void What_a_name_reaches_on_the_connection_is_the_providers_word()
+    {
+        var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name")]);
+        DriverColumn[] driver = [new("main", "emp", null, "id", "id"), new("main", "emp", null, "name", "name")];
+        var asked = new List<string>();
+        var proof = PgResultShape.ReadCockroach("SELECT id, name FROM emp", null);
+        Assert.Equal("no", proof.Keep(origins, driver, (schema, name, _) => { asked.Add($"{schema}.{name}"); return "no"; }).Why);
+        Assert.Equal([".emp"], asked);
+        Assert.Equal(2, proof.Keep(origins, driver, (_, _, _) => null).Columns!.Count(c => c != null));
+    }
+
+    [Fact]
+    public void A_statement_that_may_change_what_names_mean_is_known_by_what_it_is_not()
+    {
+        foreach (var harmless in new[] { "SELECT 1", "  -- x\n/* y */ (SELECT 1)", "INSERT INTO t VALUES (1)", "with x as (select 1) select * from x", "COMMIT", "UPDATE t SET a = 1", "SHOW TABLES" })
+        {
+            Assert.False(Drivers["mysql"].ChangesNames(harmless), harmless);
+            Assert.False(Drivers["cockroachdb"].ChangesNames(harmless), harmless);
+        }
+        foreach (var may in new[] { "SET search_path = a, b", "CREATE TEMPORARY TABLE t (a int)", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a" })
+            Assert.True(Drivers["cockroachdb"].ChangesNames(may), may);
+        // The MySQL family: only a temporary table, or text that is run from elsewhere. The driver itself follows USE.
+        foreach (var may in new[] { "CREATE TEMPORARY TABLE t (a int)", "call p()", "EXECUTE s", "/*!50000 CREATE TEMPORARY */ TABLE t (a int)", "/*! USE other */ SELECT 1" })
+            Assert.True(Drivers["mysql"].ChangesNames(may), may);
+        foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "CREATE TABLE t (a int)", "ALTER TABLE t RENAME TO u", "DROP VIEW v" })
+            Assert.False(Drivers["mysql"].ChangesNames(known), known);
+        // PostgreSQL and SQLite name the table themselves.
+        Assert.False(Drivers["postgres"].ChangesNames("SET search_path = a"));
+        Assert.False(Drivers["sqlite"].ChangesNames("CREATE TEMP VIEW v AS SELECT 1"));
+    }
+
     [Fact]
     public void A_star_over_a_computed_column_has_no_place_for_the_lock()
     {
@@ -261,6 +335,19 @@ public sealed class ResultProofTests
             PgResultShape.Read("SELECT * FROM (SELECT id, (SELECT name FROM emp p WHERE p.id = emp.id + 1) AS n FROM emp) d").Refusal);
         Assert.Equal("emp*, -", PgResultShape.Read("SELECT d.*, upper(d.name) FROM (SELECT id, name, count(*) AS n FROM emp GROUP BY id) d").Describe());
         Assert.Equal("a computed column stands between two *: write it after them, or name the columns", PgResultShape.Read("SELECT emp.*, (name), dept.* FROM emp, dept").Refusal);
+    }
+
+    [Fact]
+    public void A_refusal_says_what_to_write_instead()
+    {
+        Refused("(SELECT id, name FROM emp) LIMIT 2", "the query stands in brackets — leave them out to edit its rows", "postgres", "mysql", "tidb");
+        Refused("(SELECT id, name FROM emp) UNION (SELECT id, title FROM dept)", "the query combines several queries (UNION)", "postgres", "cockroachdb", "mysql");
+        Assert.Equal("a subquery in FROM groups its rows — write the columns of the table instead of * to edit them",
+            SqliteResultShape.Read("SELECT * FROM emp e LEFT JOIN (SELECT head, count(*) AS n FROM dept GROUP BY head) d ON d.head = e.id", Snap).Refusal);
+        // CockroachDB names no table for a materialized CTE's columns.
+        var kept = PgResultShape.ReadCockroach("WITH x AS (SELECT * FROM emp) SELECT id, name FROM x", Snap).Keep(new TracedOrigins([null, null]), [default, default]);
+        Assert.Equal("the server does not say which table the columns of a subquery or CTE in FROM come from — query the table itself to edit its rows", kept.Why);
+        Assert.Null(PgResultShape.ReadCockroach("SELECT 1, 2", Snap).Keep(new TracedOrigins([null, null]), [default, default]).Why);
     }
 
     [Fact]
@@ -275,9 +362,13 @@ public sealed class ResultProofTests
     public void Deep_nesting_is_read_in_a_loop_and_wide_paths_are_bounded()
     {
         // One call per nested CAST overflowed the stack and ended the process (review of b789da7).
-        const int n = 100_000;
-        Assert.Equal("emp, -", PgResultShape.Read($"SELECT e.id, {string.Concat(Enumerable.Repeat("CAST(", n))}e.mgr{string.Concat(Enumerable.Repeat(" AS int)", n))} AS x FROM emp e JOIN emp m ON m.id = e.mgr").Describe());
-        Assert.StartsWith("emp, ", PgResultShape.Read($"SELECT e.id, {new string('(', n)}1{new string(')', n)} FROM emp e").Describe());
+        static string Casts(int n) => $"SELECT e.id, {string.Concat(Enumerable.Repeat("CAST(", n))}e.mgr{string.Concat(Enumerable.Repeat(" AS int)", n))} AS x FROM emp e JOIN emp m ON m.id = e.mgr";
+        Assert.Equal("emp, -", PgResultShape.Read(Casts(150)).Describe());
+        Assert.Equal(ResultProof.TooLong, PgResultShape.Read(Casts(5_000)).Refusal);
+        Assert.Equal(ResultProof.TooLong, PgResultShape.Read(Casts(100_000)).Refusal);
+        // 3,000 nested subqueries took 2 s, a 1 MB IN list 470 ms (third review); 10,000 keys in an IN list are read.
+        Assert.Equal(ResultProof.TooLong, PgResultShape.Read($"SELECT id FROM emp WHERE id IN ({string.Join(", ", Enumerable.Range(0, 150_000))})").Refusal);
+        Assert.Equal("emp", PgResultShape.Read($"SELECT id FROM emp WHERE id IN ({string.Join(", ", Enumerable.Range(0, 10_000))})").Describe());
         // A CTE read three times by the next, forty deep: 3^40 paths, so the reader stops counting.
         var chain = string.Join(", ", Enumerable.Range(1, 40).Select(i => $"c{i} AS (SELECT x.id, y.id AS b, z.id AS c FROM c{i - 1} x, c{i - 1} y, c{i - 1} z)"));
         var watch = System.Diagnostics.Stopwatch.StartNew();

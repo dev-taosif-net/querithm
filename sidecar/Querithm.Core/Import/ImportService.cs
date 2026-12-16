@@ -324,6 +324,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         // Read again on the connection: the transaction may have opened (or its state become unknown) while the run queued.
         var inTx = await ctx.InTransactionAsync("import").ConfigureAwait(false);
         if (inTx && !single) throw BatchesInTransaction(TxState.Open);
+        await DataEditorService.EnsureTheTableAsync(session, ctx.Connection, target.Schema, target.Table, "Nothing was imported", ctx.Ct).ConfigureAwait(false);
         if (inTx && !session.Provider.Transactions.Traits.Savepoints) throw NoSavepoints(session);
         var sw = Stopwatch.StartNew();
         var jobId = ctx.Execution.IdText;

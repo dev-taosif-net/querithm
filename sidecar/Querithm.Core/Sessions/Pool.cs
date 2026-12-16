@@ -29,6 +29,9 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     /// <summary>What a borrower without a session uses it for (metadata, data compare, trace control); display only.</summary>
     public string? Purpose { get; set; }
 
+    /// <summary>A run on it may have changed what table names mean there (<see cref="Contract.Providers.IDbProvider.ChangesNames"/>); it stays set, as the state does, until the connection is closed.</summary>
+    internal bool NamesChanged { get; set; }
+
     internal bool Move(ConnLifecycle from, ConnLifecycle to) =>
         Interlocked.CompareExchange(ref _state, (int)to, (int)from) == (int)from;
 

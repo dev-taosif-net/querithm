@@ -38,6 +38,11 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         yield return $"CREATE TABLE kw (id INTEGER NOT NULL PRIMARY KEY, {string.Join(", ", Keywords.Select(k => Q(k) + " INTEGER"))})";
         for (var k = 0; k < 3; k++) yield return $"INSERT INTO kw VALUES ({101 + k}, {string.Join(", ", Keywords.Select((_, i) => 101 + (i + k) % 5))})";
         if (engine is "mysql" or "mariadb") yield return "CREATE PROCEDURE p_twice() SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr";
+        // Other tables' rows under this one's keys, and a trigger whose rows look like the next SELECT's.
+        if (engine is "pg" or "pg17")
+            foreach (var sql in new[] { "CREATE TABLE par (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(50) NOT NULL)", "CREATE TABLE chi () INHERITS (par)", "INSERT INTO par VALUES (101, 'par.1'), (102, 'par.2')", "INSERT INTO chi VALUES (102, 'chi.2'), (103, 'chi.3')" }) yield return sql;
+        if (engine == "mssql")
+            foreach (var sql in new[] { "CREATE TABLE aud (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(50) NOT NULL)", "INSERT INTO aud VALUES (101, 'aud.1'), (102, 'aud.2')", "CREATE TRIGGER aud_t ON aud AFTER UPDATE AS SELECT id, name FROM deleted" }) yield return sql;
         if (engine == "mssql") yield return "CREATE PROCEDURE p_twice AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr";
     }
 
@@ -50,23 +55,32 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         using var cmd = connection.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = 20;
+        _changed |= provider.ChangesNames(sql);
         using var r = cmd.ExecuteReader();
-        columns = r.FieldCount == 0 ? [] : r.GetColumnSchema();
+        columns = r.FieldCount == 0 ? [] : provider.ColumnSchema(r);
         var rows = new List<object?[]>();
         while (rows.Count < limit && r.Read()) rows.Add(Enumerable.Range(0, r.FieldCount).Select(i => r.IsDBNull(i) ? null : r.GetValue(i)).ToArray());
         return rows;
     }
 
-    /// <summary>The table as it is: key → column → value.</summary>
+    /// <summary>The table as it is: key → column → value. A key that two rows have is left out: an edit of it is wrong whatever it shows.</summary>
     Dictionary<string, Dictionary<string, string?>> Truth(ResultEditInfo edit, bool now = false)
     {
         if (!now && _truth.TryGetValue(edit.ObjectId!.Value, out var known)) return known;
         var q = provider.DataEdit!;
         var rows = Rows($"SELECT * FROM {q.Quote(edit.Schema!)}.{q.Quote(edit.Table!)}", out var columns);
         var key = columns.Select((c, i) => (c, i)).Single(x => x.c.ColumnName == edit.KeyColumns!.Single()).i;
-        var read = rows.ToDictionary(r => Show(r[key])!, r => columns.Select((c, i) => (c.ColumnName, Value: Show(r[i]))).ToDictionary(x => x.ColumnName, x => x.Value));
+        var read = rows.GroupBy(r => Show(r[key])!).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => columns.Select((c, i) => (c.ColumnName, Value: Show(g.Single()[i]))).ToDictionary(x => x.ColumnName, x => x.Value));
         if (!now) _truth[edit.ObjectId!.Value] = read;
         return read;
+    }
+
+    /// <summary>Reads the tables before a statement gives their names to something else.</summary>
+    void ReadTables()
+    {
+        foreach (var t in snapshot.Objects)
+            if (t is { Kind: ObjectKind.Table, Columns: { } columns } && columns.Where(c => c.Pk).ToList() is [var key])
+                Truth(new ResultEditInfo { Editable = true, ObjectId = t.Id, Schema = t.Schema, Table = t.Name, KeyColumns = [key.Name] });
     }
 
     /// <summary>The result's column names as the driver gives them, or the error.</summary>
@@ -84,7 +98,18 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         using var cmd = connection.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = 20;
-        cmd.ExecuteNonQuery();
+        try { cmd.ExecuteNonQuery(); }
+        finally { _changed |= provider.ChangesNames(sql); }
+    }
+
+    /// <summary>As PhysicalConnection.NamesChanged: from then on the provider is asked what names mean, before each statement.</summary>
+    bool _changed;
+
+    string? NamesOf(string sql)
+    {
+        if (!_changed) return null;
+        try { return provider.ReadNamesAsync(connection, sql, CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (DbException) { return IDbProvider.NamesUnknown; }
     }
 
     /// <summary>Runs a statement with what goes before and after it (PREPARE, a transaction that is rolled back).</summary>
@@ -108,10 +133,11 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         List<object?[]> rows;
         IReadOnlyList<DbColumn> columns;
         string? scope;
+        var names = NamesOf(sql);
         try
         {
             rows = Rows(sql, out columns);
-            scope = provider.OriginScope(connection, columns, sql);
+            scope = provider.OriginScope(connection, columns, sql, names);
         }
         catch (Exception e) when (e is DbException or InvalidOperationException or InvalidCastException or NotSupportedException or FormatException or OverflowException)
         {
@@ -158,6 +184,15 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
             var (id, edit) = await run(s.Sql);
             Assert.True(edit?.Editable == v.Editable, $"{engine}: {(edit?.Editable == true ? "editable" : edit?.Reason)} through query.execute, {(v.Editable ? "editable" : v.Reason)} here\n    {s.Sql}");
             if (!v.Editable) { refused++; continue; }
+            if (engine == "mssql" && written % 4 == 0 && !s.Changes)
+            {
+                // The trigger's rows come first and look like a SELECT's; an UPDATE without one changes nothing.
+                var (_, after) = await run("UPDATE aud SET name = name WHERE id = 101; " + s.Sql);
+                Assert.False(after!.Editable, $"after a trigger's rows: {s.Sql}");
+                (_, after) = await run("UPDATE dept SET head = head WHERE id = 101; " + s.Sql);
+                Assert.True(after!.Editable, $"after an UPDATE without a trigger: {after.Reason}\n    {s.Sql}");
+                (id, edit) = await run(s.Sql); // the tab's run again
+            }
             var (key, column, shown) = v.Cell!.Value;
             var before = Truth(v.Edit!, now: true);
             var to = shown + "!";
@@ -168,8 +203,8 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
                 SessionId = session, ExecutionId = id, Updates = [new GridRowUpdate { RowIndex = 0, Token = token, Key = [V(key)], Changes = new() { [column] = V(to) }, Original = new() { [column] = V(shown) } }],
             });
             Assert.True(r.Ok && r.AppliedUpdates == 1, $"{engine}: {r.Error}\n    {s.Sql}");
-            var after = Truth(v.Edit!, now: true);
-            var changed = before.Keys.Union(after.Keys).SelectMany(k => before[k].Keys.Where(c => before[k][c] != after[k][c]).Select(c => $"{k}.{c}: {before[k][c]} -> {after[k][c]}")).ToList();
+            var then = Truth(v.Edit!, now: true);
+            var changed = before.Keys.Union(then.Keys).SelectMany(k => before[k].Keys.Where(c => before[k][c] != then[k][c]).Select(c => $"{k}.{c}: {before[k][c]} -> {then[k][c]}")).ToList();
             Assert.True(changed is [var one] && one == $"{key}.{column}: {shown} -> {to}", $"{engine}: wrote {string.Join(", ", changed)}, not {key}.{column}\n    {s.Sql}");
             var q = provider.DataEdit!;
             Do($"UPDATE {q.Quote(v.Edit!.Schema!)}.{q.Quote(v.Edit.Table!)} SET {q.Quote(column)} = '{shown}' WHERE {q.Quote(v.Edit.KeyColumns!.Single())} = {key}");
@@ -185,7 +220,8 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
     /// </summary>
     public void CheckRandom(string engine, int seed, int count, int editable, Action<string>? log = null)
     {
-        var generator = new RandomSelect(new Random(seed), engine);
+        var generator = new RandomSelect(new Random(seed), engine, snapshot.Database);
+        ReadTables();
         var (ran, edited) = (0, 0);
         var wrong = new List<string>();
         var refusals = new Dictionary<string, int>();
@@ -212,7 +248,8 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
 /// queries, renamed and unqualified columns, quoted names, views, comma lists after joins and columns named like clauses, window
 /// functions, groups with ROLLUP, DML with RETURNING, and statements whose query is not their text (EXECUTE, FETCH, CALL).
 /// </summary>
-internal sealed class RandomSelect(Random r, string engine)
+/// <param name="database">The tables' database, for a run that leaves it (MySQL's USE); without it none does.</param>
+internal sealed class RandomSelect(Random r, string engine, string? database = null)
 {
     sealed record Source(string Alias, string[] Columns);
 
@@ -250,6 +287,8 @@ internal sealed class RandomSelect(Random r, string engine)
     public Statement NextStatement()
     {
         if (P(0.06) && Indirect() is { } indirect) return indirect;
+        if (database != null && P(0.04) && Moved() is { } moved) return moved;
+        if (P(0.08)) return new Statement(Renamed(), [], []);
         if (P(0.08) && Returning() is { } dml) return dml;
         return new Statement(P(0.08) ? Grouped() : Next(), [], []);
     }
@@ -270,6 +309,61 @@ internal sealed class RandomSelect(Random r, string engine)
             "mssql" => new(P(0.4) ? "EXEC p_twice" : $"EXEC('{text}')", [], []),
             _ => null,
         };
+    }
+
+    /// <summary>A statement after one that gave emp's name to a self-join: a temporary table or view, another schema or database first on the path, a renamed table.</summary>
+    Statement? Moved()
+    {
+        string Twice(string emp) => $"SELECT a.id, b.name, a.mgr FROM {emp} a JOIN {emp} b ON b.id = a.id + 1";
+        var sql = P(0.4) ? Pick("SELECT * FROM emp", "SELECT id, name FROM emp", "SELECT e.id, e.name FROM emp e JOIN dept d ON d.head = e.id", Duck || Lite ? "SELECT * FROM main.emp" : "SELECT id, name, mgr FROM emp e") : Next();
+        string[] renamed = ["ALTER TABLE emp RENAME TO emp_old", $"CREATE VIEW emp AS {Twice("emp_old")}"];
+        return engine switch
+        {
+            "sqlite" => P(0.5) ? new(sql, [$"CREATE TEMP VIEW emp AS {Twice("main.emp")}"], ["DROP VIEW temp.emp"]) : new(sql, [$"CREATE TEMP TABLE emp AS {Twice("main.emp")}"], ["DROP TABLE temp.emp"]),
+            "duckdb" => new(sql, [$"CREATE TEMP {Pick("TABLE", "VIEW")} emp AS {Twice("main.emp")}"], ["DROP TABLE IF EXISTS temp.main.emp", "DROP VIEW IF EXISTS temp.main.emp"]),
+            "pg" or "crdb" when P(0.5) => new(sql, ["BEGIN", .. renamed], ["ROLLBACK"]),
+            "pg" or "crdb" => new(sql, ["BEGIN", "CREATE SCHEMA early", $"CREATE VIEW early.emp AS {Twice("public.emp")}", "SET search_path = early, public"], ["ROLLBACK", "SET search_path = public"]),
+            "mysql" or "mariadb" or "tidb" when P(0.5) => new(sql, [$"CREATE TEMPORARY TABLE {(P(0.3) ? database + "." : "")}emp AS {Twice(database + ".emp")}"], ["DROP TEMPORARY TABLE emp"]),
+            "mysql" or "mariadb" or "tidb" => new(sql, [$"CREATE DATABASE IF NOT EXISTS {database}_b", $"CREATE OR REPLACE VIEW {database}_b.emp AS {Twice(database + ".emp")}", $"USE {database}_b"], [$"USE {database}", $"DROP DATABASE {database}_b"]),
+            "mssql" => new(sql, ["BEGIN TRANSACTION", "EXEC sp_rename 'emp', 'emp_old'", renamed[1]], ["ROLLBACK"]),
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// A subquery's column under a name of its own, read outside without the subquery's alias, beside the table it is from: what a
+    /// reader that misses the name takes for the table's. The names are the ones readers miss: written as a string, with a quote
+    /// or a colon in it, the second of two, longer than the server keeps, given by a column list, or read in a LATERAL query
+    /// inside another.
+    /// </summary>
+    string Renamed()
+    {
+        var plain = Pick("boss", "boss_name", "label");
+        var odd = Pick("boss", "boss", "a'b", "name:1", "the boss", Pg ? new string('n', 64) : "Boss", "BOSS");
+        string Q(string name) => Quote(name) is var q && My && name.Contains('`') ? plain : q;
+        string As(string name) => Lite && P(0.4) ? $"'{name.Replace("'", "''")}'" : name.All(char.IsAsciiLetterLower) && P(0.6) ? name : Q(name);
+        var read = odd;
+        var column = Pick("name", "name", "mgr");
+        var body = $"SELECT id AS k, {column} AS {As(odd)} FROM emp";
+        if (P(0.25)) (body, read) = ($"SELECT id AS k, name, {(P(0.5) ? "name" : "upper(name) AS name")} FROM emp", Pick("name:1", "name"));
+        if (P(0.2)) (body, read) = ($"SELECT id AS k, {column} FROM emp", column + ":1");
+        if (Pg && P(0.15)) (body, read) = ($"SELECT id AS k, {column} AS {new string('n', 64)}1 FROM emp", new string('n', 64) + "2"); // one name to the server
+        var bare = P(0.7) ? Q(read) : "m." + Q(read);
+        var extra = P(0.3) ? ", e.name" : "";
+        switch (r.Next(4))
+        {
+            case 0: return $"SELECT e.id, {bare}{extra} FROM emp e JOIN ({body}) m ON m.k = e.mgr";
+            case 1:
+                var list = P(0.6) ? $" (k, {As(odd)})" : "";
+                if (list.Length > 0) (body, bare) = ($"SELECT id, {column} FROM emp", Q(odd));
+                var after = (Pg || Duck) && P(0.4) ? " AS m (p)" : " m";
+                return $"WITH w{list} AS ({body}) SELECT e.id, {bare}{extra} FROM emp e JOIN w{after} ON {(after == " m" ? "m.k" : "p")} = e.mgr";
+            case 2 when Pg || engine is "mysql" or "tidb" || Duck:
+                var inner = Pick($"SELECT z.id, {plain} FROM emp z WHERE z.id = m.k + 1", $"SELECT z.id, m.{plain} FROM emp z WHERE z.id = m.k + 1");
+                for (var n = r.Next(0, 3); n > 0; n--) inner = P(0.5) ? $"SELECT q.id, {Pick("q.", "")}{plain} FROM ({inner}) q" : $"WITH q AS ({inner}) SELECT q.id, {Pick("q.", "")}{plain} FROM q";
+                return $"SELECT x.id, {Pick("x.", "")}{plain} FROM (SELECT id AS k, name{(P(0.5) ? $" AS {plain}" : $" AS {Quote(plain)}")} FROM emp) m {Pick("CROSS JOIN", "CROSS JOIN", ",")} LATERAL ({inner}) x".Replace(") m ,", ") m,");
+            default: return $"SELECT m.k AS id, {bare} FROM ({body}) m{(P(0.5) ? " JOIN emp e ON e.id = m.k" : "")}";
+        }
     }
 
     /// <summary>INSERT, REPLACE, UPDATE and DELETE with RETURNING, rolled back.</summary>
@@ -488,6 +582,7 @@ internal sealed class RandomSelect(Random r, string engine)
             case 15 when Ms || Ora: return $"emp_syn {Alias(sources, Emp)}";
             case 16 when Ms: return $"[emp] {Alias(sources, Emp)} WITH ({Pick("NOLOCK", "INDEX(1)", "READPAST")})";
             case 17: return $"kw {Alias(sources, Kw)}";
+            case 19 when engine == "pg": return $"{(P(0.3) ? "ONLY " : "")}par {Alias(sources, View)}";
             case 18 when depth < 2: return $"(SELECT mgr AS k, count(*) AS data FROM emp GROUP BY mgr) {Alias(sources, ["k", "data"])}";
             default: return $"emp {Alias(sources, Emp)}";
         }

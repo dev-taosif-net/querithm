@@ -26,7 +26,13 @@ public sealed record TracedSet(PredictedColumn[]? Columns, string? Why = null, b
 public static class ResultSources
 {
     /// <summary>A data result set's prediction, and why it cannot be edited whatever its columns say (null = no objection).</summary>
-    sealed record Set(PredictedColumn[]? Columns, string? Refusal, string? Why = null, bool Stale = false, string? Tables = null);
+    sealed record Set(PredictedColumn[]? Columns, string? Refusal, string? Why = null, bool Stale = false, string? Tables = null)
+    {
+        /// <summary>A table is named without its schema: the user's default schema decides which one it is.</summary>
+        public bool Bare { get; init; }
+        /// <summary>No earlier statement of the batch can have returned rows of its own (a trigger's SELECT), so the set is this statement's.</summary>
+        public bool Firm { get; init; }
+    }
 
     /// <summary>
     /// The result sets of a batch in order. <see cref="Open"/>: the statement after which the batch's further result sets
@@ -73,6 +79,60 @@ public static class ResultSources
             : "the batch returned more result sets than its statements account for (a trigger may return rows) — run the SELECT on its own to edit its rows");
     }
 
+    /// <summary>How the batch's result sets match its statements: see <see cref="BatchResults"/>. Null when it is not read.</summary>
+    public static BatchResults? Results(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
+        Sets(batchText, snapshot) is not { } batch ? null
+            : new BatchResults(batch.Open == null ? batch.Sets.Count : null, resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Firm);
+
+    /// <summary>The statement of data result set <paramref name="resultInBatch"/> names a table without its schema (or is not read).</summary>
+    public static bool ReadsBareTable(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
+        Sets(batchText, snapshot) is not { } batch || resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Bare;
+
+    /// <summary>
+    /// The tables the batch names, of this server and database as far as it says (temporary ones left out): what the server is
+    /// asked about on a connection where <see cref="ChangesNames"/> found something. Null when the batch does not parse.
+    /// </summary>
+    public static IReadOnlyList<(string? Schema, string Name)>? Tables(string batchText) => DeepStack.Run<IReadOnlyList<(string? Schema, string Name)>?>(() =>
+    {
+        if (TSqlParsing.ParseText(TSqlParsing.NewParser(), batchText, out var errors) is not TSqlScript script || errors.Count > 0) return null;
+        var found = new TableNames();
+        script.Accept(found);
+        return [.. found.Names];
+    });
+
+    sealed class TableNames : TSqlFragmentVisitor
+    {
+        public readonly HashSet<(string? Schema, string Name)> Names = [];
+        public override void Visit(NamedTableReference node)
+        {
+            var o = node.SchemaObject;
+            if (o.ServerIdentifier == null && !o.BaseIdentifier.Value.StartsWith('#')) Names.Add((string.IsNullOrEmpty(o.SchemaIdentifier?.Value) ? null : o.SchemaIdentifier!.Value, o.BaseIdentifier.Value));
+        }
+    }
+
+    static readonly System.Buffers.SearchValues<string> NameWords =
+        System.Buffers.SearchValues.Create(["SETUSER", "DEFAULT_SCHEMA", "VIEW", "SYNONYM", "TRANSFER", "sp_setapprole", "sp_rename", "EXEC"], StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The batch may leave the connection reading names another way: as another user with a default schema of its own (EXECUTE
+    /// AS, SETUSER, sp_setapprole, ALTER USER … DEFAULT_SCHEMA), or with a table's name given to another object (sp_rename, a
+    /// view, a synonym, ALTER SCHEMA … TRANSFER) before the metadata is read again.
+    /// </summary>
+    public static bool ChangesNames(string batchText)
+    {
+        if (!batchText.AsSpan().ContainsAny(NameWords)) return false;
+        var tokens = SqlLexer.Lex(batchText).Tokens;
+        ReadOnlySpan<char> Text(int i) => batchText.AsSpan(tokens[i].Start, tokens[i].Length);
+        bool Is(int i, string word) => Text(i).Equals(word, StringComparison.OrdinalIgnoreCase);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (Is(i, "SETUSER") || Is(i, "DEFAULT_SCHEMA") || Is(i, "VIEW") || Is(i, "SYNONYM") || Is(i, "TRANSFER")) return true;
+            if (Text(i).Contains("sp_setapprole", StringComparison.OrdinalIgnoreCase) || Text(i).Contains("sp_rename", StringComparison.OrdinalIgnoreCase)) return true;
+            if (i > 0 && Is(i, "AS") && (Is(i - 1, "EXEC") || Is(i - 1, "EXECUTE"))) return true;
+        }
+        return false;
+    }
+
     static Batch? Sets(string batchText, SchemaSnapshot snapshot)
     {
         if (_last is { } e && ReferenceEquals(e.Snapshot, snapshot) && e.Text == batchText) return e.Result;
@@ -96,6 +156,17 @@ public static class ResultSources
     sealed class Walk(SchemaIndex index, string? database)
     {
         public List<Set> Sets { get; } = [];
+        /// <summary>The database the statements read now (USE), whether a trigger may have added a result set, and whether another user runs them.</summary>
+        string? _current = database;
+        bool _mayAdd, _asOther;
+
+        void Add(Set set)
+        {
+            if (!string.Equals(_current, database, StringComparison.OrdinalIgnoreCase)) set = new Set(null, $"the batch reads database {_current} here (USE), not this tab's database ({database})");
+            else if (_asOther && set.Bare) set = new Set(null, "the batch runs as another user here (EXECUTE AS), whose default schema may hold another table of that name — write the table with its schema");
+            Sets.Add(set with { Firm = !_mayAdd });
+        }
+
         /// <summary>The first keyword of the statement that ended the count; null while every statement is accounted for.</summary>
         public string? Open { get; private set; }
 
@@ -116,38 +187,49 @@ public static class ResultSources
                     if (s.QueryExpression is QuerySpecification qs && s.QueryExpression.ForClause == null)
                     {
                         if (qs.SelectElements.Any(x => x is SelectSetVariable)) return true; // SELECT @x = ...: no rows
-                        Sets.Add(Project(qs, CteNames(s), index, database));
+                        Add(Project(qs, CteNames(s), index, database));
                     }
                     // UNION, FOR XML/JSON: one result set, columns not traced
-                    else if (Combined(s.QueryExpression) is { } op) Sets.Add(new Set(null, $"the query combines several queries ({op})"));
-                    else Sets.Add(new Set(null, null, "FOR XML / FOR JSON / FOR BROWSE output and parenthesised queries are not traced to a table"));
+                    else if (Combined(s.QueryExpression) is { } op) Add(new Set(null, $"the query combines several queries ({op})"));
+                    else Add(new Set(null, null, "FOR XML / FOR JSON / FOR BROWSE output and parenthesised queries are not traced to a table"));
                     return true;
                 case InsertStatement i when i.InsertSpecification.OutputClause == null:
                 case UpdateStatement u when u.UpdateSpecification.OutputClause == null:
                 case DeleteStatement d when d.DeleteSpecification.OutputClause == null:
                 case MergeStatement m when m.MergeSpecification.OutputClause == null:
+                    _mayAdd |= !Scratch(stmt); // a trigger may return rows
                     return true;
                 case InsertStatement or UpdateStatement or DeleteStatement or MergeStatement:
                     // OUTPUT without INTO: exactly one result set, whose rows are not a table's rows.
-                    Sets.Add(new Set(null, null, "the rows come from an OUTPUT clause, not from a table"));
+                    Add(new Set(null, null, "the rows come from an OUTPUT clause, not from a table"));
+                    _mayAdd = true;
+                    return true;
+                case UseStatement use:
+                    _current = use.DatabaseName.Value;
+                    return true;
+                case ExecuteAsStatement or RevertStatement or SetUserStatement:
+                    _asOther = true;
                     return true;
                 case SetStatisticsStatement st when (st.Options & SetStatisticsOptions.Profile) == 0:
                 case DeclareVariableStatement or DeclareTableVariableStatement or SetVariableStatement or PredicateSetStatement or SetCommandStatement
                     or SetRowCountStatement or SetTextSizeStatement or SetTransactionIsolationLevelStatement or SetIdentityInsertStatement
-                    or UseStatement or PrintStatement or RaiseErrorStatement or ThrowStatement
+                    or PrintStatement or RaiseErrorStatement or ThrowStatement
                     or BeginTransactionStatement or CommitTransactionStatement or RollbackTransactionStatement or SaveTransactionStatement:
                     return true;
                 // Statements that return no rows whatever they do.
-                case TruncateTableStatement or SecurityStatement or UpdateStatisticsStatement or CheckpointStatement or ExecuteAsStatement or RevertStatement
+                case TruncateTableStatement or SecurityStatement or UpdateStatisticsStatement or CheckpointStatement
                     or DeclareCursorStatement or OpenCursorStatement or CloseCursorStatement or DeallocateCursorStatement
                     or LabelStatement or BreakStatement or ContinueStatement:
+                    _mayAdd |= stmt is SecurityStatement; // a DDL trigger
                     return true;
+                case CreateSynonymStatement or AlterSchemaStatement:
+                    return Stop(stmt); // a table's name may mean another object from here on
                 case WaitForStatement w when w.Statement == null: // WAITFOR DELAY / TIME (not WAITFOR (RECEIVE ...))
                     return true;
                 case FetchCursorStatement f when f.IntoVariables.Count > 0:
                     return true;
                 case FetchCursorStatement:
-                    Sets.Add(new Set(null, null, "the row comes from a cursor FETCH, not from a table"));
+                    Add(new Set(null, null, "the row comes from a cursor FETCH, not from a table"));
                     return true;
                 case ReturnStatement:
                     return false; // the batch ends here: nothing after it returns rows
@@ -162,9 +244,31 @@ public static class ResultSources
                 default:
                     // DDL returns no rows; anything else (EXEC, DBCC, GOTO, ...) might, any number of times.
                     var name = stmt.GetType().Name;
-                    if (name.StartsWith("Create", StringComparison.Ordinal) || name.StartsWith("Alter", StringComparison.Ordinal) || name.StartsWith("Drop", StringComparison.Ordinal)) return true;
+                    if (name.StartsWith("Create", StringComparison.Ordinal) || name.StartsWith("Alter", StringComparison.Ordinal) || name.StartsWith("Drop", StringComparison.Ordinal))
+                    {
+                        _mayAdd |= !Scratch(stmt); // a DDL trigger
+                        return true;
+                    }
                     return Stop(stmt);
             }
+        }
+
+        /// <summary>The statement changes only temporary tables or table variables: they have no triggers, and no DDL trigger fires for them (measured on 2022).</summary>
+        static bool Scratch(TSqlStatement stmt)
+        {
+            static bool Temp(SchemaObjectName? name) => name?.BaseIdentifier?.Value.StartsWith('#') == true;
+            static bool Target(TableReference? target) => target is VariableTableReference || target is NamedTableReference n && Temp(n.SchemaObject);
+            return stmt switch
+            {
+                InsertStatement i => Target(i.InsertSpecification.Target),
+                UpdateStatement u => Target(u.UpdateSpecification.Target),
+                DeleteStatement d => Target(d.DeleteSpecification.Target),
+                MergeStatement m => Target(m.MergeSpecification.Target),
+                CreateTableStatement c => Temp(c.SchemaObjectName),
+                AlterTableStatement a => Temp(a.SchemaObjectName),
+                DropTableStatement d => d.Objects.Count > 0 && d.Objects.All(Temp),
+                _ => false,
+            };
         }
 
         /// <summary>
@@ -173,11 +277,14 @@ public static class ResultSources
         /// </summary>
         bool Silent(TSqlStatement owner, params TSqlStatement?[] parts)
         {
-            var inner = new Walk(index, database);
+            var inner = new Walk(index, database) { _current = _current, _asOther = _asOther };
             // A RETURN inside ends that part only as far as counting goes: what follows it in the batch may still not run,
             // which only shortens the list of result sets, never reorders it.
             foreach (var part in parts)
                 if (part != null) inner.Step(part);
+            _mayAdd |= inner._mayAdd;
+            _asOther |= inner._asOther;
+            if (inner._current != _current) return Stop(owner); // a USE that may not have run
             return inner.Sets.Count == 0 && inner.Open == null || Stop(owner);
         }
 
@@ -221,14 +328,21 @@ public static class ResultSources
         public bool AnotherTime;
         /// <summary>Why a table of another database or a linked server is not this snapshot's.</summary>
         public string? Elsewhere;
+        /// <summary>A table is named without its schema.</summary>
+        public bool Bare;
         /// <summary>A table named in FROM that the snapshot does not hold at all: created since it was read, or mistyped.</summary>
         public string? Missing;
     }
 
     static Set Project(QuerySpecification qs, HashSet<string> ctes, SchemaIndex index, string? database)
     {
-        var sources = new List<From>();
         var notes = new Notes();
+        return Project(qs, ctes, index, database, notes) with { Bare = notes.Bare };
+    }
+
+    static Set Project(QuerySpecification qs, HashSet<string> ctes, SchemaIndex index, string? database, Notes notes)
+    {
+        var sources = new List<From>();
         foreach (var t in qs.FromClause?.TableReferences ?? []) Flatten(t, ctes, index, database, sources, notes);
         // An old version of a row stands under the key of the current one.
         if (notes.AnotherTime) return new Set(null, "the query may read rows as they were at another time, not as they are now");
@@ -387,6 +501,7 @@ public static class ResultSources
                     into.Add(new From(exposed, schema, null));
                     return;
                 }
+                notes.Bare |= schema == null;
                 var obj = Find(index, schema, name, out var several);
                 if (several) notes.Ambiguous ??= name;
                 // Not a table or view of the snapshot, nor anything else it knows by that name (a synonym, a function), nor

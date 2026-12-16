@@ -94,7 +94,7 @@ public sealed class SqliteProvider : IDbProvider
     /// temp schema alone: reading main's (until 2026-12-16) opened a read snapshot in a transaction the user had only begun, so
     /// that a later INSERT failed with "database is locked", and waited a second time for a locked file.
     /// </summary>
-    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText)
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names)
     {
         if (!columns.Any(c => !string.IsNullOrEmpty(c.BaseTableName))) return null;
         using var cmd = connection.CreateCommand();
@@ -115,7 +115,23 @@ public sealed class SqliteProvider : IDbProvider
         if (snapshot == null) return TracedOrigins.None;
         if (scope == null && columns.Any(c => !string.IsNullOrEmpty(c.BaseTableName))) return new TracedOrigins(null, "the session's temporary views could not be read, and one of them may hide a table of this query");
         var hiding = scope is { Length: > 0 } ? scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
-        return SqliteResultShape.Read(batchText, snapshot, hiding).Keep(Named(columns, snapshot), [.. columns.Select(c => new DriverColumn(c.BaseCatalogName, c.BaseTableName, null))]);
+        return SqliteResultShape.Read(batchText, snapshot, hiding).Keep(Named(columns, snapshot), [.. columns.Select(c => new DriverColumn(c.BaseCatalogName, c.BaseTableName, null, c.BaseColumnName, c.ColumnName))]);
+    }
+
+    /// <summary>
+    /// Microsoft.Data.Sqlite looks each column's table up in the file for its schema. SQLite names a recursive CTE as the
+    /// table of its own columns, so for <c>WITH RECURSIVE t … SELECT * FROM t</c> that failed the whole query with "no such
+    /// table: t" (since 0.1.0). Such a result has names and types, and no table.
+    /// </summary>
+    public IReadOnlyList<DbColumn> ColumnSchema(DbDataReader reader)
+    {
+        try { return reader.GetColumnSchema(); }
+        catch (SqliteException) { return [.. Enumerable.Range(0, reader.FieldCount).Select(i => new NamedColumn(reader.GetName(i), i))]; }
+    }
+
+    sealed class NamedColumn : DbColumn
+    {
+        public NamedColumn(string name, int ordinal) => (ColumnName, ColumnOrdinal) = (name, ordinal);
     }
 
     /// <summary>The origins the driver names.</summary>

@@ -85,9 +85,33 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
         if (snapshot == null || resultInBatch != 0) return TracedOrigins.None;
-        var session = DuckDbResultSources.Session.Parse(scope);
+        // What ReadNamesAsync said stands after the session's own state.
+        var moved = scope?.IndexOf(Moved) is >= 0 and var at ? scope[(at + 1)..] : "";
+        if (moved == IDbProvider.NamesUnknown) return new TracedOrigins(null, "what the names of this query's tables mean now could not be read");
+        // A view the metadata has as one is read as such.
+        if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && o.Name.Equals(v, StringComparison.OrdinalIgnoreCase))) is { } view)
+            return new TracedOrigins(null, $"{view} is a view now", Stale: true);
+        var session = DuckDbResultSources.Session.Parse(scope?.Split(Moved)[0]);
         var traced = DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList(), session);
         return session == null && traced.Columns != null ? new TracedOrigins(null, "the session's current schema could not be read, so which table this query read is not known") : traced;
+    }
+
+    const char Moved = '\u0002';
+
+    public bool ChangesNames(string batchText) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText);
+
+    /// <summary>The table names of the statement that a view has now: an earlier statement may have renamed the table and given its name away, which the metadata does not know yet.</summary>
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        if (DuckDbResultSources.AllTables(batchText) is not { } tables || tables.Count > MaxProbes) return IDbProvider.NamesUnknown;
+        if (tables.Count == 0) return null;
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = $"SELECT view_name FROM duckdb_views() WHERE NOT internal AND lower(view_name) IN ({string.Join(", ", tables.Select((_, i) => $"lower($n{i})"))})";
+        for (var i = 0; i < tables.Count; i++) cmd.Parameters.Add(new DuckDBParameter($"n{i}", tables[i]));
+        var views = new List<string>();
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await r.ReadAsync(ct).ConfigureAwait(false)) views.Add(r.GetString(0));
+        return views.Count == 0 ? null : string.Join('\0', views);
     }
 
     /// <summary>Bare table names one result asks the temp schema for; a statement with more is not traced.</summary>
@@ -99,10 +123,10 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     /// asked for by name (about 2 ms when there is none; listing duckdb_tables() took 119 ms in a database of 5,000 tables): a
     /// name that is not found fails while the query is bound, which leaves the user's transaction as it was (measured).
     /// </summary>
-    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText)
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names)
     {
-        var names = DuckDbResultSources.BareTables(batchText);
-        if (names.Count > MaxProbes) return null;
+        var tables = DuckDbResultSources.BareTables(batchText);
+        if (tables.Count > MaxProbes) return null;
         string database, schema, path;
         using (var cmd = connection.CreateCommand())
         {
@@ -112,7 +136,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
             (database, schema, path) = (r.GetString(0), r.GetString(1), r.IsDBNull(2) ? "" : r.GetString(2));
         }
         var hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in names)
+        foreach (var name in tables)
         {
             using var cmd = connection.CreateCommand();
             cmd.CommandText = $"SELECT * FROM temp.main.{DuckDbTokenizer.Quote(name)} LIMIT 0";
@@ -124,7 +148,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
             // No such temporary table. (The driver gives a prepare error no type; any other failure leaves the scope unread, which refuses.)
             catch (DuckDBException e) when (e.Message.StartsWith("Catalog Error", StringComparison.Ordinal)) { }
         }
-        return new DuckDbResultSources.Session(database, schema, !path.Contains(','), hidden).Write();
+        return new DuckDbResultSources.Session(database, schema, !path.Contains(','), hidden).Write() + (names == null ? "" : Moved + names);
     }
 
     /// <summary>Exactly the granted file in exactly its mode, or a private in-memory database, under the policy (DuckDbInstances).</summary>

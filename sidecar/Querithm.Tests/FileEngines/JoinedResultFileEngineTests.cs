@@ -249,7 +249,7 @@ public sealed class JoinedResultFileEngineTests
             cmd.CommandText = sql;
             using var r = cmd.ExecuteReader();
             var columns = r.GetColumnSchema();
-            return provider.ResultOrigins(columns, sql, 0, snapshot, provider.OriginScope(c, columns, sql));
+            return provider.ResultOrigins(columns, sql, 0, snapshot, provider.OriginScope(c, columns, sql, null));
         }
         // Regression: main.emp is m's now, and its rows were editable as the tab's.
         foreach (var sql in new[] { "SELECT id, name FROM emp", "SELECT id, name FROM main.emp" })
@@ -274,13 +274,40 @@ public sealed class JoinedResultFileEngineTests
         Assert.True(!edit.Editable, edit.Schema);
         Assert.Contains("temporary table or view hides emp", edit.Reason);
         await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "shadow", "x"));
-        Assert.True((await tab.Run("SELECT id, name FROM main.emp")).Edit.Editable);
+        // Regression (third review): main.emp is looked up in temp.main first too, and was edited as the file's.
+        var two = (await tab.Run("SELECT id, name FROM main.emp")).Edit;
+        Assert.Equal("Read-only: a temporary table or view hides emp — write staff.main.emp to edit the saved table of that name", two.Reason);
+        Assert.True((await tab.Run("SELECT id, name FROM staff.main.emp")).Edit.Editable);
+        await tab.Do("CREATE TEMP TABLE scratch (id INTEGER PRIMARY KEY, name VARCHAR)");
+        Assert.Equal("Read-only: scratch is a temporary table or view — save its rows in a table to edit them in the grid", (await tab.Run("SELECT * FROM main.scratch")).Edit.Reason);
         // Looking for a temporary table that is not there leaves an open transaction as it was.
         await tab.Do("BEGIN");
         await tab.Do("UPDATE dept SET title = 'loft' WHERE id = 8");
         Assert.True((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
         await tab.Do("COMMIT");
         Assert.Equal("loft", tab.Scalar("SELECT title FROM dept WHERE id = 8"));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_view_given_the_name_of_a_renamed_table_is_not_edited_as_it()
+    {
+        // Regression (third review): the metadata still has the table under that name.
+        await using var tab = await Open("duckdb");
+        var (_, edit) = await tab.Run("BEGIN; ALTER TABLE dept RENAME TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept");
+        Assert.Equal("Read-only: dept is a view now", edit.Reason);
+        await tab.Do("ROLLBACK");
+        Assert.True((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
+    }
+
+    [Fact]
+    public async Task Sqlite_a_recursive_query_runs()
+    {
+        // Regression: "no such table: t". The driver looks up the table SQLite names for each column.
+        await using var tab = await Open("sqlite");
+        var (_, edit) = await tab.Run("WITH RECURSIVE t AS (SELECT id, name, mgr FROM emp WHERE mgr IS NULL UNION ALL SELECT e.id, t.name, e.mgr FROM emp e JOIN t ON t.id = e.mgr) SELECT * FROM t");
+        Assert.False(edit.Editable);
+        (_, edit) = await tab.Run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT e.id, e.name, i FROM emp e JOIN n ON n.i = e.id");
+        Assert.True(edit.Editable, edit.Reason);
     }
 
     [Fact]
@@ -317,6 +344,6 @@ public sealed class JoinedResultFileEngineTests
     {
         // A closed connection: anything it asked would throw. (On a locked file each question waits its whole busy time.)
         using var closed = new SqliteConnection("Data Source=:memory:");
-        Assert.Null(new Querithm.Providers.Sqlite.SqliteProvider().OriginScope(closed, [], "SELECT 1"));
+        Assert.Null(new Querithm.Providers.Sqlite.SqliteProvider().OriginScope(closed, [], "SELECT 1", null));
     }
 }

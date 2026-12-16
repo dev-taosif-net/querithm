@@ -363,20 +363,33 @@ public sealed class PostgresProvider : IDbProvider
     const uint FirstUserOid = 16384;
 
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        Proven(PgResultShape.Read(batchText), columns, snapshot, oid => oid >= FirstUserOid);
+        scope == BackslashesEscape && batchText.Contains('\\')
+            ? new TracedOrigins(null, "standard_conforming_strings is off, so a backslash in the query may end a string elsewhere than Querithm reads it")
+            : Proven(PgResultShape.Read(batchText), columns, snapshot, oid => oid >= FirstUserOid);
+
+    const string BackslashesEscape = "standard_conforming_strings=off";
+
+    /// <summary>How the server reads a backslash in <c>'…'</c>: it reports the setting on every change, so nothing is asked.</summary>
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
+        connection is NpgsqlConnection pg && pg.PostgresParameters.TryGetValue("standard_conforming_strings", out var on) && on == "off" ? BackslashesEscape : null;
 
     /// <summary>The origins the server names, as far as the statement confirms them.</summary>
-    internal static TracedOrigins Proven(ResultProof proof, IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot, Func<uint, bool> isUserTable)
+    /// <param name="reach">See <see cref="ResultProof.Keep"/>.</param>
+    internal static TracedOrigins Proven(ResultProof proof, IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot, Func<uint, bool> isUserTable, Func<string?, string, int, string?>? reach = null)
     {
         var origins = Origins(columns, snapshot, isUserTable);
         if (origins.Columns is not { } found) return origins;
         var tables = new Dictionary<long, SnapObject?>();
-        return proof.Keep(origins, [.. found.Select(o =>
+        foreach (var id in found.Select(o => o?.ObjectId).OfType<long>().Distinct())
+            if (snapshot!.Objects.First(x => x.Id == id) is { Note: PostgresMetadata.ParentNote } parent)
+                return new TracedOrigins(null, $"other tables inherit from {parent.Schema}.{parent.Name}: their rows are shown with its own and may have the same key — query the table the row is in");
+        return proof.Keep(origins, [.. found.Select((o, i) =>
         {
             if (o == null) return default;
             if (!tables.TryGetValue(o.ObjectId, out var t)) tables[o.ObjectId] = t = snapshot!.Objects.First(x => x.Id == o.ObjectId);
-            return new DriverColumn(t!.Schema, t.Name, null);
-        })]);
+            // The server gives the column by its number: the name is the metadata's, and the result's own name tells when it is old.
+            return new DriverColumn(t!.Schema, t.Name, null, o.Column, columns[i].ColumnName);
+        })], reach);
     }
 
     /// <summary>The origins RowDescription gives; <paramref name="isUserTable"/> says which table OIDs a snapshot should hold.</summary>

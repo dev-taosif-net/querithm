@@ -195,7 +195,40 @@ public sealed class CockroachDbProvider : IDbProvider
     /// does not hold yet is called stale in that range rather than from PostgreSQL's 16384.
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        PostgresProvider.Proven(Querithm.Intelligence.PgSql.PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId);
+        scope == IDbProvider.NamesUnknown ? new TracedOrigins(null, "this connection may look tables up in other schemas, and the server did not say which table the name means there")
+            : PostgresProvider.Proven(PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId, Reach(columns, scope));
+
+    public bool ChangesNames(string batchText) => PgResultShape.ChangesNames(batchText);
+
+    /// <summary>
+    /// Which table each name of the statement is on this connection now. CockroachDB plans a view as its query, so a view the
+    /// metadata does not hold (made a moment ago, or first on a search_path that was set) gives the columns of the tables
+    /// under it, one of which may have the view's own name. to_regclass answers NULL for a name it does not find: nothing
+    /// here fails inside the user's transaction.
+    /// </summary>
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        if (PgResultShape.CockroachTables(batchText) is not { } tables || tables.Count > 64) return IDbProvider.NamesUnknown;
+        if (tables.Count == 0) return null;
+        await using var cmd = ((NpgsqlConnection)connection).CreateCommand();
+        cmd.CommandTimeout = 10;
+        cmd.CommandText = $"SELECT {string.Join(", ", tables.Select((_, i) => $"COALESCE(to_regclass(${i + 1})::oid::int8, 0)"))}";
+        static string Quoted(string n) => "\"" + n.Replace("\"", "\"\"") + "\"";
+        foreach (var (schema, name) in tables) cmd.Parameters.Add(new NpgsqlParameter { Value = (schema == null ? "" : Quoted(schema) + ".") + Quoted(name) });
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown;
+        return string.Join('\0', tables.Select((t, i) => $"{r.GetInt64(i)}:{t.Schema}.{t.Name}"));
+    }
+
+    static Func<string?, string, int, string?>? Reach(IReadOnlyList<DbColumn> columns, string? names)
+    {
+        if (names == null) return null;
+        var ids = new Dictionary<string, uint>(StringComparer.Ordinal);
+        foreach (var entry in names.Split('\0'))
+            if (entry.IndexOf(':') is > 0 and var at && uint.TryParse(entry.AsSpan(0, at), out var id)) ids[entry[(at + 1)..]] = id;
+        return (schema, name, column) => ids.TryGetValue($"{schema}.{name}", out var id) && id != 0 && columns[column] is Npgsql.Schema.NpgsqlDbColumn c && c.TableOID == id ? null
+            : $"{name} is another table or a view here than the one these columns come from (SET search_path, or an object made a moment ago)";
+    }
 
     /// <summary>CockroachDB's first user descriptor id, and where its virtual catalog tables' ids begin (v26.2).</summary>
     const uint FirstUserId = 100, FirstVirtualId = 4_000_000_000;

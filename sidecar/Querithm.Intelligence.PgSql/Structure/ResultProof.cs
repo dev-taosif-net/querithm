@@ -5,8 +5,11 @@ using Querithm.Intelligence.PgSql.Completion;
 
 namespace Querithm.Intelligence.PgSql.Structure;
 
-/// <summary>What the driver says of one result column: the table it names, its schema (or database), and the FROM alias where the protocol gives one.</summary>
-public readonly record struct DriverColumn(string? Schema, string? Table, string? Alias);
+/// <summary>
+/// What the driver says of one result column: the table it names, its schema (or database), the FROM alias where the protocol
+/// gives one, the table's column (<paramref name="Column"/>) and the name the result gives it (<paramref name="Name"/>).
+/// </summary>
+public readonly record struct DriverColumn(string? Schema, string? Table, string? Alias, string? Column = null, string? Name = null);
 
 /// <summary>
 /// The proof that a result row shows one row of the table the grid would edit. The drivers of PostgreSQL, CockroachDB, MySQL,
@@ -23,6 +26,12 @@ public readonly record struct DriverColumn(string? Schema, string? Table, string
 /// shown. <see cref="Keep"/> then holds the driver's answer against that, column by column: a column the text computes is
 /// locked whatever the driver says of it, and a table the text does not name refuses the whole result (a view the metadata
 /// does not hold yet).
+/// </para>
+/// <para>
+/// Both sides must say the same (third review, 2026-12-16): a column is the table's only where the text gives a name of the
+/// table's own and the driver names that column. A table never says "I have no such column", and a subquery says so only when
+/// every name it gives is known (<see cref="Certain"/>): <c>SELECT e.id, boss FROM emp e JOIN (…) m</c> is emp's column for
+/// the text when the reading of m missed a name, and emp.name for the driver — so it is neither's, and locked.
 /// </para>
 /// </summary>
 public sealed class ResultProof
@@ -55,13 +64,16 @@ public sealed class ResultProof
     public const string NotASelect = "only the rows of a SELECT, or of an INSERT or UPDATE with RETURNING, can be traced to a table";
     public const string Deleted = "the statement deleted these rows";
     public const string AnotherTime = "the query may read rows as they were at another time, not as they are now";
-    const string Through = "its columns come through a subquery or CTE in FROM, and the server does not say which table's";
+    const string Through = "some of its columns come through a subquery or CTE in FROM, and the server does not say which table they are from";
+    const string NotSaid = "the server does not say which table the columns of a subquery or CTE in FROM come from — query the table itself to edit its rows";
+    const string Partition = "the query reads a partition by name, and a partition may hold old versions of rows (MariaDB) — leave PARTITION out to edit the rows";
     const string Calculated = "its columns are computed in the query";
     const string Beside = "the query reads a LATERAL subquery, whose columns may be those of a table beside it";
 
     /// <summary>One use of a table: the FROM items that lead to it, and how the statement names it.</summary>
     /// <param name="Written">The name without its quotes, in the statement's case.</param>
-    sealed record Leaf(string Path, string? Schema, string Name, string Written, string Label);
+    /// <param name="Column">The table's column as the text names it; null: a star's, so any of its columns under its own name.</param>
+    sealed record Leaf(string Path, string? Schema, string Name, string Written, string Label, string? Column);
 
     /// <summary>
     /// A select item: the table uses whose column it may be. <see cref="Doubt"/>: what it is cannot be told, and why. Neither:
@@ -111,6 +123,35 @@ public sealed class ResultProof
         return proof;
     }
 
+    /// <summary>A statement longer than this, or nested deeper, is not proven: the proof runs while the first rows wait.</summary>
+    public const int MaxText = 500_000;
+    const int MaxTokens = 50_000, MaxNesting = 200;
+    public const string TooLong = "the statement is too long or nested too deeply for Querithm to tell which row of the table each result row is";
+
+    static int Nesting(IReadOnlyList<PgToken> code)
+    {
+        var (depth, most) = (0, 0);
+        foreach (var t in code)
+            if (P(t, "(")) most = Math.Max(most, ++depth);
+            else if (P(t, ")")) depth--;
+        return most;
+    }
+
+    /// <summary>
+    /// The tables a statement names, as it names them, in every query of it: what a provider asks the server about before the
+    /// statement runs where the connection may read names its own way. Null when the statement is not read.
+    /// </summary>
+    public static IReadOnlyList<(string? Schema, string Name)>? Tables(IReadOnlyList<PgToken> code, PgCompletionRules rules)
+    {
+        if (code.Count == 0 || code.Count > MaxTokens || Nesting(code) > MaxNesting) return null;
+        if (code[0].Is("TABLE"))
+        {
+            var table = new ResultProof(rules, Tracing.ByTable, null);
+            return table.Table(code) == null && table._middle is [{ Leaves: [var leaf] }] ? [(leaf.Schema, leaf.Name)] : null;
+        }
+        return [.. StatementScope.Read(code, rules).Items.Where(i => i is { Kind: ScopeItemKind.Table, Name: not null }).Select(i => (i.Schema, i.Name!)).Distinct()];
+    }
+
     static int ClosesAt(IReadOnlyList<PgToken> code, int open, int end)
     {
         var depth = 0;
@@ -131,11 +172,16 @@ public sealed class ResultProof
     string? Prove(IReadOnlyList<PgToken> code)
     {
         if (code.Count == 0) return NotASelect;
+        if (code.Count > MaxTokens || Nesting(code) > MaxNesting) return TooLong;
         var predicted = _tracing == Tracing.Predicted;
         var first = code[0];
         if (first.Is("DELETE")) return Deleted;
         if (!predicted)
         {
+            // (SELECT …) LIMIT 2, (SELECT …) UNION (SELECT …)
+            if (P(first, "(") && code.Count > 1 && (code[1].Is("SELECT") || code[1].Is("WITH") || code[1].Is("TABLE") || P(code[1], "(")))
+                return ClosesAt(code, 0, code.Count) is > 0 and var close && close + 1 < code.Count && _rules.SetOperators.Contains(code[close + 1].Text)
+                    ? $"the query combines several queries ({code[close + 1].Text.ToUpperInvariant()})" : "the query stands in brackets — leave them out to edit its rows";
             // FETCH, EXECUTE, CALL, EXPLAIN, SHOW …: the rows are another statement's, whose text is not here.
             if (!(first.Is("SELECT") || first.Is("WITH") || first.Is("TABLE") || first.Is("INSERT") || first.Is("REPLACE") || first.Is("UPSERT") || first.Is("UPDATE"))) return NotASelect;
             if (Odd(code)) return NotRead;
@@ -155,7 +201,7 @@ public sealed class ResultProof
                 foreach (var one in level.Operands)
                 {
                     if (one.Unread >= 0) return NotRead;
-                    if (!Current(one)) return AnotherTime;
+                    if (Past(one) is { } past) return past;
                     if (!ReferenceEquals(level, top) && one.Verb is QueryVerb.Insert or QueryVerb.Update or QueryVerb.Delete or QueryVerb.Merge)
                         return "the statement also changes rows, so the ones shown may be as they were before it";
                 }
@@ -216,8 +262,8 @@ public sealed class ResultProof
         return false;
     }
 
-    /// <summary>Nothing the operand says about a table makes it give other rows than the table's current ones. What is not known to be harmless is not taken for it.</summary>
-    bool Current(QueryOperand op)
+    /// <summary>Why what the operand says about a table may make it give other rows than the table's current ones; null when it does not. What is not known to be harmless is not taken for it.</summary>
+    string? Past(QueryOperand op)
     {
         foreach (var at in op.Modifiers)
         {
@@ -231,9 +277,9 @@ public sealed class ResultProof
                 Dialect.Sqlite => t.Is("INDEXED") || t.Is("NOT"),
                 _ => false,
             };
-            if (!harmless) return false;
+            if (!harmless) return _dialect == Dialect.MySql && t.Is("PARTITION") ? Partition : AnotherTime;
         }
-        return true;
+        return null;
     }
 
     /// <summary><c>TABLE [ONLY] s.t [ORDER BY … | LIMIT …]</c>: every column of the table.</summary>
@@ -252,7 +298,7 @@ public sealed class ResultProof
         if (View(schema, names[^1]) is { } view) return view;
         // TABLE t UNION TABLE u ORDER BY … was caught above: only the words of a sort and a limit may follow the name.
         for (; i < code.Count; i++) if (code[i].Kind == PgTokenKind.Word && _rules.SetOperators.Contains(code[i].Text)) return NotRead;
-        _middle.Add(new Output(null, true, [new Leaf("", schema, names[^1], names[^1], names[^1])], null));
+        _middle.Add(new Output(null, true, [new Leaf("", schema, names[^1], names[^1], names[^1], null)], null));
         return null;
     }
 
@@ -283,13 +329,29 @@ public sealed class ResultProof
     /// <param name="beside">Its names may be columns of a table beside it (LATERAL).</param>
     List<Output>? Outputs(QueryOperand op, string path, bool beside, int depth)
     {
+        // Asked once per column that comes through the query: read once (a path leads to one query).
+        if (!_outputs.TryGetValue(path, out var known)) _outputs[path] = known = Read(op, path, beside, depth);
+        return known;
+    }
+
+    readonly Dictionary<string, List<Output>?> _outputs = new(StringComparer.Ordinal);
+
+    List<Output>? Read(QueryOperand op, string path, bool beside, int depth)
+    {
+        Tier2Cancellation.Check(0);
         var dml = op.Verb is QueryVerb.Insert or QueryVerb.Update;
         // DuckDB: FROM t alone is SELECT * FROM t.
-        if (_dialect == Dialect.DuckDb && op.Clause(ClauseKind.SelectList) == null && op.Clause(ClauseKind.From) != null && Sources(op) is { } all) return [Join(null, true, all.Select(i => Of(i, path, null, depth)!), null)];
+        if (_dialect == Dialect.DuckDb && op.Clause(ClauseKind.SelectList) == null && op.Clause(ClauseKind.From) != null && Sources(op) is { } all) return [Join(null, true, all.Select(i => Of(i, path, null, depth, false)!), null)];
         if (op.Clause(dml ? ClauseKind.Returning : ClauseKind.SelectList) is not { } list || list.Start >= list.End || !dml && !Plain(op)) return null;
         if (dml && _scope.TokenAt(list.Start).Is("WITH")) return null; // PostgreSQL 18: RETURNING WITH (OLD AS o)
         if (Sources(op) is not { } items) return null;
-        var doubt = dml ? null : Grouped(op, list, items);
+        var mixed = new HashSet<ScopeItem>();
+        var doubt = dml ? null : Grouped(op, list, items, mixed);
+        // Several tables joined by the columns they share: whose column a bare name is takes every name of every source.
+        var merges = op.MergesColumns && items.Exists(i => i.Kind != ScopeItemKind.Table);
+        Output? Part(ScopeItem i, string? column) => Of(i, path, column, depth, beside) is not { } of ? null : mixed.Contains(i) ? Output.Unknown(of.Name, of.Many, depth == 0 ? AnyOfGroup : GroupedInside) : of;
+        // SQLite: rowid is the name of its INTEGER PRIMARY KEY too; with one table there is nothing else it could be.
+        string? Own(string column) => _dialect == Dialect.Sqlite && items is [{ Kind: ScopeItemKind.Table }] && RowId.Contains(column) ? null : column;
         // SQLite gives e.mgr, and so e.*, the other side's value after a RIGHT JOIN … USING (mgr).
         if (_dialect == Dialect.Sqlite && op.MergesColumns && Keeps(op)) doubt = "a RIGHT or FULL JOIN with USING may show the other table's value in a column of this one";
         var result = new List<Output>();
@@ -304,17 +366,17 @@ public sealed class ResultProof
             switch (item.Kind)
             {
                 case SelectItemKind.Star:
-                    result.Add(Join(null, true, items.Select(i => Of(i, path, null, depth)!), doubt));
+                    result.Add(Join(null, true, items.Select(i => Part(i, null)!), doubt));
                     break;
                 case SelectItemKind.QualifiedStar:
-                    result.Add(Named(item.Chain, item.Chain.Count) is { } starred ? Join(null, true, [Of(starred, path, null, depth)!], doubt) : Output.Unknown(null, true, NotRead));
+                    result.Add(Named(item.Chain, item.Chain.Count) is { } starred ? Join(null, true, [Part(starred, null)!], doubt) : Output.Unknown(null, true, NotRead));
                     break;
                 case SelectItemKind.Column when item.Chain.Count > 1:
-                    result.Add(Named(item.Chain, item.Chain.Count - 1) is { } one && Of(one, path, _scope.NameOf(item.Chain[^1]), depth) is { } of ? Join(name, false, [of], doubt) : Output.Unknown(name, false, beside ? Beside : NotRead));
+                    result.Add(Named(item.Chain, item.Chain.Count - 1) is { } one && Part(one, Own(_scope.NameOf(item.Chain[^1]))) is { } of ? Join(name, false, [of], doubt) : Output.Unknown(name, false, beside ? Beside : NotRead));
                     break;
                 case SelectItemKind.Column:
                     // A bare name may be any item's that has it, and in a LATERAL query one beside it.
-                    result.Add(beside ? Output.Unknown(name, false, Beside) : Join(name, false, items.Select(i => Of(i, path, _scope.NameOf(item.Chain[0]), depth)).OfType<Output>(), doubt));
+                    result.Add(beside ? Output.Unknown(name, false, Beside) : merges ? Output.Unknown(name, false, Through) : Join(name, false, items.Select(i => Part(i, Own(_scope.NameOf(item.Chain[0])))).OfType<Output>(), doubt));
                     break;
                 case SelectItemKind.Expression when !Spreads(item):
                     result.Add(Computed(item) ? Output.Computed(name) : Output.Unknown(name, false, Calculated));
@@ -363,13 +425,20 @@ public sealed class ResultProof
     }
 
     /// <summary>What the column <paramref name="column"/> of a FROM item may be; null when the item certainly has none of that name. Without a name: all its columns, for a star.</summary>
-    Output? Of(ScopeItem item, string path, string? column, int depth)
+    /// <param name="inside">The query that reads it is LATERAL, or inside one: so is every query inside it.</param>
+    Output? Of(ScopeItem item, string path, string? column, int depth, bool inside)
     {
         var many = column == null;
         if (++_steps > MaxSteps) return Output.Unknown(column, many, Through);
         path = $"{path}/{(item.Chain.Count > 0 ? item.Chain[0] : item.Inner.Start)}";
         if (item.Kind == ScopeItemKind.Table)
-            return View(item.Schema, item.Name!) is { } view ? Output.Unknown(column, many, view) : new Output(column, many, [new Leaf(path, item.Schema, item.Name!, _scope.TokenAt(item.NameIndex) is { Kind: PgTokenKind.Word } word ? word.Text : item.Name!, item.Alias ?? item.Name!)], null);
+        {
+            if (View(item.Schema, item.Name!) is { } view) return Output.Unknown(column, many, view);
+            // emp e (a, b): the names are the statement's own.
+            if (item.ColumnNames != null) return Output.Unknown(column, many, "the query gives the table's columns other names in FROM");
+            if (column != null && Lacks(item, column)) return null;
+            return new Output(column, many, [new Leaf(path, item.Schema, item.Name!, _scope.TokenAt(item.NameIndex) is { Kind: PgTokenKind.Word } word ? word.Text : item.Name!, item.Alias ?? item.Name!, column)], null);
+        }
         if (item.Kind == ScopeItemKind.Function)
             // CockroachDB plans a SQL function as its query, MySQL reads one as a derived table.
             return _dialect == Dialect.CockroachDb || _tracing == Tracing.ByAlias ? Output.Unknown(column, many, "the query reads a function, whose rows may be another table's") : Output.Computed(column, many);
@@ -381,31 +450,86 @@ public sealed class ResultProof
         if (level.Operands is not [{ Verb: QueryVerb.Select } op]) return level.Operands.Count > 1 && level.Operands[0].InSetOperation ? Output.Unknown(column, many, Combined(level)) : unknown;
         // WITH w AS ( … ) SEARCH … SET o / CYCLE … SET c adds columns.
         if (item.Inner.End + 1 < _scope.Last && _scope.TokenAt(item.Inner.End + 1) is var after && (after.Is("SEARCH") || after.Is("CYCLE"))) return unknown;
-        var beside = item.Inner.Start >= _scope.First + 2 && _scope.TokenAt(item.Inner.Start - 2).Is("LATERAL");
+        // A CTE's body stands outside the query that reads it, but inside the one that defines it: LATERAL (WITH q AS (…) …).
+        var beside = inside || item.Inner.Start >= _scope.First + 2 && _scope.TokenAt(item.Inner.Start - 2).Is("LATERAL") || Enclosed(item.Inner.Start);
         if (Outputs(op, path, beside, depth + 1) is not { } outputs) return unknown;
         if (many) return _tracing == Tracing.ByAlias ? unknown : Join(null, true, outputs, null);
-        if ((item.ColumnNames ?? (item.Kind == ScopeItemKind.CteReference ? CteColumns(item.CteIndex) : null)) is { } names)
+        // w (a, b) AS ( … ), then w AS x (a): each list names the first columns, by position.
+        if (item.Kind == ScopeItemKind.CteReference && HasColumnList(item.CteIndex))
         {
-            // x (a, b): the names by position.
+            if (CteColumns(item.CteIndex) is not { } listed || listed.Count != outputs.Count || outputs.Exists(o => o.Many)) return unknown;
+            outputs = [.. outputs.Select((o, i) => o with { Name = listed[i] })];
+        }
+        if (item.ColumnNames is { } names)
+        {
             if (outputs.Exists(o => o.Many) || names.Count > outputs.Count) return unknown;
             outputs = [.. outputs.Select((o, i) => i < names.Count ? o with { Name = names[i] } : o)];
         }
         // A column without a name of its own has the engine's (count, case, ?column?): it may be this one.
         var may = outputs.Where(o => o.Many || o.Name == null || Same.Equals(o.Name, column)).ToList();
-        if (may.Count == 0) return null;
-        return _tracing == Tracing.ByAlias || may.Exists(o => !o.Many && o.Name == null) ? unknown : Join(column, false, may, null);
+        // "It has no such column" only where every name it gives is known; otherwise the name may be one of its.
+        if (may.Count == 0) return Certain(outputs) ? null : unknown;
+        if (_tracing == Tracing.ByAlias || may.Exists(o => !o.Many && o.Name == null) || !Certain(outputs)) return unknown;
+        var joined = Join(column, false, may, null);
+        // Through a star the table's own name comes out.
+        return joined with { Leaves = [.. joined.Leaves.Select(l => l.Column == null ? l with { Column = column } : l)] };
     }
 
-    /// <summary>The names of a CTE's column list, or null without one.</summary>
+    /// <summary>The names a subquery gives are exactly the ones read: none written as a string, cut by the server, or changed because two are alike.</summary>
+    bool Certain(List<Output> outputs)
+    {
+        var seen = new HashSet<string>(Same);
+        foreach (var o in outputs)
+        {
+            if (o.Many || o.Name == null) continue; // said on its own
+            // SQLite calls the second of two equal names "name:1"; PostgreSQL cuts a name at 63 bytes.
+            if (!seen.Add(o.Name) || o.Name.Contains(':') || o.Name == UnknownName || _dialect is Dialect.Pg or Dialect.CockroachDb && System.Text.Encoding.UTF8.GetByteCount(o.Name) > 63) return false;
+        }
+        return true;
+    }
+
+    /// <summary>The cached table has no column of that name. (A cache that is behind costs nothing: the driver must name the column too.)</summary>
+    bool Lacks(ScopeItem item, string column) =>
+        _snapshot != null && _tracing != Tracing.Predicted && Cached(item) is [{ Columns: { Length: > 0 } columns }] && !columns.Any(c => Same.Equals(c.Name, column)) && !RowId.Contains(column);
+
+    List<SnapObject> Cached(ScopeItem item) =>
+        [.. Relations.Of(_snapshot!).Tables[item.Name!].Where(o => item.Schema == null || Same.Equals(o.Schema, item.Schema)).Take(2)];
+
+    static readonly HashSet<string> RowId = Words("ROWID OID _ROWID_");
+
+    List<(int Open, int Close)>? _lateral;
+
+    /// <summary>The query that starts at <paramref name="start"/> stands inside a LATERAL one.</summary>
+    bool Enclosed(int start)
+    {
+        if (_lateral == null)
+        {
+            _lateral = [];
+            for (var i = _scope.First + 1; i < _scope.Last; i++)
+                if (_scope.TokenAt(i - 1).Is("LATERAL") && _scope.TokenAt(i).IsP("(")) _lateral.Add((i, _structure.CloseOf(i)));
+        }
+        return _lateral.Exists(l => l.Open < start && l.Close > start);
+    }
+
+    bool HasColumnList(int name) => name >= 0 && name + 1 < _scope.Last && _scope.TokenAt(name + 1).IsP("(");
+
+    /// <summary>The names of a CTE's column list; null when one of them is not a plain name (SQLite takes strings).</summary>
     List<string>? CteColumns(int name)
     {
-        if (name < 0 || name + 1 >= _scope.Last || !_scope.TokenAt(name + 1).IsP("(")) return null;
         var names = new List<string>();
-        for (var i = name + 2; i < _structure.CloseOf(name + 1); i++) if (_scope.TokenAt(i).IsIdent) names.Add(_scope.NameOf(i));
+        var close = _structure.CloseOf(name + 1);
+        for (var i = name + 2; i < close; i += 2)
+        {
+            if (!_scope.TokenAt(i).IsIdent || i + 1 < close && !_scope.TokenAt(i + 1).IsP(",")) return null;
+            names.Add(_scope.NameOf(i));
+        }
         return names;
     }
 
-    string? Label(int i) => _scope.TokenAt(i) is { IsIdent: true } ? _scope.NameOf(i) : _scope.TokenAt(i) is { Kind: PgTokenKind.String, Length: > 2 } s ? s.Text[1..^1] : null;
+    /// <summary>A name that is there and cannot be told.</summary>
+    const string UnknownName = "\0";
+
+    string? Label(int i) => _scope.TokenAt(i) is { IsIdent: true } ? _scope.NameOf(i) : _scope.TokenAt(i).Kind == PgTokenKind.String ? UnknownName : null;
 
     /// <summary>A RIGHT or FULL join keeps rows its left side has none for.</summary>
     bool Keeps(QueryOperand op)
@@ -454,7 +578,8 @@ public sealed class ResultProof
     /// ONLY_FULL_GROUP_BY) and SQLite show a column of any row of the group — unless the group is one row, when GROUP BY holds
     /// the table's primary key. PostgreSQL and CockroachDB refuse such a query themselves.
     /// </summary>
-    string? Grouped(QueryOperand op, QueryClause list, List<ScopeItem> items)
+    /// <param name="mixed">The items of which a row shows any of the group's: their key is not in GROUP BY. The others' columns stand.</param>
+    string? Grouped(QueryOperand op, QueryClause list, List<ScopeItem> items, HashSet<ScopeItem> mixed)
     {
         var strict = _dialect is not (Dialect.MySql or Dialect.Sqlite);
         if (op.Clause(ClauseKind.GroupBy) is not { } by)
@@ -467,32 +592,35 @@ public sealed class ResultProof
             if (_scope.TokenAt(i) is { Kind: PgTokenKind.Word } t && GroupWords.Contains(t.Text) && !(i > by.Start && _scope.TokenAt(i - 1).IsP(".")))
                 return "ROLLUP, CUBE and GROUPING SETS show NULL where the row has a value";
         if (strict) return null;
-        const string any = "GROUP BY does not name the table's primary key, so a row may show the values of several";
         var grouped = _structure.ReferencesOf(by).Where(r => Alone(by, r)).ToList();
         foreach (var item in items)
-        {
-            if (item.Kind != ScopeItemKind.Table) return any;
-            // A table the metadata does not hold gives no origin, so nothing of it is edited before newer metadata is read.
-            if (_snapshot == null) return null;
-            var tables = _snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && Same.Equals(o.Name, item.Name) && (item.Schema == null || Same.Equals(o.Schema, item.Schema))).Take(2).ToList();
-            if (tables.Count == 0) continue;
-            if (tables is not [{ Columns: { } columns }] || !columns.Any(c => c.Pk)) return any;
-            foreach (var column in columns)
-                if (column.Pk && !grouped.Exists(r => Same.Equals(_scope.NameOf(r.NameIndex), column.Name) && (r.Chain.Count == 1 ? items.Count == 1 : ReferenceEquals(Qualified(items, r.Chain, r.Chain.Count - 1), item)))) return any;
-        }
+            if (!Whole(item)) mixed.Add(item);
         return null;
+
+        bool Whole(ScopeItem item)
+        {
+            if (item.Kind != ScopeItemKind.Table) return false;
+            // A table the metadata does not hold gives no origin, so nothing of it is edited before newer metadata is read.
+            if (_snapshot == null || Cached(item) is not { Count: > 0 } tables) return true;
+            if (tables is not [{ Columns: { } columns }] || !columns.Any(c => c.Pk)) return false;
+            return columns.All(c => !c.Pk || grouped.Exists(r => Same.Equals(_scope.NameOf(r.NameIndex), c.Name)
+                && (r.Chain.Count == 1 ? items.Count == 1 : ReferenceEquals(Qualified(items, r.Chain, r.Chain.Count - 1), item))));
+        }
     }
+
+    const string GroupedInside = "a subquery in FROM groups its rows — write the columns of the table instead of * to edit them";
+    const string AnyOfGroup = "GROUP BY does not name the table's primary key, so a row may show the values of several";
 
     /// <summary>The reference is a whole item of the clause.</summary>
     bool Alone(QueryClause c, ColumnReference r) =>
         (r.Chain[0] == c.Start || _scope.TokenAt(r.Chain[0] - 1).IsP(",")) && (r.NameIndex + 1 >= c.End || _scope.TokenAt(r.NameIndex + 1).IsP(","));
 
     /// <summary>A snapshot's views and the names of its tables. Built once per snapshot: a schema of thousands of objects was walked for every result (review 2026-12-16).</summary>
-    sealed record Relations(ILookup<string, SnapObject> Views, HashSet<string> Tables)
+    sealed record Relations(ILookup<string, SnapObject> Views, ILookup<string, SnapObject> Tables)
     {
         static readonly ConditionalWeakTable<SchemaSnapshot, Relations> Cache = new();
         public static Relations Of(SchemaSnapshot snapshot) => Cache.GetValue(snapshot, static s =>
-            new(s.Objects.Where(o => o.Kind == ObjectKind.View).ToLookup(o => o.Name, Same), s.Objects.Where(o => o.Kind == ObjectKind.Table).Select(o => o.Name).ToHashSet(Same)));
+            new(s.Objects.Where(o => o.Kind == ObjectKind.View).ToLookup(o => o.Name, Same), s.Objects.Where(o => o.Kind == ObjectKind.Table).ToLookup(o => o.Name, Same)));
     }
 
     /// <summary>
@@ -517,17 +645,22 @@ public sealed class ResultProof
     /// <paramref name="origins"/> as far as the statement confirms them: none for a column the text computes or cannot place, and
     /// none at all when the result is not the one the text describes.
     /// </summary>
-    /// <param name="driver">What the driver says of each column: its table is held against the statement's.</param>
-    public TracedOrigins Keep(TracedOrigins origins, IReadOnlyList<DriverColumn> driver)
+    /// <param name="driver">What the driver says of each column: its table and column are held against the statement's.</param>
+    /// <param name="reach">
+    /// Whether the table a column names is the one the statement's name reaches on the connection: its schema and name as
+    /// written and the result column's index; the reason when it is not, or cannot be told.
+    /// </param>
+    public TracedOrigins Keep(TracedOrigins origins, IReadOnlyList<DriverColumn> driver, Func<string?, string, int, string?>? reach = null)
     {
         if (Refusal != null) return new TracedOrigins(null, Refusal);
         if (origins.Columns is not { } columns) return origins;
         if (_middle.Count == 0 ? columns.Length != _left.Count : columns.Length < _left.Count + _right.Count) return new TracedOrigins(null, NotRead);
         List<Leaf>? between = null;
         var kept = new ColumnOrigin?[columns.Length];
+        var behind = false;
         for (var i = 0; i < columns.Length; i++)
         {
-            var (schema, table, alias) = driver[i];
+            var (schema, table, alias, column, name) = driver[i];
             if (columns[i] == null || string.IsNullOrEmpty(table)) continue;
             var output = i < _left.Count ? _left[i] : i >= columns.Length - _right.Count ? _right[i - (columns.Length - _right.Count)] : null;
             if (output is { Leaves.Count: 0 }) continue; // computed, or not placed
@@ -536,10 +669,19 @@ public sealed class ResultProof
             // the column may be of is known to be one does its name say which.
             if (leaves.Count > 1 && _snapshot != null && leaves.FirstOrDefault(l => !Relations.Of(_snapshot).Tables.Contains(l.Name)) is { } unknown)
                 return new TracedOrigins(null, $"{unknown.Written} is not in this database's cached metadata, so which columns are its is not known", Stale: true);
-            if (!leaves.Any(l => Same.Equals(l.Name, table) && (l.Schema == null || string.IsNullOrEmpty(schema) || Same.Equals(l.Schema, schema)) && (string.IsNullOrEmpty(alias) || Same.Equals(l.Label, alias))))
-                return new TracedOrigins(null, $"the rows of {table} come through a view", Stale: true);
-            kept[i] = columns[i];
+            var same = leaves.Where(l => Same.Equals(l.Name, table) && (l.Schema == null || string.IsNullOrEmpty(schema) || Same.Equals(l.Schema, schema)) && (string.IsNullOrEmpty(alias) || Same.Equals(l.Label, alias))).ToList();
+            if (same.Count == 0) return new TracedOrigins(null, $"the rows of {table} come through a view", Stale: true);
+            if (reach?.Invoke(same[0].Schema, same[0].Name, i) is { } other) return new TracedOrigins(null, other);
+            // The column too, by the name each side gives it. Under a star the result's own name is the column's.
+            if (string.IsNullOrEmpty(column)) continue;
+            if (same.Exists(l => l.Column is { } asked && _rules.Names.Equals(asked, column))) kept[i] = columns[i];
+            else if (same.Exists(l => l.Column == null))
+            {
+                if (_rules.Names.Equals(name, column)) kept[i] = columns[i];
+                else behind = true; // renamed since the metadata was read, or on the way out of a subquery
+            }
         }
-        return origins with { Columns = kept };
+        if (!behind && origins.Why == null && Array.TrueForAll(kept, k => k == null) && _left.Concat(_middle).Concat(_right).Any(o => o.Leaves.Any(l => l.Path.LastIndexOf('/') > 0))) return new TracedOrigins(kept, NotSaid);
+        return behind ? new TracedOrigins(kept, origins.Why ?? "a column's name is not the one in this database's cached metadata", Stale: true) : origins with { Columns = kept };
     }
 }

@@ -251,9 +251,42 @@ public sealed partial class SqlServerProvider : IDbProvider
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) =>
         snapshot == null ? null : ResultSources.Refusal(batchText, snapshot, resultInBatch);
 
+    public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) =>
+        snapshot == null ? null : ResultSources.Results(batchText, snapshot, resultInBatch);
+
+    public bool ChangesNames(string batchText) => ResultSources.ChangesNames(batchText);
+
+    const int MaxAsked = 64;
+
+    /// <summary>
+    /// What each table name of the batch is for the connection's user now: its kind and its schema, as OBJECT_ID finds it (an
+    /// unqualified name in the user's default schema, then in dbo). One SELECT without a side effect on the user's transaction.
+    /// </summary>
+    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    {
+        if (ResultSources.Tables(batchText) is not { } tables || tables.Count > MaxAsked) return IDbProvider.NamesUnknown;
+        if (tables.Count == 0) return null;
+        static string Quoted(string n) => "[" + n.Replace("]", "]]") + "]";
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandTimeout = 10;
+        cmd.CommandText = "SELECT " + string.Join(", ", tables.Select((_, i) => $"(SELECT RTRIM(o.type) + '.' + SCHEMA_NAME(o.schema_id) FROM sys.objects o WHERE o.object_id = OBJECT_ID(@n{i}))"));
+        for (var i = 0; i < tables.Count; i++)
+            cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (tables[i].Schema is { } s ? Quoted(s) + "." : "") + Quoted(tables[i].Name) });
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown; // SET FMTONLY, SHOWPLAN, ROWCOUNT
+        return string.Join('\0', tables.Select((t, i) => $"{t.Name}\u0002{(r.IsDBNull(i) ? "" : r.GetString(i))}\u0002{t.Schema}"));
+    }
+
+    /// <summary>The database the connection is in as the result set starts (the driver follows USE), then what <see cref="ReadNamesAsync"/> said.</summary>
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names == null ? connection.Database : connection.Database + "\0" + names;
+
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
         if (snapshot == null) return TracedOrigins.None;
+        var said = scope?.Split('\0') ?? [""];
+        if (said[0].Length > 0 && !string.Equals(said[0], snapshot.Database, StringComparison.OrdinalIgnoreCase))
+            return new TracedOrigins(null, $"the batch reads database {said[0]} here (USE), not this tab's database ({snapshot.Database})");
+        if (said is [_, IDbProvider.NamesUnknown]) return new TracedOrigins(null, "what the names of this query's tables mean on this connection now could not be read");
         var traced = ResultSources.Trace(batchText, snapshot, resultInBatch);
         if (traced.Columns is not { } predicted) return new TracedOrigins(null, traced.Why, traced.Stale);
         // The prediction is checked against what the server returned. A difference means the cached columns are not the
@@ -265,6 +298,12 @@ public sealed partial class SqlServerProvider : IDbProvider
             return new TracedOrigins(null, traced.Tables != null
                 ? $"the columns this query returned are not the ones cached for {traced.Tables} — name the columns instead of * if the table has hidden columns"
                 : "the columns this query returned are not the ones Querithm predicted from the batch", Stale: true);
+        // After EXECUTE AS, sp_rename and the like: each name must still be the table the metadata has under it.
+        var bare = said.Length > 1 && ResultSources.ReadsBareTable(batchText, snapshot, resultInBatch);
+        if (said.Length > 1)
+            foreach (var table in predicted.Select(x => x.Origin?.ObjectId).OfType<long>().Distinct().Select(id => snapshot.Objects.First(o => o.Id == id)))
+                if (said.Skip(1).Select(n => n.Split('\u0002')).FirstOrDefault(n => (n[2].Length > 0 || bare) && string.Equals(n[0], table.Name, StringComparison.OrdinalIgnoreCase) && !string.Equals(n[1], $"U.{table.Schema}", StringComparison.OrdinalIgnoreCase)) != null)
+                    return new TracedOrigins(null, $"{table.Name} is not {table.Schema}.{table.Name} on this connection now (EXECUTE AS, or an object renamed or made a moment ago)", Stale: true);
         return new TracedOrigins(predicted.Select(x => x.Origin).ToArray(), traced.Why, traced.Stale);
     }
 

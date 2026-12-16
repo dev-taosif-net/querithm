@@ -51,7 +51,7 @@ public static class DuckDbResultSources
     /// <param name="Database">current_database().</param>
     /// <param name="Schema">current_schema().</param>
     /// <param name="OneSchema">The search path names one schema at most.</param>
-    /// <param name="Hidden">The statement's bare table names that a temporary table or view has.</param>
+    /// <param name="Hidden">The statement's table names, bare or written <c>main.t</c>, that a temporary table or view has: DuckDB looks in temp.main for both (measured).</param>
     public sealed record Session(string Database, string Schema, bool OneSchema, IReadOnlySet<string> Hidden)
     {
         public string Write() => string.Join('\0', [Database, Schema, OneSchema ? "1" : "0", .. Hidden]);
@@ -60,13 +60,17 @@ public static class DuckDbResultSources
             text?.Split('\0') is [var database, var schema, var one, .. var hidden] ? new Session(database, schema, one == "1", hidden.ToHashSet(StringComparer.OrdinalIgnoreCase)) : null;
     }
 
-    /// <summary>The bare names of the tables a result's columns may come from: what a temporary table may hide.</summary>
+    /// <summary>Every table name of the statement, without its schema; null when it is not read.</summary>
+    public static IReadOnlyList<string>? AllTables(string statement) =>
+        statement.Length > ResultProof.MaxText ? null : ResultProof.Tables(Code(statement), DuckDbLanguageService.RulesFor("main"))?.Select(t => t.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>The names of the tables a result's columns may come from, bare or in schema main: what a temporary table may hide.</summary>
     public static IReadOnlyCollection<string> BareTables(string statement)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var operand in Read(statement).Structure.Levels[0].Operands)
             foreach (var item in operand.Items)
-                if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 }) names.Add(item.Name!);
+                if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 } or { Kind: ScopeItemKind.Table, Chain.Count: 2, Schema: "main" or "MAIN" or "Main" }) names.Add(item.Name!);
         return names;
     }
 
@@ -76,8 +80,14 @@ public static class DuckDbResultSources
         // database.schema.table says it all; anything shorter is read in the session's current database.
         if (item.Chain.Count < 3 && !names.Equals(session.Database, snapshot.Database))
             return new TraceSource(null, Why: $"the session uses database {session.Database} (USE), not this tab's — write {snapshot.Database}.schema.{item.Name} to edit it");
+        if (item.Chain.Count < 3 && (item.Chain.Count == 1 || names.Equals(item.Schema, "main")) && session.Hidden.Contains(item.Name!))
+        {
+            var saved = snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && names.Equals(o.Name, item.Name) && !names.Equals(o.Schema, "temp")).ToList();
+            return new TraceSource(null, Why: (saved.Find(o => names.Equals(o.Schema, item.Schema ?? session.Schema)) ?? saved.FirstOrDefault()) is { } table
+                ? $"a temporary table or view hides {item.Name} — write {snapshot.Database}.{table.Schema}.{table.Name} to edit the saved table of that name"
+                : $"{item.Name} is a temporary table or view — save its rows in a table to edit them in the grid");
+        }
         if (item.Chain.Count > 1) return Source(snapshot, item, session.Schema);
-        if (session.Hidden.Contains(item.Name!)) return new TraceSource(null, Why: $"a temporary table or view hides {item.Name} — write it with its schema to edit the table of that name");
         bool Has(string schema) => snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View && names.Equals(o.Name, item.Name) && names.Equals(o.Schema, schema));
         // After USE s a name s does not have is main's — unless s has got it since the metadata was read.
         if (!session.OneSchema || !Has(session.Schema) && Has("main")) return new TraceSource(null, Why: $"which schema's {item.Name} the search path reaches is not known — write it with its schema ({item.Name} alone is not enough)");
@@ -114,7 +124,7 @@ public static class DuckDbResultSources
 
     /// <summary>Why the result of this statement cannot be edited whatever its origins say: one table read twice, a set operator, another catalog's table; or null.</summary>
     public static string? EditRefusal(string statement, SchemaSnapshot? snapshot) =>
-        ResultProof.Read(Code(statement), DuckDbLanguageService.RulesFor("main"), ResultProof.Tracing.Predicted).Refusal ?? OtherCatalogRefusal(statement, snapshot);
+        statement.Length > ResultProof.MaxText ? ResultProof.TooLong : ResultProof.Read(Code(statement), DuckDbLanguageService.RulesFor("main"), ResultProof.Tracing.Predicted).Refusal ?? OtherCatalogRefusal(statement, snapshot);
 
     /// <summary>
     /// Why the result cannot be edited when it reads <c>catalog.schema.table</c> of another catalog than the session's (the
