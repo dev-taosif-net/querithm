@@ -1214,6 +1214,9 @@ stand in the expression (any at a SET target, an aggregate or a window function 
 the rest. The item says it is such a table where it is made (`Cand.source`), never the clause: GRANT's `ON orders` reads as a
 select list, and there the whole name must lead (`orders` before `orders_archive`). Of two tables in scope the one whose whole
 name is typed goes before the one it only starts, with its columns.
+The bare values an engine has (`current_user`, `true`, `ROWNUM`: keywords.ts `bareValues`) are listed for the same reason: typed
+whole they go before a column they start (`current_user_id`). A column of a table not in the query never leads at the whole name of
+a function the engine has.
 
 **What the statement wants (2026-12-16, completion Phase 2 slice 2).** A guess about what is meant, from what the place means
 in SQL; none of it is fitted to the benchmark, and none of it hides an item. With nothing typed it decides the order. With a

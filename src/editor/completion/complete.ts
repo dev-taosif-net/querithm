@@ -14,12 +14,12 @@ import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, object
 import { bestNames, NAME_INDEX_MIN, objectsOfKind, typoHits, type NameSlot } from "./nameIndex";
 import { bestMatch, keyRank, MATCH_NONE, MATCH_PREFIX, MATCH_SUBSTRING, MATCH_TYPO, matchRankLower, sortText, wordRank } from "./rank";
 import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
-import { startsWord } from "./recognise";
+import { isBuiltin, startsWord } from "./recognise";
 import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
   afterCallKeywords, afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
-  execArgsKeywords, niladicFunctions, queryTailKeywords, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
+  bareValues, execArgsKeywords, hasBooleans, niladicFunctions, queryTailKeywords, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
@@ -195,6 +195,8 @@ export function cannotStand(label: string, ctx: Pick<CursorContext, "clause" | "
 }
 /** The group of an alias or a table's name typed whole: below every column and function the word starts. */
 export const IDLE = 7;
+/** Bare values (`current_user`, TRUE): first when typed whole, else after the keywords, the likelier end of `se|`. */
+const VALUE_GROUP = 9;
 /** Clauses read row by row: an aggregate or a window function has no place in them. */
 const NO_AGGREGATE = new Set(["where", "on", "groupBy", "set"]);
 
@@ -1605,6 +1607,8 @@ class Builder {
         const bare = niladicFunctions(this.dialect).has(f);
         this.cands.push({ label: f, kind: "func", detail: "built-in function", group: group + 1, insertText: bare ? f : `${f}($0)`, isSnippet: !bare });
       }
+      for (const label of bareValues(this.dialect)) this.cands.push({ label, kind: "func", detail: "built-in value", group: VALUE_GROUP });
+      if (hasBooleans(this.dialect)) this.keywords(["TRUE", "FALSE"], VALUE_GROUP);
     }
   }
 
@@ -1757,8 +1761,10 @@ class Builder {
     const labels = new Map<string, number>();
     for (const r of rows) labels.set(labelOf(r).toLowerCase(), (labels.get(labelOf(r).toLowerCase()) ?? 0) + 1);
     // The first row is what Tab takes: only where an alias says the table, or there is one such column and its letters begin
-    // no function. Every other guess stands below all else, the surest first (list.ts).
-    const one = !alias && rows.length === 1 && !asked.searching && ctx.prefix.length >= LEAD_LETTERS && !startsCommonWord(ctx.prefix, builtinFunctions(dialect, this.engine));
+    // no function tier 1 lists and are no other one's whole name, but for the column of that very name. Every other guess stands
+    // below all else, the surest first (list.ts).
+    const one = !alias && rows.length === 1 && !asked.searching && ctx.prefix.length >= LEAD_LETTERS && !startsCommonWord(ctx.prefix, builtinFunctions(dialect, this.engine))
+      && (!isBuiltin(ctx.prefix, dialect) || rows[0].column.name.toLowerCase() === this.prefixLower);
     rows.forEach((r, order) => {
       const cte = r.obj.id < 0, path = cte ? r.obj.name : `${r.obj.schema}.${r.obj.name}`, leads = (!!alias || one) && !r.several;
       this.cands.push({

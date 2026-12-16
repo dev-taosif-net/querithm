@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import type { CompletionItem, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../../ipc/contract";
 import { complete } from "../complete";
 import { mergeTiers, wordRange } from "../list";
+import { BUILTIN_WORDS } from "../builtinWords";
+import { builtinFunctions } from "../keywords";
 import { buildSchemaIndex } from "../schemaIndex";
 
 type E = { name: string; dialect: Dialect; engine: Engine; schema: string; text: string; number: string; date: string };
@@ -135,7 +137,7 @@ describe("a value compared with a column", () => {
 describe("a value whose type is known", () => {
   /** Functions come between the columns that fit and those that cannot; every column stays. */
   const split = (e: E, sql: string) => {
-    const all = items(e, sql).filter((i) => i.kind === "column" || i.kind === "func");
+    const all = items(e, sql).filter((i) => (i.kind === "column" || i.kind === "func") && i.detail !== "built-in value"); // those stand last
     const from = all.findIndex((i) => i.kind === "func"), to = all.map((i) => i.kind).lastIndexOf("func");
     const names = (l: typeof all) => l.filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
     return { before: names(all.slice(0, from)), after: names(all.slice(to + 1)), all: names(all) };
@@ -423,9 +425,53 @@ describe("the select list's names in HAVING", () => {
     const own = (marked: string) => items(e, marked).findIndex((i) => i.detail === "select-list alias");
     for (const rest of ["co|", "co| > 5", "COUNT(*) > 1 AND co|", "(co|"]) expect(own(sql(rest)), rest).toBe(named ? 0 : -1);
     expect(own(sql("|")) >= 0).toBe(named);
+    // Compared with itself it says nothing.
+    for (const rest of ["co > |", "co > (|", "COUNT(*) > 1 AND co = |"]) expect(own(sql(rest)), rest).not.toBe(0);
     // Not inside an aggregate, which reads rows and not groups; nor the alias of a query around it, nor after a qualifier.
     expect(own(sql("SUM(co|"))).toBe(-1);
     expect(own(sql("visits.co|"))).toBe(-1);
     expect(own(sql("EXISTS (SELECT 1 FROM wards GROUP BY id HAVING co|"))).toBe(-1);
+  });
+});
+
+// Review of slices 2 to 4: `SELECT current_user|` was complete, and a longer column of a table not in the query took Tab.
+describe("a whole word that is a value", () => {
+  const WORDS: Record<Dialect, string[]> = {
+    tsql: ["CURRENT_TIMESTAMP", "CURRENT_USER", "SESSION_USER", "SYSTEM_USER", "USER", "NULL"],
+    pg: ["true", "false", "current_user", "session_user", "user", "current_role", "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "null"],
+    cockroachDb: ["true", "false", "current_user", "session_user", "user", "current_date", "current_timestamp", "localtimestamp"],
+    mySql: ["TRUE", "FALSE", "CURRENT_USER", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "UTC_DATE"],
+    oracle: ["SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "USER", "ROWNUM", "ROWID", "LEVEL"],
+    sqlite: ["TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"],
+    duckDb: ["true", "false", "current_user", "session_user", "user", "current_date", "current_timestamp", "localtimestamp"],
+    clickHouse: ["true", "false", "current_timestamp"],
+  };
+  each("goes first, before a column it starts, in the query's tables and in any other", (e) => {
+    const N = (n: string) => (e.dialect === "oracle" ? n.toUpperCase() : n);
+    const one = (name: string) => buildSchemaIndex({ profileId: "p", database: "lab", status: "fresh", fks: [], objects: [{ id: 1, schema: e.schema, name: N("wards"), kind: "table", columns: ["id", name].map((n, i) => ({ name: N(n), type: "int", nullable: i > 0, identity: false, computed: false, pk: i === 0, ordinal: i + 1 })) }] }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    const list = (marked: string, name: string) => { const at = marked.indexOf("|"); return complete({ text: marked.slice(0, at) + marked.slice(at + 1), offset: at, dialect: e.dialect, engine: e.engine, schema: one(name) }).items; };
+    for (const w of WORDS[e.dialect]) for (const sql of [`SELECT ${w}|`, `SELECT ${w}| FROM wards`, `SELECT 1 FROM wards WHERE id = ${w}|`]) {
+      const l = list(sql, `${w.toLowerCase()}_code`);
+      expect(l[0]?.label.toLowerCase().replace("()", ""), sql).toBe(w.toLowerCase());
+      expect(l[0].insertText ?? l[0].label, sql).not.toContain("(");
+    }
+  });
+  each("stands after what a few letters begin otherwise", (e) => {
+    for (const typed of ["se", "u", "cu", "r"]) {
+      const l = items(e, `SELECT 1 FROM wards w WHERE title = (${typed}|`);
+      const value = l.findIndex((i) => i.detail === "built-in value");
+      if (value >= 0) expect(l.slice(value).filter((i) => i.kind === "func" && i.detail === "built-in function" && i.label.toLowerCase().startsWith(typed)).map((i) => i.label), typed).toEqual([]);
+    }
+    expect(labels(e, "SELECT ROW| FROM wards")[0]).toMatch(/^row_/);
+  });
+  each("of a function tier 1 does not list keeps another table's column from leading, but for the column of that very name", (e) => {
+    const listed = [...builtinFunctions(e.dialect, e.engine), "CASE", "CAST", "CONVERT", "TOP", "FROM", "NULL", "NOT", "ALL"].map((f) => f.toLowerCase());
+    const word = BUILTIN_WORDS[e.dialect === "cockroachDb" ? "pg" : e.dialect].split(" ").find((w) => w.length > 5 && !listed.some((f) => f.startsWith(w) || w.startsWith(f)));
+    if (!word) return expect(["clickHouse", "tsql"]).toContain(e.dialect); // ClickHouse's are read from the server, SQL Server's all listed
+    const one = (name: string) => buildSchemaIndex({ profileId: "p", database: "lab", status: "fresh", fks: [], objects: [{ id: 1, schema: e.schema, name: "WARDS", kind: "table", columns: ["ID", name].map((n, i) => ({ name: n, type: "int", nullable: i > 0, identity: false, computed: false, pk: i === 0, ordinal: i + 1 })) }] }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    const leads = (typed: string, name: string) => complete({ text: `SELECT ${typed}`, offset: 7 + typed.length, dialect: e.dialect, engine: e.engine, schema: one(name) }).items.some((i) => i.adds?.leads);
+    expect(leads(word, `${word}_code`)).toBe(false);
+    expect(leads(word, word)).toBe(true);
+    expect(leads(`${word}_`, `${word}_code`)).toBe(true);
   });
 });

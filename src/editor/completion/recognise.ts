@@ -4,7 +4,7 @@
 // review 2026-12-16). It covers the common shape of SELECT, INSERT … SELECT, UPDATE and DELETE on purpose, not a dialect.
 import type { Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
-import { builtinFunctions, clauseKeywords, dataTypes, queryTailKeywords, reservedWords, statementStartKeywords } from "./keywords";
+import { bareValues, builtinFunctions, clauseKeywords, dataTypes, queryTailKeywords, reservedWords, statementStartKeywords } from "./keywords";
 import { DIALECTS } from "../../engines";
 import { highlightedWords } from "../languages";
 import { BUILTIN_WORDS } from "./builtinWords";
@@ -56,7 +56,7 @@ function slotWords(dialect: Dialect): string[] {
  */
 export function startsWord(word: string, dialect: Dialect): boolean {
   const sorted = (WORDS[dialect] ??= [...new Set([
-    ...grammarWords(), ...builtinFunctions(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
+    ...grammarWords(), ...builtinFunctions(dialect), ...bareValues(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
     ...["select", "where", "on", "groupBy", "having", "orderBy", "set"].flatMap((c) => clauseKeywords(c, dialect)),
     ...slotWords(dialect), ...namesWithArguments(), ...highlightedWords(dialect), BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect],
   ].flatMap((w) => w.toUpperCase().split(/[^\p{L}\p{N}_]+/u)).filter(Boolean))].sort());
@@ -65,6 +65,9 @@ export function startsWord(word: string, dialect: Dialect): boolean {
   while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < key) lo = mid + 1; else hi = mid; }
   return lo < sorted.length && sorted[lo].startsWith(key);
 }
+
+/** `word` is a built-in function's whole name, as the sidecar knows them: tier 1 lists the common ones only. */
+export const isBuiltin = (word: string, dialect: Dialect): boolean => ` ${BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect]} `.includes(` ${word.toLowerCase()} `);
 
 const LITERALS = set("NULL TRUE FALSE");
 /** Types written as one word, after `::`. */

@@ -374,6 +374,20 @@ const NILADIC: Record<Dialect, Set<string>> = pgFamily({
   oracle: set(`SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP USER`),
   clickHouse: new Set(),
 });
+/**
+ * The other values written as one bare word, in the case their engine's functions have here. Apart from the functions, so that
+ * `us|` is not the start of one (columnFirst.ts startsCommonWord): each is offered, and goes first when it is typed whole.
+ */
+const PG_VALUES = `current_time localtime localtimestamp current_user session_user user current_role current_catalog current_schema`.split(" ");
+const VALUES: Record<Dialect, string[]> = pgFamily({
+  tsql: `CURRENT_TIMESTAMP CURRENT_USER SESSION_USER SYSTEM_USER USER`.split(" "), pg: PG_VALUES, duckDb: [...PG_VALUES, "rowid"],
+  mySql: `CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP CURRENT_USER UTC_DATE UTC_TIME UTC_TIMESTAMP`.split(" "),
+  oracle: `LOCALTIMESTAMP ROWNUM ROWID LEVEL UID DBTIMEZONE SESSIONTIMEZONE`.split(" "),
+  sqlite: `CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP rowid`.split(" "), clickHouse: `current_timestamp current_date`.split(" "),
+});
+export const bareValues = (dialect: Dialect): string[] => VALUES[dialect];
+/** Engines without a boolean literal in SQL: SQL Server, Oracle before 23. */
+export const hasBooleans = (dialect: Dialect): boolean => dialect !== "tsql" && dialect !== "oracle";
 export function niladicFunctions(dialect: Dialect): Set<string> {
   return NILADIC[dialect];
 }
