@@ -5,6 +5,8 @@
 export const MATCH_PREFIX = 0;
 export const MATCH_HUMP = 1;
 export const MATCH_SUBSTRING = 2;
+/** One typo away (typo.ts): only where nothing matches better. */
+export const MATCH_TYPO = 3;
 export const MATCH_NONE = -1;
 
 function isUpper(c: number): boolean { return c >= 65 && c <= 90; }

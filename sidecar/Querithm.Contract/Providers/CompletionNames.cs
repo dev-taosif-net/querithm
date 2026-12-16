@@ -61,6 +61,7 @@ public sealed class CompletionNames<T>
             names[tier]++;
             tiers[tier].Add(i);
         }
+        if (!more && names.Sum() == 0) return Typos(word, limit, keep, ct);
         if (!more && names.Sum() <= limit)
         {
             var all = tiers.SelectMany(t => t).ToList();
@@ -68,6 +69,20 @@ public sealed class CompletionNames<T>
             return all.ConvertAll(i => _items[i]);
         }
         return tiers.SelectMany(t => t).Take(limit).Select(i => _items[i]).ToList();
+    }
+
+    /// <summary>Nothing matches the word as it stands: the names one typo away, which the filter keeps when no other slot matches either.</summary>
+    List<T> Typos(string word, int limit, Func<T, bool> keep, CancellationToken ct)
+    {
+        var found = new List<int>();
+        if (word.Length < CompletionTypo.MinWord) return [];
+        for (var i = 0; i < _items.Length && found.Count < limit; i++)
+        {
+            if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+            if (CompletionTypo.Matches(word, _labels[i]) && keep(_items[i])) found.Add(i);
+        }
+        found.Sort((a, b) => _at[a] - _at[b]);
+        return found.ConvertAll(i => _items[i]);
     }
 }
 

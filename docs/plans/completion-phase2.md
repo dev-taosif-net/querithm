@@ -17,7 +17,7 @@ before done, `/review-fix`, and open items written down.
 | 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
-| 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Planned |
+| 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
@@ -146,23 +146,48 @@ second set that is checked word by word (`43holdout`, `scripts/bench/completion/
 
 ### The goals by kind of position
 
-How often the right row is first (in the first five), in percent, by kind of position, all engines, after those fixes, with
+How often the right row is first (in the first five), in percent, by kind of position, all engines, after slice 2, with
 the goals the targets of §14 are made of:
 
 | Position | Nothing typed yet | Goal | Inside the word | Goal | What holds it back |
 |---|---|---|---|---|---|
 | table | 6.9 (14.7) | 8 (20) | 71.4 (92.7) | 80 (95) | `FROM \|` lists by name |
 | join target | 12.9 (43.8) | 30 (60) | 78 (96) | 85 (97) | slice 3 |
-| join condition | 46.8 (76.5) | 65 (85) | 89.9 (98.6) | 92 (98.5) | slice 2: the key's partner after `a.x = \|` |
-| column | 26.3 (73.7) | 30 (75) | 91.1 (96.9) | 90 (96) | before FROM: apart, above |
-| qualified column | 13.3 (64) | 25 (70) | 93.3 (99.5) | 94 (99) | before FROM: apart, above |
-| alias | 14.6 (44.3) | 20 (55) | 25 (75.2) | 50 (85) | every table's columns stand above the alias |
-| function | 2.2 (4.8) | 3 (5) | 61.6 (85.7) | 70 (90) | the first letters reach columns first |
-| keyword | no list by design | – | 77.5 (97.5) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
+| join condition | 85 (97.2) | 65 (85) | 96.6 (99.6) | 92 (98.5) | met by slice 2 |
+| column | 43.4 (75.4) | 30 (75) | 92.7 (96.9) | 90 (96) | before FROM: apart, above |
+| qualified column | 16.8 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
+| alias | 20.7 (54.1) | 20 (55) | 38.4 (81.4) | 50 (85) | every table's columns stand above the alias |
+| function | 2.2 (4.8) | 3 (5) | 62.2 (85.7) | 70 (90) | the first letters reach columns first |
+| keyword | no list by design | – | 77.9 (97.9) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
 
 The wrong insertions it found were not fixed in this slice, so that its first baseline is of the completion as it was. The
 list's assembly moved from `providers.ts` to `completion/list.ts` without a change in behaviour, so that the editor and the
 benchmark run the same code.
+
+## Slice 2 — ranking that understands the query
+
+The rules and what each means are in ARCHITECTURE §9 "What the statement wants"; tests with a schema of their own in
+`ranking.test.ts`, `typeFamily.test.ts`, `typo.test.ts` and `CompletionTypoTests`. One commit a rule, each measured on the
+corpus after the one before (misses in percent; `43used*`: with the file's earlier queries as history):
+
+| After the rule | Name starts | Inside a word | Keys per 100 characters | Wrong top rows | With history: typed / start | Typo | Empty |
+|---|---|---|---|---|---|---|---|
+| Before | 81.5 / 50.5 | 19.4 / 4.0 | 62.4 | 17 | 16.3 / 38.8 | 64.0 | 0.8 |
+| SELECT after `FROM (`, `JOIN (` | 81.5 / 50.5 | 19.3 / 4.0 | 62.4 | 11 | 16.3 / 38.8 | 64.0 | 0.8 |
+| The key's other end after `a.x = \|` | 75.9 / 47.0 | 18.8 / 3.9 | 62.1 | 11 | 15.5 / 32.8 | 64.0 | 0.8 |
+| Types; an upsert's own column | 74.2 / 44.3 | 18.4 / 3.7 | 61.9 | 3 | 15.2 / 32.2 | 64.0 | 0.7 |
+| Join condition, GROUP BY, ORDER BY, INSERT | 71.2 / 43.4 | 18.1 / 3.7 | 61.7 | 3 | 14.7 / 31.1 | 64.0 | 0.7 |
+| Typos | 71.2 / 43.4 | 18.1 / 3.7 | 61.7 | 3 | 14.7 / 31.1 | 3.2 | 0.7 |
+
+The first number of a pair is "not the first row", the second "not in the first five"; with history, typed is the former and
+start the latter. Wrong texts stayed 0 and the hold-out lost no word at any step. Use counted only inside a group, so it
+needed no change of its own. Compared position by position (tier 1), 849 rose and 23 fell: in ORDER BY the alias of a table
+or a column the select list does not have, below the columns it has; a comparison with a CTE's column, whose type and keys
+are not known; a comparison of two columns of one table; and a column list that leaves out one of the table's columns. Each
+is the other side of a rule above, so none was special-cased.
+The last result is `2026-12-16-08-18-17-windows.json`.
+
+Not done on purpose: use counted per clause (0.01 and 0.5 points, for twice the stored rows). JOIN items are slice 3's.
 
 ## Slice 1a — shared scope, scoped references
 

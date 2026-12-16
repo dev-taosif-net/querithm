@@ -255,6 +255,8 @@ export interface CompletionRequest {
 export interface CompletionResult {
   context: CursorContext;
   items: Tier1Item[];
+  /** Nothing matches the word as it stands: the items are one typo away from it (typo.ts). */
+  typos?: boolean;
   /**
    * Other databases the statement names whose columns (or, after `otherdb.`, tables) belong in this list and whose schema
    * is not read yet: the list says so (completion Phase 2 C6).

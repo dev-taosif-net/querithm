@@ -7,7 +7,8 @@ namespace Querithm.Core.Metadata;
 /// Tier 2's answer as sent to the webview (§9): only items whose name matches the word being typed, at most
 /// <see cref="MaxItems"/> in rank order. The dialect services list every object a context allows; on a 10,000-table schema
 /// that was every table on every request. Matching is tier 1's (<see cref="CompletionMatch"/>). Snippets (few, labelled by
-/// what they insert) pass.
+/// what they insert) pass. When no name matches a word of four letters or more, the names one typo
+/// away are sent instead (<see cref="CompletionTypo"/>).
 /// </summary>
 public static class CompletionFilter
 {
@@ -25,9 +26,17 @@ public static class CompletionFilter
             if ((++seen & 255) == 0) ct.ThrowIfCancellationRequested();
             return i.Kind == CompletionKind.Snippet || CompletionMatch.Matches(prefix, i.Label);
         }
+        bool Typo(CompletionItem i)
+        {
+            if ((++seen & 255) == 0) ct.ThrowIfCancellationRequested();
+            if (i.Kind == CompletionKind.Snippet) return false;
+            return CompletionTypo.Matches(prefix, CompletionMatch.Unquote(i.Label));
+        }
         IEnumerable<CompletionItem> kept = prefix.Length == 0 ? items : items.Where(Keep);
         if (prefix.Length == 0 && items.Length <= MaxItems) return Documented(items);
         var list = kept as CompletionItem[] ?? kept.ToArray();
+        // Nothing matches the word as it stands: the names one typo away, as tier 1 offers them (CompletionTypo).
+        if (prefix.Length >= CompletionTypo.MinWord && !list.Any(i => i.Kind != CompletionKind.Snippet)) list = [.. list, .. items.Where(Typo)];
         if (list.Length <= MaxItems) return Documented(list);
         // The cut keeps the best matches first, as tier 1 ranks them (prefix > camel hump > substring), then sort order:
         // by sort text alone, 500 substring matches could push out the one name that starts with the word (audit M3).

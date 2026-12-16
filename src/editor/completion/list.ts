@@ -8,7 +8,8 @@ import { DIALECTS } from "../../engines";
 import { expressionStartsAt } from "./expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
-import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./rank";
+import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
+import { oneTypo, TYPO_MIN } from "./typo";
 import { followRank, isLeftOut, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
 import { lastStartingBefore } from "./scanner";
 import { postfixBody, postfixLabel } from "./postfix";
@@ -352,7 +353,11 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // Tier-1 items built from a snapshot object: their description (schema, columns, rows) is kept over tier 2's.
   // The value is the label: two tables (or schemas) whose names differ only in case (`"Orders"` and orders) stay two rows.
   const described = new Map<string, string>();
-  for (const i of result.items) {
+  // Names one typo away stand in only for a word that neither tier matches as it is written.
+  const word = result.context.prefix;
+  const names = (i: CompletionItem): string[] => [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)];
+  const typos = typedWord !== "" && word.length >= TYPO_MIN && (result.typos === true || !result.items.length) && !tier2?.some((i) => bestMatch(word, names(i)) !== MATCH_NONE);
+  for (const i of result.typos && !typos ? [] : result.items) {
     const item = listRow(i, 1, keywordText);
     if (typedWord) item.filterText = monacoFilterText(typedWord, i);
     let k = mergeKey(i.kind, i.label);
@@ -365,7 +370,6 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   }
   // Whether Monaco may have a row to show for the word before the answer asked for: an older answer's items that do not
   // match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.
-  const word = result.context.prefix;
   // The word Monaco filters on is the range's text: tier 1's word, or a `$` typed in a routine body that tier 1's word
   // leaves out (`RETURN $|`, L31): no keyword holds a `$`, so Monaco shows none of tier 1's items there.
   const shownWord = typedWord ? word : typed;
@@ -402,7 +406,8 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
       // A key column first (the sidecar's `pk`, OPEN-ITEMS 2026-12-14 (4)), with a word typed or not (`o.|`, a table
       // the snapshot does not hold yet), one named as typed before it, as tier 1 ranks its own (rank.ts keyRank).
       const bare = i.label.slice(i.label.lastIndexOf(".") + 1);
-      const m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
+      let m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
+      if (m === MATCH_NONE && typos && i.kind !== "snippet" && names(i).some((n) => oneTypo(word.toLowerCase(), n.toLowerCase()))) { m = MATCH_TYPO; listed = true; }
       if (m !== MATCH_NONE) {
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);

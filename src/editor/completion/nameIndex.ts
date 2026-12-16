@@ -3,6 +3,7 @@
 import type { ObjectKind, SnapObject } from "../../ipc/contract";
 import type { SchemaIndex } from "./types";
 import { sameSchema } from "./schemaIndex";
+import { typoNames } from "./typo";
 import { humpMatch, MATCH_HUMP, MATCH_PREFIX, MATCH_SUBSTRING } from "./rank";
 
 /** Which objects a slot lists and how it names them. The functions must depend on the index and `id` alone. */
@@ -35,6 +36,11 @@ const LISTS = new WeakMap<SchemaIndex["byId"], Map<string, NameList>>();
  */
 export function bestNames(idx: SchemaIndex, slot: NameSlot, prefix: string, usage: ReadonlyMap<string, number> | undefined, limit: number): NameHit[] {
   return nameList(idx, slot).best(prefix, usage, limit);
+}
+
+/** At most `limit` objects of a slot whose label or name is one typo away from the word (lower case; typo.ts). */
+export function typoHits(idx: SchemaIndex, slot: NameSlot, word: string, limit: number): SnapObject[] {
+  return nameList(idx, slot).typos(word, limit);
 }
 
 /** Builds a slot's sorted names ahead of the first key typed (100,000 objects: about 100 ms). */
@@ -133,6 +139,13 @@ class NameList {
     }
     this.take(taken, 3, MATCH_SUBSTRING, prefix.length, used, limit, out);
     return out;
+  }
+
+  typos(word: string, limit: number): SnapObject[] {
+    const { labels, names, byName } = this;
+    const at = new Set(typoNames({ length: labels.length, at: (i) => labels[i] }, word, limit));
+    if (byName) for (const i of typoNames({ length: names.length, at: (i) => names[byName[i]] }, word, limit)) at.add(byName[i]);
+    return [...at].slice(0, limit).map((i) => this.objs[i]);
   }
 
   /** Every position whose label, or whose name, starts with `low`. */

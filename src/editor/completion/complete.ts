@@ -5,8 +5,9 @@ import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
-import { bestNames, NAME_INDEX_MIN, objectsOfKind, type NameSlot } from "./nameIndex";
-import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
+import { bestNames, NAME_INDEX_MIN, objectsOfKind, typoHits, type NameSlot } from "./nameIndex";
+import { bestMatch, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, matchRankLower, sortText } from "./rank";
+import { oneTypo, TYPO_MIN } from "./typo";
 import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
@@ -262,23 +263,27 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   let postfix: Postfix | undefined;
   let pending: CompletionResult["pending"];
   let partial: CompletionResult["partial"];
+  let typos = false;
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
-    const builder = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine);
+    const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo);
+    const builder = build(false);
     if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
     postfix = builder.postfix(region.text, region.base);
     items = ctx.afterOperand ? [] : builder.build();
     unread = [...builder.unread];
     pending = builder.pending();
     partial = builder.partial;
+    // Nothing matches the word as it stands: the names one typo away (typo.ts).
+    if (!items.length && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN) { items = build(true).build(); typos = items.length > 0; }
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
+  return { context: ctx, items, ...(typos ? { typos } : {}), ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
@@ -577,6 +582,8 @@ class Builder {
     private readonly aliasMask = "",
     private readonly otherDatabase?: SchemaIndex["otherDatabase"],
     private readonly engine?: Engine,
+    /** List what is one typo away from the word instead of what it matches. */
+    private readonly typo = false,
   ) {
     const { text, base } = region;
     this.openQuote = openQuoteAt(text, ctx.prefixStart - base, dialect);
@@ -1052,11 +1059,18 @@ class Builder {
     };
   }
 
+  /** How the typed word matches a candidate by any of its strings. */
+  private match(names: readonly string[]): number {
+    if (!this.typo) return bestMatch(this.ctx.prefix, names);
+    return names.some((n) => oneTypo(this.prefixLower, n.toLowerCase())) ? MATCH_TYPO : MATCH_NONE;
+  }
+
   /** How the typed word matches an object's candidate (its label, or its bare name), without building a list for it. */
   private objectMatch(o: SnapObject, unqualified: boolean): number {
     const prefix = this.ctx.prefix;
     if (!prefix) return MATCH_PREFIX;
     const k = objKeys(o);
+    if (this.typo) return oneTypo(this.prefixLower, k.name) || (!unqualified && !this.unqualified(o) && oneTypo(this.prefixLower, k.qualified)) ? MATCH_TYPO : MATCH_NONE;
     const byName = matchRankLower(this.prefixLower, prefix, o.name, k.name);
     if (byName === MATCH_PREFIX || unqualified || this.unqualified(o)) return byName;
     const byLabel = matchRankLower(this.prefixLower, prefix, `${o.schema}.${o.name}`, k.qualified);
@@ -1086,7 +1100,8 @@ class Builder {
       id: `${[...listed].join()}|${group === relationGroup ? "relations" : "one"}`, kinds: listed, schema,
       unqualified: (o) => this.unqualified(o), group: group === relationGroup ? relationGroup : () => 0,
     };
-    for (const hit of bestNames(idx, slot, this.ctx.prefix, usage, MAX_ITEMS)) add(hit.obj, hit.match);
+    if (this.typo) for (const o of typoHits(idx, slot, this.prefixLower, MAX_ITEMS)) add(o, MATCH_TYPO);
+    else for (const hit of bestNames(idx, slot, this.ctx.prefix, usage, MAX_ITEMS)) add(hit.obj, hit.match);
   }
 
   /** The detail, insert text and documentation of a kept object item (objectCand left them out). */
@@ -1505,7 +1520,7 @@ class Builder {
     if (idx && !this.typedOpenQuote) { // a call never follows an opened quote (finalize)
       for (const o of objectsOfKind(idx, "func")) {
         if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
-        if (prefix && bestMatch(prefix, [o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
+        if (prefix && this.match([o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
         this.cands.push({ ...this.functionCand(idx, o, schema !== undefined), group });
       }
     }
@@ -2121,6 +2136,7 @@ class Builder {
       const o = c.obj;
       const fit = known ? c.fit ?? itemFit(f, c.kind) : "fits";
       if (isLeftOut(f, fit)) continue;
+      if (this.typo && c.kind === "snippet") continue; // a whole template is too much to write on a guess
       // Inside an opened quote only a name can follow: no keyword, template or call (a table function is one).
       if (this.typedOpenQuote && (c.kind === "keyword" || c.kind === "snippet" || c.isSnippet || o?.kind === "tvf")) continue;
       let m: number;
@@ -2140,7 +2156,7 @@ class Builder {
         shortest = o.name.length;
       } else {
         const match = c.match ?? [c.label];
-        m = c.m ?? bestMatch(prefix, match);
+        m = c.m ?? this.match(match);
         if (m === MATCH_NONE) continue;
         low = c.label.toLowerCase();
         // Two columns whose names differ only in case are two where the server tells them apart (`"Id"` and id), and so are
