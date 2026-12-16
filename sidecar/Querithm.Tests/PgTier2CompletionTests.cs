@@ -188,12 +188,12 @@ public class PgTier2CompletionTests
     {
         var items = Complete("SELECT ol.| FROM \"OrderLines\" ol");
         var lineNo = items.Single(i => i.Label == "LineNo");
-        Assert.Equal((CompletionKind.Column, "integer", "\"LineNo\""), (lineNo.Kind, lineNo.Detail, lineNo.InsertText));
+        Assert.Equal((CompletionKind.Column, "integer", "\"LineNo\""), (lineNo.Kind, lineNo.TypeText(), lineNo.InsertText));
         Assert.Null(items.Single(i => i.Label == "qty").InsertText);
         // A reserved word needs quotes too.
         Assert.Equal("\"order\"", Complete("SELECT o.| FROM orders o").Single(i => i.Label == "order").InsertText);
         var cte = Complete("WITH x AS (SELECT o.id::text AS sid, count(*) AS n, 1.5 AS r, 'a' AS t, o.total_amount FROM orders o GROUP BY 1, 5) SELECT x.| FROM x");
-        Assert.Equal(["text", "bigint", "numeric", "text", "numeric(18,2)"], new[] { "sid", "n", "r", "t", "total_amount" }.Select(n => cte.Single(i => i.Label == n).Detail));
+        Assert.Equal(["text", "bigint", "numeric", "text", "numeric(18,2)"], new[] { "sid", "n", "r", "t", "total_amount" }.Select(n => cte.Single(i => i.Label == n).TypeText()));
     }
 
     [Fact]

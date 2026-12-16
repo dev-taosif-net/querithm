@@ -302,6 +302,7 @@ export interface CompletionItem {
   sortText?: string | null;
   documentation?: string | null;
   pk?: boolean | null;
+  outer?: boolean | null;
 }
 export interface CompletionUsage {
   item: string;

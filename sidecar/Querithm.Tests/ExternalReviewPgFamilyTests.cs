@@ -92,8 +92,8 @@ public class ExternalReviewPgFamilyTests
     public void A_builtins_description_is_never_a_columns_type(string engine, string sql, string? type)
     {
         var n = Complete(engine, sql).Single(i => string.Equals(i.Label, "n", StringComparison.OrdinalIgnoreCase));
-        if (type != null) Assert.Equal(type, n.Detail);
-        Assert.False(n.Detail is { Length: > 12 } d && (d.StartsWith("returns", StringComparison.Ordinal) || d.Contains(' ')), n.Detail);
+        if (type != null) Assert.Equal(type, n.TypeText());
+        Assert.False(n.TypeText() is { Length: > 12 } d && (d.StartsWith("returns", StringComparison.Ordinal) || d.Contains(' ')), n.Detail);
     }
 
     // H9: DROP COLUMN a, ADD COLUMN a … applied every ADD before every DROP, so a was gone.

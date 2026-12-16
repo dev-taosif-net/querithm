@@ -17,7 +17,7 @@
       }
     },
     "43start5": {
-      "value": 50.59,
+      "value": 50.54,
       "parts": {
         "mssql": 52.46,
         "pg": 50.97,
@@ -25,31 +25,31 @@
         "oracle": 52.82,
         "sqlite": 51.21,
         "duckdb": 52.39,
-        "clickhouse": 47.76,
-        "cockroachdb": 45.57,
+        "clickhouse": 47.51,
+        "cockroachdb": 45.32,
         "tidb": 48.15
       }
     },
     "43typed": {
-      "value": 19.47,
+      "value": 19.38,
       "parts": {
         "mssql": 19.68,
-        "pg": 19.26,
+        "pg": 19.24,
         "mysql": 20.22,
         "oracle": 17.93,
-        "sqlite": 18.75,
+        "sqlite": 18.25,
         "duckdb": 20.45,
-        "clickhouse": 23.64,
+        "clickhouse": 23.48,
         "cockroachdb": 17.36,
-        "tidb": 17.83
+        "tidb": 17.6
       }
     },
     "43typed5": {
-      "value": 4.05,
+      "value": 4.04,
       "parts": {
         "mssql": 4.03,
         "pg": 4.88,
-        "mysql": 3.17,
+        "mysql": 3.14,
         "oracle": 5.02,
         "sqlite": 4.16,
         "duckdb": 4.12,

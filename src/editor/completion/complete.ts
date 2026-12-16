@@ -386,6 +386,15 @@ export function columnDetail(c: SnapColumn, references?: string): string {
 }
 
 /**
+ * Where a table's columns come from, beside each of them: `ebi: saas.empEmployeeBasicInfo`, `r: CTE recent`, the same words
+ * as tier 2's (sidecar ColumnDetail; completion Phase 2 C5). `path`: the table as the schema names it.
+ */
+function sourceText(t: TableInScope, path: string): string {
+  const name = t.isCte ? `CTE ${t.name}` : t.isDerived ? "derived table" : path;
+  return t.alias !== undefined ? `${t.alias}: ${name}` : name;
+}
+
+/**
  * Completion audit Phase 1 item 8: a column's type, nullability and default as an end-of-line SQL comment for the expanded
  * INSERT / UPDATE forms (`-- int NOT NULL DEFAULT 0`). One line, and nothing that would close or escape the snippet.
  */
@@ -537,6 +546,8 @@ class Builder {
   private readonly aliasTaken: string[] | null;
   /** The statement may end before the prefix, so the prefix may start the next one (`FROM t emp\nsele`). */
   private readonly nextStatement: boolean;
+  /** How deep the cursor's own query is nested (the deepest table in scope). */
+  private ownDepth?: number;
   /** That statement would start on the line the one before it ends on. */
   private sameLine = false;
 
@@ -1274,6 +1285,7 @@ class Builder {
     let before: TableInScope | undefined;
     let after: TableInScope | undefined;
     for (const t of this.ctx.tablesInScope) {
+      if (this.isOuter(t)) continue;
       const o = t.offset ?? 0;
       if (o < pos) { if (!before || o > (before.offset ?? 0)) before = t; }
       else if (!after || o < (after.offset ?? 0)) after = t;
@@ -1281,12 +1293,18 @@ class Builder {
     return before ?? after;
   }
 
+  /** A table of a query around the one the cursor is in (a correlated subquery sees it). */
+  private isOuter(t: TableInScope): boolean {
+    this.ownDepth ??= Math.max(0, ...this.ctx.tablesInScope.map((x) => x.depth ?? 0));
+    return (t.depth ?? 0) < this.ownDepth;
+  }
+
   /** `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list). */
   private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true): void {
     if (qualify && this.hidden(t)) return;
     const { cols, display, obj, idx } = this.columnsOf(t);
     const elsewhere = idx !== undefined && idx !== this.idx;
-    const kindNote = t.isCte ? "CTE " : t.isDerived ? "derived " : "";
+    const source = sourceText(t, display);
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
     for (const c of cols) {
@@ -1296,7 +1314,8 @@ class Builder {
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
         label, kind: "column", group, match: prefixWith ? [name, label] : [name],
-        detail: c.col ? columnDetail(c.col, refName(fk)) : `${kindNote}column`,
+        // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
+        detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
         // only for the rows the list shows first (EAGER_DOCS); the rest when Monaco shows their details, like an object's.
         ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
@@ -1528,7 +1547,9 @@ class Builder {
       this.cands.push({ label: a.name, kind: "column", detail: "select-list alias", group: 0, order: 2, insertText: this.src(a.name, a.quoted) });
     }
     const first = this.cands.length;
-    for (const t of tables) this.columnCands(t, t === nearest ? 1 : 2, qualify(t));
+    // The query's own FROM first; the columns and names of the queries around it after all of that and the variables (C5).
+    const OUTER = 5;
+    for (const t of tables) this.columnCands(t, t === nearest ? 1 : this.isOuter(t) ? OUTER : 2, qualify(t));
     if (grouped) {
       const promote = (c: Cand) => { c.group = 0; c.order = 1; };
       // A bare select-list column one table in scope has (`SELECT status … FROM orders o GROUP BY |`) is that table's
@@ -1560,13 +1581,13 @@ class Builder {
       if (this.hidden(t)) continue;
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
-        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: 3, insertText: this.refText(t) });
+        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       } else {
-        this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", detail: t.isCte ? "CTE" : "table in scope", group: 3, insertText: this.refText(t) });
+        this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", detail: t.isCte ? "CTE" : "table in scope", group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       }
     }
     this.variables(4);
-    this.scalarFunctions(5);
+    this.scalarFunctions(tables.some((t) => this.isOuter(t)) ? OUTER + 1 : 5);
     this.expressionSnippets(clause);
     // SQLite's `a IS |` takes any value, NULL before all.
     const written = this.ctx.follow?.written ?? [];

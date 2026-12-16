@@ -852,7 +852,8 @@ sealed record ScriptTable
 
 /// <summary>A column as completion shows it.</summary>
 /// <param name="Pk">A primary-key column of a snapshot table (the webview lists key columns first, CompletionItem.Pk).</param>
-sealed record Col(string Name, string? Type, bool Pk = false);
+/// <param name="Nullable">Whether a table's own column takes NULL; null for any other (<see cref="ColumnDetail.Text"/>).</param>
+sealed record Col(string Name, string? Type, bool Pk = false, bool? Nullable = null);
 
 /// <summary>Name lookups over one snapshot (PostgreSQL names are exact), built once per snapshot instance.</summary>
 sealed class PgSchema

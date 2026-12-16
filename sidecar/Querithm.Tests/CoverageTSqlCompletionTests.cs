@@ -17,7 +17,7 @@ public class TSqlCompletionInferenceTests(ITestOutputHelper output)
         return TSqlCompletion.Complete(new CompleteParams { DocId = "cov-" + Guid.NewGuid(), Text = text, Offset = i, Dialect = Dialect.Tsql, ProfileId = "p1", Database = "SalesDB" }, Sales, CancellationToken.None);
     }
 
-    static Dictionary<string, string?> Types(string sql) => Complete(sql).Where(i => i.Kind == CompletionKind.Column).GroupBy(i => i.Label).ToDictionary(g => g.Key, g => g.First().Detail);
+    static Dictionary<string, string?> Types(string sql) => Complete(sql).Where(i => i.Kind == CompletionKind.Column).GroupBy(i => i.Label).ToDictionary(g => g.Key, g => g.First().TypeText());
 
     [Fact]
     public void Expression_type_inference_in_cte_projection()
@@ -125,7 +125,7 @@ public class TSqlCompletionInferenceTests(ITestOutputHelper output)
     public void Table_variable_with_unparseable_body_reads_columns_from_tokens()
     {
         var items = Complete("DECLARE @t TABLE (Id int,, Name nvarchar(10), CONSTRAINT x PRIMARY KEY (Id)) garbage\nSELECT t.| FROM @t AS t");
-        var cols = items.Where(i => i.Kind == CompletionKind.Column).ToDictionary(i => i.Label, i => i.Detail);
+        var cols = items.Where(i => i.Kind == CompletionKind.Column).ToDictionary(i => i.Label, i => i.TypeText());
         Assert.Equal("int", cols["Id"]);
         Assert.Equal("nvarchar(10)", cols["Name"]);
         Assert.DoesNotContain("x", cols.Keys);
@@ -156,7 +156,7 @@ public class TSqlCompletionInferenceTests(ITestOutputHelper output)
     public void Temp_table_with_unparseable_definition_reads_columns_from_tokens()
     {
         var items = Complete("CREATE TABLE #w (Id int,, Name varchar(20), CONSTRAINT pk PRIMARY KEY (Id), Amt decimal(10,2) bogus bogus)\nSELECT w.| FROM #w w");
-        var cols = items.Where(i => i.Kind == CompletionKind.Column).ToDictionary(i => i.Label, i => i.Detail);
+        var cols = items.Where(i => i.Kind == CompletionKind.Column).ToDictionary(i => i.Label, i => i.TypeText());
         Assert.Equal("int", cols["Id"]);
         Assert.Equal("varchar(20)", cols["Name"]);
         Assert.Equal("decimal(10,2)", cols["Amt"]);

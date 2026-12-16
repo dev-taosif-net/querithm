@@ -72,13 +72,13 @@ public static class PgTier2Completion
     sealed class Items
     {
         readonly Dictionary<string, CompletionItem> _items = new(StringComparer.Ordinal);
-        public void Add(string label, CompletionKind kind, string? detail, string sort, string? insert = null, string? doc = null, bool pk = false)
+        public void Add(string label, CompletionKind kind, string? detail, string sort, string? insert = null, string? doc = null, bool pk = false, bool outer = false)
         {
             if (label.Length == 0 || label.EndsWith(PgResolver.Unnamed, StringComparison.Ordinal) || _items.ContainsKey(label)) return;
             _items[label] = new CompletionItem
             {
                 Label = label, Kind = kind, Detail = detail, SortText = sort + label, InsertText = insert == label ? null : insert, Documentation = doc,
-                Pk = pk ? true : null,
+                Pk = pk ? true : null, Outer = outer ? true : null,
             };
         }
         public CompletionItem[] ToArray() => _items.Values.ToArray();
@@ -130,14 +130,14 @@ public static class PgTier2Completion
         var argStart = open >= 0 && (prev.IsP("(") || prev.IsP(","));
         if (open >= 1 && argStart && ListColumns(b, open, scope, r) is { } columnList)
         {
-            foreach (var c in columnList.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{columnList.Label}.{c.Name}", pk: c.Pk);
+            foreach (var c in columnList.Columns) items.Add(c.Name, CompletionKind.Column, Detail(c, columnList.Label), "0", PgIdent.Quote(c.Name), $"{columnList.Label}.{c.Name}", pk: c.Pk);
             return items.ToArray();
         }
         if (open >= 1 && argStart && InsertTarget(b, open) is { } target)
         {
             var listed = new HashSet<string>(b.Skip(open + 1).Where(t => t.IsIdent).Select(t => t.Name), PgCompletionRules.Current.Names);
             foreach (var c in r.Relation(target.Schema, target.Name, scope, b[open].Offset, target.Database) ?? [])
-                if (!listed.Contains(c.Name)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Name}.{c.Name}", pk: c.Pk);
+                if (!listed.Contains(c.Name)) items.Add(c.Name, CompletionKind.Column, Detail(c, r.PathOf(target.Database, target.Schema, target.Name)), "0", PgIdent.Quote(c.Name), $"{target.Name}.{c.Name}", pk: c.Pk);
             return items.ToArray();
         }
         if (open >= 1 && argStart && PgCompletionRules.Current.NamedArguments && Call(b, open, schema) is { Count: > 0 } routines)
@@ -176,7 +176,8 @@ public static class PgTier2Completion
             if ((visible.FirstOrDefault(s => labels.Equals(s.Label, q) && !s.InsertTarget) ?? visible.FirstOrDefault(s => labels.Equals(s.Label, q))) is { } src &&
                 !(src is { Kind: SourceKind.Relation, Alias: null } && !r.IsRelation(src.Schema, src.Name, scope, src.Offset, src.Database)))
             {
-                foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
+                var source = r.SourceText(src, scope);
+                foreach (var c in r.Columns(src, scope)) items.Add(c.Name, CompletionKind.Column, Detail(c, source), "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
                 return;
             }
             if (vars.LastOrDefault(v => names.Equals(v.Name, q)) is { Fields: { } fields } rec) // MySQL / MariaDB names ignore case
@@ -189,12 +190,12 @@ public static class PgTier2Completion
             // x = new.|): the rows of the table the statement writes.
             if (RowOf(q, ctx, scope, r) is { } row)
             {
-                foreach (var c in row.Columns) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{row.Label}.{c.Name}", pk: c.Pk);
+                foreach (var c in row.Columns) items.Add(c.Name, CompletionKind.Column, Detail(c, row.Label), "0", PgIdent.Quote(c.Name), $"{row.Label}.{c.Name}", pk: c.Pk);
                 return;
             }
             if (r.Relation(null, q, scope, ctx.WordStart) is { } cols)
             {
-                foreach (var c in cols) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{q}.{c.Name}", pk: c.Pk);
+                foreach (var c in cols) items.Add(c.Name, CompletionKind.Column, Detail(c, q), "0", PgIdent.Quote(c.Name), $"{q}.{c.Name}", pk: c.Pk);
                 return;
             }
             // A table INSERT / UPDATE / DELETE / MERGE writes is never a system view (INSERT INTO information_schema.|),
@@ -220,9 +221,11 @@ public static class PgTier2Completion
             var written = visible.FirstOrDefault(s => s is { Kind: SourceKind.Relation, Alias: null, Schema: { } sch } && rel.Equals(s.Name, name) && rel.Equals(sch, schemaName)
                 && (database == null || s.Database == null || rel.Equals(s.Database, database)));
             foreach (var c in (written != null ? r.Columns(written, scope) : r.Relation(schemaName, name, scope, ctx.WordStart, database)) ?? [])
-                items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{string.Join('.', chain)}.{c.Name}", pk: c.Pk);
+                items.Add(c.Name, CompletionKind.Column, Detail(c, string.Join('.', chain)), "0", PgIdent.Quote(c.Name), $"{string.Join('.', chain)}.{c.Name}", pk: c.Pk);
         }
     }
+
+    static string? Detail(Col c, string source) => ColumnDetail.Text(c.Type, c.Nullable, c.Pk, source);
 
     static CompletionKind Kind(SnapObject o) => o.Kind switch
     {
@@ -239,7 +242,8 @@ public static class PgTier2Completion
         // source's column can be set (audit M9). The value after '=' sees every source, below.
         if ((SetTargetSlot(ctx.Before) ?? ValuesOfUpsert(ctx.Before)) is { } set && SetTarget(ctx.Before, set, scope) is { } target)
         {
-            foreach (var c in r.Columns(target, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Label}.{c.Name}", pk: c.Pk);
+            var written = r.SourceText(target, scope);
+            foreach (var c in r.Columns(target, scope)) items.Add(c.Name, CompletionKind.Column, Detail(c, written), "0", PgIdent.Quote(c.Name), $"{target.Label}.{c.Name}", pk: c.Pk);
             return;
         }
         var visible = scope.VisibleAt(ctx.WordStart).Where(s => !s.InsertTarget || ctx.Statement.Any(t => t.Is("RETURNING") && t.Offset < ctx.WordStart)).ToList();
@@ -252,12 +256,16 @@ public static class PgTier2Completion
         foreach (var src in visible)
         {
             if (full.TryGetValue(src, out var name) && name == null) continue; // hidden by a source further in, and no name reaches it
+            // The query the cursor is in first (VisibleAt lists its level first), the ones around it below (C5).
+            var outer = src.ScopeStart != visible[0].ScopeStart || src.ScopeEnd != visible[0].ScopeEnd;
+            var (source, sort) = (r.SourceText(src, scope), outer ? "3" : "0");
             foreach (var c in r.Columns(src, scope))
             {
+                var detail = Detail(c, source);
                 if (name != null)
-                    items.Add($"{string.Join('.', name)}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{string.Join('.', name.Select(PgIdent.Quote))}.{PgIdent.Quote(c.Name)}", $"{string.Join('.', name)}.{c.Name}", pk: c.Pk);
-                else if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk);
-                else items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
+                    items.Add($"{string.Join('.', name)}.{c.Name}", CompletionKind.Column, detail, sort, $"{string.Join('.', name.Select(PgIdent.Quote))}.{PgIdent.Quote(c.Name)}", $"{string.Join('.', name)}.{c.Name}", pk: c.Pk, outer: outer);
+                else if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, detail, sort, $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk, outer: outer);
+                else items.Add(c.Name, CompletionKind.Column, detail, sort, PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk, outer: outer);
             }
         }
         foreach (var v in vars)

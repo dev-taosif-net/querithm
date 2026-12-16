@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 
 namespace Querithm.Intelligence.PgSql.Completion;
 
@@ -163,6 +164,25 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         return cols;
     }
 
+    /// <summary>Where a source's columns come from, as the list says it: <c>o: sales.orders</c>, <c>r: CTE recent</c>.</summary>
+    public string SourceText(Source src, Scope scope) => ColumnDetail.Source(src.Alias, src.Kind switch
+    {
+        SourceKind.Derived => "derived table",
+        SourceKind.Function => src.Schema == null ? src.Name : $"{src.Schema}.{src.Name}",
+        _ when src.Schema == null && scope.CteAt(src.Name, src.Offset) is { } cte => "CTE " + cte.Name,
+        _ when src.Remote => string.Join('.', new[] { src.Schema, src.Name }.Where(x => x != null)),
+        _ => PathOf(src.Database, src.Schema, src.Name),
+    });
+
+    /// <summary>The table a name means as the schema names it; as it is written for one the script created or nobody knows.</summary>
+    public string PathOf(string? database, string? schemaName, string name) =>
+        Defined(schemaName, name) == null && Locate(database, schemaName, name) is { } at ? ObjectPath(at.In, at.Object)
+        : string.Join('.', new[] { database, schemaName, name }.Where(x => x != null));
+
+    /// <summary><c>schema.name</c>, with the database of another one where the schema does not say it (tier 1: objectPath).</summary>
+    string ObjectPath(PgSchema at, SnapObject o) =>
+        (ReferenceEquals(at, schema) || o.Schema == at.Snapshot.Database ? "" : at.Snapshot.Database + ".") + o.Schema + "." + o.Name;
+
     List<Col> FunctionColumns(Source src)
     {
         var routines = src.Database != null && !IsCurrent(src.Database) ? [] : schema?.Routines(src.Schema, src.Name).ToList() ?? [];
@@ -279,7 +299,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
 
     /// <summary>A found relation's columns (a synonym's are its target's); null where the snapshot lists none.</summary>
     static List<Col>? Named((PgSchema In, SnapObject Object) at) =>
-        at.In.Resolve(at.Object) is { Columns: { } cols } ? cols.Select(c => new Col(c.Name, c.Type, c.Pk)).ToList() : null;
+        at.In.Resolve(at.Object) is { Columns: { } cols } ? cols.Select(c => new Col(c.Name, c.Type, c.Pk, PgSchema.IsSystem(at.Object) ? null : c.Nullable)).ToList() : null;
 
     public bool IsRelation(string? schemaName, string name, Scope? scope, int at, string? database = null)
     {
@@ -492,6 +512,8 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             k = after;
             all = scope.VisibleAt(item[0].Offset).FirstOrDefault(s => PgCompletionRules.Current.RelationNames.Equals(s.Label, label)) is { } src ? Columns(src, scope) : [];
         }
+        // Not the table's own columns any more: an outer join or a UNION may make them nullable.
+        all = all.ConvertAll(c => c.Nullable == null ? c : c with { Nullable = null });
         return k == item.Count ? all : duck ? StarModifiers(all, item, k, scope) ?? [] : null;
     }
 

@@ -192,7 +192,7 @@ describe("L10: a SQLite REFERENCES without a column list names the table without
     const idx = buildSchemaIndex(snap, "sqlite", ["app"]);
     expect(fkReference(idx, 2, "customer_id")).toBe("main.customers");
     const c = complete({ text: "SELECT o. FROM orders o", offset: 9, dialect: "sqlite", schema: idx }).items.find((i) => i.label === "customer_id");
-    expect(c?.detail).toBe("int NULL FK→customers");
+    expect(c?.detail).toBe("int NULL FK→customers · o: main.orders");
     expect(fkReference(buildSchemaIndex({ ...snap, fks: [{ name: "fk", parent: 2, referenced: 3, columns: [{ parent: "customer_id", referenced: "customer_id" }] }] as never }, "sqlite", ["app"]), 2, "customer_id"))
       .toBe("main.customers.customer_id");
   });

@@ -78,6 +78,11 @@ public sealed record CompletionItem
     /// does, for a column only tier 2 offers too (a table the snapshot does not hold yet, §9).
     /// </summary>
     public bool? Pk { get; init; }
+    /// <summary>
+    /// A column of a query around the one the cursor is in: true, else left out (null). It ranks below the columns of that
+    /// query's own FROM, as in tier 1 (completion Phase 2 C5).
+    /// </summary>
+    public bool? Outer { get; init; }
 }
 
 /// <summary>

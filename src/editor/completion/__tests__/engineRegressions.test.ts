@@ -218,7 +218,7 @@ describe("completion: descriptions and the details pane", () => {
     it(`${d}: an FK column names the table it references; the details pane has type, flags and the reference`, () => {
       const items = run("SELECT o.| FROM orders o", d);
       const fk = items.find((i) => i.label === N(d, "customer_id"))!;
-      expect(fk.detail).toBe(`int NULL FK→${N(d, "customers")}`);
+      expect(fk.detail).toBe(`int NULL FK→${N(d, "customers")} · o: ${DEFAULT_SCHEMA[d]}.${N(d, "orders")}`);
       // Markdown: `_` is escaped in names.
       expect(fk.documentation).toContain(`**${DEFAULT_SCHEMA[d]}.${N(d, "orders")}.${N(d, "customer_id")}**`.replace(/_/g, "\\_"));
       expect(fk.documentation).toContain("references `");

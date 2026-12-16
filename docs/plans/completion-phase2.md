@@ -24,7 +24,7 @@ before done, `/review-fix`, and open items written down.
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
 | 7a | A keystroke in a script of 2 MB or more within the 150 ms of §14 #5, on every engine ([detail](#slice-7a--a-keystroke-in-a-script-of-2-mb-or-more)) | Done 2026-12-16 (§14 #5g) |
 | 7b | Large-schema mode: 100,000 objects with an unchanged keystroke budget ([detail](#slice-7b--a-schema-of-100000-objects)) | Done 2026-12-16 (§14 #4f, #5h, #9c–#9e) |
-| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3, C4 and C6 done 2026-12-16; C5 partly done |
+| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | Done 2026-12-16 |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
@@ -67,11 +67,13 @@ last.
   statement between −9 % and +9 %. Review fixes of the same day: CockroachDB's own fold (measured on the fixture, both
   tiers and find usages), Oracle's ß, schemas and databases that differ only in case, columns the statement writes as `Id`
   and `id`, `*` of a CTE or of `emp@link` named like a local table, and an INSERT into another database's table.
-- **C5, column rows.** Primary key first is done. Left: (1) in a subquery, the columns of its own FROM rank above the
-  outer query's (`IN (SELECT | FROM d)` lists the outer ones first today), tier 1 and tier 2. (2) The same detail on
-  every engine: type, `NULL` / `NOT NULL`, PK, and the source as `ebi: saas.empEmployeeBasicInfo`. The PostgreSQL family
-  shows the type only (`PgResolver.cs`), SQL Server has the rest only in the documentation (`Scope.cs`). Run
-  `pnpm bench` (§14 typing / completion path).
+- **C5, column rows. Done 2026-12-16.** Primary key first was done before. (1) In a subquery the columns of its own FROM
+  come first and those of the queries around it after its names and the variables, in both tiers (`IN (SELECT | FROM d)`
+  listed the outer ones first). Tier 2 marks them (`CompletionItem.Outer`), so a column only it knows ranks the same.
+  (2) Every column says the same on every engine and in both tiers: type, `NULL` / `NOT NULL`, `PK` and the source as
+  `ebi: saas.empEmployeeBasicInfo`, `r: CTE recent` or `d: derived table`; tier 1 adds the foreign key. A column of a CTE
+  or a derived table says its type only: an outer join or a UNION in it may make it nullable, so `NOT NULL` would be a
+  guess; a system view's does too. Tests: `columnRows.test.ts` (72 cases) and `Tier2ColumnRowTests` (28), every engine.
 - **C6, a table in another database. Done 2026-12-16.** MySQL / MariaDB and TiDB `otherdb.t`, ClickHouse `db.t`, SQL Server
   `Db.schema.t` and `Db..t`, CockroachDB `db.schema.t` and `db.t` (read as the schema's table first, then as
   db.public.t; measured on v26.2.13) offer their columns in every slot, and in hover, go to definition, the column picker,
@@ -120,20 +122,20 @@ offers `tag.id`: ClickHouse compares names exactly (C4). The corpus names no tab
 ### The wrong insertions fixed (2026-12-16)
 
 What a list puts first follows what is written before it (ARCHITECTURE §9 "What can follow"), and seven scopes were read
-wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-06-48-35-windows.json`):
+wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-07-14-28-windows.json`, with C3 to C6):
 
 | Engine | Name starts | Inside a word, before | Inside a word, after | Keys per 100 characters | Wrong text | Wrong top row | Empty |
 |---|---|---|---|---|---|---|---|
-| SQL Server | 82.4 / 52.6 | 29.8 / 10.1 | 19.8 / 4.2 | 65.3 → 61.7 | 7 → 0 | 304 → 2 | 1.0 → 0.1 |
-| PostgreSQL | 81.7 / 51.0 | 31.1 / 12.4 | 19.5 / 4.9 | 67.0 → 62.8 | 9 → 0 | 346 → 2 | 3.1 → 1.2 |
-| MySQL | 81.5 / 51.9 | 32.8 / 8.7 | 20.6 / 3.5 | 64.3 → 60.4 | 16 → 0 | 331 → 8 | 1.4 → 0.5 |
-| Oracle | 83.7 / 53.0 | 29.9 / 12.2 | 18.1 / 5.1 | 64.6 → 60.5 | 13 → 0 | 286 → 0 | 3.4 → 1.4 |
-| SQLite | 80.9 / 51.2 | 30.9 / 9.6 | 18.5 / 4.2 | 67.8 → 63.6 | 12 → 0 | 248 → 0 | 2.1 → 0.8 |
-| DuckDB | 83.4 / 52.4 | 36.3 / 14.7 | 21.2 / 4.3 | 67.0 → 61.7 | 7 → 0 | 346 → 2 | 2.9 → 1.0 |
-| ClickHouse | 80.6 / 47.8 | 37.2 / 13.6 | 23.6 / 5.3 | 71.9 → 67.7 | 5 → 0 | 324 → 0 | 2.5 → 1.3 |
-| CockroachDB | 78.7 / 45.6 | 30.0 / 10.8 | 17.3 / 2.9 | 69.4 → 65.0 | 13 → 0 | 250 → 2 | 3.6 → 1.6 |
-| TiDB | 79.8 / 48.1 | 31.1 / 9.0 | 17.9 / 2.4 | 65.3 → 60.4 | 10 → 0 | 279 → 2 | 2.4 → 0.1 |
-| **All** | 81.5 / 50.6 | 32.0 / 11.2 | 19.6 / 4.2 | 66.8 → 62.5 | 92 → 0 | 2,714 → 18 | 2.4 → 0.9 |
+| SQL Server | 82.4 / 52.5 | 29.8 / 10.1 | 19.7 / 4.0 | 65.3 → 61.6 | 7 → 0 | 304 → 2 | 1.0 → 0.1 |
+| PostgreSQL | 81.7 / 51.0 | 31.1 / 12.4 | 19.2 / 4.9 | 67.0 → 62.7 | 9 → 0 | 346 → 2 | 3.1 → 1.2 |
+| MySQL | 81.5 / 51.9 | 32.8 / 8.7 | 20.2 / 3.1 | 64.3 → 60.1 | 16 → 0 | 331 → 8 | 1.4 → 0.2 |
+| Oracle | 83.7 / 52.8 | 29.9 / 12.2 | 17.9 / 5.0 | 64.6 → 60.4 | 13 → 0 | 286 → 0 | 3.4 → 1.4 |
+| SQLite | 80.9 / 51.2 | 30.9 / 9.6 | 18.2 / 4.2 | 67.8 → 63.6 | 12 → 0 | 248 → 0 | 2.1 → 0.8 |
+| DuckDB | 83.4 / 52.4 | 36.3 / 14.7 | 20.4 / 4.1 | 67.0 → 61.4 | 7 → 0 | 346 → 1 | 2.9 → 0.8 |
+| ClickHouse | 80.6 / 47.5 | 37.2 / 13.6 | 23.5 / 5.1 | 71.9 → 67.6 | 5 → 0 | 324 → 0 | 2.5 → 1.3 |
+| CockroachDB | 78.7 / 45.3 | 30.0 / 10.8 | 17.4 / 2.9 | 69.4 → 64.9 | 13 → 0 | 250 → 2 | 3.6 → 1.6 |
+| TiDB | 79.8 / 48.1 | 31.1 / 9.0 | 17.6 / 2.4 | 65.3 → 60.4 | 10 → 0 | 279 → 2 | 2.4 → 0.1 |
+| **All** | 81.5 / 50.5 | 32.0 / 11.2 | 19.4 / 4.0 | 66.8 → 62.4 | 92 → 0 | 2,714 → 17 | 2.4 → 0.8 |
 
 Columns before their FROM did not move (97.5 / 97.5): slice 4. The targets for inside a word, wrong text and empty lists are
 met; the wrong top rows left are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). The first version of
@@ -152,15 +154,15 @@ the goals the targets of §14 are made of:
 | table | 6.9 (14.7) | 8 (20) | 71.4 (92.7) | 80 (95) | `FROM \|` lists by name |
 | join target | 12.9 (43.8) | 30 (60) | 78 (96) | 85 (97) | slice 3 |
 | join condition | 46.8 (76.5) | 65 (85) | 89.9 (98.6) | 92 (98.5) | slice 2: the key's partner after `a.x = \|` |
-| column | 26.3 (72.9) | 30 (75) | 90.1 (96.9) | 90 (96) | before FROM: apart, above |
+| column | 26.3 (73.7) | 30 (75) | 91.1 (96.9) | 90 (96) | before FROM: apart, above |
 | qualified column | 13.3 (64) | 25 (70) | 93.3 (99.5) | 94 (99) | before FROM: apart, above |
-| alias | 14.6 (44.2) | 20 (55) | 25 (75.2) | 50 (85) | every table's columns stand above the alias |
+| alias | 14.6 (44.3) | 20 (55) | 25 (75.2) | 50 (85) | every table's columns stand above the alias |
 | function | 2.2 (4.8) | 3 (5) | 61.6 (85.7) | 70 (90) | the first letters reach columns first |
-| keyword | no list by design | – | 76.9 (97.1) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
+| keyword | no list by design | – | 77.5 (97.5) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
 
 The wrong insertions it found were not fixed in this slice, so that its first baseline is of the completion as it was. The
-list's assembly moved from `providers.ts` to `completion/list.ts`
-without a change in behaviour, so that the editor and the benchmark run the same code.
+list's assembly moved from `providers.ts` to `completion/list.ts` without a change in behaviour, so that the editor and the
+benchmark run the same code.
 
 ## Slice 1a — shared scope, scoped references
 

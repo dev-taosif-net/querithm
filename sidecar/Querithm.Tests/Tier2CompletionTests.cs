@@ -113,7 +113,7 @@ public class Tier2CompletionTests(ITestOutputHelper output)
     {
         var i = Item(items, label);
         Assert.Equal(CompletionKind.Column, i.Kind);
-        Assert.Equal(type, i.Detail);
+        Assert.Equal(type, i.TypeText());
     }
 
     [Fact]

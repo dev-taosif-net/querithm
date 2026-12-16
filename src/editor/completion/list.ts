@@ -317,6 +317,16 @@ function followed(i: CompletionItem, f: Follow | undefined): { item: CompletionI
   return { item: rest.length === words.length ? i : { ...i, label: words.slice(words.length - rest.length).join(" "), insertText: null }, fit };
 }
 
+/**
+ * `detail` says all of `other` (`int NOT NULL PK · o: sales.orders`) and maybe more before its source. Case aside: Oracle's
+ * tier 2 names an alias as the server folds it (`O`), tier 1 as it is written.
+ */
+function saysAll(detail: string | undefined, other: string): boolean {
+  if (!detail) return false;
+  const at = other.lastIndexOf(" · "), a = detail.toLowerCase(), b = other.toLowerCase();
+  return at > 0 && a.startsWith(b.slice(0, at)) && a.endsWith(b.slice(at));
+}
+
 /** The list before the library's snippets and the schema status row. */
 export interface MergedList {
   rows: Map<string, ListRow>;
@@ -397,10 +407,12 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
         const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
-        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m), match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
+        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m), match: m, group: i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
-    merged.set(k, prev ? { ...prev, detail: next.detail ?? prev.detail, description: i.detail ?? prev.description } : next);
+    // Tier 1 says more of a column both know alike (its foreign key, IDENTITY): type, NULL and source as tier 2 read them.
+    const detail = prev && i.kind === "column" && i.detail && saysAll(prev.detail, i.detail) ? prev.detail : i.detail;
+    merged.set(k, prev ? { ...prev, detail: detail ?? prev.detail, description: detail ?? prev.description } : next);
   }
   return { rows: merged, listed };
 }

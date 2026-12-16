@@ -4,7 +4,8 @@ using Querithm.Contract;
 namespace Querithm.Intelligence.TSql.Completion;
 
 /// <param name="Pk">A primary-key column of a snapshot table (the webview lists key columns first, CompletionItem.Pk).</param>
-sealed record Col(string Name, string? Type, string? Note = null, bool Pk = false);
+/// <param name="Nullable">Whether a table's own column takes NULL; null for any other (<see cref="Querithm.Contract.Providers.ColumnDetail.Text"/>).</param>
+sealed record Col(string Name, string? Type, string? Note = null, bool Pk = false, bool? Nullable = null);
 
 enum SourceKind { Table, View, Tvf, Synonym, Cte, Derived, TempTable, TableVar, Pseudo, Values, Pivot, Function, Unknown }
 
@@ -324,7 +325,7 @@ sealed class Resolver(Env env)
             if (c.Identity) notes.Add("identity");
             if (c.Computed) notes.Add("computed");
             notes.Add(c.Nullable ? "null" : "not null");
-            return new Col(c.Name, c.Type, string.Join(", ", notes), c.Pk);
+            return new Col(c.Name, c.Type, string.Join(", ", notes), c.Pk, SchemaIndex.IsSystem(o) ? null : c.Nullable);
         }).ToList();
     }
 
@@ -383,7 +384,8 @@ sealed class Resolver(Env env)
                             }
                         }
                     }
-                    return cols;
+                    // Not the tables' own columns any more: an outer join or a UNION may make them nullable.
+                    return cols.ConvertAll(c => c.Nullable == null ? c : c with { Nullable = null });
                 }
                 default: return [];
             }

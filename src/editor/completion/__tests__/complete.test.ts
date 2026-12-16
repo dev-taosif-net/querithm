@@ -15,9 +15,9 @@ describe("complete: qualifier contexts", () => {
     const items = colsOnly("SELECT o.| FROM dbo.Orders o");
     expect(new Set(labels(items))).toEqual(new Set(["OrderId", "CustomerId", "OrderDate", "TotalAmount", "Status"]));
     expect(items.every((i) => i.kind === "column")).toBe(true);
-    expect(byLabel(items, "TotalAmount")?.detail).toBe("decimal(18,2) NOT NULL");
+    expect(byLabel(items, "TotalAmount")?.detail).toBe("decimal(18,2) NOT NULL · o: dbo.Orders");
     expect(byLabel(items, "OrderId")?.detail).toContain("PK");
-    expect(byLabel(items, "Status")?.detail).toBe("nvarchar(20) NULL");
+    expect(byLabel(items, "Status")?.detail).toBe("nvarchar(20) NULL · o: dbo.Orders");
   });
   it("alias qualifier in the select list → one item inserting all columns", () => {
     expect(byLabel(itemsOf("SELECT o.| FROM dbo.Orders o"), "(all columns)")?.insertText).toBe("OrderId, o.CustomerId, o.OrderDate, o.TotalAmount, o.Status");

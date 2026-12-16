@@ -305,13 +305,13 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     /// signature, which a 10,000-table schema built for every object on every request (audit M4).
     /// </param>
     void Add(string label, CompletionKind kind, string? detail, string sortGroup, string? insert = null, bool snippet = false, string? doc = null, string? sortKey = null,
-        Func<string?>? lazyDoc = null, bool pk = false)
+        Func<string?>? lazyDoc = null, bool pk = false, bool outer = false)
     {
         if (!labels.Add((Family(kind), label))) return;
         var item = new CompletionItem
         {
             Label = label, Kind = kind, Detail = detail, InsertText = insert, IsSnippet = snippet, Documentation = doc,
-            SortText = sortGroup + (sortKey ?? label.ToLowerInvariant()), Pk = pk ? true : null,
+            SortText = sortGroup + (sortKey ?? label.ToLowerInvariant()), Pk = pk ? true : null, Outer = outer ? true : null,
         };
         items.Add(lazyDoc == null ? item : DeferredDocs.Defer(item, lazyDoc));
     }
@@ -542,7 +542,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         if (sc.UpdateTarget is { } target && SetTargetSlot())
         {
             var n = 0;
-            foreach (var c in target.Columns) Add(Quote(c.Name), CompletionKind.Column, c.Type, "1", doc: ColDoc(c, target), sortKey: (n++).ToString("D5"), pk: c.Pk);
+            foreach (var c in target.Columns) Add(Quote(c.Name), CompletionKind.Column, ColDetail(c, target), "1", doc: ColDoc(c, target), sortKey: (n++).ToString("D5"), pk: c.Pk);
             return;
         }
         var order = 0;
@@ -554,7 +554,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             foreach (var c in s.Columns)
             {
                 var label = multi || (s.HasAlias && !inSet) ? $"{names[s]}.{Quote(c.Name)}" : Quote(c.Name);
-                Add(label, CompletionKind.Column, c.Type, "1", doc: ColDoc(c, s), sortKey: (order++).ToString("D5"), pk: c.Pk);
+                Add(label, CompletionKind.Column, ColDetail(c, s), "1", doc: ColDoc(c, s), sortKey: (order++).ToString("D5"), pk: c.Pk);
             }
         if (sc.InOrderBy && sc.Spec != null)
             foreach (var c in resolver.Projection(sc.Spec, sc.Ctes))
@@ -563,7 +563,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         Variables("2");
         foreach (var s in sc.Outer.Where(s => names[s] != null))
             foreach (var c in s.Columns)
-                Add($"{names[s]}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
+                Add($"{names[s]}.{Quote(c.Name)}", CompletionKind.Column, ColDetail(c, s), "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk, outer: true);
         foreach (var s in all.Where(s => names[s] != null))
             if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
@@ -610,6 +610,8 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         return t.Kind == TK.Punct && t.Length == 2 && doc.Text[t.Start + 1] == '=' && "+-*/%&|^".Contains(doc.Text[t.Start]);
     }
 
+    static string? ColDetail(Col c, Source s) => ColumnDetail.Text(c.Type, c.Nullable, c.Pk, ColumnDetail.Source(s.HasAlias ? s.Exposed : null, s.Display));
+
     static string ColDoc(Col c, Source s) => (c.Note != null ? c.Note + " — " : "") + (s.Exposed != s.Display ? $"{s.Exposed}: {s.Display}" : s.Display);
 
     void Variables(string group)
@@ -646,7 +648,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         if (src != null)
         {
             var i = 0;
-            foreach (var c in src.Columns) Add(Quote(c.Name), CompletionKind.Column, c.Type, "0", doc: ColDoc(c, src), sortKey: (i++).ToString("D5"), pk: c.Pk);
+            foreach (var c in src.Columns) Add(Quote(c.Name), CompletionKind.Column, ColDetail(c, src), "0", doc: ColDoc(c, src), sortKey: (i++).ToString("D5"), pk: c.Pk);
             return;
         }
         // schema. in an expression → scalar functions of that schema; database. → its schemas
@@ -913,7 +915,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         foreach (var c in target.Columns)
         {
             if (listed.Contains(c.Name) || (c.Note?.Contains("computed") ?? false)) { n++; continue; }
-            Add(Quote(c.Name), CompletionKind.Column, c.Type, "0", doc: ColDoc(c, target), sortKey: (n++).ToString("D5"), pk: c.Pk);
+            Add(Quote(c.Name), CompletionKind.Column, ColDetail(c, target), "0", doc: ColDoc(c, target), sortKey: (n++).ToString("D5"), pk: c.Pk);
         }
     }
 
