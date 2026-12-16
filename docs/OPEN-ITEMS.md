@@ -220,6 +220,8 @@ Left open by the change that makes the grid's SQL review the Production confirma
 
 ## TiDB (Phase D7)
 
+- **2026-12-16 · TiDB · a tab can run in the database another tab switched to (a write could go to the wrong one).** After one session ran `USE other`, sessions opened later on the profile's own database ran in `other` (about 100 statements of a test run: "Table 'other.customers' doesn't exist"). Older than this version. Not traced; probably the pool: `Pool.cs:210` changes the database back only when `CurrentDatabase` says it differs, and the driver learns of a `USE` from the server's session tracking, which TiDB may not send. Next: an integration test (tab 1 `USE other`, close it, tab 2 `SELECT DATABASE()`) on TiDB, MySQL and MariaDB; then set the database on every reuse where the server does not report it. Do this one first.
+
 Spec: [ARCHITECTURE.md](ARCHITECTURE.md) §16 "TiDB …" rows and "TiDB release gate". Fixtures: `--profile tidb` (CI) and
 `--profile tidb-cluster` (`QUERITHM_IT_TIDB_CLUSTER=1`: locally and in CI's opt-in `tidb-cluster` job).
 
