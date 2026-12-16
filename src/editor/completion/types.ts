@@ -1,5 +1,5 @@
 // Tier-1 completion contract (§9). Synchronous, in the webview, from the cached SchemaSnapshot. Never throws.
-import type { CompletionKind, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
+import type { CompletionKind, Dialect, Engine, SchemaSnapshot, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { Special } from "./breadth";
 import type { Expected } from "./expected";
 import type { Follow } from "./follow";
@@ -142,6 +142,18 @@ export interface DeclaredJoin { schema: string; table: string; columns: string[]
 export type NameMatch = "exact" | "exactTables" | "ignoreCase";
 
 /** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
+/** What accepting a row writes beside the word: a FROM or a JOIN. */
+export interface AddedTable { at: number; text: string; here: boolean }
+
+/**
+ * Columns asked for by the first letters of their names, of tables an alias may stand for, of these tables only, those that
+ * have the other columns first.
+ */
+export interface ColumnQuery { prefix: string; alias?: string; ids?: readonly number[]; having?: readonly string[] }
+
+/** A column the sidecar found in a schema sent by name; `tables`: how many have one of its name; `having`: how many of the other columns its table has. */
+export interface ColumnHit { obj: SnapObject; column: SnapColumn; tables: number; having: number }
+
 /** The way to the details of a large schema's objects (SchemaSnapshot.namesOnly; store/objectDetails.ts). */
 export interface ObjectDetailsSource {
   /** Asks for the details of the objects that have none yet; never waits, and may be called on every keystroke. */
@@ -157,6 +169,11 @@ export interface ObjectDetailsSource {
 export interface SchemaIndex {
   /** Set for a schema sent by name: an object's columns, parameters and indexes are read when something asks (snapObject.ts detailsPending). */
   details?: ObjectDetailsSource;
+  /**
+   * The columns of a schema sent by name that start with the letters typed: the sidecar has them all. Undefined, or an
+   * earlier answer, while it is asked; the list is built again when it answers (store/columnSearch.ts).
+   */
+  searchColumns?: (query: ColumnQuery) => readonly ColumnHit[] | undefined;
   profileId: string;
   database: string;
   dialect: Dialect;
@@ -228,6 +245,8 @@ export interface Tier1Item {
   action?: "pickColumns";
   /** Where the text it replaces starts in the document, when that is before the word typed. */
   replaceFrom?: number;
+  /** The table a column of another one brings (completion Phase 2 slice 4): `text` goes in at `at`, at the end of the word typed (`here`) or after it. */
+  adds?: AddedTable;
   /** Alias appended to insertText for a FROM/JOIN reference (auto-alias). */
   alias?: string;
   /** What accepting it counts as for usage ranking (lower case): a JOIN item counts for the table it joins. */
@@ -250,6 +269,10 @@ export interface CompletionRequest {
   schema: SchemaIndex | null;
   /** Usage counts by lowercase label (procs recently used, accepted items). */
   usage?: Map<string, number>;
+  /** Asked for with Ctrl+Space: guesses that wait for two letters otherwise are made at once. */
+  manual?: boolean;
+  /** Offer columns of tables the statement does not read, with the table they need (default true). */
+  foreignColumns?: boolean;
   /** Append a generated alias to tables accepted in FROM/JOIN (default true). */
   autoAlias?: boolean;
   /** Completion audit Phase 1 item 8: the user's alias pattern (alias.ts fromMask); empty or absent: the automatic alias. */
@@ -281,6 +304,8 @@ export interface CompletionResult {
   pending?: { name: string; what: "columns" | "parameters" | "indexes"; error?: string; gaveUp?: boolean }[];
   /** `DROP INDEX |` in a large schema: only the indexes of tables read so far are listed. */
   partial?: "indexes";
+  /** Columns of tables not in the statement are being looked for (SchemaIndex.searchColumns): more rows may come. */
+  searching?: boolean;
 }
 
 export type { SchemaSnapshot };

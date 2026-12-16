@@ -1,15 +1,16 @@
 // Tier-1 completion (§9 context table). Synchronous, from the cached SchemaIndex; never throws.
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapObject } from "../../ipc/contract";
-import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
+import type { AddedTable, CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { betweenRows, joinReach, joinRows, joinWords, onAnswer, onPlace, onReach, wantedNames, writtenPairs, type OnSource } from "./joins";
 import { joinGraph } from "./joinGraph";
+import { bareColumns, cameOuter, FOREIGN_LETTERS, foreignColumns, type ForeignColumn, type ForeignPlace, namedTables, placeFor, plainAlias, startsCommonWord, valueStarts } from "./columnFirst";
 import { cteReadable, ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestNames, NAME_INDEX_MIN, objectsOfKind, typoHits, type NameSlot } from "./nameIndex";
-import { bestMatch, keyRank, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, matchRankLower, sortText, wordRank } from "./rank";
+import { bestMatch, keyRank, MATCH_NONE, MATCH_PREFIX, MATCH_SUBSTRING, MATCH_TYPO, matchRankLower, sortText, wordRank } from "./rank";
 import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
 import { startsWord } from "./recognise";
 import { suggestAlias } from "./alias";
@@ -61,6 +62,8 @@ interface Cand {
   detail?: string;
   insertText?: string;
   isSnippet?: boolean;
+  /** Tier1Item.adds. */
+  adds?: AddedTable;
   /** Tier1Item.replaceFrom. */
   replaceFrom?: number;
   /** Tier1Item.action. */
@@ -274,12 +277,14 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   let partial: CompletionResult["partial"];
   let typos = false;
   let rightWord = false;
+  let searching = false;
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
-    const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo);
+    const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo,
+      typo || req.foreignColumns === false ? "no" : req.manual ? "atOnce" : "letters");
     const builder = build(false);
     if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
     postfix = builder.postfix(region.text, region.base);
@@ -287,14 +292,21 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     unread = [...builder.unread];
     pending = builder.pending();
     partial = builder.partial;
-    // Nothing matches the word as it stands: the names one typo away (typo.ts), unless it may well be right.
-    rightWord = !items.length && ctx.prefix.length >= TYPO_MIN && mayBeRight(ctx, region.text, region.base, dialect);
-    if (!items.length && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN && !rightWord) { items = build(true).build(); typos = items.length > 0; }
+    searching = builder.searching;
+    // Nothing matches the word as it stands: the names one typo away (typo.ts), unless it may well be right. Guesses at
+    // other tables' columns (foreignItems) match nothing here: they stay, below those names and never first with them.
+    const real = items.some((i) => !i.adds);
+    rightWord = !real && ctx.prefix.length >= TYPO_MIN && mayBeRight(ctx, region.text, region.base, dialect);
+    if (!real && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN && !rightWord) {
+      const close = build(true).build();
+      typos = close.length > 0;
+      if (typos) items = [...close, ...items.map((i) => ({ ...i, adds: { ...i.adds!, leads: false } }))];
+    }
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(typos ? { typos } : {}), ...(rightWord ? { rightWord } : {}), ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
+  return { context: ctx, items, ...(typos ? { typos } : {}), ...(rightWord ? { rightWord } : {}), ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(searching ? { searching } : {}), ...(postfix ? { postfix } : {}) };
 }
 
 /**
@@ -497,7 +509,8 @@ class Builder {
    * replace range (providers.ts) starts at the quote.
    */
   private readonly openQuote: string;
-  private readonly typedOpenQuote: boolean;
+  /** A name is written into the quote opened before it; off while a row's other names are written (foreignItems). */
+  private typedOpenQuote: boolean;
   private readonly reserved: Set<string>;
   /** The typed word in lower case, for matching thousands of names without lower-casing it again (objectMatch). */
   private readonly prefixLower: string;
@@ -529,13 +542,15 @@ class Builder {
     /** The text the cursor's code is in (a PostgreSQL body's own, at `base` in the document) and the cursor in it. */
     region: { text: string; offset: number; base: number },
     private readonly usage?: Map<string, number>,
-    autoAlias = false,
+    private readonly autoAlias = false,
     private readonly rowCounts?: Map<number, RowInfo>,
     private readonly aliasMask = "",
     private readonly otherDatabase?: SchemaIndex["otherDatabase"],
     private readonly engine?: Engine,
     /** List what is one typo away from the word instead of what it matches. */
     private readonly typo = false,
+    /** Columns of tables the statement does not read (foreignItems). */
+    private readonly foreign: "no" | "letters" | "atOnce" = "letters",
   ) {
     this.region = region;
     const { text, base } = region;
@@ -635,6 +650,8 @@ class Builder {
     let objectContext = OBJECT_CLAUSES.has(clause) && slot !== "afterReference";
     if (qualifier !== undefined) {
       this.qualified(qualifier);
+      // `SELECT c.full|`: a table the statement does not name yet.
+      if (!this.cands.length) this.foreignItems(qualifier);
       objectContext = true;
     } else {
       // What can follow comes first; the clause's own items stay below it, unless the place is certain (follow.ts).
@@ -862,6 +879,7 @@ class Builder {
   }
 
   partial?: "indexes";
+  searching = false;
 
   pending(): NonNullable<CompletionResult["pending"]> {
     return [...this.waiting].map(([o, { idx, what }]) => {
@@ -1594,6 +1612,79 @@ class Builder {
     return columns;
   }
 
+  /**
+   * Columns of tables the query does not read, each with the FROM or JOIN it needs (columnFirst.ts), from two letters on.
+   * Below every column in scope, and below the functions and words a first few letters mean more often.
+   */
+  private foreignItems(qualifier?: string): void {
+    const { ctx, idx, dialect } = this;
+    const { text, base } = this.region;
+    if (this.foreign === "no" || !idx || ctx.body || ctx.prefix.length < (this.foreign === "letters" ? FOREIGN_LETTERS : qualifier === undefined ? 1 : 0)) return;
+    let T = getStream(text, dialect).code;
+    // An opened quote (`[Li|`) belongs to the word, as long as it did not swallow what follows on the line.
+    const start = ctx.prefixStart - base - (this.openQuote ? 1 : 0);
+    let word = lastStartingBefore(T, start + 1);
+    // Ctrl+Space right after `c.`: the word to come, so the place is read as with one.
+    if (!ctx.prefix && !this.openQuote && T[word]?.start !== start) T = [...T.slice(0, ++word), { kind: "ident", start, end: start, upper: "", value: "" }, ...T.slice(word)];
+    if (T[word]?.start !== start || (T[word].open && T[word].end > ctx.prefixStart - base + ctx.prefix.length)) return;
+    let alias: { name: string; quoted: boolean } | undefined;
+    let at = word - 1;
+    if (qualifier !== undefined) {
+      const q = T[word - 2];
+      if (!q || (q.kind !== "ident" && q.kind !== "qident") || isPunct(T[word - 3], ".") || !plainAlias(q.value)) return;
+      const key = this.relKey(q.value, q.kind === "qident");
+      if (ctx.tablesInScope.some((t) => this.relKey(t.alias ?? t.name, t.alias !== undefined ? t.aliasQuoted : t.quoted) === key) || ctx.ctes.some((c) => this.relKey(c.name, c.quoted) === key)) return;
+      if (this.schemaNamed(qualifier) !== undefined || idx.databases.some((d) => sameSchema(idx, d, qualifier))) return;
+      alias = { name: q.value, quoted: q.kind === "qident" };
+      at = word - 3;
+    }
+    if (!valueStarts(T, at, dialect)) return;
+    const place = placeFor(text, T, at, word, ctx.statementStart - base, ctx.statementEnd - base);
+    if (!place) return;
+    const wanted = wantedNames(T, ctx.statementStart - base, ctx.statementEnd - base, dialect, ctx.references ?? new Set(), word);
+    // The list names its columns with aliases: a word without one is no column of another table. Ctrl+Space asks all the same.
+    if (place.kind === "from" && !alias && wanted.length && this.foreign === "letters") return;
+    this.typedOpenQuote = false;
+    const from = place.from >= 0 ? T[place.from].start + base : -1, after = place.comma >= 0 ? T[place.comma].start + base : from;
+    const tables = place.kind === "from" ? [] : ctx.tablesInScope.filter((t) => (t.offset ?? -1) > after && (t.offset ?? 0) < T[place.after].end + base && !this.hidden(t)).sort((a, b) => a.offset! - b.offset!);
+    const ctes = place.kind === "from" ? ctx.ctes.filter((c) => c.columns?.length && cteReadable(T, c.bodyOpen, word)) : [];
+    const asked: ForeignPlace = {
+      env: this.joinEnv, place, prefix: ctx.prefix, alias, sources: tables.map((t) => this.joinSource(t)),
+      outer: tables.map((t) => cameOuter(T, t, base, (o) => lastStartingBefore(T, o))),
+      wanted,
+      bare: place.kind === "from" ? bareColumns(T, word, place, dialect) : new Set(),
+      taken: this.takenNames(), usage: this.usage,
+      aliasFor: (o, taken) => (this.autoAlias ? suggestAlias(o.name, taken, this.aliasMask) : undefined),
+      named: namedTables(T, ctx.statementStart - base, ctx.statementEnd - base, (t) => { const h = this.joinEnv.resolve(t); return h && h.idx === idx ? h.obj : undefined; }),
+      ctes: ctes.map((c, i): SnapObject => ({
+        id: -1 - i, schema: "", name: c.name, kind: "table", columns: c.columns!.map((name, k) => ({ name, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: k + 1 })),
+      })),
+      table: (o) => (o.id < 0 ? this.src(o.name, ctes[-1 - o.id].quoted) : this.joinTarget(o)),
+      column: (o, c) => (this.openQuote ? quoteWith(this.openQuote, c.name) : o.id < 0 ? this.src(c.name, ctes[-1 - o.id].quotedColumns?.includes(c.name)) : this.q(c.name)),
+    };
+    const rows = foreignColumns(asked);
+    this.typedOpenQuote = this.openQuote !== "";
+    this.searching = !!asked.searching;
+    const labels = new Map<string, number>();
+    const labelOf = (r: ForeignColumn) => `${r.column.name} — ${r.obj.name}`;
+    for (const r of rows) labels.set(labelOf(r).toLowerCase(), (labels.get(labelOf(r).toLowerCase()) ?? 0) + 1);
+    // Nothing is in scope: the best guess leads, unless the letters typed begin a common function or word, or nothing says
+    // whose column it is.
+    const guess = place.kind === "from" && !ctx.tablesInScope.length;
+    const common = !alias && startsCommonWord(ctx.prefix, builtinFunctions(dialect, this.engine));
+    rows.forEach((r, order) => {
+      const cte = r.obj.id < 0, path = cte ? r.obj.name : `${r.obj.schema}.${r.obj.name}`;
+      this.cands.push({
+        // The list shows one row of a label: tables of one name say their schema.
+        label: labels.get(labelOf(r).toLowerCase())! > 1 ? `${r.column.name} — ${path}` : labelOf(r), kind: "column", detail: `${cte ? "CTE" : `${r.obj.schema} · ${r.column.type}`} · adds ${r.adds.split("\n")[0]}`,
+        insertText: r.text, match: [r.column.name], usageKeys: [path.toLowerCase()], order,
+        ...(guess ? { group: common || !r.sure ? 9 : 4 } : { group: 99, m: MATCH_SUBSTRING }),
+        ...(cte ? {} : { doc: columnDoc(`${path}.${r.column.name}`, r.column, fkReference(idx, r.obj.id, r.column.name)) }),
+        adds: { at: T[place.after].end + base, text: place.close + place.gap + r.adds, here: place.after === word },
+      });
+    });
+  }
+
   /** Names no generated alias may take: every table's and CTE's in scope (lower case). */
   private takenNames(): Set<string> {
     const { tablesInScope, ctes } = this.ctx;
@@ -1715,6 +1806,7 @@ class Builder {
       for (const c of this.cands) if (c.kind === "column" && this.isNamed(c, listed)) c.group = this.below(c.group, COMPARED.misfit);
     }
     if (clause === "select") for (const t of tables) this.allColumnsCand(t, qualify(t));
+    this.foreignItems();
     // A one-table SET list the scanner keeps every source of (MySQL / MariaDB, whose UPDATE may join tables).
     if (clause === "set" && this.ctx.atSetTarget && tables.length === 1) this.updateExpansion();
     if ((clause === "select" || clause === "groupBy" || clause === "orderBy") && tables.some((t) => !t.isCte && !t.isDerived)) this.pickerCand();
@@ -2160,10 +2252,10 @@ class Builder {
       else if (k1 < scored[twin].k1) scored[twin] = entry;
     }
     scored.sort((a, b) => a.k1 - b.k1 || a.k2 - b.k2 || (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
-    if (prefix && scored.length && scored[0].c.action) scored.length = 0;
-    const out: Tier1Item[] = new Array(Math.min(MAX_ITEMS, scored.length));
+    const kept = prefix && !scored.some((s) => !s.c.action && !s.c.adds) ? scored.filter((s) => !s.c.action) : scored;
+    const out: Tier1Item[] = new Array(Math.min(MAX_ITEMS, kept.length));
     for (let i = 0; i < out.length; i++) {
-      const s = scored[i];
+      const s = kept[i];
       const c = s.c;
       if (c.obj) this.fillObject(c);
       const key = sortText({ tier: s.tier, match: s.m, group: c.group, pk: c.pk, exact: s.exact, usage: s.u, order: c.order ?? 0, rest: s.rest, label: c.label });
@@ -2181,6 +2273,7 @@ class Builder {
     if (c.isSnippet) item.isSnippet = true;
     if (c.action) item.action = c.action;
     if (c.replaceFrom !== undefined) item.replaceFrom = c.replaceFrom;
+    if (c.adds) item.adds = c.adds;
     if (c.aliasFor !== undefined && this.aliasTaken) {
       const alias = suggestAlias(c.aliasFor, this.aliasTaken, this.aliasMask);
       item.insertText = `${c.insertText ?? c.label} ${alias}`;

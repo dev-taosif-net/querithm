@@ -9,6 +9,7 @@ import { readPending } from "./statementDetails";
 import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf } from "./completion/complete";
+import { escapeSnippetText } from "./completion/surround";
 import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
@@ -26,6 +27,7 @@ import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
+import { onColumnsFound } from "../store/columnSearch";
 import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
@@ -529,6 +531,12 @@ function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Pos
     : provideCompletionIn(model, position, trigger, ctx);
 }
 
+/** The list being built was asked for with Ctrl+Space. */
+function manualList(model: monaco.editor.ITextModel): boolean {
+  const editor = findEditor(model);
+  return !!editor && suggestListManual(editor);
+}
+
 function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.Position, trigger: monaco.languages.CompletionContext | undefined, ctx: DocContext): monaco.languages.CompletionList {
   // No schema cached for a connected tab (never loaded, or the load failed): load it now, so the next request —
   // `incomplete: true` re-asks on every keystroke — has its tables. ensure() is a no-op while a load is in flight. An
@@ -542,7 +550,7 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const used = useSchemaAt(ctx, text, offset);
   const itemSchema = used ? used.schema : ctx.schema;
   const rowCounts = used ? undefined : rowCountsFor(ctx.schema, ctx.snapVersion, ctx.profileId, ctx.database, ctx.sessionId);
-  const result = complete({ text, offset, dialect: ctx.dialect, engine: ctx.engine, schema: used ? used.schema : ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, aliasMask: useSettings.getState().aliasMask, rowCounts,
+  const result = complete({ text, offset, dialect: ctx.dialect, engine: ctx.engine, schema: used ? used.schema : ctx.schema, usage, autoAlias: useSettings.getState().autoAlias, aliasMask: useSettings.getState().aliasMask, foreignColumns: useSettings.getState().foreignColumns, manual: manualList(model), rowCounts,
     ...(ctx.profileId && !ctx.sessionId ? { otherDatabase: otherDatabaseOf(ctx.profileId) } : {}) });
   lastTier1Ms = performance.now() - t0;
   pushStat(completionStats.tier1, lastTier1Ms);
@@ -568,12 +576,19 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   // With several cursors Monaco writes one item's edits at each: the text before the first is not the others'.
   const oneCursor = (findEditor(model)?.getSelections()?.length ?? 1) < 2;
   const item = (row: ListRow, usageScope?: [string, string]): monaco.languages.CompletionItem => {
+    // A column of another table, with the FROM or JOIN it needs: one edit where that follows the word, the cursor between
+    // them; else a second edit further on. Monaco makes one undo step of both.
+    if (row.adds?.here) return toMonaco({ ...row, isSnippet: true, insertText: `${escapeSnippetText(row.insertText)}$0${escapeSnippetText(row.adds.text)}`, keepWhitespace: true }, range, usageScope);
     const out = toMonaco(row, range, usageScope);
+    if (row.adds) {
+      const at = model.getPositionAt(row.adds.at);
+      return { ...out, additionalTextEdits: [{ range: new monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column), text: row.adds.text }] };
+    }
     if (row.replaceFrom === undefined) return out;
     const from = model.getPositionAt(row.replaceFrom);
     return { ...out, additionalTextEdits: [{ range: new monaco.Range(from.lineNumber, from.column, start.lineNumber, start.column), text: "" }] };
   };
-  for (const [k, row] of rows) if (row.replaceFrom === undefined || oneCursor) merged.set(k, item(row, scope));
+  for (const [k, row] of rows) if ((row.replaceFrom === undefined && !row.adds) || oneCursor) merged.set(k, item(row, scope));
   const answered = ask ? new Set(merged.keys()) : undefined; // without the snippets and the status row below
   const snippets = offersSnippets(result.context, word) ? librarySnippets(ctx.dialect, text, result.context.prefixStart, offset) : [];
   for (const row of snippets) merged.set(`snippet:${row.filterText}`, snippetItem(row, insert));
@@ -605,7 +620,7 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
     if (!named) statusOnTop.add(model);
   }
   const shows = listed || !!status || others.length > 0 || unreadRows.length > 0 || postfix.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
-  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows, !answers && words.length > 0);
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows, (!answers && words.length > 0) || !!result.searching);
   else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
 }
@@ -890,6 +905,7 @@ export function installProviders() {
   };
   useSnapshots.subscribe((s, prev) => { if (s.entries !== prev.entries) refreshOpenLists(); });
   onRowCounts(refreshOpenLists);
+  onColumnsFound(refreshOpenLists);
   // CTE names and schema prefixes (App Themes §5.3); answers only while semantic colours are switched on.
   installSemanticTokens(DIALECT_LIST.map((d) => DIALECTS[d].language), docContext);
   for (const d of DIALECT_LIST) {

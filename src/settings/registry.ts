@@ -223,6 +223,11 @@ export const settingDefs: SettingDef[] = [
     disabledWhy: (s) => (s.autoAlias ? null : "Off while Add an alias when completing a table is off."),
   },
   {
+    id: "foreignColumns", keys: ["foreignColumns"], page: "editor", group: "IntelliSense", label: "Offer columns of tables not in the query",
+    description: "In a SELECT list, two letters of a column's name also list columns of other tables. Accepting one adds its FROM, or the JOIN that links its table to the query.",
+    control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "column", "from", "join", "table"],
+  },
+  {
     id: "postfixCompletion", keys: ["postfixCompletion"], page: "editor", group: "IntelliSense", label: "Postfix completion",
     description: "After a column, a variable or a call, type a dot and a word to wrap it: Total.sum gives SUM(Total), Status.isnull gives Status IS NULL. After a table's name that starts a statement: dbo.Orders.select.",
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "postfix", "wrap", "dot", "template"],

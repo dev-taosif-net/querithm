@@ -130,12 +130,15 @@ export function conditions(a: Source, b: Source): Condition[] {
 /** A qualifier the statement uses that no source answers to (`c.first_name` before `JOIN customers c`), and its columns. */
 export interface Wanted { alias: string; quoted: boolean; columns: ReadonlySet<string> }
 
-/** The statement's unanswered qualifiers between two offsets; `known`: the name keys something in scope answers to. */
-export function wantedNames(T: Token[], from: number, to: number, dialect: Dialect, known: ReadonlySet<string>): Wanted[] {
+/**
+ * The statement's unanswered qualifiers between two offsets; `known`: the name keys something in scope answers to; `typing`:
+ * the token of the word being typed, no column yet.
+ */
+export function wantedNames(T: Token[], from: number, to: number, dialect: Dialect, known: ReadonlySet<string>, typing = -1): Wanted[] {
   const out = new Map<string, { alias: string; quoted: boolean; columns: Set<string> }>();
   for (let i = Math.max(0, lastStartingBefore(T, from)); i < T.length && T[i].start < to; i++) {
     const t = T[i], c = T[i + 2];
-    if ((t.kind !== "ident" && t.kind !== "qident") || !isPunct(T[i + 1], ".") || !isId(c) || isPunct(T[i - 1], ".")) continue;
+    if (i + 2 === typing || (t.kind !== "ident" && t.kind !== "qident") || !isPunct(T[i + 1], ".") || !isId(c) || isPunct(T[i - 1], ".")) continue;
     if (isPunct(T[i + 3], ".") || isPunct(T[i + 3], "(")) continue;
     // A table written with its schema (`FROM sales.orders`), not a column.
     if (isWord(T, i - 1) && ["FROM", "JOIN", "INTO", "UPDATE", "TABLE", "APPLY", "STRAIGHT_JOIN", "USING"].includes(W(T[i - 1]))) continue;
@@ -188,6 +191,36 @@ export function writtenPairs(T: Token[], from: number, to: number, dialect: Dial
     if (a && b) out.push([key(a), key(b)]);
   }
   return out;
+}
+
+/** A table that joins to one of the sources: its condition, or over the link table `via` (whose own comes first). */
+export interface TableJoin { from: Source; to: Source; condition: Condition; via?: { source: Source; condition: Condition } }
+
+/** Every table one link, or one link table, away from the sources, by its best link; the direct ones first. */
+export function tableJoins(env: SourceEnv, sources: readonly Source[]): TableJoin[] {
+  const { idx } = env, g = joinGraph(idx);
+  const tables = new Map<SnapObject, Source>();
+  const of = (o: SnapObject): Source => {
+    let s = tables.get(o);
+    if (!s) tables.set(o, (s = { ref: "", obj: o, columns: ownColumns({ obj: o, idx }, env) }));
+    return s;
+  };
+  const found: TableJoin[] = [], over: TableJoin[] = [];
+  for (const from of [...sources].reverse()) {
+    const near = new Set(shown(from).flatMap(({ idx: at, obj }) => (at === idx ? [...g.from(obj).map((l) => l.parent), ...g.to(obj).slice(0, MAX_NEAR).map((l) => l.child)] : [])));
+    for (const o of near) {
+      const condition = conditions(from, of(o)).find((c) => c.kind !== "same");
+      if (condition) found.push({ from, to: of(o), condition });
+      if (!condition || condition.up || !from.obj || !isLinkTable(o, g) || over.length >= MAX_THROUGH * MAX_BETWEEN) continue;
+      for (const l of g.from(o)) {
+        if (l.kind === "name" || l.parent === from.obj) continue;
+        const end = of(l.parent), next = linkCondition(l, of(o), end, true);
+        if (next) over.push({ from, to: end, condition, via: { source: of(o), condition: next } });
+      }
+    }
+  }
+  found.sort((a, b) => RANK[a.condition.kind] - RANK[b.condition.kind]);
+  return [...found, ...over];
 }
 
 // ---- after JOIN ----

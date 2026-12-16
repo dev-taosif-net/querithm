@@ -144,6 +144,7 @@ export class Judge {
   match(row: ListRow, w: Word): Match | null {
     // One that rewrites what stands before the word gives the query another text than its own.
     if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
+    if (row.adds) return this.matchForeign(row, row.adds.text, w);
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;
@@ -174,6 +175,64 @@ export class Judge {
     }
     const cond = this.matchCondition(T, 0, w.at, new Map());
     return cond >= 0 ? { end: this.endOf(cond), repair: 0, alias: false } : null;
+  }
+
+  /** What a row of column-first completion adds: each FROM's or JOIN's table, the name its columns go by, its condition. */
+  private added(text: string): { parts: Token[]; name: Token; from: number; to: number }[] {
+    const A = this.lex(text.trim());
+    const out: { parts: Token[]; name: Token; from: number; to: number }[] = [];
+    for (let i = 0; i < A.length; i++) {
+      if (A[i].upper !== "FROM" && A[i].upper !== "JOIN") continue;
+      const c = this.chain(A, i + 1);
+      const name = A[c.next] && A[c.next].upper !== "ON" && !JOIN_WORDS.has(A[c.next].upper) ? A[c.next] : c.parts[c.parts.length - 1];
+      let to = c.next;
+      while (to < A.length && !JOIN_WORDS.has(A[to].upper)) to++;
+      if (name) out.push({ parts: c.parts, name, from: c.next, to });
+    }
+    return out;
+  }
+
+  /** The query's column, and the table the row adds is the one the query takes it from, under the query's name for it. */
+  private matchForeign(row: ListRow, adds: string, w: Word): Match | null {
+    if (w.kind !== "column" && w.kind !== "qualifiedColumn") return null;
+    const q = this.st.tokens, T = this.lex(row.insertText), tables = this.added(adds);
+    const table = tables[tables.length - 1];
+    if (!T.length || !table || !this.sameName(T[T.length - 1], q[w.at]) || this.foreignProblem(row, adds, w)) return null;
+    const s = w.kind === "qualifiedColumn" ? findSource(w.level, q[w.at - 2], this.st) : columnSources(this.st, w.level, q[w.at])?.[0];
+    const read = s && this.relation(this.chain(q, s.at).parts, w);
+    if (!s || !read || read !== this.relation(table.parts, w)) return null;
+    const own = s.alias !== undefined ? foldName(s.alias, !!s.aliasQuoted, this.dialect) : undefined;
+    const alias = own !== undefined && own !== foldName(table.name.value, table.name.kind === "qident", this.dialect);
+    if (w.kind === "qualifiedColumn" && alias) return null;
+    return { end: q[w.at].end, repair: alias ? s.alias!.length : 0, alias };
+  }
+
+  /** Why what it adds cannot stand: no such table or column, or a condition that names one that is not there. */
+  private foreignProblem(row: ListRow, adds: string, w: Word): string | null {
+    const A = this.lex(adds.trim()), T = this.lex(row.insertText), tables = this.added(adds);
+    if (!tables.length) return "adds no table";
+    const own = new Map<string, Token[]>();
+    for (const t of tables) {
+      if (!this.relation(t.parts, w)) return `adds no table ${t.parts.map((p) => p.value).join(".")}`;
+      own.set(foldName(t.name.value, t.name.kind === "qident", this.dialect), t.parts);
+    }
+    const has = (parts: Token[], c: Token) => {
+      const o = findObject(this.schema, this.dialect, parts[parts.length - 1], parts[parts.length - 2], RELATIONS);
+      const key = foldName(c.value, c.kind === "qident", this.dialect);
+      return !o || (o.columns ?? []).some((x) => foldName(x.name, true, this.dialect) === key);
+    };
+    if (!has(tables[tables.length - 1].parts, T[T.length - 1])) return `no column ${T[T.length - 1].value} in what it adds`;
+    for (const t of tables) {
+      for (let i = t.from; i < t.to; i++) {
+        const c = isWord(A[i]) ? this.chain(A, i) : undefined;
+        if (!c || c.parts.length < 2) continue;
+        const [by, column] = c.parts.slice(-2);
+        const parts = own.get(foldName(by.value, by.kind === "qident", this.dialect));
+        if (parts ? !has(parts, column) : this.columnProblem(c.parts, w, "operand")) return `no column ${by.value}.${column.value} in its condition`;
+        i = c.next - 1;
+      }
+    }
+    return null;
   }
 
   /** The row's list of values has more of them than the query's (`VALUES (id, quantity)` for MySQL's `VALUES(id)`). */
@@ -329,6 +388,7 @@ export class Judge {
 
   /** Whether the row stands for what the query names at the word, whatever it inserts: the user would pick it. */
   intends(row: ListRow, w: Word): boolean {
+    if (row.adds) return false; // a column of one table; which one is what match asks
     const q = this.st.tokens;
     if (w.kind === "keyword") {
       if (row.kind === "snippet") return this.oversized(this.lex(inserted(row).text), w);
@@ -365,6 +425,7 @@ export class Judge {
    */
   problem(row: ListRow, w: Word, atEnd: boolean): string | null {
     if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
+    if (row.adds) return this.foreignProblem(row, row.adds.text, w);
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;

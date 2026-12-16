@@ -911,6 +911,92 @@ public sealed class MetadataService
         return scope.InMemory ? own : [.. _store.ForeignKeysOf(p.ProfileId, p.Database, p.Ids), .. own];
     }
 
+    /// <summary>meta.columns: the other columns asked for with it, at most.</summary>
+    public const int MaxHaving = 100;
+    const int MaxColumnMatches = 200, MaxPerName = 60;
+
+    /// <summary>
+    /// meta.columns: the columns whose names start with the letters typed, best first: of a table that has the others asked
+    /// for, the name itself, a name that says whose it is (<c>order_no</c> of orders), then the one the fewest tables have.
+    /// Read from the snapshot in memory, which is loaded first when it is not held.
+    /// </summary>
+    public ColumnMatch[] Columns(ColumnsParams p)
+    {
+        if (p is null) throw QuerithmException.Invalid("meta.columns needs its params.");
+        CheckIds(p.Ids ?? [], MaxDetailIds, p.ProfileId, p.Database, p.SessionId);
+        // One letter over every table is most of the schema: with an alias, or the tables named, none is needed.
+        if (p.Prefix is not { Length: <= 256 } || (p.Prefix.Length == 0 && p.Alias == null && p.Ids is not { Length: > 0 }))
+            throw QuerithmException.Invalid("meta.columns needs the first letters of a name (at most 256), an alias or the tables.");
+        if (p.Alias is { Length: 0 or > 256 }) throw QuerithmException.Invalid("The alias must have 1 to 256 characters.");
+        if (p.Having is { Length: > MaxHaving } || p.Having?.Any(n => n is null or { Length: 0 or > 256 }) == true)
+            throw QuerithmException.Invalid($"At most {MaxHaving} other columns, each of 1 to 256 characters.");
+        var limit = Math.Clamp(p.Limit ?? MaxColumnMatches, 1, MaxColumnMatches);
+        if (_cache.Get(p.ProfileId, p.Database, p.SessionId) is not { } snap) return [];
+        var ids = p.Ids is { Length: > 0 } ? p.Ids.ToHashSet() : null;
+        var having = p.Having is { Length: > 0 } ? new HashSet<string>(p.Having, StringComparer.OrdinalIgnoreCase) : null;
+        // Every name once, with how many tables have it and the best of them only: a name may be in every table of the schema.
+        var names = new Dictionary<string, SameName>(StringComparer.OrdinalIgnoreCase);
+        foreach (var o in snap.Objects)
+        {
+            if (o.Kind is not (ObjectKind.Table or ObjectKind.View) || o.Columns is not { } columns) continue;
+            bool? asked = null;
+            var has = -1;
+            foreach (var c in columns)
+            {
+                if (!c.Name.StartsWith(p.Prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!names.TryGetValue(c.Name, out var same)) names.Add(c.Name, same = new SameName());
+                same.Tables++;
+                if (!(asked ??= (ids == null || ids.Contains(o.Id)) && (p.Alias == null || HasWordWith(o.Name, p.Alias[0])))) continue;
+                if (has < 0) has = having == null ? 0 : columns.Count(x => having.Contains(x.Name));
+                same.Add(o, c, new MatchRank(-has, SaysWhose(c.Name, o.Name) ? 0 : 1, o.Kind == ObjectKind.Table ? 0 : 1, o.Name));
+            }
+        }
+        return names.SelectMany(n => n.Value.Best.UnorderedItems.Select(m => (m.Element.Table, m.Element.Column, Rank: m.Priority, n.Value.Tables)))
+            .OrderBy(m => m.Rank.Having).ThenBy(m => m.Column.Name.Length == p.Prefix.Length ? 0 : 1).ThenBy(m => m.Rank.Own).ThenBy(m => m.Tables)
+            .ThenBy(m => m.Column.Name.Length).ThenBy(m => m.Rank)
+            .Take(limit).Select(m => new ColumnMatch { ObjectId = m.Table.Id, Column = m.Column, Tables = m.Tables, Having = -m.Rank.Having }).ToArray();
+    }
+
+    /// <summary>The tables with a column of one name: how many, and the best <see cref="MaxPerName"/>.</summary>
+    sealed class SameName
+    {
+        public int Tables;
+        /// <summary>The worst one first, to make room.</summary>
+        public readonly PriorityQueue<(SnapObject Table, SnapColumn Column), MatchRank> Best = new(Comparer<MatchRank>.Create((a, b) => b.CompareTo(a)));
+
+        public void Add(SnapObject table, SnapColumn column, MatchRank rank)
+        {
+            if (Best.Count < MaxPerName) Best.Enqueue((table, column), rank);
+            else if (Best.TryPeek(out _, out var worst) && rank.CompareTo(worst) < 0) Best.DequeueEnqueue((table, column), rank);
+        }
+    }
+
+    /// <summary>Which of two tables with a column of one name is meant, the lower one first.</summary>
+    readonly record struct MatchRank(int Having, int Own, int Kind, string Table) : IComparable<MatchRank>
+    {
+        public int CompareTo(MatchRank o) =>
+            Having != o.Having ? Having.CompareTo(o.Having) : Own != o.Own ? Own.CompareTo(o.Own) : Kind != o.Kind ? Kind.CompareTo(o.Kind)
+            : Table.Length != o.Table.Length ? Table.Length.CompareTo(o.Table.Length) : string.CompareOrdinal(Table, o.Table);
+    }
+
+    /// <summary>A word of the name (<c>order_items</c>, <c>OrderItems</c>) starts with the letter.</summary>
+    static bool HasWordWith(string name, char letter)
+    {
+        for (var i = 0; i < name.Length; i++)
+            if (char.ToLowerInvariant(name[i]) == char.ToLowerInvariant(letter) && (i == 0 || !char.IsLetterOrDigit(name[i - 1]) || (char.IsUpper(name[i]) && !char.IsUpper(name[i - 1])))) return true;
+        return false;
+    }
+
+    /// <summary>The column's first word is the table's name or its last word, singular or plural: <c>order_no</c>, <c>OrderNo</c>.</summary>
+    static bool SaysWhose(string column, string table)
+    {
+        var end = 1;
+        while (end < column.Length && char.IsLetterOrDigit(column[end]) && (!char.IsUpper(column[end]) || char.IsUpper(column[end - 1]))) end++;
+        if (end < 3 || end >= column.Length) return false;
+        bool Is(int from) => string.Compare(table, from, column, 0, end, StringComparison.OrdinalIgnoreCase) == 0 && table.Length - from - end is >= 0 and <= 2;
+        return Is(0) || Is(table.LastIndexOf('_') + 1);
+    }
+
     public ObjectDetails Details(ObjectDetailsParams p)
     {
         var scope = ScopeOf(p.ProfileId, p.SessionId);

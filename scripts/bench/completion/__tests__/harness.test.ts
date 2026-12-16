@@ -135,6 +135,24 @@ describe("the right row", () => {
     expect(j.judge.problem(row("snippet", "customers ON …", "customers ON o.customer_id = cus.id", true), j.w, true)).toBe("no source cus");
   });
 
+  it("takes a column that brings its table only when the query reads it from that table, and what it adds can stand", () => {
+    const sql = "SELECT c.email, o.total_amount FROM customers c JOIN orders o ON o.customer_id = c.id";
+    const adds = (insertText: string, text: string): ListRow => ({ ...row("column", "x", insertText), adds: { at: 0, text, here: true } });
+    const q = at(sql, "email");
+    expect(q.judge.match(adds("email", " FROM customers c"), q.w)).toEqual({ end: sql.indexOf(","), repair: 0, alias: false });
+    expect(q.judge.match(adds("email", " FROM orders c"), q.w)).toBeNull(); // no such column there
+    expect(q.judge.match(adds("email", " FROM customers x"), q.w)).toBeNull(); // c.email would name nothing
+    const id = at("SELECT status FROM orders o", "status");
+    expect(id.judge.match(adds("o.status", " FROM orders o"), id.w)).toMatchObject({ alias: false });
+    expect(id.judge.match(adds("cus.status", " FROM customers cus"), id.w)).toBeNull(); // another table's
+    const total = at(sql, "total_amount");
+    const joined = (on: string) => adds("total_amount", `\nJOIN orders o ON ${on}`);
+    expect(total.judge.match(joined("c.id = o.customer_id"), total.w)).toMatchObject({ repair: 0 });
+    for (const [bad, why] of [[joined("c.id = o.nothing"), "no column o.nothing in its condition"], [adds("total_amount", " FROM nowhere o"), "adds no table nowhere"], [adds("nothing", " FROM orders o"), "no column nothing in what it adds"], [adds("total_amount", " x"), "adds no table"]] as const) {
+      expect([total.judge.match(bad, total.w), total.judge.problem(bad, total.w, true)], why).toEqual([null, why]);
+    }
+  });
+
   it("takes a function up to its first argument, and a column named with its table", () => {
     const f = at("SELECT count(*) FROM orders o", "count");
     expect(f.judge.match(row("func", "COUNT", "COUNT($0)", true), f.w)!.end).toBe("SELECT count(".length);
@@ -412,7 +430,7 @@ describe("a run", () => {
     expect(Object.keys(first.modes.before).sort()).toEqual(["alias", "qualifiedColumn"]);
     expect(first.modes.typing.qualifiedColumn!.typed.positions).toBe(2 * ("status".length - 1)); // WHERE and GROUP BY
     expect(first.modes.before.qualifiedColumn!.typed.positions).toBe("status".length - 1);
-    expect(s.beforeFirst).toBe(100);
+    expect(s.beforeFirst).toBe(20); // `o.st` finds the column and its FROM; after one letter nothing is guessed yet
     expect(summarize([{ ...first, modes: { ...first.modes, before: {} } }])).toMatchObject({ typedFirst: s.typedFirst, startFirst: s.startFirst, beforeFirst: 0 });
     expect(s.startFirst).toBeGreaterThanOrEqual(s.startTop5);
     expect(s.typedFirst).toBeGreaterThanOrEqual(s.typedTop5);

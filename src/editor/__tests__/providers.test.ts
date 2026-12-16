@@ -1357,6 +1357,37 @@ it("a join through a third table goes before the one being written, with one cur
   fake.created.length = 0;
 });
 
+it("a column of a table not in the query brings its FROM or JOIN, the cursor behind the column, with one cursor only (completion Phase 2 slice 4)", () => {
+  useSettings.setState({ tier2: false });
+  const table = (id: number, name: string, columns: string[]) => ({ id, schema: "shop", name, kind: "table" as const,
+    columns: columns.map((c, i) => ({ name: c.replace("*", ""), type: "bigint", nullable: true, identity: false, computed: false, pk: c.endsWith("*"), ordinal: i + 1 })) });
+  const index = buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", objects: [table(1, "customers", ["id*", "full_name"]), table(2, "orders", ["id*", "customer_id"])],
+    fks: [{ name: "a", parent: 2, referenced: 1, columns: [{ parent: "customer_id", referenced: "id" }] }] }, "mySql", ["shop"]);
+  const ask = (sql: string, cursors = 1) => {
+    const at = sql.indexOf("|"), m = mysqlDoc(sql.replace("|", ""));
+    const key = snapKey("my", "shop"), e = useSnapshots.getState().entries[key];
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index, version: e.version + 1 } } });
+    const editor = new FakeEditor(null, {});
+    Object.assign(editor, { model: m, selections: cursors });
+    fake.created.push(editor);
+    return completion(DIALECTS.mySql.language).provideCompletionItems(m, pos(m, at)).suggestions.find((s: any) => s.label.label === "full_name — customers");
+  };
+  const rule = fake.monaco.languages.CompletionItemInsertTextRule as Record<string, number>;
+  // Right behind the word: one edit, the cursor between the column and the FROM.
+  const from = ask("SELECT full|");
+  expect(from).toMatchObject({ insertText: "cus.full_name$0 FROM customers cus", insertTextRules: rule.InsertAsSnippet | rule.KeepWhitespace });
+  expect(from.additionalTextEdits).toBeUndefined();
+  // Further on: a second edit of the same undo step.
+  const join = ask("SELECT full|, 1\nFROM orders o\nWHERE o.id = 1");
+  expect(join.insertText).toBe("cus.full_name");
+  expect(join.additionalTextEdits).toEqual([{ text: "\nJOIN customers cus ON o.customer_id = cus.id", range: expect.objectContaining({ startLineNumber: 2, startColumn: 14, endLineNumber: 2, endColumn: 14 }) }]);
+  expect(ask("SELECT full|", 2)).toBeUndefined();
+  useSettings.setState({ foreignColumns: false });
+  expect(ask("SELECT full|")).toBeUndefined();
+  useSettings.setState({ foreignColumns: true });
+  fake.created.length = 0;
+});
+
 describe("completion provider: merge, quoting, trigger and range (review regressions)", () => {
   // dbo.Events has columns named like a function (Count) and a reserved word (User).
   const EVENTS = { id: 950, schema: "dbo", name: "Events", kind: "table", columns: [

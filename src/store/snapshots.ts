@@ -13,6 +13,7 @@ import { useLinkedServers } from "./linkedServers";
 import { declaredJoinsOf } from "./userJoins";
 import { useTabs, type TabState } from "./tabs";
 import { detailsError, detailsGaveUp, forgetDetails, loadDetails, resetFailedDetails, wantDetails } from "./objectDetails";
+import { searchColumns } from "./columnSearch";
 import { NAME_INDEX_MIN } from "../editor/completion/nameIndex";
 
 /**
@@ -395,6 +396,7 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
     idx.namesDatabases = (databases) => nameDatabases(profileId, databases);
   }
   if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), gaveUp: (o) => detailsGaveUp(key, o), load: (objects) => loadDetails(key, objects) };
+  if (snap.namesOnly) idx.searchColumns = (query) => searchColumns(key, idx.byId, query);
   if (idx.objects.length >= WARM_MIN) warmSoon(key, idx);
   return idx;
 }
@@ -404,16 +406,18 @@ const WARM_MIN = 100;
 
 /**
  * Sorts a large schema's names (about 100 ms for 100,000) a moment after they came, so the first key typed after FROM does
- * not pay for it, then works out what its names say of joins, a few milliseconds at a time. Only for the index still held then: a schema that changes again meanwhile is sorted once.
+ * not pay for it, then works out what its names say of joins and which tables have a column, a few milliseconds at a time.
+ * Only for the index still held then: a schema that changes again meanwhile is sorted once.
  */
 function warmSoon(key: string, idx: SchemaIndex): void {
   const held = () => useSnapshots.getState().entries[key]?.index?.byId === idx.byId;
   setTimeout(() => {
     if (!held()) return;
-    void Promise.all([import("../editor/completion/complete"), import("../editor/completion/joinGraph")]).then(([names, joins]) => {
+    void Promise.all([import("../editor/completion/complete"), import("../editor/completion/joinGraph"), import("../editor/completion/columnIndex")]).then(async ([names, joins, columns]) => {
       if (!held()) return;
       if (idx.objects.length >= NAME_INDEX_MIN) names.warmNames(idx);
-      return joins.warmJoins(idx, held);
+      await joins.warmJoins(idx, held);
+      await columns.warmColumns(idx, held);
     }).catch(() => { /* the first key sorts them; joins say what the foreign keys do */ });
   }, 200);
 }

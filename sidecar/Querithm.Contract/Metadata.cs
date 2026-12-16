@@ -197,6 +197,39 @@ public sealed record ObjectsParams
 }
 
 /// <summary>
+/// meta.columns: columns by the first letters of their name, over every table and view of the cached snapshot (completion
+/// Phase 2 slice 4). For a schema sent by name, whose columns the webview does not have.
+/// </summary>
+public sealed record ColumnsParams
+{
+    public required string ProfileId { get; init; }
+    public required string Database { get; init; }
+    /// <summary>What the names start with, whatever their case; may be empty with <see cref="Alias"/> or <see cref="Ids"/>.</summary>
+    public required string Prefix { get; init; }
+    /// <summary>An alias the table must be able to stand for: a word of its name starts with the alias's first letter.</summary>
+    public string? Alias { get; init; }
+    /// <summary>Only these tables (at most <c>MetadataService.MaxDetailIds</c>).</summary>
+    public long[]? Ids { get; init; }
+    /// <summary>Columns the table should have too: those that have more of them come first (at most <c>MetadataService.MaxHaving</c>).</summary>
+    public string[]? Having { get; init; }
+    /// <summary>At most this many, 1 to 200 (default 200).</summary>
+    public int? Limit { get; init; }
+    /// <summary>As in <see cref="ObjectsParams.SessionId"/>.</summary>
+    public string? SessionId { get; init; }
+}
+
+/// <summary>A column meta.columns found, and the table or view it is in.</summary>
+public sealed record ColumnMatch
+{
+    public long ObjectId { get; init; }
+    public required SnapColumn Column { get; init; }
+    /// <summary>How many tables and views of the database have a column of this name.</summary>
+    public int Tables { get; init; }
+    /// <summary>How many of <see cref="ColumnsParams.Having"/> the table has.</summary>
+    public int Having { get; init; }
+}
+
+/// <summary>
 /// meta.foreignKeys: the foreign keys of the given tables (an FK belongs to the table it is declared on), for patching a
 /// cached snapshot after an incremental refresh (completion audit 2026-11-25, H12).
 /// </summary>

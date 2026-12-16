@@ -3,7 +3,7 @@
 // items; the completion benchmark (scripts/bench/completion) replays the same functions, so it scores the list a user
 // sees. Pure: no store, no timers, no Monaco.
 import type { CompletionItem, CompletionKind, Dialect, Snippet } from "../../ipc/contract";
-import type { CompletionResult, RowInfo, SchemaIndex, Tier1Item } from "./types";
+import type { AddedTable, CompletionResult, RowInfo, SchemaIndex, Tier1Item } from "./types";
 import { DIALECTS } from "../../engines";
 import { expressionStartsAt } from "./expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
@@ -217,6 +217,8 @@ export interface ListRow {
   filterText?: string;
   /** Where the text it replaces starts, when that is before the word (a postfix word's operand and dot). */
   replaceFrom?: number;
+  /** A table accepting it adds to the statement (Tier1Item.adds). */
+  adds?: AddedTable;
   /** The inserted text keeps its own indentation: it holds the script's lines. */
   keepWhitespace?: boolean;
   /** Opens the column picker instead of only inserting text. */
@@ -242,6 +244,7 @@ export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordTe
     sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
     filterText: "filterText" in item ? (item.filterText ?? undefined) : undefined,
     ...("replaceFrom" in item && item.replaceFrom !== undefined ? { replaceFrom: item.replaceFrom } : {}),
+    ...("adds" in item && item.adds ? { adds: item.adds } : {}),
     pickColumns: "action" in item && item.action === "pickColumns",
     usageKey: "usageKey" in item && item.usageKey ? item.usageKey : item.label,
   };

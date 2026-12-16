@@ -19,7 +19,7 @@ before done, `/review-fix`, and open items written down.
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables ([detail](#slice-3--join-intelligence)) | Done 2026-12-16 |
-| 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
+| 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) ([detail](#slice-4--column-first-completion)) | Done 2026-12-16 |
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
 | 7a | A keystroke in a script of 2 MB or more within the 150 ms of §14 #5, on every engine ([detail](#slice-7a--a-keystroke-in-a-script-of-2-mb-or-more)) | Done 2026-12-16 (§14 #5g) |
@@ -228,6 +228,36 @@ ones refused are those whose select list still names another table.
 
 Tests: `joins.test.ts` (227 cases: every engine, and what the names say), `joinAt.test.ts`, `userJoins.test.ts`,
 `JoinsDialog.test.tsx`, `UserJoinTests` and a migration test.
+
+## Slice 4 — column-first completion
+
+Built in `src/editor/completion/columnFirst.ts` and `columnIndex.ts` (hook: `foreignItems` in `complete.ts`), `slices.ts`
+(work done ahead a few milliseconds at a time), `src/store/columnSearch.ts` and the sidecar's `meta.columns` (contract
+1.34.0) for a schema sent by name. ARCHITECTURE §9 "Column-first" and §16 say how it decides.
+
+Measured on the corpus, a column typed before its FROM, the right row first (in the first five), in percent; a row counts
+only when the FROM or JOIN it adds is the query's:
+
+| Letters typed | Positions | Before | After |
+|---|---|---|---|
+| 1 (nothing is guessed) | 718 | 3.2 (3.2) | 3.2 (3.2) |
+| 2 | 674 | – | 77.7 (86.4) |
+| 3 | 636 | – | 80.2 (89.2) |
+| 4 | 529 | – | 80.3 (88.5) |
+| 5 | 476 | – | 81.9 (88.9) |
+| 6 | 434 | – | 85.0 (88.5) |
+| 7 | 359 | – | 85.2 (87.2) |
+| 8 or more | 654 | – | 86.5 (87.8) |
+| **All** | 4,480 | 2.5 (2.5) | 69.5 (74.4) |
+
+With an alias typed (`o.st|`) 73.3 (76.6), without one 41.6 (58.7). Misses: 30.5 / 25.6 % against the targets 40 / 15 %. The
+second target cannot be met from two letters on: the first letter alone is 15.5 %. What else is missing: columns of derived
+tables, functions and CTEs written further on, and UPDATE … SET before its FROM. A wrong guess is the first row at 7.4 % of
+the positions (30.6 % of those without an alias). Keys per 100 characters 64.8 → 59.2.
+
+Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchemaModeTests` (`meta.columns`, every engine),
+cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. 1,008 rows accepted in 34 shapes of statements were
+run (EXPLAIN) on SQLite and on DuckDB without an error.
 
 ## Slice 1a — shared scope, scoped references
 

@@ -83,6 +83,58 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         Assert.Contains(items, i => i.Label == "customer_id");
     }
 
+    /// <summary>meta.columns: the columns a schema sent by name leaves out, found by their first letters (completion Phase 2 slice 4).</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task Columns_are_found_by_their_first_letters_over_every_table(Engine engine)
+    {
+        await using var h = new TestHost(Every());
+        string N(string s) => engine == Engine.Oracle ? s.ToUpperInvariant() : s;
+        List<ObjectStamp> stamps =
+        [
+            new(1, "s", N("orders"), ObjectKind.Table, 7, null), new(2, "s", N("customers"), ObjectKind.Table, 7, null), new(3, "s", N("order_totals"), ObjectKind.View, 7, null),
+            new(4, "s", N("pay"), ObjectKind.Proc, 7, null), new(5, "s", N("shipments"), ObjectKind.Table, 7, null),
+        ];
+        (long Table, int N, string Name)[] columns =
+        [
+            (1, 1, "id"), (1, 2, "order_no"), (1, 3, "customer_id"), (2, 1, "id"), (2, 2, "full_name"), (2, 3, "customer_no"),
+            (3, 1, "order_no"), (3, 2, "total"), (5, 1, "id"), (5, 2, "order_no"), (5, 3, "tracking_no"),
+        ];
+        h.Services.Metadata.Store.ApplyRefresh("big", "db", true, stamps, [], new MetadataBundle(columns.Select(c => new ColumnRow(c.Table, c.N, N(c.Name), "int", null, null, null, true, c.N == 1, false, null, null)).ToList(), [new ParamRow(4, 1, N("order_id"), "int", null, false, false)], [], []), "16", [], ["s"]);
+        Task<ColumnMatch[]> Ask(string prefix, string? alias = null, long[]? ids = null, string[]? having = null, int? limit = null) =>
+            h.Rpc.MetaColumns(new ColumnsParams { ProfileId = "big", Database = "db", Prefix = prefix, Alias = alias, Ids = ids, Having = having, Limit = limit });
+        static IEnumerable<(long, string, int)> Rows(ColumnMatch[] m) => m.Select(x => (x.ObjectId, x.Column.Name.ToLowerInvariant(), x.Tables));
+
+        Assert.Equal([(2, "full_name", 1)], Rows(await Ask("fu")));
+        Assert.Equal([(2, "full_name", 1)], Rows(await Ask("FULL_N")));
+        // Whose name it carries first, a table before a view; never a routine's parameter.
+        Assert.Equal([(1, "order_no", 3), (5, "order_no", 3), (3, "order_no", 3)], Rows(await Ask("ord")));
+        Assert.Equal([(1, "order_no", 3)], Rows(await Ask("ord", limit: 1)));
+        Assert.Equal([(5, "order_no", 3)], Rows(await Ask("ord", alias: "s")));
+        Assert.Equal([(3, "order_no", 3)], Rows(await Ask("ord", alias: "t")));
+        Assert.Equal([(5, "order_no", 3)], Rows(await Ask("ord", ids: [5, 2])));
+        var with = await Ask("ord", having: [N("tracking_no"), "nobody"]);
+        Assert.Equal((5, 1), (with[0].ObjectId, with[0].Having));
+        Assert.Equal([(5, "id", 3), (5, "order_no", 3), (5, "tracking_no", 1)], Rows(await Ask("", alias: "sh")).Order());
+        Assert.Empty(await Ask("zz"));
+        Assert.Empty(await h.Rpc.MetaColumns(new ColumnsParams { ProfileId = "other", Database = "db", Prefix = "fu" }));
+    }
+
+    [Fact]
+    public async Task Columns_refuses_what_it_cannot_bound()
+    {
+        await using var h = new TestHost(Every());
+        async Task Refused(ColumnsParams? p) => Assert.Equal("invalid", (await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MetaColumns(p!))).Code);
+        var ok = new ColumnsParams { ProfileId = "big", Database = "db", Prefix = "ab" };
+        await Refused(null);
+        foreach (var prefix in new[] { null, "", new string('a', 257) }) await Refused(ok with { Prefix = prefix! });
+        await Refused(ok with { Alias = "" });
+        await Refused(ok with { Alias = new string('a', 257) });
+        await Refused(ok with { Ids = new long[MetadataService.MaxDetailIds + 1] });
+        await Refused(ok with { Having = [.. Enumerable.Repeat("a", MetadataService.MaxHaving + 1)] });
+        await Refused(ok with { Having = [null!] });
+        await Refused(ok with { ProfileId = new string('p', 10_000) });
+    }
+
     /// <summary>A real file: the shared objects by name, the session's temporary table whole, details by id, and a change after it.</summary>
     [Theory]
     [InlineData("sqlite")]
@@ -183,5 +235,20 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         Assert.True(kept <= 250_000_000, $"{kept} bytes kept");
         Assert.True(read.Min() + write.Min() <= 3_000, $"read {read.Min():F0} ms, written {write.Min():F0} ms");
         Assert.Equal(200, details.Length);
+
+        // meta.columns (slice 4) over every column, a name that each table has included.
+        var name = h.Services.Metadata.Cache.Get("big", "shop")!.Objects.First(o => o.Kind == ObjectKind.Table).Columns![^1].Name;
+        foreach (var (what, p) in new[] { ("in every table", name[..2]), ("in none", "zz"), ("after an alias", "") })
+        {
+            var search = new List<double>();
+            for (var i = 0; i < 5; i++)
+            {
+                sw.Restart();
+                _ = await h.Rpc.MetaColumns(new ColumnsParams { ProfileId = "big", Database = "shop", Prefix = p, Alias = p == "" ? "cu" : null });
+                search.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            output.WriteLine($"columns by their first letters, {what}: {search.Min():F0} ms at best, {search.Max():F0} ms at most");
+            Assert.True(search.Min() <= 400, $"{what}: {search.Min():F0} ms");
+        }
     }
 }

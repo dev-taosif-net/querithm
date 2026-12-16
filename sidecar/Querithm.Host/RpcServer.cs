@@ -723,6 +723,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<DatabaseInfo[]> MetaDatabases(SessionRef p) => Interactive("Listing the databases", ct => s.Objects.DatabasesAsync(p, ct));
     public Task<SchemaSnapshot> MetaSnapshot(SnapshotParams p) => Task.Run(() => s.Metadata.Snapshot(p));
     public Task<SnapObject[]> MetaObjects(ObjectsParams p) => Task.Run(() => s.Metadata.Objects(p));
+    public Task<ColumnMatch[]> MetaColumns(ColumnsParams p) => Task.Run(() => s.Metadata.Columns(p));
     public Task<SnapFk[]> MetaForeignKeys(ForeignKeysParams p) => Task.Run(() => s.Metadata.ForeignKeys(p));
     public Task<JobRef> MetaRefresh(RefreshParams p) => Task.FromResult(s.Metadata.Refresh(p));
     public Task<ObjectDetails> MetaObjectDetails(ObjectDetailsParams p) => Task.Run(() => s.Metadata.Details(p));
