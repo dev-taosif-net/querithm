@@ -262,13 +262,21 @@ public class EditRecheckTests
         Assert.Equal(1, rig.Refreshes);
         Assert.DoesNotContain(rig.Notifier.Of<QueryResultEditEvent>(), e => e.ExecutionId == again);
 
+        // A run with DDL makes that finding old: the metadata is read again (Oracle, fourth review: a table renamed moments later
+        // was settled by the finding from before, and kept its old name).
+        var ddl = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "CREATE TABLE app.fresh (id int); SELECT id, v FROM app.t" }).ExecutionId!;
+        await rig.Notifier.WaitDone(ddl);
+        Assert.Contains(rig.Notifier.Of<QueryResultSetEvent>(), e => e.ExecutionId == ddl && e.Edit is { Rechecking: true });
+        for (var i = 0; i < 200 && rig.Refreshes < 2; i++) await Task.Delay(10);
+        Assert.Equal(2, rig.Refreshes);
+
         // Once that window has passed, it is checked again (the table may exist in the catalog by now).
         rig.Executions.RecheckSettle = TimeSpan.Zero;
         rig.OnRefresh = _ => { rig.Schema.Current = Snap(Other, TableT(engine)); return Task.FromResult<string?>(null); };
         var later = await rig.RunAsync();
         Assert.True(rig.First(later).Rechecking);
         Assert.True((await rig.FinalAsync(later)).Editable);
-        Assert.Equal(2, rig.Refreshes);
+        Assert.Equal(3, rig.Refreshes);
     }
 
     [Theory, MemberData(nameof(AllEngines))]
@@ -487,5 +495,36 @@ public class EditRecheckTests
         rig.Provider.Names = _ => throw new InvalidOperationException("gone");
         await rig.RunAsync();
         Assert.Equal(IDbProvider.NamesUnknown, rig.Provider.Scopes.Last());
+    }
+
+    /// <summary>Fourth review: @@ROWCOUNT read Querithm's own question, and the user's script wrote 1 for 2.</summary>
+    [Fact]
+    public async Task Nothing_is_asked_before_a_batch_that_reads_what_the_one_before_it_left()
+    {
+        await using var rig = Known((_, _) => null);
+        rig.Provider.Changes = sql => sql.StartsWith("USE", StringComparison.Ordinal);
+        rig.Provider.Names = _ => Task.FromResult<string?>("here");
+        rig.Provider.Reads = sql => sql.Contains("@@ROWCOUNT", StringComparison.Ordinal);
+        await rig.RunAsync("USE x");
+        await rig.RunAsync("SELECT id, v FROM app.t WHERE id = @@ROWCOUNT");
+        Assert.Empty(rig.Provider.Asked);
+        Assert.Equal(IDbProvider.NamesNotAsked, rig.Provider.Scopes.Last());
+        // A provider that cannot tell is not asked either.
+        rig.Provider.Reads = _ => throw new InvalidOperationException("no");
+        await rig.RunAsync();
+        Assert.Empty(rig.Provider.Asked);
+        rig.Provider.Reads = null;
+        await rig.RunAsync();
+        Assert.Single(rig.Provider.Asked);
+    }
+
+    [Fact]
+    public async Task The_warnings_of_a_statement_are_not_read_before_one_that_reads_its_row_count()
+    {
+        await using var rig = Known((_, _) => null);
+        var read = new List<string>();
+        rig.Provider.AfterBatchText = sql => { read.Add(sql); return []; };
+        await rig.RunAsync("UPDATE app.t SET v = 1\nGO\nINSERT INTO app.t VALUES (ROW_COUNT())\nGO\nUPDATE app.t SET v = 2");
+        Assert.Equal(["INSERT INTO app.t VALUES (ROW_COUNT())", "UPDATE app.t SET v = 2"], read.Select(s => s.Trim()));
     }
 }

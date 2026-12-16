@@ -89,7 +89,8 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         var moved = scope?.IndexOf(Moved) is >= 0 and var at ? scope[(at + 1)..] : "";
         if (moved == IDbProvider.NamesUnknown) return new TracedOrigins(null, "what the names of this query's tables mean now could not be read");
         // A view the metadata has as one is read as such.
-        if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && o.Name.Equals(v, StringComparison.OrdinalIgnoreCase))) is { } view)
+        if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && o.Name.Equals(v, StringComparison.OrdinalIgnoreCase)
+            && !snapshot.Objects.Any(t => t.Kind == ObjectKind.Table && t.Schema == o.Schema && t.Name.Equals(v, StringComparison.OrdinalIgnoreCase)))) is { } view)
             return new TracedOrigins(null, $"{view} is a view now", Stale: true);
         var session = DuckDbResultSources.Session.Parse(scope?.Split(Moved)[0]);
         var traced = DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList(), session);

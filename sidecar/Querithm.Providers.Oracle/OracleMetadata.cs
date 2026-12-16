@@ -190,8 +190,9 @@ public sealed class OracleMetadata : IMetadataProvider
 
         // Without a view, what it would have hashed is replaced by the object's DDL time, so a change is still seen.
         var weak = missing.Count > 0 ? DdlTime : "NULL";
+        // The name too: RENAME changes nothing else here, and the old name stood in the metadata for good.
         var marker = H(J(
-            "o.status", Or(Piece.Columns, "c.h"), Or(Piece.Indexes, "i.h"), Or(Piece.IndexColumns, "ic.h"), Or(Piece.Constraints, "k.h"),
+            "o.object_name", "o.status", Or(Piece.Columns, "c.h"), Or(Piece.Indexes, "i.h"), Or(Piece.IndexColumns, "ic.h"), Or(Piece.Constraints, "k.h"),
             Or(Piece.ConstraintColumns, "kc.h"), Or(Piece.Triggers, "g.h"), Or(Piece.Source, "src.h"),
             Or(Piece.ExternalTables, "CASE WHEN x.table_name IS NOT NULL THEN 'X' END"),
             $"CASE WHEN o.object_type IN ('VIEW', 'MATERIALIZED VIEW') THEN {DdlTime} END",

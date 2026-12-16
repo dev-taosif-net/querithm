@@ -182,6 +182,20 @@ public interface IDbProvider
     Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct) => Task.FromResult<string?>(null);
 
     /// <summary>
+    /// Whether the text reads what the statement before it left in the session (SQL Server's @@ROWCOUNT and @@ERROR, MySQL's
+    /// ROW_COUNT()): a question of Querithm's own in between would answer it, and the user's script would go on with a wrong
+    /// value (fourth review, 2026-12-16). Nothing is asked then: <see cref="NamesNotAsked"/>.
+    /// </summary>
+    bool ReadsLastStatement(string batchText) => false;
+
+    /// <summary>
+    /// Whether the text names the count that reading the warnings of the statement before it overwrites
+    /// (<see cref="AfterBatchMessagesAsync(DbConnection, CancellationToken)"/>; MySQL, MariaDB, TiDB: ROW_COUNT()): they are not read then.
+    /// Asked after every batch that another follows, so it must cost little on a text that does not.
+    /// </summary>
+    bool ReadsRowCount(string batchText) => false;
+
+    /// <summary>
     /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection would reach another table than the
     /// metadata's (MySQL, MariaDB, TiDB: a TEMPORARY table hides it, also under its full name), or null. Asked before the grid
     /// writes on a connection where <see cref="ChangesNames"/> found something: it need not be the one the rows were read on.
@@ -190,6 +204,10 @@ public interface IDbProvider
 
     /// <summary>The answer of <see cref="ReadNamesAsync"/> when the server gave none: nothing of the result is edited.</summary>
     const string NamesUnknown = "\u0001";
+    /// <summary>In its place when nothing was asked (<see cref="ReadsLastStatement"/>).</summary>
+    const string NamesNotAsked = "\u0003";
+    /// <summary>Why a result is not edited then.</summary>
+    const string NotAskedReason = "the statement reads what the one before it left (a row count, an error, or it runs a procedure that may), so Querithm did not ask the server in between which tables its names mean now — run the SELECT on its own to edit its rows";
 
     /// <summary>See <see cref="BatchResults"/>; null when a result set is its statement's beyond doubt (one statement a batch) or the batch is not read.</summary>
     BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;

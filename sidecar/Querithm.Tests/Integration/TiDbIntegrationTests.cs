@@ -375,6 +375,33 @@ public sealed class TiDbIntegrationTests
         Assert.DoesNotContain(h.Notifier.Of<ServerMessage>(), m => m.Message.Contains("__MySqlConnector"));
     }
 
+    /// <summary>Fourth review: a Cancel in the first milliseconds met SHOW WARNINGS or the question about names, and the tab could not even ROLLBACK afterwards.</summary>
+    [IntegrationFact]
+    public async Task A_cancel_at_any_moment_of_a_short_run_leaves_the_open_transaction_usable()
+    {
+        var (h, _, sid) = await OpenAsync();
+        await using var _ = h;
+        await Run(h, sid, "DROP TABLE IF EXISTS c_soon; CREATE TABLE c_soon (id INT PRIMARY KEY); CREATE TEMPORARY TABLE c_soon_t (a INT)");
+        await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+        Assert.Null((await Run(h, sid, "INSERT INTO c_soon VALUES (1)")).Done.Error);
+        var states = new Dictionary<ExecState, int>();
+        for (var i = 0; i < 40; i++)
+        {
+            var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = $"SELECT a.id, b.id AS b FROM c_soon a, c_soon b WHERE a.id = {i}" });
+            await Task.Delay(i % 20);
+            await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
+            var done = await h.Notifier.WaitDone(r.ExecutionId!);
+            Assert.True(done.State is ExecState.Done or ExecState.Cancelled, $"run {i}: {done.State} {done.Error?.Message}");
+            states[done.State] = states.GetValueOrDefault(done.State) + 1;
+        }
+        Assert.True(states.GetValueOrDefault(ExecState.Cancelled) > 0, "no cancel came in time");
+        var (again, b, _) = await Run(h, sid, "SELECT COUNT(*) AS n FROM c_soon");
+        Assert.Null(again.Error);
+        Assert.Equal("1", Text(b.Single(), "n"));
+        Assert.Equal(TxState.None, (await h.Rpc.TxRollback(new SessionRef { SessionId = sid })).TxState);
+        Assert.Equal(0L, Convert.ToInt64(await ScalarAsync("SELECT COUNT(*) FROM c_soon")));
+    }
+
     [IntegrationFact]
     public async Task A_run_queued_behind_a_cancelled_one_is_not_killed_by_its_cancel()
     {

@@ -12,6 +12,13 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     public string? Database { get; set; } = database;
 
     /// <summary>
+    /// A run of this tab may have changed what table names mean (<see cref="IDbProvider.ChangesNames"/>). Beside the mark on the
+    /// connection it ran on: a table that gave its name to a view has done so on every connection, and the tab's next run may
+    /// get another one before the metadata is read again.
+    /// </summary>
+    internal bool NamesChanged { get; set; }
+
+    /// <summary>
     /// Read and written under the same lock as the deferred refresh (<see cref="DeferIfInTransaction"/>): a transaction
     /// that ends while DDL defers its read either sees the deferral or is seen by it (G#5, completion audit follow-up).
     /// </summary>

@@ -277,6 +277,8 @@ public sealed class JoinedResultFileEngineTests
         // Regression (third review): main.emp is looked up in temp.main first too, and was edited as the file's.
         var two = (await tab.Run("SELECT id, name FROM main.emp")).Edit;
         Assert.Equal("Read-only: a temporary table or view hides emp — write staff.main.emp to edit the saved table of that name", two.Reason);
+        // In any case of its letters (fourth review).
+        foreach (var name in new[] { "mAiN.emp", "\"mAin\".emp", "MAIN.EMP" }) Assert.False((await tab.Run($"SELECT id, name FROM {name}")).Edit.Editable, name);
         Assert.True((await tab.Run("SELECT id, name FROM staff.main.emp")).Edit.Editable);
         await tab.Do("CREATE TEMP TABLE scratch (id INTEGER PRIMARY KEY, name VARCHAR)");
         Assert.Equal("Read-only: scratch is a temporary table or view — save its rows in a table to edit them in the grid", (await tab.Run("SELECT * FROM main.scratch")).Edit.Reason);
@@ -297,6 +299,10 @@ public sealed class JoinedResultFileEngineTests
         Assert.Equal("Read-only: dept is a view now", edit.Reason);
         await tab.Do("ROLLBACK");
         Assert.True((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
+        // Committed: the metadata read meanwhile settles it, and says what it is.
+        (_, edit) = await tab.Run("ALTER TABLE dept RENAME TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept");
+        Assert.False(edit.Editable, edit.Schema);
+        Assert.False((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
     }
 
     [Fact]

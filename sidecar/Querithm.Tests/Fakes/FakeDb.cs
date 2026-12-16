@@ -308,11 +308,17 @@ public sealed class FakeDbProvider : IDbProvider
     public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Sets?.Invoke(batchText, resultInBatch);
     public Func<string, bool>? Changes { get; set; }
     public bool ChangesNames(string batchText) => Changes?.Invoke(batchText) ?? false;
+    public Func<string, bool>? Reads { get; set; }
+    public bool ReadsLastStatement(string batchText) => Reads?.Invoke(batchText) ?? false;
+    public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
     public Func<string, Task<string?>>? Names { get; set; }
+    /// <summary>The token a names question got.</summary>
+    public Func<CancellationToken, Task>? Asking { get; set; }
     public ConcurrentQueue<string> Asked { get; } = new();
     public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
     {
         Asked.Enqueue(batchText);
+        if (Asking != null) await Asking(ct).ConfigureAwait(false);
         return Names == null ? null : await Names(batchText).ConfigureAwait(false);
     }
     /// <summary>The scope each reading of origins was given.</summary>

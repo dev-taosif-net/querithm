@@ -256,11 +256,15 @@ public sealed partial class SqlServerProvider : IDbProvider
 
     public bool ChangesNames(string batchText) => ResultSources.ChangesNames(batchText);
 
+    /// <summary>@@ROWCOUNT, @@ERROR and ROWCOUNT_BIG(); a procedure may read them too. (@@IDENTITY, SCOPE_IDENTITY() and @@TRANCOUNT stand: measured.)</summary>
+    public bool ReadsLastStatement(string batchText) => ResultSources.ReadsLastStatement(batchText);
+
     const int MaxAsked = 64;
 
     /// <summary>
     /// What each table name of the batch is for the connection's user now: its kind and its schema, as OBJECT_ID finds it (an
-    /// unqualified name in the user's default schema, then in dbo). One SELECT without a side effect on the user's transaction.
+    /// unqualified name in the user's default schema, then in dbo). Metadata functions only: reading sys.objects opened a
+    /// transaction under IMPLICIT_TRANSACTIONS (measured on 2022), and kept locks under SERIALIZABLE.
     /// </summary>
     public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
     {
@@ -269,7 +273,7 @@ public sealed partial class SqlServerProvider : IDbProvider
         static string Quoted(string n) => "[" + n.Replace("]", "]]") + "]";
         await using var cmd = connection.CreateCommand();
         cmd.CommandTimeout = 10;
-        cmd.CommandText = "SELECT " + string.Join(", ", tables.Select((_, i) => $"(SELECT RTRIM(o.type) + '.' + SCHEMA_NAME(o.schema_id) FROM sys.objects o WHERE o.object_id = OBJECT_ID(@n{i}))"));
+        cmd.CommandText = "SELECT " + string.Join(", ", tables.Select((_, i) => $"IIF(OBJECTPROPERTY(OBJECT_ID(@n{i}), 'IsUserTable') = 1, 'U.', '-.') + OBJECT_SCHEMA_NAME(OBJECT_ID(@n{i}))"));
         for (var i = 0; i < tables.Count; i++)
             cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (tables[i].Schema is { } s ? Quoted(s) + "." : "") + Quoted(tables[i].Name) });
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -286,6 +290,7 @@ public sealed partial class SqlServerProvider : IDbProvider
         var said = scope?.Split('\0') ?? [""];
         if (said[0].Length > 0 && !string.Equals(said[0], snapshot.Database, StringComparison.OrdinalIgnoreCase))
             return new TracedOrigins(null, $"the batch reads database {said[0]} here (USE), not this tab's database ({snapshot.Database})");
+        if (said is [_, IDbProvider.NamesNotAsked]) return new TracedOrigins(null, IDbProvider.NotAskedReason);
         if (said is [_, IDbProvider.NamesUnknown]) return new TracedOrigins(null, "what the names of this query's tables mean on this connection now could not be read");
         var traced = ResultSources.Trace(batchText, snapshot, resultInBatch);
         if (traced.Columns is not { } predicted) return new TracedOrigins(null, traced.Why, traced.Stale);

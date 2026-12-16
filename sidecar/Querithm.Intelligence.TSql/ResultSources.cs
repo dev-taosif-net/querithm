@@ -38,7 +38,8 @@ public static class ResultSources
     /// The result sets of a batch in order. <see cref="Open"/>: the statement after which the batch's further result sets
     /// cannot be counted (its first keyword), or null when every statement was accounted for.
     /// </summary>
-    sealed record Batch(List<Set> Sets, string? Open);
+    /// <param name="MayEnd">A RETURN that may run or not (in IF, WHILE, TRY) can end the batch early: how many sets it returns is not known.</param>
+    sealed record Batch(List<Set> Sets, string? Open, bool MayEnd = false);
 
     sealed record Entry(string Text, SchemaSnapshot Snapshot, Batch? Result);
 
@@ -82,7 +83,7 @@ public static class ResultSources
     /// <summary>How the batch's result sets match its statements: see <see cref="BatchResults"/>. Null when it is not read.</summary>
     public static BatchResults? Results(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
         Sets(batchText, snapshot) is not { } batch ? null
-            : new BatchResults(batch.Open == null ? batch.Sets.Count : null, resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Firm);
+            : new BatchResults(batch.Open == null && !batch.MayEnd ? batch.Sets.Count : null, resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Firm);
 
     /// <summary>The statement of data result set <paramref name="resultInBatch"/> names a table without its schema (or is not read).</summary>
     public static bool ReadsBareTable(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
@@ -146,11 +147,45 @@ public static class ResultSources
     {
         if (SchemaIndex.For(snapshot) is not { } index) return null;
         if (TSqlParsing.ParseText(TSqlParsing.NewParser(), text, out var errors) is not TSqlScript script || errors.Count > 0) return null;
+        // SET NOEXEC, PARSEONLY and FMTONLY decide which statements run at all, from an earlier batch on too.
+        var modes = new RunModes();
+        script.Accept(modes);
+        if (modes.Found is { } mode) return new Batch([], mode);
         var walk = new Walk(index, snapshot.Database);
         foreach (var batch in script.Batches)
             if (!walk.Run(batch.Statements)) break;
-        return new Batch(walk.Sets, walk.Open);
+        return new Batch(walk.Sets, walk.Open, walk.MayEnd);
     });
+
+    sealed class RunModes : TSqlFragmentVisitor
+    {
+        public string? Found;
+        public override void Visit(PredicateSetStatement node)
+        {
+            foreach (var (option, name) in new[] { (SetOptions.NoExec, "SET NOEXEC"), (SetOptions.ParseOnly, "SET PARSEONLY"), (SetOptions.FmtOnly, "SET FMTONLY") })
+                if ((node.Options & option) != 0) Found ??= name;
+        }
+    }
+
+    /// <summary>
+    /// The batch reads what the one before it left: @@ROWCOUNT, @@ERROR, ROWCOUNT_BIG(), or it runs a procedure, which may (it
+    /// starts with the caller's @@ROWCOUNT). True as well when it does not parse.
+    /// </summary>
+    public static bool ReadsLastStatement(string batchText) => DeepStack.Run(() =>
+    {
+        if (TSqlParsing.ParseText(TSqlParsing.NewParser(), batchText, out var errors) is not TSqlScript script || errors.Count > 0) return true;
+        var found = new LastRead();
+        script.Accept(found);
+        return found.Found;
+    });
+
+    sealed class LastRead : TSqlFragmentVisitor
+    {
+        public bool Found;
+        public override void Visit(GlobalVariableExpression node) => Found |= node.Name.ToUpperInvariant() is "@@ROWCOUNT" or "@@ERROR";
+        public override void Visit(FunctionCall node) => Found |= node.FunctionName.Value.Equals("ROWCOUNT_BIG", StringComparison.OrdinalIgnoreCase);
+        public override void Visit(ExecuteSpecification node) => Found = true;
+    }
 
     /// <summary>Walks a batch's statements in execution order, adding one <see cref="Set"/> per data result set.</summary>
     sealed class Walk(SchemaIndex index, string? database)
@@ -158,7 +193,9 @@ public static class ResultSources
         public List<Set> Sets { get; } = [];
         /// <summary>The database the statements read now (USE), whether a trigger may have added a result set, and whether another user runs them.</summary>
         string? _current = database;
-        bool _mayAdd, _asOther;
+        bool _mayAdd, _asOther, _returned;
+        /// <summary>A RETURN stands where it may run or not.</summary>
+        public bool MayEnd { get; private set; }
 
         void Add(Set set)
         {
@@ -232,6 +269,7 @@ public static class ResultSources
                     Add(new Set(null, null, "the row comes from a cursor FETCH, not from a table"));
                     return true;
                 case ReturnStatement:
+                    _returned = true;
                     return false; // the batch ends here: nothing after it returns rows
                 case BeginEndBlockStatement block:
                     return Run(block.StatementList?.Statements ?? []);
@@ -260,15 +298,30 @@ public static class ResultSources
             static bool Target(TableReference? target) => target is VariableTableReference || target is NamedTableReference n && Temp(n.SchemaObject);
             return stmt switch
             {
-                InsertStatement i => Target(i.InsertSpecification.Target),
-                UpdateStatement u => Target(u.UpdateSpecification.Target),
-                DeleteStatement d => Target(d.DeleteSpecification.Target),
-                MergeStatement m => Target(m.MergeSpecification.Target),
+                InsertStatement i => Target(i.InsertSpecification.Target) && !Renames(i),
+                UpdateStatement u => Target(u.UpdateSpecification.Target) && !Renames(u),
+                DeleteStatement d => Target(d.DeleteSpecification.Target) && !Renames(d),
+                MergeStatement m => Target(m.MergeSpecification.Target) && !Renames(m),
                 CreateTableStatement c => Temp(c.SchemaObjectName),
                 AlterTableStatement a => Temp(a.SchemaObjectName),
                 DropTableStatement d => d.Objects.Count > 0 && d.Objects.All(Temp),
                 _ => false,
             };
+        }
+
+        /// <summary>UPDATE #a … FROM orders AS #a, WITH #a AS (SELECT … FROM orders) DELETE #a: the name is another table's here.</summary>
+        static bool Renames(TSqlStatement stmt)
+        {
+            var found = new TemporaryNames();
+            stmt.Accept(found);
+            return found.Found;
+        }
+
+        sealed class TemporaryNames : TSqlFragmentVisitor
+        {
+            public bool Found;
+            public override void Visit(TableReferenceWithAlias node) => Found |= node.Alias?.Value.StartsWith('#') == true;
+            public override void Visit(CommonTableExpression node) => Found |= node.ExpressionName.Value.StartsWith('#');
         }
 
         /// <summary>
@@ -278,12 +331,14 @@ public static class ResultSources
         bool Silent(TSqlStatement owner, params TSqlStatement?[] parts)
         {
             var inner = new Walk(index, database) { _current = _current, _asOther = _asOther };
-            // A RETURN inside ends that part only as far as counting goes: what follows it in the batch may still not run,
-            // which only shortens the list of result sets, never reorders it.
+            // A RETURN inside ends that part only as far as counting goes: what follows it in the batch may still not run, so
+            // the sets keep their order and lose their count (with a trigger's set in the place of a missing one, the count
+            // was right and the rows were not: fourth review, 2026-12-16).
             foreach (var part in parts)
                 if (part != null) inner.Step(part);
             _mayAdd |= inner._mayAdd;
             _asOther |= inner._asOther;
+            MayEnd |= inner._returned || inner.MayEnd;
             if (inner._current != _current) return Stop(owner); // a USE that may not have run
             return inner.Sets.Count == 0 && inner.Open == null || Stop(owner);
         }

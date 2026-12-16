@@ -20,6 +20,8 @@ public static class NameChanges
     public static bool MoveNames(string statement) =>
         statement.Contains("RENAME", StringComparison.OrdinalIgnoreCase) || statement.Contains("VIEW", StringComparison.OrdinalIgnoreCase) || statement.Contains("SYNONYM", StringComparison.OrdinalIgnoreCase);
 
+    public static bool IsHarmless(string firstWord) => Harmless.Contains(firstWord);
+
     /// <summary>The first word stands within this much of a statement, or it is taken for one that may.</summary>
     const int Head = 4_096;
 

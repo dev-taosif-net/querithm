@@ -318,14 +318,75 @@ public sealed class ResultProofTests
         }
         foreach (var may in new[] { "SET search_path = a, b", "CREATE TEMPORARY TABLE t (a int)", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a" })
             Assert.True(Drivers["cockroachdb"].ChangesNames(may), may);
-        // The MySQL family: only a temporary table, or text that is run from elsewhere. The driver itself follows USE.
-        foreach (var may in new[] { "CREATE TEMPORARY TABLE t (a int)", "call p()", "EXECUTE s", "/*!50000 CREATE TEMPORARY */ TABLE t (a int)", "/*! USE other */ SELECT 1" })
+        // The MySQL family: a temporary table, a name given away, or text that is run from elsewhere. The driver itself follows USE.
+        // MariaDB runs a statement inside SET STATEMENT … FOR and a block without a procedure (fourth review).
+        foreach (var may in new[]
+        {
+            "CREATE TEMPORARY TABLE t (a int)", "call p()", "EXECUTE s", "EXECUTE IMMEDIATE @s", "/*!50000 CREATE TEMPORARY */ TABLE t (a int)", "/*! USE other */ SELECT 1", "ALTER TABLE t RENAME TO u", "CREATE VIEW v AS SELECT 1",
+            "SET STATEMENT max_statement_time=5 FOR CALL mk()", "set /* x */ statement a=1 for select 1", "BEGIN NOT ATOMIC CALL mk(); END", "IF 1 THEN CALL mk(); END IF", "DO f()", "WHILE 0 DO CALL mk(); END WHILE",
+        })
             Assert.True(Drivers["mysql"].ChangesNames(may), may);
-        foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "CREATE TABLE t (a int)", "ALTER TABLE t RENAME TO u", "DROP VIEW v" })
+        foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "SET statement_x = 1", "CREATE TABLE t (a int)", "BEGIN", "begin work", "BEGIN;", "LOCK TABLES t READ", "-- only a comment" })
             Assert.False(Drivers["mysql"].ChangesNames(known), known);
         // PostgreSQL and SQLite name the table themselves.
         Assert.False(Drivers["postgres"].ChangesNames("SET search_path = a"));
         Assert.False(Drivers["sqlite"].ChangesNames("CREATE TEMP VIEW v AS SELECT 1"));
+    }
+
+    [Theory]
+    [InlineData("INSERT INTO lg VALUES (ROW_COUNT())", true, true)]
+    [InlineData("SET @n = row_count ()", true, true)]
+    [InlineData("SELECT FOUND_ROWS(), a FROM t", true)]
+    [InlineData("INSERT INTO lg SELECT @@warning_count", true)]
+    [InlineData("SELECT @@session.error_count, a FROM t", true)]
+    [InlineData("SELECT SQL_CALC_FOUND_ROWS error, warnings FROM t LIMIT 1", false)]
+    [InlineData("GET DIAGNOSTICS @n = NUMBER", true)]
+    [InlineData("CALL p()", true)]
+    [InlineData("BEGIN NOT ATOMIC SELECT * FROM t; END", true)]
+    [InlineData("SELECT LAST_INSERT_ID(), 'ROW_COUNT()' FROM t -- ROW_COUNT()", false)]
+    [InlineData("SELECT * FROM t", false)]
+    public void A_statement_that_reads_what_the_one_before_it_left_is_known(string sql, bool reads, bool count = false)
+    {
+        Assert.Equal(reads, Drivers["mysql"].ReadsLastStatement(sql));
+        Assert.Equal(reads, Drivers["tidb"].ReadsLastStatement(sql));
+        Assert.Equal(count, Drivers["mysql"].ReadsRowCount(sql));
+        // No other engine keeps such a value between two statements that Querithm's questions change.
+        foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.False(Drivers[engine].ReadsLastStatement(sql) || Drivers[engine].ReadsRowCount(sql));
+    }
+
+    /// <summary>CockroachDB reads shop.orders as shop.public.orders where the database has no schema shop (fourth review: refused as "a view").</summary>
+    [Fact]
+    public void Cockroach_a_database_before_the_table_is_its_public_schema()
+    {
+        static SnapObject In(string schema, SnapObject o) => o with { Schema = schema };
+        var snapshot = Snap with { Database = "shop", Objects = [In("public", Snap.Objects[0]), In("public", Snap.Objects[2])] };
+        var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name")]);
+        DriverColumn[] Driver(string schema) => [new(schema, "emp", null, "id", "id"), new(schema, "emp", null, "name", "name")];
+        int Kept(string sql, string schema, SchemaSnapshot s) => PgResultShape.ReadCockroach(sql, s).Keep(origins, Driver(schema)).Columns?.Count(c => c != null) ?? 0;
+        Assert.Equal(2, Kept("SELECT id, name FROM shop.emp", "public", snapshot));
+        Assert.Equal(2, Kept("SELECT id, name FROM shop.public.emp", "public", snapshot));
+        Assert.Equal(0, Kept("SELECT id, name FROM other.emp", "public", snapshot));
+        Assert.Equal("public.v_emp is a view", PgResultShape.ReadCockroach("SELECT * FROM shop.v_emp", snapshot).Refusal);
+        // A schema of the database's name is the one meant.
+        var both = snapshot with { Objects = [.. snapshot.Objects, In("shop", Snap.Objects[1])] };
+        Assert.Equal(0, Kept("SELECT id, name FROM shop.emp", "public", both));
+        // PostgreSQL has no such rule.
+        Assert.Null(PgResultShape.Read("SELECT id, name FROM shop.emp").Keep(origins, Driver("public")).Columns);
+    }
+
+    /// <summary>Tables and views share their names: a metadata read between RENAME and CREATE VIEW has both, and the old table was edited through the view.</summary>
+    [Fact]
+    public void A_name_that_is_a_table_and_a_view_in_the_metadata_is_neither()
+    {
+        var emp = Snap.Objects[0];
+        var both = Snap with { Objects = [emp, emp with { Id = 9, Kind = ObjectKind.View }] };
+        var duck = Querithm.Intelligence.DuckDb.DuckDbResultSources.Trace("SELECT id, name, mgr FROM emp", both, "main", ["id", "name", "mgr"]);
+        Assert.Equal((null, "main.emp is both a table and a view in this database's cached metadata", true), (duck.Columns, duck.Why, duck.Stale));
+        var upper = both with { Objects = [.. both.Objects.Select(o => o with { Schema = "APP", Name = "EMP", Columns = [.. o.Columns!.Select(c => c with { Name = c.Name.ToUpperInvariant() })] })] };
+        var oracle = Querithm.Intelligence.Oracle.OracleResultSources.Trace("SELECT id, name, mgr FROM emp", upper, "APP", ["ID", "NAME", "MGR"]);
+        Assert.Equal((null, "APP.EMP is both a table and another object in this schema's cached metadata", true), (oracle.Columns, oracle.Why, oracle.Stale));
+        IDbProvider provider = TestOracle.Supported();
+        Assert.True(provider.ResultOrigins([], "SELECT id FROM emp", 0, upper, "APP\0EMP") is { Columns: null, Stale: true });
     }
 
     [Fact]
@@ -366,9 +427,9 @@ public sealed class ResultProofTests
         Assert.Equal("emp, -", PgResultShape.Read(Casts(150)).Describe());
         Assert.Equal(ResultProof.TooLong, PgResultShape.Read(Casts(5_000)).Refusal);
         Assert.Equal(ResultProof.TooLong, PgResultShape.Read(Casts(100_000)).Refusal);
-        // 3,000 nested subqueries took 2 s, a 1 MB IN list 470 ms (third review); 10,000 keys in an IN list are read.
+        // 3,000 nested subqueries took 2 s, a 1 MB IN list 470 ms (third review); 40,000 keys in an IN list are read (fourth review).
         Assert.Equal(ResultProof.TooLong, PgResultShape.Read($"SELECT id FROM emp WHERE id IN ({string.Join(", ", Enumerable.Range(0, 150_000))})").Refusal);
-        Assert.Equal("emp", PgResultShape.Read($"SELECT id FROM emp WHERE id IN ({string.Join(", ", Enumerable.Range(0, 10_000))})").Describe());
+        Assert.Equal("emp", PgResultShape.Read($"SELECT id FROM emp WHERE id IN ({string.Join(", ", Enumerable.Range(0, 40_000))})").Describe());
         // A CTE read three times by the next, forty deep: 3^40 paths, so the reader stops counting.
         var chain = string.Join(", ", Enumerable.Range(1, 40).Select(i => $"c{i} AS (SELECT x.id, y.id AS b, z.id AS c FROM c{i - 1} x, c{i - 1} y, c{i - 1} z)"));
         var watch = System.Diagnostics.Stopwatch.StartNew();

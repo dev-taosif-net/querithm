@@ -72,6 +72,9 @@ public static class OracleResultSources
         if (obj == null && Dictionary(schema, name)) return new TraceSource(null, Why: $"{name} is an Oracle system object, not a table of this schema");
         // Not in the snapshot (created since it was read), or listed without its columns: newer metadata may trace it.
         if (obj == null) return new TraceSource(null, Why: $"{schema ?? currentSchema}.{name} is not in this schema's cached metadata", Stale: true);
+        // Tables, views and synonyms share one namespace: the metadata was read while the table gave its name away.
+        if (snapshot.Objects.Count(o => o.Kind is ObjectKind.Table or ObjectKind.View or ObjectKind.Synonym && o.Schema == (schema ?? currentSchema) && o.Name == name) > 1)
+            return new TraceSource(null, Why: $"{schema ?? currentSchema}.{name} is both a table and another object in this schema's cached metadata", Stale: true);
         if (obj.Columns == null) return new TraceSource(null, Why: $"the columns of {obj.Schema}.{obj.Name} are not in the cached metadata", Stale: true);
         var columns = obj.Columns.Where(c => c.Ordinal < InvisibleOrdinal).OrderBy(c => c.Ordinal).ToList();
         return new TraceSource(obj, columns, columns);

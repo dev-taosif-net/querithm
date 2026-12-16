@@ -613,6 +613,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (session.LostTransactions != exec.LostTransactionsBefore) throw TransactionLostWhileQueued();
             session.ActiveExecutionId = exec.IdText;
             exec.State = ExecState.Running;
+            if (classification.HasDdl) Unsettle(session);
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = batches.Length, StartedAt = Time.NowMs() });
             _notifier.Notify("session.stateChanged", session.State());
             _log.LogInformation("Execution {Id} started on session {Session} ({Batches} batch(es))", exec.IdText, session.Id, batches.Length);
@@ -691,7 +692,11 @@ public sealed class ExecutionService : IAsyncDisposable
                             // returns normally (MySQL's KILL QUERY makes SELECT SLEEP(n) return 1): Cancelled, not Done.
                             ct.ThrowIfCancellationRequested();
                             if (batchIndex == batches.Length - 1 && rep == reps - 1) workDone = true;
-                            foreach (var m in await session.Provider.AfterBatchMessagesAsync(conn.Db, text, ct).ConfigureAwait(false))
+                            // Reading the warnings is a statement too: not before one that reads this one's row count (MySQL's
+                            // ROW_COUNT() was -1 there). The warnings of this one are lost then.
+                            var next = rep < reps - 1 ? text : batchIndex < batches.Length - 1 ? exec.Sql.Substring(batches[batchIndex + 1].StartOffset, batches[batchIndex + 1].Length) : null;
+                            if (next != null && session.Provider.ReadsRowCount(next)) continue;
+                            foreach (var m in await AfterBatchAsync(session, conn.Db, text, ct).ConfigureAwait(false))
                             {
                                 // P2: the server's own record of the stop the row limit asked for (MariaDB lists 1317 "Query
                                 // execution was interrupted" in SHOW WARNINGS) is not an error of the run.
@@ -881,6 +886,7 @@ public sealed class ExecutionService : IAsyncDisposable
             // a second catalog read of the same database.
             // Only a run that got a connection ran anything (review 2026-11-26: a run refused at AcquireAsync — a lost
             // in-memory database, a cancel while queued — asked for a refresh that could only fail).
+            if (classification.HasDdl && lockTaken) Unsettle(session);
             if (classification.HasDdl && lockTaken && conn != null) DdlExecuted?.Invoke(session, startDatabase, endDatabase);
             if (exec.Rechecks is { Count: > 0 } || exec.StaleDatabase != null)
             {
@@ -906,9 +912,9 @@ public sealed class ExecutionService : IAsyncDisposable
         var dataResult = 0;
         SchemaSnapshot? snapshot = null;
         string? database = null;
-        // What the table names of this text mean on a connection where an earlier run may have changed that: asked before it
-        // runs. Nothing is asked of a connection that only ever read and changed rows.
-        var names = exec.Connection is { NamesChanged: true } ? await ReadNamesAsync(exec, session, db, text, ct).ConfigureAwait(false) : null;
+        // What the table names of this text mean where an earlier run (of the connection or the tab) may have changed that: asked
+        // before it runs. Nothing is asked where runs only ever read and changed rows.
+        var names = exec.Connection is { NamesChanged: true } || session.NamesChanged ? await ReadNamesAsync(exec, session, db, text, ct).ConfigureAwait(false) : null;
         // Result sets whose statement is proven by the batch's whole count (BatchResults.Firm), with their own verdicts.
         List<(int ResultIndex, ResultTrace Trace, ResultEditInfo Edit)>? counted = null;
         int? expected = null;
@@ -1001,22 +1007,47 @@ public sealed class ExecutionService : IAsyncDisposable
         finally
         {
             exec.CurrentCommand = null;
-            if (exec.Connection is { NamesChanged: false } changed && ChangesNames(session, text)) changed.NamesChanged = true;
+            if (exec.Connection is { } conn && !(conn.NamesChanged && session.NamesChanged) && ChangesNames(session, text)) conn.NamesChanged = session.NamesChanged = true;
             if (counted != null) SettleCounted(exec, session, counted, ended && exec.ServerErrors == errorsBefore && dataResult == expected);
         }
+    }
+
+    /// <summary>
+    /// The messages the provider reads once a batch ended. On TiDB this is a statement of its own (SHOW WARNINGS), and a Cancel
+    /// that reached the driver in it left the connection, and the transaction pinned to it, refusing every later statement
+    /// ("ClearingPendingCancellation"): the driver gets a token that fires late, as for the batch itself.
+    /// </summary>
+    async Task<IReadOnlyList<Contract.Providers.ProviderMessage>> AfterBatchAsync(Session session, DbConnection db, string text, CancellationToken ct)
+    {
+        await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
+        return await driver.Run(session.Provider.AfterBatchMessagesAsync(db, text, driver.Token)).ConfigureAwait(false);
     }
 
     /// <summary>The server's answer about the names of a text (<see cref="Contract.Providers.IDbProvider.ReadNamesAsync"/>); any failure but the user's cancel is "not known".</summary>
     async Task<string?> ReadNamesAsync(Execution exec, Session session, DbConnection db, string text, CancellationToken ct)
     {
+        if (ReadsLast(session, text)) return Contract.Providers.IDbProvider.NamesNotAsked;
         exec.Asking = true;
-        try { return await session.Provider.ReadNamesAsync(db, text, ct).ConfigureAwait(false); }
+        // Not the user's token where the driver's own cancel breaks the connection (TiDB): the stop goes through the provider.
+        await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
+        try
+        {
+            var names = await session.Provider.ReadNamesAsync(db, text, driver.Token).ConfigureAwait(false);
+            driver.ThrowIfStopped();
+            return names;
+        }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _log.LogDebug("The names of a statement could not be read: {Message}", Logging.LogScrubber.Scrub(ex.Message));
             return Contract.Providers.IDbProvider.NamesUnknown;
         }
         finally { exec.Asking = false; }
+    }
+
+    bool ReadsLast(Session session, string text)
+    {
+        try { return session.Provider.ReadsLastStatement(text); }
+        catch (Exception ex) { _log.LogDebug("What a statement reads of the one before it is not known: {Message}", ex.Message); return true; }
     }
 
     bool ChangesNames(Session session, string text)
@@ -1159,6 +1190,13 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     static string SettleKey(Session session, string database, string? reason) => $"{session.Profile.Id}|{database}|{reason}";
+
+    /// <summary>Forgets what was found against metadata that DDL of this profile has made old: a run with DDL calls it as it starts and as it ends.</summary>
+    void Unsettle(Session session)
+    {
+        foreach (var key in _settled.Keys)
+            if (key.StartsWith(session.Profile.Id + "|", StringComparison.Ordinal)) _settled.TryRemove(key, out _);
+    }
 
     /// <summary>Remembers a finding for <see cref="RecheckSettle"/>; the few entries that outlive it are dropped as new ones arrive.</summary>
     void Settle(string key)

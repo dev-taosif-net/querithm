@@ -70,7 +70,7 @@ public static class DuckDbResultSources
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var operand in Read(statement).Structure.Levels[0].Operands)
             foreach (var item in operand.Items)
-                if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 } or { Kind: ScopeItemKind.Table, Chain.Count: 2, Schema: "main" or "MAIN" or "Main" }) names.Add(item.Name!);
+                if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 } || item is { Kind: ScopeItemKind.Table, Chain.Count: 2 } && names.Comparer.Equals(item.Schema, "main")) names.Add(item.Name!);
         return names;
     }
 
@@ -112,6 +112,8 @@ public static class DuckDbResultSources
         if (!exact && item.Schema == null && named.Count > 0 && snapshot.Objects.Any(o => names.Equals(o.Name, table) && !names.Equals(o.Schema, schema) && o.Kind is ObjectKind.Table or ObjectKind.View))
             return new TraceSource(null, Why: $"table {table} exists in more than one schema — write it with its schema ({schema}.{table})");
         var tables = named.Where(o => o.Kind == ObjectKind.Table && o.Columns != null).Take(2).ToList();
+        if (tables.Count == 1 && named.Exists(o => o.Kind == ObjectKind.View))
+            return new TraceSource(null, Why: $"{schema}.{table} is both a table and a view in this database's cached metadata", Stale: true);
         if (tables.Count == 1)
         {
             var columns = tables[0].Columns!.OrderBy(c => c.Ordinal).ToList();

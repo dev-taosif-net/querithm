@@ -592,6 +592,18 @@ rows on SQLite. Runs of 3,000 statements, 0 wrong (run / editable): SQLite 2,302
 1,837 / 779 each, CockroachDB 1,895 / 801, MySQL 8.4 1,913 / 654, MariaDB 1,831 / 775, TiDB 1,787 / 589, SQL Server
 1,728 / 610, Oracle 1,601 / 704; 40 edits each through the RPC.
 
+**Fourth review (2026-12-16).** About 2,130 statements of its own. Found and fixed: (1) on a marked SQL Server connection the question
+about names ran between two batches and answered the next one's @@ROWCOUNT and @@ERROR, so a script wrote 1 for 2; it is not
+asked before a batch that reads them or runs a procedure (`ReadsLastStatement`). Found beside it: on MySQL, MariaDB and
+TiDB `ROW_COUNT()` was -1 in every script, because Querithm reads the warnings after each statement. (2) SQL Server: a
+conditional RETURN with a trigger's result set, SET NOEXEC / PARSEONLY / FMTONLY, an alias or CTE named `#a`. (3) MariaDB:
+`SET STATEMENT … FOR`, `BEGIN NOT ATOMIC`. (4) DuckDB: `mAiN.t`. (5) CockroachDB: `SELECT * FROM database.table` was refused.
+(6) A table renamed and its name given to a view: Oracle's metadata kept the old name for good (its change marker did not hold
+the name), and a finding up to 60 s old settled the next one. (7) TiDB: a Cancel in the first milliseconds reached the driver
+in SHOW WARNINGS and left the tab's transaction unusable, ROLLBACK too. The generator's runs give the numbers of the third
+review's, 0 wrong; the two reviews' own files (91, on all engines) keep 12 marks, each a row that is right: the user's own
+uncommitted change, a value from before a trigger or a generated column, a row the batch then deleted, the tab's new database after USE.
+
 **Tests.** `ResultProofTests` (each shape's proof), `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
 DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
 the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables),

@@ -282,8 +282,9 @@ public class MySqlProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
+        if (scope == IDbProvider.NamesNotAsked) return new TracedOrigins(null, IDbProvider.NotAskedReason);
         if (scope == IDbProvider.NamesUnknown) return new TracedOrigins(null, "this connection may have temporary tables of its own or use another database, and the server did not say what the table's name means there");
-        // The database an unqualified name is looked up in, then the tables of the statement that a TEMPORARY one hides.
+        // The database an unqualified name is looked up in, then the names of the statement that are no saved table's (Temporary, View).
         var names = scope?.Split('\0') ?? [""];
         return MySqlResultShape.Read(batchText, snapshot).Keep(Named(columns, snapshot),
             [.. columns.Select(c => c is MySqlDbColumn m ? new DriverColumn(m.BaseSchemaName, m.BaseTableName, m.TableName, m.BaseColumnName, m.ColumnName) : default)], Reach);
@@ -292,21 +293,27 @@ public class MySqlProvider : IDbProvider
         {
             var same = StringComparer.OrdinalIgnoreCase;
             var database = schema ?? names[0];
-            if (names.Skip(1).Contains($"{database}.{name}", same)) return $"a TEMPORARY table hides {name}: these rows are its own, not the ones of {database}.{name}";
+            if (names.Skip(1).Contains($"{Temporary}{database}.{name}", same)) return $"a TEMPORARY table hides {name}: these rows are its own, not the ones of {database}.{name}";
+            // MySQL and TiDB name a view like a table: the metadata may still have the table that gave its name away (RENAME).
+            if (names.Skip(1).Contains($"{View}{database}.{name}", same)) return $"{database}.{name} is a view";
             // MariaDB names the table under a view; a view of another database has its tables where that says.
             return database.Length > 0 && !same.Equals((columns[column] as MySqlDbColumn)?.BaseSchemaName, database)
                 ? $"{name} is {database}.{name} here (USE), and its rows come from another database" : null;
         }
     }
 
+    const string Temporary = "t:", View = "v:";
+
     public bool ChangesNames(string batchText) => MySqlResultShape.ChangesNames(batchText);
+    public bool ReadsLastStatement(string batchText) => MySqlResultShape.ReadsLastStatement(batchText);
+    public bool ReadsRowCount(string batchText) => MySqlResultShape.ReadsRowCount(batchText);
 
     /// <summary>Tables of one statement the server is asked about; a statement with more is not edited on such a connection.</summary>
     const int MaxAsked = 16;
 
     /// <summary>
-    /// The database the connection is in, then each table of the statement that is a TEMPORARY one: no catalog lists those
-    /// (SHOW CREATE TABLE says it), and the protocol names them like the table they hide, even in another database's name.
+    /// The database the connection is in, then each table of the statement that is a TEMPORARY one or a view: no catalog lists
+    /// the first (SHOW CREATE TABLE says it), and the protocol names them like the table they hide, even in another database's name.
     /// </summary>
     public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
     {
@@ -318,27 +325,34 @@ public class MySqlProvider : IDbProvider
         var database = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? "";
         var found = new List<string> { database };
         foreach (var (schema, name) in tables)
-            if (await IsTemporaryAsync(cmd, schema, name, ct).ConfigureAwait(false)) found.Add($"{schema ?? database}.{name}");
+            if (await KindAsync(cmd, schema, name, ct).ConfigureAwait(false) is { } kind) found.Add($"{kind}{schema ?? database}.{name}");
         return string.Join('\0', found);
     }
 
-    static async Task<bool> IsTemporaryAsync(DbCommand cmd, string? schema, string name, CancellationToken ct)
+    /// <summary><see cref="Temporary"/> or <see cref="View"/>; null for a saved table and a name that is none.</summary>
+    static async Task<string?> KindAsync(DbCommand cmd, string? schema, string name, CancellationToken ct)
     {
         cmd.CommandText = $"SHOW CREATE TABLE {(schema == null ? "" : MySqlTokenizer.Quote(schema) + ".")}{MySqlTokenizer.Quote(name)}";
         try
         {
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            return await r.ReadAsync(ct).ConfigureAwait(false) && r.FieldCount > 1 && r.GetValue(1) is string text && text.StartsWith("CREATE TEMPORARY", StringComparison.OrdinalIgnoreCase);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false) || r.FieldCount < 2) return null;
+            return r.GetName(0).Equals("View", StringComparison.OrdinalIgnoreCase) ? View
+                : r.GetValue(1) is string text && text.StartsWith("CREATE TEMPORARY", StringComparison.OrdinalIgnoreCase) ? Temporary : null;
         }
-        catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return false; /* the statement will say it itself */ }
+        catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return null; /* the statement will say it itself */ }
     }
 
     public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandTimeout = 10;
-        return await IsTemporaryAsync(cmd, schema, table, ct).ConfigureAwait(false)
-            ? $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again" : null;
+        return await KindAsync(cmd, schema, table, ct).ConfigureAwait(false) switch
+        {
+            Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again",
+            View => $"{schema}.{table} is a view now: run the query again",
+            _ => null,
+        };
     }
 
     /// <summary>What the server said of the names, else the database the driver knows the connection is in.</summary>
@@ -364,6 +378,9 @@ public class MySqlProvider : IDbProvider
                 else elsewhere ??= $"{c.BaseSchemaName}.{c.BaseTableName} is in database {c.BaseSchemaName}, not this tab's database ({snapshot.Database}) — switch the tab to {c.BaseSchemaName} to edit it";
                 continue;
             }
+            // One namespace: the metadata was read while a table gave its name to a view.
+            if (snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View && o.Kind != obj.Kind && names.Equals(o.Schema, obj.Schema) && names.Equals(o.Name, obj.Name)))
+                return new TracedOrigins(null, $"{obj.Name} is both a table and a view in this database's cached metadata", Stale: true);
             if (aliasOf.TryGetValue(obj.Id, out var alias) && !string.Equals(alias, c.TableName, StringComparison.Ordinal))
                 return new TracedOrigins(null, $"the same table ({obj.Name}) appears more than once in the query");
             aliasOf[obj.Id] = c.TableName;

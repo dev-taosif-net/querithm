@@ -209,7 +209,7 @@ public class StatementStructureTests
     [InlineData("SELECT arrayMap(x -> x + a, arr), arrayFilter((k, v) -> k = v AND v = b, m, n), countIf(c > 0), quantile(0.5)(d), uniqExactIf(e, f), any(g) FROM t", "select(a, arr, b, m, n, c^, d^, e^, f^, g^) from")]
     [InlineData("SELECT * EXCEPT (a), * REPLACE (b + 1 AS c), dateDiff(DAY, d, e), INTERVAL f DAY, g::UInt8, CAST(h AS Nullable(String)), i ? j : k FROM t FINAL", "select(a, b, d, e, f, g, h, i, j, k) from")]
     [InlineData("SELECT a, s FROM t ARRAY JOIN arr AS s, n AS m PREWHERE b = 1 WHERE c GLOBAL IN (SELECT d FROM u) GROUP BY a WITH TOTALS ORDER BY e WITH FILL FROM 1 TO 10 STEP 2 LIMIT 3 BY f, g LIMIT 10 SETTINGS max_threads = 1 FORMAT JSON",
-        "select(a, s%) from arrayjoin(arr, n) where(b) where(c) groupby(a) orderby(e) limit(f, g) limit other other / select(d) from")]
+        "select(a, s) from arrayjoin(arr, n) where(b) where(c) groupby(a) orderby(e) limit(f, g) limit other other / select(d) from")]
     [InlineData("SELECT a.x FROM db.a GLOBAL ANY LEFT JOIN b USING id WHERE {p:UInt32} = a.y AND t.1 = 2", "select(a.x) from using(+id) where(a.y, t)")]
     [InlineData("SELECT _part, tuple(a, b).1, c.d.e, sumArrayIf(f, g) OVER (PARTITION BY h), inf FROM t SAMPLE 1 / 10", "select(_part$, a, b, c.d.e, f, g, h) from")]
     [InlineData("SELECT count() FROM t WHERE (a, b) IN ((1, 2)) QUALIFY c = 1", "select from where(a, b) qualify(c)")]

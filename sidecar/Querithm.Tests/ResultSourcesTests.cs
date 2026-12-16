@@ -382,8 +382,48 @@ public class ResultSourcesTests
     [InlineData("IF OBJECT_ID('tempdb..#t') IS NOT NULL DROP TABLE #t; SELECT * FROM Orders; EXEC p", 0, null, true)]
     [InlineData("DROP TABLE #t, t; SELECT * FROM Orders", 0, 1, false)]
     [InlineData("SELECT * FROM Orders; EXEC p", 0, null, true)]
+    // Fourth review: a RETURN that may run takes as many sets away as a trigger adds, so the count proves nothing.
+    [InlineData("UPDATE Orders SET Status = 'a'; SELECT * FROM Orders; IF 1 = 1 RETURN; SELECT * FROM Customers", 0, null, false)]
+    [InlineData("UPDATE Orders SET Status = 'a'; IF @@ROWCOUNT > 0 BEGIN PRINT 'x' RETURN END; SELECT * FROM Customers", 0, null, false)]
+    [InlineData("UPDATE Orders SET Status = 'a'; BEGIN TRY RETURN END TRY BEGIN CATCH END CATCH; SELECT * FROM Customers", 0, null, false)]
+    [InlineData("SELECT * FROM Orders; IF 1 = 1 RETURN; SELECT * FROM Customers", 1, null, true)]
+    [InlineData("UPDATE Orders SET Status = 'a'; SELECT * FROM Orders; RETURN; SELECT * FROM Customers", 0, 1, false)]
+    // The name of another table's alias or CTE is no temporary table.
+    [InlineData("UPDATE #a SET Status = 'a' FROM Orders AS #a; SELECT * FROM Orders", 0, 1, false)]
+    [InlineData("DELETE #a FROM Orders #a; SELECT * FROM Orders", 0, 1, false)]
+    [InlineData("WITH #a AS (SELECT * FROM Orders) DELETE FROM #a; SELECT * FROM Orders", 0, 1, false)]
+    [InlineData("UPDATE #a SET Status = o.Status FROM #a JOIN Orders o ON 1 = 1; SELECT * FROM Orders", 0, 1, true)]
     public void A_batch_says_how_its_result_sets_match_its_statements(string sql, int result, int? count, bool firm) =>
         Assert.Equal(new BatchResults(count, firm), ResultSources.Results(sql, Sales, result));
+
+    [Theory]
+    [InlineData("SET NOEXEC ON; SELECT * FROM Orders; SET NOEXEC OFF; SELECT * FROM Customers", "SET NOEXEC")]
+    [InlineData("SELECT * FROM Orders; IF 1 = 1 SET NOCOUNT, NOEXEC OFF; SELECT * FROM Customers", "SET NOEXEC")] // on since an earlier batch
+    [InlineData("SET PARSEONLY OFF; SELECT * FROM Orders", "SET PARSEONLY")]
+    [InlineData("SET FMTONLY ON; SELECT * FROM Orders", "SET FMTONLY")]
+    public void A_batch_that_says_which_statements_run_gives_no_set_to_one_of_them(string sql, string word)
+    {
+        var traced = ResultSources.Trace(sql, Sales, 0);
+        Assert.Null(traced.Columns);
+        Assert.StartsWith($"this result comes after {word} in the same batch", traced.Why);
+    }
+
+    [Theory]
+    [InlineData("INSERT INTO t VALUES (@@ROWCOUNT)", true)]
+    [InlineData("IF @@rowcount <> 3 SELECT * FROM t", true)]
+    [InlineData("DECLARE @e int = @@Error; SELECT * FROM t", true)]
+    [InlineData("SELECT ROWCOUNT_BIG(), a FROM t", true)]
+    [InlineData("EXEC p; SELECT * FROM t", true)]
+    [InlineData("p 1", true)]
+    [InlineData("INSERT INTO t EXEC p", true)]
+    [InlineData("SELECT * FROM", true)] // not read
+    [InlineData("SELECT [@@ROWCOUNT], '@@ERROR', executed_at, @@IDENTITY, SCOPE_IDENTITY(), @@TRANCOUNT FROM t -- @@ROWCOUNT", false)]
+    [InlineData("EXECUTE AS USER = 'u'; SELECT * FROM t", false)]
+    public void A_batch_that_reads_what_the_one_before_it_left_is_known(string sql, bool reads)
+    {
+        Assert.Equal(reads, ResultSources.ReadsLastStatement(sql));
+        Assert.Equal(reads, ((IDbProvider)new Querithm.Providers.SqlServer.SqlServerProvider()).ReadsLastStatement(sql));
+    }
 
     [Fact]
     public void Another_user_or_database_in_the_batch_gives_no_table_of_this_one()

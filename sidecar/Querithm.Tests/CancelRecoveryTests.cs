@@ -638,6 +638,42 @@ public class CancelRecoveryTests
         Assert.Single(rig.Provider.Opened); // the connection was kept, not broken and replaced
     }
 
+    /// <summary>
+    /// Fourth review, TiDB: a Cancel in the first milliseconds met SHOW WARNINGS (or the question about names), whose driver call
+    /// had the user's token; the driver's own cancel left the connection, and the open transaction pinned to it, refusing every
+    /// later statement, ROLLBACK too.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Querithms_own_statements_around_a_batch_never_hand_the_users_cancel_to_such_a_driver(bool after)
+    {
+        await using var rig = new Rig();
+        rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
+        rig.Executions.DriverCancelDelay = TimeSpan.FromSeconds(30);
+        rig.Provider.Changes = sql => sql.StartsWith("USE", StringComparison.Ordinal);
+        var s = rig.Open();
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "USE x"))).State);
+        bool? seen = null;
+        var id = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task Own(CancellationToken ct)
+        {
+            rig.Executions.Cancel(await id.Task);
+            await Task.Delay(50, CancellationToken.None);
+            seen = ct.IsCancellationRequested;
+        }
+        if (after) rig.Provider.AfterBatch = Own; else rig.Provider.Asking = Own;
+        var run = rig.Run(s, "SELECT 1 AS a; SELECT 2 AS a");
+        id.SetResult(run);
+        var done = await rig.Done(run);
+        Assert.False(seen);
+        Assert.Equal(after ? ExecState.Done : ExecState.Cancelled, done.State);
+        (rig.Provider.AfterBatch, rig.Provider.Asking) = (null, null);
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Single(rig.Provider.Opened);
+    }
+
     [Fact]
     public async Task A_provider_that_cancels_only_itself_still_ends_a_statement_its_cancel_did_not_stop()
     {

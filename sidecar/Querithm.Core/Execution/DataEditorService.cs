@@ -126,7 +126,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     /// <summary>The write would reach the table it names (the grid's Apply, an import): a pooled connection keeps the temporary tables an earlier run made on it.</summary>
     internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, CancellationToken ct)
     {
-        if (conn.NamesChanged && await session.Provider.HiddenTableAsync(conn.Db, schema, table, ct).ConfigureAwait(false) is { } hidden)
+        if ((conn.NamesChanged || session.NamesChanged) && await session.Provider.HiddenTableAsync(conn.Db, schema, table, ct).ConfigureAwait(false) is { } hidden)
             throw new QuerithmException("tableHidden", $"{said}: {hidden}.");
     }
 

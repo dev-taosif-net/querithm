@@ -20,7 +20,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
 {
     const string Own = "q_rightrow";
 
-    sealed class Opened(TestHost host, DbConnection connection, RightRow check, string session, Func<Task> drop) : IAsyncDisposable
+    sealed class Opened(TestHost host, DbConnection connection, RightRow check, string profileId, string session, Func<Task> drop) : IAsyncDisposable
     {
         public RightRow Check => check;
         public DbConnection Connection => connection;
@@ -31,6 +31,19 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             return all.Count == 0 ? ("", null) : (all[0].Id, all[0].Edit);
         }
         public Task<GridApplyResult> Apply(GridPatchParams p) => host.Rpc.DataApplyPatch(p);
+        public async Task Refresh()
+        {
+            var database = (await host.Rpc.SessionStateGet(new SessionRef { SessionId = session })).Database!;
+            await host.Rpc.MetaRefresh(new RefreshParams { ProfileId = profileId, Database = database, SessionId = session });
+            await host.Services.Metadata.WaitAsync(profileId, database, session);
+        }
+        /// <summary>The kinds the cached metadata has for a name.</summary>
+        public async Task<string> Kinds(string name)
+        {
+            var state = await host.Rpc.SessionStateGet(new SessionRef { SessionId = session });
+            var snap = await host.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = profileId, Database = state.Database ?? "", SessionId = session });
+            return string.Join(", ", snap.Objects.Where(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Select(x => x.Kind.ToString()).Order());
+        }
         /// <summary>The last word on each data result set of a run: the verdict sent with it, or the one after the batch or a metadata read.</summary>
         public async Task<List<(string Id, int Index, ResultEditInfo Edit)>> RunAll(string sql)
         {
@@ -95,7 +108,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
                 try { await Exec(c, sql); }
                 catch (DbException) when (sql.StartsWith("DROP", StringComparison.Ordinal)) { /* not there */ }
         }
-        string[] drop = oracle ? ["DROP VIEW nv", "DROP TABLE kw PURGE", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
+        string[] drop = oracle ? ["DROP VIEW nv", "DROP VIEW dept", "DROP TABLE dept_old PURGE", "DROP TABLE kw PURGE", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
             : [engine is "pg" or "pg17" ? $"DROP DATABASE IF EXISTS {Own} WITH (FORCE)" : engine == "crdb" ? $"DROP DATABASE IF EXISTS {Own} CASCADE" : $"DROP DATABASE IF EXISTS {Own}"];
         await Admin(oracle ? drop : [.. drop, $"CREATE DATABASE {Own}"]);
         var database = oracle ? profile.DatabaseDefault! : Own;
@@ -110,7 +123,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
         Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
         Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
-        return new Opened(h, connection, new RightRow(provider, connection, snap), sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+        return new Opened(h, connection, new RightRow(provider, connection, snap), p.Id, sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
@@ -202,7 +215,9 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             "pg17" => ["CREATE TABLE arch (id INT PRIMARY KEY, name VARCHAR(50), st VARCHAR(50))", "INSERT INTO arch VALUES (1, 'n', 's')",
                 "CREATE TABLE part (id INT PRIMARY KEY, name VARCHAR(50)) PARTITION BY RANGE (id)", "CREATE TABLE part_1 PARTITION OF part FOR VALUES FROM (0) TO (100)", "INSERT INTO part VALUES (1, 'x')"],
             "mssql" => ["CREATE SCHEMA s2",
+                
                 "CREATE USER q_rr_u WITHOUT LOGIN WITH DEFAULT_SCHEMA = s2", "GRANT SELECT ON SCHEMA::dbo TO q_rr_u", "GRANT SELECT ON SCHEMA::s2 TO q_rr_u", "DENY SELECT ON dbo.aud TO q_rr_u"],
+            "mariadb" => ["CREATE PROCEDURE mk() CREATE TEMPORARY TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT) SELECT 101 AS id, 'temp' AS title, 1 AS head"],
             _ => [],
         };
         (string Sql, bool[] Editable)[] runs = engine switch
@@ -212,9 +227,12 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
                 ("SELECT * FROM par", [false]), ("SELECT * FROM ONLY par", [false]), ("SELECT * FROM part", [true]),
                 ("SET standard_conforming_strings = off; SELECT e.id, '\\' , e.name /*' AS q, m.name FROM emp e JOIN emp m ON m.id = e.mgr -- */ FROM emp e JOIN emp m ON m.id = e.mgr\n; SET standard_conforming_strings = on; SELECT id, name FROM emp WHERE name <> '\\'", [false, true]),
             ],
-            "crdb" => [($"CREATE SCHEMA early; CREATE VIEW early.emp AS {string.Format(twice, "public.")}; SET search_path = early, public; SELECT id, name FROM emp; SET search_path = public; SELECT id, name FROM emp; DROP SCHEMA early CASCADE", [false, true])],
+            "crdb" => [($"SELECT * FROM {Own}.emp; SET application_name = 'x'; SELECT id, name FROM {Own}.emp; SELECT id, name FROM {Own}.public.emp", [true, true, true]), ($"CREATE SCHEMA early; CREATE VIEW early.emp AS {string.Format(twice, "public.")}; SET search_path = early, public; SELECT id, name FROM emp; SET search_path = public; SELECT id, name FROM emp; DROP SCHEMA early CASCADE", [false, true])],
             "mysql" or "mariadb" or "tidb" =>
             [
+                // On a connection not known to have changed yet: MariaDB's two ways to run a routine without CALL or EXECUTE.
+                .. engine == "mariadb" ? new[] { ("SET STATEMENT max_statement_time=5 FOR CALL mk(); SELECT * FROM dept; DROP TEMPORARY TABLE dept", new[] { false }), ("DELIMITER //\nBEGIN NOT ATOMIC CALL mk(); END//\nDELIMITER ;\nSELECT * FROM dept; DROP TEMPORARY TABLE dept", [false]) } : [],
+                ("RENAME TABLE dept TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept; DROP VIEW dept; RENAME TABLE dept_old TO dept", [false]),
                 ($"CREATE DATABASE {Own}_b; CREATE VIEW {Own}_b.emp AS {string.Format(twice, Own + ".")}; USE {Own}_b; SELECT id, name FROM emp; USE {Own}; SELECT id, name FROM emp; DROP DATABASE {Own}_b", [false, true]),
                 ("CREATE TEMPORARY TABLE dept " + temp, [false, true]),
                 ($"CREATE TEMPORARY TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'temp', 1); SELECT * FROM {Own}.dept; DROP TEMPORARY TABLE dept", [false]),
@@ -223,6 +241,9 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             [
                 ("UPDATE aud SET name = name + '-new'; SELECT id, name FROM aud", [false, false]), ("UPDATE aud SET name = 'x'; SELECT id, name FROM emp", [false, false]),
                 ("SELECT id, name FROM emp; UPDATE dept SET title = title; SELECT id, title FROM dept", [true, true]),
+                // Fourth review: a trigger's set beside a RETURN that runs, modes that skip statements, an alias that looks like a temporary table.
+                ("UPDATE aud SET name = name; SELECT id, name FROM emp; IF 1 = 1 RETURN; SELECT id, title FROM dept", [false, false]), ("UPDATE aud SET name = name; IF 1 = 1 RETURN; SELECT id, name FROM emp", [false]),
+                ("SET NOEXEC ON; SELECT id, name FROM aud; SET NOEXEC OFF; SELECT id, name FROM emp", [false]), ("UPDATE #a SET name = name FROM aud AS #a WHERE #a.id = 101; SELECT id, name FROM emp", [false, false]),
                 ("EXECUTE AS USER = 'q_rr_u'; SELECT id, name FROM aud; SELECT id, name FROM emp; REVERT", [false]),
                 ("CREATE TABLE s2.emp (id INT PRIMARY KEY, name VARCHAR(50)); INSERT INTO s2.emp VALUES (101, 's2')\nGO\nEXECUTE AS USER = 'q_rr_u'\nGO\nSELECT id, name FROM emp; SELECT id, name FROM dbo.emp\nGO\nREVERT\nGO\nDROP TABLE s2.emp", [false, true]),
                 ($"CREATE DATABASE {Own}_b\nGO\nCREATE TABLE {Own}_b.dbo.emp (id INT PRIMARY KEY, name VARCHAR(50)); INSERT INTO {Own}_b.dbo.emp VALUES (101, 'b'); USE {Own}_b; SELECT id, name FROM emp; USE {Own}\nGO\nUSE {Own}_b\nGO\nSELECT id, name FROM emp\nGO\nUSE {Own}\nGO\nSELECT id, name FROM emp\nGO\nDROP DATABASE {Own}_b", [false, false, true]),
@@ -237,6 +258,22 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             output.WriteLine($"{sql.ReplaceLineEndings(" ")}\n    {string.Join("\n    ", sets.Select(s => $"{s.Edit.Editable} {s.Edit.Reason}"))}");
             Assert.True(editable.SequenceEqual(sets.Select(s => s.Edit.Editable)), $"{sql}\n{string.Join("\n", sets.Select(s => $"{s.Edit.Editable} {s.Edit.Schema}.{s.Edit.Table} {s.Edit.Reason}"))}");
             Assert.DoesNotContain(sets, s => s.Edit.Rechecking);
+        }
+        if (engine is "oracle" or "mysql" or "mariadb" or "tidb")
+        {
+            // Left so after the run: the metadata read for it knows the view, and (Oracle, fourth review) kept the table under the old name too.
+            var rename = engine == "oracle" ? "ALTER TABLE dept RENAME TO dept_old" : "RENAME TABLE dept TO dept_old";
+            foreach (var sql in new[] { rename + "; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept", "SELECT id, title FROM dept", "SELECT * FROM dept" })
+            {
+                var (_, _, edit) = (await o.RunAll(sql)).Single();
+                output.WriteLine($"{sql}: {edit.Reason}; {await o.Kinds("dept")}; {await o.Kinds("dept_old")}");
+                Assert.False(edit.Editable, $"{sql}: {edit.Schema}.{edit.Table}");
+            }
+            await o.RunAll("DROP VIEW dept; " + (engine == "oracle" ? "ALTER TABLE dept_old RENAME TO dept" : "RENAME TABLE dept_old TO dept"));
+            // The app reads the metadata after a run with DDL; this host does not.
+            await o.Refresh();
+            var back = (await o.RunAll("SELECT id, title FROM dept")).Single();
+            Assert.True(back.Edit.Editable, back.Edit.Reason);
         }
         if (engine == "pg17")
         {
@@ -276,6 +313,58 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             }
             else Assert.Contains("TEMPORARY table hides dept", edit.Reason);
         }
+    }
+
+    /// <summary>
+    /// Fourth review: what a script reads of the statement before it is that statement's, although Querithm asks the server between
+    /// the two once the connection may read names its own way. (The row count of MySQL, MariaDB and TiDB was -1 before that too:
+    /// Querithm reads the warnings of each statement.)
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mssql")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    public async Task A_script_reads_its_own_row_count_error_and_transaction(string engine)
+    {
+        var mssql = engine == "mssql";
+        await using var o = await OpenAsync(engine, "CREATE TABLE lg (k VARCHAR(20) PRIMARY KEY, n INT)", mssql ? "CREATE TABLE idn (id INT IDENTITY(10, 1) PRIMARY KEY, a INT)" : "CREATE TABLE idn (id INT AUTO_INCREMENT PRIMARY KEY, a INT) AUTO_INCREMENT = 10");
+        await o.RunAll(mssql
+            ? """
+              CREATE VIEW changes_names AS SELECT 1 AS a
+              GO
+              UPDATE emp SET name = name WHERE id IN (101, 102)
+              GO
+              INSERT INTO lg VALUES ('rows', @@ROWCOUNT)
+              GO
+              UPDATE emp SET name = name WHERE id IN (101, 102)
+              GO
+              IF @@ROWCOUNT <> 2 INSERT INTO lg VALUES ('wrong', 0)
+              GO
+              RAISERROR('x', 16, 1)
+              GO
+              INSERT INTO lg VALUES ('error', @@ERROR)
+              GO
+              INSERT INTO idn (a) VALUES (1)
+              GO
+              INSERT INTO lg SELECT 'identity', @@IDENTITY
+              GO
+              SET IMPLICIT_TRANSACTIONS ON
+              GO
+              DECLARE @n INT = @@TRANCOUNT; INSERT INTO lg VALUES ('tran', @n); COMMIT
+              GO
+              SET IMPLICIT_TRANSACTIONS OFF
+              """
+            : "CREATE TEMPORARY TABLE changes_names (a INT); UPDATE emp SET name = CONCAT(name, '.') WHERE id IN (101, 102); INSERT INTO lg VALUES ('rows', ROW_COUNT()); INSERT INTO idn (a) VALUES (1); INSERT INTO lg SELECT 'identity', LAST_INSERT_ID(); "
+              + "UPDATE emp SET name = CONCAT(name, '.') WHERE id IN (101, 102); SET @n = ROW_COUNT(); INSERT INTO lg VALUES ('var', @n)");
+        await using var cmd = o.Connection.CreateCommand();
+        cmd.CommandText = "SELECT k, n FROM lg ORDER BY k";
+        var log = new List<string>();
+        await using (var r = await cmd.ExecuteReaderAsync()) while (await r.ReadAsync()) log.Add($"{r.GetString(0)} {r.GetValue(1)}");
+        Assert.Equal(mssql ? "error 50000, identity 10, rows 2, tran 0" : "identity 10, rows 2, var 2", string.Join(", ", log));
+        // Such a statement's own rows are not edited there, and the reason says so.
+        var own = (await o.RunAll(mssql ? "CREATE VIEW more_names AS SELECT 1 AS a\nGO\nSELECT id, name FROM emp WHERE id > @@ERROR" : "CREATE TEMPORARY TABLE more_names (a INT); SELECT id, name FROM emp WHERE id > FOUND_ROWS()")).Single();
+        Assert.Equal("Read-only: " + IDbProvider.NotAskedReason, own.Edit.Reason);
     }
 
     const string Family = "pg17 crdb";

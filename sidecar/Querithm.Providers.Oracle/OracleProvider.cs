@@ -265,7 +265,7 @@ public sealed class OracleProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         snapshot == null || resultInBatch != 0 ? TracedOrigins.None
-            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n)) is { } moved ? Moved(moved)
+            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n && !snapshot.Objects.Any(t => t.Kind == ObjectKind.Table && t.Schema == o.Schema && t.Name == n))) is { } moved ? Moved(moved)
             // A view or synonym the metadata holds has its own answer (a synonym of a table is traced).
             : OracleResultSources.Trace(batchText, snapshot, scope?.Split('\0')[0] is { Length: > 0 } schema ? schema : null, columns.Select(c => c.ColumnName).ToList());
 

@@ -23,13 +23,47 @@ public sealed class MySqlResultShape
 
     public static MySqlResultShape Read(string statement, SchemaSnapshot? snapshot) => Last.Get(statement, snapshot, null, () => ReadNow(statement, snapshot));
 
+    static IEnumerable<PgToken> Lexed(string text) => MySqlTokenizer.Tokenize(text, new MySqlLexMode()).Select(MySqlCompletion.ToPg).Where(t => !t.IsTrivia);
+
+    /// <summary>First words, beside <see cref="NameChanges"/>' own, of statements that make no temporary table and give no table's name away.</summary>
+    static readonly HashSet<string> Harmless = new("USE SET CREATE ALTER DROP LOCK UNLOCK PREPARE DEALLOCATE CHECK CHECKSUM OPTIMIZE REPAIR FLUSH HANDLER HELP LOAD XA ADMIN SPLIT".Split(' '), StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
-    /// The statement may make a TEMPORARY table, or run text that does (CALL, EXECUTE, an executable comment). Nothing else changes
-    /// what a name means here beyond the driver's word: it follows USE, and names a renamed table by its own name.
+    /// The statement may make a TEMPORARY table, give a table's name to a view (RENAME, CREATE VIEW), or run text that does:
+    /// known by what it is not, its first word (CALL, EXECUTE, and MariaDB's SET STATEMENT … FOR, BEGIN NOT ATOMIC, IF, FOR … are
+    /// none of the harmless ones). USE changes nothing the driver does not say: it follows it. (Not on TiDB, measured on 8.5:
+    /// but TiDB names a table and a view with their own database, so another one's is never the tab's.)
     /// </summary>
-    public static bool ChangesNames(string statement) =>
-        statement.Contains("TEMPORARY", StringComparison.OrdinalIgnoreCase) || Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase))
-        || NameChanges.FirstWord(statement, t => MySqlTokenizer.Tokenize(t, new MySqlLexMode()).Select(MySqlCompletion.ToPg)) is null or "CALL" or "EXECUTE";
+    public static bool ChangesNames(string statement)
+    {
+        if (statement.Contains("TEMPORARY", StringComparison.OrdinalIgnoreCase) || NameChanges.MoveNames(statement) || Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase))) return true;
+        if (NameChanges.FirstWord(statement, Lexed) is not { } first) return true;
+        if (first.Length == 0) return false;
+        var second = first is "SET" or "BEGIN" ? Lexed(statement.Length > 4_096 ? statement[..4_096] : statement).SkipWhile(t => !t.Is(first)).Skip(1).FirstOrDefault() : default;
+        return first switch
+        {
+            "SET" => second.Is("STATEMENT"),
+            "BEGIN" => !(second.Text is null or ";" || second.Is("WORK")),
+            _ => !NameChanges.IsHarmless(first) && !Harmless.Contains(first),
+        };
+    }
+
+    /// <summary>
+    /// ROW_COUNT() is the count of the last statement, whatever it was: SHOW WARNINGS and SHOW CREATE TABLE make it -1; FOUND_ROWS()
+    /// and LAST_INSERT_ID() stand, the list of warnings is cleared by SHOW CREATE TABLE (measured on MySQL 8.4 and MariaDB 11.8).
+    /// </summary>
+    public static bool ReadsLastStatement(string statement) =>
+        NameChanges.FirstWord(statement, Lexed) is null or "CALL" or "EXECUTE" or "GET" or "BEGIN" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT"
+        || Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase)) || Names(statement, LastWords);
+
+    public static bool ReadsRowCount(string statement) => Names(statement, RowCount);
+
+    static bool Names(string statement, string[] words) =>
+        words.Any(w => statement.Contains(w, StringComparison.OrdinalIgnoreCase))
+        && Lexed(statement).Any(t => t.Kind != PgTokenKind.String && words.Contains(t.Text[(t.Text.LastIndexOfAny(['@', '.']) + 1)..], StringComparer.OrdinalIgnoreCase)); // @@session.warning_count is one token
+
+    static readonly string[] RowCount = ["ROW_COUNT"];
+    static readonly string[] LastWords = ["ROW_COUNT", "FOUND_ROWS", "warning_count", "error_count"];
 
     /// <summary>The tables the statement names, however its quotes are read; null when it is not read.</summary>
     public static IReadOnlyList<(string? Schema, string Name)>? Tables(string statement)

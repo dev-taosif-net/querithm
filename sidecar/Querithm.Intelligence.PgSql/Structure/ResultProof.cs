@@ -125,7 +125,7 @@ public sealed class ResultProof
 
     /// <summary>A statement longer than this, or nested deeper, is not proven: the proof runs while the first rows wait.</summary>
     public const int MaxText = 500_000;
-    const int MaxTokens = 50_000, MaxNesting = 200;
+    const int MaxTokens = 200_000, MaxNesting = 200;
     public const string TooLong = "the statement is too long or nested too deeply for Querithm to tell which row of the table each result row is";
 
     static int Nesting(IReadOnlyList<PgToken> code)
@@ -493,7 +493,14 @@ public sealed class ResultProof
         _snapshot != null && _tracing != Tracing.Predicted && Cached(item) is [{ Columns: { Length: > 0 } columns }] && !columns.Any(c => Same.Equals(c.Name, column)) && !RowId.Contains(column);
 
     List<SnapObject> Cached(ScopeItem item) =>
-        [.. Relations.Of(_snapshot!).Tables[item.Name!].Where(o => item.Schema == null || Same.Equals(o.Schema, item.Schema)).Take(2)];
+        [.. Relations.Of(_snapshot!).Tables[item.Name!].Where(o => item.Schema == null || Same.Equals(o.Schema, SchemaOf(item.Schema))).Take(2)];
+
+    /// <summary>
+    /// The schema a qualifier names. CockroachDB reads <c>shop.orders</c> as <c>shop.public.orders</c> when the database has no
+    /// schema shop: here only for the tab's own database. (Were there such a schema after all, the driver's table would not match.)
+    /// </summary>
+    string? SchemaOf(string? written) =>
+        _dialect == Dialect.CockroachDb && _snapshot != null && Same.Equals(written, _snapshot.Database) && !_snapshot.Objects.Any(o => Same.Equals(o.Schema, written)) ? "public" : written;
 
     static readonly HashSet<string> RowId = Words("ROWID OID _ROWID_");
 
@@ -633,7 +640,7 @@ public sealed class ResultProof
         if (_hiding != null && (schema == null || Same.Equals(schema, "temp")) && _hiding.Contains(name)) return $"temp.{name} is a view";
         if (_snapshot == null || _tracing == Tracing.Predicted) return null;
         var known = Relations.Of(_snapshot);
-        if (known.Views[name].FirstOrDefault(v => schema == null || Same.Equals(schema, v.Schema)) is not { } view) return null;
+        if (known.Views[name].FirstOrDefault(v => schema == null || Same.Equals(SchemaOf(schema), v.Schema)) is not { } view) return null;
         return known.Tables.Contains(view.Name)
             ? $"{view.Schema}.{view.Name} is a view with a table's name — write the table with its schema to edit it"
             : $"{view.Schema}.{view.Name} is a view";
@@ -669,7 +676,7 @@ public sealed class ResultProof
             // the column may be of is known to be one does its name say which.
             if (leaves.Count > 1 && _snapshot != null && leaves.FirstOrDefault(l => !Relations.Of(_snapshot).Tables.Contains(l.Name)) is { } unknown)
                 return new TracedOrigins(null, $"{unknown.Written} is not in this database's cached metadata, so which columns are its is not known", Stale: true);
-            var same = leaves.Where(l => Same.Equals(l.Name, table) && (l.Schema == null || string.IsNullOrEmpty(schema) || Same.Equals(l.Schema, schema)) && (string.IsNullOrEmpty(alias) || Same.Equals(l.Label, alias))).ToList();
+            var same = leaves.Where(l => Same.Equals(l.Name, table) && (l.Schema == null || string.IsNullOrEmpty(schema) || Same.Equals(SchemaOf(l.Schema), schema)) && (string.IsNullOrEmpty(alias) || Same.Equals(l.Label, alias))).ToList();
             if (same.Count == 0) return new TracedOrigins(null, $"the rows of {table} come through a view", Stale: true);
             if (reach?.Invoke(same[0].Schema, same[0].Name, i) is { } other) return new TracedOrigins(null, other);
             // The column too, by the name each side gives it. Under a star the result's own name is the column's.
