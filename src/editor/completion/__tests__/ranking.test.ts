@@ -83,7 +83,7 @@ describe("a value compared with a column", () => {
   each("then the same name in another table; never the column itself; a typed letter decides before all of it", (e) => {
     expect(columns(e, "SELECT 1 FROM visits v, patients p WHERE v.code = |")[0]).toBe("p.code");
     const order = columns(e, "SELECT 1 FROM visits v, patients p WHERE v.code = |");
-    expect(order.at(-1)).toBe("v.code");
+    expect(order.indexOf("v.code")).toBeGreaterThan(order.indexOf("v.notes"));
     expect(order).toEqual(expect.arrayContaining(["v.id", "v.notes", "p.surname"]));
     expect(columns(e, `SELECT 1 ${both} v.patient_id = w|`)[0]).toMatch(/ward_id|weight/);
   });
@@ -97,5 +97,74 @@ describe("a value compared with a column", () => {
     if (!["tsql", "pg", "sqlite", "duckDb", "cockroachDb"].includes(e.dialect)) return; // UPDATE … FROM
     // The FROM after the cursor is read too.
     expect(columns(e, "UPDATE patients SET code = | FROM visits v")[0]).toBe("v.code");
+  });
+});
+
+describe("a value whose type is known", () => {
+  /** Functions come between the columns that fit and those that cannot; every column stays. */
+  const split = (e: E, sql: string) => {
+    const all = items(e, sql).filter((i) => i.kind === "column" || i.kind === "func");
+    const from = all.findIndex((i) => i.kind === "func"), to = all.map((i) => i.kind).lastIndexOf("func");
+    const names = (l: typeof all) => l.filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
+    return { before: names(all.slice(0, from)), after: names(all.slice(to + 1)), all: names(all) };
+  };
+
+  each("in a comparison: columns of its type before the functions, of another after them", (e) => {
+    const date = split(e, "SELECT 1 FROM visits v, patients p WHERE v.began > |");
+    expect(date.before[0]).toBe("p.born");
+    expect(date.before).not.toContain("p.weight");
+    expect(date.after).toEqual(expect.arrayContaining(["p.id", "p.weight", "v.cost", "v.began"])); // itself last too
+    expect(date.after).not.toContain("v.ended"); // the same row's other date fits, below the functions' start
+    const number = split(e, "SELECT 1 FROM visits v, patients p WHERE v.cost BETWEEN |");
+    expect(number.before).toEqual(expect.arrayContaining(["p.weight"]));
+    expect(number.after).toEqual(expect.arrayContaining(["p.born", "p.surname", "v.notes"]));
+    expect(date.all.length).toBe(number.all.length);
+    expect(split(e, "SELECT 1 FROM visits v, patients p WHERE v.notes LIKE |").after).toEqual(expect.arrayContaining(e.dialect === "sqlite" ? ["p.weight"] : ["p.weight", "p.born"]));
+  });
+
+  each("a typed letter still decides before the type", (e) => {
+    expect(columns(e, "SELECT 1 FROM visits v, patients p WHERE v.began > s|")[0]).toBe("p.surname");
+  });
+
+  each("as a function's argument", (e) => {
+    const sum = columns(e, "SELECT SUM(|) FROM visits v");
+    expect(sum[0]).toBe("v.cost"); // a quantity before the keys, which are numbers too
+    expect(sum.slice(1, 4).sort()).toEqual(["v.doctor_id", "v.id", "v.patient_id"]);
+    expect(sum.slice(4)).toEqual(expect.arrayContaining(["v.notes", "v.began"]));
+    expect(columns(e, "SELECT UPPER(|) FROM patients p")).toEqual(expect.arrayContaining(["p.id"]));
+    expect(columns(e, "SELECT UPPER(|) FROM patients p").slice(0, 3)).toEqual(expect.arrayContaining(["p.code", "p.surname"]));
+    expect(columns(e, "SELECT SUM(v.|) FROM visits v")[0]).toBe("cost");
+    // Anything can be counted, and the key is what usually is.
+    expect(columns(e, "SELECT COUNT(|) FROM visits v")).toEqual(columns(e, "SELECT MAX(|) FROM visits v"));
+    expect(columns(e, "SELECT COUNT(|) FROM visits v")[0]).toBe("v.id");
+  });
+
+  it("as a date function's argument, where it stands on each engine", () => {
+    const CALLS: [string, string][] = [["SQL Server", "DATEADD(day, 1, |)"], ["SQL Server", "DATEDIFF(day, v.ended, |)"], ["PostgreSQL", "date_trunc('day', |)"], ["PostgreSQL", "EXTRACT(YEAR FROM |)"], ["MySQL", "DATEDIFF(|)"], ["MySQL", "DATE_FORMAT(|)"],
+      ["Oracle", "ADD_MONTHS(|)"], ["SQLite", "julianday(|)"], ["DuckDB", "date_trunc('day', |)"], ["ClickHouse", "toStartOfMonth(|)"], ["CockroachDB", "date_trunc('day', |)"], ["TiDB", "YEAR(|)"]];
+    for (const [name, call] of CALLS) expect(columns(ENGINES.find((x) => x.name === name)!, `SELECT ${call} FROM visits v`).slice(0, 2).sort(), `${name} ${call}`).toEqual(["v.began", "v.ended"]);
+  });
+});
+
+describe("the row an upsert was to insert", () => {
+  const MYSQL = ENGINES.filter((e) => e.dialect === "mySql"), EXCLUDED = ENGINES.filter((e) => ["pg", "sqlite", "duckDb", "cockroachDb"].includes(e.dialect));
+  it("the same column of it first", () => {
+    const into = "INSERT INTO wards (id, title, floor) ";
+    for (const e of MYSQL) {
+      for (const rows of ["VALUES (1, 'a', 2)", "SELECT v.id, v.notes, 1 FROM visits v"]) {
+        expect(items(e, `${into}${rows} ON DUPLICATE KEY UPDATE floor = |`)[0], e.name).toMatchObject({ label: "VALUES(floor)" });
+        expect(columns(e, `${into}${rows} ON DUPLICATE KEY UPDATE floor = VALUES(|`)[0], e.name).toBe("floor");
+        expect(columns(e, `${into}${rows} ON DUPLICATE KEY UPDATE title = VALUES(title), floor = floor + VALUES(|`), e.name).toContain("floor");
+      }
+      expect(items(e, `${into}VALUES (1, 'a', 2) AS fresh ON DUPLICATE KEY UPDATE floor = |`)[0], e.name).toMatchObject({ label: "fresh.floor" });
+      expect(columns(e, `${into}VALUES (1, 'a', 2) AS fresh ON DUPLICATE KEY UPDATE floor = fresh.|`)[0], e.name).toBe("floor");
+    }
+    for (const e of EXCLUDED) {
+      expect(items(e, `${into}VALUES (1, 'a', 2) ON CONFLICT (id) DO UPDATE SET floor = |`)[0], e.name).toMatchObject({ label: "excluded.floor" });
+      expect(columns(e, `${into}VALUES (1, 'a', 2) ON CONFLICT (id) DO UPDATE SET title = excluded.title, floor = excluded.|`)[0], e.name).toBe("floor");
+    }
+  });
+  it("only there", () => {
+    for (const e of ENGINES) for (const sql of ["UPDATE wards SET floor = |", "SELECT 1 FROM wards WHERE floor = |"]) expect(labels(e, sql).filter((l) => l.startsWith("excluded") || l.startsWith("values(")), `${e.name} ${sql}`).toEqual([]);
   });
 });

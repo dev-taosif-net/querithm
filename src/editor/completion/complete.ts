@@ -16,6 +16,7 @@ import {
 import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
+import { aggregatesQuantity, argumentFamily, fits, typeFamily, type Family } from "./typeFamily";
 import { followRank, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
@@ -557,6 +558,8 @@ class Builder {
   /** The statement may end before the prefix, so the prefix may start the next one (`FROM t emp\nsele`). */
   private readonly nextStatement: boolean;
   private otherColumn?: OtherColumn | null;
+  /** The qualifier names the row an upsert was to insert (`excluded.|`). */
+  private proposedRow = false;
   /** How deep the cursor's own query is nested (the deepest table in scope). */
   private ownDepth?: number;
   /** That statement would start on the line the one before it ends on. */
@@ -1348,17 +1351,59 @@ class Builder {
   /**
    * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first;
    * then a column of the same name in another table, which is how SQL itself pairs columns (USING, NATURAL JOIN); then the
-   * other columns of other tables; then (with the names and the variables between, see COMPARED) those of its own table,
-   * which compare two facts of one row; last the column itself, unless a number is assigned from itself (`n = n + 1`).
+   * columns of other tables its type fits; then (with the names and the variables between, see COMPARED) those of its own table,
+   * which compare two facts of one row; last what its type cannot be compared with, and the column itself, unless a number is
+   * assigned from itself (`n = n + 1`). An upsert's values come from the row that was to be inserted and from the stored one
+   * (its own table), so there the query's tables come after.
    */
   private comparedGroup(t: TableInScope, c: ColInfo, obj: SnapObject | undefined, idx: SchemaIndex | undefined): number {
     const other = this.other()!;
     const own = t === other.t;
-    if (own && c.name === other.name) return this.ctx.expected!.assigned ? COMPARED.own : COMPARED.misfit;
+    const { assigned, upsert } = this.ctx.expected!;
+    const family = this.family(other.col);
+    const proposed = this.ctx.setTarget === true || this.proposedRow; // VALUES(|, excluded.|
+    if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.own : COMPARED.misfit;
     if (!own && this.isKeyPair(other, c.name, obj, idx)) return COMPARED.partner;
+    const fit = fits(this.family(c.col), family, this.dialect);
+    if (fit === false) return COMPARED.misfit;
+    if (upsert) return own ? COMPARED.fits : COMPARED.own;
     if (own) return COMPARED.own;
     if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
-    return this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+    return fit === undefined || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+  }
+
+  private family(c: SnapColumn | undefined): Family | undefined {
+    return c && typeFamily(c.type, this.dialect);
+  }
+
+  /** The family the argument being typed takes: a built-in's, or a function of the schema's by its parameter. */
+  private argumentFamily(): Family | undefined {
+    const call = this.ctx.expected?.call;
+    if (!call) return undefined;
+    const known = argumentFamily(call.name, call.argument, this.dialect);
+    if (known !== undefined || !this.idx) return known;
+    const own = this.idx.byName.get(call.name.toLowerCase())?.find((o) => o.kind === "func" || o.kind === "tvf");
+    const param = own?.params?.filter((p) => p.name && !p.output).sort((a, b) => a.ordinal - b.ordinal)[call.argument];
+    return param && typeFamily(param.type, this.dialect);
+  }
+
+  /** A column's group as the argument of a call: one whose type the call cannot take goes last, a key below the quantities in a SUM. */
+  private argumentGroup(group: number, wanted: Family | undefined, c: ColInfo, references: boolean): number {
+    if (wanted === undefined) return group;
+    const fit = fits(this.family(c.col), wanted, this.dialect);
+    if (fit === false) return COMPARED.misfit;
+    if (fit === undefined) return group + 1;
+    return aggregatesQuantity(this.ctx.expected!.call!.name) && (c.col?.pk || references) ? group + 2 : group;
+  }
+
+  /** The proposed row's value of the column an upsert sets (`total = |`): `excluded.total`, `VALUES(total)`, `new.total`. */
+  private proposedValue(): void {
+    const { upsert, assigned } = this.ctx.expected ?? {};
+    const other = this.other();
+    if (!upsert || !assigned || !other || this.ctx.setTarget) return;
+    const column = this.colText({ name: other.name, ...(other.col ? { col: other.col } : {}) });
+    const label = upsert === "values" ? `VALUES(${column})` : `${upsert === "excluded" ? "excluded" : this.src(upsert.alias)}.${column}`;
+    this.cands.push({ label, kind: "column", detail: "the value that was to be inserted", group: COMPARED.partner, match: [other.name, label], filterText: label });
   }
 
   /** A table of a query around the one the cursor is in (a correlated subquery sees it). */
@@ -1375,14 +1420,14 @@ class Builder {
     const source = sourceText(t, display);
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
-    const compared = this.other() !== null;
+    const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
     for (const c of cols) {
       const name = c.name;
       const fk = obj && c.col ? fkReference(idx ?? null, obj.id, name) : undefined;
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
-        label, kind: "column", group: compared ? this.comparedGroup(t, c, obj, idx) : group, match: prefixWith ? [name, label] : [name],
+        label, kind: "column", group: compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, c, fk !== undefined), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
         detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
@@ -1595,6 +1640,7 @@ class Builder {
     // SQLite and DuckDB.
     const qualify = (t: TableInScope) => multi || (t.alias !== undefined && clause !== "set");
     const nearest = this.nearestTable();
+    this.proposedValue();
     // A whole condition starts one; after `a.x = |` the other column alone comes.
     if (clause === "on") this.fkSnippets(this.other() ? COMPARED.misfit : 0);
     // GROUP BY: the select list's non-aggregated columns first. Each is one item — the column itself, ranked first —
@@ -1905,8 +1951,10 @@ class Builder {
         return;
       }
       // 1b. a DML pseudo-table: T-SQL OUTPUT inserted.* / deleted.*, an upsert's excluded.* (PostgreSQL, SQLite, DuckDB)
-      if (parts.length === 1 && PSEUDO_TABLES[this.dialect].has(key)) {
+      const { upsert } = this.ctx.expected ?? {};
+      if (parts.length === 1 && (PSEUDO_TABLES[this.dialect].has(key) || (typeof upsert === "object" && this.relKey(upsert.alias) === key))) {
         const target = this.dmlTarget();
+        this.proposedRow = true;
         if (target) { this.columnCands(target, 1); return; }
       }
       // 2. CTE

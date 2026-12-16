@@ -107,7 +107,7 @@ export function expectedAt(T: readonly Token[], start: number, k: number, setLis
     return undefined;
   }
   const opens = sign(t, "("), next = sign(t, ",");
-  if (!opens && !next && w !== "DISTINCT") return undefined;
+  if (!opens && !next && w !== "DISTINCT" && w !== "FROM") return undefined;
   const { at, commas } = openParen(T, k, start);
   if (at <= start) return undefined;
   const owner = word(T, at - 1);
@@ -119,5 +119,6 @@ export function expectedAt(T: readonly Token[], start: number, k: number, setLis
   }
   const f = T[at - 1];
   if (!f || (f.kind !== "ident" && f.kind !== "keyword")) return undefined;
+  if (w === "FROM") return f.upper === "EXTRACT" ? { call: { name: f.upper, argument: 1 } } : undefined; // EXTRACT(YEAR FROM |)
   return { call: { name: f.upper, argument: commas } };
 }
