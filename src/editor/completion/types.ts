@@ -1,6 +1,7 @@
 // Tier-1 completion contract (§9). Synchronous, in the webview, from the cached SchemaSnapshot. Never throws.
 import type { CompletionKind, Dialect, Engine, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
 import type { Special } from "./breadth";
+import type { Expected } from "./expected";
 import type { Follow } from "./follow";
 import type { Postfix } from "./postfix";
 
@@ -113,6 +114,8 @@ export interface CursorContext {
    * is not asked (it reads none of these slots).
    */
   special?: Special;
+  /** What kind of value the place wants, from the tokens before it (expected.ts). */
+  expected?: Expected;
   /** A `(` was opened right before the word in a FROM clause (`FROM (|`, `JOIN (|`): a query comes there. */
   opensQuery?: boolean;
   /** What can come next, from the tokens before the word (follow.ts); absent in a string or before any statement. */

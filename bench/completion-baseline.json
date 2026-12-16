@@ -3,59 +3,59 @@
   "scorer": "a881c4907f4a721b",
   "metrics": {
     "43start": {
-      "value": 81.54,
+      "value": 75.91,
       "parts": {
-        "mssql": 82.41,
-        "pg": 81.72,
-        "mysql": 81.46,
-        "oracle": 83.72,
-        "sqlite": 80.86,
-        "duckdb": 83.37,
-        "clickhouse": 80.6,
-        "cockroachdb": 78.73,
-        "tidb": 79.75
+        "mssql": 77.65,
+        "pg": 76.27,
+        "mysql": 75,
+        "oracle": 76.2,
+        "sqlite": 74.93,
+        "duckdb": 75.63,
+        "clickhouse": 78.11,
+        "cockroachdb": 72.66,
+        "tidb": 75.56
       }
     },
     "43start5": {
-      "value": 50.54,
+      "value": 46.99,
       "parts": {
-        "mssql": 52.46,
-        "pg": 50.97,
-        "mysql": 51.88,
-        "oracle": 52.82,
-        "sqlite": 51.21,
-        "duckdb": 52.39,
-        "clickhouse": 47.51,
-        "cockroachdb": 45.32,
-        "tidb": 48.15
+        "mssql": 50.08,
+        "pg": 47.45,
+        "mysql": 47.71,
+        "oracle": 48.43,
+        "sqlite": 47.17,
+        "duckdb": 48.06,
+        "clickhouse": 45.77,
+        "cockroachdb": 42.28,
+        "tidb": 43.46
       }
     },
     "43typed": {
-      "value": 19.3,
+      "value": 18.84,
       "parts": {
-        "mssql": 19.57,
-        "pg": 19.18,
-        "mysql": 20.22,
-        "oracle": 17.74,
-        "sqlite": 18.17,
-        "duckdb": 20.37,
-        "clickhouse": 23.41,
-        "cockroachdb": 17.28,
-        "tidb": 17.6
+        "mssql": 19.01,
+        "pg": 18.85,
+        "mysql": 19.73,
+        "oracle": 17.33,
+        "sqlite": 17.67,
+        "duckdb": 19.53,
+        "clickhouse": 23.22,
+        "cockroachdb": 16.75,
+        "tidb": 17.29
       }
     },
     "43typed5": {
-      "value": 3.97,
+      "value": 3.87,
       "parts": {
-        "mssql": 3.92,
-        "pg": 4.82,
-        "mysql": 3.14,
-        "oracle": 4.83,
-        "sqlite": 4.07,
-        "duckdb": 4.04,
+        "mssql": 3.87,
+        "pg": 4.74,
+        "mysql": 2.96,
+        "oracle": 4.77,
+        "sqlite": 3.95,
+        "duckdb": 3.93,
         "clickhouse": 5.07,
-        "cockroachdb": 2.82,
-        "tidb": 2.42
+        "cockroachdb": 2.78,
+        "tidb": 2.19
       }
     },
     "43before": {
@@ -87,17 +87,17 @@
       }
     },
     "43keys": {
-      "value": 62.37,
+      "value": 62.11,
       "parts": {
-        "mssql": 61.52,
-        "pg": 62.71,
-        "mysql": 60.09,
-        "oracle": 60.26,
-        "sqlite": 63.6,
-        "duckdb": 61.38,
-        "clickhouse": 67.55,
-        "cockroachdb": 64.87,
-        "tidb": 60.35
+        "mssql": 61.36,
+        "pg": 62.39,
+        "mysql": 59.87,
+        "oracle": 59.98,
+        "sqlite": 63.42,
+        "duckdb": 61.08,
+        "clickhouse": 67.31,
+        "cockroachdb": 64.44,
+        "tidb": 60.08
       }
     },
     "43wrong": {
@@ -129,31 +129,31 @@
       }
     },
     "43used": {
-      "value": 16.29,
+      "value": 15.46,
       "parts": {
-        "mssql": 18.78,
-        "pg": 15.91,
-        "mysql": 18.09,
-        "oracle": 13.63,
-        "sqlite": 15.55,
-        "duckdb": 19.21,
-        "clickhouse": 19.87,
-        "cockroachdb": 12.89,
-        "tidb": 11.81
+        "mssql": 17.69,
+        "pg": 15.34,
+        "mysql": 17.09,
+        "oracle": 12.78,
+        "sqlite": 14.91,
+        "duckdb": 17.45,
+        "clickhouse": 19.43,
+        "cockroachdb": 12.42,
+        "tidb": 11.26
       }
     },
     "43usedstart5": {
-      "value": 38.82,
+      "value": 32.75,
       "parts": {
-        "mssql": 36.36,
-        "pg": 39.35,
-        "mysql": 40.31,
-        "oracle": 38.87,
-        "sqlite": 42,
-        "duckdb": 42.62,
-        "clickhouse": 40.87,
-        "cockroachdb": 37.07,
-        "tidb": 33.04
+        "mssql": 32.67,
+        "pg": 34.52,
+        "mysql": 32.17,
+        "oracle": 31.98,
+        "sqlite": 35.5,
+        "duckdb": 34.18,
+        "clickhouse": 37.5,
+        "cockroachdb": 31.22,
+        "tidb": 25
       }
     },
     "43typo": {

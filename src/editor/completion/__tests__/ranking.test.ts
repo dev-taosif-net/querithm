@@ -56,3 +56,46 @@ describe("a query after an opening parenthesis in FROM", () => {
     expect(labels(e, "SELECT 1 FROM (v|")[0]).toBe("visits");
   });
 });
+
+/** The columns of a list, first to last. */
+const columns = (e: E, marked: string, opts = {}) => items(e, marked, opts).filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
+
+describe("a value compared with a column", () => {
+  const both = "FROM visits v JOIN patients p ON";
+  each("the other end of its foreign key first, both ways, in every kind of comparison", (e) => {
+    for (const [sql, first] of [
+      [`SELECT 1 ${both} v.patient_id = |`, "p.id"], [`SELECT 1 ${both} p.id = |`, "v.patient_id"], [`SELECT 1 ${both} p.id <> |`, "v.patient_id"],
+      ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id = |", "d.id"], ["SELECT 1 FROM visits v, doctors d WHERE d.id IN (|)", "v.doctor_id"],
+      ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id BETWEEN |", "d.id"], ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id BETWEEN 1 AND |", "d.id"],
+      ["SELECT 1 FROM patients p WHERE EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = |)", "p.id"],
+      ["SELECT 1 FROM doctors d JOIN doctors b ON d.boss_id = |", "b.id"],
+    ]) expect(items(e, sql)[0].label.toLowerCase(), sql).toBe(first);
+    // With the other table's name typed, its columns in the same order.
+    expect(columns(e, `SELECT 1 ${both} v.patient_id = p.|`)[0]).toBe("id");
+    expect(columns(e, `SELECT 1 ${both} p.id = v.|`)[0]).toBe("patient_id");
+  });
+
+  each("without a declared key, the one the name says", (e) => {
+    expect(items(e, `SELECT 1 ${both} v.patient_id = |`, { fks: false })[0].label.toLowerCase()).toBe("p.id");
+    expect(items(e, `SELECT 1 ${both} p.id = |`, { fks: false })[0].label.toLowerCase()).toBe("v.patient_id");
+  });
+
+  each("then the same name in another table; never the column itself; a typed letter decides before all of it", (e) => {
+    expect(columns(e, "SELECT 1 FROM visits v, patients p WHERE v.code = |")[0]).toBe("p.code");
+    const order = columns(e, "SELECT 1 FROM visits v, patients p WHERE v.code = |");
+    expect(order.at(-1)).toBe("v.code");
+    expect(order).toEqual(expect.arrayContaining(["v.id", "v.notes", "p.surname"]));
+    expect(columns(e, `SELECT 1 ${both} v.patient_id = w|`)[0]).toMatch(/ward_id|weight/);
+  });
+
+  each("a sum is no column: nothing is concluded from it", (e) => {
+    const plain = columns(e, "SELECT 1 FROM visits v, patients p WHERE |");
+    expect(columns(e, "SELECT 1 FROM visits v, patients p WHERE v.cost + v.patient_id = |")).toEqual(plain);
+  });
+
+  each("the same column from the other table in an UPDATE's assignment", (e) => {
+    if (!["tsql", "pg", "sqlite", "duckDb", "cockroachDb"].includes(e.dialect)) return; // UPDATE … FROM
+    // The FROM after the cursor is read too.
+    expect(columns(e, "UPDATE patients SET code = | FROM visits v")[0]).toBe("v.code");
+  });
+});

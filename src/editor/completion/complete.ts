@@ -142,6 +142,9 @@ const columnDoc = (qualified: string, col: SnapColumn, references: string | unde
 const QUOTE_MEMO: Partial<Record<Dialect, Map<string, boolean>>> = {};
 
 /** A column; `fromSource`: named in the statement text (a CTE or derived table), `quoted` there (TableInScope.quotedColumns). */
+/** The column on the other side of a comparison or an assignment, as a table in scope has it. */
+interface OtherColumn { t: TableInScope; name: string; col?: SnapColumn; obj?: SnapObject; idx?: SchemaIndex }
+
 interface ColInfo { name: string; col?: SnapColumn; fromSource?: boolean; quoted?: boolean }
 
 const SEQUENCE_KINDS = new Set<ObjectKind>(["sequence"]);
@@ -155,6 +158,11 @@ const KIND_SETS = {
 
 /** FROM and DML slots list tables and views first, then the rest. */
 const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind === "view" ? 2 : 3);
+/**
+ * Rank groups of an expression slot where a value is compared with a column (Builder.comparedGroup), in order: the columns
+ * that fit, then the tables' names, variables and parameters, functions, the columns less likely meant. Keywords are 8.
+ */
+const COMPARED = { partner: 0, sameName: 1, fits: 2, unsure: 3, alias: 3, variables: 4, functions: 5, own: 5, misfit: 7 } as const;
 
 const OBJECT_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", "exec", "insertColumns", "use"]);
 
@@ -548,6 +556,7 @@ class Builder {
   private readonly aliasTaken: string[] | null;
   /** The statement may end before the prefix, so the prefix may start the next one (`FROM t emp\nsele`). */
   private readonly nextStatement: boolean;
+  private otherColumn?: OtherColumn | null;
   /** How deep the cursor's own query is nested (the deepest table in scope). */
   private ownDepth?: number;
   /** That statement would start on the line the one before it ends on. */
@@ -1298,6 +1307,60 @@ class Builder {
     return before ?? after;
   }
 
+  /** The column the value is compared with or assigned to (ctx.expected), found among the tables in scope; null when it is none of theirs. */
+  private other(): OtherColumn | null {
+    if (this.otherColumn !== undefined) return this.otherColumn;
+    const ref = this.ctx.expected?.column;
+    const find = (): OtherColumn | null => {
+      if (!ref) return null;
+      const name = nameKey(ref.name, ref.quoted, this.dialect);
+      const q = ref.qualifier === undefined ? undefined : this.relKey(ref.qualifier, ref.qualifierQuoted);
+      const holds = (t: TableInScope) => {
+        const { cols, obj, idx } = this.columnsOf(t);
+        const c = cols.find((x) => nameKey(x.name, !x.fromSource || !!x.quoted, this.dialect) === name);
+        return c && { t, name: c.name, ...(c.col ? { col: c.col } : {}), ...(obj ? { obj } : {}), ...(idx ? { idx } : {}) };
+      };
+      const tables = [...this.ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0)); // an inner name hides an outer one
+      if (this.ctx.expected!.assigned && q === undefined) { const target = this.dmlTarget(); if (target) return holds(target) ?? null; }
+      if (q !== undefined) { const t = tables.find((x) => this.relKey(x.alias ?? x.name, x.alias ? x.aliasQuoted : x.quoted) === q); return (t && holds(t)) ?? null; }
+      for (const t of tables) { const hit = holds(t); if (hit) return hit; }
+      return null;
+    };
+    return (this.otherColumn = find());
+  }
+
+  /** The two columns are the two ends of one foreign key, either way round: declared, or (without one) by their names. */
+  private isKeyPair(a: { name: string; obj?: SnapObject; idx?: SchemaIndex }, name: string, obj: SnapObject | undefined, idx: SchemaIndex | undefined): boolean {
+    if (!a.obj || !obj || !idx || a.idx !== idx) return false;
+    const key = (n: string) => nameKey(n, true, idx.dialect);
+    const x = key(a.name), y = key(name);
+    const fks = fkLookup(idx);
+    for (const fk of fks.byParent.get(a.obj.id) ?? []) if (fk.referenced === obj.id && fk.columns?.some((p) => key(p.parent) === x && key(p.referenced || singleKey(obj) || "") === y)) return true;
+    for (const fk of fks.byReferenced.get(a.obj.id) ?? []) if (fk.parent === obj.id && fk.columns?.some((p) => key(p.parent) === y && key(p.referenced || singleKey(a.obj!) || "") === x)) return true;
+    // No key declared on either column: `customer_id` is customers.id by its name, as the JOIN items read it.
+    const declared = (o: SnapObject, n: string) => (fks.byParent.get(o.id) ?? []).some((fk) => fk.columns?.some((p) => key(p.parent) === n));
+    if (declared(a.obj, x) || declared(obj, y) || a.obj.id === obj.id) return false;
+    // A table's own key refers to nothing (`id` is every table's).
+    const named = (from: string, at: SnapObject, o: SnapObject, n: string) => key(singleKey(at) ?? "") !== key(from) && nameJoinIndex(idx).keyFor(from).some((k) => k.obj.id === o.id && key(k.key) === n);
+    return named(a.name, a.obj, obj, y) || named(name, obj, a.obj, x);
+  }
+
+  /**
+   * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first;
+   * then a column of the same name in another table, which is how SQL itself pairs columns (USING, NATURAL JOIN); then the
+   * other columns of other tables; then (with the names and the variables between, see COMPARED) those of its own table,
+   * which compare two facts of one row; last the column itself, unless a number is assigned from itself (`n = n + 1`).
+   */
+  private comparedGroup(t: TableInScope, c: ColInfo, obj: SnapObject | undefined, idx: SchemaIndex | undefined): number {
+    const other = this.other()!;
+    const own = t === other.t;
+    if (own && c.name === other.name) return this.ctx.expected!.assigned ? COMPARED.own : COMPARED.misfit;
+    if (!own && this.isKeyPair(other, c.name, obj, idx)) return COMPARED.partner;
+    if (own) return COMPARED.own;
+    if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
+    return this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+  }
+
   /** A table of a query around the one the cursor is in (a correlated subquery sees it). */
   private isOuter(t: TableInScope): boolean {
     this.ownDepth ??= Math.max(0, ...this.ctx.tablesInScope.map((x) => x.depth ?? 0));
@@ -1312,13 +1375,14 @@ class Builder {
     const source = sourceText(t, display);
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
+    const compared = this.other() !== null;
     for (const c of cols) {
       const name = c.name;
       const fk = obj && c.col ? fkReference(idx ?? null, obj.id, name) : undefined;
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
-        label, kind: "column", group, match: prefixWith ? [name, label] : [name],
+        label, kind: "column", group: compared ? this.comparedGroup(t, c, obj, idx) : group, match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
         detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
@@ -1373,7 +1437,7 @@ class Builder {
     }
   }
 
-  private fkSnippets(): void {
+  private fkSnippets(group: number): void {
     const idx = this.idx;
     if (!idx) return;
     const nearest = this.nearestTable();
@@ -1403,7 +1467,7 @@ class Builder {
         }
         if (!cond || seen.has(cond)) continue;
         seen.add(cond);
-        this.cands.push({ label: cond, kind: "snippet", detail: `FK ${fk.name}`, group: 0, match: [cond, `${tq}.${cond}`] });
+        this.cands.push({ label: cond, kind: "snippet", detail: `FK ${fk.name}`, group, match: [cond, `${tq}.${cond}`] });
       }
     }
   }
@@ -1531,7 +1595,8 @@ class Builder {
     // SQLite and DuckDB.
     const qualify = (t: TableInScope) => multi || (t.alias !== undefined && clause !== "set");
     const nearest = this.nearestTable();
-    if (clause === "on") this.fkSnippets();
+    // A whole condition starts one; after `a.x = |` the other column alone comes.
+    if (clause === "on") this.fkSnippets(this.other() ? COMPARED.misfit : 0);
     // GROUP BY: the select list's non-aggregated columns first. Each is one item — the column itself, ranked first —
     // not a second copy beside it (a column the tables in scope do not list still gets an item of its own).
     let grouped: Map<string, string> | undefined;

@@ -5,6 +5,7 @@ import type { Dialect } from "../../ipc/contract";
 import type { Clause, CursorContext, SchemaIndex, StarExtra, StarMods, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
 import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
+import { expectedAt } from "./expected";
 import { followAt, isAsOfWord } from "./follow";
 import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
@@ -2282,6 +2283,10 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   }
   if (slot) ctx.slot = slot;
   if (qualifier === undefined && (clause === "from" || clause === "join") && isPunct(T[k], "(") && (["FROM", "JOIN", "APPLY", "LATERAL"].includes(W(T[k - 1])) || isPunct(T[k - 1], "(") || isPunct(T[k - 1], ","))) ctx.opensQuery = true;
+  if (EXPRESSION_CLAUSES.has(clause) || clause === "set") {
+    const expected = expectedAt(T, loc.start, beforeQualifier, clause === "set");
+    if (expected) ctx.expected = expected;
+  }
   if (qualifier === undefined) ctx.follow = followAt(T, loc.start, k, dialect, frame.fn === "colDefs" ? "unknown" : clause);
   if (dialect === "tsql") attachTempColumns(ctx.tablesInScope, text, T, k, dialect, stream.marks);
   return ctx;
