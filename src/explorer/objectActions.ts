@@ -2,6 +2,8 @@
 // here (the sidecar's guards apply when the user runs them, §13 rule 7); Select top 1000 is the one item that runs.
 import { quoteIdentifier } from "../editor/completion/quoteIdentifier";
 import type { Engine, LinkedTableInfo, SnapObject } from "../ipc/contract";
+import { detailsPending } from "../ipc/snapObject";
+import { readDetails } from "../store/objectDetails";
 import { assertNever, dialectOf, DIALECTS, engineTraits } from "../engines";
 import { useConnections } from "../store/connections";
 import { useLinkedServers } from "../store/linkedServers";
@@ -121,8 +123,21 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
   return `DELETE FROM ${qTable}\n${where};\n`;
 }
 
+/**
+ * Runs an action that reads the object's columns: at once, or once they are read (a large schema's object comes by name,
+ * store/objectDetails.ts). One that cannot be read says so and the action does not run: without its columns it would write
+ * a statement that looks finished.
+ */
+export function withColumns(profileId: string, db: string, o: SnapObject, act: () => void): void {
+  const reading = readDetails(profileId, db, o);
+  if (!reading) return act();
+  void trackBusy(`details:${profileId}:${db}:${o.id}`, `Reading the columns of ${o.name}`, () => reading, { short: "Reading…", source: busySource.object(profileId, db, o) })
+    .then((error) => (error === undefined ? act() : toast("error", `The columns of ${o.schema}.${o.name} could not be read: ${error}`)));
+}
+
 /** INSERT / UPDATE / DELETE templates open in a tab titled by the verb, like every Script as tab. */
 export function scriptDml(profileId: string, db: string, o: SnapObject, kind: "insert" | "update" | "delete") {
+  if (detailsPending(o)) return withColumns(profileId, db, o, () => scriptDml(profileId, db, o, kind));
   const engine = useProfiles.getState().byId(profileId)?.engine;
   newQueryTab({ profileId, database: db, text: generateDmlTemplate(o, engine, kind), title: `${kind.toUpperCase()} ${objectLabel(o.schema, o.name, engine)}.sql` });
 }
@@ -175,10 +190,11 @@ export function insertText(text: string): boolean {
   return true;
 }
 
-export function insertName(o: SnapObject, profileId: string, columns = false) {
+export function insertName(o: SnapObject, profileId: string, db: string, columns = false): void {
+  if (columns && detailsPending(o)) return withColumns(profileId, db, o, () => insertName(o, profileId, db, true));
   const engine = useProfiles.getState().byId(profileId)?.engine;
-  if (o.kind === "dbLink") return insertText(dbLinkRef(o.name, engine));
-  return insertText(columns ? columnList(o, engine) : qualified(o, engine));
+  if (o.kind === "dbLink") return void insertText(dbLinkRef(o.name, engine));
+  insertText(columns ? columnList(o, engine) : qualified(o, engine));
 }
 
 /** Double-click on a database: the active tab uses it (same server), takes the connection (no server), else a new tab. */

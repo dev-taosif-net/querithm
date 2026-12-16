@@ -5,6 +5,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type MouseEvent } from "react";
 import type { EnvironmentKind, Profile, SnapObject } from "../ipc/contract";
 import { rpc } from "../ipc/client";
+import { detailsPending } from "../ipc/snapObject";
+import { readDetails, wantDetails } from "../store/objectDetails";
 import { useConnections } from "../store/connections";
 import { useLinkedServers } from "../store/linkedServers";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
@@ -195,6 +197,11 @@ export function Explorer() {
     [profilesList, servers, order, groupOrder, profileOrder, showAll, groupByEnv, ex.collapsedEnvs, showGroups, ex.collapsedGroups, ex.expanded, entries, ex.details, schemaGroups, ex.kind, ex.folderFilters, active?.profileId, active?.db, linkedServers, linkedCatalogs, linkedTables],
   );
 
+  // Columns and parameters a large schema was sent without (store/objectDetails.ts).
+  useEffect(() => {
+    for (const n of tree.needObjects) wantDetails(n.snap, [n.obj]);
+  }, [tree.needObjects]);
+
   // Keys and indexes of expanded objects are read lazily, again after a refresh replaced the object's record.
   useEffect(() => {
     for (const n of tree.needDetails) loadDetails(n.key, n.profileId, n.db, n.obj);
@@ -332,6 +339,7 @@ export function Explorer() {
         else if (r.action === "editProfile") useUi.getState().openDialog({ kind: "profile", profileId: r.profileId });
         else if (r.action === "repick") void repickFile(r.profileId);
         else if (r.action === "retryMeta" && r.db) void useSnapshots.getState().refresh(r.profileId, r.db, false);
+        else if (r.action === "retryDetails" && r.objKey && r.obj && r.db && detailsPending(r.obj)) void readDetails(r.profileId, r.db, r.obj);
         else if (r.action === "retryDetails" && r.objKey && r.obj && r.db) loadDetails(r.objKey, r.profileId, r.db, r.obj, true);
         else if (r.action === "retryLinkedServers") void useLinkedServers.getState().loadServers(r.profileId, true);
         else if (r.action === "retryLinkedCatalogs" && r.serverName) void useLinkedServers.getState().loadCatalogs(r.profileId, r.serverName, true);
@@ -423,7 +431,11 @@ export function Explorer() {
       }
       const engine = r.t === "obj" || r.t === "sub" ? useProfiles.getState().byId(r.profileId)?.engine : r.t === "leaf" && r.profileId ? useProfiles.getState().byId(r.profileId)?.engine : undefined;
       let text = "";
-      if (r.t === "obj") text = r.obj.kind === "dbLink" ? dbLinkRef(r.obj.name, engine) : e.altKey ? columnList(r.obj, engine) : qualified(r.obj, engine);
+      if (r.t === "obj" && e.altKey && detailsPending(r.obj)) {
+        // A drag cannot wait: its columns are read now, for the next one.
+        void readDetails(r.profileId, r.db, r.obj)?.then((error) => error !== undefined && toast("error", `The columns of ${r.obj.name} could not be read: ${error}`));
+        toast("info", `Reading the columns of ${r.obj.name}: drag it again in a moment.`);
+      } else if (r.t === "obj") text = r.obj.kind === "dbLink" ? dbLinkRef(r.obj.name, engine) : e.altKey ? columnList(r.obj, engine) : qualified(r.obj, engine);
       else if (r.t === "linkedTable") text = linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name);
       else if (r.t === "sub" && r.sub === "columns") text = columnList(r.obj, engine);
       else if (r.t === "leaf" && r.drag) text = r.drag;
@@ -521,7 +533,7 @@ export function Explorer() {
     }
     if (e.key === "Enter" && ctrl) {
       e.preventDefault();
-      if (r.t === "obj") insertName(r.obj, r.profileId, e.altKey);
+      if (r.t === "obj") insertName(r.obj, r.profileId, r.db, e.altKey);
       else if (r.t === "linkedTable") insertText(linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name));
       else if (r.t === "linkedServer") insertText(qualified({ schema: "", name: r.server.name }, useProfiles.getState().byId(r.profileId)?.engine));
       else if (r.t === "leaf" && r.column) insertText(columnName(r.column, r.profileId ? useProfiles.getState().byId(r.profileId)?.engine : undefined));
@@ -640,7 +652,7 @@ export function Explorer() {
     if (e.key === "Enter" && first >= 0 && results) {
       e.preventDefault();
       const r = results.rows[first] as RowOf<"obj">;
-      if (e.ctrlKey || e.metaKey) insertName(r.obj, r.profileId, e.altKey);
+      if (e.ctrlKey || e.metaKey) insertName(r.obj, r.profileId, r.db, e.altKey);
       else if (whenConnected(r.profileId)) openObject(r.profileId, r.db, r.obj);
     }
   };

@@ -110,6 +110,17 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
         return mine.Task;
     }
 
+    /// <summary>Starts loading a database's snapshot, when it is not held, for the requests that will ask for it.</summary>
+    public void Warm(string profileId, string database)
+    {
+        if (_snapshots.ContainsKey(Key(profileId, database))) return;
+        _ = Task.Run(() =>
+        {
+            try { _ = Get(profileId, database); }
+            catch (Exception) { /* the request that needs it meets the error */ }
+        });
+    }
+
     /// <summary>Under the fill gate: drops the least recently read shared snapshots (never <paramref name="keep"/>) down to the limit.</summary>
     void EvictLocked(string keep)
     {
@@ -370,10 +381,28 @@ public sealed class MetadataService
     /// </summary>
     public const int MaxObjectIds = 50_000;
 
+    /// <summary>
+    /// The most objects one meta.objects or meta.foreignKeys call reads, whole: the webview asks for at most 300 changed
+    /// ones, and for the details of a large schema's tables 200 at a time.
+    /// </summary>
+    public const int MaxDetailIds = 1_000;
+
+    /// <summary>
+    /// A snapshot with more columns, parameters and indexes than this is sent by name (<see cref="SchemaSnapshot.NamesOnly"/>):
+    /// about 18 MB of JSON. 100,000 tables of 20 columns were 244 MB, 2.5 GB of memory here while they were written, and
+    /// 290 MB in the webview (§14 #9c, #9d).
+    /// </summary>
+    public const int MaxSentDetails = 150_000;
+
+    /// <summary><see cref="MaxSentDetails"/>; tests lower it.</summary>
+    internal int SentDetails { get; set; } = MaxSentDetails;
+
     /// <summary>The RPC boundary of the id-array reads: a bounded array, bounded names.</summary>
-    public static void CheckIds(long[]? ids, params string?[] names)
+    public static void CheckIds(long[]? ids, params string?[] names) => CheckIds(ids, MaxObjectIds, names);
+
+    static void CheckIds(long[]? ids, int most, params string?[] names)
     {
-        if (ids is null || ids.Length > MaxObjectIds) throw QuerithmException.Invalid($"Up to {MaxObjectIds:N0} object ids per call.");
+        if (ids is null || ids.Length > most) throw QuerithmException.Invalid($"Up to {most:N0} object ids per call.");
         foreach (var n in names)
             if (n is { Length: > LanguageService.MaxNameLength }) throw QuerithmException.Invalid($"Names are at most {LanguageService.MaxNameLength} characters.");
     }
@@ -389,7 +418,7 @@ public sealed class MetadataService
             return new SchemaSnapshot { ProfileId = p.ProfileId, Database = p.Database, Status = SnapshotStatus.Empty, Objects = [], Fks = [] };
         // Objects come from the in-memory copy of the SQLite cache (reloaded after each refresh); status is read fresh.
         var row = _store.GetSnapshotRow(p.ProfileId, p.Database);
-        var cached = (scope != null ? _cache.Get(p.ProfileId, p.Database, scope.Id) : _cache.Get(p.ProfileId, p.Database)) ?? _store.Load(p.ProfileId, p.Database);
+        var cached = Sent(p.ProfileId, p.Database, scope);
         var snap = cached with
         {
             Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion, Error = Scrubbed(row?.Error), Notes = row?.Notes,
@@ -409,12 +438,28 @@ public sealed class MetadataService
         return snap;
     }
 
+    /// <summary>
+    /// The snapshot as the webview gets it: whole, or by name past <see cref="MaxSentDetails"/> — a session's own objects, few,
+    /// always whole. The whole one is then read in the background for tier 2, which keeps full knowledge.
+    /// </summary>
+    SchemaSnapshot Sent(string profileId, string database, Session? scope)
+    {
+        if (!_store.HasMoreDetailsThan(profileId, database, SentDetails))
+            return (scope != null ? _cache.Get(profileId, database, scope.Id) : _cache.Get(profileId, database)) ?? _store.Load(profileId, database);
+        var names = _store.LoadNames(profileId, database);
+        _cache.Warm(profileId, database);
+        if (scope == null) return names;
+        var own = _cache.SessionView(profileId, database, scope.Id);
+        return names with { Objects = [.. names.Objects, .. own.Objects], Fks = [.. names.Fks, .. own.Fks], SessionId = scope.Id };
+    }
+
     /// <summary>An in-memory database's snapshot: the session's alone, refreshed through its own connection.</summary>
     SchemaSnapshot SessionSnapshot(Session s, string database)
     {
         var db = SchemaCache.SessionDatabase(database, s.Id);
         var row = _cache.Ephemeral.GetSnapshotRow(s.Profile.Id, db);
-        var snap = _cache.SessionView(s.Profile.Id, database, s.Id) with
+        var view = _cache.Ephemeral.HasMoreDetailsThan(s.Profile.Id, db, SentDetails) ? _cache.Ephemeral.LoadNames(s.Profile.Id, db) : _cache.SessionView(s.Profile.Id, database, s.Id);
+        var snap = view with
         {
             Database = database, SessionId = s.Id,
             Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion, Error = Scrubbed(row?.Error), Notes = row?.Notes,
@@ -846,7 +891,7 @@ public sealed class MetadataService
     {
         // `"params": null` reaches here as null: an invalid request, not an internal error (review 2026-11-26).
         if (p is null) throw QuerithmException.Invalid("meta.objects needs its params.");
-        CheckIds(p.Ids, p.ProfileId, p.Database, p.SessionId);
+        CheckIds(p.Ids, MaxDetailIds, p.ProfileId, p.Database, p.SessionId);
         var scope = ScopeOf(p.ProfileId, p.SessionId);
         if (scope == null) return _store.Load(p.ProfileId, p.Database, p.Ids).Objects;
         var own = _cache.Ephemeral.Load(p.ProfileId, SchemaCache.SessionDatabase(p.Database, scope.Id), p.Ids).Objects;
@@ -857,7 +902,7 @@ public sealed class MetadataService
     public SnapFk[] ForeignKeys(ForeignKeysParams p)
     {
         if (p is null) throw QuerithmException.Invalid("meta.foreignKeys needs its params.");
-        CheckIds(p.Ids, p.ProfileId, p.Database, p.SessionId);
+        CheckIds(p.Ids, MaxDetailIds, p.ProfileId, p.Database, p.SessionId);
         var scope = ScopeOf(p.ProfileId, p.SessionId);
         if (scope == null) return _store.ForeignKeysOf(p.ProfileId, p.Database, p.Ids);
         var own = _cache.Ephemeral.ForeignKeysOf(p.ProfileId, SchemaCache.SessionDatabase(p.Database, scope.Id), p.Ids);

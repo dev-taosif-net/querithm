@@ -4,6 +4,7 @@
 // connected).
 import type { MenuEntry } from "../app/ToolbarMenu";
 import type { NamespaceModel, ObjectKind, ScriptKind, SnapObject } from "../ipc/contract";
+import { detailsPending } from "../ipc/snapObject";
 import { engineTraits, ENGINE_LIST, ENGINES, knownEngine } from "../engines";
 import { capabilityRefusal, MEMORY_NOTE, useConnections, type CapabilityFeature } from "../store/connections";
 import { useProfiles } from "../store/profiles";
@@ -202,8 +203,8 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
     out.push(item("Copy @dblink", () => void copyText(linkTxt), { hint: "Ctrl+C" }));
     out.push(item("Copy name", () => void copyText(o.name)));
   } else {
-    out.push(item("Insert name", () => insertName(o, profileId), { hint: "Ctrl+Enter" }));
-    if (o.columns?.length) out.push(item("Insert column list", () => insertName(o, profileId, true), { hint: "Ctrl+Alt+Enter" }));
+    out.push(item("Insert name", () => insertName(o, profileId, db), { hint: "Ctrl+Enter" }));
+    if (detailsPending(o) ? !routine && o.detailCount : o.columns?.length) out.push(item("Insert column list", () => insertName(o, profileId, db, true), { hint: "Ctrl+Alt+Enter" }));
     out.push(item("Copy name", () => void copyText(qualified(o, engine)), { hint: "Ctrl+C" }));
   }
   out.push("sep");

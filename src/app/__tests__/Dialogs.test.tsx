@@ -613,6 +613,24 @@ describe("execProc (both engines)", () => {
     expect(screen.queryByRole("button", { name: "Execute" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Script to new tab" })).toBeNull();
   });
+  it("a routine of a schema sent by name: the form opens once its parameters are read, or says why they are not", async () => {
+    // Completion Phase 2 slice 7 (store/objectDetails.ts).
+    const proc = { id: 9, schema: "dbo", name: "p", kind: "proc", detailCount: 1 } as any;
+    const key = "pg1|app";
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "pg1", database: "app", status: "fresh", version: 1, snapshot: { objects: [proc] }, index: { byId: new Map([[9, proc]]) } } as any } });
+    h.rpc.mockRejectedValueOnce(new Error("the store is locked"));
+    render(<Dialogs />);
+    show({ kind: "execProc", profileId: "pg1", database: "app", objectId: 9 });
+    expect(screen.getByText("Reading the parameters…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Execute" })).toBeNull();
+    expect(await screen.findByText("The parameters could not be read: the store is locked")).toBeInTheDocument();
+    h.rpc.mockResolvedValue([{ ...proc, detailCount: undefined, columns: [], params: [{ name: "p_id", type: "integer", ordinal: 1, output: false, hasDefault: false }] }]);
+    const user = userEvent.setup();
+    await user.click(screen.getByText("Try again"));
+    await user.type(await screen.findByRole("textbox"), "7");
+    await user.click(screen.getByText("Script to new tab"));
+    expect(((h.a.newQueryTab.mock.calls[0] as any[])[0] as any).text).toBe("CALL dbo.p(p_id => 7);\n");
+  });
   it("PostgreSQL procedure uses CALL with named arguments and plain string literals", async () => {
     seed("pg1", "app", "proc", [{ name: "p_id", type: "integer", ordinal: 1, output: false, hasDefault: false }, { name: "p_name", type: "text", ordinal: 2, output: false, hasDefault: false }]);
     render(<Dialogs />);

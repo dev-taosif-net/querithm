@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEditor, FakeModel, FakeRange } from "./fakeMonaco";
 import { IDX, PG_IDX } from "../completion/__tests__/fixture";
 import { useTabs } from "../../store/tabs";
-import type { Dialect } from "../../ipc/contract";
+import { buildSchemaIndex } from "../completion/schemaIndex";
+import type { Dialect, SnapObject } from "../../ipc/contract";
 
 const state = vi.hoisted(() => ({ editor: undefined as unknown, focused: undefined as unknown, model: undefined as unknown, ctx: null as unknown, used: undefined as { database: string; schema: unknown } | undefined }));
 const toast = vi.hoisted(() => vi.fn());
@@ -26,7 +27,7 @@ vi.mock("../columnPicker", async (orig) => {
   return { ...m, columnChoices };
 });
 
-const { commentLines, duplicateLine, goToDefinition, insertPrintForVariable, pickColumnsIn } = await import("../editorActions");
+const { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, pickColumnsIn } = await import("../editorActions");
 
 function setup(text: string, cursor: number, lang: "tsql" | "pgsql", ctx: unknown) {
   const model = new FakeModel(text, lang, { toString: () => "u" });
@@ -436,5 +437,57 @@ describe("duplicateLine", () => {
     expect(cellFocus).toHaveBeenCalledTimes(1);
     expect(cellEd.triggered).toEqual(["querithm:editor.action.copyLinesDownAction"]);
     expect(tabEd.triggered).toEqual([]);
+  });
+});
+
+describe("a schema sent by name (completion Phase 2 slice 7)", () => {
+  /** IDX's tables without their columns; `load` fills them, or answers `error`. */
+  function byName(error?: string) {
+    const objects = IDX.objects.map((o) => ({ id: o.id, schema: o.schema, name: o.name, kind: o.kind, ...(o.columns ? { detailCount: o.columns.length } : {}) }));
+    const idx = buildSchemaIndex({ profileId: "p1", database: "SalesDB", status: "fresh", namesOnly: true, objects, fks: [] }, "tsql", ["SalesDB"]);
+    const load = vi.fn(async (wanted: readonly SnapObject[]) => { if (error === undefined) for (const o of wanted) o.columns = IDX.byId.get(o.id)!.columns; return error; });
+    idx.details = { want: () => {}, error: () => undefined, load };
+    return { idx, load };
+  }
+  const open = (text: string, cursor: number, schema: unknown) => {
+    const { model, ed } = setup(text, cursor, "tsql", { dialect: "tsql", profileId: "p1", database: "SalesDB", schema });
+    Object.assign(ed, { pushUndoStop: () => {} });
+    ed.model = model;
+    const edits = vi.spyOn(ed, "executeEdits");
+    return { model, texts: () => edits.mock.calls.flatMap((c) => (c[1] as { text: string }[]).map((e) => e.text)) };
+  };
+
+  it("expands * once the columns are read", async () => {
+    const text = "SELECT * FROM dbo.Customers";
+    const { idx, load } = byName();
+    const { texts } = open(text, 8, idx);
+    await expandWildcardAtCursor("t");
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(texts()).toEqual(["CustomerId, FullName, Email"]);
+  });
+
+  it("expands every * of the script, each with its own tables", async () => {
+    const { idx } = byName();
+    const { texts } = open("SELECT * FROM dbo.Customers;\nSELECT * FROM sales.Products;", 0, idx);
+    await expandAllWildcardsInScript("t");
+    expect(texts()).toEqual(["CustomerId, FullName, Email", "ProductId, Name, ListPrice"]);
+  });
+
+  it("says so when the columns cannot be read, and edits nothing", async () => {
+    const { idx } = byName("the store is locked");
+    const { texts } = open("SELECT * FROM dbo.Customers", 8, idx);
+    await expandWildcardAtCursor("t");
+    await expandAllWildcardsInScript("t");
+    expect(texts()).toEqual([]);
+    expect(toast.mock.calls).toEqual([["error", "The columns could not be read: the store is locked"], ["error", "The columns could not be read: the store is locked"]]);
+  });
+
+  it("a script typed in meanwhile is left alone", async () => {
+    const { idx, load } = byName();
+    const { model, texts } = open("SELECT * FROM dbo.Customers", 8, idx);
+    const read = load.getMockImplementation()!;
+    load.mockImplementation(async (o) => { const e = await read(o); (model as unknown as { text: string }).text = "x"; vi.spyOn(model, "getValue").mockReturnValue("SELECT 1"); return e; });
+    await expandWildcardAtCursor("t");
+    expect(texts()).toEqual([]);
   });
 });

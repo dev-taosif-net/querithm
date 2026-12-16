@@ -121,6 +121,12 @@ public sealed record SnapObject
     /// Null for other kinds and for a table without any.
     /// </summary>
     public IndexInfo[]? Indexes { get; init; }
+    /// <summary>
+    /// Set where the object was sent without its details (<see cref="SchemaSnapshot.NamesOnly"/>): how many columns — or
+    /// parameters, for a routine — it has; 0 when only other details were left out. <c>meta.objects</c> reads them. Null for
+    /// an object sent whole, one without any details included.
+    /// </summary>
+    public int? DetailCount { get; init; }
 }
 
 public sealed record SchemaSnapshot
@@ -152,6 +158,12 @@ public sealed record SchemaSnapshot
     /// tier 2 lexes and compares by it (completion audit, low item).
     /// </summary>
     public NameRules? NameRules { get; init; }
+    /// <summary>
+    /// The large-schema mode (completion Phase 2 slice 7): the schema holds more columns, parameters and indexes than one
+    /// message should carry, so the objects came by name, without columns, parameters, indexes, members and comments; those
+    /// of the objects in use are read with <c>meta.objects</c>. Null for a schema sent whole, as all but the largest are.
+    /// </summary>
+    public bool? NamesOnly { get; init; }
 }
 
 /// <summary>
@@ -165,10 +177,12 @@ public sealed record NameRules
     public bool TableNamesCaseSensitive { get; init; }
 }
 
+/// <summary>meta.objects: objects of the cached snapshot with their details — changed ones, or those a schema sent by name left out.</summary>
 public sealed record ObjectsParams
 {
     public required string ProfileId { get; init; }
     public required string Database { get; init; }
+    /// <summary>At most <c>MetadataService.MaxDetailIds</c>; an id that is no object of the snapshot (any more) is left out of the answer.</summary>
     public required long[] Ids { get; init; }
     /// <summary>
     /// Phase D0d: the session whose view this is. Required for an in-memory database (its objects exist only in that

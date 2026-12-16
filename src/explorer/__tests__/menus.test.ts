@@ -41,6 +41,7 @@ import type { MenuEntry } from "../../app/ToolbarMenu";
 import { useConnections } from "../../store/connections";
 import { useProfiles } from "../../store/profiles";
 import { useSettings } from "../../store/settings";
+import { snapKey, useSnapshots } from "../../store/snapshots";
 import { useUi } from "../../store/ui";
 import { useTabs } from "../../store/tabs";
 import { catMenu, dbMenu, leafMenu, menuFor, objectMenu, PACKAGE_REFACTOR, serverMenu } from "../menus";
@@ -505,5 +506,35 @@ describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
     send.mockImplementation((async () => [{ objectId: 7, rows: 42, estimated: false }]) as never);
     find(objectMenu(objRow(obj("table"))), "Count rows").run();
     await vi.waitFor(() => expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["dbo.Orders: 42 rows"]));
+  });
+});
+
+// Completion Phase 2 slice 7: what writes the columns of a table into a script reads them first in a schema sent by name.
+describe.each(ENGINE_LIST)("a table of a schema sent by name (%s)", (engine) => {
+  const key = snapKey("p", "AppDb");
+  const seed = () => {
+    const o = obj("table", { columns: undefined, detailCount: 1 });
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "p", database: "AppDb", status: "fresh", version: 1, snapshot: { objects: [o] }, index: { byId: new Map([[o.id, o]]) } } as never } });
+    return o;
+  };
+  const insert = (o: SnapObject) => find(find(objectMenu(objRow(o)), "Script as").sub!, "INSERT").run();
+
+  it("INSERT waits for its columns", async () => {
+    vi.mocked(rpc).mockResolvedValue([obj("table")] as never);
+    const o = seed();
+    expect(labels(objectMenu(objRow(o)))).toContain("Insert column list");
+    insert(o);
+    expect(m.newQueryTab).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(m.newQueryTab).toHaveBeenCalledTimes(1));
+    expect(m.newQueryTab.mock.calls[0][0].text).toMatch(/^INSERT INTO [^\n]*Orders[^\n]*\(.*Id.*\)/);
+  });
+
+  it("no template without them when they cannot be read", async () => {
+    vi.mocked(rpc).mockRejectedValue(new Error("the store is locked"));
+    insert(seed());
+    await vi.waitFor(() => expect(useUi.getState().toasts.map((t) => t.text).join()).toContain("The columns of dbo.Orders could not be read: the store is locked"));
+    expect(m.newQueryTab).not.toHaveBeenCalled();
+    vi.mocked(rpc).mockReset().mockResolvedValue([] as never);
   });
 });

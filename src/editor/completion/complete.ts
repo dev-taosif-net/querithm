@@ -4,7 +4,7 @@ import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, Schem
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
-import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestNames, NAME_INDEX_MIN, objectsOfKind, type NameSlot } from "./nameIndex";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
@@ -13,6 +13,7 @@ import {
   afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
+import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import type { Word } from "./wordLists";
@@ -59,6 +60,10 @@ interface Cand {
    * rest of its item, and FROM on a large schema has thousands of candidates.
    */
   doc?: () => string;
+  /** The same for an object of a large schema, whose details are read first (SchemaIndex.details). */
+  later?: () => Promise<string>;
+  /** The index `obj` belongs to where that is another database's. */
+  idx?: SchemaIndex;
   group: number;
   /** A primary-key column of a table in scope: first among its group's columns (rank.ts RankKey.pk). */
   pk?: boolean;
@@ -109,7 +114,7 @@ function objKeys(o: SnapObject): { name: string; qualified: string } {
  * The candidates of the schema's scalar functions, made once: an expression slot lists every one for each key typed, and
  * a schema with 2,000 of them spent 8 ms a key writing their calls again (§14 #4f).
  */
-const FUNCTION_CANDS = new WeakMap<SnapObject, { idx: SchemaIndex; bare: boolean; dialect: Dialect; params: SnapObject["params"]; cand: Omit<Cand, "group"> }>();
+const FUNCTION_CANDS = new WeakMap<SnapObject, { ids: SchemaIndex["byId"]; bare: boolean; dialect: Dialect; params: SnapObject["params"]; cand: Omit<Cand, "group"> }>();
 
 /**
  * Items whose documentation finalize builds: the visible rows and a margin. The rest carry it as a thunk that the
@@ -236,6 +241,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   let items: Tier1Item[] = [];
   let unread: string[] = [];
   let postfix: Postfix | undefined;
+  let pending: CompletionResult["pending"];
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
@@ -246,11 +252,12 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     postfix = builder.postfix(region.text, region.base);
     items = ctx.afterOperand ? [] : builder.build();
     unread = [...builder.unread];
+    pending = builder.pending();
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(postfix ? { postfix } : {}) };
+  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(postfix ? { postfix } : {}) };
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
@@ -297,7 +304,7 @@ export function objectDescription(o: SnapObject, rowCounts?: Map<number, RowInfo
   let s = withSchema ? o.schema : "";
   if (k) s = s ? `${s} · ${k}` : k;
   if (o.returnType) return `${s} → ${o.returnType}`;
-  const n = o.columns?.length && (o.kind === "table" || o.kind === "view" || o.kind === "synonym") ? o.columns.length : 0;
+  const n = o.kind === "table" || o.kind === "view" || o.kind === "synonym" ? columnCount(o) : 0;
   if (n) {
     const cols = n === 1 ? "1 col" : `${n} cols`;
     s = s ? `${s} · ${cols}` : cols;
@@ -454,6 +461,8 @@ function nameJoinIndex(idx: SchemaIndex): NameJoins {
   const byKey = new Map<string, { obj: SnapObject; key: string }[]>();
   const byName = new Map<string, SnapObject>();
   const nonKey = new Map<string, { obj: SnapObject; column: string }[]>();
+  // A schema sent by name: only the tables read so far are known by their columns. One a column names (`customer_id`) is
+  // found by its name below, and read for its key.
   for (const o of idx.objects) {
     if (o.kind !== "table") continue;
     const key = singleKey(o);
@@ -477,7 +486,8 @@ function nameJoinIndex(idx: SchemaIndex): NameJoins {
       const m = ID.exec(column);
       if (m && m[1]) {
         for (const n of entityNames(m[1])) {
-          const o = byName.get(n);
+          const o = byName.get(n) ?? (idx.details && idx.byName.get(n)?.find((x) => x.kind === "table"));
+          if (o && detailsPending(o)) idx.details?.want([o]);
           const key = o && singleKey(o);
           if (o && key && /^id$/i.test(key) && !out.some((x) => x.obj.id === o.id)) out.push({ obj: o, key });
         }
@@ -511,6 +521,8 @@ class Builder {
   private readonly prefixLower: string;
   /** Other databases whose columns or tables this list wants and whose schema is not read yet (CompletionResult.unread). */
   readonly unread = new Set<string>();
+  /** The objects of a large schema this list needs the details of, which are not read yet (CompletionResult.pending). */
+  private readonly waiting = new Map<SnapObject, { idx: SchemaIndex; what: "columns" | "parameters" | "indexes" }>();
   /** Aliases to avoid for an auto-aliased FROM/JOIN reference; null when no alias is appended here. */
   private readonly aliasTaken: string[] | null;
   /** The statement may end before the prefix, so the prefix may start the next one (`FROM t emp\nsele`). */
@@ -695,7 +707,8 @@ class Builder {
         // DROP INDEX`), else every table's (`DROP INDEX`, `ALTER INDEX`), in the typed schema when there is a qualifier.
         const words = new Set((sp.words ?? []).map((w) => w.label.toLowerCase()));
         if (idx) {
-          const table = sp.table ? this.table({ ...sp.table, isCte: false, isDerived: false })?.obj : undefined;
+          const hit = sp.table ? this.table({ ...sp.table, isCte: false, isDerived: false }) : undefined;
+          const table = hit && this.detailed(hit.idx, hit.obj, "indexes");
           if (!sp.table || table) {
             const schema = !sp.table && this.ctx.qualifier !== undefined ? this.schemaNamed(this.ctx.qualifier) : undefined;
             if (sp.table || this.ctx.qualifier === undefined || schema !== undefined) {
@@ -817,6 +830,22 @@ class Builder {
     // A reserved word written bare is a select-list label PostgreSQL allows (`SELECT 1 AS order`): referred to quoted.
     if (quoted || !SOURCE_NAME.test(name)) return DIALECTS[this.dialect].quote(name);
     return this.reserved.has(name.toUpperCase()) ? DIALECTS[this.dialect].quote(stored) : name;
+  }
+
+  /** The object, whose details the list reads: asked for, and noted, while they are not there (SchemaIndex.details). */
+  private detailed<T extends SnapObject | undefined>(idx: SchemaIndex | null, o: T, what: "columns" | "parameters" | "indexes" = "columns"): T {
+    if (o && idx?.details && detailsPending(o)) {
+      idx.details.want([o]);
+      this.waiting.set(o, { idx, what });
+    }
+    return o;
+  }
+
+  pending(): NonNullable<CompletionResult["pending"]> {
+    return [...this.waiting].map(([o, { idx, what }]) => {
+      const error = idx.details!.error(o);
+      return { name: objectPath(this.idx ?? idx, idx, o), what, ...(error !== undefined ? { error } : {}) };
+    });
   }
 
   /** The table a reference names, in this database or another one of the connection; notes a schema not read yet. */
@@ -972,7 +1001,15 @@ class Builder {
     c.detail = this.objectDetail(o, !unqualified);
     const cols = o.columns;
     // Phase 1 item 7: the description, an enum's values, a domain's base type and a table's indexes join the columns.
-    if (cols?.length || o.comment || o.kind === "type") c.doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(cols ?? [], 15)].join("\n\n");
+    const doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15)].join("\n\n");
+    const details = (c.idx ?? this.idx)?.details;
+    // A large schema's object: its details are read when its documentation is shown, not for every row of the list.
+    if (details && detailsPending(o)) {
+      c.later = async () => {
+        const error = await details.load([o]);
+        return error === undefined ? doc() : `${objectHeader(o)}\n\n${notRead(error)}`;
+      };
+    } else if (cols?.length || o.comment || o.kind === "type") c.doc = doc;
   }
 
   /** Tables, views, TVFs, CTEs, synonyms (+ schemas) for FROM/JOIN/UPDATE/INSERT INTO/DELETE. */
@@ -1129,7 +1166,7 @@ class Builder {
     }
     const hit = this.table(t);
     // A synonym has its target's columns (SQL Server, Oracle).
-    const o = hit && synonymTarget(hit.idx, hit.obj);
+    const o = hit && this.detailed(hit.idx, synonymTarget(hit.idx, hit.obj));
     if (!o) {
       // A column list the statement writes (`generate_series(1, 3) AS g(Num)`) is named as written there, like a CTE's
       // (M21: by catalog rules PostgreSQL's bare `Num` became `"Num"`, a name that does not exist); a built-in row
@@ -1194,7 +1231,7 @@ class Builder {
   /** A scalar function's candidate (its group aside), kept while its index, its naming and its parameters stay. */
   private functionCand(idx: SchemaIndex, o: SnapObject, bare: boolean): Omit<Cand, "group"> {
     const hit = FUNCTION_CANDS.get(o);
-    if (hit && hit.idx === idx && hit.bare === bare && hit.dialect === this.dialect && hit.params === o.params) return hit.cand;
+    if (hit && hit.ids === idx.byId && hit.bare === bare && hit.dialect === this.dialect && hit.params === o.params) return hit.cand;
     // T-SQL calls a scalar function by its two-part name: the label is that name in every schema, dbo too, so the
     // sidecar's item for it (always `schema.name`) merges with this one instead of listing the function twice.
     const qualify = RULES[this.dialect].qualifyScalarFunctions;
@@ -1207,7 +1244,7 @@ class Builder {
       label, display: label !== o.name ? o.name : undefined, kind: "func", detail: this.objectDetail(o, !bare),
       isSnippet: true, insertText: `${escSnippet(base)}(${this.paramsSnippet(o)})`, match: [label, o.name], usageKeys, schemaObject: true,
     };
-    FUNCTION_CANDS.set(o, { idx, bare, dialect: this.dialect, params: o.params, cand });
+    FUNCTION_CANDS.set(o, { ids: idx.byId, bare, dialect: this.dialect, params: o.params, cand });
     return cand;
   }
 
@@ -1321,6 +1358,7 @@ class Builder {
     let n = 0;
     for (const t of this.ctx.tablesInScope) {
       const tObj = resolveTable(idx, t);
+      if (tObj && detailsPending(tObj)) idx.details?.want([tObj]); // its items by column name join the list when they are read
       if (!tObj?.columns) continue;
       const tq = this.refText(t);
       // A key whose columns are not known (no snippet from it) leaves the pair to the name match.
@@ -1536,7 +1574,7 @@ class Builder {
     const name = parts[parts.length - 1];
     const schema = parts.length >= 2 ? parts[parts.length - 2] : undefined;
     const db = parts.length >= 3 ? parts[parts.length - 3] : undefined;
-    const obj = idx && parts.length < 4 && (!db || sameSchema(idx, db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined;
+    const obj = this.detailed(idx, idx && parts.length < 4 && (!db || sameSchema(idx, db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined, "parameters");
     if (obj) {
       const used = new Set((this.ctx.execArgsUsed ?? []).map((u) => u.toLowerCase()));
       const style = RULES[this.dialect].namedArguments;
@@ -1619,7 +1657,8 @@ class Builder {
     if (!t || !this.idx || t.remote) return undefined;
     const cte = t.schema === undefined ? this.ctx.ctes.find((c) => this.relKey(c.name, c.quoted) === this.relKey(t.name, t.quoted)) : undefined;
     if (cte) return { id: -1, schema: "", name: cte.name, kind: "view", columns: (cte.columns ?? []).map((name, i) => ({ name, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: i + 1 })) };
-    return this.table({ ...t, isCte: false, isDerived: false }, KIND_SETS.dml)?.obj;
+    const hit = this.table({ ...t, isCte: false, isDerived: false }, KIND_SETS.dml);
+    return hit && this.detailed(hit.idx, hit.obj);
   }
 
   private insertColumns(): void {
@@ -1774,6 +1813,7 @@ class Builder {
       this.eachObject(other, kinds, schema, () => 1, (o, m) => {
         const c = this.objectCand(o, true, 1, m);
         c.usageKeys = [`${prefix}${o.schema.toLowerCase()}.${o.name.toLowerCase()}`];
+        if (other.details) c.idx = other;
         this.cands.push(c);
       }, usage);
     };
@@ -1882,7 +1922,16 @@ class Builder {
     else if (c.doc) {
       if (eagerDoc) item.documentation = c.doc();
       else item.resolveDocumentation = c.doc;
-    }
+    } else if (c.later) item.loadDocumentation = c.later;
     return item;
   }
+}
+
+/**
+ * Sorts a large schema's names before the first key is typed after FROM (100,000 objects: about 100 ms), by asking for that
+ * list once (store/snapshots.ts calls it a moment after the schema came).
+ */
+export function warmNames(schema: SchemaIndex): void {
+  const text = "SELECT * FROM ";
+  complete({ text, offset: text.length, dialect: schema.dialect, schema });
 }

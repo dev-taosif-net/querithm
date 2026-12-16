@@ -4,6 +4,7 @@ import type { SnapObject } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { ask, toast } from "../store/ui";
 import { useTabs } from "../store/tabs";
+import { readDetails } from "../store/objectDetails";
 import { useDiag } from "../store/diag";
 import { closeTab, ensureSession, newQueryTab, ReconnectDeclined } from "../app/actions";
 import { editorForTab, getModel } from "../editor/editors";
@@ -33,6 +34,8 @@ async function attach(sessionId: string, functionOid: number, callSql: string): 
 }
 
 export async function startDebug(profileId: string, database: string, o: SnapObject) {
+  const unread = await readDetails(profileId, database, o); // its parameters, in a large schema
+  if (unread !== undefined) return toast("error", `Debugger: the parameters of ${o.schema}.${o.name} could not be read: ${unread}`);
   const sql = await ask<string | null>((resolve) => ({ kind: "debugCall", title: `Debug ${o.schema}.${o.name}`, sql: callTemplate(o), resolve }));
   if (!sql) return;
   const tabId = newQueryTab({ profileId, database, title: `🐞 ${o.name}`, text: "-- waiting for the target to reach the function…", readOnly: true });

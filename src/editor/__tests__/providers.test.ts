@@ -2584,6 +2584,74 @@ describe("completion provider: code audit 2026-11-26", () => {
     });
   });
 
+  describe("a table of a schema sent by name (completion Phase 2 slice 7)", () => {
+    const key = snapKey("my", "shop");
+    const lang = DIALECTS.mySql.language;
+    const column = { name: "total", type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 };
+    /** The tab's schema by name; the answer to meta.objects is given by the test. */
+    const onShop = async (text: string) => {
+      const m = mysqlDoc(text);
+      useSnapshots.setState({ entries: {} });
+      let answer!: (o: unknown[]) => void, refuse!: (e: Error) => void;
+      rpc.mockImplementation((method: string) =>
+        method === "meta.snapshot" ? Promise.resolve({ profileId: "my", database: "shop", status: "fresh", namesOnly: true, fks: [], objects: [{ id: 1, schema: "shop", name: "orders", kind: "table", detailCount: 1 }] })
+        : method === "meta.objects" ? new Promise((resolve, reject) => { answer = resolve; refuse = reject; }) : new Promise(() => {}));
+      await useSnapshots.getState().load("my", "shop");
+      return { m, answer: async () => { answer([{ id: 1, schema: "shop", name: "orders", kind: "table", columns: [column], params: [], indexes: [] }]); await vi.advanceTimersByTimeAsync(1); }, refuse: async (why: string) => { refuse(new Error(why)); await vi.advanceTimersByTimeAsync(1); } };
+    };
+    const list = (m: FakeModel, text: string) => completion(lang).provideCompletionItems(m, pos(m, text.length)).suggestions;
+    const rows = (s: any[]) => s.filter((i) => i.kind === fake.monaco.languages.CompletionItemKind.Issue);
+    beforeEach(() => { vi.useFakeTimers(); useConnections.setState({ disconnected: {} } as never); });
+    afterEach(() => vi.advanceTimersByTimeAsync(40_000)); // reads left unanswered reach their time limit
+
+    it("says its columns are being read, inserts nothing, and lists them when they arrive", async () => {
+      const text = "select * from orders o where ";
+      const { m, answer } = await onShop(text);
+      const [row] = rows(list(m, text));
+      expect(labelOf(row)).toBe("Reading the columns of shop.orders…");
+      expect(row).toMatchObject({ insertText: "", detail: "they appear when they arrive" });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rpc).toHaveBeenCalledWith("meta.objects", { profileId: "my", database: "shop", ids: [1] });
+      const before = useSnapshots.getState().entries;
+      await answer();
+      expect(useSnapshots.getState().entries[key]).not.toBe(before[key]); // refreshes the open list
+      const s = list(m, text);
+      expect(rows(s)).toEqual([]);
+      expect(s.map(labelOf)).toContain("o.total");
+      const typed = `${text}to`;
+      expect(rows(list((await onShop(typed)).m, typed))).toEqual([]); // not over a word typed
+    });
+
+    it("says why when the read failed", async () => {
+      const text = "select * from orders o where ";
+      const { m, refuse } = await onShop(text);
+      list(m, text);
+      await vi.advanceTimersByTimeAsync(1);
+      await refuse("the database is locked\nat x");
+      const [row] = rows(list(m, text));
+      expect(labelOf(row)).toBe("The columns of shop.orders could not be read");
+      expect(row.detail).toBe("the database is locked · trying again");
+    });
+
+    it("hover, parameter hints and a list item's documentation wait for the read", async () => {
+      const text = "select o.total from orders o";
+      const { m, answer } = await onShop(text);
+      const hover = fake.providers[lang].hover.provideHover(m, pos(m, text.indexOf("total") + 2));
+      await vi.advanceTimersByTimeAsync(1);
+      await answer();
+      expect((await hover).contents.map((c: any) => c.value).join()).toContain("total");
+
+      const from = "select * from ";
+      const second = await onShop(from);
+      const item = list(second.m, from).find((i: any) => labelOf(i) === "orders")!;
+      expect(item.documentation).toBeUndefined();
+      const resolved = completion(lang).resolveCompletionItem(item);
+      await vi.advanceTimersByTimeAsync(1);
+      await second.refuse("no");
+      expect(((await resolved) as any).documentation.value).toContain("could not be read: no");
+    });
+  });
+
   // OPEN-ITEMS 2026-12-08: closesOwnName took a `-`, `(` or `,` inside a closed quoted name for the sign of an unclosed
   // one, so the item replaced the name up to the caret only (`[Email]-mail]`).
   it.each([

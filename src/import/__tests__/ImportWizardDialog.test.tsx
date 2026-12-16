@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createElement } from "react";
 import { useProfiles } from "../../store/profiles";
 import { snapKey, useSnapshots } from "../../store/snapshots";
+import { loadDetails } from "../../store/objectDetails";
 import { useUi } from "../../store/ui";
 
 const m = vi.hoisted(() => ({
@@ -294,6 +295,27 @@ describe("target step", () => {
     fireEvent.click(fixBoxes[0]);
     fireEvent.click(fixBoxes[0]);
     expect(fixBoxes[0].checked).toBe(true);
+  });
+
+  it("existing table of a schema sent by name: its columns are read and offered, or the read's failure is said", async () => {
+    // Completion Phase 2 slice 7 (store/objectDetails.ts).
+    const t = { id: 5, schema: "dbo", name: "t", kind: "table", detailCount: 2 };
+    const key = snapKey("p", "Sales");
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "p", database: "Sales", status: "fresh", version: 1, snapshot: { objects: [t] }, index: { byId: new Map([[5, t]]) } } as never } });
+    const other = m.rpc.getMockImplementation();
+    let failed = false;
+    await toTarget(INS(), TARGET({ tableExists: true }), { table: "t", schema: "dbo" });
+    const answer = m.rpc.getMockImplementation() ?? other;
+    m.rpc.mockImplementation((method: string, p: unknown) => {
+      if (method !== "meta.objects") return answer ? answer(method, p) : Promise.resolve([]);
+      if (!failed) { failed = true; return Promise.reject(new Error("the store is locked")); }
+      return Promise.resolve([{ ...t, detailCount: undefined, columns: [{ name: "id" }, { name: "Amt" }], params: [], indexes: [] }]);
+    });
+    await loadDetails(key, [t as never]);
+    expect(await screen.findByText("The table's columns could not be read: the store is locked")).toBeTruthy();
+    await loadDetails(key, [t as never]);
+    await waitFor(() => expect((screen.getAllByRole("combobox") as HTMLSelectElement[]).some((s) => Array.from(s.options).some((o) => o.value === "Amt"))).toBe(true));
+    expect(screen.queryByText(/columns could not be read/)).toBeNull();
   });
 
   it("existing table: remaps a file column to a table column and re-checks", async () => {

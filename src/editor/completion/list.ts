@@ -206,6 +206,8 @@ export interface ListRow {
   documentation?: string;
   /** Documentation not built yet (Tier1Item.resolveDocumentation). */
   resolveDocumentation?: () => string;
+  /** Documentation whose details are read first (Tier1Item.loadDocumentation). */
+  loadDocumentation?: () => Promise<string>;
   insertText: string;
   /** `insertText` is a snippet. */
   isSnippet?: boolean;
@@ -232,6 +234,7 @@ export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordTe
     detail: item.detail ?? undefined,
     documentation: item.documentation ?? undefined,
     resolveDocumentation: doc,
+    loadDocumentation: "loadDocumentation" in item && !item.documentation ? item.loadDocumentation : undefined,
     insertText: item.insertText ?? (item.kind === "keyword" ? keywordText(item.label) : item.label),
     isSnippet: !!item.isSnippet,
     sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),

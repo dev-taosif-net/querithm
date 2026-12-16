@@ -500,3 +500,33 @@ describe("linked servers, foreign servers and database links", () => {
     expect(found.rows.find((r) => r.t === "header")).toMatchObject({ text: "DATABASE LINKS · 1" });
   });
 });
+
+describe("a schema sent by name (completion Phase 2 slice 7)", () => {
+  const p = profile("a", "pg");
+  const table = obj(1, "public", "orders", "table", { detailCount: 2 });
+  const fn = obj(2, "public", "total", "func", { detailCount: 1 });
+  const e = (error?: string) => entry("a", "AppDb", [table, fn], { index: { details: { want: () => {}, load: async () => undefined, error: () => error } } as never });
+  const keys = [objKey("a", "AppDb", table), objKey("a", "AppDb", fn)];
+  const expanded = new Set([serverKey("a"), dbKey("a", "AppDb"), catKey("a", "AppDb", "tables"), catKey("a", "AppDb", "funcs"), ...keys, `${keys[0]}:columns`, `${keys[1]}:params`]);
+  const build = (x: SnapEntry) => buildTree(input({ profiles: [p], servers: { a: conn("a") }, order: ["a"], expanded, entries: { [x.key]: x } }));
+  const under = (r: ReturnType<typeof buildTree>, key: string) => r.rows.filter((x) => x.parent >= 0 && r.rows[x.parent].key === key);
+
+  it("an open Columns or Parameters folder asks for them, says Loading, and lists them under the same keys", () => {
+    const x = e();
+    const r = build(x);
+    expect(r.needObjects).toEqual([{ snap: x.key, obj: table }, { snap: x.key, obj: fn }]);
+    expect(under(r, `${keys[0]}:columns`)).toMatchObject([{ t: "note", text: "Loading…", busy: true }]);
+    const filled = e();
+    Object.assign(filled.snapshot!.objects[0] = { ...table }, { columns: [col("id"), col("total")], params: [], indexes: [] });
+    Object.assign(filled.snapshot!.objects[1] = { ...fn }, { columns: [], params: [{ name: "a", type: "int", ordinal: 1, output: false, hasDefault: false }], indexes: [] });
+    const then = build({ ...filled, snapshot: { ...filled.snapshot!, objects: [...filled.snapshot!.objects] } });
+    expect(then.needObjects).toEqual([]);
+    expect(under(then, `${keys[0]}:columns`).map((l) => (l as { text: string }).text)).toEqual(["id", "total"]);
+    expect(under(then, `${keys[1]}:params`).map((l) => (l as { text: string }).text)).toEqual(["a"]);
+  });
+
+  it("says why they could not be read, with Retry", () => {
+    const r = build(e("the store is locked"));
+    expect(under(r, `${keys[0]}:columns`)).toMatchObject([{ t: "note", text: "the store is locked", tone: "err" }, { t: "action", action: "retryDetails", obj: table }]);
+  });
+});

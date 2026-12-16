@@ -6,6 +6,7 @@ import { useTabs } from "../store/tabs";
 import { envLabel, sshAccount, useProfiles } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
 import { useSnapshots } from "../store/snapshots";
+import { loadDetails, useDetails } from "../store/objectDetails";
 import { Field, Modal } from "./Modal";
 import { BusyButtonContent, LoadingSkeleton, LoadingStatus, useShowAfter } from "./LoadingStatus";
 import { lazyDialog } from "./LazyDialog";
@@ -589,10 +590,22 @@ export function oracleArguments(params: SnapObject["params"], values: ExecValues
   });
 }
 
-/** Execute a procedure (§10): a parameter form from the cached param rows generates DECLARE/EXEC/SELECT. */
+/** Execute a procedure (§10): the form opens once the routine's parameters are there (a large schema's are read on first use). */
 function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>; close: () => void }) {
   const entry = useSnapshots((s) => s.get(d.profileId, d.database));
-  const obj: SnapObject | undefined = entry?.index?.byId.get(d.objectId);
+  const obj = entry?.index?.byId.get(d.objectId);
+  const { pending, error } = useDetails(entry?.key, obj ? [obj] : []);
+  if (obj && entry && pending) return (
+    <Modal title={`Execute ${obj.schema}.${obj.name}`} onClose={close}
+      footer={error !== undefined && <button className="q-btn" onClick={() => void loadDetails(entry.key, [obj])}>Try again</button>}>
+      {error === undefined ? <LoadingStatus label="Reading the parameters…" /> : <div role="alert" className="text-err">The parameters could not be read: {error}</div>}
+    </Modal>
+  );
+  return <ExecProcForm d={d} close={close} obj={obj} />;
+}
+
+/** A parameter form from the cached param rows generates DECLARE/EXEC/SELECT. */
+function ExecProcForm({ d, close, obj }: { d: Extract<Dialog, { kind: "execProc" }>; close: () => void; obj: SnapObject | undefined }) {
   const engine = useProfiles((s) => s.byId(d.profileId)?.engine);
   const params = obj?.params ?? [];
   // Oracle: an OUT / IN OUT value starts as NULL (ticked); its field gives an IN OUT parameter the value passed in.

@@ -80,6 +80,11 @@ export function commentLine(comment: string | null | undefined): string[] {
   return text ? [`*${mdText(text)}*`] : [];
 }
 
+/** In place of the details of a large schema's object that could not be read (store/objectDetails.ts). */
+export function notRead(error: string): string {
+  return `*Its columns and parameters could not be read: ${mdText(error.split(/[\r\n]/, 1)[0].slice(0, 200))}*`;
+}
+
 /** What else the snapshot knows about an object: an enum's values, a domain's base type, a table's indexes (Phase 1 item 7). */
 export function objectExtras(o: Pick<SnapObject, "kind" | "note" | "members" | "returnType" | "indexes">): string[] {
   const lines: string[] = [];

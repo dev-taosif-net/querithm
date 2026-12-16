@@ -327,6 +327,65 @@ public sealed class MetadataStore(LocalStore store)
         };
     }
 
+    /// <summary>Whether the snapshot holds more details (columns, parameters and indexes) than <paramref name="limit"/>; counts no further than that.</summary>
+    public bool HasMoreDetailsThan(string profileId, string database, int limit)
+    {
+        using var c = store.Open();
+        using var cmd = c.Cmd("""
+            SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM col WHERE profile_id=$p AND database=$d LIMIT $n))
+                 + (SELECT COUNT(*) FROM (SELECT 1 FROM param WHERE profile_id=$p AND database=$d LIMIT $n))
+                 + (SELECT COUNT(*) FROM (SELECT 1 FROM idx WHERE profile_id=$p AND database=$d LIMIT $n))
+            """, null, ("$p", profileId), ("$d", database), ("$n", (long)limit + 1));
+        return Convert.ToInt64(cmd.ExecuteScalar()) > limit;
+    }
+
+    /// <summary>
+    /// The snapshot by name (<see cref="SchemaSnapshot.NamesOnly"/>): each object without the details it has and how many it
+    /// has (<see cref="SnapObject.DetailCount"/>), and every foreign key.
+    /// </summary>
+    public SchemaSnapshot LoadNames(string profileId, string database)
+    {
+        using var c = store.Open();
+        var row = GetSnapshotRow(profileId, database);
+        (string, object?)[] key = [("$p", profileId), ("$d", database)];
+        // Columns win over parameters (a table function has both), and an object with indexes alone still has details.
+        var details = new Dictionary<long, int>();
+        foreach (var sql in new[]
+        {
+            "SELECT object_id, 0 FROM idx WHERE profile_id=$p AND database=$d GROUP BY object_id",
+            "SELECT object_id, COUNT(*) FROM param WHERE profile_id=$p AND database=$d GROUP BY object_id",
+            "SELECT object_id, COUNT(*) FROM col WHERE profile_id=$p AND database=$d GROUP BY object_id",
+        })
+        {
+            using var cmd = c.Cmd(sql, null, key);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) details[r.GetInt64(0)] = r.GetInt32(1);
+        }
+        var one = new Texts();
+        var objects = new List<SnapObject>();
+        using (var cmd = c.Cmd("SELECT object_id, schema_name, name, kind, return_type, parent_object_id, note, spec_object_id, target_object_id, comment IS NOT NULL OR members IS NOT NULL FROM obj WHERE profile_id=$p AND database=$d ORDER BY schema_name, name", null, key))
+        using (var r = cmd.ExecuteReader())
+            while (r.Read())
+            {
+                if (!EnumText.TryParse<ObjectKind>(r.Str(3), out var kind)) continue; // as Load
+                var id = r.GetInt64(0);
+                objects.Add(new SnapObject
+                {
+                    Id = id, Schema = one.Of(r.Str(1) ?? ""), Name = r.Str(2) ?? "", Kind = kind, ReturnType = r.Str(4), ParentObjectId = r.Long(5), Note = r.Str(6),
+                    SpecObjectId = r.Long(7), TargetObjectId = r.Long(8), DetailCount = details.TryGetValue(id, out var n) ? n : r.Bool(9) ? 0 : null,
+                });
+            }
+        var fks = new List<SnapFk>();
+        using (var cmd = c.Cmd("SELECT name, parent_object_id, referenced_object_id, columns_json FROM fk WHERE profile_id=$p AND database=$d", null, key))
+        using (var r = cmd.ExecuteReader())
+            while (r.Read()) fks.Add(ReadFk(r));
+        return new SchemaSnapshot
+        {
+            ProfileId = profileId, Database = database, Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion,
+            Error = row?.Error, Notes = row?.Notes, SearchPath = row?.SearchPath, NameRules = row?.NameRules, Objects = objects.ToArray(), Fks = fks.ToArray(), NamesOnly = true,
+        };
+    }
+
     /// <summary>
     /// One string for equal texts of a snapshot: a schema repeats its column names and types on every table, and each row read
     /// gave a string of its own (100,000 objects of 20 columns: half of the memory their snapshot kept).

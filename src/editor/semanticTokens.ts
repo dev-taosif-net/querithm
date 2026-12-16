@@ -113,9 +113,14 @@ function register(lang: string): void {
  * dropped. The store replaces an entry on every status move (loading, refreshing, error, notes) but keeps its index
  * object then (snapshots.ts), so those ask Monaco nothing again: each refresh re-registers every SQL language.
  */
-export function indexesChanged(next: Readonly<Record<string, { index?: unknown }>>, prev: Readonly<Record<string, { index?: unknown }>>): boolean {
+export function indexesChanged(next: Readonly<Record<string, { index?: { byId?: unknown; details?: unknown } }>>, prev: Readonly<Record<string, { index?: { byId?: unknown; details?: unknown } }>>): boolean {
   if (next === prev) return false;
-  for (const k in next) if (next[k]?.index !== prev[k]?.index) return true;
+  for (const k in next) {
+    const a = next[k]?.index, b = prev[k]?.index;
+    // A large schema's index is copied, with its map of ids, when details of some objects arrive (store/objectDetails.ts):
+    // no name changed.
+    if (a !== b && !(a?.details && a.byId === b?.byId)) return true;
+  }
   for (const k in prev) if (!(k in next) && prev[k]?.index) return true;
   return false;
 }

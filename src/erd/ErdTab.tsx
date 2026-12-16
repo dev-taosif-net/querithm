@@ -5,8 +5,10 @@ import { busyKey, isBusy, trackBusy, useBusyKey } from "../app/busy";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Background, Controls, MiniMap, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import type { SnapObject } from "../ipc/contract";
 import type { ToolTab } from "../store/toolTabs";
 import { useToolTabs } from "../store/toolTabs";
+import { useDetails } from "../store/objectDetails";
 import { toolSession, useToolSnapshot } from "../store/snapshots";
 import { useProfiles } from "../store/profiles";
 import { dialectOf } from "../engines";
@@ -36,6 +38,9 @@ const nodeTypes = { table: TableNodeCard };
 export const MEMORY_GONE =
   "Nothing to draw: an in-memory database exists only in the session of the query tab that opened it, and no open tab holds that session. Open the diagram from a query tab on the database (Ctrl+Shift+E).";
 const COMPACT_ABOVE = 150;
+/** A large schema sent by name: a diagram of more tables than this would read the columns of them all (store/objectDetails.ts). */
+export const MAX_READ_TABLES = 2_000;
+const NONE: SnapObject[] = [];
 
 function cssVar(name: string) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -75,11 +80,22 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
     else base = schemaScope(snap, schema);
     for (const id of extra) base.add(id);
     return base;
-  }, [snap, mode, hops, schema, params.rootId, params.queryTables, extra]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- by the objects: details read for another view change no table
+  }, [snap?.objects, snap?.fks, mode, hops, schema, params.rootId, params.queryTables, extra]);
 
   const [compactChoice, setCompactChoice] = useState<boolean | null>(null);
   const compact = compactChoice ?? ids.size > COMPACT_ABOVE;
-  const graph = useMemo(() => (snap ? buildGraph(snap, ids, compact) : { nodes: [], edges: [] }), [snap, ids, compact]);
+  // A large schema's tables come by name: their columns are read first, and the diagram is laid out once they are in.
+  const tooMany = !!snap?.namesOnly && ids.size > MAX_READ_TABLES;
+  const shown = useMemo(
+    () => (snap?.namesOnly && !tooMany ? [...ids].flatMap((id) => tablesOf(snap).get(id) ?? []) : NONE),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- as above
+    [snap?.objects, ids, tooMany],
+  );
+  const { pending: unread, error: unreadError } = useDetails(entry?.key, shown);
+  const ready = !tooMany && (!unread || unreadError !== undefined);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- as above; `unread`: columns read after a failure
+  const graph = useMemo(() => (snap && ready ? buildGraph(snap, ids, compact) : { nodes: [], edges: [] }), [snap?.objects, snap?.fks, ids, compact, ready, ready && unread]);
 
   useEffect(() => {
     let live = true;
@@ -262,12 +278,19 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
         </div>
       </div>
       <div className="flex-1 min-h-0 relative">
-        {graph.nodes.length === 0 ? (
+        {tooMany ? (
+          <div className="h-full flex items-center justify-center text-muted text-xs">{ids.size.toLocaleString()} tables are too many for one diagram here. Pick a schema, or open the diagram from one table.</div>
+        ) : !ready ? (
+          <div className="h-full flex items-center justify-center"><LoadingStatus label={`Reading the columns of ${unread.toLocaleString()} tables…`} /></div>
+        ) : graph.nodes.length === 0 ? (
           <div className="h-full flex items-center justify-center text-muted text-xs">{mode === "query" ? "The statement at the cursor references no tables of this database." : "No tables here."}</div>
         ) : (
           <>
             {graph.edges.length === 0 && graph.nodes.length > 1 && (
               <div className="absolute z-10 top-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-muted text-[11px]">No foreign keys in this schema</div>
+            )}
+            {unreadError !== undefined && (
+              <div role="alert" className="absolute z-10 bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-err text-[11px]">The columns of {unread.toLocaleString()} tables could not be read: {unreadError}</div>
             )}
             {!positions && <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><LoadingStatus label={`Laying out ${graph.nodes.length} tables…`} /></div>}
             <ReactFlow

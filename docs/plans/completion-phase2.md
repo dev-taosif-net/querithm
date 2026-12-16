@@ -23,7 +23,7 @@ before done, `/review-fix`, and open items written down.
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
 | 7a | A keystroke in a script of 2 MB or more within the 150 ms of §14 #5, on every engine ([detail](#slice-7a--a-keystroke-in-a-script-of-2-mb-or-more)) | Done 2026-12-16 (§14 #5g) |
-| 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
+| 7b | Large-schema mode: 100,000 objects with an unchanged keystroke budget ([detail](#slice-7b--a-schema-of-100000-objects)) | Done 2026-12-16 (§14 #4f, #5h, #9c–#9e) |
 | C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3, C4 and C6 done 2026-12-16; C5 partly done |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
@@ -311,3 +311,19 @@ region around the edit.
 script is still whole (in the background from 2 MB on) and now also cuts the blocks: 2 MB median of three alternating runs
 PostgreSQL 227 → 254 ms, MySQL 388 → 415, Oracle 381 → 391, SQLite 266 → 311 (runs of one build varied by up to 45 %). SQL Server met the target already at 2 MB. What still
 reads the whole script is in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata).
+
+## Slice 7b — a schema of 100,000 objects
+
+**Before** (90,000 tables × 20 columns, 10,000 other objects, 30,000 foreign keys; i5-1335U, other builds running). The
+snapshot was 244 MB of JSON: 5.7 s to load in the sidecar (363 MB kept), 2.56 GB of memory while it was written, 805 ms to
+parse in the webview, 289 MB of its heap. `FROM |` took 48 ms p50 in tier 1 (first 207 ms) and 150–450 ms in tier 2 (p95 to
+1.4 s; SQL Server's first request 9 s). Each keystroke during the first load started a load of its own, and every refresh, also
+one that found nothing new, made the sidecar read the schema again.
+
+**Design.** ARCHITECTURE §9 "Large schemas" and the §16 row: names first, details by object id; names sorted once per snapshot
+in both tiers; equal strings and columns kept once in the sidecar; one load for everyone who asks; an incremental refresh
+patches the snapshot held.
+
+**Result.** 12.5 MB of JSON, read in 477 ms and written in 33 ms, parsed in 35–92 ms, 17 MB of the webview's heap; the sidecar
+keeps 80 MB. Tier 1 `FROM |` p50 1.6–1.9 ms (the names are sorted ahead, about 65 ms); tier 2 p95 at most 84 ms on every
+engine. Details of 200 tables take 9 ms. What is left is in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata).

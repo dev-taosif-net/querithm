@@ -292,15 +292,15 @@ export { RELATION_KINDS };
 export interface FkLookup { byParent: Map<number, SnapFk[]>; byReferenced: Map<number, SnapFk[]> }
 
 /**
- * The foreign keys of an index by table, built once per SchemaIndex (a schema change builds a new index; `fks` is never
+ * The foreign keys of an index by table, built once per list of them (a schema change makes a new list; it is never
  * changed in place): column details and JOIN items asked every FK of the schema for each column or table (completion audit H9).
  */
-const FK_LOOKUP = new WeakMap<SchemaIndex, FkLookup>();
+const FK_LOOKUP = new WeakMap<SchemaIndex["fks"], FkLookup>();
 export function fkLookup(idx: SchemaIndex): FkLookup {
-  let l = FK_LOOKUP.get(idx);
+  let l = FK_LOOKUP.get(idx.fks);
   if (!l) {
     l = { byParent: new Map(), byReferenced: new Map() };
-    for (const fk of idx.fks ?? []) {
+    for (const fk of idx.fks) {
       if (!fk) continue;
       let p = l.byParent.get(fk.parent);
       if (!p) l.byParent.set(fk.parent, (p = []));
@@ -309,7 +309,7 @@ export function fkLookup(idx: SchemaIndex): FkLookup {
       if (!r) l.byReferenced.set(fk.referenced, (r = []));
       r.push(fk);
     }
-    FK_LOOKUP.set(idx, l);
+    FK_LOOKUP.set(idx.fks, l);
   }
   return l;
 }

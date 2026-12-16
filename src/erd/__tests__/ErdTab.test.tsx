@@ -28,7 +28,7 @@ vi.mock("../../ipc/client", () => ({ rpc: m.rpc, onNotify: () => () => {}, shell
 vi.mock("../erdExport", async (orig) => ({ ...(await orig<typeof import("../erdExport")>()), svgToPng: m.svgToPng }));
 vi.mock("../../store/connections", () => ({ useConnections: { getState: () => ({ sessionFor: m.sessionFor }) }, isDisconnected: () => false }));
 
-const { ErdTab, erdColors, erdBench } = await import("../ErdTab");
+const { ErdTab, erdColors, erdBench, MAX_READ_TABLES } = await import("../ErdTab");
 
 function setup(params: Record<string, unknown>, engine: "mssql" | "pg" = "mssql", snapshot = erdSnapshot()) {
   useProfiles.setState({ profiles: [{ id: "p", name: "Prod", engine } as never] });
@@ -252,5 +252,49 @@ describe("ErdTab", () => {
   it("erdColors reads the theme variables", () => {
     document.documentElement.style.setProperty("--q-bg", " #123456 ");
     expect(erdColors().bg).toBe("#123456");
+  });
+});
+
+describe("a schema sent by name (completion Phase 2 slice 7)", () => {
+  const byName = () => {
+    const full = erdSnapshot();
+    const objects = full.objects.map((o) => ({ id: o.id, schema: o.schema, name: o.name, kind: o.kind, ...(o.columns ? { detailCount: o.columns.length } : {}) }));
+    return { full, snapshot: { ...full, namesOnly: true, objects } };
+  };
+  const withIndex = (snapshot: ReturnType<typeof byName>["snapshot"]) => {
+    const key = snapKey("p", "db");
+    const e = useSnapshots.getState().entries[key];
+    useSnapshots.setState({ entries: { [key]: { ...e, index: { byId: new Map(snapshot.objects.map((o) => [o.id, o])) } as never } } });
+  };
+
+  it("reads the columns of the tables shown before it lays them out", async () => {
+    const { full, snapshot } = byName();
+    let answer!: () => void;
+    m.rpc.mockImplementation((method: string, p: { ids: number[] }) => (method === "meta.objects" ? new Promise((resolve) => { answer = () => resolve(full.objects.filter((o) => p.ids.includes(o.id))); }) : Promise.resolve([])));
+    setup({ mode: "schema" }, "mssql", snapshot as never);
+    withIndex(snapshot);
+    expect(screen.getByText(/^Reading the columns of \d+ tables…$/)).toBeTruthy();
+    expect(nodes()).toHaveLength(0);
+    await waitFor(() => expect(m.rpc).toHaveBeenCalledWith("meta.objects", expect.objectContaining({ ids: expect.any(Array) })));
+    answer();
+    await waitFor(() => expect(nodes().length).toBe(full.objects.filter((o) => o.kind === "table").length));
+    expect(screen.queryByText(/Reading the columns/)).toBeNull();
+  });
+
+  it("draws the tables and says why when the columns cannot be read", async () => {
+    const { snapshot } = byName();
+    m.rpc.mockRejectedValue(new Error("the store is locked"));
+    setup({ mode: "schema" }, "mssql", snapshot as never);
+    withIndex(snapshot);
+    expect(await screen.findByText(/could not be read: the store is locked/)).toBeTruthy();
+    await waitFor(() => expect(nodes().length).toBeGreaterThan(0));
+  });
+
+  it("a diagram of a whole large schema is refused with what to do instead", () => {
+    const { snapshot } = byName();
+    const objects = Array.from({ length: MAX_READ_TABLES + 1 }, (_, i) => ({ id: i + 1, schema: "dbo", name: `t${i}`, kind: "table" as const, detailCount: 3 }));
+    setup({ mode: "schema" }, "mssql", { ...snapshot, objects, fks: [] } as never);
+    expect(screen.getByText(/tables are too many for one diagram here\. Pick a schema/)).toBeTruthy();
+    expect(m.rpc).not.toHaveBeenCalled();
   });
 });

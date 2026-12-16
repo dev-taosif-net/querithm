@@ -26,7 +26,8 @@ export const NAME_INDEX_MIN = 2_000;
 /** Sorted names kept per index: the FROM and DML lists, procedures, and the last schemas typed. */
 const MAX_LISTS = 8;
 
-const LISTS = new WeakMap<SchemaIndex, Map<string, NameList>>();
+/** By the index's map of ids, which a copy keeps: an index whose objects got their details (store/objectDetails.ts) has the same names. */
+const LISTS = new WeakMap<SchemaIndex["byId"], Map<string, NameList>>();
 
 /**
  * The `limit` best objects of a slot for the typed word, in no order but with equal names in the index's order: what
@@ -38,8 +39,8 @@ export function bestNames(idx: SchemaIndex, slot: NameSlot, prefix: string, usag
 
 /** Builds a slot's sorted names ahead of the first key typed (100,000 objects: about 100 ms). */
 export function nameList(idx: SchemaIndex, slot: NameSlot): NameList {
-  let lists = LISTS.get(idx);
-  if (!lists) LISTS.set(idx, (lists = new Map()));
+  let lists = LISTS.get(idx.byId);
+  if (!lists) LISTS.set(idx.byId, (lists = new Map()));
   const key = slot.schema === undefined ? slot.id : `${slot.id}\u001f${slot.schema}`;
   let l = lists.get(key);
   if (l) return l;
@@ -236,18 +237,18 @@ function holdsInOrder(name: string, word: string): boolean {
   return true;
 }
 
-const BY_KIND = new WeakMap<SchemaIndex, Map<ObjectKind, SnapObject[]>>();
+const BY_KIND = new WeakMap<SchemaIndex["byId"], Map<ObjectKind, SnapObject[]>>();
 
 /** The index's objects of one kind, in its order, found once per index: a list of functions need not pass 90,000 tables. */
 export function objectsOfKind(idx: SchemaIndex, kind: ObjectKind): readonly SnapObject[] {
-  let m = BY_KIND.get(idx);
+  let m = BY_KIND.get(idx.byId);
   if (!m) {
     m = new Map();
     for (const o of idx.objects) {
       const list = m.get(o.kind);
       if (list) list.push(o); else m.set(o.kind, [o]);
     }
-    BY_KIND.set(idx, m);
+    BY_KIND.set(idx.byId, m);
   }
   return m.get(kind) ?? [];
 }

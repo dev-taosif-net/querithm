@@ -97,13 +97,19 @@ Left open by the change that makes the grid's SQL review the Production confirma
   median 25–31 ms (p95 80 ms), 16 MB 129–171 ms (`GuardedJsonFormatter` reads the message twice: its shape, then the
   request), more than the answer itself now (§14 #5g); the webview's side is not measured. Next: measure `getValue` +
   `JSON.stringify` + the shell's relay at 2 MB, then decide whether a keystroke should send the change only.
-- **2026-12-08 · All engines · M24: the schema snapshot crosses IPC as JSON.** Measured (§14 #9c, `SnapshotPayloadTests`):
-  10,000 tables × 30 columns are 34.6 MiB of JSON, serialized in a median 172 ms in the sidecar; the webview's parse and
-  the > 300-change full reload (`src/store/snapshots.ts`) are not measured. The fix is completion Phase 2 item 7
-  (large-schema mode, [completion-phase2.md](plans/completion-phase2.md#order)). Next: a #9c target with the webview's
-  parse measured, then columns on demand or a columnar snapshot.
+- **2026-12-16 · All engines · leftovers of the large-schema mode (completion Phase 2 slice 7b).** Measured with fake schemas,
+  real SQLite and DuckDB files of a few tables and the webview's code in node; not with the app on a real server of 100,000
+  objects. (1) JOIN items by column name come only from tables whose columns were read, and from the table a column is named
+  after (`customer_id` → customers); tables that refer to this one by name without a foreign key are missing
+  (`nameJoinIndex`, `src/editor/completion/complete.ts`). (2) `DROP INDEX |` without a table lists only the indexes of tables
+  read so far. (3) The ER diagram refuses more than 2,000 tables of such a schema. (4) On the webview's main thread at 100,000
+  objects: one changed object rebuilds the index (about 110 ms), and an Explorer folder with 90,000 rows open is rebuilt at
+  every store change (52 ms, `buildTree`); the object palette makes an item of every object per key typed
+  (`src/app/Palette.tsx`, not measured). (5) The first full refresh writes `store.db` in about 15 s (170 MB) and the sidecar's
+  first load takes 6–7 s, in which tier 2 does not answer. Next: a UI smoke run on a generated database of 100,000 tables,
+  then (4) by its numbers.
 - **2026-12-07 · MySQL / MariaDB · scoped find usages: three shapes left.** `INSERT INTO t (a) SELECT … UNION SELECT … ON DUPLICATE KEY UPDATE a = 1` gives the UPDATE list's `a` to the last operand's table (`StatementScope.OwnerLevels`); the row alias `INSERT … VALUES (…) AS new ON DUPLICATE KEY UPDATE c = new.c` and `DELETE FROM a USING t a …` are not read. Next: a `ScopedReferenceTests` case each.
-- **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c and 1d and items 2–7 are
+- **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c and 1d and items 2–6 are
   open: [completion-phase2.md](plans/completion-phase2.md#order).
 - **2026-12-07 · SQL Server, MySQL / MariaDB, Oracle · `new AS old` in a recreated view not run on a server.** The rewrite is unit-tested per engine (`RenameOutputColumnTests`) and runs on DuckDB files; no integration case runs the script where a second view reads the renamed column of the first, nor MySQL's own-alias union view. The rename preview's time is not measured either (it reads each recreated view's text twice more). Next: a case per engine in `MySqlRefactorTests`, `OracleRefactorTests` and `RefactorIntegrationTests`; time `refactor.previewRename` of a column read by 150 views and add a §14 row.
 - **2026-12-06 · DuckDB · a rename leaves the macros that name the old name broken (parameter defaults).**

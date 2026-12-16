@@ -124,6 +124,12 @@ describe("semantic tokens provider", () => {
     spy.mockRestore();
   });
 
+  it("indexesChanged: details read for a large schema's tables change no name", () => {
+    const byId = new Map(), details = {};
+    expect(ST.indexesChanged({ x: { index: { byId, details } } }, { x: { index: { byId, details } } })).toBe(false);
+    expect(ST.indexesChanged({ x: { index: { byId: new Map(), details } } }, { x: { index: { byId, details } } })).toBe(true);
+  });
+
   it("indexesChanged: replaced, added or dropped indexes only", () => {
     const a = { index: {} }, b = { index: {} };
     expect(ST.indexesChanged({ x: a }, { x: a })).toBe(false);

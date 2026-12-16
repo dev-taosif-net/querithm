@@ -34,8 +34,8 @@ public sealed class MetadataRpcBoundsTests
     {
         var (metadata, _, _, profileId) = Services();
         Assert.Empty(metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = Ids(300) }));
-        Assert.Empty(metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxObjectIds) }));
-        Assert.Throws<QuerithmException>(() => metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxObjectIds + 1) }));
+        Assert.Empty(metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxDetailIds) }));
+        Assert.Throws<QuerithmException>(() => metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxDetailIds + 1) }));
         Assert.Throws<QuerithmException>(() => metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = "db", Ids = null! }));
         Assert.Throws<QuerithmException>(() => metadata.Objects(new ObjectsParams { ProfileId = profileId, Database = new string('d', 2000), Ids = [1] }));
         Assert.Throws<QuerithmException>(() => metadata.Objects(new ObjectsParams { ProfileId = new string('p', 2000), Database = "db", Ids = [1] }));
@@ -46,8 +46,8 @@ public sealed class MetadataRpcBoundsTests
     {
         // §13 rule 13 names meta.foreignKeys too; until M12 nothing tested it.
         var (metadata, _, _, profileId) = Services();
-        Assert.Empty(metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxObjectIds) }));
-        var big = Assert.Throws<QuerithmException>(() => metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxObjectIds + 1) }));
+        Assert.Empty(metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxDetailIds) }));
+        var big = Assert.Throws<QuerithmException>(() => metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = "db", Ids = Ids(MetadataService.MaxDetailIds + 1) }));
         Assert.Equal("invalid", big.Code);
         Assert.Throws<QuerithmException>(() => metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = "db", Ids = null! }));
         Assert.Throws<QuerithmException>(() => metadata.ForeignKeys(new ForeignKeysParams { ProfileId = profileId, Database = new string('d', 2000), Ids = [1] }));

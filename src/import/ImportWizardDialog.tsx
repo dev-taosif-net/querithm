@@ -12,6 +12,7 @@ import { ServerChip } from "../app/EnvTag";
 import { ask, toast, useUi, type Dialog } from "../store/ui";
 import { useProfiles } from "../store/profiles";
 import { engineTraits, knownEngine } from "../engines";
+import { useDetails } from "../store/objectDetails";
 import { heldSession, loginSchemaOf, useSnapshots, useToolSnapshot } from "../store/snapshots";
 import { closeImportSession, executeGuarded, openImportSession, pickImportFile, type PickedFile } from "./importActions";
 import { forgetUncertainImport, markUncertainImport, uncertainImport } from "./uncertainImports";
@@ -288,10 +289,13 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
     void check(next);
   };
 
-  const targetColumns = useMemo(() => {
-    const o = (snap?.snapshot?.objects ?? []).find((x) => x.kind === "table" && x.schema.toLowerCase() === schema.toLowerCase() && x.name.toLowerCase() === table.toLowerCase());
-    return o?.columns?.map((c) => c.name) ?? [];
-  }, [snap, schema, table]);
+  const targetTable = useMemo(
+    () => (snap?.snapshot?.objects ?? []).find((x) => x.kind === "table" && x.schema.toLowerCase() === schema.toLowerCase() && x.name.toLowerCase() === table.toLowerCase()),
+    [snap?.snapshot?.objects, schema, table],
+  );
+  const targetDetails = useDetails(snap?.key, targetTable ? [targetTable] : []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `snap`: a large schema's table gets its columns in place
+  const targetColumns = useMemo(() => targetTable?.columns?.map((c) => c.name) ?? [], [targetTable, snap]);
 
   const pct = progress && progress.totalBytes > 0 ? Math.min(100, Math.round((progress.bytesProcessed / progress.totalBytes) * 100)) : null;
 
@@ -468,6 +472,10 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
               <textarea className="q-input w-full h-40 q-mono text-[11px]" disabled={settling} value={ddl} onChange={(e) => setDdl(e.target.value)} spellCheck={false} />
             </>
           ) : (
+            <>
+            {targetDetails.pending > 0 && (targetDetails.error === undefined
+              ? <LoadingStatus label="Reading the table's columns…" />
+              : <div role="alert" className="text-err">The table's columns could not be read: {targetDetails.error}</div>)}
             <table className="w-full text-[11px]">
               <thead className="text-muted text-left"><tr><th className="font-normal">File column</th><th className="font-normal">Table column</th></tr></thead>
               <tbody>
@@ -484,6 +492,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
                 ))}
               </tbody>
             </table>
+            </>
           )}
           {target && target.verdicts.length > 0 && (
             <div className="space-y-1">

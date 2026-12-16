@@ -3,6 +3,8 @@ import type { CompletionItem, CompletionKind, Dialect, Engine } from "../ipc/con
 import { rpc } from "../ipc/client";
 import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
 import type { SchemaIndex } from "./completion/types";
+import { readPending } from "./statementDetails";
+import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf } from "./completion/complete";
 import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
@@ -28,7 +30,7 @@ import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
-import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
+import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
@@ -412,6 +414,8 @@ const untrusted = (value: string): monaco.IMarkdownString => ({ value, isTrusted
 
 /** Documentation built when Monaco shows an item's details (resolveCompletionItem): items past the first rows of a long list. */
 const lazyDocs = new WeakMap<monaco.languages.CompletionItem, () => string>();
+/** The same for a large schema's objects, whose columns are read first (complete.ts Cand.later). */
+const laterDocs = new WeakMap<monaco.languages.CompletionItem, () => Promise<string>>();
 
 export function resolveCompletionItem(item: monaco.languages.CompletionItem): monaco.languages.CompletionItem {
   const doc = lazyDocs.get(item);
@@ -421,6 +425,12 @@ export function resolveCompletionItem(item: monaco.languages.CompletionItem): mo
   // a screen reader on, plain text instead; the pane shows it as text.
   if (item.documentation && typeof item.documentation !== "string" && screenReaderOn()) item.documentation = plainText(item.documentation.value);
   return item;
+}
+
+/** resolveCompletionItem, after the read an item's documentation waits for. */
+export function resolveItem(item: monaco.languages.CompletionItem): monaco.languages.CompletionItem | Promise<monaco.languages.CompletionItem> {
+  const later = item.documentation ? undefined : laterDocs.get(item);
+  return later ? later().then((text) => { item.documentation = untrusted(text); return resolveCompletionItem(item); }) : resolveCompletionItem(item);
 }
 
 /** Whether the editor with text focus has Monaco's screen-reader mode on (accessibilitySupport, detected or set). */
@@ -453,6 +463,7 @@ function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.Completi
       : { id: "querithm.noteUsage", title: "", arguments: [row.usageKey, ...(usageScope ?? [])] },
   };
   if (row.resolveDocumentation && !row.documentation) lazyDocs.set(out, row.resolveDocumentation);
+  if (row.loadDocumentation && !row.documentation) laterDocs.set(out, row.loadDocumentation);
   return out;
 }
 
@@ -566,7 +577,15 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
     others.forEach((row, n) => merged.set(`status:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
     if (!named) statusOnTop.add(model);
   }
-  const shows = listed || !!status || others.length > 0 || postfix.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
+  // So is a large schema's table whose columns are not read yet (store/objectDetails.ts); tier 2 has them, so the row goes
+  // once its answer lists some.
+  const unreadRows = typed || exact?.some((i) => i.kind === "column") ? [] : detailRows(result.pending ?? [], insert);
+  if (unreadRows.length) {
+    const named = [...merged.values()].some((i) => i.kind === monaco.languages.CompletionItemKind.Field);
+    unreadRows.forEach((row, n) => merged.set(`details:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
+    if (!named) statusOnTop.add(model);
+  }
+  const shows = listed || !!status || others.length > 0 || unreadRows.length > 0 || postfix.length > 0 || snippets.some((s) => showsSnippet(s, result.context.prefix));
   if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows, !answers && words.length > 0);
   else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
@@ -612,6 +631,18 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
 
 /** Past this many databases not read yet, one row speaks for all of them. */
 const OTHER_DATABASE_ROWS = 2;
+
+/** Why a large schema's columns (parameters, indexes) are missing from the list: being read, or why they could not be. */
+function detailRows(pending: readonly { name: string; what: string; error?: string }[], range: monaco.IRange): monaco.languages.CompletionItem[] {
+  return pending.slice(0, OTHER_DATABASE_ROWS).map(({ name, what, error }) => {
+    const label = error === undefined ? `Reading the ${what} of ${name}…` : `The ${what} of ${name} could not be read`;
+    const detail = error === undefined ? "they appear when they arrive" : `${error.split(/[\r\n]/, 1)[0].slice(0, 160)} · trying again`;
+    return {
+      label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
+      insertText: "", filterText: label, sortText: "!", range,
+    };
+  });
+}
 
 /**
  * Why the columns of tables in other databases are missing from the list (completion Phase 2 C6): their schema is being
@@ -682,13 +713,20 @@ function librarySnippets(dialect: Dialect, text: string, wordStart: number, offs
 /** A library snippet counts no use and replaces only what was typed. */
 const snippetItem = (row: ListRow, range: monaco.IRange): monaco.languages.CompletionItem => ({ ...toMonaco(row, range), command: undefined });
 
-function provideHover(model: monaco.editor.ITextModel, position: monaco.Position): monaco.languages.Hover | null {
+function provideHover(model: monaco.editor.ITextModel, position: monaco.Position): monaco.languages.Hover | null | Promise<monaco.languages.Hover | null> {
   const ctx = docContext(model);
   if (!ctx) return null;
   const offset = model.getOffsetAt(position);
   const text = model.getValue();
   const used = useSchemaAt(ctx, text, offset); // M6: a USE above the hovered name
   const schema = used ? used.schema : ctx.schema;
+  // A large schema's tables: what the name is (a column of which one) and what it has are read first.
+  const reading = readPending(text, [offset], ctx.dialect, () => schema);
+  if (reading) return reading.then((error) => hoverOf(text, offset, ctx, schema, error));
+  return hoverOf(text, offset, ctx, schema);
+}
+
+function hoverOf(text: string, offset: number, ctx: DocContext, schema: SchemaIndex | null, error?: string): monaco.languages.Hover | null {
   const r = resolveObjectAt(text, offset, ctx.dialect, schema);
   if (!r) return null;
   const lines: string[] = [];
@@ -700,6 +738,7 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
   } else if (r.object) {
     const o = r.object;
     lines.push(objectHeader(o), ...commentLine(o.comment));
+    if (error !== undefined && detailsPending(o)) lines.push(notRead(error));
     if (o.params?.length) {
       lines.push(mdFence("sql", o.params.map(paramText).join(",\n") + (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : "")));
     } else if (o.returnType && o.kind !== "type") lines.push(`returns ${mdCode(o.returnType)}`);
@@ -837,7 +876,7 @@ export function installProviders() {
     monaco.languages.registerCompletionItemProvider(lang, {
       triggerCharacters: triggerCharacters(d),
       provideCompletionItems: (model, position, context) => provideCompletion(model, position, context),
-      resolveCompletionItem: (item) => resolveCompletionItem(item),
+      resolveCompletionItem: (item) => resolveItem(item),
     });
     monaco.languages.registerHoverProvider(lang, { provideHover: (model, position) => provideHover(model, position) });
     monaco.languages.registerFoldingRangeProvider(lang, {
@@ -919,6 +958,8 @@ export function installProviders() {
         const text = model.getValue();
         const offset = model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
         const exp = expandWildcardAtOffset(text, offset, ctx.dialect, schemaAtOffset(ctx, text, offset));
+        // Offered once the columns are there: a large schema's are read now, and Monaco asks again at the next cursor move.
+        if (!exp && text.slice(Math.max(0, offset - 1), offset + 1).includes("*")) void readPending(text, [offset], ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
         if (!exp) return { actions: [], dispose() {} };
         const start = model.getPositionAt(exp.start);
         const end = model.getPositionAt(exp.end);
@@ -962,6 +1003,9 @@ export function installProviders() {
         const text = model.getValue();
 
         const used = useSchemaAt(ctx, text, offset); // M6: a USE above the cursor
+        // A large schema's table or routine: its columns or parameters are read first; tier 2 answers where they cannot be.
+        await readPending(text, [offset], ctx.dialect, () => (used ? used.schema : ctx.schema));
+        if (token?.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) return null;
         const t1 = tier1SignatureHelp(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
 
         if (t1) {

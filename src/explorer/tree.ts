@@ -3,6 +3,8 @@
 // reconnects after an engine restart — keeps its place, its expansion and its selection. Per-snapshot buckets (kind,
 // schema, lowercased names, triggers by table) are built once per snapshot object, so a rebuild costs the rows shown.
 import type { Engine, EnvironmentKind, LinkedCatalogInfo, LinkedServerInfo, LinkedTableInfo, ObjectDetails, ObjectKind, Profile, SnapObject } from "../ipc/contract";
+import { detailsPending } from "../ipc/snapObject";
+import type { ObjectDetailsSource } from "../editor/completion/types";
 import type { ServerConn } from "../store/connections";
 import type { LinkedCatalogsEntry, LinkedServersEntry, LinkedTablesEntry } from "../store/linkedServers";
 import { linkedCatalogKey, linkedTableKey } from "../store/linkedServers";
@@ -128,6 +130,8 @@ export interface TreeInput {
 
 export interface TreeResult {
   rows: TreeRow[];
+  /** Objects of a large schema in an open Columns / Parameters folder whose details are not read yet (store/objectDetails.ts). */
+  needObjects: { snap: string; obj: SnapObject }[];
   /** Expanded Keys / Indexes folders whose details are missing or older than the snapshot. */
   needDetails: { key: string; profileId: string; db: string; obj: SnapObject }[];
   /** Expanded databases in view whose catalog was never read: only those, not every restored key (lazy, §10). */
@@ -228,7 +232,10 @@ export const catKey = (profileId: string, db: string, cat: CatId, schema?: strin
 export function objKey(profileId: string, db: string, o: SnapObject, parent?: SnapObject): string {
   const base = `o:${profileId}:${db}:${o.kind}:${o.schema}.${o.name}`;
   if (o.kind === "trigger") return `${base}@${parent ? `${parent.schema}.${parent.name}` : (o.parentObjectId ?? "")}`;
-  if ((o.kind === "func" || o.kind === "tvf" || o.kind === "proc") && o.params?.length) return `${base}(${o.params.map((p) => p.type).join(",")})`;
+  const routine = o.kind === "func" || o.kind === "tvf" || o.kind === "proc";
+  // A large schema's routine: its parameters come later, and its key (what is expanded) must not change with them.
+  if (routine && o.detailCount != null) return `${base}#${o.id}`;
+  if (routine && o.params?.length) return `${base}(${o.params.map((p) => p.type).join(",")})`;
   return base;
 }
 
@@ -286,7 +293,7 @@ export function orderedServers(i: Pick<TreeInput, "profiles" | "servers" | "orde
 
 export function buildTree(i: TreeInput): TreeResult {
   const rows: TreeRow[] = [];
-  const need: Need = { details: [], catalog: [], linkedServers: [], linkedCatalogs: [], linkedTables: [] };
+  const need: Need = { objects: [], details: [], catalog: [], linkedServers: [], linkedCatalogs: [], linkedTables: [] };
   const add = (r: TreeRow) => rows.push(r) - 1;
   const servers = orderedServers(i);
   const collapsedGroups = i.collapsedGroups ?? new Set<string>();
@@ -307,7 +314,7 @@ export function buildTree(i: TreeInput): TreeResult {
   addServers(i, rows, need, servers.slice(at), 0, -1, undefined);
   numberSiblings(rows);
   return {
-    rows, needDetails: need.details, needCatalog: need.catalog,
+    rows, needObjects: need.objects, needDetails: need.details, needCatalog: need.catalog,
     needLinkedServers: need.linkedServers, needLinkedCatalogs: need.linkedCatalogs, needLinkedTables: need.linkedTables,
     shown: servers.map((p) => p.id),
   };
@@ -475,6 +482,7 @@ function addServerObjects(i: TreeInput, rows: TreeRow[], need: Need, p: Profile,
 }
 
 interface Need {
+  objects: TreeResult["needObjects"];
   details: TreeResult["needDetails"];
   catalog: TreeResult["needCatalog"];
   linkedServers: TreeResult["needLinkedServers"];
@@ -542,7 +550,7 @@ function addDb(i: TreeInput, rows: TreeRow[], need: Need, p: Profile, db: string
   if (!objects.length) return void add({ t: "note", key: `${key}:reading`, level: child, parent: dIdx, expandable: false, expanded: false, text: state === "ok" ? "No objects" : "Reading the catalog…", tone: "muted", busy: state !== "ok" });
   const b = bucketsOf(objects);
   const engine = p.engine;
-  const ctx: DbCtx = { i, rows, need: need.details, p, db, b, engine, keys: new Set() };
+  const ctx: DbCtx = { i, rows, need: need.details, needObjects: need.objects, entryKey: entry!.key, details: entry!.index?.details, p, db, b, engine, keys: new Set() };
   if (i.schemaGroups.includes(schemaGroupKey(p.id, db))) {
     const dflt = defaultSchema(engine);
     const schemas = [...b.bySchema.keys()].filter((s) => i.kind === "all" || hasKind(b.bySchema.get(s), i.kind)).sort((a, c) => (a === dflt ? -1 : c === dflt ? 1 : a.localeCompare(c, undefined, { sensitivity: "base" })));
@@ -575,6 +583,8 @@ interface DbCtx {
   /** Object keys used so far: a name-key collision (PostgreSQL `f(a int, OUT b int)` beside `f(a int, b int)`) gets the
    *  object id appended, so React keys and expansion stay one per object. */
   keys: Set<string>;
+  /** The entry's key, for the objects whose columns or parameters are not read yet, and where those come from. */
+  needObjects: TreeResult["needObjects"]; entryKey: string; details: ObjectDetailsSource | undefined;
 }
 
 function addCats(c: DbCtx, m: Map<ObjectKind, SnapObject[]> | undefined, schema: string | undefined, level: number, parent: number, nonEmptyOnly = false) {
@@ -642,6 +652,14 @@ function addSub(c: DbCtx, o: SnapObject, sub: Sub, oKey: string, sk: string, lev
   const leaf = (k: string, text: string, detail: string | undefined, icon: string, tone: string, extra: Partial<RowOf<"leaf">> = {}) =>
     add({ t: "leaf", key: `${sk}:${k}`, level, parent, expandable: false, expanded: false, text, detail, icon, tone, ...extra });
   const note = (text: string, tone: "muted" | "err" = "muted", busy = false) => add({ t: "note", key: `${sk}:note`, level, parent, expandable: false, expanded: false, text, tone, busy });
+  if (detailsPending(o) && (sub === "members" || sub === "columns" || sub === "params")) {
+    // A large schema's object came by name (completion Phase 2 slice 7): read now that somebody looks.
+    c.needObjects.push({ snap: c.entryKey, obj: o });
+    const error = c.details?.error(o);
+    if (error === undefined) return void note("Loading…", "muted", true);
+    note(error, "err");
+    return void add({ t: "action", key: `${sk}:retry`, level, parent, expandable: false, expanded: false, action: "retryDetails", label: "Retry", profileId: p.id, db, objKey: oKey, obj: o });
+  }
   if (sub === "members") {
     (o.members ?? []).forEach((m, n) => leaf(`m${n}`, m, undefined, / RETURN /.test(m) ? "func" : "proc", "muted"));
     note(o.members?.length ? PACKAGE_MEMBERS_NOTE : "No members");

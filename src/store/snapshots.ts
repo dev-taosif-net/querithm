@@ -11,6 +11,8 @@ import { profileDialect as dialectOf, useProfiles } from "./profiles";
 import { isDisconnected, useConnections } from "./connections";
 import { useLinkedServers } from "./linkedServers";
 import { useTabs, type TabState } from "./tabs";
+import { detailsError, forgetDetails, loadDetails, wantDetails } from "./objectDetails";
+import { NAME_INDEX_MIN } from "../editor/completion/nameIndex";
 
 /**
  * Cached schema per (profile, database), used by tier-1 completion and the explorer (§9, §8 Lazy explorer). A tab on a
@@ -374,14 +376,31 @@ function refreshBorrowed(): void {
 /** Tests only: how many databases are held only for a script's names. */
 export const otherDatabasesHeld = () => borrowed.size;
 
-/** The completion index of a snapshot, with the way to the connection's other databases (none on a file's own session). */
-function indexOf(snap: SchemaSnapshot, profileId: string): SchemaIndex {
+/**
+ * The completion index of an entry's snapshot, with the way to the connection's other databases (none on a file's own
+ * session) and, for a schema sent by name, to the details of its objects.
+ */
+function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId">): SchemaIndex {
+  const { key, profileId } = entry;
   const idx = buildSchemaIndex(snap, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
   if (!isLocalEngine(useProfiles.getState().byId(profileId)?.engine)) {
     idx.otherDatabase = otherDatabaseOf(profileId);
     idx.namesDatabases = (databases) => nameDatabases(profileId, databases);
   }
+  if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), load: (objects) => loadDetails(key, objects) };
+  if (idx.objects.length >= NAME_INDEX_MIN) warmSoon(key, idx);
   return idx;
+}
+
+/**
+ * Sorts a large schema's names (about 100 ms for 100,000) a moment after they came, so the first key typed after FROM does
+ * not pay for it. Only for the index still held then: a schema that changes again meanwhile is sorted once.
+ */
+function warmSoon(key: string, idx: SchemaIndex): void {
+  const held = () => useSnapshots.getState().entries[key]?.index?.byId === idx.byId;
+  setTimeout(() => {
+    if (held()) void import("../editor/completion/complete").then((m) => { if (held()) m.warmNames(idx); }).catch(() => { /* the first key sorts them */ });
+  }, 200);
 }
 
 interface SnapStore {
@@ -439,6 +458,7 @@ const forgetKey = (k: string) => {
   refreshSeq.delete(k);
   updating.delete(k);
   borrowed.delete(k);
+  forgetDetails(k);
 };
 
 /** Tests only: how many entries the load sequence remembers. */
@@ -452,7 +472,6 @@ const succeeded = (e: SnapEntry): SnapEntry => {
 
 export const useSnapshots = create<SnapStore>((set, get) => {
   const put = (e: SnapEntry) => set((s) => ({ entries: { ...s.entries, [e.key]: e } }));
-  const index = (snap: SchemaSnapshot) => indexOf(snap, snap.profileId);
 
   return {
     entries: {},
@@ -482,10 +501,11 @@ export const useSnapshots = create<SnapStore>((set, get) => {
         const now = get().entries[k];
         if (!now || isDisconnected(profileId) || overtaken()) return; // forgotten (disconnected, session closed), or overtaken
         checkedAt.set(k, Date.now());
+        forgetDetails(k, true); // of the objects this snapshot replaces
         // The engine's last refresh failed and nothing was ever read: retried like a failed load (M21), not left empty.
         const failed = snapshot.status === "error" && !snapshot.objects?.length;
         put({
-          key: k, ...scope, status: snapshot.status, snapshot, index: index(snapshot), version: (now.version ?? 0) + 1, error: snapshot.error,
+          key: k, ...scope, status: snapshot.status, snapshot, index: indexOf(snapshot, { key: k, profileId }), version: (now.version ?? 0) + 1, error: snapshot.error,
           ...(failed ? { failedAt: Date.now(), retries: (prev?.failedAt !== undefined ? (prev.retries ?? 0) + 1 : 0) } : {}),
         });
       } catch (e) {
@@ -690,7 +710,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
       const searchPath = pathOf(e, cur.snapshot?.searchPath);
       const snapshot = cur.snapshot && { ...cur.snapshot, notes: notesOf(e, cur.snapshot.notes), searchPath };
       const index = snapshot && !samePath(cur.snapshot?.searchPath, searchPath)
-        ? indexOf(snapshot, profileId)
+        ? indexOf(snapshot, cur)
         : cur.index;
       return { entries: { ...s.entries, [k]: { ...succeeded(cur), status, snapshot, index, version: cur.version + 1 } } };
     });
@@ -722,13 +742,15 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   const base = now.snapshot ?? entry.snapshot;
   const removed = new Set<number>(e.removedIds ?? []);
   const drop = new Set<number>([...removed, ...ids]);
+  // In a schema sent by name a whole object says so too: its count keeps its place in the explorer (tree.ts objKey).
+  if (base.namesOnly) for (const o of changed) o.detailCount = o.columns?.length || o.params?.length || (o.indexes?.length || o.members?.length || o.comment ? 0 : null);
   const objects = base.objects.filter((o) => !drop.has(o.id)).concat(changed);
   objects.sort((a, b) => (a.schema + "." + a.name).localeCompare(b.schema + "." + b.name));
   // An FK belongs to the table it is declared on: a changed or removed table's FKs are replaced, and one that points at a
   // removed table goes too.
   const fks = base.fks.filter((f) => !drop.has(f.parent) && !removed.has(f.referenced)).concat(changedFks);
   const snapshot: SchemaSnapshot = { ...base, objects, fks, status, notes: notesOf(e, base.notes), searchPath: pathOf(e, base.searchPath) };
-  const idx = indexOf(snapshot, profileId);
+  const idx = indexOf(snapshot, now);
   useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: { ...succeeded(s.entries[k]), snapshot, index: idx, status, version: s.entries[k].version + 1 } } } : s));
 }
 

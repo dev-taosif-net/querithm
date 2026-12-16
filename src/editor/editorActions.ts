@@ -3,7 +3,9 @@
 import { editorForTab, focusedEditor, getModel } from "./editors";
 import type { monaco } from "./monaco";
 import { columnsInsertion, identifierAt, resolveObjectAt } from "./completion";
-import { docContext, schemaAtOffset, useSchemaAt } from "./providers";
+import { docContext, schemaAtOffset, useSchemaAt, type DocContext } from "./providers";
+import { readPending } from "./statementDetails";
+import { getStream } from "./completion/lexer";
 import { openDefinition } from "../app/actions";
 import { useTabs } from "../store/tabs";
 import { ask, toast } from "../store/ui";
@@ -41,6 +43,7 @@ export async function goToDefinition(tabId: string) {
   const offset = model.getOffsetAt(pos);
   // A USE above the name (M6): the object is that database's (review 2026-12-03).
   const used = useSchemaAt(ctx, text, offset);
+  await readPending(text, [offset], ctx.dialect, () => (used ? used.schema : ctx.schema)); // whose column the name is, in a large schema
   const r = resolveObjectAt(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
   // `otherdb.t` (completion Phase 2 C6): the object is that database's, whatever the tab's holds under the name.
   const database = r?.elsewhere?.database ?? (used ? used.database : ctx.database);
@@ -104,6 +107,8 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, _
   if (!ctx) return;
   const text = model.getValue();
   const at = model.getOffsetAt(pos);
+  if (await unread(text, [at], ctx)) return;
+  if (model.isDisposed() || ed.getModel() !== model || model.getValue() !== text) return; // typed on while the columns were read
   const choices = columnChoices(text, at, ctx.dialect, schemaAtOffset(ctx, text, at));
   if (!choices) return toast("info", "No table at the cursor whose columns are known: pick columns inside a statement with a FROM, or an INSERT's column list.");
   const version = model.getVersionId();
@@ -149,14 +154,27 @@ export function pickColumns(tabId: string) {
   void pickColumnsIn(focusedEditor() ?? editorForTab(tabId));
 }
 
+/**
+ * Reads the columns a large schema's tables at the offsets came without (statementDetails.ts). True when some could not be
+ * read: that is said, and the action does not go on as if the tables had none.
+ */
+async function unread(text: string, offsets: readonly number[], ctx: DocContext): Promise<boolean> {
+  const reading = readPending(text, offsets, ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
+  const error = reading && await reading;
+  if (error !== undefined) toast("error", `The columns could not be read: ${error}`);
+  return error !== undefined;
+}
+
 /** Item 8: every `*` of the script that expands, in one undoable edit. */
-export function expandAllWildcardsInScript(tabId: string) {
+export async function expandAllWildcardsInScript(tabId: string) {
   const ed = editorForTab(tabId);
   const model = getModel(tabId);
   if (!ed || !model) return;
   const ctx = docContext(model);
   if (!ctx) return;
   const text = model.getValue();
+  if (await unread(text, getStream(text, ctx.dialect).code.filter((t) => t.value === "*").map((t) => t.start), ctx)) return;
+  if (model.isDisposed() || model.getValue() !== text) return;
   const all = expandAllWildcards(text, ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
   if (!all.length) return toast("info", "No wildcard '*' in this script expands (its tables are not in the loaded schema).");
   ed.pushUndoStop();
@@ -169,7 +187,7 @@ export function expandAllWildcardsInScript(tabId: string) {
   toast("info", `Expanded ${all.length} wildcard${all.length === 1 ? "" : "s"}.`);
 }
 
-export function expandWildcardAtCursor(tabId: string) {
+export async function expandWildcardAtCursor(tabId: string) {
   const ed = editorForTab(tabId);
   const model = getModel(tabId);
   const pos = ed?.getPosition();
@@ -178,6 +196,8 @@ export function expandWildcardAtCursor(tabId: string) {
   if (!ctx) return;
   const text = model.getValue();
   const at = model.getOffsetAt(pos);
+  if (await unread(text, [at], ctx)) return;
+  if (model.isDisposed() || model.getValue() !== text) return;
   const exp = expandWildcardAtOffset(text, at, ctx.dialect, schemaAtOffset(ctx, text, at));
   if (!exp) return toast("info", "No wildcard '*' to expand at cursor.");
   const start = model.getPositionAt(exp.start);

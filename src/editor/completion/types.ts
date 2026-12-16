@@ -121,7 +121,19 @@ export interface CursorContext {
 export type NameMatch = "exact" | "exactTables" | "ignoreCase";
 
 /** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
+/** The way to the details of a large schema's objects (SchemaSnapshot.namesOnly; store/objectDetails.ts). */
+export interface ObjectDetailsSource {
+  /** Asks for the details of the objects that have none yet; never waits, and may be called on every keystroke. */
+  want(objects: Iterable<SnapObject>): void;
+  /** Why an object's details could not be read; undefined while they are on their way. */
+  error(o: SnapObject): string | undefined;
+  /** Asks for them now, a failed read again too, and resolves once each is read or has failed (with the first error). */
+  load(objects: readonly SnapObject[]): Promise<string | undefined>;
+}
+
 export interface SchemaIndex {
+  /** Set for a schema sent by name: an object's columns, parameters and indexes are read when something asks (snapObject.ts detailsPending). */
+  details?: ObjectDetailsSource;
   profileId: string;
   database: string;
   dialect: Dialect;
@@ -180,6 +192,8 @@ export interface Tier1Item {
    * it when Monaco shows the item's details (completion audit 2026-11-25, H9).
    */
   resolveDocumentation?: () => string;
+  /** The documentation of a large schema's object, whose details are read first (SchemaIndex.details); says so when they cannot be. */
+  loadDocumentation?: () => Promise<string>;
   kind: CompletionKind;
   detail?: string;
   /** Text inserted; defaults to label. Snippet syntax when isSnippet. */
@@ -232,6 +246,8 @@ export interface CompletionResult {
   unread?: string[];
   /** The cursor follows the dot after a finished operand or a table's name: what postfix completion can make of it (postfix.ts). */
   postfix?: Postfix;
+  /** Tables and routines the list needs whose details (a large schema's, SchemaIndex.details) are not read yet, with why where that failed. */
+  pending?: { name: string; what: "columns" | "parameters" | "indexes"; error?: string }[];
 }
 
 export type { SchemaSnapshot };

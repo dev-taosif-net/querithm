@@ -18,6 +18,7 @@ vi.mock("../../editor/editors", () => ({ editorForTab: (id: string) => m.editors
 vi.mock("../../editor/monaco", () => ({ monaco: { editor: { MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, GUTTER_LINE_NUMBERS: 3, CONTENT_TEXT: 6 } } } }));
 
 const { startDebug } = await import("../startDebug");
+const { snapKey, useSnapshots } = await import("../../store/snapshots");
 
 const fn = (o: Partial<SnapObject> = {}): SnapObject => ({
   id: 777, schema: "public", name: "order_total", kind: "func", columns: null, returnType: "numeric",
@@ -224,5 +225,29 @@ describe("startDebug", () => {
       await startDebug("p", "shop", fn());
       expect(m.toast).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("a function of a schema sent by name (completion Phase 2 slice 7)", () => {
+  const key = snapKey("p", "shop");
+  const seed = () => {
+    const o = { ...fn(), columns: undefined, params: undefined, detailCount: 2 } as SnapObject;
+    useSnapshots.setState({ entries: { [key]: { key, profileId: "p", database: "shop", status: "fresh", version: 1, snapshot: { objects: [o] }, index: { byId: new Map([[o.id, o]]) } } as never } });
+    return o;
+  };
+
+  it("its parameters are read before the call is written", async () => {
+    m.ask.mockResolvedValue(null);
+    m.rpc.mockResolvedValue([fn()]);
+    await startDebug("p", "shop", seed());
+    expect(m.rpc).toHaveBeenCalledWith("meta.objects", { profileId: "p", database: "shop", ids: [777] });
+    expect(dialogSql().sql).toBe("SELECT * FROM public.order_total(p_order_id => NULL /* bigint */, NULL /* text */);");
+  });
+
+  it("no call without them is offered when they cannot be read", async () => {
+    m.rpc.mockRejectedValue(new Error("the store is locked"));
+    await startDebug("p", "shop", seed());
+    expect(m.ask).not.toHaveBeenCalled();
+    expect(m.toast).toHaveBeenCalledWith("error", "Debugger: the parameters of public.order_total could not be read: the store is locked");
   });
 });
