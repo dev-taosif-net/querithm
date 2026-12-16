@@ -16,7 +16,7 @@ before done, `/review-fix`, and open items written down.
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
 | 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
-| 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Planned, before item 2 |
+| 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Planned |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
@@ -71,6 +71,47 @@ last.
   snapshot (`SchemaCache`) for the columns; when it is not loaded, the list says so ("Columns of otherdb load after its
   schema is read") instead of showing nothing, with a test for that path. Integration tests on the MySQL / MariaDB
   fixture (`QUERITHM_IT=1`).
+
+## Slice 0 — the benchmark and its baseline
+
+`pnpm bench -- --completion` types 238 queries on nine engines one character at a time and scores the list a user sees at
+each position; the definitions are in ARCHITECTURE §14 "Completion corpus". Data and harness:
+`scripts/bench/completion/`. To add a query: a `-- what it is for` line and the statement in `queries/<engine>.sql`,
+keywords in upper case, names as the schema file has them; `corpus.test.ts` names what does not exist. The accuracy numbers
+are the same on every machine; a slice that claims an improvement shows its run against the one before it, on one corpus.
+
+Baseline, 2026-12-16 (`bench/results/2026-12-16-03-32-38-windows.json`), today's completion unchanged. Misses in percent
+(right row not first / not in the first five); wrong text: cases; wrong top row and empty lists: positions.
+
+| Engine | Name starts | Inside a word | Keys per 100 characters | Wrong text | Wrong top row | Empty lists |
+|---|---|---|---|---|---|---|
+| SQL Server | 86.5 / 64.1 | 41.6 / 25.2 | 68.5 | 7 | 262 | 788 |
+| PostgreSQL | 86.0 / 62.2 | 42.0 / 26.2 | 70.3 | 10 | 304 | 803 |
+| MySQL | 85.8 / 62.9 | 43.1 / 23.0 | 66.6 | 14 | 274 | 607 |
+| Oracle | 87.5 / 64.2 | 40.9 / 25.9 | 67.6 | 13 | 255 | 718 |
+| SQLite | 85.4 / 63.1 | 41.0 / 23.0 | 71.5 | 12 | 227 | 483 |
+| DuckDB | 87.3 / 63.2 | 45.2 / 27.2 | 69.6 | 7 | 312 | 582 |
+| ClickHouse | 85.4 / 60.5 | 46.9 / 27.0 | 75.9 | 5 | 313 | 547 |
+| CockroachDB | 83.8 / 59.4 | 39.8 / 23.5 | 72.4 | 13 | 219 | 502 |
+| TiDB | 85.0 / 61.0 | 40.1 / 21.1 | 68.4 | 8 | 227 | 511 |
+| **All** | 86.0 / 62.4 | 42.3 / 24.8 | 69.9 | 89 | 2,393 | 5,541 |
+
+Where the right row is first (and in the first five), by kind of position, all engines:
+
+| Position | Nothing typed yet | Inside the word | What holds it back |
+|---|---|---|---|
+| table | 6.6 % (14.7 %) | 71.3 % (92.6 %) | `FROM \|` lists by name |
+| join target | 12.9 % (43.8 %) | 77.9 % (96.0 %) | slice 3 |
+| join condition | 46.8 % (76.5 %) | 89.9 % (98.6 %) | slice 2 (the key's partner after `a.x = \|`) |
+| column | 21.0 % (57.6 %) | 72.8 % (78.2 %) | 12.7 % have no list |
+| qualified column | 8.6 % (40.4 %) | 58.3 % (62.1 %) | 37.9 % have no list: the select list is typed before FROM (slice 4) |
+| alias | 8.9 % (27.1 %) | 15.2 % (47.1 %) | columns of every table above the alias |
+| function | 2.2 % (4.8 %) | 60.8 % (84.7 %) | the first letters reach columns first |
+| keyword | no list by design | 37.5 % (74.8 %) | columns, functions and templates above the clause word that must come |
+
+The wrong insertions it found are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata); none is fixed in this slice,
+so the baseline is of the completion as it was. The list's assembly moved from `providers.ts` to `completion/list.ts`
+without a change in behaviour, so that the editor and the benchmark run the same code.
 
 ## Slice 1a — shared scope, scoped references
 

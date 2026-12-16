@@ -1,0 +1,24 @@
+engine mssql
+database Northstar
+names pascal
+use common
+schema crm, catalog, marketing, geo, auth, support -> dbo
+schema sales -> Sales
+schema hr -> HR
+schema billing -> Finance
+schema inventory, purchasing, shipping -> Warehouse
+type bigint -> bigint, int -> int, text -> nvarchar(N), money -> decimal(18,2), num -> decimal(9,4), date -> date, timestamp -> datetime2(3), bool -> bit, json -> nvarchar(max)
+
+# Tables that predate the naming rules, without foreign keys.
+dbo.tblLegacyCustomer: CustID int pk, CustName text(200), SalesRepID int null, LastOrderDt timestamp null
+dbo.tblLegacyOrder: OrderID int pk, CustID int, OrderDt timestamp, Amt money, StatusCd text(2)
+dbo."Import Batches": "Batch No" int pk, "File Name" text(400), ImportedBy text(80), ImportedAt timestamp, "Row Count" int
+dbo.DimDate: DateKey int pk, "Date" date, FiscalYear int, FiscalQuarter int, MonthName text(20)
+dbo.FactSales: DateKey int, ProductId bigint, CustomerId bigint, Units int, Revenue money, Margin money null
+view Sales.vOpenOrders: OrderId bigint, OrderNo text(20), CustomerId bigint, CustomerName text(200), TotalAmount money, AgeDays int
+view HR.vEmployeeDirectory: EmployeeId bigint, FullName text(200), DepartmentName text(80), OfficeName text(80) null, Email text(200)
+func dbo.fnFiscalYear(@Day date) -> int
+func Sales.fnOrderMargin(@OrderId bigint) -> decimal(18,2)
+tvf Sales.tvfOrdersOfCustomer(@CustomerId bigint, @Since date): OrderId bigint, OrderNo text(20), PlacedAt timestamp, TotalAmount money
+proc Sales.uspShipOrder(@OrderId bigint, @CarrierId bigint, @TrackingNo text(60))
+proc dbo.uspRebuildFactSales(@FromDate date, @ToDate date)

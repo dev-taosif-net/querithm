@@ -14,6 +14,7 @@
 //   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6; the fixture's --profile cockroach)
 //   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
+//   pnpm bench -- --completion # completion accuracy, keys saved and latency on the corpus of scripts/bench/completion (#43: no Docker, no sidecar)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -26,10 +27,12 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bigPlpgsql, bigPlsqlTier2, bigProc, bigResultQuery } from "./gen-schema.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
+import { completionResults, runCompletionBench } from "./completion.mjs";
+import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const args = process.argv.slice(2);
-const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : "all";
+const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : args.includes("--completion") ? "completion" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
 const RUNS = 5;
 
@@ -161,6 +164,21 @@ const TARGETS = {
   // Completion audit 2026-11-25 (H9): tier 1 on a 5,000-table schema, run here so the 20 % rule covers it (perf.test
   // asserts this p95 only under QUERITHM_PERF_STRICT=1).
   "4b": ["Tier-1 completion on a 5,000-table schema (21 columns, 3,000 FKs): FROM | / FROM Tab| / JOIN |, slowest engine and statement (p95, node)", "ms", 5],
+  // Completion Phase 2 slice 0 (scripts/bench/completion): a corpus of real-world queries on nine engines, typed one
+  // character at a time. Each value is the bad part, so that "more" is worse; the targets are Phase 2's goals.
+  "43start": ["Completion corpus: places where a name starts and the right row is not the first", "%", 60],
+  "43start5": ["Completion corpus: places where a name starts and the right row is not among the first five", "%", 40],
+  "43typed": ["Completion corpus: positions inside a word where the right row is not the first", "%", 25],
+  "43typed5": ["Completion corpus: positions inside a word where the right row is not among the first five", "%", 15],
+  "43keys": ["Completion corpus: keys pressed per 100 characters written, accepting the right row with Tab or the arrow keys", "keys", 55],
+  "43wrong": ["Completion corpus: the row for what is being typed inserts something else than the query needs (cases)", "cases", 0],
+  "43tab": ["Completion corpus: positions whose top row, taken with Tab, names nothing or cannot stand there", "positions", 0],
+  "43empty": ["Completion corpus: positions where a list was asked for and has no row", "positions", 2500],
+  "43requests": ["Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)", "requests", 200],
+  "43tier1": ["Completion corpus: tier 1 per position (p95, node, slowest engine)", "ms", 5],
+  "43tier2": ["Completion corpus: tier 2 per request (p95, in process, slowest engine)", "ms", 150],
+  "43tier2large": ["Tier 2 on the 5,000-table schema of #4b: FROM | / FROM Tab| / JOIN | (p95, in process, slowest engine and statement)", "ms", 150],
+  "43tier2ctes": ["Tier 2 through 8 chained CTEs of 30 columns (#5c's statement; p95, in process, slowest engine)", "ms", 50],
   // D4 S09: tier 2 on the app user's snapshot of the bench schema (600 tables × 15 columns).
   "5.oracle": ["Oracle: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   // D4 S10: grid edit preview and import on Oracle (the #20 / #23 shapes, the app user's own schema).
@@ -2431,27 +2449,14 @@ async function tier1Run(esbuild, dir) {
 function compare(file) {
   const dir = path.dirname(file);
   const cur = JSON.parse(readFileSync(file, "utf8"));
-  // Only runs from the same hardware are comparable (a committed laptop baseline vs a CI runner is not).
   const earlier = readdirSync(dir).filter((f) => f.endsWith(".json") && path.join(dir, f) !== file).sort()
-    .map((f) => JSON.parse(readFileSync(path.join(dir, f), "utf8")))
-    .filter((j) => j.cpu === cur.cpu && j.cores === cur.cores);
-  if (earlier.length === 0) {
-    console.log(`  no earlier run on this machine (${cur.cpu}, ${cur.cores} cores) — regression check skipped`);
-    return 0;
-  }
-  // Each metric against the latest earlier run that measured it (a partial run, e.g. --sqlite, hides nothing).
-  const old = {};
-  for (const j of earlier) for (const [id, r] of Object.entries(j.results ?? {})) if (r?.value != null) old[id] = r;
-  let failures = 0;
-  for (const [id, r] of Object.entries(results)) {
-    if (!r?.metric || !old[id]?.value || !Number.isFinite(r.value)) continue;
-    // Noise floor: changes on values still under half their target are not regressions.
-    if (r.value > old[id].value * 1.2 && r.value > r.target * 0.5) {
-      console.log(`  REGRESSION #${id} ${r.metric}: ${old[id].value} → ${r.value} ${r.unit} (> 20 %)`);
-      failures++;
-    }
-  }
-  return failures;
+    .map((f) => JSON.parse(readFileSync(path.join(dir, f), "utf8")));
+  // Times are comparable on the same hardware only (a committed laptop baseline vs a CI runner is not); each metric is
+  // held against the latest earlier run that measured it (a partial run, e.g. --sqlite, hides nothing).
+  if (!earlier.some((j) => j.cpu === cur.cpu && j.cores === cur.cores)) console.log(`  no earlier run on this machine (${cur.cpu}, ${cur.cores} cores): its times are not compared`);
+  const found = findRegressions(results, cur, earlier);
+  for (const r of found) console.log(`  REGRESSION #${r.id} ${r.metric}: ${r.from} → ${r.to} ${r.unit} (> 20 %)`);
+  return found.length;
 }
 
 if (only === "engine" || only === "all") await engineMetrics();
@@ -2475,6 +2480,16 @@ if (only === "all" || only === "tier1") await tier1Metrics().catch((e) => {
   results["4b"] = { metric: TARGETS["4b"][0], unit: TARGETS["4b"][1], target: TARGETS["4b"][2], value: null, error: String(e?.message ?? e), pass: false };
   console.log(`  tier-1 metrics failed: ${e.message}`);
 });
+if (only === "all" || only === "completion") {
+  console.log("completion corpus (tier 1, tier 2 and Monaco's ranking, nine engines)");
+  await runCompletionBench().then((run) => {
+    for (const [id, value, extra] of completionResults(run)) record(id, value, extra);
+  }).catch((e) => {
+    stepErrors.push("completion corpus");
+    for (const k of Object.keys(TARGETS).filter((k) => k.startsWith("43"))) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+    console.log(`  completion corpus failed: ${e.message}`);
+  });
+}
 if (only === "all" || only === "oracle") await oracleUiMetrics().catch((e) => {
   stepErrors.push("oracle ui");
   for (const k of ["3.oracle", "4.oracle"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };

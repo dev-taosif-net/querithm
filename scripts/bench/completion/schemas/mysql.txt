@@ -1,0 +1,18 @@
+engine mySql
+database northstar
+names snake
+use common
+schema * -> northstar
+type bigint -> bigint, int -> int, text -> varchar(N), money -> decimal(14,2), num -> decimal(9,4), date -> date, timestamp -> datetime, bool -> tinyint(1), json -> json
+
+# From the old shop system: CamelCase names, no foreign keys.
+northstar.CustomerLegacy: CustomerID int pk, FullName text(200), Phone text(40) null, ImportedAt timestamp
+northstar.OrderLegacy: OrderID int pk, CustomerID int, OrderTotal money, OrderedAt timestamp
+northstar.wp_posts: ID bigint pk identity, post_author bigint, post_date timestamp, post_title text(400), post_status text(20), post_type text(20)
+northstar.wp_users: ID bigint pk identity, user_login text(60), user_email text(100), display_name text(200)
+northstar.wp_postmeta: meta_id bigint pk identity, post_id bigint, meta_key text(255), meta_value text(4000)
+northstar.daily_sales: sales_date date, product_id bigint, units int, revenue money, key(sales_date, product_id)
+northstar.`order`: id int pk, note text(200) null, created_at timestamp
+view northstar.v_open_orders: order_id bigint, order_no text(20), customer_id bigint, customer_name text(200), total_amount money
+func northstar.fiscal_year(day date) -> int
+proc northstar.close_stale_carts(older_than_days int)

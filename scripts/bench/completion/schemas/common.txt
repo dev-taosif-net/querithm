@@ -1,0 +1,98 @@
+# Northstar Outfitters: an invented mail-order company. The tables every engine's schema starts from; each engine's own
+# file says how the names are spelled there (its schemas, case and types) and adds the tables only it has.
+#
+#   group.table: column type flags, column type flags, …
+#
+# A type left out follows the name: id and *_id bigint, *_at timestamp, *_date / *_on date, is_* / has_* bool, *_count / quantity
+# int, *_amount / *_price / total money, anything else text(80). Flags: pk, identity, null; "-> table" or
+# "-> table.column" is a foreign key; "key(a, b)" a composite primary key; "fk(a, b) -> t(c, d)" a composite foreign key.
+
+crm.customer_segments: id pk identity, code text(20), name, min_yearly_spend money null, created_at
+crm.customers: id pk identity, customer_no text(20), first_name, last_name, email text(200), phone text(40) null, segment_id null -> customer_segments, country_code text(2) -> countries.code, status text(20), credit_limit money null, is_vip, created_at, updated_at null
+crm.customer_addresses: id pk identity, customer_id -> customers, kind text(20), line1, line2 null, city, region_id null -> regions, postal_code text(20), country_code text(2) -> countries.code, is_default, created_at
+crm.customer_contacts: id pk identity, customer_id -> customers, full_name, email text(200) null, phone text(40) null, role null, created_at
+crm.customer_notes: id pk identity, customer_id, employee_id, body text(4000), created_at
+crm.loyalty_accounts: id pk identity, customer_id -> customers, tier text(20), points_balance int, opened_at, closed_at null
+crm.loyalty_transactions: id pk identity, loyalty_account_id -> loyalty_accounts, order_id null -> orders, points int, reason null, created_at
+
+sales.sales_channels: id pk identity, code text(20), name, is_active
+sales.orders: id pk identity, order_no text(20), customer_id -> customers, channel_id null -> sales_channels, employee_id null -> employees, shipping_address_id null -> customer_addresses, status text(20), currency_code text(3) -> currencies.code, subtotal_amount, tax_amount, total_amount, placed_at, created_at, updated_at null
+sales.order_items: key(order_id, line_no), order_id -> orders, line_no int, product_id -> products, variant_id null -> product_variants, quantity, unit_price, discount_amount, created_at
+sales.order_status_history: id pk identity, order_id -> orders, old_status text(20) null, new_status text(20), changed_by null -> users, changed_at
+sales.order_discounts: id pk identity, order_id -> orders, coupon_id null -> coupons, amount money, created_at
+sales.returns: id pk identity, order_id -> orders, reason, status text(20), requested_at, closed_at null
+sales.return_items: key(return_id, line_no), return_id -> returns, line_no int, order_id, order_line_no int, quantity, fk(order_id, order_line_no) -> order_items(order_id, line_no)
+sales.carts: id pk identity, customer_id null -> customers, session_id text(64), status text(20), created_at, updated_at null
+sales.cart_items: id pk identity, cart_id -> carts, product_id -> products, quantity, added_at
+sales.coupons: id pk identity, code text(40), description text(400) null, percent_off num null, valid_from_date, valid_to_date null, is_active
+sales.coupon_redemptions: id pk identity, coupon_id -> coupons, customer_id -> customers, order_id -> orders, redeemed_at
+sales.quotes: id pk identity, quote_no text(20), customer_id -> customers, employee_id -> employees, status text(20), total_amount, expires_on, created_at
+sales.quote_items: key(quote_id, line_no), quote_id -> quotes, line_no int, product_id -> products, quantity, unit_price
+
+catalog.brands: id pk identity, name, country_code text(2) null -> countries.code, website text(200) null
+catalog.product_categories: id pk identity, parent_id null -> product_categories, name, slug text(80), sort_order int
+catalog.products: id pk identity, sku text(40), name text(200), category_id -> product_categories, brand_id null -> brands, status text(20), list_price, cost_price null, weight_grams int null, created_at, updated_at null
+catalog.product_variants: id pk identity, product_id -> products, sku text(40), color text(40) null, size_label text(20) null, barcode text(40) null, is_active
+catalog.price_lists: id pk identity, name, currency_code text(3) -> currencies.code, is_active
+catalog.product_prices: key(product_id, price_list_id, valid_from_date), product_id -> products, price_list_id -> price_lists, valid_from_date, valid_to_date null, price money
+catalog.product_images: id pk identity, product_id -> products, url text(400), alt_text text(200) null, position int
+catalog.product_reviews: id pk identity, product_id -> products, customer_id -> customers, rating int, title text(200) null, body text(4000) null, status text(20), created_at
+catalog.tags: id pk identity, name
+catalog.product_tags: key(product_id, tag_id), product_id -> products, tag_id -> tags
+
+inventory.warehouses: id pk identity, code text(10), name, city, country_code text(2) -> countries.code, is_active
+inventory.bins: id pk identity, warehouse_id -> warehouses, aisle text(10), shelf text(10), capacity int
+inventory.stock_levels: key(warehouse_id, product_id), warehouse_id -> warehouses, product_id -> products, on_hand int, reserved int, reorder_level int, updated_at
+inventory.stock_movements: id pk identity, warehouse_id -> warehouses, product_id -> products, quantity, kind text(20), reference text(60) null, moved_at
+inventory.stock_counts: id pk identity, warehouse_id -> warehouses, product_id -> products, counted int, expected int, counted_by -> employees, counted_at
+
+purchasing.suppliers: id pk identity, name, contact_email text(200) null, country_code text(2) -> countries.code, lead_time_days int, status text(20)
+purchasing.supplier_products: key(supplier_id, product_id), supplier_id -> suppliers, product_id -> products, supplier_sku text(40), unit_cost money, min_quantity int
+purchasing.purchase_orders: id pk identity, po_no text(20), supplier_id -> suppliers, warehouse_id -> warehouses, ordered_by -> employees, status text(20), total_amount, ordered_at, expected_on null
+purchasing.purchase_order_items: key(purchase_order_id, line_no), purchase_order_id -> purchase_orders, line_no int, product_id -> products, quantity, unit_cost money, received_quantity int
+
+hr.offices: id pk identity, name, city, country_code text(2) -> countries.code
+hr.departments: id pk identity, name, parent_id null -> departments, manager_id null -> employees, cost_center text(20)
+hr.positions: id pk identity, title, grade int, min_salary money, max_salary money
+hr.employees: id pk identity, employee_no text(20), first_name, last_name, email text(200), department_id -> departments, position_id -> positions, office_id null -> offices, manager_id null -> employees, hired_on, left_on null, status text(20), created_at
+hr.salaries: key(employee_id, valid_from_date), employee_id -> employees, valid_from_date, valid_to_date null, amount money
+hr.time_entries: id pk identity, employee_id -> employees, work_date, hours num, project_code text(20) null, approved_by null -> employees, created_at
+hr.leave_requests: id pk identity, employee_id -> employees, kind text(20), start_date, end_date, status text(20), decided_by null -> employees, created_at
+
+billing.currencies: code text(3) pk, name, decimals int
+billing.exchange_rates: key(from_code, to_code, rate_date), from_code text(3) -> currencies.code, to_code text(3) -> currencies.code, rate_date, rate num
+billing.tax_rates: id pk identity, country_code text(2) -> countries.code, category_id null -> product_categories, rate num, valid_from_date
+billing.invoices: id pk identity, invoice_no text(20), order_id null -> orders, customer_id -> customers, status text(20), issued_on, due_on, paid_at null, subtotal_amount, tax_amount, total_amount, created_at
+billing.invoice_items: key(invoice_id, line_no), invoice_id -> invoices, line_no int, description text(400), quantity, unit_price, tax_rate_id null -> tax_rates
+billing.payment_methods: id pk identity, customer_id -> customers, kind text(20), last_four text(4) null, expires_on null, is_default
+billing.payments: id pk identity, invoice_id -> invoices, payment_method_id null -> payment_methods, amount money, status text(20), provider_ref text(80) null, received_at
+billing.refunds: id pk identity, payment_id -> payments, return_id null -> returns, amount money, reason null, created_at
+billing.ledger_accounts: id pk identity, code text(20), name, kind text(20), parent_id null -> ledger_accounts
+billing.ledger_entries: id pk identity, account_id -> ledger_accounts, invoice_id null -> invoices, posted_on, debit money, credit money, memo text(400) null
+
+shipping.carriers: id pk identity, code text(20), name, tracking_url text(400) null, is_active
+shipping.shipments: id pk identity, order_id -> orders, carrier_id -> carriers, warehouse_id -> warehouses, tracking_no text(60) null, status text(20), shipped_at null, delivered_at null, created_at
+shipping.shipment_items: key(shipment_id, order_id, line_no), shipment_id -> shipments, order_id, line_no int, quantity, fk(order_id, line_no) -> order_items(order_id, line_no)
+shipping.delivery_routes: id pk identity, warehouse_id -> warehouses, region_id -> regions, carrier_id -> carriers, transit_days int
+
+support.sla_policies: id pk identity, name, first_response_minutes int, resolution_minutes int
+support.ticket_categories: id pk identity, name, sla_policy_id null -> sla_policies
+support.tickets: id pk identity, customer_id -> customers, order_id null -> orders, category_id null -> ticket_categories, assigned_to null -> employees, subject text(200), priority int, status text(20), opened_at, first_response_at null, closed_at null
+support.ticket_comments: id pk identity, ticket_id -> tickets, author_id -> users, body text(4000), is_internal, created_at
+
+auth.users: id pk identity, username, email text(200), customer_id null -> customers, employee_id null -> employees, is_active, last_login_at null, created_at
+auth.roles: id pk identity, name, description text(400) null
+auth.permissions: id pk identity, code text(60), description text(400) null
+auth.user_roles: key(user_id, role_id), user_id -> users, role_id -> roles, granted_at
+auth.role_permissions: key(role_id, permission_id), role_id -> roles, permission_id -> permissions
+auth.sessions: id text(64) pk, user_id -> users, ip_address text(45) null, started_at, expires_at
+auth.audit_log: id pk identity, user_id null, action text(60), entity text(60), entity_id null, details json null, created_at
+
+marketing.campaigns: id pk identity, name, channel text(20), budget_amount, starts_on, ends_on null, status text(20)
+marketing.campaign_members: key(campaign_id, customer_id), campaign_id -> campaigns, customer_id -> customers, joined_at, converted_at null
+marketing.email_events: id pk identity, campaign_id, customer_id, event_type text(20), occurred_at
+marketing.page_views: id pk identity, session_id text(64), customer_id null, url text(400), referrer text(400) null, viewed_at
+
+geo.countries: code text(2) pk, name, continent text(20), phone_prefix text(8) null
+geo.regions: id pk identity, country_code text(2) -> countries.code, name
+geo.cities: id pk identity, region_id -> regions, name, population int null

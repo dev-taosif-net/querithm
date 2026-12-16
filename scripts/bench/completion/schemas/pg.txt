@@ -1,0 +1,22 @@
+engine pg
+database northstar
+names snake
+use common
+schema crm, catalog, sales, geo, support, shipping -> public
+schema hr -> hr
+schema billing -> billing
+schema inventory, purchasing -> stock
+schema auth -> auth
+schema marketing -> marketing
+type bigint -> bigint, int -> integer, text -> character varying(N), money -> numeric(14,2), num -> numeric(9,4), date -> date, timestamp -> timestamp with time zone, bool -> boolean, json -> jsonb
+
+# Made by an ORM years ago: quoted mixed-case names, no foreign keys.
+legacy."CustomerAccount": "AccountId" int pk, "DisplayName" text(200), "CreatedAt" timestamp, "IsClosed" bool
+legacy."AccountEntry": "EntryId" int pk, "AccountId" int, "Amount" money, "BookedAt" timestamp
+public.order_events: id bigint pk identity, order_id bigint, kind text(40), payload json, created_at timestamp
+public.settings: key text(80) pk, value json, updated_at timestamp
+public.product_search: product_id bigint pk, document text(4000), lang text(8)
+view public.open_orders: order_id bigint, order_no text(20), customer_id bigint, customer_name text(200), total_amount money, placed_at timestamp
+func public.fiscal_year(day date) -> integer
+func billing.invoice_balance(invoice_id bigint) -> numeric
+tvf public.orders_of_customer(customer_id bigint, since date): order_id bigint, order_no text(20), placed_at timestamp, total_amount money

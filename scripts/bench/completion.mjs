@@ -1,0 +1,82 @@
+// The completion benchmark (§14 #43): types a corpus of real-world queries one character at a time on every engine and
+// scores the lists a user would see. The replay (scripts/bench/completion, bundled with the repo's esbuild) runs the
+// product's tier 1, merge and Monaco's own ranking under node; tier 2 answers in process from the sidecar's test project.
+// No Docker, no sidecar, no network.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..", "..");
+const data = path.join(here, "completion");
+
+/** Runs a step and fails with its output; every step has a time limit, so a loop fails the bench instead of hanging it. */
+function step(name, command, args, options = {}) {
+  const t0 = performance.now();
+  const r = spawnSync(command, args, { encoding: "utf8", maxBuffer: 64 * 2 ** 20, timeout: 600_000, ...options });
+  if (r.status !== 0) throw new Error(`completion bench, ${name} (exit ${r.status}): ${(r.stdout ?? "").slice(-4000)}${r.stderr || r.error?.message || ""}`);
+  console.log(`  ${name}: ${Math.round((performance.now() - t0) / 100) / 10} s`);
+}
+
+/** Bundles the replay for node into `dir`. */
+export async function bundleReplay(dir) {
+  const vite = createRequire(fileURLToPath(import.meta.resolve("vite/package.json")));
+  const esbuild = await import(pathToFileURL(vite.resolve("esbuild")).href);
+  const outfile = path.join(dir, "completion.mjs");
+  await esbuild.build({ entryPoints: [path.join(data, "main.ts")], bundle: true, platform: "node", format: "esm", outfile, logLevel: "error" });
+  return outfile;
+}
+
+/** Runs the benchmark and returns its scores (measure.ts EngineScore per engine, and the summaries) and fixtures' times. */
+export async function runCompletionBench() {
+  const dir = process.env.QUERITHM_BENCH_COMPLETION_KEEP || mkdtempSync(path.join(os.tmpdir(), "qbench-completion-"));
+  try {
+    const bundle = await bundleReplay(dir);
+    step("replay, what to ask tier 2", process.execPath, [bundle, "plan", data, dir]);
+    step("tier 2, nine engines", "dotnet", ["test", path.join(root, "sidecar", "Querithm.Tests"), "-c", "Release", "--nologo", "--filter", "FullyQualifiedName~CompletionBenchTests.Answers_the_replays_requests"],
+      { env: { ...process.env, QUERITHM_BENCH_COMPLETION: dir } });
+    step("replay, scores", process.execPath, [bundle, "score", data, dir]);
+    const read = (f) => JSON.parse(readFileSync(path.join(dir, f), "utf8"));
+    return { score: read("score.json"), fixtures: read("fixtures.json") };
+  } finally {
+    if (!process.env.QUERITHM_BENCH_COMPLETION_KEEP) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const p95 = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)] : NaN; };
+const round = (x) => Math.round(x * 100) / 100;
+const caseText = (c) => `${c.query} \`${c.at}\` ${c.row}: ${c.why}${c.times > 1 ? ` (${c.times}×)` : ""}`;
+
+/**
+ * The run as §14's metrics: [id, value, extra fields of the result]. The accuracy numbers are `exact`: the same commit
+ * gives the same numbers on any machine, and they are compared only with a run of the same corpus (regression.mjs).
+ */
+export function completionResults({ score, fixtures }) {
+  const exact = (id, key, extra = {}) => [id, score.all[key], { exact: true, corpus: score.corpus, parts: Object.fromEntries(score.engines.map((e) => [e.file, e.summary[key]])), ...extra }];
+  const slowest = (id, parts, extra = {}) => {
+    const worst = Object.entries(parts).sort((a, b) => b[1] - a[1])[0];
+    return [id, worst[1], { slowest: worst[0], parts, ...extra }];
+  };
+  const times = (key) => Object.fromEntries(score.engines.map((e) => [e.file, round(p95(e[key]))]));
+  const sum = (f) => score.engines.reduce((n, e) => n + f(e), 0);
+  const kinds = { all: score.kinds, ...Object.fromEntries(score.engines.map((e) => [e.file, e.kinds])) };
+  return [
+    // Per kind of position, `start` and `typed`: [positions, first %, top five %, no list %].
+    exact("43start", "startFirst", { queries: sum((e) => e.queries), words: sum((e) => e.words), kinds: Object.fromEntries(Object.entries(kinds).map(([k, v]) => [k, Object.fromEntries(Object.entries(v).map(([kind, c]) => [kind, `start ${c.start.join(" / ")} · typed ${c.typed.join(" / ")}`]))])) }),
+    exact("43start5", "startTop5"),
+    exact("43typed", "typedFirst"),
+    exact("43typed5", "typedTop5"),
+    exact("43keys", "keys", { detail: Object.fromEntries(score.engines.map((e) => [e.file, e.keys])) }),
+    exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }),
+    exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }),
+    exact("43empty", "empty"),
+    exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }),
+    slowest("43tier1", times("tier1Ms"), { mergeAndMonacoOrder: times("listMs") }),
+    slowest("43tier2", times("tier2Ms")),
+    slowest("43tier2large", fixtures.large),
+    slowest("43tier2ctes", fixtures.ctes),
+  ];
+}

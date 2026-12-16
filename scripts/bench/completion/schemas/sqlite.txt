@@ -1,0 +1,17 @@
+engine sqlite
+database main
+names snake
+use common
+schema * -> main
+type bigint -> INTEGER, int -> INTEGER, text -> TEXT, money -> REAL, num -> REAL, date -> TEXT, timestamp -> TEXT, bool -> INTEGER, json -> TEXT
+
+# The music library app's tables, beside the shop's: CamelCase, some keys without a foreign key.
+main.Artist: ArtistId int pk, Name text
+main.Album: AlbumId int pk, Title text, ArtistId int -> Artist.ArtistId, ReleasedOn date null
+main.Track: TrackId int pk, Name text, AlbumId int -> Album.AlbumId, GenreId int null, Milliseconds int, UnitPrice money
+main.Genre: GenreId int pk, Name text
+main.Playlist: PlaylistId int pk, Name text, CreatedAt timestamp
+main.PlaylistTrack: PlaylistId int, TrackId int, Position int, key(PlaylistId, TrackId)
+main.notes: id int pk, title text, body text, is_pinned bool, created_at timestamp, updated_at timestamp null
+main.sync_state: device_id text pk, last_seq int, synced_at timestamp
+view main.v_recent_notes: id int, title text, created_at timestamp

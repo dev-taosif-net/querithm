@@ -1,0 +1,336 @@
+// The completion benchmark's two halves around tier 2 (§14 #43): what to ask it (plan), and what the lists were worth
+// (score). See docs/ARCHITECTURE.md §14 #43 for the definitions.
+import type { CompletionItem, Engine, Snippet } from "../../../src/ipc/contract";
+import type { ListRow } from "../../../src/editor/completion/list";
+import type { EngineCorpus } from "./corpus";
+import { Judge, type Match } from "./judge";
+import { answerFor, ask, listAt, replayEngine, trigger, type Asked, type Place, type ReplayEngine, type Tier2Answer } from "./replay";
+import { readStatement, type Statement, type Word, type WordKind } from "./statement";
+
+/** Typing at the end (nothing after the cursor), or a select item retyped with the rest of the statement standing. */
+export type Mode = "typing" | "editing";
+
+/** What tier 2 is asked for one word: the text around it, and from which length of it on the product would ask. */
+export interface Tier2Request { doc: string; head: string; word: string; tail: string; from: number }
+
+/** One engine's answers, as the sidecar's test project writes them: each distinct item once. */
+export interface Tier2Answers {
+  items: CompletionItem[];
+  /** Per request: the word's length it was asked for, the item numbers. A capped answer is followed by a longer word's. */
+  answers: { length: number; items: number[] }[][];
+  ms: number[];
+}
+
+interface Spot { word: Word; mode: Mode; head: string; text: string; tail: string }
+
+/** Every word the benchmark asks for, in the order typed. */
+function spots(st: Statement): Spot[] {
+  const out: Spot[] = [];
+  for (const word of st.words) {
+    if (word.kind !== "name") out.push({ word, mode: "typing", head: st.text.slice(0, word.start), text: st.text.slice(word.start, word.end), tail: "" });
+  }
+  for (const word of st.words) {
+    if (word.kind === "name" || word.clause !== "select") continue;
+    const item = word.level.items.find(([from, to]) => word.at >= from && word.at < to);
+    if (!item) continue;
+    // The select item is typed anew up to the cursor; what follows it stands, with the brackets the editor closed.
+    const tail = ")".repeat(Math.max(0, word.depth)) + st.text.slice(st.tokens[item[1] - 1].end);
+    out.push({ word, mode: "editing", head: st.text.slice(0, word.start), text: st.text.slice(word.start, word.end), tail });
+  }
+  return out;
+}
+
+const place = (s: Spot, length: number): Place => ({ head: s.head, typed: s.text.slice(0, length), tail: s.tail });
+
+/** The first length of the word where the product asks tier 2; -1 when it never does before the word is whole. */
+function asksFrom(e: ReplayEngine, s: Spot): number {
+  for (let k = 0; k < s.text.length; k++) if (ask(e, place(s, k)).tier2) return k;
+  return -1;
+}
+
+/** `from`: per word, the length of it where the product asks tier 2, -1 for never. */
+export interface EnginePlan { from: number[]; requests: Tier2Request[] }
+
+export function plan(corpus: EngineCorpus): EnginePlan {
+  const e = replayEngine(corpus);
+  const requests: Tier2Request[] = [], all: number[] = [];
+  for (const q of corpus.queries) {
+    for (const s of spots(readStatement(q.sql, corpus.dialect, corpus.schema))) {
+      const from = asksFrom(e, s);
+      all.push(from);
+      if (from >= 0) requests.push({ doc: `${q.id}:${s.mode}`, head: s.head, word: s.text, tail: s.tail, from });
+    }
+  }
+  return { from: all, requests };
+}
+
+// ---- scores ----
+
+/** Counts over positions of one kind. */
+export interface Count {
+  positions: number;
+  first: number;
+  top5: number;
+  /** No list is open there by design: nothing typed opens one. */
+  closed: number;
+  /** The list was asked for and has no row. */
+  empty: number;
+}
+const count = (): Count => ({ positions: 0, first: 0, top5: 0, closed: 0, empty: 0 });
+const add = (a: Count, b: Count): void => { for (const k of Object.keys(a) as (keyof Count)[]) a[k] += b[k]; };
+
+export interface KindScore { start: Count; typed: Count }
+export type ModeScore = Partial<Record<WordKind, KindScore>>;
+
+export interface Keys {
+  /** Characters of the corpus, indentation left out (the editor makes it). */
+  characters: number;
+  /** Keys pressed to write them: characters typed, Tab, arrows, Backspace. */
+  keys: number;
+  accepted: number;
+  /** Accepted tables whose generated alias had to be taken back or typed over. */
+  aliasRepairs: number;
+}
+
+/** A wrong insertion: the row, why it is wrong, one place (`typed text|`) and how many positions show it. */
+export interface Case { query: string; at: string; row: string; why: string; times: number }
+
+export interface EngineScore {
+  engine: Engine;
+  label: string;
+  queries: number;
+  words: number;
+  modes: Record<Mode, ModeScore>;
+  keys: Keys;
+  /** The intended row inserts something else than the query needs: one case per word and row. */
+  wrongIntended: Case[];
+  /** The top row, which Tab takes, names nothing or cannot stand there: one case per row and reason. */
+  wrongTop: Case[];
+  /** Positions with a list, and those of them whose top row is wrong. */
+  topRows: number;
+  wrongTopRows: number;
+  requests: Requests;
+  /** Tier 1 (complete) per position, and the merge with tier 2 plus Monaco's filter and order. */
+  tier1Ms: number[];
+  listMs: number[];
+  tier2Ms: number[];
+}
+
+/** Characters typed between two places of a text: a line break and the indentation after it are one key. */
+export function typedCharacters(text: string, from: number, to: number): number {
+  let n = 0;
+  for (let i = from; i < to; i++) {
+    n++;
+    if (text[i] === "\n") while (i + 1 < to && text[i + 1] === " ") i++;
+  }
+  return n;
+}
+
+/** What the list gave at each length of a word: the place of the first right row among the top five, and what it writes. */
+export interface Offer { rank: number; match: Match | null }
+
+/** The end of the word or of the text a row writes, and the keys it took. */
+export interface Step { end: number; keys: number; accepted: boolean; aliasRepair: boolean }
+
+/**
+ * How a user writes a word (§14 #43): types it letter by letter, and takes the right row as soon as it is the first
+ * (Tab, one key) or, with the arrow keys, when it is among the first five (one key per row — no row is focused at first —
+ * and one to accept), if that is fewer keys than typing what the row writes. `offers[k]`: the list with k letters typed.
+ */
+export function writeWord(text: string, start: number, end: number, offers: readonly Offer[]): Step {
+  for (let k = 0; k < offers.length; k++) {
+    const { rank, match } = offers[k];
+    if (rank < 0 || !match) continue;
+    const cost = (rank === 0 ? 1 : rank + 2) + match.repair;
+    if (cost < typedCharacters(text, start + k, match.end)) return { end: match.end, keys: k + cost, accepted: true, aliasRepair: match.alias };
+  }
+  return { end, keys: typedCharacters(text, start, end), accepted: false, aliasRepair: false };
+}
+
+/** Writes a whole query: the words' steps, and every other character typed. */
+export function writeQuery(text: string, words: readonly { start: number; end: number; offers: readonly Offer[] }[]): Keys {
+  const keys: Keys = { characters: typedCharacters(text, 0, text.length), keys: 0, accepted: 0, aliasRepairs: 0 };
+  let at = 0;
+  for (const w of words) {
+    if (w.start < at) continue; // a row wrote it already
+    const s = writeWord(text, w.start, w.end, w.offers);
+    keys.keys += typedCharacters(text, at, w.start) + s.keys;
+    if (s.accepted) keys.accepted++;
+    if (s.aliasRepair) keys.aliasRepairs++;
+    at = s.end;
+  }
+  keys.keys += typedCharacters(text, at, text.length);
+  return keys;
+}
+
+/** The rows a list shows without scrolling (Monaco's default): the user picks the intended one among them. */
+const VISIBLE_ROWS = 12;
+
+/** Scores an engine's corpus. `from` is the plan's, whose requests `answers` answers in order. */
+export function score(corpus: EngineCorpus, from: readonly number[], answers: Tier2Answers, snippets: Snippet[]): EngineScore {
+  const e = replayEngine(corpus, snippets);
+  const out: EngineScore = {
+    engine: corpus.schema.engine, label: corpus.label, queries: corpus.queries.length, words: 0, modes: { typing: {}, editing: {} },
+    keys: { characters: 0, keys: 0, accepted: 0, aliasRepairs: 0 }, wrongIntended: [], wrongTop: [], topRows: 0, wrongTopRows: 0,
+    requests: { characters: 0, slow: 0, fast: 0, afterSpace: 0 }, tier1Ms: [], listMs: [], tier2Ms: answers.ms,
+  };
+  const cases = { wrongIntended: new Map<string, Case>(), wrongTop: new Map<string, Case>() };
+  /** One case per `key`, shown by its first place. */
+  const note = (list: keyof typeof cases, key: string, c: Omit<Case, "times">) => {
+    const known = cases[list].get(key);
+    if (known) known.times++;
+    else cases[list].set(key, { ...c, times: 1 });
+  };
+  let request = 0, spot = 0;
+  for (const q of corpus.queries) {
+    const st = readStatement(q.sql, corpus.dialect, corpus.schema);
+    const judge = new Judge(st, corpus.schema);
+    const typed: { start: number; end: number; offers: Offer[] }[] = [];
+    const capped = new Set<number>();
+    for (const s of spots(st)) {
+      const w = s.word;
+      const kind: KindScore = (out.modes[s.mode][w.kind] ??= { start: count(), typed: count() });
+      const given = from[spot++] < 0 ? [] : (answers.answers[request++] ?? []).map((a): Tier2Answer => ({ length: a.length, items: a.items.map((i) => answers.items[i]) }));
+      if (s.mode === "typing") { out.words++; if (given.length > 1) capped.add(w.start); }
+      const offers: Offer[] = [];
+      for (let k = 0; k < s.text.length; k++) {
+        const c = k === 0 ? kind.start : kind.typed;
+        c.positions++;
+        const p = place(s, k);
+        const t0 = performance.now();
+        const a: Asked = ask(e, p);
+        const t1 = performance.now();
+        const rows = a.open ? listAt(e, a, answerFor(given, s.text, k)) : [];
+        if (a.called) { out.tier1Ms.push(t1 - t0); out.listMs.push(performance.now() - t1); }
+        if (!a.open) { c.closed++; offers.push({ rank: -1, match: null }); continue; }
+        if (!rows.length) { c.empty++; offers.push({ rank: -1, match: null }); continue; }
+        let offer: Offer = { rank: -1, match: null };
+        for (let i = 0; i < Math.min(5, rows.length) && offer.rank < 0; i++) {
+          const match = judge.match(rows[i], w);
+          if (match) offer = { rank: i, match };
+        }
+        offers.push(offer);
+        if (offer.rank === 0) c.first++;
+        if (offer.rank >= 0) c.top5++;
+        // The two kinds of wrong insertion.
+        const at = `${lineBefore(p.head)}${p.typed}|`;
+        for (const row of rows.slice(0, VISIBLE_ROWS)) {
+          if (judge.intends(row, w) && !judge.match(row, w)) note("wrongIntended", `${q.id}|${w.at}|${rowText(row)}`, { query: q.id, at, row: rowText(row), why: `the query needs ${s.text}` });
+        }
+        out.topRows++;
+        const why = offer.rank === 0 ? null : judge.problem(rows[0], w, s.tail === "");
+        if (why) { out.wrongTopRows++; note("wrongTop", `${rowText(rows[0])}|${why}`, { query: q.id, at, row: rowText(rows[0]), why }); }
+      }
+      if (s.mode === "typing") typed.push({ start: w.start, end: w.end, offers });
+    }
+    const keys = writeQuery(q.sql, typed);
+    for (const k of Object.keys(keys) as (keyof Keys)[]) out.keys[k] += keys[k];
+    const r = countRequests(e, q.sql, capped);
+    for (const k of Object.keys(r) as (keyof Requests)[]) out.requests[k] += r[k];
+  }
+  if (request !== answers.answers.length || spot !== from.length) throw new Error(`${corpus.file}: ${answers.answers.length} tier-2 answers for ${request} requests`);
+  out.wrongIntended = [...cases.wrongIntended.values()];
+  out.wrongTop = [...cases.wrongTop.values()];
+  return out;
+}
+
+const rowText = (r: ListRow): string => `${r.kind} ${r.label} → ${JSON.stringify(r.insertText.length > 80 ? `${r.insertText.slice(0, 79)}…` : r.insertText)}`;
+const lineBefore = (head: string): string => { const l = head.slice(head.lastIndexOf("\n") + 1).trimStart(); return l.length > 50 ? `…${l.slice(-49)}` : l; };
+
+// ---- requests ----
+
+/** `lang.complete` requests while the corpus is typed in full (nothing accepted). */
+export interface Requests {
+  characters: number;
+  /** At SLOW_KEY_MS between two characters, and at FAST_KEY_MS. */
+  slow: number;
+  fast: number;
+  /** Of `slow`: asked by a typed space (the list that opens where an expression or a name starts). */
+  afterSpace: number;
+}
+/** 200 ms a key is 60 words a minute, 100 ms 120. */
+export const SLOW_KEY_MS = 200;
+export const FAST_KEY_MS = 100;
+/** providers.ts scheduleTier2. */
+const DEBOUNCE_MS = 120;
+
+/** `capped`: the words (by start) whose first answer hit the cap, so that a longer word asks again. */
+export function countRequests(e: ReplayEngine, sql: string, capped: ReadonlySet<number>): Requests {
+  const asks: { at: number; word: number; space: boolean }[] = [];
+  let typed = 0, word = -1, wordStart = 0;
+  const isPart = (c: string): boolean => /[\p{L}\p{N}_$#@]/u.test(c);
+  for (let i = 1; i <= sql.length; i++) {
+    const c = sql[i - 1];
+    if (c === " " && typedCharacters(sql, 0, i) === typed) continue; // indentation
+    typed = typedCharacters(sql, 0, i);
+    const inWord = isPart(c);
+    if (!inWord) wordStart = i;
+    const p: Place = { head: sql.slice(0, wordStart), typed: sql.slice(wordStart, i), tail: "" };
+    // The product asks once per word, and again while the answer is capped; inside a covered word nothing is sent.
+    if (inWord && word === wordStart && !capped.has(wordStart)) continue;
+    if (!trigger(e, p)) continue;
+    if (ask(e, p).tier2) { asks.push({ at: typed, word: wordStart, space: c === " " }); word = wordStart; }
+  }
+  const sent = (keyMs: number): { at: number; word: number; space: boolean }[] => asks.filter((a, i) => {
+    const next = asks[i + 1];
+    // A new place's request replaces one still waiting; the same word's is served by it.
+    return !(next && next.word !== a.word && (next.at - a.at) * keyMs < DEBOUNCE_MS);
+  });
+  const slow = sent(SLOW_KEY_MS);
+  return { characters: typed, slow: slow.length, fast: sent(FAST_KEY_MS).length, afterSpace: slow.filter((a) => a.space).length };
+}
+
+// ---- summary ----
+
+const share = (part: number, whole: number): number => (whole ? Math.round((1000 * part) / whole) / 10 : 0);
+/** Keywords start after an operand, where the product opens no list by design: the word-start shares are the names'. */
+const startsCounted = (kind: WordKind): boolean => kind !== "keyword";
+
+export interface Summary {
+  /** Percent of the names' word starts, and of typed positions, where the right row is not the first / not in the top five. */
+  startFirst: number; startTop5: number; typedFirst: number; typedTop5: number;
+  /** Keys pressed as a percentage of the characters. */
+  keys: number;
+  empty: number;
+  wrongIntended: number;
+  wrongTop: number;
+  requests: number;
+}
+
+export function summarize(scores: readonly EngineScore[]): Summary {
+  const start = count(), typed = count();
+  let keys = 0, characters = 0, intended = 0, wrongTop = 0, sent = 0, sentOver = 0;
+  for (const s of scores) {
+    for (const mode of Object.values(s.modes)) {
+      for (const [kind, k] of Object.entries(mode) as [WordKind, KindScore][]) {
+        if (startsCounted(kind)) add(start, k.start);
+        else start.empty += k.start.empty;
+        add(typed, k.typed);
+      }
+    }
+    keys += s.keys.keys; characters += s.keys.characters;
+    intended += s.wrongIntended.length; wrongTop += s.wrongTopRows;
+    sent += s.requests.slow; sentOver += s.requests.characters;
+  }
+  return {
+    startFirst: share(start.positions - start.first, start.positions), startTop5: share(start.positions - start.top5, start.positions),
+    typedFirst: share(typed.positions - typed.first, typed.positions), typedTop5: share(typed.positions - typed.top5, typed.positions),
+    keys: share(keys, characters), empty: start.empty + typed.empty, wrongIntended: intended, wrongTop, requests: sentOver ? Math.round((1000 * sent) / sentOver) : 0,
+  };
+}
+
+/** Hit shares per kind of position, both modes together: `[positions, first %, top five %, no list %]`. */
+export function byKind(scores: readonly EngineScore[]): Record<string, { start: number[]; typed: number[] }> {
+  const all = new Map<WordKind, KindScore>();
+  for (const s of scores) {
+    for (const mode of Object.values(s.modes)) {
+      for (const [kind, k] of Object.entries(mode) as [WordKind, KindScore][]) {
+        const t = all.get(kind) ?? { start: count(), typed: count() };
+        add(t.start, k.start); add(t.typed, k.typed);
+        all.set(kind, t);
+      }
+    }
+  }
+  const line = (c: Count): number[] => [c.positions, share(c.first, c.positions), share(c.top5, c.positions), share(c.closed + c.empty, c.positions)];
+  return Object.fromEntries([...all].sort(([a], [b]) => a.localeCompare(b)).map(([kind, k]) => [kind, { start: line(k.start), typed: line(k.typed) }]));
+}

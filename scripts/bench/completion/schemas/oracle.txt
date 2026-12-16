@@ -1,0 +1,18 @@
+engine oracle
+database FREEPDB1
+login NORTHSTAR
+names upper
+use common
+schema * -> NORTHSTAR
+schema hr -> HR
+type bigint -> NUMBER(19), int -> NUMBER(10), text -> VARCHAR2(N), money -> NUMBER(14,2), num -> NUMBER(9,4), date -> DATE, timestamp -> TIMESTAMP(6), bool -> NUMBER(1), json -> CLOB
+
+# Short names from the terminal years, without foreign keys.
+NORTHSTAR.CUST_MST: CUST_CD text(12) pk, CUST_NM text(200), SLS_REP_CD text(12) null, CRT_DT date
+NORTHSTAR.ORD_HDR: ORD_NO int pk, CUST_CD text(12), ORD_DT date, ORD_AMT money, STAT_CD text(2)
+NORTHSTAR.ORD_DTL: ORD_NO int, LN_NO int, ITM_CD text(20), QTY int, UNT_PRC money, key(ORD_NO, LN_NO)
+NORTHSTAR."MixedCase": "Id" int pk, "Label" text(80), "ChangedOn" date
+view NORTHSTAR.OPEN_ORDERS_V: ORDER_ID bigint, ORDER_NO text(20), CUSTOMER_NAME text(200), TOTAL_AMOUNT money
+func NORTHSTAR.FISCAL_YEAR(P_DAY date) -> NUMBER
+proc NORTHSTAR.CLOSE_PERIOD(P_YEAR int, P_MONTH int)
+sequence NORTHSTAR.QUOTE_SEQ

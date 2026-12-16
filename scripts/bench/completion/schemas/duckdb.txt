@@ -1,0 +1,19 @@
+engine duckDb
+database northstar
+names snake
+use common
+schema * -> main
+schema hr -> hr
+schema marketing -> staging
+type bigint -> BIGINT, int -> INTEGER, text -> VARCHAR, money -> DECIMAL(14,2), num -> DOUBLE, date -> DATE, timestamp -> TIMESTAMP, bool -> BOOLEAN, json -> JSON
+
+# Files loaded as they came, and the marts built from them. No foreign keys.
+staging.raw_orders: OrderID int, CustomerID int, OrderDate date, ShipCountry text null, Freight num null, loaded_at timestamp
+staging.raw_order_lines: OrderID int, ProductID int, UnitPrice num, Quantity int, Discount num null
+staging.sensor_readings: sensor_id int, read_at timestamp, temperature num null, humidity num null
+mart.dim_customer: customer_key bigint pk, customer_id bigint, full_name text, segment text null, country text null, valid_from timestamp, valid_to timestamp null
+mart.dim_product: product_key bigint pk, product_id bigint, sku text, product_name text, category text null, brand text null
+mart.dim_date: date_key int pk, full_date date, year int, quarter int, month int, weekday text
+mart.fct_sales: date_key int, customer_key bigint, product_key bigint, quantity int, net_amount money, gross_amount money, discount_amount money
+main.stock_ticks: symbol text, ts timestamp, price num, volume bigint
+main.stock_trades: symbol text, traded_at timestamp, quantity int, side text

@@ -1,0 +1,16 @@
+engine tiDb
+database northstar
+names snake
+use common
+schema * -> northstar
+type bigint -> bigint, int -> int, text -> varchar(N), money -> decimal(14,2), num -> decimal(9,4), date -> date, timestamp -> datetime, bool -> tinyint(1), json -> json
+
+# The messaging product: large tables with random keys, no foreign keys.
+northstar.chat_rooms: id bigint pk, title text(200), created_by bigint, is_archived bool, created_at timestamp
+northstar.chat_members: room_id bigint, user_id bigint, joined_at timestamp, muted_until timestamp null, key(room_id, user_id)
+northstar.chat_messages: id bigint pk, room_id bigint, sender_id bigint, body text(4000) null, sent_at timestamp, edited_at timestamp null
+northstar.message_reactions: message_id bigint, user_id bigint, emoji text(16), created_at timestamp, key(message_id, user_id, emoji)
+northstar.device_tokens: id bigint pk, user_id bigint, platform text(20), token text(400), last_seen_at timestamp null
+northstar.daily_message_stats: stat_date date, room_id bigint, messages int, senders int, key(stat_date, room_id)
+northstar.UserProfile: UserId bigint pk, DisplayName text(200), AvatarUrl text(400) null, TimeZone text(40)
+view northstar.v_active_rooms: room_id bigint, title text(200), members int

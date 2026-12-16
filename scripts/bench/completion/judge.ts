@@ -1,0 +1,459 @@
+// Judges one row of a list at one word of a query: is it what the query needs there (and how much of the query does it
+// write), does it stand for the right thing but insert the wrong text, and could the statement take it at all. By the
+// benchmark's own reading of the query (statement.ts) and the engine's naming rules, never by the product's.
+import type { Dialect } from "../../../src/ipc/contract";
+import type { Token } from "../../../src/editor/completion/lexer";
+import type { ListRow } from "../../../src/editor/completion/list";
+import type { BenchSchema } from "./schemaFile";
+import {
+  PSEUDO, RELATIONS, ROUTINES, codeTokens, columnSources, columnsOf, dmlTarget, findObject, findSource, foldName, isName, isSchema, isSign, selectNames,
+  type Source, type Statement, type Word,
+} from "./statement";
+
+// ---- the text a row inserts ----
+
+export interface Inserted {
+  /** The text with its placeholders' default texts. */
+  text: string;
+  /** Where the first placeholder is, -1 without one. */
+  stop: number;
+  /** Text after the first placeholder that the user keeps or steps over: only commas, closing brackets and placeholders. */
+  closersOnly: boolean;
+  /** Placeholders to leave with Tab (`$0` alone needs none). */
+  fields: number;
+}
+
+/** Expands a Monaco snippet (`${1:name}`, `$0`, `\$`) to the text it puts in the editor. */
+export function expandSnippet(snippet: string): Inserted {
+  const defaults = new Map<string, string>();
+  const fields = new Set<string>();
+  let stop = -1, closersOnly = true;
+  let out = "";
+  const literal = (c: string) => { if (stop >= 0 && !" ,)\n\t]}".includes(c)) closersOnly = false; out += c; };
+  for (let i = 0; i < snippet.length; i++) {
+    const c = snippet[i];
+    if (c === "\\" && i + 1 < snippet.length && "$}\\".includes(snippet[i + 1])) { literal(snippet[++i]); continue; }
+    if (c !== "$" || i + 1 >= snippet.length) { literal(c); continue; }
+    let id = "", body: string | undefined;
+    let j = i + 1;
+    const brace = snippet[j] === "{";
+    if (brace) j++;
+    while (j < snippet.length && snippet[j] >= "0" && snippet[j] <= "9") id += snippet[j++];
+    if (!id) { literal(c); continue; }
+    if (brace) {
+      if (snippet[j] === ":") {
+        body = "";
+        for (j++; j < snippet.length && snippet[j] !== "}"; j++) { if (snippet[j] === "\\") j++; body += snippet[j]; }
+      }
+      j++;
+    }
+    if (stop < 0) stop = out.length;
+    if (body !== undefined) defaults.set(id, body);
+    if (id !== "0") fields.add(id);
+    out += defaults.get(id) ?? "";
+    i = j - 1;
+  }
+  return { text: out, stop, closersOnly, fields: fields.size };
+}
+
+export const inserted = (row: ListRow): Inserted => (row.isSnippet ? expandSnippet(row.insertText) : { text: row.insertText, stop: -1, closersOnly: true, fields: 0 });
+
+// ---- comparing it with the query ----
+
+/** A row that gives what the query needs at a word. */
+export interface Match {
+  /** Where the query's text it writes ends. */
+  end: number;
+  /** Keys to bring the inserted text to the query's (another alias than the generated one), and to leave its fields. */
+  repair: number;
+  /** The inserted alias is not the query's (or the query has none). */
+  alias: boolean;
+}
+
+const OBJECT_KINDS = new Set(["table", "view", "cte", "tempTable", "synonym", "tableFunction"]);
+/** ClickHouse functions whose name any case finds (the SQL standard's); the others match exactly. */
+const ANY_CASE = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE", "NOW"]);
+
+const isWord = (t: Token): boolean => t.kind === "ident" || t.kind === "keyword" || t.kind === "qident";
+const signText = (t: Token): string => (t.kind === "punct" || t.kind === "operator" ? t.value : "");
+
+export class Judge {
+  private readonly dialect: Dialect;
+  /** The words by the token they are. */
+  private readonly wordAt = new Map<number, Word>();
+  constructor(readonly st: Statement, private readonly schema: BenchSchema) {
+    this.dialect = st.dialect;
+    for (const w of st.words) this.wordAt.set(w.at, w);
+  }
+
+  /** The same few hundred rows are read at every position: their tokens are kept. */
+  private readonly lexed = new Map<string, Token[]>();
+  private lex(text: string): Token[] {
+    let t = this.lexed.get(text);
+    if (!t) this.lexed.set(text, (t = codeTokens(text, this.dialect)));
+    return t;
+  }
+  private sameName(a: Token, b: Token): boolean {
+    return foldName(a.value, a.kind === "qident", this.dialect) === foldName(b.value, b.kind === "qident", this.dialect);
+  }
+  /** A keyword, type or built-in function: any case, except ClickHouse's own function names. */
+  private sameWord(a: Token, b: Token, fn: boolean): boolean {
+    if (a.kind === "qident" || b.kind === "qident") return false;
+    return fn && this.dialect === "clickHouse" && !ANY_CASE.has(a.upper) ? a.value === b.value : a.upper === b.upper;
+  }
+
+  /** The query's token `q` and an inserted one say the same. */
+  private sameToken(ins: Token, at: number): boolean {
+    const q = this.st.tokens[at];
+    if (!q) return false;
+    if (!isWord(q) && q.kind !== "variable") return ins.kind === q.kind && (signText(q) ? signText(ins) === signText(q) : ins.value === q.value);
+    if (q.kind === "variable") return ins.kind === "variable" && ins.value.toLowerCase() === q.value.toLowerCase();
+    if (!isWord(ins)) return false;
+    const kind = this.wordAt.get(at)?.kind;
+    return kind === "keyword" || kind === "type" ? this.sameWord(ins, q, false) : kind === "function" ? this.sameWord(ins, q, true) || this.sameName(ins, q) : this.sameName(ins, q);
+  }
+
+  /** The query's tokens from `at` on say the same as `ins`: the token after them, or -1. */
+  private follows(ins: Token[], at: number): number {
+    for (let i = 0; i < ins.length; i++) if (!this.sameToken(ins[i], at + i)) return -1;
+    return at + ins.length;
+  }
+
+  private endOf(at: number): number { return this.st.tokens[at - 1].end; }
+
+  /** The dotted name at token `at` of `T`: its parts, and the token after it. */
+  private chain(T: Token[], at: number): { parts: Token[]; next: number } {
+    const parts: Token[] = [];
+    let i = at;
+    if (T[i] && isWord(T[i])) {
+      parts.push(T[i++]);
+      while (isSign(T[i], ".") && T[i + 1] && isWord(T[i + 1])) { parts.push(T[i + 1]); i += 2; }
+    }
+    return { parts, next: i };
+  }
+
+  /** What the row gives the query at a word, or null when it is not what the query needs there. */
+  match(row: ListRow, w: Word): Match | null {
+    if (row.pickColumns || !row.insertText) return null;
+    const ins = inserted(row);
+    const T = this.lex(ins.text);
+    if (!T.length) return null;
+    const q = this.st.tokens;
+    if (w.kind === "table" || w.kind === "joinTarget") return this.matchTable(row, w, T, ins);
+    // A call: what stands before its first argument.
+    if (ins.stop >= 0) {
+      if (!ins.closersOnly) {
+        const whole = this.follows(T, w.at);
+        return whole < 0 ? null : { end: this.endOf(whole), repair: 1, alias: false };
+      }
+      const head = this.lex(ins.text.slice(0, ins.stop));
+      const next = head.length ? this.follows(head, w.at) : -1;
+      if (next >= 0) return { end: this.endOf(next), repair: 0, alias: false };
+      // The same function named with its schema, or without.
+      const a = this.chain(head, 0), b = this.chain(q, w.at);
+      if (w.kind === "function" && this.sameRoutine(a.parts, b.parts) && isSign(head[a.next], "(") && isSign(q[b.next], "(") && head.length === a.next + 1) return { end: this.endOf(b.next + 1), repair: 0, alias: false };
+      return null;
+    }
+    const next = this.follows(T, w.at);
+    if (next >= 0) return { end: this.endOf(next), repair: 0, alias: false };
+    const a = this.chain(T, 0), b = this.chain(q, w.at);
+    // `o.status` for `status`: the same column, named with its table.
+    if (w.kind === "column" && row.kind === "column" && a.next === T.length && a.parts.length > b.parts.length && b.parts.length === 1) {
+      if (this.sameColumn(a.parts, w)) return { end: q[w.at].end, repair: 0, alias: false };
+    }
+    const cond = this.matchCondition(T, 0, w.at, new Map());
+    return cond >= 0 ? { end: this.endOf(cond), repair: 0, alias: false } : null;
+  }
+
+  private sameRoutine(a: Token[], b: Token[]): boolean {
+    const o = (p: Token[]) => (p.length ? findObject(this.schema, this.dialect, p[p.length - 1], p[p.length - 2], ROUTINES) : undefined);
+    return o(a) !== undefined && o(a) === o(b);
+  }
+
+  /** `alias.column` names the column the query's word does (the one source its level has it from). */
+  private sameColumn(parts: Token[], w: Word): boolean {
+    const name = this.st.tokens[w.at];
+    const s = findSource(w.level, parts[parts.length - 2], this.st);
+    if (!s || !this.sameName(parts[parts.length - 1], name)) return false;
+    const from = columnSources(this.st, w.level, name);
+    return from === null || from.includes(s);
+  }
+
+  /** The object a dotted name stands for where a table is named: a CTE (its query) or the schema's object. */
+  private relation(parts: Token[], w: Word): object | undefined {
+    const last = parts[parts.length - 1];
+    if (!last) return undefined;
+    if (parts.length === 1) {
+      const want = foldName(last.value, last.kind === "qident", this.dialect);
+      for (let l: Word["level"] | null = w.level; l; l = l.parent) { const c = l.ctes.get(want); if (c) return c.query; }
+      // SELECT … INTO #t earlier in the script.
+      const temp = this.sourceAt(w);
+      if (temp?.query && temp.name?.toLowerCase() === last.value.toLowerCase()) return temp.query;
+    }
+    return findObject(this.schema, this.dialect, last, parts[parts.length - 2], RELATIONS);
+  }
+
+  /** The source whose reference holds the word. */
+  private sourceAt(w: Word): Source | undefined {
+    const b = this.chainStart(w.at);
+    return w.level.sources.find((s) => s.at === b);
+  }
+  private chainStart(at: number): number {
+    let i = at;
+    while (isSign(this.st.tokens[i - 1], ".")) i -= 2;
+    return i;
+  }
+
+  private matchTable(row: ListRow, w: Word, T: Token[], ins: Inserted): Match | null {
+    const q = this.st.tokens;
+    const start = this.chainStart(w.at);
+    const a = this.chain(T, 0), b = this.chain(q, start);
+    // A schema on its way to the table: `Sales` before `.Orders`.
+    if (row.kind === "schema") return a.next === T.length && this.sameToken(T[0], w.at) ? { end: q[w.at].end, repair: 0, alias: false } : null;
+    if (!a.parts.length) return null;
+    // After a typed schema only the table's own name is inserted.
+    const full = [...b.parts.slice(0, (w.at - start) / 2), ...a.parts];
+    const wanted = this.relation(b.parts, w);
+    if (!wanted || this.relation(full, w) !== wanted) return null;
+    if (ins.stop >= 0 && row.kind === "tableFunction") return isSign(q[b.next], "(") ? { end: q[b.next].end, repair: 0, alias: false } : null;
+    let next = b.next;
+    if (a.next === T.length) return { end: this.endOf(next), repair: 0, alias: false };
+    // The alias that was generated with it, against the query's.
+    const alias = T[a.next];
+    if (!isWord(alias)) return null;
+    const as = isSign(q[next], "@") ? -1 : q[next]?.upper === "AS" ? next + 1 : next;
+    const own = as >= 0 && isName(q[as]) && this.wordAt.get(as)?.kind === "name" ? as : -1;
+    const same = own >= 0 && this.sameName(alias, q[own]);
+    if (a.next + 1 === T.length) {
+      if (same) return { end: q[own].end, repair: 0, alias: false };
+      // Taken back with Backspace: the alias and, when the query has none, its space.
+      return { end: own >= 0 ? q[b.next].start : this.endOf(next), repair: alias.value.length + (own >= 0 ? 0 : 1), alias: true };
+    }
+    // `customers c ON o.customer_id = c.id`: the alias is a field, typed over when the query's is another.
+    if (own < 0 || T[a.next + 1].upper !== "ON" || q[own + 1]?.upper !== "ON") return null;
+    const rename = new Map([[foldName(alias.value, false, this.dialect), foldName(q[own].value, q[own].kind === "qident", this.dialect)]]);
+    next = this.matchCondition(T, a.next + 2, own + 2, rename);
+    return next < 0 ? null : { end: this.endOf(next), repair: ins.fields ? 1 + (same ? 0 : q[own].value.length) : 0, alias: !same };
+  }
+
+  /** `a.x = b.y AND …` in `T` from `i` against the query's from `at`, each pair in either order; the query's next token, or -1. */
+  private matchCondition(T: Token[], i: number, at: number, rename: Map<string, string>): number {
+    const read = (S: Token[], k: number, map: Map<string, string>): { pair: string; next: number } | null => {
+      const side = (j: number) => {
+        const c = this.chain(S, j);
+        if (c.parts.length < 2) return null;
+        const names = c.parts.map((p) => foldName(p.value, p.kind === "qident", this.dialect));
+        const n = names.length - 2;
+        names[n] = map.get(names[n]) ?? names[n];
+        return { text: names.join("."), next: c.next };
+      };
+      const l = side(k);
+      if (!l || !isSign(S[l.next], "=")) return null;
+      const r = side(l.next + 1);
+      return r ? { pair: [l.text, r.text].sort().join("="), next: r.next } : null;
+    };
+    const mine: string[] = [], theirs: string[] = [];
+    let end = -1;
+    for (;;) {
+      const a = read(T, i, rename), b = read(this.st.tokens, at, new Map());
+      if (!a || !b) return -1;
+      mine.push(a.pair); theirs.push(b.pair); end = b.next;
+      if (a.next === T.length) break;
+      if (T[a.next].upper !== "AND" || this.st.tokens[b.next]?.upper !== "AND") return -1;
+      i = a.next + 1; at = b.next + 1;
+    }
+    return mine.sort().join("&") === theirs.sort().join("&") ? end : -1;
+  }
+
+  // ---- wrong insertions ----
+
+  /** Whether the row stands for what the query names at the word, whatever it inserts: the user would pick it. */
+  intends(row: ListRow, w: Word): boolean {
+    const q = this.st.tokens;
+    if (w.kind === "keyword") {
+      // `UNION ALL` offered for the ALL of a typed `UNION AL`: its words are the query's, the first ones typed already.
+      if (row.kind !== "keyword") return false;
+      const words = this.lex(row.label);
+      for (let i = 1; i < words.length; i++) if (words.every((t, k) => q[w.at - i + k]?.upper === t.upper)) return true;
+      return false;
+    }
+    const name = q[w.kind === "table" || w.kind === "joinTarget" ? this.chain(q, this.chainStart(w.at)).next - 1 : w.at];
+    const label = this.lex(row.label);
+    const last = label[label.length - 1];
+    if (!last || !isWord(last) || last.value.toLowerCase() !== name.value.toLowerCase()) return false;
+    switch (w.kind) {
+      case "table": case "joinTarget": return OBJECT_KINDS.has(row.kind);
+      case "function": return row.kind === "func" || row.kind === "proc";
+      case "type": return row.kind === "type";
+      case "column": case "qualifiedColumn": case "joinCondition": {
+        if (row.kind !== "column") return false;
+        if (label.length < 3) return true;
+        // Another table's column of the same name is another column; one of a name that is no table is this one, misread.
+        const s = findSource(w.level, label[label.length - 3], this.st);
+        if (!s) return true;
+        return isSign(q[w.at - 1], ".") ? findSource(w.level, q[w.at - 2], this.st) === s : !!columnSources(this.st, w.level, name)?.includes(s);
+      }
+      default: return false;
+    }
+  }
+
+  /**
+   * Why the statement cannot take the row's text at the word: a name in it stands for nothing there, or the grammar has
+   * no place for it. Null when nothing is wrong with it (it may still not be what the query needs). `atEnd`: nothing of
+   * the statement stands after the cursor.
+   */
+  problem(row: ListRow, w: Word, atEnd: boolean): string | null {
+    if (row.pickColumns || !row.insertText) return null;
+    const ins = inserted(row);
+    const T = this.lex(ins.text);
+    if (!T.length) return null;
+    const slot = this.slot(w);
+    const a = this.chain(T, 0);
+    const word = row.kind === "keyword" ? T[0].upper : "";
+    if (slot === "member") {
+      const q = this.st.tokens[w.at - 2];
+      if (findObject(this.schema, this.dialect, q, undefined, ["sequence"])) return null; // quote_seq.NEXTVAL
+      if (row.kind === "keyword") return "a keyword after the dot";
+      if (w.kind === "table" || w.kind === "joinTarget") return OBJECT_KINDS.has(row.kind) ? this.tableProblem(row, T, w, [...this.chain(this.st.tokens, this.chainStart(w.at)).parts.slice(0, (w.at - this.chainStart(w.at)) / 2), ...a.parts], a.next) : "not a table";
+      if (row.kind !== "column") return null;
+      const s = findSource(w.level, q, this.st) ?? (w.level && dmlTarget(w.level));
+      const cols = s && columnsOf(s, this.st);
+      return cols && !cols.includes(foldName(T[0].value, T[0].kind === "qident", this.dialect)) ? "no such column" : null;
+    }
+    if (slot === "statement") return row.kind === "keyword" || row.kind === "snippet" ? null : "a name where a statement starts";
+    if (slot === "after") {
+      const follow = this.st.tokens[w.at - 1].upper, next = FOLLOWS[follow];
+      if (next && !next.includes(T[0].upper) && !isSign(T[0], "(")) return `${follow} must be followed by ${next.join(" / ")}`;
+      if (row.kind === "keyword") return T.length > 1 && T[0].upper === follow ? "the keyword's first word is typed already" : null;
+      if (row.kind === "snippet") {
+        const starts = T[0].upper;
+        if (STATEMENTS.has(starts)) return this.dialect === "tsql" && atEnd && w.depth === 0 ? null : "a new statement without a ';' before it";
+        return starts === "OVER" ? null : "an operand after an operand";
+      }
+      // A bare new name after a select item or a table is its alias, unless it has one.
+      if (a.next === T.length && a.parts.length === 1 && ["select", "from"].includes(w.clause) && this.wordAt.get(w.at - 1)?.kind !== "name") return null;
+      return "an operand after an operand";
+    }
+    if (slot === "source") {
+      if (row.kind === "keyword") return NO_OPERAND.has(word) ? "a clause word where a table goes" : null;
+      if (row.kind === "schema") return isSchema(this.schema, this.dialect, T[0]) ? null : "no such schema";
+      if (row.kind === "column" || row.kind === "alias" || row.kind === "func") return "not a table";
+      if (row.kind === "snippet" && STATEMENTS.has(T[0].upper)) return "a statement where a table goes";
+      return a.parts.length ? this.tableProblem(row, T, w, a.parts, a.next) : null;
+    }
+    if (OBJECT_KINDS.has(row.kind) && w.clause === "from" && w.kind === "keyword") return "a table where a query goes"; // FROM (|SELECT
+    // An expression, or a column of the written table (`columnName`).
+    switch (row.kind) {
+      case "keyword": return NO_OPERAND.has(word) ? "a clause word where a value goes" : slot === "columnName" ? "a keyword where a column goes" : null;
+      case "column": return a.next === T.length ? this.columnProblem(a.parts, w, slot) : null;
+      case "func": case "variable": case "parameter": return slot === "columnName" ? "not a column" : null;
+      case "alias": case "table": case "view": case "cte": case "tableFunction": case "synonym": {
+        if (slot === "columnName") return "not a column";
+        return findSource(w.level, a.parts[a.parts.length - 1], this.st) ? null : "a table the statement does not read";
+      }
+      case "snippet":
+        // A template's names are placeholders to type over; whether a statement goes there is all there is to ask.
+        if (STATEMENTS.has(T[0].upper)) return this.st.tokens[w.at].upper === "SELECT" ? null : "a statement where a value goes";
+        return w.clause === "from" && w.kind === "keyword" ? "a table where a query goes" : this.namesProblem(T, w);
+      default: return null;
+    }
+  }
+
+  private tableProblem(row: ListRow, T: Token[], w: Word, parts: Token[], next: number): string | null {
+    if (!this.relation(parts, w)) return `no table ${parts.map((p) => p.value).join(".")}`;
+    if (next >= T.length || isSign(T[next], "(")) return null;
+    const start = this.chainStart(w.at);
+    const verb = this.st.tokens[start - 1]?.upper, before = this.st.tokens[start - 2]?.upper;
+    // SQL Server, SQLite (which wants AS) and ClickHouse take no bare alias after DELETE FROM; no engine's INSERT INTO does.
+    const noAlias = (verb === "INTO" && before !== "MERGE") || (verb === "FROM" && before === "DELETE" && ["tsql", "sqlite", "clickHouse"].includes(this.dialect));
+    if (noAlias) return "an alias where the statement takes none";
+    const alias = foldName(T[next].value, T[next].kind === "qident", this.dialect);
+    const taken = w.level.sources.some((s) => s.at < start && foldName(s.alias ?? s.name ?? "", !!s.aliasQuoted, this.dialect) === alias);
+    if (taken) return `the alias ${T[next].value} is taken`;
+    return row.kind === "snippet" || T.length > next + 1 ? this.namesProblem(T.slice(next + 1), w, alias) : null;
+  }
+
+  /** The first `a.b` in the text whose `a` names no source, or whose `b` is not its column. */
+  private namesProblem(T: Token[], w: Word, own = ""): string | null {
+    for (let i = 0; i < T.length; i++) {
+      if (!isWord(T[i])) continue;
+      const c = this.chain(T, i);
+      if (c.parts.length >= 2) {
+        const q = c.parts[c.parts.length - 2];
+        if (foldName(q.value, q.kind === "qident", this.dialect) !== own) {
+          const why = this.columnProblem(c.parts, w, "operand");
+          if (why) return why;
+        }
+      }
+      i = c.next - 1;
+    }
+    return null;
+  }
+
+  private columnProblem(parts: Token[], w: Word, slot: string): string | null {
+    const name = parts[parts.length - 1];
+    if (parts.length > 1) {
+      if (slot === "columnName" && w.clause !== "set") return "a qualified name in a column list";
+      const q = parts[parts.length - 2];
+      const s = findSource(w.level, q, this.st) ?? (PSEUDO.has(q.value.toLowerCase()) ? dmlTarget(w.level) : undefined);
+      if (!s) return `no source ${parts[parts.length - 2].value}`;
+      const cols = columnsOf(s, this.st);
+      return cols && !cols.includes(foldName(name.value, name.kind === "qident", this.dialect)) ? `no column ${parts[parts.length - 2].value}.${name.value}` : null;
+    }
+    const want = foldName(name.value, name.kind === "qident", this.dialect);
+    if (slot === "columnName") {
+      const target = dmlTarget(w.level);
+      const cols = target && columnsOf(target, this.st);
+      return cols && !cols.includes(want) ? `no column ${name.value} in the written table` : null;
+    }
+    const hits = columnSources(this.st, w.level, name);
+    // A table the statement reads only later (`UPDATE t SET a = | � FROM u`) does not make the name ambiguous yet.
+    if (hits && hits.length > 1 && hits.filter((h) => h.at < w.at).length !== 1) return `the column ${name.value} is ambiguous`;
+    if (hits && !hits.length) {
+      if (!selectNames(this.st, w.level).includes(want)) return `no column ${name.value}`;
+      if (!aliasAllowed(this.dialect, w.clause)) return `the select list's name ${name.value} cannot be read here`;
+    }
+    return null;
+  }
+
+  /** What the grammar takes at the word, read from the query itself. */
+  slot(w: Word): "statement" | "source" | "member" | "columnName" | "operand" | "after" {
+    const q = this.st.tokens, p = q[w.at - 1];
+    if (!p || isSign(p, ";") || ["BEGIN", "LOOP"].includes(p.upper) || (q[w.at].upper === "SELECT" && !isSign(p, "("))) return "statement";
+    if (isSign(p, ".")) return "member";
+    if (w.kind === "table" || w.kind === "joinTarget" || q[w.at].upper === "LATERAL") return "source";
+    // A table function, or the alias an UPDATE / DELETE names before its FROM.
+    if (w.kind === "function" && w.level.sources.some((s) => s.at === w.at)) return "source";
+    if (w.kind === "alias" && (p.upper === "UPDATE" || p.upper === "DELETE")) return "source";
+    if (["insertColumns", "conflict"].includes(w.clause) && w.kind === "column") return "columnName";
+    if (w.clause === "set" && (w.kind === "column" || w.kind === "alias") && (p.upper === "SET" || isSign(p, ","))) return "columnName";
+    if (w.kind !== "keyword" && w.kind !== "type") return "operand";
+    if (w.kind === "type") return "operand";
+    // A keyword: after an operand, or at the start of one (NOT, CASE, NULL, DISTINCT, SELECT …).
+    if (isSign(p, "*")) return isSign(q[w.at - 2], ".") || isSign(q[w.at - 2], ",") || ["SELECT", "DISTINCT"].includes(q[w.at - 2]?.upper ?? "") ? "after" : "operand";
+    if (p.kind === "operator" || isSign(p, "(") || isSign(p, ",")) return "operand";
+    return isWord(p) && this.wordAt.get(w.at - 1)?.kind === "keyword" && STARTS_OPERAND.has(p.upper) ? "operand" : "after";
+  }
+}
+
+/** Engines that read a select-list name outside ORDER BY, and where. */
+function aliasAllowed(dialect: Dialect, clause: string): boolean {
+  if (clause === "orderBy") return true;
+  switch (dialect) {
+    case "duckDb": case "clickHouse": case "sqlite": return true;
+    case "mySql": return clause === "groupBy" || clause === "having";
+    case "pg": case "cockroachDb": return clause === "groupBy";
+    default: return false; // SQL Server; Oracle (GROUP BY alias since 23ai only)
+  }
+}
+
+/** What may follow a keyword that only begins a clause's name. */
+const FOLLOWS: Record<string, string[]> = {
+  GROUP: ["BY"], ORDER: ["BY", "SIBLINGS"], PARTITION: ["BY"], CONNECT: ["BY"], START: ["WITH"], MERGE: ["INTO"], WITHIN: ["GROUP"], NULLS: ["FIRST", "LAST"],
+  UNION: ["ALL", "DISTINCT", "BY", "SELECT", "VALUES"], IS: ["NULL", "NOT", "DISTINCT", "TRUE", "FALSE", "UNKNOWN"], DUPLICATE: ["KEY"], ASOF: ["JOIN", "LEFT"],
+};
+const STATEMENTS = new Set(["INSERT", "UPDATE", "DELETE", "SELECT", "ALTER", "EXEC", "CALL"]);
+const STARTS_OPERAND = new Set("SELECT DISTINCT ALL WHERE PREWHERE AND OR NOT ON BY HAVING QUALIFY WHEN THEN ELSE CASE SET RETURNING LIKE IN BETWEEN PRIOR VALUES".split(" "));
+/** Keywords no table and no value starts with. */
+const NO_OPERAND = new Set(`FROM WHERE GROUP ORDER HAVING AND OR IS IN LIKE BETWEEN ASC DESC LIMIT OFFSET ON JOIN LEFT RIGHT INNER FULL CROSS OUTER SET THEN
+  ELSE WHEN END AS UNION INTERSECT EXCEPT MINUS USING RETURNING QUALIFY WINDOW FETCH`.split(/\s+/));

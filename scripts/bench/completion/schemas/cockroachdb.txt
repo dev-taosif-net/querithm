@@ -1,0 +1,18 @@
+engine cockroachDb
+database northstar
+names snake
+use common
+schema * -> public
+schema hr -> hr
+schema billing -> billing
+type bigint -> INT8, int -> INT4, text -> VARCHAR(N), money -> DECIMAL(14,2), num -> DECIMAL(9,4), date -> DATE, timestamp -> TIMESTAMPTZ, bool -> BOOL, json -> JSONB
+
+# The booking service: UUID keys, rows pinned to regions. Keys between services are not declared.
+public.riders: id uuid pk, city text(40), full_name text(200), phone text(40) null, created_at timestamp
+public.vehicles: id uuid pk, city text(40), kind text(20), owner_id uuid, status text(20), ext json null, created_at timestamp
+public.rides: id uuid pk, city text(40), rider_id uuid, vehicle_id uuid, start_address text(200), end_address text(200) null, started_at timestamp, ended_at timestamp null, fare money null
+public.ride_locations: ride_id uuid, recorded_at timestamp, lat num, long num, key(ride_id, recorded_at)
+public.promo_codes: code text(40) pk, description text(400) null, rules json null, valid_until timestamp null
+public.rider_promo_codes: rider_id uuid, promo_code text(40), usage_count int, key(rider_id, promo_code)
+public.outbox: id uuid pk, topic text(80), payload json, created_at timestamp, published_at timestamp null
+view public.active_rides: ride_id uuid, city text(40), rider_name text(200), started_at timestamp

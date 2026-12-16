@@ -1,0 +1,18 @@
+engine clickHouse
+database analytics
+names snake
+use common
+schema * -> analytics
+nofk
+type bigint -> UInt64, int -> Int32, text -> String, money -> Decimal(14, 2), num -> Float64, date -> Date, timestamp -> DateTime, bool -> UInt8, json -> String
+
+# Event tables, one row per event. ClickHouse has no foreign keys: the shop's tables are copies.
+analytics.events: EventDate date, EventTime timestamp, EventName text, UserID bigint, SessionID text, URL text, Referer text, DurationMs int, Tags Array(String), Props Map(String, String)
+analytics.page_hits: hit_date date, hit_time timestamp, user_id bigint, url text, status_code int, response_ms int, country LowCardinality(String), user_agent text
+analytics.sessions_agg: day date, user_id bigint, sessions_count AggregateFunction(uniq, String), pages SimpleAggregateFunction(sum, UInt64)
+analytics.orders_changes: order_id bigint, version bigint, status text, total_amount money, updated_at timestamp, sign int
+analytics.metrics: ts timestamp, host LowCardinality(String), metric LowCardinality(String), value num
+analytics.ab_assignments: user_id bigint, experiment text, variant text, assigned_at timestamp
+analytics.search_queries: query_time timestamp, user_id bigint, phrase text, results_count int, clicked_ids Array(UInt64)
+analytics.ad_costs: cost_date date, campaign_id bigint, channel text, cost num, clicks int, impressions bigint
+view analytics.daily_active_users: day date, users bigint
