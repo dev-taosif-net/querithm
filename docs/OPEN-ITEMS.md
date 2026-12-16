@@ -106,7 +106,10 @@ Left open by the change that makes the grid's SQL review the Production confirma
   objects: one changed object rebuilds the index (about 110 ms), and an Explorer folder with 90,000 rows open is rebuilt at
   every store change (52 ms, `buildTree`); the object palette makes an item of every object per key typed
   (`src/app/Palette.tsx`, not measured). (5) The first full refresh writes `store.db` in about 15 s (170 MB) and the sidecar's
-  first load takes 6–7 s, in which tier 2 does not answer. Next: a UI smoke run on a generated database of 100,000 tables,
+  first load takes 6–7 s, in which tier 2 does not answer. (6) §14 #4b and #4f (tier 1, p95 ≤ 5 ms) have no reading from a
+  quiet machine: `pnpm bench -- --tier1` failed both on 2026-12-16 with other builds running (#4b 18–38 ms, #4f 42–57 ms),
+  while the code before this slice, run in turns with the new one, gave #4b worst p95 3.8–13 ms and the new 3.4–18 ms; #4f's
+  median of medians was 48–63 ms before and 2.0–3.7 ms now. Next: that bench on an idle machine; a UI smoke run on a generated database of 100,000 tables,
   then (4) by its numbers.
 - **2026-12-07 · MySQL / MariaDB · scoped find usages: three shapes left.** `INSERT INTO t (a) SELECT … UNION SELECT … ON DUPLICATE KEY UPDATE a = 1` gives the UPDATE list's `a` to the last operand's table (`StatementScope.OwnerLevels`); the row alias `INSERT … VALUES (…) AS new ON DUPLICATE KEY UPDATE c = new.c` and `DELETE FROM a USING t a …` are not read. Next: a `ScopedReferenceTests` case each.
 - **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c and 1d and items 2–6 are
