@@ -403,6 +403,36 @@ function warmSoon(key: string, idx: SchemaIndex): void {
   }, 200);
 }
 
+/**
+ * The shared snapshot of a file database, for a session's view of it: the one held, unless it is being read or patched (its
+ * objects are not known to be the store's then). None for an in-memory database, whose objects are the session's alone.
+ */
+function sharedSnapshot(profileId: string, database: string): SchemaSnapshot | undefined {
+  const k = snapKey(profileId, database);
+  const e = isMemoryProfile(profileId) ? undefined : useSnapshots.getState().entries[k];
+  return e?.snapshot?.objects.length && e.status !== "loading" && e.status !== "error" && !updating.has(k) ? e.snapshot : undefined;
+}
+
+/**
+ * meta.snapshot. A session's view of a file database holds the shared objects and its own few (temporary tables): where the
+ * shared ones are here already, only its own are sent, and every tab of the file holds the same objects instead of a copy
+ * (completion Phase 2 slice 7).
+ */
+async function readSnapshot(profileId: string, database: string, sessionId: string | undefined): Promise<SchemaSnapshot> {
+  const scope = { profileId, database, ...sessionParam(sessionId) };
+  if (!sessionId || !sharedSnapshot(profileId, database)) return rpc("meta.snapshot", scope);
+  const own = await rpc("meta.snapshot", { ...scope, own: true });
+  // Read now, not before: a change that arrived meanwhile is in it. A later one patches the view like the shared entry.
+  const shared = sharedSnapshot(profileId, database);
+  if (!shared) return rpc("meta.snapshot", scope);
+  return {
+    ...shared, sessionId, status: own.status, refreshedAt: own.refreshedAt, serverVersion: own.serverVersion, error: own.error, notes: own.notes,
+    searchPath: own.searchPath ?? shared.searchPath, nameRules: own.nameRules ?? shared.nameRules,
+    objects: own.objects.length ? [...shared.objects, ...own.objects] : shared.objects,
+    fks: own.fks.length ? [...shared.fks, ...own.fks] : shared.fks,
+  };
+}
+
 interface SnapStore {
   entries: Record<string, SnapEntry>;
   /** Loads a database's schema once; a server the user disconnected is skipped (nothing of it is shown). */
@@ -497,7 +527,7 @@ export const useSnapshots = create<SnapStore>((set, get) => {
       // Overtaken: a newer load started or a patch landed (either answer is newer), or the engine restarted meanwhile.
       const overtaken = () => loadSeq.get(k) !== seq || restarts !== generation;
       try {
-        const snapshot = await rpc("meta.snapshot", scope);
+        const snapshot = await readSnapshot(profileId, database, sessionId);
         const now = get().entries[k];
         if (!now || isDisconnected(profileId) || overtaken()) return; // forgotten (disconnected, session closed), or overtaken
         checkedAt.set(k, Date.now());

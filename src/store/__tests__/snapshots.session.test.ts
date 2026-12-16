@@ -95,6 +95,51 @@ describe("session views", () => {
     expect(s().get("mem", "main", "s2")?.snapshot?.objects[0].id).toBe(2);
     expect(tabSnapshot({ profileId: "mem", database: "main", sessionId: "s2" })?.index?.byName.get("t")?.[0].id).toBe(2);
   });
+  it("a file tab whose shared snapshot is here asks for its session's own objects only, and shares the rest (completion Phase 2 slice 7)", async () => {
+    const shared = [obj(1, "orders"), obj(2, "customers")];
+    const fk = { name: "fk", parent: 1, referenced: 2, columns: [] };
+    rpc.mockImplementation(async (_m: string, p: { own?: boolean; sessionId?: string }) =>
+      snap({ profileId: "file", ...(p.own ? { objects: [obj(-1, "scratch", "temp")], status: "stale", sessionId: p.sessionId } : { objects: shared, fks: [fk] }) }));
+    await s().load("file", "main");
+    await s().load("file", "main", "s1");
+    expect(snapshotCalls()).toEqual([{ profileId: "file", database: "main" }, { profileId: "file", database: "main", sessionId: "s1", own: true }]);
+    const view = s().get("file", "main", "s1")!;
+    expect(view.snapshot!.objects.map((o) => o.name)).toEqual(["orders", "customers", "scratch"]);
+    expect(view.snapshot!.objects[0]).toBe(s().get("file", "main")!.snapshot!.objects[0]); // one copy for every tab
+    expect([view.status, view.snapshot!.sessionId, view.snapshot!.fks]).toEqual(["stale", "s1", [fk]]);
+    expect(view.index!.byName.get("scratch")).toHaveLength(1);
+    expect(s().get("file", "main")!.snapshot!.objects).toHaveLength(2); // never into the shared one
+  });
+
+  it("without a shared snapshot that can be trusted it asks for everything, as before", async () => {
+    rpc.mockImplementation(async () => snap({ profileId: "file", objects: [obj(1, "orders")] }));
+    const k = snapKey("file", "main");
+    for (const e of [{ status: "loading" }, { status: "error", snapshot: snap({ objects: [obj(1, "old")] }) }, { status: "fresh", snapshot: snap({}) }]) {
+      useSnapshots.setState({ entries: { [k]: { key: k, profileId: "file", database: "main", version: 1, ...e } as never } });
+      rpc.mockClear();
+      await s().load("file", "main", "s1");
+      expect(snapshotCalls()).toEqual([{ profileId: "file", database: "main", sessionId: "s1" }]);
+    }
+    // An in-memory database has no shared objects, whatever an entry says.
+    const m = snapKey("mem", "main");
+    useSnapshots.setState({ entries: { [m]: { key: m, profileId: "mem", database: "main", version: 1, status: "fresh", snapshot: snap({ objects: [obj(1, "x")] }) } as never } });
+    rpc.mockClear();
+    await s().load("mem", "main", "s1");
+    expect(snapshotCalls()).toEqual([{ profileId: "mem", database: "main", sessionId: "s1" }]);
+  });
+
+  it("a shared snapshot dropped or read again while the session's objects are read: everything is asked for", async () => {
+    rpc.mockImplementation(async (_m: string, p: { own?: boolean }) => {
+      if (p.own) useSnapshots.setState((x) => ({ entries: Object.fromEntries(Object.entries(x.entries).filter(([k]) => k !== snapKey("file", "main"))) }));
+      return snap({ profileId: "file", objects: p.own ? [] : [obj(1, "orders")] });
+    });
+    await s().load("file", "main");
+    rpc.mockClear();
+    await s().load("file", "main", "s1");
+    expect(snapshotCalls().map((c) => !!(c as { own?: boolean }).own)).toEqual([true, false]);
+    expect(s().get("file", "main", "s1")!.snapshot!.objects.map((o) => o.name)).toEqual(["orders"]);
+  });
+
   it("refresh of a session view names the session", async () => {
     rpc.mockResolvedValue({ jobId: "j" });
     await s().refresh("mem", "main", false, "s1");

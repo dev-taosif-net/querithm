@@ -322,7 +322,8 @@ one that found nothing new, made the sidecar read the schema again.
 
 **Design.** ARCHITECTURE §9 "Large schemas" and the §16 row: names first, details by object id; names sorted once per snapshot
 in both tiers; equal strings and columns kept once in the sidecar; one load for everyone who asks; an incremental refresh
-patches the snapshot held.
+patches the snapshot held. A tab of a SQLite or DuckDB file is sent its session's own objects only, laid over the file's shared
+snapshot, so ten tabs hold the schema once.
 
 **Result.** 12.5 MB of JSON, read in 477 ms and written in 33 ms, parsed in 35–92 ms, 17 MB of the webview's heap; the sidecar
 keeps 80 MB. Tier 1 `FROM |` p50 1.6–1.9 ms (the names are sorted ahead, about 65 ms); tier 2 p95 at most 84 ms on every

@@ -418,7 +418,9 @@ public sealed class MetadataService
             return new SchemaSnapshot { ProfileId = p.ProfileId, Database = p.Database, Status = SnapshotStatus.Empty, Objects = [], Fks = [] };
         // Objects come from the in-memory copy of the SQLite cache (reloaded after each refresh); status is read fresh.
         var row = _store.GetSnapshotRow(p.ProfileId, p.Database);
-        var cached = Sent(p.ProfileId, p.Database, scope);
+        var cached = p.Own == true && scope != null
+            ? _cache.SessionView(p.ProfileId, p.Database, scope.Id) with { Database = p.Database, SessionId = scope.Id }
+            : Sent(p.ProfileId, p.Database, scope);
         var snap = cached with
         {
             Status = row?.Status ?? SnapshotStatus.Empty, RefreshedAt = row?.RefreshedAt, ServerVersion = row?.ServerVersion, Error = Scrubbed(row?.Error), Notes = row?.Notes,

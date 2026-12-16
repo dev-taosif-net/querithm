@@ -16,6 +16,11 @@ public sealed record SnapshotParams
     /// session) and adds a session's own objects (temporary tables) to a shared snapshot; it must belong to the profile.
     /// </summary>
     public string? SessionId { get; init; }
+    /// <summary>
+    /// With <see cref="SessionId"/> on a file database: only the session's own objects and foreign keys, for a caller that
+    /// holds the database's shared snapshot and lays them over it (completion Phase 2 slice 7). Ignored elsewhere.
+    /// </summary>
+    public bool? Own { get; init; }
 }
 
 public sealed record SnapColumn

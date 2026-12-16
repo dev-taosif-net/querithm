@@ -120,6 +120,11 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         Assert.Equal((null, 3), (orders.Columns, orders.DetailCount));
         Assert.Equal("x", Assert.Single(snap.Objects.Single(o => o.Name == "scratch").Columns!).Name);
         Assert.Contains(snap.Fks, f => f.Parent == orders.Id);
+        // Only the session's own objects, for a caller that holds the shared ones; another tab's session has none.
+        var own = await rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid, Own = true });
+        Assert.Equal(["scratch"], own.Objects.Select(o => o.Name));
+        Assert.Equal((snap.Status, snap.ServerVersion, database, sid, null), (own.Status, own.ServerVersion, own.Database, own.SessionId, own.NamesOnly));
+        Assert.Contains((await rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, Own = true })).Objects, o => o.Name == "orders"); // no session: the shared one
         var details = Assert.Single(await rpc.MetaObjects(new ObjectsParams { ProfileId = p.Id, Database = database, SessionId = sid, Ids = [orders.Id] }));
         Assert.Equal(["id", "customer_id", "total"], details.Columns!.Select(c => c.Name));
 

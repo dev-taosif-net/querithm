@@ -335,7 +335,7 @@ returns a DTO; ids are opaque strings (ULIDs).
 | `refactor.findUsages` | `{sessionId, database?, target, tabs?}` | `{hits, unchecked, serverUpdated, objectsScanned, elapsedMs}` | Cached definitions (filled first) + the open tabs' text; hits are `exact` or `possible` |
 | `refactor.previewRename` | `{sessionId, database?, target, newName, tabs?, include?, exclude?}` | `{objects, tabs, sql, statements, warnings, unchecked}` | Before/after per object, edits for open tabs, the guarded script (text only) |
 | `meta.databases` | `sessionId` | `DatabaseInfo[]` | |
-| `meta.snapshot` | `{profileId, database}` | `SchemaSnapshot` | From cache; triggers refresh if stale. A schema with more than 150,000 columns, parameters and indexes comes by name (`namesOnly`, §9 "Large schemas") |
+| `meta.snapshot` | `{profileId, database, sessionId?, own?}` | `SchemaSnapshot` | From cache; triggers refresh if stale. A schema with more than 150,000 columns, parameters and indexes comes by name (`namesOnly`, §9 "Large schemas"). `own` with a session of a file database: only that session's objects (§8) |
 | `meta.objects` | `{profileId, database, ids, sessionId?}` | `SnapObject[]` | Cached objects by id with their columns (the Explorer's lazy levels, §8); `sessionId` for a session's own view (Phase D0d); the details of a schema sent by name; at most 1,000 ids (`MetadataService.MaxDetailIds`, §13 rule 7) |
 | `meta.foreignKeys` | `{profileId, database, ids, sessionId?}` | `SnapFk[]` | Cached foreign keys declared on the given tables: the webview patches a snapshot's FK list with them after an incremental refresh (completion audit 2026-11-25, H12); at most 1,000 ids |
 | `meta.refresh` | `{profileId, database}` | `{jobId}` | Background; emits `meta.updated` |
@@ -1042,7 +1042,8 @@ names them and a PostgreSQL trigger may share its table's name.
    `meta.objectDetails`, `meta.search`, `lang.complete` and `lang.signature` take an optional `sessionId`, which must be a live
    session of the profile. An in-memory database's snapshot is that session's alone; objects a provider marks
    `SessionLocal` (temporary tables) go to the session's view, laid over the shared snapshot; both live in an in-memory SQLite
-   store (`SchemaCache.Ephemeral`), never on disk, and are dropped when the session closes (a refresh still running then
+   store (`SchemaCache.Ephemeral`), never on disk. A tab of a file database whose shared snapshot the webview holds is sent its
+   session's own objects only (`own`, 2026-12-16) and shares the others with every tab of the file. The views are dropped when the session closes (a refresh still running then
    writes nothing). `meta.updated` carries `sessionId` for a session's view. A session-owned refresh runs on the session's own
    connection after its execution; while that session's transaction is open or unknown it is deferred (the shared snapshot
    is marked stale, never given uncommitted objects) and runs once the transaction ends (`TransactionEnded`).
