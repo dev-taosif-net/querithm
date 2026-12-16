@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 
 namespace Querithm.Intelligence.PgSql.Completion;
 
@@ -79,7 +80,6 @@ sealed class PgDocument
         }
         Raw = new RawView(this, raw);
         Statements = new StatementView(this, statements);
-        _tablesByName = new ConcurrentDictionary<string, List<ScriptTable>>(rules.Names);
     }
 
     static DocumentBlock.Layout ReadWhole(string text, PgCompletionRules rules)
@@ -563,24 +563,28 @@ sealed class PgDocument
     /// or not), ALTER TABLE … ADD / DROP COLUMN and DROP TABLE. Completion audit M6 (Phase 1): before, only temporary
     /// tables counted, so a table the script had just created, or a column it had just added, was never offered.
     /// </summary>
-    public List<ScriptTable> ScriptTables => Volatile.Read(ref _tables) ?? Publish(ref _tables, TablesNamed(null));
+    public List<ScriptTable> ScriptTables => Volatile.Read(ref _tables) ?? Publish(ref _tables, AllTables());
 
     List<ScriptTable>? _tables;
+    Dictionary<string, List<ScriptTable>>? _tablesByName;
 
-    readonly ConcurrentDictionary<string, List<ScriptTable>> _tablesByName;
+    /// <summary>
+    /// The script's changes to tables of this name, in text order (names compare by the dialect's rules). Grouped once: FROM
+    /// asks it for every table of the schema.
+    /// </summary>
+    public List<ScriptTable> ScriptTablesNamed(string name)
+    {
+        var byName = Volatile.Read(ref _tablesByName)
+                     ?? Publish(ref _tablesByName, ScriptTables.GroupBy(t => t.Name, Rules.Names).ToDictionary(g => g.Key, g => g.ToList(), Rules.Names));
+        return byName.TryGetValue(name, out var list) ? list : [];
+    }
 
-    /// <summary>The script's changes to tables of this name, in text order (names compare by the dialect's rules).</summary>
-    public List<ScriptTable> ScriptTablesNamed(string name) => _tablesByName.GetOrAdd(name, static (n, doc) => doc.TablesNamed(n), this);
-
-    List<ScriptTable> TablesNamed(string? name)
+    List<ScriptTable> AllTables()
     {
         var list = new List<ScriptTable>();
+        // No check of the request here: what is already read is answered (ReadTables checks while it reads a block).
         for (var b = 0; b < _blocks.Length; b++)
-        {
-            // No check of the request here: what is already read is answered (ReadTables checks while it reads a block).
-            foreach (var t in _blocks[b].Tables(Rules))
-                if (name == null || Rules.Names.Equals(t.Name, name)) list.Add(t.MovedTo(_offsets[b]));
-        }
+            foreach (var t in _blocks[b].Tables(Rules)) list.Add(t.MovedTo(_offsets[b]));
         return list;
     }
 
@@ -889,6 +893,46 @@ sealed class PgSchema
     {
         for (var hops = 0; hops < 8 && o.Kind == ObjectKind.Synonym && o.TargetObjectId is { } t && ById.TryGetValue(t, out var next); hops++) o = next;
         return o;
+    }
+
+    /// <summary>Too many objects to make an item of each on every request: the slots list their best names (<see cref="CompletionNames{T}"/>).</summary>
+    public bool IsLarge => Snapshot.Objects.Length >= CompletionNames.MinObjects;
+
+    /// <summary>What FROM lists of the snapshot: rowsets and table functions.</summary>
+    public bool IsFromItem(SnapObject o) => IsRowset(o) || o.Kind == ObjectKind.Tvf;
+
+    /// <summary>How FROM names an object: without a schema that needs none (<see cref="PgCompletionRules.Unqualified"/>).</summary>
+    public static string Label(SnapObject o) => PgCompletionRules.Current.Unqualified(o.Schema) ? o.Name : $"{o.Schema}.{o.Name}";
+
+    /// <summary>The default schema's objects first.</summary>
+    public static string SortGroup(SnapObject o) => PgCompletionRules.Current.RelationNames.Equals(o.Schema, PgCompletionRules.Current.DefaultSchema) ? "2" : "3";
+
+    /// <summary>An object `schema.|` lists (as the server compares the schema's name); never a trigger or a link.</summary>
+    public static bool IsNamedIn(SnapObject o, string schema) =>
+        PgCompletionRules.Current.SchemaNames(o.Schema).Equals(o.Schema, schema) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer);
+
+    CompletionNames<SnapObject>? _rowsets;
+
+    /// <summary>What FROM lists, sorted once for this snapshot under these rules.</summary>
+    public CompletionNames<SnapObject> Rowsets
+    {
+        get
+        {
+            if (Volatile.Read(ref _rowsets) is { } known) return known;
+            var made = new CompletionNames<SnapObject>(Snapshot.Objects.Where(IsFromItem), static o => SortGroup(o) + Label(o), Label);
+            return Interlocked.CompareExchange(ref _rowsets, made, null) ?? made;
+        }
+    }
+
+    readonly ConcurrentDictionary<string, CompletionNames<SnapObject>> _inSchema = new(StringComparer.Ordinal);
+
+    /// <summary>What <c>schema.|</c> lists, sorted once per schema asked for (a name the script spells its own way is sorted again: at most 64).</summary>
+    public CompletionNames<SnapObject> InSchema(string schema)
+    {
+        if (_inSchema.TryGetValue(schema, out var hit)) return hit;
+        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(o => IsNamedIn(o, schema)), o => (IsFromItem(o) ? "1" : "3") + o.Name, static o => o.Name);
+        if (_inSchema.Count < 64) _inSchema.TryAdd(schema, names);
+        return names;
     }
 
     /// <summary>A table or view, or a synonym of one (or of an object not listed, which may be one).</summary>

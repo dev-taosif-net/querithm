@@ -100,20 +100,21 @@ public static class PgTier2Completion
             : ctx.Routine.Count > 0 ? RoutineScope.Variables(ctx.Routine, ctx.WordStart, r)
             : ctx.Unit.Count > 0 ? RoutineScope.Variables(ctx.Unit, ctx.WordStart, r) : [];
         var items = new Items();
+        var word = CompletionMatch.WordBefore(p.Text, offset); // what the answer is filtered by (CompletionFilter)
         var b = ctx.Before;
         var prev = b.Count > 0 ? b[^1] : default;
 
         // q.| / s.t.| — and Oracle's :NEW.| / :OLD.| in a trigger body (a bind token).
         if (b.Count >= 2 && prev.IsP(".") && b[^2] is { Kind: PgTokenKind.Param } bind && bind.Text.Length > 1 && bind.Text[0] == ':')
         {
-            Qualified([PgCompletionRules.Current.Fold(bind.Text[1..])], ctx, scope, vars, r, items);
+            Qualified([PgCompletionRules.Current.Fold(bind.Text[1..])], ctx, scope, vars, r, items, word, ct);
             return items.ToArray();
         }
         if (b.Count >= 2 && prev.IsP(".") && b[^2].IsIdent)
         {
             var chain = new List<string> { b[^2].Name };
             for (var k = b.Count - 3; k >= 1 && b[k].IsP(".") && b[k - 1].IsIdent; k -= 2) chain.Insert(0, b[k - 1].Name);
-            Qualified(chain, ctx, scope, vars, r, items);
+            Qualified(chain, ctx, scope, vars, r, items, word, ct);
             return items.ToArray();
         }
         if (TypePosition(ctx, b))
@@ -153,7 +154,7 @@ public static class PgTier2Completion
         }
         if (ObjectPosition(b))
         {
-            Relations(ctx, scope, r, schema, items);
+            Relations(ctx, scope, r, schema, items, word, ct);
             return items.ToArray();
         }
         if (b.Count == 0 && !ctx.InBody) return items.ToArray(); // a statement starts: keywords are tier 1's
@@ -161,7 +162,7 @@ public static class PgTier2Completion
         return items.ToArray();
     }
 
-    static void Qualified(List<string> chain, PgCompletionContext ctx, Scope scope, List<Var> vars, PgResolver r, Items items)
+    static void Qualified(List<string> chain, PgCompletionContext ctx, Scope scope, List<Var> vars, PgResolver r, Items items, string word, CancellationToken ct)
     {
         var visible = scope.VisibleAt(ctx.WordStart);
         if (chain.Count == 1)
@@ -203,10 +204,9 @@ public static class PgTier2Completion
             // case as the server reads it (review 2026-12-08).
             var rules = PgCompletionRules.Current;
             if (r.Schema is { } s && (s.Schemas.Contains(q) || rules.CaseInsensitiveSchemas.Contains(q)))
-                foreach (var o in s.Snapshot.Objects.Concat(dml ? [] : rules.SystemRelations)
-                             .Where(o => rules.SchemaNames(o.Schema).Equals(o.Schema, q)
-                                         && !(dml && PgSchema.IsSystem(o)) && o.Kind is not (ObjectKind.Trigger or ObjectKind.DbLink or ObjectKind.ForeignServer)))
-                    items.Add(o.Name, Kind(o), o.ReturnType ?? (PgSchema.IsSystem(o) ? "system " + KindText(o) : KindText(o)), s.IsRowset(o) || o.Kind == ObjectKind.Tvf ? "1" : "3",
+                foreach (var o in (s.IsLarge ? s.InSchema(q).Best(word, CompletionNames.Limit, static _ => true, ct) : s.Snapshot.Objects.Where(o => PgSchema.IsNamedIn(o, q)))
+                             .Concat(dml ? [] : rules.SystemRelations.Where(o => PgSchema.IsNamedIn(o, q))).Where(o => !(dml && PgSchema.IsSystem(o))))
+                    items.Add(o.Name, Kind(o), o.ReturnType ?? (PgSchema.IsSystem(o) ? "system " + KindText(o) : KindText(o)), s.IsFromItem(o) ? "1" : "3",
                         PgIdent.Quote(o.Name) + (PgSchema.IsSystem(o) && o.Kind == ObjectKind.Tvf ? "()" : ""));
             return;
         }
@@ -264,7 +264,7 @@ public static class PgTier2Completion
             items.Add(v.Name, v.Kind, v.Type, v.Kind == CompletionKind.Parameter ? "1" : "2", v.Name.StartsWith('$') ? v.Name : PgIdent.Quote(v.Name), v.Origin);
     }
 
-    static void Relations(PgCompletionContext ctx, Scope scope, PgResolver r, PgSchema? schema, Items items)
+    static void Relations(PgCompletionContext ctx, Scope scope, PgResolver r, PgSchema? schema, Items items, string word, CancellationToken ct)
     {
         foreach (var cte in scope.Ctes.Where(c => c.ScopeStart <= ctx.WordStart && ctx.WordStart <= c.ScopeEnd && c.Offset < ctx.WordStart))
             items.Add(cte.Name, CompletionKind.Cte, "CTE", "0", PgIdent.Quote(cte.Name));
@@ -278,14 +278,12 @@ public static class PgTier2Completion
         if (schema == null) return;
         var rules = PgCompletionRules.Current;
         var dml = WriteTarget(ctx.Before, ctx.Before.Count - 1);
-        foreach (var o in schema.Snapshot.Objects.Where(o => schema.IsRowset(o) || o.Kind == ObjectKind.Tvf))
+        // Not a table function or system view where a table is written, nor one the script dropped above the cursor.
+        bool Listed(SnapObject o) => !(dml && (o.Kind == ObjectKind.Tvf || PgSchema.IsSystem(o))) && r.Defined(o.Schema, o.Name) is not { Change: TableChange.Drop };
+        foreach (var o in schema.IsLarge ? schema.Rowsets.Best(word, CompletionNames.Limit, Listed, ct) : schema.Snapshot.Objects.Where(schema.IsFromItem).Where(Listed))
         {
-            if (dml && (o.Kind == ObjectKind.Tvf || PgSchema.IsSystem(o))) continue; // never a written table
-            if (r.Defined(o.Schema, o.Name) is { Change: TableChange.Drop }) continue; // the script dropped it above the cursor
-            var bare = rules.Unqualified(o.Schema);
-            var label = bare ? o.Name : $"{o.Schema}.{o.Name}";
-            var insert = bare ? PgIdent.Quote(o.Name) : $"{PgIdent.Quote(o.Schema)}.{PgIdent.Quote(o.Name)}";
-            items.Add(label, Kind(o), KindText(o), rules.RelationNames.Equals(o.Schema, rules.DefaultSchema) ? "2" : "3", insert);
+            var insert = rules.Unqualified(o.Schema) ? PgIdent.Quote(o.Name) : $"{PgIdent.Quote(o.Schema)}.{PgIdent.Quote(o.Name)}";
+            items.Add(PgSchema.Label(o), Kind(o), KindText(o), PgSchema.SortGroup(o), insert);
         }
         // System relations reached unqualified (pg_catalog, Oracle V$ / ALL_ / USER_): once two letters are typed, and only
         // those the typed letters start — hundreds of them would bury the user's own tables (item 6).

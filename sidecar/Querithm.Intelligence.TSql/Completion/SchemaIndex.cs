@@ -87,6 +87,24 @@ sealed class SchemaIndex
         || (string.Equals(o.Schema, "dbo", StringComparison.OrdinalIgnoreCase)
             && !(ByName.TryGetValue(o.Name, out var same) && same.Any(x => string.Equals(x.Schema, DefaultSchema, StringComparison.OrdinalIgnoreCase))));
 
+    /// <summary>Too many objects to make an item of each on every request: the slots list their best names (<see cref="CompletionNames{T}"/>).</summary>
+    public bool IsLarge => Snapshot.Objects.Length >= CompletionNames.MinObjects;
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, CompletionNames<SnapObject>> _names = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The names of a slot's objects, sorted once per snapshot and <paramref name="slot"/> (the slots, and each schema asked
+    /// for: at most 64 kept). <paramref name="sort"/> and <paramref name="label"/> are those of the items made of them.
+    /// </summary>
+    public CompletionNames<SnapObject> Names(string slot, Func<SnapObject, bool> of, Func<SnapObject, string> sort, Func<SnapObject, string> label)
+    {
+        if (_names.TryGetValue(slot, out var hit)) return hit;
+        ItemBuilder.ReadReserved(Snapshot.Objects.Where(of).SelectMany(static o => new[] { o.Schema, o.Name }));
+        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(of), o => sort(o) + label(o).ToLowerInvariant(), label);
+        if (_names.Count < 64) _names.TryAdd(slot, names);
+        return names;
+    }
+
     public bool HasSchema(string name) => Schemas.Any(s => string.Equals(s, name, StringComparison.OrdinalIgnoreCase));
 
     public static bool IsRowset(SnapObject o) => o.Kind is ObjectKind.Table or ObjectKind.View or ObjectKind.Tvf or ObjectKind.Synonym;

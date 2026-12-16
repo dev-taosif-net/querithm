@@ -40,7 +40,7 @@ public static class TSqlCompletion
         var ast = StatementAnalysis.Parse(doc, cur, ct);
         ct.ThrowIfCancellationRequested();
         var ctx = Classify(doc, cur, out var extra);
-        var b = new ItemBuilder(doc, cur, env, resolver, ast, extra);
+        var b = new ItemBuilder(doc, cur, env, resolver, ast, extra, CompletionMatch.WordBefore(p.Text, offset), ct);
         return b.Build(ctx);
     }
 
@@ -274,7 +274,7 @@ public static class TSqlCompletion
 }
 
 /// <summary>Builds the item list for a classified context.</summary>
-sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolver, StmtAst? ast, int extra)
+sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolver, StmtAst? ast, int extra, string word, CancellationToken ct)
 {
     readonly List<CompletionItem> items = [];
     /// <summary>
@@ -553,9 +553,8 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         foreach (var s in all.Where(s => names[s] != null))
             if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
-            foreach (var o in idx.Snapshot.Objects)
-                if (o.Kind == ObjectKind.Func)
-                    Add($"{Quote(o.Schema)}.{Quote(o.Name)}", CompletionKind.Func, o.ReturnType is { } rt ? "returns " + rt : "scalar function", "5",
+            foreach (var o in Listed(idx, "functions", static o => o.Kind == ObjectKind.Func, static _ => "5", FullName))
+                    Add(FullName(o), CompletionKind.Func, o.ReturnType is { } rt ? "returns " + rt : "scalar function", "5",
                         insert: $"{Quote(o.Schema)}.{Quote(o.Name)}(${{1}})", snippet: true, lazyDoc: () => FuncSignature(o));
         foreach (var f in Builtins.Functions.Values)
             Add(f.Name, CompletionKind.Func, f.Label, "6", insert: f.Params.Length == 0 ? f.Name + "()" : f.Name + "(${1})", snippet: f.Params.Length > 0, doc: f.Doc);
@@ -677,26 +676,41 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                     CompletionKind.Table, "table created in the script", "1");
         if (Schema.Current is { } idx)
         {
-            foreach (var o in idx.Snapshot.Objects)
-            {
-                if (!SchemaIndex.IsRowset(o) || (dml && o.Kind == ObjectKind.Tvf)) continue;
-                if (env.ScriptTables.TryGetValue(env.CreateKey(o.Schema, o.Name), out var dropped) && dropped == null) continue; // dropped by the script
-                var label = idx.ReachedUnqualified(o) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
-                AddObject(o, label);
-            }
+            string Label(SnapObject o) => idx.ReachedUnqualified(o) ? Quote(o.Name) : FullName(o);
+            foreach (var o in Listed(idx, "rowsets", SchemaIndex.IsRowset, ObjectGroup, Label, o => Writable(o, dml))) AddObject(o, Label(o));
             foreach (var s in idx.Schemas) Add(Quote(s), CompletionKind.Schema, "schema", "5");
         }
     }
 
+    /// <summary>Tables first, then views, then the rest.</summary>
+    static string ObjectGroup(SnapObject o) => o.Kind switch { ObjectKind.View => "3", ObjectKind.Tvf or ObjectKind.Synonym => "4", _ => "2" };
+
+    static string FullName(SnapObject o) => $"{Quote(o.Schema)}.{Quote(o.Name)}";
+
+    /// <summary>Not a table function where a table is written, nor a table the script dropped above the cursor.</summary>
+    bool Writable(SnapObject o, bool dml) =>
+        !(dml && o.Kind == ObjectKind.Tvf) && !(env.ScriptTables.TryGetValue(env.CreateKey(o.Schema, o.Name), out var dropped) && dropped == null);
+
+    /// <summary>
+    /// The objects of a slot to make items of: each of a schema, or the best names of a large one for the typed word
+    /// (<see cref="SchemaIndex.Names"/>; <paramref name="group"/> and <paramref name="label"/> are the items' own).
+    /// </summary>
+    IEnumerable<SnapObject> Listed(SchemaIndex idx, string slot, Func<SnapObject, bool> of, Func<SnapObject, string> group, Func<SnapObject, string> label, Func<SnapObject, bool>? keep = null)
+    {
+        if (!idx.IsLarge) return idx.Snapshot.Objects.Where(of).Where(keep ?? (static _ => true));
+        return idx.Names(slot, of, group, label).Best(word, CompletionNames.Limit, keep ?? (static _ => true), ct);
+    }
+
     void AddObject(SnapObject o, string label)
     {
-        var (kind, word, group) = o.Kind switch
+        var (kind, word) = o.Kind switch
         {
-            ObjectKind.View => (CompletionKind.View, "view", "3"),
-            ObjectKind.Tvf => (CompletionKind.TableFunction, "table function", "4"),
-            ObjectKind.Synonym => (CompletionKind.Synonym, "synonym", "4"),
-            _ => (CompletionKind.Table, "", "2"),
+            ObjectKind.View => (CompletionKind.View, "view"),
+            ObjectKind.Tvf => (CompletionKind.TableFunction, "table function"),
+            ObjectKind.Synonym => (CompletionKind.Synonym, "synonym"),
+            _ => (CompletionKind.Table, ""),
         };
+        var group = ObjectGroup(o);
         // Shown right of the label, as tier 1 words it (complete.ts objectDetail): the schema, the kind unless a table,
         // the column count. Never the name again: the label already shows it.
         var detail = word.Length == 0 ? o.Schema : $"{o.Schema} · {word}";
@@ -718,9 +732,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 if (t != null && string.Equals(Env.SchemaOfKey(key), q[0], StringComparison.OrdinalIgnoreCase)) { Add(Quote(t.Name), CompletionKind.Table, "table created in the script", "1"); scripted = true; }
             if (Schema.Current is { } idx && idx.HasSchema(q[0]))
             {
-                foreach (var o in idx.Snapshot.Objects)
-                    if (SchemaIndex.IsRowset(o) && !(dml && o.Kind == ObjectKind.Tvf) && string.Equals(o.Schema, q[0], StringComparison.OrdinalIgnoreCase)
-                        && !(env.ScriptTables.TryGetValue(env.CreateKey(o.Schema, o.Name), out var dropped) && dropped == null)) AddObject(o, Quote(o.Name));
+                foreach (var o in InSchema(idx, q[0], o => Writable(o, dml))) AddObject(o, Quote(o.Name));
                 // Item 6: sys.* / INFORMATION_SCHEMA.* views and table functions, read-only (never a DML target).
                 if (!dml)
                     foreach (var o in SchemaIndex.SystemObjects)
@@ -737,9 +749,11 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         var dbIdx = Schema.ForDatabase(q[^2]);
         if (dbIdx == null) return;
         var schema = q[^1].Length == 0 ? dbIdx.DefaultSchema : q[^1]; // Db..t: the login's default schema there
-        foreach (var o in dbIdx.Snapshot.Objects)
-            if (SchemaIndex.IsRowset(o) && string.Equals(o.Schema, schema, StringComparison.OrdinalIgnoreCase)) AddObject(o, Quote(o.Name));
+        foreach (var o in InSchema(dbIdx, schema)) AddObject(o, Quote(o.Name));
     }
+
+    IEnumerable<SnapObject> InSchema(SchemaIndex idx, string schema, Func<SnapObject, bool>? keep = null) =>
+        Listed(idx, "in " + schema, o => SchemaIndex.IsRowset(o) && string.Equals(o.Schema, schema, StringComparison.OrdinalIgnoreCase), ObjectGroup, static o => Quote(o.Name), keep);
 
     IEnumerable<string> TokenCteNames()
     {
@@ -771,11 +785,11 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     {
         if (Schema.Current is not { } idx) return;
         var q = cur.Qualifier;
-        foreach (var o in idx.Snapshot.Objects)
+        string Label(SnapObject o) => q.Count > 0 || idx.ReachedUnqualified(o) ? Quote(o.Name) : FullName(o);
+        bool IsListed(SnapObject o) => o.Kind == ObjectKind.Proc && (q.Count == 0 || string.Equals(o.Schema, q[^1], StringComparison.OrdinalIgnoreCase));
+        foreach (var o in Listed(idx, q.Count == 0 ? "procedures" : "procedures in " + q[^1], IsListed, static _ => "1", Label))
         {
-            if (o.Kind != ObjectKind.Proc) continue;
-            if (q.Count > 0 && !string.Equals(o.Schema, q[^1], StringComparison.OrdinalIgnoreCase)) continue;
-            var label = q.Count > 0 || idx.ReachedUnqualified(o) ? Quote(o.Name) : $"{Quote(o.Schema)}.{Quote(o.Name)}";
+            var label = Label(o);
             var ps = (o.Params ?? []).Where(x => x.Ordinal > 0).OrderBy(x => x.Ordinal).Select(x => $"{x.Name} {x.Type}" + (x.Output ? " OUTPUT" : ""));
             Add(label, CompletionKind.Proc, $"{o.Schema} · procedure", "1", doc: "(" + string.Join(", ", ps) + ")");
         }
@@ -927,12 +941,37 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     /// </summary>
     static bool IsReserved(string name)
     {
-        if (name[0] is '#' or '@') return false;
+        if (!MayBeReserved(name)) return false;
         if (ReservedCache.TryGetValue(name, out var r)) return r;
         var tokens = TSqlParsing.Lex(QuoteParsers.Value!, name, out var errors);
         r = !(tokens != null && errors.Count == 0 && tokens.Count(t => t.TokenType != TSqlTokenType.EndOfFile) == 1 && tokens[0].TokenType == TSqlTokenType.Identifier);
-        if (ReservedCache.Count > 100_000) ReservedCache.Clear(); // bounded: names come from snapshots
-        ReservedCache[name] = r;
+        Keep(name, r);
         return r;
+    }
+
+    /// <summary>No reserved word holds a digit or a $, or starts with # or @.</summary>
+    static bool MayBeReserved(string name) => name.Length > 0 && name[0] is not ('#' or '@') && name.AsSpan().IndexOfAny("0123456789$") < 0;
+
+    static void Keep(string name, bool reserved)
+    {
+        if (ReservedCache.Count > 200_000) ReservedCache.Clear(); // bounded: names come from snapshots
+        ReservedCache[name] = reserved;
+    }
+
+    /// <summary>
+    /// <see cref="IsReserved"/> for a large schema's names in one pass of the lexer: starting it for each of 100,000 names
+    /// took 8 seconds of the first request, one text of them all 0.2.
+    /// </summary>
+    internal static void ReadReserved(IEnumerable<string> names)
+    {
+        var words = names.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(n => MayBeReserved(n) && (char.IsLetter(n[0]) || n[0] == '_') && n.All(c => char.IsLetter(c) || c is '_' or '#' or '@') && !ReservedCache.ContainsKey(n)).ToList();
+        if (words.Count == 0) return;
+        var tokens = TSqlParsing.Lex(QuoteParsers.Value!, string.Join('\n', words), out var errors)?
+            .Where(t => t.TokenType is not (TSqlTokenType.EndOfFile or TSqlTokenType.WhiteSpace)).ToList();
+        // One token a name, spelled as the name: else each is read on its own when it is asked for.
+        if (tokens == null || errors.Count > 0 || tokens.Count != words.Count) return;
+        for (var i = 0; i < words.Count; i++)
+            if (tokens[i].Text == words[i]) Keep(words[i], tokens[i].TokenType != TSqlTokenType.Identifier);
     }
 }
