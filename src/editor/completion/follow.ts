@@ -1,11 +1,17 @@
 // What can come next in a query, read back over the tokens before the word being typed (CLAUDE.md §2: never a regex over
-// SQL). A list offers only that: after a finished value, name or table the words that can follow it (never another value,
+// SQL). A list puts that first: after a finished value, name or table the words that can follow it (never another value,
 // WHEN outside a CASE, ON after WHERE); where a value starts no clause word; and after the first word of a compound
 // (`GROUP |`, `IS |`, `LEFT |`) the rest of it, since accepting replaces the typed word only (`IS NU|` + `IS NULL` wrote
 // `IS IS NULL`, found by the completion benchmark, ARCHITECTURE §14 #43). A place these rules do not know has no
 // `state`, and the list is as it was.
-import type { Dialect } from "../../ipc/contract";
+//
+// Reading backwards guesses. So an item that does not fit is left out only where recognise.ts, which reads the statement
+// forwards and knows every token of it, says the same (`certain`) and the item cannot parse there; anywhere else it stays,
+// below the items that fit. Hiding a valid word is worse than showing a useless one.
+import type { CompletionKind, Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
+import { MATCH_PREFIX } from "./rank";
+import { recognise } from "./recognise";
 import type { Clause } from "./types";
 
 export interface Follow {
@@ -17,6 +23,10 @@ export interface Follow {
    */
   state?: "after" | "value" | "words";
   words?: readonly string[];
+  /** Every token that led here was recognised: what cannot parse may be left out. */
+  certain?: boolean;
+  /** `certain` holds only when each of these is a column in scope (complete.ts): a bare name may be a word we do not know. */
+  names?: readonly string[];
   /** A new statement may start here without a `;` (complete.ts): its words are offered below what can follow. */
   nextStatement?: boolean;
   /** With `words`: a table may come instead (T-SQL `INSERT t`, `DELETE t`). */
@@ -26,6 +36,8 @@ export interface Follow {
 
 /** What stands open before the word, at its own parenthesis level. */
 interface Place {
+  /** The token the level starts at: the statement's first, or the one after the parenthesis. */
+  from: number;
   /** The nearest clause word (`JOIN`, `WHERE`, …); "" without one. */
   clause: string;
   /** The word before that clause word (`CROSS` of a CROSS JOIN). */
@@ -63,7 +75,7 @@ const set = (s: string): ReadonlySet<string> => new Set(s.trim().split(/\s+/));
 const CLAUSE_WORDS = set(`SELECT FROM JOIN STRAIGHT_JOIN APPLY ON USING WHERE PREWHERE GROUP HAVING QUALIFY WINDOW ORDER LIMIT OFFSET FETCH SET
   VALUES RETURNING OUTPUT START CONNECT UPDATE INTO`);
 /** A value starts after these. */
-const BEFORE_VALUE = set("SELECT DISTINCT ALL WHERE PREWHERE AND OR ON HAVING QUALIFY WHEN THEN ELSE BETWEEN LIKE ILIKE RLIKE REGEXP GLOB RETURNING PRIOR XOR DIV MOD");
+const BEFORE_VALUE = set("SELECT DISTINCT ALL WHERE PREWHERE AND OR ON HAVING QUALIFY WHEN THEN ELSE BETWEEN LIKE ILIKE RLIKE REGEXP GLOB RETURNING PRIOR CONNECT_BY_ROOT XOR DIV MOD");
 /** Words that end a value or an item. Any other keyword before the cursor leaves the place unknown. */
 const ENDS = set(`NULL TRUE FALSE UNKNOWN END ASC DESC FIRST LAST DEFAULT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER SYSDATE SYSTIMESTAMP ROWNUM LEVEL
   FINAL TOTALS ROLLUP CUBE FILL`);
@@ -93,6 +105,18 @@ const GROUP_ONLY = set("ROLLUP CUBE GROUPING");
 /** Clauses whose places are values. */
 const EXPRESSIONS: ReadonlySet<Clause> = new Set<Clause>(["select", "where", "on", "having", "groupBy", "orderBy", "set"]);
 
+/** Words between SELECT and its list. */
+const SELECT_MODIFIERS = set(`DISTINCT ALL DISTINCTROW UNIQUE STRAIGHT_JOIN HIGH_PRIORITY SQL_NO_CACHE SQL_CACHE SQL_CALC_FOUND_ROWS SQL_SMALL_RESULT
+  SQL_BIG_RESULT SQL_BUFFER_RESULT`);
+/** Clause words some engine lets a column be called: a name right after `,`, an operator or a word that wants a value. */
+const NAMES_TOO = set("OFFSET WINDOW LIMIT FETCH START CONNECT OUTPUT QUALIFY PREWHERE VALUES SET APPLY RETURNING END WHEN ROWS RANGE GROUPS ROW PARTITION FORMAT SETTINGS SAMPLE");
+/** Other words of mustFollow that can be a column's name. */
+const COLUMN_WORDS = set("NULLS SIBLINGS NATURAL ASOF SEMI ANTI POSITIONAL UNBOUNDED CURRENT PRECEDING FOLLOWING SYSTEM WITHIN KEY IGNORE SKIP USE FORCE ARRAY GLOBAL NAME");
+/** Clause words a call's or a group's own parentheses never hold: met there, a `)` is missing. */
+const QUERY_ONLY = set("SELECT FROM JOIN WHERE PREWHERE GROUP HAVING QUALIFY WINDOW UPDATE INTO SET");
+/** Calls that hold one of those. */
+const CALL_CLAUSES: Readonly<Record<string, string>> = { EXTRACT: "FROM", TRIM: "FROM", SUBSTRING: "FROM", SUBSTR: "FROM", OVERLAY: "FROM", POSITION: "FROM", FILTER: "WHERE", PIVOT: "GROUP" };
+
 /** How far back a place is read (tokens): past it, it is not known. */
 const LOOK_BACK = 4096;
 
@@ -102,6 +126,38 @@ const isName = (t: Token | undefined): boolean => !!t && (t.kind === "ident" || 
 function word(T: readonly Token[], i: number): string {
   const t = T[i];
   return t && (t.kind === "ident" || t.kind === "keyword") && !isSign(T[i - 1], ".") ? t.upper : "";
+}
+
+/** Token `i` is SELECT or one of the words between it and its list. */
+function beforeList(T: readonly Token[], i: number): boolean {
+  while (SELECT_MODIFIERS.has(word(T, i)) && i > 0) i--;
+  return word(T, i) === "SELECT";
+}
+
+/** A value is wanted at token `i`, so a clause word there that can be a column's name is one (`ORDER BY offset`, `a, window`). */
+function isNamePosition(T: readonly Token[], i: number): boolean {
+  const p = T[i - 1];
+  if (!p) return false;
+  if (isSign(p, ",") || (p.kind === "operator" && p.value !== "*" && p.value !== "]")) return true;
+  const w = word(T, i - 1);
+  return (w !== "ALL" && BEFORE_VALUE.has(w)) || (w === "BY" && BY_OF.has(word(T, i - 2)));
+}
+const BY_OF = set("GROUP ORDER PARTITION CONNECT SIBLINGS");
+
+/** Token `i` ends `AS OF SYSTEM TIME` (CockroachDB), `AS OF TIMESTAMP` (TiDB, Oracle) or `AS OF SCN`: its value comes. */
+export function isAsOfWord(T: readonly Token[], i: number): boolean {
+  const w = word(T, i);
+  if (w === "TIME") return word(T, i - 1) === "SYSTEM" && word(T, i - 2) === "OF" && word(T, i - 3) === "AS";
+  return (w === "TIMESTAMP" || w === "SCN") && word(T, i - 1) === "OF" && word(T, i - 2) === "AS";
+}
+
+/** Token `i` ends a type of more than one word after `::` (`double precision`, `timestamp with time zone`), or a unit (`INTERVAL (x) DAY`). */
+function endsType(T: readonly Token[], i: number): boolean {
+  for (let j = i, n = 0; j > 0 && n < 5 && isName(T[j]); j--, n++) if (isSign(T[j - 1], "::")) return true;
+  if (word(T, i - 2) === "INTERVAL" || word(T, i - 1) === "ZONE") return true; // a AT TIME ZONE tz
+  if (!isSign(T[i - 1], ")")) return false;
+  const open = openOf(T, i - 1);
+  return open > 0 && word(T, open - 1) === "INTERVAL";
 }
 
 /** What has to come after a word that only begins something, each a whole rest (`GROUP |` → BY); undefined: anything may. */
@@ -121,16 +177,19 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
   const ordering = clause === "orderBy" || clause === "groupBy";
   // `5 |` in a frame, `FETCH NEXT 5 |`, `INTERVAL 5 |` and `WITH x |`: what comes after no word.
   const t = T[k];
+  // `ORDER BY rows |`, `SELECT a, window |`: a column named like the word.
+  if ((NAMES_TOO.has(w) || COLUMN_WORDS.has(w)) && isNamePosition(T, k) && word(T, k - 2) !== "INSERT" && !((p === "BETWEEN" || p === "AND") && frame(T, k - 1))) return undefined;
   if (p === "INTERVAL" && (t.kind === "number" || (t.kind === "string" && grammar !== "pg" && grammar !== "duckDb"))) return words(grammar === "oracle" ? "DAY | HOUR | MINUTE | SECOND | MONTH | YEAR" : "DAY | HOUR | MINUTE | SECOND | MONTH | YEAR | WEEK | QUARTER");
   if (t.kind === "number") {
     if (p === "FIRST" || p === "NEXT") return word(T, k - 2) === "FETCH" ? words("ROWS ONLY") : undefined;
+    if (p === "SAMPLE" && grammar === "duckDb") return words("PERCENT | ROWS");
     if (frame(T, k)) return words("PRECEDING | FOLLOWING");
     if (p === "OFFSET" && (grammar === "tsql" || grammar === "oracle")) return words("ROWS");
   }
   if (clause === "unknown" && word(T, start) === "WITH" && afterCteName(T, start, k)) return words("AS");
   // PL/SQL and PL/pgSQL `FOR r |`.
   if (p === "FOR" && k === start + 1 && isName(t) && (grammar === "oracle" || grammar === "pg")) return words("IN");
-  if (p === "WINDOW" && isName(t) && k > start + 1 && inQuery()) return words("AS");
+  if (p === "WINDOW" && isName(t) && k > start + 1 && !isNamePosition(T, k - 1) && !CLAUSE_WORDS.has(w) && inQuery()) return words("AS");
   switch (w) {
     case "GROUP": return p === "WITHIN" || !inQuery() ? undefined : words(grammar === "duckDb" ? "BY | BY ALL" : "BY");
     case "ORDER": return !inQuery() ? undefined : words(grammar === "oracle" ? "BY | SIBLINGS BY" : "BY");
@@ -146,16 +205,16 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
       if (p === "WHEN" && inMerge()) return words("MATCHED");
       if (!expression || (p === "IS" && grammar === "sqlite")) return undefined;
       if (p === "IS") return words(IS_REST[grammar]!.split(" | ").filter((r) => r.startsWith("NOT ")).map((r) => r.slice(4)).join(" | ") || "NULL");
-      return endsValue(T, start, k - 1) ? words(grammar === "pg" || grammar === "duckDb" || grammar === "clickHouse" ? "IN | LIKE | ILIKE | BETWEEN" : "IN | LIKE | BETWEEN") : undefined;
+      return endsValue(T, start, k - 1) || p === "GLOBAL" ? words(NOT_REST[grammar] ?? "IN | LIKE | BETWEEN") : undefined;
     case "UNION":
-      return words(grammar === "duckDb" ? "ALL | SELECT | ALL BY NAME | BY NAME | DISTINCT" : grammar === "oracle" || grammar === "tsql" || grammar === "sqlite" ? "ALL | SELECT" : "ALL | SELECT | DISTINCT");
+      return words(grammar === "duckDb" ? "ALL | SELECT | ALL BY NAME | BY NAME | DISTINCT | VALUES" : grammar === "oracle" || grammar === "tsql" ? "ALL | SELECT" : grammar === "sqlite" ? "ALL | SELECT | VALUES" : "ALL | SELECT | DISTINCT | VALUES");
     case "BY": return grammar === "duckDb" && (p === "UNION" || (p === "ALL" && word(T, k - 2) === "UNION")) ? words("NAME") : undefined;
     case "NAME": return grammar === "duckDb" && p === "BY" && ["UNION", "ALL"].includes(word(T, k - 2)) ? words("SELECT | FROM") : undefined;
     case "INTERSECT": case "EXCEPT":
       if (w === "EXCEPT" && isSign(T[k - 1], "*")) return undefined; // ClickHouse * EXCEPT (a)
       return words(grammar === "pg" || grammar === "duckDb" ? "SELECT | ALL" : "SELECT");
     case "MINUS": return grammar === "oracle" ? words("SELECT") : undefined;
-    case "ALL": case "DISTINCT": return SET_OPERATORS.has(p) ? words(grammar === "duckDb" ? "SELECT | BY NAME | FROM" : "SELECT") : undefined;
+    case "ALL": case "DISTINCT": return SET_OPERATORS.has(p) ? words(grammar === "duckDb" ? "SELECT | BY NAME | FROM | VALUES" : grammar === "oracle" || grammar === "tsql" || grammar === "clickHouse" ? "SELECT" : "SELECT | VALUES") : undefined;
     case "LEFT": case "RIGHT": case "FULL":
       if (!joins) return undefined;
       return words(grammar === "clickHouse" ? "JOIN | OUTER JOIN | ANY JOIN | SEMI JOIN | ANTI JOIN | ASOF JOIN | ARRAY JOIN" : "JOIN | OUTER JOIN");
@@ -186,11 +245,12 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "PRECEDING": case "FOLLOWING": case "ROW": return w !== "ROW" || p === "CURRENT" ? words(frame(T, k) === "start" ? "AND" : "") : undefined;
     case "AND": return frame(T, k - 1) === "start" && ["PRECEDING", "FOLLOWING", "ROW"].includes(p) ? words("CURRENT ROW | UNBOUNDED FOLLOWING") : undefined;
     // Not a cursor's FETCH.
+    case "FILL": return p === "WITH" ? words("FROM | TO | STEP") : undefined;
     case "FETCH": return (expression || joins) && inQuery() ? words("FIRST | NEXT") : undefined;
     case "SYSTEM": return p === "OF" && dialect === "cockroachDb" ? words("TIME") : undefined;
     case "WITHIN": return endsValue(T, start, k - 1) ? words("GROUP") : undefined;
     case "DUPLICATE": return p === "ON" ? words("KEY UPDATE") : undefined;
-    case "KEY": return p === "DUPLICATE" ? words("UPDATE") : undefined;
+    case "KEY": return p === "DUPLICATE" || (p === "NO" && word(T, k - 2) === "FOR") ? words("UPDATE") : undefined;
     // The verb and what it needs; some engines take the table right after it.
     case "INSERT":
       if (!startsStatement) return undefined;
@@ -215,11 +275,16 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "WITH":
       // ClickHouse names values there too (WITH today() AS d).
       if (k === start) return grammar === "tsql" || grammar === "oracle" || grammar === "clickHouse" ? undefined : words("RECURSIVE");
+      // `CREATE VIEW … AS SELECT … WITH |`, `CREATE TABLE … AS … WITH |`, `FROM unnest(a) WITH |`.
+      if (word(T, start) === "CREATE") return words("NO DATA | DATA | CHECK OPTION");
+      if (grammar === "pg" && joins && isSign(T[k - 1], ")")) return words("ORDINALITY");
       if (clause === "groupBy" && grammar === "tsql") return words("ROLLUP | CUBE");
       if (clause === "groupBy" && (grammar === "mySql" || grammar === "clickHouse")) return words(grammar === "mySql" ? "ROLLUP" : "TOTALS | ROLLUP | CUBE");
+      if (T[k - 1]?.kind === "number") return grammar === "clickHouse" || grammar === "tsql" ? words("TIES") : undefined;
       return clause === "orderBy" && grammar === "clickHouse" ? words("FILL") : undefined;
     case "FOR":
-      return (clause === "where" || clause === "orderBy") && (grammar === "pg" || grammar === "mySql" || grammar === "oracle") ? words(grammar === "oracle" ? "UPDATE" : grammar === "pg" ? "UPDATE | SHARE | NO KEY UPDATE | KEY SHARE" : "UPDATE | SHARE") : undefined;
+      // A query's, not `SUBSTRING(s FROM 1 FOR |` nor PIVOT's.
+      return (clause === "where" || clause === "orderBy") && around()?.call === null && (grammar === "pg" || grammar === "mySql" || grammar === "oracle") ? words(grammar === "oracle" ? "UPDATE" : grammar === "pg" ? "UPDATE | SHARE | NO KEY UPDATE | KEY SHARE" : "UPDATE | SHARE") : undefined;
     case "ON": {
       // An upsert's ON: after the values or the query of an INSERT, never after a JOIN's table.
       const at = p === "DISTINCT" ? undefined : around();
@@ -233,7 +298,7 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     case "MATCHED":
       if ((p !== "WHEN" && p !== "NOT") || !inMerge()) return undefined;
       return words(p === "NOT" && (grammar === "tsql" || grammar === "pg") ? "THEN | AND | BY SOURCE | BY TARGET" : "THEN | AND");
-    case "THEN": return inMerge() ? words(grammar === "oracle" ? "UPDATE SET | INSERT" : "UPDATE SET | INSERT | DELETE") : undefined;
+    case "THEN": return inMerge() ? words(grammar === "oracle" ? "UPDATE SET | INSERT" : grammar === "pg" ? "UPDATE SET | INSERT | DELETE | DO NOTHING" : "UPDATE SET | INSERT | DELETE") : undefined;
     case "UPDATE":
       if (p === "THEN" ? inMerge() : p === "DO") return words("SET");
       return p === "FOR" && (grammar === "pg" || grammar === "mySql" || grammar === "oracle") ? words("SKIP LOCKED | NOWAIT | OF") : undefined;
@@ -253,6 +318,12 @@ function mustFollow(T: readonly Token[], start: number, k: number, dialect: Dial
     default: return undefined;
   }
 }
+
+/** What can follow NOT after a value. */
+const NOT_REST: Partial<Record<Dialect, string>> = {
+  pg: "IN | LIKE | ILIKE | BETWEEN | SIMILAR TO", duckDb: "IN | LIKE | ILIKE | BETWEEN | SIMILAR TO | GLOB", clickHouse: "IN | LIKE | ILIKE | BETWEEN",
+  mySql: "IN | LIKE | BETWEEN | REGEXP | RLIKE", sqlite: "IN | LIKE | BETWEEN | NULL | GLOB | REGEXP | MATCH",
+};
 
 /** What can follow IS. */
 const IS_REST: Partial<Record<Dialect, string>> = {
@@ -294,11 +365,13 @@ function endsValue(T: readonly Token[], start: number, i: number): boolean {
     case "punct": return t.value === ")" || t.value === "]";
     case "operator":
       // The star of a select list or a count, not a product's.
-      if (t.value === "]") return true;
-      return t.value === "*" && (isSign(T[i - 1], ".") || isSign(T[i - 1], ",") || isSign(T[i - 1], "(") || SELECT_ONLY.has(word(T, i - 1)) || word(T, i - 1) === "SELECT" || afterTop(T, i - 1));
+      if (t.value === "]" || t.value === "}") return true;
+      return t.value === "*" && (isSign(T[i - 1], ".") || isSign(T[i - 1], ",") || isSign(T[i - 1], "(") || beforeList(T, i - 1) || afterTop(T, i - 1) || distinctOn(T, i - 1));
     case "ident": case "keyword": {
       const w = word(T, i);
       if (w === "" || ENDS.has(w) || isByAll(T, i)) return true;
+      if (isNamePosition(T, i) && NAMES_TOO.has(w)) return true;
+      if (SELECT_MODIFIERS.has(w) && beforeList(T, i)) return false;
       return t.kind === "ident" && !NOT_A_NAME.has(w) && !BEFORE_VALUE.has(w) && !CLAUSE_WORDS.has(w) && !SET_OPERATORS.has(w);
     }
     default: return false;
@@ -311,6 +384,7 @@ const isByAll = (T: readonly Token[], i: number): boolean => word(T, i) === "ALL
 /** T-SQL `TOP 10` / `TOP (10)` ends at `i`: the select list starts after it. */
 function afterTop(T: readonly Token[], i: number): boolean {
   if (word(T, i) === "PERCENT") return true;
+  if (word(T, i) === "TIES" && word(T, i - 1) === "WITH") return true;
   if (T[i]?.kind === "number" || T[i]?.kind === "variable") return word(T, i - 1) === "TOP";
   return isSign(T[i], ")") && isSign(T[i - 2], "(") && word(T, i - 3) === "TOP";
 }
@@ -326,7 +400,7 @@ function openOf(T: readonly Token[], i: number): number {
 }
 
 function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect): Place | undefined {
-  const out: Place = { clause: "", clauseBefore: "", update: false, merge: false, insert: false, remove: false, selected: false, pivotList: false, inCase: "", call: null, opened: isSign(T[k], "("), ordered: false, named: false, afterCall: false, listStart: false, sorted: false, dialect };
+  const out: Place = { from: start, clause: "", clauseBefore: "", update: false, merge: false, insert: false, remove: false, selected: false, pivotList: false, inCase: "", call: null, opened: isSign(T[k], "("), ordered: false, named: false, afterCall: false, listStart: false, sorted: false, dialect };
   let parens = 0, ends = 0, inner = "";
   for (let i = k, n = 0; i >= start; i--, n++) {
     if (n > LOOK_BACK) return undefined;
@@ -339,14 +413,24 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
       // Not a query's own parentheses (a CTE's may hold any DML).
       if (!QUERY_VERBS.has(opens) && !(opens === "FROM" && dialect === "duckDb")) out.call = word(T, i - 1) === "AS" && word(T, i - 3) === "WINDOW" ? "OVER" : isName(T[i - 1]) ? T[i - 1].upper : "";
       out.pivotList = word(T, i - 1) === "IN" && word(T, i - 3) === "FOR";
+      out.from = i + 1;
+      // `SELECT (a + b FROM t |`: its `)` is missing, so nothing is known.
+      if (out.call !== null && QUERY_ONLY.has(out.clause) && CALL_CLAUSES[out.call] !== out.clause) return undefined;
       break;
     }
     if (parens > 0) continue;
     const w = word(T, i);
     if (!w) continue;
     const p = word(T, i - 1);
+    if (NAMES_TOO.has(w) && isNamePosition(T, i) && !(w === "WHEN" && p === "CASE")) continue; // a column of that name
     if (w === "END") ends++;
-    else if (w === "CASE") { if (ends > 0) ends--; else if (!out.inCase) out.inCase = inner || "CASE"; }
+    else if (w === "CASE") {
+      if (ends > 0) ends--;
+      else if (!out.inCase) {
+        out.inCase = inner || "CASE";
+        if (QUERY_ONLY.has(out.clause)) return undefined; // `CASE WHEN a THEN b FROM t |`: its END is missing
+      }
+    }
     else if (CASE_WORDS.has(w) && ends === 0 && !inner) inner = w;
     if (w === "ORDER") out.ordered = true;
     if (w === "SELECT") out.selected = true;
@@ -357,7 +441,7 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
     if (w === "UPDATE" && p !== "FOR" && p !== "KEY" && p !== "DO") out.update = true;
     if (out.clause || !CLAUSE_WORDS.has(w)) continue;
     // A FROM, GROUP or UPDATE that is part of something else, and a word an AS makes a label.
-    if ((w === "FROM" && p === "DISTINCT" && word(T, i - 2) !== "SELECT") || (w === "GROUP" && p === "WITHIN") || (w === "UPDATE" && p === "FOR") || (w === "ON" && p === "DISTINCT") || (p === "AS" && w !== "SELECT" && w !== "UPDATE")) continue;
+    if ((w === "FROM" && p === "DISTINCT" && word(T, i - 2) !== "SELECT") || (w === "GROUP" && p === "WITHIN") || (w === "UPDATE" && p === "FOR") || (w === "ON" && p === "DISTINCT") || (w === "STRAIGHT_JOIN" && beforeList(T, i)) || (p === "AS" && w !== "SELECT" && w !== "UPDATE")) continue;
     // Oracle's START and CONNECT are clause words only there and only with their second word.
     if ((w === "START" || w === "CONNECT") && (dialect !== "oracle" || !["WITH", "BY"].includes(word(T, i + 1)))) continue;
     // MySQL's ON DUPLICATE KEY UPDATE is a SET list.
@@ -367,12 +451,15 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
   const last = word(T, k);
   if (isSign(T[k], ")")) {
     const open = openOf(T, k), f = T[open - 1];
-    out.afterCall = open > start && isName(f) && f.end === T[open].start && !NOT_A_NAME.has(f.upper) && !BEFORE_VALUE.has(f.upper);
+    const owner = isName(f) ? f.upper : "";
+    out.afterCall = open > start && ((owner !== "" && !NOT_A_NAME.has(owner) && !BEFORE_VALUE.has(owner) && owner !== "GROUP") || owner === "FILTER" || owner === "KEEP" || (owner === "GROUP" && word(T, open - 2) === "WITHIN"));
   }
-  out.listStart = last === "SELECT" || ((last === "DISTINCT" || last === "ALL") && word(T, k - 1) === "SELECT");
-  out.sorted = out.clause === "ORDER" && (last === "ASC" || last === "DESC" || last === "FIRST" || last === "LAST");
+  if (last === "NULLS" && ["IGNORE", "RESPECT"].includes(word(T, k - 1))) out.afterCall = true;
+  out.listStart = beforeList(T, k) || distinctOn(T, k) || afterTop(T, k);
+  out.sorted = out.clause === "ORDER" && !isNamePosition(T, k) && (last === "ASC" || last === "DESC" || ((last === "FIRST" || last === "LAST") && word(T, k - 1) === "NULLS"));
   // `AS x`, or a name right after a finished value, name or table.
-  out.named = isName(T[k]) && !ENDS.has(last) && !isSign(T[k - 1], ".") && word(T, k - 2) !== "INTERVAL" && (word(T, k - 1) === "AS" || endsValue(T, start, k - 1));
+  out.named = isName(T[k]) && !ENDS.has(last) && !isSign(T[k - 1], ".") && !endsType(T, k)
+    && (word(T, k - 1) === "AS" || (endsValue(T, start, k - 1) && !afterTop(T, k - 1) && !distinctOn(T, k - 1)));
   return out;
 }
 
@@ -394,15 +481,21 @@ export function followAt(T: readonly Token[], start: number, k: number, dialect:
     written.unshift(w);
   }
   const out: Follow = { written };
+  // T-SQL `SET NOCOUNT ON`: a setting's word, the statement is complete.
+  if (dialect === "tsql" && word(T, start) === "SET" && (word(T, k) === "ON" || word(T, k) === "OFF")) return out;
+  // A trigger's or a table's own clauses (`ON t WHEN …`, `ORDER BY (a) TTL …`) are not a query's.
+  if (word(T, start) === "CREATE" && !hasSelect(T, start, k)) return out;
   if (k < start || clause === "declare" || clause === "exec" || clause === "execArgs" || clause === "use") return out;
   const must = mustFollow(T, start, k, dialect, clause);
-  if (must) return { ...out, state: "words", ...must };
+  if (must) return certainly({ ...out, state: "words", ...must }, T, start, k, dialect);
   const place = placeAt(T, start, k, dialect);
   if (!place) return out;
 
   if (isSign(T[k], "(")) {
     // The parentheses with a grammar of their own.
     const owner = place.call;
+    // DuckDB takes the condition without WHERE.
+    if (owner === "FILTER" && dialect === "duckDb") return { ...out, state: "value", place };
     if (owner === "FILTER") return { ...out, state: "words", words: ["WHERE"] };
     if (owner === "OVER") return { ...out, state: "words", words: ["PARTITION BY", "ORDER BY", "ROWS BETWEEN", "RANGE BETWEEN"] };
     if (owner === "GROUP" && word(T, k - 2) === "WITHIN") return { ...out, state: "words", words: ["ORDER BY"] };
@@ -410,8 +503,10 @@ export function followAt(T: readonly Token[], start: number, k: number, dialect:
   const w = word(T, k);
   if (w === "INTERVAL") return out;
   if (!place.clause && place.call === null) return out;
+  // AS OF TIMESTAMP |: the time comes.
+  if (isAsOfWord(T, k)) return { ...out, state: "value", place };
 
-  const value = w ? (BEFORE_VALUE.has(w) && !isByAll(T, k)) || (w === "BY" && ["GROUP", "ORDER", "PARTITION", "CONNECT", "SIBLINGS"].includes(word(T, k - 1))) || (w === "NOT" && !endsValue(T, start, k - 1)) || w === "CASE" || (w === "IS" && dialect === "sqlite") || (w === "JOIN" && word(T, k - 1) === "ARRAY")
+  const value = w ? ((BEFORE_VALUE.has(w) || (SELECT_MODIFIERS.has(w) && beforeList(T, k))) && !isByAll(T, k)) || (w === "BY" && ["GROUP", "ORDER", "PARTITION", "CONNECT", "SIBLINGS"].includes(word(T, k - 1))) || (w === "NOT" && !endsValue(T, start, k - 1)) || w === "CASE" || (w === "IS" && dialect === "sqlite") || (w === "FOR" && (place.call === "PIVOT" || place.call === "UNPIVOT")) || (w === "JOIN" && word(T, k - 1) === "ARRAY")
     : T[k].kind === "operator" ? T[k].value !== "::" && T[k].value !== "." && !endsValue(T, start, k)
     : isSign(T[k], "(") || isSign(T[k], ",");
   const known = KNOWN_CLAUSES.has(clause);
@@ -419,14 +514,30 @@ export function followAt(T: readonly Token[], start: number, k: number, dialect:
     if (!known) return out;
     // In a list of tables or of names a value is not what starts.
     if (clause === "from" || clause === "join" || clause === "update" || clause === "delete" || clause === "insertInto") return out;
-    return { ...out, state: "value", place };
+    return certainly({ ...out, state: "value", place }, T, start, k, dialect);
   }
   if (!endsValue(T, start, k)) return out;
   if (place.clause === "UPSERT" && isSign(T[k], ")")) return { ...out, state: "words", words: ["DO NOTHING", "DO UPDATE SET"] };
   // The rows of an INSERT are complete.
-  if (place.clause === "VALUES" && place.insert && !place.merge && place.call === null && isSign(T[k], ")")) return { ...out, state: "words", words: AFTER_ROWS[dialect] ?? [] };
+  if (place.clause === "VALUES" && place.insert && !place.merge && place.call === null && isSign(T[k], ")")) return { ...out, state: "words", words: dialect === "oracle" && ["ALL", "FIRST"].includes(word(T, start + 1)) ? ["INTO", "SELECT"] : AFTER_ROWS[dialect] ?? [] };
+  if (place.clause === "INTO" && place.merge) return { ...out, state: "words", words: ["USING", "AS"] }; // MERGE INTO t |
   if (!known || ["VALUES", "INTO", "UPSERT"].includes(place.clause)) return out;
-  return { ...out, state: "after", place };
+  return certainly({ ...out, state: "after", place }, T, start, k, dialect);
+}
+
+/** A SELECT stands between the statement's first token and token `k`. */
+function hasSelect(T: readonly Token[], start: number, k: number): boolean {
+  for (let i = start; i <= k; i++) if (word(T, i) === "SELECT") return true;
+  return false;
+}
+
+/** The place, certain when the statement read forwards (recognise.ts) says the same. */
+function certainly(f: Follow, T: readonly Token[], start: number, k: number, dialect: Dialect): Follow {
+  // The inside of a call or a group has too many grammars of its own; a query's parentheses are read like a statement.
+  const place = f.place ?? placeAt(T, start, k, dialect);
+  if (!place || place.call !== null || f.objects) return f;
+  const read = recognise(T, place.from, k, dialect);
+  return read && read.state === f.state ? { ...f, certain: true, names: read.names } : f;
 }
 
 /** PostgreSQL `SELECT DISTINCT ON (…)` ends at `i`. */
@@ -446,6 +557,43 @@ export function missingWords(f: Follow, words: readonly string[]): readonly stri
   return words;
 }
 
+/** How an item suits the place: it can come there, it is unlikely to, or it cannot parse there by these rules. */
+export type Fit = "fits" | "unlikely" | "cannot";
+
+/** The words these rules know the place of: one of them in a wrong place cannot parse; any other is only unlikely. */
+const PLACED = new Set([...CLAUSE_WORDS, ...CONDITION, ...CASE_WORDS, ...SORT, ...JOINS, ...SET_OPERATORS, "AS", "BY"]);
+for (const w of ["INTO", "VALUES", "RETURNING", "OUTPUT", "ANY", "GLOBAL", "LIMIT", "OFFSET", "FETCH"]) PLACED.delete(w);
+
+/** How a keyword suits the place. `words`: its words, upper case, the written ones taken off (missingWords). */
+export function keywordFit(f: Follow, words: readonly string[]): Fit {
+  if (f.state === undefined || canFollow(f, words)) return "fits";
+  if (f.state === "words") return "cannot";
+  // Oracle 23 has boolean values.
+  const p = f.place!;
+  if ((p.update || p.remove) && !p.selected && ["LIMIT", "OFFSET", "FETCH", "FOR"].includes(words[0])) return "cannot";
+  return PLACED.has(words[0]) && !(f.place!.dialect === "oracle" && CONDITION.has(words[0])) ? "cannot" : "unlikely";
+}
+
+const TABLE_KINDS: ReadonlySet<CompletionKind> = new Set<CompletionKind>(["table", "view", "cte", "tempTable", "synonym", "tableFunction", "schema", "database"]);
+
+/** How anything but a keyword suits the place: a value or a name, never after a finished one nor for a compound's rest. */
+export function itemFit(f: Follow, kind: CompletionKind): Fit {
+  if (f.state === undefined || f.state === "value" || (f.state === "words" && f.objects && TABLE_KINDS.has(kind))) return "fits";
+  return "cannot";
+}
+
+/** The item has no place in the list. */
+export const isLeftOut = (f: Follow | undefined, fit: Fit): boolean => fit === "cannot" && f?.certain === true;
+
+/**
+ * The first key an item is ranked by at a known place: what continues the statement and starts with the word typed, then
+ * another statement that does (SQL Server writes none of the `;`), then the same two matched inside, then what does not fit.
+ */
+export function followRank(fit: Fit, next: boolean, match: number): number {
+  if (fit !== "fits") return 4;
+  return (match === MATCH_PREFIX ? 0 : 2) + (next ? 1 : 0);
+}
+
 /** Whether a keyword can come at the place. `words`: its words, upper case, the written ones taken off (missingWords). */
 export function canFollow(f: Follow, words: readonly string[]): boolean {
   const k = words[0];
@@ -459,6 +607,7 @@ function valueWord(p: Place, k: string): boolean {
   // `SELECT FROM t`: the columns are often written once their table is there.
   if (k === "FROM") return p.listStart;
   if (k === "WHEN") return p.inCase === "CASE"; // CASE |
+  if (k === "WHERE") return p.call === "FILTER" && p.opened;
   if (!VALUE_WORDS.has(k)) return false;
   if (SELECT_ONLY.has(k)) return (p.clause === "SELECT" && p.call === null) || (k !== "TOP" && !!p.call);
   if (GROUP_ONLY.has(k)) return p.clause === "GROUP";
@@ -484,7 +633,7 @@ function afterValue(p: Place, words: readonly string[]): boolean {
       case "THEN": return p.inCase === "WHEN";
       case "ELSE": return p.inCase === "THEN";
       case "END": return p.inCase !== "WHEN" && p.inCase !== "CASE" && words.length === 1;
-      default: return k === "COLLATE";
+      default: return k === "COLLATE" || (p.afterCall && (k === "OVER" || k === "FILTER" || k === "WITHIN"));
     }
   }
   if (CASE_WORDS.has(k)) return p.merge && (k === "WHEN" || k === "THEN");
@@ -497,6 +646,7 @@ function afterValue(p: Place, words: readonly string[]): boolean {
     if (p.call === "FILTER") return false;
     if (p.call === "OVER") return k === "ORDER" ? !p.ordered : k === "ROWS" || k === "RANGE" || k === "COLLATE";
     if (k === "FROM") return ["EXTRACT", "TRIM", "SUBSTRING", "SUBSTR", "OVERLAY"].includes(p.call);
+    if (k === "GROUP") return p.call === "PIVOT"; // DuckDB's holds its own GROUP BY
     // ClickHouse names any value; DuckDB's `* REPLACE (f(x) AS x)`; Oracle's `PIVOT (… IN ('a' AS a`.
     if (k === "AS" && (p.dialect === "clickHouse" || p.pivotList || (p.call === "REPLACE" && p.dialect === "duckDb"))) return true;
     if (k === "FOR") return p.call === "PIVOT" || p.call === "UNPIVOT";
@@ -525,7 +675,16 @@ function afterValue(p: Place, words: readonly string[]): boolean {
     if (table || p.clause === "USING" || p.sorted || rank === 7 || (p.named && p.clause === "SELECT")) return false;
     return booleans || !["SELECT", "GROUP", "ORDER", "SET", "OUTPUT"].includes(p.clause);
   }
+  // UPDATE and DELETE have no GROUP BY, HAVING, WINDOW or UNION; ORDER BY and LIMIT where the engine has them.
+  if ((p.update || p.remove) && !p.selected) {
+    if (["GROUP", "HAVING", "WINDOW", "QUALIFY"].includes(k) || SET_OPERATORS.has(k)) return false;
+    if (k === "ORDER" || k === "LIMIT") return p.dialect === "mySql" || p.dialect === "sqlite" || p.dialect === "cockroachDb";
+    if (k === "OFFSET" || k === "FETCH" || (k === "FOR" && words[1] === "UPDATE")) return false;
+  }
+  if (k === "RETURNING") return p.insert || p.update || p.remove;
+  if (k === "USING") return (p.clause === "JOIN" && p.clauseBefore !== "CROSS" && p.clauseBefore !== "NATURAL") || (p.clause === "FROM" && (p.remove || words[1] === "SAMPLE"));
   if (k === "ON") {
+    if (words[1] === "CLUSTER") return p.clause === "FROM" || p.clause === "UPDATE" || p.clause === "INTO";
     if (words[1] === "CONFLICT" || words[1] === "DUPLICATE") return p.insert;
     return (p.clause === "JOIN" && !["CROSS", "NATURAL", "ARRAY", "POSITIONAL"].includes(p.clauseBefore)) || p.clause === "STRAIGHT_JOIN";
   }

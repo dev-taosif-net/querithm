@@ -102,6 +102,21 @@ public class Tier2ScopeTests
         Assert.True(Has(Labels(engine, $"SELECT c.| FROM orders AS OF {when} o JOIN customers c ON c.id = o.id"), "email"));
     }
 
+    [Theory]
+    [InlineData(Engine.CockroachDb, "SYSTEM TIME")]
+    [InlineData(Engine.TiDb, "TIMESTAMP")]
+    [InlineData(Engine.TiDb, "TIMESTAMP NOW() - INTERVAL")]
+    [InlineData(Engine.Oracle, "TIMESTAMP")]
+    [InlineData(Engine.Oracle, "SCN")]
+    public void A_read_of_the_past_without_its_value_yet_takes_no_clause_for_it(Engine engine, string when)
+    {
+        // WHERE was read as the value and id as the table's alias.
+        var labels = Labels(engine, $"SELECT | FROM orders AS OF {when}  WHERE id = 1");
+        Assert.True(Has(labels, "status"), string.Join(", ", labels));
+        Assert.DoesNotContain(labels, l => l.StartsWith("id.", StringComparison.OrdinalIgnoreCase));
+        Assert.True(Has(Labels(engine, $"SELECT c.| FROM orders AS OF {when} JOIN customers c ON c.id = 1"), "email"));
+    }
+
     [Fact]
     public void Of_stays_an_alias_on_postgres() => Assert.True(Has(Labels(Engine.Pg, "SELECT of.| FROM orders AS of"), "status"));
 

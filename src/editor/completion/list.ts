@@ -9,7 +9,7 @@ import { expressionStartsAt } from "./expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./rank";
-import { canFollow, missingWords, type Follow } from "./follow";
+import { followRank, isLeftOut, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
 import { lastStartingBefore } from "./scanner";
 import { postfixBody, postfixLabel } from "./postfix";
 import { withoutSelection } from "./surround";
@@ -286,7 +286,7 @@ export function asksTier2(context: CompletionResult["context"]): boolean {
   if (context.afterOperand) return false; // `f(x).|`: no name goes there
   // Tier 2 gives values and tables, never the keyword that has to follow one.
   const f = context.follow;
-  if (sp === undefined && (f?.state === "after" || (f?.state === "words" && !f.objects))) return false;
+  if (sp === undefined && f?.certain && (f.state === "after" || (f.state === "words" && !f.objects))) return false;
   return sp === undefined || (sp.kind === "objects" && !!sp.tier2);
 }
 
@@ -303,19 +303,18 @@ export interface MergeInput {
   keywordText: (label: string) => string;
 }
 
-const TABLE_KINDS: ReadonlySet<CompletionKind> = new Set<CompletionKind>(["table", "view", "cte", "tempTable", "synonym", "tableFunction", "schema", "database"]);
-
 /**
- * Tier 2's item as it can come here (follow.ts), or null: after a finished value no other value, and a keyword without the
- * words already written, so one tier's compound and the other's rest are one row.
+ * Tier 2's item as it can come here and how it suits the place (follow.ts): a keyword without the words already written,
+ * so one tier's compound and the other's rest are one row.
  */
-function followed(i: CompletionItem, f: Follow | undefined): CompletionItem | null {
-  if (!f || (f.state === undefined && !f.written.length)) return i;
-  if (i.kind !== "keyword") return f.state === "after" || (f.state === "words" && !(f.objects && TABLE_KINDS.has(i.kind))) ? null : i;
+function followed(i: CompletionItem, f: Follow | undefined): { item: CompletionItem; fit: Fit } {
+  if (!f || (f.state === undefined && !f.written.length)) return { item: i, fit: "fits" };
+  if (i.kind !== "keyword") return { item: i, fit: itemFit(f, i.kind) };
   const words = i.label.split(" ");
   const rest = missingWords(f, words.map((w) => w.toUpperCase()));
-  if ((f.state === "after" || f.state === "words") && !canFollow(f, rest)) return null;
-  return rest.length === words.length ? i : { ...i, label: words.slice(words.length - rest.length).join(" "), insertText: null };
+  // A keyword of tier 2's is the grammar's at that place ($action, TABLE): never unlikely as a value.
+  const fit = f.state === "value" ? "fits" : keywordFit(f, rest);
+  return { item: rest.length === words.length ? i : { ...i, label: words.slice(words.length - rest.length).join(" "), insertText: null }, fit };
 }
 
 /** The list before the library's snippets and the schema status row. */
@@ -364,9 +363,10 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
   // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
   // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
+  const f = result.context.special ? undefined : result.context.follow;
   for (const item of tier2 ?? []) {
-    const i = followed(item, result.context.follow);
-    if (!i) continue;
+    const { item: i, fit } = followed(item, f);
+    if (isLeftOut(f, fit)) continue;
     const k = mergeKey(i.kind, i.label);
     if (!listed) listed = holdsInOrder(i.label, shownWord);
     const prev = merged.get(k);
@@ -397,7 +397,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
         const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
-        next.sortText = sortText({ tier: 0, match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
+        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m), match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
     merged.set(k, prev ? { ...prev, detail: next.detail ?? prev.detail, description: i.detail ?? prev.description } : next);
@@ -414,7 +414,7 @@ export function offersSnippets(context: CompletionResult["context"], range: Word
   // A snippet is a statement: none after a finished value (unless another statement may start), nor for the rest of a
   // compound, nor as a value, but for the query in parentheses.
   const f = context.follow;
-  if ((f?.state === "after" && !f.nextStatement) || f?.state === "words" || (f?.state === "value" && !f.place!.opened)) return false;
+  if (f?.certain && ((f.state === "after" && !f.nextStatement) || f.state === "words" || (f.state === "value" && !f.place!.opened))) return false;
   return context.slot !== "alias" && context.slot !== "name" && !range.open && context.special === undefined && !context.afterOperand;
 }
 

@@ -206,6 +206,8 @@ static class PgScopeBuilder
         {
             var interval = s[j].Is("INTERVAL");
             if (interval && ++j >= s.Count) break;
+            // Its value is still to come (AS OF TIMESTAMP | WHERE …).
+            if (s[j].Kind == PgTokenKind.Word && EndsItem(s, j) && !(j + 1 < s.Count && s[j + 1].IsP("("))) break;
             j = s[j].IsP("(") ? match[j] + 1 : j + 1 < s.Count && s[j + 1].IsP("(") ? match[j + 1] + 1 : j + 1;
             if (interval && j < s.Count && s[j].Kind == PgTokenKind.Word && IntervalUnits.Contains(s[j].Text)) j++;
             if (j >= s.Count || !(s[j].Text is "+" or "-" or "||")) break;

@@ -147,6 +147,16 @@ function referencesOn(T: Token[], i: number): boolean {
   return W(T[j - 1]) === "REFERENCES";
 }
 
+/** Token `i` stands in the parentheses of a PIVOT or an UNPIVOT, at their own level. */
+function pivotHolds(T: Token[], i: number): boolean {
+  let parens = 0;
+  for (let j = i - 1, n = 0; j > 0 && n < LOOK_BACK; j--, n++) {
+    if (isPunct(T[j], ")")) parens++;
+    else if (isPunct(T[j], "(") && parens-- === 0) return W(T[j - 1]) === "PIVOT" || W(T[j - 1]) === "UNPIVOT";
+  }
+  return false;
+}
+
 /**
  * A keyword, or a word the dialect's lexer reads as a name (Oracle's reserved list has no BY, WHEN or THEN), unless it
  * is the last part of a dotted name (`o.Case`: a column).
@@ -209,6 +219,8 @@ export function startsExpressionAfter(T: Token[], i: number, dialect: Dialect): 
     if (w === "DISTINCT" || w === "ALL") return W(T[i - 1]) === "SELECT" || isPunct(T[i - 1], "(");
     if (w === "BY") return BY_AFTER.has(W(T[i - 1]));
     if (w === "NOT") return NOT_AFTER.has(W(T[i - 1])) || isPunct(T[i - 1], "(");
+    // PIVOT (SUM(x) FOR |: the column whose values become columns.
+    if (w === "FOR") return pivotHolds(T, i);
     // Oracle START WITH: the condition after it.
     if (w === "WITH") return W(T[i - 1]) === "START";
     return false;

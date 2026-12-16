@@ -5,7 +5,7 @@ import type { Dialect } from "../../ipc/contract";
 import type { Clause, CursorContext, SchemaIndex, StarExtra, StarMods, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
 import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
-import { followAt } from "./follow";
+import { followAt, isAsOfWord } from "./follow";
 import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
   functionVerbs, reservedWords, statementKeywords,
@@ -1322,7 +1322,8 @@ class Analyzer {
     for (;;) {
       const interval = W(T[i]) === "INTERVAL";
       if (interval) i++;
-      if (i > this.b || i === this.skip) return i;
+      // Its value is still to come (`AS OF TIMESTAMP | WHERE …`).
+      if (i > this.b || i === this.skip || (W(T[i]) && (NEVER_ALIAS.has(W(T[i])) || DIALECT_NEVER_ALIAS[this.dialect].has(W(T[i]))) && T[i + 1]?.value !== "(")) return i;
       i = this.skipValue(i);
       if (interval && i <= this.b && INTERVAL_UNITS.has(W(T[i]))) i++;
       if (i > this.b || T[i].kind !== "operator" || !["+", "-", "||"].includes(T[i].value)) return i;
@@ -2250,6 +2251,9 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   // Of the values, MySQL's `ON DUPLICATE KEY UPDATE a = VALUES(|`, also in a call there, names a column of the written table.
   const upsertValue = dialect === "mySql" && qualifier === undefined && isPunct(T[k], "(") && W(T[k - 1]) === "VALUES" && clause !== "values";
   if (upsertValue) { clause = "set"; slot = undefined; }
+
+  // `FROM t AS OF TIMESTAMP |`: a value, not a word after the table.
+  if (AS_OF[dialect] && qualifier === undefined && isAsOfWord(T, k)) { clause = "select"; slot = undefined; }
 
   ctx.clause = clause;
   // In an expression an INSERT / SELECT INTO target is not a source of rows.

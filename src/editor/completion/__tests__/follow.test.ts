@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import type { CompletionItem, Dialect, Engine, SchemaSnapshot, SnapObject } from "../../../ipc/contract";
 import { complete } from "../complete";
-import { canFollow, missingWords } from "../follow";
+import { keywordFit, missingWords } from "../follow";
 import { asksTier2, mergeTiers, offersSnippets, wordRange } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 
@@ -39,10 +39,14 @@ function items(e: E, marked: string) {
   const at = marked.indexOf("|");
   return complete({ text: marked.slice(0, at) + marked.slice(at + 1), offset: at, dialect: e.dialect, engine: e.engine, schema: index(e) });
 }
-const labels = (e: E, marked: string) => items(e, marked).items.map((i) => i.label);
-const keywords = (e: E, marked: string) => items(e, marked).items.filter((i) => i.kind === "keyword").map((i) => i.label);
+/** Those that suit the place: what does not is ranked below them (followRank 4), or left out where the place is certain. */
+const suiting = (e: E, marked: string) => items(e, marked).items.filter((i) => !i.sortText!.startsWith("4"));
+const labels = (e: E, marked: string) => suiting(e, marked).map((i) => i.label);
+const keywords = (e: E, marked: string) => suiting(e, marked).filter((i) => i.kind === "keyword").map((i) => i.label);
+/** Every item the list has, the unsuited ones too. */
+const all = (e: E, marked: string) => items(e, marked).items.map((i) => i.label);
 /** Values and names: what cannot follow a finished one. */
-const values = (e: E, marked: string) => items(e, marked).items.filter((i) => ["column", "func", "table", "alias", "variable", "cte"].includes(i.kind)).map((i) => i.label);
+const values = (e: E, marked: string) => suiting(e, marked).filter((i) => ["column", "func", "table", "alias", "variable", "cte"].includes(i.kind)).map((i) => i.label);
 
 describe("the rest of a keyword whose first word is written", () => {
   for (const e of ENGINES) {
@@ -61,7 +65,7 @@ describe("the rest of a keyword whose first word is written", () => {
       expect(labels(e, "SELECT 1 FROM orders o LEFT OUTER |")).toEqual(["JOIN"]);
       expect(labels(e, "SELECT 1 FROM orders o INNER |")).toEqual(["JOIN"]);
       expect(labels(e, "SELECT id FROM orders UNION A|")[0]).toBe("ALL");
-      expect(labels(e, "SELECT id FROM orders\nUNION ALL\nS|")).toEqual(["SELECT"]);
+      expect(labels(e, "SELECT id FROM orders\nUNION ALL\nS|")[0]).toBe("SELECT");
       expect(labels(e, "SELECT sum(total) OVER (PARTITION B|")).toEqual(["BY"]);
       expect(labels(e, "SELECT sum(total) OVER (PARTITION BY status ORDER |")[0]).toBe("BY");
       expect(labels(e, "SELECT id FROM orders o WHERE o.id NOT |")).toEqual(expect.arrayContaining(["IN", "LIKE", "BETWEEN"]));
@@ -180,7 +184,9 @@ describe("where a value starts", () => {
   }
   it("INTERVAL where the engine has it, FILTER's WHERE and a window's words", () => {
     for (const e of but("SQL Server", "SQLite")) expect(labels(e, "SELECT 1 FROM orders o WHERE o.id < 1 - INT|"), e.name).toContain("INTERVAL");
-    for (const e of by("PostgreSQL", "SQLite", "DuckDB", "CockroachDB")) expect(labels(e, "SELECT count(*) FILTER (|"), e.name).toEqual(["WHERE"]);
+    for (const e of by("PostgreSQL", "SQLite", "CockroachDB")) expect(labels(e, "SELECT count(*) FILTER (|"), e.name).toEqual(["WHERE"]);
+    // DuckDB takes the condition without WHERE.
+    expect(labels(by("DuckDB")[0], "SELECT count(*) FILTER (|) FROM orders")).toEqual(expect.arrayContaining(["WHERE", "status"]));
     for (const e of ENGINES) expect(labels(e, "SELECT sum(total) OVER (|"), e.name).toEqual(expect.arrayContaining(["PARTITION BY", "ORDER BY"]));
     for (const e of ENGINES) expect(labels(e, "SELECT sum(total) OVER (OR|")[0], e.name).toBe("ORDER BY");
   });
@@ -282,7 +288,7 @@ describe("no word an engine takes is left out", () => {
   const follow = (e: E, marked: string) => items(e, marked).context.follow;
   const allows = (e: E, marked: string, keyword: string) => {
     const f = follow(e, marked);
-    return !f || canFollow(f, missingWords(f, keyword.split(" ")));
+    return !f || keywordFit(f, missingWords(f, keyword.split(" "))) === "fits";
   };
   /** The place asks for exactly some words, or only for keywords: a name typed there would find no list. */
   const closed = (e: E, marked: string) => ["words", "after"].includes(follow(e, marked)?.state ?? "");
@@ -384,4 +390,134 @@ describe("no word an engine takes is left out", () => {
     expect(allows(one("Oracle"), "BEGIN IF 1 = 1 THEN |", "UPDATE")).toBe(true);
     expect(allows(one("Oracle"), "BEGIN IF a = 1 |", "THEN")).toBe(true);
   });
+});
+
+// A fresh reviewer's 512 statements (2026-12-16) had 134 contexts where the right word was gone. An item may be left out
+// only where every token before it was recognised and it cannot parse there; anywhere else it may be ranked lower at most.
+describe("an unknown or unfinished statement hides nothing", () => {
+  const certain = (e: E, marked: string) => items(e, marked).context.follow?.certain === true;
+  const TABLE = (e: E) => (e.dialect === "oracle" ? "ORDERS" : "orders");
+
+  for (const e of ENGINES) {
+    it(`${e.name}: leaves items out in a statement it knows, and only there`, () => {
+      for (const sql of ["SELECT o.id |", "SELECT o.id, count(*) |", "SELECT 1 FROM orders o |", "SELECT 1 FROM orders o WHERE o.id = 1 |", "SELECT id FROM orders o WHERE o.id IN (1, 2) AND o.total BETWEEN 1 AND 2 |",
+        "SELECT 1 FROM orders o JOIN customers c ON c.id = o.id |", "SELECT 1 FROM orders o GROUP |", "SELECT 1 FROM orders o LEFT |", "WITH a AS (SELECT 1 AS x) SELECT a.x FROM a WHERE a.x = 1 |",
+        "SELECT CASE WHEN o.id = 1 THEN 2 ELSE 3 END |", "UPDATE orders SET status = 1 WHERE orders.id = 1 |", "DELETE FROM orders WHERE orders.id = 1 |", "INSERT INTO tags (id) SELECT o.id FROM orders o |"]) {
+        expect(certain(e, sql), sql).toBe(true);
+        expect(items(e, sql).items.filter((i) => i.sortText!.startsWith("4") && i.kind === "column"), sql).toEqual([]);
+      }
+      // A bare name is a column when a table in scope has it; else it may be a word of the engine we do not know.
+      expect(certain(e, "SELECT status | FROM orders")).toBe(true);
+      for (const sql of ["SELECT FROBNICATE | FROM orders", "SELECT FROBNICATE status | FROM orders", "SELECT status |", "SELECT 1 FROM orders o WHERE o.id FROBNICATES 1 |", "SELECT 1 FROM orders o FROBNICATE (1) |",
+        "SELECT SUM(o.id FROM orders o |", "SELECT CASE WHEN o.id = 1 THEN 2 FROM orders o |", "SELECT 1 FROM orders ORDER BY offset |"]) {
+        expect(certain(e, sql), sql).toBe(false);
+      }
+      const names = all(e, "SELECT FROBNICATE | FROM orders").map((l) => l.toLowerCase());
+      expect(names).toEqual(expect.arrayContaining(["status", "from", "as"]));
+    });
+
+    it(`${e.name}: the star and AS after the words between SELECT and its list`, () => {
+      const heads = ["SELECT ", "SELECT DISTINCT ",
+        ...(e.dialect === "tsql" ? ["SELECT TOP 10 ", "SELECT TOP (10) PERCENT ", "SELECT TOP 10 WITH TIES "] : []),
+        ...(e.dialect === "mySql" ? ["SELECT SQL_NO_CACHE ", "SELECT SQL_CALC_FOUND_ROWS ", "SELECT HIGH_PRIORITY ", "SELECT STRAIGHT_JOIN "] : []),
+        ...(e.dialect === "oracle" ? ["SELECT UNIQUE ", "SELECT CONNECT_BY_ROOT "] : []),
+        ...(["pg", "cockroachDb", "duckDb", "clickHouse"].includes(e.dialect) ? ["SELECT DISTINCT ON (id) "] : [])];
+      for (const h of heads) {
+        if (!h.includes("ROOT")) expect(labels(e, `${h}* F|`), h).toContain("FROM");
+        expect(labels(e, `${h}status A|`)[0], h).toBe("AS");
+        expect(labels(e, `${h}status F|`), h).toContain("FROM");
+        expect(values(e, `${h}s| FROM orders`).map((l) => l.toLowerCase()), h).toContain("status");
+      }
+    });
+
+    it(`${e.name}: a window after a call`, () => {
+      const calls = ["sum(total)", "count (*)", ...(["pg", "cockroachDb", "duckDb", "sqlite"].includes(e.dialect) ? ["count(*) FILTER (WHERE id > 1)"] : []),
+        ...(["tsql", "oracle"].includes(e.dialect) ? ["first_value(id) IGNORE NULLS", "percentile_cont(0.5) WITHIN GROUP (ORDER BY id)"] : []),
+        ...(e.dialect === "oracle" ? ["max(id) KEEP (DENSE_RANK LAST ORDER BY id)"] : [])];
+      for (const c of calls) {
+        expect(labels(e, `SELECT ${c} O|`), c).toContain("OVER");
+        expect(labels(e, `SELECT ${c} O|`)[0], c).toMatch(/^O(VER|R)/);
+      }
+    });
+
+    it(`${e.name}: a column named like a clause's word`, () => {
+      for (const name of ["offset", "window", "rows", "range", "first", "last"]) {
+        expect(all(e, `SELECT id, ${name}, status F|`), name).toContain("FROM");
+        expect(labels(e, `SELECT id FROM orders ORDER BY ${name} D|`), name).toContain("DESC");
+        expect(labels(e, `SELECT id FROM orders ORDER BY id DESC, ${name} A|`), name).toContain("ASC");
+        for (const k of ["ORDER BY", "AND"]) expect(all(e, `SELECT id FROM orders WHERE ${name} > 1 ${k.slice(0, 2)}|`), `${name} ${k}`).toContain(k);
+        expect(all(e, `SELECT ${name} FROM o|`), name).toContain(TABLE(e));
+      }
+    });
+
+    it(`${e.name}: an unclosed parenthesis or CASE leaves the later clauses`, () => {
+      for (const open of ["SELECT sum(total", "SELECT (id + 1", "SELECT CASE WHEN id = 1 THEN 2"]) {
+        expect(all(e, `${open} FROM orders W|`), open).toContain("WHERE");
+        expect(all(e, `${open}\nFROM orders\nWHERE status = 1\nG|`), open).toContain("GROUP BY");
+        expect(all(e, `${open}\nFROM orders\nWHERE status = 1\nO|`), open).toContain("ORDER BY");
+      }
+    });
+
+    it(`${e.name}: NOT after a value`, () => {
+      const more: Partial<Record<Dialect, string[]>> = { mySql: ["REGEXP", "RLIKE"], sqlite: ["GLOB", "REGEXP", "MATCH", "NULL"], pg: ["ILIKE", "SIMILAR TO"], cockroachDb: ["ILIKE", "SIMILAR TO"], duckDb: ["ILIKE", "SIMILAR TO", "GLOB"], clickHouse: ["ILIKE"] };
+      expect(labels(e, "SELECT id FROM orders o WHERE o.status NOT |")).toEqual(expect.arrayContaining(["IN", "LIKE", "BETWEEN", ...(more[e.dialect] ?? [])]));
+    });
+
+    it(`${e.name}: UPDATE and DELETE have no GROUP BY, HAVING or UNION`, () => {
+      for (const sql of ["UPDATE orders SET status = 1 WHERE orders.id = 1 |", "DELETE FROM orders WHERE orders.id = 1 |"]) for (const k of ["GROUP BY", "HAVING", "UNION", "UNION ALL", "WINDOW", "FOR UPDATE"]) expect(all(e, sql), `${sql} ${k}`).not.toContain(k);
+    });
+  }
+
+  it("SQL Server: the next statement on a new line, without a ;", () => {
+    const [ms] = by("SQL Server");
+    for (const before of ["DECLARE @a INT = 1", "DECLARE @a INT", "SET NOCOUNT ON", "SET ANSI_NULLS OFF", "PRINT 'x'", "EXEC p", "SET @a = 1", "SELECT id FROM orders WHERE id = 1", "UPDATE orders SET status = 1 WHERE id = 1", "INSERT INTO orders (id) VALUES (1)", "IF @a = 1", "COMMIT"]) {
+      expect(all(ms, `${before}\nSEL|`)[0], before).toMatch(/^SELECT/);
+      expect(all(ms, `${before}\nS|`)[0], before).toMatch(/^SELECT/);
+      for (const k of ["IF", "PRINT", "WHILE", "DECLARE", "UPDATE"]) expect(all(ms, `${before}\n${k.slice(0, 2)}|`).slice(0, 5), `${before} ${k}`).toContain(k);
+    }
+    // What continues the statement and starts the same stays first.
+    expect(all(ms, "SELECT id FROM orders WHERE id = 1\nU|")[0]).toBe("UNION");
+  });
+
+  it("a block's words on the same line", () => {
+    expect(all(one("PostgreSQL"), "DO $$ BEGIN WHILE v < 10 L|")).toContain("LOOP");
+    expect(all(one("PostgreSQL"), "DO $$ BEGIN FOR r IN SELECT id FROM orders L|")).toContain("LOOP");
+    expect(all(one("SQLite"), "CREATE TRIGGER t AFTER INSERT ON orders W|")).toContain("WHEN");
+    expect(all(one("SQLite"), "CREATE TRIGGER t AFTER INSERT ON orders WHEN NEW.id > 1 B|")).toContain("BEGIN");
+    expect(all(one("Oracle"), "INSERT ALL INTO tags (id) VALUES (1) INTO customers (id) VALUES (2) S|")[0]).toBe("SELECT");
+  });
+
+  it("AS after a type of two words, a time zone, a unit; AND after them", () => {
+    for (const e of by("PostgreSQL", "CockroachDB")) for (const v of ["id::double precision", "id::timestamp with time zone", "id AT TIME ZONE tz", "sum(id)::double precision"]) expect(labels(e, `SELECT ${v} A|`)[0], v).toBe("AS");
+    for (const e of by("MySQL", "TiDB")) expect(labels(e, "SELECT NOW() + INTERVAL (id) HOUR A|")[0], e.name).toBe("AS");
+    for (const e of by("PostgreSQL", "CockroachDB")) expect(labels(e, "SELECT 1 FROM orders o WHERE o.id::double precision A|"), e.name).toContain("AND");
+    expect(labels(one("DuckDB"), "SELECT {'a': 1} A|")[0]).toBe("AS");
+  });
+
+  it("WITH at a query's end", () => {
+    const [pg] = by("PostgreSQL");
+    expect(all(pg, "CREATE VIEW v AS SELECT id FROM orders W|")).toContain("WITH");
+    expect(labels(pg, "CREATE VIEW v AS SELECT id FROM orders WITH C|")[0]).toBe("CHECK OPTION");
+    expect(labels(pg, "CREATE TABLE t AS SELECT id FROM orders WITH N|")[0]).toBe("NO DATA");
+    expect(labels(pg, "SELECT 1 FROM unnest(a) WITH O|")[0]).toBe("ORDINALITY");
+    expect(labels(one("ClickHouse"), "SELECT id FROM orders LIMIT 5 WITH T|")[0]).toBe("TIES");
+  });
+
+  it("the rest of the review", () => {
+    const [ch] = by("ClickHouse"), [pg] = by("PostgreSQL");
+    expect(labels(ch, "DELETE FROM orders O|")[0]).toBe("ON CLUSTER");
+    expect(labels(ch, "ALTER TABLE orders UPDATE status = 'x' W|")[0]).toBe("WHERE");
+    expect(values(pg, "SELECT substring(status FROM 1 FOR i|) FROM orders")).toContain("id");
+    for (const e of by("SQL Server", "Oracle", "PostgreSQL", "DuckDB")) expect(all(e, "MERGE INTO orders t\nU|")[0], e.name).toBe("USING");
+    expect(labels(pg, "MERGE INTO orders t USING tags s ON t.id = s.id WHEN MATCHED THEN DO|")).toContain("DO NOTHING");
+    for (const e of by("PostgreSQL", "SQLite", "DuckDB", "MySQL", "CockroachDB", "TiDB")) expect(labels(e, "SELECT id FROM orders UNION ALL V|"), e.name).toContain("VALUES");
+    // AS OF whose value is still to come.
+    for (const [e, as] of [[one("TiDB"), "TIMESTAMP"], [one("Oracle"), "TIMESTAMP"], [one("CockroachDB"), "SYSTEM TIME"]] as const) {
+      expect(values(e, `SELECT s| FROM orders AS OF ${as}  WHERE id = 1`).map((l) => l.toLowerCase()), e.name).toContain("status");
+      expect(items(e, `SELECT id FROM orders AS OF ${as} n|`).items.some((i) => i.kind === "func"), e.name).toBe(true);
+    }
+    expect(labels(one("CockroachDB"), "SELECT id FROM orders o A|")[0]).toBe("AS OF SYSTEM TIME");
+  });
+
+  const one = (name: string) => by(name)[0];
 });

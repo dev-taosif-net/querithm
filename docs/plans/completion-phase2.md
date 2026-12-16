@@ -119,8 +119,8 @@ offers `tag.id`: ClickHouse compares names exactly (C4). The corpus names no tab
 
 ### The wrong insertions fixed (2026-12-16)
 
-What a list offers follows what is written before it (ARCHITECTURE §9 "What can follow"), and seven scopes were read
-wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-05-41-08-windows.json`):
+What a list puts first follows what is written before it (ARCHITECTURE §9 "What can follow"), and seven scopes were read
+wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-06-43-41-windows.json`):
 
 | Engine | Name starts | Inside a word, before | Inside a word, after | Keys per 100 characters | Wrong text | Wrong top row | Empty |
 |---|---|---|---|---|---|---|---|
@@ -136,8 +136,11 @@ wrong. No ranking rule changed. Before → after, on the same scorer (the baseli
 | **All** | 81.5 / 50.6 | 32.0 / 11.2 | 19.6 / 4.2 | 66.8 → 62.5 | 92 → 0 | 2,714 → 18 | 2.4 → 0.9 |
 
 Columns before their FROM did not move (97.5 / 97.5): slice 4. The targets for inside a word, wrong text and empty lists are
-met; the wrong top rows left are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). Every position of the corpus was
-also compared one by one on tier 1: 1,215 have the right row that had none, none lost it.
+met; the wrong top rows left are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). The first version of
+this compared every position of this corpus one by one and lost none, and was still wrong: a review typed 512 statements of
+its own and found 134 contexts where the right word was gone. The corpus cannot prove what it does not hold. Since then an
+item is left out only in a statement read to its last token, ranked lower anywhere else, and the review's statements are a
+second set that is checked word by word.
 
 ### The goals by kind of position
 
