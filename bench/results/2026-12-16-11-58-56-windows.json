@@ -1,0 +1,679 @@
+{
+  "date": "2026-12-16T11:58:56.307Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "43start": {
+      "metric": "Completion corpus: places where a name starts and the right row is not the first",
+      "unit": "%",
+      "target": 75,
+      "value": 66.96,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 65.13,
+        "pg": 67.84,
+        "mysql": 66.25,
+        "oracle": 67.85,
+        "sqlite": 66.85,
+        "duckdb": 67.2,
+        "clickhouse": 70.15,
+        "cockroachdb": 66.58,
+        "tidb": 65.43
+      },
+      "queries": 238,
+      "words": 6426,
+      "kinds": {
+        "all": {
+          "alias": "start 1007 / 20.5 / 54.2 / 3.7 · typed 537 / 34.8 / 81.4 / 0",
+          "alias, before FROM": "start 628 / 0.2 / 0.2 / 3 · typed 321 / 0 / 0 / 10",
+          "column": "start 350 / 43.4 / 75.4 / 11.7 · typed 2251 / 90.5 / 96.9 / 1.4",
+          "column, before FROM": "start 93 / 3.2 / 6.5 / 0 · typed 543 / 23.8 / 54.5 / 2.2",
+          "function": "start 502 / 2.2 / 4.8 / 7.2 · typed 2176 / 61.5 / 85.7 / 5",
+          "joinCondition": "start 714 / 92.2 / 97.8 / 0.1 · typed 2176 / 96.6 / 99.8 / 0.2",
+          "joinTarget": "start 210 / 73.8 / 87.6 / 0 · typed 1592 / 86.2 / 96.7 / 0.1",
+          "keyword": "start 2716 / 4.5 / 5.1 / 91.2 · typed 7910 / 78.1 / 98 / 0.3",
+          "qualifiedColumn": "start 1007 / 17 / 68.4 / 0.6 · typed 6363 / 93.7 / 99.5 / 0.6",
+          "qualifiedColumn, before FROM": "start 625 / 1.1 / 2.7 / 97.3 · typed 3937 / 72.6 / 75.8 / 23.3",
+          "table": "start 361 / 6.9 / 14.7 / 0 · typed 2756 / 71.4 / 92.7 / 0.1",
+          "type": "start 16 / 0 / 0 / 100 · typed 54 / 96.3 / 100 / 0",
+          "variable": "start 4 / 0 / 0 / 100 · typed 36 / 100 / 100 / 0"
+        },
+        "mssql": {
+          "alias": "start 147 / 15.7 / 49.7 / 2.7 · typed 87 / 29.9 / 75.9 / 0",
+          "alias, before FROM": "start 97 / 1 / 1 / 3.1 · typed 47 / 0 / 0 / 10.6",
+          "column": "start 48 / 47.9 / 70.8 / 8.3 · typed 316 / 90.5 / 93.4 / 0.3",
+          "column, before FROM": "start 15 / 0 / 0 / 0 · typed 84 / 9.5 / 39.3 / 0",
+          "function": "start 54 / 7.4 / 13 / 13 · typed 266 / 68.4 / 93.2 / 0",
+          "joinCondition": "start 110 / 98.2 / 100 / 0 · typed 324 / 97.5 / 100 / 0",
+          "joinTarget": "start 51 / 76.5 / 96.1 / 0 · typed 322 / 87.9 / 98.1 / 0",
+          "keyword": "start 347 / 5.5 / 5.8 / 91.1 · typed 992 / 79.8 / 98.7 / 0.2",
+          "qualifiedColumn": "start 147 / 13.6 / 66 / 0 · typed 976 / 91.7 / 100 / 0",
+          "qualifiedColumn, before FROM": "start 96 / 1 / 1 / 99 · typed 626 / 66.9 / 70.6 / 29.4",
+          "table": "start 67 / 4.5 / 10.5 / 0 · typed 390 / 66.2 / 88.7 / 0",
+          "type": "start 3 / 0 / 0 / 100 · typed 11 / 81.8 / 100 / 0",
+          "variable": "start 4 / 0 / 0 / 100 · typed 36 / 100 / 100 / 0"
+        },
+        "pg": {
+          "alias": "start 139 / 21.6 / 57.6 / 3.6 · typed 76 / 25 / 73.7 / 0",
+          "alias, before FROM": "start 83 / 0 / 0 / 4.8 · typed 55 / 0 / 0 / 12.7",
+          "column": "start 43 / 39.5 / 67.4 / 18.6 · typed 293 / 99 / 100 / 0",
+          "column, before FROM": "start 8 / 12.5 / 12.5 / 0 · typed 38 / 7.9 / 55.3 / 0",
+          "function": "start 71 / 7 / 8.5 / 16.9 · typed 318 / 60.1 / 80.5 / 12",
+          "joinCondition": "start 90 / 85.6 / 94.4 / 0 · typed 286 / 91.3 / 99.3 / 0.7",
+          "joinTarget": "start 29 / 72.4 / 79.3 / 0 · typed 194 / 89.2 / 94.9 / 0.5",
+          "keyword": "start 354 / 4.8 / 4.8 / 90.4 · typed 1068 / 79.1 / 99 / 0",
+          "qualifiedColumn": "start 141 / 18.4 / 71.6 / 0 · typed 934 / 93.8 / 99.6 / 0.4",
+          "qualifiedColumn, before FROM": "start 83 / 0 / 1.2 / 98.8 · typed 570 / 67.5 / 68.8 / 28.4",
+          "table": "start 51 / 13.7 / 33.3 / 0 · typed 418 / 67 / 89 / 0.2",
+          "type": "start 5 / 0 / 0 / 100 · typed 21 / 100 / 100 / 0"
+        },
+        "mysql": {
+          "alias": "start 123 / 18.7 / 52.9 / 1.6 · typed 66 / 30.3 / 83.3 / 0",
+          "alias, before FROM": "start 73 / 0 / 0 / 1.4 · typed 41 / 0 / 0 / 0",
+          "column": "start 18 / 66.7 / 83.3 / 11.1 · typed 122 / 82 / 97.5 / 0",
+          "column, before FROM": "start 1 / 0 / 0 / 0 · typed 6 / 0 / 83.3 / 0",
+          "function": "start 66 / 1.5 / 3 / 3 · typed 270 / 65.9 / 91.5 / 0",
+          "joinCondition": "start 98 / 90.8 / 99 / 0 · typed 306 / 96.7 / 100 / 0",
+          "joinTarget": "start 23 / 87 / 91.3 / 0 · typed 206 / 85 / 95.6 / 0",
+          "keyword": "start 294 / 5.1 / 5.8 / 92.5 · typed 814 / 77.3 / 97.5 / 1",
+          "qualifiedColumn": "start 123 / 12.2 / 64.2 / 0 · typed 844 / 92.7 / 100 / 0",
+          "qualifiedColumn, before FROM": "start 72 / 0 / 2.8 / 97.2 · typed 495 / 79.4 / 82.4 / 16.8",
+          "table": "start 29 / 6.9 / 10.3 / 0 · typed 241 / 69.7 / 93.8 / 0.4"
+        },
+        "oracle": {
+          "alias": "start 127 / 16.5 / 44.1 / 9.5 · typed 72 / 18.1 / 70.8 / 0",
+          "alias, before FROM": "start 71 / 0 / 0 / 2.8 · typed 37 / 0 / 0 / 5.4",
+          "column": "start 38 / 52.6 / 71.1 / 15.8 · typed 268 / 94 / 95.9 / 4.1",
+          "column, before FROM": "start 11 / 0 / 0 / 0 · typed 79 / 2.5 / 26.6 / 7.6",
+          "function": "start 51 / 2 / 7.8 / 7.8 · typed 203 / 58.6 / 75.9 / 13.8",
+          "joinCondition": "start 76 / 97.4 / 100 / 0 · typed 252 / 98.4 / 100 / 0",
+          "joinTarget": "start 19 / 84.2 / 94.7 / 0 · typed 162 / 87.7 / 95.1 / 0",
+          "keyword": "start 324 / 4.9 / 5.6 / 86.7 · typed 1029 / 77.8 / 95 / 0.8",
+          "qualifiedColumn": "start 127 / 16.5 / 66.9 / 0.8 · typed 848 / 94.3 / 99.5 / 0.5",
+          "qualifiedColumn, before FROM": "start 71 / 1.4 / 1.4 / 98.6 · typed 474 / 78.7 / 81.7 / 18.4",
+          "table": "start 37 / 2.7 / 10.8 / 0 · typed 299 / 76.6 / 96.3 / 0.3",
+          "type": "start 4 / 0 / 0 / 100 · typed 12 / 100 / 100 / 0"
+        },
+        "sqlite": {
+          "alias": "start 84 / 22.6 / 51.2 / 3.6 · typed 58 / 50 / 86.2 / 0",
+          "alias, before FROM": "start 55 / 0 / 0 / 5.5 · typed 27 / 0 / 0 / 0",
+          "column": "start 50 / 32 / 70 / 16 · typed 300 / 96.3 / 99.7 / 0",
+          "column, before FROM": "start 18 / 5.6 / 11.1 / 0 · typed 91 / 44 / 63.7 / 0",
+          "function": "start 44 / 0 / 2.3 / 2.3 · typed 198 / 63.6 / 86.4 / 0",
+          "joinCondition": "start 60 / 95 / 100 / 0 · typed 190 / 99 / 100 / 0",
+          "joinTarget": "start 15 / 80 / 93.3 / 0 · typed 120 / 88.3 / 100 / 0",
+          "keyword": "start 272 / 3.3 / 4.8 / 91.5 · typed 797 / 76.5 / 98.8 / 0",
+          "qualifiedColumn": "start 84 / 20.2 / 69.1 / 0 · typed 476 / 97.7 / 100 / 0",
+          "qualifiedColumn, before FROM": "start 55 / 1.8 / 1.8 / 98.2 · typed 321 / 59.5 / 60.8 / 37.1",
+          "table": "start 34 / 5.9 / 8.8 / 0 · typed 266 / 73.3 / 88.4 / 0"
+        },
+        "duckdb": {
+          "alias": "start 103 / 21.4 / 57.3 / 3.9 · typed 64 / 46.9 / 90.6 / 0",
+          "alias, before FROM": "start 70 / 0 / 0 / 4.3 · typed 43 / 0 / 0 / 27.9",
+          "column": "start 21 / 33.3 / 76.2 / 9.5 · typed 153 / 89.5 / 98 / 0.7",
+          "column, before FROM": "start 6 / 16.7 / 33.3 / 0 · typed 42 / 64.3 / 69.1 / 14.3",
+          "function": "start 56 / 0 / 0 / 7.1 · typed 224 / 61.2 / 92.9 / 1.3",
+          "joinCondition": "start 88 / 89.8 / 94.3 / 1.1 · typed 261 / 96.6 / 99.2 / 0.8",
+          "joinTarget": "start 26 / 76.9 / 84.6 / 0 · typed 185 / 84.9 / 90.8 / 0",
+          "keyword": "start 287 / 4.5 / 4.9 / 93.4 · typed 784 / 79.1 / 97.2 / 0.3",
+          "qualifiedColumn": "start 101 / 12.9 / 64.4 / 2 · typed 624 / 95.4 / 98.4 / 1.6",
+          "qualifiedColumn, before FROM": "start 69 / 2.9 / 8.7 / 91.3 · typed 435 / 74.5 / 78.9 / 20",
+          "table": "start 44 / 6.8 / 22.7 / 0 · typed 326 / 64.1 / 91.7 / 0"
+        },
+        "clickhouse": {
+          "alias": "start 79 / 29.1 / 67.1 / 2.5 · typed 24 / 50 / 87.5 / 0",
+          "alias, before FROM": "start 53 / 0 / 0 / 1.9 · typed 19 / 0 / 0 / 15.8",
+          "column": "start 72 / 36.1 / 79.2 / 5.6 · typed 422 / 73.9 / 92.7 / 4.3",
+          "column, before FROM": "start 26 / 0 / 0 / 0 · typed 170 / 18.8 / 61.2 / 0",
+          "function": "start 76 / 0 / 2.6 / 1.3 · typed 344 / 47.4 / 77.3 / 5.8",
+          "joinCondition": "start 52 / 84.6 / 98.1 / 0 · typed 173 / 97.7 / 100 / 0",
+          "joinTarget": "start 12 / 50 / 66.7 / 0 · typed 92 / 80.4 / 98.9 / 0",
+          "keyword": "start 300 / 2 / 3.3 / 95.3 · typed 825 / 78.6 / 98.6 / 0",
+          "qualifiedColumn": "start 79 / 25.3 / 76 / 0 · typed 462 / 92.2 / 100 / 0",
+          "qualifiedColumn, before FROM": "start 53 / 0 / 3.8 / 96.2 · typed 302 / 78.2 / 83.1 / 16.9",
+          "table": "start 32 / 3.1 / 6.3 / 0 · typed 264 / 76.5 / 98.5 / 0"
+        },
+        "cockroachdb": {
+          "alias": "start 104 / 23.1 / 60.6 / 2.9 · typed 64 / 48.4 / 96.9 / 0",
+          "alias, before FROM": "start 67 / 0 / 0 / 1.5 · typed 38 / 0 / 0 / 7.9",
+          "column": "start 34 / 44.1 / 82.4 / 11.8 · typed 203 / 98.5 / 100 / 0",
+          "column, before FROM": "start 3 / 0 / 0 / 0 · typed 9 / 22.2 / 66.7 / 0",
+          "function": "start 38 / 0 / 5.3 / 7.9 · typed 171 / 66.1 / 86 / 11.7",
+          "joinCondition": "start 58 / 96.6 / 96.6 / 0 · typed 160 / 98.1 / 100 / 0",
+          "joinTarget": "start 16 / 50 / 81.3 / 0 · typed 125 / 75.2 / 99.2 / 0",
+          "keyword": "start 255 / 3.1 / 3.1 / 93.7 · typed 754 / 76 / 98.9 / 0.5",
+          "qualifiedColumn": "start 104 / 23.1 / 72.1 / 2.9 · typed 543 / 93.6 / 96.9 / 3.1",
+          "qualifiedColumn, before FROM": "start 67 / 3 / 4.5 / 95.5 · typed 344 / 74.4 / 75.9 / 24.1",
+          "table": "start 37 / 13.5 / 16.2 / 0 · typed 239 / 82 / 95.8 / 0",
+          "type": "start 4 / 0 / 0 / 100 · typed 10 / 100 / 100 / 0"
+        },
+        "tidb": {
+          "alias": "start 101 / 20.8 / 53.5 / 2 · typed 26 / 26.9 / 69.2 / 0",
+          "alias, before FROM": "start 59 / 0 / 0 / 1.7 · typed 14 / 0 / 0 / 0",
+          "column": "start 26 / 61.5 / 88.5 / 11.5 · typed 174 / 98.3 / 100 / 0",
+          "column, before FROM": "start 5 / 0 / 20 / 0 · typed 24 / 62.5 / 79.2 / 0",
+          "function": "start 46 / 0 / 0 / 4.4 · typed 182 / 71.4 / 92.3 / 0",
+          "joinCondition": "start 82 / 90.2 / 97.6 / 0 · typed 224 / 96 / 100 / 0",
+          "joinTarget": "start 19 / 68.4 / 84.2 / 0 · typed 186 / 90.3 / 99.5 / 0",
+          "keyword": "start 283 / 7.1 / 7.8 / 86.9 · typed 847 / 78.3 / 98.4 / 0.2",
+          "qualifiedColumn": "start 101 / 14.9 / 68.3 / 0 · typed 656 / 93.6 / 100 / 0",
+          "qualifiedColumn, before FROM": "start 59 / 0 / 0 / 100 · typed 370 / 76.2 / 82.2 / 16.8",
+          "table": "start 30 / 3.3 / 3.3 / 0 · typed 313 / 74.1 / 95.5 / 0"
+        }
+      }
+    },
+    "43start5": {
+      "metric": "Completion corpus: places where a name starts and the right row is not among the first five",
+      "unit": "%",
+      "target": 45,
+      "value": 41.07,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 40.25,
+        "pg": 40.07,
+        "mysql": 41.25,
+        "oracle": 43.63,
+        "sqlite": 42.32,
+        "duckdb": 41.91,
+        "clickhouse": 42.04,
+        "cockroachdb": 38.48,
+        "tidb": 40
+      }
+    },
+    "43typed": {
+      "metric": "Completion corpus: positions inside a word where the right row is not the first",
+      "unit": "%",
+      "target": 20,
+      "value": 17.85,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 17.12,
+        "pg": 18.07,
+        "mysql": 18.16,
+        "oracle": 16.82,
+        "sqlite": 16.51,
+        "duckdb": 18.47,
+        "clickhouse": 23.02,
+        "cockroachdb": 17.06,
+        "tidb": 15.64
+      }
+    },
+    "43typed5": {
+      "metric": "Completion corpus: positions inside a word where the right row is not among the first five",
+      "unit": "%",
+      "target": 5,
+      "value": 3.62,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 3.31,
+        "pg": 4.3,
+        "mysql": 2.82,
+        "oracle": 4.93,
+        "sqlite": 3.2,
+        "duckdb": 3.93,
+        "clickhouse": 4.95,
+        "cockroachdb": 2.73,
+        "tidb": 1.96
+      }
+    },
+    "43before": {
+      "metric": "Completion corpus: a column typed before its FROM: positions where the right row is not the first",
+      "unit": "%",
+      "target": 40,
+      "value": 33.3,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 39.86,
+        "pg": 36.18,
+        "mysql": 21.56,
+        "oracle": 32.19,
+        "sqlite": 43.93,
+        "duckdb": 26.42,
+        "clickhouse": 43.22,
+        "cockroachdb": 26.91,
+        "tidb": 24.62
+      }
+    },
+    "43before5": {
+      "metric": "Completion corpus: a column typed before its FROM: positions where the right row is not among the first five",
+      "unit": "%",
+      "target": 15,
+      "value": 26.81,
+      "pass": false,
+      "exact": "share",
+      "parts": {
+        "mssql": 33.1,
+        "pg": 32.07,
+        "mysql": 17.56,
+        "oracle": 26.22,
+        "sqlite": 38.59,
+        "duckdb": 22.01,
+        "clickhouse": 24.79,
+        "cockroachdb": 24.36,
+        "tidb": 18.02
+      }
+    },
+    "43keys": {
+      "metric": "Completion corpus: keys pressed per 100 characters written, accepting the right row with Tab or the arrow keys",
+      "unit": "keys",
+      "target": 62,
+      "value": 54.48,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 53.07,
+        "pg": 55.18,
+        "mysql": 50.64,
+        "oracle": 52.34,
+        "sqlite": 57.08,
+        "duckdb": 52.88,
+        "clickhouse": 60.39,
+        "cockroachdb": 58.94,
+        "tidb": 51.28
+      },
+      "detail": {
+        "mssql": {
+          "characters": 6565,
+          "keys": 3484,
+          "accepted": 443,
+          "aliasRepairs": 27
+        },
+        "pg": {
+          "characters": 6312,
+          "keys": 3483,
+          "accepted": 437,
+          "aliasRepairs": 26
+        },
+        "mysql": {
+          "characters": 4941,
+          "keys": 2502,
+          "accepted": 367,
+          "aliasRepairs": 21
+        },
+        "oracle": {
+          "characters": 5357,
+          "keys": 2804,
+          "accepted": 398,
+          "aliasRepairs": 19
+        },
+        "sqlite": {
+          "characters": 4308,
+          "keys": 2459,
+          "accepted": 322,
+          "aliasRepairs": 17
+        },
+        "duckdb": {
+          "characters": 4550,
+          "keys": 2406,
+          "accepted": 335,
+          "aliasRepairs": 25
+        },
+        "clickhouse": {
+          "characters": 4549,
+          "keys": 2747,
+          "accepted": 361,
+          "aliasRepairs": 24
+        },
+        "cockroachdb": {
+          "characters": 4230,
+          "keys": 2493,
+          "accepted": 315,
+          "aliasRepairs": 22
+        },
+        "tidb": {
+          "characters": 4429,
+          "keys": 2271,
+          "accepted": 353,
+          "aliasRepairs": 27
+        }
+      }
+    },
+    "43wrong": {
+      "metric": "Completion corpus: the row for what is being typed inserts something else than the query needs (cases)",
+      "unit": "cases",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "exact": "count",
+      "parts": {
+        "mssql": 0,
+        "pg": 0,
+        "mysql": 0,
+        "oracle": 0,
+        "sqlite": 0,
+        "duckdb": 0,
+        "clickhouse": 0,
+        "cockroachdb": 0,
+        "tidb": 0
+      },
+      "cases": []
+    },
+    "43tab": {
+      "metric": "Completion corpus: positions whose top row, taken with Tab, names nothing or cannot stand there",
+      "unit": "positions",
+      "target": 0,
+      "value": 3,
+      "pass": false,
+      "exact": "count",
+      "parts": {
+        "mssql": 0,
+        "pg": 0,
+        "mysql": 2,
+        "oracle": 0,
+        "sqlite": 0,
+        "duckdb": 1,
+        "clickhouse": 0,
+        "cockroachdb": 0,
+        "tidb": 0
+      },
+      "positionsWithList": 34469,
+      "cases": [
+        "mysql:21 `USE |` database northstar → \"northstar\": an operand after an operand",
+        "mysql:21 `USE I|` column al.id → \"al.id\": an operand after an operand",
+        "duckdb:6 `CREATE OR REPLACE TABLE staging.clean_lines A|` snippet ALTER TABLE … → \"ALTER TABLE ${1:table_name} $0;\": a new statement without a ';' before it"
+      ]
+    },
+    "43foreign": {
+      "metric": "Completion corpus: positions whose first row, taken with Tab, is a column of a table not in the query and not the right one",
+      "unit": "positions",
+      "target": 90,
+      "value": 181,
+      "pass": false,
+      "exact": "count",
+      "parts": {
+        "mssql": 26,
+        "pg": 27,
+        "mysql": 19,
+        "oracle": 14,
+        "sqlite": 13,
+        "duckdb": 24,
+        "clickhouse": 27,
+        "cockroachdb": 5,
+        "tidb": 26
+      }
+    },
+    "43used": {
+      "metric": "Completion corpus, the file's earlier queries accepted before: positions inside a name where the right row is not the first",
+      "unit": "%",
+      "target": 17,
+      "value": 14.94,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 17.26,
+        "pg": 14.88,
+        "mysql": 15.15,
+        "oracle": 11.86,
+        "sqlite": 14.27,
+        "duckdb": 18.2,
+        "clickhouse": 18.53,
+        "cockroachdb": 12.8,
+        "tidb": 11.02
+      },
+      "withoutHistory": 15.02
+    },
+    "43usedstart5": {
+      "metric": "Completion corpus, the file's earlier queries accepted before: places where a name starts and the right row is not among the first five",
+      "unit": "%",
+      "target": 35,
+      "value": 28.51,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 25,
+        "pg": 30.65,
+        "mysql": 29.07,
+        "oracle": 28.34,
+        "sqlite": 33.5,
+        "duckdb": 31.22,
+        "clickhouse": 30.29,
+        "cockroachdb": 26.83,
+        "tidb": 23.21
+      },
+      "withoutHistory": 35.65
+    },
+    "43typo": {
+      "metric": "Completion corpus: names of the schema typed with one wrong letter that are not among the first five",
+      "unit": "%",
+      "target": 5,
+      "value": 3.38,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 5.97,
+        "pg": 4.32,
+        "mysql": 0.68,
+        "oracle": 2.7,
+        "sqlite": 0.81,
+        "duckdb": 2.88,
+        "clickhouse": 5.65,
+        "cockroachdb": 6.2,
+        "tidb": 0
+      },
+      "names": 1330,
+      "functions": 83.23,
+      "missed": [
+        "mssql:2 Shles (Sales)",
+        "mssql:3 Salls (Sales)",
+        "mssql:9 Fiunance (Finance)",
+        "mssql:9 Finnce (Finance)",
+        "mssql:10 Warehobse (Warehouse)",
+        "mssql:10 Warehobuse (Warehouse)",
+        "mssql:15 Warehousl (Warehouse)",
+        "mssql:19 Wrehouse (Warehouse)",
+        "mssql:19 Warheouse (Warehouse)",
+        "mssql:20 Staus (Status)",
+        "mssql:22 Salls (Sales)",
+        "mssql:23 Shles (Sales)",
+        "pg:4 warehobse_id (warehouse_id)",
+        "pg:4 product_di (product_id)",
+        "pg:4 on_hank (on_hand)",
+        "pg:6 trle (tree)",
+        "pg:17 sessin_id (session_id)",
+        "pg:17 viedwed_at (viewed_at)",
+        "pg:21 stocrk (stock)",
+        "pg:28 ctegory_id (category_id)",
+        "mysql:14 pai (paid)",
+        "oracle:14 sthatus (status)",
+        "oracle:14 opneed (opened)",
+        "oracle:14 shippe (shipped)",
+        "oracle:22 pslace (place)",
+        "sqlite:13 session_di (session_id)",
+        "duckdb:6 stagiug (staging)",
+        "duckdb:7 stanging (staging)",
+        "duckdb:12 yaer (year)",
+        "duckdb:15 das (days)",
+        "clickhouse:2 htis (hits)",
+        "clickhouse:3 Tagz (Tags)",
+        "clickhouse:6 buyerz (buyers)",
+        "clickhouse:6 peopll (people)",
+        "clickhouse:18 SesionID (SessionID)",
+        "clickhouse:20 UzerID (UserID)",
+        "clickhouse:22 loda (load)",
+        "cockroachdb:3 ciay (city)",
+        "cockroachdb:3 ownr_id (owner_id)",
+        "cockroachdb:3 satatus (status)",
+        "cockroachdb:3 creaetd_at (created_at)",
+        "cockroachdb:4 usaeg_count (usage_count)",
+        "cockroachdb:13 riderf_id (rider_id)",
+        "cockroachdb:16 placek_at (placed_at)",
+        "cockroachdb:20 bilsing (billing)"
+      ]
+    },
+    "43holdout": {
+      "metric": "Hold-out statements: words that a list lacks at some length while they are typed or edited",
+      "unit": "words",
+      "target": 8000,
+      "value": 7870,
+      "pass": true,
+      "exact": "count",
+      "parts": {
+        "mssql": 1269,
+        "pg": 1262,
+        "mysql": 1013,
+        "oracle": 1230,
+        "sqlite": 643,
+        "duckdb": 705,
+        "clickhouse": 805,
+        "cockroachdb": 497,
+        "tidb": 446
+      },
+      "statements": 1489,
+      "words": 44222
+    },
+    "43empty": {
+      "metric": "Completion corpus: lists asked for that have no row",
+      "unit": "%",
+      "target": 2,
+      "value": 0.67,
+      "pass": true,
+      "exact": "share",
+      "parts": {
+        "mssql": 0.07,
+        "pg": 0.91,
+        "mysql": 0.24,
+        "oracle": 1.35,
+        "sqlite": 0,
+        "duckdb": 0.68,
+        "clickhouse": 1.26,
+        "cockroachdb": 1.65,
+        "tidb": 0.07
+      }
+    },
+    "43guess": {
+      "metric": "Completion corpus: positions in a word typed right whose list guesses at a typo instead",
+      "unit": "positions",
+      "target": 0,
+      "value": 0,
+      "pass": true,
+      "exact": "count",
+      "parts": {
+        "mssql": 0,
+        "pg": 0,
+        "mysql": 0,
+        "oracle": 0,
+        "sqlite": 0,
+        "duckdb": 0,
+        "clickhouse": 0,
+        "cockroachdb": 0,
+        "tidb": 0
+      }
+    },
+    "43requests": {
+      "metric": "Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)",
+      "unit": "requests",
+      "target": 200,
+      "value": 152,
+      "pass": true,
+      "exact": "perThousand",
+      "parts": {
+        "mssql": 145,
+        "pg": 154,
+        "mysql": 147,
+        "oracle": 155,
+        "sqlite": 151,
+        "duckdb": 161,
+        "clickhouse": 160,
+        "cockroachdb": 149,
+        "tidb": 151
+      },
+      "fastTyping": 151,
+      "afterSpace": 57,
+      "characters": 45241
+    },
+    "43tier1": {
+      "metric": "Completion corpus: tier 1 per position (p95, node, slowest engine)",
+      "unit": "ms",
+      "target": 5,
+      "value": 1.62,
+      "pass": true,
+      "slowest": "mssql",
+      "parts": {
+        "mssql": 1.62,
+        "pg": 1.33,
+        "mysql": 1.01,
+        "oracle": 1.07,
+        "sqlite": 0.89,
+        "duckdb": 1.23,
+        "clickhouse": 1.32,
+        "cockroachdb": 1.6,
+        "tidb": 1.55
+      },
+      "mergeAndMonacoOrder": {
+        "mssql": 0.87,
+        "pg": 0.69,
+        "mysql": 0.56,
+        "oracle": 0.59,
+        "sqlite": 0.54,
+        "duckdb": 0.62,
+        "clickhouse": 0.64,
+        "cockroachdb": 0.74,
+        "tidb": 0.76
+      }
+    },
+    "43tier2": {
+      "metric": "Completion corpus: tier 2 per request (p95, in process, slowest engine)",
+      "unit": "ms",
+      "target": 150,
+      "value": 4.22,
+      "pass": true,
+      "slowest": "mssql",
+      "parts": {
+        "mssql": 4.22,
+        "pg": 0.27,
+        "mysql": 0.34,
+        "oracle": 0.38,
+        "sqlite": 0.32,
+        "duckdb": 0.29,
+        "clickhouse": 0.31,
+        "cockroachdb": 0.26,
+        "tidb": 0.39
+      }
+    },
+    "43tier2large": {
+      "metric": "Tier 2 on the 5,000-table schema of #4b: FROM | / FROM Tab| / JOIN | (p95, in process, slowest engine and statement)",
+      "unit": "ms",
+      "target": 150,
+      "value": 47.5,
+      "pass": true,
+      "slowest": "mssql",
+      "parts": {
+        "mssql": 47.5,
+        "pg": 39.16,
+        "mysql": 33.56,
+        "oracle": 27.21,
+        "sqlite": 25.19,
+        "duckdb": 30.53,
+        "clickhouse": 35.29,
+        "cockroachdb": 35.13,
+        "tidb": 30.42
+      }
+    },
+    "43tier2ctes": {
+      "metric": "Tier 2 through 8 chained CTEs of 30 columns (#5c's statement; p95, in process, slowest engine)",
+      "unit": "ms",
+      "target": 50,
+      "value": 6.74,
+      "pass": true,
+      "slowest": "mssql",
+      "parts": {
+        "mssql": 6.74,
+        "pg": 2.54,
+        "mysql": 2.49,
+        "oracle": 1.09,
+        "sqlite": 0.84,
+        "duckdb": 0.68,
+        "clickhouse": 2.14,
+        "cockroachdb": 1.91,
+        "tidb": 2.07
+      }
+    }
+  }
+}
