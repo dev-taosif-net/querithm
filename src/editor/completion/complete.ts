@@ -1742,7 +1742,6 @@ class Builder {
     const asked: ForeignPlace = {
       env: this.joinEnv, place, prefix: ctx.prefix, alias, sources: all.filter((x) => x.start), all: all satisfies LevelSource[],
       names, counts: place.kind === "join" && countsRows(T, place, dialect),
-      keysHold: dialect !== "clickHouse" && dialect !== "sqlite" && this.engine !== "tiDb",
       wanted,
       bare: place.kind === "from" ? bareColumns(T, word, place, dialect) : new Set(),
       taken: this.takenNames(), usage: this.usage,

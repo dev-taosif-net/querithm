@@ -51,11 +51,6 @@ export interface ForeignPlace {
   all: readonly LevelSource[];
   /** The names the query writes without a table; none for a query without a FROM. */
   names?: LevelNames;
-  /**
-   * The engine holds its tables to their foreign keys (ClickHouse has none, SQLite and TiDB may keep rows that break one).
-   * Not enough for a plain JOIN: the snapshot does not say whether a key was ever checked (OPEN-ITEMS 2026-12-16, slice 4).
-   */
-  keysHold: boolean;
   /** The query counts its rows: no join that repeats them. */
   counts: boolean;
   /** Tables the statement names in another of its queries (a UNION's other branch, a CTE). */
