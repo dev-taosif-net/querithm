@@ -20,6 +20,7 @@ public sealed class Services : IAsyncDisposable
     public required HistoryStore History { get; init; }
     public required SnippetStore Snippets { get; init; }
     public required CompletionUsageStore Usage { get; init; }
+    public required UserJoinStore Joins { get; init; }
     public required SessionManager Sessions { get; init; }
     public required ExecutionService Executions { get; init; }
     public required MetadataService Metadata { get; init; }
@@ -90,7 +91,7 @@ public sealed class Services : IAsyncDisposable
         };
         return new Services
         {
-            Store = store, Profiles = profiles, Groups = new GroupStore(store, profiles), Settings = settings, History = history, Snippets = new SnippetStore(store), Usage = new CompletionUsageStore(store), Sessions = sessions,
+            Store = store, Profiles = profiles, Groups = new GroupStore(store, profiles), Settings = settings, History = history, Snippets = new SnippetStore(store), Usage = new CompletionUsageStore(store), Joins = new UserJoinStore(store), Sessions = sessions,
             Executions = executions, Metadata = metadata, Objects = objects,
             Language = new LanguageService(providers, cache),
             Trace = new TraceService(sessions, notifier, logs.CreateLogger("trace")),
@@ -870,6 +871,28 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     {
         if (string.IsNullOrEmpty(p?.Id)) throw QuerithmException.Invalid("snippet.delete needs an id.");
         return Task.Run(() => s.Snippets.Delete(p.Id));
+    }
+
+    // ---- joins the user declared (user data in store.db, never logged) ----
+    public Task<UserJoin[]> JoinList(UserJoinListParams p)
+    {
+        Required(p, "join.list");
+        ValidateUsageScope(p.ProfileId, p.Database);
+        return Task.Run(() => s.Joins.List(p.ProfileId, p.Database));
+    }
+
+    public Task<UserJoin> JoinSave(UserJoinSaveParams p)
+    {
+        if (p?.Join == null) throw QuerithmException.Invalid("join.save needs a join.");
+        ValidateUsageScope(p.Join.ProfileId, p.Join.Database);
+        UserJoinStore.Validate(p.Join);
+        return Task.Run(() => s.Joins.Add(p.Join));
+    }
+
+    public Task JoinDelete(UserJoinRef p)
+    {
+        if (string.IsNullOrEmpty(p?.Id)) throw QuerithmException.Invalid("join.delete needs an id.");
+        return Task.Run(() => s.Joins.Delete(p.Id));
     }
 
     // ---- activity monitor (Phase B) ----

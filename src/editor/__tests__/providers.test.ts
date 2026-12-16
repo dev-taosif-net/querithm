@@ -6,6 +6,7 @@ import { useProfiles } from "../../store/profiles";
 import { useSettings } from "../../store/settings";
 import { useConnections } from "../../store/connections";
 import { snapKey, useSnapshots } from "../../store/snapshots";
+import { declaredJoinsOf, useUserJoins } from "../../store/userJoins";
 import { useSnippets } from "../../snippets/snippetStore";
 import { buildSchemaIndex } from "../completion/schemaIndex";
 import { dialectOf, DIALECTS, DIALECT_LIST, ENGINE_LIST } from "../../engines";
@@ -1109,6 +1110,25 @@ describe("document highlights and code actions", () => {
     expect(res.actions.length).toBe(1);
     expect(res.actions[0].title).toBe("Expand '*' to column list");
     expect(res.actions[0].edit.edits[0].textEdit.text).toContain("OrderId, CustomerId");
+  });
+
+  it("offers to remember the join of an ON condition, and completion uses it at once (completion Phase 2 slice 3)", async () => {
+    useUserJoins.setState({ entries: { "p1|SalesDB": { joins: [], loaded: true } } });
+    const sql = "SELECT * FROM dbo.Orders o JOIN dbo.Shops p ON p.ShopId = o.Status";
+    const index = useSnapshots.getState().entries[snapKey("p1", "SalesDB")].index!;
+    index.declaredJoins = () => declaredJoinsOf("p1", "SalesDB"); // as the store builds its indexes
+    const m = doc("tsql", sql, "remember");
+    const at = pos(m, sql.length);
+    const actions = fake.providers["tsql"].codeAction.provideCodeActions(m, new fake.monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column)).actions;
+    expect(actions.map((a: any) => a.title)).toEqual(["Remember this join: Orders.Status → Shops.ShopId"]);
+    const { id, arguments: args } = actions[0].command;
+    rpc.mockResolvedValue({ ...args[2], id: "1", profileId: "p1", database: "SalesDB" });
+    fake.commands[id](undefined, ...args);
+    await vi.waitFor(() => expect(useUserJoins.getState().entries["p1|SalesDB"].joins).toHaveLength(1));
+    expect(rpc).toHaveBeenCalledWith("join.save", { join: expect.objectContaining({ profileId: "p1", database: "SalesDB", table: "Orders", columns: ["Status"], refTable: "Shops" }) });
+    // Kept now: nothing more to remember there.
+    expect(fake.providers["tsql"].codeAction.provideCodeActions(m, new fake.monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column)).actions).toEqual([]);
+    delete index.declaredJoins;
   });
 
   it("serves tier-1 signature help synchronously when sidecar is not available", async () => {

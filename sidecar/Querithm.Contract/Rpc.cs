@@ -147,6 +147,9 @@ public interface IQuerithmRpc
     [RpcMethod("snippet.list")] Task<Snippet[]> SnippetList();
     [RpcMethod("snippet.save")] Task<Snippet> SnippetSave(SnippetSaveParams p);
     [RpcMethod("snippet.delete")] Task SnippetDelete(SnippetRef p);
+    [RpcMethod("join.list")] Task<UserJoin[]> JoinList(UserJoinListParams p);
+    [RpcMethod("join.save")] Task<UserJoin> JoinSave(UserJoinSaveParams p);
+    [RpcMethod("join.delete")] Task JoinDelete(UserJoinRef p);
 
     [RpcMethod("monitor.start")] Task<MonitorStartResult> MonitorStart(MonitorStartParams p);
     [RpcMethod("monitor.stop")] Task MonitorStop(MonitorRef p);

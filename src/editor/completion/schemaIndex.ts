@@ -315,7 +315,7 @@ export function fkLookup(idx: SchemaIndex): FkLookup {
 }
 
 /**
- * What a column references through a foreign key: `schema.table.column` (`schema.table` when the referenced column is not
+ * What a column references through a foreign key or a join the user declared: `schema.table.column` (`schema.table` when the referenced column is not
  * known), or undefined when it is not an FK column.
  */
 export function fkReference(idx: SchemaIndex | null, objectId: number, column: string): string | undefined {
@@ -331,6 +331,12 @@ export function fkReference(idx: SchemaIndex | null, objectId: number, column: s
     // not `main.customers.` (code audit 2026-11-26, L10).
     if (!ref) return undefined;
     return pair.referenced ? `${ref.schema}.${ref.name}.${pair.referenced}` : `${ref.schema}.${ref.name}`;
+  }
+  // A join the user declared says it where no key does, while both tables are there (completion Phase 2 slice 3).
+  const o = idx.declaredJoins?.().length ? idx.byId.get(objectId) : undefined;
+  for (const j of o ? idx.declaredJoins!() : []) {
+    const i = j.schema === o!.schema && j.table === o!.name ? j.columns.indexOf(column) : -1;
+    if (i >= 0 && idx.byName.get(j.refTable.toLowerCase())?.some((x) => x.schema === j.refSchema && x.name === j.refTable)) return `${j.refSchema}.${j.refTable}.${j.refColumns[i]}`;
   }
   return undefined;
 }

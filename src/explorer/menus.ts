@@ -226,6 +226,7 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   if (o.kind === "table" || o.kind === "view") {
     out.push("sep");
     if (o.kind === "table") out.push(item("View ER diagram", () => openErdForTable(profileId, db, o.id, o.name), { unavailable: waiting }));
+    out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
     out.push(item("Compare data…", () => openDataCompare({ profileId, database: db, table: `${o.schema}.${o.name}` }), { unavailable: waiting ?? refused(profileId, "dataCompare") }));
     if (o.kind === "table") out.push(item("Import data into this table…", () => importInto(profileId, db, { schema: o.schema, table: o.name }), { unavailable: waiting }));
   }

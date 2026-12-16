@@ -353,7 +353,7 @@ class JoinList {
     for (const w of this.p.wanted) {
       if (!pending && ![...w.columns].every((x) => has.has(x))) continue;
       const reads = aliasReads(w.alias, name, role);
-      if (reads > (pending ? 2 : 0) && (!best || reads > best.reads)) best = { alias: w.alias, quoted: w.quoted, reads };
+      if (reads > (pending ? 1 : 0) && (!best || reads > best.reads)) best = { alias: w.alias, quoted: w.quoted, reads };
     }
     return best;
   }

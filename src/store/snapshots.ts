@@ -10,6 +10,7 @@ import { locationOf } from "../connections/auth";
 import { profileDialect as dialectOf, useProfiles } from "./profiles";
 import { isDisconnected, useConnections } from "./connections";
 import { useLinkedServers } from "./linkedServers";
+import { declaredJoinsOf } from "./userJoins";
 import { useTabs, type TabState } from "./tabs";
 import { detailsError, detailsGaveUp, forgetDetails, loadDetails, resetFailedDetails, wantDetails } from "./objectDetails";
 import { NAME_INDEX_MIN } from "../editor/completion/nameIndex";
@@ -388,6 +389,7 @@ export const otherDatabasesHeld = () => borrowed.size;
 function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId">): SchemaIndex {
   const { key, profileId } = entry;
   const idx = buildSchemaIndex(snap, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
+  idx.declaredJoins = () => declaredJoinsOf(profileId, snap.database);
   if (!isLocalEngine(useProfiles.getState().byId(profileId)?.engine)) {
     idx.otherDatabase = otherDatabaseOf(profileId);
     idx.namesDatabases = (databases) => nameDatabases(profileId, databases);

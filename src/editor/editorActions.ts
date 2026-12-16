@@ -8,8 +8,10 @@ import { readPending } from "./statementDetails";
 import { getStream } from "./completion/lexer";
 import { openDefinition } from "../app/actions";
 import { useTabs } from "../store/tabs";
-import { ask, toast } from "../store/ui";
+import { ask, toast, useUi } from "../store/ui";
 import { columnChoices } from "./columnPicker";
+import { joinToRemember } from "./completion/joinAt";
+import { rememberJoin } from "./rememberJoin";
 import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { runCommentInEditor } from "./commentMenu";
 import type { CommentMode } from "./smartComment";
@@ -148,6 +150,27 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, _
     ? { lineNumber: range.startLineNumber, column: range.startColumn + columns.length }
     : { lineNumber: range.startLineNumber + lines.length - 1, column: lines[lines.length - 1].length + 1 });
   ed.pushUndoStop();
+}
+
+/** "Remember this join": the ON condition at the caret, kept for the database its names are read in. */
+export async function rememberJoinAtCursor(tabId: string) {
+  const ed = focusedEditor() ?? editorForTab(tabId);
+  const model = ed?.getModel(), pos = ed?.getPosition(), ctx = model && docContext(model);
+  if (!model || !pos || !ctx) return;
+  if (!ctx.profileId) return toast("info", "Connect the tab to a database first: a join is remembered for its database.");
+  const text = model.getValue(), offset = model.getOffsetAt(pos);
+  if (await unread(text, [offset], ctx)) return;
+  const schema = schemaAtOffset(ctx, text, offset);
+  const join = joinToRemember(text, offset, ctx.dialect, schema);
+  if (!join || !schema) return toast("info", "No join to remember at the cursor: put it in an ON condition that compares columns of two tables of this database, and that no foreign key covers.");
+  void rememberJoin(ctx.profileId, schema.database, join);
+}
+
+/** "Remembered joins…": the list of the tab's database. */
+export function openRememberedJoins(tabId: string) {
+  const tab = useTabs.getState().tabs[tabId];
+  if (!tab?.profileId || !tab.database) return toast("info", "Connect the tab to a database first.");
+  useUi.getState().openDialog({ kind: "userJoins", profileId: tab.profileId, database: tab.database });
 }
 
 export function pickColumns(tabId: string) {

@@ -217,7 +217,10 @@ signal the join target is first in 40.0 (74.3) / 81.2 (96.4). The scorer learned
 210 join targets) and to judge a join row after a typed schema. All kinds together: keys per 100 characters 66.8 → 64.8,
 names that start 81.7 / 50.9 → 70.9 / 45.3 misses, wrong top rows 2,652 as before; no other kind changed.
 
-Tests: `joins.test.ts` (137 cases: every engine, and what the names say).
+The user's own joins ("Remember this join") are kept in store.db (v18, contract 1.33.0) and count as foreign keys.
+
+Tests: `joins.test.ts` (137 cases: every engine, and what the names say), `joinAt.test.ts`, `userJoins.test.ts`,
+`JoinsDialog.test.tsx`, `UserJoinTests` and a migration test.
 
 ## Slice 1a — shared scope, scoped references
 

@@ -217,7 +217,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 17;
+    public const int Version = 18;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -395,6 +395,9 @@ public sealed class LocalStore
         // Activity monitor alerts (B9): the monitor_alert_rule table, created by Schema.sql's CREATE TABLE IF NOT EXISTS in
         // the same transaction. Additive: an older build ignores the table (and leaves a deleted profile's rows behind).
         (17, (_, _, _) => { }),
+        // Joins the user declared (completion Phase 2 slice 3): the user_join table, created by Schema.sql's CREATE TABLE IF NOT
+        // EXISTS in the same transaction. Additive: an older build ignores the table (and leaves a deleted profile's rows).
+        (18, (_, _, _) => { }),
     ];
 
     /// <summary>A table's primary key columns, in key order.</summary>

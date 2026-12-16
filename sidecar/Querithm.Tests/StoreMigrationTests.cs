@@ -359,6 +359,28 @@ public class StoreMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_v17_file_gains_the_table_of_the_users_joins_and_keeps_everything_else()
+    {
+        var path = Path.Combine(_dir, "v17.db");
+        _ = new LocalStore(path);
+        Exec(path, """
+            DROP TABLE user_join;
+            INSERT INTO profile (id, name, engine) VALUES ('p', 'kept', 'mySql');
+            INSERT INTO completion_usage (profile_id, database, item, uses, last_used_at, score) VALUES ('p', 'db', 'orders', 7, 1000, 2.5);
+            PRAGMA user_version = 17;
+            """);
+        SqliteConnection.ClearAllPools();
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.Equal("kept", Scalar(path, "SELECT name FROM profile"));
+        Assert.Equal(7, Assert.Single(new CompletionUsageStore(store).List("p", "db")).Uses);
+        var joins = new UserJoinStore(store);
+        Assert.Empty(joins.List("p", "db"));
+        joins.Add(UserJoinTests.Join());
+        Assert.Single(joins.List("p", "db"));
+    }
+
+    [Fact]
     public void A_v15_file_gains_the_usage_score_seeded_from_its_counts()
     {
         // Completion audit low item: a decayed score replaces lifetime count x decay; existing rows rank as before.

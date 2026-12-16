@@ -11,7 +11,7 @@ import { explorerAction } from "../explorer/explorerWindow";
 import { collapseAll } from "../explorer/collapseAll";
 import { useExplorer } from "../explorer/explorerState";
 import { stepDebug, stopDebug } from "../debug/DebugPanel";
-import { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, pickColumns } from "../editor/editorActions";
+import { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, openRememberedJoins, pickColumns, rememberJoinAtCursor } from "../editor/editorActions";
 import { openFile, saveAs, saveFile } from "./persistence";
 import { activePanelId, closeTabs, gotoTab, moveTabBy, nextTab, reopenClosed, switchTab, togglePin } from "./tabActions";
 import { useToolTabs } from "../store/toolTabs";
@@ -106,6 +106,8 @@ export const commands: Command[] = [
   { id: "editor.expandWildcard", title: "Expand '*' to column list", category: "Editor", run: withTab(expandWildcardAtCursor) },
   { id: "editor.expandAllWildcards", title: "Expand every '*' in the script", category: "Editor", run: withTab(expandAllWildcardsInScript) },
   { id: "editor.pickColumns", title: "Pick columns…", category: "Editor", run: withTab(pickColumns) },
+  { id: "editor.rememberJoin", title: "Remember this join (the ON condition at the cursor)", category: "Editor", run: withTab(rememberJoinAtCursor) },
+  { id: "editor.rememberedJoins", title: "Remembered joins…", category: "Editor", run: withTab(openRememberedJoins) },
   { id: "tab.new", title: "New query tab on the same connection", keys: ["Ctrl+N"], category: "Tabs", run: () => void newQueryTab() },
   {
     id: "tab.close", title: "Close tab", keys: ["Ctrl+W"], category: "Tabs",

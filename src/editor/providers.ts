@@ -2,7 +2,9 @@
 import type { CompletionItem, CompletionKind, Dialect, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { applyKeywordCase, complete, keywordCaseEdit, identifierAt, resolveObjectAt, useBefore } from "./completion";
-import type { CompletionResult, SchemaIndex } from "./completion/types";
+import type { CompletionResult, DeclaredJoin, SchemaIndex } from "./completion/types";
+import { joinText, joinToRemember } from "./completion/joinAt";
+import { rememberJoin } from "./rememberJoin";
 import { readPending } from "./statementDetails";
 import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
@@ -866,6 +868,7 @@ export function installProviders() {
   installed = true;
   monaco.editor.registerCommand("querithm.noteUsage", (_accessor, item: string, profileId?: string, database?: string) => noteUsage(item, profileId, database));
   // Completion audit Phase 1 item 8: "Pick columns…" in the completion list opens the picker on the editor it was accepted in.
+  monaco.editor.registerCommand("querithm.rememberJoin", (_accessor: unknown, profileId: string, database: string, join: DeclaredJoin) => void rememberJoin(profileId, database, join));
   monaco.editor.registerCommand("querithm.pickColumns", () => {
     const ed = focusedEditor(); // now: focus may move while the chunk loads
     void import("./editorActions").then((m) => m.pickColumnsIn(ed, { replaceWord: true })).catch((e: unknown) => {
@@ -975,10 +978,15 @@ export function installProviders() {
         if (!ctx) return { actions: [], dispose() {} };
         const text = model.getValue();
         const offset = model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
-        const exp = expandWildcardAtOffset(text, offset, ctx.dialect, schemaAtOffset(ctx, text, offset));
+        const schema = schemaAtOffset(ctx, text, offset);
+        const join = ctx.profileId ? joinToRemember(text, offset, ctx.dialect, schema) : null;
+        const remember: monaco.languages.CodeAction[] = join
+          ? [{ title: `Remember this join: ${joinText(join)}`, kind: "refactor", command: { id: "querithm.rememberJoin", title: "Remember this join", arguments: [ctx.profileId, schema!.database, join] } }]
+          : [];
+        const exp = expandWildcardAtOffset(text, offset, ctx.dialect, schema);
         // Offered once the columns are there: a large schema's are read now, and Monaco asks again at the next cursor move.
         if (!exp && text.slice(Math.max(0, offset - 1), offset + 1).includes("*")) void readPending(text, [offset], ctx.dialect, (at) => schemaAtOffset(ctx, text, at));
-        if (!exp) return { actions: [], dispose() {} };
+        if (!exp) return { actions: remember, dispose() {} };
         const start = model.getPositionAt(exp.start);
         const end = model.getPositionAt(exp.end);
         const editRange = new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column);
@@ -1006,7 +1014,7 @@ export function installProviders() {
             },
           });
         }
-        return { actions, dispose() {} };
+        return { actions: [...actions, ...remember], dispose() {} };
       },
     });
     monaco.languages.registerSignatureHelpProvider(lang, {

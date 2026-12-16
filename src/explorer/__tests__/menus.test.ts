@@ -118,7 +118,7 @@ describe.each<Engine>(["mssql", "pg"])("object menus (%s)", (engine) => {
   it("table: the default action first and bold, Script as ▸ with every variant, every old item still there", () => {
     const menu = objectMenu(objRow(obj("table")));
     expect(items(menu)[0]).toMatchObject({ label: "Select top 1000", bold: true, detail: "runs", hint: "Double-click" });
-    expect(labels(menu)).toEqual(["Select top 1000", "Count rows", "Script as", "Insert name", "Insert column list", "Copy name", "Find usages", "Rename…", "Dependencies", "View ER diagram", "Compare data…", "Import data into this table…", "Refresh “AppDb”"]);
+    expect(labels(menu)).toEqual(["Select top 1000", "Count rows", "Script as", "Insert name", "Insert column list", "Copy name", "Find usages", "Rename…", "Dependencies", "View ER diagram", "Remembered joins…", "Compare data…", "Import data into this table…", "Refresh “AppDb”"]);
     expect(find(menu, "Script as")).toMatchObject({ detail: "new tab, nothing runs" });
     expect(sub(menu, "Script as")).toEqual(["CREATE", "DROP and CREATE", "DROP", "INSERT", "UPDATE", "DELETE"]); // no ALTER for a table
     expect(find(menu, "Find usages")).toMatchObject({ hint: "Shift+F12" });

@@ -116,6 +116,14 @@ CREATE TABLE IF NOT EXISTS monitor_alert_rule (
   PRIMARY KEY (profile_id, rule)
 );
 
+-- Joins the user declared (v18), as stored names; JSON arrays of columns. User data: never logged; deleted with the profile.
+CREATE TABLE IF NOT EXISTS user_join (
+  id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, database TEXT NOT NULL,
+  schema_name TEXT NOT NULL, table_name TEXT NOT NULL, columns_json TEXT NOT NULL,
+  ref_schema TEXT NOT NULL, ref_table TEXT NOT NULL, ref_columns_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+  UNIQUE (profile_id, database, schema_name, table_name, columns_json, ref_schema, ref_table, ref_columns_json)
+);
+
 -- Snippet library (v3). User data: bodies are never logged.
 CREATE TABLE IF NOT EXISTS snippet (
   id TEXT PRIMARY KEY, title TEXT NOT NULL, prefix TEXT NOT NULL, body TEXT NOT NULL,

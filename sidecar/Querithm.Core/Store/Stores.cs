@@ -115,7 +115,7 @@ public sealed class ProfileStore(LocalStore store)
         foreach (var table in new[] { "profile" })
             c.Cmd($"DELETE FROM {table} WHERE id = $id", tx, ("$id", id)).ExecuteNonQuery();
         // Everything recorded for the profile goes with it: metadata cache, query history (FTS rows via trigger), script bindings.
-        foreach (var table in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache", "history", "script", "completion_usage", "monitor_alert_rule" })
+        foreach (var table in new[] { "schema_snapshot", "obj", "col", "param", "fk", "idx", "definition_cache", "history", "script", "completion_usage", "monitor_alert_rule", "user_join" })
             c.Cmd($"DELETE FROM {table} WHERE profile_id = $id", tx, ("$id", id)).ExecuteNonQuery();
         tx.Commit();
         Changed?.Invoke(id);
@@ -588,6 +588,80 @@ public sealed class HistoryStore(LocalStore store, ILogger? log = null)
         if (Scalar("SELECT id FROM history ORDER BY id DESC LIMIT 1 OFFSET $max", ("$max", (long)r.MaxEntries)) is { } beyond)
             total += DeleteUpTo(beyond, "");
         return total;
+    }
+}
+
+/// <summary>
+/// The joins the user declared, per (profile, database) (completion Phase 2 slice 3). Every save is validated here; a
+/// message names the rule, never a name (user data, kept out of logs and errors).
+/// </summary>
+public sealed class UserJoinStore(LocalStore store)
+{
+    const string Columns = "id, profile_id, database, schema_name, table_name, columns_json, ref_schema, ref_table, ref_columns_json";
+
+    public UserJoin[] List(string profileId, string database)
+    {
+        using var c = store.Open();
+        using var cmd = c.Cmd($"SELECT {Columns} FROM user_join WHERE profile_id = $p AND database = $d ORDER BY schema_name, table_name, id", null, ("$p", profileId), ("$d", database));
+        using var r = cmd.ExecuteReader();
+        var list = new List<UserJoin>();
+        while (r.Read()) list.Add(Read(r));
+        return [.. list];
+    }
+
+    static UserJoin Read(SqliteDataReader r) => new()
+    {
+        Id = r.GetString(0), ProfileId = r.GetString(1), Database = r.GetString(2), Schema = r.GetString(3), Table = r.GetString(4), Columns = Names(r.GetString(5)),
+        RefSchema = r.GetString(6), RefTable = r.GetString(7), RefColumns = Names(r.GetString(8)),
+    };
+
+    static string[] Names(string json) => JsonSerializer.Deserialize(json, StoreJsonContext.Default.StringArray) ?? [];
+    static string Json(string[] names) => JsonSerializer.Serialize(names, StoreJsonContext.Default.StringArray);
+
+    static bool IsName(string? s) => !string.IsNullOrEmpty(s) && s.Length <= UserJoinLimits.Name && !s.Contains('\0');
+
+    /// <summary>Refuses what cannot be a join between two tables' columns.</summary>
+    public static void Validate(UserJoin j)
+    {
+        if (!IsName(j.Database) || !IsName(j.Schema) || !IsName(j.Table) || !IsName(j.RefSchema) || !IsName(j.RefTable))
+            throw QuerithmException.Invalid($"A join needs its database, schemas and tables, each 1–{UserJoinLimits.Name} characters.");
+        if (j.Columns is null || j.RefColumns is null || j.Columns.Length is 0 or > UserJoinLimits.Columns || j.Columns.Length != j.RefColumns.Length || !j.Columns.All(IsName) || !j.RefColumns.All(IsName))
+            throw QuerithmException.Invalid($"A join needs 1–{UserJoinLimits.Columns} pairs of columns, each name 1–{UserJoinLimits.Name} characters.");
+        if (j.Columns.Distinct(StringComparer.Ordinal).Count() != j.Columns.Length)
+            throw QuerithmException.Invalid("A join names each column once.");
+        if (j.Schema == j.RefSchema && j.Table == j.RefTable && j.Columns.SequenceEqual(j.RefColumns))
+            throw QuerithmException.Invalid("A join cannot point a column at itself.");
+    }
+
+    /// <summary>Adds a join; the one already kept when it is the same.</summary>
+    public UserJoin Add(UserJoin j)
+    {
+        Validate(j);
+        using var c = store.Open();
+        using var tx = c.BeginTransaction(deferred: false);
+        (string, object?)[] key =
+        [
+            ("$p", j.ProfileId), ("$d", j.Database), ("$s", j.Schema), ("$t", j.Table), ("$c", Json(j.Columns)), ("$rs", j.RefSchema), ("$rt", j.RefTable), ("$rc", Json(j.RefColumns)),
+        ];
+        if (c.Cmd("""
+                SELECT id FROM user_join WHERE profile_id = $p AND database = $d AND schema_name = $s AND table_name = $t AND columns_json = $c
+                  AND ref_schema = $rs AND ref_table = $rt AND ref_columns_json = $rc
+                """, tx, key).ExecuteScalar() is string known) return j with { Id = known };
+        if ((long)c.Cmd("SELECT count(*) FROM user_join WHERE profile_id = $p AND database = $d", tx, ("$p", j.ProfileId), ("$d", j.Database)).ExecuteScalar()! >= UserJoinLimits.PerDatabase)
+            throw new QuerithmException("joinLimit", $"A database holds at most {UserJoinLimits.PerDatabase:N0} remembered joins: remove some first.");
+        j = j with { Id = Ulid.NewId() };
+        c.Cmd("""
+            INSERT INTO user_join (id, profile_id, database, schema_name, table_name, columns_json, ref_schema, ref_table, ref_columns_json, created_at)
+            VALUES ($id, $p, $d, $s, $t, $c, $rs, $rt, $rc, $now)
+            """, tx, [("$id", j.Id), ("$now", Time.NowMs()), .. key]).ExecuteNonQuery();
+        tx.Commit();
+        return j;
+    }
+
+    public void Delete(string id)
+    {
+        using var c = store.Open();
+        if (c.Cmd("DELETE FROM user_join WHERE id = $id", null, ("$id", id)).ExecuteNonQuery() == 0) throw QuerithmException.NotFound("Join", id.Length > 64 ? id[..64] : id);
     }
 }
 

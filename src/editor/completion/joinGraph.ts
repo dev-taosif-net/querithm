@@ -35,16 +35,21 @@ const GRAPHS = new WeakMap<SchemaIndex["byId"], JoinGraph>();
  * until it is done the graph says nothing by name, and no keystroke waits for it.
  */
 export function joinGraph(idx: SchemaIndex): JoinGraph {
+  const g = graphOf(idx);
+  g.look(idx);
+  return g;
+}
+
+function graphOf(idx: SchemaIndex): JoinGraph {
   let g = GRAPHS.get(idx.byId);
   if (!g) GRAPHS.set(idx.byId, (g = new JoinGraph(idx)));
-  g.look(idx);
   return g;
 }
 
 /** Works the graph's names out ahead, in slices; `held`: the schema is still the one in use. Resolves when it is done. */
 export async function warmJoins(idx: SchemaIndex, held: () => boolean = () => true): Promise<void> {
   fkLookup(idx);
-  await joinGraph(idx).warm(held);
+  await graphOf(idx).warm(held);
 }
 
 export interface NameTarget { obj: SnapObject; key: string }

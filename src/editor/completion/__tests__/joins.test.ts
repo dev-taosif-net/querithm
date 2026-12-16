@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Dialect, IndexInfo, SnapFk, SnapObject } from "../../../ipc/contract";
 import { expandSnippet } from "../../../../scripts/bench/completion/judge";
 import { complete } from "../complete";
-import { joinGraph, singular, typeFamily, wordsOf } from "../joinGraph";
+import { joinGraph, singular, typeFamily, warmJoins, wordsOf } from "../joinGraph";
 import { aliasReads } from "../joins";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { DeclaredJoin, SchemaIndex } from "../types";
@@ -239,6 +239,54 @@ describe("what the names say", () => {
   });
   it("how an alias reads for a table", () => {
     expect([aliasReads("orders", "Orders"), aliasReads("ol", "order_lines"), aliasReads("cust", "customers"), aliasReads("lin", "order_lines"), aliasReads("cmr", "customers"), aliasReads("x", "customers"), aliasReads("m", "employees", ["manager"])]).toEqual([4, 3, 2, 2, 1, 0, 3]);
+  });
+});
+
+describe("a large schema (slice 7)", () => {
+  /** `tables` sent by name: their columns come when `read` is called with their names, in a copy of the index. */
+  function byName(d: Dialect, tables: Tables, fks: Fk[] = []) {
+    const whole = schema(d, tables, fks), full = new Map(whole.objects.map((o) => [o.name, o.columns!]));
+    for (const o of whole.objects) { o.detailCount = o.columns!.length; o.columns = undefined; }
+    const asked = new Set<string>();
+    whole.details = { want: (os) => { for (const o of os) if (!o.columns) asked.add(o.name.toLowerCase()); }, error: () => undefined, load: async () => undefined };
+    const read = (...names: string[]) => { for (const o of whole.objects) if (names.includes(o.name.toLowerCase())) o.columns = full.get(o.name); asked.clear(); return { ...whole }; };
+    return { idx: whole, asked, read };
+  }
+  it.each(DIALECTS)("%s: foreign keys join at once, through a link table too, with no column read", (d) => {
+    const { idx } = byName(d, USERS, USERS_FKS);
+    expect(texts(d, "SELECT * FROM users u JOIN |", idx)).toEqual(["user_roles ur ON u.id = ur.user_id", "user_roles ur ON u.id = ur.user_id\nJOIN roles rol ON ur.role_id = rol.id"]);
+    expect(texts(d, "SELECT * FROM users u JOIN user_roles x ON |", idx)).toEqual(["x.user_id = u.id"]);
+    const { idx: shop } = byName(d, SHOP, SHOP_FKS);
+    expect(texts(d, "SELECT cust.name FROM orders o JOIN |", shop)[0]).toBe("customers cust ON o.customer_id = cust.id"); // the alias alone says it
+  });
+  it.each(DIALECTS)("%s: by name between the tables read, and only the ones a statement's table needs are read", (d) => {
+    const { idx, asked, read } = byName(d, { orders: "id* customer_id shop_id", customers: "id* region_id", regions: "id*", shops: "id*", visits: "id* customer_id" });
+    expect(texts(d, "SELECT * FROM orders o JOIN |", idx)).toEqual([]);
+    expect([...asked]).toEqual(["orders"]);
+    let now = read("orders");
+    expect(texts(d, "SELECT * FROM orders o JOIN |", now)).toEqual([]);
+    expect([...asked].sort()).toEqual(["customers", "shops"]); // not regions: that is what customers would need
+    now = read("customers", "shops", "visits");
+    expect(texts(d, "SELECT * FROM orders o JOIN |", now)).toEqual(["customers cus ON o.customer_id = cus.id", "shops sho ON o.shop_id = sho.id"]);
+    expect(texts(d, "SELECT * FROM customers c JOIN |", now)).toEqual(["orders ord ON c.id = ord.customer_id", "visits vis ON c.id = vis.customer_id"]);
+  });
+  it("a key read later joins the tables read before it", () => {
+    const { idx, read } = byName("pg", { fct_sales: "id* customer_key", dim_customer: "customer_key* name:text" });
+    texts("pg", "SELECT * FROM fct_sales s JOIN |", idx);
+    texts("pg", "SELECT * FROM fct_sales s JOIN |", read("fct_sales"));
+    expect(texts("pg", "SELECT * FROM fct_sales s JOIN |", read("dim_customer"))).toEqual(["dim_customer dc ON s.customer_key = dc.customer_key"]);
+  });
+  it("no keystroke works the names of thousands of tables out: they say nothing until the slices are done", async () => {
+    const tables: Tables = { customers: "id*", orders: "id* customer_id" };
+    for (let i = 0; i < 2500; i++) tables[`t${i}`] = "id* a b c";
+    const idx = schema("pg", tables, [["t1", "a", "customers", "id"]]);
+    expect(texts("pg", "SELECT * FROM customers c JOIN |", idx)).toEqual([expect.stringContaining("ON c.id = ")]);
+    await warmJoins(idx);
+    expect(texts("pg", "SELECT * FROM customers c JOIN |", idx)).toHaveLength(2);
+    // A schema that was replaced meanwhile is left alone.
+    const other = schema("pg", tables);
+    await warmJoins(other, () => false);
+    expect(joinGraph(other).targets("customer_id", "bigint")).toEqual([]);
   });
 });
 

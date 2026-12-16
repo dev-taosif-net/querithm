@@ -39,6 +39,7 @@ const SettingsDialog = lazyDialog(async () => { const m = await import("../setti
 const GroupManagerDialog = lazyDialog(async () => { const m = await import("../connections/GroupManager"); return { default: m.GroupManagerDialog }; });
 const MoveToGroupDialog = lazyDialog(async () => { const m = await import("../connections/MoveToGroup"); return { default: m.MoveToGroupDialog }; });
 const ColumnPicker = lazyDialog(async () => { const m = await import("../editor/ColumnPickerDialog"); return { default: m.ColumnPickerDialog }; });
+const JoinsDialog = lazyDialog(async () => { const m = await import("../editor/JoinsDialog"); return { default: m.JoinsDialog }; });
 
 export function Dialogs() {
   const dialogs = useUi((s) => s.dialogs);
@@ -162,6 +163,8 @@ function DialogView({ d }: { d: Dialog }) {
       return (
         <SnippetsPanel loadingTitle="Snippets" onLoadClose={close} close={close} />
       );
+    case "userJoins":
+      return <JoinsDialog loadingTitle="Remembered joins" onLoadClose={close} profileId={d.profileId} database={d.database} table={d.table} onClose={close} />;
     case "groups":
       return <GroupManagerDialog loadingTitle="Groups" onLoadClose={close} focus={d.focus} onClose={close} />;
     case "moveToGroup":

@@ -19,6 +19,6 @@ export function inSlices(steps: Iterator<void>, held: () => boolean): Promise<bo
       }
       setTimeout(run, 0);
     };
-    run();
+    setTimeout(run, 0); // never in the caller's own turn: it may be a keystroke
   });
 }

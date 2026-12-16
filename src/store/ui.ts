@@ -72,6 +72,8 @@ export type Dialog =
   /** Bulk move: put these profiles in a group (or a new one). */
   | { kind: "moveToGroup"; profileIds: string[] }
   | { kind: "snippetEdit"; snippet: Snippet }
+  /** The joins the user declared in a database; `table`: that table's first. */
+  | { kind: "userJoins"; profileId: string; database: string; table?: { schema: string; name: string } }
   /** Completion audit Phase 1 item 8: the column picker; resolves with the picked columns' inserts in order, or null. */
   | { kind: "columnPicker"; choices: PickerChoices; resolve: (picked: string[] | null) => void }
   | {
