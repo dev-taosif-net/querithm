@@ -54,7 +54,17 @@ describe("the completion baseline", () => {
     expect([held(170, 175), held(171, 176)]).toEqual([[], ["r", "r pg"]]);
   });
 
-  it("compares nothing without a baseline of the same corpus and scorer, and says so", () => {
+  it("names what got worse within the tolerance too, so it is not taken over unseen", () => {
+    const c = compareWithBaseline({ a: metric(86.2, { pg: 91, tidb: 79 }), n: metric(5, { pg: 5, tidb: 0 }, "count") }, baseline, hash);
+    const names = (l: { id: string }[]) => l.map((r) => r.id);
+    expect([names(c.worse), names(c.slipped), names(c.better)]).toEqual([[], ["a", "a pg"], ["a tidb"]]);
+    expect(c.slipped[0]).toMatchObject({ from: 86, to: 86.2 });
+    // Against another scorer the differences are still listed, as no regression.
+    const other = compareWithBaseline({ a: metric(90, { pg: 90.5, tidb: 80 }) }, baseline, { ...hash, scorer: "other" });
+    expect([other.compared, names(other.worse), names(other.slipped)]).toEqual([false, ["a"], ["a pg"]]);
+  });
+
+  it("holds nothing to a missing baseline, or one of another corpus or scorer, and says so", () => {
     const run = { a: metric(100, {}) };
     expect(compareWithBaseline(run, null, hash)).toMatchObject({ compared: false, why: expect.stringMatching(/no baseline/) });
     expect(compareWithBaseline(run, baseline, { ...hash, corpus: "other" })).toMatchObject({ compared: false, why: expect.stringMatching(/corpus/) });

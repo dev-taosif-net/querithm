@@ -5,14 +5,15 @@ import { describe, expect, it } from "vitest";
 // @ts-expect-error -- Monaco's internal ESM module ships no type declarations.
 import { getSuggestionComparator } from "monaco-editor/esm/vs/editor/contrib/suggest/browser/suggest.js";
 import type { ListRow } from "../../../../src/editor/completion/list";
-import type { CompletionItem } from "../../../../src/ipc/contract";
+import type { CompletionItem, Dialect } from "../../../../src/ipc/contract";
 import type { EngineCorpus } from "../corpus";
 import { parseQueries } from "../corpusFile";
+import { following, keywordProblem } from "../grammar";
 import { Judge, expandSnippet } from "../judge";
 import { plan, score, summarize, typedCharacters, writeQuery, type Offer, type Tier2Answers } from "../measure";
 import { answerFor, compareItems, monacoOrder, replayEngine, trigger } from "../replay";
 import { buildSchema, splitTop } from "../schemaFile";
-import { readStatement } from "../statement";
+import { codeTokens, readStatement } from "../statement";
 
 const COMMON = `
 sales.orders: id pk identity, order_no text(20), customer_id -> customers, status text(20), total_amount
@@ -171,6 +172,56 @@ describe("wrong insertions", () => {
     expect(why("INSERT INTO orders (id) VALUES (1) ON CONFLICT (id) DO NOTHING", "ON", "ON CONFLICT")).toBeNull();
     expect(why("UPDATE orders SET status = 'x' WHERE id = 1", "WHERE", "FROM")).toBeNull();
     expect(why("SELECT count(*) FILTER (WHERE o.id = 1) FROM orders o", "FROM", "JOIN")).toMatch(bad);
+  });
+
+  it("calls no keyword impossible that the engine takes (review of 2026-12-16)", () => {
+    const why = (dialect: Dialect, marked: string, keyword: string, named = false) => {
+      const T = codeTokens(marked.slice(0, marked.indexOf("|")), dialect);
+      return keywordProblem(T, T.length, keyword.split(" "), dialect, named);
+    };
+    const bad = /cannot stand here/;
+    expect([following("IS", "sqlite"), following("IS", "pg")?.includes("NULL")]).toEqual([undefined, true]); // a IS b
+    // ClickHouse names any expression; elsewhere only a select item or a table takes AS.
+    for (const sql of ["SELECT 1 FROM t WHERE a + 1 |", "SELECT 1 FROM t GROUP BY toDate(a) |"]) {
+      expect(why("clickHouse", sql, "AS"), sql).toBeNull();
+      expect(why("pg", sql, "AS"), sql).toMatch(bad);
+    }
+    for (const sql of ["SELECT 1 FROM t x |", "SELECT 1 FROM t x JOIN u y ON y.a = x.a |"]) {
+      expect(why("cockroachDb", sql, "AS OF SYSTEM TIME", true), sql).toBeNull();
+      expect(why("pg", sql, "AS", true), sql).toMatch(bad);
+    }
+    for (const d of ["duckDb", "clickHouse"] as const) {
+      expect(why(d, "SELECT 1 FROM t WINDOW w AS (ORDER BY a) |", "QUALIFY")).toBeNull();
+      expect(why(d, "SELECT 1 FROM t QUALIFY a = 1 |", "WINDOW")).toMatch(bad);
+    }
+    expect(why("pg", "SELECT 1 FROM t WINDOW w |", "AS")).toBeNull();
+    expect(why("pg", "WITH d AS (DELETE FROM t |", "WHERE")).toBeNull();
+    expect(why("pg", "WITH d AS (UPDATE t |", "SET")).toBeNull();
+    expect(why("pg", "WITH d AS (DELETE FROM t |", "SET")).toMatch(bad);
+    expect(why("pg", "WITH d AS ((SELECT 1) |", "UNION ALL")).toBeNull();
+    expect(why("pg", "SELECT upper((a) |", "UNION ALL")).toMatch(bad);
+    expect(why("mySql", "INSERT INTO t |", "SET")).toBeNull();
+    expect(why("pg", "INSERT INTO t |", "SET")).toMatch(bad);
+    expect(why("mySql", "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = b |", "IS NULL")).toBeNull();
+    expect(why("mySql", "UPDATE t |", "IS NULL")).toMatch(bad);
+    expect(why("tsql", "SELECT a INTO #t |", "FROM")).toBeNull();
+    expect(why("tsql", "INSERT INTO t |", "FROM")).toMatch(bad);
+    expect(why("oracle", "SELECT JSON_VALUE(d, '$.a' NULL |", "ON ERROR")).toBeNull();
+    expect(why("oracle", "SELECT upper(d |", "ON ERROR")).toMatch(bad);
+  });
+
+  it("knows a window's own words, and DELETE's FROM", () => {
+    const over = at("SELECT sum(o.id) OVER (ORDER BY o.id) FROM orders o", "ORDER");
+    expect(over.judge.problem(row("keyword", "PARTITION BY"), over.w, true)).toBeNull();
+    expect(over.judge.problem(row("column", "o.id"), over.w, true)).toBe("an operand after an operand");
+    const named = at("SELECT sum(o.id) OVER w FROM orders o WINDOW w AS (ORDER BY o.id)", "ORDER");
+    expect(named.judge.problem(row("keyword", "PARTITION BY"), named.w, true)).toBeNull();
+    const lite = buildSchema("engine sqlite\ndatabase S\nuse common\nschema * -> main\n", COMMON);
+    const is = readStatement("SELECT o.id FROM orders o WHERE o.status IS NULL", "sqlite", lite);
+    expect(new Judge(is, lite).problem(row("column", "o.order_no"), is.words.at(-1)!, true)).toBeNull();
+    const schema = buildSchema("engine mySql\ndatabase S\nuse common\nschema * -> S\n", COMMON);
+    const st = readStatement("DELETE o FROM orders o WHERE o.id = 1", "mySql", schema);
+    expect(new Judge(st, schema).problem(row("keyword", "FROM"), st.words.find((w) => w.start === 7)!, true)).toBeNull();
   });
 
   it("knows the words an engine leaves out", () => {

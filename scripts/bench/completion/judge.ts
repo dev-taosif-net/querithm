@@ -4,7 +4,7 @@
 import type { Dialect } from "../../../src/ipc/contract";
 import type { Token } from "../../../src/editor/completion/lexer";
 import type { ListRow } from "../../../src/editor/completion/list";
-import { ENDS_OPERAND, FOLLOWS, keywordProblem } from "./grammar";
+import { ENDS_OPERAND, following, keywordProblem } from "./grammar";
 import type { BenchSchema } from "./schemaFile";
 import {
   PSEUDO, RELATIONS, ROUTINES, codeTokens, columnSources, columnsOf, dmlTarget, findObject, findSource, foldName, isName, isSchema, isSign, selectNames,
@@ -340,7 +340,7 @@ export class Judge {
     }
     if (slot === "statement") return row.kind === "keyword" || row.kind === "snippet" ? null : "a name where a statement starts";
     if (slot === "after") {
-      const follow = this.st.tokens[w.at - 1].upper, next = FOLLOWS[follow];
+      const follow = this.st.tokens[w.at - 1].upper, next = following(follow, this.dialect);
       if (OBJECT_KINDS.has(row.kind) && LEFT_OUT[follow]?.includes(this.dialect)) return this.tableProblem(row, T, w, a.parts, a.next);
       if (next && !next.includes(T[0].upper) && !isSign(T[0], "(")) return `${follow} must be followed by ${next.join(" / ")}`;
       if (row.kind === "keyword") {
@@ -358,7 +358,7 @@ export class Judge {
       return "an operand after an operand";
     }
     if (slot === "source") {
-      if (row.kind === "keyword") return NO_OPERAND.has(word) ? "a clause word where a table goes" : null;
+      if (row.kind === "keyword") return NO_OPERAND.has(word) && !(word === "FROM" && w.kind === "alias") ? "a clause word where a table goes" : null; // DELETE |FROM t
       if (row.kind === "schema") return isSchema(this.schema, this.dialect, T[0]) ? null : "no such schema";
       if (row.kind === "column" || row.kind === "alias" || row.kind === "func") return "not a table";
       if (row.kind === "snippet" && STATEMENTS.has(T[0].upper)) return "a statement where a table goes";
@@ -450,6 +450,8 @@ export class Judge {
     if (!p || isSign(p, ";") || ["BEGIN", "LOOP"].includes(p.upper) || (q[w.at].upper === "SELECT" && !isSign(p, "("))) return "statement";
     if (isSign(p, "(") && q[w.at - 2]?.upper === "AS" && STATEMENTS.has(q[w.at].upper)) return "statement"; // a CTE's body
     if (isSign(p, ".")) return "member";
+    // `OVER (|`, `WINDOW w AS (|`: PARTITION BY, ORDER BY or a frame, never a value.
+    if (isSign(p, "(") && (q[w.at - 2]?.upper === "OVER" || (q[w.at - 2]?.upper === "AS" && q[w.at - 4]?.upper === "WINDOW"))) return "after";
     if (w.kind === "table" || w.kind === "joinTarget" || q[w.at].upper === "LATERAL") return "source";
     // A table function, or the alias an UPDATE / DELETE names before its FROM.
     if (w.kind === "function" && w.level.sources.some((s) => s.at === w.at)) return "source";
@@ -461,6 +463,7 @@ export class Judge {
     // A keyword: after an operand, or at the start of one (NOT, CASE, NULL, DISTINCT, SELECT …).
     if (isSign(p, "*")) return isSign(q[w.at - 2], ".") || isSign(q[w.at - 2], ",") || ["SELECT", "DISTINCT"].includes(q[w.at - 2]?.upper ?? "") ? "after" : "operand";
     if (p.kind === "operator" || isSign(p, "(") || isSign(p, ",")) return "operand";
+    if (p.upper === "IS" && this.dialect === "sqlite") return "operand"; // compares any two values
     return isWord(p) && this.wordAt.get(w.at - 1)?.kind === "keyword" && STARTS_OPERAND.has(p.upper) ? "operand" : "after";
   }
 }

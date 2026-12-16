@@ -1,6 +1,6 @@
 {
   "corpus": "6dd5b6d45507e300",
-  "scorer": "8a778a0241bee168",
+  "scorer": "541b6288d6833b56",
   "metrics": {
     "43start": {
       "value": 81.66,
@@ -95,7 +95,7 @@
         "oracle": 64.64,
         "sqlite": 67.83,
         "duckdb": 66.95,
-        "clickhouse": 71.82,
+        "clickhouse": 71.86,
         "cockroachdb": 69.41,
         "tidb": 65.34
       }
@@ -115,17 +115,17 @@
       }
     },
     "43tab": {
-      "value": 2652,
+      "value": 2714,
       "parts": {
-        "mssql": 288,
-        "pg": 336,
-        "mysql": 321,
-        "oracle": 278,
-        "sqlite": 251,
-        "duckdb": 338,
-        "clickhouse": 323,
-        "cockroachdb": 246,
-        "tidb": 271
+        "mssql": 304,
+        "pg": 346,
+        "mysql": 331,
+        "oracle": 286,
+        "sqlite": 248,
+        "duckdb": 346,
+        "clickhouse": 324,
+        "cockroachdb": 250,
+        "tidb": 279
       }
     },
     "43empty": {

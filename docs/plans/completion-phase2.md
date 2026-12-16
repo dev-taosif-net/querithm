@@ -96,21 +96,22 @@ are the same on every machine and are held to the committed `bench/completion-ba
 purpose commits the new one (`--update-baseline`) and shows the difference.
 
 Baseline, 2026-12-16, completion unchanged (corrected the same day after a review of the scorer: positions before FROM
-apart, impossible keywords counted, the keys' cheapest path). Misses in percent (right row not first / not in the first
+apart, impossible keywords counted, the keys' cheapest path; a second review took back keywords called impossible that an
+engine does take, and counts a value inside `OVER (`, 2,653 → 2,714 wrong top rows). Misses in percent (right row not first / not in the first
 five); wrong text: cases; wrong top row: positions; empty: percent of the lists.
 
 | Engine | Name starts | Inside a word | Column before FROM | Keys per 100 characters | Wrong text | Wrong top row | Empty |
 |---|---|---|---|---|---|---|---|
-| SQL Server | 82.4 / 52.6 | 29.8 / 10.1 | 99.4 / 99.4 | 65.3 | 7 | 288 | 1.0 |
-| PostgreSQL | 81.9 / 51.0 | 31.1 / 12.4 | 99.2 / 99.2 | 67.0 | 9 | 336 | 3.1 |
-| MySQL | 81.5 / 52.1 | 32.8 / 8.7 | 98.6 / 98.6 | 64.3 | 16 | 321 | 1.4 |
-| Oracle | 83.7 / 53.0 | 29.9 / 12.2 | 99.1 / 99.1 | 64.6 | 13 | 278 | 3.4 |
-| SQLite | 80.9 / 51.2 | 30.9 / 9.6 | 96.1 / 96.1 | 67.8 | 12 | 251 | 2.1 |
-| DuckDB | 83.6 / 52.9 | 36.3 / 14.7 | 89.5 / 89.5 | 67.0 | 7 | 338 | 2.9 |
+| SQL Server | 82.4 / 52.6 | 29.8 / 10.1 | 99.4 / 99.4 | 65.3 | 7 | 304 | 1.0 |
+| PostgreSQL | 81.9 / 51.0 | 31.1 / 12.4 | 99.2 / 99.2 | 67.0 | 9 | 346 | 3.1 |
+| MySQL | 81.5 / 52.1 | 32.8 / 8.7 | 98.6 / 98.6 | 64.3 | 16 | 331 | 1.4 |
+| Oracle | 83.7 / 53.0 | 29.9 / 12.2 | 99.1 / 99.1 | 64.6 | 13 | 286 | 3.4 |
+| SQLite | 80.9 / 51.2 | 30.9 / 9.6 | 96.1 / 96.1 | 67.8 | 12 | 248 | 2.1 |
+| DuckDB | 83.6 / 52.9 | 36.3 / 14.7 | 89.5 / 89.5 | 67.0 | 7 | 346 | 2.9 |
 | ClickHouse | 80.6 / 48.0 | 37.2 / 13.6 | 98.1 / 98.1 | 71.9 | 5 | 324 | 2.5 |
-| CockroachDB | 78.7 / 46.1 | 30.0 / 10.8 | 96.9 / 96.9 | 69.4 | 13 | 246 | 3.6 |
-| TiDB | 80.5 / 49.4 | 31.1 / 9.0 | 98.5 / 98.5 | 65.3 | 10 | 271 | 2.4 |
-| **All** | 81.7 / 50.9 | 32.0 / 11.2 | 97.5 / 97.5 | 66.8 | 92 | 2,653 | 2.4 |
+| CockroachDB | 78.7 / 46.1 | 30.0 / 10.8 | 96.9 / 96.9 | 69.4 | 13 | 250 | 3.6 |
+| TiDB | 80.5 / 49.4 | 31.1 / 9.0 | 98.5 / 98.5 | 65.3 | 10 | 279 | 2.4 |
+| **All** | 81.7 / 50.9 | 32.0 / 11.2 | 97.5 / 97.5 | 66.8 | 92 | 2,714 | 2.4 |
 
 After C3, C4 and C6 (same day): ClickHouse's wrong top rows 324 → 323 and its keys 71.86 → 71.82 (all: 2,653 → 2,652),
 nothing else. `ARRAY JOIN Tags AS tag WHERE |` no longer takes the array column `Tags` for the table `catalog.tags` and

@@ -42,15 +42,16 @@ export const readBaseline = () => (existsSync(BASELINE) ? JSON.parse(readFileSyn
 export const writeBaseline = (baseline) => writeFileSync(BASELINE, JSON.stringify(baseline, null, 2) + "\n");
 
 /**
- * The run against the baseline: what got worse by more than ALLOWED, and what got better at all (the baseline is then due
- * in the same commit: until it is rewritten, the gain can be lost unseen). Not compared without a baseline of the same hash.
+ * The run against the baseline: what got `worse` by more than ALLOWED, what `slipped` (worse, within it: printed on every
+ * run, so many small losses are not taken over unseen), and what got better at all (the baseline is then due in the same
+ * commit: until it is rewritten, the gain can be lost unseen). Against a baseline of another corpus or scorer the lines are
+ * there to read, and `compared` false says they are no regressions.
  */
 export function compareWithBaseline(results, baseline, hash) {
-  const none = (why) => ({ compared: false, why, worse: [], better: [] });
+  const none = (why) => ({ compared: false, why, worse: [], slipped: [], better: [] });
   if (!baseline) return none("there is no baseline");
-  if (baseline.corpus !== hash.corpus) return none("the baseline is of another corpus");
-  if (baseline.scorer !== hash.scorer) return none("the baseline is of another scorer");
-  const worse = [], better = [];
+  const why = baseline.corpus !== hash.corpus ? "the baseline is of another corpus" : baseline.scorer !== hash.scorer ? "the baseline is of another scorer" : "";
+  const worse = [], slipped = [], better = [];
   for (const [id, r] of Object.entries(results)) {
     const old = baseline.metrics[id];
     if (!r?.exact || !old || !Number.isFinite(r.value)) continue;
@@ -58,10 +59,11 @@ export function compareWithBaseline(results, baseline, hash) {
       if (!Number.isFinite(value) || !Number.isFinite(before)) return;
       const line = { id: name, metric: r.metric, unit: r.unit, from: before, to: value };
       if (value - before > allowed + 1e-9) worse.push(line);
+      else if (value > before) slipped.push(line);
       else if (value < before) better.push(line);
     };
     hold(id, r.value, old.value, ALLOWED[r.exact].all);
     for (const [part, value] of Object.entries(r.parts ?? {})) hold(`${id} ${part}`, value, old.parts?.[part], ALLOWED[r.exact].part);
   }
-  return { compared: true, worse, better };
+  return { compared: !why, ...(why ? { why } : {}), worse, slipped, better };
 }

@@ -2481,17 +2481,19 @@ function compareCompletion() {
   const c = compareWithBaseline(results, readBaseline(), hash);
   const line = (r) => `#${r.id} ${r.metric}: ${r.from} → ${r.to} ${r.unit}`;
   for (const r of c.better) console.log(`  better than the baseline ${line(r)}`);
+  for (const r of c.slipped) console.log(`  WORSE, within the tolerance ${line(r)}`);
   if (args.includes("--update-baseline")) {
-    for (const r of c.worse) console.log(`  worse than the old baseline ${line(r)}`);
-    if (!c.compared) console.log(`  the old baseline was not compared: ${c.why}`);
+    for (const r of c.worse) console.log(`  WORSE than the old baseline, past the tolerance ${line(r)}`);
+    if (!c.compared) console.log(`  ${c.why}: a difference above may come from that, not from the product`);
+    console.log(`  taken over: ${c.better.length} better, ${c.slipped.length} worse within the tolerance, ${c.worse.length} worse past it`);
     writeBaseline(baselineOf(results, hash));
     console.log(`  baseline rewritten: ${path.relative(root, BASELINE)}; commit it with the change it is of`);
     return { regressions: 0, missing: false };
   }
   if (!c.compared) console.log(`  COMPLETION ACCURACY NOT COMPARED: ${c.why}. Rewrite it on the commit to compare with: ${UPDATE}`);
-  for (const r of c.worse) console.log(`  REGRESSION ${line(r)} (against the committed baseline)`);
+  for (const r of c.worse) console.log(`  ${c.compared ? "REGRESSION" : "worse"} ${line(r)} (against the committed baseline)`);
   if (c.better.length && !c.worse.length) console.log(`  if this change is meant to improve completion, commit the new baseline with it: ${UPDATE}`);
-  return { regressions: c.worse.length, missing: !c.compared && !!process.env.CI };
+  return { regressions: c.compared ? c.worse.length : 0, missing: !c.compared && !!process.env.CI };
 }
 
 if (only === "engine" || only === "all") await engineMetrics();
