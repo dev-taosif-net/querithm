@@ -102,7 +102,7 @@ export function listAt(e: ReplayEngine, a: Asked, tier2: CompletionItem[] | unde
 const PROVIDER = {};
 const low = (s: string | undefined): string | undefined => s?.toLowerCase();
 
-/** Monaco's comparator for a provider's items (suggest.js defaultComparator; __tests__/replay.test.ts holds it to that). */
+/** Monaco's comparator for a provider's items (suggest.js defaultComparator; __tests__/harness.test.ts holds it to that). */
 export function compareItems(a: MonacoItem, b: MonacoItem): number {
   if (a.sortTextLow && b.sortTextLow) {
     if (a.sortTextLow < b.sortTextLow) return -1;

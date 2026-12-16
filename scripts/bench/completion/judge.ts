@@ -4,6 +4,7 @@
 import type { Dialect } from "../../../src/ipc/contract";
 import type { Token } from "../../../src/editor/completion/lexer";
 import type { ListRow } from "../../../src/editor/completion/list";
+import { ENDS_OPERAND, FOLLOWS, keywordProblem } from "./grammar";
 import type { BenchSchema } from "./schemaFile";
 import {
   PSEUDO, RELATIONS, ROUTINES, codeTokens, columnSources, columnsOf, dmlTarget, findObject, findSource, foldName, isName, isSchema, isSign, selectNames,
@@ -147,11 +148,13 @@ export class Judge {
         return whole < 0 ? null : { end: this.endOf(whole), repair: 1, alias: false };
       }
       const head = this.lex(ins.text.slice(0, ins.stop));
-      const next = head.length ? this.follows(head, w.at) : -1;
+      const next = head.length && !this.oversized(T, w) ? this.follows(head, w.at) : -1;
       if (next >= 0) return { end: this.endOf(next), repair: 0, alias: false };
       // The same function named with its schema, or without.
       const a = this.chain(head, 0), b = this.chain(q, w.at);
       if (w.kind === "function" && this.sameRoutine(a.parts, b.parts) && isSign(head[a.next], "(") && isSign(q[b.next], "(") && head.length === a.next + 1) return { end: this.endOf(b.next + 1), repair: 0, alias: false };
+      // `numeric(18, 2)` for `numeric`: the type, its size (a field) taken out again.
+      if (w.kind === "type" && row.kind === "type" && this.sameToken(T[0], w.at) && isSign(T[1], "(")) return { end: q[w.at].end, repair: 1 + ins.text.length - T[0].end, alias: false };
       return null;
     }
     const next = this.follows(T, w.at);
@@ -163,6 +166,20 @@ export class Judge {
     }
     const cond = this.matchCondition(T, 0, w.at, new Map());
     return cond >= 0 ? { end: this.endOf(cond), repair: 0, alias: false } : null;
+  }
+
+  /** The row's list of values has more of them than the query's (`VALUES (id, quantity)` for MySQL's `VALUES(id)`). */
+  private oversized(T: Token[], w: Word): boolean {
+    if (T[0]?.upper !== "VALUES" || this.st.tokens[w.at].upper !== "VALUES") return false;
+    const commas = (S: Token[], at: number): number => {
+      let n = 0, depth = 0;
+      for (let i = at; i < S.length; i++) {
+        if (isSign(S[i], "(")) depth++;
+        else if (isSign(S[i], ")")) { if (--depth === 0) break; } else if (depth === 1 && isSign(S[i], ",")) n++;
+      }
+      return n;
+    };
+    return commas(T, 1) > commas(this.st.tokens, w.at + 1);
   }
 
   private sameRoutine(a: Token[], b: Token[]): boolean {
@@ -271,6 +288,7 @@ export class Judge {
   intends(row: ListRow, w: Word): boolean {
     const q = this.st.tokens;
     if (w.kind === "keyword") {
+      if (row.kind === "snippet") return this.oversized(this.lex(inserted(row).text), w);
       // `UNION ALL` offered for the ALL of a typed `UNION AL`: its words are the query's, the first ones typed already.
       if (row.kind !== "keyword") return false;
       const words = this.lex(row.label);
@@ -323,15 +341,20 @@ export class Judge {
     if (slot === "statement") return row.kind === "keyword" || row.kind === "snippet" ? null : "a name where a statement starts";
     if (slot === "after") {
       const follow = this.st.tokens[w.at - 1].upper, next = FOLLOWS[follow];
+      if (OBJECT_KINDS.has(row.kind) && LEFT_OUT[follow]?.includes(this.dialect)) return this.tableProblem(row, T, w, a.parts, a.next);
       if (next && !next.includes(T[0].upper) && !isSign(T[0], "(")) return `${follow} must be followed by ${next.join(" / ")}`;
-      if (row.kind === "keyword") return T.length > 1 && T[0].upper === follow ? "the keyword's first word is typed already" : null;
+      if (row.kind === "keyword") {
+        if (T.length > 1 && T[0].upper === follow) return "the keyword's first word is typed already";
+        return keywordProblem(this.st.tokens, w.at, T.map((t) => t.upper), this.dialect, this.wordAt.get(w.at - 1)?.kind === "name");
+      }
       if (row.kind === "snippet") {
         const starts = T[0].upper;
         if (STATEMENTS.has(starts)) return this.dialect === "tsql" && atEnd && w.depth === 0 ? null : "a new statement without a ';' before it";
         return starts === "OVER" ? null : "an operand after an operand";
       }
       // A bare new name after a select item or a table is its alias, unless it has one.
-      if (a.next === T.length && a.parts.length === 1 && ["select", "from"].includes(w.clause) && this.wordAt.get(w.at - 1)?.kind !== "name") return null;
+      const last = this.wordAt.get(w.at - 1)?.kind;
+      if (a.next === T.length && a.parts.length === 1 && ["select", "from"].includes(w.clause) && last !== "name" && (last !== "keyword" || ENDS_OPERAND.has(follow))) return null;
       return "an operand after an operand";
     }
     if (slot === "source") {
@@ -341,7 +364,12 @@ export class Judge {
       if (row.kind === "snippet" && STATEMENTS.has(T[0].upper)) return "a statement where a table goes";
       return a.parts.length ? this.tableProblem(row, T, w, a.parts, a.next) : null;
     }
-    if (OBJECT_KINDS.has(row.kind) && w.clause === "from" && w.kind === "keyword") return "a table where a query goes"; // FROM (|SELECT
+    // `FROM (|SELECT …`: a join may stand in the parentheses, except after LATERAL and APPLY.
+    if (this.st.tokens[w.at].upper === "SELECT" && w.level.parent?.sources.some((s) => s.at === w.at - 1)) {
+      const lateral = ["LATERAL", "APPLY"].includes(this.st.tokens[w.at - 2]?.upper);
+      if (OBJECT_KINDS.has(row.kind)) return lateral ? "a table where a query goes" : this.tableProblem(row, T, w, a.parts, a.next);
+      if (row.kind === "snippet" && !STATEMENTS.has(T[0].upper)) return "a table where a query goes";
+    }
     // An expression, or a column of the written table (`columnName`).
     switch (row.kind) {
       case "keyword": return NO_OPERAND.has(word) ? "a clause word where a value goes" : slot === "columnName" ? "a keyword where a column goes" : null;
@@ -354,7 +382,7 @@ export class Judge {
       case "snippet":
         // A template's names are placeholders to type over; whether a statement goes there is all there is to ask.
         if (STATEMENTS.has(T[0].upper)) return this.st.tokens[w.at].upper === "SELECT" ? null : "a statement where a value goes";
-        return w.clause === "from" && w.kind === "keyword" ? "a table where a query goes" : this.namesProblem(T, w);
+        return w.clause === "set" && this.oversized(T, w) ? "a list of values where one value goes" : this.namesProblem(T, w);
       default: return null;
     }
   }
@@ -365,7 +393,7 @@ export class Judge {
     const start = this.chainStart(w.at);
     const verb = this.st.tokens[start - 1]?.upper, before = this.st.tokens[start - 2]?.upper;
     // SQL Server, SQLite (which wants AS) and ClickHouse take no bare alias after DELETE FROM; no engine's INSERT INTO does.
-    const noAlias = (verb === "INTO" && before !== "MERGE") || (verb === "FROM" && before === "DELETE" && ["tsql", "sqlite", "clickHouse"].includes(this.dialect));
+    const noAlias = (verb === "INTO" && before !== "MERGE") || verb === "INSERT" || (verb === "DELETE" && this.dialect === "tsql") || (verb === "FROM" && before === "DELETE" && ["tsql", "sqlite", "clickHouse"].includes(this.dialect));
     if (noAlias) return "an alias where the statement takes none";
     const alias = foldName(T[next].value, T[next].kind === "qident", this.dialect);
     const taken = w.level.sources.some((s) => s.at < start && foldName(s.alias ?? s.name ?? "", !!s.aliasQuoted, this.dialect) === alias);
@@ -407,7 +435,7 @@ export class Judge {
       return cols && !cols.includes(want) ? `no column ${name.value} in the written table` : null;
     }
     const hits = columnSources(this.st, w.level, name);
-    // A table the statement reads only later (`UPDATE t SET a = | � FROM u`) does not make the name ambiguous yet.
+    // A table the statement reads only later (`UPDATE t SET a = | … FROM u`) does not make the name ambiguous yet.
     if (hits && hits.length > 1 && hits.filter((h) => h.at < w.at).length !== 1) return `the column ${name.value} is ambiguous`;
     if (hits && !hits.length) {
       if (!selectNames(this.st, w.level).includes(want)) return `no column ${name.value}`;
@@ -420,6 +448,7 @@ export class Judge {
   slot(w: Word): "statement" | "source" | "member" | "columnName" | "operand" | "after" {
     const q = this.st.tokens, p = q[w.at - 1];
     if (!p || isSign(p, ";") || ["BEGIN", "LOOP"].includes(p.upper) || (q[w.at].upper === "SELECT" && !isSign(p, "("))) return "statement";
+    if (isSign(p, "(") && q[w.at - 2]?.upper === "AS" && STATEMENTS.has(q[w.at].upper)) return "statement"; // a CTE's body
     if (isSign(p, ".")) return "member";
     if (w.kind === "table" || w.kind === "joinTarget" || q[w.at].upper === "LATERAL") return "source";
     // A table function, or the alias an UPDATE / DELETE names before its FROM.
@@ -447,11 +476,8 @@ function aliasAllowed(dialect: Dialect, clause: string): boolean {
   }
 }
 
-/** What may follow a keyword that only begins a clause's name. */
-const FOLLOWS: Record<string, string[]> = {
-  GROUP: ["BY"], ORDER: ["BY", "SIBLINGS"], PARTITION: ["BY"], CONNECT: ["BY"], START: ["WITH"], MERGE: ["INTO"], WITHIN: ["GROUP"], NULLS: ["FIRST", "LAST"],
-  UNION: ["ALL", "DISTINCT", "BY", "SELECT", "VALUES"], IS: ["NULL", "NOT", "DISTINCT", "TRUE", "FALSE", "UNKNOWN"], DUPLICATE: ["KEY"], ASOF: ["JOIN", "LEFT"],
-};
+/** Engines that take the table right after the verb, without its INTO or FROM (MySQL's `DELETE t FROM t …`). */
+const LEFT_OUT: Readonly<Record<string, readonly Dialect[]>> = { INSERT: ["tsql", "mySql"], MERGE: ["tsql"], DELETE: ["tsql", "mySql", "oracle"] };
 const STATEMENTS = new Set(["INSERT", "UPDATE", "DELETE", "SELECT", "ALTER", "EXEC", "CALL"]);
 const STARTS_OPERAND = new Set("SELECT DISTINCT ALL WHERE PREWHERE AND OR NOT ON BY HAVING QUALIFY WHEN THEN ELSE CASE SET RETURNING LIKE IN BETWEEN PRIOR VALUES".split(" "));
 /** Keywords no table and no value starts with. */

@@ -15,6 +15,7 @@
 //   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --completion # completion accuracy, keys saved and latency on the corpus of scripts/bench/completion (#43: no Docker, no sidecar)
+//   pnpm bench -- --completion --update-baseline   # … and make this run the committed baseline (bench/completion-baseline.json)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -28,6 +29,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { bigPlpgsql, bigPlsqlTier2, bigProc, bigResultQuery } from "./gen-schema.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 import { completionResults, runCompletionBench } from "./completion.mjs";
+import { BASELINE, UPDATE, baselineOf, benchHash, compareWithBaseline, readBaseline, writeBaseline } from "./completion/baseline.mjs";
 import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -165,15 +167,18 @@ const TARGETS = {
   // asserts this p95 only under QUERITHM_PERF_STRICT=1).
   "4b": ["Tier-1 completion on a 5,000-table schema (21 columns, 3,000 FKs): FROM | / FROM Tab| / JOIN |, slowest engine and statement (p95, node)", "ms", 5],
   // Completion Phase 2 slice 0 (scripts/bench/completion): a corpus of real-world queries on nine engines, typed one
-  // character at a time. Each value is the bad part, so that "more" is worse; the targets are Phase 2's goals.
-  "43start": ["Completion corpus: places where a name starts and the right row is not the first", "%", 60],
-  "43start5": ["Completion corpus: places where a name starts and the right row is not among the first five", "%", 40],
-  "43typed": ["Completion corpus: positions inside a word where the right row is not the first", "%", 25],
-  "43typed5": ["Completion corpus: positions inside a word where the right row is not among the first five", "%", 15],
-  "43keys": ["Completion corpus: keys pressed per 100 characters written, accepting the right row with Tab or the arrow keys", "keys", 55],
+  // character at a time. Each value is the bad part, so that "more" is worse; the targets are Phase 2's goals (§14). Held to
+  // the committed bench/completion-baseline.json, not to the last run.
+  "43start": ["Completion corpus: places where a name starts and the right row is not the first", "%", 75],
+  "43start5": ["Completion corpus: places where a name starts and the right row is not among the first five", "%", 45],
+  "43typed": ["Completion corpus: positions inside a word where the right row is not the first", "%", 22],
+  "43typed5": ["Completion corpus: positions inside a word where the right row is not among the first five", "%", 7],
+  "43keys": ["Completion corpus: keys pressed per 100 characters written, accepting the right row with Tab or the arrow keys", "keys", 62],
   "43wrong": ["Completion corpus: the row for what is being typed inserts something else than the query needs (cases)", "cases", 0],
   "43tab": ["Completion corpus: positions whose top row, taken with Tab, names nothing or cannot stand there", "positions", 0],
-  "43empty": ["Completion corpus: positions where a list was asked for and has no row", "positions", 2500],
+  "43before": ["Completion corpus: a column typed before its FROM: positions where the right row is not the first", "%", 40],
+  "43before5": ["Completion corpus: a column typed before its FROM: positions where the right row is not among the first five", "%", 15],
+  "43empty": ["Completion corpus: lists asked for that have no row", "%", 2],
   "43requests": ["Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)", "requests", 200],
   "43tier1": ["Completion corpus: tier 1 per position (p95, node, slowest engine)", "ms", 5],
   "43tier2": ["Completion corpus: tier 2 per request (p95, in process, slowest engine)", "ms", 150],
@@ -2459,6 +2464,32 @@ function compare(file) {
   return found.length;
 }
 
+/**
+ * The completion corpus against its committed baseline (completion/baseline.mjs): the number of regressions, and whether
+ * the run fails for having nothing to compare with — on CI, where the committed baseline must be the committed corpus'.
+ */
+function compareCompletion() {
+  if (!Object.values(results).some((r) => r?.exact)) {
+    if (args.includes("--update-baseline")) console.log("  baseline NOT rewritten: this run did not measure the completion corpus");
+    return { regressions: 0, missing: false };
+  }
+  const hash = benchHash();
+  const c = compareWithBaseline(results, readBaseline(), hash);
+  const line = (r) => `#${r.id} ${r.metric}: ${r.from} → ${r.to} ${r.unit}`;
+  for (const r of c.better) console.log(`  better than the baseline ${line(r)}`);
+  if (args.includes("--update-baseline")) {
+    for (const r of c.worse) console.log(`  worse than the old baseline ${line(r)}`);
+    if (!c.compared) console.log(`  the old baseline was not compared: ${c.why}`);
+    writeBaseline(baselineOf(results, hash));
+    console.log(`  baseline rewritten: ${path.relative(root, BASELINE)}; commit it with the change it is of`);
+    return { regressions: 0, missing: false };
+  }
+  if (!c.compared) console.log(`  COMPLETION ACCURACY NOT COMPARED: ${c.why}. Rewrite it on the commit to compare with: ${UPDATE}`);
+  for (const r of c.worse) console.log(`  REGRESSION ${line(r)} (against the committed baseline)`);
+  if (c.better.length && !c.worse.length) console.log(`  if this change is meant to improve completion, commit the new baseline with it: ${UPDATE}`);
+  return { regressions: c.worse.length, missing: !c.compared && !!process.env.CI };
+}
+
 if (only === "engine" || only === "all") await engineMetrics();
 if (only === "all" || only === "engine" || only === "sqlite") await sqliteMetrics();
 if (only === "all" || only === "engine" || only === "mysql") await mysqlMetrics();
@@ -2505,6 +2536,8 @@ mkdirSync(outDir, { recursive: true });
 const file = path.join(outDir, `${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}-${process.platform === "win32" ? "windows" : process.platform}.json`);
 writeFileSync(file, JSON.stringify({ date: new Date().toISOString(), os: `${os.type()} ${os.release()}`, cpu: os.cpus()[0]?.model, cores: os.cpus().length, memGb: Math.round(os.totalmem() / 2 ** 30), results }, null, 2));
 const failed = Object.values(results).filter((r) => r?.metric && !r.pass).length;
-const regressions = compare(file);
+const completion = compareCompletion();
+if (completion.missing) stepErrors.push("completion baseline");
+const regressions = compare(file) + completion.regressions;
 console.log(`\nwrote ${path.relative(root, file)} — ${failed} metric(s) outside target, ${regressions} regression(s)${uiError ? ", ui metrics FAILED" : ""}${stepErrors.length ? `, ${stepErrors.join(" and ")} metrics FAILED` : ""}`);
 process.exit(regressions > 0 || uiError || stepErrors.length > 0 ? 1 : 0);

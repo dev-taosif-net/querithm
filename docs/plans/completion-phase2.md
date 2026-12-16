@@ -78,36 +78,39 @@ last.
 each position; the definitions are in ARCHITECTURE §14 "Completion corpus". Data and harness:
 `scripts/bench/completion/`. To add a query: a `-- what it is for` line and the statement in `queries/<engine>.sql`,
 keywords in upper case, names as the schema file has them; `corpus.test.ts` names what does not exist. The accuracy numbers
-are the same on every machine; a slice that claims an improvement shows its run against the one before it, on one corpus.
+are the same on every machine and are held to the committed `bench/completion-baseline.json`; a slice that changes them on
+purpose commits the new one (`--update-baseline`) and shows the difference.
 
-Baseline, 2026-12-16 (`bench/results/2026-12-16-03-32-38-windows.json`), today's completion unchanged. Misses in percent
-(right row not first / not in the first five); wrong text: cases; wrong top row and empty lists: positions.
+Baseline, 2026-12-16, completion unchanged (corrected the same day after a review of the scorer: positions before FROM
+apart, impossible keywords counted, the keys' cheapest path). Misses in percent (right row not first / not in the first
+five); wrong text: cases; wrong top row: positions; empty: percent of the lists.
 
-| Engine | Name starts | Inside a word | Keys per 100 characters | Wrong text | Wrong top row | Empty lists |
-|---|---|---|---|---|---|---|
-| SQL Server | 86.5 / 64.1 | 41.6 / 25.2 | 68.5 | 7 | 262 | 788 |
-| PostgreSQL | 86.0 / 62.2 | 42.0 / 26.2 | 70.3 | 10 | 304 | 803 |
-| MySQL | 85.8 / 62.9 | 43.1 / 23.0 | 66.6 | 14 | 274 | 607 |
-| Oracle | 87.5 / 64.2 | 40.9 / 25.9 | 67.6 | 13 | 255 | 718 |
-| SQLite | 85.4 / 63.1 | 41.0 / 23.0 | 71.5 | 12 | 227 | 483 |
-| DuckDB | 87.3 / 63.2 | 45.2 / 27.2 | 69.6 | 7 | 312 | 582 |
-| ClickHouse | 85.4 / 60.5 | 46.9 / 27.0 | 75.9 | 5 | 313 | 547 |
-| CockroachDB | 83.8 / 59.4 | 39.8 / 23.5 | 72.4 | 13 | 219 | 502 |
-| TiDB | 85.0 / 61.0 | 40.1 / 21.1 | 68.4 | 8 | 227 | 511 |
-| **All** | 86.0 / 62.4 | 42.3 / 24.8 | 69.9 | 89 | 2,393 | 5,541 |
+| Engine | Name starts | Inside a word | Column before FROM | Keys per 100 characters | Wrong text | Wrong top row | Empty |
+|---|---|---|---|---|---|---|---|
+| SQL Server | 82.4 / 52.6 | 29.8 / 10.1 | 99.4 / 99.4 | 65.3 | 7 | 288 | 1.0 |
+| PostgreSQL | 81.9 / 51.0 | 31.1 / 12.4 | 99.2 / 99.2 | 67.0 | 9 | 336 | 3.1 |
+| MySQL | 81.5 / 52.1 | 32.8 / 8.7 | 98.6 / 98.6 | 64.3 | 16 | 321 | 1.4 |
+| Oracle | 83.7 / 53.0 | 29.9 / 12.2 | 99.1 / 99.1 | 64.6 | 13 | 278 | 3.4 |
+| SQLite | 80.9 / 51.2 | 30.9 / 9.6 | 96.1 / 96.1 | 67.8 | 12 | 251 | 2.1 |
+| DuckDB | 83.6 / 52.9 | 36.3 / 14.7 | 89.5 / 89.5 | 67.0 | 7 | 338 | 2.9 |
+| ClickHouse | 80.6 / 48.0 | 37.2 / 13.6 | 98.1 / 98.1 | 71.9 | 5 | 324 | 2.5 |
+| CockroachDB | 78.7 / 46.1 | 30.0 / 10.8 | 96.9 / 96.9 | 69.4 | 13 | 246 | 3.6 |
+| TiDB | 80.5 / 49.4 | 31.1 / 9.0 | 98.5 / 98.5 | 65.3 | 10 | 271 | 2.4 |
+| **All** | 81.7 / 50.9 | 32.0 / 11.2 | 97.5 / 97.5 | 66.8 | 92 | 2,653 | 2.4 |
 
-Where the right row is first (and in the first five), by kind of position, all engines:
+How often the right row is first (in the first five), in percent, by kind of position, all engines, with the goals the
+targets of §14 are made of:
 
-| Position | Nothing typed yet | Inside the word | What holds it back |
-|---|---|---|---|
-| table | 6.6 % (14.7 %) | 71.3 % (92.6 %) | `FROM \|` lists by name |
-| join target | 12.9 % (43.8 %) | 77.9 % (96.0 %) | slice 3 |
-| join condition | 46.8 % (76.5 %) | 89.9 % (98.6 %) | slice 2 (the key's partner after `a.x = \|`) |
-| column | 21.0 % (57.6 %) | 72.8 % (78.2 %) | 12.7 % have no list |
-| qualified column | 8.6 % (40.4 %) | 58.3 % (62.1 %) | 37.9 % have no list: the select list is typed before FROM (slice 4) |
-| alias | 8.9 % (27.1 %) | 15.2 % (47.1 %) | columns of every table above the alias |
-| function | 2.2 % (4.8 %) | 60.8 % (84.7 %) | the first letters reach columns first |
-| keyword | no list by design | 37.5 % (74.8 %) | columns, functions and templates above the clause word that must come |
+| Position | Nothing typed yet | Goal | Inside the word | Goal | What holds it back |
+|---|---|---|---|---|---|
+| table | 6.7 (14.7) | 8 (20) | 71.3 (92.6) | 80 (95) | `FROM \|` lists by name |
+| join target | 12.9 (43.8) | 30 (60) | 77.9 (96) | 85 (97) | slice 3 |
+| join condition | 46.8 (76.5) | 65 (85) | 89.9 (98.6) | 92 (98.5) | slice 2: the key's partner after `a.x = \|` |
+| column | 26 (71.1) | 30 (75) | 89.1 (95.7) | 90 (96) | before FROM: apart, above |
+| qualified column | 13.2 (63.8) | 25 (70) | 93 (99.2) | 94 (99) | before FROM: apart, above |
+| alias | 14.4 (43.9) | 20 (55) | 24.2 (75.2) | 50 (85) | every table's columns stand above the alias |
+| function | 2.2 (4.8) | 3 (5) | 60.8 (84.7) | 70 (90) | the first letters reach columns first |
+| keyword | no list by design | – | 37.4 (74.8) | 65 (90) | columns, functions and templates above the clause word that must come |
 
 The wrong insertions it found are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata); none is fixed in this slice,
 so the baseline is of the completion as it was. The list's assembly moved from `providers.ts` to `completion/list.ts`

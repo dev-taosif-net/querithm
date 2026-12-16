@@ -2,13 +2,14 @@
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- a plain .mjs script without type declarations.
 import { findRegressions } from "../regression.mjs";
+// @ts-expect-error -- as above.
+import { baselineOf, benchHash, compareWithBaseline, readBaseline } from "../completion/baseline.mjs";
 
 const here = { cpu: "A", cores: 8 };
 const ms = (value: number, target = 100) => ({ metric: "m", unit: "ms", target, value });
-const share = (value: number, corpus = "c1", parts: Record<string, number> = {}) => ({ metric: "s", unit: "%", target: 0, value, exact: true, corpus, parts });
 const ids = (results: object, ...earlier: object[]) => findRegressions(results, here, earlier).map((r: { id: string }) => r.id);
 
-describe("findRegressions", () => {
+describe("findRegressions (times)", () => {
   it("holds a time against the latest run on the same hardware, over 20 % and over half its target", () => {
     const run = (value: number, cpu = "A") => ({ cpu, cores: 8, results: { 1: ms(value) } });
     expect(ids({ 1: ms(61) }, run(50))).toEqual(["1"]);
@@ -19,21 +20,49 @@ describe("findRegressions", () => {
     expect(ids({ 1: ms(61) }, run(50), { ...here, results: { 2: ms(1) } })).toEqual(["1"]); // a partial run hides nothing
   });
 
-  it("holds an exact share of misses against the same corpus on any machine, part by part", () => {
-    const run = (r: object, cpu = "B") => ({ cpu, cores: 2, results: { s: r } });
-    expect(ids({ s: share(12.1) }, run(share(10)))).toEqual(["s"]);
-    expect(ids({ s: share(12) }, run(share(10)))).toEqual([]);
-    expect(ids({ s: share(99, "c2") }, run(share(10)))).toEqual([]); // another corpus is no comparison
-    expect(ids({ s: share(10, "c1", { pg: 13, tidb: 5 }) }, run(share(10, "c1", { pg: 10, tidb: 9 })))).toEqual(["s pg"]);
-  });
-
-  it("fails any growth from nothing", () => {
-    const run = { cpu: "B", cores: 2, results: { s: share(0, "c1", { pg: 0 }) } };
-    expect(ids({ s: share(1, "c1", { pg: 1 }) }, run)).toEqual(["s", "s pg"]);
-    expect(ids({ s: share(0, "c1", { pg: 0 }) }, run)).toEqual([]);
-  });
-
   it("leaves out metrics without a value", () => {
     expect(ids({ 1: { ...ms(1), value: null }, appLaunchToSampleMs: 5 }, { ...here, results: { 1: ms(1), appLaunchToSampleMs: 1 } })).toEqual([]);
+  });
+});
+
+describe("the completion baseline", () => {
+  const metric = (value: number, parts: Record<string, number>, rule: "share" | "count" | "perThousand" = "share") => ({ metric: "m", unit: "%", target: 0, value, exact: rule, parts });
+  const hash = { corpus: "c", scorer: "s" };
+  const baseline = baselineOf({ a: metric(86, { pg: 90, tidb: 80 }), n: metric(5, { pg: 5, tidb: 0 }, "count"), 4: ms(3) }, hash);
+  const worse = (results: object) => compareWithBaseline(results, baseline, hash).worse.map((r: { id: string }) => r.id);
+
+  it("keeps the exact metrics per engine, and no time", () => {
+    expect(baseline).toEqual({ ...hash, metrics: { a: { value: 86, parts: { pg: 90, tidb: 80 } }, n: { value: 5, parts: { pg: 5, tidb: 0 } } } });
+  });
+
+  it("lets a share of misses grow by half a point, and by one and a half on one engine", () => {
+    expect(worse({ a: metric(86.5, { pg: 91.5, tidb: 80 }) })).toEqual([]);
+    expect(worse({ a: metric(86.6, { pg: 90, tidb: 80 }) })).toEqual(["a"]);
+    expect(worse({ a: metric(86, { pg: 91.6, tidb: 78 }) })).toEqual(["a pg"]);
+    expect(worse({ a: metric(100, { pg: 100, tidb: 100 }) })).toEqual(["a", "a pg", "a tidb"]);
+  });
+
+  it("lets no count of wrong insertions grow", () => {
+    expect(worse({ n: metric(5, { pg: 4, tidb: 1 }, "count") })).toEqual(["n tidb"]);
+    expect(worse({ n: metric(6, { pg: 6, tidb: 0 }, "count") })).toEqual(["n", "n pg"]);
+    expect(worse({ n: metric(0, { pg: 0, tidb: 0 }, "count") })).toEqual([]);
+  });
+
+  it("lets requests per 1,000 characters grow by five, and by fifteen on one engine", () => {
+    const r = (value: number, pg: number) => metric(value, { pg }, "perThousand");
+    const held = (value: number, pg: number) => compareWithBaseline({ r: r(value, pg) }, baselineOf({ r: r(165, 160) }, hash), hash).worse.map((x: { id: string }) => x.id);
+    expect([held(170, 175), held(171, 176)]).toEqual([[], ["r", "r pg"]]);
+  });
+
+  it("compares nothing without a baseline of the same corpus and scorer, and says so", () => {
+    const run = { a: metric(100, {}) };
+    expect(compareWithBaseline(run, null, hash)).toMatchObject({ compared: false, why: expect.stringMatching(/no baseline/) });
+    expect(compareWithBaseline(run, baseline, { ...hash, corpus: "other" })).toMatchObject({ compared: false, why: expect.stringMatching(/corpus/) });
+    expect(compareWithBaseline(run, baseline, { ...hash, scorer: "other" })).toMatchObject({ compared: false, why: expect.stringMatching(/scorer/) });
+  });
+
+  it("is committed for the committed corpus and scorer (else: pnpm bench -- --completion --update-baseline)", () => {
+    const { corpus, scorer } = readBaseline();
+    expect({ corpus, scorer }).toEqual(benchHash());
   });
 });

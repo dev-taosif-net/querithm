@@ -2471,7 +2471,7 @@ record loops, a temp table); a 1,000,000-row, 40-column result query. 5 runs, me
 | 41b | Cancel of Script as, Modify, Count rows and a tab's "Connecting…" (status item's Cancel, §16 "Cancel for metadata calls") | Vitest `cancellable.test.ts`, `busy.test.tsx`, `actions.test.ts` (calls that never answer); xUnit `CancelRecoveryTests` (fake servers that never answer, deadline 60 s) | The item leaves the bar and the action ends in the same task as the click (no tab, no toast); the sidecar answers `cancelled` ≤ 10 s after `meta.cancel` (StopGrace), measured < 5 s with the fake servers; with no answer at all the webview gives up after 90 s. Browser timing not measured (docs/OPEN-ITEMS.md "busy feedback not checked in a browser") |
 | 41c | A group change (rename, assign) on 500 profiles | xUnit `GroupStoreTimingTests.A_group_change_on_500_profiles_takes_under_200_ms` (a store file; the write, then every changed profile read again; median of 5) | ≤ 200 ms. Measured 2026-12-15 on a busy machine: rename 27.6 ms, assign 35.4 ms. The socket and the dialog's own render are not included. A store another window writes to can hold a change up to 5 s, so the group manager's buttons say what they wait for |
 | 42 | Font switch with 30 tabs open, the 12k-line procedure in front and the 1M-row grid of #11 below it | `pnpm bench` UI metric `42` (`window.__bench.fontSwitch30`), right after #13: a font setting change (`set({...})`: JetBrains Mono, Cascadia Mono, a size step, a row-density step, back) → the frame showing the new `--font-editor` and, on every mounted grid, the new `data-q-grid-font` / `data-q-grid-row` (a task posted from that frame's rAF), one warm-up round that loads each font (reported apart as `firstLoadMs`), then 3 rounds; `42long` counts long tasks over 50 ms in those rounds (`PerformanceObserver` "longtask") | p95 ≤ 100 ms after the font has loaded; no long task > 50 ms (word wrap off). 2026-12-07, Windows, i5-1335U, a scratch driver of the same `__bench` steps without the SQL Server fixture, **noisy** (about 7 parallel builds; #7b read 44.4 ms against 31–36 ms quiet): p95 **83.6 ms** (15 samples, 30 tabs, 12,004 lines, 1 grid; first loads 488 / 70 / 84 / 23 / 47 ms) — pass; `42long` **2** long tasks over 50 ms (worst 61 ms) — **fail**, not yet profiled; `bench/results/2026-12-07-17-10-16-font42-windows.json`. The full `pnpm bench -- --ui` with the fixture is still to run (OPEN-ITEMS "Fonts and readability") |
-| 43 | Completion on a corpus of real-world queries (completion Phase 2 slice 0): accuracy, keys, wrong insertions, empty lists, latency | `pnpm bench -- --completion` (about a minute, no Docker; also in a plain `pnpm bench`): metrics `43start`, `43start5`, `43typed`, `43typed5`, `43keys`, `43wrong`, `43tab`, `43empty`, `43tier1`, `43tier2`, `43tier2large`, `43tier2ctes`, defined under "Completion corpus" below. Baseline 2026-12-16 (`2026-12-16-03-32-38-windows.json`, 238 queries, 6,426 words; the accuracy numbers are the same on every machine): right row not first / not in the first five: 86 % / 62.4 % where a name starts, 42.3 % / 24.8 % inside a word; 69.9 keys per 100 characters; 89 wrong-text cases; 2,393 of 30,691 lists with a wrong top row; 5,541 empty lists. Latency, read on a busy machine (other builds running, i5-1335U), slowest engine (SQL Server) p95: tier 1 0.73 ms, tier 2 10.95 ms (the others 0.3–0.5 ms), 5,000 tables 67.2 ms, chained CTEs 5.7 ms | Phase 2's goals, not met yet: ≤ 60 % / 40 %, ≤ 25 % / 15 %, ≤ 55 keys, 0 wrong of either kind, ≤ 2,500 empty; met: tier 1 ≤ 5 ms, tier 2 ≤ 150 ms, 5,000 tables ≤ 150 ms, CTEs ≤ 50 ms |
+| 43 | Completion on a corpus of real-world queries (completion Phase 2 slice 0): accuracy, keys, wrong insertions, empty lists, latency | `pnpm bench -- --completion` (one to two minutes, no Docker; also in a plain `pnpm bench`, so in CI): metrics `43start`, `43start5`, `43typed`, `43typed5`, `43before`, `43before5`, `43keys`, `43wrong`, `43tab`, `43empty`, `43tier1`, `43tier2`, `43tier2large`, `43tier2ctes`, defined under "Completion corpus" below. The accuracy numbers are the same on every machine and are held to the committed `bench/completion-baseline.json`. Baseline 2026-12-16 (238 queries, 6,426 words): right row not first / not in the first five: 81.7 % / 50.9 % where a name starts, 32.0 % / 11.2 % inside a word, 97.5 % / 97.5 % for a column before its FROM; 66.8 keys per 100 characters; 92 wrong-text cases; 2,653 of 30,691 lists with a wrong top row; 2.4 % of the lists empty. Latency (`2026-12-16-04-16-23-windows.json`), the quietest of five runs that day, other builds on the machine (i5-1335U), slowest engine p95: tier 1 0.43 ms, tier 2 1.82 ms, 5,000 tables 37.3 ms, chained CTEs 2.69 ms | Phase 2's goals, not met yet (how they were set: below): ≤ 75 % / 45 %, ≤ 22 % / 7 %, ≤ 40 % / 15 %, ≤ 62 keys, 0 wrong of either kind, ≤ 2 % empty. Met: tier 1 ≤ 5 ms, tier 2 ≤ 150 ms, 5,000 tables ≤ 150 ms, CTEs ≤ 50 ms |
 | 43requests | `lang.complete` requests while typing (OPEN-ITEMS 2026-12-14: a space where an expression starts asks too) | Same run: the corpus typed in full at 200 ms a key (60 words a minute), nothing accepted, the 120 ms debounce and the product's reuse of an answer for a longer word applied; requests per 1,000 characters. `fastTyping`: at 100 ms a key; `afterSpace`: those a typed space asked | ≤ 200. Measured 2026-12-16: 165 (162–170 per engine), 58 of them after a space; 164 at 100 ms a key |
 | 40fill | Results grid fill handle: the largest fill (`MAX_FILL_CELLS`, 100,000 cells) staged on the UI thread | Vitest `src/results/__tests__/fill.timing.test.ts`: row 0's two columns dragged down 50,000 rows (`fillCells` + `copyable` + one `GridStaging.setCells`: lock checks, validation, undo snapshot), 7 runs, the first 2 warm-up, median; `QUERITHM_TIMING_OUT=<file>` writes the numbers. The test fails only over 1,000 ms (10 × the target, so a loaded machine does not fail it); a browser Performance-panel trace on the §14 fixture is still to take | ≤ 100 ms UI block per fill (lower `MAX_FILL_CELLS` if one fill blocks longer). 2026-12-15, Windows, Node, **noisy** (four agents building on the machine): whole median 109.4 / 133.2 ms (min 96.2 / 120.1, max 133.2 / 163.7), of which `setCells` 77.9 / 107.6 ms, two runs: about the target, not clearly over, so the limit stays at 100,000; to re-measure on a quiet machine |
 
@@ -2489,16 +2489,32 @@ SQLite's and DuckDB's own parsers check their queries on every run, and `corpus.
   nothing is typed, keywords left out (no list opens after an operand, by design); a place without a list is a miss.
   `43typed*`: inside a word of any kind. The result file splits both by kind (table, join target, join condition, column,
   qualified column, alias, function, keyword, type, variable), per engine.
-- `43keys`: the user takes the right row with Tab as soon as it is first (1 key), or with the arrow keys among the first
-  five (one per row, one to accept), when that is fewer keys than typing what it writes; taking back or typing over
-  another alias and leaving a snippet's field count too. Line breaks count 1, indentation 0.
+- `43before*`: a column typed from the left before the FROM that names its table (`SELECT o.order|`), from its first letter
+  on. Nothing before it says which table, so it counts here and not in the shares above; column-first completion
+  (slice 4) is judged by it. The alias itself counts in neither: it is the user's own, no list can hold it.
+- `43keys`: the fewest keys that write the corpus: a letter is one; the first row costs Tab, another of the first five one
+  arrow key per row and one to accept; taking back or typing over another alias and leaving a snippet's field count too.
+  Line breaks count 1, indentation 0. It is worked out from the end over every way to write the rest, so a better list
+  never costs more (taking a row the moment it shows could: the fifth row now costs six keys, one letter more two).
 - `43wrong`: a row among the 12 visible ones stands for the word but inserts another text (`IS NU|` → `IS NULL`, which
-  writes `IS IS NULL`). `43tab`: the top row names nothing there or cannot stand there by the grammar (a value after a
-  value, a clause word where a value goes, a new statement without `;`). The cases are in the result file.
-- *Regression rule*: every accuracy value is the bad part, so the 20 % rule reads the share of misses (10 % → 12.1 %
-  fails, though right went 90 → 87.9 %). It holds per engine too, has no noise floor, fails any growth from 0, and compares
-  with the latest earlier run of the same corpus on any machine (`scripts/bench/regression.mjs`). After a corpus change run
-  the commit before the change under test on the new corpus first.
+  writes `IS IS NULL`). `43tab`: the top row names nothing there, or cannot stand there by the grammar: a value after a
+  value, a clause word where a value goes, a new statement without `;`, a keyword that cannot follow (`grammar.ts`: WHEN
+  outside a CASE, ON after WHERE, JSON_TABLE after LEFT). It says so only of what cannot parse; a word it does not know
+  counts as right. The cases are in the result file.
+- *Regression rule* (`completion/baseline.mjs`): the numbers have no noise, so they are held to one committed file,
+  `bench/completion-baseline.json`, not to the last run. A share of misses may grow by 0.5 points overall and 1.5 on one
+  engine, requests per 1,000 characters by 5 and 15, a count of wrong insertions not at all, on any engine.
+  `--update-baseline` rewrites the file, in the commit that changes completion on purpose, so drift shows in git. It
+  carries a hash of the corpus and one of the scorer (every file that reads, asks or judges): with another hash, or no
+  file, the run says that nothing was compared, and fails on CI; `regression.test.ts` fails too. The times keep the 20 %
+  rule against the last run on the same hardware (`regression.mjs`).
+- *Targets*: a goal per kind of position (the table in the
+  [plan](plans/completion-phase2.md#slice-0--the-benchmark-and-its-baseline)), weighted by the corpus' positions: 72.9 % /
+  43.6 % and 20.4 % / 5.6 %, rounded up. Inside a word no goal is more than a point above the kind that does best today
+  (93 % first); where a name starts the largest are for what the slices know better than today: a key's partner and a join's table. `43keys`: 62.2 is what today's lists would cost if the right row were first from the
+  second letter of every word whose table is known (58.5 from the first letter). `43before`: guessing, of all the
+  schema's column names that start with the letters typed, those most tables have, misses 28.6 % / 8.3 %. Wrong rows: 0,
+  because a list may always be empty instead.
 
 **Last verified per OS** (`bench/results/`; engine metrics drive the sidecar, UI metrics run the built
 webview in headless Chrome through the dev bridge):
@@ -2543,7 +2559,7 @@ Harness: `scripts/bench/run.ts` drives the app through a Tauri test hook (`QUERI
 exposes `window.__bench`; `?bench` only in the browser under the dev bridge) and the sidecar through its RPC (`bench.*`
 exists only in a sidecar launched with `QUERITHM_BENCH=1`, L10); results go to
 `bench/results/<date>-<os>.json` and are compared with the previous run; a regression over 20 %
-fails. Linux gate: metrics 3, 4, 12 are run under WebKitGTK with
+fails (the completion corpus' accuracy: its committed baseline, above). Linux gate: metrics 3, 4, 12 are run under WebKitGTK with
 `WEBKIT_DISABLE_COMPOSITING_MODE` unset and set.
 
 ## 15. Build milestones and rules for the coding agent

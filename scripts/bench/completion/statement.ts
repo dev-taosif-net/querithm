@@ -176,6 +176,24 @@ export function columnSources(st: Statement, level: Level, name: Pick<Token, "va
   return [];
 }
 
+/**
+ * The word names a table, or a column of one, that the statement names only further on (`SELECT o.|status … FROM orders
+ * o`): typed from the left, nothing before it says what it is.
+ */
+export function namedLater(st: Statement, w: Word): boolean {
+  const t = st.tokens[w.at];
+  const later = (s: Source | undefined): boolean => !!s && s.at > w.at;
+  switch (w.kind) {
+    case "alias": return later(findSource(w.level, t, st));
+    case "qualifiedColumn": return later(findSource(w.level, st.tokens[w.at - 2], st));
+    case "column": {
+      const from = columnSources(st, w.level, t);
+      return from === null ? later(w.level.sources[0]) : from.length > 0 && from.every(later);
+    }
+    default: return false;
+  }
+}
+
 /** The names the level's select list gives with AS (its first operand's too: ORDER BY after a UNION reads those). */
 export function selectNames(st: Statement, level: Level): string[] {
   const out: string[] = [];
@@ -286,7 +304,7 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
       while (isSign(T[j + 1], ".") && isName(T[j + 2])) { j += 2; parts.push(T[j]); }
       const last = parts[parts.length - 1], sch = parts.length > 1 ? parts[parts.length - 2] : undefined;
       if (verb === "UPDATE" && role === "table" && !sch && clause === "from" && dialect === "tsql" && !findObject(schema, dialect, last, undefined)) {
-        note(j, "alias"); // UPDATE p SET � FROM dbo.Products p
+        note(j, "alias"); // UPDATE p SET … FROM dbo.Products p
         return j + 1;
       }
       const s: Source = { name: last.value, ...(sch ? { schema: sch.value } : {}), columns: null, at: first };

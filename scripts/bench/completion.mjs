@@ -51,11 +51,12 @@ const round = (x) => Math.round(x * 100) / 100;
 const caseText = (c) => `${c.query} \`${c.at}\` ${c.row}: ${c.why}${c.times > 1 ? ` (${c.times}×)` : ""}`;
 
 /**
- * The run as §14's metrics: [id, value, extra fields of the result]. The accuracy numbers are `exact`: the same commit
- * gives the same numbers on any machine, and they are compared only with a run of the same corpus (regression.mjs).
+ * The run as §14's metrics: [id, value, extra fields of the result]. An `exact` one is the same for a commit on any
+ * machine, and is held to the committed baseline by its rule (completion/baseline.mjs ALLOWED): a "share" of misses, a
+ * "count" of wrong insertions, or a number "perThousand" characters.
  */
 export function completionResults({ score, fixtures }) {
-  const exact = (id, key, extra = {}) => [id, score.all[key], { exact: true, corpus: score.corpus, parts: Object.fromEntries(score.engines.map((e) => [e.file, e.summary[key]])), ...extra }];
+  const exact = (id, key, extra = {}, rule = "share") => [id, score.all[key], { exact: rule, parts: Object.fromEntries(score.engines.map((e) => [e.file, e.summary[key]])), ...extra }];
   const slowest = (id, parts, extra = {}) => {
     const worst = Object.entries(parts).sort((a, b) => b[1] - a[1])[0];
     return [id, worst[1], { slowest: worst[0], parts, ...extra }];
@@ -69,11 +70,13 @@ export function completionResults({ score, fixtures }) {
     exact("43start5", "startTop5"),
     exact("43typed", "typedFirst"),
     exact("43typed5", "typedTop5"),
+    exact("43before", "beforeFirst"),
+    exact("43before5", "beforeTop5"),
     exact("43keys", "keys", { detail: Object.fromEntries(score.engines.map((e) => [e.file, e.keys])) }),
-    exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }),
-    exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }),
+    exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }, "count"),
+    exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }, "count"),
     exact("43empty", "empty"),
-    exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }),
+    exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }, "perThousand"),
     slowest("43tier1", times("tier1Ms"), { mergeAndMonacoOrder: times("listMs") }),
     slowest("43tier2", times("tier2Ms")),
     slowest("43tier2large", fixtures.large),

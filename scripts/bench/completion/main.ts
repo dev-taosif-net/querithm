@@ -8,7 +8,7 @@ import { byKind, plan, score, summarize, type EngineScore, type Tier2Answers } f
 
 const [step, data, work] = process.argv.slice(2);
 const file = (name: string): string => path.join(work, name);
-const { engines, hash } = readCorpus(data);
+const { engines } = readCorpus(data);
 
 if (step === "plan") {
   const plans = engines.map((e) => ({ e, ...plan(e) }));
@@ -21,5 +21,5 @@ if (step === "plan") {
   const from = JSON.parse(readFileSync(file("plan.json"), "utf8")) as Record<string, number[]>;
   const snippets = JSON.parse(readFileSync(file("snippets.json"), "utf8")) as Snippet[];
   const scores = engines.map((e): EngineScore => score(e, from[e.file], JSON.parse(readFileSync(file(`answers-${e.file}.json`), "utf8")) as Tier2Answers, snippets));
-  writeFileSync(file("score.json"), JSON.stringify({ corpus: hash, all: summarize(scores), kinds: byKind(scores), engines: scores.map((s, i) => ({ file: engines[i].file, ...s, summary: summarize([s]), kinds: byKind([s]) })) }));
+  writeFileSync(file("score.json"), JSON.stringify({ all: summarize(scores), kinds: byKind(scores), engines: scores.map((s, i) => ({ file: engines[i].file, ...s, summary: summarize([s]), kinds: byKind([s]) })) }));
 } else throw new Error(`unknown step ${step}`);

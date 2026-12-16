@@ -9,7 +9,7 @@ import type { CompletionItem } from "../../../../src/ipc/contract";
 import type { EngineCorpus } from "../corpus";
 import { parseQueries } from "../corpusFile";
 import { Judge, expandSnippet } from "../judge";
-import { plan, score, summarize, typedCharacters, writeQuery, writeWord, type Offer, type Tier2Answers } from "../measure";
+import { plan, score, summarize, typedCharacters, writeQuery, type Offer, type Tier2Answers } from "../measure";
 import { answerFor, compareItems, monacoOrder, replayEngine, trigger } from "../replay";
 import { buildSchema, splitTop } from "../schemaFile";
 import { readStatement } from "../statement";
@@ -144,6 +144,72 @@ describe("wrong insertions", () => {
     expect(two.judge.intends(row("column", "o.status"), two.w)).toBe(false); // another table's column
   });
 
+  it("finds a keyword that cannot follow what is written", () => {
+    const why = (sql: string, word: string, keyword: string, nth = 0) => { const t = at(sql, word, nth); return t.judge.problem(row("keyword", keyword), t.w, true); };
+    const bad = /cannot stand here/;
+    const JOIN = "SELECT o.id FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE o.id = 1 GROUP BY o.id ORDER BY o.id";
+    for (const k of ["WHEN", "THEN", "END", "FROM", "DESC"]) expect(why(JOIN, "WHERE", k), k).toMatch(bad);
+    for (const k of ["WHERE", "AND", "OR", "IS NULL", "LEFT JOIN", "GROUP BY", "LIMIT", "UNION ALL"]) expect(why(JOIN, "WHERE", k), k).toBeNull();
+    expect(why(JOIN, "JOIN", "JSON_TABLE")).toMatch(/^LEFT must be followed by/);
+    expect(why(JOIN, "JOIN", "JOIN")).toBeNull();
+    for (const k of ["OR", "AND", "IN", "BETWEEN", "WHEN", "DESC"]) expect(why(JOIN, "LEFT", k), k).toMatch(bad); // after a table
+    for (const k of ["WHERE", "LEFT JOIN", "ORDER BY", "TABLESAMPLE"]) expect(why(JOIN, "LEFT", k), k).toBeNull();
+    expect(why(JOIN, "LEFT", "AS")).toMatch(bad); // `o` is the alias
+    for (const k of ["WHERE", "FROM", "JOIN", "ON"]) expect(why(JOIN, "GROUP", k), k).toMatch(bad); // after WHERE
+    expect(why(JOIN, "ORDER", "WHERE")).toMatch(bad);
+    expect(why(JOIN, "ORDER", "HAVING")).toBeNull();
+    const CASE = "SELECT CASE WHEN o.id = 1 THEN 2 ELSE 3 END FROM orders o ORDER BY o.id DESC LIMIT 5";
+    expect(why(CASE, "THEN", "THEN")).toBeNull();
+    expect(why(CASE, "THEN", "FROM")).toMatch(bad);
+    expect(why(CASE, "ELSE", "END")).toBeNull();
+    expect(why(CASE, "FROM", "ELSE")).toMatch(bad);
+    expect(why(CASE, "DESC", "DESC")).toBeNull();
+    expect(why(CASE, "LIMIT", "OR")).toMatch(bad); // DESC OR
+    const OVER = "SELECT sum(o.id) OVER (PARTITION BY o.id ORDER BY o.id) FROM orders o";
+    expect(why(OVER, "ORDER", "ORDER BY")).toBeNull();
+    expect(why(OVER, "ORDER", "FROM")).toMatch(bad);
+    expect(why("INSERT INTO orders (id) VALUES (1) ON CONFLICT (id) DO NOTHING", "ON", "ON CONFLICT")).toBeNull();
+    expect(why("UPDATE orders SET status = 'x' WHERE id = 1", "WHERE", "FROM")).toBeNull();
+    expect(why("SELECT count(*) FILTER (WHERE o.id = 1) FROM orders o", "FROM", "JOIN")).toMatch(bad);
+  });
+
+  it("knows the words an engine leaves out", () => {
+    const why = (sql: string, word: string, r: ListRow, engine: "mssql" | "mySql" | "pg") => {
+      const schema = buildSchema(engine === "pg" ? PG : `engine ${engine}\ndatabase S\nuse common\nschema * -> ${engine === "mssql" ? "dbo" : "S"}\n`, COMMON);
+      const st = readStatement(sql, engine === "mssql" ? "tsql" : engine, schema);
+      return new Judge(st, schema).problem(r, st.words.find((w) => sql.slice(w.start, w.end) === word)!, true);
+    };
+    const orders = row("table", "orders");
+    expect(why("INSERT INTO orders (id) VALUES (1)", "INTO", orders, "mssql")).toBeNull();
+    expect(why("INSERT INTO orders (id) VALUES (1)", "INTO", orders, "mySql")).toBeNull();
+    expect(why("INSERT INTO orders (id) VALUES (1)", "INTO", orders, "pg")).not.toBeNull();
+    expect(why("DELETE FROM orders WHERE id = 1", "FROM", orders, "mssql")).toBeNull();
+    expect(why("DELETE FROM orders WHERE id = 1", "FROM", orders, "pg")).not.toBeNull();
+    expect(why("INSERT INTO orders (id) VALUES (1)", "INTO", row("table", "orders", "orders ord"), "mssql")).toBe("an alias where the statement takes none");
+    // `FROM (customers c JOIN …)`: a join may be in parentheses.
+    const nested = at("SELECT x.id FROM (SELECT id FROM orders) x", "SELECT", 1);
+    expect(nested.judge.problem(row("table", "customers", "customers cus"), nested.w, true)).toBeNull();
+    const body = at("WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone", "DELETE");
+    expect(body.judge.problem(row("snippet", "DELETE FROM …", "DELETE FROM ${1:t} WHERE $0;", true), body.w, true)).toBeNull();
+    expect(body.judge.problem(row("func", "date", "date($0)", true), body.w, true)).toBe("a name where a statement starts");
+    const lateral = at("SELECT x.id FROM orders o, LATERAL (SELECT id FROM customers) x", "SELECT", 1);
+    expect(lateral.judge.problem(row("table", "customers", "customers cus"), lateral.w, true)).toBe("a table where a query goes");
+  });
+
+  it("finds a VALUES list of another size, and takes a type whose size is a field", () => {
+    const schema = buildSchema("engine mySql\ndatabase S\nuse common\nschema * -> S\n", COMMON);
+    const values = row("snippet", "VALUES (…)", "VALUES (${1:id}, ${2:quantity})", true);
+    const sql = "INSERT INTO orders (id, status) VALUES (1, 'x') ON DUPLICATE KEY UPDATE status = VALUES(status)";
+    const st = readStatement(sql, "mySql", schema);
+    const judge = new Judge(st, schema);
+    const [list, one] = st.words.filter((w) => sql.slice(w.start, w.end) === "VALUES");
+    expect([judge.match(values, list) !== null, judge.intends(values, list) && !judge.match(values, list)]).toEqual([true, false]);
+    expect([judge.match(values, one), judge.intends(values, one)]).toEqual([null, true]);
+    expect(judge.problem(values, one, true)).toBe("a list of values where one value goes");
+    const cast = at("SELECT o.total_amount::numeric FROM orders o", "numeric");
+    expect(cast.judge.match(row("type", "numeric", "numeric(${1:18}, ${2:2})", true), cast.w)).toMatchObject({ end: "SELECT o.total_amount::numeric".length, alias: false });
+  });
+
   it("finds a top row that names nothing or cannot stand there", () => {
     const why = (sql: string, word: string, r: ListRow, nth = 0) => { const t = at(sql, word, nth); return t.judge.problem(r, t.w, true); };
     const SQL = "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.status IS NULL ORDER BY o.id";
@@ -166,22 +232,33 @@ describe("wrong insertions", () => {
 
 describe("the keys", () => {
   const offer = (rank: number, end: number, repair = 0): Offer => ({ rank, match: { end, repair, alias: repair > 0 } });
-  const none: Offer = { rank: -1, match: null };
+  const word = (text: string, ...offers: Offer[][]) => writeQuery(text, [{ start: 0, end: text.length, offers }]);
 
-  it("takes the right row with Tab as soon as it is first, or with arrows among the first five", () => {
+  it("are the fewest that write the text: Tab on the first row, arrows to one of the first five, or the letters", () => {
     // "customer_id": typed "cu", then Tab.
-    expect(writeWord("customer_id", 0, 11, [none, none, offer(0, 11)])).toEqual({ end: 11, keys: 3, accepted: true, aliasRepair: false });
+    expect(word("customer_id", [], [], [offer(0, 11)])).toEqual({ characters: 11, keys: 3, accepted: 1, aliasRepairs: 0 });
     // The third row at once: three times Down and Tab.
-    expect(writeWord("customer_id", 0, 11, [offer(2, 11)])).toEqual({ end: 11, keys: 4, accepted: true, aliasRepair: false });
+    expect(word("customer_id", [offer(2, 11)]).keys).toBe(4);
     // Not when it is no fewer keys than typing on.
-    expect(writeWord("id", 0, 2, [none, offer(0, 2)])).toEqual({ end: 2, keys: 2, accepted: false, aliasRepair: false });
-    expect(writeWord("orders o", 0, 6, [offer(0, 7, 3)])).toEqual({ end: 7, keys: 4, accepted: true, aliasRepair: true });
+    expect(word("id", [], [offer(0, 2)])).toMatchObject({ keys: 2, accepted: 0 });
+    expect(word("orders o", [offer(0, 7, 3)])).toMatchObject({ keys: 5, accepted: 1, aliasRepairs: 1 });
   });
 
-  it("counts a line break with its indentation as one key, and skips what a row wrote", () => {
+  it("never rise when a list gets better", () => {
+    const first = [offer(0, 11)];
+    expect(word("customer_id", [], first).keys).toBe(2);
+    // The same, and the row is the fifth before a letter is typed: taking it there would cost six keys.
+    expect(word("customer_id", [offer(4, 11)], first).keys).toBe(2);
+    // A short row first hides no longer one below it, and a row that ends early is not taken when a later one writes more.
+    expect(word("customers c ON c.id = x", [offer(0, 9), offer(1, 23)]).keys).toBe(3);
+    expect(word("GROUP BY", [], [offer(0, 5)], [offer(0, 8)]).keys).toBe(3);
+  });
+
+  it("count a line break with its indentation as one key, and not what a row wrote", () => {
     expect(typedCharacters("a,\n    b", 0, 8)).toBe(4);
+    expect(writeQuery("a,\n    b", [])).toMatchObject({ characters: 4, keys: 4 });
     const sql = "GROUP BY a";
-    expect(writeQuery(sql, [{ start: 0, end: 5, offers: [none, offer(0, 8)] }, { start: 6, end: 8, offers: [none] }, { start: 9, end: 10, offers: [none] }])).toEqual({ characters: 10, keys: 4, accepted: 1, aliasRepairs: 0 });
+    expect(writeQuery(sql, [{ start: 0, end: 5, offers: [[], [offer(0, 8)]] }, { start: 6, end: 8, offers: [[]] }, { start: 9, end: 10, offers: [[]] }])).toEqual({ characters: 10, keys: 4, accepted: 1, aliasRepairs: 0 });
   });
 
   it("expands a snippet as Monaco writes it", () => {
@@ -235,6 +312,12 @@ describe("a run", () => {
     expect(first.requests.characters).toBe(first.keys.characters);
     expect(first.requests.slow).toBeGreaterThan(0);
     const s = summarize([first]);
+    // `o.status` is typed before FROM names `o`: outside the headline shares, the alias outside both.
+    expect(Object.keys(first.modes.before).sort()).toEqual(["alias", "qualifiedColumn"]);
+    expect(first.modes.typing.qualifiedColumn!.typed.positions).toBe(2 * ("status".length - 1)); // WHERE and GROUP BY
+    expect(first.modes.before.qualifiedColumn!.typed.positions).toBe("status".length - 1);
+    expect(s.beforeFirst).toBe(100);
+    expect(summarize([{ ...first, modes: { ...first.modes, before: {} } }])).toMatchObject({ typedFirst: s.typedFirst, startFirst: s.startFirst, beforeFirst: 0 });
     expect(s.startFirst).toBeGreaterThanOrEqual(s.startTop5);
     expect(s.typedFirst).toBeGreaterThanOrEqual(s.typedTop5);
     expect(first.wrongIntended.map((x) => x.row)).toContain('keyword IS NULL → "IS NULL"');

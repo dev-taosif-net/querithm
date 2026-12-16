@@ -5,10 +5,17 @@ import type { ListRow } from "../../../src/editor/completion/list";
 import type { EngineCorpus } from "./corpus";
 import { Judge, type Match } from "./judge";
 import { answerFor, ask, listAt, replayEngine, trigger, type Asked, type Place, type ReplayEngine, type Tier2Answer } from "./replay";
-import { readStatement, type Statement, type Word, type WordKind } from "./statement";
+import { namedLater, readStatement, type Statement, type Word, type WordKind } from "./statement";
 
 /** Typing at the end (nothing after the cursor), or a select item retyped with the rest of the statement standing. */
 export type Mode = "typing" | "editing";
+
+/**
+ * Where a position counts. `before`: typed from the left, the word names a table the statement names only later (the select
+ * list before its FROM), so nothing tells the list about it; kept apart from the accuracy shares, and what column-first
+ * completion (slice 4) is judged by.
+ */
+export type Bucket = Mode | "before";
 
 /** What tier 2 is asked for one word: the text around it, and from which length of it on the product would ask. */
 export interface Tier2Request { doc: string; head: string; word: string; tail: string; from: number }
@@ -100,7 +107,7 @@ export interface EngineScore {
   label: string;
   queries: number;
   words: number;
-  modes: Record<Mode, ModeScore>;
+  modes: Record<Bucket, ModeScore>;
   keys: Keys;
   /** The intended row inserts something else than the query needs: one case per word and row. */
   wrongIntended: Case[];
@@ -126,40 +133,40 @@ export function typedCharacters(text: string, from: number, to: number): number 
   return n;
 }
 
-/** What the list gave at each length of a word: the place of the first right row among the top five, and what it writes. */
-export interface Offer { rank: number; match: Match | null }
+/** A right row among the first five of a list: its place, and what it writes. */
+export interface Offer { rank: number; match: Match }
 
-/** The end of the word or of the text a row writes, and the keys it took. */
-export interface Step { end: number; keys: number; accepted: boolean; aliasRepair: boolean }
+/** A word as it is typed: `offers[k]` are the right rows with k letters typed. */
+export interface TypedWord { start: number; end: number; offers: readonly (readonly Offer[])[] }
 
 /**
- * How a user writes a word (§14 #43): types it letter by letter, and takes the right row as soon as it is the first
- * (Tab, one key) or, with the arrow keys, when it is among the first five (one key per row — no row is focused at first —
- * and one to accept), if that is fewer keys than typing what the row writes. `offers[k]`: the list with k letters typed.
+ * The fewest keys that write the query (§14 #43): a letter is one; the first row is taken with Tab (one), another of the
+ * first five with the arrow keys (one per row — no row is focused at first — and one to accept), and then what its text
+ * needs put right. Worked out from the end over every way to write the rest, so a better list never costs more. (A user
+ * who takes the right row the moment it shows pays for a row further down what one more letter would have saved.)
  */
-export function writeWord(text: string, start: number, end: number, offers: readonly Offer[]): Step {
-  for (let k = 0; k < offers.length; k++) {
-    const { rank, match } = offers[k];
-    if (rank < 0 || !match) continue;
-    const cost = (rank === 0 ? 1 : rank + 2) + match.repair;
-    if (cost < typedCharacters(text, start + k, match.end)) return { end: match.end, keys: k + cost, accepted: true, aliasRepair: match.alias };
+export function writeQuery(text: string, words: readonly TypedWord[]): Keys {
+  const at = new Map(words.map((w) => [w.start, w]));
+  /** From each place on: the keys, the row taken there (after its letters), and the place after that step. */
+  const rest: { keys: number; taken?: Match; next: number }[] = new Array(text.length + 1);
+  rest[text.length] = { keys: 0, next: text.length };
+  for (let i = text.length - 1; i >= 0; i--) {
+    let next = i + 1;
+    if (text[i] === "\n") while (next < text.length && text[next] === " ") next++;
+    let best: (typeof rest)[number] = { keys: 1 + rest[next].keys, next };
+    at.get(i)?.offers.forEach((offers, letters) => {
+      for (const { rank, match } of offers) {
+        const keys = letters + (rank === 0 ? 1 : rank + 2) + match.repair + rest[match.end].keys;
+        if (keys < best.keys) best = { keys, taken: match, next: match.end };
+      }
+    });
+    rest[i] = best;
   }
-  return { end, keys: typedCharacters(text, start, end), accepted: false, aliasRepair: false };
-}
-
-/** Writes a whole query: the words' steps, and every other character typed. */
-export function writeQuery(text: string, words: readonly { start: number; end: number; offers: readonly Offer[] }[]): Keys {
-  const keys: Keys = { characters: typedCharacters(text, 0, text.length), keys: 0, accepted: 0, aliasRepairs: 0 };
-  let at = 0;
-  for (const w of words) {
-    if (w.start < at) continue; // a row wrote it already
-    const s = writeWord(text, w.start, w.end, w.offers);
-    keys.keys += typedCharacters(text, at, w.start) + s.keys;
-    if (s.accepted) keys.accepted++;
-    if (s.aliasRepair) keys.aliasRepairs++;
-    at = s.end;
+  const keys: Keys = { characters: typedCharacters(text, 0, text.length), keys: rest[0].keys, accepted: 0, aliasRepairs: 0 };
+  for (let i = 0; i < text.length; i = rest[i].next) {
+    const taken = rest[i].taken;
+    if (taken) { keys.accepted++; if (taken.alias) keys.aliasRepairs++; }
   }
-  keys.keys += typedCharacters(text, at, text.length);
   return keys;
 }
 
@@ -170,7 +177,7 @@ const VISIBLE_ROWS = 12;
 export function score(corpus: EngineCorpus, from: readonly number[], answers: Tier2Answers, snippets: Snippet[]): EngineScore {
   const e = replayEngine(corpus, snippets);
   const out: EngineScore = {
-    engine: corpus.schema.engine, label: corpus.label, queries: corpus.queries.length, words: 0, modes: { typing: {}, editing: {} },
+    engine: corpus.schema.engine, label: corpus.label, queries: corpus.queries.length, words: 0, modes: { typing: {}, editing: {}, before: {} },
     keys: { characters: 0, keys: 0, accepted: 0, aliasRepairs: 0 }, wrongIntended: [], wrongTop: [], topRows: 0, wrongTopRows: 0,
     requests: { characters: 0, slow: 0, fast: 0, afterSpace: 0 }, tier1Ms: [], listMs: [], tier2Ms: answers.ms,
   };
@@ -185,14 +192,15 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
   for (const q of corpus.queries) {
     const st = readStatement(q.sql, corpus.dialect, corpus.schema);
     const judge = new Judge(st, corpus.schema);
-    const typed: { start: number; end: number; offers: Offer[] }[] = [];
+    const typed: TypedWord[] = [];
     const capped = new Set<number>();
     for (const s of spots(st)) {
       const w = s.word;
-      const kind: KindScore = (out.modes[s.mode][w.kind] ??= { start: count(), typed: count() });
+      const bucket: Bucket = s.mode === "typing" && namedLater(st, w) ? "before" : s.mode;
+      const kind: KindScore = (out.modes[bucket][w.kind] ??= { start: count(), typed: count() });
       const given = from[spot++] < 0 ? [] : (answers.answers[request++] ?? []).map((a): Tier2Answer => ({ length: a.length, items: a.items.map((i) => answers.items[i]) }));
       if (s.mode === "typing") { out.words++; if (given.length > 1) capped.add(w.start); }
-      const offers: Offer[] = [];
+      const offers: Offer[][] = [];
       for (let k = 0; k < s.text.length; k++) {
         const c = k === 0 ? kind.start : kind.typed;
         c.positions++;
@@ -202,23 +210,23 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
         const t1 = performance.now();
         const rows = a.open ? listAt(e, a, answerFor(given, s.text, k)) : [];
         if (a.called) { out.tier1Ms.push(t1 - t0); out.listMs.push(performance.now() - t1); }
-        if (!a.open) { c.closed++; offers.push({ rank: -1, match: null }); continue; }
-        if (!rows.length) { c.empty++; offers.push({ rank: -1, match: null }); continue; }
-        let offer: Offer = { rank: -1, match: null };
-        for (let i = 0; i < Math.min(5, rows.length) && offer.rank < 0; i++) {
-          const match = judge.match(rows[i], w);
-          if (match) offer = { rank: i, match };
-        }
-        offers.push(offer);
-        if (offer.rank === 0) c.first++;
-        if (offer.rank >= 0) c.top5++;
+        const right: Offer[] = [];
+        offers.push(right);
+        if (!a.open) { c.closed++; continue; }
+        if (!rows.length) { c.empty++; continue; }
+        rows.slice(0, 5).forEach((row, rank) => {
+          const match = judge.match(row, w);
+          if (match) right.push({ rank, match });
+        });
+        if (right[0]?.rank === 0) c.first++;
+        if (right.length) c.top5++;
         // The two kinds of wrong insertion.
         const at = `${lineBefore(p.head)}${p.typed}|`;
         for (const row of rows.slice(0, VISIBLE_ROWS)) {
           if (judge.intends(row, w) && !judge.match(row, w)) note("wrongIntended", `${q.id}|${w.at}|${rowText(row)}`, { query: q.id, at, row: rowText(row), why: `the query needs ${s.text}` });
         }
         out.topRows++;
-        const why = offer.rank === 0 ? null : judge.problem(rows[0], w, s.tail === "");
+        const why = right[0]?.rank === 0 ? null : judge.problem(rows[0], w, s.tail === "");
         if (why) { out.wrongTopRows++; note("wrongTop", `${rowText(rows[0])}|${why}`, { query: q.id, at, row: rowText(rows[0]), why }); }
       }
       if (s.mode === "typing") typed.push({ start: w.start, end: w.end, offers });
@@ -282,55 +290,64 @@ export function countRequests(e: ReplayEngine, sql: string, capped: ReadonlySet<
 
 // ---- summary ----
 
-const share = (part: number, whole: number): number => (whole ? Math.round((1000 * part) / whole) / 10 : 0);
+const share = (part: number, whole: number): number => (whole ? Math.round((10_000 * part) / whole) / 100 : 0);
 /** Keywords start after an operand, where the product opens no list by design: the word-start shares are the names'. */
 const startsCounted = (kind: WordKind): boolean => kind !== "keyword";
+/** An alias before its FROM is the user's own invention: no list can hold it. */
+const guessable = (kind: WordKind): boolean => kind !== "alias";
 
 export interface Summary {
   /** Percent of the names' word starts, and of typed positions, where the right row is not the first / not in the top five. */
   startFirst: number; startTop5: number; typedFirst: number; typedTop5: number;
+  /** The same for a column typed before its FROM, from its first letter on. */
+  beforeFirst: number; beforeTop5: number;
+  /** Percent of the lists asked for that have no row. */
+  empty: number;
   /** Keys pressed as a percentage of the characters. */
   keys: number;
-  empty: number;
   wrongIntended: number;
   wrongTop: number;
   requests: number;
 }
 
+const kinds = (m: ModeScore): [WordKind, KindScore][] => Object.entries(m) as [WordKind, KindScore][];
+
 export function summarize(scores: readonly EngineScore[]): Summary {
-  const start = count(), typed = count();
+  const start = count(), typed = count(), before = count(), all = count();
   let keys = 0, characters = 0, intended = 0, wrongTop = 0, sent = 0, sentOver = 0;
   for (const s of scores) {
-    for (const mode of Object.values(s.modes)) {
-      for (const [kind, k] of Object.entries(mode) as [WordKind, KindScore][]) {
-        if (startsCounted(kind)) add(start, k.start);
-        else start.empty += k.start.empty;
-        add(typed, k.typed);
-      }
+    for (const [kind, k] of [...kinds(s.modes.typing), ...kinds(s.modes.editing)]) {
+      if (startsCounted(kind)) add(start, k.start);
+      add(typed, k.typed);
+      add(all, k.start); add(all, k.typed);
     }
+    for (const [kind, k] of kinds(s.modes.before)) if (guessable(kind)) add(before, k.typed);
     keys += s.keys.keys; characters += s.keys.characters;
     intended += s.wrongIntended.length; wrongTop += s.wrongTopRows;
     sent += s.requests.slow; sentOver += s.requests.characters;
   }
+  const misses = (c: Count, hits: "first" | "top5"): number => share(c.positions - c[hits], c.positions);
   return {
-    startFirst: share(start.positions - start.first, start.positions), startTop5: share(start.positions - start.top5, start.positions),
-    typedFirst: share(typed.positions - typed.first, typed.positions), typedTop5: share(typed.positions - typed.top5, typed.positions),
-    keys: share(keys, characters), empty: start.empty + typed.empty, wrongIntended: intended, wrongTop, requests: sentOver ? Math.round((1000 * sent) / sentOver) : 0,
+    startFirst: misses(start, "first"), startTop5: misses(start, "top5"), typedFirst: misses(typed, "first"), typedTop5: misses(typed, "top5"),
+    beforeFirst: misses(before, "first"), beforeTop5: misses(before, "top5"),
+    empty: share(all.empty, all.positions - all.closed), keys: share(keys, characters), wrongIntended: intended, wrongTop,
+    requests: sentOver ? Math.round((1000 * sent) / sentOver) : 0,
   };
 }
 
-/** Hit shares per kind of position, both modes together: `[positions, first %, top five %, no list %]`. */
+/** Hit shares per kind of position (both modes together; `…, before FROM` apart): `[positions, first %, top five %, no list %]`. */
 export function byKind(scores: readonly EngineScore[]): Record<string, { start: number[]; typed: number[] }> {
-  const all = new Map<WordKind, KindScore>();
+  const all = new Map<string, KindScore>();
   for (const s of scores) {
-    for (const mode of Object.values(s.modes)) {
-      for (const [kind, k] of Object.entries(mode) as [WordKind, KindScore][]) {
-        const t = all.get(kind) ?? { start: count(), typed: count() };
+    for (const [bucket, mode] of Object.entries(s.modes)) {
+      for (const [kind, k] of kinds(mode)) {
+        const name = bucket === "before" ? `${kind}, before FROM` : kind;
+        const t = all.get(name) ?? { start: count(), typed: count() };
         add(t.start, k.start); add(t.typed, k.typed);
-        all.set(kind, t);
+        all.set(name, t);
       }
     }
   }
-  const line = (c: Count): number[] => [c.positions, share(c.first, c.positions), share(c.top5, c.positions), share(c.closed + c.empty, c.positions)];
+  const line = (c: Count): number[] => [c.positions, ...[c.first, c.top5, c.closed + c.empty].map((n) => Math.round(share(n, c.positions) * 10) / 10)];
   return Object.fromEntries([...all].sort(([a], [b]) => a.localeCompare(b)).map(([kind, k]) => [kind, { start: line(k.start), typed: line(k.typed) }]));
 }
