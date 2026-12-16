@@ -1176,6 +1176,7 @@ class Builder {
       // items that write a whole `t ON …` cannot stand there.
       if (this.ctx.opensQuery) this.cands.push({ label: "SELECT", kind: "keyword", group: 0, lead: true, match: ["SELECT"], usageKeys: ["select"] });
       for (const c of this.ctx.ctes) this.cands.push(this.withAlias({ label: c.name, kind: "cte", detail: "CTE", group: 1, insertText: this.src(c.name, c.quoted) }, c.name));
+      this.writtenAliases();
     }
     const idx = this.idx;
     if (!idx) return;
@@ -1188,6 +1189,20 @@ class Builder {
         this.cands.push({ label: "DUAL", kind: "table", detail: "SYS · one row (DUMMY)", group: 6 });
       }
       this.keywords(tableContextKeywords(this.dialect), 8);
+    }
+  }
+
+  /**
+   * `UPDATE | SET … FROM cust o`, `DELETE | FROM cust o`: the aliases the statement's FROM has already. SQL Server and MySQL
+   * take them for the table to write (MySQL in DELETE only), and a table the alias starts would be another one: every row of
+   * `orders` was written where `o` was meant.
+   */
+  private writtenAliases(): void {
+    const { clause, tablesInScope, prefixStart } = this.ctx;
+    if (!(this.dialect === "tsql" && clause === "update") && !((this.dialect === "tsql" || this.dialect === "mySql") && clause === "delete")) return;
+    for (const t of tablesInScope) {
+      if (!t.alias || t.isDerived || t.offset === undefined || t.offset <= prefixStart) continue;
+      this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${t.schema ? `${t.schema}.${t.name}` : t.name}`, group: 0, fit: "fits", insertText: this.refText(t) });
     }
   }
 

@@ -378,6 +378,33 @@ describe("the whole word typed", () => {
     expect(wrong).toEqual([]);
   });
 
+  // Review of 2026-12-16: Tab made `UPDATE o SET … FROM visits o` write every row of `orders`.
+  each("the alias the FROM has already is the table an UPDATE or DELETE writes, in both tiers", (e) => {
+    const N = (n: string) => (e.dialect === "oracle" ? n.toUpperCase() : n);
+    const schema = buildSchemaIndex({ profileId: "p", database: "lab", status: "fresh", fks: [], objects: ["orders", "visits"].map((n, i) => ({ id: i + 1, schema: e.schema, name: N(n), kind: "table" as const, columns: [{ name: N("id"), type: "int", nullable: false, identity: false, computed: false, pk: true, ordinal: 1 }] })) }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    const read = (marked: string) => {
+      const offset = marked.indexOf("|"), text = marked.replace("|", "");
+      const result = complete({ text, offset, dialect: e.dialect, engine: e.engine, schema });
+      const tier2 = [{ label: N("orders"), kind: "table" }] as CompletionItem[];
+      const { rows } = mergeTiers({ text, offset, result, range: wordRange(text, offset, e.dialect, result.context), tier2, schema, keywordText: (l) => l });
+      return { tier1: result.items, merged: [...rows.values()].sort((x, y) => (x.sortText! < y.sortText! ? -1 : 1)) };
+    };
+    const updates = ["UPDATE o| SET id = 1 FROM visits o WHERE o.id = 1", "SELECT 1 FROM orders;\nUPDATE o| SET id = 1 FROM visits o"];
+    const deletes = ["DELETE o| FROM visits o WHERE o.id = 1", "DELETE a, o| FROM visits o, orders a", "SELECT 1 FROM orders;\nDELETE o| FROM visits o JOIN orders x ON x.id = o.id"];
+    const takes = e.dialect === "tsql" ? [...updates, ...deletes] : e.dialect === "mySql" ? deletes : [];
+    for (const marked of [...updates, ...deletes]) {
+      const { tier1, merged } = read(marked);
+      if (takes.includes(marked)) {
+        expect(tier1[0], marked).toMatchObject({ label: "o", kind: "alias" });
+        expect(merged[0].label, `${marked} merged`).toBe("o");
+      } else expect(tier1.some((i) => i.kind === "alias"), marked).toBe(false); // the engine writes a table there, never an alias
+    }
+    // An alias of another query, or of the next statement, is none of this one's.
+    for (const marked of ["UPDATE o| SET id = (SELECT 1 FROM visits o)", "DELETE FROM o| WHERE id IN (SELECT id FROM visits o)", "DELETE o|;\nSELECT 1 FROM visits o"]) {
+      expect(read(marked).tier1.some((i) => i.kind === "alias"), marked).toBe(false);
+    }
+  });
+
   each("of two tables in scope the one whose whole name is typed, and its columns, before a longer one's", (e) => {
     for (const [sql, own, other] of [["SELECT 1 FROM visits v, wards vv WHERE v|", "v.id", "vv.id"], ["SELECT v| FROM visits v, wards vv", "v.id", "vv.id"]]) {
       const l = labels(e, sql);
