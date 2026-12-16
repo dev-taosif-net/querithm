@@ -14,7 +14,7 @@ before done, `/review-fix`, and open items written down.
 |---|---|---|
 | 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench 2026-12-15, two runs: #24 43–45 ms, 24.mysql 9–10 ms, 24.oracle 12–16 ms, target 120) |
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
-| 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Planned |
+| 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Done 2026-12-16 (server engines' integration cases not run: Docker down) |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
@@ -524,3 +524,37 @@ snapshot, so ten tabs hold the schema once.
 **Result.** 12.5 MB of JSON, read in 477 ms and written in 33 ms, parsed in 35–92 ms, 17 MB of the webview's heap; the sidecar
 keeps 80 MB. Tier 1 `FROM |` p50 1.6–1.9 ms (the names are sorted ahead, about 65 ms); tier 2 p95 at most 84 ms on every
 engine. Details of 200 tables take 9 ms. What is left is in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata).
+
+## Slice 1c — result sources: joins and aliases
+
+**Before.** Oracle and DuckDB predicted origins for `SELECT … FROM one_table` only, so every joined result was read-only
+there; on every engine a table named twice refused the edit, whatever the output columns were.
+
+**Measured first** (scratch probe on the bundled DuckDB 1.5.6 and SQLite 3.53):
+
+| | DuckDB | SQLite |
+|---|---|---|
+| Result names of a join | as the tables spell them, equal names repeated unchanged | the driver names origins |
+| `t.*` beside `USING (id)` | all of t's columns | all of t's columns; after a FULL JOIN `id` has no origin, after a RIGHT JOIN an unqualified `id` is the right side's |
+| `*` beside `USING (id)` | `id` once | `id` once |
+| `(m.name)`, `m.name COLLATE x`, `CAST(m.name AS TEXT)` | computed here | traced to m.name; no origin; no origin |
+| A select-list subquery | computed here | traced to its column |
+| A view | not traced | **the tables under it**, both sides of a self-join alike |
+| A temporary table named like the file's | hides it | hides it; the driver names the database (`temp`) |
+
+**Design.**
+
+- `StatementStructure` (`StatementScope.Structure`, read on first use) gives a statement's query levels, set operands,
+  clauses, select items and FROM lists with their joins; what it does not know is marked (`Unread`, `TableModifier`), and
+  a tracer that needs the whole text understood predicts nothing then.
+- `ResultTracer` predicts the origins from it for Oracle and DuckDB; each engine passes how a name becomes a snapshot
+  object (synonyms, dictionary, catalogs, ROWID). The hand-written FROM readers are gone.
+- `ResultShape` (moved from the contract) builds the scope only for a statement that repeats a table name.
+
+**Tests.** `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
+DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
+the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables), and an
+integration case per server engine beside its grid-edit ones (not run: Docker is down,
+[OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). Seven older cases expected a refusal that slice 1c lifts (a
+self-join or a subquery beside the table, every output column from one alias); each now selects a column of the other side
+instead, and the lifted shape is a case of `JoinedResultTests`.

@@ -453,7 +453,7 @@ public sealed class ClickHouseLanguageService : IDialectService
 
     static PgCompletionRules CreateRules(string key, string database, IReadOnlyList<SnapObject> builtins) => new()
     {
-        Id = "clickhouse:" + key, DocumentKey = "clickhouse", StarExpressions = true, BuiltinRoutines = builtins,
+        Id = "clickhouse:" + key, Dialect = Dialect.ClickHouse, DocumentKey = "clickhouse", StarExpressions = true, BuiltinRoutines = builtins,
         // Database, table and column names are case-sensitive in ClickHouse, quoted or not.
         Names = StringComparer.Ordinal, FoldsUnquoted = false, ExactRelationNames = true, DefaultSchema = database,
         IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,

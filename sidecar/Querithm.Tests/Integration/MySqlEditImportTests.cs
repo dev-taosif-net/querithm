@@ -225,6 +225,30 @@ public sealed class MySqlEditImportTests
 
     [IntegrationTheory]
     [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task A_self_join_shown_by_one_alias_is_editable_and_a_view_over_one_is_not(string product)
+    {
+        // Completion Phase 2 slice 1c. b is the row shown, a only picks it. A view's columns come back with the table under it
+        // (org_table), so next_names would look like one table's: row 1's key beside row 2's name.
+        var (h, _, sid) = await OpenWithAsync(product, Orders + "CREATE OR REPLACE VIEW e_next_names AS SELECT a.id, b.name FROM e_orders a JOIN e_orders b ON b.id = a.id + 1;");
+        await using var _ = h;
+        var (_, _, self) = await Run(h, sid, "SELECT b.id, b.name FROM e_orders a JOIN e_orders b ON b.id = a.id + 1 ORDER BY b.id");
+        Assert.True(EditOf(h, self).Editable, EditOf(h, self).Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = self,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("2")], Changes = new() { ["name"] = V("zwei") }, Original = new() { ["name"] = V("two") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal("one,zwei,three", await ScalarAsync(product, "SELECT GROUP_CONCAT(name ORDER BY id) FROM e_orders"));
+        foreach (var sql in new[] { "SELECT * FROM e_next_names", "SELECT o.id, v.name FROM e_orders o JOIN e_next_names v ON v.id = o.id" })
+        {
+            var (_, _, view) = await Run(h, sid, sql);
+            Assert.Equal($"Read-only: {Db(product)}.e_next_names is a view", EditOf(h, view).Reason);
+        }
+    }
+
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
     public async Task Keys_must_be_proven_and_a_self_join_is_read_only(string product)
     {
         var (h, _, sid) = await OpenWithAsync(product, """

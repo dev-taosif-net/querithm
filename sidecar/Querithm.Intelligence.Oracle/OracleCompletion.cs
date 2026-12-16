@@ -294,7 +294,7 @@ public static class OracleCompletion
 
     static PgCompletionRules Create(string s) => new()
     {
-        Id = $"oracle:{s}", AliasHasSchema = true, DocumentKey = "oracle", ReleaseThread = static () => _last = null, Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = w => w.ToUpperInvariant(), DefaultSchema = s,
+        Id = $"oracle:{s}", Dialect = Dialect.Oracle, AliasHasSchema = true, DocumentKey = "oracle", ReleaseThread = static () => _last = null, Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = w => w.ToUpperInvariant(), DefaultSchema = s,
         SearchPath = [Public], IsReserved = OracleKeywords.IsReserved, IsPlain = OracleIdentifiers.CanBeBare, DollarBodiesAreCode = false,
         Tokenize = Tokenize, Statements = Statements, StartsUnit = StartsUnit, PartitionClauses = true, TempTablesApart = false, Unquote = Unquote, Delimit = d => "\"" + d + "\"", NamedArguments = true,
         StringOpen = Unterminated, MemberRoutines = Members, RoutineLabel = Label, EndsFromItem = EndsFromItem, SetOperators = SetOperators,

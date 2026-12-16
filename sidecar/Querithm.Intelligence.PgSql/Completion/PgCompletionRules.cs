@@ -29,6 +29,11 @@ public sealed class PgCompletionRules
 {
     /// <summary>Distinguishes the document cache of each dialect (a docId can move between connections).</summary>
     public required string Id { get; init; }
+    /// <summary>
+    /// The grammar the statement structure reads (<see cref="Structure.StatementStructure"/>: which words open a clause, what a
+    /// column reference may look like). TiDB reads MySQL's, CockroachDB PostgreSQL's with its own words.
+    /// </summary>
+    public Dialect Dialect { get; init; } = Dialect.Pg;
     /// <summary>How names compare once read from the text: exact after folding (PostgreSQL), or case-insensitively.</summary>
     public required StringComparer Names { get; init; }
     /// <summary>Unquoted identifiers fold to lower case (PostgreSQL); otherwise they keep the case they were typed in.</summary>
@@ -352,7 +357,7 @@ public sealed class PgCompletionRules
 
     static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest, bool cockroach = false) => new()
     {
-        Id = id, DocumentKey = cockroach ? "crdb" : "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = schema, SearchPath = rest,
+        Id = id, Dialect = cockroach ? Dialect.CockroachDb : Dialect.Pg, DocumentKey = cockroach ? "crdb" : "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = schema, SearchPath = rest,
         Fold = cockroach ? FoldCockroach : FoldAsciiLower, Unquote = cockroach ? UnquoteCockroach : PgIdent.UnquoteDoubleQuoted,
         // Phase 1 item 6: pg_catalog's functions (signature help) and pg_catalog / information_schema relations.
         BuiltinRoutines = PgCatalogRoutines, SystemRelations = PgCatalogRelations, UnqualifiedSystemSchemas = PgUnqualified,

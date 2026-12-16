@@ -595,7 +595,7 @@ public class DuckDbIntegrationTests
 
         var (_, _, plain) = await h.RunAsync(sid, "SELECT id, v FROM t");
         Assert.True(EditOf(plain).Editable, EditOf(plain).Reason);
-        var (_, _, self) = await h.RunAsync(sid, "SELECT a.id, a.v FROM t a JOIN t b ON b.id = a.id + 1");
+        var (_, _, self) = await h.RunAsync(sid, "SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id + 1");
         Assert.False(EditOf(self).Editable);
         Assert.Equal("Read-only: the same table (t) appears more than once in the query", EditOf(self).Reason);
         var (_, _, union) = await h.RunAsync(sid, "SELECT id, v FROM t UNION ALL SELECT id, v FROM u");

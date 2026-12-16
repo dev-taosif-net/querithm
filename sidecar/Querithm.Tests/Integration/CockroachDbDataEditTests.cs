@@ -158,6 +158,31 @@ public class CockroachDbDataEditTests
     }
 
     [IntegrationFact]
+    public async Task A_self_join_shown_by_one_alias_is_editable_and_a_view_over_one_is_not()
+    {
+        // Completion Phase 2 slice 1c: b is the row shown, a only picks it. A view is planned as its query, whose columns
+        // name the table under it: row 1's key beside row 2's name.
+        var (h, p, sid, s) = await SetupAsync();
+        await using var _ = h;
+        await Ok(h, sid, $"CREATE VIEW {s}.next_names AS SELECT a.id, b.name FROM {s}.q_edit a JOIN {s}.q_edit b ON b.id = a.id + 1");
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+        var (exec, edit) = await SelectAsync(h, sid, $"SELECT b.id, b.name FROM {s}.q_edit a JOIN {s}.q_edit b ON b.id = a.id + 1 ORDER BY b.id");
+        Assert.True(edit.Editable, edit.Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("2")], Token = await Token(h, sid, exec, "2"), Changes = new() { ["name"] = V("zwei") }, Original = new() { ["name"] = V("two") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal("one,zwei,three", await Scalar(h, sid, $"SELECT string_agg(name, ',' ORDER BY id) FROM {s}.q_edit"));
+        foreach (var sql in new[] { $"SELECT * FROM {s}.next_names", $"SELECT o.id, v.name FROM {s}.q_edit o JOIN {s}.next_names v ON v.id = o.id" })
+            Assert.Equal($"Read-only: {s}.next_names is a view", (await SelectAsync(h, sid, sql)).Edit.Reason);
+        await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
+    }
+
+    [IntegrationFact]
     public async Task Inside_an_open_transaction_a_savepoint_keeps_the_user_s_work_and_its_own_rows_match_their_token()
     {
         var (h, _, sid, s) = await SetupAsync();

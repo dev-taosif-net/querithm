@@ -719,6 +719,34 @@ public sealed class TiDbIntegrationTests
     }
 
     [IntegrationFact]
+    public async Task A_self_join_shown_by_one_alias_is_editable_and_a_view_over_one_is_not()
+    {
+        // Completion Phase 2 slice 1c, as MySqlEditImportTests has it.
+        var (h, p, sid) = await OpenAsync();
+        await using var _ = h;
+        await ExecAsync("""
+            DROP VIEW IF EXISTS e_next_names; DROP TABLE IF EXISTS e_self;
+            CREATE TABLE e_self (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL); INSERT INTO e_self VALUES (1, 'one'), (2, 'two'), (3, 'three');
+            CREATE VIEW e_next_names AS SELECT a.id, b.name FROM e_self a JOIN e_self b ON b.id = a.id + 1;
+            """);
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = Db, SessionId = sid, Full = true });
+        await WaitSnapshotAsync(h, p, sid, s => s.Objects.Any(o => o.Name == "e_self" && o.Columns != null) && s.Objects.Any(o => o.Name == "e_next_names"));
+        static GridValue V(string t) => new() { Text = t };
+        var (_, _, self) = await Run(h, sid, "SELECT b.id, b.name FROM e_self a JOIN e_self b ON b.id = a.id + 1 ORDER BY b.id");
+        ResultEditInfo EditOf(string exec) => h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == exec).Edit!;
+        Assert.True(EditOf(self).Editable, EditOf(self).Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = self,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("2")], Changes = new() { ["name"] = V("zwei") }, Original = new() { ["name"] = V("two") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal("one,zwei,three", Convert.ToString(await ScalarAsync("SELECT GROUP_CONCAT(name ORDER BY id) FROM e_self"), CultureInfo.InvariantCulture));
+        var (_, _, view) = await Run(h, sid, "SELECT * FROM e_next_names");
+        Assert.Equal($"Read-only: {Db}.e_next_names is a view", EditOf(view).Reason);
+    }
+
+    [IntegrationFact]
     public async Task A_csv_imports_and_a_failure_leaves_nothing_behind()
     {
         var (h, p, sid) = await OpenAsync();

@@ -78,15 +78,10 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) =>
         throw new ArgumentException("A DuckDB database is picked with the file dialog, not read from a connection string.");
 
-    /// <summary>The driver reports no base table or column: origins are predicted from the statement's tokens.</summary>
-    /// <summary>
-    /// The origins already refuse every shape but one plain table; this names why for a self-join, a set operator, or a
-    /// table of another catalog than the session's.
-    /// </summary>
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) =>
-        ResultShape.EditRefusal(Querithm.Intelligence.PgSql.PgResultShape.Shape(DuckDbTokenizer.Tokenize(batchText)))
-        ?? DuckDbResultSources.OtherCatalogRefusal(batchText, snapshot);
+    /// <summary>One table read twice, a set operator, or a table of another catalog than the session's.</summary>
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => DuckDbResultSources.EditRefusal(batchText, snapshot);
 
+    /// <summary>The driver reports no base table or column: origins are predicted from the statement's tokens.</summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         snapshot == null || resultInBatch != 0 ? TracedOrigins.None
             : DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList());

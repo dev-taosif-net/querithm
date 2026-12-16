@@ -111,10 +111,10 @@ public class EditAuditTests
     [Theory]
     [InlineData("SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id + 1", "the same table (t) appears more than once in the query")]
     // public.t and t: the check compares the table part, so it errs on the safe side (as it does for "T" against t).
-    [InlineData("SELECT a.id, a.v FROM public.t a, t b WHERE b.id = a.id", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT a.id, b.v FROM public.t a, t b WHERE b.id = a.id", "the same table (t) appears more than once in the query")]
     [InlineData("SELECT * FROM (t a JOIN \"T\" b ON true)", "the same table (t) appears more than once in the query")]
     [InlineData("SELECT * FROM (t a JOIN t b ON true)", "the same table (t) appears more than once in the query")]
-    [InlineData("WITH x AS (SELECT id FROM t) SELECT t.id, t.v FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
+    [InlineData("WITH x AS (SELECT id FROM t) SELECT x.id, t.v FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
     [InlineData("SELECT id, v FROM t UNION ALL SELECT id, v FROM u", "the query combines several queries (UNION)")]
     [InlineData("SELECT id FROM t EXCEPT SELECT id FROM u", "the query combines several queries (EXCEPT)")]
     [InlineData("SELECT id FROM t INTERSECT SELECT id FROM u", "the query combines several queries (INTERSECT)")]
@@ -179,9 +179,9 @@ public class EditAuditTests
     // join condition), a CTE body, a statement that is not a SELECT or begins with a parenthesis, and the query's own UNION.
     [InlineData("SELECT * FROM (SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id) d", "the same table (t) appears more than once in the query")]
     [InlineData("SELECT d.id FROM (SELECT id FROM t) d JOIN t ON t.id = d.id", "the same table (t) appears more than once in the query")]
-    [InlineData("SELECT a.id FROM t a JOIN u b ON b.id IN (SELECT id FROM t)", "the same table (t) appears more than once in the query")]
-    [InlineData("SELECT a.id FROM t a, LATERAL (SELECT id FROM t WHERE id > a.id) b", "the same table (t) appears more than once in the query")]
-    [InlineData("WITH x AS (SELECT id FROM t WHERE id IN (SELECT id FROM u)) SELECT t.id FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT id FROM t a JOIN u b ON b.id IN (SELECT id FROM t)", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT b.id, a.v FROM t a, LATERAL (SELECT id FROM t WHERE id > a.id) b", "the same table (t) appears more than once in the query")]
+    [InlineData("WITH x AS (SELECT id FROM t WHERE id IN (SELECT id FROM u)) SELECT x.id FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
     [InlineData("(SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id)", "the same table (t) appears more than once in the query")]
     [InlineData("((SELECT a.id FROM t a JOIN t b ON b.id = a.id))", "the same table (t) appears more than once in the query")]
     [InlineData("DELETE FROM t WHERE id IN (SELECT id FROM t) RETURNING *", "the same table (t) appears more than once in the query")]
@@ -202,7 +202,8 @@ public class EditAuditTests
         Assert.Equal(reason, SqliteResultShape.EditRefusal(sql));
 
     [Theory]
-    [InlineData("SELECT a.id FROM t a JOIN t b ON b.id = a.id", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id", "the same table (t) appears more than once in the query")]
+    [InlineData("FROM t a JOIN t b ON b.id = a.id", "the same table (t) appears more than once in the query")]
     [InlineData("FROM t UNION ALL FROM t2", "the query combines several queries (UNION)")]
     public void Duckdb_names_the_reason_too(string sql, string reason) =>
         Assert.Equal(reason, new DuckDbProvider().ResultEditRefusal(sql, 0, null));

@@ -200,7 +200,7 @@ public sealed class CockroachDbProvider : IDbProvider
     /// <summary>CockroachDB's first user descriptor id, and where its virtual catalog tables' ids begin (v26.2).</summary>
     const uint FirstUserId = 100, FirstVirtualId = 4_000_000_000;
 
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => _pg.ResultEditRefusal(batchText, resultInBatch, snapshot);
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.PgResultShape.CockroachEditRefusal(batchText, snapshot);
 
     /// <summary>A 40003 (result is ambiguous) from a COMMIT or from a statement that committed on its own.</summary>
     public bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException || ex is PostgresException { SqlState: CockroachDbErrors.AmbiguousResult };

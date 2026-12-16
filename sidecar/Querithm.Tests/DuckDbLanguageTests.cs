@@ -90,17 +90,19 @@ public class DuckDbLanguageTests
     [InlineData("SELECT * FROM t", "id,v")]
     [InlineData("FROM t WHERE id > 1", "id,v")]
     [InlineData("SELECT v, id FROM main.t ORDER BY id", "v,id")]
-    [InlineData("SELECT x.v AS w, x.* FROM t x LIMIT 5", "v,id,v")]
+    [InlineData("SELECT x.v AS w, x.* FROM t x LIMIT 5", "v,id,v", "w,id,v")]
     [InlineData("SELECT \"V\", id + 1 FROM \"T\";", "v,-")]
     // catalog.schema.table with the session's own catalog (the snapshot's database) is the same table.
     [InlineData("SELECT * FROM db.main.t", "id,v")]
     [InlineData("SELECT id, v FROM \"DB\".\"main\".\"t\" WHERE id > 1", "id,v")]
     [InlineData("SELECT x.v, id FROM db.main.t AS x ORDER BY id", "v,id")]
     [InlineData("FROM db.main.t", "id,v")]
-    public void Origins_are_predicted_for_plain_single_table_selects(string sql, string expected)
+    // A WITH list beside the table it does not touch.
+    [InlineData("WITH x AS (SELECT 1) SELECT * FROM t", "id,v")]
+    public void Origins_are_predicted_for_plain_single_table_selects(string sql, string expected, string? names = null)
     {
         var want = expected.Split(',');
-        var origins = DuckDbResultSources.Predict(sql, Snap(), "main", want.Select((_, i) => $"c{i}").ToList());
+        var origins = DuckDbResultSources.Predict(sql, Snap(), "main", (names ?? expected).Split(','));
         Assert.NotNull(origins);
         Assert.Equal(want, origins!.Select(o => o == null ? "-" : o.Column));
         Assert.All(origins.Where(o => o != null), o => Assert.Equal(7, o!.ObjectId));
@@ -118,7 +120,7 @@ public class DuckDbLanguageTests
     [InlineData("SELECT * FROM temp.main.t")]
     [InlineData("SELECT * FROM x.db.main.t")]
     [InlineData("SELECT u.* FROM t")]
-    [InlineData("WITH x AS (SELECT 1) SELECT * FROM t")]
+    [InlineData("WITH t AS (SELECT 1 AS id, 2 AS v) SELECT * FROM t")]
     public void Anything_else_predicts_nothing(string sql) => Assert.Null(DuckDbResultSources.Predict(sql, Snap(), "main", ["id", "v"]));
 
     [Theory]
@@ -128,15 +130,15 @@ public class DuckDbLanguageTests
     [InlineData("SELECT * FROM t x WHERE x.id IN (SELECT max(k) FROM u GROUP BY g HAVING count(*) > 1)", "id,v")]
     [InlineData("FROM t WHERE v IN ('a', 'b')", "id,v")]
     // An item with parentheses or brackets is an expression: one column without an origin, the others keep theirs.
-    [InlineData("SELECT id, upper(v) AS shout, v FROM t", "id,-,v")]
-    [InlineData("SELECT id, count(*) OVER (PARTITION BY v) AS n FROM t", "id,-")]
-    [InlineData("SELECT id, extract(year FROM now()) AS y, [1, 2] AS l FROM t", "id,-,-")]
-    [InlineData("SELECT id, (SELECT max(k) FROM u) AS m FROM t WHERE v LIKE 'a%'", "id,-")]
+    [InlineData("SELECT id, upper(v) AS shout, v FROM t", "id,-,v", "id,shout,v")]
+    [InlineData("SELECT id, count(*) OVER (PARTITION BY v) AS n FROM t", "id,-", "id,n")]
+    [InlineData("SELECT id, extract(year FROM now()) AS y, [1, 2] AS l FROM t", "id,-,-", "id,y,l")]
+    [InlineData("SELECT id, (SELECT max(k) FROM u) AS m FROM t WHERE v LIKE 'a%'", "id,-", "id,m")]
     [InlineData("SELECT coalesce(v, 'x'), id FROM main.t LIMIT (2)", "-,id")]
-    public void Parentheses_in_conditions_and_items_do_not_cost_the_origins(string sql, string expected)
+    public void Parentheses_in_conditions_and_items_do_not_cost_the_origins(string sql, string expected, string? names = null)
     {
         var want = expected.Split(',');
-        var origins = DuckDbResultSources.Predict(sql, Snap(), "main", want.Select((_, i) => $"c{i}").ToList());
+        var origins = DuckDbResultSources.Predict(sql, Snap(), "main", (names ?? expected).Split(',')); // the name of a computed item without an alias ("-") is not checked
         Assert.NotNull(origins);
         Assert.Equal(want, origins!.Select(o => o == null ? "-" : o.Column));
     }
@@ -174,9 +176,9 @@ public class DuckDbLanguageTests
         Assert.Equal((true, "the columns this query returned are not the ones cached for main.t"), (changed.Stale, changed.Why));
         // A view, a shape that is not plain, an expanding item: nothing newer metadata would change.
         Assert.Equal((false, "main.vw is not a table"), (DuckDbResultSources.Trace("SELECT * FROM vw", snap, "main", ["id"]) is var v ? (v.Stale, v.Why) : default));
-        var join = DuckDbResultSources.Trace("SELECT * FROM t JOIN u USING (id)", snap, "main", ["id", "v"]);
-        Assert.False(join.Stale);
-        Assert.StartsWith("on DuckDB only a plain SELECT from one table can be edited", join.Why);
+        var grouped = DuckDbResultSources.Trace("SELECT id, v FROM t GROUP BY ALL", snap, "main", ["id", "v"]);
+        Assert.False(grouped.Stale);
+        Assert.StartsWith("on DuckDB only a plain SELECT from tables, joined or not, can be edited", grouped.Why);
         Assert.False(DuckDbResultSources.Trace("SELECT COLUMNS('.*') FROM t", snap, "main", ["id", "v"]).Stale);
         // The provider hands it on.
         var p = new Querithm.Providers.DuckDb.DuckDbProvider();

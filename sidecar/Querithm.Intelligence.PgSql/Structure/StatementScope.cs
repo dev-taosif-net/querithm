@@ -49,6 +49,8 @@ public sealed class ScopeItem
     public string? Name => Chain.Count > 0 ? _owner.NameOf(Chain[^1]) : null;
     /// <summary>The qualifier before the name (schema, or database for MySQL), or null.</summary>
     public string? Schema => Chain.Count >= 2 ? _owner.NameOf(Chain[^2]) : SchemaGiven;
+    /// <summary>The name's third part from the end (DuckDB's catalog, SQL's database), or null.</summary>
+    public string? Catalog => Chain.Count >= 3 ? _owner.NameOf(Chain[^3]) : null;
     public string? Alias => AliasIndex >= 0 ? _owner.NameOf(AliasIndex) : null;
 }
 
@@ -73,6 +75,7 @@ public sealed class StatementScope
     readonly bool _recursiveForward;
     readonly bool _stringAliases;
     readonly Func<string, bool> _isReserved;
+    readonly PgCompletionRules _rules;
     readonly List<ScopeItem> _items = [];
     /// <summary>The item of each source, by <see cref="Source.Id"/>.</summary>
     readonly ScopeItem?[] _bySource;
@@ -88,6 +91,7 @@ public sealed class StatementScope
         _base = start;
         _scope = scope;
         _nameOf = nameOf;
+        _rules = rules;
         _aliases = aliases;
         _tables = tables;
         _implicitLateral = rules.ImplicitLateral;
@@ -123,6 +127,36 @@ public sealed class StatementScope
     /// <summary>One past the statement's last token index.</summary>
     int End => _base + _toks.Count;
 
+    // What StatementStructure reads (Phase 2 slice 1c / 1d): the tokens and the facts this scope was built from.
+    internal int First => _base;
+    internal int Last => End;
+    internal Tok TokenAt(int index) => T(index);
+    internal PgCompletionRules Rules => _rules;
+    internal StringComparer AliasNames => _aliases;
+    internal StringComparer TableNames => _tables;
+
+    StatementStructure? _structure;
+
+    /// <summary>
+    /// The statement's query levels, set operands, clauses and select items, read on first use: a reference search or a
+    /// completion request, which needs the FROM items alone, never pays for them.
+    /// </summary>
+    public StatementStructure Structure => _structure ??= new StatementStructure(this);
+
+    /// <summary>The derived table whose '(' is token <paramref name="open"/>.</summary>
+    internal ScopeItem? DerivedAt(int open)
+    {
+        if (_byOpen == null)
+        {
+            _byOpen = [];
+            foreach (var i in _items)
+                if (i.Kind == ScopeItemKind.Derived) _byOpen.TryAdd(i.Inner.Start - 1, i);
+        }
+        return _byOpen.GetValueOrDefault(open);
+    }
+
+    Dictionary<int, ScopeItem>? _byOpen;
+
     internal string NameOf(int index) => _names[index - _base] ??= _nameOf(index);
 
     public IReadOnlyList<ScopeItem> Items => _items;
@@ -135,6 +169,16 @@ public sealed class StatementScope
     /// </summary>
     public static StatementScope Read(IReadOnlyList<PgToken> tokens, int start, int end, PgCompletionRules rules, Func<int, string> nameOf, StringComparer aliases, StringComparer tables) =>
         Read(tokens, static t => t, start, end, rules, nameOf, aliases, tables);
+
+    /// <summary>
+    /// One statement's code tokens (no whitespace or comments) read under <paramref name="rules"/> alone: names as the
+    /// dialect reads them, compared as it compares them.
+    /// </summary>
+    public static StatementScope Read(IReadOnlyList<PgToken> code, PgCompletionRules rules) =>
+        Read(code, 0, code.Count, rules, i => Name(code[i], rules), rules.Names, rules.RelationNames);
+
+    static string Name(PgToken t, PgCompletionRules rules) =>
+        t.Kind == PgTokenKind.QuotedIdent ? rules.Unquote(t.Text) : rules.FoldsUnquoted ? rules.Fold(t.Text) : t.Text;
 
     /// <summary>
     /// <see cref="Read(IReadOnlyList{PgToken}, int, int, PgCompletionRules, Func{int, string}, StringComparer, StringComparer)"/>

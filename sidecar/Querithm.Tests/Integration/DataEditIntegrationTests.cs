@@ -437,7 +437,7 @@ public class DataEditIntegrationTests
         var (h, p, sid) = await SetupAsync(engine);
         await using var _h = h;
         var t = T(engine, "q_plain");
-        var (_, self) = await SelectAsync(h, sid, $"SELECT a.id, a.name FROM {t} a JOIN {t} b ON b.id = a.id + 1");
+        var (_, self) = await SelectAsync(h, sid, $"SELECT a.id, b.name FROM {t} a JOIN {t} b ON b.id = a.id + 1");
         Assert.False(self.Editable);
         Assert.Equal($"Read-only: the same table ({(engine == "mssql" ? "dbo.q_plain" : "q_plain")}) appears more than once in the query", self.Reason);
         var (_, union) = await SelectAsync(h, sid, $"SELECT id, name FROM {t} UNION ALL SELECT id, name FROM {T(engine, "q_edit")}");
@@ -451,6 +451,45 @@ public class DataEditIntegrationTests
         var (_, filtered) = await SelectAsync(h, sid, $"SELECT code, label FROM {T(engine, "q_filtered")}");
         Assert.False(filtered.Editable, string.Join(",", filtered.KeyColumns));
         Assert.Contains("no primary key", filtered.Reason);
+    }
+
+    [IntegrationTheory, MemberData(nameof(Engines))]
+    public async Task A_join_and_a_self_join_shown_by_one_alias_are_editable_and_write_the_row_shown(string engine)
+    {
+        // Completion Phase 2 slice 1c. q_plain: 1 'a', 2 'b'. b is the row shown, a only picks it: an edit changes row 2.
+        var (h, _, sid) = await SetupAsync(engine);
+        await using var _h = h;
+        var (t, e) = (T(engine, "q_plain"), T(engine, "q_edit"));
+        foreach (var (sql, from, to) in new[]
+        {
+            ($"SELECT b.id, b.name FROM {t} a JOIN {t} b ON b.id = a.id + 1", "b", "self"),
+            ($"SELECT p.id, p.name, upper(e.name) AS other FROM {t} p JOIN {e} e ON e.id = p.id WHERE p.id = 2", "self", "joined"),
+            ($"WITH x AS (SELECT max(id) AS id FROM {t}) SELECT p.id, p.name FROM {t} p JOIN x ON x.id = p.id", "joined", "cte"),
+        })
+        {
+            var (exec, edit) = await SelectAsync(h, sid, sql);
+            Assert.True(edit.Editable, $"{sql}: {edit.Reason}");
+            Assert.Equal(["id"], edit.KeyColumns);
+            var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+            {
+                SessionId = sid, ExecutionId = exec,
+                Updates =
+                [
+                    new GridRowUpdate
+                    {
+                        RowIndex = 0, Key = [V("2")], Token = edit.TokenKind != null ? await TokenAsync(h, sid, exec, "2") : null,
+                        Changes = new() { ["name"] = V(to) }, Original = new() { ["name"] = V(from) },
+                    },
+                ],
+            });
+            Assert.True(r.Ok, r.Error);
+            Assert.Equal(to, await ScalarAsync(h, sid, $"SELECT name FROM {t} WHERE id = 2"));
+            Assert.Equal("a", await ScalarAsync(h, sid, $"SELECT name FROM {t} WHERE id = 1"));
+            Assert.Equal("two", await ScalarAsync(h, sid, $"SELECT name FROM {e} WHERE id = 2"));
+        }
+        // PostgreSQL traces (b.name) as b's column: named with a's key it stays refused.
+        var (_, paren) = await SelectAsync(h, sid, $"SELECT a.id, (b.name) AS name FROM {t} a JOIN {t} b ON b.id = a.id + 1");
+        Assert.Equal($"Read-only: the same table ({(engine == "mssql" ? "dbo.q_plain" : "q_plain")}) appears more than once in the query", paren.Reason);
     }
 
     [IntegrationFact]

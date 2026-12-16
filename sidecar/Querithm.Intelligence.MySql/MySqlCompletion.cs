@@ -87,7 +87,7 @@ public static class MySqlCompletion
     static PgCompletionRules Create((MySqlLexMode, string, bool) k) => new()
     {
         Id = $"{LexKey(k.Item1)}{(k.Item3 ? ":cs" : "")}:{k.Item2}",
-        ExactRelationNames = k.Item3, CaseInsensitiveSchemas = InformationSchema,
+        Dialect = Contract.Dialect.MySql, ExactRelationNames = k.Item3, CaseInsensitiveSchemas = InformationSchema,
         DocumentKey = LexKey(k.Item1),
         Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = k.Item2,
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,

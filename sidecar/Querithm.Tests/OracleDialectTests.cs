@@ -246,8 +246,6 @@ public sealed class OracleDialectTests
 
     [Theory]
     [InlineData("SELECT DISTINCT id FROM orders")]
-    [InlineData("SELECT o.id FROM orders o JOIN log l ON 1 = 1")]
-    [InlineData("SELECT id FROM orders, log")]
     [InlineData("SELECT id FROM orders GROUP BY id")]
     [InlineData("SELECT id FROM orders CONNECT BY PRIOR id = id")]
     [InlineData("SELECT id FROM orders AS OF TIMESTAMP SYSDATE - 1")]
@@ -261,7 +259,7 @@ public sealed class OracleDialectTests
     [InlineData("SELECT id FROM nowhere")]
     [InlineData("SELECT id FROM orders; SELECT 1 FROM dual")]
     [InlineData("BEGIN NULL; END;")]
-    public void Anything_but_one_plain_table_predicts_nothing(string sql) => Assert.Null(Origins(sql, "ID"));
+    public void Anything_but_a_plain_select_from_tables_predicts_nothing(string sql) => Assert.Null(Origins(sql, "ID"));
 
     [Theory]
     // Regression: MODEL, SAMPLE, PARTITION, WINDOW, FULL, LEFT, RIGHT, VERSIONS are not reserved in Oracle, so they are
@@ -280,8 +278,6 @@ public sealed class OracleDialectTests
     [InlineData("SELECT id FROM orders WHERE id > 1 WINDOW w AS (ORDER BY id)")]
     [InlineData("SELECT id FROM orders SAMPLE (10)")]
     [InlineData("SELECT id FROM orders VERSIONS BETWEEN SCN MINVALUE AND MAXVALUE")]
-    [InlineData("SELECT id FROM orders FULL OUTER JOIN log ON 1 = 1")]
-    [InlineData("SELECT id FROM orders LEFT JOIN log ON 1 = 1 WHERE id > 1")]
     [InlineData("SELECT id FROM orders WHERE id > 1 GROUP BY id")]
     [InlineData("SELECT id FROM orders WHERE id > 1 START WITH id = 1 CONNECT BY PRIOR id = id")]
     [InlineData("SELECT id FROM orders WHERE id > 1 EXCEPT SELECT id FROM orders")]
@@ -306,9 +302,9 @@ public sealed class OracleDialectTests
         }
         var unknown = OracleResultSources.Trace("SELECT id FROM orders", Snap(), null, ["ID"]);
         Assert.Equal((false, "the session's current schema is not known, so ORDERS cannot be looked up — write it with its schema (SCHEMA.ORDERS)"), (unknown.Stale, unknown.Why));
-        var join = OracleResultSources.Trace("SELECT o.id FROM orders o JOIN log l ON 1 = 1", Snap(), "APP", ["ID"]);
-        Assert.False(join.Stale);
-        Assert.StartsWith("on Oracle only a plain SELECT from one table can be edited", join.Why);
+        var grouped = OracleResultSources.Trace("SELECT id FROM orders GROUP BY id", Snap(), "APP", ["ID"]);
+        Assert.False(grouped.Stale);
+        Assert.StartsWith("on Oracle only a plain SELECT from tables, joined or not, can be edited", grouped.Why);
         // The provider reads the current schema from the scope Core captured with the batch's connection.
         var p = TestOracle.Supported();
         Assert.Equal([new ColumnOrigin(1, "ID")], ((IDbProvider)p).ResultOrigins([new NamedColumn("ID")], "SELECT id FROM orders", 0, Snap(), "APP").Columns);
@@ -324,7 +320,9 @@ public sealed class OracleDialectTests
     [InlineData("SELECT id FROM orders@far", "database link")]
     [InlineData("SELECT id FROM far", "APP.FAR is a synonym for a remote object")]
     [InlineData("SELECT id FROM orders MINUS SELECT id FROM log", "MINUS")]
-    [InlineData("SELECT a.id FROM orders a JOIN orders b ON b.id = a.id", "more than once")]
+    [InlineData("SELECT a.id, b.name FROM orders a JOIN orders b ON b.id = a.id", "more than once")]
+    [InlineData("SELECT o.id, f.id FROM orders o JOIN far f ON f.id = o.id", "APP.FAR is a synonym for a remote object")] // joined too
+    [InlineData("SELECT o.id FROM orders o JOIN log@far l ON l.n = o.id", "database link")]
     [InlineData("SELECT id FROM orders UNION SELECT 1 FROM dual", "UNION")]
     public void A_shape_whose_origins_cannot_be_trusted_is_refused_with_the_reason(string sql, string says) =>
         Assert.Contains(says, OracleResultSources.EditRefusal(sql, Snap()));

@@ -80,35 +80,41 @@ public sealed class SqliteProvider : IDbProvider
     public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) =>
         throw new ArgumentException("A SQLite database is picked with the file dialog, not read from a connection string.");
 
-    /// <summary>
-    /// The base table and column SQLite reports for each result column (sqlite3_column_table_name / _origin_name), matched to
-    /// the snapshot's table of that name. The schema (main / temp) is not reported: a name in both gives no origin, so such a
-    /// result stays read-only rather than editing the wrong table.
-    /// </summary>
-    /// <summary>A self-join (one base table for every alias) or a compound SELECT (the leftmost table for every column).</summary>
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => SqliteResultShape.EditRefusal(batchText);
+    /// <summary>One table read twice (one base table for every alias), a compound SELECT (the leftmost table for every column), or a view (the tables under it).</summary>
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => SqliteResultShape.EditRefusal(batchText, snapshot);
 
+    /// <summary>
+    /// The base table and column SQLite reports for each result column (sqlite3_column_database_name / _table_name /
+    /// _origin_name), matched to the snapshot's table of that schema and name: a temporary table hides main's of the same
+    /// name, and is never edited as it. Where the driver names no schema, a name in both gives no origin.
+    /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
         if (snapshot == null) return TracedOrigins.None;
         var origins = new ColumnOrigin?[columns.Count];
         // A table SQLite named but the snapshot does not hold, or a column it does not list (created or altered since it
         // was read): newer metadata traces it. A name in both main and temp never does.
-        string? missing = null, twice = null;
+        string? missing = null, twice = null, through = null;
         for (var i = 0; i < columns.Count; i++)
         {
             var table = columns[i].BaseTableName;
             var column = columns[i].BaseColumnName;
             if (string.IsNullOrEmpty(table) || string.IsNullOrEmpty(column)) continue;
-            var matches = snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && string.Equals(o.Name, table, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            var database = columns[i].BaseCatalogName;
+            var matches = snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && string.Equals(o.Name, table, StringComparison.OrdinalIgnoreCase)
+                                                      && (string.IsNullOrEmpty(database) || string.Equals(o.Schema, database, StringComparison.OrdinalIgnoreCase))).Take(2).ToList();
+            var own = table.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase);
             if (matches.Count == 2) twice ??= $"table {table} exists in more than one schema (main and temp), so its rows cannot be told apart";
             // sqlite_master and its kin are SQLite's own, and an attached database's tables are another file's: no snapshot
             // of this database lists them.
-            else if (matches.Count == 0) { if (!table.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase) && !Attached(columns[i])) missing ??= table; }
+            // A table the text does not name comes through a view the snapshot does not hold yet (ResultEditRefusal names one it does).
+            else if (!own && !SqliteResultShape.Names(batchText, table)) through ??= table;
+            else if (matches.Count == 0) { if (!own && !Attached(columns[i])) missing ??= table; }
             else if (matches[0].Columns?.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.OrdinalIgnoreCase))?.Name is { } name) origins[i] = new ColumnOrigin(matches[0].Id, name);
             // rowid and its aliases are not listed columns: nothing newer metadata would add.
             else if (!RowIdNames.Contains(column)) missing ??= table;
         }
+        if (through != null) return new TracedOrigins(null, $"the rows of {through} come through a view", Stale: true);
         return missing != null ? new TracedOrigins(origins, $"{missing} is not in this database's cached metadata as the file has it now", Stale: true) : new TracedOrigins(origins, twice);
     }
 

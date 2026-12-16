@@ -211,6 +211,42 @@ public sealed class OracleEditImportTests
     }
 
     [IntegrationFact]
+    public async Task A_joined_result_is_traced_and_a_self_join_shown_by_one_alias_writes_the_row_shown()
+    {
+        // Completion Phase 2 slice 1c: joins are traced from the tokens. Also what ODP.NET names the columns of a join.
+        await OrdersAsync();
+        await ExecAsync(Drop("Q_S10_LINES"), "CREATE TABLE Q_S10_LINES (id NUMBER(10) PRIMARY KEY, order_id NUMBER(10), item VARCHAR2(20 CHAR))",
+            "INSERT INTO Q_S10_LINES VALUES (10, 2, 'pen')", "INSERT INTO Q_S10_LINES VALUES (11, 99, 'cap')");
+        await using var o = await OpenAsync();
+        foreach (var (sql, from, to) in new[]
+        {
+            ($"SELECT o.id, o.name, UPPER(l.item) AS item FROM {Orders} o JOIN q_s10_lines l ON l.order_id = o.id", "two", "joined"),
+            ($"SELECT o.id, o.name FROM q_s10_lines l, {Orders} o WHERE l.order_id = o.id", "joined", "listed"),
+            ($"SELECT b.id, b.name FROM {Orders} a JOIN {Orders} b ON b.id = a.id + 1 ORDER BY b.id", "listed", "self"),
+        })
+        {
+            var (edit, exec, _) = await SelectAsync(o, sql);
+            Assert.True(edit.Editable, $"{sql}: {edit.Reason}");
+            Assert.Equal(["ID"], edit.KeyColumns);
+            var r = await o.H.Rpc.DataApplyPatch(new GridPatchParams
+            {
+                SessionId = o.Sid, ExecutionId = exec,
+                Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("2")], Changes = new() { ["NAME"] = V(to) }, Original = new() { ["NAME"] = V(from) } }],
+            });
+            Assert.True(r.Ok, r.Error);
+            Assert.Equal($"one,{to},three", await ScalarAsync($"SELECT LISTAGG(name, ',') WITHIN GROUP (ORDER BY id) FROM {Orders}"));
+        }
+        // Both tables' columns, equal names included (* over the join): read-only for that reason, not for an unread shape.
+        foreach (var sql in new[] { $"SELECT o.id, l.id FROM {Orders} o JOIN q_s10_lines l ON l.order_id = o.id", $"SELECT l.*, o.id FROM {Orders} o JOIN q_s10_lines l ON l.order_id = o.id" })
+        {
+            var (two, _, batches) = await SelectAsync(o, sql);
+            Assert.True(two.Reason!.StartsWith("Read-only: query reads more than one table", StringComparison.Ordinal), $"{two.Reason} ({string.Join(",", batches.SelectMany(b => b.Schema.FieldsList.Select(f => f.Name)).Distinct())})");
+        }
+        var (self, _, _) = await SelectAsync(o, $"SELECT a.id, b.name FROM {Orders} a JOIN {Orders} b ON b.id = a.id + 1");
+        Assert.Equal($"Read-only: the same table ({Orders}) appears more than once in the query", self.Reason);
+    }
+
+    [IntegrationFact]
     public async Task A_not_null_unique_key_is_a_key_and_a_nullable_one_is_not()
     {
         await ExecAsync(Drop("Q_S10_UQ"), Drop("Q_S10_NUQ"),

@@ -47,8 +47,8 @@ public static class ResultSources
 
     /// <summary>
     /// Why data result set <paramref name="resultInBatch"/> cannot be edited even where its columns trace to a table: the
-    /// same table is read twice (a self-join: both aliases carry one object id, so a row key could match another row than
-    /// the one shown), it combines several queries (UNION, EXCEPT, INTERSECT), or an unqualified table name exists in more
+    /// same table is read twice and more than one of its aliases gives output columns (a self-join: both aliases carry one
+    /// object id, so a row key could match another row than the one shown), it combines several queries (UNION, EXCEPT, INTERSECT), or an unqualified table name exists in more
     /// than one schema (SQL Server resolves it through the login's default schema, which the snapshot does not know), or it
     /// reads only tables of another database or a linked server (the snapshot, and Apply, are the tab's database).
     /// </summary>
@@ -234,8 +234,9 @@ public static class ResultSources
         // Only another database's (or linked server's) table is read: say so, rather than "no table columns". With a table of
         // this database beside it, that table's columns stay editable and the other's are locked like any expression.
         if (notes.Elsewhere != null && sources.All(s => s.Object == null)) return new Set(null, notes.Elsewhere);
-        // A self-join gives every alias the same object id: a key read from one alias could update the row of another.
-        if (sources.Where(s => s.Object != null).GroupBy(s => s.Object!.Id).FirstOrDefault(g => g.Count() > 1)?.First().Object is { } twice)
+        // A self-join gives every alias the same object id: a key read from one alias could update the row of another, unless
+        // one alias gives every output column that can be the table's.
+        if (sources.Where(s => s.Object != null).GroupBy(s => s.Object!.Id).FirstOrDefault(g => g.Count() > 1 && !FromOneSource(qs, sources, g.Key))?.First().Object is { } twice)
             return new Set(null, $"the same table ({twice.Schema}.{twice.Name}) appears more than once in the query");
         var tables = string.Join(", ", sources.Where(s => s.Object != null).Select(s => $"{s.Object!.Schema}.{s.Object.Name}").Distinct(StringComparer.Ordinal));
         // A table the snapshot does not hold: newer metadata may (it was created since), so the caller reads it again.
@@ -279,6 +280,53 @@ public static class ResultSources
             }
         }
         return new Set([.. output], null, missing, Stale: missing != null, tables.Length > 0 ? tables : null);
+    }
+
+    /// <summary>
+    /// At most one of the sources reading table <paramref name="id"/> is named by the select list (completion Phase 2 slice
+    /// 1c, as <c>ResultShape</c> decides it on tokens): <c>SELECT e.* FROM emp e JOIN emp m ON m.id = e.manager_id</c>
+    /// shows e's row whatever the joins do, so the key names the row shown. <c>*</c> and an unqualified column may be any
+    /// source's; a subquery in an expression has its own tables and gives no origin.
+    /// </summary>
+    static bool FromOneSource(QuerySpecification qs, List<From> sources, long id)
+    {
+        From? only = null;
+        bool Named(IList<Identifier> qualifier)
+        {
+            var named = sources.Where(s => Matches(s, qualifier)).ToList();
+            if (named.Count != 1) return false;
+            if (named[0].Object?.Id != id) return true;
+            if (only != null && !ReferenceEquals(only, named[0])) return false;
+            only = named[0];
+            return true;
+        }
+        foreach (var element in qs.SelectElements)
+            switch (element)
+            {
+                case SelectStarExpression { Qualifier: { } q }:
+                    if (!Named(q.Identifiers)) return false;
+                    break;
+                case SelectScalarExpression { Expression: { } expression }:
+                    var columns = new ColumnReferences();
+                    expression.Accept(columns);
+                    foreach (var c in columns.Found)
+                    {
+                        if (c.ColumnType == ColumnType.Wildcard) continue; // COUNT(*)
+                        if (c.MultiPartIdentifier is not { Identifiers.Count: > 1 } m || !Named(m.Identifiers.Take(m.Identifiers.Count - 1).ToList())) return false;
+                    }
+                    break;
+                default:
+                    return false;
+            }
+        return true;
+    }
+
+    /// <summary>The column references of an expression, those of its subqueries left out.</summary>
+    sealed class ColumnReferences : TSqlFragmentVisitor
+    {
+        public readonly List<ColumnReferenceExpression> Found = [];
+        public override void ExplicitVisit(ColumnReferenceExpression node) => Found.Add(node);
+        public override void ExplicitVisit(ScalarSubquery node) { }
     }
 
     static ColumnOrigin? Resolve(List<From> sources, IList<Identifier> qualifier, string column)

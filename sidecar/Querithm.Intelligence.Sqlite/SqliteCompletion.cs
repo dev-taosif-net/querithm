@@ -37,7 +37,7 @@ public static class SqliteCompletion
         return t[0] == '[' ? inner : inner.Replace(new string(close, 2), close.ToString());
     }
 
-    static PgToken ToPg(SqliteToken t) => new(t.Kind switch
+    internal static PgToken ToPg(SqliteToken t) => new(t.Kind switch
     {
         SqliteTokenKind.Word => PgTokenKind.Word, SqliteTokenKind.QuotedIdent => PgTokenKind.QuotedIdent,
         SqliteTokenKind.String or SqliteTokenKind.Blob => PgTokenKind.String, SqliteTokenKind.Number => PgTokenKind.Number,
@@ -208,7 +208,7 @@ public static class SqliteCompletion
 
     public static readonly PgCompletionRules Rules = new()
     {
-        Id = "sqlite", AliasHasSchema = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = "main",
+        Id = "sqlite", Dialect = Dialect.Sqlite, AliasHasSchema = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = "main",
         IsReserved = Keywords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(SqliteTokenizer.Tokenize(s), ToPg), Statements = (_, tokens) => Statements(tokens),
         Unquote = Unquote, Delimit = SqliteTokenizer.Quote, NamedArguments = false, BuiltinRoutines = Builtins,
