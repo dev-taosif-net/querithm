@@ -78,6 +78,17 @@ export function completionResults({ score, fixtures }) {
     exact("43keys", "keys", { detail: Object.fromEntries(score.engines.map((e) => [e.file, e.keys])) }),
     exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }, "count"),
     exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }, "count"),
+    // extra.ts: percent of the positions whose right row is not the first (not in the first five where nothing is typed).
+    ...(() => {
+      const engines = Object.entries(score.extra);
+      const misses = (pick, hits) => { const c = (es) => es.reduce((a, [, e]) => { const s = pick(e); return [a[0] + s.positions, a[1] + s[hits]]; }, [0, 0]); const pc = ([all, hit]) => (all ? round((100 * (all - hit)) / all) : 0); return { value: pc(c(engines)), parts: Object.fromEntries(engines.map((e) => [e[0], pc(c([e]))])) }; };
+      const metric = (id, pick, hits, more = {}) => { const m = misses(pick, hits); return [id, m.value, { exact: "share", parts: m.parts, ...more }]; };
+      return [
+        metric("43used", (e) => e.used.typed, "first", { withoutHistory: misses((e) => e.unused.typed, "first").value }),
+        metric("43usedstart5", (e) => e.used.start, "top5", { withoutHistory: misses((e) => e.unused.start, "top5").value }),
+        metric("43typo", (e) => e.typo, "top5", { names: engines.reduce((n, [, e]) => n + e.typo.positions, 0), missed: engines.flatMap(([, e]) => e.typoMissed).slice(0, 200) }),
+      ];
+    })(),
     ["43holdout", Object.values(score.holdout).reduce((n, h) => n + Object.keys(h.missing).length, 0), {
       exact: "count", parts: Object.fromEntries(Object.entries(score.holdout).map(([file, h]) => [file, Object.keys(h.missing).length])),
       statements: Object.values(score.holdout).reduce((n, h) => n + h.statements, 0), words: Object.values(score.holdout).reduce((n, h) => n + h.words, 0),

@@ -122,7 +122,7 @@ offers `tag.id`: ClickHouse compares names exactly (C4). The corpus names no tab
 ### The wrong insertions fixed (2026-12-16)
 
 What a list puts first follows what is written before it (ARCHITECTURE §9 "What can follow"), and seven scopes were read
-wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-07-14-28-windows.json`, with C3 to C6):
+wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-07-25-34-windows.json`, with C3 to C6):
 
 | Engine | Name starts | Inside a word, before | Inside a word, after | Keys per 100 characters | Wrong text | Wrong top row | Empty |
 |---|---|---|---|---|---|---|---|

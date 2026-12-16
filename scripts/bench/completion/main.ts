@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Snippet } from "../../../src/ipc/contract";
 import { readCorpus } from "./corpus";
+import { scoreExtra } from "./extra";
 import { planHoldout, readHoldout, scoreHoldout } from "./holdout";
 import { byKind, plan, score, summarize, type EngineScore, type Tier2Answers } from "./measure";
 
@@ -23,7 +24,8 @@ if (step === "plan") {
   const from = JSON.parse(readFileSync(file("plan.json"), "utf8")) as Record<string, number[]>;
   const snippets = JSON.parse(readFileSync(file("snippets.json"), "utf8")) as Snippet[];
   const scores = engines.map((e): EngineScore => score(e, from[e.file], JSON.parse(readFileSync(file(`answers-${e.file}.json`), "utf8")) as Tier2Answers, snippets));
+  const extra = Object.fromEntries(engines.map((e) => [e.file, scoreExtra(e, from[e.file], JSON.parse(readFileSync(file(`answers-${e.file}.json`), "utf8")) as Tier2Answers, snippets)]));
   const fromHoldout = JSON.parse(readFileSync(file("plan-holdout.json"), "utf8")) as Record<string, number[]>;
   const holdout = Object.fromEntries(engines.map((e) => [e.file, scoreHoldout(e, readHoldout(data, e.file), fromHoldout[e.file], JSON.parse(readFileSync(file(`holdout-${e.file}.json`), "utf8")) as Tier2Answers, snippets)]));
-  writeFileSync(file("score.json"), JSON.stringify({ holdout, all: summarize(scores), kinds: byKind(scores), engines: scores.map((s, i) => ({ file: engines[i].file, ...s, summary: summarize([s]), kinds: byKind([s]) })) }));
+  writeFileSync(file("score.json"), JSON.stringify({ holdout, extra, all: summarize(scores), kinds: byKind(scores), engines: scores.map((s, i) => ({ file: engines[i].file, ...s, summary: summarize([s]), kinds: byKind([s]) })) }));
 } else throw new Error(`unknown step ${step}`);

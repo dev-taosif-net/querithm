@@ -31,7 +31,7 @@ export interface Tier2Answers {
 interface Spot { word: Word; mode: Mode; head: string; text: string; tail: string }
 
 /** Every word the benchmark asks for, in the order typed. */
-function spots(st: Statement): Spot[] {
+export function corpusSpots(st: Statement): Spot[] {
   const out: Spot[] = [];
   for (const word of st.words) {
     if (word.kind !== "name") out.push({ word, mode: "typing", head: st.text.slice(0, word.start), text: st.text.slice(word.start, word.end), tail: "" });
@@ -62,7 +62,7 @@ export function plan(corpus: EngineCorpus): EnginePlan {
   const e = replayEngine(corpus);
   const requests: Tier2Request[] = [], all: number[] = [];
   for (const q of corpus.queries) {
-    for (const s of spots(readStatement(q.sql, corpus.dialect, corpus.schema))) {
+    for (const s of corpusSpots(readStatement(q.sql, corpus.dialect, corpus.schema))) {
       const from = asksFrom(e, s);
       all.push(from);
       if (from >= 0) requests.push({ doc: `${q.id}:${s.mode}`, head: s.head, word: s.text, tail: s.tail, from });
@@ -194,7 +194,7 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
     const judge = new Judge(st, corpus.schema);
     const typed: TypedWord[] = [];
     const capped = new Set<number>();
-    for (const s of spots(st)) {
+    for (const s of corpusSpots(st)) {
       const w = s.word;
       const bucket: Bucket = s.mode === "typing" && namedLater(st, w) ? "before" : s.mode;
       const kind: KindScore = (out.modes[bucket][w.kind] ??= { start: count(), typed: count() });

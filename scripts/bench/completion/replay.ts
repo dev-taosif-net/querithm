@@ -20,6 +20,8 @@ export interface ReplayEngine {
   /** The built-in snippets of the dialect, as the library sends them. */
   snippets: Snippet[];
   triggers: ReadonlySet<string>;
+  /** What was accepted before (src/editor/usage.ts usageScores); none in the corpus' own measures. */
+  usage?: Map<string, number>;
 }
 
 export function replayEngine(e: Pick<EngineCorpus, "dialect" | "schema">, snippets: Snippet[] = []): ReplayEngine {
@@ -67,7 +69,7 @@ export function ask(e: ReplayEngine, p: Place): Asked {
   const offset = p.head.length + p.typed.length;
   const by = trigger(e, p);
   if (!by) return { open: false, called: false, tier2: false, text, offset };
-  const result = complete({ text, offset, dialect: e.dialect, engine: e.engine, schema: e.index, autoAlias: true, aliasMask: "" });
+  const result = complete({ text, offset, dialect: e.dialect, engine: e.engine, schema: e.index, usage: e.usage, autoAlias: true, aliasMask: "" });
   if (result.context.inStringOrComment || result.context.inNumber || !listOpensAt(by.character, result, text, offset, e.dialect)) return { open: false, called: true, tier2: false, text, offset, result };
   return { open: true, called: true, tier2: asksTier2(result.context), text, offset, result };
 }

@@ -1,6 +1,6 @@
 {
   "corpus": "dbcd52e7e18a48fe",
-  "scorer": "68f7f93e731ca945",
+  "scorer": "a881c4907f4a721b",
   "metrics": {
     "43start": {
       "value": 81.54,
@@ -126,6 +126,48 @@
         "clickhouse": 0,
         "cockroachdb": 2,
         "tidb": 2
+      }
+    },
+    "43used": {
+      "value": 16.29,
+      "parts": {
+        "mssql": 18.78,
+        "pg": 15.91,
+        "mysql": 18.09,
+        "oracle": 13.63,
+        "sqlite": 15.55,
+        "duckdb": 19.21,
+        "clickhouse": 19.87,
+        "cockroachdb": 12.89,
+        "tidb": 11.81
+      }
+    },
+    "43usedstart5": {
+      "value": 38.82,
+      "parts": {
+        "mssql": 36.36,
+        "pg": 39.35,
+        "mysql": 40.31,
+        "oracle": 38.87,
+        "sqlite": 42,
+        "duckdb": 42.62,
+        "clickhouse": 40.87,
+        "cockroachdb": 37.07,
+        "tidb": 33.04
+      }
+    },
+    "43typo": {
+      "value": 63.99,
+      "parts": {
+        "mssql": 59.11,
+        "pg": 67.65,
+        "mysql": 65.06,
+        "oracle": 62.8,
+        "sqlite": 67.83,
+        "duckdb": 61.15,
+        "clickhouse": 72.97,
+        "cockroachdb": 60,
+        "tidb": 60.67
       }
     },
     "43holdout": {

@@ -181,6 +181,9 @@ const TARGETS = {
   "43before": ["Completion corpus: a column typed before its FROM: positions where the right row is not the first", "%", 40],
   "43before5": ["Completion corpus: a column typed before its FROM: positions where the right row is not among the first five", "%", 15],
   "43empty": ["Completion corpus: lists asked for that have no row", "%", 2],
+  "43used": ["Completion corpus, the file's earlier queries accepted before: positions inside a name where the right row is not the first", "%", 20],
+  "43usedstart5": ["Completion corpus, the file's earlier queries accepted before: places where a name starts and the right row is not among the first five", "%", 45],
+  "43typo": ["Completion corpus: names typed with one wrong letter that are not among the first five", "%", 20],
   // The hold-out set (completion/holdout.ts): no goal to reach, a number that must not grow; a word lost fails by itself.
   "43holdout": ["Hold-out statements: words that a list lacks at some length while they are typed or edited", "words", 5500],
   "43requests": ["Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)", "requests", 200],
