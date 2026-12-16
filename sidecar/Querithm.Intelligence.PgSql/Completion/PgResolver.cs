@@ -237,7 +237,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
         static string Written(Source s) => $"{s.Database}.{s.Schema}.{s.Name}{(s.Remote ? "@" : "")}";
         // What answers to each name: every source by its short one, and where the dialect keeps it, an aliased table's own.
         var answers = visible.Where(s => s.Label.Length > 0).Select(s => (Name: s.Label, Source: s))
-            .Concat(rules.AliasedKeepsName ? visible.Where(s => s.Alias != null && Real(s) && !names.Equals(s.Alias, s.Name)).Select(s => (s.Name, Source: s)) : []);
+            .Concat(rules.AliasedKeepsName ? visible.Where(s => s.Alias != null && (Real(s) || IsCte(s)) && !names.Equals(s.Alias, s.Name)).Select(s => (s.Name, Source: s)) : []);
         foreach (var group in answers.GroupBy(x => x.Name, x => x.Source, names))
         {
             var list = group.ToList();
@@ -254,7 +254,16 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
                 };
             }
             static bool Within(Source r, Source s) => r.ScopeStart >= s.ScopeStart && r.ScopeEnd <= s.ScopeEnd;
+            static bool Beside(Source r, Source s) => r.ScopeStart == s.ScopeStart && r.ScopeEnd == s.ScopeEnd;
             List<Source> Rivals(Source s) => [.. list.Where(r => !ReferenceEquals(r, s) && Within(r, s) && !Same(s, r))];
+            // ClickHouse: no name reaches a table whose own name is another one's alias beside it (`orders y, items orders`).
+            foreach (var s in list)
+                if (!names.Equals(s.Label, group.Key) && list.Any(r => !ReferenceEquals(r, s) && names.Equals(r.Label, group.Key) && Within(r, s) && !Same(s, r))) result[s] = null;
+            // The full name of `s` means `r` too.
+            bool Answers(Source r, Source s, (PgSchema In, SnapObject Object) at) =>
+                rules.QueryHasAnySchema && !r.Remote && (IsCte(r) || r.Kind == SourceKind.Derived)
+                || rules.ShorterNameAnswers && r.Alias == null && Real(r) && Beside(r, s) && r.Offset < s.Offset && r.Database == null && (r.Schema == null || names.Equals(r.Schema, at.Object.Schema))
+                || rules.AliasHasSchema && r.Alias != null && found[r] is { } f && ReferenceEquals(f.In, at.In) && f.Object.Schema == at.Object.Schema;
             var apart = list.Any(s => s.Alias == null && found[s] is { } f && !ReferenceEquals(f.In, schema));
             foreach (var s in list)
             {
@@ -263,11 +272,13 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
                 if (rivals.Count == 0) continue;
                 // The same relation further in keeps the short name: its columns are listed there, not under a second name here.
                 if (list.Any(r => Within(r, s) && !Within(s, r) && names.Equals(r.Label, group.Key) && Same(s, r) && Rivals(r).Count == 0)) { result[s] = null; continue; }
-                if (found[s] is not { } at || s.Alias != null
-                    || rules.AliasHasSchema && rivals.Any(r => r.Alias != null && found[r] is { } f && ReferenceEquals(f.In, at.In) && f.Object.Schema == at.Object.Schema))
-                    result[s] = null;
+                if (found[s] is not { } at || s.Alias != null || rivals.Any(r => Answers(r, s, at))) result[s] = null;
                 else result[s] = [.. apart && at.Object.Schema != at.In.Snapshot.Database ? new[] { at.In.Snapshot.Database } : [], at.Object.Schema, at.Object.Name];
             }
+            // The same relation further in has no name: its full one means something else there, for this one too.
+            foreach (var s in list)
+                if (names.Equals(s.Label, group.Key) && result.GetValueOrDefault(s) is { } && list.Any(r => Within(r, s) && !Within(s, r) && Same(s, r) && result.TryGetValue(r, out var full) && full == null && (r.Alias == null || rules.AliasedKeepsName)))
+                    result[s] = null;
         }
         return result;
     }

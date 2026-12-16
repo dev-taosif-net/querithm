@@ -460,7 +460,7 @@ public sealed class ClickHouseLanguageService : IDialectService
         Tokenize = ClickHouseTokenizer.Tokenize, Statements = (_, tokens) => ClickHouseTokenizer.Split(tokens),
         ClosedBy = ClickHouseTokenizer.OpenHeredoc,
         Unquote = ClickHouseTokenizer.UnquoteText, Delimit = ClickHouseTokenizer.Quote, NamedArguments = false,
-        EndsFromItem = EndsFromItem, UnqualifiedSystemSchemas = NoUnqualified, TempTablesApart = false, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, AliasedKeepsName = true,
+        EndsFromItem = EndsFromItem, UnqualifiedSystemSchemas = NoUnqualified, TempTablesApart = false, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasedKeepsName = true,
         Fold = static s => s,
         BuiltinTypes =
         [

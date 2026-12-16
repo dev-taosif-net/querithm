@@ -19,18 +19,25 @@ namespace Querithm.Tests.FileEngines;
 public sealed class AddedJoinsTests(ITestOutputHelper output)
 {
     sealed record Case(string Engine, string Query, string[] After);
-    sealed record Queries(Dictionary<string, string> Tables, string[][] Keys, Case[] Cases);
+    internal record Corpus(Dictionary<string, string> Tables, string[][] Keys);
+    sealed record Queries(Dictionary<string, string> Tables, string[][] Keys, Case[] Cases) : Corpus(Tables, Keys);
 
-    const int Seed = 20261216;
+    internal const int Seed = 20261216;
 
     static Queries Read([System.Runtime.CompilerServices.CallerFilePath] string here = "") =>
         JsonSerializer.Deserialize<Queries>(File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "added-joins.json")), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
 
     static string Literal(string? s) => s == null ? "NULL" : $"'{s}'";
 
+    /// <summary>How an engine writes the tables: its types, a name with a blank, a date, what stands after the columns.</summary>
+    internal sealed record Ddl(string Number = "BIGINT", string Text = "VARCHAR(40)", string Date = "DATE", char Open = '"', char Close = '"', string DatePrefix = "", bool Keys = true, bool NullableWord = false, string After = "");
+
     /// <summary>The tables with their keys and rows. <paramref name="loose"/>: the engine keeps rows whose key points at nothing.</summary>
-    static IEnumerable<string> Setup(Queries q, bool loose, int seed)
+    internal static IEnumerable<string> Setup(Corpus q, bool loose, int seed, Ddl? ddl = null)
     {
+        var d = ddl ?? new Ddl();
+        string Name(string n) => n.All(c => c is >= 'a' and <= 'z' or '_') ? n : $"{d.Open}{n.Replace('~', ' ')}{d.Close}";
+        string Type(string? t) => t switch { "t" => d.Text, "d" => d.Date, _ => d.Number };
         var random = new Random(seed);
         var done = new HashSet<string>();
         var left = q.Tables.Keys.ToList();
@@ -41,20 +48,24 @@ public sealed class AddedJoinsTests(ITestOutputHelper output)
             done.Add(table);
             var columns = q.Tables[table].Split(' ').Select(c => { var p = c.Split(':'); return (Name: p[0].TrimEnd('*', '?'), Key: p[0].EndsWith('*'), Null: p[0].EndsWith('?'), Type: p.ElementAtOrDefault(1)); }).ToArray();
             var keys = q.Keys.Where(k => k[0] == table).ToDictionary(k => k[1], k => k[2]);
-            yield return $"CREATE TABLE {table} ({string.Join(", ", columns.Select(c => $"{c.Name} {c.Type switch { "t" => "VARCHAR", "d" => "DATE", _ => "BIGINT" }}{(c.Key ? " PRIMARY KEY" : c.Null ? "" : " NOT NULL")}{(keys.TryGetValue(c.Name, out var to) ? $" REFERENCES {to}(id)" : "")}"))})";
+            var parts = columns.Select(c => $"{Name(c.Name)} {(d.NullableWord && c.Null ? $"Nullable({Type(c.Type)})" : Type(c.Type) + (d.NullableWord || c.Null ? "" : " NOT NULL"))}");
+            if (d.Keys) parts = parts.Append($"PRIMARY KEY ({columns.Single(c => c.Key).Name})").Concat(keys.Select(k => $"FOREIGN KEY ({k.Key}) REFERENCES {k.Value}(id)"));
+            yield return $"CREATE TABLE {Name(table)} ({string.Join(", ", parts)}){d.After}";
             // One receipt is for an order only: no second row of one, and orders without any.
-            var count = table switch { "cities" or "tags" => 3, "order_lines" => 9, "receipts" => 3, _ => 6 };
+            var count = table switch { "cities" or "tags" => 3, "order_lines" => 9, "receipts" => 3, "odd table" => 4, _ => 6 };
+            var rows = new List<string>();
             for (var i = 1; i <= count; i++)
             {
                 var values = columns.Select(c =>
                     c.Key ? i.ToString(CultureInfo.InvariantCulture)
-                    : c.Type == "d" ? Literal($"202{random.Next(2)}-0{random.Next(1, 4)}-0{i}")
+                    : c.Type == "d" ? d.DatePrefix + Literal($"202{random.Next(2)}-0{random.Next(1, 4)}-0{i}")
                     : c.Type == "t" ? Literal($"{table[0]}{c.Name[0]}{random.Next(3)}")
                     : c.Null && random.Next(3) == 0 ? "NULL"
                     : c.Name.EndsWith("_id", StringComparison.Ordinal) ? random.Next(1, (keys.GetValueOrDefault(c.Name) == "cities" ? 4 : 5) + (loose || !keys.ContainsKey(c.Name) ? 4 : 0)).ToString(CultureInfo.InvariantCulture)
                     : (random.Next(1, 5) * 10).ToString(CultureInfo.InvariantCulture));
-                yield return $"INSERT INTO {table} VALUES ({string.Join(", ", values)})";
+                rows.Add($"({string.Join(", ", values)})");
             }
+            yield return $"INSERT INTO {Name(table)} VALUES {string.Join(", ", rows)}";
         }
     }
 
@@ -75,10 +86,18 @@ public sealed class AddedJoinsTests(ITestOutputHelper output)
     static string Text(object v) => v is System.Collections.IEnumerable list and not string ? $"[{string.Join(",", list.Cast<object?>().Select(x => x == null ? "∅" : Text(x)))}]" : Convert.ToString(v, CultureInfo.InvariantCulture)!;
 
     /// <summary>What the new column's place holds in both texts: a constant, the marks and all.</summary>
-    static string Constant(string marked) => marked[..marked.IndexOf('\u0001')] + "'X'" + marked[(marked.IndexOf('\u0002') + 1)..];
+    internal static string Constant(string marked) => marked[..marked.IndexOf('\u0001')] + "'X'" + marked[(marked.IndexOf('\u0002') + 1)..];
+
+    internal static string Real(string marked) => marked.Replace("\u0001", "", StringComparison.Ordinal).Replace("\u0002", "", StringComparison.Ordinal);
+
+    /// <summary>The query says the same: its rows, in its order; with <paramref name="several"/> each of them once or more, and no other.</summary>
+    internal static bool Same(string query, bool several, List<string> before, List<string> after) =>
+        several ? before.ToHashSet().SetEquals(after)
+        : Ordered(query) ? before.SequenceEqual(after)
+        : before.Order(StringComparer.Ordinal).SequenceEqual(after.Order(StringComparer.Ordinal));
 
     /// <summary>The query itself has an ORDER BY, not only one inside it.</summary>
-    static bool Ordered(string query)
+    internal static bool Ordered(string query)
     {
         var depth = 0;
         for (var i = 0; i < query.Length; i++)
@@ -117,12 +136,9 @@ public sealed class AddedJoinsTests(ITestOutputHelper output)
                     var text = several ? marked["several ".Length..] : marked;
                     try
                     {
-                        Rows(c, text.Replace("\u0001", "", StringComparison.Ordinal).Replace("\u0002", "", StringComparison.Ordinal));
+                        Rows(c, Real(text));
                         var after = Rows(c, Constant(text));
-                        var same = several ? before.ToHashSet().SetEquals(after)
-                            : Ordered(x.Query) ? before.SequenceEqual(after)
-                            : before.Order(StringComparer.Ordinal).SequenceEqual(after.Order(StringComparer.Ordinal));
-                        if (!same) bad.Add($"{x.Query}\n    {text}\n    before {string.Join(" ", before)}\n    after  {string.Join(" ", after)}");
+                        if (!Same(x.Query, several, before, after)) bad.Add($"{x.Query}\n    {text}\n    before {string.Join(" ", before)}\n    after  {string.Join(" ", after)}");
                     }
                     catch (DbException e) { bad.Add($"{x.Query}\n    {text}\n    {e.Message}"); }
                 }

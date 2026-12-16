@@ -185,9 +185,9 @@ public class SnippetTests
     // ------------------------------------------------------------------ surround with (completion Phase 2 slice 6)
 
     /// <summary>The snippet as the editor inserts it around <paramref name="selection"/> (surround.ts lays the lines out; here one line).</summary>
-    static string Around(Snippet s, string selection) => Expanded(s.Body.Replace("$SELECTEDTEXT$", selection));
+    internal static string Around(Snippet s, string selection) => Expanded(s.Body.Replace("$SELECTEDTEXT$", selection));
 
-    static Snippet[] Surrounds(Dialect d) => [.. BuiltInSnippets.All.Where(s => (s.Dialect == null || s.Dialect == d) && s.Tags.Contains("surround"))];
+    internal static Snippet[] Surrounds(Dialect d) => [.. BuiltInSnippets.All.Where(s => (s.Dialect == null || s.Dialect == d) && s.Tags.Contains("surround"))];
 
     /// <summary>Each dialect has the surrounds its syntax has, and no other: ClickHouse has no transaction, Oracle starts one by itself, and MySQL's IF stands only in a routine (TiDB has none).</summary>
     [Theory]

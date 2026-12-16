@@ -77,13 +77,29 @@ describe("columns of a table in another database", () => {
   it.each([["tsql", "crm.dbo.orders", "shop.dbo.orders", "crm.dbo.orders"], ["mySql", "crm.orders", "shop.orders", "crm.orders"], ["clickHouse", "crm.orders", "shop.orders", "crm.orders"],
     ["cockroachDb", "crm.orders", "shop.public.orders", "crm.public.orders"]] as const)("%s: two tables of one name never mix", (d, other, mine, theirs) => {
     const { idx } = shop(d);
-    const items = run(d, `SELECT * FROM orders JOIN ${other} ON |`, idx).items.filter((i) => i.kind === "column");
+    // CockroachDB: the longer name is the first table's where that one is written with fewer names before it.
+    const both = (joined: string) => (d === "cockroachDb" ? `${other}${joined}orders` : `orders${joined}${other}`);
+    const items = run(d, `SELECT * FROM ${both(" JOIN ")} ON |`, idx).items.filter((i) => i.kind === "column");
     expect(items.map((i) => i.label).sort()).toEqual([`${mine}.id`, `${mine}.total`, `${theirs}.id`, `${theirs}.region`].sort());
     for (const i of items) expect(i.insertText ?? i.label).toBe(i.label);
-    expect(columns(d, `SELECT ${other}.| FROM orders, ${other}`)).toEqual(["id", "region"]);
-    const pick = at(`SELECT | FROM orders, ${other}`);
-    expect(columnChoices(pick.text, pick.offset, d, idx)?.groups.flatMap((g) => g.columns.map((c) => c.insert))).toEqual([`${mine}.id`, `${mine}.total`, `${theirs}.id`, `${theirs}.region`]);
-    expect(expandWildcardAtOffset(`SELECT * FROM orders, ${other}`, 7, d, idx)).toBeNull(); // `orders.id` would be ambiguous
+    expect(columns(d, `SELECT ${other}.| FROM ${both(", ")}`)).toEqual(["id", "region"]);
+    const pick = at(`SELECT | FROM ${both(", ")}`);
+    expect(columnChoices(pick.text, pick.offset, d, idx)?.groups.flatMap((g) => g.columns.map((c) => c.insert)).sort()).toEqual([`${mine}.id`, `${mine}.total`, `${theirs}.id`, `${theirs}.region`].sort());
+    expect(expandWildcardAtOffset(`SELECT * FROM ${both(", ")}`, 7, d, idx)).toBeNull(); // `orders.id` would be ambiguous
+  });
+
+  it("CockroachDB: a table named as one before it in the list, written longer, is offered no columns: they would be the first one's", () => {
+    const { idx } = shop("cockroachDb");
+    const listed = (from: string) => run("cockroachDb", `SELECT | FROM ${from}`, idx).items.filter((i) => i.kind === "column" && i.label.includes(".")).map((i) => i.label).sort();
+    expect(listed("orders, crm.orders")).toEqual(["shop.public.orders.id", "shop.public.orders.total"]);
+    expect(listed("shop.public.orders, crm.public.orders")).toHaveLength(4);
+    expect(listed("orders o, crm.orders")).toEqual(["o.id", "o.total", "orders.id", "orders.region"]);
+  });
+
+  it("MySQL: a full name past a CTE or a derived table of its last name is that one's, and is not offered", () => {
+    const { idx } = shop("mySql");
+    for (const sql of ["WITH orders AS (SELECT 1 AS n) SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)", "SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS n) orders WHERE |)"])
+      expect(run("mySql", sql, idx).items.filter((i) => i.kind === "column" && /id|region/.test(i.label)), sql).toEqual([]);
   });
 
   it("JOIN … ON writes a foreign key only between tables of one database", () => {

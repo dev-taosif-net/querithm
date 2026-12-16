@@ -21,7 +21,7 @@ namespace Querithm.Tests;
 /// </summary>
 public class NestedNameTests
 {
-    public sealed record Case(string Id, string Sql, string Probe, Dictionary<string, string[]> Means, string[] Qualifiers, Dictionary<string, string[]>? Also = null)
+    public sealed record Case(string Id, string Sql, string Probe, Dictionary<string, string[]> Means, string[] Qualifiers, Dictionary<string, string[]>? Also = null, string[]? Outside = null)
     {
         /// <summary>Every text with one meaning → the type of its table.</summary>
         public IEnumerable<(string Text, string Type)> Meanings => Means.Concat(Also ?? []).SelectMany(m => m.Value.Select(t => (t, m.Key)));
@@ -46,9 +46,9 @@ public class NestedNameTests
         throw new InvalidOperationException("repository root not found above " + here);
     }
 
-    static (string Database, string Schema, string Name, (string Name, string Type)[] Columns)[] Tables(string engine) =>
+    internal static (string Database, string Schema, string Name, (string Name, string Type)[] Columns)[] Tables(string engine) =>
         [.. Engines.Value[engine].Snapshots.SelectMany(s => s.Objects.Select(o => (s.Database, o.Schema, o.Name, o.Columns.Select(c => (c.Name, c.Type)).ToArray())))];
-    static Case[] Cases(string engine) => Engines.Value[engine].Cases;
+    internal static Case[] Cases(string engine) => Engines.Value[engine].Cases;
 
     static (IDialectService Service, Dialect Dialect) Of(string engine) => engine switch
     {

@@ -47,6 +47,7 @@ const REFERENCE = new Set([
   "JOIN", "STRAIGHT_JOIN", "APPLY", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "SEMI", "ANTI", "ASOF", "GLOBAL", "POSITIONAL", "HASH", "LOOP", "MERGE", "ON", "USING", "ONLY",
   "TABLESAMPLE", "SAMPLE", "SYSTEM", "BERNOULLI", "REPEATABLE", "SEED", "FINAL", "INDEX", "KEY", "USE", "FORCE", "IGNORE", "OF", "TIMESTAMP", "SCN", "ORDINALITY",
 ]);
+export const isReferenceWord = (w: string): boolean => REFERENCE.has(w);
 /** What makes the end of a list or of a FROM something this reader does not place anything after. */
 const NOT_SURE = new Set(["INTO", "ARRAY", "PIVOT", "UNPIVOT", "MATCH_RECOGNIZE", "LATERAL", "MODEL", "VALUES", "VERSIONS", "PASTE", "COLUMNS", "SET", "PARTITION", "SUBPARTITION"]);
 /** WITH before one of these ends the query; before `(`, TIES, ORDINALITY or OFFSET it belongs to what it follows. */

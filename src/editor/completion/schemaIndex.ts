@@ -221,10 +221,10 @@ export function objectPath(idx: SchemaIndex | null, at: SchemaIndex, o: SnapObje
 }
 
 /**
- * Dialects whose `schema.name.column` also means a table whose alias is `name` in that schema: SQLite (run on the engine,
- * NestedNameTests), MySQL and ClickHouse by their name resolution; Oracle is not known, and counts as if.
+ * Dialects whose `schema.name.column` also means a table whose alias is `name` in that schema (run on each engine:
+ * NestedNameTests, CompletionOnServersTests).
  */
-const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "clickHouse", "sqlite", "oracle"]);
+const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "sqlite", "oracle"]);
 
 /**
  * How each table in scope is named where its short name (its alias, else its name) does not mean it, because another
@@ -246,8 +246,8 @@ export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScop
   const add = (k: string, t: TableInScope) => { const l = byName.get(k); if (l) l.push(t); else byName.set(k, [t]); };
   for (const t of tables) {
     add(short(t), t);
-    // ClickHouse: a table answers to its own name beside its alias.
-    if (d === "clickHouse" && real(t) && t.alias !== undefined && ownName(t) !== short(t)) add(ownName(t), t);
+    // ClickHouse: a table and a CTE answer to their own name beside their alias.
+    if (d === "clickHouse" && !t.isDerived && t.alias !== undefined && ownName(t) !== short(t)) add(ownName(t), t);
   }
   for (const [k, list] of byName) {
     if (list.length < 2) continue;
@@ -260,6 +260,18 @@ export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScop
       return hits[i] && hits[j] ? hits[i].obj === hits[j].obj : !hits[i] && !hits[j] && written(a) === written(b);
     };
     const rivalsOf = (i: number) => list.map((_, j) => j).filter((j) => j !== i && (list[j].depth ?? 0) >= (list[i].depth ?? 0) && !same(i, j));
+    const beside = (i: number, j: number) => (list[i].depth ?? 0) === (list[j].depth ?? 0);
+    // ClickHouse: no name reaches a table whose own name is another one's alias beside it (`orders y, items orders`).
+    if (d === "clickHouse") list.forEach((t, i) => { if (short(t) !== k && list.some((u, j) => j !== i && short(u) === k && (u.depth ?? 0) >= (t.depth ?? 0) && !same(i, j))) out.set(t, null); });
+    /** The full name of `h` means what stands at `j` too. */
+    const answers = (i: number, j: number, h: TableHit): boolean => {
+      const u = list[j];
+      // MySQL: a CTE and a derived table have no database, and answer to their name under any (TiDB: the current one).
+      if (d === "mySql" && !real(u)) return true;
+      // CockroachDB: a table before it in the same list, written with fewer names, answers to the longer name.
+      if (d === "cockroachDb" && u.alias === undefined && real(u) && beside(i, j) && (u.offset ?? 0) < (list[i].offset ?? 0)) return u.database === undefined && (u.schema === undefined || (!!idx && sameSchema(idx, u.schema, h.obj.schema)));
+      return ALIAS_HAS_SCHEMA.has(d) && u.alias !== undefined && hits[j]?.idx === h.idx && hits[j]?.obj.schema === h.obj.schema;
+    };
     const apart = list.some((t, i) => t.alias === undefined && hits[i] && hits[i].idx !== idx);
     list.forEach((t, i) => {
       if (short(t) !== k || out.has(t)) return;
@@ -268,8 +280,12 @@ export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScop
       // The same table further in keeps the short name: its columns are listed there, not under a second name here.
       if (list.some((u, j) => (u.depth ?? 0) > (t.depth ?? 0) && short(u) === k && same(i, j) && !rivalsOf(j).length)) { out.set(t, null); return; }
       const h = hits[i];
-      const taken = h && ALIAS_HAS_SCHEMA.has(d) && rivals.some((j) => list[j].alias !== undefined && hits[j]?.idx === h.idx && hits[j]?.obj.schema === h.obj.schema);
+      const taken = h && rivals.some((j) => answers(i, j, h));
       out.set(t, !h || t.alias !== undefined || taken ? null : [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
+    });
+    // The same table further in has no name: its full one means something else there, for this one too.
+    list.forEach((t, i) => {
+      if (short(t) === k && out.get(t) && list.some((u, j) => (u.depth ?? 0) > (t.depth ?? 0) && same(i, j) && out.get(u) === null && (u.alias === undefined || d === "clickHouse"))) out.set(t, null);
     });
   }
   return out;

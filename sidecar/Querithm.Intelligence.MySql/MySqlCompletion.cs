@@ -94,7 +94,7 @@ public static class MySqlCompletion
         Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
         StartState = static st => st is Started s ? s.Delimiter : "", StatementsFrom = (text, _, delimiter) => Statements(text, k.Item1, delimiter),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
-        StringAliases = true, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, AsOfClause = true, // TiDB's stale read; OF is reserved on MySQL
+        StringAliases = true, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, QueryHasAnySchema = true, AsOfClause = true, // TiDB's stale read; OF is reserved on MySQL
         // Phase 1 item 6: built-in functions (signature help) and information_schema / performance_schema / sys relations.
         BuiltinRoutines = MySqlBuiltins.All, SystemRelations = CatalogRelations,
         // A reserved word after a FROM item starts a clause, never the alias: USE / FORCE / IGNORE INDEX, PARTITION (p0),

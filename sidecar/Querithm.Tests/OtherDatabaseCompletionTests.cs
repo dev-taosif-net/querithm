@@ -105,9 +105,25 @@ public class OtherDatabaseCompletionTests
     {
         // `orders.id` is ambiguous there (measured on MySQL, MariaDB and CockroachDB): each column by its table's full name.
         string[] all = [$"{mine}.id", $"{mine}.total", $"{theirs}.id", $"{theirs}.region"];
-        Assert.Equal(all.Order(StringComparer.Ordinal), Columns(engine, $"SELECT * FROM orders JOIN {other} ON |"));
-        Assert.Equal(["id", "region"], Columns(engine, $"SELECT {other}.| FROM orders, {other}"));
+        // CockroachDB: the longer name is the first table's where that one is written with fewer names before it.
+        string Both(string between) => engine == "cockroach" ? $"{other}{between}orders" : $"orders{between}{other}";
+        Assert.Equal(all.Order(StringComparer.Ordinal), Columns(engine, $"SELECT * FROM {Both(" JOIN ")} ON |"));
+        Assert.Equal(["id", "region"], Columns(engine, $"SELECT {other}.| FROM {Both(", ")}"));
     }
+
+    /// <summary>CockroachDB 26.2, run there: in <c>FROM orders, crm.orders</c> the text crm.public.orders.id gives the first table's id.</summary>
+    [Fact]
+    public void Cockroachdb_a_table_written_longer_than_one_of_its_name_before_it_is_offered_no_columns()
+    {
+        Assert.Equal(["shop.public.orders.id", "shop.public.orders.total"], Columns("cockroach", "SELECT * FROM orders JOIN crm.orders ON |"));
+        Assert.Equal(4, Columns("cockroach", "SELECT * FROM shop.public.orders JOIN crm.public.orders ON |").Length);
+        Assert.Equal(["o.id", "o.total", "orders.id", "orders.region"], Columns("cockroach", "SELECT * FROM orders o JOIN crm.orders ON |"));
+    }
+
+    /// <summary>MySQL 8.4, run there: a CTE or a derived table answers to its name under every database.</summary>
+    [Theory, InlineData("WITH orders AS (SELECT 1 AS n) SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)"), InlineData("SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS n) orders WHERE |)")]
+    public void MySql_a_full_name_past_a_cte_or_a_derived_table_of_its_name_is_not_offered(string marked) =>
+        Assert.DoesNotContain(Columns("mysql", marked), c => c.Contains("id", StringComparison.Ordinal) || c.Contains("region", StringComparison.Ordinal));
 
     [Fact]
     public void Sql_server_a_schema_of_the_other_database_and_cockroachdbs_schema_first_rule()

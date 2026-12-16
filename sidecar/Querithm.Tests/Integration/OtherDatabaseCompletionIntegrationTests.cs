@@ -43,11 +43,14 @@ public sealed class OtherDatabaseCompletionIntegrationTests
         Assert.Equal(["far", "id"], await Columns(rpc, dialect, profileId, here, $"SELECT a.| FROM {other} a"));
         Assert.Equal(["a.far", "a.id"], await Columns(rpc, dialect, profileId, here, $"SELECT * FROM {other} a WHERE |"));
         Assert.Equal(["far", "id"], await Columns(rpc, dialect, profileId, here, $"INSERT INTO {other} (|"));
-        // Both tables of the name, unaliased: each column as the server takes it.
-        var both = await Columns(rpc, dialect, profileId, here, $"SELECT | FROM q_c6_t, {other}");
+        // Both tables of the name, unaliased: each column as the server takes it. SQL Server takes no two in one FROM list
+        // (Msg 1013), but one in a subquery; on CockroachDB the one written longer comes first, or its name is the other's.
+        var (from, close) = dialect switch { Dialect.Tsql => ($"q_c6_t WHERE EXISTS (SELECT | FROM {other}", ")"), Dialect.CockroachDb => ($"{other}, q_c6_t", ""), _ => ($"q_c6_t, {other}", "") };
+        var text = dialect == Dialect.Tsql ? $"SELECT 1 FROM {from}{close}" : $"SELECT | FROM {from}";
+        var both = await Columns(rpc, dialect, profileId, here, text);
         Assert.Equal(4, both.Length);
         Assert.Equal(4, both.Distinct().Count());
-        await run($"SELECT {string.Join(", ", both)} FROM q_c6_t, {other}");
+        await run(text.Replace("|", string.Join(", ", both), StringComparison.Ordinal));
     }
 
     static async Task MySqlFamily(Func<string, Task> exec, RpcServer rpc, Services services, string profileId, string here, Func<string, Task> run)
@@ -132,7 +135,8 @@ public sealed class OtherDatabaseCompletionIntegrationTests
             DROP TABLE IF EXISTS q_c6_other.dbo.q_c6_t; DROP TABLE IF EXISTS dbo.q_c6_t;
             CREATE TABLE q_c6_other.dbo.q_c6_t (id int PRIMARY KEY, far int); CREATE TABLE dbo.q_c6_t (id int PRIMARY KEY, near int);
             """);
-        await Check(h.Rpc, h.Services, Dialect.Tsql, p.Id, "q_c6_here", "q_c6_other", other, Run);
+        try { await Check(h.Rpc, h.Services, Dialect.Tsql, p.Id, "q_c6_here", "q_c6_other", other, Run); }
+        finally { await Run("DROP TABLE IF EXISTS q_c6_other.dbo.q_c6_t; DROP TABLE IF EXISTS dbo.q_c6_t"); }
     }
 
     /// <summary>

@@ -9,6 +9,9 @@ interface Place { database: string; schema: string }
 interface Table { place: Place; name: string; columns: string[]; /** The type of all its columns, its own: what tells an offered column's table. */ type: string }
 interface Source { exposed: string; aliased: boolean; cte: boolean; table?: Table; columns: string[]; type: string; text: string }
 
+// The rules below are the servers' own: CompletionOnServersTests runs the cases' probes on the fixture (read 2026-12-16 on
+// SQL Server 2022, PostgreSQL 16, CockroachDB 26.2, MySQL 8.4, MariaDB 11.8, TiDB 8.5, Oracle 26ai, ClickHouse 26.8).
+
 export interface NestedCase {
   id: string;
   /** The statement, `|` at the cursor. */
@@ -25,6 +28,8 @@ export interface NestedCase {
    * (MySQL), the table's own name (ClickHouse). Right when offered, never asked for.
    */
   also?: Record<string, string[]>;
+  /** Texts that mean a source outside the derived table the cursor is in: MariaDB knows none there, ClickHouse none where that table is joined to another. */
+  outside?: string[];
 }
 
 const DIALECTS = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"] as const satisfies readonly Dialect[];
@@ -46,13 +51,13 @@ const PLACES: Record<Dialect, Place[]> = {
 const NAMES = ["orders", "leads", "items"];
 
 /**
- * Engines whose `schema.name.column` also means a table whose alias is `name` (in that schema): SQLite (run on the engine,
- * NestedNameTests), MySQL's and ClickHouse's name resolution, and Oracle, not known: a name that may mean another table
- * there is none to offer.
+ * Engines whose `schema.name.column` also means a table whose alias is `name` (in that schema): all of these, run on each
+ * (SQLite in NestedNameTests).
  */
-const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "clickHouse", "sqlite", "oracle"]);
-/** ClickHouse: a table keeps its own name beside its alias. */
+const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "sqlite", "oracle"]);
+/** ClickHouse: a table or a CTE keeps its own name beside its alias. */
 const KEEPS_NAME: ReadonlySet<Dialect> = new Set<Dialect>(["clickHouse"]);
+const ownName = (s: Source): string => s.table?.name ?? s.text.split(" ")[0];
 
 const upper = (d: Dialect, s: string) => (d === "oracle" ? s.toUpperCase() : s);
 
@@ -93,6 +98,12 @@ function fullNames(d: Dialect, t: Table): string[] {
   return [`${schema}.${t.name}`];
 }
 
+/** CockroachDB: the names a table is written with say nothing against its being the other one. */
+const answersTo = (s: Source, other: Source): boolean => {
+  const written = s.text.split(".").slice(0, -1), { schema } = other.table!.place;
+  return written.length === 0 || (written.length === 1 && written[0] === schema);
+};
+
 /**
  * What a column text means among the sources the cursor sees, innermost query level first: the first level where something
  * answers to it, if one thing does. Written from the SQL rules, without a look at the completion's code.
@@ -100,17 +111,25 @@ function fullNames(d: Dialect, t: Table): string[] {
 function meaning(d: Dialect, levels: Source[][], text: string): Source | "ambiguous" | undefined {
   const parts = text.split(".");
   const column = parts.pop()!;
-  for (const level of levels) {
+  for (const [n, level] of levels.entries()) {
+    // ClickHouse: a table whose own name is another one's alias beside it cannot be named at all, not even its columns alone
+    // (with the other one further in it can; completion does not tell the two apart).
+    const lost = (s: Source) => KEEPS_NAME.has(d) && s.aliased && levels.slice(0, n + 1).flat().some((o) => o !== s && o.exposed === ownName(s) && (o.table !== s.table || o.cte !== s.cte));
+    // MySQL: a CTE answers to its name under every database (TiDB: under the current one, MariaDB: under none).
+    if (d === "mySql" && parts.length === 2 && level.some((s) => s.cte && s.exposed === parts[1])) return "ambiguous";
     const hits = level.filter((s) => {
       if (parts.length === 0) return s.columns.includes(column);
-      if (parts.length === 1) return s.exposed === parts[0] || (KEEPS_NAME.has(d) && s.table?.name === parts[0]);
+      if (parts.length === 1) return s.exposed === parts[0] || (KEEPS_NAME.has(d) && ownName(s) === parts[0]);
       if (!s.table) return false;
       const name = parts[parts.length - 1], { database, schema } = s.table.place;
       if (schema !== parts[parts.length - 2] || (parts.length === 3 && database !== parts[0])) return false;
-      // `schema.name` without its database (SQL Server, CockroachDB) is the one of either database: not told apart here.
-      return !s.aliased || KEEPS_NAME.has(d) ? s.table.name === name || (s.aliased && s.exposed === name) : ALIAS_HAS_SCHEMA.has(d) && s.exposed === name;
+      // `schema.name` without its database is the current one's on SQL Server, the one of either on CockroachDB.
+      if (d === "tsql" && parts.length === 2 && database !== "shop") return false;
+      return !s.aliased || KEEPS_NAME.has(d) ? s.table.name === name : ALIAS_HAS_SCHEMA.has(d) && s.exposed === name;
     });
-    if (hits.length > 1) return "ambiguous";
+    if (hits.length > 1 || hits.some(lost)) return "ambiguous";
+    // CockroachDB: a table written with fewer names before it in the list answers to the longer name of another one too.
+    if (d === "cockroachDb" && hits.length === 1 && parts.length > 1 && level.slice(0, level.indexOf(hits[0])).some((s) => !s.aliased && s.table && s.table !== hits[0].table && s.table.name === hits[0].table!.name && answersTo(s, hits[0]))) return "ambiguous";
     if (hits.length === 1) return hits[0].columns.includes(column) ? hits[0] : undefined;
   }
   return undefined;
@@ -151,7 +170,9 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
     const out = [source()];
     for (let tries = 0; tries < 6 && out.length < 2 && chance(0.6); tries++) {
       const s = source();
-      const clash = out.find((o) => o.exposed === s.exposed || (KEEPS_NAME.has(d) && o.table?.name === s.table?.name));
+      const clash = out.find((o) => o.exposed === s.exposed || (KEEPS_NAME.has(d) && ownName(o) === ownName(s)));
+      // SQL Server takes no two tables of one name in a FROM list, whatever their schemas and databases.
+      if (clash && d === "tsql") continue;
       if (!clash || (clash.table && s.table && clash.table !== s.table && !clash.aliased && !s.aliased && !KEEPS_NAME.has(d))) out.push(s);
     }
     return out;
@@ -162,7 +183,7 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
   const inSelect = chance(0.5);
   // A level may hold the next one as a derived table of its own FROM, which does not see its siblings (DuckDB's does).
   const derived = levels.map((_, i) => i < depth - 1 && chance(0.2));
-  const nest = chance(0.5) ? "WHERE EXISTS (SELECT 1 FROM " : "WHERE 1 IN (SELECT 1 FROM ";
+  const nest = chance(0.5) || d === "clickHouse" ? "WHERE EXISTS (SELECT 1 FROM " : "WHERE 1 IN (SELECT 1 FROM "; // ClickHouse: no IN over an outer column
   const froms = levels.map((l) => l.map((s) => s.text).join(", "));
   const write = (select: boolean): string => {
     let sql = "", close = "";
@@ -180,16 +201,19 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
 
   // What the cursor sees, innermost first: every level but one that holds the next as a derived table.
   const visible = levels.filter((_, i) => !derived[i] || d === "duckDb").reverse();
+  const inner = levels.slice(derived.lastIndexOf(true) + 1);
   const means: Record<string, string[]> = {}, also: Record<string, string[]> = {};
   const texts = (s: Source, c: string) => [c, `${s.exposed}.${c}`, ...(s.table && !s.aliased ? fullNames(d, s.table).map((f) => `${f}.${c}`) : [])];
+  const outside: string[] = [];
   for (const t of new Set(visible.flat().flatMap((s) => s.columns.flatMap((c) => texts(s, c))))) {
     const m = meaning(d, visible, t);
     if (typeof m !== "object") continue;
+    if (inner.length < levels.length && !inner.some((l) => l.includes(m))) outside.push(t);
     const parts = t.split(".");
     const odd = m.aliased && (parts.length > 2 || (parts.length === 2 && parts[0] !== m.exposed));
     ((odd ? also : means)[m.type] ??= []).push(t);
   }
-  return { id: `${engine}-${seed}`, sql: write(inSelect), probe: write(false), means, ...(Object.keys(also).length ? { also } : {}) };
+  return { id: `${engine}-${seed}`, sql: write(inSelect), probe: write(false), means, ...(Object.keys(also).length ? { also } : {}), ...(outside.length ? { outside } : {}) };
 }
 
 /** The cases the sidecar reads: a fixed number per engine (the webview's own test runs more). */

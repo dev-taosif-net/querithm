@@ -84,8 +84,8 @@ last.
   with a session open on the server, two at a time, retried with `ensure`'s waits; the list says "Columns of otherdb load
   after its schema is read", or why they could not be read, and fills in when the snapshot arrives. At most eight of a connection are in use at a time. Tier 2 reads only
   snapshots the cache holds. Kept 30 minutes after the last use (ARCHITECTURE §16 "Tables in another database"). Tests:
-  `otherDatabase.test.ts` (58), `snapshots.otherDatabase.test.ts` (17), `OtherDatabaseCompletionTests` (67), `nestedNames.test.ts` / `NestedNameTests` (random nested statements, nine engines, both tiers), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
-  CockroachDB; the SQL Server case is not run ([OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). §14 #4b fixture,
+  `otherDatabase.test.ts` (58), `snapshots.otherDatabase.test.ts` (17), `OtherDatabaseCompletionTests` (67), `nestedNames.test.ts` / `NestedNameTests` (random nested statements, nine engines, both tiers), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse,
+  CockroachDB and SQL Server (which takes no two tables of one name in a FROM list, whatever their databases). §14 #4b fixture,
   old and new code alternating: medians 0.2–4.3 ms before, 0.2–4.0 ms after.
 
 ## Slice 0 — the benchmark and its baseline
@@ -270,12 +270,35 @@ Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchem
 cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. **With data, in the suite:** `addedJoins.test.ts`
 writes the rows offered for 159 shapes of a query (the reviewers' among them) into
 `sidecar/Querithm.Tests/FileEngines/added-joins.json`, and `AddedJoinsTests` runs each query before and after on SQLite and
-DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 1,560 and 1,731
+DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 1,725 and 1,998
 runs, the query's own values, rows and order the same in all; the rows the version before offered for the same shapes failed
 883 of 1,965 and 576 of 2,295. Outside the suite: the same shapes in the other six dialects on SQLite (14,670 runs, none
 changed but Oracle's `"total"`, which is no column there) and 3,836 rows over the corpus' foreign keys in 21 shapes a dialect
 (none changed); 4,159 texts parsed by ScriptDom, none broken. An earlier version of this page said "the same in every one" of
 those 21 shapes, which was true and not enough: none of them was one the review found.
+
+**On the servers** (2026-12-16, `CompletionOnServersTests`, `QUERITHM_IT=1`, databases of its own): the texts of slices 3, 4 and
+6 and the nested names of C6 run on SQL Server 2022, PostgreSQL 16, CockroachDB 26.2, MySQL 8.4, MariaDB 11.8, TiDB 8.5, Oracle 26ai
+and ClickHouse 26.8. `serverQueries.test.ts` writes them to `sidecar/Querithm.Tests/Integration/server-queries.json`.
+
+| | Columns added, before and after | Nested names | JOIN and ON rows | Postfix words | Surrounds |
+|---|---|---|---|---|---|
+| SQL Server | 132 | 818 | 39 | 61 | 9 |
+| PostgreSQL | 146 | 682 | 39 | 61 | 8 |
+| CockroachDB | 145 | 738 | 39 | 61 | 7 |
+| MySQL | 139 | 622 | 39 | 61 | 6 |
+| MariaDB | 139 | 615 | 39 | 61 | 6 |
+| TiDB | 136 | 607 | 39 | 61 | 6 |
+| Oracle | 123 | 655 | 39 | 61 | 7 |
+| ClickHouse | 130 | 572 | 40 | 61 | 5 |
+
+Every one right on the last run, about 50 s for all eight side by side on a busy laptop. Left out and counted: 37 names in a
+correlated subquery ClickHouse cannot run yet, and 7 (MariaDB) and 14 (ClickHouse) outside a derived table, which the test
+expects the server to refuse.
+What they showed, fixed in both tiers with the generator's resolver: the rules of §16 "Names in nested statements" for MySQL,
+CockroachDB and ClickHouse, and Oracle's `schema.alias.column`, which does mean the alias. A run of 400 statements an engine
+instead of 50 (4,700 to 6,400 names each) was clean after them. Column-first gets no row in a query whose table has a list of
+column names after its alias (`orders o(total)`: DuckDB refused the join on `o.id`).
 
 ## Slices 2, 3 and 4 together
 

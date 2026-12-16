@@ -4,7 +4,7 @@
 // query that is (columnFirst.ts); in any other the table is added only where none of its words is a column of that table.
 import type { Dialect } from "../../ipc/contract";
 import { nameKey } from "../../engines";
-import { leadsOn, type Place } from "./addPlace";
+import { isReferenceWord, leadsOn, type Place } from "./addPlace";
 import { isWord } from "./expressionStart";
 import { W, isPunct } from "./scanner";
 import type { Token } from "./lexer";
@@ -74,8 +74,8 @@ const opensQuery = (T: readonly Token[], i: number): boolean => isPunct(T[i], "(
 
 /**
  * The names the query writes without a table, but the word typed. Undefined where a table more changes what the query says
- * whatever its names are: a star or a column of every table that cannot be given one, a natural join, Oracle's `(+)`, a
- * result shaped by its tables (`FOR XML`).
+ * whatever its names are, or its own tables' columns go by other names: a star or a column of every table that cannot be
+ * given one, a natural join, Oracle's `(+)`, a result shaped by its tables (`FOR XML`), a list of names after an alias.
  */
 export function levelNames(T: readonly Token[], place: Place, word: number, dialect: Dialect): LevelNames | undefined {
   let locks = false;
@@ -85,6 +85,8 @@ export function levelNames(T: readonly Token[], place: Place, word: number, dial
       if (dialect === "oracle" && isOp(T[i + 1], "+") && isPunct(T[i + 2], ")")) return undefined;
       if (!query && W(T[i - 1]) === "COLUMNS") return undefined;
       if (!query && opensQuery(T, i)) query = depth;
+      // `orders o(id, total)`: the query's columns are called otherwise than the table's, and a join goes by the table's.
+      if (depth === 1 && i > place.from && i <= place.after && isName(T[i - 1]) && !isReferenceWord(T[i - 1].upper) && (W(T[i - 2]) === "AS" || (isName(T[i - 2]) && !leadsOn(T, i - 2) && !isReferenceWord(T[i - 2].upper)) || isPunct(T[i - 2], ")"))) return undefined;
       continue;
     }
     if (isPunct(T[i], ")")) { if (depth-- === query) query = 0; continue; }
@@ -142,6 +144,8 @@ class Reader {
     do if (!this.item(qualified)) return false; while (this.punct(","));
     if (this.i !== this.place.from) return false;
     this.i++;
+    // SQLite's ORDER BY of a UNION finds `id` as it is written in a select list, not as `orders.id`.
+    if (this.dialect === "sqlite" && this.place.set) for (const n of this.names) n.fixed = true;
     if (!this.tables() || this.i !== this.place.after + 1 || !this.clauses()) return false;
     for (const q of qualified) if (!this.refs.has(q.head)) this.implied.add(q.key);
     for (const n of this.before) if (!this.refs.has(n.key)) { this.names.push(n); this.heads.add(n.key); }

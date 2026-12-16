@@ -128,12 +128,24 @@ public sealed class PgCompletionRules
     public OtherDatabaseNames OtherDatabases { get; init; }
 
     /// <summary>
-    /// <c>schema.name.column</c> also means a table whose alias is <c>name</c> in that schema: SQLite (run on the engine,
-    /// NestedNameTests), MySQL and ClickHouse by their name resolution; Oracle is not known, and counts as if.
+    /// <c>schema.name.column</c> also means a table whose alias is <c>name</c> in that schema: SQLite, MySQL, Oracle (run
+    /// on each engine: NestedNameTests, CompletionOnServersTests).
     /// </summary>
     public bool AliasHasSchema { get; init; }
 
-    /// <summary>A table answers to its own name beside its alias (ClickHouse).</summary>
+    /// <summary>
+    /// A CTE or a derived table has no database and answers to its name under any: <c>crm.orders.id</c> means the CTE orders
+    /// (MySQL 8.4; TiDB's under the current database, MariaDB's under none, and the three share these rules).
+    /// </summary>
+    public bool QueryHasAnySchema { get; init; }
+
+    /// <summary>
+    /// A table written with fewer names answers to the longer name of one after it in the same FROM: in
+    /// <c>FROM orders, crm.orders</c>, <c>crm.public.orders.id</c> is the first one's (CockroachDB 26.2).
+    /// </summary>
+    public bool ShorterNameAnswers { get; init; }
+
+    /// <summary>A table or a CTE answers to its own name beside its alias (ClickHouse).</summary>
     public bool AliasedKeepsName { get; init; }
 
     /// <summary>
@@ -348,7 +360,7 @@ public sealed class PgCompletionRules
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
         DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
-        RecursiveForwardReference = true, ViewNullUnknown = true, AsOfClause = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
+        RecursiveForwardReference = true, ViewNullUnknown = true, AsOfClause = cockroach, ShorterNameAnswers = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
         BuiltinTypes =
         [
             "integer", "bigint", "smallint", "numeric", "real", "double precision", "text", "varchar", "char", "boolean", "date", "time",
