@@ -29,8 +29,8 @@ export interface LevelNames {
   implied: ReadonlySet<string>;
   /** What stands before a dot and is no table of the query (a column's field): no alias of a new table. */
   heads: ReadonlySet<string>;
-  /** FOR UPDATE, FOR SHARE: not together with a table whose rows may be missing. */
-  locks: boolean;
+  /** How many tables and queries its FROM names. */
+  tables: number;
 }
 
 /** Columns an engine adds to every table: two tables have two. */
@@ -75,10 +75,11 @@ const opensQuery = (T: readonly Token[], i: number): boolean => isPunct(T[i], "(
 /**
  * The names the query writes without a table, but the word typed. Undefined where a table more changes what the query says
  * whatever its names are, or its own tables' columns go by other names: a star or a column of every table that cannot be
- * given one, a natural join, Oracle's `(+)`, a result shaped by its tables (`FOR XML`), a list of names after an alias.
+ * given one, a natural join, Oracle's `(+)`, a list of names after an alias; and where a clause at its end takes no outer
+ * join or is about its tables: FOR (UPDATE, SHARE, XML, …), LOCK IN SHARE MODE, a view's WITH CHECK OPTION.
  */
 export function levelNames(T: readonly Token[], place: Place, word: number, dialect: Dialect): LevelNames | undefined {
-  let locks = false;
+  let tables = 1;
   for (let i = place.select + 1, depth = 0, query = 0; i < place.end; i++) {
     if (isPunct(T[i], "(")) {
       depth++;
@@ -90,21 +91,23 @@ export function levelNames(T: readonly Token[], place: Place, word: number, dial
       continue;
     }
     if (isPunct(T[i], ")")) { if (depth-- === query) query = 0; continue; }
+    if (!query && i > place.from && i <= place.after && ((depth === 0 && isPunct(T[i], ",")) || JOINS.has(W(T[i])))) tables++;
     if (query || i === word || !(isWord(T, i) || (T[i].kind === "qident" && !isPunct(T[i - 1], ".")))) continue;
     const w = T[i].upper;
     if (HIDDEN[dialect]?.has(w) || (dialect === "clickHouse" && w.startsWith("_"))) return undefined;
     if (depth || i <= place.after || T[i].kind === "qident") { if (w === "NATURAL" && i > place.from && !depth && JOINS.has(W(T[i + 1]))) return undefined; continue; }
-    if (w !== "FOR") continue;
-    if (["XML", "JSON", "BROWSE"].includes(W(T[i + 1]))) return undefined;
-    locks = true;
+    if (w === "FOR" || (w === "LOCK" && W(T[i + 1]) === "IN") || (w === "CHECK" && W(T[i + 1]) === "OPTION")) return undefined;
   }
+  // ClickHouse calls a column otherwise with two joins than with one (`o.total`, not `total`), and takes no bare name then
+  // that two tables have: what is true of the query as it is need not be with one more.
+  if (dialect === "clickHouse" && tables > 1) return undefined;
   const read = new Reader(T, place, word, dialect);
   if (dialect === "clickHouse") read.valuesBefore();
-  if (read.level()) return { understood: true, names: read.names, stars: read.stars, outputs: read.outputs, implied: read.implied, heads: read.heads, locks };
+  if (read.level()) return { understood: true, names: read.names, stars: read.stars, outputs: read.outputs, implied: read.implied, heads: read.heads, tables };
   if (ownStar(T, place, word)) return undefined;
   const all = new Reader(T, place, word, dialect);
   all.words(place.select + 1, place.end);
-  return { understood: false, names: all.names, stars: [], outputs: all.outputs, implied: all.implied, heads: new Set(all.names.map((n) => n.key)), locks };
+  return { understood: false, names: all.names, stars: [], outputs: all.outputs, implied: all.implied, heads: new Set(all.names.map((n) => n.key)), tables };
 }
 
 /** A query that is not understood has a star of its own: one that is no product, no `COUNT(*)` and no `t.*`. */
@@ -219,7 +222,10 @@ class Reader {
       // Without a name of its own: an engine may call it by any of its words.
       const chain = T.slice(from, this.i).every((t, k) => (k % 2 ? isPunct(t, ".") : isName(t)));
       if (chain) qualified.push({ head: this.key(T[this.i - 3]), key: this.key(T[this.i - 1]) });
-      else { for (const n of this.names.slice(before)) this.implied.add(n.key); for (let k = from; k < this.i; k++) if (isName(T[k])) this.implied.add(this.key(T[k])); }
+      else {
+        // What reads this query may call the column by its text: `(SELECT total * 2 …) q` by `q."total * 2"`.
+        if (!this.place.alone) for (const n of this.names.slice(before)) n.fixed = true;
+        for (const n of this.names.slice(before)) this.implied.add(n.key); for (let k = from; k < this.i; k++) if (isName(T[k])) this.implied.add(this.key(T[k])); }
     }
     return true;
   }
@@ -430,8 +436,8 @@ class Reader {
         if ((!this.take("ROWS") && !this.take("ROW")) || !this.take("ONLY")) return false;
       } else if (this.dialect === "tsql" && this.w() === "OPTION") { this.i++; if (!isPunct(this.t, "(") || !this.group()) return false; }
       else {
-        // What follows is of the statement around the query, or of its locks: no name of it is the query's.
-        return this.w() === "RETURNING" || (this.w() === "ON" && this.w(1) === "CONFLICT") || (this.w() === "FOR" && ["UPDATE", "SHARE"].includes(this.w(1))) || (this.w() === "LOCK" && this.w(1) === "IN");
+        // What follows is of the statement around the query: no name of it is the query's.
+        return this.w() === "RETURNING" || (this.w() === "ON" && this.w(1) === "CONFLICT");
       }
     }
     return true;

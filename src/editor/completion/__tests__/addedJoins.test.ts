@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { complete } from "../complete";
 import { at } from "./fixture";
-import { accepted, ANY, DUCKDB, index, KEYS, ORDERS, SQLITE, TABLES, WORDS } from "./fixtures/addedJoins";
+import { accepted, DUCKDB, index, KEYS, shapes, SQLITE, TABLES, WORDS } from "./fixtures/addedJoins";
 
 const FILE = fileURLToPath(new URL("../../../../sidecar/Querithm.Tests/FileEngines/added-joins.json", import.meta.url));
 
@@ -16,9 +16,9 @@ function cases(): Case[] {
   const out: Case[] = [];
   for (const [engine, own] of [["sqlite", SQLITE], ["duckDb", DUCKDB]] as const) {
     const idx = index(engine);
-    for (const [table, word] of WORDS) for (const shape of [...ANY, ...(table === "orders" ? [...ORDERS, ...own] : [])]) {
+    for (const [table, word] of WORDS) for (const { shape, options } of shapes(own, table === "orders", "WITH RECURSIVE")) {
       const { text, offset } = at(shape.replace(/\bT\b/g, table).replace("#", `${word}|`));
-      const rows = complete({ text, offset, dialect: engine, schema: idx }).items.filter((i) => i.adds);
+      const rows = complete({ text, offset, dialect: engine, schema: idx, ...options }).items.filter((i) => i.adds);
       out.push({ engine, query: shape.replace(/\bT\b/g, table), after: rows.map((i) => accepted(text, offset - word.length, offset, i)) });
     }
   }

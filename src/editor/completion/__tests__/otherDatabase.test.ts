@@ -94,11 +94,15 @@ describe("columns of a table in another database", () => {
     expect(listed("orders, crm.orders")).toEqual(["shop.public.orders.id", "shop.public.orders.total"]);
     expect(listed("shop.public.orders, crm.public.orders")).toHaveLength(4);
     expect(listed("orders o, crm.orders")).toEqual(["o.id", "o.total", "orders.id", "orders.region"]);
+    // Also where the first one is read again further in.
+    const inner = run("cockroachDb", "SELECT 1 FROM orders, crm.orders WHERE 1 IN (SELECT 1 FROM orders WHERE |)", idx).items.filter((i) => i.kind === "column").map((i) => i.label);
+    expect(inner.filter((l) => l.startsWith("crm"))).toEqual([]);
   });
 
   it("MySQL: a full name past a CTE or a derived table of its last name is that one's, and is not offered", () => {
     const { idx } = shop("mySql");
-    for (const sql of ["WITH orders AS (SELECT 1 AS n) SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)", "SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS n) orders WHERE |)"])
+    for (const sql of ["WITH orders AS (SELECT 1 AS n) SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)", "SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS n) orders WHERE |)",
+      "SELECT 1 FROM crm.orders WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS n) orders WHERE EXISTS (SELECT 1 FROM leads orders WHERE |))"])
       expect(run("mySql", sql, idx).items.filter((i) => i.kind === "column" && /id|region/.test(i.label)), sql).toEqual([]);
   });
 

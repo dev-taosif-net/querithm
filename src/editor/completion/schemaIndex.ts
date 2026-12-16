@@ -260,7 +260,8 @@ export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScop
       return hits[i] && hits[j] ? hits[i].obj === hits[j].obj : !hits[i] && !hits[j] && written(a) === written(b);
     };
     const rivalsOf = (i: number) => list.map((_, j) => j).filter((j) => j !== i && (list[j].depth ?? 0) >= (list[i].depth ?? 0) && !same(i, j));
-    const beside = (i: number, j: number) => (list[i].depth ?? 0) === (list[j].depth ?? 0);
+    /** `j` stands before `i` in the same list, also where it is read further in again (TableInScope.merged). */
+    const before = (i: number, j: number) => [{ depth: list[j].depth ?? 0, offset: list[j].offset ?? 0 }, ...(list[j].merged ?? [])].some((p) => p.depth === (list[i].depth ?? 0) && p.offset < (list[i].offset ?? 0));
     // ClickHouse: no name reaches a table whose own name is another one's alias beside it (`orders y, items orders`).
     if (d === "clickHouse") list.forEach((t, i) => { if (short(t) !== k && list.some((u, j) => j !== i && short(u) === k && (u.depth ?? 0) >= (t.depth ?? 0) && !same(i, j))) out.set(t, null); });
     /** The full name of `h` means what stands at `j` too. */
@@ -269,7 +270,7 @@ export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScop
       // MySQL: a CTE and a derived table have no database, and answer to their name under any (TiDB: the current one).
       if (d === "mySql" && !real(u)) return true;
       // CockroachDB: a table before it in the same list, written with fewer names, answers to the longer name.
-      if (d === "cockroachDb" && u.alias === undefined && real(u) && beside(i, j) && (u.offset ?? 0) < (list[i].offset ?? 0)) return u.database === undefined && (u.schema === undefined || (!!idx && sameSchema(idx, u.schema, h.obj.schema)));
+      if (d === "cockroachDb" && u.alias === undefined && real(u) && before(i, j)) return u.database === undefined && (u.schema === undefined || (!!idx && sameSchema(idx, u.schema, h.obj.schema)));
       return ALIAS_HAS_SCHEMA.has(d) && u.alias !== undefined && hits[j]?.idx === h.idx && hits[j]?.obj.schema === h.obj.schema;
     };
     const apart = list.some((t, i) => t.alias === undefined && hits[i] && hits[i].idx !== idx);

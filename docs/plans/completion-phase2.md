@@ -267,11 +267,17 @@ promises a partner. A list of the forms to leave out is never complete, so the e
 (`levelNames.ts`): a query with any other token gets no row as soon as one of its words is a column of the new table. And the
 join is a LEFT JOIN but over a declared key in a NOT NULL column (ARCHITECTURE §9).
 
+The last review of slices 2 to 4 (same day) found what is around the query: an outer table hidden by one added without an alias
+(other values), an outer query or LIMIT that counts rows repeated, the recursive part of a CTE, FOR UPDATE OF, code in a comment,
+and ClickHouse, where a second join renames columns. Each became a rule on what is known, not on the text found: a join that
+repeats rows only in a query that is the whole statement and calls only functions known to look at one row; every added name
+checked against the statement's; and LEFT JOIN without exception, because a key may never have been checked.
+
 Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchemaModeTests` (`meta.columns`, every engine),
 cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. **With data, in the suite:** `addedJoins.test.ts`
-writes the rows offered for 159 shapes of a query (the reviewers' among them) into
+writes the rows offered for 205 shapes of a query (the reviewers' among them) into
 `sidecar/Querithm.Tests/FileEngines/added-joins.json`, and `AddedJoinsTests` runs each query before and after on SQLite and
-DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 1,725 and 1,998
+DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 2,649 and 2,979
 runs, the query's own values, rows and order the same in all; the rows the version before offered for the same shapes failed
 883 of 1,965 and 576 of 2,295. Outside the suite: the same shapes in the other six dialects on SQLite (14,670 runs, none
 changed but Oracle's `"total"`, which is no column there) and 3,836 rows over the corpus' foreign keys in 21 shapes a dialect
@@ -284,17 +290,17 @@ and ClickHouse 26.8. `serverQueries.test.ts` writes them to `sidecar/Querithm.Te
 
 | | Columns added, before and after | Nested names | JOIN and ON rows | Postfix words | Surrounds |
 |---|---|---|---|---|---|
-| SQL Server | 132 | 818 | 39 | 61 | 9 |
-| PostgreSQL | 146 | 682 | 39 | 61 | 8 |
-| CockroachDB | 145 | 738 | 39 | 61 | 7 |
-| MySQL | 139 | 622 | 39 | 61 | 6 |
-| MariaDB | 139 | 615 | 39 | 61 | 6 |
-| TiDB | 136 | 607 | 39 | 61 | 6 |
-| Oracle | 123 | 655 | 39 | 61 | 7 |
-| ClickHouse | 130 | 572 | 40 | 61 | 5 |
+| SQL Server | 207 | 839 | 39 | 61 | 9 |
+| PostgreSQL | 221 | 669 | 39 | 61 | 8 |
+| CockroachDB | 221 | 825 | 39 | 61 | 7 |
+| MySQL | 215 | 691 | 39 | 61 | 6 |
+| MariaDB | 215 | 683 | 39 | 61 | 6 |
+| TiDB | 215 | 651 | 39 | 61 | 6 |
+| Oracle | 197 | 745 | 39 | 61 | 7 |
+| ClickHouse | 169 | 577 | 40 | 61 | 5 |
 
-Every one right on the last run, about 50 s for all eight side by side on a busy laptop. Left out and counted: 37 names in a
-correlated subquery ClickHouse cannot run yet, and 7 (MariaDB) and 14 (ClickHouse) outside a derived table, which the test
+Every one right on the last run, about 50 s for all eight side by side on a busy laptop. Left out and counted: 40 names in a
+correlated subquery ClickHouse cannot run yet, and 8 (MariaDB) and 11 (ClickHouse) outside a derived table, which the test
 expects the server to refuse.
 What they showed, fixed in both tiers with the generator's resolver: the rules of §16 "Names in nested statements" for MySQL,
 CockroachDB and ClickHouse, and Oracle's `schema.alias.column`, which does mean the alias. A run of 400 statements an engine

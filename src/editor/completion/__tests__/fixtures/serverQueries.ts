@@ -6,7 +6,7 @@ import { expandSnippet } from "../../../../../scripts/bench/completion/judge";
 import { complete } from "../../complete";
 import { postfixRows } from "../../list";
 import { at } from "../fixture";
-import { accepted, ANY, index, ORDERS, WORDS } from "./addedJoins";
+import { accepted, index, ORDERS, shapes, WORDS } from "./addedJoins";
 
 /** TiDB runs MySQL's dialect, but keeps rows whose key points at nothing. */
 export const SERVER_ENGINES = ["tsql", "pg", "cockroachDb", "mySql", "tidb", "oracle", "clickHouse"] as const;
@@ -22,6 +22,8 @@ const NOT_THERE: Partial<Record<Dialect, RegExp>> = {
   oracle: /^SELECT \*,|WHERE i > 1|IS DISTINCT|LIMIT 3|id %|\) AS x|"total"/,
   clickHouse: /total \/ 10|UNION|~id/, // the ORDER BY after a UNION ALL is its last query's there
 };
+/** TiDB: refused unless a setting is on. */
+const TIDB_REFUSES = /LOCK IN/;
 
 const PG = [
   "SELECT EXTRACT(YEAR FROM made_on), # FROM T", "SELECT #, SUBSTRING(status FROM 2) FROM T", "SELECT #, POSITION(name IN status) FROM T", "SELECT #, TRIM(BOTH 'o' FROM status) FROM T", "SELECT #, made_on + INTERVAL '1 day' FROM T", "SELECT #, made_on::TIMESTAMP AT TIME ZONE 'UTC' FROM T",
@@ -58,15 +60,15 @@ const OWN: Record<Dialect, readonly string[]> = {
 export interface AddedQuery { query: string; after: string[] }
 function addedTo(engine: ServerEngine): AddedQuery[] {
   const d = dialectOf(engine), idx = index(d), out: AddedQuery[] = [];
-  const shapes = [...[...ANY, ...ORDERS].map((s) => ({ s, own: false })), ...OWN[d].map((s) => ({ s, own: true }))].filter(({ s, own }) => (own || !NOT_THERE[d]?.test(s)) && !s.includes("rowid"));
-  shapes.forEach(({ s, own }, n) => {
+  const recursive = { tsql: "WITH", oracle: "WITH" }[d as string] ?? "WITH RECURSIVE";
+  shapes(OWN[d], true, recursive).filter(({ shape }) => !shape.includes("rowid") && (OWN[d].includes(shape) || !NOT_THERE[d]?.test(shape))).forEach(({ shape: s, options }, n) => {
+    if (engine === "tidb" && TIDB_REFUSES.test(s)) return;
+    const own = OWN[d].includes(s), orders = own || ORDERS.includes(s);
     // Each shape with the first pair, and with another one in turn.
-    if (engine === "tidb" && s.includes("LOCK IN")) return; // refused unless a setting is on
-    const turn = WORDS[1 + (n % (WORDS.length - 1))];
-    for (const [table, word] of own || ORDERS.includes(s) ? [WORDS[0], WORDS[1 + (n % 4)]] : [WORDS[0], turn]) {
+    for (const [table, word] of [WORDS[0], orders ? WORDS[1 + (n % 4)] : WORDS[1 + (n % (WORDS.length - 1))]]) {
       const shape = s.replace(/\bT\b/g, table).replace(/\bVARCHAR\b/g, own ? "VARCHAR" : TEXT[d]);
       const { text, offset } = at(shape.replace("#", `${word}|`));
-      const rows = complete({ text, offset, dialect: d, schema: idx, ...(engine === "tidb" ? { engine: "tiDb" as const } : {}) }).items.filter((i) => i.adds);
+      const rows = complete({ text, offset, dialect: d, schema: idx, ...options, ...(engine === "tidb" ? { engine: "tiDb" as const } : {}) }).items.filter((i) => i.adds);
       if (rows.length) out.push({ query: shape, after: rows.map((i) => accepted(text, offset - word.length, offset, i)) });
     }
   });

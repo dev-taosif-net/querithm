@@ -92,6 +92,8 @@ public abstract class CompletionOnServersTests(string product, ITestOutputHelper
         try
         {
             foreach (var sql in AddedJoinsTests.Setup(file, product == "clickHouse", AddedJoinsTests.Seed, Ddl(product))) await db.ExecAsync(sql);
+            // ClickHouse keeps no key to one row: each parent is there twice, and a query must not get its rows twice for that.
+            if (product == "clickHouse") foreach (var t in new[] { "customers", "agents", "products", "cities" }) await db.ExecAsync($"INSERT INTO {t} SELECT * FROM {t}");
             return (db, file, file.Engines.Single(e => e.Engine == Corpus(product)));
         }
         catch { await db.DisposeAsync(); throw; }

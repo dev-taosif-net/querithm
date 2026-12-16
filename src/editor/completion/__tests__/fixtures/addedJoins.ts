@@ -2,7 +2,7 @@
 // query, for the file engines (addedJoins.test.ts) and the server ones (serverQueries.test.ts).
 import type { Dialect, SnapFk, SnapObject } from "../../../../ipc/contract";
 import { buildSchemaIndex } from "../../schemaIndex";
-import type { SchemaIndex, Tier1Item } from "../../types";
+import type { CompletionRequest, SchemaIndex, Tier1Item } from "../../types";
 
 /** Nearly every name is a column of several tables. `*` key, `?` may be NULL, `:d` a date, `:t` text. */
 export const TABLES: Record<string, string> = {
@@ -43,6 +43,24 @@ export const ANY = [
   "SELECT id, \"total\", # FROM T ORDER BY \"total\", \"id\"", "SELECT id, total -- total\n, # FROM T /* id */ WHERE id > 1", "SELECT (total), ((id)), # FROM T", "SELECT id, # FROM T WHERE total = total AND id = id",
   "SELECT rowid, id, # FROM T", "SELECT id, # FROM T ORDER BY rowid",
 ];
+/** What reads the query, what it reads, and its names where they stand twice (from the review of slices 2 to 4). */
+export const AROUND = [
+  "SELECT DISTINCT id, # FROM T ORDER BY id", "SELECT id x, total y, # FROM T ORDER BY y DESC, x", "SELECT total AS id, id AS total, # FROM T ORDER BY T.id", "SELECT id, total AS zz, # FROM T ORDER BY zz, id", "SELECT MAX(id), MAX(#), MAX(total) AS id FROM T", "SELECT id, T.total, # FROM T ORDER BY T.total, id",
+  "SELECT (SELECT MAX(b.total) FROM T b WHERE b.id <= T.id) AS m, # FROM T ORDER BY id", "SELECT (SELECT MAX(cus.total) FROM customers cus WHERE cus.id <= T.id) AS m, # FROM T ORDER BY id", "SELECT (SELECT MAX(agn.total) FROM agents agn WHERE agn.id <= T.id) AS m, # FROM T ORDER BY id", "SELECT id, # FROM T WHERE EXISTS (SELECT 1 FROM customers cus WHERE cus.id = T.id) AND total > 5",
+  "SELECT x.id, # FROM T x JOIN (SELECT id, MAX(total) AS m FROM T GROUP BY id) y ON y.id = x.id AND y.m = total", "SELECT x.id, m, # FROM T x JOIN (SELECT id AS yid, MAX(total) AS m FROM T GROUP BY id) y ON yid = x.id WHERE m > 10 ORDER BY m, x.id", "SELECT x.id, # FROM (T x JOIN tags g ON g.id = x.id)", "SELECT x.id, # FROM (T x LEFT JOIN tags g ON g.id = x.id) LEFT JOIN agents a ON a.id = g.id",
+  "SELECT x.id, # FROM tags g LEFT JOIN (T x JOIN agents a ON a.id = x.id) ON g.id = x.id", "SELECT x.id, # FROM tags g RIGHT JOIN T x ON g.id = x.id LEFT JOIN agents a ON a.id = g.id", "SELECT x.id, total, # FROM T x LEFT JOIN tags g ON g.id = x.id WHERE total > 10 AND label IS NULL", "SELECT x.id, # FROM tags g, agents a JOIN T x ON a.id = x.id WHERE g.id = x.id",
+  "WITH c AS (SELECT id, total FROM T) SELECT id, # FROM T WHERE total IN (SELECT total FROM c)", "WITH c AS (SELECT id, # AS zz FROM T) SELECT id FROM c ORDER BY id", "WITH c AS (SELECT id, total, # AS zz FROM T WHERE total > 10) SELECT COUNT(*), SUM(total) FROM c", "WITH c AS (SELECT T.id, # AS zz FROM T), d AS (SELECT id FROM c) SELECT id FROM d ORDER BY id", "WITH cus AS (SELECT id AS total FROM T) SELECT T.id, # FROM T JOIN cus ON cus.total = T.id",
+  "SELECT s.id, s.zz FROM (SELECT id, # AS zz FROM T WHERE total > 10) s ORDER BY s.id", "SELECT COUNT(*) FROM (SELECT id, # AS zz FROM T WHERE total > 10) s", "SELECT SUM(s.total) FROM (SELECT total, # AS zz FROM T) s", "SELECT COUNT(*) FROM tags g JOIN (SELECT id, # AS zz FROM T) s ON s.id = g.id", "SELECT g.id, (SELECT COUNT(*) FROM (SELECT x.id, # AS zz FROM T x) s) AS n FROM tags g ORDER BY g.id",
+  "SELECT s.total, s.label FROM (SELECT o.total, label, # AS zz FROM T o INNER JOIN tags t ON o.id = t.id) s ORDER BY s.total, s.label", "SELECT id FROM tags WHERE id IN (SELECT id FROM (SELECT id, # AS zz FROM T) s) ORDER BY id", "SELECT id, total, # FROM T UNION ALL SELECT id, total, NULL FROM T", "SELECT total, # FROM T UNION SELECT id, NULL FROM T", "SELECT id, # FROM T EXCEPT SELECT 1, NULL FROM tags", "SELECT id, # FROM T INTERSECT SELECT id, NULL FROM T",
+  "SELECT id, total, ROW_NUMBER() OVER (ORDER BY total DESC, id) AS rn, # FROM T ORDER BY rn", "SELECT id, RANK() OVER (PARTITION BY total ORDER BY id DESC) AS total, # FROM T ORDER BY id", "SELECT id, # FROM T WHERE (total > 10 OR (id < 3 AND total IS NOT NULL)) AND NOT (id = 2)", "SELECT id /* total */, -- region\n # -- name\n FROM T -- id\n WHERE /* email */ total > 10 -- x\n ORDER BY id", "SELECT\n  #,\n  id\nFROM T\nWHERE id > 1",
+];
+/** The same without aliases wanted: a table goes by its own name, unless the statement has it. */
+export const WITHOUT_ALIAS = [
+  "SELECT id, # FROM T WHERE total > 10", "SELECT *, # FROM T", "SELECT customers.id, (SELECT MAX(#) FROM T WHERE T.total = customers.total) AS m FROM customers ORDER BY customers.id", "SELECT agents.id, (SELECT MAX(#) FROM T WHERE T.total = agents.total) AS m FROM agents ORDER BY agents.id", "SELECT receipts.order_id, (SELECT MAX(#) FROM T WHERE T.total >= receipts.total) AS m FROM receipts ORDER BY receipts.order_id",
+  "WITH receipts AS (SELECT id AS total FROM tags) SELECT x.id, # FROM T x WHERE id IN (SELECT total FROM receipts)", "WITH agents AS (SELECT 1 AS id) SELECT T.id, # FROM T JOIN agents ON agents.id = T.id", "SELECT s.id FROM (SELECT T.id, # AS zz FROM T) s ORDER BY s.id",
+];
+/** A query that reads itself: no outer join on SQL Server. `R`: WITH RECURSIVE, or the engine's own words. */
+export const RECURSIVE = "R r (id, n) AS (SELECT id, 1 FROM T WHERE id = 1 UNION ALL SELECT x.id, CASE WHEN # IS NULL THEN 1 ELSE 2 END FROM T x JOIN r ON x.id = r.id + 1) SELECT id, n FROM r ORDER BY id";
 /** Of `orders` alone. */
 export const ORDERS = [
   "SELECT id, status, name, # FROM T WHERE status = 'os1' ORDER BY name, id", "SELECT status || name AS name, # FROM T ORDER BY name", "SELECT made_on, id, # FROM T ORDER BY made_on, id", "SELECT customer_id, order_no, # FROM T", "SELECT SUM(rate) AS rate, status, MAX(#) FROM T GROUP BY status ORDER BY rate, status",
@@ -82,6 +100,12 @@ export function index(d: Dialect): SchemaIndex {
   const fks = KEYS.map(([c, col, p], i): SnapFk => ({ name: `fk${i}`, parent: id(c), referenced: id(p), columns: [{ parent: stored(d, col), referenced: stored(d, "id") }] }));
   return buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects, fks: d === "clickHouse" ? [] : fks }, d, ["shop"], "APP");
 }
+
+/** The shapes of a query with what each is completed with. */
+export const shapes = (own: readonly string[], orders: boolean, recursive: string | undefined): { shape: string; options: Partial<CompletionRequest> }[] => [
+  ...[...ANY, ...AROUND, ...(recursive ? [RECURSIVE.replace("R ", `${recursive} `)] : []), ...(orders ? [...ORDERS, ...own] : [])].map((shape) => ({ shape, options: {} })),
+  ...WITHOUT_ALIAS.map((shape) => ({ shape, options: { autoAlias: false } })),
+];
 
 /** The text after accepting a row, the new column between two marks. */
 export function accepted(text: string, start: number, offset: number, item: Tier1Item): string {

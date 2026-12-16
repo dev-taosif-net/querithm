@@ -4,7 +4,7 @@
 import type { Dialect, SnapColumn, SnapObject } from "../../ipc/contract";
 import { nameKey } from "../../engines";
 import { detailsPending } from "../../ipc/snapObject";
-import { isAliasKeyword } from "./alias";
+import { isAliasKeyword, suggestAlias } from "./alias";
 import type { Place } from "./addPlace";
 import { columnIndex, columnNamed, ownWord } from "./columnIndex";
 import { isWord } from "./expressionStart";
@@ -51,7 +51,10 @@ export interface ForeignPlace {
   all: readonly LevelSource[];
   /** The names the query writes without a table; none for a query without a FROM. */
   names?: LevelNames;
-  /** The engine holds its tables to their foreign keys (ClickHouse has none, SQLite and TiDB may keep rows that break one). */
+  /**
+   * The engine holds its tables to their foreign keys (ClickHouse has none, SQLite and TiDB may keep rows that break one).
+   * Not enough for a plain JOIN: the snapshot does not say whether a key was ever checked (OPEN-ITEMS 2026-12-16, slice 4).
+   */
   keysHold: boolean;
   /** The query counts its rows: no join that repeats them. */
   counts: boolean;
@@ -144,12 +147,33 @@ export function foreignColumns(p: ForeignPlace): ForeignColumn[] {
 }
 const NONE: ReadonlySet<string> = new Set();
 
-const aliasOf = (p: ForeignPlace, o: SnapObject): string | undefined => (p.alias ? p.env.written(p.alias.name, p.alias.quoted) : p.aliasFor(o, p.names?.heads.size ? new Set([...p.taken, ...[...p.names.heads].map((h) => h.toLowerCase())]) : p.taken));
+/**
+ * What a table added is called: the alias typed for it, the generated one, or its own name; undefined where that means
+ * something in the statement already. Without aliases wanted one is written all the same where the name is taken: by a table
+ * of the query, of one around it or between the two, whose columns the new table would hide.
+ */
+function nameFor(p: ForeignPlace, o: SnapObject, also: readonly string[] = [], typed: ForeignPlace["alias"] | null = p.alias): { alias?: string; ref: string } | undefined {
+  if (typed) { const alias = p.env.written(typed.name, typed.quoted); return { alias, ref: alias }; }
+  const own = o.name.toLowerCase();
+  const taken = new Set([...p.taken, ...also, ...[...(p.names?.heads ?? [])].map((h) => h.toLowerCase())]);
+  // A CTE's name is among them by its definition alone; read by the statement's own query, it hides nothing.
+  if (o.id < 0 && p.place.alone) taken.delete(own);
+  // ClickHouse: a table answers to its own name beside its alias, and takes it from another one's alias.
+  if (p.env.dialect === "clickHouse") {
+    for (const s of p.all) if (s.obj) taken.add(s.obj.name.toLowerCase());
+    if (taken.has(own)) return undefined;
+  }
+  const alias = p.aliasFor(o, taken) ?? (taken.has(own) ? suggestAlias(o.name, taken) : undefined);
+  if (alias === undefined) return { ref: p.env.stored(o.name) };
+  return taken.has(alias.toLowerCase()) ? undefined : { alias, ref: alias };
+}
 const referred = (p: ForeignPlace, o: SnapObject, alias: string | undefined): string => `${p.table(o)}${alias ? ` ${alias}` : ""}`;
 
 /** A row that gives the query its FROM. */
-function read(p: ForeignPlace, g: Guess): ForeignColumn {
-  const alias = aliasOf(p, g.obj), name = p.column(g.obj, g.column);
+function read(p: ForeignPlace, g: Guess): ForeignColumn | undefined {
+  const called = nameFor(p, g.obj), name = p.column(g.obj, g.column);
+  if (!called) return undefined;
+  const { alias } = called;
   return { obj: g.obj, column: g.column, text: p.alias || !alias ? name : `${alias}.${name}`, adds: `FROM ${referred(p, g.obj, alias)}`, also: [] };
 }
 
@@ -157,16 +181,21 @@ function read(p: ForeignPlace, g: Guess): ForeignColumn {
 function joined(p: ForeignPlace, g: Guess, j: TableJoin, guesses: readonly Guess[]): ForeignColumn | undefined {
   const between = j.via?.source.obj;
   const from = j.from as LevelSource;
-  // Every row of the query stays: only a declared key in a column that is never NULL, which the engine keeps to, has a partner.
-  const sure = p.keysHold && !j.via && j.condition.kind === "fk" && j.condition.up && !!from.obj && !from.nullable && !j.condition.pairs.some(([x]) => nullable(x.origin?.obj, x.name));
-  const word = sure ? "JOIN" : "LEFT JOIN";
-  const also = p.names?.locks && !sure ? undefined : told(p, between ? [between, g.obj] : [g.obj], g);
-  if (!also) return undefined;
-  const alias = aliasOf(p, g.obj), ref = alias ?? p.env.stored(g.obj.name);
+  const also = told(p, between ? [between, g.obj] : [g.obj], g);
+  const called = nameFor(p, g.obj);
+  if (!also || !called) return undefined;
+  const { alias, ref } = called;
+  // Whether its key is the primary one is known once its columns are read: one row then, not several.
+  if (j.several && j.condition.up && !j.via && detailsPending(g.obj)) p.env.idx.details?.want([g.obj]);
+  // Every row of the query stays, also where its key points at nothing. ClickHouse holds no key to be one of its kind: of
+  // several rows with it ANY takes one.
+  const word = p.env.dialect === "clickHouse" && !j.several ? "LEFT ANY JOIN" : "LEFT JOIN";
   const on = (c: TableJoin["condition"], l: string, r: string) => c.pairs.map(([x, y]) => `${l}.${x.text} = ${r}.${y.text}`).join(" AND ");
   let adds: string;
   if (j.via) {
-    const mid = p.aliasFor(between!, new Set([...p.taken, ref.toLowerCase()])), m = mid ?? p.env.stored(between!.name);
+    const link = nameFor(p, between!, [ref.toLowerCase()], null);
+    if (!link) return undefined;
+    const { alias: mid, ref: m } = link;
     adds = `${word} ${referred(p, between!, mid)} ON ${on(j.condition, from.ref, m)}${p.place.gap}${word} ${referred(p, g.obj, alias)} ON ${on(j.via.condition, m, ref)}`;
   } else adds = `${word} ${referred(p, g.obj, alias)} ON ${on(j.condition, from.ref, ref)}`;
   const side = (x: TableJoin) => (x.via ? [...x.condition.pairs.map(([, y]) => y), ...x.via.condition.pairs.map(([y]) => y)] : x.condition.pairs.map(([a, b]) => (x.condition.up ? a : b))).map((c) => c.name).join(", ");
@@ -177,7 +206,6 @@ function joined(p: ForeignPlace, g: Guess, j: TableJoin, guesses: readonly Guess
   };
 }
 
-const nullable = (o: SnapObject | undefined, column: string): boolean => o?.columns?.find((c) => c.name === column)?.nullable !== false;
 /** `orders` → `order`, where the ending is sure; else the name and `row`. */
 function oneOf(table: string): string {
   const low = table.toLowerCase();
@@ -192,8 +220,11 @@ function oneOf(table: string): string {
 function told(p: ForeignPlace, added: readonly SnapObject[], g: Guess): { at: number; text: string }[] | undefined {
   const { dialect } = p.env;
   if (!p.names) return undefined;
-  const { names, stars, outputs, implied, understood } = p.names;
-  if (stars.length && p.all.length !== 1) return undefined;
+  const { names, stars, outputs, implied, understood, tables } = p.names;
+  // A table of the query that is not among them (one no name reaches) has columns too.
+  const all = p.all.length === tables && p.all.every((s) => s.known);
+  if (stars.length && tables !== 1) return undefined;
+  if (stars.length && !p.all.length) return undefined;
   const out = stars.map((at) => ({ at, text: `${p.all[0].ref}.` }));
   const unread = added.filter(detailsPending);
   if (unread.length && names.length) {
@@ -208,7 +239,7 @@ function told(p: ForeignPlace, added: readonly SnapObject[], g: Guess): { at: nu
     if (outputs.has(n.key)) { if (n.order && n.key !== nameKey(g.column.name, true, dialect)) continue; return undefined; }
     if (n.order && implied.has(n.key)) return undefined;
     const owners = p.all.filter((s) => s.columns.some((c) => columnKey(c, dialect) === n.key));
-    if (owners.length !== 1 || p.all.some((s) => !s.known)) return undefined;
+    if (owners.length !== 1 || !all) return undefined;
     out.push({ at: n.at, text: `${owners[0].ref}.` });
   }
   return out.sort((a, b) => a.at - b.at);

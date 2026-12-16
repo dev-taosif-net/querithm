@@ -57,7 +57,7 @@ const NAMES = ["orders", "leads", "items"];
 const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "sqlite", "oracle"]);
 /** ClickHouse: a table or a CTE keeps its own name beside its alias. */
 const KEEPS_NAME: ReadonlySet<Dialect> = new Set<Dialect>(["clickHouse"]);
-const ownName = (s: Source): string => s.table?.name ?? s.text.split(" ")[0];
+const ownName = (s: Source): string => s.table?.name ?? (s.text.startsWith("(") ? s.exposed : s.text.split(" ")[0]);
 
 const upper = (d: Dialect, s: string) => (d === "oracle" ? s.toUpperCase() : s);
 
@@ -114,7 +114,7 @@ function meaning(d: Dialect, levels: Source[][], text: string): Source | "ambigu
   for (const [n, level] of levels.entries()) {
     // ClickHouse: a table whose own name is another one's alias beside it cannot be named at all, not even its columns alone
     // (with the other one further in it can; completion does not tell the two apart).
-    const lost = (s: Source) => KEEPS_NAME.has(d) && s.aliased && levels.slice(0, n + 1).flat().some((o) => o !== s && o.exposed === ownName(s) && (o.table !== s.table || o.cte !== s.cte));
+    const lost = (s: Source) => KEEPS_NAME.has(d) && s.aliased && levels.slice(0, n + 1).flat().some((o) => o !== s && o.exposed === ownName(s) && (o.table !== s.table || o.cte !== s.cte || o.text[0] === "("));
     // MySQL: a CTE answers to its name under every database (TiDB: under the current one, MariaDB: under none).
     if (d === "mySql" && parts.length === 2 && level.some((s) => s.cte && s.exposed === parts[1])) return "ambiguous";
     const hits = level.filter((s) => {
@@ -157,6 +157,10 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
       const name = pick(ctes), alias = chance(0.2) ? upper(d, pick([...NAMES, "x"])) : undefined;
       return { exposed: alias ?? name, aliased: !!alias, cte: true, columns: cteColumns(name), type: "CTE", text: alias ? `${name} ${alias}` : name };
     }
+    if (chance(0.15)) {
+      const name = upper(d, pick([...NAMES, "x"])), columns = [upper(d, "id"), upper(d, `q_${name.toLowerCase()}`)];
+      return { exposed: name, aliased: true, cte: true, columns, type: "CTE", text: `(SELECT 1 AS ${columns[0]}, 2 AS ${columns[1]}${from}) ${name}` };
+    }
     const table = pick(tables);
     const bare = table.place === PLACES[d][0] && !ctes.includes(table.name) && chance(0.7);
     // `db.t` is db.public.t on CockroachDB; SQL Server's `db..t` its default schema's.
@@ -168,12 +172,12 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
   /** A FROM list a server takes: two sources share a name only as two different tables without aliases. */
   const list = (): Source[] => {
     const out = [source()];
-    for (let tries = 0; tries < 6 && out.length < 2 && chance(0.6); tries++) {
+    for (let tries = 0; tries < 6 && out.length < 3 && chance(0.6); tries++) {
       const s = source();
-      const clash = out.find((o) => o.exposed === s.exposed || (KEEPS_NAME.has(d) && ownName(o) === ownName(s)));
+      const clashes = out.filter((o) => o.exposed === s.exposed || (KEEPS_NAME.has(d) && ownName(o) === ownName(s)));
       // SQL Server takes no two tables of one name in a FROM list, whatever their schemas and databases.
-      if (clash && d === "tsql") continue;
-      if (!clash || (clash.table && s.table && clash.table !== s.table && !clash.aliased && !s.aliased && !KEEPS_NAME.has(d))) out.push(s);
+      if (clashes.length && d === "tsql") continue;
+      if (clashes.every((c) => c.table && s.table && c.table !== s.table && !c.aliased && !s.aliased && !KEEPS_NAME.has(d))) out.push(s);
     }
     return out;
   };

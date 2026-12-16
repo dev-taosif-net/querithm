@@ -231,9 +231,11 @@ export interface TableJoin {
   several: boolean;
 }
 
-/** The columns tell a row of the table alone: its whole primary key, or a one-column unique key. */
+/**
+ * The columns tell a row of the table alone: they hold its whole primary key. A unique index does not say it here: the
+ * snapshot does not tell one that leaves rows out (WHERE …) from one of them all.
+ */
 function tellsRow(o: SnapObject, columns: readonly string[]): boolean {
-  if (columns.length === 1 && singleKeys(o).some((c) => c.name === columns[0])) return true;
   const pk = tableColumnsOf(o).filter((c) => c.pk);
   return pk.length > 0 && pk.every((c) => columns.includes(c.name));
 }
@@ -259,7 +261,8 @@ export function tableJoins(env: SourceEnv, sources: readonly Source[], wanted: (
       if (!link && (!wanted(o) || ++seen > MAX_WAYS)) continue;
       const ways = conditions(from, of(o)).filter((c) => c.kind !== "same");
       for (const condition of ways) {
-        const sure = condition.kind === "fk" && condition.up;
+        // A foreign key points at one row, but on MariaDB, TiDB and SQLite, which let it point at any column, and ClickHouse.
+        const sure = condition.kind === "fk" && condition.up && !["mySql", "sqlite", "clickHouse"].includes(env.dialect);
         found.push({ from, to: of(o), condition, several: !sure && !tellsRow(o, condition.pairs.map(([, y]) => y.origin?.column ?? y.name)) });
         if (condition.up || condition.kind === "name" || !link || over.length >= MAX_THROUGH * MAX_BETWEEN) continue;
         for (const l of g.from(o)) {
