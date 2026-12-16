@@ -110,5 +110,6 @@ export function completionResults({ score, fixtures }) {
     slowest("43tier2", times("tier2Ms")),
     slowest("43tier2large", fixtures.large),
     slowest("43tier2ctes", fixtures.ctes),
+    slowest("5e", fixtures.declarations),
   ];
 }

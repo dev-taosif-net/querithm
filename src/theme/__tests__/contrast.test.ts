@@ -606,7 +606,14 @@ function jsxAncestors(attr: ts.JsxAttribute, sf: ts.SourceFile): Alt[][] | undef
   return out;
 }
 
-function sourceClasses(): Classes[] {
+/**
+ * Every class string of the components. Parsed once, while the file is collected (the last describe block): inside a test
+ * a second parse of all of src ran into the 5 s limit on a busy machine (2026-12-16).
+ */
+let parsed: Classes[] | undefined;
+const sourceClasses = (): Classes[] => (parsed ??= readSourceClasses());
+
+function readSourceClasses(): Classes[] {
   const out: Classes[] = [];
   const walkDir = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((d) => (d.isDirectory() ? (d.name === "__tests__" ? [] : walkDir(join(dir, d.name))) : d.name.endsWith(".tsx") ? [join(dir, d.name)] : []));

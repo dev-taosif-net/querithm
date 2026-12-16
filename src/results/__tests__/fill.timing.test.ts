@@ -10,8 +10,20 @@ import { fillCells, MAX_FILL_CELLS } from "../fill";
 import { editInfo, makeBatch } from "./fixtures";
 
 const ROWS = MAX_FILL_CELLS / 2 + 1;
-/** Upper bound for the test: 10 × the §14 target (100 ms), so a loaded machine does not fail it but an order-of-magnitude regression does. */
-const CEILING_MS = 1_000;
+/**
+ * What an order-of-magnitude regression is measured by: the same number of cells put into a Map as objects, timed beside each
+ * fill, so a loaded machine slows both (a fixed 1,000 ms failed at 1,010 beside other builds, 2026-12-16). A fill takes 4.4
+ * to 5.8 times that, so the limit is eight to ten of it; the best of the runs counts. The §14 target of 100 ms is asserted
+ * with QUERITHM_PERF_STRICT=1.
+ */
+const LIMIT = 45;
+function plain(): number {
+  const t0 = performance.now();
+  const m = new Map<string, { value: string }>();
+  for (let i = 0; i < MAX_FILL_CELLS; i++) m.set(`${i}:1`, { value: `n${i}` });
+  expect(m.size).toBe(MAX_FILL_CELLS);
+  return performance.now() - t0;
+}
 
 function bigSet(): ArrowResultSet {
   const rs = new ArrowResultSet(0);
@@ -28,13 +40,14 @@ function bigSet(): ArrowResultSet {
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 
 describe("fill handle: 100,000 cells (§14 #40fill)", () => {
-  it("one fill of MAX_FILL_CELLS stages in one setCells, within the ceiling (the §14 target is 100 ms)", () => {
+  it("one fill of MAX_FILL_CELLS stages in one setCells, no order of magnitude over its usual cost (the §14 target is 100 ms)", () => {
     const rs = bigSet();
     // Row 0's name and qty dragged down over every other row: 2 × (ROWS - 1) = MAX_FILL_CELLS cells.
     const source = { x: 1, y: 0, width: 2, height: 1 };
     const dest = { x: 1, y: 0, width: 2, height: ROWS };
     const whole: number[] = [];
     const set: number[] = [];
+    const beside: number[] = [];
     for (let run = 0; run < 7; run++) {
       const staging = new GridStaging(editInfo(), rs, "mssql");
       const t0 = performance.now();
@@ -52,11 +65,13 @@ describe("fill handle: 100,000 cells (§14 #40fill)", () => {
       if (run >= 2) {
         whole.push(t2 - t0);
         set.push(t2 - t1);
+        beside.push(plain());
       }
     }
     const out = process.env.QUERITHM_TIMING_OUT;
-    if (out) appendFileSync(out, `fill ${MAX_FILL_CELLS} cells: whole median ${median(whole).toFixed(1)} ms (min ${Math.min(...whole).toFixed(1)}, max ${Math.max(...whole).toFixed(1)}); setCells median ${median(set).toFixed(1)} ms (min ${Math.min(...set).toFixed(1)}, max ${Math.max(...set).toFixed(1)})\n`);
-    expect(median(whole)).toBeLessThan(CEILING_MS);
+    if (out) appendFileSync(out, `fill ${MAX_FILL_CELLS} cells: whole median ${median(whole).toFixed(1)} ms (min ${Math.min(...whole).toFixed(1)}, max ${Math.max(...whole).toFixed(1)}); setCells median ${median(set).toFixed(1)} ms (min ${Math.min(...set).toFixed(1)}, max ${Math.max(...set).toFixed(1)}); plain min ${Math.min(...beside).toFixed(1)}\n`);
+    expect(Math.min(...whole) / Math.min(...beside)).toBeLessThan(LIMIT);
+    if (process.env.QUERITHM_PERF_STRICT === "1") expect(median(whole)).toBeLessThan(100);
     // Seven fills of 100,000 cells and a 50,000-row set: past the default 5 s when the suite runs in parallel.
   }, 30_000);
 });

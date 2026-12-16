@@ -1,6 +1,8 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { IDX } from "./fixture";
+import type { Dialect } from "../../../ipc/contract";
 import { complete } from "../complete";
+import { countReads } from "./fixtures/countReads";
 import { clearTokenCache, getStream, tokenize } from "../lexer";
 import { semanticSpans } from "../scanner";
 import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from "./fixtures/largeSchema";
@@ -50,21 +52,34 @@ function bigScript(): { text: string; cursor: number } {
 }
 
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
-// The 5 ms budget is benchmark metric #4, measured in isolation by scripts/bench/run.mjs. Inside the full suite on a
-// busy machine the test gets slack (QUERITHM_PERF_STRICT=1 removes it); a real regression (re-tokenizing the whole
-// text on a keystroke) costs far more than the slack allows.
+// The times of §14 (#4, #4b, #4f, #38) are asserted on a quiet machine only: by `pnpm bench`, and here with
+// QUERITHM_PERF_STRICT=1. Beside the suite's other workers a 2 ms case read 18.8 ms, and a shared CI runner does worse, so
+// in the suite each test counts the work instead: what each of these regressions did was look at every object or every
+// token on a keystroke, and that is a number that does not depend on the machine (2026-12-16).
 const STRICT = process.env.QUERITHM_PERF_STRICT === "1";
-const SLACK = STRICT ? 1 : 3;
+// Each lexes hundreds of kilobytes many times over: a second or two alone, more than the 5 s a test has beside busy processes.
+vi.setConfig({ testTimeout: 60_000 });
 const p95 = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length * 0.95)];
-/**
- * §14 #4 bounds the p95 (≤ 5 ms), asserted in strict mode. Inside the full suite the other test files' workers take the
- * CPU in bursts that move a p95 by 3–9× (2026-11-25: 18.8 ms for a 2.0 ms quiet p95), so there the median is asserted,
- * with the slack.
- */
-function within5ms(times: number[], what: string, suiteMedian = 5 * SLACK) {
+/** §14 #4 bounds the p95 (≤ 5 ms). */
+function within5ms(times: number[], what: string) {
   if (STRICT) expect(p95(times), `p95: ${what}`).toBeLessThan(5);
-  else expect(median(times), `median: ${what}`).toBeLessThan(suiteMedian);
 }
+
+/**
+ * Tokens a keystroke lexes: those of the text's stream that were not in the one before. A token away from the edit stays the
+ * same object, only moved (lexer.ts incremental), so a script lexed again shows as all of its tokens, a line as all of the line's.
+ */
+function newTokens(dialect: Dialect): (text: string) => number {
+  let known = new WeakSet<object>();
+  return (text) => {
+    const { code } = getStream(text, dialect);
+    const fresh = code.filter((t) => !known.has(t));
+    known = new WeakSet(code);
+    return fresh.length;
+  };
+}
+/** A keystroke's own: the word typed and what the lexer reads until it is in step again. The scripts here hold 60,000 and more. */
+const KEYSTROKE_TOKENS = 200;
 
 // §14 #38 (App Themes §5.3): semantic colours for the visible range. Placed first, so the analyzer's code is still cold
 // for the first call; the token cache is warm (the editor's completion and highlighting have lexed the text already).
@@ -85,6 +100,13 @@ describe("performance: semantic spans", () => {
     const first = semanticSpans(copy, "tsql", ...view(mid), IDX);
     const firstMs = performance.now() - s1;
     expect(first.some((x) => x.kind === "cte") && first.some((x) => x.kind === "schema")).toBe(true);
+    // Only what stands around the viewport is read, not the script.
+    const { code } = getStream(text, "tsql");
+    const tokens = countReads(code, "kind");
+    semanticSpans(text, "tsql", ...view(mid + 100), IDX);
+    expect(tokens.reads, "tokens looked at for one viewport").toBeLessThan(code.length / 4);
+    clearTokenCache();
+    getStream(text, "tsql");
     const times: number[] = [];
     for (let r = 0; r < 200; r++) {
       const top = mid - 2000 + r * 20;
@@ -95,8 +117,9 @@ describe("performance: semantic spans", () => {
     }
     const med = median(times), p = p95(times);
     console.log(`semantic spans, ${lineStart.length} lines, 60-line viewport: first ${firstMs.toFixed(3)} ms (lexing beforehand ${lexMs.toFixed(1)} ms), median ${med.toFixed(3)} ms, p95 ${p.toFixed(3)} ms`);
-    expect(p).toBeLessThan(4 * SLACK);
-    expect(firstMs).toBeLessThan(30 * SLACK);
+    if (!STRICT) return;
+    expect(p).toBeLessThan(4);
+    expect(firstMs).toBeLessThan(30);
   });
 });
 
@@ -109,6 +132,9 @@ describe("performance", () => {
     let t = text;
     let off = cursor;
     complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
+    const lexed = newTokens("tsql");
+    lexed(t);
+    let most = 0;
     const times: number[] = [];
     const word = "TotalAmount";
     for (let r = 0; r < 40; r++) {
@@ -119,6 +145,7 @@ describe("performance", () => {
       const s = performance.now();
       const res = complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
       times.push(performance.now() - s);
+      most = Math.max(most, lexed(t));
       expect(res.context.qualifier).toBe("o");
       if (r % word.length === word.length - 1) {
         // erase the word again (backspaces collapsed into one edit)
@@ -129,6 +156,7 @@ describe("performance", () => {
     const med = median(times), p = p95(times);
     console.log(`tier-1 completion, ${text.split("\n").length} lines: median ${med.toFixed(3)} ms, p95 ${p.toFixed(3)} ms`);
     // §14 #4 bounds the p95 (completion audit: this asserted only the median).
+    expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
     within5ms(times, "~12,000-line procedure");
   });
 
@@ -142,6 +170,9 @@ describe("performance", () => {
     let t = text.slice(0, mid) + "  SELECT * FROM \n" + text.slice(mid);
     let off = mid + "  SELECT * FROM ".length;
     complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
+    const lexed = newTokens("tsql");
+    lexed(t);
+    let most = 0;
     const times: number[] = [];
     const word = "Orders";
     for (let r = 0; r < 60; r++) {
@@ -150,12 +181,21 @@ describe("performance", () => {
       const s = performance.now();
       const res = complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
       times.push(performance.now() - s);
+      most = Math.max(most, lexed(t));
       expect(res.context.clause).toBe("from");
       if (r % word.length === word.length - 1) {
         t = t.slice(0, off - word.length) + t.slice(off);
         off -= word.length;
       }
     }
+    expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    // The statement's start is searched back from the cursor, not from the script's first token: above it only what
+    // declares something is read.
+    const above = getStream(t, "tsql").code.filter((x) => x.end < mid);
+    const starts = countReads(above, "start");
+    complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
+    expect(starts.reads, "token positions read above the statement").toBeLessThan(above.length / 4);
+    clearTokenCache(); // the counting tokens
     within5ms(times, "typing after FROM");
   });
 
@@ -166,22 +206,34 @@ describe("performance", () => {
     const { buildSchemaIndex } = await import("../schemaIndex");
     const { snapshot, loginSchema } = largeSchema(d);
     const idx = buildSchemaIndex(snapshot, d, ["db"], loginSchema);
-    for (const sql of LARGE_SCHEMA_STATEMENTS) {
-      for (let w = 0; w < 10; w++) complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
-      // The best of three rounds: a round that other test files' workers starved says nothing about this code.
-      let best: number[] = [];
-      for (let round = 0; round < 3; round++) {
-        const times: number[] = [];
-        for (let r = 0; r < 50; r++) {
-          const s = performance.now();
-          const res = complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
-          times.push(performance.now() - s);
-          expect(res.items.length).toBe(500);
-        }
-        const score = STRICT ? p95 : median;
-        if (!best.length || score(times) < score(best)) best = times;
+    if (STRICT) {
+      for (const sql of LARGE_SCHEMA_STATEMENTS) {
+        const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
+        for (let w = 0; w < 10; w++) run();
+        within5ms(Array.from({ length: 150 }, () => { const s = performance.now(); run(); return performance.now() - s; }), `${d}: ${sql}`);
       }
-      within5ms(best, `${d}: ${sql}`);
+    }
+    // The 500 best come from names sorted once (nameIndex.ts): the objects themselves are read for the rows alone, and for
+    // the word's one ranking; matching and ranking each of them read its name five times over.
+    const names = countReads(snapshot.objects, "name");
+    for (const sql of LARGE_SCHEMA_STATEMENTS) {
+      const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx }).items.length;
+      run(); // the names are sorted, and the first JOIN indexes the columns by name, once
+      names.reads = 0;
+      expect(run()).toBe(500);
+      expect(names.reads, `${d}: ${sql}`).toBeLessThan(snapshot.objects.length * 3);
+    }
+    // Below the size that has sorted names every table is ranked, but only the 500 kept become items: a detail, an insert
+    // text and documentation, for which the table's columns are read (audit H9: they were built for all of them).
+    const some = { ...snapshot, objects: snapshot.objects.slice(0, 1900), fks: [] };
+    const columns = countReads(some.objects, "columns");
+    const small = buildSchemaIndex(some, d, ["db"], loginSchema);
+    for (const sql of LARGE_SCHEMA_STATEMENTS) {
+      const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: small }).items.length;
+      run();
+      columns.reads = 0;
+      expect(run()).toBe(500);
+      expect(columns.reads, `${d}: ${sql}, 1,900 tables`).toBeLessThan(some.objects.length);
     }
   }, 60_000);
 
@@ -191,21 +243,20 @@ describe("performance", () => {
     const { buildSchemaIndex } = await import("../schemaIndex");
     const { snapshot, loginSchema } = hugeSchema(d);
     const idx = buildSchemaIndex(snapshot, d, ["db"], loginSchema);
-    for (const sql of hugeSchemaStatements(snapshot.objects[0].name)) {
-      const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
-      expect(run().items.length, `${d}: ${sql}`).toBe(sql.endsWith("cud") ? run().items.length : 500);
-      for (let w = 0; w < 10; w++) run();
-      let best: number[] = [];
-      for (let round = 0; round < 3; round++) {
-        const times = Array.from({ length: 30 }, () => {
-          const s = performance.now();
-          run();
-          return performance.now() - s;
-        });
-        const score = STRICT ? p95 : median;
-        if (!best.length || score(times) < score(best)) best = times;
-      }
-      within5ms(best, `${d}: ${sql}`);
+    const statements = hugeSchemaStatements(snapshot.objects[0].name);
+    const run = (sql: string) => complete({ text: sql, offset: sql.length, dialect: d, schema: idx }).items.length;
+    for (const sql of statements) {
+      expect(run(sql), `${d}: ${sql}`).toBe(sql.endsWith("cud") ? run(sql) : 500); // and the slot's names are sorted
+      if (!STRICT) continue;
+      for (let w = 0; w < 10; w++) run(sql);
+      within5ms(Array.from({ length: 90 }, () => { const s = performance.now(); run(sql); return performance.now() - s; }), `${d}: ${sql}`);
+    }
+    // The 500 best come from names sorted once: a keystroke reads the names it lists and those that start alike, never all.
+    const names = countReads(snapshot.objects, "name");
+    for (const sql of statements) {
+      names.reads = 0;
+      run(sql);
+      expect(names.reads, `${d}: ${sql}`).toBeLessThan(snapshot.objects.length / 2);
     }
   }, 60_000);
 
@@ -218,6 +269,9 @@ describe("performance", () => {
     let t = stmt.repeat(Math.ceil(458_000 / stmt.length));
     let off = t.lastIndexOf("WHERE o.", t.length >> 1) + 8;
     complete({ text: t, offset: off, dialect: d, schema: IDX });
+    const lexed = newTokens(d);
+    lexed(t);
+    let most = 0;
     const times: number[] = [];
     const word = "Status";
     for (let r = 0; r < 60; r++) {
@@ -226,14 +280,15 @@ describe("performance", () => {
       const s = performance.now();
       const res = complete({ text: t, offset: off, dialect: d, schema: IDX });
       times.push(performance.now() - s);
+      most = Math.max(most, lexed(t));
       expect(res.context.qualifier).toBe("o");
       if (r % word.length === word.length - 1) {
         t = t.slice(0, off - word.length) + t.slice(off);
         off -= word.length;
       }
     }
-    // In the suite too below the old median (11.6 ms quiet): the line-start re-lex comes back as a failure there.
-    within5ms(times, `typing on one long line (${d})`, 6);
+    expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    within5ms(times, `typing on one long line (${d})`);
   });
 
   // Code audit 2026-11-26, H13: in a PostgreSQL `$$` body not closed yet, the body (the document's tail) was lexed
@@ -246,6 +301,11 @@ describe("performance", () => {
     let t = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN\n" + stmt.repeat(Math.ceil(458_000 / stmt.length));
     let off = t.lastIndexOf("WHERE o.", t.length >> 1) + 8;
     complete({ text: t, offset: off, dialect: "pg", schema: IDX });
+    // The body is code of its own, lexed apart from the document, where it is one string.
+    const body = () => t.slice(t.indexOf("$$") + 2);
+    const lexed = newTokens("pg");
+    lexed(body());
+    let most = 0;
     const times: number[] = [];
     const word = "status";
     for (let r = 0; r < 60; r++) {
@@ -254,13 +314,15 @@ describe("performance", () => {
       const s = performance.now();
       const res = complete({ text: t, offset: off, dialect: "pg", schema: IDX });
       times.push(performance.now() - s);
+      most = Math.max(most, lexed(body()));
       expect(res.context.qualifier).toBe("o");
       if (r % word.length === word.length - 1) {
         t = t.slice(0, off - word.length) + t.slice(off);
         off -= word.length;
       }
     }
-    within5ms(times, "typing in an unclosed $$ body", 6);
+    expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    within5ms(times, "typing in an unclosed $$ body");
     // The body's stream, lexed incrementally from its own last one, is the body's full lex.
     const bs = t.indexOf("$$") + 2;
     expect(getStream(t.slice(bs), "pg").code.map((x) => `${x.kind}:${x.start}:${x.end}`))

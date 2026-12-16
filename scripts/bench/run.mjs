@@ -194,6 +194,7 @@ const TARGETS = {
   "43tier2": ["Completion corpus: tier 2 per request (p95, in process, slowest engine)", "ms", 150],
   "43tier2large": ["Tier 2 on the 5,000-table schema of #4b: FROM | / FROM Tab| / JOIN | (p95, in process, slowest engine and statement)", "ms", 150],
   "43tier2ctes": ["Tier 2 through 8 chained CTEs of 30 columns (#5c's statement; p95, in process, slowest engine)", "ms", 50],
+  "5e": ["SQL Server tier 2 with 645 KB of declarations above the cursor, past the parse cache's budget (median keystroke, in process)", "ms", 300],
   // D4 S09: tier 2 on the app user's snapshot of the bench schema (600 tables × 15 columns).
   "5.oracle": ["Oracle: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
   // D4 S10: grid edit preview and import on Oracle (the #20 / #23 shapes, the app user's own schema).

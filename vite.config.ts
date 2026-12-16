@@ -30,7 +30,10 @@ export default defineConfig({
     // Slow runners (QUERITHM_TEST_TIME_SCALE, ci.yml): test and async-wait limits scale with it.
     // webStorage: jsdom's localStorage under Node 25+, whose own (undefined without --localstorage-file) shadows it.
     setupFiles: ["src/testing/webStorage.setup.ts", "src/testing/timeScale.setup.ts"],
-    testTimeout: 5_000 * Math.max(1, Number(process.env.QUERITHM_TEST_TIME_SCALE) || 1),
+    // They only end what hangs; no test proves by them how long something takes. Vitest's own 5 s and 10 s failed a dialog typed
+    // through and a lazy chunk's load while other programs kept the processors busy (2026-12-16).
+    testTimeout: 30_000 * Math.max(1, Number(process.env.QUERITHM_TEST_TIME_SCALE) || 1),
+    hookTimeout: 60_000 * Math.max(1, Number(process.env.QUERITHM_TEST_TIME_SCALE) || 1),
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}", "scripts/**/*.mjs"],

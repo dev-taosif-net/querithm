@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 
 vi.mock("../monaco", () => ({ monaco: { languages: { CompletionItemKind: {} } } }));
 vi.mock("../editors", () => ({ tabIdOfModel: () => "t1", modelOwner: (k?: string) => k, onEditorCreated: () => {}, onModelContent: () => {} }));
@@ -6,6 +6,9 @@ const rpc = vi.fn();
 vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => rpc(...a), onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
 
 const { formatText } = await import("../providers");
+
+// The formatter loads on the first format; here before the tests, so that none of them waits for the disk in its 5 s.
+beforeAll(async () => { await import("sql-formatter"); }, 60_000);
 
 // The same terminator / blank-line guarantees the T-SQL formatter has (TSqlFormattingTests), for every engine.
 describe("formatText per engine", () => {

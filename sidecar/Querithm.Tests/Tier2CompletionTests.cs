@@ -714,6 +714,11 @@ public class Tier2CompletionTests(ITestOutputHelper output)
         }
         output.WriteLine($"full ScriptDom parse (reference): first {parseTimes[0]:F1} ms, warm median {P(parseTimes.Skip(1).ToList(), 0.5):F1} ms");
 
+        var parse = Work.Bytes(() => TSqlParsing.NewParser().Parse(new StringReader(text), out _));
+        // Declarations earlier tests left in the process's cache would keep this script's out for 10 s.
+        StatementParser.ClearCache();
+        var work = new List<long>();
+
         // Warm-up.
         for (var i = 0; i < 5; i++)
             TSqlCompletion.Complete(new CompleteParams { DocId = "big-warm", Text = text, Offset = marker, ProfileId = "p1", Database = "SalesDB" }, Sales, CancellationToken.None);
@@ -729,7 +734,7 @@ public class Tier2CompletionTests(ITestOutputHelper output)
                 var t = text.Insert(marker, typed[..k] + new string(' ', round));
                 var p = new CompleteParams { DocId = "big", Text = t, Offset = marker + k, ProfileId = "p1", Database = "SalesDB" };
                 var sw = Stopwatch.StartNew();
-                last = TSqlCompletion.Complete(p, Sales, CancellationToken.None);
+                work.Add(Work.Bytes(() => last = TSqlCompletion.Complete(p, Sales, CancellationToken.None)));
                 times.Add(sw.Elapsed.TotalMilliseconds);
             }
         }
@@ -743,7 +748,7 @@ public class Tier2CompletionTests(ITestOutputHelper output)
         {
             var off = rnd.Next(text.Length / 10, text.Length - 10);
             var sw = Stopwatch.StartNew();
-            TSqlCompletion.Complete(new CompleteParams { DocId = "big-jump", Text = text, Offset = off, ProfileId = "p1", Database = "SalesDB" }, Sales, CancellationToken.None);
+            work.Add(Work.Bytes(() => TSqlCompletion.Complete(new CompleteParams { DocId = "big-jump", Text = text, Offset = off, ProfileId = "p1", Database = "SalesDB" }, Sales, CancellationToken.None)));
             jumps.Add(sw.Elapsed.TotalMilliseconds);
         }
         output.WriteLine($"tier-2 completion at random offsets: p50 {P(jumps, 0.5):F1} ms, p95 {P(jumps, 0.95):F1} ms");
@@ -759,15 +764,12 @@ public class Tier2CompletionTests(ITestOutputHelper output)
         }
         output.WriteLine($"signature help: p50 {P(sigTimes, 0.5):F1} ms, p95 {P(sigTimes, 0.95):F1} ms");
 
-        // Shared CI runners are several times noisier than a dev box (p95 of 40 cold jumps is nearly the max), so they get a wider
-        // gate that still catches an order-of-magnitude regression; the strict 150 ms budget applies locally and in pnpm bench.
-        // Slow runners (macos-15-intel: warm full parse ~2 s vs ~0.4 s on a dev box) scale it by their own full-parse time:
-        // a keystroke that re-parsed the whole proc would cost at least that, so half of it still catches the regression.
-        var budget = Environment.GetEnvironmentVariable("CI") is { Length: > 0 }
-            ? Math.Max(500, P(parseTimes.Skip(1).ToList(), 0.5) / 2)
-            : 150;
-        Assert.True(P(times, 0.95) < budget, $"p95 {P(times, 0.95):F1} ms");
-        Assert.True(P(jumps, 0.95) < budget, $"p95 {P(jumps, 0.95):F1} ms");
+        // No request parses the procedure again: the dearest costs 16 % of that. The 150 ms target (§14 #5) is the bench's,
+        // through lang.complete, and this test's on a quiet machine.
+        Assert.True(work.Max() < parse / 3, $"{parse:N0} bytes to parse the procedure, {work.Max():N0} for a request");
+        if (!Work.Strict) return;
+        Assert.True(P(times, 0.95) < 150, $"p95 {P(times, 0.95):F1} ms");
+        Assert.True(P(jumps, 0.95) < 150, $"p95 {P(jumps, 0.95):F1} ms");
     }
 
     [Fact]

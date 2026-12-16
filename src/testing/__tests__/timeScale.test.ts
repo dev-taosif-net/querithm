@@ -5,6 +5,6 @@ import { timeScale } from "../timeScale.setup";
 
 describe("test time scale", () => {
   it("stretches Testing Library's async waits by QUERITHM_TEST_TIME_SCALE", () => {
-    expect(getConfig().asyncUtilTimeout).toBe(1000 * timeScale);
+    expect(getConfig().asyncUtilTimeout).toBe(5_000 * timeScale);
   });
 });

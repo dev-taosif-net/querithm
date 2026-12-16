@@ -160,13 +160,17 @@ public class LargeSchemaTests(ITestOutputHelper output)
         Assert.Equal("order2", Intelligence.TSql.Completion.ItemBuilder.Quote("order2"));
     }
 
-    /// <summary>§14 #5h: tier 2 with 100,000 objects, the 150 ms of #5. Before: `FROM |` median 150–450 ms, p95 480–1,120 ms.</summary>
+    /// <summary>
+    /// §14 #5h: tier 2 with 100,000 objects, the 150 ms of #5 (asserted on a quiet machine). Before: `FROM |` median 150–450 ms,
+    /// p95 480–1,120 ms, an item made of every object. Everywhere: a request after the first allocates no more on four times the schema.
+    /// </summary>
     [Theory, MemberData(nameof(EveryEngine))]
     public void Tier_2_answers_a_schema_of_100_000_objects_within_the_budget(string engine)
     {
         var service = Service(engine);
         var snapshot = Schema(engine, 100_000, 2);
         var schema = new FakeSchema(snapshot, "shop");
+        var quarter = new FakeSchema(Schema(engine, 25_000, 2), "shop");
         var table = snapshot.Objects[0].Name;
         var worst = 0.0;
         foreach (var text in new[] { "SELECT * FROM ", "SELECT * FROM cust", "SELECT * FROM cuh", $"SELECT * FROM {table} a JOIN ", $"SELECT a.", $"SELECT * FROM {table} a WHERE ", $"SELECT * FROM {(engine == "oracle" ? "SALES" : "sales")}." })
@@ -184,8 +188,15 @@ public class LargeSchemaTests(ITestOutputHelper output)
             times.Sort();
             worst = Math.Max(worst, times[18]);
             output.WriteLine($"{engine}: {text}|: first {first.Elapsed.TotalMilliseconds:F0} ms, median {times[10]:F1} ms, p95 {times[18]:F1} ms");
+            if (text.EndsWith("cuh")) continue; // the one word that looks at every name: its humps are in no sorted list
+            var large = Work.Bytes(() => Ask(service, engine, schema, text, "large-" + engine));
+            Ask(service, engine, quarter, text, "quarter-" + engine);
+            var small = Work.Bytes(() => Ask(service, engine, quarter, text, "quarter-" + engine));
+            output.WriteLine($"{large:N0} bytes with 100,000 objects, {small:N0} with 25,000: {(double)large / small:F2}");
+            Assert.True(large < 2 * small, $"{engine}: {text}|: {large:N0} bytes with 100,000 objects, {small:N0} with 25,000");
         }
         service.Forget("large-" + engine);
-        Assert.True(worst <= 150, $"{engine}: p95 {worst:F1} ms");
+        service.Forget("quarter-" + engine);
+        if (Work.Strict) Assert.True(worst <= 150, $"{engine}: p95 {worst:F1} ms");
     }
 }

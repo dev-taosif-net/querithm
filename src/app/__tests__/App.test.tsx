@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import "./domPolyfills";
@@ -75,6 +75,10 @@ async function loadApp() {
   stores = { useSettings: settings.useSettings, useProfiles: (await import("../../store/profiles")).useProfiles, flushSettings: settings.flushSettings };
   return (await import("../App")).App;
 }
+// Every test evaluates the app's modules anew and then boots it. The first load also reads and transforms them, which beside
+// other programs takes longer than a wait lasts: done here.
+beforeAll(async () => { await loadApp(); stores = undefined; }, 60_000);
+
 const useSettings = { setState: (s: any) => stores!.useSettings.setState(s), getState: () => stores!.useSettings.getState() };
 const useProfiles = { getState: () => stores!.useProfiles.getState() };
 

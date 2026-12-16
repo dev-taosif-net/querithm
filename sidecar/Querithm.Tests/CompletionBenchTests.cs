@@ -125,7 +125,7 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
             if (e.Holdout is { } holdout) File.WriteAllText(Path.Combine(dir, $"holdout-{e.File}.json"), JsonSerializer.Serialize(AnswerAll(e with { Requests = holdout }), Json.Options));
             output.WriteLine($"{e.File}: {a.Ms.Length} requests in {sw.ElapsedMilliseconds} ms, {a.Items.Length} items");
         }
-        File.WriteAllText(Path.Combine(dir, "fixtures.json"), JsonSerializer.Serialize(new { large = all.ToDictionary(e => e.File, LargeSchemaP95), ctes = all.ToDictionary(e => e.File, ChainedCtesP95) }, Json.Options));
+        File.WriteAllText(Path.Combine(dir, "fixtures.json"), JsonSerializer.Serialize(new { large = all.ToDictionary(e => e.File, LargeSchemaP95), ctes = all.ToDictionary(e => e.File, ChainedCtesP95), declarations = new { mssql = Math.Round(CompletionCacheTimingTests.Keystrokes().Times[10], 2) } }, Json.Options));
     }
 
     [Theory, MemberData(nameof(Engines))]

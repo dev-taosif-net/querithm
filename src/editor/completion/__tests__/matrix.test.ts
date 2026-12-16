@@ -254,6 +254,7 @@ describe.each(ENGINES)("completion matrix: %s", (d) => {
 
   // Sweep: every cursor offset of a large script answers without throwing, and every position right after a table
   // keyword (FROM / JOIN / UPDATE / INTO) offers tables, whatever comes before or after.
+  // Some thousand lists: 1 to 2 s alone, over the 5 s a test has by default beside other builds.
   it("sweep: every offset of a large script, and every table-keyword position offers tables", () => {
     const script = [BIG, "UPDATE orders SET status = 'x' WHERE order_id IN (SELECT order_id FROM order_items)",
       "INSERT INTO order_items (order_id, product_id, qty) SELECT order_id, 1, 1 FROM orders", BIG].join(";\n\n");
@@ -274,7 +275,7 @@ describe.each(ENGINES)("completion matrix: %s", (d) => {
       if (!tablesOf(items).includes("orders")) misses.push(`${m[1]} @${off}: …${script.slice(Math.max(0, off - 40), off)}|`);
     }
     expect(misses).toEqual([]);
-  });
+  }, 60_000);
   it("sweep: every prefix of a typed table name keeps offering it", () => {
     for (const lead of ["SELECT * FROM ", BIG + ";\nSELECT * FROM ", "SELECT * FROM orders o JOIN "]) {
       for (let n = 1; n <= "customers".length; n++) {

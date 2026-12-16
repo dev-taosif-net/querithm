@@ -101,7 +101,8 @@ public class CompletionCacheTests
 
 /// <summary>
 /// §14 #5e: T-SQL tier 2 with 40 <c>SELECT … INTO #t</c> declarations of 16 KB above the cursor (645 KB, past the
-/// 512 Ki-character cache budget), in process, 20 keystrokes after 5 warm-ups, median. Wall-clock: the timing collection.
+/// 512 Ki-character cache budget), in process, 20 keystrokes after 5 warm-ups. The cache is the process's, so the test runs
+/// alone: the timing collection.
 /// </summary>
 [Collection("timing")]
 public class CompletionCacheTimingTests(Xunit.Abstractions.ITestOutputHelper output)
@@ -122,25 +123,35 @@ public class CompletionCacheTimingTests(Xunit.Abstractions.ITestOutputHelper out
     [Trait("Category", "Measure")]
     public void Declarations_past_the_cache_budget_keep_most_of_their_parses()
     {
+        var (times, work) = Keystrokes();
+        output.WriteLine($"{Declarations().Length / 1024} KB of declarations: median {times[10]:F1} ms, p95 {times[18]:F1} ms per keystroke");
+        // The first keystroke parses all 40; the 32 that fit are kept, so the others cost 28 % of it. Before, every keystroke
+        // cleared the cache partway and parsed all 40 again (888 ms median, Release).
+        Assert.All(work.Skip(1), w => Assert.True(w < work[0] / 2, $"{work[0]:N0} bytes for the first keystroke, {w:N0} for a later one"));
+        if (Work.Strict) Assert.True(times[10] < TestTime.Budget(300), $"median {times[10]:F1} ms");
+    }
+
+    /// <summary>The 20 keystrokes' times in order of length, and the work of each of the 25 as typed. The bench's metric 5e too (CompletionBenchTests).</summary>
+    internal static (List<double> Times, List<long> Work) Keystrokes()
+    {
         var decls = Declarations();
         var schema = new FakeSchema(FakeSchema.SalesDb(), "SalesDB");
         // The cache is the process's: earlier tests' declarations, used within the last 10 s, fill it, and entries in use
         // are never dropped for a newcomer (by design), so this test's run depended on the test order (2026-11-26).
         StatementParser.ClearCache();
         var times = new List<double>();
+        var work = new List<long>();
         for (var i = 0; i < 25; i++)
         {
             var text = decls + "SELECT  FROM #t1" + new string(' ', i) + "\nEND";
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            TSqlCompletion.Complete(new Contract.CompleteParams
+            work.Add(Work.Bytes(() => TSqlCompletion.Complete(new Contract.CompleteParams
             {
                 DocId = "decl-budget", Text = text, Offset = decls.Length + 7, Dialect = Contract.Dialect.Tsql, ProfileId = "p1", Database = "SalesDB",
-            }, schema, CancellationToken.None);
+            }, schema, CancellationToken.None)));
             if (i >= 5) times.Add(sw.Elapsed.TotalMilliseconds);
         }
         times.Sort();
-        output.WriteLine($"{decls.Length / 1024} KB of declarations: median {times[10]:F1} ms, p95 {times[18]:F1} ms per keystroke");
-        // Before: every keystroke cleared the cache partway and parsed all 40 (888 ms median, Release).
-        Assert.True(times[10] < TestTime.Budget(300), $"median {times[10]:F1} ms");
+        return (times, work);
     }
 }

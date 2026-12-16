@@ -25,7 +25,7 @@ public sealed class LanguageRpcBoundsTests
     [Fact]
     public async Task Lang_complete_and_signature_bound_the_document_the_offset_and_the_names()
     {
-        var (svc, _) = Rpc();
+        var (svc, _) = Rpc(CompletionBudgetTests.Soon); // not the 3 s a request has: a busy pool may start none in that time
         await Invalid(() => svc.CompleteAsync(Req("", "x")));
         await Invalid(() => svc.CompleteAsync(Req(LongDocId, "x")));
         await Invalid(() => svc.CompleteAsync(Req("d", null!)));

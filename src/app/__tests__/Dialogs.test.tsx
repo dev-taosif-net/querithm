@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "../../testing/userEvent";
 import "./domPolyfills";
@@ -67,6 +67,15 @@ const pg: any = { id: "pg1", name: "Analytics", engine: "pg", environment: "dev"
 const show = (d: any) => act(() => useUi.getState().openDialog(d));
 /** The engine mark before a history entry's connection, by its accessible name. */
 const historyMark = (text: RegExp) => screen.getByText(text).parentElement!.querySelector("svg[role=img]")?.getAttribute("aria-label");
+
+// The dialogs Dialogs.tsx loads on first use (lazyDialog), loaded before the tests: what these prove is which dialog opens
+// and what it shows, not how soon a busy disk gives its code (findBy waits 1 s).
+beforeAll(async () => {
+  await Promise.all([
+    import("../../import/ImportWizardDialog"), import("../../refactor/RenameDialog"), import("../../snippets/SnippetsPanel"), import("../../settings/SettingsDialog"),
+    import("../../connections/GroupManager"), import("../../connections/MoveToGroup"), import("../../editor/ColumnPickerDialog"),
+  ]);
+}, 60_000);
 
 beforeEach(() => {
   vi.clearAllMocks();

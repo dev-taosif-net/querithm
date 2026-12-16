@@ -83,6 +83,9 @@ public class LargeDocumentTests
             for (var i = 0; i <= nth; i++) at = doc.IndexOf(marker, at + 1, StringComparison.Ordinal);
             return pg.Complete(new CompleteParams { DocId = "big-pg", Text = doc, Offset = at + marker.Length, Dialect = Dialect.Pg, ProfileId = "p1", Database = "postgres" }, BenchPg, CancellationToken.None);
         }
+        // Reading the document whole is what every request would cost if nothing of it were kept.
+        At("COALESCE(rec.", 600, text + "\n"); // what the first call builds once
+        var whole = Work.Bytes(() => At("COALESCE(rec.", 600));
         // Record fields from the nearest FOR … IN query, the temp table, CTE and variables deep in the body.
         Assert.Contains(At("COALESCE(rec.", 1100), i => i.Label == "c3");
         Assert.Contains(At("max(x.", 1000), i => i.Label == "label");
@@ -91,26 +94,31 @@ public class LargeDocumentTests
         Assert.Contains(At("v_total := ", 1200), i => i.Label == "p_since");
 
         var warm = new List<double>();
+        var warmWork = new List<long>();
         var markers = new[] { "COALESCE(rec.", "max(x.", "v_total := " };
         for (var i = 0; i < 40; i++)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            At(markers[i % 3], 50 + i * 27);
+            warmWork.Add(Work.Bytes(() => At(markers[i % 3], 50 + i * 27)));
             warm.Add(sw.Elapsed.TotalMilliseconds);
         }
         // After an edit the document is tokenized again (the typing case).
         var cold = new List<double>();
+        var coldWork = new List<long>();
         for (var i = 0; i < 5; i++)
         {
             var edited = text.Insert(text.Length / 2, $"  v_counter := {i};\n");
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            Assert.Contains(At("COALESCE(rec.", 600, edited), x => x.Label == "amount");
+            coldWork.Add(Work.Bytes(() => Assert.Contains(At("COALESCE(rec.", 600, edited), x => x.Label == "amount")));
             cold.Add(sw.Elapsed.TotalMilliseconds);
         }
         var p95 = warm.Order().ElementAt((int)Math.Ceiling(warm.Count * 0.95) - 1);
-        // The 150 ms gate (metric 27) is measured by pnpm bench through lang.complete; this guards an order-of-magnitude
-        // regression without failing on a slow CI runner.
-        Assert.True(p95 < TestTime.Budget(150 * 3), $"warm p95 {p95:F1} ms; edited {string.Join(", ", cold.Select(c => c.ToString("F1")))} ms");
+        // A request on an unchanged document does not read it again (it costs 2 % of that), and one after an edit reads it
+        // once, not for each thing it looks up. The 150 ms gate (metric 27) is the bench's, through lang.complete.
+        Assert.True(warmWork.Max() < whole / 10, $"{whole:N0} bytes to read the document, {warmWork.Max():N0} for a later request");
+        Assert.True(coldWork.Max() < whole * 3 / 2, $"{whole:N0} bytes to read the document, {coldWork.Max():N0} after an edit");
+        if (!Work.Strict) return;
+        Assert.True(p95 < TestTime.Budget(150), $"warm p95 {p95:F1} ms; edited {string.Join(", ", cold.Select(c => c.ToString("F1")))} ms");
         Assert.True(cold.Max() < TestTime.Budget(150 * 5), $"edited max {cold.Max():F1} ms");
     }
 
