@@ -12,7 +12,9 @@ namespace Querithm.Intelligence.Oracle;
 /// 1c): one SELECT from tables, joined or listed, with WHERE, ORDER BY, OFFSET / FETCH and FOR UPDATE; this class adds
 /// what is Oracle's: names in dictionary spelling, synonyms, the data dictionary, ROWID, and the shapes refused outright
 /// (<see cref="EditRefusal"/>). DISTINCT, GROUP BY, CONNECT BY, set operators, MODEL, flashback <c>AS OF</c>, partition
-/// extensions, SAMPLE and PIVOT predict nothing, and the result stays read-only with the reason.
+/// extensions, SAMPLE and PIVOT predict nothing, and the result stays read-only with the reason. Measured on Oracle 26ai: ODP.NET
+/// repeats equal column names of a join unchanged, and the server refuses a qualified name or star of a column that USING or
+/// NATURAL merged (ORA-25154, ORA-25155).
 /// </summary>
 public static class OracleResultSources
 {
@@ -51,8 +53,6 @@ public static class OracleResultSources
         return ResultTracer.Trace(StatementScope.Read(code, Facts), new TraceRules
         {
             NotRead = NotRead, RowAddress = RowId, Resolve = item => Source(snapshot, item, currentSchema),
-            // Whether ODP.NET's `o.*` leaves out a column USING merged is not measured (no server here): not predicted.
-            MergedQualifiedStarUnknown = true,
         }, resultNames);
     }
 
@@ -93,7 +93,7 @@ public static class OracleResultSources
         if (link >= 0) return $"the query reads a remote object over a database link ({all[link].Text}): Querithm edits local tables only";
         if (all.Any(t => t.Is("MINUS"))) return "the query combines several queries (MINUS)";
         var code = all.Select(OracleCompletion.ToPg).ToList();
-        if (ResultShape.EditRefusal(code, Facts) is { } shape) return shape;
+        if (ResultShape.EditRefusal(code, Facts, ResultShape.Tracing.Predicted) is { } shape) return shape;
         if (snapshot == null || code.Count < 4 || !(code[0].Is("SELECT") || code[0].Is("WITH"))) return null;
         // An unqualified name may be a synonym in any listed schema (the current one is not known here) or a PUBLIC one.
         var remotes = snapshot.Objects.Where(o => o.Kind == ObjectKind.Synonym && o.Note?.Contains(RemoteNote, StringComparison.Ordinal) == true).ToList();

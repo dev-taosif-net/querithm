@@ -24,8 +24,6 @@ public sealed class TraceRules
     public required Func<ScopeItem, TraceSource> Resolve { get; init; }
     /// <summary>A column of every table the snapshot does not list (Oracle ROWID), or null.</summary>
     public string? RowAddress { get; init; }
-    /// <summary><c>t.*</c> beside a USING or NATURAL join is not known to give every column of t (Oracle), so it is not predicted.</summary>
-    public bool MergedQualifiedStarUnknown { get; init; }
 }
 
 /// <summary>
@@ -111,7 +109,6 @@ public static class ResultTracer
                     {
                         var picked = sources.Where(s => Exposes(scope, s.Item, item.Chain, item.Chain.Count)).ToList();
                         if (picked.Count != 1) return shape;
-                        if (op.MergesColumns && rules.MergedQualifiedStarUnknown) return mergedStar!;
                         if (Expand(picked) is { } unknown) return unknown;
                         break;
                     }

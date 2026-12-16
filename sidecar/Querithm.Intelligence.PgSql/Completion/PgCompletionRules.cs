@@ -113,7 +113,8 @@ public sealed class PgCompletionRules
 
     /// <summary>
     /// Under <c>WITH RECURSIVE</c> a CTE may name one defined later in the same list (PostgreSQL: "WITH queries need not be
-    /// ordered"). MySQL / MariaDB allow only earlier ones, RECURSIVE or not; Oracle and SQLite have no keyword for it.
+    /// ordered"); with <see cref="CteSelfReference"/> it may without the keyword (SQLite). MySQL / MariaDB, DuckDB and Oracle
+    /// allow only earlier ones.
     /// </summary>
     public bool RecursiveForwardReference { get; init; }
 

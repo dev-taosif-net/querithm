@@ -31,6 +31,14 @@ public sealed record ColumnReference(IReadOnlyList<int> Chain, ColumnRole Role, 
     public bool InAggregate { get; init; }
     /// <summary>A name the engine gives every table without listing it (rowid, ctid, xmin, ROWID, crdb_internal_mvcc_timestamp): a listed column only when the table has one of that name.</summary>
     public bool System { get; init; }
+    /// <summary>
+    /// A bare name that a FROM item of the statement also has as its alias or name: where no column is called so, it is the
+    /// item's whole row (<c>to_jsonb(t)</c>, <c>count(t)</c>, <c>SELECT t FROM t</c> on PostgreSQL, CockroachDB and DuckDB, Oracle's
+    /// <c>VALUE(p)</c>).
+    /// </summary>
+    public bool MayBeRow { get; init; }
+    /// <summary>A double-quoted name on SQLite: where no column is called so, it is a text (<c>WHERE name = "bob"</c>).</summary>
+    public bool MayBeText { get; init; }
 }
 
 /// <summary>Whether a clause may name an output column by its select-list alias (<see cref="StatementStructure.AliasesIn"/>).</summary>
@@ -48,9 +56,9 @@ public sealed partial class StatementStructure
 {
     /// <summary>
     /// Which clauses of the dialect may name a select-list alias. Where a FROM item has a column of that name too, most
-    /// clauses read the column; for an unresolved name that does not matter. Measured on the bundled SQLite 3.53 and DuckDB
-    /// 1.5.6; from the manuals elsewhere, taking the widest rule a supported version has (Oracle 23ai reads an alias in
-    /// GROUP BY and HAVING, 19c does not), so that a name is called unknown only when no version reads it. A clause after a
+    /// clauses read the column; for an unresolved name that does not matter. Measured on every engine but ClickHouse
+    /// (<c>StructureFileEngineTests</c>, <c>RightRowIntegrationTests</c>), on the newest supported version: Oracle 26ai reads an
+    /// alias in GROUP BY and HAVING, 19c does not, so a name is called unknown only when no version reads it. A clause after a
     /// set operation (<see cref="QueryClause.OfSetOperation"/>) names the first operand's output columns only.
     /// </summary>
     public SelectAliasUse AliasesIn(ClauseKind clause) => _dialect switch
@@ -65,7 +73,8 @@ public sealed partial class StatementStructure
             ClauseKind.GroupBy => SelectAliasUse.WholeItem,
             _ => SelectAliasUse.None,
         },
-        Dialect.MySql or Dialect.Oracle => clause is ClauseKind.GroupBy or ClauseKind.Having or ClauseKind.OrderBy ? SelectAliasUse.Anywhere : SelectAliasUse.None,
+        Dialect.Oracle => clause is ClauseKind.Having or ClauseKind.OrderBy ? SelectAliasUse.Anywhere : clause == ClauseKind.GroupBy ? SelectAliasUse.WholeItem : SelectAliasUse.None,
+        Dialect.MySql => clause is ClauseKind.GroupBy or ClauseKind.Having or ClauseKind.OrderBy ? SelectAliasUse.Anywhere : SelectAliasUse.None,
         // PostgreSQL, CockroachDB.
         _ => clause is ClauseKind.GroupBy or ClauseKind.OrderBy or ClauseKind.DistinctOn ? SelectAliasUse.WholeItem : SelectAliasUse.None,
     };
@@ -77,7 +86,12 @@ public sealed partial class StatementStructure
     /// of JSON_TABLE — and everything inside a nested query, whose clauses have their own. A FROM clause gives the
     /// references in its functions' arguments; its joins' conditions are clauses of their own. Empty for
     /// <see cref="ClauseKind.Other"/> and for an operand the reader does not fully know (<see cref="QueryOperand.Unread"/>).
-    /// Where the tokens leave a doubt the word is left out: a consumer may miss a column, not invent one.
+    /// Where the tokens leave a doubt the word is left out: a consumer may miss a column, not invent one. So the arguments of a
+    /// function that takes other things than values (DuckDB's and Oracle's table functions but the known ones, ClickHouse's
+    /// table functions, <c>dictGet</c>'s dictionary, SQLite's RAISE) give nothing. What a bare name may be besides a column is
+    /// said on it: <see cref="ColumnReference.MayBeRow"/>, <see cref="ColumnReference.MayBeText"/>, <see cref="ColumnReference.System"/>,
+    /// and a select alias where <see cref="AliasesIn"/> allows one. A qualifier that names no FROM item is a struct or object
+    /// column, <c>excluded</c> in an ON CONFLICT, or <c>NEW</c> / <c>OLD</c> in a trigger or a RETURNING.
     /// </summary>
     public IReadOnlyList<ColumnReference> ReferencesOf(QueryClause clause) => Read(clause).References;
 
@@ -166,7 +180,9 @@ public sealed partial class StatementStructure
     static readonly HashSet<string> PgSystem = Words("CTID XMIN XMAX CMIN CMAX TABLEOID");
     static readonly HashSet<string> CockroachSystem = Words("CRDB_INTERNAL_MVCC_TIMESTAMP CRDB_INTERNAL_ORIGIN_ID CRDB_INTERNAL_ORIGIN_TIMESTAMP TABLEOID");
     static readonly HashSet<string> SqliteSystem = Words("ROWID OID _ROWID_");
-    static readonly HashSet<string> OracleSystem = Words("ROWID ORA_ROWSCN COLUMN_VALUE OBJECT_VALUE OBJECT_ID");
+    static readonly HashSet<string> OracleSystem = Words("""
+        ROWID ORA_ROWSCN COLUMN_VALUE OBJECT_VALUE OBJECT_ID VERSIONS_STARTTIME VERSIONS_STARTSCN VERSIONS_ENDTIME VERSIONS_ENDSCN VERSIONS_XID VERSIONS_OPERATION
+        """);
 
     bool IsSystemColumn(string name) => _dialect switch
     {
@@ -216,6 +232,12 @@ public sealed partial class StatementStructure
     static readonly HashSet<string> DuckDbLambdas = Words("""
         LIST_TRANSFORM ARRAY_TRANSFORM LIST_APPLY ARRAY_APPLY APPLY LIST_FILTER ARRAY_FILTER FILTER LIST_REDUCE ARRAY_REDUCE REDUCE COLUMNS
         """);
+
+    /// <summary>The table functions whose arguments are values. DuckDB's others take options (<c>read_csv('a.csv', header = true)</c>) and table names, Oracle's tables and column lists.</summary>
+    static readonly HashSet<string> DuckDbRowSources = Words("UNNEST GENERATE_SERIES RANGE JSON_EACH JSON_TREE GENERATE_SUBSCRIPTS");
+    static readonly HashSet<string> OracleRowSources = Words("TABLE XMLTABLE JSON_TABLE");
+
+    static readonly HashSet<string> NormalForms = Words("NFC NFD NFKC NFKD");
 
     static readonly HashSet<string> CommonAggregates = Words("COUNT SUM AVG MIN MAX");
 
@@ -309,6 +331,8 @@ public sealed partial class StatementStructure
         readonly List<string> _lambdas = [];
         readonly Stack<Frame> _frames = [];
         int _end;
+        /// <summary>The call about to open has a first argument that is no value: where the next one starts (-1: none).</summary>
+        int _skipTo = -1;
 
         Tok T(int i) => s.T(i);
         bool Is(int i, string word) => i < _end && s.Is(i, word);
@@ -328,6 +352,14 @@ public sealed partial class StatementStructure
         {
             switch (_clause.Kind)
             {
+                case ClauseKind.Returning when _dialect == Dialect.CockroachDb && _clause.End == _clause.Start + 1 && T(_clause.Start).Is("NOTHING"):
+                    return;
+                // CockroachDB ORDER BY PRIMARY KEY t, ORDER BY INDEX t@ix.
+                case ClauseKind.OrderBy when _dialect == Dialect.CockroachDb && (s.Is(_clause.Start, "PRIMARY") || (s.Is(_clause.Start, "INDEX") && _clause.End > _clause.Start + 1 && T(_clause.Start + 1).IsIdent)):
+                    return;
+                // UPDATE t … WHERE CURRENT OF c: a cursor.
+                case ClauseKind.Where when s.Is(_clause.Start, "CURRENT") && s.Is(_clause.Start + 1, "OF"):
+                    return;
                 case ClauseKind.SelectList or ClauseKind.Returning:
                     foreach (var item in s.ItemsOf(_clause)) Expressions(item.ExpressionStart, item.ExpressionEnd);
                     return;
@@ -336,8 +368,10 @@ public sealed partial class StatementStructure
                         if (b > a && s.ReadItem(a, b) is var part) Expressions(part.ExpressionStart, part.ExpressionEnd);
                     return;
                 case ClauseKind.From:
+                    if (_dialect == Dialect.ClickHouse) return; // remote(addr, db, table), url(…, CSV), cluster(c, db.t): names of everything but columns
                     foreach (var item in _clause.Operand.Items)
-                        if (item.Kind == ScopeItemKind.Function && item.NameIndex >= _clause.Start && item.NameIndex < _clause.End)
+                        if (item.Kind == ScopeItemKind.Function
+                            && (_dialect == Dialect.DuckDb ? DuckDbRowSources : _dialect == Dialect.Oracle ? OracleRowSources : null) is var known && (known == null || known.Contains(T(item.NameIndex).Text)) && item.NameIndex >= _clause.Start && item.NameIndex < _clause.End)
                             Expressions(item.Chain[0], Math.Min(_clause.End, s.IsP(item.NameIndex + 1, "(") ? s.CloseOf(item.NameIndex + 1) + 1 : item.NameIndex + 1));
                     return;
                 case ClauseKind.Using or ClauseKind.InsertColumns:
@@ -402,6 +436,8 @@ public sealed partial class StatementStructure
         void Add(int[] chain, ColumnRole role, bool aggregate, bool star = false) =>
             _into.References.Add(new ColumnReference(chain, role, _clause)
             {
+                MayBeRow = !star && chain.Length == 1 && role == ColumnRole.Read && s.NamesItem(T(chain[0])),
+                MayBeText = _dialect == Dialect.Sqlite && chain.Length == 1 && T(chain[0]) is { Kind: PgTokenKind.QuotedIdent, Text: ['"', ..] },
                 Star = star, InAggregate = aggregate, System = !star && T(chain[^1]).Kind == PgTokenKind.Word && s.IsSystemColumn(T(chain[^1]).Text),
             });
 
@@ -411,6 +447,7 @@ public sealed partial class StatementStructure
             _end = end;
             _frames.Clear();
             _lambdas.Clear();
+            _skipTo = -1;
             var top = new Frame(Kind.Plain, end, null, false, 0, start, 0, 0);
             // What the next '(' is: set by the name or keyword before it.
             (Kind Kind, string? Call, bool Aggregate)? pending = window ? (Kind.Window, null, false) : null;
@@ -452,8 +489,8 @@ public sealed partial class StatementStructure
                     pending = null;
                     _frames.Push(top);
                     top = new Frame(kind, close, call, top.Aggregate || aggregate, 0, i + 1, keep, _lambdas.Count);
-                    after = false;
-                    i++;
+                    (after, i) = _skipTo > i ? (true, _skipTo) : (false, i + 1);
+                    _skipTo = -1;
                     continue;
                 }
                 pending = null;
@@ -463,8 +500,12 @@ public sealed partial class StatementStructure
                     top.Arg++;
                     after = false;
                     i++;
-                    // MySQL CONVERT(x, type).
-                    if (top is { Arg: 1, Call: { } converted } && _dialect == Dialect.MySql && Same(converted, "CONVERT")) { i = top.Close; after = true; }
+                    // MySQL CONVERT(x, type), CockroachDB ANNOTATE_TYPE(x, type), PostgreSQL xmlroot(x, version …, standalone yes).
+                    if (top is { Arg: 1, Call: { } call } && ((_dialect == Dialect.MySql && Same(call, "CONVERT")) || (_dialect == Dialect.CockroachDb && Same(call, "ANNOTATE_TYPE")) || Same(call, "XMLROOT")))
+                    {
+                        i = top.Close;
+                        after = true;
+                    }
                     continue;
                 }
                 if (!t.IsIdent)
@@ -477,6 +518,13 @@ public sealed partial class StatementStructure
                 {
                     after = true;
                     i++;
+                    continue;
+                }
+                // MySQL INSERT … VALUES (…) AS n (x) ON DUPLICATE KEY UPDATE a = n.x: the new row's names.
+                if (!after && _clause.Kind == ClauseKind.Set && _clause.Operand.RowAlias is { } row && row.Contains(s.NameOf(t)))
+                {
+                    i = Chain(i, end)[^1] + 1;
+                    after = true;
                     continue;
                 }
                 if (after)
@@ -534,9 +582,23 @@ public sealed partial class StatementStructure
                 _lambdas.Add(s.NameOf(first));
                 return next + 1;
             }
+            if (next < _end && T(next).IsDbLink)
+            {
+                // Oracle fn@link( … ), seq.NEXTVAL@link: another database's.
+                after = !IsP(next + 1, "(");
+                if (!after) pending = (Kind.Call, null, false);
+                return next + 1;
+            }
             if (IsP(next, "(") && !(_dialect == Dialect.Oracle && IsP(next + 1, "+")))
             {
+                // RAISE(ABORT, …) in a trigger.
+                if (_dialect == Dialect.Sqlite && first.Is("RAISE")) { after = true; return Past(next); }
                 pending = Call(chain, next, end);
+                // dictGet(db.dictionary, 'attribute', key), joinGet(t, …); Oracle's XMLELEMENT("tag", …).
+                var name = T(chain[^1]).Text;
+                if (_dialect == Dialect.ClickHouse && (name.StartsWith("dict", StringComparison.OrdinalIgnoreCase) || name.StartsWith("joinGet", StringComparison.OrdinalIgnoreCase))
+                    || Same(name, "XMLELEMENT") && !Is(next + 1, "NAME") && !Is(next + 1, "ENTITYESCAPING") && !Is(next + 1, "NOENTITYESCAPING"))
+                    _skipTo = next + 1 < _end && T(next + 1).IsIdent ? Chain(next + 1, end)[^1] + 1 : -1;
                 return next;
             }
             if (IsP(next, ".*") || (IsP(next, ".") && IsP(next + 1, "*")))
@@ -641,13 +703,15 @@ public sealed partial class StatementStructure
             if (top.Kind == Kind.Brace && next.Kind == PgTokenKind.Param && next.Text[0] == ':') { after = true; return i + 2; }
             if (top.Call is { } call)
             {
+                if (top.Arg == 1 && NormalForms.Contains(t.Text) && Same(call, "NORMALIZE") && i + 1 == top.Close) { after = true; return i + 1; }
                 if (t.Is("KEY") && call.StartsWith("JSON", StringComparison.OrdinalIgnoreCase) && s.StartsOperand(i + 1, end)) return i + 1;
                 if (i == top.First && FirstWord(i, end, top, call, next, ref after) is var first and > 0) return first;
             }
             if (t.Is("ANY") && next.IsP("(") && _dialect == Dialect.ClickHouse) return -1; // an aggregate there
             if (Prefixes.Contains(t.Text) || ((t.Is("ANY") || t.Is("SOME") || t.Is("ALL")) && (next.IsP("(") || s.IsReserved(t.Text)))) return i + 1;
             if (_dialect == Dialect.Oracle && t.Is("CONNECT_BY_ROOT")) return i + 1;
-            return t.Is("IN") || t.Is("OF") && s.IsReserved(t.Text) ? i + 1 : -1; // NOT IN (…), MEMBER OF (…)
+            if (t.Is("IN")) return Operand(i, end, ref after); // GLOBAL NOT IN t
+            return t.Is("OF") && s.IsReserved(t.Text) ? i + 1 : -1; // MEMBER OF (…)
         }
 
         /// <summary>The first word of a call's arguments that is part of the call's own syntax, or -1.</summary>
@@ -686,6 +750,8 @@ public sealed partial class StatementStructure
             if (t.Is("AS"))
             {
                 if (top.Kind == Kind.Cast) return top.Close; // the type
+                // VALUES (…) AS n (x, y): the row's alias and its columns' new names.
+                if (_clause.Kind == ClauseKind.Values && _frames.Count == 0) return i + 2 < end && T(i + 2).IsP("(") ? Past(i + 2) : Math.Min(end, i + 2);
                 return Math.Min(end, i + 1 < end && (T(i + 1).IsIdent || T(i + 1).Kind == PgTokenKind.String) ? i + 2 : i + 1); // an alias declared here
             }
             if (t.Is("IS")) return AfterIs(i + 1, end, ref after);
@@ -694,7 +760,7 @@ public sealed partial class StatementStructure
                 // x NOT NULL (SQLite); x NOT LIKE y.
                 if (Is(i + 1, "NULL")) return i + 2;
                 after = false;
-                return i + 1 < end && T(i + 1).Kind == PgTokenKind.Word && Operators.Contains(T(i + 1).Text) ? i + 2 : i + 1;
+                return i + 1 < end && T(i + 1).Kind == PgTokenKind.Word && Operators.Contains(T(i + 1).Text) ? Operand(i + 1, end, ref after) : i + 1;
             }
             if (t.Is("OVER"))
             {
@@ -723,12 +789,26 @@ public sealed partial class StatementStructure
             }
             if (t.Is("OPERATOR") && IsP(i + 1, "(")) { after = false; return Past(i + 1); }
             if (t.Is("USING")) { after = false; return i + 1; }
-            if (Operators.Contains(t.Text))
-            {
-                after = false;
-                return Is(i + 1, "BY") ? i + 2 : i + 1;
-            }
+            // ClickHouse * APPLY(sum), COLUMNS('x') APPLY f: a function's name.
+            if (t.Is("APPLY") && _dialect == Dialect.ClickHouse) return IsP(i + 1, "(") ? Past(i + 1) : Math.Min(end, i + 2);
+            if (Operators.Contains(t.Text)) return Operand(i, end, ref after);
             return i + 1; // END, ASC, NULLS FIRST, a unit, an alias …
+        }
+
+        /// <summary>After the operator word at <paramref name="i"/>: the next operand, past what belongs to the operator.</summary>
+        int Operand(int i, int end, ref bool after)
+        {
+            after = false;
+            // SQLite and ClickHouse: x IN t, x IN s.t, x IN f( … ) read a table there.
+            if (Is(i, "IN") && _dialect is Dialect.Sqlite or Dialect.ClickHouse && i + 1 < end && T(i + 1).IsIdent)
+            {
+                after = true;
+                var past = Chain(i + 1, end)[^1] + 1;
+                return IsP(past, "(") ? Past(past) : past;
+            }
+            // XMLEXISTS(… PASSING BY REF x), BY VALUE.
+            if (Is(i, "PASSING") && Is(i + 1, "BY")) return Math.Min(end, i + 3);
+            return Is(i + 1, "BY") ? i + 2 : i + 1;
         }
 
         /// <summary>After IS [NOT]: the predicate's own words, or an expression (SQLite's <c>a IS b</c>, <c>IS DISTINCT FROM b</c>).</summary>

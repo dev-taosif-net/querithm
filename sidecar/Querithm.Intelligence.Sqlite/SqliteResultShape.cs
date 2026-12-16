@@ -12,11 +12,8 @@ public static class SqliteResultShape
     /// <paramref name="snapshot"/>), or null. SQLite reports a select-list subquery's column as that column's origin, so the
     /// subquery's tables count there, and a view's columns as those of the tables under it.
     /// </summary>
-    public static string? EditRefusal(string statement, SchemaSnapshot? snapshot = null)
-    {
-        var code = Code(statement);
-        return ResultShape.EditRefusal(code, SqliteCompletion.Rules, selectListTraced: true) ?? ResultShape.ViewRefusal(code, SqliteCompletion.Rules, snapshot, selectListTraced: true);
-    }
+    public static string? EditRefusal(string statement, SchemaSnapshot? snapshot = null) =>
+        ResultShape.EditRefusal(Code(statement), SqliteCompletion.Rules, ResultShape.Tracing.ByTable, snapshot, selectListTraced: true);
 
     /// <summary>
     /// The statement's text names <paramref name="table"/>. The driver names a table the text does not when the rows come

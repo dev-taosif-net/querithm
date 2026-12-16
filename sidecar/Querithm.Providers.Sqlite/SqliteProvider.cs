@@ -84,6 +84,21 @@ public sealed class SqliteProvider : IDbProvider
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => SqliteResultShape.EditRefusal(batchText, snapshot);
 
     /// <summary>
+    /// The views the connection sees when a result set starts, one "schema name" a line, temp's too: a statement that reads
+    /// one is refused (<see cref="ResultEditRefusal"/>), and the cached metadata may not hold a view made a moment ago or a
+    /// temporary one that hides a table. Read from the connection's own schema tables: no file is opened for it.
+    /// </summary>
+    public string? OriginScope(DbConnection connection)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT 'temp ' || name FROM temp.sqlite_schema WHERE type = 'view' UNION ALL SELECT 'main ' || name FROM main.sqlite_schema WHERE type = 'view'";
+        using var reader = cmd.ExecuteReader();
+        var views = new System.Text.StringBuilder();
+        while (reader.Read()) views.Append(reader.GetString(0)).Append('\n');
+        return views.ToString();
+    }
+
+    /// <summary>
     /// The base table and column SQLite reports for each result column (sqlite3_column_database_name / _table_name /
     /// _origin_name), matched to the snapshot's table of that schema and name: a temporary table hides main's of the same
     /// name, and is never edited as it. Where the driver names no schema, a name in both gives no origin.
@@ -91,6 +106,8 @@ public sealed class SqliteProvider : IDbProvider
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
         if (snapshot == null) return TracedOrigins.None;
+        if (scope is { Length: > 0 } && SqliteResultShape.EditRefusal(batchText, snapshot with { Objects = [.. snapshot.Objects.Where(o => o.Kind == ObjectKind.Table), .. Views(scope)] }) is { } view)
+            return new TracedOrigins(null, view);
         var origins = new ColumnOrigin?[columns.Count];
         // A table SQLite named but the snapshot does not hold, or a column it does not list (created or altered since it
         // was read): newer metadata traces it. A name in both main and temp never does.
@@ -117,6 +134,9 @@ public sealed class SqliteProvider : IDbProvider
         if (through != null) return new TracedOrigins(null, $"the rows of {through} come through a view", Stale: true);
         return missing != null ? new TracedOrigins(origins, $"{missing} is not in this database's cached metadata as the file has it now", Stale: true) : new TracedOrigins(origins, twice);
     }
+
+    static IEnumerable<SnapObject> Views(string scope) =>
+        scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => l.Length > 5).Select(l => new SnapObject { Schema = l[..4], Name = l[5..], Kind = ObjectKind.View });
 
     static readonly HashSet<string> RowIdNames = new(["rowid", "oid", "_rowid_"], StringComparer.OrdinalIgnoreCase);
 

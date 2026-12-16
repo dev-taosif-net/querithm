@@ -367,7 +367,9 @@ static class PgScopeBuilder
             // (code audit 2026-11-25, L9). No other engine of the family has APPLY.
             var apply = t.Is("APPLY") && (prev.Is("CROSS") || prev.Is("OUTER"));
             // STRAIGHT_JOIN: MySQL's JOIN that keeps the table order (a reserved word there, never a name in practice elsewhere).
-            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || (t.Is("JOIN") && !IsArrayJoin(s, i)) || t.Is("STRAIGHT_JOIN") || update
+            // SELECT STRAIGHT_JOIN a, b FROM …: there it is a select option, not a join.
+            var straight = t.Is("STRAIGHT_JOIN") && !(prev.Is("SELECT") || prev.Is("ALL") || prev.Is("DISTINCT") || prev.Is("DISTINCTROW") || prev.Is("HIGH_PRIORITY"));
+            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || (t.Is("JOIN") && !IsArrayJoin(s, i)) || straight || update
                         || (t.Is("INTO") && IsTargetInto(s, i, out insert))
                         // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source —
                         // MERGE … USING (SELECT …) s too, a derived table (completion audit M10).
@@ -380,10 +382,38 @@ static class PgScopeBuilder
             var j = Item(s, update ? AfterUpdateModifiers(s, i) : i + 1, match, span, sources, insert, grouping, lateral: apply);
             // FROM a, b, LATERAL (…) c: more items at the same level; also MySQL's multi-table UPDATE a, b SET (code audit
             // 2026-11-25, M8).
-            if (t.Is("FROM") || t.Is("USING") || (update && PgCompletionRules.Current.MultiTableUpdate))
+            // A comma after a join's condition starts another item as well (`FROM a JOIN b ON …, c`; review 2026-12-16: c was
+            // no source, so nothing was offered or found for it).
+            var join = t.Is("JOIN") || straight || apply;
+            if (join) j = AfterCondition(s, j, match);
+            if (t.Is("FROM") || t.Is("USING") || join || (update && PgCompletionRules.Current.MultiTableUpdate))
                 while (j < s.Count && s[j].IsP(",")) j = Item(s, j + 1, match, span, sources, insert: false, grouping);
         }
         return new Scope { Sources = sources, Ctes = ctes };
+    }
+
+    /// <summary>Words that end a FROM list, so a comma after them is none of its own.</summary>
+    static readonly HashSet<string> EndsList = Set("""
+        where group having order limit offset union intersect except minus set values returning window fetch for select do qualify connect start prewhere settings
+        format into join straight_join apply
+        """);
+
+    /// <summary>
+    /// After a join's ON … or USING ( … ) at <paramref name="j"/>: the comma that follows it at its own level, or where the
+    /// search ends (the next join reads on from itself, so each condition is read once).
+    /// </summary>
+    static int AfterCondition(List<Tok> s, int j, int[] match)
+    {
+        if (j >= s.Count || !(s[j].Is("ON") || s[j].Is("USING"))) return j;
+        for (j++; j < s.Count; j++)
+        {
+            var t = s[j];
+            if (t.IsP("(")) { j = match[j]; continue; }
+            if (t.IsP(",") || t.IsP(")") || t.IsP(";")) return j;
+            if (t.Kind != PgTokenKind.Word || s[j - 1].IsP(".") || !(EndsList.Contains(t.Text) || (t.Is("FROM") && !IsDistinctFrom(s, j)))) continue;
+            return s.Count;
+        }
+        return j;
     }
 
     static void Ctes(List<Tok> s, int with, int[] match, (int Start, int End) span, List<Cte> ctes)

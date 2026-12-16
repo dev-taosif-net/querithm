@@ -14,7 +14,7 @@ before done, `/review-fix`, and open items written down.
 |---|---|---|
 | 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench 2026-12-15, two runs: #24 43–45 ms, 24.mysql 9–10 ms, 24.oracle 12–16 ms, target 120) |
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
-| 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Done 2026-12-16 (server engines' integration cases not run: Docker down) |
+| 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Done 2026-12-16 |
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Done 2026-12-16 (no user-visible change; consumer: slice 5) |
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
@@ -549,15 +549,30 @@ there; on every engine a table named twice refused the edit, whatever the output
   a tracer that needs the whole text understood predicts nothing then.
 - `ResultTracer` predicts the origins from it for Oracle and DuckDB; each engine passes how a name becomes a snapshot
   object (synonyms, dictionary, catalogs, ROWID). The hand-written FROM readers are gone.
-- `ResultShape` (moved from the contract) builds the scope only for a statement that repeats a table name.
+- `ResultShape` (moved from the contract) looks at a repeated table name, a view, a LATERAL subquery and (MySQL family) a
+  subquery in FROM once more, through one allow-list (`OneTable`): every output column from ONE alias that is a table in
+  the statement's own FROM list, every token known. ARCHITECTURE §7.
+
+**Review (2026-12-16).** The first version listed what was wrong instead. A random query generator broke it on SQLite,
+PostgreSQL, CockroachDB and the MySQL family: a LATERAL subquery or a derived table that passes the other alias's column
+on, `'m'.'name'` and `FROM 'emp'` on SQLite, a CTE SQLite reads before its definition, non-reserved words read as keywords
+(`(last)`), a comma after `JOIN … ON …` (the scope builder did not read the item after it: completion and find usages gain
+too), `(TABLE emp)`, `AS select`, a data-modifying CTE, a temporary view. All are cases now, and the generator is in the
+repository (`RightRow`, `RandomSelect`): it runs on real engines, every text cell names its table, column and row, and a
+cell the grid could write must hold the value of the row its key names. In the repository it found four more: on MySQL a
+subquery's renamed column, on MariaDB a subquery's alias that is a table's name, on PostgreSQL the NULLs of `LEFT JOIN
+LATERAL (SELECT e.name)`, and statements that crash MariaDB 11.8.9 (left out there). Last runs, 0 wrong: SQLite 34,000 and
+DuckDB 27,500 statements that ran over three seeds, PostgreSQL 8,600, CockroachDB 10,000, MySQL 9,300, MariaDB 1,500, TiDB
+8,500, SQL Server 8,100, Oracle 4,500; a fifth to a third of them editable.
 
 **Tests.** `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
 DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
-the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables), and an
-integration case per server engine beside its grid-edit ones (not run: Docker is down,
-[OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). Seven older cases expected a refusal that slice 1c lifts (a
-self-join or a subquery beside the table, every output column from one alias); each now selects a column of the other side
-instead, and the lifted shape is a case of `JoinedResultTests`.
+the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables),
+`FileEngines/RightRowFileEngineTests` and `Integration/RightRowIntegrationTests` (the generator and the review's
+statements), and an integration case per server engine beside its grid-edit ones (run on every engine but ClickHouse, whose
+grid is read-only). A dozen older cases expected a refusal that slice 1c lifts (a self-join or a subquery beside the table,
+every output column from one alias); each now selects a column of the other side instead, and the lifted shape is a case of
+`JoinedResultTests`.
 
 ## Slice 1d — clauses, select items and column references
 
@@ -574,24 +589,30 @@ slice 5 uses, all of it documented on the members:
 | Columns a clause names | `ReferencesOf(clause)`: the dotted name's tokens, `Role` (read, SET / INSERT target, merged by USING), `InAggregate`, `Star`, `System` |
 | May the name be a select alias | `AliasesIn(kind)`: none, as a whole item, anywhere |
 | Whose column it is | the scope: `Qualifier`, `VisibleAt`, `Owners`, `Projects` |
+| What else a bare name may be | `ColumnReference.MayBeRow` (a FROM item's name: `to_jsonb(t)`), `.MayBeText` (SQLite `"bob"`), `.System` (rowid, ctid) |
 | When to say nothing | `QueryOperand.Unread` is not -1 (references are empty then) |
 
 Not a column, so never in the list: names of functions, types (`CAST`, `::`, column definitions), collations, windows and
 named arguments; the dialect's keywords; declared aliases; literals, parameters, variables; date parts (`EXTRACT`,
-`TIMESTAMPDIFF`, `INTERVAL x DAY`); JSON_TABLE's definitions; struct keys; lambda parameters (DuckDB, ClickHouse).
+`TIMESTAMPDIFF`, `INTERVAL x DAY`); JSON_TABLE's definitions; struct keys; lambda parameters (DuckDB, ClickHouse); a table
+after SQLite's or ClickHouse's IN; a cursor; MySQL's row alias (`VALUES (…) AS n (x)`); the arguments of functions that take
+options, tables or dictionaries. `StatementStructureTests` also reads the benchmark's real-world queries of every engine
+and checks that each name read as a column is one of its schema's or one the text gives.
 
 **Measured** (SQLite 3.53, DuckDB 1.5.6): 63 of SQLite's 147 keywords cannot be a bare column or are a value, the others are names (`key`,
 `plan`, `offset`, `end`). A select alias: SQLite takes it in WHERE, ON, GROUP BY, HAVING and ORDER BY, not in the select
 list; DuckDB in WHERE, HAVING, QUALIFY, WINDOW, DISTINCT ON, ORDER BY and later select items, in GROUP BY only as a whole
-item, not in ON or LIMIT. `StructureFileEngineTests` asks the engines again on every run.
+item, not in ON or LIMIT; PostgreSQL 17 and CockroachDB in GROUP BY and ORDER BY as a whole item; MySQL, MariaDB, TiDB and
+Oracle 26ai in HAVING and ORDER BY anywhere and in GROUP BY (as a whole item but on MariaDB, where it may stand in an
+expression). `StructureFileEngineTests` asks the two file engines again on every run, `RightRowIntegrationTests` the servers.
 
 **Tests.** `StatementStructureTests`: about 100 cases over the eight dialects (each statement's clauses and references in one
 line), every corpus statement cut at each token, started at each token and with each token missing (over 10,000 texts, none
 throws, every reference lies in its own clause and query), 100,000 nested parentheses, 4,000 `UNION ALL` branches, cancel.
 
-**Cost.** Find usages does not read it. 550 views that all name the target, the finders of `58b26b9` and of this branch
+**Cost.** Find usages does not read it. 550 views that all name the target, the finders of `ee196c5` and of this branch
 side by side in one process on one core, 200 alternating runs, twice, on a machine other agents were building on:
-PostgreSQL 1.00–1.05 × (minimum of the runs), MySQL 0.97–1.03 ×, Oracle 1.00–1.01 ×, which is the spread between the
+PostgreSQL 1.01 × (minimum of the runs), MySQL 1.02 ×, Oracle 0.98–1.01 ×, about the spread between the
 two rounds. Reading the structure of a 111-token view: scope 5.0 µs, clauses 3.4 µs more, all references 4.0 µs more. 1,000 /
 2,000 / 4,000 / 8,000 `UNION ALL` branches (28,000–224,000 tokens): references 1.6 / 3.4 / 10.9 / 26.2 ms (minimum,
 garbage collection held off).

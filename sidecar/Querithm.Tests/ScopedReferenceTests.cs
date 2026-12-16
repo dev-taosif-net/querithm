@@ -682,4 +682,25 @@ public class ScopedReferenceTests
         const string inner = "SELECT 1 FROM orders o WHERE EXISTS (WITH w AS (SELECT c.id FROM customers c WHERE c.id = o.id) SELECT 1 FROM w)";
         Assert.Equal([(At(inner, "o.id", 0, 2), RefConfidence.Exact)], Hits(e, inner, e.Column("orders", "id")));
     }
+
+    [Theory, MemberData(nameof(Engines))]
+    public void An_item_after_a_joins_condition_is_a_source_too(Engine e)
+    {
+        // Review 2026-12-16: the comma after ON … / USING (…) was not read, so the table after it was no table.
+        const string sql = "SELECT o.id, customer_id FROM customers c JOIN customers d ON d.id = c.id AND (d.id, 1) = (c.id, 1), orders o";
+        Assert.Equal([At(sql, "orders o")], Hits(e, sql, e.Table("orders")).Select(h => h.Offset));
+        Assert.Contains((At(sql, "o.id", 0, 2), RefConfidence.Exact), Hits(e, sql, e.Column("orders", "id")));
+        const string two = "SELECT b.id FROM customers a JOIN customers c USING (id), orders b JOIN customers d ON d.id = b.id, orders z WHERE z.id = 1";
+        Assert.Equal(2, Hits(e, two, e.Table("orders")).Count);
+        Assert.Equal(3, Hits(e, two, e.Column("orders", "id")).Count(h => h.Confidence == RefConfidence.Exact));
+    }
+
+    [Fact]
+    public void Sqlite_sees_a_later_cte_without_recursive()
+    {
+        // Measured: SQLite reads b as the CTE defined after it, with or without the keyword; DuckDB, Oracle and MySQL read the table.
+        const string sql = "WITH a AS (SELECT id FROM orders), orders AS (SELECT id FROM customers) SELECT a.id FROM a";
+        Assert.Empty(Hits(Sqlite, sql, Sqlite.Table("orders")));
+        foreach (var e in new[] { Postgres, MySql, Oracle, DuckDb }) Assert.Single(Hits(e, sql, e.Table("orders")));
+    }
 }

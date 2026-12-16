@@ -149,22 +149,6 @@ public sealed class JoinedResultFileEngineTests
     }
 
     [Theory, MemberData(nameof(Engines))]
-    public async Task A_cte_of_a_tables_name_is_no_second_use_of_the_table(string engine)
-    {
-        await using var tab = await Open(engine);
-        var (id, edit) = await tab.Run("WITH emp AS (SELECT id, name FROM main.emp WHERE id > 1) SELECT id, name FROM emp ORDER BY id");
-        // SQLite names the table through the CTE; on DuckDB a CTE's columns are not traced, with that reason.
-        if (engine == "duckdb")
-        {
-            Assert.Equal("Read-only: the query reads a CTE, a subquery or a function, whose rows are not a table's rows", edit.Reason);
-            return;
-        }
-        Assert.True(edit.Editable, edit.Reason);
-        Assert.True((await tab.Update(id, 0, "2", "name", "ann", "anna")).Ok);
-        Assert.Equal("1:boss,2:anna,3:bob", tab.Employees());
-    }
-
-    [Theory, MemberData(nameof(Engines))]
     public async Task A_view_over_a_self_join_is_never_edited_as_the_table_under_it(string engine)
     {
         // Regression (SQLite): the driver names emp for both columns, so `SELECT * FROM next_names` was editable with row

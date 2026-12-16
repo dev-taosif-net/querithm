@@ -111,8 +111,6 @@ public class JoinedResultTests
     [InlineData("duckdb", "SELECT * FROM emp NATURAL JOIN dept", "id,name,mgr,title,head", "name the columns instead of *")]
     [InlineData("duckdb", "SELECT * FROM emp SEMI JOIN dept USING (id)", "id,name,mgr", "name the columns instead of *")]
     [InlineData("duckdb", "FROM emp JOIN dept USING (id)", "id,name,mgr,title,head", "name the columns instead of *")]
-    // Not measured on a server: whether Oracle's e.* leaves out the merged column.
-    [InlineData("oracle", "SELECT e.* FROM emp e JOIN dept USING (id)", "id,name,mgr", "name the columns instead of *")]
     // A star over a source whose columns are unknown moves everything after it.
     [InlineData("duckdb", "SELECT *, e.id FROM emp e JOIN (SELECT 1 AS n) d ON true", "id,name,mgr,n,id", "not traced to a table")]
     [InlineData("oracle", "SELECT d.*, e.id FROM emp e CROSS JOIN (SELECT 1 AS n FROM dual) d", "n,id", "not traced to a table")]
@@ -275,7 +273,6 @@ public class JoinedResultTests
     // Outer joins: the shown side's row, or no row (all NULL, a key that matches nothing).
     [InlineData("SELECT m.id, m.name FROM emp e LEFT JOIN emp m ON m.id = e.mgr")]
     [InlineData("SELECT e.id, e.name FROM emp e FULL JOIN emp m ON m.id = e.mgr")]
-    [InlineData("SELECT e.id, d.title FROM emp e JOIN emp m ON m.id = e.mgr JOIN dept d ON d.head = e.id")] // dept's column is dept's
     [InlineData("SELECT emp.id, emp.name FROM emp JOIN emp m ON m.id = emp.mgr")]
     [InlineData("SELECT e.id, CASE WHEN e.mgr IS NULL THEN 'top' ELSE 'x' END AS k, CAST(e.id AS varchar) AS t FROM emp e JOIN emp m ON m.id = e.mgr")]
     [InlineData("SELECT d.id, d.title FROM dept d JOIN emp e ON e.id = d.head JOIN emp m ON m.id = e.mgr")] // no column of the repeated table at all
@@ -326,46 +323,124 @@ public class JoinedResultTests
 
     [Theory]
     // RETURNING may show either side's columns as the target's (PostgreSQL gives both the table's OID). Before: not refused,
-    // because the target of UPDATE and what follows USING stand outside a FROM list.
-    [InlineData("UPDATE emp SET name = m.name FROM emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", Twice)]
-    [InlineData("DELETE FROM emp USING emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", Twice)]
-    [InlineData("MERGE INTO emp USING emp m ON m.id = emp.mgr WHEN MATCHED THEN DELETE RETURNING emp.id, m.name", Twice)]
-    [InlineData("DELETE FROM emp USING (SELECT * FROM emp) m WHERE m.id = emp.mgr RETURNING m.*", Twice)]
-    [InlineData("UPDATE emp SET name = 'x' WHERE id IN (SELECT mgr FROM emp) RETURNING *", null)] // the target's rows
-    [InlineData("UPDATE emp SET name = d.title FROM dept d WHERE d.head = emp.id RETURNING emp.*", null)]
-    [InlineData("INSERT INTO emp SELECT * FROM emp RETURNING *", null)]
-    public void A_returning_list_over_the_target_twice_is_refused(string sql, string? refusal) => Assert.Equal(refusal, PgResultShape.EditRefusal(sql));
+    // because the target of UPDATE and what follows USING stand outside a FROM list. Only a SELECT is proven (OneTable), so a
+    // target read again in a condition is refused as well, as DELETE's always was.
+    [InlineData("UPDATE emp SET name = m.name FROM emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", true)]
+    [InlineData("DELETE FROM emp USING emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", true)]
+    [InlineData("MERGE INTO emp USING emp m ON m.id = emp.mgr WHEN MATCHED THEN DELETE RETURNING emp.id, m.name", true)]
+    [InlineData("DELETE FROM emp USING (SELECT * FROM emp) m WHERE m.id = emp.mgr RETURNING m.*", true)]
+    [InlineData("UPDATE emp SET name = 'x' WHERE id IN (SELECT mgr FROM emp) RETURNING *", true)]
+    [InlineData("UPDATE emp SET name = d.title FROM dept d WHERE d.head = emp.id RETURNING emp.*", false)]
+    [InlineData("INSERT INTO emp (id, name) VALUES (9, 'x') ON CONFLICT (id) DO UPDATE SET name = excluded.name RETURNING *", false)]
+    public void A_returning_list_over_the_target_twice_is_refused(string sql, bool refused) => Assert.Equal(refused ? Twice : null, PgResultShape.EditRefusal(sql));
 
-    [Fact]
-    public void Two_tables_of_one_name_in_two_schemas_are_two_tables()
+    /// <summary>
+    /// The review of 2026-12-16: each was editable, and a run against the engine showed another row's value under the key
+    /// (<c>RightRow</c> runs them). Every engine refuses the shape, whichever of them reads the syntax.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT e.id, d.name FROM emp e LEFT JOIN emp m ON m.id = e.mgr LEFT JOIN LATERAL (SELECT m.name) d ON true")]
+    [InlineData("SELECT e.id, d.boss FROM emp e JOIN emp m ON m.id = e.mgr CROSS JOIN LATERAL (SELECT m.name AS boss) d")]
+    [InlineData("SELECT e.id, 'm'.'name' FROM emp e JOIN emp m ON m.id = e.mgr")]
+    [InlineData("SELECT e.id, 'm'.* FROM emp e JOIN emp m ON m.id = e.mgr")]
+    [InlineData("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM emp) SELECT a.id, b.name FROM a JOIN b ON b.id = a.mgr", "b")]
+    [InlineData("SELECT e.id, (last) FROM emp e JOIN (SELECT id AS k, name AS last FROM emp) m ON m.k = e.mgr")]
+    [InlineData("SELECT e.id, first::varchar(50) FROM emp e JOIN (SELECT id AS k, name AS first FROM emp) m ON m.k = e.mgr")]
+    [InlineData("SELECT e.id, CASE WHEN true THEN last END AS n FROM emp e JOIN (SELECT id AS k, name AS last FROM emp) m ON m.k = e.mgr")]
+    [InlineData("SELECT a.id, b.name FROM emp a JOIN (TABLE emp) b ON b.id = a.mgr")]
+    [InlineData("WITH u AS (UPDATE emp SET mgr = mgr RETURNING id AS k, name) SELECT e.id, u.name FROM emp e JOIN u ON u.k = e.mgr")]
+    [InlineData("SELECT m.name AS select, e.id FROM emp e JOIN emp m ON m.id = e.mgr")]
+    [InlineData("SELECT e.id, e.name FROM emp e JOIN emp e ON true")] // two items of one alias
+    [InlineData("SELECT e.id FROM emp e FROB x JOIN emp m ON m.id = e.mgr")] // not read to the end
+    public void A_shape_that_is_not_proven_is_refused(string sql, string table = "emp")
     {
-        foreach (var (engine, refusal) in Shapes("SELECT a.id, b.x FROM s1.emp a JOIN s2.emp b ON b.id = a.id")) Assert.True(refusal == null, $"{engine}: {refusal}");
-        foreach (var (engine, refusal) in Shapes("SELECT * FROM s1.emp a JOIN S2.emp b ON b.id = a.id")) Assert.True(refusal == null, $"{engine}: {refusal}");
-        // One of them unqualified may be the other: refused as before.
-        foreach (var (engine, refusal) in Shapes("SELECT a.id, b.x FROM emp a JOIN s2.emp b ON b.id = a.id").Where(s => s.Engine != "sqlserver")) Assert.Equal((engine, Twice), (engine, refusal));
-        foreach (var (engine, refusal) in Shapes("SELECT a.id, b.x FROM s2.emp a JOIN S2.EMP b ON b.id = a.id").Where(s => s.Engine != "sqlserver")) Assert.Equal((engine, Twice), (engine, refusal));
+        foreach (var (engine, refusal) in Shapes(sql).Where(s => s.Engine != "sqlserver")) Assert.Equal((engine, $"the same table ({table}) appears more than once in the query"), (engine, refusal));
     }
 
     [Fact]
-    public void A_cte_that_shares_a_tables_name_is_not_that_table()
+    public void Sqlite_takes_a_string_for_a_table_name()
     {
-        // One row of the table behind each result row: the body's emp is the table, the main query's emp is the CTE.
-        const string once = "WITH emp AS (SELECT id, name FROM s1.emp WHERE id > 1) SELECT id, name FROM emp";
-        foreach (var (engine, refusal) in Shapes(once)) Assert.True(refusal == null, $"{engine}: {refusal}");
-        Assert.Null(PgResultShape.EditRefusal("WITH emp AS (SELECT * FROM emp) SELECT * FROM emp"));
-        Assert.Null(new DuckDbProvider().ResultEditRefusal("WITH emp AS (SELECT * FROM emp) SELECT * FROM emp", 0, null));
-        // The CTE read twice is a self-join of its rows; the table beside its own CTE is still the table twice.
-        foreach (var sql in new[] { "WITH emp AS (SELECT id, name FROM s1.emp) SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id", "WITH emp AS (SELECT id, name FROM s1.emp) SELECT emp.id, e.name FROM emp JOIN s1.emp e ON e.id = emp.id" })
+        Assert.Equal(Twice, SqliteResultShape.EditRefusal("SELECT a.id, b.name FROM 'emp' a JOIN emp b ON b.id = a.mgr"));
+        Assert.Equal(Twice, SqliteResultShape.EditRefusal("SELECT a.id, b.name FROM emp a, 'emp' AS b"));
+    }
+
+    [Fact]
+    public void A_name_repeated_in_another_schema_or_as_a_cte_is_held_to_the_same_proof()
+    {
+        // One alias of a table that is written as a table: exact, whatever the other use is.
+        foreach (var sql in new[]
+        {
+            "SELECT a.id, a.name FROM s1.emp a JOIN s2.emp b ON b.id = a.id",
+            "WITH x AS (SELECT id FROM s1.emp) SELECT e.id, e.name FROM emp e JOIN x ON x.id = e.id",
+        })
+            foreach (var (engine, refusal) in Shapes(sql).Where(s => s.Engine != "sqlserver")) Assert.True(refusal == null, $"{engine}: {refusal}");
+        // Both, *, or a CTE that has the table's name (which of the two a name means is the dialect's rule): refused.
+        foreach (var sql in new[]
+        {
+            "SELECT a.id, b.x FROM s1.emp a JOIN s2.emp b ON b.id = a.id",
+            "SELECT * FROM s1.emp a JOIN s2.emp b ON b.id = a.id",
+            "WITH emp AS (SELECT id, name FROM s1.emp WHERE id > 1) SELECT id, name FROM emp",
+            "WITH emp AS (SELECT id, name FROM s1.emp) SELECT a.id, a.name FROM emp a JOIN emp b ON b.id = a.id",
+            "WITH emp AS (SELECT id, name FROM s1.emp) SELECT e.id, e.name FROM emp JOIN s1.emp e ON e.id = emp.id",
+        })
             foreach (var (engine, refusal) in Shapes(sql).Where(s => s.Engine != "sqlserver")) Assert.Equal((engine, Twice), (engine, refusal));
     }
 
     [Fact]
-    public void Sqlite_counts_a_select_list_subquery_of_the_repeated_table_whatever_the_alias()
+    public void A_subquery_in_the_select_list_is_no_proof()
     {
-        const string sql = "SELECT e.id, (SELECT p.name FROM dept p WHERE p.id = e.id) AS t FROM emp e JOIN emp m ON m.id = e.mgr";
+        const string sql = "SELECT e.id, (SELECT p.title FROM dept p WHERE p.id = e.id) AS t FROM emp e JOIN emp m ON m.id = e.mgr";
         Assert.Equal(Twice, SqliteResultShape.EditRefusal(sql));
-        Assert.Null(PgResultShape.EditRefusal(sql));
+        Assert.Equal(Twice, PgResultShape.EditRefusal(sql));
+        // Without a repeated table it costs no edit but on SQLite, where it reads the table again.
+        Assert.Null(PgResultShape.EditRefusal("SELECT e.id, (SELECT name FROM emp p WHERE p.id = e.id + 1) AS t FROM emp e"));
         Assert.Equal(Twice, SqliteResultShape.EditRefusal("SELECT e.id, (SELECT name FROM emp p WHERE p.id = e.id + 1) AS t FROM emp e"));
+    }
+
+    [Fact]
+    public void A_lateral_subquery_is_refused_where_the_driver_traces_through_it()
+    {
+        // LEFT JOIN LATERAL: NULL by e.name's origin where the join found nothing.
+        const string sql = "SELECT e.id, d.name FROM emp e LEFT JOIN LATERAL (SELECT e.name) d ON e.id > 2";
+        Assert.StartsWith("the query reads a LATERAL subquery", PgResultShape.EditRefusal(sql));
+        Assert.Null(PgResultShape.EditRefusal("SELECT e.id, e.name FROM emp e LEFT JOIN LATERAL (SELECT title FROM dept) d ON true"));
+        Assert.Null(OracleResultSources.EditRefusal(sql, null)); // traced from the text: d's columns have no origin
+    }
+
+    [Fact]
+    public void Mysql_is_checked_where_a_subquery_or_a_cte_hides_the_alias()
+    {
+        IDbProvider[] family = [new MySqlProvider(), new TiDbProvider()];
+        foreach (var p in family)
+        {
+            string? Refusal(string sql) => p.ResultEditRefusal(sql, 0, null);
+            Assert.Equal(Twice, Refusal("SELECT d.id, d.name FROM (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) d"));
+            Assert.Equal(Twice, Refusal("WITH d AS (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) SELECT d.id, d.name FROM d"));
+            Assert.StartsWith("its columns come through a subquery or CTE", Refusal("SELECT d.id, d.name FROM (SELECT id, mgr AS name FROM emp) d"));
+            Assert.StartsWith("its columns come through a subquery or CTE", Refusal("SELECT dept.id FROM (SELECT id FROM emp) dept"));
+            // The protocol names each column's own alias: told apart there (MySqlProvider.ResultOrigins).
+            Assert.Null(Refusal("SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr"));
+            Assert.Null(Refusal("SELECT e.id, e.name FROM emp e JOIN (SELECT mgr FROM emp) d ON d.mgr = e.id"));
+            Assert.Null(Refusal("SELECT id, name FROM emp WHERE id IN (SELECT mgr FROM emp)"));
+        }
+    }
+
+    [Fact]
+    public void Thousands_of_repeated_names_are_decided_in_proportion()
+    {
+        // Before: 3.5 s at 4,000 CTEs (each repeated name read the whole select list, each reference every CTE).
+        const int n = 4_000;
+        foreach (var sql in new[]
+        {
+            $"WITH {string.Join(", ", Enumerable.Range(0, n).Select(i => $"c{i} AS (SELECT id FROM emp{(i > 0 ? $" JOIN c{i - 1} USING (id)" : "")})"))} SELECT e.id FROM emp e JOIN c{n - 1} x ON x.id = e.id",
+            $"SELECT a0.id FROM {string.Join(" JOIN ", Enumerable.Range(0, n).Select(i => $"emp a{i} ON a{i}.id = {i}"))}",
+            $"SELECT {string.Join(", ", Enumerable.Range(0, n).Select(i => $"a.c{i}"))} FROM {string.Join(", ", Enumerable.Range(0, n).Select(i => $"t{i}, t{i} x{i}"))}, emp a",
+        })
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            PgResultShape.EditRefusal(sql);
+            Assert.True(watch.Elapsed < TestTime.Of(TimeSpan.FromSeconds(3)), $"{sql[..60]}…: {watch.Elapsed}");
+        }
     }
 
     // ------------------------------------------------------------------------------- views the driver sees through
@@ -376,24 +451,34 @@ public class JoinedResultTests
         // SQLite (measured) names emp for both columns of `CREATE VIEW v_emp AS SELECT a.id, b.name FROM emp a JOIN emp b …`.
         var snap = Snap("main", s => s);
         string? Sqlite(string sql) => new SqliteProvider().ResultEditRefusal(sql, 0, snap);
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT * FROM v_emp"));
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT e.id, v.name FROM emp e JOIN v_emp v ON v.id = e.id"));
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT e.id, (v.name) FROM emp e JOIN v_emp v ON v.id = e.id"));
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT e.id, name FROM emp e JOIN v_emp v ON v.id = e.id"));
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT id, (SELECT name FROM v_emp LIMIT 1) FROM emp"));
-        Assert.Equal("main.v_emp is a view", Sqlite("SELECT d.* FROM (SELECT * FROM v_emp) d"));
-        Assert.Equal("main.v_emp is a view", Sqlite("WITH x AS (SELECT * FROM v_emp) SELECT * FROM x"));
-        // The view chooses the rows, or is only computed with: the columns shown are the table's.
+        foreach (var sql in new[]
+        {
+            "SELECT * FROM v_emp", "SELECT e.id, v.name FROM emp e JOIN v_emp v ON v.id = e.id", "SELECT e.id, (v.name) FROM emp e JOIN v_emp v ON v.id = e.id",
+            "SELECT e.id, name FROM emp e JOIN v_emp v ON v.id = e.id", "SELECT id, (SELECT name FROM v_emp LIMIT 1) FROM emp", "SELECT d.* FROM (SELECT * FROM v_emp) d",
+            "WITH x AS (SELECT * FROM v_emp) SELECT * FROM x", "SELECT v.id, v.name FROM 'v_emp' v", "SELECT 'v'.id, 'v'.name FROM v_emp v, dept e",
+            // A comma after a join's condition.
+            "SELECT v.id, v.name FROM emp e JOIN dept d ON d.id <> e.id, v_emp v", "SELECT v.id, v.name FROM emp e JOIN dept d USING (id), v_emp v",
+            // Not read to the end, and the text names the view.
+            "SELECT e.id FROM emp e PIVOT (v_emp)",
+        })
+            Assert.Equal((sql, "main.v_emp is a view"), (sql, Sqlite(sql)));
+        // The view only chooses the rows: the columns shown are the table's.
         Assert.Null(Sqlite("SELECT e.* FROM emp e JOIN v_emp v ON v.id = e.id"));
-        Assert.Null(Sqlite("SELECT e.id, upper(v.name) FROM emp e JOIN v_emp v ON v.id = e.id"));
+        Assert.Null(Sqlite("SELECT e.id, upper(e.name) FROM emp e JOIN v_emp v ON v.id = e.id"));
         Assert.Null(Sqlite("SELECT * FROM emp WHERE id IN (SELECT id FROM v_emp)"));
         Assert.Null(Sqlite("SELECT * FROM emp"));
-        // MySQL's protocol (org_table) and CockroachDB's plan name the table under a view as well.
         IDbProvider[] through = [new MySqlProvider(), new TiDbProvider(), new CockroachDbProvider()];
         foreach (var p in through)
         {
             Assert.Equal("main.v_emp is a view", p.ResultEditRefusal("SELECT e.id, v.name FROM emp e JOIN v_emp v ON v.id = e.id", 0, snap));
             Assert.Null(p.ResultEditRefusal("SELECT e.* FROM emp e JOIN v_emp v ON v.id = e.id", 0, snap));
         }
+        // Under ANSI_QUOTES "v_emp" is a name; the session's mode is not known, so the text is read both ways.
+        Assert.Equal("main.v_emp is a view", new MySqlProvider().ResultEditRefusal("SELECT * FROM \"v_emp\"", 0, snap));
+        // A view in an earlier schema of the search path, or SQLite's temp: an unqualified name may be it.
+        var early = Snap("public", s => s);
+        early = early with { Objects = [.. early.Objects, new SnapObject { Id = 9, Schema = "early", Name = "dept", Kind = ObjectKind.View }] };
+        Assert.Equal("early.dept is a view with a table's name — write the table with its schema to edit it", new CockroachDbProvider().ResultEditRefusal("SELECT id FROM dept", 0, early));
+        Assert.Null(new CockroachDbProvider().ResultEditRefusal("SELECT id FROM public.dept", 0, early));
     }
 }

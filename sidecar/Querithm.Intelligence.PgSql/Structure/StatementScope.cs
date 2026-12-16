@@ -84,6 +84,7 @@ public sealed class StatementScope
     readonly Dictionary<int, ScopeItem> _byName;
     readonly HashSet<int> _sourceNames;
     readonly List<(Cte Cte, int Index)> _ctes = [];
+    Dictionary<string, List<(Cte Cte, int Index)>>? _cteByName;
 
     StatementScope(List<Tok> toks, int start, Scope scope, Func<int, string> nameOf, StringComparer aliases, StringComparer tables, PgCompletionRules rules)
     {
@@ -345,11 +346,23 @@ public sealed class StatementScope
     {
         var offset = T(at).Offset;
         (Cte, int)? best = null;
-        foreach (var (c, idx) in _ctes)
+        // By name: thousands of CTEs that each read another cost a lookup, not a scan, each (review 2026-12-16: 3.5 s at 4,000).
+        if (_cteByName == null)
         {
-            if (!_aliases.Equals(NameOf(idx), name) || offset < c.ScopeStart || offset > c.ScopeEnd) continue;
-            // PostgreSQL's WITH RECURSIVE also sees a CTE defined later in the list (OPEN-ITEMS 2026-12-06: it read the table).
-            var visible = offset > c.BodyEnd || ((c.Recursive || _cteSelfReference) && offset > c.Offset) || (c.Recursive && _recursiveForward && c.With >= 0 && offset > c.With);
+            _cteByName = new(_aliases);
+            foreach (var cte in _ctes)
+            {
+                if (!_cteByName.TryGetValue(NameOf(cte.Index), out var same)) _cteByName[NameOf(cte.Index)] = same = [];
+                same.Add(cte);
+            }
+        }
+        if (!_cteByName.TryGetValue(name, out var named)) return null;
+        foreach (var (c, idx) in named)
+        {
+            if (offset < c.ScopeStart || offset > c.ScopeEnd) continue;
+            // PostgreSQL's WITH RECURSIVE also sees a CTE defined later in the list (OPEN-ITEMS 2026-12-06: it read the table),
+            // SQLite with or without the keyword (measured, review 2026-12-16).
+            var visible = offset > c.BodyEnd || ((c.Recursive || _cteSelfReference) && offset > c.Offset) || ((c.Recursive || _cteSelfReference) && _recursiveForward && c.With >= 0 && offset > c.With);
             if (!visible) continue;
             if (best is not { } b || (long)c.ScopeEnd - c.ScopeStart < (long)b.Item1.ScopeEnd - b.Item1.ScopeStart) best = (c, idx);
         }

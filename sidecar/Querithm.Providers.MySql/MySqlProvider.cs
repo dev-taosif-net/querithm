@@ -271,7 +271,7 @@ public class MySqlProvider : IDbProvider
         return $"This connection string names {hosts.Length} servers, tried until one answers: {string.Join(", ", hosts)}. Check that each one is a server you mean to use.";
     }
 
-    /// <summary>A view's columns come back as those of the tables under it (<see cref="MySqlResultShape"/>).</summary>
+    /// <summary>What hides a column's own alias: a derived table, a CTE or a view (<see cref="MySqlResultShape"/>).</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => MySqlResultShape.EditRefusal(batchText, snapshot);
 
     /// <summary>

@@ -154,6 +154,9 @@ public sealed class QueryOperand
         return null;
     }
 
+    /// <summary>MySQL INSERT … VALUES (…) AS n (x, y): n, x and y name the new row in ON DUPLICATE KEY UPDATE (null: no alias).</summary>
+    public IReadOnlySet<string>? RowAlias { get; internal set; }
+
     internal readonly List<QueryClause> List = [];
     internal readonly List<ScopeItem> Sources = [];
 }
@@ -271,15 +274,17 @@ public sealed partial class StatementStructure
         """);
 
     /// <summary>The same, but ordinary names where the dialect does not reserve them.</summary>
-    static readonly HashSet<string> WantsOperandReserved = Words("MATCH GLOB REGEXP DIV MOD INTERVAL ANY SOME ALL BINARY OVERLAPS SIMILAR");
+    static readonly HashSet<string> WantsOperandReserved = Words("MATCH GLOB REGEXP DIV MOD INTERVAL ANY SOME ALL BINARY OVERLAPS SIMILAR MEMBER SUBMULTISET");
 
     /// <summary>Whether the words of the dialect's SQL (not its procedural language) may not be used as a bare column name.</summary>
-    internal bool IsReserved(string word) => _dialect switch
+    internal bool IsReserved(string word) => Reserves(_rules, word);
+
+    internal static bool Reserves(PgCompletionRules rules, string word) => rules.Dialect switch
     {
-        Dialect.Oracle => _rules.EndsFromItem(word, null),
+        Dialect.Oracle => rules.EndsFromItem(word, null),
         Dialect.Sqlite => SqliteReserved.Contains(word),
-        Dialect.DuckDb => _rules.IsReserved(word) && !DuckDbNames.Contains(word),
-        _ => _rules.IsReserved(word),
+        Dialect.DuckDb => rules.IsReserved(word) && !DuckDbNames.Contains(word),
+        _ => rules.IsReserved(word),
     };
 
     /// <summary>An identifier token's name under the statement's own rules.</summary>
@@ -288,7 +293,8 @@ public sealed partial class StatementStructure
     /// <summary>After <paramref name="t"/> an operand is complete, given the state <paramref name="after"/> before it.</summary>
     bool EndsOperand(Tok t, bool after) => t.Kind switch
     {
-        PgTokenKind.Word => !(WantsOperand.Contains(t.Text) || (WantsOperandReserved.Contains(t.Text) && IsReserved(t.Text))),
+        // Where the dialect takes the word for a name (SQLite's GLOB), it is the operator after an operand and a name elsewhere.
+        PgTokenKind.Word => !(WantsOperand.Contains(t.Text) || (WantsOperandReserved.Contains(t.Text) && (after || IsReserved(t.Text)))),
         PgTokenKind.QuotedIdent or PgTokenKind.String or PgTokenKind.DollarString or PgTokenKind.Number or PgTokenKind.Param => true,
         _ => t.Text switch { ".*" or ")" or "]" or "}" => true, "*" => !after, _ => t.IsDbLink },
     };
@@ -347,6 +353,7 @@ public sealed partial class StatementStructure
         var after = false;
         var closes = new Stack<int>();
         var insertList = -1; // the '(' of INSERT INTO t ( … )
+        var rowAlias = -1;   // after the AS of INSERT … VALUES (…) AS n (x, y)
         var selectAt = -1;   // where the select list starts after DISTINCT ON ( … )
 
         void Close(int at)
@@ -397,6 +404,9 @@ public sealed partial class StatementStructure
                 continue;
             }
             if (t.Kind != PgTokenKind.Word || AfterDot(i)) { after = EndsOperand(t, after); continue; }
+            if (t.Is("AS") && op.Verb == QueryVerb.Insert && _dialect == Dialect.MySql && open is { Kind: ClauseKind.Values or ClauseKind.Set }) rowAlias = i + 1;
+            // SELECT x AS select, y AS from: after AS any word is the item's name.
+            if (open is { Kind: ClauseKind.SelectList or ClauseKind.Returning } && i > open.Start && T(i - 1).Is("AS") && !AfterDot(i - 1)) { after = true; continue; }
             if (_rules.SetOperators.Contains(t.Text) && !StarModifier(i, op, open))
             {
                 Close(i);
@@ -457,7 +467,9 @@ public sealed partial class StatementStructure
                     break;
                 case W.Into when after && op.List.Count > 0 && op.Verb != QueryVerb.Merge: Open(ClauseKind.Other, i, next); break;
                 case W.On when op.Verb == QueryVerb.Insert && Is(i + 1, "CONFLICT"): Open(ClauseKind.Other, i, next = i + 2); break;
-                case W.On when op.Verb == QueryVerb.Insert && Is(i + 1, "DUPLICATE") && Is(i + 2, "KEY") && Is(i + 3, "UPDATE"): Open(ClauseKind.Set, i, next = i + 4); break;
+                case W.On when op.Verb == QueryVerb.Insert && Is(i + 1, "DUPLICATE") && Is(i + 2, "KEY") && Is(i + 3, "UPDATE"):
+                    if (rowAlias > 0) op.RowAlias = RowNames(rowAlias, i);
+                    Open(ClauseKind.Set, i, next = i + 4); break;
                 case W.When when op.Verb == QueryVerb.Merge && (Is(i + 1, "MATCHED") || Is(i + 1, "NOT")): Open(ClauseKind.MergeWhen, i, next); break;
                 case W.Then when open is { Kind: ClauseKind.MergeWhen }: Open(ClauseKind.Other, i, next); break;
                 case W.Insert when op.Verb == QueryVerb.Merge && IsP(i + 1, "("): insertList = i + 1; break;
@@ -509,6 +521,28 @@ public sealed partial class StatementStructure
         op.End = end;
         if (statement > 0 && op.Start >= end) level.Ops.Remove(op); // nothing after the last ';'
         Finish(level);
+    }
+
+    HashSet<string> RowNames(int from, int to)
+    {
+        var names = new HashSet<string>(_rules.Names);
+        for (var i = from; i < to; i++)
+            if (T(i).IsIdent) names.Add(NameOf(T(i)));
+        return names;
+    }
+
+    HashSet<string>? _itemNames;
+
+    /// <summary>The name is some FROM item's alias, or its name when it has none.</summary>
+    bool NamesItem(Tok name)
+    {
+        if (_itemNames == null)
+        {
+            _itemNames = new(_rules.Names);
+            foreach (var item in _scope.Items)
+                if ((item.Alias ?? item.Name) is { } own) _itemNames.Add(own);
+        }
+        return _itemNames.Contains(NameOf(name));
     }
 
     QueryOperand NewOperand(QueryLevel level, int start, int statement)
@@ -871,7 +905,7 @@ public sealed partial class StatementStructure
         if (last.Kind == PgTokenKind.Word && (IsReserved(last.Text) || TypeTails.Contains(last.Text))) return false;
         if (b - 3 >= a && T(b - 3).Is("INTERVAL")) return false; // INTERVAL '1' DAY
         if (last.Kind == PgTokenKind.String && (before.Kind == PgTokenKind.String || (before.Kind == PgTokenKind.Word && LiteralPrefix(before, last)))) return false;
-        return EndsOperand(before, false) && !before.IsP("*") && !before.IsP(".*");
+        return EndsOperand(before, b - 3 >= a && (T(b - 3).Is("NOT") || EndsOperand(T(b - 3), false))) && !before.IsP("*") && !before.IsP(".*");
     }
 
     /// <summary>Words that make the string after them a typed literal, not an alias.</summary>

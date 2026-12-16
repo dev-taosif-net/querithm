@@ -15,7 +15,7 @@ namespace Querithm.Tests;
 /// operand, on every engine read by tokens. Each case writes what the reader found in one line:
 /// <c>select(o.id, name) from on(o.cid, c.id) where(o.x)</c>, operands of a level joined by their set operator's place
 /// (<c> | </c>), levels outer first (<c> / </c>). A reference: <c>=c</c> is written, <c>+c</c> merged by USING, <c>c^</c>
-/// inside an aggregate, <c>c$</c> a system column, <c>t.*</c> a star. Nothing but columns may appear.
+/// inside an aggregate, <c>c$</c> a system column, <c>t%</c> a name a FROM item has too, <c>"x"?</c> text unless a column has the name, <c>t.*</c> a star. Nothing but columns may appear.
 /// </summary>
 public class StatementStructureTests
 {
@@ -49,7 +49,7 @@ public class StatementStructureTests
                 sb.AppendJoin(' ', op.Clauses.Select(c =>
                 {
                     var refs = s.ReferencesOf(c).Select(r =>
-                        (r.Role switch { ColumnRole.Target => "=", ColumnRole.Merged => "+", _ => "" }) + string.Join('.', r.Chain.Select(i => code[i].Text)) + (r.Star ? ".*" : "") + (r.InAggregate ? "^" : "") + (r.System ? "$" : ""));
+                        (r.Role switch { ColumnRole.Target => "=", ColumnRole.Merged => "+", _ => "" }) + string.Join('.', r.Chain.Select(i => code[i].Text)) + (r.Star ? ".*" : "") + (r.InAggregate ? "^" : "") + (r.System ? "$" : "") + (r.MayBeRow ? "%" : "") + (r.MayBeText ? "?" : ""));
                     var text = string.Join(", ", refs);
                     return (c.Kind == ClauseKind.SelectList ? "select" : c.Kind.ToString().ToLowerInvariant()) + (c.OfSetOperation ? "!" : "") + (text.Length > 0 ? $"({text})" : "");
                 }));
@@ -112,7 +112,7 @@ public class StatementStructureTests
     [InlineData("SELECT j->'a'->>'b', j #>> '{a,b}', j @> '{}', arr[i], arr[1:n], (r).field, (f(x)).y, ARRAY[a, b], ROW(c, d) FROM t", "select(j, j, j, arr, i, arr, r, x, a, b, c, d) from")]
     [InlineData("SELECT a FROM t WHERE b = ANY (ARRAY[c]) AND d IS DISTINCT FROM e AND f IS NOT TRUE AND g NOT ILIKE h ESCAPE '!' AND i SIMILAR TO 'x' AND k AT TIME ZONE z = 1 AND m COLLATE \"C\" < 'x'",
         "select(a) from where(b, c, d, e, f, g, h, i, k, z, m)")]
-    [InlineData("SELECT g FROM t, LATERAL unnest(t.arr) AS g, generate_series(1, t.n) WITH ORDINALITY AS s(i, o) WHERE i > 1", "select(g) from(t.arr, t.n) where(i)")]
+    [InlineData("SELECT g FROM t, LATERAL unnest(t.arr) AS g, generate_series(1, t.n) WITH ORDINALITY AS s(i, o) WHERE i > 1", "select(g%) from(t.arr, t.n) where(i)")]
     [InlineData("INSERT INTO t (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET b = excluded.b, (c, d) = (e, f) WHERE t.g > 0 RETURNING id, t.*",
         "insertcolumns(=a) values other set(=b, excluded.b, =c, =d, e, f) where(t.g) returning(id, t.*)")]
     [InlineData("UPDATE t SET a = u.b FROM u JOIN v ON v.id = u.id WHERE u.id = t.id RETURNING t.a AS x", "from set(=a, u.b) from on(v.id, u.id) where(u.id, t.id) returning(t.a)")]
@@ -126,7 +126,7 @@ public class StatementStructureTests
     [InlineData("SELECT pg_catalog.count(a), app.count(b) FROM s.t", "select(a^, b) from")]
     [InlineData("VALUES (1, 2) ORDER BY 1", "values orderby")]
     [InlineData("SELECT interval, value, type, name, level FROM t", "select(interval, value, type, name, level) from")]
-    [InlineData("SELECT o.from, o.select, o. FROM t o", "select(o.from, o.select, o) from")]
+    [InlineData("SELECT o.from, o.select, o. FROM t o", "select(o.from, o.select, o%) from")]
     [InlineData("GRANT SELECT ON t TO u", "select ?SELECT")]
     public void Postgres_forms(string sql, string expected) => Check("pg", sql, expected);
 
@@ -182,7 +182,7 @@ public class StatementStructureTests
 
     [Theory]
     [InlineData("SELECT a 'x', [b c], \"d\", `e`, key, plan, rowid, t._rowid_ FROM t INDEXED BY ix WHERE a NOT NULL AND b ISNULL AND c IS d AND e NOT GLOB 'x' AND f MATCH g",
-        "select(a, [b c], \"d\", `e`, key, plan, rowid$, t._rowid_$) from where(a, b, c, d, e, f, g)")]
+        "select(a, [b c], \"d\"?, `e`, key, plan, rowid$, t._rowid_$) from where(a, b, c, d, e, f, g)")]
     [InlineData("SELECT max(a), max(b, c), group_concat(d, ',' ORDER BY e), j -> '$.x', j ->> k FROM t", "select(a^, b, c, d^, e^, j, j, k) from")]
     [InlineData("INSERT OR REPLACE INTO t (a) SELECT b FROM u WHERE true ON CONFLICT (a) DO UPDATE SET a = excluded.a RETURNING rowid", "insertcolumns(=a) select(b) from where other set(=a, excluded.a) returning(rowid$)")]
     [InlineData("SELECT j.value FROM t, json_each(t.doc, '$.a') j WHERE j.key = ?1 AND t.id = @p AND t.x = $y", "select(j.value) from(t.doc) where(j.key, t.id, t.x)")]
@@ -209,11 +209,86 @@ public class StatementStructureTests
     [InlineData("SELECT arrayMap(x -> x + a, arr), arrayFilter((k, v) -> k = v AND v = b, m, n), countIf(c > 0), quantile(0.5)(d), uniqExactIf(e, f), any(g) FROM t", "select(a, arr, b, m, n, c^, d^, e^, f^, g^) from")]
     [InlineData("SELECT * EXCEPT (a), * REPLACE (b + 1 AS c), dateDiff(DAY, d, e), INTERVAL f DAY, g::UInt8, CAST(h AS Nullable(String)), i ? j : k FROM t FINAL", "select(a, b, d, e, f, g, h, i, j, k) from")]
     [InlineData("SELECT a, s FROM t ARRAY JOIN arr AS s, n AS m PREWHERE b = 1 WHERE c GLOBAL IN (SELECT d FROM u) GROUP BY a WITH TOTALS ORDER BY e WITH FILL FROM 1 TO 10 STEP 2 LIMIT 3 BY f, g LIMIT 10 SETTINGS max_threads = 1 FORMAT JSON",
-        "select(a, s) from arrayjoin(arr, n) where(b) where(c) groupby(a) orderby(e) limit(f, g) limit other other / select(d) from")]
+        "select(a, s%) from arrayjoin(arr, n) where(b) where(c) groupby(a) orderby(e) limit(f, g) limit other other / select(d) from")]
     [InlineData("SELECT a.x FROM db.a GLOBAL ANY LEFT JOIN b USING id WHERE {p:UInt32} = a.y AND t.1 = 2", "select(a.x) from using(+id) where(a.y, t)")]
     [InlineData("SELECT _part, tuple(a, b).1, c.d.e, sumArrayIf(f, g) OVER (PARTITION BY h), inf FROM t SAMPLE 1 / 10", "select(_part$, a, b, c.d.e, f, g, h) from")]
     [InlineData("SELECT count() FROM t WHERE (a, b) IN ((1, 2)) QUALIFY c = 1", "select from where(a, b) qualify(c)")]
     public void Clickhouse_forms(string sql, string expected) => Check("clickhouse", sql, expected);
+
+    // ------------------------------------------------------------------------------- what is no column (review 2026-12-16)
+
+    [Theory]
+    [InlineData("duckdb", "SELECT a FROM read_csv('a.csv', header = true, columns = {'a': 'INT'}) t", "select(a) from")]
+    [InlineData("duckdb", "SELECT u FROM t, unnest(t.l) x(u), query_table(y)", "select(u) from(t.l)")]
+    [InlineData("sqlite", "SELECT RAISE(ABORT, 'no') WHERE NEW.a > 0", "select where(NEW.a)")]
+    [InlineData("sqlite", "SELECT a FROM t WHERE a IN u AND b NOT IN main.u AND c IN json_each('[1]') AND d", "select(a) from where(a, b, c, d)")]
+    [InlineData("sqlite", "SELECT a GLOB b, a MATCH c, a REGEXP d, a NOT GLOB e, glob f FROM t", "select(a, b, a, c, a, d, a, e, glob) from")]
+    [InlineData("clickhouse", "SELECT a FROM t WHERE a IN u AND b GLOBAL NOT IN db.u", "select(a) from where(a, b)")]
+    [InlineData("clickhouse", "SELECT a FROM remote('h', db, t) r JOIN cluster(c, db.t) s ON r.a = s.a JOIN url('u', CSV, 'a Int') x USING (a)", "select(a) from on(r.a, s.a) using(+a)")]
+    [InlineData("clickhouse", "SELECT dictGet(db.d, 'v', toUInt64(a)), dictGetOrDefault('d', 'v', b, c), COLUMNS('x') APPLY(sum), * APPLY max FROM t", "select(a, b, c) from")]
+    [InlineData("pg", "SELECT to_jsonb(t), count(t), t, t.a FROM t", "select(t%, t^%, t%, t.a) from")]
+    [InlineData("duckdb", "SELECT t, a FROM t", "select(t%, a) from")]
+    [InlineData("oracle", "SELECT VALUE(p), DEREF(p.r) FROM people p", "select(p%, p.r) from")]
+    [InlineData("pg", "UPDATE t SET a = 1 WHERE CURRENT OF c", "from set(=a) where")]
+    [InlineData("mysql", "INSERT INTO t (a, b) VALUES (1, 2) AS n (x, y) ON DUPLICATE KEY UPDATE a = n.x, b = y + b", "insertcolumns(=a, =b) values set(=a, =b, b)")]
+    [InlineData("mysql", "INSERT INTO t SET a = 1, b = 2 AS n ON DUPLICATE KEY UPDATE a = n.b", "set(=a, =b) set(=a)")]
+    [InlineData("crdb", "DELETE FROM t WHERE a = 1 RETURNING NOTHING", "from where(a) returning")]
+    [InlineData("crdb", "SELECT a FROM t ORDER BY PRIMARY KEY t", "select(a) from orderby")]
+    [InlineData("crdb", "SELECT ANNOTATE_TYPE(a, app.money), a FROM t", "select(a, a) from")]
+    [InlineData("oracle", "SELECT fn@far(a), b FROM t", "select(a, b) from")]
+    [InlineData("oracle", "SELECT XMLELEMENT(\"Tag\", a), XMLELEMENT(NAME tag, XMLATTRIBUTES(b AS \"x\"), c) FROM t", "select(a, b, c) from")]
+    [InlineData("pg", "SELECT normalize(a, NFC), xmlroot(b, version '1.0', standalone yes), xmlexists('//x' PASSING BY REF c) FROM t", "select(a, b, c) from")]
+    [InlineData("sqlite", "SELECT a FROM t WHERE name = \"bob\"", "select(a) from where(name, \"bob\"?)")]
+    public void Words_that_are_no_column_are_left_out_or_marked(string engine, string sql, string expected) => Check(engine, sql, expected);
+
+    /// <summary>
+    /// The benchmark's real-world queries (scripts/bench/completion/queries): every name read as a column is a column of the
+    /// engine's schema there, or a name the text itself gives (an alias, a CTE's or a function's column).
+    /// </summary>
+    [Theory]
+    [InlineData("pg", "pg")]
+    [InlineData("crdb", "cockroachdb")]
+    [InlineData("mysql", "mysql")]
+    [InlineData("tidb", "tidb")]
+    [InlineData("oracle", "oracle")]
+    [InlineData("sqlite", "sqlite")]
+    [InlineData("duckdb", "duckdb")]
+    [InlineData("clickhouse", "clickhouse")]
+    public void Every_column_read_in_the_benchmarks_queries_is_one(string engine, string file)
+    {
+        var rules = Rules[engine];
+        var folder = Path.GetFullPath(Path.Combine(FixtureSecrets.FixtureFile("compose.yml"), "..", "..", "completion"));
+        // Every word of the schema files: table names, columns, types. A keyword or an option is in none of them.
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var schema in new[] { "common", file })
+            foreach (var line in File.ReadLines(Path.Combine(folder, "schemas", schema + ".txt")).Where(l => !l.StartsWith('#')))
+                foreach (var word in line.Split([' ', ',', ':', '(', ')', '.', '"', '\t'], StringSplitOptions.RemoveEmptyEntries)) known.Add(word);
+        var code = rules.Tokenize(File.ReadAllText(Path.Combine(folder, "queries", file + ".sql"))).Where(t => !t.IsTrivia).ToList();
+        var (read, odd) = (0, new List<string>());
+        foreach (var statement in rules.Statements(File.ReadAllText(Path.Combine(folder, "queries", file + ".sql")), rules.Tokenize(File.ReadAllText(Path.Combine(folder, "queries", file + ".sql")))))
+        {
+            var one = statement.Where(t => !t.IsTrivia && t.Text != ";").ToList();
+            if (one.Count == 0) continue;
+            var scope = StatementScope.Read(one, rules);
+            // Names the text gives: after AS, after an item (its alias), in a CTE's or an alias's column list.
+            var given = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 1; i < one.Count; i++)
+                if (one[i - 1].Is("AS") || one[i - 1].Text == ")" || scope.Declares(i)) given.Add(one[i].Text.Trim('"', '`'));
+            foreach (var op in scope.Structure.Levels.SelectMany(l => l.Operands))
+                foreach (var clause in op.Clauses)
+                {
+                    if (clause.Kind is ClauseKind.SelectList) foreach (var item in scope.Structure.ItemsOf(clause)) if (item.AliasIndex >= 0) given.Add(one[item.AliasIndex].Text.Trim('"', '`'));
+                    foreach (var r in scope.Structure.ReferencesOf(clause))
+                    {
+                        read++;
+                        var name = one[r.NameIndex].Text.Trim('"', '`');
+                        if (!known.Contains(name) && !given.Contains(name) && !r.Star && !r.MayBeRow && !r.System && !(r.Chain.Count > 1 && scope.Qualifier(r.Chain[^2]) is { Kind: ScopeItemKind.Function })) odd.Add($"{string.Join('.', r.Chain.Select(i => one[i].Text))} in {string.Join(' ', one.Take(12).Select(t => t.Text))} …");
+                    }
+                }
+        }
+        Assert.True(odd.Count == 0, $"{engine}: {odd.Count} of {read} are no column:\n{string.Join("\n", odd.Take(20))}");
+        Assert.True(read > 100, $"{engine}: {read}");
+    }
 
     // ------------------------------------------------------------------------------- items, spans, levels
 
@@ -296,11 +371,13 @@ public class StatementStructureTests
         foreach (var (method, engines) in new[]
         {
             (nameof(Clauses_and_columns_read_alike_on_every_engine), All), (nameof(Postgres_forms), "pg crdb duckdb"), (nameof(Cockroach_forms), "crdb"), (nameof(Mysql_and_tidb_forms), "mysql tidb"),
-            (nameof(Tidb_forms), "tidb"), (nameof(Oracle_forms), "oracle"), (nameof(Sqlite_forms), "sqlite"), (nameof(Duckdb_forms), "duckdb"), (nameof(Clickhouse_forms), "clickhouse"),
+            (nameof(Tidb_forms), "tidb"), (nameof(Words_that_are_no_column_are_left_out_or_marked), ""), (nameof(Oracle_forms), "oracle"), (nameof(Sqlite_forms), "sqlite"), (nameof(Duckdb_forms), "duckdb"), (nameof(Clickhouse_forms), "clickhouse"),
         })
             foreach (var data in typeof(StatementStructureTests).GetMethod(method)!.GetCustomAttributesData().Where(a => a.AttributeType == typeof(InlineDataAttribute)))
-                foreach (var engine in engines.Split(' '))
-                    yield return (engine, (string)((IReadOnlyList<System.Reflection.CustomAttributeTypedArgument>)data.ConstructorArguments[0].Value!)[0].Value!);
+            {
+                var args = ((IReadOnlyList<System.Reflection.CustomAttributeTypedArgument>)data.ConstructorArguments[0].Value!).Select(a => (string)a.Value!).ToArray();
+                foreach (var engine in (engines.Length > 0 ? engines : args[0]).Split(' ')) yield return (engine, args[engines.Length > 0 ? 0 : 1]);
+            }
     }
 
     /// <summary>Reads everything and checks what holds for any text: indices in range and in order, references only in their own clause and query.</summary>
@@ -329,7 +406,7 @@ public class StatementStructureTests
             }
         for (var i = 0; i < code.Count; i++) s.ClauseAt(i);
         // The two readers of slice 1c run on whatever is typed, too.
-        ResultShape.EditRefusal(code, Rules[engine], selectListTraced: true);
+        ResultShape.EditRefusal(code, Rules[engine], ResultShape.Tracing.ByTable, selectListTraced: true);
         ResultTracer.Trace(scope, new TraceRules { NotRead = "no", Resolve = _ => TraceSource.Opaque }, []);
     }
 

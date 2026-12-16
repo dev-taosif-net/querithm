@@ -1,0 +1,236 @@
+using System.Data.Common;
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql.Structure;
+using Querithm.Providers.MySql;
+using Querithm.Providers.Oracle;
+using Querithm.Providers.Postgres;
+using Querithm.Providers.Postgres.CockroachDb;
+using Querithm.Providers.SqlServer;
+using Xunit.Abstractions;
+
+namespace Querithm.Tests.Integration;
+
+/// <summary>
+/// <see cref="RightRow"/> on the server engines (QUERITHM_IT=1): the statements that once edited another row than the one
+/// shown, and a few thousand random ones of a fixed seed (QUERITHM_RIGHTROW_SEED, QUERITHM_RIGHTROW_COUNT as on the file
+/// engines). Each engine's tables are in a database of their own, dropped at the end (Oracle: in the app user's schema).
+/// </summary>
+public sealed class RightRowIntegrationTests(ITestOutputHelper output)
+{
+    const string Own = "q_rightrow";
+
+    sealed class Opened(TestHost host, DbConnection connection, RightRow check, Func<Task> drop) : IAsyncDisposable
+    {
+        public RightRow Check => check;
+        public async ValueTask DisposeAsync()
+        {
+            await connection.DisposeAsync();
+            await host.DisposeAsync();
+            try { await drop(); }
+            catch (DbException) { /* the server is gone: the test's own failure says on what */ }
+        }
+    }
+
+    static async Task Exec(DbConnection c, string sql)
+    {
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 60;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    static (IDbProvider Provider, Profile Profile, string Secret) Server(string engine) => engine switch
+    {
+        "pg" or "pg17" => (new PostgresProvider(), new Profile
+        {
+            Id = "", Name = engine, Engine = Engine.Pg, Host = TestHost.PgHost == "localhost" ? "127.0.0.1" : TestHost.PgHost, Port = engine == "pg" ? 54329 : 54330, Auth = AuthKind.Password,
+            Username = "postgres", TlsMode = TlsMode.Prefer, DatabaseDefault = "postgres",
+        }, TestHost.PgPassword),
+        "crdb" => (new CockroachDbProvider(), TestCockroach.Profile(tls: TlsMode.Require), TestCockroach.Password),
+        "mysql" or "mariadb" => (new MySqlProvider(), MySqlIntegrationTests.ProfileFor(engine, database: "mysql"), TestHost.MySqlPassword),
+        "tidb" => (new TiDbProvider(), TiDbIntegrationTests.ProfileFor() with { DatabaseDefault = "mysql" }, TestHost.TiDbPassword),
+        "oracle" => (TestOracle.Supported(Directory.CreateTempSubdirectory("qora-right-").FullName), new Profile
+        {
+            Id = "", Name = "oracle", Engine = Engine.Oracle, Host = "127.0.0.1", Port = OracleIntegrationTests.Port, Auth = AuthKind.Password, Username = OracleIntegrationTests.AppUser,
+            DatabaseDefault = OracleIntegrationTests.Service, TlsMode = TlsMode.Disable, TimeoutS = 30,
+        }, FixtureSecrets.Password("oracle")),
+        _ => (new SqlServerProvider(), new Profile
+        {
+            Id = "", Name = "mssql", Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = TestHost.MssqlPort, Auth = AuthKind.Sql, Username = "sa", TlsMode = TlsMode.Mandatory, TrustCert = true,
+            DatabaseDefault = "master",
+        }, TestHost.MssqlPassword),
+    };
+
+    static async Task<Opened> OpenAsync(string engine, params string[] more)
+    {
+        var (provider, profile, secret) = Server(engine);
+        var oracle = engine == "oracle";
+        async Task Admin(params string[] statements)
+        {
+            await using var c = await provider.OpenAsync(profile, secret, profile.DatabaseDefault, null, default);
+            foreach (var sql in statements)
+                try { await Exec(c, sql); }
+                catch (DbException) when (sql.StartsWith("DROP", StringComparison.Ordinal)) { /* not there */ }
+        }
+        string[] drop = oracle ? ["DROP VIEW nv", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
+            : [engine is "pg" or "pg17" ? $"DROP DATABASE IF EXISTS {Own} WITH (FORCE)" : engine == "crdb" ? $"DROP DATABASE IF EXISTS {Own} CASCADE" : $"DROP DATABASE IF EXISTS {Own}"];
+        await Admin(oracle ? drop : [.. drop, $"CREATE DATABASE {Own}"]);
+        var database = oracle ? profile.DatabaseDefault! : Own;
+        var connection = await provider.OpenAsync(profile, secret, database, null, default);
+        foreach (var sql in RightRow.Setup(oracle ? "VARCHAR2(50)" : "VARCHAR(50)").Append("CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1").Concat(engine is "mssql" or "oracle" ? ["CREATE SYNONYM emp_syn FOR emp"] : []).Concat(more)) await Exec(connection, sql);
+
+        var h = new TestHost(provider);
+        var p = await h.Rpc.ProfileSave(profile with { DatabaseDefault = database });
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = secret, Database = database })).SessionId;
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = database, SessionId = sid, Full = true });
+        await h.Services.Metadata.WaitAsync(p.Id, database, sid);
+        var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
+        Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
+        Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
+        return new Opened(h, connection, new RightRow(provider, connection, snap), () => Admin(engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+    }
+
+    static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
+    static int Count => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_COUNT"), out var n) ? n : 3000;
+
+    [IntegrationTheory]
+    [InlineData("pg")]
+    [InlineData("pg17")]
+    [InlineData("crdb")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    [InlineData("oracle")]
+    [InlineData("mssql")]
+    public async Task Random_selects_edit_only_the_row_they_show(string engine)
+    {
+        await using var o = await OpenAsync(engine);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        o.Check.CheckRandom(engine == "pg17" ? "pg" : engine, Seed, Count, Count / 100, output.WriteLine);
+        output.WriteLine($"{watch.Elapsed.TotalSeconds:F1} s");
+    }
+
+    const string Family = "pg17 crdb";
+
+    /// <summary>Each was editable and showed another row's value under the key (review of slice 1c, 2026-12-16).</summary>
+    public static TheoryData<string, string> Wrong
+    {
+        get
+        {
+            var data = new TheoryData<string, string>();
+            foreach (var (engines, sql) in new[]
+            {
+                (Family, "SELECT e.id, d.name FROM emp e LEFT JOIN emp m ON m.id = e.mgr LEFT JOIN LATERAL (SELECT m.name) d ON true"),
+                (Family, "SELECT e.id, d.boss FROM emp e JOIN emp m ON m.id = e.mgr CROSS JOIN LATERAL (SELECT m.name AS boss) d"),
+                (Family, "SELECT e.id, d.name FROM emp e JOIN emp m ON m.id = e.mgr CROSS JOIN LATERAL (SELECT m.name FROM dept LIMIT 1) d"),
+                (Family, "SELECT e.id, (last) FROM emp e JOIN (SELECT id AS k, name AS last FROM emp) m ON m.k = e.mgr"),
+                (Family, "SELECT e.id, first::varchar(50) FROM emp e JOIN (SELECT id AS k, name AS first FROM emp) m ON m.k = e.mgr"),
+                (Family, "SELECT a.id, b.name FROM emp a JOIN (TABLE emp) b ON b.id = a.mgr"),
+                (Family, "WITH u AS (UPDATE emp SET mgr = mgr WHERE id > 0 RETURNING id AS k, name) SELECT e.id, u.name FROM emp e JOIN u ON u.k = e.mgr"),
+                (Family, "SELECT m.name AS select, e.id FROM emp e JOIN emp m ON m.id = e.mgr"),
+                (Family, "UPDATE emp SET mgr = emp.mgr FROM emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name"),
+                ("crdb", "SELECT v.id, v.name FROM emp e JOIN dept d ON d.id <> e.id, nv v"),
+                ("crdb", "SELECT * FROM nv"),
+                ("tidb", "SELECT d.id, d.name FROM (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) d"),
+                ("tidb", "WITH d AS (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) SELECT d.id, d.name FROM d"),
+                ("mysql", "SELECT d.id, d.name FROM nv v JOIN LATERAL (SELECT v.id, v.name) d"),
+                ("mysql mariadb tidb", "SELECT * FROM nv"),
+                ("mysql mariadb tidb", "SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr"),
+                ("oracle", "SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr"),
+                ("oracle", "SELECT e.id, d.name FROM emp e JOIN emp m ON m.id = e.mgr CROSS APPLY (SELECT m.name FROM dual) d"),
+                ("oracle", "SELECT e.id, v.name FROM emp e, nv v WHERE v.id = e.id"),
+                ("mssql", "SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr"),
+                ("mssql", "SELECT e.id, d.name FROM emp e JOIN emp m ON m.id = e.mgr CROSS APPLY (SELECT m.name) d"),
+                ("mssql", "SELECT e.id, name = m.name FROM emp e JOIN dbo.emp m WITH (NOLOCK) ON m.id = e.mgr"),
+                ("mssql", "WITH d AS (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) SELECT d.id, d.name FROM d"),
+                ("mssql", "SELECT * FROM nv"),
+                ("mssql", "SELECT e.id, s.name FROM emp e JOIN emp_syn s ON s.id = e.mgr"),
+                ("mssql", "SELECT TOP (5) e.id, x.name FROM emp e OUTER APPLY (SELECT TOP (1) z.name FROM emp z WHERE z.id = e.mgr) x"),
+                ("mssql", "UPDATE emp SET mgr = mgr OUTPUT inserted.id, deleted.name"),
+                ("mssql", "SELECT [a].[id], [b].[name] FROM [emp] [a], [dbo].[emp] [b] WHERE [b].[id] = [a].[mgr]"),
+                ("oracle", "SELECT e.id, s.name FROM emp e JOIN emp_syn s ON s.id = e.mgr"),
+                ("mysql mariadb tidb", "SELECT d.id, d.name FROM (SELECT id, mgr AS name FROM emp) d"),
+                ("mysql mariadb tidb", "SELECT DISTINCT dept.id, dept.title FROM (SELECT id, name AS title FROM emp) dept"),
+                (Family, "SELECT x.id, d.name FROM emp x LEFT JOIN LATERAL (SELECT x.name) d ON false"),
+            })
+                foreach (var engine in engines.Split(' ')) data.Add(engine, sql);
+            return data;
+        }
+    }
+
+    [IntegrationFact]
+    public Task Postgres_statements_that_edited_another_row_are_not_editable() => NotWrong("pg17");
+    [IntegrationFact]
+    public Task Cockroach_statements_that_edited_another_row_are_not_editable() => NotWrong("crdb");
+    [IntegrationFact]
+    public Task Mysql_statements_that_edited_another_row_are_not_editable() => NotWrong("mysql");
+    [IntegrationFact]
+    public Task Mariadb_statements_that_edited_another_row_are_not_editable() => NotWrong("mariadb");
+    [IntegrationFact]
+    public Task Tidb_statements_that_edited_another_row_are_not_editable() => NotWrong("tidb");
+    [IntegrationFact]
+    public Task Oracle_statements_that_edited_another_row_are_not_editable() => NotWrong("oracle");
+    [IntegrationFact]
+    public Task Sql_server_statements_that_edited_another_row_are_not_editable() => NotWrong("mssql");
+
+    /// <summary>The other engine facts the checks rest on, in the same open: a view in an earlier schema of the search path.</summary>
+    static async Task NotWrong(string engine)
+    {
+        await using var o = await OpenAsync(engine);
+        Assert.All(Wrong.Where(w => (string)w[0] == engine), w =>
+        {
+            var sql = (string)w[1];
+            var v = o.Check.Check(sql);
+            Assert.True(v.Ran, $"{sql}: {v.Reason}");
+            Assert.True(v.Wrong == null, $"{sql}: {v.Wrong}");
+            // SQL Server's and Oracle's origins are predicted: the other columns are locked, the table's own may stay editable.
+            Assert.False(v.Editable && engine is not ("mssql" or "oracle"), $"{sql}: editable");
+        });
+        // What the allow-list is for.
+        var one = o.Check.Check("SELECT m.* FROM emp e JOIN emp m ON m.id = e.mgr");
+        Assert.True(one is { Editable: true, Wrong: null }, one.Wrong ?? one.Reason);
+    }
+
+    /// <summary>
+    /// Completion Phase 2 slice 1d: the clauses that take a select-list alias are at least those the server takes it in
+    /// (<c>StatementStructure.AliasesIn</c>; the wider answer only keeps a diagnostic silent). Beside it, ODP.NET's names.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("pg17", "pg")]
+    [InlineData("crdb", "crdb")]
+    [InlineData("mysql", "mysql")]
+    [InlineData("mariadb", "mysql")]
+    [InlineData("tidb", "tidb")]
+    [InlineData("oracle", "oracle")]
+    public async Task A_clause_never_takes_an_alias_the_structure_says_it_does_not(string engine, string rulesOf)
+    {
+        await using var o = await OpenAsync(engine);
+        var rules = StatementStructureTests.Rules[rulesOf];
+        var structure = StatementScope.Read(rules.Tokenize("SELECT 1").Where(t => !t.IsTrivia).ToList(), rules).Structure;
+        bool Runs(string sql) => o.Check.Check(sql).Ran;
+        foreach (var (clause, sql) in new[]
+        {
+            (ClauseKind.SelectList, "SELECT id AS q, {0} AS r FROM emp"), (ClauseKind.On, "SELECT a.id AS q FROM emp a JOIN emp b ON b.id = {0}"), (ClauseKind.Where, "SELECT id AS q FROM emp WHERE {0} > 0"),
+            (ClauseKind.GroupBy, "SELECT id AS q FROM emp GROUP BY {0}"), (ClauseKind.Having, "SELECT id AS q FROM emp GROUP BY id HAVING {0} > 0"), (ClauseKind.OrderBy, "SELECT id AS q FROM emp ORDER BY {0}"),
+        })
+        {
+            var measured = Runs(string.Format(sql, "q + 1")) ? SelectAliasUse.Anywhere : Runs(string.Format(sql, "q")) ? SelectAliasUse.WholeItem : SelectAliasUse.None;
+            output.WriteLine($"{engine} {clause}: {measured}, stated {structure.AliasesIn(clause)}");
+            Assert.True(measured <= structure.AliasesIn(clause), $"{engine} {clause}: the server takes {measured}");
+        }
+        if (engine != "oracle") return;
+        // ODP.NET repeats equal names of a join unchanged; the server refuses t.* when USING merged one of t's columns.
+        Assert.Equal("ID,ID", o.Check.Names("SELECT e.id, d.id FROM emp e JOIN dept d ON d.id = e.id"));
+        Assert.Equal("ID,NAME,MGR,ID,TITLE,HEAD", o.Check.Names("SELECT * FROM emp e JOIN dept d ON d.id = e.id"));
+        Assert.Contains("ORA-25154", o.Check.Names("SELECT e.* FROM emp e JOIN dept d USING (id)"));
+    }
+
+    [IntegrationFact]
+    public async Task Cockroach_a_view_earlier_on_the_search_path_is_never_edited_as_the_table_of_its_name()
+    {
+        await using var o = await OpenAsync("crdb", "CREATE SCHEMA early", "CREATE VIEW early.dept AS SELECT a.id, b.title, a.head FROM public.dept a JOIN public.dept b ON b.id <> a.id", "SET search_path = early, public");
+        Assert.False(o.Check.Check("SELECT id, title FROM dept").Editable);
+        Assert.True(o.Check.Check("SELECT id, title FROM public.dept").Editable);
+    }
+}

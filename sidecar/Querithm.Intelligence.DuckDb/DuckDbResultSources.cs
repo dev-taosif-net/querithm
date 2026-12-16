@@ -69,7 +69,7 @@ public static class DuckDbResultSources
 
     /// <summary>Why the result of this statement cannot be edited whatever its origins say: one table read twice, a set operator, another catalog's table; or null.</summary>
     public static string? EditRefusal(string statement, SchemaSnapshot? snapshot) =>
-        ResultShape.EditRefusal(Code(statement), DuckDbLanguageService.RulesFor("main")) ?? OtherCatalogRefusal(statement, snapshot);
+        ResultShape.EditRefusal(Code(statement), DuckDbLanguageService.RulesFor("main"), ResultShape.Tracing.Predicted) ?? OtherCatalogRefusal(statement, snapshot);
 
     /// <summary>
     /// Why the result cannot be edited when it reads <c>catalog.schema.table</c> of another catalog than the session's (the
