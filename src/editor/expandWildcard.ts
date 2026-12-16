@@ -5,7 +5,7 @@ import { getStream, type Token } from "./completion/lexer";
 import { resolveTable } from "./completion/schemaIndex";
 import { quoteIdentifier as q } from "./completion/quoteIdentifier";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
-import { DIALECTS, foldIdentifier } from "../engines";
+import { DIALECTS, foldIdentifier, nameKey } from "../engines";
 
 export interface WildcardExpansion {
   start: number;
@@ -91,7 +91,7 @@ function expandWildcardAtOffsetInRegion(
   // A star must be the entire projection item, never multiplication or a function argument.
   if (!T[first - 1]) return null;
   if (after && after.value !== "," && W(after) !== "FROM") return null;
-  const ctx = scan(text, spanStart, dialect);
+  const ctx = scan(text, spanStart, dialect, schema);
   if (ctx.clause !== "select") {
     return null;
   }
@@ -141,10 +141,10 @@ function expandWildcardAtOffsetInRegion(
   if (!tables.length) return null;
   let targetTables = tables;
   if (qualifier) {
-    const qLower = qualifier.toLowerCase();
-    targetTables = targetTables.filter(
-      (t) => folds ? (t.alias ?? t.name) === qualifier : (t.alias ?? t.name).toLowerCase() === qLower,
-    );
+    // Where names fold, the names here are already as the server reads them.
+    const key = (name: string) => nameKey(name, true, dialect, schema?.nameMatch === "exactTables");
+    const wanted = key(qualifier);
+    targetTables = targetTables.filter((t) => key(t.alias ?? t.name) === wanted);
     if (!targetTables.length) return null;
   }
 

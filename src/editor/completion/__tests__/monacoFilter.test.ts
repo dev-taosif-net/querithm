@@ -55,8 +55,10 @@ describe.each(ENGINES)("Monaco keeps tier 1's tables in the popup: %s", (d) => {
   });
   it("another schema's table: by its name and by its qualifier", () => {
     expect(labels(shown("SELECT * FROM prod", d))).toContain("sales.products");
-    expect(labels(shown("SELECT * FROM sales.prod", d))).toContain("products");
-    expect(labels(shown("SELECT * FROM sales.", d))).toContain("products");
+    // Stored as `sales` on Oracle too, where an unquoted sales is SALES (completion Phase 2 C4).
+    const sales = d === "oracle" ? '"sales"' : "sales";
+    expect(labels(shown(`SELECT * FROM ${sales}.prod`, d))).toContain("products");
+    expect(labels(shown(`SELECT * FROM ${sales}.`, d))).toContain("products");
   });
   it("a word that matches no table shows none", () => {
     expect(labels(shown("SELECT * FROM xyzq", d))).toEqual([]);

@@ -521,7 +521,7 @@ public static class PgTier2Completion
         var s = ctx.Statement;
         if (string.Equals(q, "excluded", StringComparison.OrdinalIgnoreCase) && s.Any(t => t.Is("CONFLICT")))
             return (target.Label, r.Columns(target, scope));
-        if (RowAlias(s) is { } alias && PgCompletionRules.Current.Names.Equals(alias.Name, q))
+        if (RowAlias(s) is { } alias && PgCompletionRules.Current.RelationNames.Equals(alias.Name, q))
         {
             var cols = r.Columns(target, scope);
             // AS new (a, b): the names the row's columns go by, in the insert column list's order.

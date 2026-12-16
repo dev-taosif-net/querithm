@@ -9,7 +9,7 @@ import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
   functionVerbs, reservedWords, statementKeywords,
 } from "./keywords";
-import { DIALECTS, foldIdentifier, knownDialect, pgFamily } from "../../engines";
+import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 
 export { tokenize };
 export type { Token, TokenKind } from "./lexer";
@@ -808,10 +808,18 @@ const EXPRESSION_CLAUSES = new Set<Clause>(["select", "where", "groupBy", "havin
 /** Words that start the next branch of a compound query. */
 const SET_OPERATORS = new Set(["UNION", "EXCEPT", "INTERSECT", "MINUS"]);
 
+/** The written table as `CursorContext.insertTarget` names it. */
+function insertTargetOf(ref: Ref): NonNullable<InsertInfo["target"]> {
+  return {
+    name: ref.name, ...(ref.schema !== undefined ? { schema: ref.schema } : {}), ...(ref.quoted ? { quoted: true } : {}),
+    ...(ref.schemaQuoted ? { schemaQuoted: true } : {}), ...(ref.remote ? { remote: true } : {}),
+  };
+}
+
 interface InsertInfo {
   kw: number;
   /** `remote`: Oracle `emp@remote`, another database's table (never the local one of the same name). */
-  target?: { name: string; schema?: string; remote?: boolean };
+  target?: { name: string; schema?: string; quoted?: boolean; schemaQuoted?: boolean; remote?: boolean };
   targetEnd: number;
   colsOpen: number;
   colsClose: number;
@@ -835,7 +843,7 @@ class Analyzer {
   readonly ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean }[] = [];
   /** The token index of each CTE's name in its definition, in `ctes` order. */
   readonly cteAt: number[] = [];
-  /** CTE name (lower case) → the "(" of its body, for a body whose select list is `*`. */
+  /** CTE name (nameKey) → the "(" of its body, for a body whose select list is `*`. */
   private readonly cteStar = new Map<string, number>();
   /** The "(" of a CTE body or derived table whose `*` has DuckDB modifiers → what they drop and rename. */
   private readonly starMods = new Map<number, StarMods>();
@@ -868,6 +876,8 @@ class Analyzer {
     readonly b: number,
     readonly skip: number,
     readonly dialect: Dialect,
+    /** MySQL / MariaDB with lower_case_table_names = 0: table, CTE and alias names compare exactly (nameKey). */
+    readonly exactNames = false,
   ) {
     this.pg = PG_RULES[dialect];
     const len = Math.max(0, b - a + 1);
@@ -883,6 +893,11 @@ class Analyzer {
         this.pm[i - a] = o;
       }
     }
+  }
+
+  /** The key a table, CTE or alias name compares by: two names are one to the server when their keys are equal. */
+  nameKey(name: string, quoted?: boolean): string {
+    return nameKey(name, !!quoted, this.dialect, this.exactNames);
   }
 
   match(i: number): number {
@@ -1179,7 +1194,7 @@ class Analyzer {
           if (W(T[x]) === "SELECT") {
             cols = this.projection(x, e, qcols);
             if (!cols) {
-              this.cteStar.set(name.toLowerCase(), i);
+              this.cteStar.set(this.nameKey(name, quoted), i);
               if (this.projStarMods) this.starMods.set(i, this.projStarMods);
               if (this.projStarExtra?.length) this.starExtra.set(i, this.projStarExtra);
             }
@@ -1218,7 +1233,7 @@ class Analyzer {
     const ref = this.parseRef(j, "insert", true);
     const targetEnd = ref ? ref.endIdx : -1;
     const colsOpen = ref && isPunct(T[targetEnd + 1], "(") && W(T[targetEnd + 2]) !== "SELECT" ? targetEnd + 1 : -1;
-    this.setInsert(i, ref ? { name: ref.name, schema: ref.schema, ...(ref.remote ? { remote: true } : {}) } : undefined, targetEnd, colsOpen);
+    this.setInsert(i, ref ? insertTargetOf(ref) : undefined, targetEnd, colsOpen);
   }
 
   private parseAlias(n: number): { alias?: string; aliasQuoted?: boolean; cols?: string[]; qcols?: string[]; next: number } {
@@ -1442,6 +1457,7 @@ class Analyzer {
     if (al.aliasQuoted) ref.aliasQuoted = true;
     if (quoted[parts.length - 1]) ref.quoted = true;
     if (parts.length >= 2 && quoted[parts.length - 2]) ref.schemaQuoted = true;
+    if (parts.length >= 3 && quoted[parts.length - 3]) ref.databaseQuoted = true;
     ref.partAt = partAt;
     if (call) ref.call = true;
     if (remote) ref.remote = true;
@@ -1553,7 +1569,7 @@ class Analyzer {
           if (this.dialect === "mySql" && isPunct(T[i + 1], "(") && !this.mergeTarget) break; // INSERT(str, …): the string function
           if (this.mergeTarget) {
             const colsOpen = isPunct(T[i + 1], "(") ? i + 1 : -1;
-            this.setInsert(i, { name: this.mergeTarget.name, schema: this.mergeTarget.schema }, i, colsOpen);
+            this.setInsert(i, insertTargetOf(this.mergeTarget), i, colsOpen);
             break;
           }
           this.collectInsert(i);
@@ -1583,7 +1599,7 @@ class Analyzer {
     if (this.ctes.length) {
       for (const r of this.refs) {
         if (r.isDerived || r.schema !== undefined) continue;
-        const c = this.ctes.find((x) => x.name.toLowerCase() === r.name.toLowerCase());
+        const c = this.ctes.find((x) => this.nameKey(x.name, x.quoted) === this.nameKey(r.name, r.quoted));
         if (c) { r.isCte = true; if (!r.columns) { r.columns = c.columns; if (c.quotedColumns) r.quotedColumns = c.quotedColumns; } }
       }
     }
@@ -1596,7 +1612,7 @@ class Analyzer {
     if (colsOpen >= 0) {
       colsClose = this.match(colsOpen);
       const e = colsClose < 0 ? this.b + 1 : colsClose;
-      for (let x = colsOpen + 1; x < e; x++) if (isNameTok(T[x]) && x !== this.skip) cols.push(T[x].value);
+      for (let x = colsOpen + 1; x < e; x++) if (isNameTok(T[x]) && x !== this.skip) cols.push(foldIdentifier(T[x].value, T[x].kind === "qident", this.dialect));
     }
     this.insert = { kw, target, targetEnd, colsOpen, colsClose, cols, source: -1 };
   }
@@ -1653,12 +1669,13 @@ class Analyzer {
       return true;
     });
     const aliasSet = new Set<string>();
-    for (const r of refs) if (r.alias) aliasSet.add(r.alias.toLowerCase());
+    for (const r of refs) if (r.alias) aliasSet.add(this.nameKey(r.alias, r.aliasQuoted));
     const out: TableInScope[] = [];
     const seen = new Set<string>();
     for (const r of refs) {
-      if ((r.role === "update" || r.role === "delete") && r.schema === undefined && !r.alias && aliasSet.has(r.name.toLowerCase())) continue;
-      const key = `${r.database ?? ""}.${r.schema ?? ""}.${r.name}|${r.alias ?? ""}`.toLowerCase() + (r.quoted ? `|"${r.name}` : "");
+      if ((r.role === "update" || r.role === "delete") && r.schema === undefined && !r.alias && aliasSet.has(this.nameKey(r.name, r.quoted))) continue;
+      const key = `${this.nameKey(r.database ?? "", r.databaseQuoted)}.${this.nameKey(r.schema ?? "", r.schemaQuoted)}.${this.nameKey(r.name, r.quoted)}|${this.nameKey(r.alias ?? "", r.aliasQuoted)}`
+        + (r.quoted ? `|"${r.name}` : "");
       if (seen.has(key)) continue;
       seen.add(key);
       const t: TableInScope = { name: r.name, isCte: r.isCte, isDerived: r.isDerived, offset: r.offset };
@@ -1669,10 +1686,11 @@ class Analyzer {
       if (r.columns !== undefined) { t.columns = r.columns; if (r.quotedColumns) t.quotedColumns = r.quotedColumns; }
       if (r.quoted) t.quoted = true;
       if (r.schemaQuoted) t.schemaQuoted = true;
+      if (r.databaseQuoted) t.databaseQuoted = true;
       if (r.aliasQuoted) t.aliasQuoted = true;
       if (r.remote) t.remote = true;
       // `SELECT *` in a derived table or CTE body: its columns are those of the tables that query reads.
-      const star = r.starOpen ?? (r.isCte && !r.columns ? this.cteStar.get(r.name.toLowerCase()) : undefined);
+      const star = r.starOpen ?? (r.isCte && !r.columns ? this.cteStar.get(this.nameKey(r.name, r.quoted)) : undefined);
       if (star !== undefined) {
         const sources = this.refs.filter((x) => x.scopeOpen === star && x !== r).map((x) => {
           const s: TableInScope = { name: x.name, isCte: x.isCte, isDerived: x.isDerived };
@@ -1681,6 +1699,7 @@ class Analyzer {
           if (x.columns) { s.columns = x.columns; if (x.quotedColumns) s.quotedColumns = x.quotedColumns; }
           if (x.quoted) s.quoted = true;
           if (x.schemaQuoted) s.schemaQuoted = true;
+          if (x.databaseQuoted) s.databaseQuoted = true;
           if (x.remote) s.remote = true;
           return s;
         });
@@ -1708,7 +1727,7 @@ class Analyzer {
     const visible = new Map(this.visibleScopes(k).map((s) => [s.open, s.branch]));
     const sees = (ref: Ref) => ref.scopeOpen === undefined || visible.get(ref.scopeOpen) === ref.scopeBranch;
     const resolve = (ref: Ref) => tables.find((t) => t.offset === ref.offset && t.name === ref.name)
-      ?? (ref.alias === undefined && ref.schema === undefined && sees(ref) ? tables.find((t) => t.alias?.toLowerCase() === ref.name.toLowerCase()) : undefined);
+      ?? (ref.alias === undefined && ref.schema === undefined && sees(ref) ? tables.find((t) => t.alias !== undefined && this.nameKey(t.alias, t.aliasQuoted) === this.nameKey(ref.name, ref.quoted)) : undefined);
     // Only an UPDATE / MERGE the cursor's level sees: one inside a CTE body (`WITH u AS (UPDATE …) INSERT … DO UPDATE
     // SET |`) writes another table (second audit review).
     let r: Ref | undefined;
@@ -1885,12 +1904,15 @@ function emptyContext(offset: number): CursorContext {
   };
 }
 
-/** Compute the cursor context at `offset` (§9). Never throws. */
-export function scan(text: string, offset: number, dialect: Dialect): CursorContext {
+/**
+ * Compute the cursor context at `offset` (§9). Never throws. `names`: the schema the text is read against, when the caller
+ * has it: on MySQL / MariaDB with lower_case_table_names = 0 a CTE or alias is then matched by its exact name.
+ */
+export function scan(text: string, offset: number, dialect: Dialect, names?: Pick<SchemaIndex, "nameMatch"> | null): CursorContext {
   const src = typeof text === "string" ? text : "";
   const off = Math.max(0, Math.min(Number.isFinite(offset) ? offset : 0, src.length));
   try {
-    const ctx = scanImpl(src, off, knownDialect(dialect), 0);
+    const ctx = scanImpl(src, off, knownDialect(dialect), 0, names?.nameMatch === "exactTables");
     if (inNumberAt(src, off, knownDialect(dialect))) ctx.inNumber = true;
     return ctx;
   } catch {
@@ -1910,7 +1932,7 @@ function stmtBounds(T: Token[], loc: StmtLoc, fallback: number): { start: number
   return { start: T[loc.start].start, end: T[loc.end].end };
 }
 
-function scanImpl(text: string, offset: number, dialect: Dialect, depth: number): CursorContext {
+function scanImpl(text: string, offset: number, dialect: Dialect, depth: number, exactNames = false): CursorContext {
   const stream = getStream(text, dialect);
   const T = stream.code;
   const idx = lastStartingBefore(T, offset);
@@ -1974,7 +1996,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
       while (j >= 0) {
         const t = T[j];
         if ((isNameTok(t) || t.kind === "variable" || t.kind === "keyword") && t.end === T[j + 1].start) {
-          parts.unshift(t.value);
+          parts.unshift(foldIdentifier(t.value, t.kind === "qident", dialect));
           j--;
           if (j >= 0 && isPunct(T[j], ".") && T[j].end === T[j + 1].start) { j--; continue; }
           break;
@@ -2002,15 +2024,14 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
   ctx.variables = collectVariables(text, T, k, dialect, stream.marks).map((v) => (v.type !== undefined ? { name: v.name, type: v.type, kind: v.kind } : { name: v.name, kind: v.kind }));
   if (loc.start < 0) return ctx;
 
-  const an = new Analyzer(text, T, loc.start, loc.end, pi, dialect);
+  const an = new Analyzer(text, T, loc.start, loc.end, pi, dialect, exactNames);
   an.parseCtes();
   an.collectRefs();
   ctx.ctes = an.ctes;
   ctx.tablesInScope = an.tables(k);
   const ins = an.insert;
   if (ins?.target) {
-    ctx.insertTarget = ins.target.schema !== undefined ? { name: ins.target.name, schema: ins.target.schema } : { name: ins.target.name };
-    if (ins.target.remote) ctx.insertTarget.remote = true;
+    ctx.insertTarget = ins.target;
     if (ins.colsOpen >= 0) ctx.insertColumnList = ins.cols;
   }
   if (k < loc.start || loc.afterCursor) return ctx;
@@ -2078,7 +2099,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number)
     while (j <= loc.end && j !== pi) {
       const t = T[j];
       if (isNameTok(t) || (t.kind === "keyword" && parts.length > 0)) {
-        parts.push(t.value);
+        parts.push(foldIdentifier(t.value, t.kind === "qident", dialect));
         chainEnd = j;
         j++;
         if (isPunct(T[j], ".") && j !== pi) { chainEnd = j; j++; if (isPunct(T[j], ".")) { parts.push(""); chainEnd = j; j++; } continue; }
@@ -2281,7 +2302,7 @@ function inTextSlot(text: string, T: Token[], idx: number, from: number, offset:
   if (inString && start > from && text[start - 1] === ".") {
     let q = start - 1;
     while (q > from && TEXT_WORD.test(text[q - 1])) q--;
-    if (q < start - 1 && q === from) ctx.qualifier = text.slice(q, start - 1);
+    if (q < start - 1 && q === from) ctx.qualifier = foldIdentifier(text.slice(q, start - 1), false, dialect);
   }
   // Anything else between the opening and the word (a space, an operator) in a string: not a name being typed.
   if (inString && ctx.qualifier === undefined && start !== from) return ctx;
@@ -2418,19 +2439,19 @@ function scriptSpans(c: SpanCtx, T: Token[], depth: number): void {
 }
 
 function statementSpans(c: SpanCtx, T: Token[], a: number, b: number, depth: number): void {
-  const an = new Analyzer(c.text, T, a, b, -1, c.dialect);
+  const an = new Analyzer(c.text, T, a, b, -1, c.dialect, c.schema?.nameMatch === "exactTables");
   an.parseCtes();
   an.collectRefs();
   /** Tokens of names in object positions: never a qualifier. */
   const object = new Uint8Array(b - a + 1);
   const take = (i: number) => { if (i >= a && i <= b) object[i - a] = 1; };
   const cteNames = new Set<string>();
-  for (const x of an.ctes) cteNames.add(x.name.toLowerCase());
+  for (const x of an.ctes) cteNames.add(an.nameKey(x.name, x.quoted));
   for (const at of an.cteAt) emit(c, T[at], "cte");
   // A qualifier `name.` is a CTE's only when an unaliased reference to the CTE is the one thing in the statement so named.
   const cteUnaliased = new Set<string>();
   const otherNames = new Set<string>();
-  for (const r of an.refs) if (r.alias) otherNames.add(r.alias.toLowerCase());
+  for (const r of an.refs) if (r.alias) otherNames.add(an.nameKey(r.alias, r.aliasQuoted));
   const pgOrOracle = PG_RULES[c.dialect] || c.dialect === "oracle";
   for (const r of an.named) {
     const at = r.partAt ?? [];
@@ -2438,19 +2459,20 @@ function statementSpans(c: SpanCtx, T: Token[], a: number, b: number, depth: num
     // `a IS DISTINCT FROM b.c`: an expression, not a FROM clause.
     if (W(T[at[0] - 1]) === "FROM" && W(T[at[0] - 2]) === "DISTINCT") continue;
     for (const p of at) take(p);
-    if (r.alias) otherNames.add(r.alias.toLowerCase());
+    if (r.alias) otherNames.add(an.nameKey(r.alias, r.aliasQuoted));
     const last = at[at.length - 1];
     if (dbLink(c, T, last + 1)) continue;
     if (at.length === 1) {
       const t = T[last];
       // `FROM f(1)` calls a function: a CTE takes no arguments, so a CTE named f does not make this one.
-      if (isNameTok(t) && !r.call && cteNames.has(t.value.toLowerCase())) {
+      const key = an.nameKey(t.value, t.kind === "qident");
+      if (isNameTok(t) && !r.call && cteNames.has(key)) {
         emit(c, t, "cte");
-        if (!r.alias) cteUnaliased.add(t.value.toLowerCase());
-      } else if (!r.alias) otherNames.add(r.name.toLowerCase());
+        if (!r.alias) cteUnaliased.add(key);
+      } else if (!r.alias) otherNames.add(an.nameKey(r.name, r.quoted));
       continue;
     }
-    if (!r.alias) otherNames.add(r.name.toLowerCase());
+    if (!r.alias) otherNames.add(an.nameKey(r.name, r.quoted));
     const confirm = r.call || (r.role === "into" && pgOrOracle);
     for (let p = 0; p < at.length - 1; p++) if (!confirm || catalogHas(c, T[at[p]])) emit(c, T[at[p]], "schema");
   }
@@ -2482,7 +2504,7 @@ function statementSpans(c: SpanCtx, T: Token[], a: number, b: number, depth: num
       // `a.b(`: a schema's function, a package's, or a column's method — only the catalog can tell.
       for (let p = 0; p < ch.parts.length - 1; p++) if (catalogHas(c, T[ch.parts[p]])) emit(c, T[ch.parts[p]], "schema");
     } else {
-      const key = t.value.toLowerCase();
+      const key = an.nameKey(t.value, t.kind === "qident");
       if (cteUnaliased.has(key) && !otherNames.has(key)) emit(c, t, "cte");
     }
     i = ch.parts[ch.parts.length - 1];
@@ -2595,7 +2617,7 @@ function dbLink(c: SpanCtx, T: Token[], x: number): boolean {
 
 const catalogNames = new WeakMap<SchemaIndex, { exact: Set<string>; lower: Set<string> }>();
 
-/** The cached catalog has a schema or database of this name (spelled as the server folds it, where it folds names). */
+/** The cached catalog has a schema or database of this name, compared as the server does (SchemaIndex.nameMatch). */
 function catalogHas(c: SpanCtx, t: Token): boolean {
   const idx = c.schema;
   if (!idx || !isNameTok(t)) return false;
@@ -2609,7 +2631,7 @@ function catalogHas(c: SpanCtx, t: Token): boolean {
     }
     catalogNames.set(idx, m);
   }
-  return DIALECTS[c.dialect].identifierFold
+  return idx.nameMatch !== "ignoreCase"
     ? m.exact.has(foldIdentifier(t.value, t.kind === "qident", c.dialect))
     : m.lower.has(t.value.toLowerCase());
 }

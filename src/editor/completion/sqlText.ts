@@ -1,21 +1,20 @@
 // Token-based SQL text helpers for the UI (execute current statement, USE detection, parameter prompts,
 // hover / go-to-definition). Built on the tier-1 tokenizer (§15 rule 6: never regex over raw query text).
 import type { Dialect, SnapObject } from "../../ipc/contract";
-import type { SchemaIndex } from "./types";
+import type { SchemaIndex, TableInScope } from "./types";
 import { getStream, isSpace, type Token, type TokenStream } from "./lexer";
 import { sqlRegionAtOffset } from "./sqlRegion";
 import { CONTINUATION_PREV, statementKeywords } from "./keywords";
 import {
   collectVariables, isNameTok, isOp, isPunct, lastStartingBefore, locateStatement, scan, W,
 } from "./scanner";
-import { ALL_KINDS, findObject, resolveTable } from "./schemaIndex";
-import { assertNever, DIALECTS, knownDialect, pgFamily } from "../../engines";
+import { ALL_KINDS, findObject, resolveTable, sameSchema } from "./schemaIndex";
+import { assertNever, DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
 const norm = knownDialect;
 /** The prefixes that mark a variable or parameter name under the cursor (hover shows it as one). */
 const VARIABLE_PREFIXES: Record<Dialect, string[]> = pgFamily({ tsql: ["@"], pg: ["$", ":"], sqlite: ["?", ":", "@", "$"], mySql: ["@"], duckDb: ["$", "?"], oracle: [":"], clickHouse: [] });
-const eq = (a: string | undefined, b: string | undefined): boolean => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 /** Offsets of the statement around `offset` (for "execute current statement"); empty range at offset if none. */
 export function statementBoundsAt(text: string, offset: number, dialect: Dialect): { start: number; end: number } {
@@ -374,6 +373,12 @@ function nameLike(t: Token | undefined): boolean {
 
 /** Multi-part dotted identifier under the cursor (brackets/quotes stripped), or null. */
 export function identifierAt(text: string, offset: number, dialect: Dialect): IdentifierAt | null {
+  const c = nameChainAt(text, offset, dialect);
+  return c && { parts: c.tokens.map((t) => t?.value ?? ""), start: c.start, end: c.end, partIndex: c.partIndex };
+}
+
+/** identifierAt's parts as tokens (a missing one, `db..t`, undefined), which also say what was written quoted. */
+function nameChainAt(text: string, offset: number, dialect: Dialect): { tokens: (Token | undefined)[]; start: number; end: number; partIndex: number } | null {
   if (typeof text !== "string") return null;
   try {
     const T = getStream(text, norm(dialect)).code;
@@ -390,22 +395,21 @@ export function identifierAt(text: string, offset: number, dialect: Dialect): Id
     if (tok.kind === "keyword" && !isChained) return null;
     // expand left
     let j = i;
-    const left: string[] = [];
+    const left: (Token | undefined)[] = [];
     while (j - 1 >= 0 && isPunct(T[j - 1], ".") && glued(j - 1)) {
-      if (j - 2 >= 0 && nameLike(T[j - 2]) && glued(j - 2) && !isPunct(T[j - 2], ".")) { left.unshift(T[j - 2].value); j -= 2; }
-      else if (j - 2 >= 0 && isPunct(T[j - 2], ".") && glued(j - 2)) { left.unshift(""); j -= 1; }
+      if (j - 2 >= 0 && nameLike(T[j - 2]) && glued(j - 2) && !isPunct(T[j - 2], ".")) { left.unshift(T[j - 2]); j -= 2; }
+      else if (j - 2 >= 0 && isPunct(T[j - 2], ".") && glued(j - 2)) { left.unshift(undefined); j -= 1; }
       else break;
     }
     // expand right
     let e = i;
-    const right: string[] = [];
+    const right: (Token | undefined)[] = [];
     while (isPunct(T[e + 1], ".") && glued(e)) {
-      if (nameLike(T[e + 2]) && glued(e + 1)) { right.push(T[e + 2].value); e += 2; }
-      else if (isPunct(T[e + 2], ".") && glued(e + 1)) { right.push(""); e += 1; }
+      if (nameLike(T[e + 2]) && glued(e + 1)) { right.push(T[e + 2]); e += 2; }
+      else if (isPunct(T[e + 2], ".") && glued(e + 1)) { right.push(undefined); e += 1; }
       else break;
     }
-    const parts = [...left, tok.value, ...right];
-    return { parts, start: T[j].start, end: T[e].end, partIndex: left.length };
+    return { tokens: [...left, tok, ...right], start: T[j].start, end: T[e].end, partIndex: left.length };
   } catch {
     return null;
   }
@@ -566,20 +570,27 @@ export interface ResolvedAt {
 export function resolveObjectAt(text: string, offset: number, dialect: Dialect, schema: SchemaIndex | null): ResolvedAt | null {
   try {
     const d = norm(dialect);
-    const id = identifierAt(text, offset, d);
+    const id = nameChainAt(text, offset, d);
     if (!id) return null;
-    const parts = id.parts.slice(0, id.partIndex + 1);
+    const parts = id.tokens.slice(0, id.partIndex + 1).map((t) => (t ? foldIdentifier(t.value, t.kind !== "ident" && t.kind !== "keyword", d) : ""));
     const cur = parts[parts.length - 1];
     if (VARIABLE_PREFIXES[d].some((p) => cur.startsWith(p))) return { variable: cur };
     if (!schema) return null;
     // Oracle `emp@remote` / `app.emp@remote.domain`: the name of another database's object, never the local one.
     if (d === "oracle" && linkFollows(text, id.end, d)) return null;
-    const ctx = scan(text, id.start, d);
+    const ctx = scan(text, id.start, d, schema);
     const tables = ctx.tablesInScope;
-    const findInScope = (q: string) =>
-      tables.find((t) => eq(t.alias, q)) ?? tables.find((t) => !t.alias && eq(t.name, q)) ?? tables.find((t) => eq(t.name, q));
+    // `parts` are the names as the server reads them; the tables in scope hold theirs as written (completion Phase 2 C4:
+    // a wrong-case name the server refuses claims no table).
+    const exactTables = schema.nameMatch === "exactTables";
+    const findInScope = (q: string) => {
+      const key = nameKey(q, true, d, exactTables);
+      const named = (t: TableInScope) => nameKey(t.name, !!t.quoted, d, exactTables) === key;
+      return tables.find((t) => t.alias !== undefined && nameKey(t.alias, !!t.aliasQuoted, d, exactTables) === key) ?? tables.find((t) => !t.alias && named(t)) ?? tables.find(named);
+    };
     const colOf = (o: SnapObject | undefined, name: string): ResolvedAt | null => {
-      const c = o?.columns?.find((x) => eq(x.name, name));
+      const key = nameKey(name, true, d);
+      const c = o?.columns?.find((x) => nameKey(x.name, true, d) === key);
       return o && c ? { column: { table: o, name: c.name } } : null;
     };
     const n = parts.length;
@@ -616,14 +627,14 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       const [a, b, c] = parts;
       const r = colOf(findObject(schema, b, a), c);
       if (r) return r;
-      if (eq(a, schema.database)) {
+      if (sameSchema(schema, a, schema.database)) {
         const o = findObject(schema, c, b || schema.defaultSchema, ALL_KINDS);
         return o ? { object: o } : null;
       }
       return null;
     }
     const [db, s, t, c] = parts.slice(-4);
-    if (!eq(db, schema.database)) return null;
+    if (!sameSchema(schema, db, schema.database)) return null;
     return colOf(findObject(schema, t, s || schema.defaultSchema), c);
   } catch {
     return null;

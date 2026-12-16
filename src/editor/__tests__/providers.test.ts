@@ -1431,9 +1431,10 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "rf", database: "d" } as never } });
       const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
       m.tabId = tabId;
-      const col = (name: string, ordinal: number) => ({ name, type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal });
+      const N = (name: string) => (dialect === "oracle" ? name.toUpperCase() : name); // as the catalog spells an unquoted name
+      const col = (name: string, ordinal: number) => ({ name: N(name), type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal });
       const idx = buildSchemaIndex({ profileId: "rf", database: "d", status: "fresh", fks: [], objects: [
-        { id: 1, schema: "s", name: "t", kind: "table", columns: [col("a", 1), col("b", 2)] }] }, dialect, ["s"]);
+        { id: 1, schema: N("s"), name: N("t"), kind: "table", columns: [col("a", 1), col("b", 2)] }] }, dialect, ["s"]);
       useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("rf", "d")]: { key: snapKey("rf", "d"), profileId: "rf", database: "d", status: "fresh", index: idx, version: 1 } } });
       try {
         const r = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.length), space);
@@ -2410,6 +2411,20 @@ describe("completion provider: code audit 2026-11-26", () => {
     expect(completion(lang).provideCompletionItems(m, pos(m, text.indexOf(".") + 1)).suggestions.map(labelOf)).not.toContain("CustomerId");
   });
 
+  it("PostgreSQL: two tables whose names differ only in case are two rows, each inserted as it is stored (completion Phase 2 C4)", () => {
+    const text = "select * from Lo";
+    const m = doc("pg", text);
+    const key = snapKey(CONF.pg.profile, CONF.pg.db);
+    const e = useSnapshots.getState().entries[key];
+    const idx = buildSchemaIndex({ profileId: CONF.pg.profile, database: CONF.pg.db, status: "fresh", fks: [], objects: [
+      { id: 1, schema: "public", name: "Logs", kind: "table", columns: [] }, { id: 2, schema: "public", name: "logs", kind: "table", columns: [] },
+      // Two overloads of one function stay one row.
+      { id: 3, schema: "public", name: "log_it", kind: "func" }, { id: 4, schema: "public", name: "log_it", kind: "func" }] }, "pg", []);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index: idx, version: e.version + 1 } } });
+    const rows = completion(CONF.pg.lang).provideCompletionItems(m, pos(m, text.length)).suggestions.filter((x: any) => labelOf(x).toLowerCase() === "logs");
+    expect(rows.map((x: any) => x.insertText.split(" ")[0]).sort()).toEqual(['"Logs"', "logs"]);
+  });
+
   // OPEN-ITEMS 2026-12-08: closesOwnName took a `-`, `(` or `,` inside a closed quoted name for the sign of an unclosed
   // one, so the item replaced the name up to the caret only (`[Email]-mail]`).
   it.each([
@@ -2553,5 +2568,23 @@ describe("useSchemaAt (completion audit M6, review 2026-12-02)", () => {
     expect(r.schema!.databases).toEqual(IDX.databases);
     const noList = buildSchemaIndex({ profileId: "p1", database: "SalesDB", status: "fresh", objects: [], fks: [] }, "tsql", []);
     expect(at("USE Archive;\nSELECT ", ctx(noList))).toBeUndefined();
+  });
+
+  it("MySQL: USE names a database in any case, or exactly with lower_case_table_names = 0 (completion Phase 2 C4)", () => {
+    const ensure = vi.spyOn(useSnapshots.getState(), "ensure").mockImplementation(() => {});
+    const my = (tableNamesCaseSensitive: boolean) => ({
+      tabId: "t1", dialect: "mySql" as const, profileId: "my", database: "shop",
+      schema: buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", objects: [], fks: [], nameRules: { ansiQuotes: false, tableNamesCaseSensitive } }, "mySql", ["shop", "Archive"]),
+    });
+    const used = (sql: string, exact: boolean) => P.useSchemaAt(my(exact), sql, sql.length)?.database;
+    expect(used("USE SHOP;\nSELECT ", false)).toBeUndefined(); // the tab's own
+    expect(used("USE archive;\nSELECT ", false)).toBe("Archive");
+    expect(ensure).toHaveBeenCalledWith("my", "Archive");
+    ensure.mockClear();
+    expect(used("USE shop;\nSELECT ", true)).toBeUndefined();
+    expect(used("USE archive;\nSELECT ", true)).toBe("archive"); // no such database: nothing of Archive's is read
+    expect(ensure).not.toHaveBeenCalled();
+    expect(used("USE Archive;\nSELECT ", true)).toBe("Archive");
+    ensure.mockRestore();
   });
 });

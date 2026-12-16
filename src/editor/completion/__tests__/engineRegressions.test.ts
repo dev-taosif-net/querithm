@@ -124,10 +124,12 @@ describe("completion: names from the statement are inserted as written (every en
         { id: 2, schema: DEFAULT_SCHEMA[d], name: "Customers", kind: "table", columns: [col("Id", 1, true), col("Name", 2)] },
       ];
       const idx = buildSchemaIndex({ profileId: "p", database: d === "mySql" ? "shop" : "app", status: "fresh", fks: [], objects }, d, d === "mySql" ? ["shop"] : ["app"]);
-      const fromOrders = "SELECT * FROM Orders o JOIN ";
+      // Where an unquoted name folds, a table stored as Orders is named quoted (completion Phase 2 C4).
+      const T = (name: string) => (d === "pg" || d === "oracle" ? `"${name}"` : name);
+      const fromOrders = `SELECT * FROM ${T("Orders")} o JOIN `;
       // Mixed-case names are inserted quoted where the engine folds (PostgreSQL, Oracle): `o."CustomerId"`.
       expect(complete({ text: fromOrders, offset: fromOrders.length, dialect: d, schema: idx }).items.some((i) => /^Customers ON o\.\W?CustomerId\W? = \w+\.\W?Id\W?$/.test(i.label))).toBe(true);
-      const fromCustomers = "SELECT * FROM Customers c JOIN ";
+      const fromCustomers = `SELECT * FROM ${T("Customers")} c JOIN `;
       expect(complete({ text: fromCustomers, offset: fromCustomers.length, dialect: d, schema: idx }).items.some((i) => /^Orders ON c\.\W?Id\W? = \w+\.\W?CustomerId\W?$/.test(i.label))).toBe(true);
     });
     it(`${d}: a table named in UPDATE is offered as written`, () => {

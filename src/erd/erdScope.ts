@@ -11,7 +11,7 @@ import type { SchemaIndex } from "../editor/completion/types";
  * Scanned from the statement's start: at the cursor the scanner treats the word being typed as a prefix, not a table.
  */
 export function statementTables(idx: SchemaIndex, text: string, offset: number, dialect: Dialect): number[] {
-  const ctx = scan(text, statementBoundsAt(text, offset, dialect).start, dialect);
+  const ctx = scan(text, statementBoundsAt(text, offset, dialect).start, dialect, idx);
   const ids = ctx.tablesInScope.map((t) => resolveTable(idx, t)).filter((o) => o?.kind === "table").map((o) => o!.id);
   return [...new Set(ids)];
 }

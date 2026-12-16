@@ -57,6 +57,17 @@ export function foldIdentifier(name: string, quoted: boolean, dialect: Dialect):
 }
 
 /**
+ * The key of a name as written: two names are one to the server exactly when their keys are equal. Folded (or kept) and
+ * compared exactly where the dialect folds names (`identifierFold`), lower case where it ignores case. A name already
+ * spelled as the server reads it is `quoted`. `exact`: a table, database or alias name on a MySQL / MariaDB server with
+ * lower_case_table_names = 0 (SchemaIndex.nameMatch "exactTables"), whose columns and routines still ignore case.
+ */
+export function nameKey(name: string, quoted: boolean, dialect: Dialect, exact = false): string {
+  if (DIALECTS[dialect].identifierFold) return foldIdentifier(name, quoted, dialect);
+  return exact ? name : name.toLowerCase();
+}
+
+/**
  * A per-dialect table whose CockroachDB entry is PostgreSQL's (Phase D6): CockroachDB speaks PostgreSQL's lexical language
  * and most of its syntax, so a table with nothing CockroachDB-specific takes the `pg` entry by construction instead of a
  * copy. A table where CockroachDB differs lists `cockroachDb` itself.

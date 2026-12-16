@@ -3,10 +3,10 @@ import type { Dialect } from "../ipc/contract";
 import type { SchemaIndex } from "./completion/types";
 import { getStream } from "./completion/lexer";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
-import { findObject } from "./completion/schemaIndex";
+import { resolveTable, sameSchema } from "./completion/schemaIndex";
 import { columnDetail } from "./completion/complete";
 import type { Token } from "./completion/lexer";
-import { DIALECTS, foldIdentifier } from "../engines";
+import { DIALECTS, foldIdentifier, nameKey } from "../engines";
 
 export interface Tier1SignatureResult {
   label: string;
@@ -77,7 +77,7 @@ function tier1SignatureHelpInRegion(
 
   // Scenario 2: Procedure call after EXEC / EXECUTE / CALL
   if (!targetName) {
-    const ctx = scan(text, offset, dialect);
+    const ctx = scan(text, offset, dialect, schema);
     if (ctx.clause !== "exec" && ctx.clause !== "execArgs") return null;
     let execKwIdx = -1;
     for (let i = curIdx; i >= 0 && i >= curIdx - 50; i--) {
@@ -129,13 +129,12 @@ function tier1SignatureHelpInRegion(
   if (!targetName) return null;
 
   const tLower = targetName.toLowerCase();
-  const sLower = targetSchema?.toLowerCase();
 
   const candidates = (schema.byName.get(tLower) ?? []).filter((o) =>
     (o.kind === "proc" || o.kind === "func" || o.kind === "tvf") &&
     (!folds || o.name === targetName) &&
-    (sLower === undefined || (folds ? o.schema === targetSchema : o.schema.toLowerCase() === sLower)));
-  const preferred = sLower === undefined ? candidates.filter((o) => o.schema === schema.defaultSchema) : candidates;
+    (targetSchema === undefined || sameSchema(schema, o.schema, targetSchema)));
+  const preferred = targetSchema === undefined ? candidates.filter((o) => o.schema === schema.defaultSchema) : candidates;
   const matches = preferred.length ? preferred : candidates;
   // Do not guess between overloaded PostgreSQL functions.
   if (matches.length !== 1) return null;
@@ -186,13 +185,13 @@ function valuesRowAt(T: Token[], open: number): boolean {
  * else every column but identity and computed ones), the current one active — Monaco shows it in bold.
  */
 function valuesHint(text: string, offset: number, dialect: Dialect, schema: SchemaIndex, active: number): Tier1SignatureResult | null {
-  const ctx = scan(text, offset, dialect);
+  const ctx = scan(text, offset, dialect, schema);
   const target = ctx.insertTarget;
   if (!target) return null;
-  const obj = findObject(schema, target.name, target.schema);
+  const obj = resolveTable(schema, { ...target, isCte: false, isDerived: false });
   const listed = ctx.insertColumnList?.length ? ctx.insertColumnList : undefined;
   const cols = listed
-    ? listed.map((n) => obj?.columns?.find((c) => c.name.toLowerCase() === n.toLowerCase()) ?? { name: n, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: 0 })
+    ? listed.map((n) => obj?.columns?.find((c) => nameKey(c.name, true, dialect) === nameKey(n, true, dialect)) ?? { name: n, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: 0 })
     : (obj?.columns ?? []).filter((c) => !c.identity && !c.computed);
   if (!cols.length) return null;
   const parameters = cols.map((c) => ({ label: c.type ? `${c.name} ${c.type}` : c.name, ...(c.type ? { documentation: columnDetail(c) } : {}) }));

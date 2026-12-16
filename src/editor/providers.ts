@@ -29,7 +29,7 @@ import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
-import { fkReference } from "./completion/schemaIndex";
+import { fkReference, sameSchema } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
 
@@ -476,9 +476,11 @@ function otherDatabaseOf(profileId: string): (database: string) => SchemaIndex |
 export function useSchemaAt(ctx: DocContext, text: string, offset: number): { database: string; schema: SchemaIndex | null } | undefined {
   if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !ctx.database || ctx.sessionId) return undefined;
   const named = useBefore(text, offset, ctx.dialect);
-  if (!named || named.toLowerCase() === ctx.database.toLowerCase()) return undefined;
+  // MySQL / MariaDB with lower_case_table_names = 0: `USE Shop` is not the database shop (SchemaIndex.nameMatch).
+  const same = (a: string, b: string) => (ctx.schema ? sameSchema(ctx.schema, a, b) : a.toLowerCase() === b.toLowerCase());
+  if (!named || same(named, ctx.database)) return undefined;
   const known = ctx.schema?.databases ?? [];
-  const database = known.find((d) => d.toLowerCase() === named.toLowerCase());
+  const database = known.find((d) => same(d, named));
   // No objects of its own meanwhile, but the server's database list stays (USE |, Other.dbo.|: review 2026-12-02).
   const empty = (db: string): SchemaIndex | null => (ctx.schema ? { ...ctx.schema, database: db, objects: [], byName: new Map(), byQualified: new Map(), byId: new Map(), schemas: [], fks: [] } : null);
   if (!database) return known.length ? { database: named, schema: empty(named) } : undefined;
@@ -648,7 +650,7 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
   if (!r) return null;
   const lines: string[] = [];
   if (r.column) {
-    const col = r.column.table.columns?.find((c) => c.name.toLowerCase() === r.column!.name.toLowerCase());
+    const col = r.column.table.columns?.find((c) => c.name === r.column!.name);
     if (!col) return null;
     const t = r.column.table;
     lines.push(...columnLines(`${t.schema}.${t.name}.${col.name}`, col, fkReference(schema, t.id, col.name)));

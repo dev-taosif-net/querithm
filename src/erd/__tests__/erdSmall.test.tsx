@@ -75,7 +75,7 @@ describe("erdActions", () => {
     it("works for PostgreSQL profiles too", () => {
       m.activeTabState.mockReturnValue({ id: "t", profileId: "p", database: "db" });
       useProfiles.setState({ profiles: [{ id: "p", engine: "pg" } as never] });
-      const o = { ...orders, schema: "public" };
+      const o = { ...orders, schema: "public", name: "orders" };
       const i = { ...idx("pg"), objects: [o], byName: new Map([["orders", [o]]]), byQualified: new Map([["public.orders", o]]) };
       useSnapshots.setState({ entries: { [snapKey("p", "db")]: { key: "k", index: i } as never } });
       withEditor("select * from public.orders", 10);

@@ -312,13 +312,18 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // removed the `$` (H12).
   const typedWord = result.context.prefix || open ? typed : "";
   // Tier-1 items built from a snapshot object: their description (schema, columns, rows) is kept over tier 2's.
-  const described = new Set<string>();
+  // The value is the label: two tables whose names differ only in case (`"Orders"` and orders) stay two rows.
+  const described = new Map<string, string>();
   for (const i of result.items) {
     const item = listRow(i, 1, keywordText);
     if (typedWord) item.filterText = monacoFilterText(typedWord, i);
-    const k = mergeKey(i.kind, i.label);
+    let k = mergeKey(i.kind, i.label);
+    if (i.schemaObject) {
+      const twin = described.get(k);
+      if (twin !== undefined && twin !== i.label) k = `${k}|${i.label}`;
+      described.set(k, i.label);
+    }
     merged.set(k, item);
-    if (i.schemaObject) described.add(k);
   }
   // Whether Monaco may have a row to show for the word before the answer asked for: an older answer's items that do not
   // match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.

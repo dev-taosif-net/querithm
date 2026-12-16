@@ -3,7 +3,7 @@
 // SQL). Each answers what fits there — the views after DROP VIEW, a table's columns after ALTER TABLE t DROP COLUMN,
 // the date parts in DATEADD(| — where the general clause model offered statement templates or every function. A slot it
 // does not know returns undefined, and the general model answers as before.
-import { grammarDialect } from "../../engines";
+import { foldIdentifier, grammarDialect } from "../../engines";
 import type { Dialect, ObjectKind } from "../../ipc/contract";
 import type { Token } from "./lexer";
 import * as L from "./wordLists";
@@ -85,8 +85,8 @@ function chainEndingAt(T: Token[], end: number, s: number): { ref: TableRef; sta
   return c && c.next === end + 1 ? { ref: c.ref, start } : null;
 }
 
-/** The names written in a parenthesized list from `open` to the cursor (its first name of each item). */
-function listedNames(T: Token[], open: number, k: number): string[] {
+/** The names written in a parenthesized list from `open` to the cursor (its first name of each item), as the server reads them. */
+function listedNames(T: Token[], open: number, k: number, d: Dialect): string[] {
   const out: string[] = [];
   let depth = 0, itemStart = true;
   for (let i = open + 1; i <= k; i++) {
@@ -94,7 +94,7 @@ function listedNames(T: Token[], open: number, k: number): string[] {
     if (P(t, "(")) { depth++; continue; }
     if (P(t, ")")) { depth--; continue; }
     if (depth === 0 && P(t, ",")) { itemStart = true; continue; }
-    if (itemStart && depth === 0 && isName(t)) out.push(t.value);
+    if (itemStart && depth === 0 && isName(t)) out.push(foldIdentifier(t.value, t.kind === "qident", d));
     itemStart = false;
   }
   return out;
@@ -263,7 +263,7 @@ function inParens(T: Token[], s: number, k: number, d: Dialect, o: number, comma
     if (d === "oracle" && (fn === "MODIFY" || fn === "ADD") && isName(p) && (k - 1 === o || P(T[k - 1], ",")) && alterTarget(T, s)) return { kind: "types" };
     return undefined;
   }
-  const listed = listedNames(T, o, k);
+  const listed = listedNames(T, o, k, d);
   const head = W(T[s]);
   // CREATE [UNIQUE] … INDEX | STATISTICS name ON t [USING m] (| — and T-SQL / PostgreSQL INCLUDE (|.
   // The rules below read the statement from its start: only for a statement of DDL size (a MySQL CREATE PROCEDURE is

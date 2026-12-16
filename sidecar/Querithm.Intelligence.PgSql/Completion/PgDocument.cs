@@ -755,7 +755,7 @@ sealed class PgSchema
         // case (completion audit, low item). The server's own exceptions hold (information_schema in any case, review 2026-12-08).
         var rules = PgCompletionRules.Current;
         if (rules.ExactRelationNames) hits = hits.Where(o => !IsRelation(o) || rules.SchemaNames(o.Schema).Equals(o.Name, name)).ToList();
-        bool SameSchema(SnapObject o, string s) => IsRelation(o) ? rules.SchemaNames(o.Schema).Equals(o.Schema, s) : Names.Equals(o.Schema, s);
+        bool SameSchema(SnapObject o, string s) => rules.SchemaNames(o.Schema).Equals(o.Schema, s);
         if (schema != null) return hits.FirstOrDefault(o => SameSchema(o, schema));
         if (hits.Count > 1 && hits.Any(o => !IsSystem(o))) hits = hits.Where(o => !IsSystem(o)).ToList();
         return hits.FirstOrDefault(o => SameSchema(o, DefaultSchema))
@@ -766,7 +766,7 @@ sealed class PgSchema
     /// <summary>Routines by name (a synonym of one included: the routine it stands for), in <paramref name="schema"/> when given.</summary>
     public IEnumerable<SnapObject> Routines(string? schema, string name) =>
         ByName.TryGetValue(name, out var list)
-            ? list.Where(o => schema == null || Names.Equals(o.Schema, schema)).Select(o => o.Kind == ObjectKind.Synonym ? Resolve(o) : o)
+            ? list.Where(o => schema == null || PgCompletionRules.Current.SchemaNames(o.Schema).Equals(o.Schema, schema)).Select(o => o.Kind == ObjectKind.Synonym ? Resolve(o) : o)
                 .Where(o => o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc).Distinct()
             : [];
 

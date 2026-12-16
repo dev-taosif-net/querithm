@@ -23,7 +23,7 @@ before done, `/review-fix`, and open items written down.
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
-| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3 done 2026-12-16; C4 and C6 planned; C5 partly done |
+| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3 and C4 done 2026-12-16; C6 planned; C5 partly done |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
@@ -53,12 +53,17 @@ last.
   fake snapshot, 17 cases each): a table outside the default schema with and without an alias, the bare slots `SELECT |`,
   `WHERE |`, `AND |`, `ON |`, `GROUP BY |`, `ORDER BY |`, and names typed in upper case. Each case runs a second time
   through `CompletionFilter.Apply`, one beside a 600-column table so the 500-item cut is reached. No case found a bug.
-- **C4, resolve names as strictly as the server.** Tier 1's `findObject` (`src/editor/completion/schemaIndex.ts`) falls
-  back to a case-folded match the server would refuse. ClickHouse (exact names): `SAAS.T` must not find `saas.t`; offer
-  no columns, and the name as it is stored if it exists. PostgreSQL family: an unquoted `empEmployeeBasicInfo` is not the
-  table stored as `"empEmployeeBasicInfo"`; offer no columns, and the quoted name where the list shows objects. Check
-  that tier 2 does the same (`PgSchema.Find`, `SameSchema`). Cases for every engine, also where folding is right (SQL
-  Server, MySQL by `lower_case_table_names`, SQLite, DuckDB, Oracle's upper-case fold).
+- **C4, resolve names as strictly as the server. Done 2026-12-16.** A name the server refuses for its case or its missing
+  quotes finds no table and offers no columns; the object slot still offers the object as it is stored, quoted where it
+  must be. `SchemaIndex.nameMatch` holds how the server compares names; the scanner gives every name as the server reads
+  it, or with whether it was quoted, and `findObject` / `resolveTable` compare by that (ARCHITECTURE §9, §16 "Names
+  resolve as the server resolves them"). Completion, hover, go to definition, the column picker, `*` expansion, signature
+  and VALUES hints, semantic colours and the ER diagram's statement scope all go through it. Tier 2 was strict already
+  but for CTE names, `x.*` and column-type labels and a routine's database on MySQL with `lower_case_table_names = 0`.
+  Tests: `nameMatch.test.ts` (75 cases, 28 failed before) and `Tier2NameMatchTests` (46 cases, 2 failed before), both over
+  every engine and MySQL's three name rules. Cost, old and new code run alternately in one process on the §14 #4b
+  fixture (5,000 tables, 200 runs a side, busy laptop): medians 0.2–4.0 ms before and 0.2–3.9 ms after, per engine and
+  statement between −9 % and +9 %.
 - **C5, column rows.** Primary key first is done. Left: (1) in a subquery, the columns of its own FROM rank above the
   outer query's (`IN (SELECT | FROM d)` lists the outer ones first today), tier 1 and tier 2. (2) The same detail on
   every engine: type, `NULL` / `NOT NULL`, PK, and the source as `ebi: saas.empEmployeeBasicInfo`. The PostgreSQL family

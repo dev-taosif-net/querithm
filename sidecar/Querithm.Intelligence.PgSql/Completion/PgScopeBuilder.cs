@@ -89,8 +89,9 @@ sealed class Scope
         return visible;
     }
 
+    /// <summary>A CTE's name compares as a table's does (MySQL / MariaDB lower_case_table_names = 0: exactly).</summary>
     public Cte? CteAt(string name, int offset) =>
-        Ctes.Where(c => PgCompletionRules.Current.Names.Equals(c.Name, name) && c.ScopeStart <= offset && offset <= c.ScopeEnd).OrderBy(c => (long)c.ScopeEnd - c.ScopeStart).FirstOrDefault();
+        Ctes.Where(c => PgCompletionRules.Current.RelationNames.Equals(c.Name, name) && c.ScopeStart <= offset && offset <= c.ScopeEnd).OrderBy(c => (long)c.ScopeEnd - c.ScopeStart).FirstOrDefault();
 }
 
 /// <summary>

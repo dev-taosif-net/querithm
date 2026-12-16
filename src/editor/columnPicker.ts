@@ -4,10 +4,10 @@
 import type { Dialect, SnapColumn } from "../ipc/contract";
 import type { SchemaIndex, TableInScope } from "./completion/types";
 import { scan } from "./completion/scanner";
-import { findObject, resolveTable, synonymTarget } from "./completion/schemaIndex";
+import { resolveTable, synonymTarget } from "./completion/schemaIndex";
 import { quoteIdentifier } from "./completion/quoteIdentifier";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
-import { DIALECTS } from "../engines";
+import { DIALECTS, nameKey } from "../engines";
 
 export interface PickerColumn {
   name: string;
@@ -41,18 +41,18 @@ const quoteRef = (t: TableInScope, dialect: Dialect): string =>
  */
 export function columnChoices(text: string, offset: number, dialect: Dialect, schema: SchemaIndex | null): PickerChoices | null {
   const region = sqlRegionAtOffset(text, offset, dialect);
-  const ctx = scan(region.text, region.offset, dialect);
+  const ctx = scan(region.text, region.offset, dialect, schema);
   if (!schema) return null;
   const col = (c: SnapColumn, insert: string): PickerColumn => ({ name: c.name, insert, type: c.type, nullable: c.nullable, pk: c.pk });
 
   if (ctx.clause === "insertColumns" && ctx.insertTarget) {
     // Oracle `emp@remote`: another database's table, whose columns the snapshot does not hold.
     if (ctx.insertTarget.remote) return null;
-    const found = findObject(schema, ctx.insertTarget.name, ctx.insertTarget.schema);
+    const found = resolveTable(schema, { ...ctx.insertTarget, isCte: false, isDerived: false });
     const obj = found && synonymTarget(schema, found);
     if (!obj?.columns?.length) return null;
-    const listed = new Set((ctx.insertColumnList ?? []).map((n) => n.toLowerCase()));
-    const columns = obj.columns.filter((c) => !c.computed && !listed.has(c.name.toLowerCase())).map((c) => col(c, quoteIdentifier(c.name, dialect)));
+    const listed = new Set((ctx.insertColumnList ?? []).map((n) => nameKey(n, true, dialect)));
+    const columns = obj.columns.filter((c) => !c.computed && !listed.has(nameKey(c.name, true, dialect))).map((c) => col(c, quoteIdentifier(c.name, dialect)));
     return columns.length ? { title: `Columns of ${obj.schema}.${obj.name}`, groups: [{ label: `${obj.schema}.${obj.name}`, columns }] } : null;
   }
 
@@ -67,7 +67,7 @@ export function columnChoices(text: string, offset: number, dialect: Dialect, sc
     if (!obj?.columns?.length) continue;
     const ref = quoteRef(t, dialect);
     // The same table under the same name twice (invalid SQL, still typed) would offer the same inserts twice.
-    const key = `${obj.id}\u0001${ref.toLowerCase()}`;
+    const key = `${obj.id}\u0001${nameKey(ref, true, dialect, schema.nameMatch === "exactTables")}`;
     if (seen.has(key)) continue;
     seen.add(key);
     // UPDATE … SET |: the target's columns go bare (`o.status = …` is no valid SET target on PostgreSQL, SQLite, DuckDB).

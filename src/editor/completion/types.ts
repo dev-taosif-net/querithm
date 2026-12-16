@@ -30,6 +30,7 @@ export interface TableInScope {
   /** The name / schema was written quoted: exact, never folded (D4 S12, dialects that fold unquoted names). */
   quoted?: boolean;
   schemaQuoted?: boolean;
+  databaseQuoted?: boolean;
   /** The alias was written quoted. */
   aliasQuoted?: boolean;
   /** A derived table or CTE whose select list is `*`: the tables its query reads (their columns are its columns). */
@@ -56,18 +57,21 @@ export interface CursorContext {
   ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean }[];
   /** DECLARE @x and proc params seen above the cursor (T-SQL), plpgsql DECLARE vars (pg). */
   variables: { name: string; type?: string; kind?: "variable" | "parameter" }[];
-  /** Text before the last '.', e.g. 'o' in 'o.Ord'; 'dbo' in 'dbo.Ord'; 'SalesDB.dbo' in 'SalesDB.dbo.Ord'. */
+  /**
+   * Text before the last '.', e.g. 'o' in 'o.Ord'; 'dbo' in 'dbo.Ord'; 'SalesDB.dbo' in 'SalesDB.dbo.Ord'. Each name as
+   * the server reads it (foldIdentifier): PostgreSQL `Sales.` is 'sales', `"Sales".` is 'Sales'.
+   */
   qualifier?: string;
   /** The partial word being typed (without brackets/quotes). */
   prefix: string;
   /** Offset where `prefix` starts (the replace range is [prefixStart, offset)). */
   prefixStart: number;
-  /** Proc name after EXEC (T-SQL) or CALL (pg). */
+  /** Proc name after EXEC (T-SQL) or CALL (pg), each name as the server reads it (as `qualifier`). */
   execTarget?: string;
   /** Parameter names already written in the EXEC argument list. */
   execArgsUsed?: string[];
   /** INSERT INTO target for insertColumns/values; `remote`: Oracle `emp@remote` (its columns are unknown). */
-  insertTarget?: { name: string; schema?: string; remote?: boolean };
+  insertTarget?: { name: string; schema?: string; quoted?: boolean; schemaQuoted?: boolean; remote?: boolean };
   /** Cursor is inside a string or comment: offer nothing. */
   inStringOrComment: boolean;
   /**
@@ -87,7 +91,7 @@ export interface CursorContext {
    * being typed (DECLARE @|, column definitions); 'argValue' = a value position (`@p = |`, inside VALUES (...)).
    */
   slot?: "afterReference" | "alias" | "name" | "argValue";
-  /** Explicit INSERT column list, when present. */
+  /** Explicit INSERT column list, when present, each name as the server reads it (as `qualifier`). */
   insertColumnList?: string[];
   /**
    * The cursor names a SET list's target (`SET |`, `SET a = 1, |`): `tablesInScope` holds only the written table, whose
@@ -108,6 +112,8 @@ export interface CursorContext {
   specialInText?: boolean;
 }
 
+export type NameMatch = "exact" | "exactTables" | "ignoreCase";
+
 /** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
 export interface SchemaIndex {
   profileId: string;
@@ -119,6 +125,13 @@ export interface SchemaIndex {
   /** lowercase "schema.name" → object; one per key, so a same-named object of another kind is found through byName. */
   byQualified: Map<string, SnapObject>;
   byId: Map<number, SnapObject>;
+  /**
+   * How the server compares names once read from the text: `exact` (PostgreSQL, CockroachDB and Oracle after folding an
+   * unquoted one, ClickHouse as written), `ignoreCase` (SQL Server, SQLite, DuckDB, MySQL / MariaDB / TiDB by default), or
+   * `exactTables` (MySQL / MariaDB with lower_case_table_names = 0: tables, views, databases and aliases exactly, columns
+   * and routines in any case). The maps above are keyed in lower case; schemaIndex.ts findObject checks the spelling.
+   */
+  nameMatch: NameMatch;
   /** Distinct schema names present in the snapshot. */
   schemas: string[];
   fks: SnapFk[];

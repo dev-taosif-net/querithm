@@ -101,10 +101,12 @@ describe("schemaIndex: resolveTable", () => {
 });
 
 describe("schemaIndex: isDefaultSchema", () => {
-  it("case-insensitive per dialect", () => {
+  it("compares schema names as the server does", () => {
     expect(isDefaultSchema(IDX, "DBO")).toBe(true);
     expect(isDefaultSchema(IDX, "public")).toBe(false);
-    expect(isDefaultSchema(PG_IDX, "Public")).toBe(true);
+    expect(isDefaultSchema(PG_IDX, "public")).toBe(true);
+    // Until completion Phase 2 C4 this was true: a table of the schema "Public" was then inserted without it.
+    expect(isDefaultSchema(PG_IDX, "Public")).toBe(false);
   });
 });
 

@@ -400,7 +400,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             if (!item[i - 1].IsIdent) return null;
             var label = item[i - 1].Name;
             k = after;
-            all = scope.VisibleAt(item[0].Offset).FirstOrDefault(s => doc.Rules.Names.Equals(s.Label, label)) is { } src ? Columns(src, scope) : [];
+            all = scope.VisibleAt(item[0].Offset).FirstOrDefault(s => PgCompletionRules.Current.RelationNames.Equals(s.Label, label)) is { } src ? Columns(src, scope) : [];
         }
         return k == item.Count ? all : duck ? StarModifiers(all, item, k, scope) ?? [] : null;
     }
@@ -618,7 +618,7 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
                 if (Columns(src, scope).FirstOrDefault(c => doc.Rules.Names.Equals(c.Name, col)) is { } c) return c.Type;
             return null;
         }
-        if (parts.Count == 2 && scope.VisibleAt(at).FirstOrDefault(s => doc.Rules.Names.Equals(s.Label, parts[0])) is { } q)
+        if (parts.Count == 2 && scope.VisibleAt(at).FirstOrDefault(s => PgCompletionRules.Current.RelationNames.Equals(s.Label, parts[0])) is { } q)
             return Columns(q, scope).FirstOrDefault(c => doc.Rules.Names.Equals(c.Name, col))?.Type;
         var table = parts[^2];
         var sch = parts.Count >= 3 ? parts[^3] : null;

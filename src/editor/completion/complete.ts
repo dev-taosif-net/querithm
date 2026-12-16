@@ -2,7 +2,7 @@
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { lastStartingBefore, neverAlias, scan } from "./scanner";
-import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, resolveTable, synonymTarget } from "./schemaIndex";
+import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, resolveTable, sameSchema, synonymTarget } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
@@ -11,7 +11,7 @@ import {
   afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
   execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
-import { DIALECTS, foldIdentifier, knownDialect, pgFamily } from "../../engines";
+import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
@@ -214,7 +214,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   const offset = Math.max(0, Math.min(Number.isFinite(req?.offset) ? req.offset : 0, text.length));
   let ctx: CursorContext;
   try {
-    ctx = scan(text, offset, dialect);
+    ctx = scan(text, offset, dialect, req.schema);
   } catch {
     ctx = emptyResultContext(offset);
   }
@@ -305,15 +305,17 @@ export function objectForItem(idx: SchemaIndex, kind: CompletionKind, label: str
   const want = ITEM_OBJECT_KIND[kind];
   if (!want) return undefined;
   const lower = label.toLowerCase();
+  // Where the server tells names apart by case, the label's own spelling decides: `Orders` is not `orders`.
+  const spelled = (text: string) => idx.nameMatch === "ignoreCase" || text === label;
   const q = idx.byQualified.get(lower);
   if (q) {
-    if (q.kind === want) return q;
+    if (q.kind === want && spelled(`${q.schema}.${q.name}`)) return q;
     // Another kind under the same schema.name (a function beside a table): the one of this item's kind, if any. Found by
     // the hit's own schema and name, never by splitting the label (a name may hold a dot; Gemini review 2026-12-08).
-    return idx.byName.get(q.name.toLowerCase())?.find((o) => o.kind === want && o.schema.toLowerCase() === q.schema.toLowerCase());
+    return idx.byName.get(q.name.toLowerCase())?.find((o) => o.kind === want && o.schema.toLowerCase() === q.schema.toLowerCase() && spelled(`${o.schema}.${o.name}`));
   }
   if (want === "func") return undefined;
-  return idx.byName.get(lower)?.find((o) => o.kind === want && isDefaultSchema(idx, o.schema));
+  return idx.byName.get(lower)?.find((o) => o.kind === want && isDefaultSchema(idx, o.schema) && spelled(o.name));
 }
 
 /** A row count for an item's description: `1234` → `1.2k`, `5600000` → `5.6M`. */
@@ -336,7 +338,6 @@ function quoteWith(open: string, name: string): string {
 }
 
 const escSnippet = (s: string): string => s.replace(/[\\$}]/g, "\\$&");
-const eq = (a: string | undefined, b: string | undefined): boolean => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 /** A column's one-line description: type, nullability, key and generation flags, and the table an FK column references. */
 export function columnDetail(c: SnapColumn, references?: string): string {
@@ -632,7 +633,7 @@ class Builder {
         if (idx) {
           for (const o of idx.objects) {
             if (!kinds.has(o.kind)) continue;
-            if (schema !== undefined && !eq(o.schema, schema)) continue;
+            if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
             const m = this.objectMatch(o, schema !== undefined);
             if (m === MATCH_NONE) continue;
             this.cands.push(this.objectCand(o, schema !== undefined, 1, m));
@@ -684,7 +685,7 @@ class Builder {
             if (sp.table || this.ctx.qualifier === undefined || schema !== undefined) {
               const seen = new Set<string>();
               for (const o of table ? [table] : idx.objects) {
-                if (!o.indexes?.length || (schema !== undefined && !eq(o.schema, schema))) continue;
+                if (!o.indexes?.length || (schema !== undefined && !sameSchema(idx, o.schema, schema))) continue;
                 for (const ix of o.indexes) {
                   const key = ix.name.toLowerCase();
                   if (!ix.name || seen.has(key) || words.has(key)) continue;
@@ -728,17 +729,28 @@ class Builder {
     }
   }
 
+  /** A table, CTE or alias name's key: two names are one to the server exactly when their keys are equal. */
+  private relKey(name: string, quoted?: boolean): string {
+    return nameKey(name, !!quoted, this.dialect, this.idx?.nameMatch === "exactTables");
+  }
+
+  /** A stored column's key (or one already as the server reads it): its own spelling where names compare exactly. */
+  private colKey(name: string): string {
+    return nameKey(name, true, this.dialect);
+  }
+
   /** Removes the column candidates added since `from` that `listed` already names. */
   private dropListed(from: number, listed: string[]): void {
     if (!listed.length) return;
-    const names = new Set(listed.map((n) => n.toLowerCase()));
-    for (let i = this.cands.length - 1; i >= from; i--) if (this.cands[i].kind === "column" && names.has(this.cands[i].label.toLowerCase())) this.cands.splice(i, 1);
+    const names = new Set(listed.map((n) => this.colKey(n)));
+    for (let i = this.cands.length - 1; i >= from; i--) if (this.cands[i].kind === "column" && names.has(this.colKey(this.cands[i].label))) this.cands.splice(i, 1);
   }
 
   /** The snapshot's schema a typed qualifier names, as stored; undefined when none. */
   private schemaNamed(q: string): string | undefined {
     if (q.includes(".")) return undefined;
-    return this.idx?.schemas.find((s) => eq(s, q));
+    const idx = this.idx;
+    return idx?.schemas.find((s) => sameSchema(idx, s, q));
   }
 
   // ---- naming ----
@@ -905,7 +917,7 @@ class Builder {
     const bare = schema !== undefined;
     for (const o of idx.objects) {
       if (!kinds.has(o.kind)) continue;
-      if (bare && !eq(o.schema, schema)) continue;
+      if (bare && !sameSchema(idx, o.schema, schema)) continue;
       const m = this.objectMatch(o, bare);
       if (m === MATCH_NONE) continue;
       this.cands.push(this.withAlias(this.objectCand(o, bare, o.kind === "table" || o.kind === "view" ? 2 : 3, m), o.name));
@@ -925,7 +937,7 @@ class Builder {
     if (!idx) return;
     for (const o of idx.objects) {
       if (o.kind !== "proc") continue;
-      if (schema !== undefined && !eq(o.schema, schema)) continue;
+      if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
       const m = this.objectMatch(o, schema !== undefined);
       if (m === MATCH_NONE) continue;
       const c = this.objectCand(o, schema !== undefined, 1, m);
@@ -942,20 +954,21 @@ class Builder {
       if (!t.columns?.length && t.starSources?.length) {
         const seen = new Set<string>();
         const cols: ColInfo[] = [];
-        const drop = new Set((t.starMods?.exclude ?? []).map((n) => n.toLowerCase()));
-        const rename = new Map((t.starMods?.rename ?? []).map(([a, b]) => [a.toLowerCase(), b]));
+        const drop = new Set((t.starMods?.exclude ?? []).map((n) => this.colKey(n)));
+        const rename = new Map((t.starMods?.rename ?? []).map(([a, b]) => [this.colKey(a), b]));
         // Named items beside the star (`SELECT total AS y, * …`): their own columns, where they were written.
         const extra = (after: boolean) => {
           for (const x of t.starExtra ?? []) {
-            if (!!x.after !== after || seen.has(x.name.toLowerCase())) continue;
-            seen.add(x.name.toLowerCase());
+            const key = nameKey(x.name, !!x.quoted, this.dialect);
+            if (!!x.after !== after || seen.has(key)) continue;
+            seen.add(key);
             cols.push({ name: x.name, fromSource: true, quoted: !!x.quoted });
           }
         };
         extra(false);
         for (const src of t.starSources) {
           for (const c of this.columnsOf(src).cols) {
-            const key = c.name.toLowerCase();
+            const key = nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect);
             if (seen.has(key) || drop.has(key)) continue;
             seen.add(key);
             // A renamed column is a name the query wrote: inserted as written, without the source's column details.
@@ -1035,7 +1048,7 @@ class Builder {
     if (idx) {
       for (const o of idx.objects) {
         if (o.kind !== "func") continue;
-        if (schema !== undefined && !eq(o.schema, schema)) continue;
+        if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
         if (prefix && bestMatch(prefix, [o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
         // T-SQL calls a scalar function by its two-part name: the label is that name in every schema, dbo too, so the
         // sidecar's item for it (always `schema.name`) merges with this one instead of listing the function twice.
@@ -1361,7 +1374,7 @@ class Builder {
     const name = parts[parts.length - 1];
     const schema = parts.length >= 2 ? parts[parts.length - 2] : undefined;
     const db = parts.length >= 3 ? parts[parts.length - 3] : undefined;
-    const obj = idx && (!db || eq(db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined;
+    const obj = idx && (!db || sameSchema(idx, db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined;
     if (obj) {
       const used = new Set((this.ctx.execArgsUsed ?? []).map((u) => u.toLowerCase()));
       const style = RULES[this.dialect].namedArguments;
@@ -1408,7 +1421,7 @@ class Builder {
     if (idx) {
       for (const o of idx.objects) {
         if (o.kind !== "type") continue;
-        if (schema !== undefined && !eq(o.schema, schema)) continue;
+        if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
         this.cands.push(this.objectCand(o, schema !== undefined, 2));
       }
     }
@@ -1422,7 +1435,7 @@ class Builder {
     for (const d of [idx.database, ...idx.databases]) {
       if (!d || seen.has(d.toLowerCase())) continue;
       seen.add(d.toLowerCase());
-      this.cands.push({ label: d, kind: "database", detail: eq(d, idx.database) ? "database (current)" : "database", group: 1, insertText: this.q(d) });
+      this.cands.push({ label: d, kind: "database", detail: sameSchema(idx, d, idx.database) ? "database (current)" : "database", group: 1, insertText: this.q(d) });
     }
   }
 
@@ -1430,8 +1443,9 @@ class Builder {
   private dmlTarget(): TableInScope | undefined {
     const t = this.ctx.insertTarget;
     if (t) {
-      return this.ctx.tablesInScope.find((x) => eq(x.name, t.name) && (t.schema === undefined || eq(x.schema, t.schema)))
-        ?? { name: t.name, ...(t.schema !== undefined ? { schema: t.schema } : {}), ...(t.remote ? { remote: true } : {}), isCte: false, isDerived: false };
+      const name = this.relKey(t.name, t.quoted), schema = t.schema === undefined ? undefined : this.relKey(t.schema, t.schemaQuoted);
+      return this.ctx.tablesInScope.find((x) => this.relKey(x.name, x.quoted) === name && (schema === undefined || this.relKey(x.schema ?? "", x.schemaQuoted) === schema))
+        ?? { ...t, isCte: false, isDerived: false };
     }
     return this.ctx.tablesInScope.find((x) => !x.isDerived);
   }
@@ -1440,18 +1454,18 @@ class Builder {
     const t = this.ctx.insertTarget;
     // Oracle `INSERT INTO emp@remote (|`: another database's table, whose columns are unknown, never the local EMP.
     if (!t || !this.idx || t.remote) return undefined;
-    const cte = t.schema === undefined ? this.ctx.ctes.find((c) => eq(c.name, t.name)) : undefined;
+    const cte = t.schema === undefined ? this.ctx.ctes.find((c) => this.relKey(c.name, c.quoted) === this.relKey(t.name, t.quoted)) : undefined;
     if (cte) return { id: -1, schema: "", name: cte.name, kind: "view", columns: (cte.columns ?? []).map((name, i) => ({ name, type: "", nullable: true, identity: false, computed: false, pk: false, ordinal: i + 1 })) };
-    return findObject(this.idx, t.name, t.schema, KIND_SETS.dml);
+    return resolveTable(this.idx, { ...t, isCte: false, isDerived: false }, KIND_SETS.dml);
   }
 
   private insertColumns(): void {
     const obj = this.insertTargetObject();
     if (!obj) return;
-    const used = new Set((this.ctx.insertColumnList ?? []).map((c) => c.toLowerCase()));
+    const used = new Set((this.ctx.insertColumnList ?? []).map((c) => this.colKey(c)));
     const rest: string[] = [];
     for (const col of obj.columns ?? []) {
-      if (col.computed || used.has(col.name.toLowerCase())) continue;
+      if (col.computed || used.has(this.colKey(col.name))) continue;
       const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1 };
       const ins = this.q(col.name);
       if (ins !== col.name) c.insertText = ins;
@@ -1479,8 +1493,8 @@ class Builder {
           this.cands.push({ label: "(columns) VALUES (…)", kind: "snippet", detail: `column list + values for ${obj.name}`, group: 0, order: 1, insertText: `(${cols}) VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES", "("] });
         }
         // Item 8: one column a line, each with its type, nullability and default as a comment.
-        const byName = new Map((obj.columns ?? []).map((c) => [c.name.toLowerCase(), c]));
-        const note = (n: string) => { const c = byName.get(n.toLowerCase()); return c ? `\t${escSnippet(columnComment(c))}` : ""; };
+        const byName = new Map((obj.columns ?? []).map((c) => [this.colKey(c.name), c]));
+        const note = (n: string) => { const c = byName.get(this.colKey(n)); return c ? `\t${escSnippet(columnComment(c))}` : ""; };
         const last = names.length - 1;
         const valueLines = names.map((n, i) => `\t\${${i + 1}:${escSnippet(n)}}${i < last ? "," : ""}${note(n)}`).join("\n");
         const columnLines = names.map((n, i) => `\t${escSnippet(this.q(n))}${i < last ? "," : ""}${note(n)}`).join("\n");
@@ -1504,22 +1518,25 @@ class Builder {
       // 1. alias / in-scope table name
       // Innermost query level first: an alias in a subquery hides the same alias outside it.
       const tables = [...this.ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
-      const lowerQ = q.toLowerCase();
-      let t = tables.find((x) => x.alias && x.alias.toLowerCase() === lowerQ);
-      t ??= tables.find((x) => !x.alias && (x.name.toLowerCase() === lowerQ || (x.schema && `${x.schema}.${x.name}`.toLowerCase() === lowerQ)));
-      t ??= tables.find((x) => x.name.toLowerCase() === lowerQ || (x.schema !== undefined && `${x.schema}.${x.name}`.toLowerCase() === lowerQ));
+      // The qualifier is already as the server reads it (CursorContext.qualifier); the names in scope are as written.
+      const key = this.relKey(q, true);
+      const named = (x: TableInScope) => this.relKey(x.name, x.quoted) === key
+        || (!!x.schema && `${this.relKey(x.schema, x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key);
+      let t = tables.find((x) => x.alias && this.relKey(x.alias, x.aliasQuoted) === key);
+      t ??= tables.find((x) => !x.alias && named(x));
+      t ??= tables.find(named);
       if (t) {
         this.columnCands(t, 1);
         if (clause === "select") this.allColumnsCand(t, false, true);
         return;
       }
       // 1b. a DML pseudo-table: T-SQL OUTPUT inserted.* / deleted.*, an upsert's excluded.* (PostgreSQL, SQLite, DuckDB)
-      if (parts.length === 1 && PSEUDO_TABLES[this.dialect].has(lowerQ)) {
+      if (parts.length === 1 && PSEUDO_TABLES[this.dialect].has(key)) {
         const target = this.dmlTarget();
         if (target) { this.columnCands(target, 1); return; }
       }
       // 2. CTE
-      const cte = this.ctx.ctes.find((c) => c.name.toLowerCase() === lowerQ);
+      const cte = this.ctx.ctes.find((c) => this.relKey(c.name, c.quoted) === key);
       if (cte) {
         // Its quoted columns too: they are inserted as written (H7; this path, before FROM is typed, dropped them).
         this.columnCands({
@@ -1541,9 +1558,9 @@ class Builder {
     }
     // 3. schema / 4. database / database.schema
     let schema: string | undefined;
-    if (parts.length === 1 && idx.schemas.some((s) => eq(s, parts[0]))) schema = idx.schemas.find((s) => eq(s, parts[0]));
-    else if (parts.length === 2 && eq(parts[0], idx.database)) schema = parts[1] === "" ? idx.defaultSchema : parts[1];
-    else if (parts.length === 2 && parts[1] === "" && idx.databases.some((d) => eq(d, parts[0])) && !this.otherDatabase) return;
+    if (parts.length === 1 && idx.schemas.some((s) => sameSchema(idx, s, parts[0]))) schema = idx.schemas.find((s) => sameSchema(idx, s, parts[0]));
+    else if (parts.length === 2 && sameSchema(idx, parts[0], idx.database)) schema = parts[1] === "" ? idx.defaultSchema : parts[1];
+    else if (parts.length === 2 && parts[1] === "" && idx.databases.some((d) => sameSchema(idx, d, parts[0])) && !this.otherDatabase) return;
     if (schema !== undefined) {
       if (isTableCtx) this.tableObjects(schema);
       else if (clause === "exec") this.procs(schema);
@@ -1551,7 +1568,7 @@ class Builder {
       else {
         this.scalarFunctions(1, schema);
         for (const o of idx.objects) {
-          if (!KIND_SETS.from.has(o.kind) || !eq(o.schema, schema)) continue;
+          if (!KIND_SETS.from.has(o.kind) || !sameSchema(idx, o.schema, schema)) continue;
           const m = this.objectMatch(o, true);
           if (m === MATCH_NONE) continue;
           this.cands.push(this.objectCand(o, true, 2, m));
@@ -1559,7 +1576,7 @@ class Builder {
       }
       return;
     }
-    if (parts.length === 1 && eq(parts[0], idx.database)) {
+    if (parts.length === 1 && sameSchema(idx, parts[0], idx.database)) {
       for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: `schema · ${idx.database}`, group: 1, insertText: this.q(s) });
       // DuckDB resolves catalog.name in the catalog's default schema: `memory.orders` is memory.main.orders.
       if (this.dialect === "duckDb" && isTableCtx) this.tableObjects(idx.defaultSchema);
@@ -1567,13 +1584,13 @@ class Builder {
     }
     // Another database on the server (item 4): its own snapshot, when the caller has it loaded.
     if (this.crossDatabase(parts, isTableCtx)) return;
-    if (parts.length === 1 && idx.databases.some((d) => eq(d, parts[0]))) return; // other database: not in this snapshot
+    if (parts.length === 1 && idx.databases.some((d) => sameSchema(idx, d, parts[0]))) return; // other database: not in this snapshot
     if (!isTableCtx && clause !== "exec") {
       // 5. a table referenced by name without being in scope (e.g. SELECT dbo.Orders.| before FROM)
       const name = parts[parts.length - 1];
       const sch = parts.length >= 2 ? parts[parts.length - 2] : undefined;
       const o = findObject(idx, name, sch);
-      if (o) this.columnCands({ name: o.name, schema: o.schema, isCte: false, isDerived: false }, 1);
+      if (o) this.columnCands({ name: o.name, schema: o.schema, quoted: true, schemaQuoted: true, isCte: false, isDerived: false }, 1);
     }
   }
 
@@ -1585,14 +1602,14 @@ class Builder {
   private crossDatabase(parts: string[], isTableCtx: boolean): boolean {
     const idx = this.idx;
     if (!idx || !this.otherDatabase || (this.dialect !== "tsql" && this.dialect !== "mySql")) return false;
-    const db = idx.databases.find((d) => eq(d, parts[0]));
-    if (!db || eq(db, idx.database) || parts.length > (this.dialect === "tsql" ? 2 : 1)) return false;
+    const db = idx.databases.find((d) => sameSchema(idx, d, parts[0]));
+    if (!db || sameSchema(idx, db, idx.database) || parts.length > (this.dialect === "tsql" ? 2 : 1)) return false;
     const other = this.otherDatabase(db);
     if (!other) return true;
     const kinds = isTableCtx ? KIND_SETS.from : this.ctx.clause === "exec" ? KIND_SETS.procs : new Set<ObjectKind>([...KIND_SETS.from, "func"]);
     const list = (schema: string) => {
       for (const o of other.objects) {
-        if (!kinds.has(o.kind) || !eq(o.schema, schema)) continue;
+        if (!kinds.has(o.kind) || !sameSchema(other, o.schema, schema)) continue;
         const m = this.objectMatch(o, true);
         if (m !== MATCH_NONE) this.cands.push(this.objectCand(o, true, 1, m));
       }
@@ -1616,6 +1633,7 @@ class Builder {
     const usage = this.usage && this.usage.size ? this.usage : undefined;
     const scored: Scored[] = [];
     const seen = new Set<string>();
+    const exactColumns = this.idx?.nameMatch === "exact";
     for (const c of this.cands) {
       const o = c.obj;
       // Inside an opened quote only a name can follow: no keyword, template or call (a table function is one).
@@ -1639,7 +1657,8 @@ class Builder {
         m = c.m ?? bestMatch(prefix, match);
         if (m === MATCH_NONE) continue;
         low = c.label.toLowerCase();
-        const dedupe = `${c.kind}|${low}|${c.detail ?? ""}`;
+        // Two columns whose names differ only in case are two where the server tells them apart (`"Id"` and id).
+        const dedupe = `${c.kind}|${exactColumns && c.kind === "column" ? c.label : low}|${c.detail ?? ""}`;
         if (seen.has(dedupe)) continue;
         seen.add(dedupe);
         if (usage) for (const key of c.usageKeys ?? [low]) u = Math.max(u, usage.get(key) ?? 0);
