@@ -1,8 +1,7 @@
 // Where a table can be added to the query the cursor is in (completion Phase 2 slice 4, columnFirst.ts): the end of its
-// select list or of its FROM, what a join added there does to the rest of the query, and the names that must then say whose
-// they are. Read on the lexer's tokens (CLAUDE.md §2); undefined wherever something is not certain, and nothing is offered.
+// select list or of its FROM, and what a join added there does to the rest of the query (its names: levelNames.ts). Read on
+// the lexer's tokens (CLAUDE.md §2); undefined wherever something is not certain, and nothing is offered.
 import type { Dialect } from "../../ipc/contract";
-import { nameKey } from "../../engines";
 import { isWord, startsExpressionAfter } from "./expressionStart";
 import { joinWords } from "./joins";
 import { endsOperand } from "./joinSources";
@@ -52,6 +51,8 @@ const REFERENCE = new Set([
 const NOT_SURE = new Set(["INTO", "ARRAY", "PIVOT", "UNPIVOT", "MATCH_RECOGNIZE", "LATERAL", "MODEL", "VALUES", "VERSIONS", "PASTE", "COLUMNS", "SET", "PARTITION", "SUBPARTITION"]);
 /** WITH before one of these ends the query; before `(`, TIES, ORDINALITY or OFFSET it belongs to what it follows. */
 const AFTER_WITH_ENDS = new Set(["NO", "DATA", "READ", "CHECK", "CASCADED", "LOCAL", "ROLLUP", "CUBE", "TOTALS", "UR", "SCHEMABINDING"]);
+/** What FOR begins after a query's last table or clause. */
+const LOCKS_OR_SHAPES = new Set(["UPDATE", "SHARE", "NO", "KEY", "READ", "XML", "JSON", "BROWSE"]);
 /** The star's own lists (`* EXCLUDE (a)`, `COLUMNS(…)`): names of columns it has, nothing else. */
 const STAR_LISTS = new Set(["EXCLUDE", "EXCEPT", "RENAME", "REPLACE"]);
 const NO_ON = new Set(["CROSS", "NATURAL", "POSITIONAL"]);
@@ -65,7 +66,7 @@ const LEADS_ON = new Set([
   "JOIN", "STRAIGHT_JOIN", "APPLY", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "SEMI", "ANTI", "ASOF", "GLOBAL", "POSITIONAL", "HASH", "LOOP", "MERGE", "ON", "USING", "ONLY", "OF",
   "SELECT", "FROM", "WHERE", "HAVING", "BY", "WHEN", "THEN", "ELSE", "CASE", "QUALIFY", "PREWHERE",
 ]);
-const leadsOn = (T: readonly Token[], i: number): boolean => T[i]?.kind === "ident" && isWord(T, i) && LEADS_ON.has(T[i].upper) && W(T[i - 1]) !== "AS";
+export const leadsOn = (T: readonly Token[], i: number): boolean => T[i]?.kind === "ident" && isWord(T, i) && LEADS_ON.has(T[i].upper) && W(T[i - 1]) !== "AS";
 /** The token at `i` ends an operand, a table's reference or the star: the last one of a select list or of a FROM. */
 function closes(T: readonly Token[], i: number): boolean {
   const t = T[i], before = T[i - 1];
@@ -92,7 +93,8 @@ function part(text: string, T: readonly Token[], i: number, word: number, inFrom
   const after = i - 1 === word || closes(T, i - 1) || W(before) === "END";
   if (w === "FROM") return W(before) === "DISTINCT" ? "on" : "ends";
   // `FOR SYSTEM_TIME AS OF …` is of the table before it, `USE INDEX FOR JOIN (…)` of a hint.
-  if (w === "FOR") return next === "SYSTEM_TIME" ? "on" : W(before) === "INDEX" || W(before) === "KEY" ? undefined : "ends";
+  // `NEXT VALUE FOR a_sequence` is a value.
+  if (w === "FOR") return next === "SYSTEM_TIME" ? "on" : LOCKS_OR_SHAPES.has(next) ? "ends" : undefined;
   if (w === "EXCEPT" && isPunct(T[i + 1], "(") && isStar(before)) return "on";
   if (w === "WITH") return isPunct(T[i + 1], "(") || next === "TIES" || next === "ORDINALITY" ? "on" : AFTER_WITH_ENDS.has(next) ? "ends" : undefined;
   if (w === "ON") return next === "DUPLICATE" || next === "CONFLICT" ? "ends" : inFrom || W(before) === "DISTINCT" ? "on" : undefined;
@@ -181,6 +183,8 @@ export function placeFor(text: string, T: readonly Token[], at: number, word: nu
     if (isPunct(T[stop], "(")) d++;
     else if (isPunct(T[stop], ")")) { if (d-- === 0) break; } else if (d === 0 && (isPunct(T[stop], ";") || T[stop].kind === "go")) break;
     else if (d === 0 && isWord(T, stop) && SETS.has(T[stop].upper)) { set = true; break; }
+    // Its FROM stands behind something this reader took for the list's end.
+    else if (from < 0 && d === 0 && isWord(T, stop) && T[stop].upper === "FROM" && W(T[stop - 1]) !== "DISTINCT") return undefined;
   }
   const indentAt = text.lastIndexOf("\n", T[select].start - 1) + 1;
   let indentTo = indentAt;
@@ -263,99 +267,23 @@ const AGGREGATE_STARTS = [
 const COMBINED = ["SUM", "AVG", "MIN", "MAX"].flatMap((f) => ["IF", "STATE", "MERGE", "MAP", "ARRAY", "DISTINCT", "ORNULL", "ORDEFAULT", "FOREACH", "WEIGHTED", "_BY", "BY"].map((x) => f + x));
 const isAggregate = (w: string): boolean => AGGREGATES.has(w) || w.includes("AGG") || AGGREGATE_STARTS.some((s) => w.startsWith(s)) || COMBINED.some((s) => w.startsWith(s));
 
-/** The query counts its rows (GROUP BY, an aggregate, a window): a join that repeats them changes what it says. */
-export function countsRows(T: readonly Token[], place: Place): boolean {
+/** A query in parentheses after one of these gives rows, not a value. */
+const ROWS_WANTED = new Set(["IN", "EXISTS", "ANY", "ALL", "SOME", "AS", "FROM", "JOIN", "APPLY", "LATERAL", "ARRAY"]);
+const PAGES = new Set(["TOP", "LIMIT", "OFFSET", "FETCH", "ROWNUM"]);
+
+/**
+ * The query counts its rows (GROUP BY, an aggregate, a window, the first few of them) or gives one value (`(SELECT …)` as an
+ * operand): a join that repeats them changes what it says.
+ */
+export function countsRows(T: readonly Token[], place: Place, dialect: Dialect): boolean {
+  if (isPunct(T[place.select - 1], "(") && startsExpressionAfter(T as Token[], place.select - 2, dialect) && !ROWS_WANTED.has(W(T[place.select - 2]))) return true;
   let query = 0;
   for (let i = place.select + 1, depth = 0; i < place.end; i++) {
     if (isPunct(T[i], "(")) { depth++; if (!query && W(T[i + 1]) === "SELECT") query = depth; continue; }
     if (isPunct(T[i], ")")) { if (depth-- === query) query = 0; continue; }
     if (query || !isWord(T, i)) continue;
     const w = T[i].upper;
-    if ((depth === 0 && w === "GROUP") || w === "OVER" || (isPunct(T[i + 1], "(") && isAggregate(w))) return true;
+    if ((depth === 0 && (w === "GROUP" || (PAGES.has(w) && !isPunct(T[i + 1], ",") && W(T[i - 1]) !== "AS"))) || w === "OVER" || (isPunct(T[i + 1], "(") && isAggregate(w))) return true;
   }
   return false;
-}
-
-// ---- names without a table ----
-
-/** A name a query writes without its table, which a table added to the query may have too. */
-export interface BareName {
-  /** Where it starts. */
-  at: number;
-  key: string;
-  /** In a query inside this one, whose own tables may have it. */
-  inner: boolean;
-  /** In the ORDER BY, where a column the select list names comes first. */
-  order: boolean;
-}
-export interface LevelNames {
-  names: readonly BareName[];
-  /** The select list's stars without a table (offsets). */
-  stars: readonly number[];
-  /** The names the select list gives its columns. */
-  outputs: ReadonlySet<string>;
-}
-
-/** Words whose first argument is a part of a date, not a column. */
-const DATE_PARTS = new Set(["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "DATE", "TIME", "DOW", "DOY", "EPOCH", "WEEKDAY", "MILLISECOND", "MICROSECOND"]);
-/** A name after one of these is no column: an alias, a window, a collation, a type, a table. */
-const NO_COLUMN_AFTER = new Set(["AS", "OVER", "COLLATE", "ZONE", "FROM", "JOIN", "INTO", "UPDATE", "WINDOW", "APPLY", "TABLE", "INTERVAL"]);
-
-/**
- * The names the query writes without a table, but the word typed: in its select list, its ON conditions and its other
- * clauses, and in the queries inside them. Undefined where a name's table cannot be told (`COLUMNS(…)`, a natural join).
- */
-export function levelNames(T: readonly Token[], place: Place, word: number, dialect: Dialect): LevelNames | undefined {
-  const names: BareName[] = [], stars: number[] = [], outputs = new Set<string>();
-  const key = (t: Token) => nameKey(t.value, t.kind === "qident", dialect);
-  let order = false, condition = place.from < 0;
-  /** The depths of the queries inside this one the token is in. */
-  const inner: number[] = [];
-  for (let i = place.select + 1, depth = 0; i < place.end; i++) {
-    const t = T[i], before = T[i - 1], next = T[i + 1];
-    const list = place.from < 0 || i < place.from, inFrom = !list && i <= place.after;
-    if (isPunct(t, "(")) {
-      const query = ["SELECT", "WITH", "VALUES"].includes(W(next));
-      // A table of its own, and a list of names that are already columns: none of them sees what is added.
-      if (starList(T, i) && W(before) === "COLUMNS") return undefined;
-      if ((inFrom && !condition && depth === 0) || starList(T, i) || (inFrom && W(before) === "USING")) {
-        for (let d = 0; i < place.end; i++) if (isPunct(T[i], "(")) d++; else if (isPunct(T[i], ")") && --d === 0) break;
-        continue;
-      }
-      depth++;
-      if (query) inner.push(depth);
-      continue;
-    }
-    if (isPunct(t, ")")) { if (inner[inner.length - 1] === depth) inner.pop(); depth--; continue; }
-    if (depth === 0 && inFrom) {
-      if (isPunct(t, ",")) condition = false;
-      else if (isWord(T, i)) {
-        if (t.upper === "NATURAL") return undefined;
-        if (t.upper === "ON") { condition = true; continue; }
-        if (t.upper === "JOIN" || t.upper === "APPLY" || t.upper === "STRAIGHT_JOIN" || t.upper === "USING") condition = false;
-      }
-    }
-    if (depth === 0 && !list && !inFrom) {
-      condition = true;
-      if (isWord(T, i) && (t.upper === "RETURNING" || t.upper === "WITH" || (t.upper === "ON" && W(before) !== "DISTINCT"))) break; // of the statement around it
-      if (isWord(T, i) && t.upper === "ORDER") { if (place.set) break; order = true; } else if (isWord(T, i) && ["LIMIT", "WINDOW", "GROUP", "HAVING"].includes(t.upper)) order = false;
-    }
-    if (isStar(t) && depth === 0 && list && !isPunct(before, ".")) {
-      if (!endsOperand(before) || W(T[i - 2]) === "TOP" || (isPunct(before, ")") && (next === undefined || isPunct(next, ",") || W(next) === "FROM"))) stars.push(t.start);
-      continue;
-    }
-    // A word the lexer keeps may be a column's name where an operand starts (`SELECT date, …`).
-    const kept = t.kind === "keyword" && !closes(T, i - 1) && next?.kind !== "string";
-    if ((!isName(t) && !kept) || i === word || isPunct(before, ".") || isPunct(next, ".") || isPunct(next, "(")) continue;
-    const product = isStar(before) && endsOperand(T[i - 2]); // `price * quantity`
-    if (W(before) === "AS" || (closes(T, i - 1) && !product) || (dialect === "tsql" && depth === 0 && list && next?.value === "=" && (isPunct(before, ",") || i === place.select + 1))) {
-      if (depth === 0 && list) outputs.add(key(t)); // `total AS x`, `total x`, `x = total`
-      continue;
-    }
-    if (inFrom && !condition && !inner.length) continue; // a table's name or alias
-    if (NO_COLUMN_AFTER.has(W(before)) || before?.value === "::" || next?.value === "=>" || next?.value === ":=") continue;
-    if (DATE_PARTS.has(t.upper) && isPunct(before, "(") && (isPunct(next, ",") || W(next) === "FROM")) continue;
-    names.push({ at: t.start, key: key(t), inner: inner.length > 0, order: order && depth === 0 });
-  }
-  return { names, stars, outputs };
 }

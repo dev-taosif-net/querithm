@@ -1388,12 +1388,19 @@ table reference ends the search without a place; RETURNING, ON CONFLICT, ON DUPL
 query. No place: SELECT … INTO, PIVOT, a JOIN without its ON, a star's own list (`EXCLUDE (`), DuckDB's FROM-first query, on
 SQL Server a name on a line of its own; nor with several cursors. *What the join does to the query:* a name the query writes
 without a table that the new table has too gets its table in the same edit (`SELECT id, … WHERE status = 'x'` →
-`orders.id`, `orders.status`, `*` → `orders.*`); where one's table is not certain there is no row. To a table the query's
-key points at: JOIN, or LEFT JOIN where that key or its table may be NULL (the outer side of a LEFT, RIGHT or FULL JOIN,
-OUTER APPLY, a parenthesised join as a whole), so every row stays. To a child or over a link table the rows repeat: not
-offered where the query counts them (GROUP BY, an aggregate, a window), never the first row, and the detail says "several
+`orders.id`, `orders.status`, `*` → `orders.*`), but only in a query that is read to its last token (`levelNames.ts`, a list
+of the forms it knows: plain and qualified names, `name AS alias`, operators, IN, BETWEEN, IS, CASE, CAST, calls of plain
+values, `OVER (PARTITION BY … ORDER BY …)`, TOP, DISTINCT ON, the plain forms of the clauses). In any other query (a FROM
+inside a call, INTERVAL with a name, a lambda, WITH ROLLUP, an alias inside an ORDER BY expression, a subquery that mentions
+the name bare, …) there is no row as soon as one of its words is a column of the new table, and the row stays where none is.
+Never a row: beside a natural join, `COLUMNS(…)`, a rowid, Oracle's `(+)`, FOR XML or FOR JSON, nor a LEFT JOIN under FOR
+UPDATE. The join is a LEFT JOIN, so that no row of the query goes; a JOIN only over a declared key in a NOT NULL column whose
+table no join leaves out, on an engine that keeps its tables to their keys (not ClickHouse, SQLite or TiDB; not for a link by
+name or a remembered join). To a child or over a link table the rows repeat: not offered where the query counts them (GROUP
+BY, an aggregate, a window, TOP, LIMIT, a query that gives one value), never the first row, and the detail says "several
 rows per order". *Order:* columns in scope stand above every one of these. A guess is the first row, which Tab takes, only
-after an alias, or when it is the only one, three letters are typed and they begin no function; every other one stands below
+after an alias, or when it is the only one, three letters are typed and they begin no function, and never where a column of
+the query holds the word (`stat` in `order_status`), whichever tier knows it; every other one stands below
 functions, keywords and snippets. Where nothing else matches, the list starts with a row that says what they are and inserts
 nothing ("Columns of tables not in the query", `guessesOnTop`), and Tab closes the list as on the other rows of that kind;
 Ctrl+Space shows no such row. Ranked by how the alias reads, how common the name is, a name elsewhere in the statement, the

@@ -5,10 +5,11 @@ import type { Dialect, SnapColumn, SnapObject } from "../../ipc/contract";
 import { nameKey } from "../../engines";
 import { detailsPending } from "../../ipc/snapObject";
 import { isAliasKeyword } from "./alias";
-import type { LevelNames, Place } from "./addPlace";
+import type { Place } from "./addPlace";
 import { columnIndex, columnNamed, ownWord } from "./columnIndex";
 import { isWord } from "./expressionStart";
 import { wordsOf } from "./joinGraph";
+import type { LevelNames } from "./levelNames";
 import { aliasReads, tableJoins, type TableJoin, type Wanted } from "./joins";
 import { fkLookup } from "./schemaIndex";
 import { W, isPunct, lastStartingBefore } from "./scanner";
@@ -50,8 +51,8 @@ export interface ForeignPlace {
   all: readonly LevelSource[];
   /** The names the query writes without a table; none for a query without a FROM. */
   names?: LevelNames;
-  /** Whether a name of a query inside this one is a column of that query's own tables; undefined when that is not known. */
-  innerHas(at: number, key: string): boolean | undefined;
+  /** The engine holds its tables to their foreign keys (ClickHouse has none, SQLite and TiDB may keep rows that break one). */
+  keysHold: boolean;
   /** The query counts its rows: no join that repeats them. */
   counts: boolean;
   /** Tables the statement names in another of its queries (a UNION's other branch, a CTE). */
@@ -143,7 +144,7 @@ export function foreignColumns(p: ForeignPlace): ForeignColumn[] {
 }
 const NONE: ReadonlySet<string> = new Set();
 
-const aliasOf = (p: ForeignPlace, o: SnapObject): string | undefined => (p.alias ? p.env.written(p.alias.name, p.alias.quoted) : p.aliasFor(o, p.taken));
+const aliasOf = (p: ForeignPlace, o: SnapObject): string | undefined => (p.alias ? p.env.written(p.alias.name, p.alias.quoted) : p.aliasFor(o, p.names?.heads.size ? new Set([...p.taken, ...[...p.names.heads].map((h) => h.toLowerCase())]) : p.taken));
 const referred = (p: ForeignPlace, o: SnapObject, alias: string | undefined): string => `${p.table(o)}${alias ? ` ${alias}` : ""}`;
 
 /** A row that gives the query its FROM. */
@@ -155,13 +156,13 @@ function read(p: ForeignPlace, g: Guess): ForeignColumn {
 /** A row that joins its table to the query's; undefined where the query's own names would then mean two things. */
 function joined(p: ForeignPlace, g: Guess, j: TableJoin, guesses: readonly Guess[]): ForeignColumn | undefined {
   const between = j.via?.source.obj;
-  const also = told(p, between ? [between, g.obj] : [g.obj], g.having);
-  if (!also) return undefined;
   const from = j.from as LevelSource;
+  // Every row of the query stays: only a declared key in a column that is never NULL, which the engine keeps to, has a partner.
+  const sure = p.keysHold && !j.via && j.condition.kind === "fk" && j.condition.up && !!from.obj && !from.nullable && !j.condition.pairs.some(([x]) => nullable(x.origin?.obj, x.name));
+  const word = sure ? "JOIN" : "LEFT JOIN";
+  const also = p.names?.locks && !sure ? undefined : told(p, between ? [between, g.obj] : [g.obj], g);
+  if (!also) return undefined;
   const alias = aliasOf(p, g.obj), ref = alias ?? p.env.stored(g.obj.name);
-  // Every row of the query stays: where its own side, or the key it holds, may be NULL, or the other side may have no row.
-  const points = j.condition.up && (!from.obj || j.condition.pairs.some(([x]) => nullable(x.origin?.obj, x.name)));
-  const word = from.nullable || points || (!j.condition.up && !j.several) ? "LEFT JOIN" : "JOIN";
   const on = (c: TableJoin["condition"], l: string, r: string) => c.pairs.map(([x, y]) => `${l}.${x.text} = ${r}.${y.text}`).join(" AND ");
   let adds: string;
   if (j.via) {
@@ -185,28 +186,27 @@ function oneOf(table: string): string {
 
 /**
  * What tells the query's own names from the same ones of the tables added: each name's table now, before it. Undefined when
- * one's table is not certain, or when a name is one of the new tables' alone: it means something else today.
+ * the query is not understood (levelNames.ts), when one's table is not certain, or when a name is one of the new tables'
+ * alone: it means something else today.
  */
-function told(p: ForeignPlace, added: readonly SnapObject[], having: number | undefined): { at: number; text: string }[] | undefined {
+function told(p: ForeignPlace, added: readonly SnapObject[], g: Guess): { at: number; text: string }[] | undefined {
   const { dialect } = p.env;
   if (!p.names) return undefined;
-  const { names, stars, outputs } = p.names;
+  const { names, stars, outputs, implied, understood } = p.names;
   if (stars.length && p.all.length !== 1) return undefined;
   const out = stars.map((at) => ({ at, text: `${p.all[0].ref}.` }));
   const unread = added.filter(detailsPending);
   if (unread.length && names.length) {
     // The sidecar said how many of these names the table has: none is enough.
-    if (unread.length > 1 || unread[0] !== added[added.length - 1] || having !== 0) { p.env.idx.details?.want(unread); return undefined; }
+    if (unread.length > 1 || unread[0] !== added[added.length - 1] || g.having !== 0) { p.env.idx.details?.want(unread); return undefined; }
   }
   const theirs = new Set(added.flatMap((o) => (o.columns ?? []).map((c) => nameKey(c.name, true, dialect))));
   for (const n of names) {
     if (!theirs.has(n.key)) continue;
-    if (outputs.has(n.key)) { if (n.order) continue; return undefined; }
-    if (n.inner) {
-      const inner = p.innerHas(n.at, n.key);
-      if (inner === undefined) return undefined;
-      if (inner) continue;
-    }
+    if (!understood || n.fixed) return undefined;
+    // The select list's own name is what ORDER BY means, as long as the new column does not have it too.
+    if (outputs.has(n.key)) { if (n.order && n.key !== nameKey(g.column.name, true, dialect)) continue; return undefined; }
+    if (n.order && implied.has(n.key)) return undefined;
     const owners = p.all.filter((s) => s.columns.some((c) => columnKey(c, dialect) === n.key));
     if (owners.length !== 1 || p.all.some((s) => !s.known)) return undefined;
     out.push({ at: n.at, text: `${owners[0].ref}.` });

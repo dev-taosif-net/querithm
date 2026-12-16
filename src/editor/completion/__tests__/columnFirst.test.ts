@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Dialect, SnapFk, SnapObject } from "../../../ipc/contract";
 import { columnIndex, ownWord, warmColumns } from "../columnIndex";
 import { complete } from "../complete";
+import { mergeTiers, wordRange } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { ColumnHit, ColumnQuery, CompletionRequest, SchemaIndex, Tier1Item } from "../types";
 import { at } from "./fixture";
@@ -31,6 +32,9 @@ const SHOP: Tables = {
 };
 const FKS: Fk[] = [["orders", "customer_id", "customers", "id"], ["order_lines", "order_id", "orders", "id"], ["order_lines", "product_id", "products", "id"], ["user_roles", "user_id", "users", "id"], ["user_roles", "role_id", "roles", "id"]];
 
+/** The join a declared key on a NOT NULL column gets: every row has its partner, where the engine keeps its tables to their keys. */
+const JOIN = (d: Dialect): string => (d === "sqlite" || d === "clickHouse" ? "LEFT JOIN" : "JOIN");
+
 const list = (d: Dialect, sql: string, idx: SchemaIndex, o: Partial<CompletionRequest> = {}) => {
   const { text, offset } = at(sql);
   return { text, offset, items: complete({ text, offset, dialect: d, schema: idx, ...o }).items };
@@ -46,7 +50,7 @@ function accepted(text: string, offset: number, item: Tier1Item, d: Dialect): st
     const to = x.at < start ? x.at : x.at + ins.length + start - offset - rest + (x.at >= put ? item.adds!.text.length : 0);
     out = out.slice(0, to) + x.text + out.slice(to);
   }
-  return d === "oracle" ? out.replace(/\b[A-Z][A-Z_]*\b/g, (w) => (/^(SELECT|FROM|WHERE|JOIN|LEFT|ON|AND|ORDER|GROUP|BY|UNION|ALL|WITH|AS|INSERT|INTO|DISTINCT|SUM|TOP|CASE|WHEN|THEN|END|EXISTS|COUNT|OVER|IN|LIMIT|CROSS|NATURAL|FETCH|ROW_NUMBER|FIRST|ROWS|ONLY|MAX|HAVING|RIGHT|FULL)$/.test(w) ? w : w.toLowerCase())) : out;
+  return d === "oracle" ? out.replace(/\b[A-Z][A-Z_]*\b/g, (w) => (/^(SELECT|FROM|WHERE|JOIN|LEFT|ON|AND|ORDER|GROUP|BY|UNION|ALL|WITH|AS|INSERT|INTO|DISTINCT|SUM|TOP|CASE|WHEN|THEN|END|EXISTS|COUNT|OVER|IN|LIMIT|CROSS|NATURAL|FETCH|ROW_NUMBER|FIRST|ROWS|ONLY|MAX|DESC|HAVING|RIGHT|FULL)$/.test(w) ? w : w.toLowerCase())) : out;
 }
 const foreign = (d: Dialect, sql: string, idx: SchemaIndex, o: Partial<CompletionRequest> = {}) => {
   const { text, offset, items } = list(d, sql, idx, o);
@@ -105,11 +109,11 @@ describe.each(DIALECTS)("%s", (d) => {
   });
 
   it("with a FROM: the join of a table that links to it, or over a link table, and no other", () => {
-    expect(one("SELECT full_n| FROM orders o")).toBe("SELECT cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id");
-    expect(one("SELECT full_n| FROM orders o WHERE o.id = 1")).toBe("SELECT cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id WHERE o.id = 1");
-    expect(one("SELECT role_t| FROM users u")).toBe("SELECT rol.role_title| FROM users u JOIN user_roles ur ON u.id = ur.user_id JOIN roles rol ON ur.role_id = rol.id");
-    expect(one("SELECT c.fu| FROM orders o")).toBe("SELECT c.full_name| FROM orders o JOIN customers c ON o.customer_id = c.id");
-    expect(one("SELECT\n  full_n|\nFROM orders o\nWHERE o.id = 1")).toBe("SELECT\n  cus.full_name|\nFROM orders o\nJOIN customers cus ON o.customer_id = cus.id\nWHERE o.id = 1");
+    expect(one("SELECT full_n| FROM orders o")).toBe(`SELECT cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id`);
+    expect(one("SELECT full_n| FROM orders o WHERE o.id = 1")).toBe(`SELECT cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id WHERE o.id = 1`);
+    expect(one("SELECT role_t| FROM users u")).toBe("SELECT rol.role_title| FROM users u LEFT JOIN user_roles ur ON u.id = ur.user_id LEFT JOIN roles rol ON ur.role_id = rol.id");
+    expect(one("SELECT c.fu| FROM orders o")).toBe(`SELECT c.full_name| FROM orders o ${JOIN(d)} customers c ON o.customer_id = c.id`);
+    expect(one("SELECT\n  full_n|\nFROM orders o\nWHERE o.id = 1")).toBe(`SELECT\n  cus.full_name|\nFROM orders o\n${JOIN(d)} customers cus ON o.customer_id = cus.id\nWHERE o.id = 1`);
     expect(one("SELECT quant| FROM customers c LEFT JOIN orders o ON o.customer_id = c.id")).toBe("SELECT ol.quantity| FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN order_lines ol ON o.id = ol.order_id");
     expect(foreign(d, "SELECT remar| FROM orders o", shop)).toEqual([]); // notes link to nothing
     expect(foreign(d, "SELECT full_n| FROM customers c", shop)).toEqual([]); // in scope
@@ -191,7 +195,7 @@ it("engines' own clauses end the list or go with it", () => {
   expect(of("pg", "SELECT DISTINCT ON (1) full_n|")).toBe("SELECT DISTINCT ON (1) cus.full_name| FROM customers cus");
   expect(of("oracle", "SELECT full_n| FROM orders o START WITH o.id = 1 CONNECT BY o.id = 2")).toBe("SELECT cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id start WITH o.id = 1 connect BY o.id = 2");
   expect(of("duckDb", "FROM orders o SELECT full_n|")).toBeUndefined();
-  expect(of("clickHouse", "SELECT full_n| FROM orders AS o FINAL SETTINGS max_threads = 1")).toBe("SELECT cus.full_name| FROM orders AS o FINAL JOIN customers cus ON o.customer_id = cus.id SETTINGS max_threads = 1");
+  expect(of("clickHouse", "SELECT full_n| FROM orders AS o FINAL SETTINGS max_threads = 1")).toBe("SELECT cus.full_name| FROM orders AS o FINAL LEFT JOIN customers cus ON o.customer_id = cus.id SETTINGS max_threads = 1");
   expect(of("clickHouse", "SELECT full_n| FORMAT JSON")).toBe("SELECT cus.full_name| FROM customers cus FORMAT JSON");
 });
 
@@ -208,14 +212,14 @@ describe.each(DIALECTS)("%s: what the added join does to the query", (d) => {
   const of = (sql: string) => foreign(d, sql, idx)[0];
 
   it("the query's own names that the new table has too get their table in the same edit", () => {
-    expect(of("SELECT id, total, full_n| FROM orders WHERE status = 'x' ORDER BY id")).toBe("SELECT orders.id, total, cus.full_name| FROM orders JOIN customers cus ON orders.customer_id = cus.id WHERE orders.status = 'x' ORDER BY orders.id");
-    expect(of("SELECT COUNT(id), full_n| FROM orders o GROUP BY status HAVING MAX(id) > 1")).toBe("SELECT COUNT(o.id), cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id GROUP BY o.status HAVING MAX(o.id) > 1");
-    expect(of("SELECT full_n|, o.id, total * id AS z FROM orders o")).toBe("SELECT cus.full_name|, o.id, total * o.id AS z FROM orders o JOIN customers cus ON o.customer_id = cus.id");
-    if (d !== "oracle") expect(of("SELECT *, full_n| FROM orders o")).toBe("SELECT o.*, cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id");
-    // A subquery's own names are its own; an alias of the list is what ORDER BY means.
-    expect(of("SELECT total AS region, full_n| FROM orders o WHERE o.id IN (SELECT id FROM products) ORDER BY region"))
-      .toBe("SELECT total AS region, cus.full_name| FROM orders o JOIN customers cus ON o.customer_id = cus.id WHERE o.id IN (SELECT id FROM products) ORDER BY region");
-    expect(of("SELECT full_n| FROM (SELECT * FROM orders) o WHERE status = 1")).toBe("SELECT cus.full_name| FROM (SELECT * FROM orders) o JOIN customers cus ON o.customer_id = cus.id WHERE o.status = 1".replace(" JOIN", " LEFT JOIN"));
+    expect(of("SELECT id, total, full_n| FROM orders WHERE status = 'x' ORDER BY id")).toBe(`SELECT orders.id, total, cus.full_name| FROM orders ${JOIN(d)} customers cus ON orders.customer_id = cus.id WHERE orders.status = 'x' ORDER BY orders.id`);
+    expect(of("SELECT COUNT(id), full_n| FROM orders o GROUP BY status HAVING MAX(id) > 1")).toBe(`SELECT COUNT(o.id), cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id GROUP BY o.status HAVING MAX(o.id) > 1`);
+    expect(of("SELECT full_n|, o.id, total * id AS z FROM orders o")).toBe(`SELECT cus.full_name|, o.id, total * o.id AS z FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id`);
+    if (d !== "oracle") expect(of("SELECT *, full_n| FROM orders o")).toBe(`SELECT o.*, cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id`);
+    // An alias of the list is what ORDER BY means; a subquery that mentions none of the new table's names is left alone.
+    expect(of("SELECT total AS region, full_n| FROM orders o WHERE o.id IN (SELECT order_id FROM order_lines) ORDER BY region DESC"))
+      .toBe(`SELECT total AS region, cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.customer_id = cus.id WHERE o.id IN (SELECT order_id FROM order_lines) ORDER BY region DESC`);
+    expect(of("SELECT full_n| FROM (SELECT * FROM orders) o WHERE status = 1")).toBe(`SELECT cus.full_name| FROM (SELECT * FROM orders) o LEFT JOIN customers cus ON o.customer_id = cus.id WHERE o.status = 1`);
   });
 
   it("no row where a name's table cannot be told, or the new table would take it", () => {
@@ -232,8 +236,14 @@ describe.each(DIALECTS)("%s: what the added join does to the query", (d) => {
     expect(of("SELECT nickn| FROM orders o")).toBe("SELECT agn.nickname| FROM orders o LEFT JOIN agents agn ON o.agent_id = agn.id");
     for (const from of ["products p LEFT JOIN orders o ON o.id = p.id", "orders o RIGHT JOIN products p ON p.id = o.id", "orders o FULL JOIN products p ON p.id = o.id", "products p LEFT JOIN (orders o JOIN agents a ON a.id = o.agent_id) ON o.id = p.id"])
       expect(of(`SELECT full_n| FROM ${from}`), from).toBe(`SELECT cus.full_name| FROM ${from} LEFT JOIN customers cus ON o.customer_id = cus.id`);
-    expect(of("SELECT full_n| FROM orders o LEFT JOIN products p ON p.id = o.id")).toContain(" JOIN customers cus ON o.customer_id = cus.id");
-    expect(of("SELECT full_n| FROM orders o LEFT JOIN products p ON p.id = o.id")).not.toContain("LEFT JOIN customers");
+    expect(of("SELECT full_n| FROM orders o LEFT JOIN products p ON p.id = o.id")).toContain(` ${JOIN(d)} customers cus ON o.customer_id = cus.id`);
+    if (JOIN(d) === "JOIN") expect(of("SELECT full_n| FROM orders o LEFT JOIN products p ON p.id = o.id")).not.toContain("LEFT JOIN customers");
+    // A table that points at the query's may have no row for one of them, nor may what only the names or the user link.
+    expect(of("SELECT quant| FROM orders o")).toBe("SELECT ol.quantity| FROM orders o LEFT JOIN order_lines ol ON o.id = ol.order_id");
+    const loose = schema(d, { customers: "id* full_name", orders: "id* customer_id", tills: "id* keeper", staff: "id* nickname" });
+    loose.declaredJoins = () => [{ schema: loose.objects[2].schema, table: loose.objects[2].name, columns: [loose.objects[2].columns![1].name], refSchema: loose.objects[3].schema, refTable: loose.objects[3].name, refColumns: [loose.objects[3].columns![0].name] }];
+    expect(foreign(d, "SELECT full_n| FROM orders o", loose)).toEqual(["SELECT cus.full_name| FROM orders o LEFT JOIN customers cus ON o.customer_id = cus.id"]);
+    expect(foreign(d, "SELECT nickn| FROM tills t", loose)).toEqual(["SELECT sta.nickname| FROM tills t LEFT JOIN staff sta ON t.keeper = sta.id"]);
     // At most one receipt an order, and maybe none.
     expect(of("SELECT paid_| FROM orders o")).toBe("SELECT rec.paid_on| FROM orders o LEFT JOIN receipts rec ON o.id = rec.order_id");
   });
@@ -241,14 +251,15 @@ describe.each(DIALECTS)("%s: what the added join does to the query", (d) => {
   it("a join that repeats the query's rows says so, is never the first, and is not offered where rows are counted", () => {
     const { items } = list(d, "SELECT o.total, quant| FROM orders o", idx);
     const row = items.find((i) => i.adds)!;
-    expect(row.detail!.toLowerCase()).toBe(`${SCHEMA[d].toLowerCase()}.order_lines · bigint · adds join order_lines ol on o.id = ol.order_id · several rows per order`);
+    expect(row.detail!.toLowerCase()).toBe(`${SCHEMA[d].toLowerCase()}.order_lines · bigint · adds left join order_lines ol on o.id = ol.order_id · several rows per order`);
     expect(row.adds!.leads).toBe(false);
     expect(list(d, "SELECT ol.quant| FROM orders o", idx).items.find((i) => i.adds)!.adds!.leads).toBe(false);
-    for (const sql of ["SELECT SUM(o.total), quant| FROM orders o", "SELECT SUM(quant|) FROM orders o", "SELECT o.status, quant| FROM orders o GROUP BY o.status", "SELECT ROW_NUMBER() OVER (ORDER BY o.id), quant| FROM orders o"]) expect(foreign(d, sql, idx), sql).toEqual([]);
+    for (const sql of ["SELECT SUM(o.total), quant| FROM orders o", "SELECT SUM(quant|) FROM orders o", "SELECT o.status, quant| FROM orders o GROUP BY o.status", "SELECT ROW_NUMBER() OVER (ORDER BY o.id), quant| FROM orders o",
+      "SELECT o.id, quant| FROM orders o LIMIT 5", "SELECT o.id, quant| FROM orders o ORDER BY o.id OFFSET 5 ROWS", "SELECT c.id, (SELECT quant| FROM orders o WHERE o.customer_id = c.id) FROM customers c"]) expect(foreign(d, sql, idx), sql).toEqual([]);
     // To a parent the rows stay as they are: aggregates do not matter. Over a link table every join is named.
     expect(of("SELECT COUNT(*), MAX(full_n|) FROM orders o")).toContain("JOIN customers cus");
     const over = list(d, "SELECT\n  titl|\nFROM orders o", idx).items.find((i) => i.adds)!;
-    expect(over.detail!.toLowerCase()).toContain("adds join order_lines ol on o.id = ol.order_id join products pro on ol.product_id = pro.id · several rows per order");
+    expect(over.detail!.toLowerCase()).toContain("adds left join order_lines ol on o.id = ol.order_id left join products pro on ol.product_id = pro.id · several rows per order");
   });
 
   it("each key to the same table is a row, named by its column", () => {
@@ -256,14 +267,14 @@ describe.each(DIALECTS)("%s: what the added join does to the query", (d) => {
     const rows = list(d, "SELECT full_n| FROM orders o", two).items.filter((i) => i.adds);
     expect(rows.map((i) => i.label.toLowerCase()).sort()).toEqual(["full_name — customers (billing_id)", "full_name — customers (payer_id)"]);
     expect(rows.every((i) => !i.adds!.leads)).toBe(true);
-    expect(foreign(d, "SELECT full_n| FROM orders o", two).sort()).toEqual(["SELECT cus.full_name| FROM orders o JOIN customers cus ON o.billing_id = cus.id", "SELECT cus.full_name| FROM orders o LEFT JOIN customers cus ON o.payer_id = cus.id"]);
+    expect(foreign(d, "SELECT full_n| FROM orders o", two).sort()).toEqual([`SELECT cus.full_name| FROM orders o ${JOIN(d)} customers cus ON o.billing_id = cus.id`, "SELECT cus.full_name| FROM orders o LEFT JOIN customers cus ON o.payer_id = cus.id"]);
     // The alias that reads as the column's role takes its key.
     expect(foreign(d, "SELECT p.full_n| FROM orders o", two)[0]).toBe("SELECT p.full_name| FROM orders o LEFT JOIN customers p ON o.payer_id = p.id");
   });
 
   it("a table that a CTE's name hides is written with its schema", () => {
     const name = `${SCHEMA[d]}.customers`.toLowerCase();
-    expect(of("WITH customers AS (SELECT 1 AS a) SELECT full_n| FROM orders o")).toBe(`WITH customers AS (SELECT 1 AS a) SELECT cus.full_name| FROM orders o JOIN ${name} cus ON o.customer_id = cus.id`);
+    expect(of("WITH customers AS (SELECT 1 AS a) SELECT full_n| FROM orders o")).toBe(`WITH customers AS (SELECT 1 AS a) SELECT cus.full_name| FROM orders o ${JOIN(d)} ${name} cus ON o.customer_id = cus.id`);
   });
 
   it("first in the list: after an alias, or the only such column from three letters on that begins no function", () => {
@@ -278,11 +289,106 @@ describe.each(DIALECTS)("%s: what the added join does to the query", (d) => {
   });
 });
 
+describe.each(DIALECTS)("%s: only a query that is understood has its names told apart", (d) => {
+  const idx = schema(d, { customers: "id* full_name status region total made_on", orders: "id* customer_id order_no total status made_on", tags: "id* label" }, [["orders", "customer_id", "customers", "id"]]);
+  const of = (sql: string) => foreign(d, sql, idx)[0];
+  const added = ` ${JOIN(d)} customers cus ON orders.customer_id = cus.id`;
+
+  it("by the forms it reads", () => {
+    for (const [sql, out] of [
+      ["SELECT DISTINCT id, full_n| FROM orders", `SELECT DISTINCT orders.id, cus.full_name| FROM orders${added}`],
+      ["SELECT CASE WHEN total IS NULL THEN 0 ELSE -total END, full_n| FROM orders", `SELECT CASE WHEN orders.total IS NULL THEN 0 ELSE -orders.total END, cus.full_name| FROM orders${added}`],
+      ["SELECT full_n| FROM orders WHERE total IN (1, 2) AND NOT id BETWEEN 3 AND status OR COALESCE(total, 0) > 1", `SELECT cus.full_name| FROM orders${added} WHERE orders.total IN (1, 2) AND NOT orders.id BETWEEN 3 AND orders.status OR COALESCE(orders.total, 0) > 1`],
+      ["SELECT COUNT(DISTINCT total), MAX(full_n|) FROM orders GROUP BY status ORDER BY status DESC", `SELECT COUNT(DISTINCT orders.total), MAX(cus.full_name|) FROM orders${added} GROUP BY orders.status ORDER BY orders.status DESC`],
+      ["SELECT CAST(total AS INTEGER) AS n, full_n| FROM orders ORDER BY n", `SELECT CAST(orders.total AS INTEGER) AS n, cus.full_name| FROM orders${added} ORDER BY n`],
+      ["SELECT ROW_NUMBER() OVER (PARTITION BY status ORDER BY id DESC) AS n, full_n| FROM orders", `SELECT ROW_NUMBER() OVER (PARTITION BY orders.status ORDER BY orders.id DESC) AS n, cus.full_name| FROM orders${added}`],
+    ]) expect(of(sql).toLowerCase(), sql).toBe(out.toLowerCase());
+  });
+
+  it("no other form, as long as one of its words is a column of the new table; else the row stays", () => {
+    const n = "quartz"; // no column of customers
+    for (const [sql, clean] of [
+      ["SELECT id, (SELECT MAX(label) AS total FROM tags HAVING MAX(label) > 1 ORDER BY total), full_n| FROM orders", false], ["SELECT o.id, (SELECT label AS total FROM tags t ORDER BY total), full_n| FROM orders o", false],
+      ["SELECT full_n| FROM orders o WHERE o.id IN (SELECT id FROM tags)", false], ["SELECT order_no AS total, full_n| FROM orders ORDER BY total + 1", false], ["SELECT order_no total, full_n| FROM orders WHERE order_no > 1 ORDER BY ABS(total)", false],
+      ["SELECT EXTRACT(YEAR FROM made_on), full_n| FROM orders", false], ["SELECT EXTRACT(YEAR FROM order_no), full_n| FROM orders", true], ["SELECT TRIM(status FROM order_no), full_n| FROM orders", false], ["SELECT SUM(order_no) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), full_n| FROM orders", false],
+      ["SELECT something total, full_n| FROM orders", false], [`SELECT something ${n}, full_n| FROM orders`, true], ["SELECT full_n| FROM orders o(id, total)", false], ["SELECT CONVERT(order_no USING total), full_n| FROM orders", false],
+      ["SELECT total.x, full_n| FROM orders", false], ["SELECT full_n| FROM orders GROUP BY total WITH ROLLUP HAVING status > 1", false], ["SELECT full_n| FROM orders WHERE order_no > 1 SOMETHING total", false],
+    ] as const) {
+      const row = of(sql);
+      if (clean) expect(row, sql).toContain("customers"); else expect(row, sql).toBeUndefined();
+    }
+    for (const sql of ["SELECT order_no AS total, full_n| FROM orders ORDER BY total, order_no", "SELECT order_no AS total, full_n| FROM orders ORDER BY total DESC"]) expect(of(sql), sql).toContain(sql.slice(sql.indexOf("ORDER BY")));
+    // The new column's own name: two of the result's columns would have it.
+    expect(of("SELECT order_no AS full_name, full_n| FROM orders ORDER BY full_name")).toBeUndefined();
+  });
+
+  it("a column of the query whose name holds the word stands above every guess", () => {
+    const orders = schema(d, { customers: "id* status", orders: "id* customer_id order_status", order_lines: "id* order_id line_total", totals: "id* total" }, [["orders", "customer_id", "customers", "id"], ["order_lines", "order_id", "orders", "id"]]);
+    for (const sql of ["SELECT stat| FROM orders", "SELECT status| FROM orders o", "SELECT UPPER(statu|) FROM orders"]) {
+      const { items } = list(d, sql, orders), rows = items.filter((i) => i.adds);
+      expect([rows.length, rows[0].adds!.leads], sql).toEqual([1, false]);
+      expect(items.findIndex((i) => i.kind === "column" && !i.adds), sql).toBeLessThan(items.indexOf(rows[0]));
+    }
+  });
+});
+
+it("a column that only the sidecar knows of the query's tables is above a guess too", () => {
+  const idx = schema("pg", SHOP, FKS), { text, offset } = at("SELECT full| FROM orders o");
+  const rows = (label: string) => {
+    const result = complete({ text, offset, dialect: "pg", schema: idx });
+    const tier2 = [{ label, kind: "column" as const, detail: "text", isSnippet: false }];
+    const { rows } = mergeTiers({ text, offset, result, range: wordRange(text, offset, "pg", result.context), tier2, schema: idx, keywordText: (l) => l });
+    return [...rows.values()].find((r) => r.adds)!;
+  };
+  expect(rows("is_full")).toMatchObject({ adds: { leads: false }, sortText: expect.stringMatching(/^:/) });
+  expect(rows("weight")).toMatchObject({ adds: { leads: true } }); // another word's answer
+});
+
+it("each engine's own forms: read, or no row", () => {
+  const of = (d: Dialect, sql: string) => foreign(d, sql, schema(d, { customers: "id* full_name total status made_on", orders: "id* customer_id order_no total status made_on agent_id?", agents: "id* nickname total" }, [["orders", "customer_id", "customers", "id"], ["orders", "agent_id", "agents", "id"]]))[0];
+  const added = (d: Dialect) => ` ${JOIN(d)} customers cus ON orders.customer_id = cus.id`;
+  for (const [d, sql, out] of [
+    ["tsql", "SELECT TOP (5) id, full_n| FROM orders ORDER BY id", "SELECT TOP (5) orders.id, cus.full_name| FROM orders~ ORDER BY orders.id"],
+    ["tsql", "SELECT DISTINCT TOP 5 PERCENT WITH TIES total, full_n| FROM orders ORDER BY total", "SELECT DISTINCT TOP 5 PERCENT WITH TIES orders.total, cus.full_name| FROM orders~ ORDER BY orders.total"],
+    ["tsql", "SELECT TOP 5 *, full_n| FROM orders", "SELECT TOP 5 orders.*, cus.full_name| FROM orders~"],
+    ["tsql", "SELECT DATEDIFF(day, made_on, 1), CONVERT(varchar(10), total), x = status, full_n| FROM orders", "SELECT DATEDIFF(day, orders.made_on, 1), CONVERT(varchar(10), orders.total), x = orders.status, cus.full_name| FROM orders~"],
+    ["pg", "SELECT DISTINCT ON (status, order_no) id, total::int, full_n| FROM orders ORDER BY status", "SELECT DISTINCT ON (orders.status, order_no) orders.id, orders.total::int, cus.full_name| FROM orders~ ORDER BY orders.status"],
+    ["duckDb", "SELECT * EXCLUDE (total), full_n| FROM orders", "SELECT orders.* EXCLUDE (total), cus.full_name| FROM orders~"],
+    ["mySql", "SELECT TIMESTAMPDIFF(MONTH, made_on, 1), made_on + INTERVAL 1 DAY, full_n| FROM orders", "SELECT TIMESTAMPDIFF(MONTH, orders.made_on, 1), orders.made_on + INTERVAL 1 DAY, cus.full_name| FROM orders~"],
+    ["pg", "SELECT full_n| FROM orders FOR UPDATE", "SELECT cus.full_name| FROM orders~ FOR UPDATE"],
+    ["pg", "SELECT id, full_n| FROM orders WHERE total IS DISTINCT FROM status", "SELECT orders.id, cus.full_name| FROM orders~ WHERE orders.total IS DISTINCT FROM orders.status"],
+  ] as const) expect(of(d, sql), sql).toBe(out.replace("~", added(d)));
+  for (const [d, sql] of [
+    ["mySql", "SELECT SQL_NO_CACHE id, full_n| FROM orders"], ["mySql", "SELECT SQL_NO_CACHE *, full_n| FROM orders"], ["mySql", "SELECT BINARY status, full_n| FROM orders"], ["mySql", "SELECT made_on + INTERVAL total DAY, full_n| FROM orders"], ["mySql", "SELECT GROUP_CONCAT(status ORDER BY total SEPARATOR ','), full_n| FROM orders"],
+    ["mySql", "SELECT CONVERT(total, date), full_n| FROM orders"], ["mySql", "SELECT id, full_n| FROM orders USE INDEX FOR JOIN (total)"], ["mySql", "INSERT INTO agents (id) SELECT full_n| FROM orders ON DUPLICATE KEY UPDATE total = total + 1"],
+    ["pg", "SELECT nickn| FROM orders FOR UPDATE"], ["pg", "SELECT ctid, full_n| FROM orders"], ["pg", "SELECT total AT TIME ZONE 'UTC', full_n| FROM orders"], ["pg", "SELECT ARRAY[total], full_n| FROM orders"], ["pg", "SELECT total::int, full_n| FROM orders ORDER BY total"],
+    ["pg", "SELECT f(total => id), full_n| FROM orders"], ["pg", "SELECT SUM(id) FILTER (WHERE total > 1), full_n| FROM orders"],
+    ["tsql", "SELECT NEXT VALUE FOR total, full_n| FROM orders"], ["tsql", "SELECT full_n|, NEXT VALUE FOR s FROM orders"], ["tsql", "SELECT full_n|, NEXT VALUE FOR s"], ["tsql", "SELECT order_no, full_n| FROM orders FOR XML AUTO"], ["tsql", "SELECT order_no, full_n| FROM orders FOR JSON PATH"],
+    ["oracle", "SELECT rowid, full_n| FROM orders"], ["oracle", "SELECT full_n| FROM orders WHERE customer_id = order_no(+)"], ["oracle", "SELECT PRIOR total, full_n| FROM orders START WITH id = 1 CONNECT BY PRIOR id = total"], ["oracle", "SELECT MAX(total) KEEP (DENSE_RANK LAST ORDER BY id), full_n| FROM orders"],
+    ["sqlite", "SELECT rowid, full_n| FROM orders"], ["sqlite", "SELECT \"total\" 'id', full_n| FROM orders ORDER BY id"], ["duckDb", "SELECT rowid, full_n| FROM orders"], ["duckDb", "SELECT * REPLACE (total + 1 AS total), full_n| FROM orders"], ["duckDb", "SELECT COLUMNS('t.*'), full_n| FROM orders"], ["duckDb", "SELECT COLUMNS(*), full_n| FROM orders"],
+    ["duckDb", "SELECT list_transform([1], total -> total + 1), full_n| FROM orders"], ["duckDb", "SELECT [total for total in [1, 2]], full_n| FROM orders"], ["duckDb", "SELECT {'a': total}, full_n| FROM orders"], ["duckDb", "SELECT order_no, full_n| FROM orders NATURAL JOIN agents"],
+    ["clickHouse", "SELECT arrayMap(total -> total + 1, [1]), full_n| FROM orders"], ["clickHouse", "SELECT quantile(0.5)(total), full_n| FROM orders"], ["clickHouse", "SELECT dictGet(total, 'a', 1), full_n| FROM orders"], ["clickHouse", "WITH 5 AS total SELECT total, full_n| FROM orders"], ["clickHouse", "SELECT total AS id, id + 1, full_n| FROM orders"],
+    ["clickHouse", "SELECT id, full_n| FROM orders LIMIT 1 BY total"], ["clickHouse", "SELECT _part, full_n| FROM orders"], ["cockroachDb", "SELECT id, full_n| FROM orders@primary"],
+  ] as const) expect(of(d, sql), `${d} ${sql}`).toBeUndefined();
+});
+
+it("TiDB, like SQLite and ClickHouse, may hold rows whose key points at nothing", () => {
+  const idx = schema("mySql", SHOP, FKS);
+  expect(foreign("mySql", "SELECT full_n| FROM orders o", idx, { engine: "tiDb" })[0]).toContain(" LEFT JOIN customers");
+  expect(foreign("mySql", "SELECT full_n| FROM orders o", idx, { engine: "mySql" })[0]).not.toContain("LEFT JOIN");
+});
+
+it("a name that is a column of the query's own and stands before a dot is no alias of the new table", () => {
+  const idx = schema("duckDb", { customers: "id* full_name", orders: "id* customer_id cus" }, [["orders", "customer_id", "customers", "id"]]);
+  expect(foreign("duckDb", "SELECT cus.x, full_n| FROM orders", idx)[0]).toMatch(/^SELECT cus\.x, (?!cus\.)\w+\.full_name\| FROM orders JOIN customers (?!cus )/);
+});
+
 it("what follows the query's last table or column: its end, or no place", () => {
   const of = (d: Dialect, sql: string) => foreign(d, sql, schema(d, SHOP, FKS))[0];
-  const from = " FROM customers cus", join = " JOIN customers cus ON o.customer_id = cus.id";
+  const from = " FROM customers cus", join = ` JOIN customers cus ON o.customer_id = cus.id`;
   for (const [d, tail] of [["pg", "RETURNING id"], ["sqlite", "RETURNING id"], ["duckDb", "RETURNING id"], ["cockroachDb", "RETURNING id"], ["pg", "ON CONFLICT (id) DO UPDATE SET remark = 1"], ["sqlite", "ON CONFLICT DO NOTHING"], ["mySql", "ON DUPLICATE KEY UPDATE remark = 1"]] as const) {
     expect(of(d, `INSERT INTO notes (remark) SELECT full_n| ${tail}`), `${d} ${tail}`).toBe(`INSERT INTO notes (remark) SELECT cus.full_name|${from} ${tail}`);
+    const join = ` ${JOIN(d)} customers cus ON o.customer_id = cus.id`;
     expect(of(d, `INSERT INTO notes (remark) SELECT full_n| FROM orders o ${tail}`), `${d} ${tail}`).toBe(`INSERT INTO notes (remark) SELECT cus.full_name| FROM orders o${join} ${tail}`);
   }
   for (const [d, head, tail] of [["pg", "CREATE TABLE x AS", "WITH NO DATA"], ["pg", "CREATE MATERIALIZED VIEW x AS", "WITH DATA"], ["oracle", "CREATE VIEW x AS", "WITH READ ONLY"], ["tsql", "CREATE VIEW x AS", "WITH CHECK OPTION"], ["mySql", "CREATE VIEW x AS", "WITH CASCADED CHECK OPTION"]] as const)

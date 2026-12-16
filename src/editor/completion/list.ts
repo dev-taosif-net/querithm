@@ -383,6 +383,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
   // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
   const f = result.context.special ? undefined : result.context.follow;
+  let named = false;
   for (const item of tier2 ?? []) {
     const { item: i, fit } = followed(item, f);
     if (isLeftOut(f, fit, i.kind) || (f && item.kind === "keyword" && isWritten(f, fit, item.label.toUpperCase().split(" ")))) continue;
@@ -414,6 +415,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
       let m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
       if (m === MATCH_NONE && typos && i.kind !== "snippet" && ((i.kind !== "keyword" && i.kind !== "func") || typoOfWord(word, bare)) && names(i).some((n) => oneTypo(word.toLowerCase(), n.toLowerCase()))) { m = MATCH_TYPO; listed = true; }
       if (m !== MATCH_NONE) {
+        named ||= i.kind === "column";
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
         const exact = !!word && m === MATCH_PREFIX && names(i).some((n) => n.length === word.length && n.toLowerCase() === word.toLowerCase());
@@ -424,6 +426,8 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
     const detail = prev && i.kind === "column" && i.detail && saysAll(prev.detail, i.detail) ? prev.detail : i.detail;
     merged.set(k, prev ? { ...prev, detail: detail ?? prev.detail, description: detail ?? prev.description } : next);
   }
+  // A column of the query that only tier 2 knows: a guess at another table's is no first row above it (complete.ts).
+  if (named) for (const [k, r] of merged) if (r.adds?.leads) merged.set(k, { ...r, adds: { ...r.adds, leads: false }, sortText: `:${r.sortText}` });
   return { rows: merged, listed };
 }
 

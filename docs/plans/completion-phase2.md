@@ -260,11 +260,22 @@ from the new table's, no row of it goes, and a join that repeats rows says so an
 it, a wrong guess was first at 7.4 % of the positions (30.6 % of those without an alias, 3.1 % now), and 56 of 2,915
 SQL Server texts did not parse.
 
+The second review (same day) found queries whose result still changed or that no longer ran: `SELECT TOP (5) id`, an alias of a
+subquery's own list, `EXTRACT(YEAR FROM created_at)`, an ORDER BY expression over an alias, an inner join where nothing
+promises a partner. A list of the forms to leave out is never complete, so the edit now works by the list of those it knows
+(`levelNames.ts`): a query with any other token gets no row as soon as one of its words is a column of the new table. And the
+join is a LEFT JOIN but over a declared key in a NOT NULL column (ARCHITECTURE §9).
+
 Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchemaModeTests` (`meta.columns`, every engine),
-cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. Run outside the suite: 3,836 rows accepted over the
-corpus' foreign keys in 21 shapes of statements, in each engine's dialect, on SQLite with data (the query's own rows and values
-stayed the same in every one); 4,282 texts on SQLite and DuckDB (refused only what the shape itself gets wrong); 2,685 texts
-parsed by ScriptDom.
+cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. **With data, in the suite:** `addedJoins.test.ts`
+writes the rows offered for 159 shapes of a query (the reviewers' among them) into
+`sidecar/Querithm.Tests/FileEngines/added-joins.json`, and `AddedJoinsTests` runs each query before and after on SQLite and
+DuckDB, three times over seeded rows full of equal names, NULLs and, on SQLite, keys that point at nothing: 1,560 and 1,731
+runs, the query's own values, rows and order the same in all; the rows the version before offered for the same shapes failed
+883 of 1,965 and 576 of 2,295. Outside the suite: the same shapes in the other six dialects on SQLite (14,670 runs, none
+changed but Oracle's `"total"`, which is no column there) and 3,836 rows over the corpus' foreign keys in 21 shapes a dialect
+(none changed); 4,159 texts parsed by ScriptDom, none broken. An earlier version of this page said "the same in every one" of
+those 21 shapes, which was true and not enough: none of them was one the review found.
 
 ## Slices 2, 3 and 4 together
 
@@ -285,6 +296,9 @@ to join rows: `JOIN prod|` lists the tables that link to `products` with their c
 The partner of `a.x = |` comes from the join graph everywhere now: a remembered join and a link by name count in WHERE, and a
 CTE's or a derived table's column counts as the one it shows. Tier 1, the two versions run in turn three times on a busy
 machine: p95 0.87–1.14 → 1.02–1.49 ms per position.
+
+After the second review of slice 4 (2026-12-16, same corpus): 66.87 / 41.07, 17.78 / 3.62, 33.30 / 26.81 and 54.48, wrong guesses
+first 181 → 177, lists without a row 0.67 → 0.69 %.
 
 ## Slice 1a — shared scope, scoped references
 

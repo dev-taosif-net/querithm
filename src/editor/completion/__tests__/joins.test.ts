@@ -157,6 +157,19 @@ describe.each(DIALECTS)("%s", (d) => {
     expect(texts(d, "SELECT * FROM employees e JOIN employees m ON |", shop)[0]).toBe("m.id = e.manager_id");
   });
 
+  it("JOIN: a key named after its table before one named after a role, and the table itself last, also when the alias could be either's", () => {
+    const tree = schema(d, { product_categories: "id* parent_id name:text", products: "id* category_id name:text" }, [["product_categories", "parent_id", "product_categories", "id"], ["products", "category_id", "product_categories", "id"]]);
+    expect(texts(d, "SELECT pc.name, COUNT(p.id) FROM product_categories pc JOIN | GROUP BY pc.name", tree)[0]).toBe("products p ON pc.id = p.category_id");
+    const staff = schema(d, { departments: "id* manager_id parent_id", employees: "id* department_id manager_id" }, [["departments", "manager_id", "employees", "id"], ["departments", "parent_id", "departments", "id"], ["employees", "department_id", "departments", "id"], ["employees", "manager_id", "employees", "id"]]);
+    expect(texts(d, "SELECT * FROM departments d JOIN |", staff).slice(0, 2)).toEqual(["employees emp ON d.id = emp.department_id", "employees emp ON d.manager_id = emp.id"]);
+    expect(texts(d, "SELECT * FROM employees e JOIN departments d ON |", staff).slice(0, 2)).toEqual(["d.id = e.department_id", "d.manager_id = e.id"]);
+  });
+  it("ON: a table joined to itself is not linked by what every column of it shares with itself", () => {
+    const plain = schema(d, { departments: "id* name:text", offices: "id* city:text", employees: "id* department_id office_id manager_id" });
+    expect(texts(d, "SELECT * FROM employees e JOIN employees m ON |", plain)).toEqual([]);
+    expect(columns(d, "SELECT * FROM employees e JOIN employees m ON |", plain)[0]).toBe("m.id");
+    expect(texts(d, "SELECT * FROM employees e JOIN (SELECT * FROM employees) m ON |", plain).length).toBeLessThanOrEqual(1);
+  });
   it("JOIN: the table one link table away, with the same kind of join for both, below the direct ones", () => {
     const rows = texts(d, "SELECT * FROM users u LEFT JOIN |", users);
     expect(rows).toEqual(["user_roles ur ON u.id = ur.user_id", "user_roles ur ON u.id = ur.user_id\nLEFT JOIN roles rol ON ur.role_id = rol.id"]);

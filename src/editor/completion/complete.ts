@@ -4,7 +4,8 @@ import type { AddedTable, CompletionRequest, CompletionResult, CursorContext, Ro
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { betweenRows, joinReach, joinRows, joinWords, onAnswer, onPlace, onReach, wantedNames, writtenPairs, type OnSource } from "./joins";
 import { joinGraph } from "./joinGraph";
-import { countsRows, joinSides, levelNames, placeFor, valueStarts } from "./addPlace";
+import { countsRows, joinSides, placeFor, valueStarts } from "./addPlace";
+import { levelNames } from "./levelNames";
 import { bareColumns, FOREIGN_LETTERS, foreignColumns, LEAD_LETTERS, type ForeignColumn, type ForeignPlace, type LevelSource, namedTables, plainAlias, startsCommonWord } from "./columnFirst";
 import { columnKey, cteReadable, ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
@@ -299,6 +300,10 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     // Nothing matches the word as it stands: the names one typo away (typo.ts), unless it may well be right. Guesses at
     // other tables' columns (foreignItems) match nothing here: they stay, below those names and never first with them.
     const real = items.some((i) => !i.adds);
+    // The first row is no guess where the word is in the name of a column of the query (`stat` in order_status).
+    if (items.some((i) => i.adds?.leads) && items.some((i) => i.kind === "column" && !i.adds)) {
+      items = [...items.filter((i) => !i.adds), ...items.filter((i) => i.adds).map((i) => ({ ...i, adds: { ...i.adds!, leads: false } }))];
+    }
     rightWord = !real && ctx.prefix.length >= TYPO_MIN && mayBeRight(ctx, region.text, region.base, dialect);
     if (!real && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN && !rightWord) {
       const close = build(true).build();
@@ -1668,7 +1673,6 @@ class Builder {
     const sides = place.kind === "join" ? joinSides(T, place) : [], names = place.kind === "join" ? levelNames(T, place, word, dialect) : undefined;
     if (!sides || (place.kind === "join" && !names)) return;
     this.typedOpenQuote = false;
-    const level = this.nearestTable()?.depth ?? 0;
     const all = place.kind === "from" ? [] : ctx.tablesInScope.filter((t) => (t.offset ?? -1) - base > T[place.from].start && (t.offset ?? 0) - base < T[place.after].end && !this.hidden(t)).sort((x, y) => x.offset! - y.offset!)
       .map((t) => {
         const source = this.joinSource(t), at = t.offset! - base;
@@ -1678,8 +1682,8 @@ class Builder {
     const ctes = place.kind === "from" ? ctx.ctes.filter((c) => c.columns?.length && cteReadable(T, c.bodyOpen, word)) : [];
     const asked: ForeignPlace = {
       env: this.joinEnv, place, prefix: ctx.prefix, alias, sources: all.filter((x) => x.start), all: all satisfies LevelSource[],
-      names, counts: place.kind === "join" && countsRows(T, place),
-      innerHas: (at, key) => this.innerHas(at, key, level),
+      names, counts: place.kind === "join" && countsRows(T, place, dialect),
+      keysHold: dialect !== "clickHouse" && dialect !== "sqlite" && this.engine !== "tiDb",
       wanted,
       bare: place.kind === "from" ? bareColumns(T, word, place, dialect) : new Set(),
       taken: this.takenNames(), usage: this.usage,
@@ -1714,18 +1718,6 @@ class Builder {
         },
       });
     });
-  }
-
-  /** Whether the name at `at` is a column of a table of the query it is in, deeper than `level`; undefined when that is not known. */
-  private innerHas(at: number, key: string, level: number): boolean | undefined {
-    const env = this.joinEnv;
-    const inner = scan(env.text, at, this.dialect, this.idx).tablesInScope.filter((t) => (t.depth ?? 0) > level);
-    const columns = inner.map((t) => {
-      const hit = t.isCte || t.isDerived ? undefined : env.resolve(t);
-      return hit ? (detailsPending(hit.obj) ? undefined : ownColumns(hit, env)) : queryColumns(t, env);
-    });
-    if (columns.some((c) => c?.some((x) => columnKey(x, this.dialect) === key))) return true;
-    return columns.every((c) => c !== undefined) && inner.length > 0 ? false : undefined;
   }
 
   /** Names no generated alias may take: every table's and CTE's in scope (lower case). */

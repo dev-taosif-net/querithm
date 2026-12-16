@@ -109,7 +109,8 @@ export function conditions(a: Source, b: Source): Condition[] {
       if (y && singleKeys(o.obj).some((c) => c.name === o.column)) { add("key", "", [[x, y]], !!b.obj); break; }
     }
   }
-  if (!out.length) {
+  // Not of a table with itself: every column of it is there twice, and that says nothing of how its rows belong together.
+  if (!out.length && !(a.obj && a.obj === b.obj)) {
     // Every such pair, as one condition: `tgt.warehouse_id = src.warehouse_id AND tgt.product_id = src.product_id`.
     const theirs = pointing(b);
     const pairs: [SourceColumn, SourceColumn][] = [];
@@ -122,7 +123,15 @@ export function conditions(a: Source, b: Source): Condition[] {
     }
     add("same", "", pairs, false);
   }
-  return out.map((c, i) => ({ c, i })).sort((x, y) => RANK[x.c.kind] - RANK[y.c.kind] || Number(y.c.up) - Number(x.c.up) || x.i - y.i).map((x) => x.c);
+  return out.map((c, i) => ({ c, i })).sort((x, y) => RANK[x.c.kind] - RANK[y.c.kind] || named(x.c) - named(y.c) || Number(y.c.up) - Number(x.c.up) || x.i - y.i).map((x) => x.c);
+}
+
+/** 0 for a key called after the table it points at (`department_id`), 1 for one called after what that is to it (`manager_id`). */
+function named(c: Condition): number {
+  if (c.pairs.length !== 1) return 0;
+  const [x, y] = c.up ? c.pairs[0] : [c.pairs[0][1], c.pairs[0][0]];
+  const role = wordsOf(x.name), table = wordsOf(y.origin?.obj.name ?? "");
+  return table.length && role.some((w) => singulars(table[table.length - 1]).includes(w)) ? 0 : 1;
 }
 
 // ---- what the statement says of a table it has not joined yet ----
@@ -510,7 +519,7 @@ class JoinList {
   private key(chosen: Chosen | undefined, again: boolean, rank: number, c: Condition, at: number, turn = 1): number[] {
     // Two tables that only share a reference multiply each other's rows: last, also when the statement names one.
     const first = c.kind === "same" && rank < 9 && this.p.sources[at].obj ? 9 : chosen ? 4 - chosen.reads : 5;
-    return [first, again && !chosen ? 1 : 0, rank, turn, c.up ? 0 : 1, this.p.sources.length - at];
+    return [first, again ? 1 : 0, rank, turn, named(c), c.up ? 0 : 1, this.p.sources.length - at];
   }
 
   /** The statement joins this table to `from` by this very condition already. */
