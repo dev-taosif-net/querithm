@@ -477,7 +477,8 @@ static class PgScopeBuilder
         }
         // Fourth round (L7): a word that ends a FROM item in this dialect (DuckDB QUALIFY, Oracle START …) names no item.
         // A word followed by `.` qualifies a name (ClickHouse's database `default`: `FROM default.t`, QA 2026-12-09).
-        else if (s[j].IsIdent && (!EndsItem(s, j) || (j + 1 < s.Count && s[j + 1].IsP("."))))
+        // Two reserved words are row sources when called: MySQL JSON_TABLE( … ), Oracle TABLE(collection).
+        else if (s[j].IsIdent && (!EndsItem(s, j) || (j + 1 < s.Count && (s[j + 1].IsP(".") || (!insert && s[j + 1].IsP("(") && (s[j].Is("JSON_TABLE") || s[j].Is("TABLE")))))))
         {
             var chain = Chain(s, j);
             var last = chain[^1];

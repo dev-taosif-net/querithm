@@ -187,6 +187,7 @@ public class JoinedResultTests
         Assert.Equal("1.id,-", Show(Trace("oracle", "SELECT e.id, x.n FROM emp e CROSS APPLY (SELECT count(*) n FROM dept d WHERE d.head = e.id) x", ["ID", "N"])));
         Assert.Equal("1.id,2.id", Show(Trace("oracle", "SELECT e.id, d.id FROM emp e, dept d WHERE d.head (+) = e.id FOR UPDATE OF e.name", ["ID", "ID"])));
         Assert.Equal("1.id", Show(Trace("oracle", "SELECT app.emp.id FROM app.emp JOIN dept d ON d.head = app.emp.id", ["ID"])));
+        Assert.Equal("1.id,-", Show(Trace("oracle", "SELECT e.id, p.column_value FROM emp e, TABLE(e.phones) p", ["ID", "COLUMN_VALUE"])));
         // Two names of one table: the text shows no table twice, the snapshot does.
         var twice = Trace("oracle", "SELECT e.id, s.name FROM emp e JOIN emp_syn s ON s.id = e.mgr", ["ID", "NAME"]);
         Assert.Equal((null, false, "the same table (APP.EMP) appears more than once in the query"), (twice.Columns, twice.Stale, twice.Why));

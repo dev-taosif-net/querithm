@@ -15,7 +15,7 @@ before done, `/review-fix`, and open items written down.
 | 1a | Shared structural scope for the non-T-SQL engines (`Querithm.Intelligence.PgSql/Structure`), built from the completion scope builder; the PostgreSQL, MySQL / MariaDB and Oracle reference finders read it instead of their own flat FROM readers | Done 2026-12-06 (bench 2026-12-15, two runs: #24 43–45 ms, 24.mysql 9–10 ms, 24.oracle 12–16 ms, target 120) |
 | 1b | SQLite and DuckDB reference finders on the same scope: Find usages and Rename on all six engines | Done 2026-12-06 |
 | 1c | Result-source tracing (Oracle, DuckDB, PostgreSQL / MySQL / SQLite shapes) on the scope: joins and aliases | Done 2026-12-16 (server engines' integration cases not run: Docker down) |
-| 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
+| 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Done 2026-12-16 (no user-visible change; consumer: slice 5) |
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables ([detail](#slice-3--join-intelligence)) | Done 2026-12-16 |
@@ -558,3 +558,40 @@ integration case per server engine beside its grid-edit ones (not run: Docker is
 [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). Seven older cases expected a refusal that slice 1c lifts (a
 self-join or a subquery beside the table, every output column from one alias); each now selects a column of the other side
 instead, and the lifted shape is a case of `JoinedResultTests`.
+
+## Slice 1d — clauses, select items and column references
+
+`StatementScope.Structure` (`Querithm.Intelligence.PgSql/Structure/StatementStructure.cs`, `ColumnReferences.cs`). What
+slice 5 uses, all of it documented on the members:
+
+| Need | Member |
+|---|---|
+| The statement | `StatementScope.Read(codeTokens, rules)`: names and their comparison from the dialect's `PgCompletionRules` |
+| Query levels and set operands | `Structure.Levels`, `QueryLevel.Operands` / `.Parent`, `OperandAt(token)`, `QueryOperand.InSetOperation` / `.Statement` |
+| Clause spans | `QueryOperand.Clauses` (`QueryClause.Kind`, `.Keyword`, `[Start, End)`, `.OfSetOperation`), `ClauseAt(token)` |
+| FROM items of a query, its joins | `QueryOperand.Items` (`ScopeItem`s); a join's ON / USING are clauses; `MergesColumns`, `HidesJoinSide` |
+| Select items | `ItemsOf(clause)`: range, alias, star / qualified star / star expression / column / expression; `CallsOf(clause, item)`: aggregate, window |
+| Columns a clause names | `ReferencesOf(clause)`: the dotted name's tokens, `Role` (read, SET / INSERT target, merged by USING), `InAggregate`, `Star`, `System` |
+| May the name be a select alias | `AliasesIn(kind)`: none, as a whole item, anywhere |
+| Whose column it is | the scope: `Qualifier`, `VisibleAt`, `Owners`, `Projects` |
+| When to say nothing | `QueryOperand.Unread` is not -1 (references are empty then) |
+
+Not a column, so never in the list: names of functions, types (`CAST`, `::`, column definitions), collations, windows and
+named arguments; the dialect's keywords; declared aliases; literals, parameters, variables; date parts (`EXTRACT`,
+`TIMESTAMPDIFF`, `INTERVAL x DAY`); JSON_TABLE's definitions; struct keys; lambda parameters (DuckDB, ClickHouse).
+
+**Measured** (SQLite 3.53, DuckDB 1.5.6): 63 of SQLite's 147 keywords cannot be a bare column or are a value, the others are names (`key`,
+`plan`, `offset`, `end`). A select alias: SQLite takes it in WHERE, ON, GROUP BY, HAVING and ORDER BY, not in the select
+list; DuckDB in WHERE, HAVING, QUALIFY, WINDOW, DISTINCT ON, ORDER BY and later select items, in GROUP BY only as a whole
+item, not in ON or LIMIT. `StructureFileEngineTests` asks the engines again on every run.
+
+**Tests.** `StatementStructureTests`: about 100 cases over the eight dialects (each statement's clauses and references in one
+line), every corpus statement cut at each token, started at each token and with each token missing (over 10,000 texts, none
+throws, every reference lies in its own clause and query), 100,000 nested parentheses, 4,000 `UNION ALL` branches, cancel.
+
+**Cost.** Find usages does not read it. 550 views that all name the target, the finders of `58b26b9` and of this branch
+side by side in one process on one core, 200 alternating runs, twice, on a machine other agents were building on:
+PostgreSQL 1.00–1.05 × (minimum of the runs), MySQL 0.97–1.03 ×, Oracle 1.00–1.01 ×, which is the spread between the
+two rounds. Reading the structure of a 111-token view: scope 5.0 µs, clauses 3.4 µs more, all references 4.0 µs more. 1,000 /
+2,000 / 4,000 / 8,000 `UNION ALL` branches (28,000–224,000 tokens): references 1.6 / 3.4 / 10.9 / 26.2 ms (minimum,
+garbage collection held off).

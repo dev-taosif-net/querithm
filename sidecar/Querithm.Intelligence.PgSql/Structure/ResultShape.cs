@@ -332,7 +332,8 @@ public static class ResultShape
         /// <summary>
         /// The items an expression names. Every name is counted, because some expressions are traced like the column in them:
         /// PostgreSQL and SQLite trace <c>(m.name)</c>, PostgreSQL a cast to the column's own type. An unqualified name may
-        /// be any item's, so it gives up.
+        /// be any item's, so it gives up. Not <see cref="StatementStructure.ReferencesOf"/>, which leaves a doubtful word out: here
+        /// a name that is missed would allow the edit.
         /// </summary>
         bool Expression(QueryOperand op, int start, int end, HashSet<ScopeItem> items)
         {

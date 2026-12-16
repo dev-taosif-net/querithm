@@ -164,7 +164,7 @@ public sealed class QueryOperand
 /// an index into the token list the scope was read from. Text that is incomplete or wrong never throws: what the reader does
 /// not know is marked (<see cref="QueryOperand.Unread"/>).
 /// </summary>
-public sealed class StatementStructure
+public sealed partial class StatementStructure
 {
     readonly StatementScope _scope;
     readonly PgCompletionRules _rules;
@@ -274,7 +274,16 @@ public sealed class StatementStructure
     static readonly HashSet<string> WantsOperandReserved = Words("MATCH GLOB REGEXP DIV MOD INTERVAL ANY SOME ALL BINARY OVERLAPS SIMILAR");
 
     /// <summary>Whether the words of the dialect's SQL (not its procedural language) may not be used as a bare column name.</summary>
-    internal bool IsReserved(string word) => _dialect == Dialect.Oracle ? _rules.EndsFromItem(word, null) : _rules.IsReserved(word);
+    internal bool IsReserved(string word) => _dialect switch
+    {
+        Dialect.Oracle => _rules.EndsFromItem(word, null),
+        Dialect.Sqlite => SqliteReserved.Contains(word),
+        Dialect.DuckDb => _rules.IsReserved(word) && !DuckDbNames.Contains(word),
+        _ => _rules.IsReserved(word),
+    };
+
+    /// <summary>An identifier token's name under the statement's own rules.</summary>
+    string NameOf(Tok t) => t.Kind == PgTokenKind.QuotedIdent ? _rules.Unquote(t.Text) : _rules.FoldsUnquoted ? _rules.Fold(t.Text) : t.Text;
 
     /// <summary>After <paramref name="t"/> an operand is complete, given the state <paramref name="after"/> before it.</summary>
     bool EndsOperand(Tok t, bool after) => t.Kind switch
@@ -762,6 +771,8 @@ public sealed class StatementStructure
     int AfterTableModifier(int i, int end)
     {
         var t = T(i);
+        // CockroachDB t@index, t@{FORCE_INDEX=ix}.
+        if (_dialect == Dialect.CockroachDb && t.IsP("@") && i + 1 < end) return IsOpen(T(i + 1)) ? Math.Min(CloseOf(i + 1) + 1, end) : i + 2;
         if (t.Kind != PgTokenKind.Word) return -1;
         int Parens(int k) => k < end && T(k).IsP("(") ? Math.Min(CloseOf(k) + 1, end) : -1;
         // An expression (a sample size, a point in time) up to the next join, condition, comma or item end.
@@ -774,7 +785,7 @@ public sealed class StatementStructure
         {
             case Dialect.Pg or Dialect.CockroachDb or Dialect.DuckDb when t.Is("TABLESAMPLE"):
                 return Expression(i + 1);
-            case Dialect.CockroachDb when t.Is("AS") && Is(i + 1, "OF"):
+            case Dialect.CockroachDb or Dialect.MySql when t.Is("AS") && Is(i + 1, "OF"): // TiDB: AS OF TIMESTAMP
                 return Expression(i + 2);
             case Dialect.DuckDb when t.Is("AT") && IsP(i + 1, "("):
                 return Parens(i + 1);
@@ -859,12 +870,15 @@ public sealed class StatementStructure
         var (last, before) = (T(b - 1), T(b - 2));
         if (last.Kind == PgTokenKind.Word && (IsReserved(last.Text) || TypeTails.Contains(last.Text))) return false;
         if (b - 3 >= a && T(b - 3).Is("INTERVAL")) return false; // INTERVAL '1' DAY
-        if (last.Kind == PgTokenKind.String && (before.Kind == PgTokenKind.String || before.Kind == PgTokenKind.Word && (IsReserved(before.Text) || Literals.Contains(before.Text)))) return false;
+        if (last.Kind == PgTokenKind.String && (before.Kind == PgTokenKind.String || (before.Kind == PgTokenKind.Word && LiteralPrefix(before, last)))) return false;
         return EndsOperand(before, false) && !before.IsP("*") && !before.IsP(".*");
     }
 
-    /// <summary>Words that make the string after them a typed literal or a collation's operand, not an alias.</summary>
-    static readonly HashSet<string> Literals = Words("DATE TIME TIMESTAMP DATETIME INTERVAL COLLATE BINARY X B N");
+    /// <summary>Words that make the string after them a typed literal, not an alias.</summary>
+    static readonly HashSet<string> Literals = Words("DATE TIME TIMESTAMP DATETIME");
+
+    /// <summary>The word makes the string after it one literal: DATE '…', b'01' and x'ff' (nothing between), MySQL's _utf8mb4 '…'.</summary>
+    bool LiteralPrefix(Tok word, Tok text) => IsReserved(word.Text) || Literals.Contains(word.Text) || word.Text[0] == '_' || (word.Text.Length == 1 && word.End == text.Offset);
 
     (SelectItemKind, IReadOnlyList<int>) Classify(int start, int end)
     {

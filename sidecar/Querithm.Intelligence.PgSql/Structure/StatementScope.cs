@@ -143,6 +143,9 @@ public sealed class StatementScope
     /// </summary>
     public StatementStructure Structure => _structure ??= new StatementStructure(this);
 
+    /// <summary>Tests: <see cref="Structure"/> was read.</summary>
+    internal bool StructureRead => _structure != null;
+
     /// <summary>The derived table whose '(' is token <paramref name="open"/>.</summary>
     internal ScopeItem? DerivedAt(int open)
     {
