@@ -173,9 +173,11 @@ public sealed record RecordedResult(ResultColumn[] Columns, Contract.Providers.C
 /// more after the reader is gone when newer metadata arrived. It keeps what the provider needs for that — the reader's
 /// column schema, the batch text, the connection's scope — so the second reading touches neither reader nor connection.
 /// </summary>
-internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, string text, int inBatch, string? scope, string? database, ILogger log)
+/// <param name="scopeOf">Reads the connection's scope (<see cref="Contract.Providers.IDbProvider.OriginScope"/>), once, while the reader is open.</param>
+internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, string text, int inBatch, Func<IReadOnlyList<DbColumn>, string?> scopeOf, string? database, ILogger log)
 {
     IReadOnlyList<DbColumn>? _columns;
+    string? _scope;
 
     /// <summary>The database whose snapshot the result set is read against (the tab's when the batch started).</summary>
     public string? Database => database;
@@ -193,9 +195,15 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
 
     public Contract.Providers.ColumnOrigin?[]? ReadOrigins(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)
     {
+        if (_columns == null)
+        {
+            // Also for a refused shape: newer metadata may read it otherwise, when the connection is gone.
+            try { _scope = scopeOf(columns); }
+            catch (Exception ex) { log.LogDebug("Origin scope skipped: {Message}", ex.Message); }
+        }
         _columns = columns;
         if (Refusal != null) return null;
-        try { Origins = provider.ResultOrigins(columns, text, inBatch, snapshot, scope); }
+        try { Origins = provider.ResultOrigins(columns, text, inBatch, snapshot, _scope); }
         catch (Exception ex) { log.LogDebug("Result origins skipped: {Message}", ex.Message); Origins = Contract.Providers.TracedOrigins.None; }
         return Origins.Columns;
     }
@@ -946,11 +954,8 @@ public sealed class ExecutionService : IAsyncDisposable
                 snapshot ??= SafeSnapshot(session, database);
                 var inBatch = dataResult++;
                 var snap = snapshot;
-                string? scope = null;
-                try { scope = session.Provider.OriginScope(db); }
-                catch (Exception ex) { _log.LogDebug("Origin scope skipped: {Message}", ex.Message); }
                 // A statement shape whose origins cannot name the row shown (self-join, UNION): no origins, and the reason.
-                var trace = new ResultTrace(session.Provider, text, inBatch, scope, database, _log);
+                var trace = new ResultTrace(session.Provider, text, inBatch, columns => session.Provider.OriginScope(db, columns, text), database, _log);
                 trace.ReadShape(snap);
                 bool truncated;
                 // The index is spent once the set started, even when it fails part-way: the UI may already hold its schema.

@@ -119,7 +119,7 @@ public class EditAuditTests
     [InlineData("SELECT id FROM t EXCEPT SELECT id FROM u", "the query combines several queries (EXCEPT)")]
     [InlineData("SELECT id FROM t INTERSECT SELECT id FROM u", "the query combines several queries (INTERSECT)")]
     public void Self_joins_and_set_operators_are_refused_from_postgres_tokens(string sql, string reason) =>
-        Assert.Equal(reason, PgResultShape.EditRefusal(sql));
+        Assert.Equal(reason, PgResultShape.Read(sql).Refusal);
 
     [Theory]
     [InlineData("SELECT id, v FROM t WHERE v > 0 ORDER BY id")]
@@ -130,8 +130,8 @@ public class EditAuditTests
     [InlineData("SELECT id, count(*) OVER (PARTITION BY code ORDER BY id) FROM t")]
     public void Plain_queries_keep_their_editability(string sql)
     {
-        Assert.Null(PgResultShape.EditRefusal(sql));
-        Assert.Null(SqliteResultShape.EditRefusal(sql));
+        Assert.Null(PgResultShape.Read(sql).Refusal);
+        Assert.Null(SqliteResultShape.Read(sql).Refusal);
     }
 
     [Theory]
@@ -150,48 +150,46 @@ public class EditAuditTests
     [InlineData("SELECT * FROM (SELECT * FROM t WHERE id IN (SELECT id FROM t)) d")]
     public void A_subquery_used_as_a_value_or_a_condition_does_not_cost_the_edit(string sql)
     {
-        Assert.Null(PgResultShape.EditRefusal(sql));
-        Assert.Null(SqliteResultShape.EditRefusal(sql));
+        Assert.Null(PgResultShape.Read(sql).Refusal);
+        Assert.Null(SqliteResultShape.Read(sql, Table()).Refusal); // the key known: GROUP BY id is one row a group
         Assert.Null(new DuckDbProvider().ResultEditRefusal(sql, 0, null));
         Assert.Null(Querithm.Intelligence.Oracle.OracleResultSources.EditRefusal(sql, null));
     }
 
     [Theory]
-    // A subquery in the select list: PostgreSQL, DuckDB and Oracle report no origin for it, so it costs no edit there.
-    // SQLite reports the subquery's column as the result column's origin — (SELECT name FROM t p WHERE p.id = t.id + 1)
-    // came back as t.name, an editable column that wrote the next row's name into this row — so there it counts.
+    // A subquery in the select list is locked whatever the driver says of it. SQLite reports the subquery's column as the
+    // result column's origin — (SELECT name FROM t p WHERE p.id = t.id + 1) came back as t.name, an editable column that
+    // wrote the next row's name into this row — so until 2026-12-16 the whole result was refused there.
     [InlineData("SELECT id, (SELECT count(*) FROM t) AS n FROM t")]
     [InlineData("SELECT id, coalesce((SELECT max(v) FROM t), 0) AS top FROM t")]
     [InlineData("SELECT id, (SELECT v FROM t p WHERE p.id = t.id + 1) AS next_v FROM t")]
     [InlineData("SELECT id, ((SELECT v FROM t p WHERE p.id = t.id + 1)) AS next_v FROM t WHERE v > 0")]
-    [InlineData("SELECT * FROM (SELECT id, (SELECT v FROM t p WHERE p.id = t.id + 1) AS next_v FROM t) d")]
-    public void A_select_list_subquery_costs_the_edit_only_where_the_driver_traces_it(string sql)
+    [InlineData("SELECT d.id, d.next_v FROM (SELECT id, (SELECT v FROM t p WHERE p.id = t.id + 1) AS next_v FROM t) d")]
+    public void A_select_list_subquery_is_locked_and_costs_no_other_column(string sql)
     {
-        Assert.Null(PgResultShape.EditRefusal(sql));
+        Assert.Equal("t, -", PgResultShape.Read(sql).Describe());
+        Assert.Equal("t, -", SqliteResultShape.Read(sql).Describe());
         Assert.Null(new DuckDbProvider().ResultEditRefusal(sql, 0, null));
         Assert.Null(Querithm.Intelligence.Oracle.OracleResultSources.EditRefusal(sql, null));
-        Assert.Equal("the same table (t) appears more than once in the query", SqliteResultShape.EditRefusal(sql));
-        Assert.Equal("the same table (t) appears more than once in the query", new SqliteProvider().ResultEditRefusal(sql, 0, null));
     }
 
     [Theory]
     // Everything that can change which row a result row is stays refused: a subquery inside the FROM list (derived table,
     // join condition), a CTE body, a statement that is not a SELECT or begins with a parenthesis, and the query's own UNION.
     [InlineData("SELECT * FROM (SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id) d", "the same table (t) appears more than once in the query")]
-    [InlineData("SELECT d.id FROM (SELECT id FROM t) d JOIN t ON t.id = d.id", "the same table (t) appears more than once in the query")]
-    [InlineData("SELECT id FROM t a JOIN u b ON b.id IN (SELECT id FROM t)", "the same table (t) appears more than once in the query")]
-    [InlineData("SELECT b.id, a.v FROM t a, LATERAL (SELECT id FROM t WHERE id > a.id) b", "the same table (t) appears more than once in the query")]
-    [InlineData("WITH x AS (SELECT id FROM t WHERE id IN (SELECT id FROM u)) SELECT x.id FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT d.id, t.v FROM (SELECT id FROM t) d JOIN t ON t.id = d.id", "the same table (t) appears more than once in the query")]
+    [InlineData("SELECT * FROM t a, LATERAL (SELECT id FROM t WHERE id > a.id) b", "the query reads a LATERAL subquery, whose columns may be those of a table beside it")]
+    [InlineData("WITH x AS (SELECT id FROM t WHERE id IN (SELECT id FROM u)) SELECT x.id, t.v FROM t JOIN x ON x.id = t.id", "the same table (t) appears more than once in the query")]
     [InlineData("(SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id)", "the same table (t) appears more than once in the query")]
-    [InlineData("((SELECT a.id FROM t a JOIN t b ON b.id = a.id))", "the same table (t) appears more than once in the query")]
-    [InlineData("DELETE FROM t WHERE id IN (SELECT id FROM t) RETURNING *", "the same table (t) appears more than once in the query")]
+    [InlineData("((SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id))", "the same table (t) appears more than once in the query")]
+    [InlineData("DELETE FROM t WHERE id IN (SELECT id FROM t) RETURNING *", "the statement deleted these rows")]
     [InlineData("SELECT id FROM t WHERE id IN (SELECT id FROM t) UNION SELECT id FROM u", "the query combines several queries (UNION)")]
     [InlineData("SELECT * FROM (SELECT id FROM t WHERE id IN (SELECT 1) EXCEPT SELECT id FROM u) d", "the query combines several queries (EXCEPT)")]
     [InlineData("SELECT id FROM t WHERE v = (SELECT max(v) FROM t) INTERSECT SELECT id FROM u", "the query combines several queries (INTERSECT)")]
     public void What_can_change_the_row_behind_a_result_row_is_still_refused(string sql, string reason)
     {
-        Assert.Equal(reason, PgResultShape.EditRefusal(sql));
-        Assert.Equal(reason, SqliteResultShape.EditRefusal(sql));
+        Assert.Equal(reason, PgResultShape.Read(sql).Refusal);
+        Assert.Equal(reason, SqliteResultShape.Read(sql).Refusal);
     }
 
     [Theory]
@@ -199,7 +197,7 @@ public class EditAuditTests
     [InlineData("SELECT id, v FROM t UNION ALL SELECT id, v FROM t2", "the query combines several queries (UNION)")]
     [InlineData("SELECT * FROM (SELECT id, v FROM t UNION SELECT id, v FROM u)", "the query combines several queries (UNION)")]
     public void Self_joins_and_compound_selects_are_refused_from_sqlite_tokens(string sql, string reason) =>
-        Assert.Equal(reason, SqliteResultShape.EditRefusal(sql));
+        Assert.Equal(reason, SqliteResultShape.Read(sql).Refusal);
 
     [Theory]
     [InlineData("SELECT a.id, b.v FROM t a JOIN t b ON b.id = a.id", "the same table (t) appears more than once in the query")]
@@ -215,8 +213,9 @@ public class EditAuditTests
         Assert.NotNull(new PostgresProvider().ResultEditRefusal(self, 0, null));
         Assert.NotNull(new SqliteProvider().ResultEditRefusal(self, 0, null));
         Assert.NotNull(new DuckDbProvider().ResultEditRefusal(self, 0, null));
-        // MySQL reports each column's own alias (MySqlDbColumn.TableName) and needs no text check.
-        Assert.Null(((IDbProvider)new MySqlProvider()).ResultEditRefusal(self, 0, null));
+        Assert.NotNull(((IDbProvider)new MySqlProvider()).ResultEditRefusal(self, 0, null));
+        Assert.NotNull(((IDbProvider)new Querithm.Providers.MySql.TiDbProvider()).ResultEditRefusal(self, 0, null));
+        Assert.NotNull(((IDbProvider)new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider()).ResultEditRefusal(self, 0, null));
     }
 
     // ------------------------------------------------------------------------------- SQL Server (ScriptDom)

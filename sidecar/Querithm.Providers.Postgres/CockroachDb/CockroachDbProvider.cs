@@ -195,12 +195,12 @@ public sealed class CockroachDbProvider : IDbProvider
     /// does not hold yet is called stale in that range rather than from PostgreSQL's 16384.
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        PostgresProvider.Origins(columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId);
+        PostgresProvider.Proven(Querithm.Intelligence.PgSql.PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId);
 
     /// <summary>CockroachDB's first user descriptor id, and where its virtual catalog tables' ids begin (v26.2).</summary>
     const uint FirstUserId = 100, FirstVirtualId = 4_000_000_000;
 
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.PgResultShape.CockroachEditRefusal(batchText, snapshot);
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.PgResultShape.ReadCockroach(batchText, snapshot).Refusal;
 
     /// <summary>A 40003 (result is ambiguous) from a COMMIT or from a statement that committed on its own.</summary>
     public bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException || ex is PostgresException { SqlState: CockroachDbErrors.AmbiguousResult };

@@ -12,6 +12,9 @@ public interface IDataEditDialect
     /// <summary>Quotes one identifier part ([x] / "x"), escaping the quote character.</summary>
     string Quote(string identifier);
 
+    /// <summary>The edited table as the statements name it. <paramref name="database"/>: the tab's, for an engine where schema.table alone depends on the session (DuckDB after USE).</summary>
+    string TableName(string? database, string schema, string table) => $"{Quote(schema)}.{Quote(table)}";
+
     /// <summary>Placeholder for the parameter added at <paramref name="index"/> (@p0 / $1).</summary>
     string Placeholder(int index);
 

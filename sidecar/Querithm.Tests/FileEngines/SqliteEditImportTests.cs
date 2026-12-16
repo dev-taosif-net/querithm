@@ -211,15 +211,16 @@ public sealed class SqliteEditImportTests
         await using var _ = h;
         var (_, _, exec) = await h.RunAsync(sid, "SELECT id, (SELECT name FROM orders p WHERE p.id = orders.id + 1) AS next_name FROM orders ORDER BY id");
         var edit = ResultSet(h, exec).Edit!;
-        Assert.Equal((false, false), (edit.Editable, edit.Rechecking));
-        Assert.Equal("Read-only: the same table (orders) appears more than once in the query", edit.Reason);
+        // The row is orders' own, and only that column is not (2026-12-16; the whole result was read-only before).
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.Equal((true, null), (edit.Columns[1].Locked, edit.Columns[1].Column));
         // The sidecar refuses the write too, whatever the UI shows.
         var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => h.Rpc.DataApplyPatch(new GridPatchParams
         {
             SessionId = sid, ExecutionId = exec,
             Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Changes = new() { ["next_name"] = V("x") }, Original = new() { ["next_name"] = V("two") } }],
         }));
-        Assert.Contains("appears more than once", refused.Message);
+        Assert.Contains("next_name", refused.Message);
         Assert.Equal("one", Scalar(path, "SELECT name FROM orders WHERE id = 1"));
     }
 

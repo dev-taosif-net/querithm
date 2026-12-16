@@ -217,6 +217,8 @@ public static class ResultSources
     {
         /// <summary>An unqualified table name found in more than one schema.</summary>
         public string? Ambiguous;
+        /// <summary>A temporal table read with FOR SYSTEM_TIME.</summary>
+        public bool AnotherTime;
         /// <summary>Why a table of another database or a linked server is not this snapshot's.</summary>
         public string? Elsewhere;
         /// <summary>A table named in FROM that the snapshot does not hold at all: created since it was read, or mistyped.</summary>
@@ -228,6 +230,10 @@ public static class ResultSources
         var sources = new List<From>();
         var notes = new Notes();
         foreach (var t in qs.FromClause?.TableReferences ?? []) Flatten(t, ctes, index, database, sources, notes);
+        // An old version of a row stands under the key of the current one.
+        if (notes.AnotherTime) return new Set(null, "the query may read rows as they were at another time, not as they are now");
+        if (qs.GroupByClause is { } by && (by.GroupByOption != GroupByOption.None || by.GroupingSpecifications.Any(g => g is not ExpressionGroupingSpecification)))
+            return new Set(null, "ROLLUP, CUBE and GROUPING SETS show NULL where the row has a value");
         // Exact or nothing: the snapshot cannot tell which schema SQL Server picks for the name.
         if (notes.Ambiguous != null)
             return new Set(null, $"table {notes.Ambiguous} exists in more than one schema (ambiguous schema — qualify the table name)");
@@ -284,7 +290,7 @@ public static class ResultSources
 
     /// <summary>
     /// At most one of the sources reading table <paramref name="id"/> is named by the select list (completion Phase 2 slice
-    /// 1c, as <c>ResultShape</c> decides it on tokens): <c>SELECT e.* FROM emp e JOIN emp m ON m.id = e.manager_id</c>
+    /// 1c, as <c>ResultProof</c> decides it on tokens): <c>SELECT e.* FROM emp e JOIN emp m ON m.id = e.manager_id</c>
     /// shows e's row whatever the joins do, so the key names the row shown. <c>*</c> and an unqualified column may be any
     /// source's; a subquery in an expression has its own tables and gives no origin.
     /// </summary>
@@ -359,6 +365,7 @@ public static class ResultSources
                 return;
             case NamedTableReference n:
             {
+                notes.AnotherTime |= n.TemporalClause != null;
                 var so = n.SchemaObject;
                 var name = so.BaseIdentifier.Value;
                 var exposed = n.Alias?.Value ?? name;

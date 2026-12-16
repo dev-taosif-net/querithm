@@ -20,9 +20,18 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
 {
     const string Own = "q_rightrow";
 
-    sealed class Opened(TestHost host, DbConnection connection, RightRow check, Func<Task> drop) : IAsyncDisposable
+    sealed class Opened(TestHost host, DbConnection connection, RightRow check, string session, Func<Task> drop) : IAsyncDisposable
     {
         public RightRow Check => check;
+        public DbConnection Connection => connection;
+        public string Session => session;
+        public async Task<(string Id, ResultEditInfo? Edit)> Run(string sql)
+        {
+            var r = await host.RunAsync(session, sql);
+            return (r.ExecutionId, host.Notifier.Of<QueryResultSetEvent>().FirstOrDefault(e => e.ExecutionId == r.ExecutionId)?.Edit);
+        }
+        public Task<GridApplyResult> Apply(GridPatchParams p) => host.Rpc.DataApplyPatch(p);
+        public Task<RowTokensResult> Tokens(RowTokensParams p) => host.Rpc.DataRowTokens(p);
         public async ValueTask DisposeAsync()
         {
             await connection.DisposeAsync();
@@ -73,12 +82,12 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
                 try { await Exec(c, sql); }
                 catch (DbException) when (sql.StartsWith("DROP", StringComparison.Ordinal)) { /* not there */ }
         }
-        string[] drop = oracle ? ["DROP VIEW nv", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
+        string[] drop = oracle ? ["DROP VIEW nv", "DROP TABLE kw PURGE", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
             : [engine is "pg" or "pg17" ? $"DROP DATABASE IF EXISTS {Own} WITH (FORCE)" : engine == "crdb" ? $"DROP DATABASE IF EXISTS {Own} CASCADE" : $"DROP DATABASE IF EXISTS {Own}"];
         await Admin(oracle ? drop : [.. drop, $"CREATE DATABASE {Own}"]);
         var database = oracle ? profile.DatabaseDefault! : Own;
         var connection = await provider.OpenAsync(profile, secret, database, null, default);
-        foreach (var sql in RightRow.Setup(oracle ? "VARCHAR2(50)" : "VARCHAR(50)").Append("CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1").Concat(engine is "mssql" or "oracle" ? ["CREATE SYNONYM emp_syn FOR emp"] : []).Concat(more)) await Exec(connection, sql);
+        foreach (var sql in RightRow.Setup(oracle ? "VARCHAR2(50)" : "VARCHAR(50)").Append("CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1").Concat(engine is "mssql" or "oracle" ? ["CREATE SYNONYM emp_syn FOR emp"] : []).Concat(RightRow.More(engine is "pg17" ? "pg" : engine)).Concat(more)) await Exec(connection, sql);
 
         var h = new TestHost(provider);
         var p = await h.Rpc.ProfileSave(profile with { DatabaseDefault = database });
@@ -88,7 +97,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
         Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
         Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
-        return new Opened(h, connection, new RightRow(provider, connection, snap), () => Admin(engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+        return new Opened(h, connection, new RightRow(provider, connection, snap), sid, () => Admin(engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
@@ -108,7 +117,55 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         await using var o = await OpenAsync(engine);
         var watch = System.Diagnostics.Stopwatch.StartNew();
         o.Check.CheckRandom(engine == "pg17" ? "pg" : engine, Seed, Count, Count / 100, output.WriteLine);
+        await o.Check.ApplyRandomAsync(engine == "pg17" ? "pg" : engine, Seed, 40, o.Run, o.Apply, o.Tokens, o.Session, output.WriteLine);
         output.WriteLine($"{watch.Elapsed.TotalSeconds:F1} s");
+    }
+
+    /// <summary>
+    /// Old versions of a row stand under the current row's key: none is ever editable (review of b789da7). The version read is one
+    /// from before an update, so that a cell taken for the current row's shows another value than the table has.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    [InlineData("crdb")]
+    [InlineData("mssql")]
+    public async Task Rows_of_another_time_are_never_editable(string engine)
+    {
+        string[] make = engine switch
+        {
+            "mariadb" => ["CREATE TABLE old_emp (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL) WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME (PARTITION p_hist HISTORY, PARTITION p_cur CURRENT)"],
+            "mssql" => ["CREATE TABLE old_emp (id INT NOT NULL PRIMARY KEY, name VARCHAR(50) NOT NULL, f DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, t DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL, PERIOD FOR SYSTEM_TIME (f, t)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.old_emp_history))"],
+            _ => ["CREATE TABLE old_emp (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL)"],
+        };
+        await using var o = await OpenAsync(engine, [.. make, "INSERT INTO old_emp (id, name) VALUES (1, 'before')"]);
+        await Task.Delay(1500);
+        string at;
+        await using (var cmd = o.Connection.CreateCommand())
+        {
+            cmd.CommandText = engine switch { "crdb" => "SELECT cluster_logical_timestamp()::string", "mssql" => "SELECT CONVERT(varchar(30), SYSUTCDATETIME(), 121)", _ => "SELECT CAST(NOW(6) AS CHAR)" };
+            at = (string)(await cmd.ExecuteScalarAsync())!;
+        }
+        await Task.Delay(1500);
+        await Exec(o.Connection, "UPDATE old_emp SET name = 'after' WHERE id = 1");
+        string[] old = engine switch
+        {
+            "mariadb" => ["SELECT * FROM old_emp FOR SYSTEM_TIME ALL", $"SELECT id, name FROM old_emp FOR SYSTEM_TIME AS OF TIMESTAMP '{at}'", "SELECT e.id, e.name FROM emp x JOIN old_emp FOR SYSTEM_TIME ALL e ON x.id = 101", "SELECT * FROM old_emp PARTITION (p_hist)", "SELECT d.id, d.name FROM (SELECT * FROM old_emp FOR SYSTEM_TIME ALL) d"],
+            "tidb" => [$"SELECT * FROM old_emp AS OF TIMESTAMP '{at}'", $"SELECT o.id, o.name FROM old_emp o AS OF TIMESTAMP '{at}'"],
+            "crdb" => [$"SELECT * FROM old_emp AS OF SYSTEM TIME {at}", $"SELECT id, name FROM old_emp AS OF SYSTEM TIME {at} WHERE id = 1"],
+            _ => ["SELECT id, name FROM old_emp FOR SYSTEM_TIME ALL", $"SELECT e.id, e.name FROM dbo.old_emp FOR SYSTEM_TIME AS OF '{at}' AS e", "SELECT id, name FROM old_emp GROUP BY ROLLUP (id, name)"],
+        };
+        var shown = 0;
+        foreach (var sql in old)
+        {
+            var v = o.Check.Check(sql, now: true);
+            Assert.True(v.Ran, $"{sql}: {v.Reason}");
+            Assert.False(v.Editable, $"{sql}: {v.Wrong ?? "right by luck"}");
+            shown++;
+        }
+        output.WriteLine($"{engine}: {shown} statements read another time, none editable");
+        var now = o.Check.Check("SELECT id, name FROM old_emp", now: true);
+        Assert.True(now is { Editable: true, Wrong: null }, now.Wrong ?? now.Reason);
     }
 
     const string Family = "pg17 crdb";
@@ -183,9 +240,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             var sql = (string)w[1];
             var v = o.Check.Check(sql);
             Assert.True(v.Ran, $"{sql}: {v.Reason}");
+            // Refused, or the column that showed another row's value is locked.
             Assert.True(v.Wrong == null, $"{sql}: {v.Wrong}");
-            // SQL Server's and Oracle's origins are predicted: the other columns are locked, the table's own may stay editable.
-            Assert.False(v.Editable && engine is not ("mssql" or "oracle"), $"{sql}: editable");
         });
         // What the allow-list is for.
         var one = o.Check.Check("SELECT m.* FROM emp e JOIN emp m ON m.id = e.mgr");

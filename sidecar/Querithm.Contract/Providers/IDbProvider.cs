@@ -150,10 +150,12 @@ public interface IDbProvider
 
     /// <summary>
     /// Phase D4 S10: the state of the connection a batch runs on that <see cref="ResultOrigins"/> depends on, read once
-    /// when the result set starts (Oracle: the session's current schema, where an unqualified table name is looked up);
-    /// null elsewhere. Must not touch the connection's network: it reads what the provider already knows of it.
+    /// when the result set starts (Oracle: the session's current schema, where an unqualified table name is looked up; SQLite: the
+    /// temporary views, when <paramref name="columns"/> name a table; DuckDB: the current database and schema, and which of
+    /// <paramref name="batchText"/>'s tables a temporary one hides); null elsewhere. Must not touch the connection's network,
+    /// nor begin anything the user's statement had not: it reads what the provider already knows of it.
     /// </summary>
-    string? OriginScope(DbConnection connection) => null;
+    string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText) => null;
 
     /// <summary>
     /// Phase D4 S11: the schema a tab's unqualified names resolve to when the engine has no fixed default schema but the

@@ -19,10 +19,10 @@ public sealed record PatchStatement(PatchStatementKind Kind, int Row, string Sql
 /// </summary>
 public static class PatchBuilder
 {
-    public static List<PatchStatement> Build(IDataEditDialect d, ResultEditInfo edit, GridPatchParams p, bool force)
+    public static List<PatchStatement> Build(IDataEditDialect d, ResultEditInfo edit, GridPatchParams p, bool force, string? database = null)
     {
         if (!edit.Editable || edit.Schema == null || edit.Table == null) throw QuerithmException.Invalid(edit.Reason ?? "This result set is read-only.");
-        var table = $"{d.Quote(edit.Schema)}.{d.Quote(edit.Table)}";
+        var table = d.TableName(database, edit.Schema, edit.Table);
         var byName = edit.Columns.Where(c => c.Column != null).GroupBy(c => c.Column!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
         var keyCols = edit.KeyColumns.Select(k => byName.TryGetValue(k, out var c) ? c : throw QuerithmException.Invalid($"Key column {k} is not in the result.")).ToArray();
         var list = new List<PatchStatement>();

@@ -69,7 +69,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         return new Target(session, current);
     }
 
-    static string TableName(IDataEditDialect d, ResultEditInfo e) => $"{d.Quote(e.Schema!)}.{d.Quote(e.Table!)}";
+    static string TableName(IDataEditDialect d, Session s, ResultEditInfo e) => d.TableName(s.Database, e.Schema!, e.Table!);
 
     // ---------------------------------------------------------------------------------------------- tokens
 
@@ -157,7 +157,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var on = keyCols.Select((c, k) => $"t.{d.Quote(c.Column!)} = v.k{k}")
             .Concat(expectCols.Select((c, k) => d.NullSafeEquals($"t.{d.Quote(c.Column!)}", $"v.e{k}")));
         var token = edit.TokenKind != null ? d.TokenText("t", edit.TokenColumn!) : "''";
-        cmd.CommandText = $"SELECT v.qi, {token} FROM {TableName(d, edit)} t JOIN {d.ValuesRelation(tuples, names, "v")} ON {string.Join(" AND ", on)}";
+        cmd.CommandText = $"SELECT v.qi, {token} FROM {TableName(d, session, edit)} t JOIN {d.ValuesRelation(tuples, names, "v")} ON {string.Join(" AND ", on)}";
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -172,7 +172,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     {
         var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
         var d = session.Provider.DataEdit;
-        var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts);
+        var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts, session.Database);
         var notes = Notes(edit, p);
         var header = new StringBuilder($"-- Changes to {CommentText.Safe($"{edit.Schema}.{edit.Table} ({session.Profile.Name}{(session.Database != null ? " · " + session.Database : "")})")}.\n");
         header.Append("-- Preview only: the values are sent as parameters, never inlined, and everything runs in one transaction.");
@@ -213,7 +213,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     {
         var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
         var d = session.Provider.DataEdit;
-        var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts);
+        var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts, session.Database);
         if (statements.Count == 0) return new GridApplyResult { Ok = true };
 
         if (session.TxState != TxState.None && !session.Provider.Transactions.Traits.Savepoints) throw NoSavepoints(session);
@@ -516,7 +516,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 d.AddValue(cmd, i, keyCols[i].Type, key[i]);
                 where.Add($"{d.Quote(keyCols[i].Column!)} = {d.TypedPlaceholder(i, keyCols[i].Type)}");
             }
-            cmd.CommandText = $"SELECT {string.Join(", ", cols.Select(c => d.ValueText(d.Quote(c.Column!), c.Type)))} FROM {TableName(d, edit)} WHERE {string.Join(" AND ", where)}";
+            cmd.CommandText = $"SELECT {string.Join(", ", cols.Select(c => d.ValueText(d.Quote(c.Column!), c.Type)))} FROM {TableName(d, session, edit)} WHERE {string.Join(" AND ", where)}";
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await r.ReadAsync(ct).ConfigureAwait(false)) return null;
             var row = new Dictionary<string, GridValue>(StringComparer.Ordinal);

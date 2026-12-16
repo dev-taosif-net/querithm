@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Sqlite;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Providers.Sqlite;
 
@@ -80,18 +81,24 @@ public sealed class SqliteProvider : IDbProvider
     public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) =>
         throw new ArgumentException("A SQLite database is picked with the file dialog, not read from a connection string.");
 
-    /// <summary>One table read twice (one base table for every alias), a compound SELECT (the leftmost table for every column), or a view (the tables under it).</summary>
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => SqliteResultShape.EditRefusal(batchText, snapshot);
+    /// <summary>
+    /// The statement is not one whose rows the text proves to be a table's (<see cref="ResultProof"/>): SQLite names one base table
+    /// for every alias, the leftmost query's for a compound SELECT, and the tables under a view.
+    /// </summary>
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => SqliteResultShape.Read(batchText, snapshot).Refusal;
 
     /// <summary>
-    /// The views the connection sees when a result set starts, one "schema name" a line, temp's too: a statement that reads
-    /// one is refused (<see cref="ResultEditRefusal"/>), and the cached metadata may not hold a view made a moment ago or a
-    /// temporary one that hides a table. Read from the connection's own schema tables: no file is opened for it.
+    /// The session's temporary views, one name a line: a name without a schema means such a view before the table it hides, the
+    /// driver names the tables under it, and no metadata lists it. (A view of the file that the metadata does not hold yet
+    /// needs no look: its tables are not the ones the text names.) Read only when the result has a table's column, and from the
+    /// temp schema alone: reading main's (until 2026-12-16) opened a read snapshot in a transaction the user had only begun, so
+    /// that a later INSERT failed with "database is locked", and waited a second time for a locked file.
     /// </summary>
-    public string? OriginScope(DbConnection connection)
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText)
     {
+        if (!columns.Any(c => !string.IsNullOrEmpty(c.BaseTableName))) return null;
         using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT 'temp ' || name FROM temp.sqlite_schema WHERE type = 'view' UNION ALL SELECT 'main ' || name FROM main.sqlite_schema WHERE type = 'view'";
+        cmd.CommandText = "SELECT name FROM temp.sqlite_schema WHERE type = 'view'";
         using var reader = cmd.ExecuteReader();
         var views = new System.Text.StringBuilder();
         while (reader.Read()) views.Append(reader.GetString(0)).Append('\n');
@@ -106,12 +113,18 @@ public sealed class SqliteProvider : IDbProvider
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
         if (snapshot == null) return TracedOrigins.None;
-        if (scope is { Length: > 0 } && SqliteResultShape.EditRefusal(batchText, snapshot with { Objects = [.. snapshot.Objects.Where(o => o.Kind == ObjectKind.Table), .. Views(scope)] }) is { } view)
-            return new TracedOrigins(null, view);
+        if (scope == null && columns.Any(c => !string.IsNullOrEmpty(c.BaseTableName))) return new TracedOrigins(null, "the session's temporary views could not be read, and one of them may hide a table of this query");
+        var hiding = scope is { Length: > 0 } ? scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
+        return SqliteResultShape.Read(batchText, snapshot, hiding).Keep(Named(columns, snapshot), [.. columns.Select(c => new DriverColumn(c.BaseCatalogName, c.BaseTableName, null))]);
+    }
+
+    /// <summary>The origins the driver names.</summary>
+    static TracedOrigins Named(IReadOnlyList<DbColumn> columns, SchemaSnapshot snapshot)
+    {
         var origins = new ColumnOrigin?[columns.Count];
         // A table SQLite named but the snapshot does not hold, or a column it does not list (created or altered since it
         // was read): newer metadata traces it. A name in both main and temp never does.
-        string? missing = null, twice = null, through = null;
+        string? missing = null, twice = null;
         for (var i = 0; i < columns.Count; i++)
         {
             var table = columns[i].BaseTableName;
@@ -124,19 +137,13 @@ public sealed class SqliteProvider : IDbProvider
             if (matches.Count == 2) twice ??= $"table {table} exists in more than one schema (main and temp), so its rows cannot be told apart";
             // sqlite_master and its kin are SQLite's own, and an attached database's tables are another file's: no snapshot
             // of this database lists them.
-            // A table the text does not name comes through a view the snapshot does not hold yet (ResultEditRefusal names one it does).
-            else if (!own && !SqliteResultShape.Names(batchText, table)) through ??= table;
             else if (matches.Count == 0) { if (!own && !Attached(columns[i])) missing ??= table; }
             else if (matches[0].Columns?.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.OrdinalIgnoreCase))?.Name is { } name) origins[i] = new ColumnOrigin(matches[0].Id, name);
             // rowid and its aliases are not listed columns: nothing newer metadata would add.
             else if (!RowIdNames.Contains(column)) missing ??= table;
         }
-        if (through != null) return new TracedOrigins(null, $"the rows of {through} come through a view", Stale: true);
         return missing != null ? new TracedOrigins(origins, $"{missing} is not in this database's cached metadata as the file has it now", Stale: true) : new TracedOrigins(origins, twice);
     }
-
-    static IEnumerable<SnapObject> Views(string scope) =>
-        scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => l.Length > 5).Select(l => new SnapObject { Schema = l[..4], Name = l[5..], Kind = ObjectKind.View });
 
     static readonly HashSet<string> RowIdNames = new(["rowid", "oid", "_rowid_"], StringComparer.OrdinalIgnoreCase);
 

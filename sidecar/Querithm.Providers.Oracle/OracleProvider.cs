@@ -229,7 +229,7 @@ public sealed class OracleProvider : IDbProvider
     public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) => OracleConnectionStrings.Parse(connectionString, basis);
 
     /// <summary>The connection's current schema as last read (<see cref="OracleSessionSchema"/>): where an unqualified name is looked up.</summary>
-    public string? OriginScope(DbConnection connection) => OracleSessionSchema.Of(connection);
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText) => OracleSessionSchema.Of(connection);
 
     /// <summary>
     /// D4 S10: predicted from the statement's tokens and the snapshot (<see cref="OracleResultSources"/>): ODP.NET's schema

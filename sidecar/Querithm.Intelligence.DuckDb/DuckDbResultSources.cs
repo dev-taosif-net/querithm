@@ -32,12 +32,56 @@ public static class DuckDbResultSources
     /// <see cref="Predict"/> with the reason when nothing is predicted, and whether newer metadata may change that: a
     /// table is not in the snapshot, or the result's columns are not the ones the snapshot lists.
     /// </summary>
-    public static TracedOrigins Trace(string statement, SchemaSnapshot snapshot, string defaultSchema, IReadOnlyList<string> resultNames)
+    /// <param name="session">What the connection's names meant when it ran; null: not known, so a name in several schemas is not resolved.</param>
+    public static TracedOrigins Trace(string statement, SchemaSnapshot snapshot, string defaultSchema, IReadOnlyList<string> resultNames, Session? session = null) =>
+        ResultTracer.Trace(Read(statement), new TraceRules { NotRead = NotRead, Resolve = item => session == null ? Source(snapshot, item, defaultSchema) : Source(snapshot, item, session) }, resultNames);
+
+    static StatementScope Read(string statement)
     {
         var code = Code(statement);
         while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
-        return ResultTracer.Trace(StatementScope.Read(code, DuckDbLanguageService.RulesFor("main")),
-            new TraceRules { NotRead = NotRead, Resolve = item => Source(snapshot, item, defaultSchema) }, resultNames);
+        return StatementScope.Read(code, DuckDbLanguageService.RulesFor("main"));
+    }
+
+    /// <summary>
+    /// The state of a connection its statements' names depend on. Measured on 1.5.6: a bare name is the temporary table of that
+    /// name, else the search path's first that has it (<c>USE s</c>: s, then main); <c>schema.t</c> is in the current database,
+    /// which <c>USE m</c> makes an attached one.
+    /// </summary>
+    /// <param name="Database">current_database().</param>
+    /// <param name="Schema">current_schema().</param>
+    /// <param name="OneSchema">The search path names one schema at most.</param>
+    /// <param name="Hidden">The statement's bare table names that a temporary table or view has.</param>
+    public sealed record Session(string Database, string Schema, bool OneSchema, IReadOnlySet<string> Hidden)
+    {
+        public string Write() => string.Join('\0', [Database, Schema, OneSchema ? "1" : "0", .. Hidden]);
+
+        public static Session? Parse(string? text) =>
+            text?.Split('\0') is [var database, var schema, var one, .. var hidden] ? new Session(database, schema, one == "1", hidden.ToHashSet(StringComparer.OrdinalIgnoreCase)) : null;
+    }
+
+    /// <summary>The bare names of the tables a result's columns may come from: what a temporary table may hide.</summary>
+    public static IReadOnlyCollection<string> BareTables(string statement)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var operand in Read(statement).Structure.Levels[0].Operands)
+            foreach (var item in operand.Items)
+                if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 }) names.Add(item.Name!);
+        return names;
+    }
+
+    static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, Session session)
+    {
+        var names = StringComparer.OrdinalIgnoreCase;
+        // database.schema.table says it all; anything shorter is read in the session's current database.
+        if (item.Chain.Count < 3 && !names.Equals(session.Database, snapshot.Database))
+            return new TraceSource(null, Why: $"the session uses database {session.Database} (USE), not this tab's — write {snapshot.Database}.schema.{item.Name} to edit it");
+        if (item.Chain.Count > 1) return Source(snapshot, item, session.Schema);
+        if (session.Hidden.Contains(item.Name!)) return new TraceSource(null, Why: $"a temporary table or view hides {item.Name} — write it with its schema to edit the table of that name");
+        bool Has(string schema) => snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View && names.Equals(o.Name, item.Name) && names.Equals(o.Schema, schema));
+        // After USE s a name s does not have is main's — unless s has got it since the metadata was read.
+        if (!session.OneSchema || !Has(session.Schema) && Has("main")) return new TraceSource(null, Why: $"which schema's {item.Name} the search path reaches is not known — write it with its schema ({item.Name} alone is not enough)");
+        return Source(snapshot, item, session.Schema, exact: true);
     }
 
     /// <summary>
@@ -45,7 +89,8 @@ public static class DuckDbResultSources
     /// snapshot's database, where Apply writes schema.table — is this snapshot's. Another catalog (temp included, whose
     /// tables the snapshot files under schema "temp") is not.
     /// </summary>
-    static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, string defaultSchema)
+    /// <param name="exact">The default schema is where a bare name is looked up: known, not assumed.</param>
+    static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, string defaultSchema, bool exact = false)
     {
         var names = StringComparer.OrdinalIgnoreCase;
         if (item.Chain.Count > 3 || (item.Chain.Count == 3 && !names.Equals(item.Catalog, snapshot.Database))) return new TraceSource(null, Why: NotRead);
@@ -54,7 +99,7 @@ public static class DuckDbResultSources
         // Which schema a bare name reaches is the session's state (USE s, and temp comes first: measured), which the driver does
         // not report: a name in several schemas is not resolved, as on SQL Server. Before, after `USE s2` the rows of s2.emp
         // were editable as main.emp's.
-        if (item.Schema == null && named.Count > 0 && snapshot.Objects.Any(o => names.Equals(o.Name, table) && !names.Equals(o.Schema, schema) && o.Kind is ObjectKind.Table or ObjectKind.View))
+        if (!exact && item.Schema == null && named.Count > 0 && snapshot.Objects.Any(o => names.Equals(o.Name, table) && !names.Equals(o.Schema, schema) && o.Kind is ObjectKind.Table or ObjectKind.View))
             return new TraceSource(null, Why: $"table {table} exists in more than one schema — write it with its schema ({schema}.{table})");
         var tables = named.Where(o => o.Kind == ObjectKind.Table && o.Columns != null).Take(2).ToList();
         if (tables.Count == 1)
@@ -69,7 +114,7 @@ public static class DuckDbResultSources
 
     /// <summary>Why the result of this statement cannot be edited whatever its origins say: one table read twice, a set operator, another catalog's table; or null.</summary>
     public static string? EditRefusal(string statement, SchemaSnapshot? snapshot) =>
-        ResultShape.EditRefusal(Code(statement), DuckDbLanguageService.RulesFor("main"), ResultShape.Tracing.Predicted) ?? OtherCatalogRefusal(statement, snapshot);
+        ResultProof.Read(Code(statement), DuckDbLanguageService.RulesFor("main"), ResultProof.Tracing.Predicted).Refusal ?? OtherCatalogRefusal(statement, snapshot);
 
     /// <summary>
     /// Why the result cannot be edited when it reads <c>catalog.schema.table</c> of another catalog than the session's (the

@@ -82,9 +82,50 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => DuckDbResultSources.EditRefusal(batchText, snapshot);
 
     /// <summary>The driver reports no base table or column: origins are predicted from the statement's tokens.</summary>
-    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        snapshot == null || resultInBatch != 0 ? TracedOrigins.None
-            : DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList());
+    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
+    {
+        if (snapshot == null || resultInBatch != 0) return TracedOrigins.None;
+        var session = DuckDbResultSources.Session.Parse(scope);
+        var traced = DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList(), session);
+        return session == null && traced.Columns != null ? new TracedOrigins(null, "the session's current schema could not be read, so which table this query read is not known") : traced;
+    }
+
+    /// <summary>Bare table names one result asks the temp schema for; a statement with more is not traced.</summary>
+    const int MaxProbes = 16;
+
+    /// <summary>
+    /// Where the statement's names were looked up (<see cref="DuckDbResultSources.Session"/>), asked of the connection itself: USE, SET
+    /// search_path and temporary tables are its own state, and the metadata may be older than they are. A temporary table is
+    /// asked for by name (about 2 ms when there is none; listing duckdb_tables() took 119 ms in a database of 5,000 tables): a
+    /// name that is not found fails while the query is bound, which leaves the user's transaction as it was (measured).
+    /// </summary>
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText)
+    {
+        var names = DuckDbResultSources.BareTables(batchText);
+        if (names.Count > MaxProbes) return null;
+        string database, schema, path;
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = "SELECT current_database(), current_schema(), current_setting('search_path')";
+            using var r = cmd.ExecuteReader();
+            if (!r.Read()) return null;
+            (database, schema, path) = (r.GetString(0), r.GetString(1), r.IsDBNull(2) ? "" : r.GetString(2));
+        }
+        var hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in names)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"SELECT * FROM temp.main.{DuckDbTokenizer.Quote(name)} LIMIT 0";
+            try
+            {
+                using var r = cmd.ExecuteReader();
+                hidden.Add(name);
+            }
+            // No such temporary table. (The driver gives a prepare error no type; any other failure leaves the scope unread, which refuses.)
+            catch (DuckDBException e) when (e.Message.StartsWith("Catalog Error", StringComparison.Ordinal)) { }
+        }
+        return new DuckDbResultSources.Session(database, schema, !path.Contains(','), hidden).Write();
+    }
 
     /// <summary>Exactly the granted file in exactly its mode, or a private in-memory database, under the policy (DuckDbInstances).</summary>
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)

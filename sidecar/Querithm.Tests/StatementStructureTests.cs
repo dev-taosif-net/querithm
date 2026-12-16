@@ -406,7 +406,7 @@ public class StatementStructureTests
             }
         for (var i = 0; i < code.Count; i++) s.ClauseAt(i);
         // The two readers of slice 1c run on whatever is typed, too.
-        ResultShape.EditRefusal(code, Rules[engine], ResultShape.Tracing.ByTable, selectListTraced: true);
+        foreach (var tracing in Enum.GetValues<ResultProof.Tracing>()) ResultProof.Read(code, Rules[engine], tracing);
         ResultTracer.Trace(scope, new TraceRules { NotRead = "no", Resolve = _ => TraceSource.Opaque }, []);
     }
 

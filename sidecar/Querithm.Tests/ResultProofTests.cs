@@ -1,0 +1,287 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.Oracle;
+using Querithm.Intelligence.PgSql;
+using Querithm.Intelligence.PgSql.Structure;
+using Querithm.Intelligence.Sqlite;
+using Querithm.Providers.DuckDb;
+using Querithm.Providers.MySql;
+using Querithm.Providers.Postgres;
+using Querithm.Providers.Postgres.CockroachDb;
+using Querithm.Providers.Sqlite;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// <see cref="ResultProof"/>: which columns of a result the statement's text proves to be one row of one table. The engines
+/// themselves judge the same in <see cref="RightRow"/> (random statements, and the ones that once wrote a wrong row).
+/// </summary>
+public sealed class ResultProofTests
+{
+    const string Twice = "the same table (emp) appears more than once in the query",
+        Subquery = "its columns come through a subquery or CTE in FROM, and the server does not say which table's",
+        Beside = "the query reads a LATERAL subquery, whose columns may be those of a table beside it",
+        Changes = "the statement also changes rows, so the ones shown may be as they were before it",
+        Rollup = "ROLLUP, CUBE and GROUPING SETS show NULL where the row has a value";
+
+    static SnapObject Table(long id, string name, params string[] columns) => new()
+    {
+        Id = id, Schema = "main", Name = name, Kind = ObjectKind.Table,
+        Columns = [.. columns.Select((c, i) => new SnapColumn { Name = c, Type = "int", Pk = i == 0, Ordinal = i + 1 })],
+    };
+
+    static readonly SchemaSnapshot Snap = new()
+    {
+        ProfileId = "p", Database = "main", Status = SnapshotStatus.Fresh, Fks = [],
+        Objects = [Table(1, "emp", "id", "name", "mgr"), Table(2, "dept", "id", "title", "head"), new SnapObject { Id = 3, Schema = "main", Name = "v_emp", Kind = ObjectKind.View }],
+    };
+
+    /// <summary>What each engine whose driver names a table through a subquery takes from it (<see cref="ResultProof.Describe"/>).</summary>
+    static IEnumerable<(string Engine, string Proof)> Proofs(string sql)
+    {
+        yield return ("postgres", PgResultShape.Read(sql).Describe());
+        yield return ("cockroachdb", PgResultShape.ReadCockroach(sql, null).Describe());
+        yield return ("sqlite", SqliteResultShape.Read(sql).Describe());
+    }
+
+    static ResultProof MySql(string sql) =>
+        ResultProof.Read([.. Querithm.Intelligence.MySql.MySqlTokenizer.Tokenize(sql).Select(Querithm.Intelligence.MySql.MySqlCompletion.ToPg).Where(t => !t.IsTrivia)], StatementStructureTests.Rules["mysql"], ResultProof.Tracing.ByAlias);
+
+    static readonly Dictionary<string, IDbProvider> Drivers = new()
+    {
+        ["postgres"] = new PostgresProvider(), ["cockroachdb"] = new CockroachDbProvider(), ["mysql"] = new MySqlProvider(), ["tidb"] = new TiDbProvider(), ["sqlite"] = new SqliteProvider(),
+    };
+
+    static void Refused(string sql, string reason, params string[] engines)
+    {
+        foreach (var engine in engines.Length > 0 ? engines : [.. Drivers.Keys]) Assert.Equal((engine, reason), (engine, Drivers[engine].ResultEditRefusal(sql, 0, null)));
+    }
+
+    /// <summary>
+    /// A computed column is locked whatever the driver says: PostgreSQL and SQLite trace <c>(m.name)</c>, and PostgreSQL
+    /// <c>name::varchar(50)</c>, to the column itself.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT e.id, (m.name) FROM emp e JOIN emp m ON m.id = e.mgr", "emp, -")]
+    [InlineData("SELECT e.id, upper(m.name) AS boss FROM emp e JOIN emp m ON m.id = e.mgr", "emp, -")]
+    [InlineData("SELECT e.id, (name) FROM emp e JOIN emp m ON m.id = e.mgr", "emp, -")]
+    [InlineData("SELECT e.*, m.name || '!' AS x, current_timestamp FROM emp e JOIN emp m ON m.id = e.mgr", "emp*, -, -")]
+    [InlineData("SELECT e.id, e.mgr IS DISTINCT FROM m.mgr AS moved, e.name FROM emp e JOIN emp m ON m.id = e.mgr", "emp, -, emp")]
+    [InlineData("SELECT e.id, lag(e.name) OVER (ORDER BY e.id) AS b, first_value(m.name) OVER (PARTITION BY m.id) FROM emp e JOIN emp m ON m.id = e.mgr", "emp, -, -")]
+    [InlineData("SELECT q.id FROM emp e JOIN emp m ON m.id = e.mgr", ResultProof.NotRead)] // a qualifier that names nothing here
+    [InlineData("SELECT d.id, d.name FROM (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) d", Twice)]
+    [InlineData("SELECT d.id FROM (SELECT id FROM emp) d JOIN emp e ON e.id = d.id", "emp")]
+    [InlineData("SELECT d.id, e.name FROM (SELECT id FROM emp) d JOIN emp e ON e.id = d.id", Twice)]
+    [InlineData("WITH x AS (SELECT id FROM emp) SELECT x.id, e.name FROM emp e JOIN x ON x.id = e.id", Twice)]
+    [InlineData("WITH x AS (SELECT id, name FROM emp) SELECT a.id, b.name FROM x a JOIN x b ON b.id > a.id", Twice)]
+    [InlineData("WITH x AS (SELECT id, name FROM emp), y AS (SELECT * FROM x) SELECT y.* FROM y", "emp*")]
+    [InlineData("WITH x (a, b) AS (SELECT id, name FROM emp) SELECT a, b FROM x", "emp, emp")]
+    [InlineData("WITH x AS (SELECT id FROM emp) SELECT e.* FROM emp e WHERE e.id IN (SELECT id FROM x)", "emp*")]
+    [InlineData("SELECT e.id FROM emp e NATURAL JOIN emp m", "emp")]
+    [InlineData("SELECT e.id, d.name FROM emp e LEFT JOIN emp m ON m.id = e.mgr LEFT JOIN LATERAL (SELECT m.name) d ON true", "emp, -")]
+    [InlineData("SELECT e.id, d.boss FROM emp e JOIN emp m ON m.id = e.mgr CROSS JOIN LATERAL (SELECT m.name AS boss) d", "emp, -")]
+    [InlineData("SELECT d.name FROM emp e LEFT JOIN LATERAL (SELECT e.name) d ON e.id > 2", Beside)] // NULL by e.name's origin where the join found nothing
+    [InlineData("SELECT e.id, e.name FROM emp e LEFT JOIN LATERAL (SELECT title FROM dept) d ON true", "emp, emp")]
+    [InlineData("SELECT e.id, (last) FROM emp e JOIN (SELECT id AS k, name AS last FROM emp) m ON m.k = e.mgr", "emp, -")]
+    [InlineData("SELECT e.id, first::varchar(50) FROM emp e JOIN (SELECT id AS k, name AS first FROM emp) m ON m.k = e.mgr", "emp, -", "postgres cockroachdb")]
+    [InlineData("SELECT e.id, CASE WHEN true THEN last END AS n FROM emp e JOIN (SELECT id AS k, name AS last FROM emp) m ON m.k = e.mgr", "emp, -")]
+    [InlineData("SELECT m.name AS select, e.id FROM emp e JOIN emp m ON m.id = e.mgr", Twice, "postgres cockroachdb")]
+    [InlineData("SELECT a.id, b.name FROM emp a JOIN (TABLE emp) b ON b.id = a.mgr", "emp, -", "postgres cockroachdb")]
+    [InlineData("WITH u AS (UPDATE emp SET mgr = mgr RETURNING id AS k, name) SELECT e.id, u.name FROM emp e JOIN u ON u.k = e.mgr", Changes, "postgres cockroachdb")]
+    [InlineData("SELECT e.id, e.name FROM emp e JOIN emp e ON true", ResultProof.NotRead)] // two items of one alias
+    [InlineData("SELECT e.id FROM emp e FROB x JOIN emp m ON m.id = e.mgr", ResultProof.NotRead)] // not read to the end
+    [InlineData("SELECT e.* FROM emp e JOIN (SELECT head, count(*) AS n FROM dept GROUP BY head) x ON x.head = e.id", "emp*")]
+    [InlineData("SELECT e.*, x.n FROM emp e JOIN (SELECT mgr, count(*) AS n FROM emp GROUP BY mgr) x ON x.mgr = e.id", "emp*, -", "postgres cockroachdb")]
+    [InlineData("SELECT id, name FROM emp GROUP BY ROLLUP (id, name)", Rollup, "postgres cockroachdb")]
+    [InlineData("SELECT d.id, d.name FROM (SELECT id, name FROM emp GROUP BY GROUPING SETS ((id, name), (id))) d", Rollup, "postgres cockroachdb")]
+    [InlineData("WITH a AS (SELECT * FROM emp), b AS (SELECT x.* FROM a x, a y), c AS (SELECT x.* FROM b x, b y) SELECT * FROM c", "emp*")]
+    [InlineData("(SELECT e.id FROM emp e)", "emp")]
+    public void Each_column_is_the_table_use_it_is_proven_to_be(string sql, string proof, string engines = "postgres cockroachdb sqlite")
+    {
+        foreach (var (engine, shown) in Proofs(sql)) if (engines.Split(' ').Contains(engine)) Assert.Equal((engine, proof), (engine, shown));
+    }
+
+    /// <summary>
+    /// A comma after a join's condition starts another table, whatever the columns before it are called (review of b789da7: the
+    /// FROM list was taken to end at the column, and the second table's status was written into the first's row).
+    /// </summary>
+    [Theory]
+    [InlineData("group")]
+    [InlineData("order")]
+    [InlineData("limit")]
+    [InlineData("offset")]
+    [InlineData("window")]
+    [InlineData("from")]
+    public void A_column_named_like_a_clause_ends_no_from_list(string column)
+    {
+        const string twice = "the same table (task) appears more than once in the query";
+        Refused($"SELECT a.id, b.status FROM task a JOIN kw k ON k.{column} = 1, task b WHERE b.id = a.parent", twice);
+        Refused($"SELECT a.id, b.status, k.{column} FROM task a JOIN kw k USING (id), task b WHERE b.id = a.parent", twice);
+        Assert.Equal("task, kw", PgResultShape.Read($"SELECT a.id, k.{column} FROM task a JOIN kw k ON k.{column} = 1, task b").Describe());
+    }
+
+    [Theory]
+    [InlineData("FETCH 1 FROM c")]
+    [InlineData("EXECUTE q")]
+    [InlineData("EXECUTE IMMEDIATE 'SELECT a.id, b.name FROM emp a, emp b'")]
+    [InlineData("CALL p()")]
+    [InlineData("EXPLAIN SELECT * FROM emp")]
+    [InlineData("SHOW TABLES")]
+    [InlineData("DO $$ BEGIN END $$")]
+    [InlineData("PRAGMA table_info(emp)")]
+    [InlineData("VALUES (1, 'x')")]
+    [InlineData("MERGE INTO emp USING emp m ON m.id = emp.mgr WHEN MATCHED THEN DO NOTHING RETURNING emp.id, m.name")]
+    public void Rows_of_a_statement_whose_query_is_not_the_text_are_refused(string sql)
+    {
+        Refused(sql, ResultProof.NotASelect);
+        // DuckDB and Oracle predict from the text: nothing is, so nothing is editable.
+        Assert.Null(DuckDbTrace(sql).Columns);
+        Assert.Null(OracleResultSources.Trace(sql, Snap, "MAIN", ["ID", "NAME"]).Columns);
+    }
+
+    static TracedOrigins DuckDbTrace(string sql, params string[] names) => Querithm.Intelligence.DuckDb.DuckDbResultSources.Trace(sql, Snap, "main", names.Length > 0 ? names : ["id", "name"]);
+
+    [Fact]
+    public void What_is_not_the_tables_current_row_is_refused()
+    {
+        Refused("SELECT id FROM emp; SELECT id, name FROM emp", "the text holds several statements, and which of them returned these rows is not known");
+        Refused("SELECT e. id, m.title FROM emp e, dept m", ResultProof.NotRead);
+        Refused("SELECT \"t\".id, b.name FROM U&\"t\\0061sk\" t, emp b", ResultProof.NotRead, "postgres");
+        // Old versions of rows stand under the keys of the current ones.
+        Refused("SELECT * FROM emp AS OF SYSTEM TIME '-10s'", ResultProof.AnotherTime, "cockroachdb");
+        Refused("SELECT * FROM emp AS OF TIMESTAMP '2026-01-01' e", ResultProof.AnotherTime, "tidb");
+        Refused("SELECT * FROM emp FOR SYSTEM_TIME ALL", ResultProof.AnotherTime, "mysql");
+        Refused("SELECT e.id, e.name FROM dept d JOIN emp FOR SYSTEM_TIME AS OF '2026-01-01' e ON e.id = d.head", ResultProof.AnotherTime, "mysql");
+        Refused("SELECT * FROM emp PARTITION (p_hist)", ResultProof.AnotherTime, "mysql");
+        Assert.Null(DuckDbTrace("SELECT id, name FROM emp AT (VERSION => 1)").Columns);
+        Assert.Null(OracleResultSources.Trace("SELECT id, name FROM emp AS OF TIMESTAMP SYSDATE - 1", Snap, "MAIN", ["ID", "NAME"]).Columns);
+        Refused("SELECT id, name FROM emp GROUP BY id, name WITH ROLLUP", Rollup, "mysql", "tidb");
+        Refused("SELECT e.id, e.name FROM emp e /*! JOIN emp m ON m.id = e.mgr */", "the statement holds an executable comment (/*! … */), which Querithm does not read", "mysql", "tidb");
+        Refused("SELECT id, name, max(mgr) FROM emp", "an aggregate makes one row of many, and its other columns may be any of theirs", "mysql", "tidb", "sqlite");
+        foreach (var engine in new[] { "mysql", "tidb", "sqlite" })
+            Assert.Equal("GROUP BY does not name the table's primary key, so a row may show the values of several", Drivers[engine].ResultEditRefusal("SELECT id, name FROM emp GROUP BY mgr", 0, Snap));
+        Refused("SELECT e.* FROM emp e RIGHT JOIN emp m USING (mgr)", "a RIGHT or FULL JOIN with USING may show the other table's value in a column of this one", "sqlite");
+    }
+
+    [Fact]
+    public void A_group_of_one_row_is_that_row()
+    {
+        string Lite(string sql) => SqliteResultShape.Read(sql, Snap).Describe();
+        Assert.Equal("emp, emp, -", Lite("SELECT id, name, count(*) FROM emp GROUP BY id"));
+        Assert.Equal("emp, -", Lite("SELECT e.id, count(*) FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id, d.id"));
+        Assert.StartsWith("GROUP BY does not name", Lite("SELECT e.id, d.title FROM emp e LEFT JOIN dept d ON d.head = e.id GROUP BY e.id"));
+        Assert.Null(Drivers["mysql"].ResultEditRefusal("SELECT id, name, count(*) FROM emp GROUP BY id", 0, Snap));
+    }
+
+    [Theory]
+    [InlineData("UPDATE emp SET name = m.name FROM emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", Twice)]
+    [InlineData("UPDATE emp SET name = m.name FROM emp m WHERE m.id = emp.mgr RETURNING emp.id, emp.name", "emp, emp")]
+    [InlineData("UPDATE emp SET name = 'x' WHERE id IN (SELECT mgr FROM emp) RETURNING *", "emp*")]
+    [InlineData("UPDATE emp SET name = d.title FROM dept d WHERE d.head = emp.id RETURNING emp.*", "emp*")]
+    [InlineData("UPDATE emp SET name = 'x' RETURNING id, old.name, new.name", "emp, -, -")]
+    [InlineData("DELETE FROM emp USING emp m WHERE m.id = emp.mgr RETURNING emp.id, m.name", ResultProof.Deleted)]
+    [InlineData("INSERT INTO emp (id, name) VALUES (9, 'x') ON CONFLICT (id) DO UPDATE SET name = excluded.name RETURNING *", "emp*")]
+    // The target with a column list was taken for a function, and the subquery's table for the only one (review of b789da7).
+    [InlineData("INSERT INTO emp (id, name, mgr) VALUES (9, 'x', 1) RETURNING id, (SELECT name FROM emp WHERE id = 1)", "emp, -")]
+    [InlineData("INSERT INTO emp (id, name) SELECT e.id, e.name FROM emp e RETURNING id, name", "emp, emp")]
+    [InlineData("WITH n AS (SELECT 9 AS id) INSERT INTO emp (id, name) SELECT id, 'x' FROM n RETURNING emp.id, upper(name)", "emp, -")]
+    public void A_returning_list_gives_the_targets_row(string sql, string proof) => Assert.Equal(proof, PgResultShape.Read(sql).Describe());
+
+    [Fact]
+    public void Replace_and_sqlites_update_returning_read_the_target_alone()
+    {
+        const string sql = "REPLACE INTO emp (id, name) VALUES (1, 'x') RETURNING id, name, (SELECT name FROM emp WHERE id = 2)";
+        Assert.Equal("emp, emp, -", SqliteResultShape.Read(sql).Describe());
+        Assert.Equal("emp, emp, -", MySql(sql).Describe()); // MariaDB
+        Assert.Equal("emp, -", SqliteResultShape.Read("UPDATE emp SET name = d.title FROM dept d WHERE d.head = emp.id RETURNING id, d.title").Describe());
+    }
+
+    [Fact]
+    public void A_cte_that_reads_a_later_one_is_not_followed()
+    {
+        // SQLite's a reads the CTE b; CockroachDB's reads a table b.
+        foreach (var with in new[] { "WITH", "WITH RECURSIVE" })
+            foreach (var (engine, proof) in Proofs($"{with} a AS (SELECT * FROM b), b AS (SELECT * FROM emp) SELECT a.id, b.name FROM a JOIN b ON b.id = a.mgr"))
+                Assert.True(proof is "-, emp" or "the same table (b) appears more than once in the query", $"{engine}: {proof}");
+    }
+
+    [Fact]
+    public void Mysql_takes_nothing_from_the_server_through_a_subquery()
+    {
+        foreach (var sql in new[]
+        {
+            "SELECT d.id, d.name FROM (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) d", "WITH d AS (SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr) SELECT d.id, d.name FROM d",
+            "SELECT dept.id FROM (SELECT id FROM emp) dept", "SELECT * FROM emp e JOIN (SELECT id FROM dept) d ON d.id = e.id",
+        })
+            Refused(sql, Subquery, "mysql", "tidb");
+        Assert.Equal("emp*", MySql("SELECT e.* FROM emp e JOIN (SELECT head, count(*) n FROM dept GROUP BY head) x ON x.head = e.id").Describe());
+        Assert.Equal("emp, emp, -", MySql("SELECT e.id, e.name, d.n FROM emp e JOIN (SELECT mgr, count(*) AS n FROM emp GROUP BY mgr) d ON d.mgr = e.id").Describe());
+        // A bare name the subquery certainly does not have is the table's.
+        Assert.Equal("-, emp", MySql("SELECT mgr, name FROM emp e JOIN (SELECT mgr AS mgr, count(*) AS n FROM emp GROUP BY mgr) d ON d.mgr = e.id").Describe());
+        Assert.Equal("emp*", MySql("SELECT e.* FROM emp e JOIN emp m USING (id)").Describe());
+        Assert.Equal("emp*", MySql("WITH x AS (SELECT mgr FROM emp) SELECT e.* FROM emp e WHERE e.id IN (SELECT mgr FROM x)").Describe());
+        // The driver's alias must be the statement's.
+        var proof = MySql("SELECT e.id, e.name FROM emp e, dept d");
+        var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name")]);
+        Assert.Equal(2, proof.Keep(origins, [new DriverColumn("db", "emp", "e"), new DriverColumn("db", "emp", "e")]).Columns!.Count(c => c != null));
+        Assert.Null(proof.Keep(origins, [new DriverColumn("db", "emp", "e"), new DriverColumn("db", "emp", "m")]).Columns);
+    }
+
+    [Fact]
+    public void Mysql_text_is_read_in_every_mode_the_session_may_be_in()
+    {
+        // Under ANSI_QUOTES "v_emp" is a name; under NO_BACKSLASH_ESCAPES the string ends before the UNION.
+        Assert.NotNull(Drivers["mysql"].ResultEditRefusal("SELECT * FROM \"v_emp\"", 0, Snap));
+        Assert.Equal("the query combines several queries (UNION)", Drivers["mysql"].ResultEditRefusal("SELECT id, name FROM emp WHERE name = 'a\\' UNION SELECT id, name FROM dept -- '", 0, null));
+        Assert.Null(Drivers["mysql"].ResultEditRefusal("SELECT id, name FROM emp WHERE name = 'a\\\\b'", 0, null));
+    }
+
+    [Fact]
+    public void The_drivers_answer_is_held_against_the_text()
+    {
+        var origins = new TracedOrigins([new ColumnOrigin(1, "id"), new ColumnOrigin(1, "name"), new ColumnOrigin(1, "name")]);
+        DriverColumn emp = new("public", "emp", null);
+        TracedOrigins Keep(string sql) => PgResultShape.Read(sql).Keep(origins, [emp, emp, emp]);
+        string Kept(string sql) => string.Join(',', Keep(sql).Columns!.Select(c => c?.Column ?? "-"));
+        // A column the text computes is dropped, the others stay.
+        Assert.Equal("id,-,name", Kept("SELECT id, (name), name FROM emp"));
+        Assert.Equal("id,name,-", Kept("SELECT emp.*, (name) FROM emp"));
+        Assert.Equal("id,name,name", Kept("TABLE public.emp ORDER BY id LIMIT 5"));
+        // Another number of columns, a table the text does not name (a view made a moment ago), or the name in another schema than written.
+        Assert.Equal(ResultProof.NotRead, Keep("SELECT id, name FROM emp").Why);
+        Assert.Equal((null, "the rows of emp come through a view", true), Keep("SELECT * FROM v") is var v ? (v.Columns, v.Why, v.Stale) : default);
+        Assert.Null(Keep("SELECT * FROM s1.emp").Columns);
+        Assert.Equal(ResultProof.NotRead, PgResultShape.Read("TABLE emp UNION TABLE emp").Refusal);
+    }
+
+    [Fact]
+    public void A_star_over_a_computed_column_has_no_place_for_the_lock()
+    {
+        Assert.Equal("* covers a column that a subquery computes: name the columns instead of * to edit the others",
+            PgResultShape.Read("SELECT * FROM (SELECT id, (SELECT name FROM emp p WHERE p.id = emp.id + 1) AS n FROM emp) d").Refusal);
+        Assert.Equal("emp*, -", PgResultShape.Read("SELECT d.*, upper(d.name) FROM (SELECT id, name, count(*) AS n FROM emp GROUP BY id) d").Describe());
+        Assert.Equal("a computed column stands between two *: write it after them, or name the columns", PgResultShape.Read("SELECT emp.*, (name), dept.* FROM emp, dept").Refusal);
+    }
+
+    [Fact]
+    public void Sqlite_temporary_views_hide_a_table_and_a_scope_that_was_not_read_refuses()
+    {
+        IReadOnlySet<string> hiding = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "EMP" };
+        Assert.Equal("temp.emp is a view", SqliteResultShape.Read("SELECT * FROM emp", Snap, hiding).Refusal);
+        Assert.Equal("emp*", SqliteResultShape.Read("SELECT * FROM main.emp", Snap, hiding).Describe());
+    }
+
+    [Fact]
+    public void Deep_nesting_is_read_in_a_loop_and_wide_paths_are_bounded()
+    {
+        // One call per nested CAST overflowed the stack and ended the process (review of b789da7).
+        const int n = 100_000;
+        Assert.Equal("emp, -", PgResultShape.Read($"SELECT e.id, {string.Concat(Enumerable.Repeat("CAST(", n))}e.mgr{string.Concat(Enumerable.Repeat(" AS int)", n))} AS x FROM emp e JOIN emp m ON m.id = e.mgr").Describe());
+        Assert.StartsWith("emp, ", PgResultShape.Read($"SELECT e.id, {new string('(', n)}1{new string(')', n)} FROM emp e").Describe());
+        // A CTE read three times by the next, forty deep: 3^40 paths, so the reader stops counting.
+        var chain = string.Join(", ", Enumerable.Range(1, 40).Select(i => $"c{i} AS (SELECT x.id, y.id AS b, z.id AS c FROM c{i - 1} x, c{i - 1} y, c{i - 1} z)"));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.NotNull(PgResultShape.Read($"WITH c0 AS (SELECT id FROM emp), {chain} SELECT * FROM c40").Refusal);
+        Assert.True(watch.Elapsed < TestTime.Of(TimeSpan.FromSeconds(2)), $"{watch.Elapsed}");
+    }
+}

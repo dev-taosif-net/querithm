@@ -7,6 +7,7 @@ using NpgsqlTypes;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.PgSql;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Providers.Postgres;
 
@@ -355,14 +356,28 @@ public sealed class PostgresProvider : IDbProvider
     }
 
     // The protocol's RowDescription names each column's table OID and attnum, so origins are exact and free.
-    /// <summary>A self-join (one table OID for every alias) or a set operator: the row a key names may not be the one shown.</summary>
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => PgResultShape.EditRefusal(batchText);
+    /// <summary>The statement is not one whose rows the text proves to be a table's (<see cref="ResultProof"/>): a self-join has one table OID for every alias.</summary>
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => PgResultShape.Read(batchText).Refusal;
 
     /// <summary>OIDs below this belong to the system catalogs (PostgreSQL's FirstNormalObjectId): no snapshot lists them.</summary>
     const uint FirstUserOid = 16384;
 
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        Origins(columns, snapshot, oid => oid >= FirstUserOid);
+        Proven(PgResultShape.Read(batchText), columns, snapshot, oid => oid >= FirstUserOid);
+
+    /// <summary>The origins the server names, as far as the statement confirms them.</summary>
+    internal static TracedOrigins Proven(ResultProof proof, IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot, Func<uint, bool> isUserTable)
+    {
+        var origins = Origins(columns, snapshot, isUserTable);
+        if (origins.Columns is not { } found) return origins;
+        var tables = new Dictionary<long, SnapObject?>();
+        return proof.Keep(origins, [.. found.Select(o =>
+        {
+            if (o == null) return default;
+            if (!tables.TryGetValue(o.ObjectId, out var t)) tables[o.ObjectId] = t = snapshot!.Objects.First(x => x.Id == o.ObjectId);
+            return new DriverColumn(t!.Schema, t.Name, null);
+        })]);
+    }
 
     /// <summary>The origins RowDescription gives; <paramref name="isUserTable"/> says which table OIDs a snapshot should hold.</summary>
     internal static TracedOrigins Origins(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot, Func<uint, bool> isUserTable)

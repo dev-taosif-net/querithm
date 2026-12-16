@@ -143,7 +143,10 @@ public sealed class QueryOperand
     /// The first token of a FROM clause that changes which rows a table gives or how they are read and is no plain
     /// reference: TABLESAMPLE, PARTITION (…), AS OF, index hints … (-1: none).
     /// </summary>
-    public int TableModifier { get; internal set; } = -1;
+    public int TableModifier => ModifierList.Count > 0 ? ModifierList[0] : -1;
+    /// <summary>The first token of each of them.</summary>
+    public IReadOnlyList<int> Modifiers => ModifierList;
+    internal readonly List<int> ModifierList = [];
     /// <summary>The first token of the operand's clauses this reader does not know (PIVOT, MODEL, a syntax error; -1: none). What follows it may be read wrong: say nothing about such a query.</summary>
     public int Unread { get; internal set; } = -1;
 
@@ -501,7 +504,7 @@ public sealed partial class StatementStructure
                 case W.Settings or W.Format when _dialect == Dialect.ClickHouse && after && i + 1 < end && T(i + 1).IsIdent: Open(ClauseKind.Other, i, next); break;
                 case W.Using when after && _dialect == Dialect.DuckDb && Is(i + 1, "SAMPLE"):
                     Open(ClauseKind.Other, i, next);
-                    if (op.TableModifier < 0) op.TableModifier = i;
+                    Modifier(op, i);
                     break;
                 case W.Array when _dialect == Dialect.ClickHouse && Is(i + 1, "JOIN"):
                     Open(ClauseKind.ArrayJoin, Is(i - 1, "LEFT") || Is(i - 1, "INNER") ? i - 1 : i, next = i + 2);
@@ -780,10 +783,7 @@ public sealed partial class StatementStructure
         return added;
     }
 
-    static void Modifier(QueryOperand op, int at)
-    {
-        if (op.TableModifier < 0) op.TableModifier = at;
-    }
+    static void Modifier(QueryOperand op, int at) => op.ModifierList.Add(at);
 
     /// <summary>After an item's alias and column list, from the end of its name, call or query.</summary>
     int AfterAlias(ScopeItem item, int i, int end, QueryOperand op)

@@ -16,13 +16,17 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
 {
     static readonly string View = "CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1";
 
-    static async Task<(IAsyncDisposable Host, RightRow Check)> OpenAsync(string engine, params string[] more)
+    /// <summary>The tab's own way: query.execute, then data.applyPatch.</summary>
+    sealed record Way(string Session, Func<string, Task<(string Id, ResultEditInfo? Edit)>> Run, Func<GridPatchParams, Task<GridApplyResult>> Apply, Func<RowTokensParams, Task<RowTokensResult>> Tokens);
+
+    static async Task<(IAsyncDisposable Host, RightRow Check, Way Rpc)> OpenAsync(string engine, params string[] more)
     {
-        var setup = string.Join(";\n", RightRow.Setup("VARCHAR(50)").Append(View)) + ";";
+        var setup = string.Join(";\n", RightRow.Setup("VARCHAR(50)").Append(View).Concat(RightRow.More(engine))) + ";";
         IDbProvider provider;
         IAsyncDisposable host;
         SchemaSnapshot snap;
         DbConnection c;
+        Way way;
         if (engine == "sqlite")
         {
             var h = new SqliteHost();
@@ -32,6 +36,7 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
             await h.Services.Metadata.WaitAsync(p.Id, "main", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
             snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = "main", SessionId = sid });
             (provider, host) = (new SqliteProvider(), h);
+            way = new Way(sid, async sql => { var r = await h.RunAsync(sid, sql); return (r.ExecutionId, h.Notifier.Of<QueryResultSetEvent>().SingleOrDefault(e => e.ExecutionId == r.ExecutionId)?.Edit); }, x => h.Rpc.DataApplyPatch(x), x => h.Rpc.DataRowTokens(x));
             c = await provider.OpenAsync(p, null, "main", SqliteHost.Grant(path, FileAccessMode.ReadWrite), default);
         }
         else
@@ -43,6 +48,7 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
             await h.Services.Metadata.WaitAsync(p.Id, "right", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
             snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = "right", SessionId = sid });
             (provider, host) = (new DuckDbProvider(), h);
+            way = new Way(sid, async sql => { var r = await h.RunAsync(sid, sql); return (r.ExecutionId, h.Notifier.Of<QueryResultSetEvent>().SingleOrDefault(e => e.ExecutionId == r.ExecutionId)?.Edit); }, x => h.Rpc.DataApplyPatch(x), x => h.Rpc.DataRowTokens(x));
             c = new DuckDBConnection($"Data Source={path}");
             c.Open();
         }
@@ -53,7 +59,7 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
             cmd.CommandText = sql;
             cmd.ExecuteNonQuery();
         }
-        return (host, new RightRow(provider, c, snap));
+        return (host, new RightRow(provider, c, snap), way);
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
@@ -64,11 +70,12 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
     [InlineData("duckdb")]
     public async Task Random_selects_edit_only_the_row_they_show(string engine)
     {
-        var (host, check) = await OpenAsync(engine);
-        await using var _ = host;
+        var (host, check, rpc) = await OpenAsync(engine);
+        await using var own = host;
         using var c = check.Connection;
         var watch = System.Diagnostics.Stopwatch.StartNew();
         check.CheckRandom(engine, Seed, Count, Count / 100, output.WriteLine);
+        await check.ApplyRandomAsync(engine, Seed, 40, rpc.Run, rpc.Apply, rpc.Tokens, rpc.Session, output.WriteLine);
         output.WriteLine($"{watch.Elapsed.TotalSeconds:F1} s");
     }
 
@@ -92,14 +99,15 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
     [Fact]
     public async Task Sqlite_statements_that_edited_another_row_are_refused()
     {
-        var (host, check) = await OpenAsync("sqlite");
-        await using var _ = host;
+        var (host, check, _) = await OpenAsync("sqlite");
+        await using var own = host;
         using var c = check.Connection;
         Assert.All(SqliteWrong, sql =>
         {
             var v = check.Check(sql);
             Assert.True(v.Ran, $"{sql}: {v.Reason}");
-            Assert.False(v.Editable, $"{sql}: {v.Wrong ?? "right by luck"}");
+            // Refused, or the column that showed another row's value is locked.
+            Assert.True(v.Wrong == null, $"{sql}: {v.Wrong}");
         });
     }
 
@@ -107,8 +115,8 @@ public sealed class RightRowFileEngineTests(ITestOutputHelper output)
     public async Task A_temporary_view_that_hides_a_table_is_never_edited_as_it()
     {
         // The shared metadata does not hold it: SQLite reads temp first, and names emp for both columns.
-        var (host, check) = await OpenAsync("sqlite", "CREATE TEMP VIEW dept AS SELECT a.id, b.name AS title, a.mgr AS head FROM main.emp a JOIN main.emp b ON b.id = a.id + 1", "CREATE TEMP VIEW emp AS SELECT a.id, b.name, a.mgr FROM main.emp a JOIN main.emp b ON b.id = a.id + 1");
-        await using var _ = host;
+        var (host, check, _) = await OpenAsync("sqlite", "CREATE TEMP VIEW dept AS SELECT a.id, b.name AS title, a.mgr AS head FROM main.emp a JOIN main.emp b ON b.id = a.id + 1", "CREATE TEMP VIEW emp AS SELECT a.id, b.name, a.mgr FROM main.emp a JOIN main.emp b ON b.id = a.id + 1");
+        await using var own = host;
         using var c = check.Connection;
         foreach (var sql in new[] { "SELECT * FROM emp", "SELECT id, title FROM dept", "SELECT e.id, e.name FROM emp e", "SELECT d.id, e.name FROM dept d JOIN main.emp e ON e.id = d.id" })
             Assert.False(check.Check(sql).Editable, sql);

@@ -1,24 +1,43 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql;
 using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Intelligence.MySql;
 
-/// <summary>The grid-edit shape check (<see cref="ResultShape"/>) on MySQL, MariaDB and TiDB text.</summary>
-public static class MySqlResultShape
+/// <summary>
+/// The grid-edit proof (<see cref="ResultProof"/>) on MySQL, MariaDB and TiDB text. The session's sql_mode is not known here: under
+/// ANSI_QUOTES <c>"v"</c> is a name, under NO_BACKSLASH_ESCAPES a backslash ends no string. A text where that matters is read
+/// every way, and only what each reading proves stands.
+/// </summary>
+public sealed class MySqlResultShape
 {
-    /// <summary>
-    /// Why a result of this statement cannot be edited, or null. The protocol names each column's alias, which tells a
-    /// self-join's two sides apart (<c>MySqlProvider.ResultOrigins</c>). Through a derived table or a CTE it says nothing that
-    /// can be trusted (all measured): TiDB gives both sides of a self-join inside it one table and one alias, MySQL 8.4 names a
-    /// renamed column by its new name, MariaDB 11.8 names the derived table's alias as the table. So such a statement is
-    /// editable only when its columns are all one base table's beside it. MySQL 8.4 names a view itself as the table (the
-    /// analyzer refuses it), but the table under it through a LATERAL subquery, so a view that gives a column is refused here.
-    /// The session's sql_mode is not known here: under ANSI_QUOTES <c>"v"</c> is a name, so a text with a double quote is
-    /// read both ways.
-    /// </summary>
-    public static string? EditRefusal(string statement, SchemaSnapshot? snapshot) =>
-        Read(statement, MySqlLexMode.Default, snapshot) ?? (statement.Contains('"') ? Read(statement, new MySqlLexMode(AnsiQuotes: true), snapshot) : null);
+    readonly List<ResultProof> _readings = [];
 
-    static string? Read(string statement, MySqlLexMode mode, SchemaSnapshot? snapshot) =>
-        ResultShape.EditRefusal(MySqlTokenizer.Tokenize(statement, mode).Select(MySqlCompletion.ToPg).Where(t => !t.IsTrivia).ToList(), MySqlCompletion.RulesFor(mode, ""), ResultShape.Tracing.ByAlias, snapshot);
+    static readonly string[] Executable = ["/*!", "/*M!", "/*T!"];
+
+    public string? Refusal => _readings.Select(r => r.Refusal).FirstOrDefault(r => r != null);
+
+    public static MySqlResultShape Read(string statement, SchemaSnapshot? snapshot)
+    {
+        var shape = new MySqlResultShape();
+        // /*! JOIN t b … */ runs on the server, or on some versions of it: what it does to the rows is not known here (TiDB's own:
+        // /*T! … */). Looked for as plain text: one inside a string costs an edit, never a row.
+        if (Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase)))
+        {
+            shape._readings.Add(ResultProof.Refused("the statement holds an executable comment (/*! … */), which Querithm does not read"));
+            return shape;
+        }
+        foreach (var quotes in statement.Contains('"') ? new[] { false, true } : [false])
+            foreach (var plain in statement.Contains('\\') ? new[] { false, true } : [false])
+            {
+                var mode = new MySqlLexMode(AnsiQuotes: quotes, NoBackslashEscapes: plain);
+                var code = MySqlTokenizer.Tokenize(statement, mode).Select(MySqlCompletion.ToPg).Where(t => !t.IsTrivia).ToList();
+                shape._readings.Add(ResultProof.Read(code, MySqlCompletion.RulesFor(mode, ""), ResultProof.Tracing.ByAlias, snapshot));
+            }
+        return shape;
+    }
+
+    /// <summary>See <see cref="ResultProof.Keep"/>.</summary>
+    public TracedOrigins Keep(TracedOrigins origins, IReadOnlyList<DriverColumn> driver) => _readings.Aggregate(origins, (o, r) => r.Keep(o, driver));
 }

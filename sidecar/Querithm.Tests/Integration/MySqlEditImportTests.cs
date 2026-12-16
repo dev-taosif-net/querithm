@@ -240,11 +240,11 @@ public sealed class MySqlEditImportTests
         });
         Assert.True(r.Ok, r.Error);
         Assert.Equal("one,zwei,three", await ScalarAsync(product, "SELECT GROUP_CONCAT(name ORDER BY id) FROM e_orders"));
-        foreach (var sql in new[] { "SELECT * FROM e_next_names", "SELECT o.id, v.name FROM e_orders o JOIN e_next_names v ON v.id = o.id" })
-        {
-            var (_, _, view) = await Run(h, sid, sql);
-            Assert.Equal($"Read-only: {Db(product)}.e_next_names is a view", EditOf(h, view).Reason);
-        }
+        var (_, _, view) = await Run(h, sid, "SELECT * FROM e_next_names");
+        Assert.Equal($"Read-only: {Db(product)}.e_next_names is a view", EditOf(h, view).Reason);
+        // Beside the table's own columns only the view's is locked.
+        var (_, _, beside) = await Run(h, sid, "SELECT o.id, o.name, v.name FROM e_orders o JOIN e_next_names v ON v.id = o.id");
+        Assert.Equal((true, false, true), (EditOf(h, beside).Editable, EditOf(h, beside).Columns[1].Locked, EditOf(h, beside).Columns[2].Locked));
     }
 
     [IntegrationTheory]

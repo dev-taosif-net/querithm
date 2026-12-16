@@ -177,8 +177,10 @@ public class CockroachDbDataEditTests
         });
         Assert.True(r.Ok, r.Error);
         Assert.Equal("one,zwei,three", await Scalar(h, sid, $"SELECT string_agg(name, ',' ORDER BY id) FROM {s}.q_edit"));
-        foreach (var sql in new[] { $"SELECT * FROM {s}.next_names", $"SELECT o.id, v.name FROM {s}.q_edit o JOIN {s}.next_names v ON v.id = o.id" })
-            Assert.Equal($"Read-only: {s}.next_names is a view", (await SelectAsync(h, sid, sql)).Edit.Reason);
+        Assert.Equal($"Read-only: {s}.next_names is a view", (await SelectAsync(h, sid, $"SELECT * FROM {s}.next_names")).Edit.Reason);
+        // Beside the table's own columns only the view's is locked.
+        var beside = (await SelectAsync(h, sid, $"SELECT o.id, o.name, v.name FROM {s}.q_edit o JOIN {s}.next_names v ON v.id = o.id")).Edit;
+        Assert.Equal((true, false, true), (beside.Editable, beside.Columns[1].Locked, beside.Columns[2].Locked));
         await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
     }
 

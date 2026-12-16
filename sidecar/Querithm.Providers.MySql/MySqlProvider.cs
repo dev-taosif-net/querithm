@@ -8,6 +8,7 @@ using MySqlConnector;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.MySql;
+using Querithm.Intelligence.PgSql.Structure;
 
 namespace Querithm.Providers.MySql;
 
@@ -271,14 +272,20 @@ public class MySqlProvider : IDbProvider
         return $"This connection string names {hosts.Length} servers, tried until one answers: {string.Join(", ", hosts)}. Check that each one is a server you mean to use.";
     }
 
-    /// <summary>What hides a column's own alias: a derived table, a CTE or a view (<see cref="MySqlResultShape"/>).</summary>
-    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => MySqlResultShape.EditRefusal(batchText, snapshot);
+    /// <summary>The statement is not one whose rows the text proves to be a table's (<see cref="MySqlResultShape"/>).</summary>
+    public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => MySqlResultShape.Read(batchText, snapshot).Refusal;
 
     /// <summary>
-    /// The protocol names each column's database, table and column as stored (org_table / org_name), so origins are exact.
+    /// The protocol names each column's database, table and column as stored (org_table / org_name) and its FROM alias; what the
+    /// statement's text does not confirm is dropped (<see cref="MySqlResultShape"/>).
     /// One table read under two aliases (a self-join) gives no origins: a row key could name either row.
     /// </summary>
-    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
+    public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
+        MySqlResultShape.Read(batchText, snapshot).Keep(Named(columns, snapshot),
+            [.. columns.Select(c => c is MySqlDbColumn m ? new DriverColumn(m.BaseSchemaName, m.BaseTableName, m.TableName) : default)]);
+
+    /// <summary>The origins the server names.</summary>
+    TracedOrigins Named(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)
     {
         if (snapshot == null) return TracedOrigins.None;
         var names = Traits.NameMatch;

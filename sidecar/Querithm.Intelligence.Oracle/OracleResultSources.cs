@@ -93,7 +93,7 @@ public static class OracleResultSources
         if (link >= 0) return $"the query reads a remote object over a database link ({all[link].Text}): Querithm edits local tables only";
         if (all.Any(t => t.Is("MINUS"))) return "the query combines several queries (MINUS)";
         var code = all.Select(OracleCompletion.ToPg).ToList();
-        if (ResultShape.EditRefusal(code, Facts, ResultShape.Tracing.Predicted) is { } shape) return shape;
+        if (ResultProof.Read(code, Facts, ResultProof.Tracing.Predicted).Refusal is { } shape) return shape;
         if (snapshot == null || code.Count < 4 || !(code[0].Is("SELECT") || code[0].Is("WITH"))) return null;
         // An unqualified name may be a synonym in any listed schema (the current one is not known here) or a PUBLIC one.
         var remotes = snapshot.Objects.Where(o => o.Kind == ObjectKind.Synonym && o.Note?.Contains(RemoteNote, StringComparison.Ordinal) == true).ToList();

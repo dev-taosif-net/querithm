@@ -1,5 +1,6 @@
 using DuckDB.NET.Data;
 using Microsoft.Data.Sqlite;
+using System.Data.Common;
 using Querithm.Contract;
 
 namespace Querithm.Tests.FileEngines;
@@ -23,7 +24,7 @@ public sealed class JoinedResultFileEngineTests
         """;
 
     sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, Func<string, ResultEditInfo> edit,
-        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, string sid) : IAsyncDisposable
+        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, string sid, string path) : IAsyncDisposable
     {
         public async Task<(string Id, ResultEditInfo Edit)> Run(string sql)
         {
@@ -43,6 +44,15 @@ public sealed class JoinedResultFileEngineTests
         /// <summary>emp as "1:boss,2:ann,3:bob".</summary>
         public string Employees() => scalar("SELECT group_concat(id || ':' || name, ',') FROM (SELECT * FROM emp ORDER BY id) e") as string ?? "";
         public object? Scalar(string sql) => scalar(sql);
+        /// <summary>Another program's statement on the SQLite file.</summary>
+        public void Execute(string sql)
+        {
+            using var c = new SqliteConnection($"Data Source={path};Pooling=False");
+            c.Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
         public ValueTask DisposeAsync() => host.DisposeAsync();
     }
 
@@ -64,7 +74,7 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, sid);
+                }, sid, path);
         }
         else
         {
@@ -82,7 +92,7 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, sid);
+                }, sid, path);
         }
     }
 
@@ -125,12 +135,17 @@ public sealed class JoinedResultFileEngineTests
         Assert.Equal((1, "1:boss,2:anna,3:bob"), (r.AppliedUpdates, tab.Employees()));
 
         // The other alias's columns, * and an unqualified name keep the refusal, and the sidecar refuses the write.
-        foreach (var sql in new[] { "SELECT e.id, m.name FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id", "SELECT e.id, (m.name) AS name FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id", "SELECT * FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id" })
+        foreach (var sql in new[] { "SELECT e.id, m.name FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id", "SELECT * FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id" })
         {
             var (other, refused) = await tab.Run(sql);
             Assert.Equal("Read-only: the same table (emp) appears more than once in the query", refused.Reason);
             await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(other, 0, "2", "name", "boss", "x"));
         }
+        // An expression over the other alias is locked, beside the row it stands in (PostgreSQL and SQLite name emp.name for it).
+        var (beside, locked) = await tab.Run("SELECT e.id, e.name, (m.name) AS boss FROM emp e JOIN emp m ON m.id = e.mgr ORDER BY e.id");
+        Assert.True(locked.Editable, locked.Reason);
+        Assert.Equal((false, true, null), (locked.Columns[1].Locked, locked.Columns[2].Locked, locked.Columns[2].Column));
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(beside, 0, "2", "boss", "boss", "x"));
         Assert.Equal("1:boss,2:anna,3:bob", tab.Employees());
     }
 
@@ -157,8 +172,8 @@ public sealed class JoinedResultFileEngineTests
         foreach (var sql in new[] { "SELECT * FROM next_names ORDER BY id", "SELECT e.id, v.name FROM emp e JOIN next_names v ON v.id = e.id ORDER BY e.id" })
         {
             var (id, edit) = await tab.Run(sql);
-            // DuckDB traces e.id to emp and nothing to the view: the name beside it stays locked.
-            Assert.True(!edit.Editable || (engine == "duckdb" && edit.Columns[1] is { Locked: true, Column: null }), sql);
+            // e.id is emp's, and the view's name beside it is locked.
+            Assert.True(!edit.Editable || edit.Columns[1] is { Locked: true, Column: null }, sql);
             await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "ann", "x"));
         }
         if (engine == "sqlite") Assert.Equal("Read-only: main.next_names is a view", (await tab.Run("SELECT * FROM next_names")).Edit.Reason);
@@ -186,5 +201,122 @@ public sealed class JoinedResultFileEngineTests
         await tab.Do("DROP TABLE temp.emp");
         await tab.Do("CREATE VIEW fresh AS SELECT a.id, b.title FROM dept a JOIN dept b ON b.id = a.id + 1");
         Assert.False((await tab.Run("SELECT * FROM fresh")).Edit.Editable);
+    }
+
+    [Fact]
+    public async Task Duckdb_reads_and_writes_a_bare_name_where_the_session_does()
+    {
+        await using var tab = await Open("duckdb");
+        await tab.Do("CREATE SCHEMA s2; CREATE TABLE s2.emp (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO s2.emp VALUES (1, 'second')");
+        // The name in two schemas means the current one (it was refused until 2026-12-16: which one was not known).
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp WHERE id = 1");
+        Assert.Equal((true, "main"), (edit.Editable, edit.Schema));
+        Assert.True((await tab.Update(id, 0, "1", "name", "boss", "chief")).Ok);
+        await tab.Do("USE s2");
+        (id, edit) = await tab.Run("SELECT id, name FROM emp WHERE id = 1");
+        Assert.Equal((true, "s2"), (edit.Editable, edit.Schema));
+        Assert.True((await tab.Update(id, 0, "1", "name", "second", "2nd")).Ok);
+        Assert.Equal("1:chief,2:ann,3:bob", tab.Employees());
+        Assert.Equal("2nd", tab.Scalar("SELECT name FROM s2.emp"));
+        // s2 has no dept, so main's is read — or one made in s2 a moment ago.
+        Assert.StartsWith("Read-only: which schema's dept the search path reaches is not known", (await tab.Run("SELECT id, title FROM dept")).Edit.Reason);
+        await tab.Do("SET search_path = 's2,main'");
+        Assert.StartsWith("Read-only: which schema's emp", (await tab.Run("SELECT id, name FROM emp")).Edit.Reason);
+        Assert.True((await tab.Run("SELECT id, title FROM main.dept")).Edit.Editable);
+    }
+
+    [Fact]
+    public void Duckdb_after_use_of_an_attached_database_nothing_is_taken_for_the_tabs_table_nor_written_to_the_other()
+    {
+        // ATTACH is refused in a tab, and USE temp by DuckDB, so no tab reaches this today; the check does not rest on that.
+        using var c = new DuckDBConnection("Data Source=:memory:");
+        c.Open();
+        foreach (var sql in new[] { "CREATE TABLE emp (id INTEGER PRIMARY KEY, name VARCHAR)", "INSERT INTO emp VALUES (2, 'ann')", "ATTACH ':memory:' AS m", "CREATE TABLE m.main.emp (id INTEGER PRIMARY KEY, name VARCHAR)", "INSERT INTO m.main.emp VALUES (2, 'other')", "USE m" })
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+        var provider = new Querithm.Providers.DuckDb.DuckDbProvider();
+        var snapshot = new SchemaSnapshot
+        {
+            ProfileId = "p", Database = "memory", Fks = [],
+            Objects = [new SnapObject { Id = 1, Schema = "main", Name = "emp", Kind = ObjectKind.Table, Columns = [new SnapColumn { Name = "id", Type = "INTEGER", Pk = true, Ordinal = 1 }, new SnapColumn { Name = "name", Type = "VARCHAR", Ordinal = 2 }] }],
+        };
+        Querithm.Contract.Providers.TracedOrigins Origins(string sql)
+        {
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            using var r = cmd.ExecuteReader();
+            var columns = r.GetColumnSchema();
+            return provider.ResultOrigins(columns, sql, 0, snapshot, provider.OriginScope(c, columns, sql));
+        }
+        // Regression: main.emp is m's now, and its rows were editable as the tab's.
+        foreach (var sql in new[] { "SELECT id, name FROM emp", "SELECT id, name FROM main.emp" })
+        {
+            var traced = Origins(sql);
+            Assert.True(traced.Columns == null || traced.Columns.All(o => o == null), sql);
+            Assert.StartsWith("the session uses database m (USE), not this tab's", traced.Why);
+        }
+        Assert.Equal(2, Origins("SELECT id, name FROM memory.main.emp").Columns!.Count(o => o != null));
+        // And a write names the tab's database, whatever the session uses by then.
+        Assert.Equal("\"memory\".\"main\".\"emp\"", provider.DataEdit!.TableName("memory", "main", "emp"));
+        Assert.Equal("temp.main.\"emp\"", provider.DataEdit.TableName("memory", "temp", "emp"));
+    }
+
+    [Fact]
+    public async Task Duckdb_a_temporary_table_made_in_the_same_run_hides_the_files()
+    {
+        await using var tab = await Open("duckdb");
+        // One run: the metadata cannot know the temporary table yet.
+        await tab.Do("CREATE TEMP TABLE emp AS SELECT 1 AS id, 'shadow' AS name; SELECT id, name FROM emp");
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp");
+        Assert.True(!edit.Editable, edit.Schema);
+        Assert.Contains("temporary table or view hides emp", edit.Reason);
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "shadow", "x"));
+        Assert.True((await tab.Run("SELECT id, name FROM main.emp")).Edit.Editable);
+        // Looking for a temporary table that is not there leaves an open transaction as it was.
+        await tab.Do("BEGIN");
+        await tab.Do("UPDATE dept SET title = 'loft' WHERE id = 8");
+        Assert.True((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
+        await tab.Do("COMMIT");
+        Assert.Equal("loft", tab.Scalar("SELECT title FROM dept WHERE id = 8"));
+    }
+
+    [Fact]
+    public async Task Sqlite_a_result_begins_no_read_the_statement_had_not()
+    {
+        // Regression: the schema tables were read for every result. In a transaction the user had only begun that opened a read
+        // snapshot, and an INSERT after another program's write failed with "database is locked".
+        await using var tab = await Open("sqlite");
+        tab.Execute("PRAGMA journal_mode = WAL");
+        await tab.Do("BEGIN");
+        await tab.Run("SELECT 1 AS one");
+        tab.Execute("INSERT INTO emp VALUES (9, 'other', NULL)");
+        await tab.Do("INSERT INTO emp VALUES (10, 'mine', NULL)");
+        await tab.Do("COMMIT");
+        Assert.Equal("1:boss,2:ann,3:bob,9:other,10:mine", tab.Employees());
+    }
+
+    [Fact]
+    public async Task Sqlite_a_view_made_in_the_same_run_is_not_taken_for_the_table_beside_it()
+    {
+        // One run, so the metadata cannot know the view; the driver names emp for its columns.
+        foreach (var sql in new[] { "SELECT e.id, boss FROM emp e JOIN made v ON v.emp_id = e.id", "SELECT * FROM emp e JOIN made v ON v.emp_id = e.id", "SELECT e.id, v.boss FROM emp e JOIN made v ON v.emp_id = e.id" })
+        {
+            await using var tab = await Open("sqlite");
+            var (id, edit) = await tab.Run($"CREATE VIEW made AS SELECT a.id AS emp_id, b.name AS boss FROM emp a JOIN emp b ON b.id = a.mgr; {sql}");
+            Assert.False(edit.Editable, sql);
+            await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "2", "name", "boss", "x"));
+            Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
+        }
+    }
+
+    [Fact]
+    public void Sqlite_a_result_without_a_table_asks_the_file_nothing()
+    {
+        // A closed connection: anything it asked would throw. (On a locked file each question waits its whole busy time.)
+        using var closed = new SqliteConnection("Data Source=:memory:");
+        Assert.Null(new Querithm.Providers.Sqlite.SqliteProvider().OriginScope(closed, [], "SELECT 1"));
     }
 }

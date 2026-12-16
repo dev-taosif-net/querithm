@@ -549,9 +549,10 @@ there; on every engine a table named twice refused the edit, whatever the output
   a tracer that needs the whole text understood predicts nothing then.
 - `ResultTracer` predicts the origins from it for Oracle and DuckDB; each engine passes how a name becomes a snapshot
   object (synonyms, dictionary, catalogs, ROWID). The hand-written FROM readers are gone.
-- `ResultShape` (moved from the contract) looks at a repeated table name, a view, a LATERAL subquery and (MySQL family) a
-  subquery in FROM once more, through one allow-list (`OneTable`): every output column from ONE alias that is a table in
-  the statement's own FROM list, every token known. ARCHITECTURE §7.
+- `ResultProof` holds the answer of a driver that names tables (PostgreSQL, CockroachDB, the MySQL family, SQLite) against
+  the statement, for every result: which table use each column may be, columns that are computed, shapes that are no
+  current row of a table. ARCHITECTURE §7. Until the second review a token walk of its own asked for the proof only where
+  it had noticed a repeated name.
 
 **Review (2026-12-16).** The first version listed what was wrong instead. A random query generator broke it on SQLite,
 PostgreSQL, CockroachDB and the MySQL family: a LATERAL subquery or a derived table that passes the other alias's column
@@ -561,11 +562,24 @@ too), `(TABLE emp)`, `AS select`, a data-modifying CTE, a temporary view. All ar
 repository (`RightRow`, `RandomSelect`): it runs on real engines, every text cell names its table, column and row, and a
 cell the grid could write must hold the value of the row its key names. In the repository it found four more: on MySQL a
 subquery's renamed column, on MariaDB a subquery's alias that is a table's name, on PostgreSQL the NULLs of `LEFT JOIN
-LATERAL (SELECT e.name)`, and statements that crash MariaDB 11.8.9 (left out there). Last runs, 0 wrong: SQLite 34,000 and
-DuckDB 27,500 statements that ran over three seeds, PostgreSQL 8,600, CockroachDB 10,000, MySQL 9,300, MariaDB 1,500, TiDB
-8,500, SQL Server 8,100, Oracle 4,500; a fifth to a third of them editable.
+LATERAL (SELECT e.name)`, and statements that crash MariaDB 11.8.9 (left out there).
 
-**Tests.** `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
+**Second review (2026-12-16).** What the token walk did not notice went to the driver unproven. Found, each a silent wrong
+row: `… JOIN kw k ON k.group = 1, task b` (a column named like a clause ended the FROM list), the rows of FETCH, EXECUTE and
+CALL, `INSERT INTO t (a, b) … RETURNING id, (SELECT …)`, ROLLUP, FOR SYSTEM_TIME and AS OF; also one call per nested CAST
+(a stack overflow), a view lookup over the whole snapshot per result, and on SQLite a schema read that began a transaction.
+The walk is gone (`ResultProof`). Given back on the way, because the proof says so: a joined subquery that counts, beside the
+table's columns, on the MySQL family; a computed column of the other side of a self-join (locked, the rest editable); a
+SQLite subquery in the select list (locked); a DuckDB name that several schemas have. The generator now also makes columns
+named like clauses, groups with and without ROLLUP, window functions, CTEs that only a condition reads, DML with RETURNING
+(rolled back), and statements whose query is not their text; and for a sample of each engine it goes the whole way, text →
+`query.execute` → `data.applyPatch`, and checks that exactly the cell shown changed. Runs of 3,000 statements, 0 wrong
+(run / editable): SQLite 2,308 / 904, DuckDB 2,043 / 726, PostgreSQL 16 and 17 1,813 / 805 each, CockroachDB 1,976 / 872,
+MySQL 8.4 1,890 / 689, MariaDB 1,794 / 716, TiDB 1,770 / 655, SQL Server 1,638 / 643, Oracle 1,534 / 671; and on each
+40 edits written to their row and 40 read-only verdicts agreed on the way through the RPC. With the proof switched off
+the same run writes 435 wrong rows on SQLite.
+
+**Tests.** `ResultProofTests` (each shape's proof), `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
 DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
 the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables),
 `FileEngines/RightRowFileEngineTests` and `Integration/RightRowIntegrationTests` (the generator and the review's

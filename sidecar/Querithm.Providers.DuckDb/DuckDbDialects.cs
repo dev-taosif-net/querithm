@@ -48,6 +48,14 @@ static class DuckDbTypes
 public sealed class DuckDbDataEdit : IDataEditDialect
 {
     public string Quote(string identifier) => DuckDbTokenizer.Quote(identifier);
+
+    /// <summary>
+    /// With its database: after <c>USE m</c> the session reads <c>main.emp</c> in the attached m, so a result read before it would
+    /// have been written there. The snapshot files temporary tables under "temp", which is a database of its own.
+    /// </summary>
+    public string TableName(string? database, string schema, string table) =>
+        schema.Equals("temp", StringComparison.OrdinalIgnoreCase) ? $"temp.main.{Quote(table)}" : database == null ? $"{Quote(schema)}.{Quote(table)}" : $"{Quote(database)}.{Quote(schema)}.{Quote(table)}";
+
     public string Placeholder(int index) => "$p" + index.ToString(CultureInfo.InvariantCulture);
 
     public string TypedPlaceholder(int index, string? columnType) =>

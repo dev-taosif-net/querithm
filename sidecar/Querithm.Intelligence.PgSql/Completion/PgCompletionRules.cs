@@ -366,7 +366,8 @@ public sealed class PgCompletionRules
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
         DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
-        RecursiveForwardReference = true, ViewNullUnknown = true, AsOfClause = cockroach, ShorterNameAnswers = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
+        // CockroachDB: a CTE sees only the ones before it, WITH RECURSIVE or not (measured on v26.2.13).
+        RecursiveForwardReference = !cockroach, ViewNullUnknown = true, AsOfClause = cockroach, ShorterNameAnswers = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
         BuiltinTypes =
         [
             "integer", "bigint", "smallint", "numeric", "real", "double precision", "text", "varchar", "char", "boolean", "date", "time",

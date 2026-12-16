@@ -487,9 +487,11 @@ public class DataEditIntegrationTests
             Assert.Equal("a", await ScalarAsync(h, sid, $"SELECT name FROM {t} WHERE id = 1"));
             Assert.Equal("two", await ScalarAsync(h, sid, $"SELECT name FROM {e} WHERE id = 2"));
         }
-        // PostgreSQL traces (b.name) as b's column: named with a's key it stays refused.
+
         var (_, paren) = await SelectAsync(h, sid, $"SELECT a.id, (b.name) AS name FROM {t} a JOIN {t} b ON b.id = a.id + 1");
-        Assert.Equal($"Read-only: the same table ({(engine == "mssql" ? "dbo.q_plain" : "q_plain")}) appears more than once in the query", paren.Reason);
+        // PostgreSQL names the table for (b.name), and the statement says it is computed: locked, with no column beside the key to edit.
+        if (engine == "mssql") Assert.Equal("Read-only: the same table (dbo.q_plain) appears more than once in the query", paren.Reason);
+        else Assert.Equal((true, null), (paren.Columns[1].Locked, paren.Columns[1].Column));
     }
 
     [IntegrationFact]

@@ -28,6 +28,19 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         for (var k = 0; k < 3; k++) yield return $"INSERT INTO {dept} VALUES ({(k < 2 ? first + k : first + 100 + k)}, '{dept}.title.{k}', {first + k + 1})";
     }
 
+    /// <summary>The words whose columns kw has: each opens or ends a clause where it is not a column's name.</summary>
+    internal static readonly string[] Keywords = ["group", "order", "limit", "offset", "window", "from"];
+
+    /// <summary>kw, a table with a column per word of <see cref="Keywords"/>, and a procedure that returns a self-join where the engine has them.</summary>
+    public static IEnumerable<string> More(string engine)
+    {
+        string Q(string c) => engine is "mysql" or "mariadb" or "tidb" ? $"`{c}`" : engine == "mssql" ? $"[{c}]" : engine == "oracle" ? $"\"{c.ToUpperInvariant()}\"" : $"\"{c}\"";
+        yield return $"CREATE TABLE kw (id INTEGER NOT NULL PRIMARY KEY, {string.Join(", ", Keywords.Select(k => Q(k) + " INTEGER"))})";
+        for (var k = 0; k < 3; k++) yield return $"INSERT INTO kw VALUES ({101 + k}, {string.Join(", ", Keywords.Select((_, i) => 101 + (i + k) % 5))})";
+        if (engine is "mysql" or "mariadb") yield return "CREATE PROCEDURE p_twice() SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr";
+        if (engine == "mssql") yield return "CREATE PROCEDURE p_twice AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr";
+    }
+
     readonly Dictionary<long, Dictionary<string, Dictionary<string, string?>>> _truth = [];
 
     static string? Show(object? v) => v is null or DBNull ? null : Convert.ToString(v, CultureInfo.InvariantCulture)?.TrimEnd();
@@ -45,13 +58,15 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
     }
 
     /// <summary>The table as it is: key → column → value.</summary>
-    Dictionary<string, Dictionary<string, string?>> Truth(ResultEditInfo edit)
+    Dictionary<string, Dictionary<string, string?>> Truth(ResultEditInfo edit, bool now = false)
     {
-        if (_truth.TryGetValue(edit.ObjectId!.Value, out var known)) return known;
+        if (!now && _truth.TryGetValue(edit.ObjectId!.Value, out var known)) return known;
         var q = provider.DataEdit!;
         var rows = Rows($"SELECT * FROM {q.Quote(edit.Schema!)}.{q.Quote(edit.Table!)}", out var columns);
         var key = columns.Select((c, i) => (c, i)).Single(x => x.c.ColumnName == edit.KeyColumns!.Single()).i;
-        return _truth[edit.ObjectId.Value] = rows.ToDictionary(r => Show(r[key])!, r => columns.Select((c, i) => (c.ColumnName, Value: Show(r[i]))).ToDictionary(x => x.ColumnName, x => x.Value));
+        var read = rows.ToDictionary(r => Show(r[key])!, r => columns.Select((c, i) => (c.ColumnName, Value: Show(r[i]))).ToDictionary(x => x.ColumnName, x => x.Value));
+        if (!now) _truth[edit.ObjectId!.Value] = read;
+        return read;
     }
 
     /// <summary>The result's column names as the driver gives them, or the error.</summary>
@@ -61,10 +76,34 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         catch (DbException e) { return e.Message; }
     }
 
-    public sealed record Verdict(bool Ran, bool Editable, string? Wrong, string? Reason);
+    /// <param name="Cell">A cell the grid would write: the key, the column and what it shows (editable results).</param>
+    public sealed record Verdict(bool Ran, bool Editable, string? Wrong, string? Reason, ResultEditInfo? Edit = null, (string Key, string Column, string? Shown)? Cell = null);
+
+    void Do(string sql)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandTimeout = 20;
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Runs a statement with what goes before and after it (PREPARE, a transaction that is rolled back).</summary>
+    public Verdict Check(RandomSelect.Statement s)
+    {
+        try { foreach (var b in s.Before) Do(b); }
+        catch (Exception e) when (e is DbException or InvalidOperationException or NotSupportedException) { Undo(); return new Verdict(false, false, null, "before: " + e.Message); }
+        try { return Check(s.Sql, now: s.Changes); }
+        finally { Undo(); }
+
+        void Undo()
+        {
+            foreach (var a in s.After) try { Do(a); } catch (DbException) { /* what was not begun has no end */ }
+        }
+    }
 
     /// <summary>Runs <paramref name="sql"/> and checks every row it shows; a statement the server refuses tells nothing.</summary>
-    public Verdict Check(string sql)
+    /// <param name="now">The statement may have changed the tables: they are read again after it.</param>
+    public Verdict Check(string sql, bool now = false)
     {
         List<object?[]> rows;
         IReadOnlyList<DbColumn> columns;
@@ -72,7 +111,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         try
         {
             rows = Rows(sql, out columns);
-            scope = provider.OriginScope(connection);
+            scope = provider.OriginScope(connection, columns, sql);
         }
         catch (Exception e) when (e is DbException or InvalidOperationException or InvalidCastException or NotSupportedException or FormatException or OverflowException)
         {
@@ -86,7 +125,8 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         var shown = columns.Select((c, i) => new ResultColumn { Name = c.ColumnName, TypeName = "x", ArrowType = "utf8", Ordinal = i }).ToArray();
         var edit = EditabilityAnalyzer.Analyze(provider.DataEdit!, shown, traced.Columns, snapshot, _ => [], traced.Why, traced.Stale);
         if (!edit.Editable) return new Verdict(true, false, null, edit.Reason);
-        var truth = Truth(edit);
+        var truth = Truth(edit, now);
+        (string, string, string?)? cellOf = null;
         foreach (var row in rows)
         {
             var key = Show(row[edit.KeyOrdinals!.Single()]);
@@ -95,8 +135,48 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
             foreach (var c in edit.Columns!)
                 if (c.Column != null && Show(row[c.Ordinal]) is var cell && cell != real[c.Column])
                     return new Verdict(true, true, $"column {c.Ordinal} is edited as {edit.Table}.{c.Column} of row {key} ({real[c.Column] ?? "NULL"}) but shows {cell ?? "NULL"}", null);
+            if (cellOf == null && edit.Columns!.FirstOrDefault(c => !c.Locked && c.Column is { } n && n.ToLowerInvariant() is "name" or "title") is { } text) cellOf = (key, text.Column!, Show(row[text.Ordinal]));
         }
-        return new Verdict(true, true, null, null);
+        return new Verdict(true, true, null, null, edit, cellOf);
+    }
+
+    /// <summary>
+    /// The whole way of an edit for <paramref name="count"/> editable statements of <paramref name="seed"/>: the text through
+    /// query.execute, one cell through data.applyPatch, and then exactly that cell of exactly that row has changed. A statement the
+    /// check refuses is read-only there too.
+    /// </summary>
+    public async Task ApplyRandomAsync(string engine, int seed, int count, Func<string, Task<(string Id, ResultEditInfo? Edit)>> run, Func<GridPatchParams, Task<GridApplyResult>> apply, Func<RowTokensParams, Task<RowTokensResult>> tokens, string session, Action<string>? log = null)
+    {
+        var generator = new RandomSelect(new Random(seed), engine);
+        var (written, refused) = (0, 0);
+        for (var i = 0; i < 5000 && written < count; i++)
+        {
+            var s = generator.NextStatement();
+            if (s.Before.Length > 0) continue;
+            var v = Check(s.Sql);
+            if (!v.Ran || v.Editable && v.Cell == null || !v.Editable && refused >= count) continue;
+            var (id, edit) = await run(s.Sql);
+            Assert.True(edit?.Editable == v.Editable, $"{engine}: {(edit?.Editable == true ? "editable" : edit?.Reason)} through query.execute, {(v.Editable ? "editable" : v.Reason)} here\n    {s.Sql}");
+            if (!v.Editable) { refused++; continue; }
+            var (key, column, shown) = v.Cell!.Value;
+            var before = Truth(v.Edit!, now: true);
+            var to = shown + "!";
+            GridValue V(string? t) => t == null ? new GridValue { IsNull = true } : new GridValue { Text = t };
+            var token = edit!.TokenKind is null or "none" ? null : (await tokens(new RowTokensParams { SessionId = session, ExecutionId = id, Keys = [[V(key)]] })).Tokens[0];
+            var r = await apply(new GridPatchParams
+            {
+                SessionId = session, ExecutionId = id, Updates = [new GridRowUpdate { RowIndex = 0, Token = token, Key = [V(key)], Changes = new() { [column] = V(to) }, Original = new() { [column] = V(shown) } }],
+            });
+            Assert.True(r.Ok && r.AppliedUpdates == 1, $"{engine}: {r.Error}\n    {s.Sql}");
+            var after = Truth(v.Edit!, now: true);
+            var changed = before.Keys.Union(after.Keys).SelectMany(k => before[k].Keys.Where(c => before[k][c] != after[k][c]).Select(c => $"{k}.{c}: {before[k][c]} -> {after[k][c]}")).ToList();
+            Assert.True(changed is [var one] && one == $"{key}.{column}: {shown} -> {to}", $"{engine}: wrote {string.Join(", ", changed)}, not {key}.{column}\n    {s.Sql}");
+            var q = provider.DataEdit!;
+            Do($"UPDATE {q.Quote(v.Edit!.Schema!)}.{q.Quote(v.Edit.Table!)} SET {q.Quote(column)} = '{shown}' WHERE {q.Quote(v.Edit.KeyColumns!.Single())} = {key}");
+            written++;
+        }
+        log?.Invoke($"{engine}: {written} edits written through query.execute and data.applyPatch, each to its row; {refused} read-only results agreed");
+        Assert.True(written == count, $"{engine}: only {written} of {count}");
     }
 
     /// <summary>
@@ -111,8 +191,9 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         var refusals = new Dictionary<string, int>();
         for (var i = 0; i < count; i++)
         {
-            var sql = generator.Next();
-            var v = Check(sql);
+            var statement = generator.NextStatement();
+            var sql = statement.Sql;
+            var v = Check(statement);
             if (v.Ran) ran++;
             else if (v.Reason is { } why) { var k = why.Split('\n')[0]; refusals[k] = refusals.GetValueOrDefault(k) + 1; }
             if (v.Editable) edited++;
@@ -128,13 +209,17 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
 /// <summary>
 /// Random SELECTs over emp, dept and the view nv (an emp self-join), in a dialect's own forms, leaning towards what could show
 /// one row under another row's key: self-joins, derived tables, CTEs (named like the tables, forward and recursive), lateral
-/// queries, renamed and unqualified columns, quoted names, views, comma lists after joins.
+/// queries, renamed and unqualified columns, quoted names, views, comma lists after joins and columns named like clauses, window
+/// functions, groups with ROLLUP, DML with RETURNING, and statements whose query is not their text (EXECUTE, FETCH, CALL).
 /// </summary>
 internal sealed class RandomSelect(Random r, string engine)
 {
     sealed record Source(string Alias, string[] Columns);
 
-    static readonly string[] Emp = ["id", "name", "mgr"], Dept = ["id", "title", "head"], View = ["id", "name"];
+    /// <param name="Changes">It changes rows: <see cref="After"/> rolls it back.</param>
+    public sealed record Statement(string Sql, string[] Before, string[] After, bool Changes = false);
+
+    static readonly string[] Emp = ["id", "name", "mgr"], Dept = ["id", "title", "head"], View = ["id", "name"], Kw = ["id", .. RightRow.Keywords];
     // Words that are no reserved word somewhere, so that a reader may take them for a keyword.
     static readonly string[] Aliases = ["a", "b", "c", "e", "m", "d", "v", "x", "emp", "dept", "nv", "last", "first", "value", "type", "e2"];
     static readonly string[] Names = ["id", "name", "mgr", "x", "last", "first", "boss", "value", "k", "level_", "data"];
@@ -156,8 +241,72 @@ internal sealed class RandomSelect(Random r, string engine)
     bool P(double p) => r.NextDouble() < p;
     T Pick<T>(params T[] items) => items[r.Next(items.Length)];
 
+    /// <summary>A keyword as a column is written bare only after a dot, and only where the engine reads it so.</summary>
+    string After(string column) => RightRow.Keywords.Contains(column) && (Lite || Ms || Ora || P(0.2)) ? Quote(column) : Name(column);
+
     string Quote(string name) => My ? $"`{name}`" : Ms ? $"[{name}]" : Ora ? $"\"{name.ToUpperInvariant()}\"" : $"\"{name}\"";
     string Name(string name) => P(0.08) ? Quote(name) : name;
+
+    public Statement NextStatement()
+    {
+        if (P(0.06) && Indirect() is { } indirect) return indirect;
+        if (P(0.08) && Returning() is { } dml) return dml;
+        return new Statement(P(0.08) ? Grouped() : Next(), [], []);
+    }
+
+    /// <summary>The rows of another statement than the text.</summary>
+    Statement? Indirect()
+    {
+        var sql = P(0.5) ? "SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.mgr" : Next();
+        var text = sql.Replace("'", "''");
+        if (My && text.Contains('\\')) return null;
+        return engine switch
+        {
+            "pg" when P(0.5) => new(Pick("FETCH ALL FROM c", "FETCH 3 IN c"), ["BEGIN", $"DECLARE c CURSOR FOR {sql}"], ["ROLLBACK"]),
+            "pg" or "crdb" or "duckdb" => new("EXECUTE q", [$"PREPARE q AS {sql}"], ["DEALLOCATE q"]),
+            "mysql" or "mariadb" when P(0.3) => new("CALL p_twice()", [], []),
+            "mariadb" when P(0.4) => new($"EXECUTE IMMEDIATE '{text}'", [], []),
+            "mysql" or "mariadb" or "tidb" => new("EXECUTE q", [$"PREPARE q FROM '{text}'"], ["DEALLOCATE PREPARE q"]),
+            "mssql" => new(P(0.4) ? "EXEC p_twice" : $"EXEC('{text}')", [], []),
+            _ => null,
+        };
+    }
+
+    /// <summary>INSERT, REPLACE, UPDATE and DELETE with RETURNING, rolled back.</summary>
+    Statement? Returning()
+    {
+        if (!(Pg || Lite || Duck || engine == "mariadb")) return null;
+        var list = string.Join(", ", Enumerable.Range(0, r.Next(1, 4)).Select(_ => Pick("id", "id", "name", "mgr", "emp.id", "emp.name", "*", "(SELECT name FROM emp WHERE id = 101) AS name", "(SELECT z.name FROM emp z WHERE z.id = 102)", "upper(name)", "(name)", "(SELECT max(title) FROM dept) AS name")));
+        if (P(0.7)) list = "id, " + list;
+        var columns = P(0.6) ? " (id, name, mgr)" : "";
+        var values = P(0.3) ? $"SELECT {(P(0.5) ? "102" : "901")}, name, mgr FROM emp WHERE id = 103" : $"VALUES ({(P(0.5) ? 102 : 901)}, 'new', 101)";
+        var conflict = Pg || Lite || Duck ? Pick("", " ON CONFLICT (id) DO UPDATE SET name = excluded.name", " ON CONFLICT (id) DO NOTHING") : Pick("", " ON DUPLICATE KEY UPDATE name = VALUES(name)");
+        if (Lite && values.StartsWith("SELECT", StringComparison.Ordinal) && conflict.Length > 0) conflict = "";
+        var sql = r.Next(6) switch
+        {
+            0 or 1 => $"INSERT INTO emp{columns} {values}{conflict} RETURNING {list}",
+            2 when Lite || engine == "mariadb" => $"REPLACE INTO emp{columns} {values} RETURNING {list}",
+            3 when !My => $"UPDATE emp SET mgr = {Pick("emp.mgr", "102")} FROM emp m WHERE m.id = emp.mgr RETURNING {(P(0.5) && !Lite ? "m.name, " : "")}{list.Replace("(name)", "(emp.name)")}",
+            4 when !My => $"UPDATE emp SET name = {Pick("'x'", "upper(name)", "(SELECT title FROM dept WHERE id = 101)")} WHERE id IN (SELECT mgr FROM emp) RETURNING {list}",
+            5 => $"DELETE FROM emp WHERE id = 105 RETURNING {list}",
+            _ => $"INSERT INTO emp{columns} {values} RETURNING {list}",
+        };
+        if (P(0.15) && !My) sql = "WITH q AS (SELECT * FROM emp) " + sql;
+        return new(sql, [My ? "START TRANSACTION" : "BEGIN"], ["ROLLBACK"], Changes: true);
+    }
+
+    /// <summary>Groups of one row and of many, with and without ROLLUP.</summary>
+    string Grouped()
+    {
+        var by = Pick("id", "id, name", "id, name", "name, id", "mgr", "name", "e.id", "id, mgr", "1, 2");
+        var rollup = P(0.5) ? "" : My ? " WITH ROLLUP" : Pick("ROLLUP", "CUBE", "GROUPING SETS");
+        var group = rollup.Length == 0 || My ? by + rollup : rollup == "GROUPING SETS" ? $"GROUPING SETS (({by}), (id))" : $"{rollup} ({by})";
+        var list = Pick("id, name", "id, name, count(*) AS n", "e.*", "id, max(name) AS name", "id, name, mgr", "max(id) AS id, name", "id, min(e.mgr) AS m, name");
+        var from = Pick("emp e", "emp e", "(SELECT * FROM emp) e", "emp e JOIN dept d ON d.head = e.id");
+        if (from.Contains("dept")) (by, list, group) = ("e.id", Pick("e.id, e.name", "e.id, d.title", "d.id, d.title, e.name"), Pick("e.id", "e.id, d.id", "e.id, e.name", "d.head"));
+        var sql = $"SELECT {list} FROM {from}{(P(0.2) ? " WHERE e.id > 101" : "")} GROUP BY {group}{(P(0.1) ? " HAVING count(*) > 0" : "")}";
+        return P(0.2) ? $"SELECT d.* FROM ({sql}) d" : P(0.1) ? $"SELECT id, name{(P(0.5) ? ", max(mgr) AS top" : "")} FROM emp{(P(0.5) ? " HAVING max(mgr) > 0" : "")}" : sql;
+    }
 
     public string Next()
     {
@@ -211,22 +360,30 @@ internal sealed class RandomSelect(Random r, string engine)
         }
         var sql = new StringBuilder("SELECT ").Append(distinct).AppendJoin(", ", items).Append(" FROM ").Append(from);
         var where = P(0.25);
-        if (where) { var s = sources[r.Next(sources.Count)]; sql.Append($" WHERE {Qualifier(s)}.{Pick(s.Columns.Length > 0 ? s.Columns : ["id"])} IS NOT NULL"); }
-        if (P(0.04)) sql.Append(where ? " AND" : " WHERE").Append(" 1 IN (SELECT 1 FROM emp)");
+        if (where) { var s = sources[r.Next(sources.Count)]; sql.Append($" WHERE {Qualifier(s)}.{After(Pick(s.Columns.Length > 0 ? s.Columns : ["id"]))} IS NOT NULL"); }
+        if (P(0.04)) { sql.Append(where ? " AND" : " WHERE").Append(" 1 IN (SELECT 1 FROM emp)"); where = true; }
+        // A CTE that only a condition reads.
+        if (_ctes.Count > 0 && P(0.2) && sources[0].Columns.Contains("id") && _ctes.Find(c => c.Columns.Contains("id")) is { Name: not null } fed) sql.Append(where ? " AND" : " WHERE").Append($" {Qualifier(sources[0])}.id IN (SELECT id FROM {fed.Name})");
         if (depth == 0 && P(0.2)) sql.Append($" ORDER BY {r.Next(1, 2)}");
         return (sql.ToString(), [.. columns]);
     }
 
     string Qualifier(Source s) => Lite && P(0.06) ? $"'{s.Alias}'" : Name(s.Alias);
 
-    string Column(Source s, string c) => P(0.12) ? Name(c) : $"{Qualifier(s)}.{(Lite && P(0.04) ? $"'{c}'" : Name(c))}";
+    string Column(Source s, string c) => P(0.12) ? RightRow.Keywords.Contains(c) ? Quote(c) : Name(c) : $"{Qualifier(s)}.{(Lite && P(0.04) ? $"'{c}'" : After(c))}";
 
     string Expression(Source s, string c, int depth, out bool computed)
     {
         var e = Column(s, c);
         computed = true;
-        switch (r.Next(24))
+        switch (r.Next(30))
         {
+            // Another row's value, computed.
+            case 10: return $"lag({e}) OVER (ORDER BY {e})";
+            case 11: return $"first_value({e}) OVER (PARTITION BY {Column(s, c)} ORDER BY {e})";
+            case 12 when Pg || Duck || Lite: return $"{e} IS DISTINCT FROM {e}";
+            case 13: return "CURRENT_TIMESTAMP";
+            case 14: return $"max({e}) OVER ()";
             case 0: return $"({e})";
             case 1: return $"(({e}))";
             case 2 when Pg || Duck: return $"{e}::{Pick("text", "varchar", "varchar(50)", "integer")}";
@@ -268,7 +425,9 @@ internal sealed class RandomSelect(Random r, string engine)
 
     string Condition(Source a, Source b)
     {
-        string C(Source s) => $"{Name(s.Alias)}.{Name(s.Columns.Where(x => x is "id" or "mgr" or "head").DefaultIfEmpty(s.Columns.FirstOrDefault() ?? "id").OrderBy(_ => r.Next()).First())}";
+        string C(Source s) => $"{Name(s.Alias)}.{After(s.Columns.Where(x => x is "id" or "mgr" or "head" || RightRow.Keywords.Contains(x)).DefaultIfEmpty(s.Columns.FirstOrDefault() ?? "id").OrderBy(_ => r.Next()).First())}";
+        // k.group = 101, emp b: the condition ends before the comma, not at the word.
+        if (b.Columns.Contains("group") && P(0.6)) return $"{C(b)} {Pick("=", ">")} 101";
         return P(0.1) ? "1 = 1" : $"{C(a)} {Pick("=", "=", "=", "<>", "<")} {C(b)}{(P(0.15) ? " + 1" : "")}";
     }
 
@@ -277,6 +436,7 @@ internal sealed class RandomSelect(Random r, string engine)
     {
         var s = sources[r.Next(sources.Count)];
         var c = s.Columns.Length == 0 ? "id" : s.Columns[r.Next(s.Columns.Length)];
+        if (RightRow.Keywords.Contains(c)) c = "id";
         var name = P(0.5) ? c : Pick(Names);
         var body = P(0.6) ? $"SELECT {Name(s.Alias)}.{Name(c)}{(name == c ? "" : $" AS {Name(name)}")}{(Ora ? " FROM dual" : P(0.2) ? " FROM dept" : "")}" : $"SELECT {Name(name = "name")} FROM emp z WHERE z.id = {Name(s.Alias)}.{Name(c)}";
         return $"({body}) {Alias(sources, [name])}";
@@ -304,7 +464,7 @@ internal sealed class RandomSelect(Random r, string engine)
         }
         if (_budget <= 0) return Constant(sources);
         _budget--;
-        switch (r.Next(20))
+        switch (r.Next(22))
         {
             case 0 or 1 or 2 when depth < 3:
             {
@@ -327,6 +487,8 @@ internal sealed class RandomSelect(Random r, string engine)
                 return "emp";
             case 15 when Ms || Ora: return $"emp_syn {Alias(sources, Emp)}";
             case 16 when Ms: return $"[emp] {Alias(sources, Emp)} WITH ({Pick("NOLOCK", "INDEX(1)", "READPAST")})";
+            case 17: return $"kw {Alias(sources, Kw)}";
+            case 18 when depth < 2: return $"(SELECT mgr AS k, count(*) AS data FROM emp GROUP BY mgr) {Alias(sources, ["k", "data"])}";
             default: return $"emp {Alias(sources, Emp)}";
         }
     }
