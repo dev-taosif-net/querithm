@@ -323,7 +323,7 @@ describe("the whole word typed", () => {
   each("an alias or a table's name in an expression: its columns and its join first, not what is there already", (e) => {
     const first = (sql: string) => items(e, sql)[0];
     expect(first("SELECT 1 FROM patients p JOIN visits v ON v|")).toMatchObject({ kind: "snippet" });
-    for (const sql of ["SELECT 1 FROM visits v WHERE v|", "SELECT v| FROM visits v", "SELECT 1 FROM visits v JOIN patients p ON p.id = v.patient_id WHERE p|", "SELECT 1 FROM visits v ORDER BY v|", "SELECT 1 FROM visits v, patients p WHERE v.code = p|", "WITH seen AS (SELECT code AS seen_code FROM visits) SELECT seen| FROM seen, visits v"]) {
+    for (const sql of ["SELECT 1 FROM visits v WHERE v|", "SELECT v| FROM visits v", "SELECT 1 FROM visits v JOIN patients p ON p.id = v.patient_id WHERE p|", "SELECT 1 FROM visits v ORDER BY v|", "SELECT 1 FROM visits v, patients p WHERE v.code = p|", "SELECT 1 FROM visits v GROUP BY v|", "WITH seen AS (SELECT code AS seen_code FROM visits) SELECT seen| FROM seen, visits v"]) {
       expect(first(sql).kind, sql).toBe("column");
       expect(items(e, sql).some((i) => i.kind === "alias" || i.kind === "cte"), sql).toBe(true); // it stays in the list
     }
@@ -338,6 +338,53 @@ describe("the whole word typed", () => {
     const { rows } = mergeTiers({ text, offset: text.length, result, range: wordRange(text, text.length, e.dialect, result.context), tier2, schema: schemaOf(e), keywordText: (l) => l });
     const own = [...rows.values()].filter((r) => tier2.some((t) => t.label === r.label)).sort((x, y) => (x.sortText! < y.sortText! ? -1 : 1)).map((r) => r.label);
     expect(own).toEqual(["able", "ab.abc", "ab"]);
+  });
+
+  // Review of slices 2 to 4, finding 1: the scanner reads GRANT's ON as a select list, and the whole name lost to a longer one.
+  each("an object's whole name first wherever an object is named, in both tiers", (e) => {
+    const N = (n: string) => (e.dialect === "oracle" ? n.toUpperCase() : n);
+    const object = (id: number, name: string, kind: SnapObject["kind"]): SnapObject => ({ id, schema: e.schema, name: N(name), kind, columns: kind === "table" ? [{ name: N("orders_id"), type: "int", nullable: false, identity: false, computed: false, pk: true, ordinal: 1 }] : undefined });
+    const names = { orders: "table", orders_archive: "table", refresh: "proc", refresh_all: "proc" } as const;
+    const schema = buildSchemaIndex({ profileId: "p", database: "lab", status: "fresh", fks: [], objects: Object.entries(names).map(([n, k], i) => object(i + 1, n, k)) }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    const q = `${e.schema}.orders`;
+    const ours = {
+      tsql: ["DENY SELECT ON orders|", "SELECT 1 FROM orders\nGRANT SELECT ON orders|", "SELECT 1 FROM orders, orders_archive\nDENY SELECT ON orders|", "GRANT SELECT ON OBJECT::orders|", "SET IDENTITY_INSERT orders|", "DROP INDEX IF EXISTS ix ON orders|", "CREATE TRIGGER t ON orders|", "DISABLE TRIGGER t ON orders|", "UPDATE STATISTICS orders|", "EXEC refresh|"],
+      pg: ["GRANT SELECT ON TABLE orders|", "GRANT SELECT (id) ON orders|", "CREATE TRIGGER t AFTER INSERT ON orders|", "DROP TRIGGER t ON orders|", "COMMENT ON TABLE orders|", "ANALYZE orders|", "VACUUM orders|", "LOCK TABLE orders|", "COPY orders|", "CALL refresh|", "CREATE POLICY p ON orders|", "REINDEX TABLE orders|"],
+      cockroachDb: ["GRANT SELECT ON TABLE orders|", "COMMENT ON TABLE orders|", "ANALYZE orders|", "COPY orders|", "CALL refresh|"],
+      mySql: ["CREATE TRIGGER t AFTER INSERT ON orders|", "ANALYZE TABLE orders|", "LOCK TABLES orders|", "DROP INDEX ix ON orders|", "CALL refresh|"],
+      oracle: ["CREATE TRIGGER t AFTER INSERT ON orders|", "COMMENT ON TABLE orders|", "LOCK TABLE orders|", "ANALYZE TABLE orders|"],
+      sqlite: ["CREATE TRIGGER t AFTER INSERT ON orders|", "ANALYZE orders|", "REINDEX orders|"],
+      duckDb: ["COMMENT ON TABLE orders|", "ANALYZE orders|", "COPY orders|"],
+      clickHouse: ["OPTIMIZE TABLE orders|", "RENAME TABLE orders|"],
+    }[e.dialect];
+    const common = ["GRANT SELECT ON orders|", `GRANT SELECT ON ${q}|`, "GRANT SELECT ON a, orders|", "REVOKE SELECT ON orders|", "ALTER TABLE orders|", "DROP TABLE orders|", "TRUNCATE TABLE orders|", "CREATE INDEX ix ON orders|", "CREATE UNIQUE INDEX ix ON orders|", "CREATE TABLE z (a INT REFERENCES orders|", "INSERT INTO orders|", "UPDATE orders|", "DELETE FROM orders|", "SELECT 1 FROM orders|", "SELECT 1 FROM orders o JOIN orders|"];
+    const wrong: string[] = [];
+    for (const marked of [...common, ...ours]) {
+      const text = marked.slice(0, -1), offset = text.length, want = text.slice(Math.max(text.lastIndexOf(" "), text.lastIndexOf("."), text.lastIndexOf(":")) + 1);
+      const result = complete({ text, offset, dialect: e.dialect, engine: e.engine, schema });
+      const tail = (l: string | undefined) => l?.toLowerCase().split(/[ .(]/).filter(Boolean).at(-1);
+      if (result.items.length && result.items[0].label.toLowerCase().split(".").at(-1) !== want) wrong.push(`${marked} tier 1: ${result.items[0].label}`);
+      const kind = want === "orders" ? "table" : "proc";
+      const tier2 = [N(`${want}_archive`), N(`${want}_all`), N(want)].filter((n) => n.toLowerCase() in names).map((label) => ({ label, kind })) as CompletionItem[];
+      const { rows } = mergeTiers({ text, offset, result, range: wordRange(text, offset, e.dialect, result.context), tier2, schema, keywordText: (l) => l });
+      const first = [...rows.values()].sort((x, y) => (x.sortText! < y.sortText! ? -1 : 1))[0];
+      if (tail(first.label) !== want) wrong.push(`${marked} merged: ${first.label}`);
+      // Tier 2 alone, where tier 1 reads nothing.
+      const alone = [...mergeTiers({ text, offset, result: { ...result, items: [] }, range: wordRange(text, offset, e.dialect, result.context), tier2, schema, keywordText: (l) => l }).rows.values()].sort((x, y) => (x.sortText! < y.sortText! ? -1 : 1))[0];
+      if (tail(alone?.label) !== want) wrong.push(`${marked} tier 2: ${alone?.label}`);
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  each("of two tables in scope the one whose whole name is typed, and its columns, before a longer one's", (e) => {
+    for (const [sql, own, other] of [["SELECT 1 FROM visits v, wards vv WHERE v|", "v.id", "vv.id"], ["SELECT v| FROM visits v, wards vv", "v.id", "vv.id"]]) {
+      const l = labels(e, sql);
+      expect(l[0].startsWith("v."), `${sql}: ${l[0]}`).toBe(true);
+      expect(l.indexOf(own), sql).toBeLessThan(l.indexOf(other));
+      expect(l.indexOf("v"), sql).toBeLessThan(l.indexOf("vv"));
+    }
+    // A column of the other one that the word starts itself stays where it was.
+    expect(labels(e, "SELECT 1 FROM visits i, wards w WHERE i|")).toContain("w.id");
   });
 
   each("a function only where it can stand: no aggregate in WHERE, ON or GROUP BY, none at a SET target", (e) => {

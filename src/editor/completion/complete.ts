@@ -64,6 +64,11 @@ interface Cand {
   detail?: string;
   insertText?: string;
   isSnippet?: boolean;
+  /**
+   * A table in scope by its alias or name, beside its columns (expression()): typed whole it is there already and says no
+   * more. Set only where the item is made: the clause is no proof, GRANT's `ON orders` reads as a select list.
+   */
+  source?: boolean;
   /** Tier1Item.adds. */
   adds?: AddedTable;
   /** Tier1Item.replaceFrom. */
@@ -182,15 +187,12 @@ const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind =
 const COMPARED = { partner: 0, sameName: 1, fits: 2, unsure: 3, alias: 3, variables: 4, functions: 5, own: 5, misfit: 7 } as const;
 
 /**
- * An item that gains nothing by being the whole word typed (both tiers): in an expression an alias or a table's name, which
- * is there already when it is typed, and a function that cannot stand there. It ranks among what the word starts.
+ * A function that gains nothing by being the whole word typed in an expression (both tiers), since it cannot stand there. It
+ * ranks among what the word starts.
  */
-export function isIdle(kind: CompletionKind, label: string, ctx: Pick<CursorContext, "clause" | "atSetTarget">, dialect: Dialect): boolean {
-  if (!EXPRESSIONS_OF_ROWS.has(ctx.clause)) return false;
-  if (kind === "alias" || kind === "cte" || kind === "table") return true;
-  return kind === "func" && (ctx.atSetTarget === true || (NO_AGGREGATE.has(ctx.clause) && isOfRows(label.toUpperCase(), dialect)));
+export function cannotStand(label: string, ctx: Pick<CursorContext, "clause" | "atSetTarget">, dialect: Dialect): boolean {
+  return ctx.atSetTarget === true || (NO_AGGREGATE.has(ctx.clause) && isOfRows(label.toUpperCase(), dialect));
 }
-const EXPRESSIONS_OF_ROWS = new Set(["select", "where", "on", "groupBy", "having", "orderBy", "set", "values"]);
 /** The group of an alias or a table's name typed whole: below every column and function the word starts. */
 export const IDLE = 7;
 /** Clauses read row by row: an aggregate or a window function has no place in them. */
@@ -530,6 +532,8 @@ function singleKey(o: SnapObject): string | undefined {
 
 class Builder {
   private readonly cands: Cand[] = [];
+  /** The list is an expression's (expression()). */
+  private ofRows = false;
   /**
    * The user typed an opening quote before the prefix: names are inserted fully delimited in that style, and the
    * replace range (providers.ts) starts at the quote.
@@ -931,6 +935,12 @@ class Builder {
   /** A table in scope that another source hides and no name reaches: its columns cannot be written. */
   private hidden(t: TableInScope): boolean {
     return this.fullNames.get(t) === null;
+  }
+
+  /** The word is the whole name of a table in scope, and only the start of this one's: the other is meant (`v|` of v and vv). */
+  private outnamed(t: TableInScope): boolean {
+    const word = this.prefixLower, name = (x: TableInScope) => (x.alias ?? x.name).toLowerCase();
+    return word !== "" && name(t) !== word && name(t).startsWith(word) && this.ctx.tablesInScope.some((x) => name(x) === word);
   }
 
   /** Whether the tables in scope need more than one name between them: then every column is qualified. */
@@ -1533,7 +1543,7 @@ class Builder {
       const first = compared ? wanted <= COMPARED.fits : wanted <= group;
       return { group: wanted === COMPARED.partner ? 0 : group >= OUTER ? group : first ? 1 : this.below(group, wanted), order: wanted * 10 + group };
     };
-    const typed = this.ctx.prefix !== "";
+    const typed = this.ctx.prefix !== "", outnamed = this.outnamed(t);
     for (const c of cols) {
       const name = c.name;
       // One the word does not match makes no item: of a wide table's that is nearly all of them.
@@ -1551,6 +1561,7 @@ class Builder {
         // A column of another database counts for itself, never for this database's columns of the same name.
         usageKeys: elsewhere ? [`${display}.${name}`.toLowerCase()] : [name.toLowerCase(), label.toLowerCase()],
       };
+      if (outnamed && this.match([name]) === MATCH_NONE) cand.group = IDLE;
       if (c.fromSource) cand.key = `${prefixWith ?? ""}.${nameKey(name, !!c.quoted, this.dialect)}`;
       if (keyFirst && c.col?.pk) cand.pk = true;
       if (prefixWith) cand.filterText = name;
@@ -1811,6 +1822,7 @@ class Builder {
   }
 
   private expression(clause: string): void {
+    this.ofRows = true;
     const tables = this.ctx.tablesInScope;
     // A SET target (the scanner kept only the written table): its columns, bare (audit M9). T-SQL may assign a
     // variable there too (`UPDATE t SET @x = col`).
@@ -1895,9 +1907,9 @@ class Builder {
       if (this.hidden(t)) continue;
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
-        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
+        this.cands.push({ label: t.alias, kind: "alias", source: true, detail: `alias · ${target}`, group: this.outnamed(t) ? IDLE : this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       } else {
-        this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", detail: t.isCte ? "CTE" : "table in scope", group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
+        this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", source: true, detail: t.isCte ? "CTE" : "table in scope", group: this.outnamed(t) ? IDLE : this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       }
     }
     this.variables(4);
@@ -2286,7 +2298,7 @@ class Builder {
       let shortest: number;
       let twin: number | undefined;
       // Whether a match string is the word typed, whole (`Status` for `status`), and accepting it says something: an action is
-      // no word, the alias or the table's name in an expression is there already, and a function must be able to stand there.
+      // no word, a table in scope is there already by its alias or name, and a function must be able to stand there.
       let typedWhole = false;
       if (o) {
         m = c.m ?? this.objectMatch(o, !!c.bare);
@@ -2316,10 +2328,8 @@ class Builder {
           if (prefix && x.length === prefix.length && !c.action && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
       }
-      if (typedWhole && isIdle(c.kind, c.label, this.ctx, this.dialect)) {
-        typedWhole = false;
-        if (c.kind !== "func") c.group = Math.max(c.group, IDLE);
-      }
+      if (typedWhole && c.source) { typedWhole = false; c.group = Math.max(c.group, IDLE); }
+      else if (typedWhole && this.ofRows && c.kind === "func" && cannotStand(c.label, this.ctx, this.dialect)) typedWhole = false;
       // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
       const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;
       // An item that opens a dialog stands last once a word is typed, and alone it is not listed: Tab takes the first row.

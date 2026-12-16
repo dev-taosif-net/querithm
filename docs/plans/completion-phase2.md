@@ -154,7 +154,7 @@ the goals the targets of §14 are made of:
 |---|---|---|---|---|---|
 | table | 6.9 (14.7) | 8 (20) | 71.4 (92.7) | 80 (95) | `FROM \|` lists by name |
 | join target | 73.8 (87.6) | 30 (60) | 86.2 (96.7) | 85 (97) | a table named exactly as typed stands above a join's row |
-| join condition | 92.2 (97.8) | 65 (85) | 96.6 (99.8) | 92 (98.5) | an alias typed whole (`ON p\|` for `pt`) stood above the condition; with the rule of `isIdle` 97.8 (99.8) |
+| join condition | 92.2 (97.8) | 65 (85) | 96.6 (99.8) | 92 (98.5) | an alias typed whole (`ON p\|` for `pt`) stood above the condition; since the whole-word rule leaves such names out 97.8 (99.8) |
 | column | 43.4 (75.4) | 30 (75) | 90.5 (96.9) | 90 (96) | before FROM: apart, above |
 | qualified column | 17 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
 | alias | 20.5 (54.2) | 20 (55) | 34.8 (81.4) | 50 (85) | every table's columns stand above the alias |

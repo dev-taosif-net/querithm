@@ -6,7 +6,7 @@ import type { CompletionItem, CompletionKind, Dialect, Snippet } from "../../ipc
 import type { AddedTable, CompletionResult, RowInfo, SchemaIndex, Tier1Item } from "./types";
 import { DIALECTS } from "../../engines";
 import { expressionStartsAt } from "./expressionStart";
-import { closeQuoteOf, IDLE, isIdle, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
+import { cannotStand, closeQuoteOf, IDLE, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
 import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
@@ -383,6 +383,15 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
   // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
   const f = result.context.special ? undefined : result.context.follow;
+  // A table in scope, by its alias or name, beside its own columns (complete.ts Cand.source): both lists say so, the clause is
+  // no proof. Where an object is named (`GRANT … ON orders`) no column is offered, and its whole name goes first.
+  const columnsListed = !result.context.special && [...result.items, ...(tier2 ?? [])].some((i) => i.kind === "column");
+  const isSource = (i: CompletionItem): boolean => {
+    if (!columnsListed || (i.kind !== "alias" && i.kind !== "cte" && i.kind !== "table")) return false;
+    const name = i.label.toLowerCase();
+    return result.context.tablesInScope.some((t) => (t.alias ?? t.name).toLowerCase() === name)
+      || [...result.items, ...tier2!].some((c) => c.kind === "column" && c.label.toLowerCase().startsWith(`${name}.`));
+  };
   let named = false;
   for (const item of tier2 ?? []) {
     const { item: i, fit } = followed(item, f);
@@ -419,8 +428,8 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
         const whole = !!word && m === MATCH_PREFIX && names(i).some((n) => n.length === word.length && n.toLowerCase() === word.toLowerCase());
-        const idle = whole && isIdle(i.kind, bare, result.context, schema?.dialect ?? "pg"), exact = whole && !idle;
-        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: idle && i.kind !== "func" ? IDLE : i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
+        const source = whole && isSource(i), exact = whole && !source && !(i.kind === "func" && columnsListed && cannotStand(bare, result.context, schema?.dialect ?? "pg"));
+        next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: source ? IDLE : i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
     // Tier 1 says more of a column both know alike (its foreign key, IDENTITY): type, NULL and source as tier 2 read them.

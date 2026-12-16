@@ -1208,9 +1208,12 @@ Ranking: the whole word typed > its start > camel-hump match (`cId` → `Custome
 typo away; within one of these, columns of the nearest table first, then usage count. Keywords are never ranked above schema
 objects when the context expects an object, but for SELECT after `FROM (` / `JOIN (`, where a query nearly always comes. An
 item that opens a dialog ("Pick columns…") is never the first row of a typed word, since Tab takes that one. The whole word
-typed counts as such only where accepting it says something (`isIdle`, both tiers): in an expression an alias or a table's name
-typed whole is there already and stands below the columns and the join rows it starts (`ON c|`), and a function that cannot
-stand there (any at a SET target, an aggregate or a window function in WHERE, ON, GROUP BY or a SET value) ranks among the rest.
+typed counts as such only where accepting it says something (both tiers): a table in scope, listed beside its own columns, is
+there already by its alias or name and stands below the columns and the join rows it starts (`ON c|`), and a function that cannot
+stand in the expression (any at a SET target, an aggregate or a window function in WHERE, ON, GROUP BY or a SET value) ranks among
+the rest. The item says it is such a table where it is made (`Cand.source`), never the clause: GRANT's `ON orders` reads as a
+select list, and there the whole name must lead (`orders` before `orders_archive`). Of two tables in scope the one whose whole
+name is typed goes before the one it only starts, with its columns.
 
 **What the statement wants (2026-12-16, completion Phase 2 slice 2).** A guess about what is meant, from what the place means
 in SQL; none of it is fitted to the benchmark, and none of it hides an item. With nothing typed it decides the order. With a
