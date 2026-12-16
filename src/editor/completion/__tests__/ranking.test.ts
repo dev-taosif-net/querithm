@@ -216,3 +216,18 @@ describe("the table and the columns at hand", () => {
     expect(columns(e, "INSERT INTO visits (id, patient_id, |")).toEqual(["doctor_id", "notes", "cost", "began", "ended", "code"]);
   });
 });
+
+describe("what was accepted before", () => {
+  const used = (...names: string[]) => new Map(names.map((n, i) => [n, 10 * (names.length - i)]));
+  each("orders equals, and never lifts a name over what the statement says or what is typed", (e) => {
+    const where = "SELECT 1 FROM visits v WHERE |";
+    expect(columns(e, where, { usage: used("ended", "notes") }).slice(0, 3)).toEqual(["v.id", "v.ended", "v.notes"]); // the key first, as the owner asked
+    expect(labels(e, "SELECT 1 FROM |", { usage: used("wards") })[0]).toBe("wards");
+    // Not over the other end of the key, nor over a column whose type fits, nor over a prefix.
+    expect(columns(e, "SELECT 1 FROM visits v JOIN patients p ON v.patient_id = |", { usage: used("surname", "code", "notes") })[0]).toBe("p.id");
+    expect(columns(e, "SELECT SUM(|) FROM visits v", { usage: used("notes", "began") })[0]).toBe("v.cost");
+    expect(columns(e, "SELECT 1 FROM visits v WHERE be|", { usage: used("number", "notes") })[0]).toBe("v.began");
+    // More recent or more frequent use (usage.ts decays it) wins among equals.
+    expect(columns(e, where, { usage: new Map([["code", 4], ["cost", 31]]) }).slice(1, 3)).toEqual(["v.cost", "v.code"]);
+  });
+});
