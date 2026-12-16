@@ -100,7 +100,7 @@ sealed class SchemaIndex
     {
         if (_names.TryGetValue(slot, out var hit)) return hit;
         ItemBuilder.ReadReserved(Snapshot.Objects.Where(of).SelectMany(static o => new[] { o.Schema, o.Name }));
-        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(of), o => sort(o) + label(o).ToLowerInvariant(), label);
+        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(of), o => sort(o) + label(o).ToLowerInvariant(), label, StringComparer.OrdinalIgnoreCase);
         if (_names.Count < 64) _names.TryAdd(slot, names);
         return names;
     }

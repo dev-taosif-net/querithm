@@ -475,7 +475,7 @@ export function ImportWizardDialog({ d }: { d: Extract<Dialog, { kind: "import" 
             <>
             {targetDetails.pending > 0 && (targetDetails.error === undefined
               ? <LoadingStatus label="Reading the table's columns…" />
-              : <div role="alert" className="text-err">The table's columns could not be read: {targetDetails.error}</div>)}
+              : <div role="alert" className="text-err">The table's columns could not be read: {targetDetails.error} <button className="q-btn h-[20px]" onClick={targetDetails.retry}>Retry</button></div>)}
             <table className="w-full text-[11px]">
               <thead className="text-muted text-left"><tr><th className="font-normal">File column</th><th className="font-normal">Table column</th></tr></thead>
               <tbody>

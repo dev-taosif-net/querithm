@@ -43,12 +43,12 @@ export async function goToDefinition(tabId: string) {
   const offset = model.getOffsetAt(pos);
   // A USE above the name (M6): the object is that database's (review 2026-12-03).
   const used = useSchemaAt(ctx, text, offset);
-  await readPending(text, [offset], ctx.dialect, () => (used ? used.schema : ctx.schema)); // whose column the name is, in a large schema
+  const error = await readPending(text, [offset], ctx.dialect, () => (used ? used.schema : ctx.schema)); // whose column the name is, in a large schema
   const r = resolveObjectAt(text, offset, ctx.dialect, used ? used.schema : ctx.schema);
   // `otherdb.t` (completion Phase 2 C6): the object is that database's, whatever the tab's holds under the name.
   const database = r?.elsewhere?.database ?? (used ? used.database : ctx.database);
   const obj = r?.object ?? r?.column?.table;
-  if (!obj) return toast("info", "No database object under the cursor.");
+  if (!obj) return error === undefined ? toast("info", "No database object under the cursor.") : toast("error", `The columns could not be read: ${error}`);
   if (obj.kind === "table") {
     // Tables have no module definition: script them instead.
     const { scriptObject } = await import("../app/actions");

@@ -242,6 +242,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   let unread: string[] = [];
   let postfix: Postfix | undefined;
   let pending: CompletionResult["pending"];
+  let partial: CompletionResult["partial"];
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
@@ -253,11 +254,12 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     items = ctx.afterOperand ? [] : builder.build();
     unread = [...builder.unread];
     pending = builder.pending();
+    partial = builder.partial;
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(postfix ? { postfix } : {}) };
+  return { context: ctx, items, ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
@@ -713,6 +715,8 @@ class Builder {
             const schema = !sp.table && this.ctx.qualifier !== undefined ? this.schemaNamed(this.ctx.qualifier) : undefined;
             if (sp.table || this.ctx.qualifier === undefined || schema !== undefined) {
               const seen = new Set<string>();
+              // Not read for a list of them all: that is every table of a large schema.
+              if (!table && idx.details && idx.objects.some((o) => o.kind === "table" && detailsPending(o))) this.partial = "indexes";
               for (const o of table ? [table] : idx.objects) {
                 if (!o.indexes?.length || (schema !== undefined && !sameSchema(idx, o.schema, schema))) continue;
                 for (const ix of o.indexes) {
@@ -841,10 +845,12 @@ class Builder {
     return o;
   }
 
+  partial?: "indexes";
+
   pending(): NonNullable<CompletionResult["pending"]> {
     return [...this.waiting].map(([o, { idx, what }]) => {
       const error = idx.details!.error(o);
-      return { name: objectPath(this.idx ?? idx, idx, o), what, ...(error !== undefined ? { error } : {}) };
+      return { name: objectPath(this.idx ?? idx, idx, o), what, ...(error !== undefined ? { error } : {}), ...(error !== undefined && idx.details!.gaveUp?.(o) ? { gaveUp: true } : {}) };
     });
   }
 

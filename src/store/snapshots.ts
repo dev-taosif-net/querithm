@@ -11,7 +11,7 @@ import { profileDialect as dialectOf, useProfiles } from "./profiles";
 import { isDisconnected, useConnections } from "./connections";
 import { useLinkedServers } from "./linkedServers";
 import { useTabs, type TabState } from "./tabs";
-import { detailsError, forgetDetails, loadDetails, wantDetails } from "./objectDetails";
+import { detailsError, detailsGaveUp, forgetDetails, loadDetails, resetFailedDetails, wantDetails } from "./objectDetails";
 import { NAME_INDEX_MIN } from "../editor/completion/nameIndex";
 
 /**
@@ -37,6 +37,11 @@ export interface SnapEntry {
   failedAt?: number;
   /** Failed loads in a row with nothing cached (completion audit 2026-11-25, M21: the wait between retries doubles). */
   retries?: number;
+  /**
+   * A change the engine told of did not get in (a patch or a reload that failed): the schema held misses it, whatever the
+   * status says, until a load that began after this moment (a number of seqCounter) is in. The next update reads it whole.
+   */
+  incomplete?: number;
 }
 
 /** Least time between two retries of a schema load that failed with nothing cached. */
@@ -387,7 +392,7 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
     idx.otherDatabase = otherDatabaseOf(profileId);
     idx.namesDatabases = (databases) => nameDatabases(profileId, databases);
   }
-  if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), load: (objects) => loadDetails(key, objects) };
+  if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), gaveUp: (o) => detailsGaveUp(key, o), load: (objects) => loadDetails(key, objects) };
   if (idx.objects.length >= NAME_INDEX_MIN) warmSoon(key, idx);
   return idx;
 }
@@ -404,13 +409,13 @@ function warmSoon(key: string, idx: SchemaIndex): void {
 }
 
 /**
- * The shared snapshot of a file database, for a session's view of it: the one held, unless it is being read or patched (its
- * objects are not known to be the store's then). None for an in-memory database, whose objects are the session's alone.
+ * The shared snapshot of a file database, for a session's view of it: the one held, unless it is being read or patched, or
+ * misses a change (its objects are not known to be the store's then). None for an in-memory database, whose objects are the session's alone.
  */
 function sharedSnapshot(profileId: string, database: string): SchemaSnapshot | undefined {
   const k = snapKey(profileId, database);
   const e = isMemoryProfile(profileId) ? undefined : useSnapshots.getState().entries[k];
-  return e?.snapshot?.objects.length && e.status !== "loading" && e.status !== "error" && !updating.has(k) ? e.snapshot : undefined;
+  return e?.snapshot?.objects.length && e.status !== "loading" && e.status !== "error" && e.incomplete === undefined && !updating.has(k) ? e.snapshot : undefined;
 }
 
 /**
@@ -494,6 +499,9 @@ const forgetKey = (k: string) => {
 /** Tests only: how many entries the load sequence remembers. */
 export const loadSeqsHeld = () => loadSeq.size;
 
+/** SnapEntry.incomplete, carried on. */
+const missing = (e: SnapEntry | undefined) => (e?.incomplete === undefined ? {} : { incomplete: e.incomplete });
+
 /** An entry without the bookkeeping of a failure (a read that succeeded). */
 const succeeded = (e: SnapEntry): SnapEntry => {
   const { failedAt: _f, retries: _r, ...rest } = e;
@@ -523,7 +531,7 @@ export const useSnapshots = create<SnapStore>((set, get) => {
       const seq = nextSeq(k);
       // An entry with nothing to show is "loading" while the load runs; an empty "error" snapshot being retried kept
       // "error" without its retry count, and a restart meanwhile left it never retried (code audit 2026-11-26, H9).
-      put({ key: k, ...scope, status: prev && !holdsNothing(prev) ? prev.status : "loading", snapshot: prev?.snapshot, index: prev?.index, version: (prev?.version ?? 0) + 1 });
+      put({ key: k, ...scope, status: prev && !holdsNothing(prev) ? prev.status : "loading", snapshot: prev?.snapshot, index: prev?.index, version: (prev?.version ?? 0) + 1, ...missing(prev) });
       // Overtaken: a newer load started or a patch landed (either answer is newer), or the engine restarted meanwhile.
       const overtaken = () => loadSeq.get(k) !== seq || restarts !== generation;
       try {
@@ -537,6 +545,8 @@ export const useSnapshots = create<SnapStore>((set, get) => {
         put({
           key: k, ...scope, status: snapshot.status, snapshot, index: indexOf(snapshot, { key: k, profileId }), version: (now.version ?? 0) + 1, error: snapshot.error,
           ...(failed ? { failedAt: Date.now(), retries: (prev?.failedAt !== undefined ? (prev.retries ?? 0) + 1 : 0) } : {}),
+          // A patch failed while this was read: the answer may be older than what that patch was about.
+          ...(now.incomplete !== undefined && now.incomplete > seq ? missing(now) : {}),
         });
       } catch (e) {
         const now = get().entries[k];
@@ -549,6 +559,7 @@ export const useSnapshots = create<SnapStore>((set, get) => {
           key: k, ...scope, status: "error", snapshot: now.snapshot, index: now.index, version: now.version + 1,
           error: e instanceof Error ? e.message : String(e), failedAt: Date.now(),
           retries: noRetry ? MAX_RETRIES : prev?.failedAt !== undefined ? (prev.retries ?? 0) + 1 : 0,
+          ...(holdsNothing(now) ? {} : { incomplete: ++seqCounter }),
         });
       }
     },
@@ -724,7 +735,8 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   }
   // A refresh that ends stale (one ran during such a transaction) still patches what it read, and stays stale.
   const status = e.status === "stale" ? "stale" : "fresh";
-  if (e.full || !entry.snapshot || !e.changedIds || e.changedIds.length > 300) {
+  // Nor does this event make an entry whole that misses an earlier change: it is read whole.
+  if (e.full || !entry.snapshot || entry.incomplete !== undefined || !e.changedIds || e.changedIds.length > 300) {
     await store.load(profileId, database, sessionId);
     return;
   }
@@ -732,6 +744,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
     // A load in flight read the catalog before this refresh ended: its status is older than this one (H9), dropped.
     nextSeq(k);
     checkedAt.set(k, Date.now());
+    resetFailedDetails(k);
     // Nothing changed, but what the refresh could not read may have (D4 S05): the notes come with the event. So may the
     // login's search path (ALTER ROLE … SET search_path, a store upgraded without one): the index follows it (review 2026-12-03).
     useSnapshots.setState((s) => {
@@ -761,7 +774,7 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
     if (overtaken()) return;
     // The schema cached stays; stale (not refreshing), so a refresh or the freshness check asks again.
     useSnapshots.setState((s) => (s.entries[k] ? { entries: { ...s.entries, [k]: {
-      ...s.entries[k], status: "stale", error: err instanceof Error ? err.message : String(err), version: s.entries[k].version + 1,
+      ...s.entries[k], status: "stale", error: err instanceof Error ? err.message : String(err), version: s.entries[k].version + 1, incomplete: ++seqCounter,
     } } } : s));
     return;
   }
@@ -769,11 +782,16 @@ async function applyUpdateNow(entry: SnapEntry, e: MetaUpdatedEvent, reload = fa
   if (!now || isDisconnected(profileId) || overtaken()) return; // disconnected (or the session closed) meanwhile
   // A load still in flight read the catalog before the refresh this patch comes from ended: it is dropped.
   nextSeq(k);
+  resetFailedDetails(k);
   const base = now.snapshot ?? entry.snapshot;
   const removed = new Set<number>(e.removedIds ?? []);
   const drop = new Set<number>([...removed, ...ids]);
   // In a schema sent by name a whole object says so too: its count keeps its place in the explorer (tree.ts objKey).
-  if (base.namesOnly) for (const o of changed) o.detailCount = o.columns?.length || o.params?.length || (o.indexes?.length || o.members?.length || o.comment ? 0 : null);
+  // The answer leaves out empty lists: they are there, so a routine without columns is not one that was not read.
+  if (base.namesOnly) for (const o of changed) {
+    o.detailCount = o.columns?.length || o.params?.length || (o.indexes?.length || o.members?.length || o.comment ? 0 : null);
+    if (o.detailCount != null) { o.columns ??= []; o.params ??= []; o.indexes ??= []; }
+  }
   const objects = base.objects.filter((o) => !drop.has(o.id)).concat(changed);
   objects.sort((a, b) => (a.schema + "." + a.name).localeCompare(b.schema + "." + b.name));
   // An FK belongs to the table it is declared on: a changed or removed table's FKs are replaced, and one that points at a

@@ -44,7 +44,11 @@ beforeEach(() => {
   objects = (ids) => ids.map((id) => whole(id));
   rpc.mockReset().mockImplementation(async (method: string, p: Ids) => (method === "meta.snapshot" ? snapshot : method === "meta.objects" ? objects(p.ids) : []));
 });
-afterEach(() => { if (typeof off === "function") off(); vi.useRealTimers(); });
+afterEach(async () => {
+  await vi.advanceTimersByTimeAsync(DETAILS_WAIT_MS + 10); // reads left unanswered reach their limit
+  if (typeof off === "function") off();
+  vi.useRealTimers();
+});
 
 describe("the details of a schema sent by name", () => {
   it("are read for the objects asked for, once, and put into the objects the index holds", async () => {
@@ -120,6 +124,45 @@ describe("the details of a schema sent by name", () => {
     expect([detailsPending(t), detailsError(KEY, t)]).toEqual([false, undefined]);
   });
 
+  it("that gave up are asked for again after a refresh, also one that found nothing new", async () => {
+    await load(2);
+    const t = table(1);
+    objects = () => Promise.reject(new Error("the store is locked"));
+    const details = () => entry().index!.details!;
+    for (let tries = 0; tries < MAX_DETAIL_TRIES; tries++) {
+      expect(details().gaveUp!(t)).toBe(false);
+      wantDetails(KEY, [t]);
+      await settle();
+      await vi.advanceTimersByTimeAsync(detailsRetryDelay(tries + 1));
+    }
+    expect([details().gaveUp!(t), detailsError(KEY, t)]).toEqual([true, "the store is locked"]);
+    objects = (ids) => ids.map((id) => whole(id));
+    updated({ changed: 0, changedIds: [], removedIds: [] });
+    await settle();
+    expect(detailsError(KEY, t)).toBeUndefined();
+    details().want([t]);
+    await settle();
+    expect(detailsPending(t)).toBe(false);
+  });
+
+  it("that failed wake what shows them when the next try is due, and keep their reason while it runs", async () => {
+    await load(1);
+    const t = table(1);
+    objects = () => Promise.reject(new Error("the store is locked"));
+    wantDetails(KEY, [t]);
+    await settle();
+    const before = entry();
+    await vi.advanceTimersByTimeAsync(detailsRetryDelay(1) - 100);
+    expect(entry()).toBe(before);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(entry()).not.toBe(before); // an open list, a diagram, the explorer look again and ask
+    objects = () => new Promise(() => {});
+    wantDetails(KEY, [t]);
+    await settle();
+    expect(asked()).toHaveLength(2);
+    expect(detailsError(KEY, t)).toBe("the store is locked");
+  });
+
   it("are not waited for longer than the limit", async () => {
     await load(1);
     objects = () => new Promise(() => {});
@@ -152,9 +195,18 @@ describe("the details of a schema sent by name", () => {
     expect(table(1)).not.toBe(old);
     late([whole(1)]);
     await settle();
-    await read;
+    expect(await read).toMatch(/read again meanwhile/); // the object asked for has none: not "read, and no columns"
+    expect(old.columns).toBeUndefined();
     expect(table(1).columns!.map((c) => c.name)).toEqual(["id", "x", "added"]);
     expect(table(1).detailCount).toBe(3); // keeps its place in the explorer (tree.ts objKey)
+  });
+
+  it("a routine patched in has none left out: its answer names no columns (review of slice 7b)", async () => {
+    await load(2);
+    objects = () => [{ id: 1, schema: "s", name: table(1).name, kind: "proc", params: [{ name: "a", type: "int", ordinal: 1, output: false, hasDefault: false }] }];
+    updated({ changed: 1, changedIds: [1], removedIds: [] });
+    await settle();
+    expect([table(1).kind, table(1).detailCount, detailsPending(table(1))]).toEqual(["proc", 1, false]);
   });
 
   it("asked for before the schema is read again are read for the new object", async () => {
@@ -170,7 +222,7 @@ describe("the details of a schema sent by name", () => {
     objects = (ids) => ids.map((id) => whole(id, ["id", "newer"]));
     late([whole(1)]);
     await settle();
-    expect(await read).toBeUndefined();
+    expect(await read).toMatch(/read again meanwhile/);
     expect(asked()).toEqual([[1], [1]]);
     expect(table(1)).not.toBe(old);
     expect(table(1).columns!.map((c) => c.name)).toEqual(["id", "newer"]);
@@ -182,7 +234,8 @@ describe("the details of a schema sent by name", () => {
     const read = loadDetails(KEY, [table(1)]);
     await settle();
     useSnapshots.getState().forget("p1");
-    await read;
+    expect(await read).toMatch(/connection/);
+    expect(await loadDetails(undefined, [names(1).objects[0]])).toMatch(/connection/);
     expect(detailsHeld(KEY)).toEqual({ asked: 0, detailed: 0 });
   });
 

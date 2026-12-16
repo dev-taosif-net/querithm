@@ -513,6 +513,7 @@ describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
 describe.each(ENGINE_LIST)("a table of a schema sent by name (%s)", (engine) => {
   const key = snapKey("p", "AppDb");
   const seed = () => {
+    useUi.setState({ toasts: [] });
     const o = obj("table", { columns: undefined, detailCount: 1 });
     useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
     useSnapshots.setState({ entries: { [key]: { key, profileId: "p", database: "AppDb", status: "fresh", version: 1, snapshot: { objects: [o] }, index: { byId: new Map([[o.id, o]]) } } as never } });
@@ -528,6 +529,18 @@ describe.each(ENGINE_LIST)("a table of a schema sent by name (%s)", (engine) => 
     expect(m.newQueryTab).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(m.newQueryTab).toHaveBeenCalledTimes(1));
     expect(m.newQueryTab.mock.calls[0][0].text).toMatch(/^INSERT INTO [^\n]*Orders[^\n]*\(.*Id.*\)/);
+  });
+
+  it("an action on the object a refresh brought does not end with the one on the object before", async () => {
+    let first!: (o: unknown) => void;
+    vi.mocked(rpc).mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }) as never).mockResolvedValue([obj("table")] as never);
+    insert(seed());
+    await vi.waitFor(() => expect(first).toBeDefined());
+    insert(seed());
+    await vi.waitFor(() => expect(m.newQueryTab).toHaveBeenCalledTimes(1));
+    first([obj("table")]);
+    await vi.waitFor(() => expect(useUi.getState().toasts).toHaveLength(1)); // the first one says why it did nothing
+    expect(m.newQueryTab).toHaveBeenCalledTimes(1);
   });
 
   it("no template without them when they cannot be read", async () => {

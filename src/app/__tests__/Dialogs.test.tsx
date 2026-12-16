@@ -631,6 +631,22 @@ describe("execProc (both engines)", () => {
     await user.click(screen.getByText("Script to new tab"));
     expect(((h.a.newQueryTab.mock.calls[0] as any[])[0] as any).text).toBe("CALL dbo.p(p_id => 7);\n");
   });
+  it("keeps the form and what was typed when the schema is read again meanwhile (review of slice 7b)", async () => {
+    const key = "pg1|app";
+    const proc = (o: object) => ({ id: 9, schema: "dbo", name: "p", kind: "proc", ...o }) as any;
+    const put = (p: any) => act(() => useSnapshots.setState({ entries: { [key]: { key, profileId: "pg1", database: "app", status: "fresh", version: 1, snapshot: { objects: [p] }, index: { byId: new Map([[9, p]]) } } as any } }));
+    put(proc({ detailCount: 1, columns: [], params: [{ name: "p_id", type: "integer", ordinal: 1, output: false, hasDefault: false }] }));
+    h.rpc.mockReturnValue(new Promise(() => {}));
+    render(<Dialogs />);
+    show({ kind: "execProc", profileId: "pg1", database: "app", objectId: 9 });
+    const user = userEvent.setup();
+    await user.type(screen.getByRole("textbox"), "7");
+    put(proc({ detailCount: 1 })); // a full reload: the object came by name again
+    expect(screen.getByRole("textbox")).toHaveValue("7");
+    expect(screen.queryByText("Reading the parameters…")).toBeNull();
+    await user.click(screen.getByText("Script to new tab"));
+    expect(((h.a.newQueryTab.mock.calls[0] as any[])[0] as any).text).toBe("CALL dbo.p(p_id => 7);\n");
+  });
   it("PostgreSQL procedure uses CALL with named arguments and plain string literals", async () => {
     seed("pg1", "app", "proc", [{ name: "p_id", type: "integer", ordinal: 1, output: false, hasDefault: false }, { name: "p_name", type: "text", ordinal: 2, output: false, hasDefault: false }]);
     render(<Dialogs />);

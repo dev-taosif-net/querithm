@@ -105,6 +105,42 @@ public class LargeSchemaTests(ITestOutputHelper output)
         service.Forget("same-" + engine);
     }
 
+    /// <summary>
+    /// Two objects one label names (a table and a view; names that differ in case, which SQL Server's collations may keep
+    /// apart) make one item, of the first of them in the snapshot, whatever the size of the schema.
+    /// </summary>
+    [Theory, MemberData(nameof(EveryEngine))]
+    public void Objects_of_one_label_are_the_same_item_in_a_large_schema(string engine)
+    {
+        var service = Service(engine);
+        FakeSchema With(int triggers)
+        {
+            var schema = Schema(engine, CompletionNames.MinObjects - 1_500, 2, triggers);
+            SnapObject Twin(SnapObject o, int id, bool flip) => o with
+            {
+                Id = id, Kind = ObjectKind.View, Columns = [.. o.Columns!, o.Columns![0] with { Name = "extra", Ordinal = 3 }],
+                Name = flip && engine is not ("pg" or "cockroach" or "oracle") ? o.Name.ToUpperInvariant() : o.Name,
+            };
+            // Half of the twins stand before the table in the snapshot (the view is the item), half after it.
+            var tables = schema.Objects.Take(1_000).ToArray();
+            return new FakeSchema(schema with
+            {
+                Objects = [.. tables.Take(500).Select((o, i) => Twin(o, 900_000 + i, i % 2 == 0)), .. schema.Objects, .. tables.Skip(500).Select((o, i) => Twin(o, 950_000 + i, i % 2 == 0))],
+            }, "shop");
+        }
+        var all = With(0);
+        var best = With(2_000);
+        foreach (var start in new[] { "SELECT * FROM ", $"SELECT * FROM {(engine == "oracle" ? "SALES" : "sales")}." })
+            foreach (var word in new[] { "", "c", "cust", "order", "cuh", "000" })
+            {
+                string[] Rows(FakeSchema s) => Ask(service, engine, s, start + word, "twin-" + engine).Select(i => $"{i.Label}|{i.Kind}|{i.SortText}|{i.Detail}").ToArray();
+                var want = Rows(all);
+                var got = Rows(best);
+                Assert.True(want.SequenceEqual(got), $"{engine}: {start}{word}: {want.Length} and {got.Length} rows; first apart: {want.Zip(got).FirstOrDefault(p => p.First != p.Second)}");
+            }
+        service.Forget("twin-" + engine);
+    }
+
     /// <summary>T-SQL's reserved words are read from a large schema's names in one pass; each name reads as it does on its own.</summary>
     [Fact]
     public void T_sql_names_read_together_are_quoted_as_each_alone()

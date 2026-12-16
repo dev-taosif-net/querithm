@@ -11,11 +11,14 @@ public sealed class CompletionNames<T>
     readonly T[] _items;
     readonly string[] _labels;
     readonly int[] _at;
+    /// <summary>For an object that shares its label: all of that label, in the service's order.</summary>
+    readonly Dictionary<int, int[]> _sharing = [];
 
     /// <param name="items">The slot's objects, in the order the service lists them.</param>
     /// <param name="sort">The sort text the service gives the object's item.</param>
     /// <param name="label">The label it gives it.</param>
-    public CompletionNames(IEnumerable<T> items, Func<T, string> sort, Func<T, string> label)
+    /// <param name="same">The labels that make one item in the service: the first object of them gives it.</param>
+    public CompletionNames(IEnumerable<T> items, Func<T, string> sort, Func<T, string> label, StringComparer same)
     {
         var rows = items.Select((item, at) => (Item: item, At: at, Sort: sort(item), Label: label(item))).ToArray();
         Array.Sort(rows, (a, b) =>
@@ -28,6 +31,12 @@ public sealed class CompletionNames<T>
         _labels = new string[rows.Length];
         _at = new int[rows.Length];
         for (var i = 0; i < rows.Length; i++) (_items[i], _at[i], _labels[i]) = (rows[i].Item, rows[i].At, CompletionMatch.Unquote(rows[i].Label));
+        foreach (var sharing in Enumerable.Range(0, rows.Length).GroupBy(i => rows[i].Label, same))
+        {
+            if (!sharing.Skip(1).Any()) continue;
+            var ordered = sharing.OrderBy(i => _at[i]).ToArray();
+            foreach (var i in ordered) _sharing[i] = ordered;
+        }
     }
 
     /// <summary>
@@ -46,12 +55,10 @@ public sealed class CompletionNames<T>
             if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
             var tier = CompletionMatch.Tier(word, _labels[i]);
             if (tier > 2 || !keep(_items[i])) continue;
-            // Two objects of one name (a table and a function) make one item: they count once.
-            if (tiers[tier] is not [.., var last] || _labels[last] != _labels[i])
-            {
-                if (names[tier] >= limit) { more = true; continue; }
-                names[tier]++;
-            }
+            // Two objects of one label (a table and a view) make one item, the first one's, whichever sorts first.
+            if (_sharing.Count > 0 && _sharing.TryGetValue(i, out var sharing) && Array.Find(sharing, o => o == i || keep(_items[o])) != i) continue;
+            if (names[tier] >= limit) { more = true; continue; }
+            names[tier]++;
             tiers[tier].Add(i);
         }
         if (!more && names.Sum() <= limit)
@@ -60,16 +67,7 @@ public sealed class CompletionNames<T>
             all.Sort((a, b) => _at[a] - _at[b]);
             return all.ConvertAll(i => _items[i]);
         }
-        var best = new List<int>();
-        var counted = 0;
-        string? before = null;
-        foreach (var i in tiers.SelectMany(t => t))
-        {
-            if (_labels[i] != before && ++counted > limit) break;
-            before = _labels[i];
-            best.Add(i);
-        }
-        return best.ConvertAll(i => _items[i]);
+        return tiers.SelectMany(t => t).Take(limit).Select(i => _items[i]).ToList();
     }
 }
 

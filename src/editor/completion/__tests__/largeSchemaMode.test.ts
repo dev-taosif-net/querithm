@@ -163,3 +163,16 @@ describe("parameters and indexes of a schema sent by name", () => {
     expect(labels(run("mySql", sql, idx))).toContain("index:ix_orders");
   });
 });
+
+describe("DROP INDEX without a table in a schema sent by name", () => {
+  it.each([["pg", "DROP INDEX |"], ["cockroachDb", "DROP INDEX |"], ["sqlite", "DROP INDEX |"], ["oracle", "DROP INDEX |"], ["duckDb", "DROP INDEX |"], ["tsql", "DROP INDEX |"], ["mySql", "DROP INDEX |"]] as const)("%s says the list is partial until every table is read", (d, sql) => {
+    const { idx, whole, asked, fill } = byName(d);
+    expect(run(d, sql, idx)).toMatchObject({ partial: "indexes" });
+    expect(asked.size).toBe(0); // not every table of 100,000
+    idx.details!.want([...idx.objects]);
+    fill();
+    expect(run(d, sql, idx).partial).toBeUndefined();
+    expect(labels(run(d, sql, idx))).toEqual(labels(run(d, sql, whole)));
+    expect(run(d, sql, whole).partial).toBeUndefined();
+  });
+});

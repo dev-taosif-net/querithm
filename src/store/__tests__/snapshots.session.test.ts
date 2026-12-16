@@ -128,6 +128,24 @@ describe("session views", () => {
     expect(snapshotCalls()).toEqual([{ profileId: "mem", database: "main", sessionId: "s1" }]);
   });
 
+  it("a shared snapshot a failed patch left incomplete is no base (review of slice 7b)", async () => {
+    uninstall = installSnapshotListeners() as never;
+    let held = [obj(1, "orders")];
+    rpc.mockImplementation(async (m: string) => {
+      if (m === "meta.objects") throw new Error("the store is locked");
+      return m === "meta.snapshot" ? snap({ profileId: "file", objects: held }) : [];
+    });
+    await s().load("file", "main");
+    held = [obj(1, "orders"), obj(2, "added")];
+    notify.get("meta.updated")!(event({ profileId: "file", changed: 1, changedIds: [2] }));
+    await flush(); await flush();
+    expect(s().get("file", "main")!.snapshot!.objects).toHaveLength(1);
+    rpc.mockClear();
+    await s().load("file", "main", "s1");
+    expect(snapshotCalls()).toEqual([{ profileId: "file", database: "main", sessionId: "s1" }]);
+    expect(s().get("file", "main", "s1")!.snapshot!.objects.map((o) => o.name)).toEqual(["orders", "added"]);
+  });
+
   it("a shared snapshot dropped or read again while the session's objects are read: everything is asked for", async () => {
     rpc.mockImplementation(async (_m: string, p: { own?: boolean }) => {
       if (p.own) useSnapshots.setState((x) => ({ entries: Object.fromEntries(Object.entries(x.entries).filter(([k]) => k !== snapKey("file", "main"))) }));

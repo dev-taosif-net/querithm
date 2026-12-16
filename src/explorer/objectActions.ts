@@ -123,6 +123,9 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
   return `DELETE FROM ${qTable}\n${where};\n`;
 }
 
+/** Each action waits for itself: one on an object a refresh replaced must not end the wait of one on the new object. */
+let columnReads = 0;
+
 /**
  * Runs an action that reads the object's columns: at once, or once they are read (a large schema's object comes by name,
  * store/objectDetails.ts). One that cannot be read says so and the action does not run: without its columns it would write
@@ -131,7 +134,7 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
 export function withColumns(profileId: string, db: string, o: SnapObject, act: () => void): void {
   const reading = readDetails(profileId, db, o);
   if (!reading) return act();
-  void trackBusy(`details:${profileId}:${db}:${o.id}`, `Reading the columns of ${o.name}`, () => reading, { short: "Reading…", source: busySource.object(profileId, db, o) })
+  void trackBusy(`details:${++columnReads}`, `Reading the columns of ${o.name}`, () => reading, { short: "Reading…", source: busySource.object(profileId, db, o) })
     .then((error) => (error === undefined ? act() : toast("error", `The columns of ${o.schema}.${o.name} could not be read: ${error}`)));
 }
 

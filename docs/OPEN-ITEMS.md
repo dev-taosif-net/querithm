@@ -102,7 +102,7 @@ Left open by the change that makes the grid's SQL review the Production confirma
   objects. (1) JOIN items by column name come only from tables whose columns were read, and from the table a column is named
   after (`customer_id` → customers); tables that refer to this one by name without a foreign key are missing
   (`nameJoinIndex`, `src/editor/completion/complete.ts`). (2) `DROP INDEX |` without a table lists only the indexes of tables
-  read so far. (3) The ER diagram refuses more than 2,000 tables of such a schema. (4) On the webview's main thread at 100,000
+  read so far, and says so. (3) The ER diagram refuses more than 2,000 tables of such a schema. (4) On the webview's main thread at 100,000
   objects: one changed object rebuilds the index (about 110 ms), and an Explorer folder with 90,000 rows open is rebuilt at
   every store change (52 ms, `buildTree`); the object palette makes an item of every object per key typed
   (`src/app/Palette.tsx`, not measured). (5) The first full refresh writes `store.db` in about 15 s (170 MB) and the sidecar's
@@ -110,7 +110,9 @@ Left open by the change that makes the grid's SQL review the Production confirma
   quiet machine: `pnpm bench -- --tier1` failed both on 2026-12-16 with other builds running (#4b 18–38 ms, #4f 42–57 ms),
   and runs in turns at 100 % CPU load do not settle it: #4b's worst p95 was 3.8–13 ms before this slice and 3.8–39 ms with
   it; the slice's first commit (`2f86007`) and its last swapped places when their order was turned round. #4f's median of
-  medians was 48–114 ms before and is 2.6–3.7 ms. Next: that bench on an idle machine; a UI smoke run on a generated database of 100,000 tables,
+  medians was 48–114 ms before and is 2.6–3.7 ms. (7) Under the same load
+  `Dialogs.test.tsx` "routes grid dialogs and lazily loaded wizards" failed in two parallel Vitest runs, one of them full (a lazy dialog not
+  there within the 1 s `findBy` waits) and passed alone three times. Next: that bench on an idle machine; a UI smoke run on a generated database of 100,000 tables,
   then (4) by its numbers.
 - **2026-12-07 · MySQL / MariaDB · scoped find usages: three shapes left.** `INSERT INTO t (a) SELECT … UNION SELECT … ON DUPLICATE KEY UPDATE a = 1` gives the UPDATE list's `a` to the last operand's table (`StatementScope.OwnerLevels`); the row alias `INSERT … VALUES (…) AS new ON DUPLICATE KEY UPDATE c = new.c` and `DELETE FROM a USING t a …` are not read. Next: a `ScopedReferenceTests` case each.
 - **2026-12-06 · All engines but SQL Server · rest of completion Phase 2.** Slices 1c and 1d and items 2–6 are

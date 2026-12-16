@@ -6,7 +6,7 @@ import { useTabs } from "../store/tabs";
 import { envLabel, sshAccount, useProfiles } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
 import { useSnapshots } from "../store/snapshots";
-import { loadDetails, useDetails } from "../store/objectDetails";
+import { useDetails } from "../store/objectDetails";
 import { Field, Modal } from "./Modal";
 import { BusyButtonContent, LoadingSkeleton, LoadingStatus, useShowAfter } from "./LoadingStatus";
 import { lazyDialog } from "./LazyDialog";
@@ -594,14 +594,17 @@ export function oracleArguments(params: SnapObject["params"], values: ExecValues
 function ExecProcDialog({ d, close }: { d: Extract<Dialog, { kind: "execProc" }>; close: () => void }) {
   const entry = useSnapshots((s) => s.get(d.profileId, d.database));
   const obj = entry?.index?.byId.get(d.objectId);
-  const { pending, error } = useDetails(entry?.key, obj ? [obj] : []);
-  if (obj && entry && pending) return (
+  const { pending, error, retry } = useDetails(entry?.key, obj ? [obj] : []);
+  // The form stays once it is open, with what was typed in it, when a reload brings the routine by name again.
+  const open = useRef<SnapObject | undefined>(undefined);
+  if (obj && !pending) open.current = obj;
+  if (obj && pending && !open.current) return (
     <Modal title={`Execute ${obj.schema}.${obj.name}`} onClose={close}
-      footer={error !== undefined && <button className="q-btn" onClick={() => void loadDetails(entry.key, [obj])}>Try again</button>}>
+      footer={error !== undefined && <button className="q-btn" onClick={retry}>Try again</button>}>
       {error === undefined ? <LoadingStatus label="Reading the parameters…" /> : <div role="alert" className="text-err">The parameters could not be read: {error}</div>}
     </Modal>
   );
-  return <ExecProcForm d={d} close={close} obj={obj} />;
+  return <ExecProcForm d={d} close={close} obj={obj && pending ? open.current : obj} />;
 }
 
 /** A parameter form from the cached param rows generates DECLARE/EXEC/SELECT. */

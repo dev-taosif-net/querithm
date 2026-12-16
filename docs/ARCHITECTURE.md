@@ -1090,7 +1090,9 @@ names them and a PostgreSQL trigger may share its table's name.
    engine's refresh will come and a `refreshing` entry refused every refresh asked for it; a load the restart overtook
    writes nothing. A `stale` `meta.updated` without changed ids (a DDL deferred in an open transaction, step 5) changes
    the status only — it reloaded the whole snapshot before; a patch takes its status from the event, and one whose reads
-   fail leaves the entry `stale` with the error, its cached schema kept, so the next refresh can run.
+   fail leaves the entry `stale` with the error, its cached schema kept, so the next refresh can run. Such an entry, like one
+   whose reload failed, is `incomplete`: whatever the next update says, also that nothing changed, the schema is read whole, and
+   until then it is no base for a file tab's own view (review of completion Phase 2 slice 7b: it read fresh without the change).
 5. After any DDL executed through the app (ScriptDom classifies the batch), the refresher runs
    immediately for that database, and for the one the run started in when a `USE` moved it (M22). A pooled session whose
    transaction is open (PostgreSQL, SQL Server: DDL is transactional; MySQL and Oracle commit DDL at once and read it
@@ -1227,11 +1229,12 @@ key. Every smaller schema is sent whole, as before, with no further request. `sr
 missing with `meta.objects`, for the tables the open statement names and for what hover, `*` expansion, the column picker,
 parameter hints, an item's documentation, the explorer's Columns and Parameters, the INSERT / UPDATE / DELETE templates, the
 Execute and debug dialogs, the import wizard and the ER diagram (up to 2,000 tables) show: 200 objects a request, two requests
-at a time, 30 s each, a failed object again after 2–60 s at most five times and whenever the user asks, at most 10,000
-objects of a database kept with their details. The details go into the cached object itself (`SchemaIndex` and snapshot get
+at a time, 30 s each, a failed object again after 2–60 s while something shows it, at most five times, then after a refresh
+of the database or when the user asks; at most 10,000 objects of a database kept with their details. The details go into the cached object itself (`SchemaIndex` and snapshot get
 new shells, the version stays), never into an object a refresh or a reload replaced meanwhile. Until they are there
 `detailsPending(o)` is true: lists show a row that says the columns are being read, or why they could not be, and an action
-waits for them or says why it did not run; nothing treats the object as one without columns. The sidecar keeps the whole
+waits for them or says why it did not run, also when a refresh replaced the object or the connection closed meanwhile; `DROP
+INDEX |` without a table lists the indexes of the tables read and says that it is not every index; nothing treats the object as one without columns. The sidecar keeps the whole
 schema (it starts loading it when it sends the names), so tier 2 answers as ever. In both tiers the slots that list names
 take the 500 best from names sorted once per snapshot (`nameIndex.ts` from 2,000 objects, `CompletionNames` from 20,000)
 instead of ranking every object for each key (§14 #4f, #5h, #9d, #9e).

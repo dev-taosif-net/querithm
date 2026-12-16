@@ -76,7 +76,10 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
     if (!snap) return new Set<number>();
     let base: Set<number>;
     if (mode === "neighbourhood" && params.rootId != null) base = neighbourhood(snap, [params.rootId], hops);
-    else if (mode === "query") base = new Set((params.queryTables ?? []).filter((id) => tablesOf(snap).has(id)));
+    else if (mode === "query") {
+      const tables = tablesOf(snap);
+      base = new Set((params.queryTables ?? []).filter((id) => tables.has(id)));
+    }
     else base = schemaScope(snap, schema);
     for (const id of extra) base.add(id);
     return base;
@@ -88,11 +91,15 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
   // A large schema's tables come by name: their columns are read first, and the diagram is laid out once they are in.
   const tooMany = !!snap?.namesOnly && ids.size > MAX_READ_TABLES;
   const shown = useMemo(
-    () => (snap?.namesOnly && !tooMany ? [...ids].flatMap((id) => tablesOf(snap).get(id) ?? []) : NONE),
+    () => {
+      if (!snap?.namesOnly || tooMany) return NONE;
+      const tables = tablesOf(snap);
+      return [...ids].flatMap((id) => tables.get(id) ?? []);
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- as above
     [snap?.objects, ids, tooMany],
   );
-  const { pending: unread, error: unreadError } = useDetails(entry?.key, shown);
+  const { pending: unread, error: unreadError, retry: readAgain } = useDetails(entry?.key, shown);
   const ready = !tooMany && (!unread || unreadError !== undefined);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- as above; `unread`: columns read after a failure
   const graph = useMemo(() => (snap && ready ? buildGraph(snap, ids, compact) : { nodes: [], edges: [] }), [snap?.objects, snap?.fks, ids, compact, ready, ready && unread]);
@@ -290,7 +297,7 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
               <div className="absolute z-10 top-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-muted text-[11px]">No foreign keys in this schema</div>
             )}
             {unreadError !== undefined && (
-              <div role="alert" className="absolute z-10 bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-err text-[11px]">The columns of {unread.toLocaleString()} tables could not be read: {unreadError}</div>
+              <div role="alert" className="absolute z-10 bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-err text-[11px]">The columns of {unread.toLocaleString()} tables could not be read: {unreadError} <button className="q-btn h-[20px] ml-1" onClick={readAgain}>Retry</button></div>
             )}
             {!positions && <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><LoadingStatus label={`Laying out ${graph.nodes.length} tables…`} /></div>}
             <ReactFlow

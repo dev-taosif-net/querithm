@@ -127,7 +127,9 @@ export interface ObjectDetailsSource {
   want(objects: Iterable<SnapObject>): void;
   /** Why an object's details could not be read; undefined while they are on their way. */
   error(o: SnapObject): string | undefined;
-  /** Asks for them now, a failed read again too, and resolves once each is read or has failed (with the first error). */
+  /** Nothing tries again by itself any more; a refresh of the database does. */
+  gaveUp?(o: SnapObject): boolean;
+  /** Asks for them now, a failed read again too, and resolves once each is read or has failed (with the first reason one has none). */
   load(objects: readonly SnapObject[]): Promise<string | undefined>;
 }
 
@@ -247,7 +249,9 @@ export interface CompletionResult {
   /** The cursor follows the dot after a finished operand or a table's name: what postfix completion can make of it (postfix.ts). */
   postfix?: Postfix;
   /** Tables and routines the list needs whose details (a large schema's, SchemaIndex.details) are not read yet, with why where that failed. */
-  pending?: { name: string; what: "columns" | "parameters" | "indexes"; error?: string }[];
+  pending?: { name: string; what: "columns" | "parameters" | "indexes"; error?: string; gaveUp?: boolean }[];
+  /** `DROP INDEX |` in a large schema: only the indexes of tables read so far are listed. */
+  partial?: "indexes";
 }
 
 export type { SchemaSnapshot };

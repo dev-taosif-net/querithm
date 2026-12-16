@@ -6,6 +6,7 @@ import type { Dialect, SnapColumn, SnapFk, SnapObject } from "../../../ipc/contr
 import { columnChoices } from "../../columnPicker";
 import { expandWildcardAtOffset } from "../../expandWildcard";
 import { tier1SignatureHelp } from "../../signature";
+import { readPending } from "../../statementDetails";
 import { complete } from "../complete";
 import { buildSchemaIndex } from "../schemaIndex";
 import { resolveObjectAt } from "../sqlText";
@@ -259,5 +260,33 @@ describe("review fixes, round 2", () => {
     run("mySql", "SELECT | FROM orders, crm.orders, third.t, shop.invoices", idx);
     expect(calls[0]).toBe("names crm third");
     expect(calls.slice(1).sort().filter((c, i, a) => a.indexOf(c) === i)).toEqual(["crm", "third"]);
+  });
+});
+
+describe("another database sent by name (completion Phase 2 slice 7b)", () => {
+  it.each(WRITTEN)("%s: %sleads waits for that database's columns, and lists them when they are in", async (d, q) => {
+    const { idx, crm } = shop(d);
+    const whole = new Map(crm.objects.map((o) => [o, o.columns!]));
+    const asked = new Set<SnapObject>();
+    for (const o of crm.objects) Object.assign(o, { detailCount: o.columns!.length, columns: undefined });
+    const fill = () => { for (const o of asked) o.columns = whole.get(o); asked.clear(); };
+    crm.details = { want: (objects) => { for (const o of objects) asked.add(o); }, error: () => undefined, load: async (objects) => { for (const o of objects) asked.add(o); fill(); return undefined; } };
+    for (const sql of [`SELECT a.| FROM ${q}leads a`, `SELECT * FROM ${q}leads WHERE |`, `INSERT INTO ${q}leads (|`, `UPDATE ${q}leads SET |`]) {
+      for (const o of crm.objects) o.columns = undefined;
+      const first = run(d, sql, idx);
+      expect(first.pending, sql).toMatchObject([{ what: "columns" }]);
+      expect(first.pending![0].name).toContain("crm.");
+      expect([...asked].map((o) => o.name)).toEqual(["leads"]);
+      fill();
+      expect(columns(d, sql, idx).map((c) => c.split(".").pop()), sql).toEqual(["lead_id", "score"]);
+      expect(run(d, sql, idx).pending).toBeUndefined();
+    }
+    // * expansion, the column picker and hover read them first.
+    for (const o of crm.objects) o.columns = undefined;
+    const text = `SELECT * FROM ${q}leads`;
+    expect(expandWildcardAtOffset(text, 7, d, idx)).toBeNull();
+    expect(await readPending(text, [7], d, () => idx)).toBeUndefined();
+    expect(expandWildcardAtOffset(text, 7, d, idx)?.text).toBe("lead_id, score");
+    expect(columnChoices(text, 7, d, idx)!.groups[0].columns.map((c) => c.name)).toEqual(["lead_id", "score"]);
   });
 });

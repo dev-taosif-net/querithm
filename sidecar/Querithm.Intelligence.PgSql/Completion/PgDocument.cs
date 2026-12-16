@@ -919,7 +919,7 @@ sealed class PgSchema
         get
         {
             if (Volatile.Read(ref _rowsets) is { } known) return known;
-            var made = new CompletionNames<SnapObject>(Snapshot.Objects.Where(IsFromItem), static o => SortGroup(o) + Label(o), Label);
+            var made = new CompletionNames<SnapObject>(Snapshot.Objects.Where(IsFromItem), static o => SortGroup(o) + Label(o), Label, StringComparer.Ordinal);
             return Interlocked.CompareExchange(ref _rowsets, made, null) ?? made;
         }
     }
@@ -930,7 +930,7 @@ sealed class PgSchema
     public CompletionNames<SnapObject> InSchema(string schema)
     {
         if (_inSchema.TryGetValue(schema, out var hit)) return hit;
-        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(o => IsNamedIn(o, schema)), o => (IsFromItem(o) ? "1" : "3") + o.Name, static o => o.Name);
+        var names = new CompletionNames<SnapObject>(Snapshot.Objects.Where(o => IsNamedIn(o, schema)), o => (IsFromItem(o) ? "1" : "3") + o.Name, static o => o.Name, StringComparer.Ordinal);
         if (_inSchema.Count < 64) _inSchema.TryAdd(schema, names);
         return names;
     }

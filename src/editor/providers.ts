@@ -1,8 +1,8 @@
 // Monaco providers (§9 Monaco wiring). Tier 1 answers synchronously; tier 2 (sidecar AST) refines in place.
 import type { CompletionItem, CompletionKind, Dialect, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
-import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
-import type { SchemaIndex } from "./completion/types";
+import { applyKeywordCase, complete, keywordCaseEdit, identifierAt, resolveObjectAt, useBefore } from "./completion";
+import type { CompletionResult, SchemaIndex } from "./completion/types";
 import { readPending } from "./statementDetails";
 import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
@@ -579,9 +579,9 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   }
   // So is a large schema's table whose columns are not read yet (store/objectDetails.ts); tier 2 has them, so the row goes
   // once its answer lists some.
-  const unreadRows = typed || exact?.some((i) => i.kind === "column") ? [] : detailRows(result.pending ?? [], insert);
+  const unreadRows = typed || exact?.some((i) => i.kind === "column") ? [] : detailRows(result, insert);
   if (unreadRows.length) {
-    const named = [...merged.values()].some((i) => i.kind === monaco.languages.CompletionItemKind.Field);
+    const named = [...merged.values()].some((i) => i.kind === monaco.languages.CompletionItemKind.Field) || (!!result.partial && result.items.some((i) => i.kind === "index"));
     unreadRows.forEach((row, n) => merged.set(`details:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
     if (!named) statusOnTop.add(model);
   }
@@ -633,15 +633,15 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
 const OTHER_DATABASE_ROWS = 2;
 
 /** Why a large schema's columns (parameters, indexes) are missing from the list: being read, or why they could not be. */
-function detailRows(pending: readonly { name: string; what: string; error?: string }[], range: monaco.IRange): monaco.languages.CompletionItem[] {
-  return pending.slice(0, OTHER_DATABASE_ROWS).map(({ name, what, error }) => {
-    const label = error === undefined ? `Reading the ${what} of ${name}…` : `The ${what} of ${name} could not be read`;
-    const detail = error === undefined ? "they appear when they arrive" : `${error.split(/[\r\n]/, 1)[0].slice(0, 160)} · trying again`;
-    return {
-      label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
-      insertText: "", filterText: label, sortText: "!", range,
-    };
-  });
+function detailRows({ pending = [], partial }: Pick<CompletionResult, "pending" | "partial">, range: monaco.IRange): monaco.languages.CompletionItem[] {
+  const rows = pending.slice(0, OTHER_DATABASE_ROWS).map(({ name, what, error, gaveUp }) => error === undefined
+    ? [`Reading the ${what} of ${name}…`, "they appear when they arrive"]
+    : [`The ${what} of ${name} could not be read`, `${error.split(/[\r\n]/, 1)[0].slice(0, 160)} · ${gaveUp ? "refresh the database in the Explorer to try again" : "trying again"}`]);
+  if (partial) rows.push(["Not every index is listed", "this schema is large: only the indexes of tables used so far are here; type the name of another one"]);
+  return rows.map(([label, detail]) => ({
+    label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
+    insertText: "", filterText: label, sortText: "!", range,
+  }));
 }
 
 /**
@@ -728,7 +728,8 @@ function provideHover(model: monaco.editor.ITextModel, position: monaco.Position
 
 function hoverOf(text: string, offset: number, ctx: DocContext, schema: SchemaIndex | null, error?: string): monaco.languages.Hover | null {
   const r = resolveObjectAt(text, offset, ctx.dialect, schema);
-  if (!r) return null;
+  // A name nothing here has: maybe a column of the table that could not be read.
+  if (!r) return error !== undefined && identifierAt(text, offset, ctx.dialect) ? { contents: [{ value: notRead(error), isTrusted: false, supportHtml: false }] } : null;
   const lines: string[] = [];
   if (r.column) {
     const col = r.column.table.columns?.find((c) => c.name === r.column!.name);

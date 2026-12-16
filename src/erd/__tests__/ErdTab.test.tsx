@@ -290,6 +290,30 @@ describe("a schema sent by name (completion Phase 2 slice 7)", () => {
     await waitFor(() => expect(nodes().length).toBeGreaterThan(0));
   });
 
+  it("Retry reads them again and draws them with their columns", async () => {
+    const { full, snapshot } = byName();
+    m.rpc.mockRejectedValue(new Error("the store is locked"));
+    setup({ mode: "schema" }, "mssql", snapshot as never);
+    withIndex(snapshot);
+    await screen.findByText(/could not be read: the store is locked/);
+    m.rpc.mockImplementation((_m: string, p: { ids: number[] }) => Promise.resolve(full.objects.filter((o) => p.ids.includes(o.id))));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText(/could not be read/)).toBeNull());
+    await waitFor(() => expect(nodes().length).toBeGreaterThan(0));
+    const t = full.objects.find((o) => o.kind === "table")!;
+    await waitFor(() => expect(screen.getAllByText(t.columns![0].name).length).toBeGreaterThan(0));
+  });
+
+  it("looks the tables up once, not once per table (15.7 s for 2,000: review of slice 7b)", () => {
+    const objects = Array.from({ length: 400 }, (_, i) => ({ id: i + 1, schema: "dbo", name: `t${i}`, kind: "table" as const, detailCount: 3 }));
+    let read = 0;
+    const snapshot = { ...byName().snapshot, fks: [], get objects() { read++; return objects; } };
+    m.rpc.mockReturnValue(new Promise(() => {}));
+    setup({ mode: "schema" }, "mssql", snapshot as never);
+    expect(screen.getByText("Reading the columns of 400 tables…")).toBeTruthy();
+    expect(read).toBeLessThan(60);
+  });
+
   it("a diagram of a whole large schema is refused with what to do instead", () => {
     const { snapshot } = byName();
     const objects = Array.from({ length: MAX_READ_TABLES + 1 }, (_, i) => ({ id: i + 1, schema: "dbo", name: `t${i}`, kind: "table" as const, detailCount: 3 }));

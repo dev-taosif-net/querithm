@@ -5,6 +5,7 @@ import type { SchemaSnapshot } from "../../ipc/contract";
 import { useConnections } from "../connections";
 import { useProfiles } from "../profiles";
 import { checkFreshness, dropIdleDatabases, FRESHNESS_MS, installSnapshotListeners, MAX_OTHER_DATABASES, MAX_OTHER_LOADS, MAX_RETRIES, OTHER_BUSY_MS, OTHER_IDLE_MS, OTHER_READ_MS, otherDatabase, otherDatabaseOf, otherDatabasesHeld, otherDatabaseWaits, RETRY_MS, snapKey, useSnapshots } from "../snapshots";
+import { detailsHeld } from "../objectDetails";
 import { useTabs } from "../tabs";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
@@ -294,5 +295,41 @@ describe("otherDatabase", () => {
     useProfiles.setState({ profiles: [{ id: "my", engine: "sqlite" } as never] });
     await useSnapshots.getState().load("my", "main");
     expect(entry("main")?.index?.otherDatabase).toBeUndefined();
+  });
+});
+
+describe("another database sent by name (completion Phase 2 slice 7b)", () => {
+  const byName = (database: string) => snapshot(database, { namesOnly: true, objects: [{ id: 1, schema: database, name: "t", kind: "table", detailCount: 1 }] });
+  const column = { name: "region", type: "int", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 };
+  beforeEach(() => {
+    rpc.mockImplementation((m: string, p: { database: string }) => Promise.resolve(m === "meta.snapshot" ? byName(p.database) : m === "meta.objects" ? [{ id: 1, schema: p.database, name: "t", kind: "table", columns: [column] }] : []));
+  });
+
+  it("its tables' columns are read from that database, into its own entry", async () => {
+    otherDatabase("my", "crm");
+    await settle();
+    const other = otherDatabaseOf("my");
+    const crm = other("crm")!;
+    crm.details!.want([crm.objects[0]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(rpc).toHaveBeenCalledWith("meta.objects", { profileId: "my", database: "crm", ids: [1] });
+    expect(other("crm")!.objects[0].columns).toEqual([column]);
+    expect(other("crm")).not.toBe(crm); // an open list looks again
+    expect(otherDatabasesHeld()).toBe(1);
+  });
+
+  it("dropped for another one, its reads end and nothing of them stays", async () => {
+    otherDatabase("my", "crm");
+    await settle();
+    const crm = otherDatabaseOf("my")("crm")!;
+    rpc.mockImplementation((m: string, p: { database: string }) => (m === "meta.objects" ? new Promise(() => {}) : Promise.resolve(byName(p.database))));
+    const read = crm.details!.load([crm.objects[0]]);
+    await vi.advanceTimersByTimeAsync(1);
+    dropIdleDatabases(Date.now() + OTHER_IDLE_MS + 1);
+    expect(entry("crm")).toBeUndefined();
+    expect(await read).toMatch(/connection/);
+    expect(detailsHeld(snapKey("my", "crm"))).toEqual({ asked: 0, detailed: 0 });
+    await vi.advanceTimersByTimeAsync(60_000); // the read's limit
+    expect(entry("crm")).toBeUndefined();
   });
 });

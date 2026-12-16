@@ -1,7 +1,7 @@
 // The details of a large schema's objects (completion Phase 2 slice 7): a schema sent by name (SchemaSnapshot.namesOnly)
 // has no columns, parameters or indexes until something reads them. They are read for the objects in use, in batches, and
 // put into the cached snapshot's own objects, so everything that reads the snapshot or its index finds them there.
-import { useEffect } from "react";
+import { useEffect, useReducer } from "react";
 import type { SnapObject } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { detailsPending } from "../ipc/snapObject";
@@ -25,6 +25,7 @@ interface Ask {
   state: "queued" | "reading" | "failed";
   tries: number;
   failedAt: number;
+  /** Why the last read failed; kept while it is tried again, so what shows it does not flicker. */
   error?: string;
   settled: (() => void)[];
 }
@@ -55,28 +56,50 @@ export function wantDetails(key: string, objects: Iterable<SnapObject>, retry = 
     if (!m) asks.set(key, (m = new Map()));
     // Asked again: last, so that what the user looks at now is read first (pump takes from the end).
     m.delete(obj.id);
-    m.set(obj.id, { obj, state: "queued", tries: retry || a?.obj !== obj ? 0 : a.tries, failedAt: 0, settled: a?.settled ?? [] });
+    m.set(obj.id, { obj, state: "queued", tries: retry || a?.obj !== obj ? 0 : a.tries, failedAt: 0, error: retry || a?.obj !== obj ? undefined : a.error, settled: a?.settled ?? [] });
     added = true;
   }
   if (added) schedule(key);
 }
 
-/** Reads the objects' details, for something the user asked for: resolves once each is read or has failed, with the first error. */
+const CLOSED = "the connection was closed meanwhile";
+const REPLACED = "the schema was read again meanwhile; try once more";
+
+/**
+ * Reads the objects' details, for something the user asked for: resolves once each is read or has failed, with the first
+ * reason one has none — also when a refresh replaced the object or the connection was closed: undefined means all are there.
+ */
 export function loadDetails(key: string | undefined, objects: readonly SnapObject[]): Promise<string | undefined> {
-  const pending = key ? objects.filter(detailsPending) : [];
-  if (!key || !pending.length) return Promise.resolve(undefined);
+  const pending = objects.filter(detailsPending);
+  if (!pending.length) return Promise.resolve(undefined);
+  if (!key || !entryOf(key)) return Promise.resolve(CLOSED);
   wantDetails(key, pending, true);
   return Promise.all(pending.map((o) => new Promise<void>((resolve) => {
     const a = asks.get(key)?.get(o.id);
     if (!a || a.state === "failed") resolve();
     else a.settled.push(resolve);
-  }))).then(() => pending.map((o) => detailsError(key, o)).find((e) => e !== undefined));
+  }))).then(() => {
+    for (const o of pending) if (detailsPending(o)) return detailsError(key, o) ?? (entryOf(key) ? REPLACED : CLOSED);
+    return undefined;
+  });
 }
 
-/** Why an object's details could not be read; undefined while they are on their way, and once they are in. */
+/** Why an object's details could not be read, also while they are tried again; undefined on the first try, and once they are in. */
 export function detailsError(key: string, o: SnapObject): string | undefined {
   const a = asks.get(key)?.get(o.id);
-  return a?.obj === o && a.state === "failed" ? a.error : undefined;
+  return a?.obj === o ? a.error : undefined;
+}
+
+/** Nothing tries again by itself any more (MAX_DETAIL_TRIES): a refresh of the database or Retry does. */
+export function detailsGaveUp(key: string, o: SnapObject): boolean {
+  const a = asks.get(key)?.get(o.id);
+  return a?.obj === o && a.state === "failed" && a.tries >= MAX_DETAIL_TRIES;
+}
+
+/** The database was refreshed: what could not be read may be asked for again, from the first try on. */
+export function resetFailedDetails(key: string): void {
+  const m = asks.get(key);
+  for (const [id, a] of m ?? []) if (a.state === "failed") m!.delete(id);
 }
 
 /**
@@ -86,16 +109,21 @@ export function detailsError(key: string, o: SnapObject): string | undefined {
 export function readDetails(profileId: string, database: string, o: SnapObject): Promise<string | undefined> | undefined {
   if (!detailsPending(o)) return undefined;
   const entry = Object.values(useSnapshots.getState().entries).find((e) => e.profileId === profileId && e.database === database && e.index?.byId.get(o.id) === o);
-  return entry ? loadDetails(entry.key, [o]) : Promise.resolve("the schema was read again; try once more");
+  return entry ? loadDetails(entry.key, [o]) : Promise.resolve(REPLACED);
 }
 
 /** Asks for the details of what a view shows, again when the schema changes under it. */
-export function useDetails(key: string | undefined, objects: readonly SnapObject[]): { pending: number; error?: string } {
+export function useDetails(key: string | undefined, objects: readonly SnapObject[]): { pending: number; error?: string; retry: () => void } {
+  const [, render] = useReducer((n: number) => n + 1, 0);
   const pending = objects.filter(detailsPending);
   useEffect(() => {
     if (key && pending.length) wantDetails(key, pending);
   });
-  return { pending: pending.length, error: key ? pending.map((o) => detailsError(key, o)).find((e) => e !== undefined) : undefined };
+  return {
+    pending: pending.length,
+    error: key ? pending.map((o) => detailsError(key, o)).find((e) => e !== undefined) : undefined,
+    retry: () => { if (key) wantDetails(key, pending, true); render(); },
+  };
 }
 
 /** An entry is gone, or (`keepAsks`) its schema was read again: the objects read so far are not its objects any more. */
@@ -201,9 +229,20 @@ async function read(key: string, entry: SnapEntry, batch: Ask[]): Promise<void> 
     }
     for (const done of a.settled.splice(0)) done();
   }
-  // New shells around the same objects: what renders from the snapshot or its index looks again. The version stays (the
-  // schema is the same one), so tier 2 is not asked again and row counts are not read again.
-  if (changed) useSnapshots.setState((s) => {
+  if (changed) lookAgain(key);
+  // What still shows an object that failed (an open list, a diagram, the explorer) asks again when its next try is due.
+  const due = batch.filter((a) => m.get(a.obj.id) === a && a.state === "failed" && a.tries < MAX_DETAIL_TRIES);
+  if (due.length) setTimeout(() => {
+    if (asks.get(key) === m && due.some((a) => m.get(a.obj.id) === a && a.state === "failed")) lookAgain(key);
+  }, Math.max(...due.map((a) => detailsRetryDelay(a.tries))) + 20);
+}
+
+/**
+ * New shells around the same objects: what renders from the snapshot or its index looks again. The version stays (the
+ * schema is the same one), so tier 2 is not asked again and row counts are not read again.
+ */
+function lookAgain(key: string): void {
+  useSnapshots.setState((s) => {
     const e = s.entries[key];
     return e?.snapshot && e.index ? { entries: { ...s.entries, [key]: { ...e, snapshot: { ...e.snapshot }, index: { ...e.index } } } } : s;
   });

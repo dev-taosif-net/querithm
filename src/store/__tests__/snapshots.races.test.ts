@@ -427,3 +427,77 @@ describe("fourth round (H9, M18, M19, L9)", () => {
     expect(s().get("p1", "Hr")?.status).toBe("error");
   });
 });
+
+describe("a patch or a reload that failed leaves the schema incomplete until it is read whole (review of completion Phase 2 slice 7b)", () => {
+  const emit = async (o: Partial<MetaUpdatedEvent>) => { notify.get("meta.updated")!(event(o)); await flush(); };
+  const snapshotReads = () => rpc.mock.calls.filter(([m]) => m === "meta.snapshot").length;
+  /** The store: Orders, then also Added. `fails`: the method whose next answers fail. */
+  let fails: string | undefined;
+  const start = async () => {
+    off = installSnapshotListeners() as unknown as (() => void) | undefined;
+    if (typeof off !== "function") off = undefined;
+    fails = undefined;
+    let held = [obj(1, "Orders")];
+    rpc.mockImplementation(async (m: string) => {
+      if (m === fails) throw new Error("the store is locked");
+      return m === "meta.snapshot" ? snapshot(held) : m === "meta.objects" ? held.slice(1) : [];
+    });
+    await s().load("p1", "Sales");
+    held = [obj(1, "Orders"), obj(2, "Added")];
+  };
+
+  it("a refresh that found nothing new reads it whole; a status event alone does not say it is whole", async () => {
+    await start();
+    fails = "meta.objects";
+    await emit({ changed: 1, changedIds: [2] });
+    expect([names(), s().get("p1", "Sales")!.status]).toEqual([["Orders"], "stale"]);
+    fails = undefined;
+    await emit({ status: "refreshing" });
+    expect(snapshotReads()).toBe(1);
+    await emit({ changed: 0, changedIds: [] });
+    expect(names()).toEqual(["Orders", "Added"]);
+    expect(s().get("p1", "Sales")!.status).toBe("fresh");
+    const reads = snapshotReads();
+    await emit({ changed: 0, changedIds: [] });
+    expect(snapshotReads()).toBe(reads); // whole again: nothing more to read
+  });
+
+  it("so does the next patch, and a reload that fails leaves it so", async () => {
+    await start();
+    fails = "meta.foreignKeys";
+    await emit({ changed: 1, changedIds: [2] });
+    fails = "meta.snapshot";
+    await emit({ changed: 1, changedIds: [1] });
+    expect(names()).toEqual(["Orders"]);
+    fails = undefined;
+    await emit({ changed: 0, changedIds: [] });
+    expect(names()).toEqual(["Orders", "Added"]);
+  });
+
+  it("a full reload that failed over a cached schema too", async () => {
+    await start();
+    fails = "meta.snapshot";
+    await emit({ full: true });
+    expect([names(), s().get("p1", "Sales")!.status]).toEqual([["Orders"], "error"]);
+    fails = undefined;
+    await emit({ changed: 0, changedIds: [] });
+    expect(names()).toEqual(["Orders", "Added"]);
+  });
+
+  it("a load that was reading when the patch failed may be older than it: still incomplete", async () => {
+    await start();
+    const slow = deferred<SchemaSnapshot>();
+    const answer = rpc.getMockImplementation()!;
+    rpc.mockImplementationOnce(() => slow.promise);
+    const loading = s().load("p1", "Sales");
+    fails = "meta.objects";
+    await emit({ changed: 1, changedIds: [2] });
+    slow.resolve(snapshot([obj(1, "Orders")]));
+    await loading;
+    expect(names()).toEqual(["Orders"]);
+    fails = undefined;
+    rpc.mockImplementation(answer);
+    await emit({ changed: 0, changedIds: [] });
+    expect(names()).toEqual(["Orders", "Added"]);
+  });
+});

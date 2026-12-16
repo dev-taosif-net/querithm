@@ -2633,6 +2633,33 @@ describe("completion provider: code audit 2026-11-26", () => {
       expect(row.detail).toBe("the database is locked · trying again");
     });
 
+    it("says to refresh once it gave up, and hover says why it shows nothing", async () => {
+      const text = "select o.total from orders o where ";
+      const { m, refuse } = await onShop(text);
+      const hover = fake.providers[lang].hover.provideHover(m, pos(m, text.indexOf("total") + 2));
+      await vi.advanceTimersByTimeAsync(1);
+      await refuse("the store is locked");
+      expect((await hover).contents.map((c: any) => c.value).join()).toContain("could not be read: the store is locked");
+      for (let i = 0; i < 8; i++) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        list(m, text);
+        await vi.advanceTimersByTimeAsync(1);
+        await refuse("the store is locked");
+      }
+      const reads = rpc.mock.calls.filter(([x]) => x === "meta.objects").length;
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(rows(list(m, text))[0].detail).toBe("the store is locked · refresh the database in the Explorer to try again");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rpc.mock.calls.filter(([x]) => x === "meta.objects")).toHaveLength(reads);
+    });
+
+    it("DROP INDEX without a table says that only the tables read so far are in the list", async () => {
+      const text = "drop index ";
+      const { m } = await onShop(text);
+      expect(labelOf(rows(list(m, text))[0])).toBe("Not every index is listed");
+      expect(rows(list((await onShop(`${text}ix`)).m, `${text}ix`))).toEqual([]);
+    });
+
     it("hover, parameter hints and a list item's documentation wait for the read", async () => {
       const text = "select o.total from orders o";
       const { m, answer } = await onShop(text);
