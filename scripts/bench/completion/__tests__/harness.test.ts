@@ -371,7 +371,10 @@ describe("a run", () => {
     expect(summarize([{ ...first, modes: { ...first.modes, before: {} } }])).toMatchObject({ typedFirst: s.typedFirst, startFirst: s.startFirst, beforeFirst: 0 });
     expect(s.startFirst).toBeGreaterThanOrEqual(s.startTop5);
     expect(s.typedFirst).toBeGreaterThanOrEqual(s.typedTop5);
-    expect(first.wrongIntended.map((x) => x.row)).toContain('keyword IS NULL → "IS NULL"');
+    // A row for the right column that writes another name reaches the run's list of wrong insertions.
+    expect(first.wrongIntended).toEqual([]);
+    const misread = { items: [{ label: "of.status", kind: "column" as const, isSnippet: false }], answers: p.requests.map((r) => [{ length: r.from, items: [0] }]), ms: [] };
+    expect(score(c, p.from, misread, []).wrongIntended.map((x) => x.row)).toContain('column of.status → "of.status"');
     expect(() => score(c, p.from, { ...answers, answers: answers.answers.slice(1) }, [])).toThrow(/tier-2 answers/);
   });
 });

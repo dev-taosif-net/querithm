@@ -203,6 +203,8 @@ export function startsExpressionAfter(T: Token[], i: number, dialect: Dialect): 
     // `ROWS BETWEEN |` (a window frame): UNBOUNDED, CURRENT ROW or n PRECEDING comes next.
     if (w === "BETWEEN") return W(T[i - 1]) !== "ROWS" && W(T[i - 1]) !== "RANGE" && W(T[i - 1]) !== "GROUPS";
     if (STARTS.has(w)) return true;
+    // ClickHouse ARRAY JOIN |: an array column.
+    if (w === "JOIN") return dialect === "clickHouse" && W(T[i - 1]) === "ARRAY";
     // SELECT DISTINCT |, COUNT(DISTINCT |); not IS [NOT] DISTINCT FROM. SELECT ALL | too (not UNION ALL |).
     if (w === "DISTINCT" || w === "ALL") return W(T[i - 1]) === "SELECT" || isPunct(T[i - 1], "(");
     if (w === "BY") return BY_AFTER.has(W(T[i - 1]));

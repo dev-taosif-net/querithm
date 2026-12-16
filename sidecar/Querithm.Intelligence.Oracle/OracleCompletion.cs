@@ -300,6 +300,7 @@ public static class OracleCompletion
         StringOpen = Unterminated, MemberRoutines = Members, RoutineLabel = Label, EndsFromItem = EndsFromItem, SetOperators = SetOperators,
         // Recursive subquery factoring: a query name used in its own subquery is the query, with no RECURSIVE keyword.
         CteSelfReference = true,
+        AsOfClause = true,
         // Phase 1 item 6: SYS.STANDARD's SQL functions (signature help) and the V$ / ALL_ / USER_ views (public synonyms).
         BuiltinRoutines = CatalogRoutines, SystemRelations = CatalogRelations, UnqualifiedSystemSchemas = PublicOnly,
         // The types CAST(x AS …) takes.

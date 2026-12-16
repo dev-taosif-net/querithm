@@ -405,6 +405,9 @@ DESCRIBE | SUMMARIZE | SHOW TABLES | PIVOT | UNPIVOT | EXPLAIN | EXPLAIN ANALYZE
 
 const EXPR_KW = kw(`AND | OR | NOT | NULL | IS NULL | IS NOT NULL | IN | LIKE | BETWEEN | EXISTS | CASE | WHEN | THEN | ELSE | END`);
 
+/** With the engines' `INTERVAL '1 day'`. */
+const EXPR_INTERVAL_KW = EXPR_KW.concat("INTERVAL");
+
 const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
   select: pgFamily({
     tsql: kw(`FROM | AS | DISTINCT | TOP | INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL`),
@@ -453,7 +456,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
   }),
   set: pgFamily({
     tsql: kw(`WHERE | FROM | OUTPUT | DEFAULT`), pg: kw(`WHERE | FROM | RETURNING | DEFAULT`),
-    sqlite: kw(`WHERE | FROM | RETURNING | DEFAULT`), mySql: kw(`WHERE | ORDER BY | LIMIT | DEFAULT`),
+    sqlite: kw(`WHERE | FROM | RETURNING | DEFAULT`), mySql: kw(`WHERE | ORDER BY | LIMIT | DEFAULT | VALUES`),
     duckDb: kw(`WHERE | FROM | RETURNING | DEFAULT`),
     oracle: kw(`WHERE | RETURNING | DEFAULT`),
     clickHouse: kw(`WHERE`),
@@ -539,7 +542,27 @@ export function statementStartKeywords(dialect: Dialect, engine?: Engine): strin
 export function clauseKeywords(clause: string, dialect: Dialect): string[] {
   const c = CLAUSE_KW[clause];
   const own = c ? c[dialect] : [];
-  return clause === "orderBy" || clause === "groupBy" ? own : own.concat(EXPR_KW);
+  return clause === "orderBy" || clause === "groupBy" ? own : own.concat(dialect === "tsql" || dialect === "sqlite" ? EXPR_KW : EXPR_INTERVAL_KW);
+}
+
+const TAIL: Record<Dialect, string[]> = pgFamily({
+  tsql: kw(`HAVING | UNION | UNION ALL | EXCEPT | INTERSECT | OPTION`), pg: kw(`HAVING | WINDOW | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET | FOR UPDATE`),
+  sqlite: kw(`HAVING | WINDOW | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET`), mySql: kw(`HAVING | WINDOW | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | FOR UPDATE`),
+  duckDb: kw(`HAVING | WINDOW | QUALIFY | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET`), oracle: kw(`HAVING | UNION | UNION ALL | MINUS | INTERSECT | FETCH FIRST | FOR UPDATE`),
+  clickHouse: kw(`HAVING | WINDOW | QUALIFY | UNION ALL | EXCEPT | INTERSECT | LIMIT | SETTINGS | FORMAT`),
+});
+/** What may come late in a query, after any clause before it (follow.ts says where). */
+export function queryTailKeywords(dialect: Dialect): string[] {
+  return TAIL[dialect];
+}
+
+const AFTER_CALL: Record<Dialect, string[]> = pgFamily({
+  tsql: kw(`OVER | WITHIN GROUP`), pg: kw(`OVER | FILTER | WITHIN GROUP`), sqlite: kw(`OVER | FILTER`), mySql: kw(`OVER`), duckDb: kw(`OVER | FILTER | WITHIN GROUP`),
+  oracle: kw(`OVER | WITHIN GROUP`), clickHouse: kw(`OVER`),
+});
+/** What an aggregate's call can go on with. */
+export function afterCallKeywords(dialect: Dialect): string[] {
+  return AFTER_CALL[dialect];
 }
 
 export function afterReferenceKeywords(clause: string, dialect: Dialect): string[] {

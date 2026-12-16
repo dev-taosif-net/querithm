@@ -237,7 +237,7 @@ public static class PgTier2Completion
         // A SET target (UPDATE … SET |, … SET a = 1, |, MERGE … UPDATE SET |, ON CONFLICT … DO UPDATE SET |, ON DUPLICATE KEY
         // UPDATE |): only the target's columns, bare — PostgreSQL, SQLite and DuckDB reject a qualified target, and no other
         // source's column can be set (audit M9). The value after '=' sees every source, below.
-        if (SetTargetSlot(ctx.Before) is { } set && SetTarget(ctx.Before, set, scope) is { } target)
+        if ((SetTargetSlot(ctx.Before) ?? ValuesOfUpsert(ctx.Before)) is { } set && SetTarget(ctx.Before, set, scope) is { } target)
         {
             foreach (var c in r.Columns(target, scope)) items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{target.Label}.{c.Name}", pk: c.Pk);
             return;
@@ -266,7 +266,7 @@ public static class PgTier2Completion
 
     static void Relations(PgCompletionContext ctx, Scope scope, PgResolver r, PgSchema? schema, Items items, string word, CancellationToken ct)
     {
-        foreach (var cte in scope.Ctes.Where(c => c.ScopeStart <= ctx.WordStart && ctx.WordStart <= c.ScopeEnd && c.Offset < ctx.WordStart))
+        foreach (var cte in scope.Ctes.Where(c => c.ScopeStart <= ctx.WordStart && ctx.WordStart <= c.ScopeEnd && Scope.Sees(c, ctx.WordStart)))
             items.Add(cte.Name, CompletionKind.Cte, "CTE", "0", PgIdent.Quote(cte.Name));
         // The tables the script created before the cursor (completion audit M6), ahead of the snapshot's.
         foreach (var t in r.ScriptRelations)
@@ -425,6 +425,24 @@ public static class PgTier2Completion
         return null;
     }
 
+    /// <summary>
+    /// MySQL's <c>ON DUPLICATE KEY UPDATE a = VALUES(|</c>: the index of that UPDATE. The argument is a column of the written
+    /// table, never one of the query's tables (completion benchmark 2026-12-16).
+    /// </summary>
+    static int? ValuesOfUpsert(List<Tok> b)
+    {
+        if (b.Count < 3 || !b[^1].IsP("(") || !b[^2].Is("VALUES")) return null;
+        var depth = 0;
+        for (var k = b.Count - 3; k > 0; k--)
+        {
+            if (b[k].IsP(")")) depth++;
+            else if (b[k].IsP("(")) { if (depth > 0) depth--; } // VALUES(a) may stand inside a call: IF(a > 0, VALUES(a), a)
+            else if (depth == 0 && b[k].Is("UPDATE")) return b[k - 1].Is("KEY") ? k : null;
+            else if (depth == 0 && (b[k].Is("SELECT") || b[k].Is("INTO") || b[k].IsP(";"))) return null;
+        }
+        return null;
+    }
+
     static bool IsAssignment(Tok t) =>
         t.Kind is PgTokenKind.Operator or PgTokenKind.Punct && t.Text.StartsWith('=') && !t.Text.StartsWith("=>", StringComparison.Ordinal);
 
@@ -484,10 +502,13 @@ public static class PgTier2Completion
     {
         if (b.Count == 0) return false;
         var prev = b[^1];
+        if (b.Count == 1 && PgScopeBuilder.PivotStatement(b)) return true;
         if (prev.Kind == PgTokenKind.Word && ObjectWords.Contains(prev.Text))
         {
             if (prev.Is("INTO")) return PgScopeBuilder.IsTargetInto(b, b.Count - 1, out _);
             if (prev.Is("UPDATE")) return StatementUpdate(b, b.Count - 1);
+            if (prev.Is("JOIN") && PgScopeBuilder.IsArrayJoin(b, b.Count - 1)) return false;
+            if (prev.Is("USING") && PgScopeBuilder.PivotStatement(b)) return false;
             if (prev.Is("FROM")) return !PgScopeBuilder.IsDistinctFrom(b, b.Count - 1) && !PgScopeBuilder.IsCallFrom(b, b.Count - 1, PgScopeBuilder.OpenBefore(b, b.Count - 1));
             return true;
         }

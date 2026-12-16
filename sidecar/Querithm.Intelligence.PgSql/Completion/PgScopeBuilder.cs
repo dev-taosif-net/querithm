@@ -36,6 +36,8 @@ sealed class Source
     public bool Lateral { get; init; }
     /// <summary>A derived table's closing parenthesis (int.MaxValue while it is still open).</summary>
     public int QueryEnd { get; init; } = int.MaxValue;
+    /// <summary>A function's closing parenthesis (int.MaxValue while it is open, -1 for any other source): its arguments never see its rows.</summary>
+    public int ArgumentsEnd { get; init; } = -1;
     public string Label => Alias ?? Name;
     /// <summary>The source's index in <see cref="Scope.Sources"/>.</summary>
     public int Id { get; set; }
@@ -46,7 +48,11 @@ sealed class Source
 /// the body's closing parenthesis (int.MaxValue while it is open); <paramref name="Recursive"/>: WITH RECURSIVE;
 /// <paramref name="With"/>: the offset of its WITH keyword (-1 when not read).
 /// </summary>
-sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd, int BodyEnd = int.MaxValue, bool Recursive = false, int With = -1);
+sealed record Cte(string Name, string[]? ColumnNames, List<Tok> Body, int Offset, int ScopeStart, int ScopeEnd, int BodyEnd = int.MaxValue, bool Recursive = false, int With = -1)
+{
+    /// <summary>The offset of the body's opening parenthesis (int.MaxValue when not read).</summary>
+    public int BodyStart { get; init; } = int.MaxValue;
+}
 
 sealed class Scope
 {
@@ -61,7 +67,20 @@ sealed class Scope
     /// (SELECT 1 FROM (SELECT … WHERE o.cid = c.|) d)` every engine accepts `c` (checked on each), and the first M1 fix had
     /// hidden it too. DuckDB derived tables see their siblings as well (<see cref="PgCompletionRules.ImplicitLateral"/>).
     /// </summary>
-    public List<Source> VisibleAt(int offset) => VisibleAt(offset, PgCompletionRules.Current.ImplicitLateral);
+    /// <remarks>
+    /// A CTE's body does not see the FROM items of the query its WITH belongs to either (levels around that one stay
+    /// visible), nor a function's arguments the rows it returns: the completion benchmark of 2026-12-16 was offered
+    /// <c>sold.r</c> in sold's own select list, and generate_series in <c>generate_series(1, |)</c>.
+    /// </remarks>
+    public List<Source> VisibleAt(int offset)
+    {
+        var visible = VisibleAt(offset, PgCompletionRules.Current.ImplicitLateral);
+        visible.RemoveAll(s => s.Offset < offset && offset <= s.ArgumentsEnd);
+        foreach (var c in Ctes)
+            if (c.Body.Count > 0 && c.BodyStart < offset && offset <= c.BodyEnd)
+                visible.RemoveAll(s => s.ScopeStart >= c.ScopeStart && s.ScopeEnd <= c.ScopeEnd && (s.Offset < c.BodyStart || s.Offset > c.BodyEnd));
+        return visible;
+    }
 
     /// <inheritdoc cref="VisibleAt(int)"/>
     public List<Source> VisibleAt(int offset, bool implicitLateral)
@@ -91,9 +110,22 @@ sealed class Scope
         return visible;
     }
 
+    /// <summary>
+    /// Whether <paramref name="c"/> can be named at <paramref name="offset"/>: after its definition; in its own body under
+    /// RECURSIVE, or without the word where the engine needs none (<see cref="PgCompletionRules.CteSelfReference"/>); before
+    /// it only where RECURSIVE reads the whole list (<see cref="PgCompletionRules.RecursiveForwardReference"/>). Elsewhere
+    /// the name is the table's.
+    /// </summary>
+    public static bool Sees(Cte c, int offset)
+    {
+        if (offset > c.BodyEnd) return true;
+        var rules = PgCompletionRules.Current;
+        return offset >= c.Offset ? c.Recursive || rules.CteSelfReference : c.Recursive && rules.RecursiveForwardReference && offset > c.With;
+    }
+
     /// <summary>A CTE's name compares as a table's does (MySQL / MariaDB lower_case_table_names = 0: exactly).</summary>
     public Cte? CteAt(string name, int offset) =>
-        Ctes.Where(c => PgCompletionRules.Current.RelationNames.Equals(c.Name, name) && c.ScopeStart <= offset && offset <= c.ScopeEnd).OrderBy(c => (long)c.ScopeEnd - c.ScopeStart).FirstOrDefault();
+        Ctes.Where(c => PgCompletionRules.Current.RelationNames.Equals(c.Name, name) && c.ScopeStart <= offset && offset <= c.ScopeEnd && Sees(c, offset)).OrderBy(c => (long)c.ScopeEnd - c.ScopeStart).FirstOrDefault();
 }
 
 /// <summary>
@@ -149,6 +181,38 @@ static class PgScopeBuilder
     /// </summary>
     internal static bool IsDistinctFrom(List<Tok> s, int k) =>
         s[k].Is("FROM") && k >= 2 && s[k - 1].Is("DISTINCT") && (s[k - 2].Is("IS") || (s[k - 2].Is("NOT") && k >= 3 && s[k - 3].Is("IS")));
+
+    /// <summary>ClickHouse <c>ARRAY JOIN Tags AS tag</c> at its JOIN: an array of the tables before it, no table.</summary>
+    internal static bool IsArrayJoin(List<Tok> s, int k) => k >= 1 && s[k].Is("JOIN") && s[k - 1].Is("ARRAY");
+
+    /// <summary>DuckDB's <c>PIVOT t ON c USING sum(x)</c>: the table follows PIVOT, and USING names aggregates.</summary>
+    internal static bool PivotStatement(List<Tok> s) => s.Count > 0 && (s[0].Is("PIVOT") || s[0].Is("UNPIVOT"));
+
+    /// <summary>The unit after <c>INTERVAL 5</c> (MySQL, Oracle); PostgreSQL writes it in the string.</summary>
+    static readonly HashSet<string> IntervalUnits = Set("year quarter month week day hour minute second microsecond");
+
+    /// <summary>
+    /// The token after <c>AS OF SYSTEM TIME v</c> (CockroachDB), <c>AS OF TIMESTAMP v</c> (TiDB, Oracle) or <c>AS OF SCN v</c>
+    /// at <paramref name="k"/>, where the alias is; <paramref name="k"/> when there is none. <c>v</c> may be a sum
+    /// (<c>now() - INTERVAL 5 SECOND</c>). Before, OF was the table's alias.
+    /// </summary>
+    static int AfterAsOf(List<Tok> s, int k, int[] match)
+    {
+        if (!PgCompletionRules.Current.AsOfClause || k + 1 >= s.Count || !s[k].Is("AS") || !s[k + 1].Is("OF")) return k;
+        var j = k + 2;
+        if (j < s.Count && s[j].Is("SYSTEM")) j++;
+        if (j < s.Count && (s[j].Is("TIME") || s[j].Is("TIMESTAMP") || s[j].Is("SCN")) && !(j + 1 < s.Count && s[j + 1].IsP("("))) j++;
+        while (j < s.Count)
+        {
+            var interval = s[j].Is("INTERVAL");
+            if (interval && ++j >= s.Count) break;
+            j = s[j].IsP("(") ? match[j] + 1 : j + 1 < s.Count && s[j + 1].IsP("(") ? match[j + 1] + 1 : j + 1;
+            if (interval && j < s.Count && s[j].Kind == PgTokenKind.Word && IntervalUnits.Contains(s[j].Text)) j++;
+            if (j >= s.Count || !(s[j].Text is "+" or "-" or "||")) break;
+            j++;
+        }
+        return Math.Min(j, s.Count);
+    }
 
     /// <summary>
     /// The functions whose arguments take a FROM: <c>EXTRACT(YEAR FROM d)</c>, <c>TRIM(BOTH ' ' FROM s)</c>,
@@ -282,10 +346,10 @@ static class PgScopeBuilder
             var t = s[i];
             if (t.IsP("(")) { if (!grouping.Contains(i)) stack.Push(i); continue; }
             if (t.IsP(")")) { if (stack.Count > 0 && match[stack.Peek()] == i) stack.Pop(); continue; }
-            // Only WITH / FROM / JOIN / INTO (4), USING / TABLE / APPLY (5), UPDATE (6) and STRAIGHT_JOIN (13) start
+            // Only WITH / FROM / JOIN / INTO (4), USING / TABLE / APPLY / PIVOT (5), UPDATE (6), UNPIVOT (7) and STRAIGHT_JOIN (13) start
             // anything below: skip every other token before the case-insensitive compares (about 15 per token cost 16 µs
             // on a 101-token view, more than the rest of a reference search — Phase 2 slice 1a, measured in xUnit).
-            if (t.Kind != PgTokenKind.Word || t.Text.Length is not (4 or 5 or 6 or 13)) continue;
+            if (t.Kind != PgTokenKind.Word || t.Text.Length is not (4 or 5 or 6 or 7 or 13)) continue;
             var prev = i > 0 ? s[i - 1] : default;
             // A word after a dot is a name (`o.from`, `t.update`), never a clause (OPEN-ITEMS 2026-12-07, review round 3: it
             // made the next column a source), as for the set-operator words.
@@ -301,11 +365,12 @@ static class PgScopeBuilder
             // (code audit 2026-11-25, L9). No other engine of the family has APPLY.
             var apply = t.Is("APPLY") && (prev.Is("CROSS") || prev.Is("OUTER"));
             // STRAIGHT_JOIN: MySQL's JOIN that keeps the table order (a reserved word there, never a name in practice elsewhere).
-            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || update
+            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || (t.Is("JOIN") && !IsArrayJoin(s, i)) || t.Is("STRAIGHT_JOIN") || update
                         || (t.Is("INTO") && IsTargetInto(s, i, out insert))
                         // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source —
                         // MERGE … USING (SELECT …) s too, a derived table (completion audit M10).
-                        || (t.Is("USING") && !(i + 1 < s.Count && ((s[i + 1].IsP("(") && !QueryAt(s, i + 2)) || EndsItem(s, i + 1))))
+                        || (t.Is("USING") && !(i + 1 < s.Count && ((s[i + 1].IsP("(") && !QueryAt(s, i + 2)) || EndsItem(s, i + 1))) && !PivotStatement(s))
+                        || (i == 0 && PivotStatement(s))
                         || (t.Is("TABLE") && i == 0)
                         || apply;
             if (!intro) continue;
@@ -341,7 +406,7 @@ static class PgScopeBuilder
             if (j < s.Count && s[j].Is("MATERIALIZED")) j++;
             if (j >= s.Count || !s[j].IsP("(")) return;
             var end = Math.Min(match[j], s.Count);
-            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End, end < s.Count ? s[end].Offset : int.MaxValue, recursive, s[with].Offset));
+            ctes.Add(new Cte(name.Name, cols, s.GetRange(j + 1, end - j - 1), name.Offset, span.Start, span.End, end < s.Count ? s[end].Offset : int.MaxValue, recursive, s[with].Offset) { BodyStart = s[j].Offset });
             i = end + 1;
             if (i < s.Count && s[i].IsP(",")) i++;
             else return;
@@ -419,7 +484,11 @@ static class PgScopeBuilder
             after = last + 1;
             if (!insert && after < s.Count && s[after].IsP("("))
             {
-                src = new Source { Kind = SourceKind.Function, Schema = schema, Database = database, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End };
+                src = new Source
+                {
+                    Kind = SourceKind.Function, Schema = schema, Database = database, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End,
+                    ArgumentsEnd = match[after] < s.Count ? s[match[after]].Offset : int.MaxValue,
+                };
                 after = match[after] + 1;
                 if (after + 1 < s.Count && s[after].Is("WITH") && s[after + 1].Is("ORDINALITY")) after += 2;
             }
@@ -433,6 +502,7 @@ static class PgScopeBuilder
         }
         else return j;
 
+        after = AfterAsOf(s, after, match);
         if (after < s.Count && s[after].Is("AS")) after++;
         if (after < s.Count && s[after].IsIdent && !EndsItem(s, after))
         {

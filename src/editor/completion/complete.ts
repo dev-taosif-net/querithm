@@ -10,12 +10,13 @@ import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from ".
 import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
-  afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
-  execArgsKeywords, niladicFunctions, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
+  afterCallKeywords, afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
+  execArgsKeywords, niladicFunctions, queryTailKeywords, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
+import { canFollow, missingWords } from "./follow";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
 
@@ -94,6 +95,8 @@ interface Cand {
   key?: string;
   /** The match rank, when the loop that made the candidate computed it already. */
   m?: number;
+  /** Starts another statement: below everything that continues this one. */
+  next?: boolean;
 }
 
 /** A ranked candidate: the sortText fields as numbers (k1, k2) and the lower-case label that breaks their ties. */
@@ -555,6 +558,7 @@ class Builder {
       ? ctx.tablesInScope.flatMap((t) => (t.alias ? [t.alias, t.name] : [t.name]))
       : null;
     this.nextStatement = this.mayStartStatement(text, base);
+    if (this.nextStatement && ctx.follow) ctx.follow.nextStatement = true;
   }
 
   /**
@@ -581,7 +585,8 @@ class Builder {
       prev = t;
     }
     if (!prev || depth > 0) return false;
-    if (!prefix && !text.slice(prev.end, prefixStart).includes("\n")) return false;
+    // Only SQL Server runs two statements on one line without a `;` between them.
+    if ((!prefix || this.dialect !== "tsql") && !text.slice(prev.end, prefixStart).includes("\n")) return false;
     switch (prev.kind) {
       case "ident": case "qident": case "number": case "string": case "variable": case "param": return true;
       case "punct": return prev.value === ")";
@@ -627,6 +632,16 @@ class Builder {
     if (qualifier !== undefined) {
       this.qualified(qualifier);
       objectContext = true;
+    } else if (this.ctx.follow?.state === "words") {
+      // The rest of a compound (`GROUP |` → BY); a table where the engine lets INTO or FROM out (T-SQL `DELETE t`).
+      this.keywords([...this.ctx.follow.words!], 1);
+      if (this.ctx.follow.objects) this.tableObjects();
+      if (this.nextStatement) this.startNextStatement();
+      return this.finalize(false);
+    } else if (this.ctx.follow?.state === "after") {
+      this.afterValue(clause);
+      objectContext = false;
+      if (this.nextStatement) this.startNextStatement();
     } else {
       switch (clause) {
         case "from": case "join": case "update": case "insertInto": case "delete":
@@ -651,10 +666,7 @@ class Builder {
           if (/^[@:$]/.test(this.ctx.prefix)) this.variables(1);
           break;
       }
-      if (this.nextStatement && clause !== "unknown") {
-        this.statementTemplates();
-        this.keywords(statementStartKeywords(this.dialect, this.engine), 9);
-      }
+      if (this.nextStatement && clause !== "unknown") this.startNextStatement();
     }
     return this.finalize(objectContext);
   }
@@ -747,10 +759,7 @@ class Builder {
       case "none": break;
     }
     // `DROP TABLE t` then a new line: the next statement may start (never inside a string or comment).
-    if (sp.kind === "none" && this.nextStatement && !this.ctx.specialInText) {
-      this.statementTemplates();
-      this.keywords(statementStartKeywords(this.dialect, this.engine), 9);
-    }
+    if (sp.kind === "none" && this.nextStatement && !this.ctx.specialInText) this.startNextStatement();
   }
 
   /** Fixed words of a slot (hints, options, date parts, …): inserted as listed, a snippet where they take arguments. */
@@ -933,10 +942,41 @@ class Builder {
 
   // ---- item groups ----
 
-  private keywords(list: string[], group: number): void {
-    for (const label of list) {
+  /** Keywords that can come here (follow.ts), each without the words already written before the cursor. */
+  private keywords(list: readonly string[], group: number): void {
+    const f = this.ctx.follow;
+    for (const whole of list) {
+      let label = whole;
+      if (f && (f.state !== undefined || f.written.length > 0)) {
+        const words = whole.split(" ");
+        const rest = missingWords(f, words);
+        if (f.state !== undefined && !canFollow(f, rest)) continue;
+        if (rest !== words) label = rest.join(" ");
+      }
       this.cands.push({ label, kind: "keyword", group, match: [label], usageKeys: [label.toLowerCase()] });
     }
+  }
+
+  /** What can follow a finished value, name or table: the clause's keywords, and a window after a call. */
+  private afterValue(clause: string): void {
+    const f = this.ctx.follow!;
+    const table = clause === "from" || clause === "join" || clause === "update" || clause === "delete" || clause === "insertInto";
+    this.keywords(table ? afterReferenceKeywords(clause, this.dialect) : clauseKeywords(clause, this.dialect), 1);
+    const call = f.place!.call;
+    if (call === "OVER") this.keywords(["ORDER BY", "ROWS BETWEEN", "RANGE BETWEEN"], 1);
+    else if (call === "CAST" || call === "TRY_CAST") this.keywords(["AS"], 1);
+    if (call === null) this.keywords([...queryTailKeywords(this.dialect), "SELECT"], 1);
+    if (f.place!.pivotList || call === "PIVOT" || call === "UNPIVOT" || call === "REPLACE") this.keywords(["FOR", "AS"], 1);
+    if (f.place!.update && f.place!.clause !== "SET") this.keywords(["SET"], 1);
+    if (f.place!.afterCall) { this.keywords(afterCallKeywords(this.dialect), 1); this.expressionSnippets(clause, true); }
+  }
+
+  /** Another statement's first words and templates, below everything that continues this one. */
+  private startNextStatement(): void {
+    const from = this.cands.length;
+    this.statementTemplates();
+    for (const label of statementStartKeywords(this.dialect, this.engine)) this.cands.push({ label, kind: "keyword", group: 9, match: [label], usageKeys: [label.toLowerCase()] });
+    for (let i = from; i < this.cands.length; i++) this.cands[i].next = true;
   }
 
   private variables(group: number): void {
@@ -1501,7 +1541,11 @@ class Builder {
     this.variables(4);
     this.scalarFunctions(5);
     this.expressionSnippets(clause);
+    // SQLite's `a IS |` takes any value, NULL before all.
+    const written = this.ctx.follow?.written ?? [];
+    if (this.ctx.follow?.state === "value" && (written.at(-1) === "IS" || (written.at(-1) === "NOT" && written.at(-2) === "IS"))) this.keywords(["NULL", "NOT NULL"], 0);
     this.keywords(clauseKeywords(clause, this.dialect), 8);
+    if (this.ctx.follow?.state === "value") this.keywords(["SELECT", "WITH", ...(this.dialect === "oracle" ? ["LEVEL", "ROWNUM", "PRIOR", "CONNECT_BY_ROOT"] : [])], 8);
   }
 
   /** Item 8: "Pick columns…", which opens the column picker (editorActions pickColumnsIn) instead of inserting text. */
@@ -1539,16 +1583,17 @@ class Builder {
    * Item 8: CASE and OVER (…) as snippets, offered while the prefix starts their word (like the statement templates:
    * never ranked above a column the user is typing).
    */
-  private expressionSnippets(clause: string): void {
+  private expressionSnippets(clause: string, afterValue = false): void {
     const prefix = this.ctx.prefix.toUpperCase();
     if (!prefix) return;
     const add = (label: string, insertText: string, word: string, detail: string) => {
       if (!word.startsWith(prefix)) return;
       this.cands.push({ label, kind: "snippet", detail, insertText, isSnippet: true, filterText: word, group: 7, match: [word, label] });
     };
-    add("CASE WHEN … THEN … ELSE … END", "CASE\n\tWHEN ${1:condition} THEN ${2:result}\n\tELSE ${3:other}\nEND$0", "CASE", "searched CASE");
-    add("CASE … WHEN … THEN … END", "CASE ${1:expression}\n\tWHEN ${2:value} THEN ${3:result}\n\tELSE ${4:other}\nEND$0", "CASE", "simple CASE");
-    if (clause === "select" || clause === "orderBy")
+    // CASE starts a value, OVER follows one.
+    if (!afterValue) add("CASE WHEN … THEN … ELSE … END", "CASE\n\tWHEN ${1:condition} THEN ${2:result}\n\tELSE ${3:other}\nEND$0", "CASE", "searched CASE");
+    if (!afterValue) add("CASE … WHEN … THEN … END", "CASE ${1:expression}\n\tWHEN ${2:value} THEN ${3:result}\n\tELSE ${4:other}\nEND$0", "CASE", "simple CASE");
+    if (afterValue || ((clause === "select" || clause === "orderBy") && this.ctx.follow?.state !== "value"))
       add("OVER (PARTITION BY … ORDER BY …)", "OVER (PARTITION BY ${1:column} ORDER BY ${2:column})$0", "OVER", "window");
   }
 
@@ -1893,7 +1938,7 @@ class Builder {
           if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
       }
-      const tier = c.kind === "keyword" && objectContext ? 1 : 0;
+      const tier = c.next || (c.kind === "keyword" && objectContext) ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
       // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the

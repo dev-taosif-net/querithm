@@ -422,9 +422,9 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 }
                 case InsertSpecification ins when first:
                 {
-                    var target = Target(ins.Target, []);
-                    found = target != null ? [target] : [];
-                    if (inOutput && target != null) { found.Clear(); found.Add(Pseudo("inserted", target)); }
+                    // Only OUTPUT reads the written row; VALUES and the SELECT never see the target (`INSERT INTO t (a) SELECT
+                    // CAST(|` offered t's columns, completion benchmark 2026-12-16).
+                    found = inOutput && Target(ins.Target, []) is { } target ? [Pseudo("inserted", target)] : [];
                     break;
                 }
                 case MergeSpecification ms:
@@ -493,6 +493,8 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             var kw = doc.Kw(i);
             var isList = doc.IsP(i, ',') && TSqlCompletion.ClauseAt(doc, seg.First, i) == "FROM";
             if (!isList && kw is not ("FROM" or "JOIN" or "APPLY" or "UPDATE" or "INTO" or "USING" or "MERGE")) continue;
+            // An INSERT's target is no source of its SELECT or VALUES (GetScopes says the same from the syntax tree).
+            if (kw == "INTO" && doc.Kw(i - 1) == "INSERT" && RowsStart(i)) continue;
             var j = i + 1;
             if (kw == "MERGE" && doc.Kw(j) == "INTO") j++;
             if (j > seg.Last) break;
@@ -516,6 +518,14 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 else if (Resolver.Reference(src, [.. sc.Inner, src], Schema.Database) is { Length: > 1 }) sc.Inner.Add(src);
             }
         }
+    }
+
+    /// <summary>SELECT or VALUES stands between token <paramref name="i"/> and the cursor, in the same statement.</summary>
+    bool RowsStart(int i)
+    {
+        for (var k = i + 1; k <= cur.Seg!.Last && doc.Toks[k].Start < cur.PrefixStart; k++)
+            if (doc.Kw(k) is "SELECT" or "VALUES") return true;
+        return false;
     }
 
     // ------------------------------------------------------------------ contexts

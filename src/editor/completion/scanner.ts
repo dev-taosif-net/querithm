@@ -5,6 +5,7 @@ import type { Dialect } from "../../ipc/contract";
 import type { Clause, CursorContext, SchemaIndex, StarExtra, StarMods, TableInScope } from "./types";
 import { getStream, tokenize, type Token } from "./lexer";
 import { breadthAt, hintSlot, stringSlot, type Special } from "./breadth";
+import { followAt } from "./follow";
 import {
   ANCHOR_KEYWORDS, BLOCK_PREV, CONTINUATION_PREV, NEWLINE_VERBS, OBJECT_KIND_WORDS, OPERAND_PREV, PROJECTION_END, ROUTINE_PREV, TABLE_HINTS,
   functionVerbs, reservedWords, statementKeywords,
@@ -95,6 +96,12 @@ function clauseBefore(T: Token[], x: number, dialect: Dialect): boolean {
   const before = CLAUSE_BEFORE[dialect]?.[W(T[x])];
   return before !== undefined && before.some((w) => (w === "(" ? isPunct(T[x + 1], "(") : W(T[x + 1]) === w));
 }
+
+/** Engines that read a table as of a time (`AS OF SYSTEM TIME v`, `AS OF TIMESTAMP v`): CockroachDB, TiDB, Oracle. */
+const AS_OF: Partial<Record<Dialect, true>> = { cockroachDb: true, mySql: true, oracle: true };
+
+/** The unit after `INTERVAL 5` (MySQL, Oracle); PostgreSQL writes it in the string. */
+const INTERVAL_UNITS = new Set(["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "MICROSECOND"]);
 
 /** Words between INSERT and INTO (MySQL), or after INSERT OR (SQLite conflict resolution). */
 const INSERT_MODIFIERS = new Set(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "ABORT", "FAIL", "ROLLBACK"]);
@@ -387,8 +394,12 @@ export class Splitter {
       case "IF": return !OBJECT_KIND_WORDS.has(pu);
       case "FETCH": {
         const n2 = W(T[i + 2]);
+        // `… DESC FETCH F|`: the clause being typed. Only T-SQL starts a cursor's FETCH without a `;` before it.
+        if (!this.sqlServer && !BLOCK_PREV.has(pu) && !n2 && ("FIRST".startsWith(nu) || "NEXT".startsWith(nu))) return false;
         return !((nu === "FIRST" || nu === "NEXT") && n2 !== "FROM" && n2 !== "IN");
       }
+      // Oracle `… WHERE a = 1 FOR U|`: FOR UPDATE being typed, not a loop, which has `i IN` after it.
+      case "FOR": return BLOCK_PREV.has(pu) || !!W(T[i + 2]) || !"UPDATE".startsWith(nu);
       case "COMMIT": case "ROLLBACK": return pu !== "ON";
       // MySQL `FROM t USE INDEX (…)` / `USE KEY (…)`: an index hint, not USE db (Phase 1 item 7: the hint's index names
       // need the table before it).
@@ -800,6 +811,9 @@ interface Ref extends TableInScope {
   partAt?: number[];
   /** The name is called: `dbo.f(1)`, `o.x.nodes(…)` (a column's method on T-SQL APPLY), Oracle `pkg.f(…)`. */
   call?: boolean;
+  /** The parentheses of that call: its arguments never see the rows it returns (`FROM generate_series(1, |) g`). */
+  argsOpen?: number;
+  argsClose?: number;
 }
 
 /** Clauses whose cursor is in an expression over the statement's sources. */
@@ -837,13 +851,19 @@ type FrameFn = "" | "cast" | "convert" | "convertExpr" | "call" | "values" | "co
  * `cases`: CASE expressions open in this frame; their WHEN / THEN / ELSE / END never change the clause. `charset`: after
  * `CONVERT(expr USING`, where a character set name comes (no table, column or keyword).
  */
-interface WFrame { clause: Clause; fn: FrameFn; open: number; execKw: number; cases?: number; charset?: boolean }
+interface WFrame { clause: Clause; fn: FrameFn; open: number; execKw: number; cases?: number; charset?: boolean; /** A PIVOT's parentheses. */ pivot?: boolean; /** A list of new names. */ names?: boolean }
+
+/** DuckDB's PIVOT / UNPIVOT statement (`PIVOT t ON c USING sum(x) GROUP BY g`) starts at token `a`. */
+const statementPivots = (T: Token[], a: number): boolean => W(T[a]) === "PIVOT" || W(T[a]) === "UNPIVOT";
 
 class Analyzer {
   readonly pm: Int32Array;
   readonly ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean }[] = [];
   /** The token index of each CTE's name in its definition, in `ctes` order. */
   readonly cteAt: number[] = [];
+  /** The last token of each CTE's definition, in `ctes` order; past the statement while its body is open. */
+  private readonly cteEnd: number[] = [];
+  private recursive = false;
   /** CTE name (nameKey) → the "(" of its body, for a body whose select list is `*`. */
   private readonly cteStar = new Map<string, number>();
   /** The "(" of a CTE body or derived table whose `*` has DuckDB modifiers → what they drop and rename. */
@@ -1163,7 +1183,7 @@ class Analyzer {
     let i = this.a;
     if (W(T[i]) !== "WITH") return;
     i++;
-    if (W(T[i]) === "RECURSIVE") i++;
+    if (W(T[i]) === "RECURSIVE") { i++; this.recursive = true; }
     while (i <= this.b) {
       const nameTok = this.tok(i);
       if (!isNameTok(nameTok)) return;
@@ -1180,7 +1200,8 @@ class Analyzer {
         for (let x = i + 1; x < e; x++) if (isNameTok(T[x]) && x !== this.skip) { cols.push(T[x].value); if (T[x].kind === "qident") qcols.push(T[x].value); }
         i = e + 1;
       }
-      const push = () => this.ctes.push({ name, columns: cols, ...(qcols.length ? { quotedColumns: qcols } : {}), ...(quoted ? { quoted } : {}) });
+      let end = Infinity;
+      const push = () => { this.cteEnd.push(end); this.ctes.push({ name, columns: cols, ...(qcols.length ? { quotedColumns: qcols } : {}), ...(quoted ? { quoted } : {}) }); };
       if (W(T[i]) !== "AS") { push(); return; }
       i++;
       if (W(T[i]) === "NOT") i++;
@@ -1203,12 +1224,31 @@ class Analyzer {
           }
         }
       }
+      if (m >= 0) end = m;
       push();
       if (m < 0) return;
       i = m + 1;
       if (!isPunct(T[i], ",")) return;
       i++;
     }
+  }
+
+  /**
+   * Whether the CTE `n` (of `ctes`) can be named at token `x`: after its definition; in its own body where the engine reads
+   * it as recursive, with RECURSIVE or without the word (SQL Server, Oracle, SQLite); before it only under RECURSIVE on
+   * PostgreSQL and SQLite. Elsewhere the name is the table's (sidecar: PgCompletionRules.CteSelfReference).
+   */
+  seesCte(n: number, x: number): boolean {
+    if (x > this.cteEnd[n]) return true;
+    const self = this.recursive || this.dialect === "tsql" || this.dialect === "oracle" || this.dialect === "sqlite";
+    if (x >= this.cteAt[n]) return self;
+    return this.recursive && (this.pg || this.dialect === "sqlite" || this.dialect === "cockroachDb") && x > this.a;
+  }
+
+  /** The "(" of the innermost parentheses open after token `k`, as a Ref's scopeOpen. */
+  levelOpen(k: number): number {
+    const levels = this.visibleScopes(k);
+    return levels[levels.length - 1]?.open ?? this.a - 1;
   }
 
   // ---- table references ----
@@ -1268,6 +1308,26 @@ class Analyzer {
   private skipValue(i: number): number {
     if (isPunct(this.T[i + 1], "(")) { const m = this.match(i + 1); return m < 0 ? i + 2 : m + 1; }
     return i + 1;
+  }
+
+  /**
+   * A read of the past after a table (CockroachDB `AS OF SYSTEM TIME v`, TiDB `AS OF TIMESTAMP v`, Oracle `AS OF TIMESTAMP |
+   * SCN v`), starting after OF: the index after its value, where the alias is. `v` may be a sum (`now() - INTERVAL 5
+   * SECOND`). Before, OF was the table's alias (completion benchmark, 2026-12-16).
+   */
+  private skipAsOf(i: number): number {
+    const T = this.T;
+    if (W(T[i]) === "SYSTEM") i++;
+    if (["TIME", "TIMESTAMP", "SCN"].includes(W(T[i])) && T[i + 1]?.value !== "(") i++;
+    for (;;) {
+      const interval = W(T[i]) === "INTERVAL";
+      if (interval) i++;
+      if (i > this.b || i === this.skip) return i;
+      i = this.skipValue(i);
+      if (interval && i <= this.b && INTERVAL_UNITS.has(W(T[i]))) i++;
+      if (i > this.b || T[i].kind !== "operator" || !["+", "-", "||"].includes(T[i].value)) return i;
+      i++;
+    }
   }
 
   /**
@@ -1429,12 +1489,16 @@ class Analyzer {
       remote = true;
     }
     let call = false;
+    let argsOpen = -1;
     if (!noCall && isPunct(T[n], "(") && n <= this.b) {
       const m = this.match(n);
       if (m < 0) return undefined;
+      argsOpen = n;
       n = m + 1;
       call = true;
     }
+    // Elsewhere OF after AS is an alias (PostgreSQL does not reserve it).
+    if (AS_OF[this.dialect] && W(T[n]) === "AS" && W(T[n + 1]) === "OF" && n + 1 <= this.b) n = this.skipAsOf(n + 2);
     if (!this.pg && W(T[n]) === "WITH" && isPunct(T[n + 1], "(")) { const m = this.match(n + 1); n = m < 0 ? n + 2 : m + 1; }
     if (!this.pg && W(T[n]) === "FOR" && W(T[n + 1]) === "SYSTEM_TIME") n = this.skipSystemTime(n + 2);
     const al = noCall && role === "insert" ? { next: n } as { alias?: string; aliasQuoted?: boolean; cols?: string[]; qcols?: string[]; next: number } : this.parseAlias(n);
@@ -1461,7 +1525,7 @@ class Analyzer {
     if (parts.length >= 2 && quoted[parts.length - 2]) ref.schemaQuoted = true;
     if (parts.length >= 3 && quoted[parts.length - 3]) ref.databaseQuoted = true;
     ref.partAt = partAt;
-    if (call) ref.call = true;
+    if (call) { ref.call = true; ref.argsOpen = argsOpen; ref.argsClose = this.match(argsOpen); }
     // T-SQL `server.db.schema.t`: a linked server's table, never this server's db.schema.t (no other engine has four parts).
     if (remote || parts.length >= 4) ref.remote = true;
     this.tagScope(ref);
@@ -1535,10 +1599,13 @@ class Analyzer {
           this.parseRefWithHints(i + 1, W(T[i - 1]) === "DELETE" ? "delete" : undefined);
           break;
         case "JOIN": case "APPLY":
+          // ClickHouse `ARRAY JOIN Tags AS tag`: an array of the tables before it, no table; its aliases are columns.
+          if (this.dialect === "clickHouse" && W(T[i - 1]) === "ARRAY") { frames[top] = "other"; this.collectArrayJoin(i + 1); break; }
           frames[top] = "from";
           this.parseRefWithHints(i + 1);
           break;
         case "PIVOT": case "UNPIVOT":
+          if (i === this.a) { this.parseRefWithHints(i + 1); break; } // DuckDB `PIVOT t ON …`
           if (!this.pg && frames[top] === "from") this.parsePivot(i);
           break;
         case "WHERE": case "GROUP": case "ORDER": case "HAVING": case "SET": case "WINDOW": case "UNION":
@@ -1591,6 +1658,7 @@ class Analyzer {
           break;
         }
         case "USING":
+          if (statementPivots(T, this.a)) break; // PIVOT t ON c USING sum(x)
           if (this.mergeTarget || W(T[this.a]) === "DELETE") {
             frames[top] = "from";
             if (!isPunct(T[i + 1], "(") || W(T[i + 2]) === "SELECT") this.parseRef(i + 1);
@@ -1602,9 +1670,23 @@ class Analyzer {
     if (this.ctes.length) {
       for (const r of this.refs) {
         if (r.isDerived || r.schema !== undefined) continue;
-        const c = this.ctes.find((x) => this.nameKey(x.name, x.quoted) === this.nameKey(r.name, r.quoted));
+        const c = this.ctes.find((x, n) => this.nameKey(x.name, x.quoted) === this.nameKey(r.name, r.quoted) && this.seesCte(n, r.partAt?.[0] ?? r.endIdx));
         if (c) { r.isCte = true; if (!r.columns) { r.columns = c.columns; if (c.quotedColumns) r.quotedColumns = c.quotedColumns; } }
       }
+    }
+  }
+
+  /** The names the items of an ARRAY JOIN starting at `i` are given with AS, at the cursor's level or around it. */
+  readonly arrayAliases: { name: string; quoted: boolean; scopeOpen: number }[] = [];
+  private collectArrayJoin(i: number): void {
+    const T = this.T;
+    for (let x = i; x <= this.b && !isPunct(T[x], ")"); x++) {
+      if (isPunct(T[x], "(")) { const m = this.match(x); if (m < 0) return; x = m; continue; }
+      const u = W(T[x]);
+      if (u === "AS" && x + 1 <= this.b && x + 1 !== this.skip && isNameTok(T[x + 1])) {
+        x++;
+        this.arrayAliases.push({ name: T[x].value, quoted: T[x].kind === "qident", scopeOpen: this.scopes[this.scopes.length - 1]?.open ?? this.a - 1 });
+      } else if (u && (NEVER_ALIAS.has(u) || DIALECT_NEVER_ALIAS[this.dialect].has(u))) return;
     }
   }
 
@@ -1666,6 +1748,7 @@ class Analyzer {
     const depth = new Map(levels.map((s, i) => [s.open, i]));
     const refs = this.refs.filter((r) => {
       if (r.scopeOpen !== undefined && visible.get(r.scopeOpen) !== r.scopeBranch) return false;
+      if (r.argsOpen !== undefined && k >= r.argsOpen && k < r.argsClose!) return false;
       // A lateral derived table (LATERAL, APPLY, any on DuckDB) sees what is before it, never itself.
       if (r.derivedOpen !== undefined && r.derivedClose !== undefined && k >= r.derivedOpen && k < r.derivedClose) return false;
       if (exprClause && (r.role === "into" || (r.role === "insert" && this.insert && this.insert.source >= 0 && k >= this.insert.source))) return false;
@@ -1790,7 +1873,10 @@ class Analyzer {
           // `CALL p(…)` (PostgreSQL, MySQL, Oracle, DuckDB) and Oracle's `EXEC p(…)`: the routine's arguments, never
           // routine names (completion audit M19). T-SQL's EXEC takes no parentheses.
           else if (top.clause === "exec" && top.execKw >= 0 && (this.pg || this.dialect !== "tsql")) { f.fn = "execCall"; f.clause = "execArgs"; f.execKw = top.execKw; }
-          else if (pu === "TABLE" || (createTable && st.length === 1 && !rootParenSeen)) { f.fn = "colDefs"; f.clause = "unknown"; }
+          // `(COUNT(x) FOR c IN ([a], [b]))`: an aggregate over the source's columns, then a list of new names.
+          else if ((pu === "PIVOT" || pu === "UNPIVOT") && TABLE_CLAUSES.has(top.clause)) { f.clause = "select"; f.pivot = true; }
+          else if (pu === "IN" && top.pivot) f.names = true;
+          else if (pu === "TABLE" || (createTable && st.length === 1 && !rootParenSeen && top.clause === "unknown")) { f.fn = "colDefs"; f.clause = "unknown"; }
           // ON CONFLICT (…): the insert target's columns (it is in scope, like ON DUPLICATE KEY UPDATE).
           else if (pu === "CONFLICT") { f.fn = "sub"; f.clause = "set"; }
           else if (prev && !this.opensQuery(i) && (isNameTok(prev) || FUNC_KEYWORDS.has(pu))) {
@@ -1833,12 +1919,15 @@ class Analyzer {
           if (top.fn === "call") break;
           top.clause = W(T[i - 1]) === "DELETE" && i - 1 >= this.a ? "delete" : "from";
           break;
-        case "JOIN": case "APPLY": top.clause = "join"; break;
+        case "JOIN": case "APPLY": top.clause = this.dialect === "clickHouse" && W(T[i - 1]) === "ARRAY" ? "select" : "join"; break;
+        case "PIVOT": case "UNPIVOT": if (i === this.a && this.dialect === "duckDb") top.clause = "from"; break;
         case "ON":
+          if (this.dialect === "duckDb" && statementPivots(T, this.a)) { top.clause = "select"; break; }
           if (TABLE_CLAUSES.has(top.clause) || top.clause === "on" || merge) top.clause = W(next) === "CONFLICT" ? "unknown" : "on";
           break;
         case "USING":
           if (top.fn === "convertExpr") { top.clause = "unknown"; top.charset = true; break; }
+          if (this.dialect === "duckDb" && statementPivots(T, this.a)) { top.clause = "select"; break; }
           top.clause = isPunct(next, "(") && W(T[i + 2]) !== "SELECT" ? "on" : "from";
           break;
         case "WHERE": top.clause = "where"; break;
@@ -1867,7 +1956,8 @@ class Analyzer {
           break;
         case "REPLACE": if (W(next) === "INTO" && W(T[i - 1]) !== "OR") top.clause = "insertInto"; break;
         case "INTO": top.clause = W(T[i - 1]) === "MERGE" ? "from" : "insertInto"; break;
-        case "VALUES": top.clause = "values"; break;
+        // MySQL `ON DUPLICATE KEY UPDATE a = VALUES(a), |`: the function, still the SET list.
+        case "VALUES": if ((top.clause !== "set" && !(top.fn !== "" && this.insert)) || this.dialect !== "mySql" || !isPunct(next, "(")) top.clause = "values"; break;
         case "DELETE": if (this.updateOk(i)) top.clause = "delete"; break;
         case "MERGE": top.clause = "from"; break;
         case "EXEC": case "EXECUTE": case "CALL":
@@ -2036,7 +2126,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   const an = new Analyzer(text, T, loc.start, loc.end, pi, dialect, exactNames);
   an.parseCtes();
   an.collectRefs();
-  ctx.ctes = an.ctes;
+  ctx.ctes = an.ctes.filter((_, n) => an.seesCte(n, k));
   ctx.tablesInScope = an.tables(k);
   const ins = an.insert;
   if (ins?.target) {
@@ -2155,7 +2245,11 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   }
 
   // MySQL `CONVERT(expr USING |)`: a character set's name comes, nothing from the schema.
-  if (frame.charset && qualifier === undefined) slot = "name";
+  if ((frame.charset || (frame.names && (isPunct(T[k], "(") || isPunct(T[k], ",")))) && qualifier === undefined) slot = "name";
+
+  // Of the values, MySQL's `ON DUPLICATE KEY UPDATE a = VALUES(|`, also in a call there, names a column of the written table.
+  const upsertValue = dialect === "mySql" && qualifier === undefined && isPunct(T[k], "(") && W(T[k - 1]) === "VALUES" && clause !== "values";
+  if (upsertValue) { clause = "set"; slot = undefined; }
 
   ctx.clause = clause;
   // In an expression an INSERT / SELECT INTO target is not a source of rows.
@@ -2163,7 +2257,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   // A SET list's target (`SET |`, `SET a = 1, |`, MySQL `ON DUPLICATE KEY UPDATE |`) is a column of the written table,
   // named bare: PostgreSQL, SQLite and DuckDB reject `SET o.status`, and no engine sets another source's column (an
   // UPDATE … FROM's, a MERGE's USING, an INSERT … SELECT's) — completion audit M9. The value after `=` keeps every source.
-  if (clause === "set" && qualifier === undefined && slot === undefined && frame.fn === "" && setTargetSlot(T, k)) {
+  if (clause === "set" && qualifier === undefined && slot === undefined && (upsertValue || (frame.fn === "" && setTargetSlot(T, k)))) {
     const target = an.setTarget(ctx.tablesInScope, T[k].start, k);
     if (target) {
       ctx.tablesInScope = [target];
@@ -2178,7 +2272,12 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
     const aliases = an.selectAliases(frame.open, k);
     if (aliases.length) ctx.selectAliases = aliases;
   }
+  if (an.arrayAliases.length && EXPRESSION_CLAUSES.has(clause) && qualifier === undefined) {
+    const own = an.arrayAliases.filter((a) => a.scopeOpen === an.levelOpen(k) && !ctx.selectAliases?.some((x) => x.name === a.name));
+    if (own.length) ctx.selectAliases = [...(ctx.selectAliases ?? []), ...own.map(({ name, quoted }) => ({ name, quoted }))];
+  }
   if (slot) ctx.slot = slot;
+  if (qualifier === undefined) ctx.follow = followAt(T, loc.start, k, dialect, frame.fn === "colDefs" ? "unknown" : clause);
   if (dialect === "tsql") attachTempColumns(ctx.tablesInScope, text, T, k, dialect, stream.marks);
   return ctx;
 }
