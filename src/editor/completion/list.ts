@@ -312,13 +312,13 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // removed the `$` (H12).
   const typedWord = result.context.prefix || open ? typed : "";
   // Tier-1 items built from a snapshot object: their description (schema, columns, rows) is kept over tier 2's.
-  // The value is the label: two tables whose names differ only in case (`"Orders"` and orders) stay two rows.
+  // The value is the label: two tables (or schemas) whose names differ only in case (`"Orders"` and orders) stay two rows.
   const described = new Map<string, string>();
   for (const i of result.items) {
     const item = listRow(i, 1, keywordText);
     if (typedWord) item.filterText = monacoFilterText(typedWord, i);
     let k = mergeKey(i.kind, i.label);
-    if (i.schemaObject) {
+    if (i.schemaObject || i.kind === "schema" || i.kind === "database") {
       const twin = described.get(k);
       if (twin !== undefined && twin !== i.label) k = `${k}|${i.label}`;
       described.set(k, i.label);

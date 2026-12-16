@@ -80,6 +80,8 @@ interface Cand {
   obj?: SnapObject;
   /** `obj` is named without its schema (a schema was typed before it). */
   bare?: boolean;
+  /** A column's key (colKey) after its qualifier, where the label does not give it: one the statement writes unquoted. */
+  key?: string;
   /** The match rank, when the loop that made the candidate computed it already. */
   m?: number;
 }
@@ -1035,6 +1037,7 @@ class Builder {
         ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
         usageKeys: [name.toLowerCase(), label.toLowerCase()],
       };
+      if (c.fromSource) cand.key = `${prefixWith ?? ""}.${nameKey(name, !!c.quoted, this.dialect)}`;
       if (keyFirst && c.col?.pk) cand.pk = true;
       if (prefixWith) cand.filterText = name;
       if (ins !== label) cand.insertText = ins;
@@ -1433,8 +1436,9 @@ class Builder {
     if (!idx) return;
     const seen = new Set<string>();
     for (const d of [idx.database, ...idx.databases]) {
-      if (!d || seen.has(d.toLowerCase())) continue;
-      seen.add(d.toLowerCase());
+      const key = idx.nameMatch === "ignoreCase" ? d.toLowerCase() : d;
+      if (!d || seen.has(key)) continue;
+      seen.add(key);
       this.cands.push({ label: d, kind: "database", detail: sameSchema(idx, d, idx.database) ? "database (current)" : "database", group: 1, insertText: this.q(d) });
     }
   }
@@ -1444,7 +1448,8 @@ class Builder {
     const t = this.ctx.insertTarget;
     if (t) {
       const name = this.relKey(t.name, t.quoted), schema = t.schema === undefined ? undefined : this.relKey(t.schema, t.schemaQuoted);
-      return this.ctx.tablesInScope.find((x) => this.relKey(x.name, x.quoted) === name && (schema === undefined || this.relKey(x.schema ?? "", x.schemaQuoted) === schema))
+      const database = this.relKey(t.database ?? "", t.databaseQuoted);
+      return this.ctx.tablesInScope.find((x) => this.relKey(x.name, x.quoted) === name && this.relKey(x.database ?? "", x.databaseQuoted) === database && (schema === undefined || this.relKey(x.schema ?? "", x.schemaQuoted) === schema))
         ?? { ...t, isCte: false, isDerived: false };
     }
     return this.ctx.tablesInScope.find((x) => !x.isDerived);
@@ -1634,6 +1639,7 @@ class Builder {
     const scored: Scored[] = [];
     const seen = new Set<string>();
     const exactColumns = this.idx?.nameMatch === "exact";
+    const exactSchemas = this.idx !== null && this.idx.nameMatch !== "ignoreCase";
     for (const c of this.cands) {
       const o = c.obj;
       // Inside an opened quote only a name can follow: no keyword, template or call (a table function is one).
@@ -1657,8 +1663,10 @@ class Builder {
         m = c.m ?? bestMatch(prefix, match);
         if (m === MATCH_NONE) continue;
         low = c.label.toLowerCase();
-        // Two columns whose names differ only in case are two where the server tells them apart (`"Id"` and id).
-        const dedupe = `${c.kind}|${exactColumns && c.kind === "column" ? c.label : low}|${c.detail ?? ""}`;
+        // Two columns whose names differ only in case are two where the server tells them apart (`"Id"` and id), and so are
+        // two schemas or databases; two the statement writes as `Id` and `id` are one where an unquoted name folds.
+        const apart = c.kind === "column" ? exactColumns : (c.kind === "schema" || c.kind === "database") && exactSchemas;
+        const dedupe = `${c.kind}|${apart ? c.key ?? c.label : low}|${c.detail ?? ""}`;
         if (seen.has(dedupe)) continue;
         seen.add(dedupe);
         if (usage) for (const key of c.usageKeys ?? [low]) u = Math.max(u, usage.get(key) ?? 0);

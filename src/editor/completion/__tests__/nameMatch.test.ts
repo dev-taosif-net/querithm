@@ -211,3 +211,90 @@ describe("what the server's name rules change besides tables", () => {
     expect(resolveTable(idx, { ...ref, database: "shop", databaseQuoted: true })?.id).toBe(3);
   });
 });
+
+// The review of C4 (2026-12-16): each case failed before its fix.
+describe("names resolve as the server resolves them: review fixes", () => {
+  const server = (dialect: Dialect) => SERVERS.find((x) => x.dialect === dialect)!;
+  const index = (dialect: Dialect, objects: SnapObject[], databases = ["shop"], rules?: NameRules) =>
+    buildSchemaIndex({ profileId: "p", database: "shop", status: "fresh", objects, fks: [], ...(rules ? { nameRules: rules } : {}) }, dialect, databases, dialect === "oracle" ? "APP" : null);
+  const table = (dialect: Dialect, id: number, name: string, ...cols: string[]): SnapObject => ({ id, schema: server(dialect).schema, name, kind: "table", columns: cols.map((c, i) => col(c, i + 1)) });
+
+  it("letters outside A–Z, as each engine folds them", () => {
+    const cases: [Dialect, string, string, boolean][] = [
+      ["oracle", "STRAßE", "straße", true], ["oracle", "STRAßE", "STRAßE", true], ["oracle", "STRAßE", "strasse", false],
+      ["cockroachDb", "äpfel", "ÄPFEL", true], ["cockroachDb", "äpfel", "A\u0308PFEL", true], ["cockroachDb", "äpfel", '"A\u0308pfel"', false], ["cockroachDb", "Äpfel", '"A\u0308pfel"', true],
+      ["pg", "Äpfel", "ÄPFEL", true], ["pg", "äpfel", "ÄPFEL", false],
+    ];
+    for (const [d, stored, written, found] of cases) {
+      const idx = index(d, [table(d, 1, stored, "X")]);
+      const label = `${d}: ${stored} as ${written}`;
+      expect(columns(server(d), `SELECT s.| FROM ${written} s`, idx), label).toEqual(found ? ["X"] : []);
+      const sql = `SELECT * FROM ${written}`;
+      expect(resolveObjectAt(sql, sql.length - 2, d, idx)?.object?.id, label).toBe(found ? 1 : undefined);
+    }
+  });
+
+  it("schemas and databases that differ only in case are two where the server tells them apart", () => {
+    const listed = (dialect: Dialect, sql: string, kind: string, rules?: NameRules) => {
+      const idx = index(dialect, [{ id: 1, schema: "Sales", name: "a", kind: "table" }, { id: 2, schema: "sales", name: "b", kind: "table" }], ["Arch", "arch"], rules);
+      return items(server(dialect), sql, idx).filter((i) => i.kind === kind && /^(sales|arch)$/i.test(i.label)).map((i) => i.label).sort();
+    };
+    const lctn0 = { ansiQuotes: false, tableNamesCaseSensitive: true };
+    for (const d of ["pg", "cockroachDb", "oracle", "clickHouse"] as const) expect(listed(d, "SELECT * FROM |", "schema"), d).toEqual(["Sales", "sales"]);
+    expect(listed("mySql", "SELECT * FROM |", "schema", lctn0)).toEqual(["Sales", "sales"]);
+    expect(listed("mySql", "USE |", "database", lctn0)).toEqual(["Arch", "arch"]);
+    expect(listed("mySql", "USE |", "database")).toEqual(["Arch"]);
+    expect(listed("tsql", "SELECT * FROM |", "schema")).toEqual(["Sales"]);
+  });
+
+  it("columns the statement writes unquoted are one where they fold to one name", () => {
+    const listed = (d: Dialect, list: string) => items(server(d), `WITH a AS (SELECT ${list}) SELECT a.|`).filter((i) => i.kind === "column").map((i) => i.label);
+    for (const d of ["pg", "cockroachDb", "oracle"] as const) {
+      expect(listed(d, "1 AS Id, 2 AS id"), d).toEqual(["Id"]);
+      expect(listed(d, '1 AS "Id", 2 AS id').sort(), d).toEqual(["Id", "id"]);
+    }
+    expect(listed("clickHouse", "1 AS Id, 2 AS id").sort()).toEqual(["Id", "id"]);
+    expect(listed("tsql", "1 AS Id, 2 AS id")).toEqual(["Id"]);
+  });
+
+  it.each(["pg", "cockroachDb", "oracle", "clickHouse"] as const)("%s: * of a CTE named like a table never expands to the table's columns", (d) => {
+    const N = (n: string) => (d === "oracle" ? n.toUpperCase() : n);
+    const idx = index(d, [table(d, 1, N("orders"), N("id"), N("total")), table(d, 2, N("src"), N("x"))]);
+    const star = (sql: string) => expandWildcardAtOffset(sql, sql.lastIndexOf("*"), d, idx)?.text;
+    expect(star("SELECT * FROM orders")).toBe(`${N("id")}, ${N("total")}`);
+    expect(star("WITH orders AS (SELECT * FROM src) SELECT * FROM orders")).toBeUndefined();
+    expect(star("WITH orders AS (SELECT * FROM src) SELECT o.* FROM orders o")).toBeUndefined();
+  });
+
+  it("Oracle: * of a table over a database link never expands to the local table's columns", () => {
+    const idx = index("oracle", [table("oracle", 1, "EMP", "EMPNO", "ENAME")]);
+    const star = (sql: string) => expandWildcardAtOffset(sql, 7, "oracle", idx)?.text;
+    expect(star("SELECT * FROM emp")).toBe("EMPNO, ENAME");
+    expect(star("SELECT * FROM emp@remote")).toBeUndefined();
+    expect(star("SELECT * FROM app.emp@remote.example.com e")).toBeUndefined();
+  });
+
+  it("an INSERT into another database's table offers none of this database's columns", () => {
+    const of = (d: Dialect, target: string) => {
+      const N = (n: string) => (d === "oracle" ? n.toUpperCase() : n);
+      const idx = index(d, [table(d, 1, N("orders"), N("id"), N("total"))], ["shop", "other"]);
+      const list = at(`INSERT INTO ${target} (|`), hint = at(`INSERT INTO ${target} VALUES (|`);
+      return [
+        columns(server(d), `INSERT INTO ${target} (|`, idx).length, items(server(d), `INSERT INTO ${target} |`, idx).filter((i) => i.label.includes("VALUES (…)")).length > 0 ? 1 : 0,
+        columnChoices(list.text, list.offset, d, idx)?.groups[0].columns.length ?? 0, tier1SignatureHelp(hint.text, hint.offset, d, idx)?.parameters.length ?? 0,
+      ];
+    };
+    expect(of("tsql", "shop.dbo.orders")).toEqual([2, 1, 2, 2]);
+    expect(of("tsql", "SHOP..orders")).toEqual([2, 1, 2, 2]);
+    expect(of("tsql", "other.dbo.orders")).toEqual([0, 0, 0, 0]);
+    expect(of("tsql", "[other]..orders")).toEqual([0, 0, 0, 0]);
+    for (const d of ["pg", "cockroachDb"] as const) {
+      expect(of(d, "SHOP.public.orders"), d).toEqual([2, 1, 2, 2]);
+      expect(of(d, '"SHOP".public.orders'), d).toEqual([0, 0, 0, 0]);
+      expect(of(d, "other.public.orders"), d).toEqual([0, 0, 0, 0]);
+    }
+    expect(of("duckDb", "other.main.orders")).toEqual([0, 0, 0, 0]);
+    expect(of("mySql", "other.orders")).toEqual([0, 0, 0, 0]);
+    expect(of("clickHouse", "other.orders")).toEqual([0, 0, 0, 0]);
+  });
+});

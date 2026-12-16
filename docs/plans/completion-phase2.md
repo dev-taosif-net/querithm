@@ -60,10 +60,12 @@ last.
   resolve as the server resolves them"). Completion, hover, go to definition, the column picker, `*` expansion, signature
   and VALUES hints, semantic colours and the ER diagram's statement scope all go through it. Tier 2 was strict already
   but for CTE names, `x.*` and column-type labels and a routine's database on MySQL with `lower_case_table_names = 0`.
-  Tests: `nameMatch.test.ts` (75 cases, 28 failed before) and `Tier2NameMatchTests` (46 cases, 2 failed before), both over
+  Tests: `nameMatch.test.ts` (84 cases) and `Tier2NameMatchTests` (65 cases), both over
   every engine and MySQL's three name rules. Cost, old and new code run alternately in one process on the §14 #4b
   fixture (5,000 tables, 200 runs a side, busy laptop): medians 0.2–4.0 ms before and 0.2–3.9 ms after, per engine and
-  statement between −9 % and +9 %.
+  statement between −9 % and +9 %. Review fixes of the same day: CockroachDB's own fold (measured on the fixture, both
+  tiers and find usages), Oracle's ß, schemas and databases that differ only in case, columns the statement writes as `Id`
+  and `id`, `*` of a CTE or of `emp@link` named like a local table, and an INSERT into another database's table.
 - **C5, column rows.** Primary key first is done. Left: (1) in a subquery, the columns of its own FROM rank above the
   outer query's (`IN (SELECT | FROM d)` lists the outer ones first today), tier 1 and tier 2. (2) The same detail on
   every engine: type, `NULL` / `NOT NULL`, PK, and the source as `ebi: saas.empEmployeeBasicInfo`. The PostgreSQL family

@@ -161,13 +161,14 @@ function expandWildcardAtOffsetInRegion(
       // The tolerant scanner does not retain quote provenance for projected names.
       if (folds && colNames.some((name) => name !== foldIdentifier(name, false, dialect))) return null;
     } else if (schema) {
+      // Undefined for a CTE, a table over a database link (Oracle) and another database's table, whatever is named so here.
       let match = resolveTable(schema, table);
-      if (folds) {
+      if (match && folds) {
         const candidates = (schema.byName.get(table.name.toLowerCase()) ?? []).filter((o) =>
           o.name === table.name && (table.schema === undefined || o.schema === table.schema));
         const defaults = candidates.filter((o) => o.schema === schema.defaultSchema);
         const matches = table.schema === undefined && defaults.length ? defaults : candidates;
-        match = matches.length === 1 && (!table.database || table.database === schema.database) ? matches[0] : undefined;
+        match = matches.length === 1 ? matches[0] : undefined;
       }
       if (match?.columns?.length) {
         colNames = match.columns.map((c) => c.name);

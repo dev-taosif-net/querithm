@@ -620,7 +620,7 @@ public sealed class PgLanguageService : IDialectService
         if (string.IsNullOrEmpty(text)) return fallback;
         offset = Math.Clamp(offset, 0, text.Length);
         List<string>? path = null;
-        foreach (var (end, schemas) in DocumentStatements.Scan(base_, text, docId, _cockroach ? "crdb-search-path" : "pg-search-path", (sts, _) => SearchPaths(sts)))
+        foreach (var (end, schemas) in DocumentStatements.Scan(base_, text, docId, _cockroach ? "crdb-search-path" : "pg-search-path", (sts, _) => SearchPaths(sts, base_)))
         {
             if (end > offset) break;
             path = schemas;
@@ -629,7 +629,7 @@ public sealed class PgLanguageService : IDialectService
     }
 
     /// <summary>Each SET search_path / SET SCHEMA of the document: where it ends and its schemas, "$user" left out.</summary>
-    static List<(int End, List<string> Schemas)> SearchPaths(IReadOnlyList<List<PgToken>> statements)
+    static List<(int End, List<string> Schemas)> SearchPaths(IReadOnlyList<List<PgToken>> statements, PgCompletionRules rules)
     {
         var list = new List<(int, List<string>)>();
         for (var k = 0; k < statements.Count; k++)
@@ -661,10 +661,10 @@ public sealed class PgLanguageService : IDialectService
                 if (t.Is("DEFAULT")) { schemas.Clear(); break; }
                 // Each entry as the server reads it (review 2026-12-03): a word folds to lower case, a quoted name keeps its
                 // case and its commas (an unclosed one too), and a string ('Sales, "Hr"') holds entries of either kind.
-                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, PgCompletionRules.FoldAsciiLower(t.Text));
-                else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, PgIdent.UnquoteDoubleQuoted(t.Text));
+                if (t.Kind == PgTokenKind.Word) AddSchema(schemas, rules.Fold(t.Text));
+                else if (t.Kind == PgTokenKind.QuotedIdent) AddSchema(schemas, rules.Unquote(t.Text));
                 else if (t.Kind == PgTokenKind.String && t.Text.Length >= 2 && t.Text[0] == '\'' && t.Text[^1] == '\'')
-                    foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"))) AddSchema(schemas, part);
+                    foreach (var part in PathEntries(t.Text[1..^1].Replace("''", "'"), rules)) AddSchema(schemas, part);
                 else break;
             }
             // Only "$user" (or nothing yet): the default path again, not the one an earlier SET chose.
@@ -679,7 +679,7 @@ public sealed class PgLanguageService : IDialectService
     }
 
     /// <summary>The entries of a search path written as one string: comma separated, "quoted" ones as written, the rest lower case.</summary>
-    static IEnumerable<string> PathEntries(string s)
+    static IEnumerable<string> PathEntries(string s, PgCompletionRules rules)
     {
         var i = 0;
         while (i < s.Length)
@@ -702,7 +702,7 @@ public sealed class PgLanguageService : IDialectService
             else
             {
                 while (i < s.Length && s[i] != ',') sb.Append(s[i++]);
-                yield return PgCompletionRules.FoldAsciiLower(sb.ToString().Trim());
+                yield return rules.Fold(sb.ToString().Trim());
             }
         }
     }

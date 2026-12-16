@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text;
 using Querithm.Contract;
 
 namespace Querithm.Intelligence.PgSql.Completion;
@@ -165,6 +166,25 @@ public sealed class PgCompletionRules
     }
 
     /// <summary>
+    /// CockroachDB's reading of an unquoted name (measured on v26.2.13, completion Phase 2 C4): every letter lowered one to
+    /// one, the Turkish İ and ı as i, then NFC. PostgreSQL's A–Z fold missed a table created as <c>Äpfel</c>, stored as
+    /// <c>äpfel</c>. Tier 1's foldIdentifier (src/engines.ts) does the same.
+    /// </summary>
+    public static string FoldCockroach(string s) =>
+        Ascii.IsValid(s) ? FoldAsciiLower(s) : Nfc(s.Replace('\u0130', 'i').Replace('\u0131', 'i').ToLowerInvariant());
+
+    /// <summary>CockroachDB's reading of a "quoted" name: its case kept, normalized to NFC (measured as <see cref="FoldCockroach"/>).</summary>
+    public static string UnquoteCockroach(string t) => Nfc(PgIdent.UnquoteDoubleQuoted(t));
+
+    /// <summary>The NFC form; text that is no valid Unicode (a lone surrogate, as it can be while typed) as it is.</summary>
+    static string Nfc(string s)
+    {
+        if (Ascii.IsValid(s)) return s;
+        try { return s.Normalize(NormalizationForm.FormC); }
+        catch (ArgumentException) { return s; }
+    }
+
+    /// <summary>
     /// Schemas whose objects an unqualified name also reaches after <see cref="DefaultSchema"/>, in order, and which are
     /// never written as a qualifier (Oracle: PUBLIC, the public synonyms). Their objects are labelled without a schema.
     /// </summary>
@@ -274,7 +294,8 @@ public sealed class PgCompletionRules
 
     static PgCompletionRules CreatePostgres(string id, string schema, IReadOnlyList<string> rest, bool cockroach = false) => new()
     {
-        Id = id, DocumentKey = cockroach ? "crdb" : "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, Fold = FoldAsciiLower, DefaultSchema = schema, SearchPath = rest,
+        Id = id, DocumentKey = cockroach ? "crdb" : "pg", Names = StringComparer.Ordinal, FoldsUnquoted = true, DefaultSchema = schema, SearchPath = rest,
+        Fold = cockroach ? FoldCockroach : FoldAsciiLower, Unquote = cockroach ? UnquoteCockroach : PgIdent.UnquoteDoubleQuoted,
         // Phase 1 item 6: pg_catalog's functions (signature help) and pg_catalog / information_schema relations.
         BuiltinRoutines = PgCatalogRoutines, SystemRelations = PgCatalogRelations, UnqualifiedSystemSchemas = PgUnqualified,
         IsReserved = w => PgSplitter.Reserved.Contains(w),

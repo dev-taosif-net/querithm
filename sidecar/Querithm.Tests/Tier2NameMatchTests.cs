@@ -163,4 +163,65 @@ public class Tier2NameMatchTests
         Assert.Equal(1, Signatures("CALL shop.ADD_ORDER(|"));
         Assert.Equal(0, Signatures("CALL SHOP.add_order(|")); // another database there
     }
+
+    // ------------------------------------------------------------------------------------------- letters outside A–Z
+
+    /// <summary>
+    /// Measured on CockroachDB v26.2.13 (the fixture): what <c>CREATE TABLE t (name INT8)</c> stored for each unquoted name.
+    /// It lowers every letter (PostgreSQL: A–Z only), reads the Turkish İ and ı as i, and normalizes to NFC; a quoted name
+    /// is normalized too and keeps its case. Tier 1's foldIdentifier has the same table (engines.test.ts).
+    /// </summary>
+    [Theory]
+    [InlineData("ÄPFEL", "äpfel")]
+    [InlineData("A\u0308pfel_D", "\u00e4pfel_d")]
+    [InlineData("İST", "ist")]
+    [InlineData("ISIK_ı", "isik_i")]
+    [InlineData("ẞTRASSE", "ßtrasse")]
+    [InlineData("STRAßE", "straße")]
+    [InlineData("ΟΔΟΣ", "οδοσ")]
+    [InlineData("\u212Aelvin", "kelvin")]
+    [InlineData("\U00010400x", "\U00010428x")]
+    [InlineData("ÉÀ_Ж", "éà_ж")]
+    [InlineData("ǅx", "ǆx")]
+    [InlineData("Ω\u2126", "ωω")]
+    [InlineData("ﬁX", "ﬁx")]
+    [InlineData("Ⅷx", "ⅷx")]
+    [InlineData("\"A\u0308pfel\"", "\u00c4pfel")]
+    [InlineData("\"İst\"", "İst")]
+    public void Cockroachdb_folds_a_name_as_its_server_does(string written, string stored)
+    {
+        var table = Table(1, "public", stored, "a");
+        Assert.Equal(["a"], Columns("cockroach", $"SELECT x.| FROM {written} x", table));
+        Assert.Equal(["a"], Columns("cockroach", $"SELECT x.| FROM public.{written} x", table));
+        // Find usages reads names the same way (a view's or a function's text as the user wrote it).
+        var ctx = new RefContext { DefaultSchema = "public", Columns = (_, _) => null, SchemasOf = _ => ["public"] };
+        var sql = $"SELECT * FROM {written}; SELECT nextval('{written}')";
+        var finder = new CockroachDbReferenceFinder();
+        Assert.Equal(RefConfidence.Exact, Assert.Single(finder.Find(sql, new RefTarget(RefKind.Table, "public", stored), ctx).Hits).Confidence);
+        Assert.Contains(finder.Find(sql, new RefTarget(RefKind.Sequence, "public", stored), ctx).Hits, h => h.Offset > sql.IndexOf("nextval", StringComparison.Ordinal));
+        Assert.Equal(stored, finder.TargetAt(sql, 16, ctx)?.Name);
+    }
+
+    [Fact]
+    public void Cockroachdb_folds_the_schemas_of_set_search_path_the_same_way()
+    {
+        SnapObject[] objects = [Table(1, "public", "t", "b"), Table(2, "äpfel", "t", "a")];
+        foreach (var path in (string[])["ÄPFEL", "'ÄPFEL'", "\"a\u0308pfel\""])
+            Assert.Equal(["a"], Columns("cockroach", $"SET search_path = {path};\nSELECT x.| FROM t x", objects));
+        Assert.Equal(["b"], Columns("pg", "SET search_path = ÄPFEL, public;\nSELECT x.| FROM t x", objects)); // PostgreSQL: Äpfel, which is not there
+    }
+
+    [Fact]
+    public void A_name_that_is_no_valid_unicode_never_fails_completion()
+    {
+        Assert.Empty(Columns("cockroach", "SELECT x.| FROM \"Ä\ud800\" x"));
+        Assert.Equal(["id", "total"], Columns("cockroach", "SELECT o.| FROM Orders o, Ä\ud800 x"));
+    }
+
+    [Fact]
+    public void Oracle_upper_case_keeps_a_letter_that_has_no_single_upper_case()
+    {
+        foreach (var written in (string[])["straße", "STRAßE"])
+            Assert.Equal(["A"], Columns("oracle", $"SELECT x.| FROM {written} x", Table(1, "APP", "STRAßE", "A")));
+    }
 }

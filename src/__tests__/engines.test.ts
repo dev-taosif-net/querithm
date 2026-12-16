@@ -139,6 +139,30 @@ describe("Oracle (Phase D4, hidden engine)", () => {
     expect(foldIdentifier("ÄPFEL_Kiste", false, "pg")).toBe("Äpfel_kiste");
     expect(foldIdentifier("ÉcoleNum", false, "pg")).toBe("Écolenum");
   });
+
+  it("Oracle's upper case maps letters one to one: ß stays ß (completion C4 review)", () => {
+    // Before: JavaScript's `STRASSE`, another name, so the table lost its columns and its hover.
+    expect(foldIdentifier("straße", false, "oracle")).toBe("STRAßE");
+    expect(foldIdentifier("STRAßE", false, "oracle")).toBe("STRAßE");
+    expect(foldIdentifier("äpfel_ﬁx", false, "oracle")).toBe("ÄPFEL_ﬁX");
+  });
+
+  // Read from CockroachDB v26.2.13 (the fixture): what `CREATE TABLE t (<name> INT8, "<name>q" INT8)` stored. The sidecar's
+  // PgCompletionRules.FoldCockroach has the same table (CockroachDbTests).
+  it.each([
+    ["ÄPFEL", "äpfel"], ["A\u0308pfel_D", "\u00e4pfel_d"], ["İST", "ist"], ["ISIK_ı", "isik_i"], ["ẞTRASSE", "ßtrasse"], ["STRAßE", "straße"], ["ΟΔΟΣ", "οδοσ"],
+    ["\u212Aelvin", "kelvin"], ["\u{10400}x", "\u{10428}x"], ["ÉÀ_Ж", "éà_ж"], ["ǅx", "ǆx"], ["Ω\u2126", "ωω"], ["ﬁX", "ﬁx"], ["Ⅷx", "ⅷx"], ["Orders_1$", "orders_1$"],
+  ])("CockroachDB lowers every letter and normalizes to NFC: %s", (name, stored) => {
+    expect(foldIdentifier(name, false, "cockroachDb")).toBe(stored);
+    expect(foldIdentifier(stored, false, "cockroachDb")).toBe(stored);
+  });
+
+  it("CockroachDB normalizes a quoted name to NFC and keeps its case", () => {
+    expect(foldIdentifier("A\u0308pfel", true, "cockroachDb")).toBe("\u00c4pfel");
+    expect(foldIdentifier("\u212Aelvin", true, "cockroachDb")).toBe("Kelvin");
+    expect(foldIdentifier("İst", true, "cockroachDb")).toBe("İst");
+    expect(foldIdentifier("A\u0308pfel", true, "pg")).toBe("A\u0308pfel");
+  });
 });
 
 describe("naming the engines Querithm works with", () => {

@@ -13,15 +13,21 @@ namespace Querithm.Intelligence.PgSql;
 /// </summary>
 public sealed class PgReferenceFinder : IReferenceFinder
 {
-    readonly record struct Tok(PgTokenKind Kind, int Offset, int Length, string Text, bool Body, bool Plpgsql)
+    /// <summary>How names are read: PostgreSQL's fold, or CockroachDB's (every letter, NFC; completion Phase 2 C4).</summary>
+    readonly PgCompletionRules _rules;
+
+    public PgReferenceFinder() : this(PgCompletionRules.Postgres) { }
+    internal PgReferenceFinder(PgCompletionRules rules) => _rules = rules;
+
+    readonly record struct Tok(PgTokenKind Kind, int Offset, int Length, string Text, bool Body, bool Plpgsql, PgCompletionRules Rules)
     {
         public bool IsIdent => Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent;
-        public string Name => Kind == PgTokenKind.QuotedIdent && Text.Length >= 2 ? Text[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(Text);
+        public string Name => Kind == PgTokenKind.QuotedIdent && Text.Length >= 2 ? Rules.Unquote(Text) : Rules.Fold(Text);
         public bool Is(string word) => Kind == PgTokenKind.Word && string.Equals(Text, word, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Non-trivia tokens with absolute offsets; the dollar-quoted body after AS or DO is tokenized in place.</summary>
-    static List<Tok> Flatten(string text)
+    List<Tok> Flatten(string text)
     {
         // Straight from the tokenizer's list: a filtered copy of the code tokens and a LINQ pass over it were a fifth of a
         // search (Phase 2 slice 1a, dotnet-trace on 550 views), paid back to keep the scoped search as cheap as the flat one.
@@ -51,12 +57,12 @@ public sealed class PgReferenceFinder : IReferenceFinder
                     var tag = close + 1;
                     var inner = t.Text[tag..^tag];
                     foreach (var b in PgTokenizer.Tokenize(inner))
-                        if (!b.IsTrivia) list.Add(new Tok(b.Kind, t.Offset + tag + b.Offset, b.Length, b.Text, true, plpgsql));
-                    list.Add(new Tok(PgTokenKind.Punct, t.Offset + t.Length - 1, 0, ";", false, false)); // the body ends its statements
+                        if (!b.IsTrivia) list.Add(new Tok(b.Kind, t.Offset + tag + b.Offset, b.Length, b.Text, true, plpgsql, _rules));
+                    list.Add(new Tok(PgTokenKind.Punct, t.Offset + t.Length - 1, 0, ";", false, false, _rules)); // the body ends its statements
                     continue;
                 }
             }
-            list.Add(new Tok(t.Kind, t.Offset, t.Length, t.Text, false, false));
+            list.Add(new Tok(t.Kind, t.Offset, t.Length, t.Text, false, false, _rules));
         }
         return list;
     }
@@ -369,7 +375,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
         }
         // As nextval reads its text: a "quoted" part keeps its case, an unquoted one folds (Gemini review 2026-12-08: the
         // schema was always folded, the name never).
-        static string Part(string p) => p.Length >= 2 && p[0] == '"' && p[^1] == '"' ? p[1..^1].Replace("\"\"", "\"") : PgCompletionRules.FoldAsciiLower(p);
+        string Part(string p) => p.Length >= 2 && p[0] == '"' && p[^1] == '"' ? _rules.Unquote(p) : _rules.Fold(p);
         var schema = dot > 0 ? Part(inner[..dot]) : null;
         var name = Part(dot > 0 ? inner[(dot + 1)..] : inner);
         var nameAt = dot > 0 ? dot + 1 : 0;

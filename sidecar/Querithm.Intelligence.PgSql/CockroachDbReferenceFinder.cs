@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql.Completion;
 
 namespace Querithm.Intelligence.PgSql;
 
@@ -17,7 +18,7 @@ namespace Querithm.Intelligence.PgSql;
 /// </summary>
 public sealed class CockroachDbReferenceFinder : IReferenceFinder
 {
-    readonly PgReferenceFinder _pg = new();
+    readonly PgReferenceFinder _pg = new(PgCompletionRules.Cockroach);
 
     public RefScan Find(string text, RefTarget target, RefContext ctx) => _pg.Find(text, target, ctx);
     public RefTarget? TargetAt(string text, int offset, RefContext ctx) => _pg.TargetAt(text, offset, ctx);

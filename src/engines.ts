@@ -24,7 +24,8 @@ export interface DialectTraits {
   /** A name that needs no delimiters (reserved words aside, see quoteIdentifier). */
   regularIdentifier: RegExp;
   /**
-   * How the server spells an unquoted identifier: folded to lower case (PostgreSQL) or upper case (Oracle), after which
+   * How the server spells an unquoted identifier: folded to lower case (PostgreSQL; CockroachDB, whose fold takes every
+   * letter and NFC, foldIdentifier) or upper case (Oracle), after which
    * names compare exactly and a quoted name is exact; `exact` where nothing is folded and names compare exactly, quoted or
    * not (ClickHouse); null where names compare case-insensitively, quoted or not, and keep the case they were written in
    * (SQL Server's default collation, SQLite, MySQL on its default settings, DuckDB).
@@ -50,10 +51,35 @@ export interface DialectTraits {
  * (`identifierFold`), or kept as written where the dialect compares names case-insensitively instead.
  */
 export function foldIdentifier(name: string, quoted: boolean, dialect: Dialect): string {
+  if (dialect === "cockroachDb" && !ASCII.test(name)) return foldCockroach(name, quoted);
   if (quoted) return name;
   const fold = DIALECTS[dialect].identifierFold;
   // PostgreSQL lowers A–Z only (downcase_identifier on a UTF-8 server): `Äpfel` stays `Äpfel` (completion audit, low item).
-  return fold === "lower" ? name.replace(/[A-Z]+/g, (s) => s.toLowerCase()) : fold === "upper" ? name.toUpperCase() : name;
+  return fold === "lower" ? name.replace(/[A-Z]+/g, (s) => s.toLowerCase()) : fold === "upper" ? mapLetters(name, (c) => c.toUpperCase()) : name;
+}
+
+const ASCII = /^[\x00-\x7f]*$/;
+
+/**
+ * Each letter mapped one to one, as the servers and the sidecar do; one whose other case is longer stays: Oracle keeps the
+ * ß of `straße` (JavaScript's upper case is STRASSE, another name). Per letter also keeps Greek Σ from becoming a final ς.
+ */
+function mapLetters(name: string, map: (c: string) => string): string {
+  if (ASCII.test(name)) return map(name);
+  let out = "";
+  for (const c of name) {
+    const m = map(c);
+    out += m.length === c.length ? m : c;
+  }
+  return out;
+}
+
+/**
+ * CockroachDB lowers every letter of an unquoted name (PostgreSQL: A–Z), reads the Turkish İ and ı as i, and normalizes
+ * any name to NFC, a quoted one too (measured on v26.2.13; the sidecar's PgCompletionRules.FoldCockroach).
+ */
+function foldCockroach(name: string, quoted: boolean): string {
+  return (quoted ? name : mapLetters(name.replace(/[\u0130\u0131]/g, "i"), (c) => c.toLowerCase())).normalize("NFC");
 }
 
 /**

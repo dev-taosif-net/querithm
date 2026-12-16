@@ -71,7 +71,7 @@ export interface CursorContext {
   /** Parameter names already written in the EXEC argument list. */
   execArgsUsed?: string[];
   /** INSERT INTO target for insertColumns/values; `remote`: Oracle `emp@remote` (its columns are unknown). */
-  insertTarget?: { name: string; schema?: string; quoted?: boolean; schemaQuoted?: boolean; remote?: boolean };
+  insertTarget?: { name: string; schema?: string; database?: string; quoted?: boolean; schemaQuoted?: boolean; databaseQuoted?: boolean; remote?: boolean };
   /** Cursor is inside a string or comment: offer nothing. */
   inStringOrComment: boolean;
   /**

@@ -812,14 +812,15 @@ const SET_OPERATORS = new Set(["UNION", "EXCEPT", "INTERSECT", "MINUS"]);
 function insertTargetOf(ref: Ref): NonNullable<InsertInfo["target"]> {
   return {
     name: ref.name, ...(ref.schema !== undefined ? { schema: ref.schema } : {}), ...(ref.quoted ? { quoted: true } : {}),
-    ...(ref.schemaQuoted ? { schemaQuoted: true } : {}), ...(ref.remote ? { remote: true } : {}),
+    ...(ref.schemaQuoted ? { schemaQuoted: true } : {}), ...(ref.database !== undefined ? { database: ref.database } : {}),
+    ...(ref.databaseQuoted ? { databaseQuoted: true } : {}), ...(ref.remote ? { remote: true } : {}),
   };
 }
 
 interface InsertInfo {
   kw: number;
   /** `remote`: Oracle `emp@remote`, another database's table (never the local one of the same name). */
-  target?: { name: string; schema?: string; quoted?: boolean; schemaQuoted?: boolean; remote?: boolean };
+  target?: { name: string; schema?: string; database?: string; quoted?: boolean; schemaQuoted?: boolean; databaseQuoted?: boolean; remote?: boolean };
   targetEnd: number;
   colsOpen: number;
   colsClose: number;
