@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { IDX } from "./fixture";
 import type { Dialect } from "../../../ipc/contract";
 import { complete } from "../complete";
-import { countReads } from "./fixtures/countReads";
+import { countReads, farPasses } from "./fixtures/countReads";
 import { clearTokenCache, getStream, tokenize } from "../lexer";
 import { semanticSpans } from "../scanner";
 import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from "./fixtures/largeSchema";
@@ -77,6 +77,18 @@ function newTokens(dialect: Dialect): (text: string) => number {
     known = new WeakSet(code);
     return fresh.length;
   };
+}
+/**
+ * A keystroke passes over the script nowhere, not in the lexer (newTokens) and not beside it: what `t` holds further from `off`
+ * is hardly looked at (a twentieth at most here, the words that declare something). The letter typed is replaced by another, so
+ * that no token moves: the lexer's own shift of what follows an edit would be one pass.
+ */
+function expectNoPass(dialect: Dialect, t: string, off: number, body = 0) {
+  const typed = (c: string) => t.slice(0, off) + c + t.slice(off);
+  const list = (c: string) => complete({ text: typed(c), offset: off + 1, dialect, schema: IDX });
+  list("S");
+  expect(farPasses(getStream(typed("S").slice(body), dialect).code, off - body, () => list("T")), "passes over the tokens far from the cursor").toBeLessThan(0.25);
+  clearTokenCache(); // the counting tokens
 }
 /** A keystroke's own: the word typed and what the lexer reads until it is in step again. The scripts here hold 60,000 and more. */
 const KEYSTROKE_TOKENS = 200;
@@ -157,6 +169,7 @@ describe("performance", () => {
     console.log(`tier-1 completion, ${text.split("\n").length} lines: median ${med.toFixed(3)} ms, p95 ${p.toFixed(3)} ms`);
     // §14 #4 bounds the p95 (completion audit: this asserted only the median).
     expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    expectNoPass("tsql", t, off);
     within5ms(times, "~12,000-line procedure");
   });
 
@@ -189,13 +202,8 @@ describe("performance", () => {
       }
     }
     expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
-    // The statement's start is searched back from the cursor, not from the script's first token: above it only what
-    // declares something is read.
-    const above = getStream(t, "tsql").code.filter((x) => x.end < mid);
-    const starts = countReads(above, "start");
-    complete({ text: t, offset: off, dialect: "tsql", schema: IDX });
-    expect(starts.reads, "token positions read above the statement").toBeLessThan(above.length / 4);
-    clearTokenCache(); // the counting tokens
+    // The statement's start is searched back from the cursor, not from the script's first token.
+    expectNoPass("tsql", t, off);
     within5ms(times, "typing after FROM");
   });
 
@@ -288,6 +296,7 @@ describe("performance", () => {
       }
     }
     expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    expectNoPass(d, t, off);
     within5ms(times, `typing on one long line (${d})`);
   });
 
@@ -322,6 +331,7 @@ describe("performance", () => {
       }
     }
     expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    expectNoPass("pg", t, off, t.indexOf("$$") + 2);
     within5ms(times, "typing in an unclosed $$ body");
     // The body's stream, lexed incrementally from its own last one, is the body's full lex.
     const bs = t.indexOf("$$") + 2;
