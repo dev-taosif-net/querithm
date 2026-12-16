@@ -391,8 +391,9 @@ describe("the whole word typed", () => {
     };
     const updates = ["UPDATE o| SET id = 1 FROM visits o WHERE o.id = 1", "SELECT 1 FROM orders;\nUPDATE o| SET id = 1 FROM visits o"];
     const deletes = ["DELETE o| FROM visits o WHERE o.id = 1", "DELETE a, o| FROM visits o, orders a", "SELECT 1 FROM orders;\nDELETE o| FROM visits o JOIN orders x ON x.id = o.id"];
-    const takes = e.dialect === "tsql" ? [...updates, ...deletes] : e.dialect === "mySql" ? deletes : [];
-    for (const marked of [...updates, ...deletes]) {
+    const derived = ["UPDATE o| SET id = 1 FROM (SELECT id FROM visits) o WHERE o.id = 1", "DELETE o| FROM (SELECT id FROM visits) o"]; // only SQL Server writes through one
+    const takes = e.dialect === "tsql" ? [...updates, ...deletes, ...derived] : e.dialect === "mySql" ? deletes : [];
+    for (const marked of [...updates, ...deletes, ...derived]) {
       const { tier1, merged } = read(marked);
       if (takes.includes(marked)) {
         expect(tier1[0], marked).toMatchObject({ label: "o", kind: "alias" });

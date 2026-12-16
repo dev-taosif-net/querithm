@@ -1201,8 +1201,8 @@ class Builder {
     const { clause, tablesInScope, prefixStart } = this.ctx;
     if (!(this.dialect === "tsql" && clause === "update") && !((this.dialect === "tsql" || this.dialect === "mySql") && clause === "delete")) return;
     for (const t of tablesInScope) {
-      if (!t.alias || t.isDerived || t.offset === undefined || t.offset <= prefixStart) continue;
-      this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${t.schema ? `${t.schema}.${t.name}` : t.name}`, group: 0, fit: "fits", insertText: this.refText(t) });
+      if (!t.alias || (t.isDerived && this.dialect !== "tsql") || t.offset === undefined || t.offset <= prefixStart) continue; // SQL Server writes through a derived table
+      this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name}`, group: 0, fit: "fits", insertText: this.refText(t) });
     }
   }
 
