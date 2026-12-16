@@ -3,11 +3,14 @@
 import { describe, expect, it } from "vitest";
 import type { Dialect, SnapFk, SnapObject } from "../../../ipc/contract";
 import { columnIndex, ownWord, warmColumns } from "../columnIndex";
+import { joinSides, placeFor } from "../addPlace";
 import { complete } from "../complete";
+import { getStream } from "../lexer";
 import { mergeTiers, wordRange } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { ColumnHit, ColumnQuery, CompletionRequest, SchemaIndex, Tier1Item } from "../types";
 import { at } from "./fixture";
+import { countReads } from "./fixtures/countReads";
 import { largeSchema } from "./fixtures/largeSchema";
 
 const DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"];
@@ -335,6 +338,17 @@ describe.each(DIALECTS)("%s: a join that repeats rows", (d) => {
     const row = list(d, "SELECT town_n| FROM people p", loose).items.find((i) => i.adds)!;
     expect(/several rows per/.test(row.detail!)).toBe(["mySql", "sqlite", "clickHouse"].includes(d));
   });
+});
+
+it("joins in parentheses, however deep, are read a fixed number of times", () => {
+  const reads = (levels: number) => {
+    const { text, offset } = at(`SELECT full_n| FROM ${"(".repeat(levels)}orders o${Array.from({ length: levels }, (_, i) => ` LEFT JOIN notes n${i} ON n${i}.id = o.id)`).join("")}`);
+    const T = getStream(text, "pg").code, word = T.findIndex((t) => t.end === offset);
+    const place = placeFor(text, T, word - 1, word, 0, text.length, "pg")!, count = countReads(T, "kind");
+    expect(joinSides(T, place)).toHaveLength(levels + 1);
+    return count.reads;
+  };
+  expect(reads(400) / reads(100)).toBeLessThan(6); // 4 is linear; 15.6 before
 });
 
 it("SQL Server: nothing that needs an outer join in the recursive part of a CTE, at any depth; the other engines take it", () => {

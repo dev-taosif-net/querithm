@@ -269,6 +269,9 @@ interface Side { from: number; to: number; nullable: boolean; gone: boolean }
  * join's right table is gone. Undefined where the joins do not pair up with their conditions one after another.
  */
 export function joinSides(T: readonly Token[], place: Place): readonly Side[] | undefined {
+  // Each "(" with its ")": a level jumps over the ones inside it, and none of its tokens is read again for each level around.
+  const ends = new Map<number, number>(), waiting: number[] = [];
+  for (let i = place.from; i <= place.after; i++) if (isPunct(T[i], "(")) waiting.push(i); else if (isPunct(T[i], ")") && waiting.length) ends.set(waiting.pop()!, i);
   const read = (i: number, end: number): Side[] | undefined => {
     const out: Side[] = [];
     let start = i, right: "" | "nullable" | "gone" = "", waits = false;
@@ -276,18 +279,15 @@ export function joinSides(T: readonly Token[], place: Place): readonly Side[] | 
       let at = start;
       while (W(T[at]) === "LATERAL" || W(T[at]) === "ONLY") at++;
       if (isPunct(T[at], "(") && !["SELECT", "WITH", "VALUES"].includes(W(T[at + 1]))) {
-        let close = at;
-        for (let d = 0; close < to; close++) if (isPunct(T[close], "(")) d++; else if (isPunct(T[close], ")") && --d === 0) break;
-        const inner = read(at + 1, close);
+        const inner = read(at + 1, Math.min(ends.get(at) ?? to, to));
         if (!inner) return false;
-        for (const s of inner) out.push({ ...s, nullable: s.nullable || right === "nullable", gone: s.gone || right === "gone" });
+        for (const s of inner) { s.nullable ||= right === "nullable"; s.gone ||= right === "gone"; out.push(s); }
       } else out.push({ from: start, to, nullable: right === "nullable", gone: right === "gone" });
       return true;
     };
-    for (let k = i, d = 0; k < end; k++) {
-      if (isPunct(T[k], "(")) d++;
-      else if (isPunct(T[k], ")")) d--;
-      else if (d === 0 && isWord(T, k)) {
+    for (let k = i; k < end; k++) {
+      if (isPunct(T[k], "(")) k = ends.get(k) ?? end;
+      else if (isWord(T, k)) {
         const w = T[k].upper;
         if (w === "ON" || w === "USING") { if (!waits) return undefined; waits = false; }
         if (w !== "JOIN" && w !== "APPLY" && w !== "STRAIGHT_JOIN") continue;
