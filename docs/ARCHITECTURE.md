@@ -1214,8 +1214,10 @@ in SQL; none of it is fitted to the benchmark, and none of it hides an item. Wit
 letter typed, what matches better stands above it, and among equal matches it orders the columns and no more: a column whose
 type does not fit comes after those that do, never below the tables' names or the functions.
 (1) *A value compared with a column* (`a.x = |`, `<`, LIKE, BETWEEN … AND, IN (; `expected.ts` reads it from the tokens, and
-from `a.x` alone, never from a sum): the other end of its foreign key, either way round, declared or (between tables no
-declared key of that column links) by its name (`customer_id` ↔ `customers.id`); a column of the same name in another table, as
+from `a.x` alone, never from a sum): the other end of its link in the join graph (`joinGraph.ts`, the JOIN items' own),
+either way round: a declared key, a remembered join, or what the names say where no key does (`customer_id` ↔
+`customers.id`); a CTE's or a derived table's column counts as the table column it shows (`joinSources.ts`), its type too, and
+its key is the partner of that table's own; a column of the same name in another table, as
 USING and NATURAL JOIN pair them, but not two tables' single-column keys (every table has its `id`); the other tables' columns
 whose type fits; names and variables; functions; the same table's columns, which come first when there is no other table; what
 cannot be compared with it; the column itself, unless a number is set from itself (`n = n + 1`). The partners are worked out

@@ -60,6 +60,32 @@ describe("a query after an opening parenthesis in FROM", () => {
 /** The columns of a list, first to last. */
 const columns = (e: E, marked: string, opts = {}) => items(e, marked, opts).filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
 
+describe("what the join graph knows counts in WHERE too", () => {
+  const ask = (e: E, marked: string, idx: ReturnType<typeof schemaOf>) => {
+    const at = marked.indexOf("|");
+    return complete({ text: marked.slice(0, at) + marked.slice(at + 1), offset: at, dialect: e.dialect, engine: e.engine, schema: idx }).items.filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
+  };
+  each("a remembered join, which no name and no key tells", (e) => {
+    const idx = schemaOf(e), N = (s: string) => (e.dialect === "oracle" ? s.toUpperCase() : s);
+    const sql = "SELECT 1 FROM visits v, patients p WHERE v.code = |"; // p.code by its name
+    expect(ask(e, sql, idx)[0]).toBe("p.code");
+    idx.declaredJoins = () => [{ schema: e.schema, table: N("visits"), columns: [N("code")], refSchema: e.schema, refTable: N("patients"), refColumns: [N("surname")] }];
+    expect(ask(e, sql, idx)[0]).toBe("p.surname");
+    expect(ask(e, "SELECT 1 FROM visits v, patients p WHERE p.surname = |", idx)[0]).toBe("v.code");
+  });
+  each("a CTE's and a derived table's column has the type and the links of the one it shows", (e) => {
+    const cte = "WITH recent AS (SELECT x.patient_id AS who, x.id AS visit, x.notes FROM visits x) SELECT 1 FROM recent r, ";
+    expect(columns(e, `${cte}patients p WHERE r.who = |`)[0]).toBe("p.id");
+    expect(columns(e, `${cte}patients p WHERE p.id = |`)[0]).toBe("r.who");
+    expect(columns(e, `${cte}visits v WHERE r.visit = |`)[0]).toBe("v.id"); // back to the table whose key it shows
+    const derived = "SELECT 1 FROM (SELECT x.doctor_id AS by_whom, x.cost AS price FROM visits x) q, doctors d WHERE ";
+    expect(columns(e, `${derived}q.by_whom = |`)[0]).toBe("d.id");
+    const price = columns(e, `${derived}q.price > |`);
+    expect(price.indexOf("d.salary")).toBeLessThan(price.indexOf("d.surname"));
+    expect(price.indexOf("d.salary")).toBeLessThan(price.indexOf("d.hired"));
+  });
+});
+
 describe("a value compared with a column", () => {
   // In a join's ON the join items say which column it is (joins.ts); here the places they do not cover.
   const both = "FROM visits v, patients p WHERE";

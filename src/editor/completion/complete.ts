@@ -155,7 +155,9 @@ const QUOTE_MEMO: Partial<Record<Dialect, Map<string, boolean>>> = {};
 
 /** A column; `fromSource`: named in the statement text (a CTE or derived table), `quoted` there (TableInScope.quotedColumns). */
 /** The column on the other side of a comparison or an assignment, as a table in scope has it. */
-interface OtherColumn { t: TableInScope; name: string; col?: SnapColumn; obj?: SnapObject; idx?: SchemaIndex }
+interface OtherColumn extends ShownColumn { t: TableInScope; name: string; col?: SnapColumn }
+/** A column of a table in scope: its type, and the table column it is or (a CTE's, a derived table's) shows as it is. */
+interface ShownColumn { type?: string; obj?: SnapObject; idx?: SchemaIndex; column?: string }
 
 interface ColInfo { name: string; col?: SnapColumn; fromSource?: boolean; quoted?: boolean }
 
@@ -1337,7 +1339,7 @@ class Builder {
       const holds = (t: TableInScope) => {
         const { cols, obj, idx } = this.columnsOf(t);
         const c = cols.find((x) => nameKey(x.name, !x.fromSource || !!x.quoted, this.dialect) === name);
-        return c && { t, name: c.name, ...(c.col ? { col: c.col } : {}), ...(obj ? { obj } : {}), ...(idx ? { idx } : {}) };
+        return c && { t, name: c.name, ...(c.col ? { col: c.col } : {}), ...this.shown(t, c, obj, idx) };
       };
       const tables = [...this.ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0)); // an inner name hides an outer one
       if (this.ctx.expected!.assigned && q === undefined) { const target = this.dmlTarget(); if (target) return holds(target) ?? null; }
@@ -1347,6 +1349,17 @@ class Builder {
     };
     return (this.otherColumn = find());
   }
+
+  /** What a column of a table in scope is, through the CTEs and derived tables that show it (joinSources.ts). */
+  private shown(t: TableInScope, c: ColInfo, obj: SnapObject | undefined, idx: SchemaIndex | undefined): ShownColumn {
+    if (obj && c.col) return { type: c.col.type, obj, idx, column: c.name };
+    if (!this.idx) return { type: c.col?.type };
+    let of = this.sources.get(t);
+    if (!of) this.sources.set(t, (of = new Map((queryColumns(t, this.joinEnv) ?? []).map((x) => [columnKey(x, this.dialect), x]))));
+    const x = of.get(nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect));
+    return { type: c.col?.type ?? x?.type, ...(x?.origin ? { obj: x.origin.obj, idx: x.origin.idx, column: x.origin.column } : {}) };
+  }
+  private readonly sources = new Map<TableInScope, Map<string, SourceColumn>>();
 
   /**
    * The columns of a table that are the other end of a link of the column compared with, either way round, as the JOIN items
@@ -1359,8 +1372,8 @@ class Builder {
     if (known) return known;
     const out = new Set<string>();
     this.partners.set(obj.id, out);
-    if (!a.obj || !a.idx) return out;
-    const idx = a.idx, of = a.obj, g = joinGraph(idx), key = (n: string) => nameKey(n, true, idx.dialect), x = key(a.name);
+    if (!a.obj || !a.idx || a.column === undefined) return out;
+    const idx = a.idx, of = a.obj, g = joinGraph(idx), key = (n: string) => nameKey(n, true, idx.dialect), x = key(a.column);
     // A large schema's: the tables whose keys the names may mean are read first.
     if (idx.details) idx.details.want([of, ...g.waitsFor(of)].filter(detailsPending));
     for (const l of g.from(of)) if (l.parent === obj) for (const [c, p] of l.pairs) if (key(c) === x) out.add(key(p));
@@ -1381,18 +1394,22 @@ class Builder {
     const other = this.other()!;
     const own = t === other.t;
     const { assigned, upsert } = this.ctx.expected!;
-    const family = this.family(other.col);
+    const is = this.shown(t, c, obj, idx), family = this.family(other.type);
     const proposed = this.ctx.setTarget === true || this.proposedRow; // VALUES(|, excluded.|
     if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.fits : COMPARED.misfit;
-    if (!own && obj && idx && idx === other.idx && this.partnersOf(obj).has(nameKey(c.name, true, idx.dialect))) return COMPARED.partner;
-    const fit = fits(this.family(c.col), family, this.dialect);
+    const same = !own && is.obj !== undefined && is.obj === other.obj && is.column === other.column;
+    // `recent.id = o.id`: a query joined back to the table whose key it shows.
+    if (same && (t.isCte || t.isDerived || other.t.isCte || other.t.isDerived) && singleKey(is.obj!) === is.column) return COMPARED.partner;
+    if (!own && is.obj && is.idx && is.idx === other.idx && this.partnersOf(is.obj).has(nameKey(is.column!, true, is.idx.dialect))) return COMPARED.partner;
+    const fit = fits(this.family(is.type), family, this.dialect);
     if (fit === false) return COMPARED.misfit;
     if (upsert) return own ? COMPARED.fits : COMPARED.own;
     if (own) return this.oneTable ? COMPARED.fits : COMPARED.own;
     // Two tables' own keys are no pair, whatever they are called (every table has its `id`), but for a declared one above.
-    if (obj && other.obj && singleKey(obj) === c.name && singleKey(other.obj) === other.name) return COMPARED.unsure;
+    if (is.obj && other.obj && singleKey(is.obj) === is.column && singleKey(other.obj) === other.column) return COMPARED.unsure;
     if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
-    return fit === undefined || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+    // What a query works out itself (`SUM(x) AS n`) has no known type: no worse a guess than its other columns.
+    return (fit === undefined && !t.isCte && !t.isDerived) || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
   }
 
   /** The query at the cursor reads one table. */
@@ -1408,8 +1425,8 @@ class Builder {
     return !this.ctx.prefix ? lower : own >= OUTER ? own : Math.min(lower, 2);
   }
 
-  private family(c: SnapColumn | undefined): Family | undefined {
-    return c && typeFamily(c.type, this.dialect);
+  private family(type: string | undefined): Family | undefined {
+    return type === undefined ? undefined : typeFamily(type, this.dialect);
   }
 
   /** The family the argument being typed takes: a built-in's, or a function of the schema's by its parameter. */
@@ -1424,11 +1441,11 @@ class Builder {
   }
 
   /** A column's group as the argument of a call: one whose type the call cannot take goes last, a key below the quantities in a SUM. */
-  private argumentGroup(group: number, wanted: Family | undefined, c: ColInfo, references: boolean): number {
+  private argumentGroup(group: number, wanted: Family | undefined, t: TableInScope, c: ColInfo, references: boolean): number {
     if (wanted === undefined) return group;
-    const fit = fits(this.family(c.col), wanted, this.dialect);
+    const fit = fits(this.family(c.col?.type ?? this.shown(t, c, undefined, undefined).type), wanted, this.dialect);
     if (fit === false) return COMPARED.misfit;
-    if (fit === undefined) return group + 1;
+    if (fit === undefined) return t.isCte || t.isDerived ? group : group + 1;
     return aggregatesQuantity(this.ctx.expected!.call!.name) && (c.col?.pk || references) ? group + 2 : group;
   }
 
@@ -1465,7 +1482,7 @@ class Builder {
     const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
     /** The column's group, and its order in there: with a word typed all that is left of what suits the place less. */
     const place = (c: ColInfo, references: boolean): { group: number; order?: number } => {
-      const wanted = compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, c, references);
+      const wanted = compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, t, c, references);
       if (!this.ctx.prefix || (!compared && argument === undefined)) return { group: wanted };
       const first = compared ? wanted <= COMPARED.fits : wanted <= group;
       return { group: wanted === COMPARED.partner ? 0 : group >= OUTER ? group : first ? 1 : this.below(group, wanted), order: wanted * 10 + group };

@@ -127,7 +127,8 @@ describe.each(DIALECTS)("%s", (d) => {
   it("a CTE is no join in its own body before its UNION, nor in an earlier one's", () => {
     const named = (sql: string, name: string) => texts(d, sql, shop).some((t) => t.startsWith(`${name} ON`));
     expect(named("WITH t AS (SELECT o.id, o.customer_id FROM orders o JOIN |) SELECT * FROM t", "t")).toBe(false);
-    expect(named("WITH t AS (SELECT id, customer_id FROM orders UNION ALL SELECT o.id, o.customer_id FROM orders o JOIN |) SELECT * FROM t", "t")).toBe(true);
+    // PostgreSQL, MySQL, DuckDB, ClickHouse and CockroachDB want the word for it.
+    expect(named(`WITH ${["tsql", "oracle"].includes(d) ? "" : "RECURSIVE "}t AS (SELECT id, customer_id FROM orders UNION ALL SELECT o.id, o.customer_id FROM orders o JOIN |) SELECT * FROM t`, "t")).toBe(true);
     expect(named("WITH a AS (SELECT o.id FROM orders o JOIN |), b AS (SELECT customer_id FROM orders) SELECT * FROM a", "b")).toBe(false);
     expect(named("WITH b AS (SELECT customer_id FROM orders), a AS (SELECT o.id FROM orders o JOIN |) SELECT * FROM a", "b")).toBe(true);
   });

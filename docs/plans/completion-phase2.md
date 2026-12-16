@@ -153,11 +153,11 @@ the goals the targets of §14 are made of:
 | Position | Nothing typed yet | Goal | Inside the word | Goal | What holds it back |
 |---|---|---|---|---|---|
 | table | 6.9 (14.7) | 8 (20) | 71.4 (92.7) | 80 (95) | `FROM \|` lists by name |
-| join target | 12.9 (43.8) | 30 (60) | 77.7 (96) | 85 (97) | slice 3 |
-| join condition | 77.7 (95.4) | 65 (85) | 93.4 (99.6) | 92 (98.5) | slice 3 |
+| join target | 73.8 (87.6) | 30 (60) | 86.2 (96.7) | 85 (97) | a table named exactly as typed stands above a join's row |
+| join condition | 92.2 (97.8) | 65 (85) | 96.6 (99.8) | 92 (98.5) | an alias typed whole (`ON p\|` for `pt`) stands above the condition |
 | column | 43.4 (75.4) | 30 (75) | 90.5 (96.9) | 90 (96) | before FROM: apart, above |
-| qualified column | 16.9 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
-| alias | 20.2 (54.1) | 20 (55) | 34.6 (81.4) | 50 (85) | every table's columns stand above the alias |
+| qualified column | 17 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
+| alias | 20.5 (54.2) | 20 (55) | 34.8 (81.4) | 50 (85) | every table's columns stand above the alias |
 | function | 2.2 (4.8) | 3 (5) | 61.5 (85.7) | 70 (90) | the first letters reach columns first |
 | keyword | no list by design | – | 78.1 (98) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
 
@@ -265,6 +265,26 @@ cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. Run outsi
 corpus' foreign keys in 21 shapes of statements, in each engine's dialect, on SQLite with data (the query's own rows and values
 stayed the same in every one); 4,282 texts on SQLite and DuckDB (refused only what the shape itself gets wrong); 2,685 texts
 parsed by ScriptDom.
+
+## Slices 2, 3 and 4 together
+
+Measured after slices 3 and 4 were rebased onto slice 2 (2026-12-16), in percent of misses but for the keys; "before" is each
+branch alone, slice 2 | slices 3 and 4:
+
+| Metric | Before | Together |
+|---|---|---|
+| name starts, first / first five | 72.6 / 43.7 \| 70.9 / 45.3 | 67.0 / 41.1 |
+| inside a word, first / first five | 18.65 / 3.68 \| 30.83 / 11.09 | 17.85 / 3.62 |
+| column before FROM, first / first five | 97.5 / 97.5 \| 33.28 / 26.81 | 33.30 / 26.81 |
+| keys per 100 characters | 61.7 \| 59.4 | 54.5 |
+
+One position of "column before FROM" was lost: `SELECT Album|` lists the table `Album`, typed whole, above `AlbumId` (what is
+typed decides first). The same rule puts an alias typed whole above a join's condition (`ON p|` for `pt`, 29 positions) and a
+table typed whole above a join's row (6). PostgreSQL, Oracle and DuckDB lose 0.1 to 0.3 points of "first five" inside a word
+to join rows: `JOIN prod|` lists the tables that link to `products` with their conditions, and `product_tags` is the sixth.
+The partner of `a.x = |` comes from the join graph everywhere now: a remembered join and a link by name count in WHERE, and a
+CTE's or a derived table's column counts as the one it shows. Tier 1, the two versions run in turn three times on a busy
+machine: p95 0.87–1.14 → 1.02–1.49 ms per position.
 
 ## Slice 1a — shared scope, scoped references
 
