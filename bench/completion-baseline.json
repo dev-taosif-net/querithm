@@ -31,30 +31,30 @@
       }
     },
     "43typed": {
-      "value": 19.38,
+      "value": 19.3,
       "parts": {
-        "mssql": 19.68,
-        "pg": 19.24,
+        "mssql": 19.57,
+        "pg": 19.18,
         "mysql": 20.22,
-        "oracle": 17.93,
-        "sqlite": 18.25,
-        "duckdb": 20.45,
-        "clickhouse": 23.48,
-        "cockroachdb": 17.36,
+        "oracle": 17.74,
+        "sqlite": 18.17,
+        "duckdb": 20.37,
+        "clickhouse": 23.41,
+        "cockroachdb": 17.28,
         "tidb": 17.6
       }
     },
     "43typed5": {
-      "value": 4.04,
+      "value": 3.97,
       "parts": {
-        "mssql": 4.03,
-        "pg": 4.88,
+        "mssql": 3.92,
+        "pg": 4.82,
         "mysql": 3.14,
-        "oracle": 5.02,
-        "sqlite": 4.16,
-        "duckdb": 4.12,
-        "clickhouse": 5.14,
-        "cockroachdb": 2.91,
+        "oracle": 4.83,
+        "sqlite": 4.07,
+        "duckdb": 4.04,
+        "clickhouse": 5.07,
+        "cockroachdb": 2.82,
         "tidb": 2.42
       }
     },
@@ -87,16 +87,16 @@
       }
     },
     "43keys": {
-      "value": 62.42,
+      "value": 62.37,
       "parts": {
-        "mssql": 61.6,
-        "pg": 62.74,
+        "mssql": 61.52,
+        "pg": 62.71,
         "mysql": 60.09,
-        "oracle": 60.41,
-        "sqlite": 63.65,
-        "duckdb": 61.43,
-        "clickhouse": 67.62,
-        "cockroachdb": 64.92,
+        "oracle": 60.26,
+        "sqlite": 63.6,
+        "duckdb": 61.38,
+        "clickhouse": 67.55,
+        "cockroachdb": 64.87,
         "tidb": 60.35
       }
     },
@@ -115,16 +115,16 @@
       }
     },
     "43tab": {
-      "value": 17,
+      "value": 11,
       "parts": {
-        "mssql": 2,
-        "pg": 2,
+        "mssql": 0,
+        "pg": 0,
         "mysql": 8,
         "oracle": 0,
         "sqlite": 0,
         "duckdb": 1,
         "clickhouse": 0,
-        "cockroachdb": 2,
+        "cockroachdb": 0,
         "tidb": 2
       }
     },

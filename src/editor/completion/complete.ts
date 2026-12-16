@@ -97,6 +97,8 @@ interface Cand {
   m?: number;
   /** Starts another statement: below what continues this one, for the same match (follow.ts followRank). */
   next?: boolean;
+  /** A keyword that belongs above the objects here. */
+  lead?: boolean;
   /** How it suits the place (follow.ts); without it, as its kind does. */
   fit?: Fit;
 }
@@ -1104,7 +1106,10 @@ class Builder {
     const clause = this.ctx.clause;
     const kinds = clause === "from" || clause === "join" ? KIND_SETS.from : KIND_SETS.dml;
     if (schema === undefined) {
-      if (clause === "join") this.joinSnippets();
+      // `FROM (|`, `JOIN (|`: a query nearly always, so above the tables (a join in parentheses may start with one); the
+      // items that write a whole `t ON …` cannot stand there.
+      if (this.ctx.opensQuery) this.cands.push({ label: "SELECT", kind: "keyword", group: 0, lead: true, match: ["SELECT"], usageKeys: ["select"] });
+      else if (clause === "join") this.joinSnippets();
       for (const c of this.ctx.ctes) this.cands.push(this.withAlias({ label: c.name, kind: "cte", detail: "CTE", group: 1, insertText: this.src(c.name, c.quoted) }, c.name));
     }
     const idx = this.idx;
@@ -1993,7 +1998,7 @@ class Builder {
           if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
       }
-      const tier = known ? followRank(fit, !!c.next, m) : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext ? 1 : 0;
+      const tier = known ? followRank(fit, !!c.next, m) : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
       // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the

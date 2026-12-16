@@ -1880,7 +1880,7 @@ class Analyzer {
           else if (pu === "TABLE" || (createTable && st.length === 1 && !rootParenSeen && top.clause === "unknown")) { f.fn = "colDefs"; f.clause = "unknown"; }
           // ON CONFLICT (…): the insert target's columns (it is in scope, like ON DUPLICATE KEY UPDATE).
           else if (pu === "CONFLICT") { f.fn = "sub"; f.clause = "set"; }
-          else if (prev && !this.opensQuery(i) && (isNameTok(prev) || FUNC_KEYWORDS.has(pu))) {
+          else if (prev && !this.opensQuery(i) && (isNameTok(prev) || FUNC_KEYWORDS.has(pu)) && pu !== "JOIN") { // a name in Oracle's lexer
             f.fn = "call";
             if (TABLE_CLAUSES.has(top.clause)) f.clause = "select";
           }
@@ -2281,6 +2281,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
     if (own.length) ctx.selectAliases = [...(ctx.selectAliases ?? []), ...own.map(({ name, quoted }) => ({ name, quoted }))];
   }
   if (slot) ctx.slot = slot;
+  if (qualifier === undefined && (clause === "from" || clause === "join") && isPunct(T[k], "(") && (["FROM", "JOIN", "APPLY", "LATERAL"].includes(W(T[k - 1])) || isPunct(T[k - 1], "(") || isPunct(T[k - 1], ","))) ctx.opensQuery = true;
   if (qualifier === undefined) ctx.follow = followAt(T, loc.start, k, dialect, frame.fn === "colDefs" ? "unknown" : clause);
   if (dialect === "tsql") attachTempColumns(ctx.tablesInScope, text, T, k, dialect, stream.marks);
   return ctx;

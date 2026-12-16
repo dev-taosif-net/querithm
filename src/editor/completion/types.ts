@@ -113,6 +113,8 @@ export interface CursorContext {
    * is not asked (it reads none of these slots).
    */
   special?: Special;
+  /** A `(` was opened right before the word in a FROM clause (`FROM (|`, `JOIN (|`): a query comes there. */
+  opensQuery?: boolean;
   /** What can come next, from the tokens before the word (follow.ts); absent in a string or before any statement. */
   follow?: Follow;
   /** The special slot is inside a string literal or a comment (`nextval('|`, `SELECT /*+ |`). */
