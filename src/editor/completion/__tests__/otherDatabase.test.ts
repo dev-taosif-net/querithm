@@ -227,3 +227,37 @@ describe("review fixes", () => {
     expect(expandWildcardAtOffset(both, both.indexOf("*"), "mySql", idx)).toBeNull(); // still: either one
   });
 });
+
+// Review round 2 (2026-12-16). What each name in a nested statement means is nestedNames.test.ts.
+describe("review fixes, round 2", () => {
+  /** SQL Server, the same cases as OtherDatabaseCompletionTests.Targets_and_linked_servers. */
+  const BOTH = ["crm.dbo.orders.id", "crm.dbo.orders.region", "shop.dbo.orders.id", "shop.dbo.orders.total"];
+  it.each<[string, string[]]>([
+    // A target's bare name is this database's table, whatever its FROM names.
+    ["UPDATE orders SET | FROM crm.dbo.orders", ["id", "total"]],
+    ["UPDATE orders SET total = | FROM crm.dbo.orders", BOTH],
+    ["DELETE orders FROM crm.dbo.orders WHERE |", BOTH],
+    ["UPDATE o SET | FROM crm.dbo.orders o", ["id", "region"]],
+    ["UPDATE orders SET | FROM dbo.orders", ["id", "total"]],
+    ["UPDATE orders SET | FROM LINK.shop.dbo.orders", ["id", "total"]],
+    ["UPDATE orders SET total = | FROM LINK.shop.dbo.orders", ["dbo.orders.id", "dbo.orders.total"]],
+    // A linked server's table beside, around and inside this server's one of the name.
+    ["SELECT * FROM orders JOIN LINK.shop.dbo.orders ON |", ["dbo.orders.id", "dbo.orders.total"]],
+    ["SELECT * FROM LINK.shop.dbo.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)", ["orders.id", "orders.total"]],
+    ["SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM LINK.shop.dbo.orders WHERE |)", ["dbo.orders.id", "dbo.orders.total"]],
+    ["SELECT shop.dbo.orders.| FROM orders, LINK.shop.dbo.orders", ["id", "total"]],
+    ["SELECT LINK.shop.dbo.orders.| FROM orders, LINK.shop.dbo.orders", []],
+    ["SELECT LINK.shop.dbo.orders.| FROM orders", []],
+  ])("SQL Server: %s", (sql, want) => expect(columns("tsql", sql)).toEqual(want));
+
+  it("a statement's databases are all named before the first is asked for", () => {
+    const { idx } = shop("mySql");
+    const calls: string[] = [];
+    idx.databases.push("third");
+    idx.namesDatabases = (dbs) => calls.push(`names ${dbs.join(" ")}`);
+    idx.otherDatabase = (db) => { calls.push(db); return null; };
+    run("mySql", "SELECT | FROM orders, crm.orders, third.t, shop.invoices", idx);
+    expect(calls[0]).toBe("names crm third");
+    expect(calls.slice(1).sort().filter((c, i, a) => a.indexOf(c) === i)).toEqual(["crm", "third"]);
+  });
+});

@@ -244,19 +244,22 @@ public static class PgTier2Completion
         }
         var visible = scope.VisibleAt(ctx.WordStart).Where(s => !s.InsertTarget || ctx.Statement.Any(t => t.Is("RETURNING") && t.Offset < ctx.WordStart)).ToList();
         // UPDATE … SET | and INSERT … RETURNING | see the target's columns.
-        var shared = r.SharedNames(visible);
-        var labels = visible.Select(s => shared.TryGetValue(s, out var parts) ? string.Join('.', parts) : s.Label).Distinct().Count();
+        var full = r.ScopeNames(visible, scope);
+        var labels = visible.Select(s => full.TryGetValue(s, out var parts) ? parts == null ? "\u0001" + s.Id : string.Join('\u0001', parts) : s.Label).Distinct(PgCompletionRules.Current.RelationNames).Count();
         // A source the user aliased is referred to through its alias, also when it is the only one (tier 1 does the same,
         // complete.ts expression); never in a SET list, whose target columns cannot be qualified (PostgreSQL, SQLite, DuckDB).
         var aliased = !InSetList(ctx.Before);
         foreach (var src in visible)
+        {
+            if (full.TryGetValue(src, out var name) && name == null) continue; // hidden by a source further in, and no name reaches it
             foreach (var c in r.Columns(src, scope))
             {
-                if (shared.TryGetValue(src, out var full))
-                    items.Add($"{string.Join('.', full)}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{string.Join('.', full.Select(PgIdent.Quote))}.{PgIdent.Quote(c.Name)}", $"{string.Join('.', full)}.{c.Name}", pk: c.Pk);
+                if (name != null)
+                    items.Add($"{string.Join('.', name)}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{string.Join('.', name.Select(PgIdent.Quote))}.{PgIdent.Quote(c.Name)}", $"{string.Join('.', name)}.{c.Name}", pk: c.Pk);
                 else if (labels > 1 || (aliased && src.Alias != null)) items.Add($"{src.Label}.{c.Name}", CompletionKind.Column, c.Type, "0", $"{PgIdent.Quote(src.Label)}.{PgIdent.Quote(c.Name)}", $"{src.Label}.{c.Name}", pk: c.Pk);
                 else items.Add(c.Name, CompletionKind.Column, c.Type, "0", PgIdent.Quote(c.Name), $"{src.Label}.{c.Name}", pk: c.Pk);
             }
+        }
         foreach (var v in vars)
             items.Add(v.Name, v.Kind, v.Type, v.Kind == CompletionKind.Parameter ? "1" : "2", v.Name.StartsWith('$') ? v.Name : PgIdent.Quote(v.Name), v.Origin);
     }

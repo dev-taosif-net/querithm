@@ -141,6 +141,8 @@ export interface SchemaIndex {
    * another database's table, or the index belongs to no connection.
    */
   otherDatabase?: (database: string) => SchemaIndex | null | undefined;
+  /** Says which other databases a statement names, before any of them is asked for: none makes room for another one. */
+  namesDatabases?: (databases: readonly string[]) => void;
   /** Distinct schema names present in the snapshot. */
   schemas: string[];
   fks: SnapFk[];

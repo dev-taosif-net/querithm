@@ -19,6 +19,8 @@ sealed class Source(string exposed, SourceKind kind, string display, Func<IReadO
     public bool HasAlias { get; init; }
     /// <summary>A snapshot table's name in parts as the reference resolved: schema and name, after its database where the reference says one.</summary>
     public string[]? Parts { get; init; }
+    /// <summary>How many query levels around the cursor's own it stands (0: the cursor's).</summary>
+    public int Level { get; set; }
     public IReadOnlyList<Col> Columns
     {
         get
@@ -395,6 +397,7 @@ sealed class Resolver(Env env)
     /// </summary>
     public static Source? FindSource(IReadOnlyList<Source> sources, IReadOnlyList<string> qualifier, string? currentDatabase)
     {
+        if (qualifier.Count > 3) return null; // server.db.schema.t: a linked server's, whose columns are unknown
         Source? unknown = null;
         foreach (var s in sources)
         {
@@ -409,34 +412,36 @@ sealed class Resolver(Env env)
 
     static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Both are unaliased snapshot tables, of different schemas or databases.</summary>
-    static bool OtherTable(Source a, Source b, string? currentDatabase)
+    /// <summary>One source and another are the same table (or CTE), at two query levels or under two spellings.</summary>
+    static bool SameTable(Source a, Source b, string? currentDatabase)
     {
         string? Database(Source s) => s.Parts!.Length > 2 ? s.Parts[^3] : currentDatabase;
-        return !a.HasAlias && !b.HasAlias && a.Parts != null && b.Parts != null && !(Same(a.Parts[^2], b.Parts[^2]) && Same(Database(a), Database(b)));
+        if (a.Parts != null && b.Parts != null) return Same(a.Parts[^1], b.Parts[^1]) && Same(a.Parts[^2], b.Parts[^2]) && Same(Database(a), Database(b));
+        return a.Parts == null && b.Parts == null && a.Kind == b.Kind && a.Kind is SourceKind.Cte or SourceKind.TempTable or SourceKind.TableVar or SourceKind.Table or SourceKind.Unknown && Same(a.Display, b.Display);
     }
 
-    /// <summary>
-    /// Whether <paramref name="source"/> can be referred to beside <paramref name="sources"/>: no other one has its name, or
-    /// each that has it is another table, so its full name still means it (<see cref="Reference"/>).
-    /// </summary>
-    public static bool CanBeNamed(Source source, IEnumerable<Source> sources, string? currentDatabase) =>
-        sources.All(s => !Same(s.Exposed, source.Exposed) || OtherTable(s, source, currentDatabase));
+    /// <summary>The FROM item <paramref name="source"/> is what an UPDATE or DELETE names by the bare name of <paramref name="own"/>.</summary>
+    public static bool IsTarget(Source source, Source own, string? currentDatabase) =>
+        Same(source.Exposed, own.Exposed) && (source.HasAlias || SameTable(source, own, currentDatabase));
 
     /// <summary>
-    /// What a source's columns are qualified with: its exposed name, or its full name where another unaliased table shares it
-    /// (<c>FROM dbo.Orders, Archive.dbo.Orders</c>), so the columns of the two never mix.
+    /// What a source's columns are qualified with: its exposed name; its full name where another source of that name stands at
+    /// its query level (<c>FROM dbo.Orders, Archive.dbo.Orders</c>) or at one further in, which hides it; null where it has
+    /// no full name (an alias, a CTE, a derived table), so its columns cannot be written and are not offered. The same table
+    /// in a subquery and around it is one name for one table and stays short.
     /// </summary>
-    /// <param name="sources">
-    /// The sources the short name could mean: those of the source's own query level and of the ones further in, which hide it.
-    /// The same table there is one name for one table and stays short.
-    /// </param>
-    public static string[] Reference(Source source, IEnumerable<Source> sources, string? currentDatabase)
+    /// <param name="sources">Every source in scope, with its <see cref="Source.Level"/>.</param>
+    public static string[]? Reference(Source source, IReadOnlyCollection<Source> sources, string? currentDatabase)
     {
-        if (source.HasAlias || source.Parts is not { } parts) return [source.Exposed];
-        var twins = sources.Where(s => Same(s.Exposed, source.Exposed) && OtherTable(s, source, currentDatabase)).ToList();
-        if (twins.Count == 0) return [source.Exposed];
-        return parts.Length == 2 && currentDatabase != null && twins.Any(s => s.Parts!.Length > 2) ? [currentDatabase, .. parts] : parts;
+        var named = sources.Where(s => Same(s.Exposed, source.Exposed)).ToList();
+        bool Hidden(Source x) => named.Any(s => !ReferenceEquals(s, x) && s.Level <= x.Level && !SameTable(s, x, currentDatabase));
+        if (!Hidden(source)) return [source.Exposed];
+        // The same table further in keeps the short name: its columns are listed there, not under a second name here.
+        if (named.Any(s => s.Level < source.Level && SameTable(s, source, currentDatabase) && !Hidden(s))) return null;
+        if (source.HasAlias || source.Parts is not { } parts) return null;
+        // The database is written only where a table of another one is among them.
+        bool Elsewhere(Source s) => s is { HasAlias: false, Parts.Length: > 2 } && !Same(s.Parts[^3], currentDatabase);
+        return named.Any(Elsewhere) ? parts.Length == 2 && currentDatabase != null ? [currentDatabase, .. parts] : parts : parts[^2..];
     }
 
     public static Source? FindSource(IEnumerable<Source> sources, string exposed)

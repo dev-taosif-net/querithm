@@ -581,14 +581,15 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
     // Oracle `emp@remote` / `app.emp@remote.domain`: the name of another database's object, never the local one.
     if (d === "oracle" && linkFollows(text, id.end, d)) return null;
     const ctx = scan(text, id.start, d, schema);
-    const tables = ctx.tablesInScope;
+    // The query level nearest the name first: what it calls `o` hides an outer `o`.
+    const tables = [...ctx.tablesInScope].sort((a, b) => (b.depth ?? 0) - (a.depth ?? 0));
     // `parts` are the names as the server reads them; the tables in scope hold theirs as written (completion Phase 2 C4:
     // a wrong-case name the server refuses claims no table).
     const exactTables = schema.nameMatch === "exactTables";
     const findInScope = (q: string) => {
       const key = nameKey(q, true, d, exactTables);
       const named = (t: TableInScope) => nameKey(t.name, !!t.quoted, d, exactTables) === key;
-      return tables.find((t) => t.alias !== undefined && nameKey(t.alias, !!t.aliasQuoted, d, exactTables) === key) ?? tables.find((t) => !t.alias && named(t)) ?? tables.find(named);
+      return tables.find((t) => (t.alias !== undefined ? nameKey(t.alias, !!t.aliasQuoted, d, exactTables) === key : named(t))) ?? tables.find(named);
     };
     const where = (h: TableHit) => (h.idx === schema ? {} : { elsewhere: h.idx });
     const colOf = (h: TableHit | undefined, name: string): ResolvedAt | null => {

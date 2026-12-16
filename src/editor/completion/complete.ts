@@ -2,7 +2,7 @@
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { lastStartingBefore, neverAlias, scan } from "./scanner";
-import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, sharedNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
+import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
@@ -230,6 +230,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
     const builder = new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine);
+    if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
     items = builder.build();
     unread = [...builder.unread];
   } catch {
@@ -818,11 +819,25 @@ class Builder {
     return r;
   }
 
-  /** The full names of the tables in scope that share theirs with another one (schemaIndex.ts sharedNames). */
-  private get fullNames(): Map<TableInScope, string[]> {
-    return (this._fullNames ??= sharedNames(this.idx, this.ctx.tablesInScope, (t) => this.table(t)));
+  /** The tables in scope whose short name does not mean them: their full name, or null for one that has none (scopeNames). */
+  private get fullNames(): Map<TableInScope, string[] | null> {
+    return (this._fullNames ??= scopeNames(this.idx, this.ctx.tablesInScope, (t) => this.table(t), this.dialect));
   }
-  private _fullNames?: Map<TableInScope, string[]>;
+  private _fullNames?: Map<TableInScope, string[] | null>;
+
+  /** A table in scope that another source hides and no name reaches: its columns cannot be written. */
+  private hidden(t: TableInScope): boolean {
+    return this.fullNames.get(t) === null;
+  }
+
+  /** Whether the tables in scope need more than one name between them: then every column is qualified. */
+  private get severalNames(): boolean {
+    const names = new Set(this.ctx.tablesInScope.map((t) => {
+      const full = this.fullNames.get(t);
+      return full === null ? t : full ? full.join("\u0001") : t.alias !== undefined ? this.relKey(t.alias, t.aliasQuoted) : this.relKey(t.name, t.quoted);
+    }));
+    return names.size > 1;
+  }
 
   /** How a table in scope is referred to: its alias, else its name, as written (its full name where that is ambiguous). */
   private refText(t: TableInScope): string {
@@ -1041,6 +1056,7 @@ class Builder {
 
   /** `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list). */
   private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true): void {
+    if (qualify && this.hidden(t)) return;
     const { cols, display, obj, idx } = this.columnsOf(t);
     const elsewhere = idx !== undefined && idx !== this.idx;
     const kindNote = t.isCte ? "CTE " : t.isDerived ? "derived " : "";
@@ -1249,7 +1265,7 @@ class Builder {
       this.updateExpansion();
       return;
     }
-    const multi = tables.length > 1;
+    const multi = this.severalNames;
     // A table the user gave an alias is referred to through it (`FROM emp e WHERE |` → `e.id`), also when it is the only
     // one. Not in SET: an UPDATE / ON CONFLICT / ON DUPLICATE KEY target column cannot be qualified on PostgreSQL,
     // SQLite and DuckDB.
@@ -1305,6 +1321,7 @@ class Builder {
     if (clause === "set" && tables.length === 1) this.updateExpansion();
     if ((clause === "select" || clause === "groupBy" || clause === "orderBy") && tables.some((t) => !t.isCte && !t.isDerived)) this.pickerCand();
     for (const t of tables) {
+      if (this.hidden(t)) continue;
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
         this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: 3, insertText: this.refText(t) });
@@ -1371,6 +1388,7 @@ class Builder {
    * typed `o.` its first column bare): an explicit list instead of `*`.
    */
   private allColumnsCand(t: TableInScope, qualify: boolean, afterQualifier = false): void {
+    if (!afterQualifier && this.hidden(t)) return;
     const { cols } = this.columnsOf(t);
     if (cols.length < 2) return;
     const ref = this.refText(t);
@@ -1554,9 +1572,15 @@ class Builder {
       const named = (x: TableInScope) => this.relKey(x.name, x.quoted) === key
         || (!!x.schema && `${this.relKey(x.schema, x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key)
         || (!!x.database && `${this.relKey(x.database, x.databaseQuoted)}.${this.relKey(x.schema ?? "", x.schemaQuoted)}.${this.relKey(x.name, x.quoted)}` === key);
-      let t = tables.find((x) => x.alias && this.relKey(x.alias, x.aliasQuoted) === key);
-      t ??= tables.find((x) => !x.alias && named(x));
+      let t = tables.find((x) => (x.alias !== undefined ? this.relKey(x.alias, x.aliasQuoted) === key : named(x)));
       t ??= tables.find(named);
+      // `shop.dbo.orders.|` where a linked server's table has the same full name: this server's, if it is in scope too.
+      if (t?.remote && parts.length > 1) {
+        t = tables.find((x) => {
+          const h = x.alias === undefined && !x.remote ? this.table(x) : undefined;
+          return h && [h.idx.database, h.obj.schema, h.obj.name].slice(-parts.length).map((p) => this.relKey(p, true)).join(".") === key;
+        }) ?? t;
+      }
       if (t) {
         this.columnCands(t, 1);
         if (clause === "select") this.allColumnsCand(t, false, true);

@@ -224,8 +224,9 @@ const borrowed = new Map<string, { profileId: string; database: string; usedAt: 
 export const OTHER_IDLE_MS = 30 * 60_000;
 /**
  * The most databases held only for scripts' names: half of the sidecar's 16 shared snapshots (SchemaCache.MaxSnapshots), so
- * they never push the tabs' and the Explorer's own out of it, and tier 2 holds the same ones. Past it the one not asked
- * for the longest makes room.
+ * they leave room for the tabs' and the Explorer's own, and tier 2 holds the same ones. Past it the one not asked for the
+ * longest makes room, whatever its connection; when all are in use each connection may still hold this many of its own, so
+ * what one server's scripts name never refuses another's.
  */
 export const MAX_OTHER_DATABASES = 8;
 /**
@@ -233,6 +234,11 @@ export const MAX_OTHER_DATABASES = 8;
  * read them in a circle, each keystroke dropping what the next one asks for. The ones that do not fit say so.
  */
 export const OTHER_BUSY_MS = 60_000;
+/**
+ * How long a read of one counts as running: the event that says it ended can be lost (a profile saved meanwhile, an open
+ * transaction), and then it holds no place any more, and is asked for again if nothing of it ever came.
+ */
+export const OTHER_READ_MS = 60_000;
 /** The most reads of such databases of one connection at a time: first loads, retries and refreshes together. */
 export const MAX_OTHER_LOADS = 2;
 
@@ -246,27 +252,45 @@ function hasSession(profileId: string): boolean {
 const tabKeys = () => new Set(Object.values(useTabs.getState().tabs).map(tabSnapKey));
 
 /**
- * Whether another read of a borrowed database of this connection may start (MAX_OTHER_LOADS). An answer from the
- * sidecar's store that came back stale has a refresh of its own running: it counts for a minute, longer than which it is
- * stale for another reason (an open transaction).
+ * Whether the sidecar still reads a database it answered for without its schema's current state: `empty` and `stale` have
+ * a refresh of their own running, for OTHER_READ_MS at most (longer, and it is stale for another reason).
  */
+const inSidecar = (e: SnapEntry) =>
+  (e.status === "refreshing" || e.status === "empty" || e.status === "stale") && Date.now() - (checkedAt.get(e.key) ?? 0) < OTHER_READ_MS;
+
+/** Its first read never ended: nothing came of it, and nothing says it failed. */
+const lost = (e: SnapEntry) => (e.status === "empty" || e.status === "refreshing") && holdsNothing(e) && !inSidecar(e);
+
+/** Whether another read of a borrowed database of this connection may start (MAX_OTHER_LOADS). */
 function mayReadOther(profileId: string): boolean {
   const { entries } = useSnapshots.getState();
   let reading = 0;
   for (const [k, b] of borrowed) {
     const e = b.profileId === profileId ? entries[k] : undefined;
-    if (e && (e.status === "loading" || e.status === "refreshing" || e.status === "empty" || (e.status === "stale" && Date.now() - (checkedAt.get(k) ?? 0) < 60_000))) reading++;
+    if (e && (e.status === "loading" || inSidecar(e))) reading++;
   }
   return reading < MAX_OTHER_LOADS;
 }
 
-/** The borrowed database that makes room for another one: none while there is room, null when all are in use. */
-function makesRoom(now = Date.now()): string | null | undefined {
+/** The borrowed database that makes room for another one of this connection: undefined while there is room, null when all are in use. */
+function makesRoom(profileId: string, now = Date.now()): string | null | undefined {
   if (borrowed.size < MAX_OTHER_DATABASES) return undefined;
   const inTabs = tabKeys();
-  let oldest: string | null = null, at = now - OTHER_BUSY_MS;
-  for (const [k, b] of borrowed) if (b.usedAt < at && !inTabs.has(k)) { oldest = k; at = b.usedAt; }
-  return oldest;
+  let oldest: string | undefined, at = now - OTHER_BUSY_MS, own = 0;
+  for (const [k, b] of borrowed) {
+    if (b.profileId === profileId) own++;
+    if (b.usedAt < at && !inTabs.has(k)) { oldest = k; at = b.usedAt; }
+  }
+  return oldest ?? (own < MAX_OTHER_DATABASES ? undefined : null);
+}
+
+/** A statement names these databases: each is in use before the first of them asks for room (otherDatabase). */
+function nameDatabases(profileId: string, databases: readonly string[]): void {
+  const now = Date.now();
+  for (const db of databases) {
+    const b = borrowed.get(snapKey(profileId, db));
+    if (b) b.usedAt = now;
+  }
 }
 
 /** Drops entries of the cache with what the freshness check and the sequences held of them. */
@@ -285,16 +309,18 @@ function dropEntries(keys: readonly string[]): void {
 export function otherDatabase(profileId: string, database: string): SnapEntry | undefined {
   const k = snapKey(profileId, database);
   const store = useSnapshots.getState();
-  const e = store.entries[k];
   const held = borrowed.get(k);
   if (held) held.usedAt = Date.now();
+  let e: SnapEntry | undefined = store.entries[k];
+  if (e && held && lost(e) && hasSession(profileId) && mayReadOther(profileId)) { dropEntries([k]); e = undefined; }
   if ((e && !willRetry(e)) || isDisconnected(profileId) || !hasSession(profileId)) return e;
   if (e && Date.now() - e.failedAt! < retryDelay(e.retries)) return e; // not due yet
   if (!mayReadOther(profileId)) return e; // asked again when one of them is in (the open list refreshes)
   if (!e) {
-    const out = makesRoom();
-    if (out === null) return undefined;
-    if (out !== undefined) dropEntries([out]);
+    for (let out = makesRoom(profileId); out !== undefined; out = makesRoom(profileId)) {
+      if (out === null) return undefined;
+      dropEntries([out]);
+    }
   }
   store.ensure(profileId, database);
   if (!e || held) borrowed.set(k, { profileId, database, usedAt: Date.now() });
@@ -308,10 +334,10 @@ export function otherDatabase(profileId: string, database: string): SnapEntry | 
 export function otherDatabaseWaits(profileId: string, database: string): "session" | "full" | "turn" | undefined {
   if (useSnapshots.getState().entries[snapKey(profileId, database)]) return undefined;
   if (isDisconnected(profileId) || !hasSession(profileId)) return "session";
-  return makesRoom() === null ? "full" : mayReadOther(profileId) ? undefined : "turn";
+  return makesRoom(profileId) === null ? "full" : mayReadOther(profileId) ? undefined : "turn";
 }
 
-/** SchemaIndex.otherDatabase for a connection's indexes: null until something of the database is read. */
+/** SchemaIndex.otherDatabase of a connection's indexes: null until something of the database is read. */
 export function otherDatabaseOf(profileId: string): NonNullable<SchemaIndex["otherDatabase"]> {
   return (database) => {
     const index = otherDatabase(profileId, database)?.index;
@@ -351,7 +377,10 @@ export const otherDatabasesHeld = () => borrowed.size;
 /** The completion index of a snapshot, with the way to the connection's other databases (none on a file's own session). */
 function indexOf(snap: SchemaSnapshot, profileId: string): SchemaIndex {
   const idx = buildSchemaIndex(snap, dialectOf(profileId), databasesOf(profileId), loginSchemaOf(profileId));
-  if (!isLocalEngine(useProfiles.getState().byId(profileId)?.engine)) idx.otherDatabase = otherDatabaseOf(profileId);
+  if (!isLocalEngine(useProfiles.getState().byId(profileId)?.engine)) {
+    idx.otherDatabase = otherDatabaseOf(profileId);
+    idx.namesDatabases = (databases) => nameDatabases(profileId, databases);
+  }
   return idx;
 }
 
@@ -785,8 +814,10 @@ export function installSnapshotListeners() {
     // the last launch left it for the whole session (tables created since: no completion, read-only in the grid).
     for (const id of s.order) {
       if (s.servers[id]?.status !== "connected" || prev.servers[id]?.status === "connected") continue;
-      // The other databases its scripts name that could not be read while it was away: read again when asked for next.
-      dropEntries([...borrowed].filter(([k, b]) => b.profileId === id && useSnapshots.getState().entries[k]?.status === "error").map(([k]) => k));
+      // The other databases its scripts name that nothing was read of while it was away (failed, or the sidecar had no
+      // credentials and answered `empty`): read again when asked for next.
+      const { entries } = useSnapshots.getState();
+      dropEntries([...borrowed].filter(([k, b]) => b.profileId === id && (!entries[k] || holdsNothing(entries[k]))).map(([k]) => k));
       const asked = new Set<string>();
       for (const t of Object.values(useTabs.getState().tabs)) {
         const scope = t.profileId === id && t.database ? tabScope(t) : undefined;

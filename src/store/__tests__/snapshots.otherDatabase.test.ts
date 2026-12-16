@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SchemaSnapshot } from "../../ipc/contract";
 import { useConnections } from "../connections";
 import { useProfiles } from "../profiles";
-import { checkFreshness, dropIdleDatabases, FRESHNESS_MS, installSnapshotListeners, MAX_OTHER_DATABASES, MAX_OTHER_LOADS, MAX_RETRIES, OTHER_BUSY_MS, OTHER_IDLE_MS, otherDatabase, otherDatabaseOf, otherDatabasesHeld, otherDatabaseWaits, RETRY_MS, snapKey, useSnapshots } from "../snapshots";
+import { checkFreshness, dropIdleDatabases, FRESHNESS_MS, installSnapshotListeners, MAX_OTHER_DATABASES, MAX_OTHER_LOADS, MAX_RETRIES, OTHER_BUSY_MS, OTHER_IDLE_MS, OTHER_READ_MS, otherDatabase, otherDatabaseOf, otherDatabasesHeld, otherDatabaseWaits, RETRY_MS, snapKey, useSnapshots } from "../snapshots";
 import { useTabs } from "../tabs";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
@@ -218,6 +218,68 @@ describe("otherDatabase", () => {
     await settle();
     expect(entry("crm")).toMatchObject({ status: "fresh" });
     off();
+  });
+
+  // Review round 2 (2026-12-16): the sidecar answers `empty` and starts no read while a saved profile has no session.
+  it("a reconnect reads again what came back empty while the saved profile had no session", async () => {
+    const off = installSnapshotListeners();
+    rpc.mockImplementation((_m: string, p: { database: string }) => Promise.resolve(snapshot(p.database, { status: "empty", refreshedAt: null, objects: [] })));
+    otherDatabase("my", "a"); otherDatabase("my", "b");
+    await settle();
+    expect(entry("a")?.status).toBe("empty");
+    rpc.mockImplementation((_m: string, p: { database: string }) => Promise.resolve(snapshot(p.database)));
+    connect("error");
+    connect();
+    for (const db of ["a", "b", "crm"]) { otherDatabase("my", db); await settle(); }
+    for (const db of ["a", "b", "crm"]) expect(entry(db)).toMatchObject({ status: "fresh" });
+    off();
+  });
+
+  it("a read whose end never came holds no place, and is asked for again, after a minute", async () => {
+    rpc.mockImplementation((_m: string, p: { database: string }) => Promise.resolve(snapshot(p.database, { status: p.database === "a" ? "empty" : "refreshing", refreshedAt: null, objects: [] })));
+    otherDatabase("my", "a"); otherDatabase("my", "b");
+    await settle();
+    expect(otherDatabaseWaits("my", "crm")).toBe("turn");
+    rpc.mockImplementation((_m: string, p: { database: string }) => Promise.resolve(snapshot(p.database)));
+    await vi.advanceTimersByTimeAsync(OTHER_READ_MS - 1);
+    otherDatabase("my", "a");
+    expect(asks("a")).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(otherDatabaseWaits("my", "crm")).toBeUndefined();
+    for (const db of ["crm", "a", "b"]) { otherDatabase("my", db); await settle(); }
+    for (const db of ["a", "b", "crm"]) expect(entry(db)).toMatchObject({ status: "fresh" });
+    expect(asks("a")).toBe(2);
+  });
+
+  it("another connection's databases make room, and never refuse this one's", async () => {
+    useProfiles.setState({ profiles: [{ id: "my", engine: "mySql" }, { id: "two", engine: "mySql" }] as never });
+    const server = (profileId: string) => ({ profileId, status: "connected", databases: [] });
+    useConnections.setState({ disconnected: {}, order: ["my", "two"], servers: { my: server("my"), two: server("two") } } as never);
+    for (let i = 0; i < MAX_OTHER_DATABASES; i++) { otherDatabase("my", `db${i}`); await settle(); }
+    // All in use: this connection is full, the other is not.
+    expect(otherDatabaseWaits("my", "crm")).toBe("full");
+    expect(otherDatabaseWaits("two", "crm")).toBeUndefined();
+    otherDatabase("two", "crm");
+    await settle();
+    expect(otherDatabasesHeld()).toBe(MAX_OTHER_DATABASES + 1);
+    // No longer in use: the first connection's go, so the total comes down again.
+    await vi.advanceTimersByTimeAsync(OTHER_BUSY_MS + 1);
+    otherDatabase("two", "a"); await settle();
+    otherDatabase("two", "b"); await settle();
+    expect(otherDatabasesHeld()).toBe(MAX_OTHER_DATABASES);
+    useSnapshots.getState().forget("two");
+  });
+
+  it("a statement's own databases are never dropped for one another", async () => {
+    const dbs = Array.from({ length: MAX_OTHER_DATABASES }, (_, i) => `db${i}`);
+    for (const db of dbs) { otherDatabase("my", db); await settle(); }
+    await vi.advanceTimersByTimeAsync(OTHER_BUSY_MS + 1);
+    // `FROM crm.t, db0.t …`: db0 is the one not asked for the longest, and this statement names it.
+    const index = useSnapshots.getState().entries[snapKey("my", "db1")]!.index!;
+    index.namesDatabases!(["crm", "db0"]);
+    otherDatabase("my", "crm");
+    expect(entry("db0")).toBeDefined();
+    expect(entry("db1")).toBeUndefined();
   });
 
   it("goes with its connection", async () => {

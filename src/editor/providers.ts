@@ -625,7 +625,7 @@ function otherDatabaseRows(profileId: string, databases: readonly string[], c: {
     const e = entry(database);
     if (!e) {
       const waits = otherDatabaseWaits(profileId, database);
-      if (waits === "full") return row(`${what} of ${database} are not read`, `${MAX_OTHER_DATABASES} other databases are in use already; a statement on its own reads it`);
+      if (waits === "full") return row(`${what} of ${database} are not read`, `${MAX_OTHER_DATABASES} other databases are in use; it is read a minute after a script stops naming one of them`);
       return row(`${what} of ${database} load after its schema is read`, waits === "session" ? "connect to the server to read it" : "waiting for another database's");
     }
     if (failed(e)) {

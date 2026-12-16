@@ -208,7 +208,7 @@ public static class SqliteCompletion
 
     public static readonly PgCompletionRules Rules = new()
     {
-        Id = "sqlite", Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = "main",
+        Id = "sqlite", AliasHasSchema = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = "main",
         IsReserved = Keywords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
         Tokenize = s => Tier2Cancellation.Map(SqliteTokenizer.Tokenize(s), ToPg), Statements = (_, tokens) => Statements(tokens),
         Unquote = Unquote, Delimit = SqliteTokenizer.Quote, NamedArguments = false, BuiltinRoutines = Builtins,

@@ -381,6 +381,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         // Only that level is hidden: query levels further out stay visible, as SQL Server resolves them — a derived table
         // inside EXISTS (…) may name the outer query (`… WHERE o.CustomerId = c.|`); before, every outer level went too.
         var skipLevel = false;
+        var level = 0;
         // No derived table is visible inside its own definition, however many levels out it is.
         var enclosingDerived = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (var i = chain.Count - 1; i >= 0; i--)
@@ -447,9 +448,11 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 if (first) { sc.Inner = found; sc.InOutput = inOutput; first = false; }
                 else if (skipLevel) skipLevel = false; // the FROM holding the derived table: its siblings stay hidden
                 else
-                    // Hidden by a source further in, unless it is another table, which its full name still reaches.
+                {
+                    level++;
                     foreach (var f in found)
-                        if (!enclosingDerived.Contains(f.Exposed) && Resolver.CanBeNamed(f, sc.Inner.Concat(sc.Outer), Schema.Database)) sc.Outer.Add(f);
+                        if (!enclosingDerived.Contains(f.Exposed)) { f.Level = level; sc.Outer.Add(f); }
+                }
             }
             if (node is CommonTableExpression && !first) break;
         }
@@ -460,8 +463,10 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     {
         if (t is NamedTableReference n && n.SchemaObject.SchemaIdentifier == null && n.SchemaObject.DatabaseIdentifier == null)
         {
-            var hit = Resolver.FindSource(from, n.SchemaObject.BaseIdentifier.Value);
-            if (hit != null) return hit;
+            // The FROM item the target's name means: an alias, or the same table. `UPDATE orders … FROM crm.dbo.orders` writes
+            // this database's orders, which its FROM does not name.
+            var own = resolver.Named(null, null, n.SchemaObject.BaseIdentifier.Value, null, scopes?.Ctes ?? CteScope.Empty);
+            if (from.FirstOrDefault(s => Resolver.IsTarget(s, own, Schema.Database)) is { } hit) return hit;
         }
         if (t is NamedTableReference nn)
         {
@@ -504,7 +509,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 // source found is an unknown table "o" — the FROM item it stands for replaces it (review 2026-11-26).
                 else if (existing.Kind == SourceKind.Unknown && src.Kind != SourceKind.Unknown) sc.Inner[sc.Inner.IndexOf(existing)] = src;
                 // Another table of the same name, from another schema or database (FROM dbo.Orders, Archive.dbo.Orders).
-                else if (Resolver.CanBeNamed(src, sc.Inner, Schema.Database)) sc.Inner.Add(src);
+                else if (Resolver.Reference(src, [.. sc.Inner, src], Schema.Database) is { Length: > 1 }) sc.Inner.Add(src);
             }
         }
     }
@@ -514,7 +519,6 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
     void Expression()
     {
         var sc = GetScopes();
-        var multi = sc.Inner.Count > 1;
         // A source the user aliased is referred to through its alias, also when it is the only one (tier 1 does the
         // same, complete.ts expression); not in an UPDATE's SET list, where tier 1 keeps target columns bare.
         var inSet = cur.Seg is { } seg && TSqlCompletion.ClauseAt(doc, seg.First, cur.Prev) == "SET";
@@ -528,11 +532,14 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             return;
         }
         var order = 0;
-        string Ref(Source s, bool outer = false) => string.Join('.', Resolver.Reference(s, outer ? sc.Inner.Concat(sc.Outer) : sc.Inner, Schema.Database).Select(Quote));
-        foreach (var s in sc.Inner)
+        var all = sc.Inner.Concat(sc.Outer).ToList();
+        var names = all.ToDictionary(s => s, s => Resolver.Reference(s, all, Schema.Database) is { } n ? string.Join('.', n.Select(Quote)) : null);
+        // Every column is qualified as soon as two names are in scope, an outer query's too (tier 1 does the same).
+        var multi = names.Values.Where(n => n != null).Distinct(StringComparer.OrdinalIgnoreCase).Count() + names.Values.Count(n => n == null) > 1;
+        foreach (var s in sc.Inner.Where(s => names[s] != null))
             foreach (var c in s.Columns)
             {
-                var label = multi || (s.HasAlias && !inSet) ? $"{Ref(s)}.{Quote(c.Name)}" : Quote(c.Name);
+                var label = multi || (s.HasAlias && !inSet) ? $"{names[s]}.{Quote(c.Name)}" : Quote(c.Name);
                 Add(label, CompletionKind.Column, c.Type, "1", doc: ColDoc(c, s), sortKey: (order++).ToString("D5"), pk: c.Pk);
             }
         if (sc.InOrderBy && sc.Spec != null)
@@ -540,10 +547,10 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 Add(Quote(c.Name), CompletionKind.Column, c.Type, "0", doc: "select-list column");
         if (sc.IsMerge && sc.InOutput) Add("$action", CompletionKind.Keyword, "nvarchar(10)", "2", doc: "INSERT / UPDATE / DELETE");
         Variables("2");
-        foreach (var s in sc.Outer)
+        foreach (var s in sc.Outer.Where(s => names[s] != null))
             foreach (var c in s.Columns)
-                Add($"{Ref(s, outer: true)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
-        foreach (var s in sc.Inner.Concat(sc.Outer))
+                Add($"{names[s]}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
+        foreach (var s in all.Where(s => names[s] != null))
             if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
             foreach (var o in idx.Snapshot.Objects)

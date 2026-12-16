@@ -209,11 +209,28 @@ public class OtherDatabaseCompletionTests
         }
         if (other == null) return;
         // Another database's table of the name around it: the short name means the inner one, the outer one needs its full one.
-        Assert.Equal(new[] { $"{theirs}.id", $"{theirs}.region", "orders.id", "orders.total" }.Order(StringComparer.Ordinal), QualifiedIn(engine, $"SELECT * FROM {other} WHERE id IN (SELECT | FROM orders)"));
+        Assert.Equal(new[] { $"{theirs}.id", $"{theirs}.region", "orders.id", "orders.total" }.Order(StringComparer.Ordinal), Columns(engine, $"SELECT * FROM {other} WHERE id IN (SELECT | FROM orders)"));
     }
 
-    /// <summary>The columns, a lone inner table's bare ones (SQL Server lists them so) written with it.</summary>
-    static IEnumerable<string> QualifiedIn(string engine, string sql) => Columns(engine, sql).Select(c => c.Contains('.') ? c : "orders." + c).Order(StringComparer.Ordinal);
+    // Review round 2 (2026-12-16); tier 1's cases of otherDatabase.test.ts. NestedNameTests has the nested ones.
+    const string Both2 = "crm.dbo.orders.id crm.dbo.orders.region shop.dbo.orders.id shop.dbo.orders.total";
+
+    [Theory]
+    [InlineData("UPDATE orders SET | FROM crm.dbo.orders", "id total")]
+    [InlineData("UPDATE orders SET total = | FROM crm.dbo.orders", Both2)]
+    [InlineData("DELETE orders FROM crm.dbo.orders WHERE |", Both2)]
+    [InlineData("UPDATE o SET | FROM crm.dbo.orders o", "id region")]
+    [InlineData("UPDATE orders SET | FROM dbo.orders", "id total")]
+    [InlineData("UPDATE orders SET | FROM LINK.shop.dbo.orders", "id total")]
+    [InlineData("UPDATE orders SET total = | FROM LINK.shop.dbo.orders", "dbo.orders.id dbo.orders.total")]
+    [InlineData("SELECT * FROM orders JOIN LINK.shop.dbo.orders ON |", "dbo.orders.id dbo.orders.total")]
+    [InlineData("SELECT * FROM LINK.shop.dbo.orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)", "orders.id orders.total")]
+    [InlineData("SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM LINK.shop.dbo.orders WHERE |)", "dbo.orders.id dbo.orders.total")]
+    [InlineData("SELECT shop.dbo.orders.| FROM orders, LINK.shop.dbo.orders", "id total")]
+    [InlineData("SELECT LINK.shop.dbo.orders.| FROM orders, LINK.shop.dbo.orders", "")]
+    [InlineData("SELECT LINK.shop.dbo.orders.| FROM orders", "")]
+    public void Targets_and_linked_servers(string sql, string columns) =>
+        Assert.Equal(columns, string.Join(' ', Columns("tsql", sql)));
 
     [Theory]
     [InlineData("LINK.crm.dbo.leads")]

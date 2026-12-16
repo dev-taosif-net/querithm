@@ -1674,15 +1674,18 @@ class Analyzer {
     const aliasSet = new Set<string>();
     for (const r of refs) if (r.alias) aliasSet.add(this.nameKey(r.alias, r.aliasQuoted));
     const out: TableInScope[] = [];
-    const seen = new Set<string>();
+    /** Key → its place in `out`. */
+    const seen = new Map<string, number>();
     for (const r of refs) {
       if ((r.role === "update" || r.role === "delete") && r.schema === undefined && !r.alias && aliasSet.has(this.nameKey(r.name, r.quoted))) continue;
       const key = `${this.nameKey(r.database ?? "", r.databaseQuoted)}.${this.nameKey(r.schema ?? "", r.schemaQuoted)}.${this.nameKey(r.name, r.quoted)}|${this.nameKey(r.alias ?? "", r.aliasQuoted)}`
         + (r.quoted ? `|"${r.name}` : "");
-      if (seen.has(key)) continue;
-      seen.add(key);
+      // The same table in a subquery and around it is one entry, the inner one: the nearest is what a name means.
+      const at = r.scopeOpen !== undefined ? depth.get(r.scopeOpen) ?? 0 : undefined;
+      const known = seen.get(key);
+      if (known !== undefined && (at ?? 0) <= (out[known].depth ?? 0)) continue;
       const t: TableInScope = { name: r.name, isCte: r.isCte, isDerived: r.isDerived, offset: r.offset };
-      if (r.scopeOpen !== undefined) t.depth = depth.get(r.scopeOpen) ?? 0;
+      if (at !== undefined) t.depth = at;
       if (r.schema !== undefined) t.schema = r.schema;
       if (r.database !== undefined) t.database = r.database;
       if (r.alias !== undefined) t.alias = r.alias;
@@ -1713,6 +1716,8 @@ class Analyzer {
         const extra = this.starExtra.get(star);
         if (extra) t.starExtra = extra;
       }
+      if (known !== undefined) { out[known] = t; continue; }
+      seen.set(key, out.length);
       out.push(t);
     }
     return out;

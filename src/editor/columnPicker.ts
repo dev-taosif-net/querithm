@@ -4,7 +4,7 @@
 import type { Dialect, SnapColumn } from "../ipc/contract";
 import type { SchemaIndex, TableInScope } from "./completion/types";
 import { scan } from "./completion/scanner";
-import { objectPath, sharedNames, synonymTarget, tableHit } from "./completion/schemaIndex";
+import { objectPath, scopeNames, synonymTarget, tableHit } from "./completion/schemaIndex";
 import { quoteIdentifier } from "./completion/quoteIdentifier";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { DIALECTS, nameKey } from "../engines";
@@ -57,13 +57,14 @@ export function columnChoices(text: string, offset: number, dialect: Dialect, sc
     return columns.length ? { title: `Columns of ${path}`, groups: [{ label: path, columns }] } : null;
   }
 
-  // Two tables of one name, unaliased: each by its full name, the short one is ambiguous.
-  const full = sharedNames(schema, ctx.tablesInScope, (t) => tableHit(schema, t));
+  // A table whose short name means another source goes by its full name, or is left out where it has none.
+  const full = scopeNames(schema, ctx.tablesInScope, (t) => tableHit(schema, t), dialect);
   const tables = ctx.tablesInScope.filter((t) => !t.isCte && !t.isDerived).slice(0, MAX_TABLES);
   const groups: PickerGroup[] = [];
   const qualifyAll = ctx.tablesInScope.length > 1;
   const seen = new Set<string>();
   for (const t of tables) {
+    if (full.get(t) === null) continue;
     const found = tableHit(schema, t);
     // A synonym's columns are its target's (SQL Server, Oracle), as completion lists them.
     const obj = found && synonymTarget(found.idx, found.obj);

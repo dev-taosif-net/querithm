@@ -127,6 +127,15 @@ public sealed class PgCompletionRules
     /// <summary>How a script names a table in another database of the connection (completion Phase 2 C6).</summary>
     public OtherDatabaseNames OtherDatabases { get; init; }
 
+    /// <summary>
+    /// <c>schema.name.column</c> also means a table whose alias is <c>name</c> in that schema: SQLite (run on the engine,
+    /// NestedNameTests), MySQL and ClickHouse by their name resolution; Oracle is not known, and counts as if.
+    /// </summary>
+    public bool AliasHasSchema { get; init; }
+
+    /// <summary>A table answers to its own name beside its alias (ClickHouse).</summary>
+    public bool AliasedKeepsName { get; init; }
+
     /// <summary>SQLite's <c>INSERT OR …</c> / <c>UPDATE OR …</c> conflict clause.</summary>
     public bool OrConflictClause { get; init; }
 

@@ -199,26 +199,55 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
     }
 
     /// <summary>
-    /// The full names of the unaliased relations among <paramref name="visible"/> whose short name does not mean them:
-    /// another relation of the name stands at their FROM level (<c>FROM orders, crm.orders</c>: <c>orders.id</c> is
-    /// ambiguous) or at one further in, which hides it. Their columns are written <c>shop.orders.id</c> and
-    /// <c>crm.orders.id</c> and never mix (each engine takes them; tier 1: sharedNames). The same relation in a subquery and
-    /// around it is one name for one table: it stays short.
+    /// How each source the cursor sees is named where its short name (<see cref="Source.Label"/>) does not mean it, because
+    /// another source of that name stands at its FROM level (<c>FROM orders, crm.orders</c>: <c>orders.id</c> is ambiguous)
+    /// or at one further in, which hides it: its full name in parts (<c>crm.orders.id</c>; each engine takes it), or null
+    /// where it has none — an alias, a CTE, a derived table, or a full name that means another source too. A null one's
+    /// columns cannot be written, so they are not offered. The same relation in a subquery and around it is one name for one
+    /// table: it stays short and is not listed here. Tier 1: scopeNames (schemaIndex.ts).
     /// </summary>
-    public Dictionary<Source, string[]> SharedNames(List<Source> visible)
+    public Dictionary<Source, string[]?> ScopeNames(List<Source> visible, Scope scope)
     {
-        var result = new Dictionary<Source, string[]>();
+        var result = new Dictionary<Source, string[]?>();
         if (visible.Count < 2) return result;
-        foreach (var group in visible.Where(s => s is { Kind: SourceKind.Relation, Alias: null, Remote: false } && s.Name.Length > 0).GroupBy(s => s.Name, PgCompletionRules.Current.RelationNames))
+        var rules = PgCompletionRules.Current;
+        var names = rules.RelationNames;
+        bool IsCte(Source s) => s is { Kind: SourceKind.Relation, Schema: null } && scope.CteAt(s.Name, s.Offset) != null;
+        bool Real(Source s) => s is { Kind: SourceKind.Relation, Remote: false } && !IsCte(s);
+        static string Written(Source s) => $"{s.Database}.{s.Schema}.{s.Name}{(s.Remote ? "@" : "")}";
+        // What answers to each name: every source by its short one, and where the dialect keeps it, an aliased table's own.
+        var answers = visible.Where(s => s.Label.Length > 0).Select(s => (Name: s.Label, Source: s))
+            .Concat(rules.AliasedKeepsName ? visible.Where(s => s.Alias != null && Real(s) && !names.Equals(s.Alias, s.Name)).Select(s => (s.Name, Source: s)) : []);
+        foreach (var group in answers.GroupBy(x => x.Name, x => x.Source, names))
         {
-            var found = group.Select(s => (Source: s, At: Locate(s.Database, s.Schema, s.Name))).ToList();
-            if (found.Count < 2) continue;
-            var apart = found.Any(f => f.At is { } a && !ReferenceEquals(a.In, schema));
-            static string Written(Source s) => s.Database + "." + s.Schema;
-            foreach (var (s, at) in found)
-                if (at is { } a && found.Any(f => !ReferenceEquals(f.Source, s) && f.Source.ScopeStart >= s.ScopeStart && f.Source.ScopeEnd <= s.ScopeEnd
-                        && (f.At is { } b ? !ReferenceEquals(a.Object, b.Object) : Written(f.Source) != Written(s))))
-                    result[s] = [.. apart && a.Object.Schema != a.In.Snapshot.Database ? new[] { a.In.Snapshot.Database } : [], a.Object.Schema, a.Object.Name];
+            var list = group.ToList();
+            if (list.Count < 2) continue;
+            var found = list.ToDictionary(s => s, s => Real(s) ? Locate(s.Database, s.Schema, s.Name) : null);
+            bool Same(Source a, Source b)
+            {
+                if (a.Kind != SourceKind.Relation || b.Kind != SourceKind.Relation || IsCte(a) != IsCte(b)) return false;
+                return (found[a], found[b]) switch
+                {
+                    ({ } x, { } y) => ReferenceEquals(x.Object, y.Object),
+                    (null, null) => names.Equals(Written(a), Written(b)),
+                    _ => false, // one of them is not known (a database not read yet): another table
+                };
+            }
+            static bool Within(Source r, Source s) => r.ScopeStart >= s.ScopeStart && r.ScopeEnd <= s.ScopeEnd;
+            List<Source> Rivals(Source s) => [.. list.Where(r => !ReferenceEquals(r, s) && Within(r, s) && !Same(s, r))];
+            var apart = list.Any(s => s.Alias == null && found[s] is { } f && !ReferenceEquals(f.In, schema));
+            foreach (var s in list)
+            {
+                if (!names.Equals(s.Label, group.Key) || result.ContainsKey(s)) continue;
+                var rivals = Rivals(s);
+                if (rivals.Count == 0) continue;
+                // The same relation further in keeps the short name: its columns are listed there, not under a second name here.
+                if (list.Any(r => Within(r, s) && !Within(s, r) && names.Equals(r.Label, group.Key) && Same(s, r) && Rivals(r).Count == 0)) { result[s] = null; continue; }
+                if (found[s] is not { } at || s.Alias != null
+                    || rules.AliasHasSchema && rivals.Any(r => r.Alias != null && found[r] is { } f && ReferenceEquals(f.In, at.In) && f.Object.Schema == at.Object.Schema))
+                    result[s] = null;
+                else result[s] = [.. apart && at.Object.Schema != at.In.Snapshot.Database ? new[] { at.In.Snapshot.Database } : [], at.Object.Schema, at.Object.Name];
+            }
         }
         return result;
     }

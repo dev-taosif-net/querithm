@@ -196,6 +196,19 @@ export function tableOf(
   return own && { obj: own, idx };
 }
 
+/** The connection's other databases these tables may be of, as it names them (SchemaIndex.namesDatabases). */
+export function databasesNamed(idx: SchemaIndex, tables: readonly TableInScope[]): string[] {
+  const out = new Set<string>();
+  for (const t of tables) {
+    const name = t.database ?? t.schema;
+    if (!name || t.isCte || t.isDerived || t.remote) continue;
+    const read = foldIdentifier(name, !!(t.database ? t.databaseQuoted : t.schemaQuoted), knownDialect(idx.dialect));
+    const db = idx.databases.find((x) => sameSchema(idx, x, read));
+    if (db !== undefined && !sameSchema(idx, db, idx.database)) out.add(db);
+  }
+  return [...out];
+}
+
 /** tableOf's hit, where a schema not read yet says nothing (hover, the column picker, `*` expansion). */
 export function tableHit(idx: SchemaIndex | null, t: TableInScope, kinds?: ReadonlySet<ObjectKind>): TableHit | undefined {
   const r = tableOf(idx, t, kinds);
@@ -208,31 +221,55 @@ export function objectPath(idx: SchemaIndex | null, at: SchemaIndex, o: SnapObje
 }
 
 /**
- * The full names, in parts, of the unaliased tables whose short name does not mean them: another table of the name stands
- * at their query level (`orders, crm.orders`: `orders.id` is ambiguous) or at one further in, which hides it. Their
- * columns are written `shop.orders.id` and `crm.orders.id` and never mix (each engine takes them; measured on MySQL,
- * MariaDB and CockroachDB). The same table in a subquery and around it is one name for one table: it stays short.
+ * Dialects whose `schema.name.column` also means a table whose alias is `name` in that schema: SQLite (run on the engine,
+ * NestedNameTests), MySQL and ClickHouse by their name resolution; Oracle is not known, and counts as if.
  */
-export function sharedNames(idx: SchemaIndex | null, tables: TableInScope[], hitOf: (t: TableInScope) => TableHit | undefined): Map<TableInScope, string[]> {
-  const out = new Map<TableInScope, string[]>();
-  if (!idx || tables.length < 2) return out;
+const ALIAS_HAS_SCHEMA: ReadonlySet<Dialect> = new Set<Dialect>(["mySql", "clickHouse", "sqlite", "oracle"]);
+
+/**
+ * How each table in scope is named where its short name (its alias, else its name) does not mean it, because another
+ * source of that name stands at its query level (`orders, crm.orders`: `orders.id` is ambiguous) or at one further in,
+ * which hides it: its full name in parts (`crm.orders.id`; each engine takes it), or null where it has none — an alias, a
+ * CTE, a derived table, or a full name that means another source too. A null one's columns cannot be written, so they are
+ * not offered. Tables that keep their short name are not in the map; so is the same table in a subquery and around it: one
+ * name for one table. Tier 2: PgResolver.ScopeNames, Resolver.Reference.
+ */
+export function scopeNames(idx: SchemaIndex | null, tables: readonly TableInScope[], hitOf: (t: TableInScope) => TableHit | undefined, dialect: Dialect): Map<TableInScope, string[] | null> {
+  const out = new Map<TableInScope, string[] | null>();
+  if (tables.length < 2) return out;
+  const d = knownDialect(dialect);
+  const key = (name: string, quoted?: boolean) => nameKey(name, !!quoted, d, idx?.nameMatch === "exactTables");
+  const ownName = (t: TableInScope) => key(t.name, t.quoted);
+  const short = (t: TableInScope) => (t.alias !== undefined ? key(t.alias, t.aliasQuoted) : ownName(t));
+  const real = (t: TableInScope) => !t.isCte && !t.isDerived;
   const byName = new Map<string, TableInScope[]>();
+  const add = (k: string, t: TableInScope) => { const l = byName.get(k); if (l) l.push(t); else byName.set(k, [t]); };
   for (const t of tables) {
-    if (t.alias !== undefined || t.isCte || t.isDerived) continue;
-    const k = nameKey(t.name, !!t.quoted, idx.dialect, idx.nameMatch === "exactTables");
-    const list = byName.get(k);
-    if (list) list.push(t); else byName.set(k, [t]);
+    add(short(t), t);
+    // ClickHouse: a table answers to its own name beside its alias.
+    if (d === "clickHouse" && real(t) && t.alias !== undefined && ownName(t) !== short(t)) add(ownName(t), t);
   }
-  for (const list of byName.values()) {
+  for (const [k, list] of byName) {
     if (list.length < 2) continue;
-    const hits = list.map(hitOf);
-    const apart = hits.some((h) => h && h.idx !== idx);
-    // Not known (a database not read yet): another table unless it is written the same.
-    const written = (t: TableInScope) => `${t.database ?? ""}.${t.schema ?? ""}`;
-    const differs = (i: number, j: number) => (hits[i] && hits[j] ? hits[i].obj !== hits[j].obj : written(list[i]) !== written(list[j]));
+    const hits = list.map((t) => (real(t) ? hitOf(t) : undefined));
+    // Nothing known of it (a database not read yet, a linked server's table): another table unless it is written the same.
+    const written = (t: TableInScope) => `${t.database ?? ""}.${t.schema ?? ""}.${ownName(t)}${t.remote ? "@" : ""}`;
+    const same = (i: number, j: number) => {
+      const a = list[i], b = list[j];
+      if (a.isDerived || b.isDerived || a.isCte !== b.isCte) return false;
+      return hits[i] && hits[j] ? hits[i].obj === hits[j].obj : !hits[i] && !hits[j] && written(a) === written(b);
+    };
+    const rivalsOf = (i: number) => list.map((_, j) => j).filter((j) => j !== i && (list[j].depth ?? 0) >= (list[i].depth ?? 0) && !same(i, j));
+    const apart = list.some((t, i) => t.alias === undefined && hits[i] && hits[i].idx !== idx);
     list.forEach((t, i) => {
+      if (short(t) !== k || out.has(t)) return;
+      const rivals = rivalsOf(i);
+      if (!rivals.length) return;
+      // The same table further in keeps the short name: its columns are listed there, not under a second name here.
+      if (list.some((u, j) => (u.depth ?? 0) > (t.depth ?? 0) && short(u) === k && same(i, j) && !rivalsOf(j).length)) { out.set(t, null); return; }
       const h = hits[i];
-      if (h && list.some((u, j) => j !== i && (u.depth ?? 0) >= (t.depth ?? 0) && differs(i, j))) out.set(t, [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
+      const taken = h && ALIAS_HAS_SCHEMA.has(d) && rivals.some((j) => list[j].alias !== undefined && hits[j]?.idx === h.idx && hits[j]?.obj.schema === h.obj.schema);
+      out.set(t, !h || t.alias !== undefined || taken ? null : [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
     });
   }
   return out;

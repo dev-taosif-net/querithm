@@ -76,12 +76,12 @@ last.
   db.public.t; measured on v26.2.13) offer their columns in every slot, and in hover, go to definition, the column picker,
   `*` expansion and the VALUES hint (`tableOf`, `src/editor/completion/schemaIndex.ts`; `PgResolver.Locate`). PostgreSQL
   refuses such names, Oracle has database links, and SQLite and DuckDB attach files no snapshot lists: nothing is offered,
-  where tier 2 gave a three-part name this database's table before. Two unaliased tables of one name are written by their
-  full names, so their columns never mix; a SQL Server linked server's table (four parts) offers nothing. Tier 1 starts the read (`otherDatabase`, `src/store/snapshots.ts`): once, only
+  where tier 2 gave a three-part name this database's table before. A source whose name another one
+  hides is written by its full name, or left out where it has none (a CTE, an alias), in both tiers the same way; a SQL Server linked server's table (four parts) offers nothing. Tier 1 starts the read (`otherDatabase`, `src/store/snapshots.ts`): once, only
   with a session open on the server, two at a time, retried with `ensure`'s waits; the list says "Columns of otherdb load
-  after its schema is read", or why they could not be read, and fills in when the snapshot arrives. At most eight are held. Tier 2 reads only
+  after its schema is read", or why they could not be read, and fills in when the snapshot arrives. At most eight of a connection are in use at a time. Tier 2 reads only
   snapshots the cache holds. Kept 30 minutes after the last use (ARCHITECTURE §16 "Tables in another database"). Tests:
-  `otherDatabase.test.ts` (44), `snapshots.otherDatabase.test.ts` (13), `OtherDatabaseCompletionTests` (54), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
+  `otherDatabase.test.ts` (58), `snapshots.otherDatabase.test.ts` (17), `OtherDatabaseCompletionTests` (67), `nestedNames.test.ts` / `NestedNameTests` (random nested statements, nine engines, both tiers), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
   CockroachDB; the SQL Server case is not run ([OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). §14 #4b fixture,
   old and new code alternating: medians 0.2–4.3 ms before, 0.2–4.0 ms after.
 
