@@ -2,13 +2,15 @@
 import type { CompletionItem, CompletionKind, Dialect, Engine } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { applyKeywordCase, complete, keywordCaseEdit, resolveObjectAt, useBefore } from "./completion";
-import type { SchemaIndex, Tier1Item } from "./completion/types";
+import type { SchemaIndex } from "./completion/types";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
-import { expressionStartsAt } from "./completion/expressionStart";
-import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./completion/complete";
-import { getStream, isNameChar, isSpace, retainTokenStreams, withLexOptions, type Token } from "./completion/lexer";
+import { closeQuoteOf } from "./completion/complete";
+import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
+import {
+  TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
+  offersSnippets, opensList, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
+} from "./completion/list";
 import { prefixHash, tailHash } from "./prefixHash";
-import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, bestMatch, sortText } from "./completion/rank";
 import { lastStartingBefore } from "./completion/scanner";
 import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
@@ -30,6 +32,8 @@ import { columnLines, columnsTable, commentLine, mdCode, mdFence, objectExtras, 
 import { fkReference } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
+
+export { BRACKET_NAMES, closesOwnName, dollarWordStart, holdsInOrder, inDollarBody, wordEndAt } from "./completion/list";
 
 export interface DocContext {
   tabId: string;
@@ -124,8 +128,6 @@ export function schemaParam(profileId: string | null | undefined): { schema?: st
 interface Tier2Entry { base: string; typed: string; items: CompletionItem[] }
 const tier2Cache = new Map<string, Tier2Entry>();
 const TIER2_CACHE_MAX = 8;
-/** The sidecar's cap on one answer (CompletionFilter.MaxItems). */
-const TIER2_CAP = 500;
 /**
  * Per model: its debounce timer, the request in flight, and the newest request (an older answer is never cached over it).
  * A request in flight also serves the longer word typed meanwhile, so `listed` follows the keystrokes: whether the list
@@ -155,9 +157,6 @@ export function tier2Key(model: monaco.editor.ITextModel, ctx: DocContext, text:
   const tail = tailHash(text, tailStart, tailEnd);
   return [String(model.uri), ctx.profileId ?? "", ctx.database ?? "", ctx.sessionId ?? "", ctx.snapVersion ?? 0, ctx.dialect, wordStart, prefixHash(model, text, wordStart), tail].join("|");
 }
-
-const covers = (askedFor: string, items: CompletionItem[], typed: string) =>
-  askedFor === typed || (items.length < TIER2_CAP && typed.startsWith(askedFor));
 
 function cacheTier2(base: string, typed: string, items: CompletionItem[]) {
   const k = `${base}\u001f${typed}`;
@@ -303,31 +302,6 @@ export function cursorInWord(editor: monaco.editor.ICodeEditor, model: monaco.ed
 }
 
 /**
- * Whether `label` holds the characters of `word` in order, ignoring case, as the rows Monaco's fuzzy filter still shows
- * for the word do (`OrderDetail` for `odl`), or with one pair of neighbouring characters swapped (a typo), as Monaco's
- * graceful filter tries (filters.js `fuzzyScoreWithPermutations`: words of three characters or more, never the first
- * character, the first six positions).
- */
-export function holdsInOrder(label: string, word: string): boolean {
-  const l = label.toLowerCase(), w = word.toLowerCase();
-  const inOrder = (p: string) => {
-    let at = 0;
-    for (let i = 0; i < p.length; i++) {
-      at = l.indexOf(p[i], at) + 1;
-      if (!at) return false;
-    }
-    return true;
-  };
-  if (inOrder(w)) return true;
-  if (w.length < 3) return false;
-  const tries = Math.min(7, w.length - 1);
-  for (let p = 1; p < tries; p++) {
-    if (w[p] !== w[p + 1] && inOrder(w.slice(0, p) + w[p + 1] + w[p] + w.slice(p + 2))) return true;
-  }
-  return false;
-}
-
-/**
  * A request in flight for a shorter form of `typed` at `base` serves this word too: it takes the word's `listed` (whether
  * the list provided for it had rows to show). True when there is one; scheduleTier2 then sends nothing. A word answered
  * from the cache calls this too (L32): the shorter word's request is still out, and with the older `listed` its answer
@@ -460,121 +434,23 @@ function screenReaderOn(): boolean {
   }
 }
 
-function toMonaco(item: Tier1Item | CompletionItem, range: monaco.IRange | monaco.languages.CompletionItemRanges, tier: 1 | 2, usageScope?: [string, string]): monaco.languages.CompletionItem {
-  const out = toMonacoItem(item, range, tier, usageScope);
-  if ("resolveDocumentation" in item && item.resolveDocumentation && !item.documentation) lazyDocs.set(out, item.resolveDocumentation);
-  return out;
-}
-
-function toMonacoItem(item: Tier1Item | CompletionItem, range: monaco.IRange | monaco.languages.CompletionItemRanges, tier: 1 | 2, usageScope?: [string, string]): monaco.languages.CompletionItem {
-  return {
-    // An object shows its bare name, its schema leading the description on the right (§9); `label` stays its identity.
-    label: { label: ("display" in item && item.display) || item.label, description: item.detail ?? undefined },
-    kind: kindMap[item.kind] ?? monaco.languages.CompletionItemKind.Text,
-    detail: item.detail ?? undefined,
-    documentation: item.documentation ? untrusted(item.documentation) : undefined,
-    insertText: item.insertText ?? (item.kind === "keyword" ? keywordText(item.label) : item.label),
-    insertTextRules: item.isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
-    sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
-    filterText: "filterText" in item ? (item.filterText ?? undefined) : undefined,
+function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.CompletionItemRanges, usageScope?: [string, string]): monaco.languages.CompletionItem {
+  const out: monaco.languages.CompletionItem = {
+    label: { label: row.label, description: row.description },
+    kind: kindMap[row.kind] ?? monaco.languages.CompletionItemKind.Text,
+    detail: row.detail,
+    documentation: row.documentation ? untrusted(row.documentation) : undefined,
+    insertText: row.insertText,
+    insertTextRules: row.isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
+    sortText: row.sortText,
+    filterText: row.filterText,
     range,
-    command: "action" in item && item.action === "pickColumns"
+    command: row.pickColumns
       ? { id: "querithm.pickColumns", title: "Pick columns…" }
-      : { id: "querithm.noteUsage", title: "", arguments: ["usageKey" in item && item.usageKey ? item.usageKey : item.label, ...(usageScope ?? [])] },
+      : { id: "querithm.noteUsage", title: "", arguments: [row.usageKey, ...(usageScope ?? [])] },
   };
-}
-
-/** Dialects where `[x]` is a delimited name, so a typed `[` may start one (the completion trigger). */
-export const BRACKET_NAMES: ReadonlySet<string> = new Set(["tsql", "sqlite"]);
-
-/** Clauses whose next word is an object name: a list opened by typing a space there is wanted (`FROM |`). */
-const SPACE_TRIGGER_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", "exec", "use"]);
-
-/**
- * Clauses where a typed space opens the list where a value expression starts (`WHERE |`, `AND |`, `ON |`,
- * `ORDER BY |`, `SELECT a, |`): the columns of the tables in scope (owner report 2026-12-14). Not VALUES, EXEC
- * arguments or DECLARE: a literal or a new name goes there.
- */
-const EXPRESSION_CLAUSES = new Set(["select", "where", "on", "having", "groupBy", "orderBy", "set", "insertColumns"]);
-
-/**
- * A list opened by a typed space or comma with nothing typed yet is shown where an object name comes next (`FROM |`),
- * and, on a space, where a value expression starts (`WHERE |`, `AND |`, `SELECT a, |`; expressionStart.ts). After an
- * operand (`FROM t o |`, `WHERE a |`) a keyword or an operator comes next: no list. Such a list has no focused row
- * (`suggest.selectionMode: "never"`), so Enter still starts a new line; Ctrl+Space and typing a letter open the list
- * anywhere. `startsExpression` is asked last, and only then (it reads the tokens before the caret).
- */
-export function wantsList(trigger: monaco.languages.CompletionContext | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string } }, startsExpression: () => boolean): boolean {
-  if (!trigger || trigger.triggerKind !== monaco.languages.CompletionTriggerKind.TriggerCharacter) return true;
-  if (trigger.triggerCharacter !== " " && trigger.triggerCharacter !== ",") return true;
-  if (ctx.prefix || ctx.qualifier !== undefined) return true;
-  // A context-breadth slot (`DROP VIEW |`, `COLLATE |`, `SET |`) has its own list; "none" is a new name.
-  if (ctx.special) return ctx.special.kind !== "none";
-  if (trigger.triggerCharacter !== " " || ctx.slot !== undefined) return false;
-  if (SPACE_TRIGGER_CLAUSES.has(ctx.clause)) return true;
-  return EXPRESSION_CLAUSES.has(ctx.clause) && startsExpression();
-}
-
-/** Merge key: one entry per name and kind family, so a column `Count` and the function COUNT both stay (§9). */
-function mergeKey(kind: CompletionKind, label: string): string {
-  const family = kind === "table" || kind === "view" || kind === "cte" || kind === "tempTable" || kind === "synonym" || kind === "tableFunction" ? "rel"
-    : kind === "proc" || kind === "func" ? "call" : kind;
-  return `${family}|${label.toLowerCase()}`;
-}
-
-/**
- * End of the name the cursor is in, so accepting replaces all of it (`Cust|omerId` → `CustomerId`, not
- * `CustomerIdomerId`). Inside an opened quote (`open` = `[`, `"` or a backtick) the name runs to its closing quote on
- * the same line, which is replaced too; without one, to the end of the word. `quotedEnd`: where the lexer's token of
- * that quoted name ends (-1: unknown, or not closed), so a doubled closing quote inside it (`[a]]b]`) stays in it (L8).
- */
-export function wordEndAt(text: string, offset: number, open = "", quotedEnd = -1): number {
-  if (open && quotedEnd >= offset && quotedEnd - offset <= 256) {
-    let lineBreak = false;
-    for (let e = offset; e < quotedEnd && !lineBreak; e++) lineBreak = text[e] === "\n" || text[e] === "\r";
-    if (!lineBreak) return quotedEnd;
-  } else if (open) {
-    const close = closeQuoteOf(open);
-    for (let e = offset; e < text.length && e - offset < 256; e++) {
-      const c = text[e];
-      if (c === "\n" || c === "\r") break;
-      if (c === close) return e + 1;
-    }
-  }
-  let end = offset;
-  while (end < text.length && /[\p{L}\p{N}_$#@]/u.test(text[end])) end++;
-  return end;
-}
-
-/**
- * The closed quoted name `t` the cursor (at `offset`) is in ends at a closing quote of its own. The lexer closes an
- * unclosed name at the next name's opening quote: `"Cust|, "Name"` lexes `"Cust, "` as one name, `[Cust|, [Name]` as
- * `[Cust, [Name]`. A bracketed name: not its own when a `[` lies between the cursor and the `]` (the next name's
- * opening). A `"…"` or `` `…` `` name: not its own when a name follows that quote glued (it opens one: `"Name"`) and a
- * list or statement sign, a space or an operator other than `-` lies between. A closed name may hold `-`, `(` or `,`
- * itself (`[E|-mail]`, `"e|-mail"`, `"e|(x)"`): those were taken for the sign of an unclosed one, and the item replaced
- * the name up to the cursor only (`[Email]-mail]`, OPEN-ITEMS 2026-12-08). `[Order| Details]` and `[a|]]b]` (a doubled
- * quote) end at their own.
- */
-export function closesOwnName(text: string, offset: number, t: Token, dialect: Dialect): boolean {
-  if (t.open || t.end - 1 <= offset) return true;
-  if (t.end - offset > 256) return false; // as wordEndAt: a quote that far is not this name's
-  const close = text[t.end - 1];
-  const between = text.slice(offset, t.end - 1);
-  if (close === "]") return !between.includes("[");
-  // The closing quote opens the next name when a plain name is glued to it and the same quote follows that name
-  // (`"Cust|, "Name"`, `"Cust|, upper("x")`), as wordSpanAt reads a leftover quote; otherwise it closes this one (a
-  // keyword or `@` glued to it: `"Order| Details"AS"x"`, Oracle `"My| Table"@remote`).
-  const code = getStream(text, dialect).code;
-  const next = code[lastStartingBefore(code, t.end) + 1];
-  if (!next || next.start !== t.end || next.kind !== "ident" || text[next.end] !== close) return true;
-  for (let i = 0; i < between.length; i++) {
-    const ch = between[i];
-    // A doubled quote is the name's own character (`"a""b"`).
-    if (ch === close && between[i + 1] === close) { i++; continue; }
-    if (ch === close || ",;()+*/=<>|&!%^~'".includes(ch) || isSpace(ch.charCodeAt(0))) return false;
-  }
-  return true;
+  if (row.resolveDocumentation && !row.documentation) lazyDocs.set(out, row.resolveDocumentation);
+  return out;
 }
 
 /**
@@ -618,6 +494,14 @@ export function schemaAtOffset(ctx: DocContext, text: string, offset: number): S
   return used ? used.schema : ctx.schema;
 }
 
+/** The character whose typing asked for the list; undefined for a letter or Ctrl+Space. */
+const typedTrigger = (trigger: monaco.languages.CompletionContext | undefined): string | undefined =>
+  trigger?.triggerKind === monaco.languages.CompletionTriggerKind.TriggerCharacter ? trigger.triggerCharacter ?? "" : undefined;
+
+/** list.ts opensList on Monaco's trigger. */
+export const wantsList = (trigger: monaco.languages.CompletionContext | undefined, ctx: Parameters<typeof opensList>[1], startsExpression: () => boolean): boolean =>
+  opensList(typedTrigger(trigger), ctx, startsExpression);
+
 function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Position, trigger?: monaco.languages.CompletionContext): monaco.languages.CompletionList {
   navigated.delete(model); // Monaco asks again: the list it shows next is focused anew anyway
   statusOnTop.delete(model); // set again below when this list holds the status row
@@ -651,130 +535,32 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
     return inDollarBody(text, offset, ctx.dialect) ? dollarBodyCompletion(model, ctx, text, offset, position) : { suggestions: [] };
   }
   if (result.context.inNumber) return { suggestions: [] };
-  // In a `$$` body the outer text holds the body as one string: its own text is read there (as tier 1 did).
-  const startsExpression = () => {
-    const b = result.context.body;
-    return b ? expressionStartsAt(b.text, offset - b.base, ctx.dialect) : expressionStartsAt(text, offset, ctx.dialect);
-  };
-  if (!wantsList(trigger, result.context, startsExpression)) return { suggestions: [], incomplete: true };
-  // In a routine body tier 2 answers `$1` and `"Quoted"`: the range must cover a typed `$` or opening `"` too. The body
-  // tier 1 read (result.context.body) is the one used: no second slice of it per keystroke (R4).
-  const read = result.context.body;
-  const body = read ? { start: read.base, end: read.base + read.text.length } : dollarBody(text, offset, ctx.dialect);
-  // An opened quote (`[Ord|`, `"Ord|`) is replaced with the item's fully quoted name, its closing quote included. In a
-  // routine body it is read on the body's own tokens, as tier 1 reads it: the outer text holds the body as one string,
-  // so no quote was seen there and `"Order|Arc"` became `"OrderArchive"Arc"` (M15).
-  const region = read ? { text: read.text, offset: offset - read.base, base: read.base } : body ? sqlRegionAtOffset(text, offset, ctx.dialect) : { text, offset, base: 0 };
-  const quoted = openQuoteToken(region.text, result.context.prefixStart - region.base, ctx.dialect);
-  const open = quoted ? region.text[quoted.start] : "";
-  const startOffset = open ? result.context.prefixStart - 1
-    : body ? Math.min(result.context.prefixStart, dollarWordStart(text, offset, body.start, body.end, read?.text)) : result.context.prefixStart;
-  const start = model.getPositionAt(startOffset);
-  // A quoted name closed by the next name's opening quote (`"Cust|, "Name"` lexes `"Cust, "` as one name) is replaced
-  // up to the word only: its "closing" quote is not its own (R3-4).
-  const ownClose = !!quoted && !quoted.open && closesOwnName(region.text, region.offset, quoted, ctx.dialect);
-  const wordEnd = quoted && !ownClose ? wordEndAt(text, offset) : wordEndAt(text, offset, open, ownClose ? quoted!.end + region.base : -1);
-  const end = model.getPositionAt(wordEnd);
+  if (!listOpensAt(typedTrigger(trigger), result, text, offset, ctx.dialect)) return { suggestions: [], incomplete: true };
+  const word = wordRange(text, offset, ctx.dialect, result.context);
+  const start = model.getPositionAt(word.start);
+  const end = model.getPositionAt(word.end);
   const insert = new monaco.Range(start.lineNumber, start.column, position.lineNumber, position.column);
   const range = { insert, replace: new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column) };
-  const baseKey = tier2Key(model, ctx, text, startOffset, wordEnd, Math.max(wordEnd, result.context.statementEnd));
-  const merged = new Map<string, monaco.languages.CompletionItem>();
-  // Tier 1 already matched (prefix, camel hump, substring) and ranked these items. Monaco sorts by its own fuzzy score
-  // first and uses sortText only for ties, which put `ORDER BY` above `OrderId` for `ORD` and dropped `tblmenu` for
-  // `menu`. A filter text that starts with what was typed gives every tier-1 item the same score, so tier 1's order
-  // holds. (The text typed includes an opened quote: the range starts there.)
-  const typed = text.slice(startOffset, offset);
-  // Only a word tier 1 read (or an opened quote) goes in front: a `$` typed in a routine body (`RETURN $|`) is no part of
-  // tier 1's word, and with it every keyword's filter text matched it, so the list kept them all and accepting one
-  // removed the `$` (H12).
-  const typedWord = result.context.prefix || open ? typed : "";
-  // Tier-1 items built from a snapshot object: their description (schema, columns, rows) is kept over tier 2's.
-  const described = new Set<string>();
-  for (const i of result.items) {
-    const item = toMonaco(i, range, 1, scope);
-    if (typedWord) item.filterText = monacoFilterText(typedWord, i);
-    const k = mergeKey(i.kind, i.label);
-    merged.set(k, item);
-    if (i.schemaObject) described.add(k);
-  }
+  const baseKey = tier2Key(model, ctx, text, word.start, word.end, Math.max(word.end, result.context.statementEnd));
+  const typed = text.slice(word.start, offset);
   // The sidecar sends at most TIER2_CAP items, those matching the word (CompletionFilter): a word no cached answer covers
   // asks again, and the newest answer at this place is shown meanwhile (lookupTier2).
-  // A context-breadth slot is tier 1's alone: tier 2 reads none of them and would add expression items (functions,
-  // columns) where only a date part, a hint or an object of one kind fits (completion audit Phase 1 item 5).
-  const sp = result.context.special;
-  const special = sp !== undefined && !(sp.kind === "objects" && sp.tier2);
-  const { exact, stale } = special ? { exact: undefined, stale: undefined } : lookupTier2(baseKey, typed.toLowerCase());
-  const t2 = exact ?? stale;
-  const ask = !exact && !special;
-  // Whether Monaco may have a row to show for the word before the answer asked for below: an older answer's items that do
-  // not match the word (`v`'s 500 under `v_smoke`) are in `merged`, but Monaco filters them out and closes the list.
-  const word = result.context.prefix;
-  // The word Monaco filters on is the range's text: tier 1's word, or a `$` typed in a routine body that tier 1's word
-  // leaves out (`RETURN $|`, L31): no keyword holds a `$`, so Monaco shows none of tier 1's items there.
-  const shownWord = typedWord ? word : typed;
-  let listed = shownWord === word ? result.items.length > 0 : result.items.some((i) => holdsInOrder(i.label, shownWord));
-  if (t2) {
-    // Merge by name and kind (§9). A name tier 1 already offers keeps tier 1's insert text, which follows the
-    // dialect's quoting rules (a reserved word delimited, an alias as written); tier 2 refines the detail — except
-    // for a table, view or routine, whose tier-1 description (schema, columns, rows) says more than tier 2's.
-    for (const i of t2) {
-      const k = mergeKey(i.kind, i.label);
-      if (!listed) listed = holdsInOrder(i.label, shownWord);
-      const prev = merged.get(k);
-      if (prev && described.has(k)) continue;
-      const next = toMonaco(i, range, 2, scope);
-      if (open) next.filterText = open + (next.filterText ?? i.label);
-      // An object only tier 2 lists (past tier 1's 500, or a context tier 1 does not read) looks like tier 1's rows.
-      // Not after a typed qualifier: tier 2's bare name there belongs to that schema, not to the default one.
-      // After a USE, tier 2's items are the other database's: described from its schema, never the tab's (review 2026-12-03).
-      const o = !prev && itemSchema && result.context.qualifier === undefined ? objectForItem(itemSchema, i.kind, i.label) : undefined;
-      if (o) {
-        const description = objectDescription(o, rowCounts);
-        next.label = { label: o.name, description };
-        next.detail = description;
-        next.filterText ??= i.label; // Monaco still filters on `schema.name`, as before
-      }
-      if (!prev && (typedWord || (!shownWord && i.kind === "column"))) {
-        // An item only tier 2 offers, matching the word, is ranked like tier 1's (completion audit 2026-11-25, M17):
-        // the same filter text scheme (so Monaco's fuzzy score is equal) and a sort key by how the word matches it, so
-        // a prefix match no longer falls below every tier-1 substring match. Group 4: after tier 1's columns and
-        // objects, before keywords. One that does not match (an older word's answer) keeps Monaco's own filtering.
-        // A key column first (the sidecar's `pk`, OPEN-ITEMS 2026-12-14 (4)), with a word typed or not (`o.|`, a table
-        // the snapshot does not hold yet), one named as typed before it, as tier 1 ranks its own (rank.ts keyRank).
-        const bare = i.label.slice(i.label.lastIndexOf(".") + 1);
-        const m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
-        if (m !== MATCH_NONE) {
-          // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
-          if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
-          const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
-          next.sortText = sortText({ tier: 0, match: m, group: 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
-        }
-      }
-      const out = prev ? { ...prev, detail: next.detail ?? prev.detail, label: { label: (prev.label as monaco.languages.CompletionItemLabel).label, description: i.detail ?? (prev.label as monaco.languages.CompletionItemLabel).description } } : next;
-      const lazy = prev && lazyDocs.get(prev);
-      if (lazy) lazyDocs.set(out, lazy); // the merged copy keeps tier 1's documentation still to build
-      merged.set(k, out);
-    }
-  }
+  const fromTier2 = asksTier2(result.context);
+  const { exact, stale } = fromTier2 ? lookupTier2(baseKey, typed.toLowerCase()) : { exact: undefined, stale: undefined };
+  const ask = !exact && fromTier2;
+  const { rows, listed } = mergeTiers({ text, offset, result, range: word, tier2: exact ?? stale, schema: itemSchema, rowCounts, keywordText });
+  const merged = new Map<string, monaco.languages.CompletionItem>();
+  for (const [k, row] of rows) merged.set(k, toMonaco(row, range, scope));
   const answered = ask ? new Set(merged.keys()) : undefined; // without the snippets and the status row below
-  // Library snippets only where a statement or an expression may start: never where a new name is typed (an alias
-  // after AS, a column definition), in a context-breadth slot, or inside an opened quote, whose name they would replace
-  // (completion audit, low).
-  const nameSlot = result.context.slot === "alias" || result.context.slot === "name";
-  const snippets = nameSlot || open || sp !== undefined ? [] : snippetSuggestions(ctx.dialect, text, result.context.prefixStart, offset, insert);
-  for (const item of snippets) merged.set(`snippet:${item.filterText}`, item);
-  const status = schemaStatusItem(ctx, result.context, text.slice(startOffset, offset), insert);
+  const snippets = offersSnippets(result.context, word) ? librarySnippets(ctx.dialect, text, result.context.prefixStart, offset) : [];
+  for (const row of snippets) merged.set(`snippet:${row.filterText}`, snippetItem(row, insert));
+  const status = schemaStatusItem(ctx, result.context, typed, insert);
   if (status) {
     merged.set("status:", status);
     statusOnTop.add(model);
   }
-  // Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`).
-  const showsSnippet = (s: monaco.languages.CompletionItem) => {
-    const m = bestMatch(word, [s.filterText!]);
-    return m === MATCH_PREFIX || m === MATCH_HUMP;
-  };
-  const shows = listed || !!status || snippets.some(showsSnippet);
-  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, startOffset, shows);
+  const shows = listed || !!status || snippets.some((s) => showsSnippet(s, result.context.prefix));
+  if (answered) scheduleTier2(model, ctx, text, offset, baseKey, answered, word.start, shows);
   else if (exact) noteListed(ctx, baseKey, typed.toLowerCase(), shows);
   return { suggestions: [...merged.values()], incomplete: true };
 }
@@ -817,26 +603,6 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
   };
 }
 
-/** The cursor is inside a `$tag$ … $tag$` body: the only string a PL/pgSQL tier 2 can answer for ('…' and comments never). */
-export function inDollarBody(text: string, offset: number, dialect: Dialect): boolean {
-  return dollarBodyStart(text, offset, dialect) >= 0;
-}
-
-/** Offset just after the opening `$tag$` of the body holding the cursor, or -1 outside one (or without such bodies). */
-function dollarBodyStart(text: string, offset: number, dialect: Dialect): number {
-  return dollarBody(text, offset, dialect)?.start ?? -1;
-}
-
-/** The body holding the cursor: after its opening `$tag$` up to its closing one (the text's end while it is open). */
-function dollarBody(text: string, offset: number, dialect: Dialect): { start: number; end: number } | undefined {
-  if (!DIALECTS[dialect].dollarQuotedBodies) return undefined;
-  const code = getStream(text, dialect).code;
-  const t = code[lastStartingBefore(code, offset)];
-  if (!t || t.kind !== "string" || !t.tag) return undefined;
-  const start = t.start + t.tag, end = t.open ? t.end : t.end - t.tag;
-  return offset >= start && offset <= end ? { start, end } : undefined;
-}
-
 /**
  * Tier 1 reads a PostgreSQL dollar-quoted body as a string; whether it is code (DO / AS $$ … $$) the sidecar's tier 2
  * decides, and it answers nothing for a real string. So the cursor's word is completed from tier 2 alone (§9).
@@ -858,54 +624,18 @@ function dollarBodyCompletion(model: monaco.editor.ITextModel, ctx: DocContext, 
   const listed = !!t2?.some((i) => holdsInOrder(i.label, typed));
   if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start, listed);
   else noteListed(ctx, key, typed.toLowerCase(), listed);
-  return { suggestions: t2 ? t2.map((i) => toMonaco(i, range, 2)) : [], incomplete: true };
+  return { suggestions: t2 ? t2.map((i) => toMonaco(listRow(i, 2, keywordText), range)) : [], incomplete: true };
 }
 
-/**
- * Start of the PostgreSQL token being typed at `offset` inside a routine body, so the completion replaces it whole:
- * an identifier (Unicode letters included), a positional parameter (`$`, `$1`) or an unterminated quoted identifier (`"Li`).
- */
-export function dollarWordStart(text: string, offset: number, bodyStart = 0, bodyEnd = text.length, bodyText?: string): number {
-  // The body's tokens, PostgreSQL's lexer, from the body's start: a `"` inside '…' or a comment is no opened name
-  // (counting quotes on the line put the word's start inside a string literal — completion audit, low), and a line
-  // that begins inside a string or comment opened on an earlier line is read as one (lexing from the line start took
-  // `second'; PERFORM v_x` for a string, so the range was empty — second audit review). The stream is the cached one
-  // tier 1 lexes for the same body (scanBody); `bodyText`, that body's own string, is a cache hit without a compare.
-  const { code, comments } = getStream(bodyText ?? text.slice(bodyStart, Math.max(offset, Math.min(bodyEnd, text.length))), "pg");
-  const rel = offset - bodyStart;
-  const c = comments[lastStartingBefore(comments, rel)];
-  if (c && rel <= c.end) return offset; // in a comment, or right after one
-  const t = code[lastStartingBefore(code, rel)];
-  if (!t || rel > t.end) return offset;
-  switch (t.kind) {
-    case "qident": return t.open || t.end > rel ? bodyStart + t.start : offset; // `"Li`, still open at the cursor
-    case "ident": case "keyword": case "param": return bodyStart + t.start; // a name, `$1` (up to the cursor)
-    // `$` alone: a parameter being typed, unless it closes a dollar-quote tag (`$$`, `$fn$`).
-    case "operator": return t.value === "$" ? bodyStart + t.start : offset;
-    default: return offset;
-  }
-}
-
-/**
- * Library snippets for the tab's dialect (Phase A3), matched by prefix while a word is typed — never after a qualifier
- * (`o.|`). Bodies use Monaco snippet syntax (`${1:name}`). The library loads on first use.
- */
-export function snippetSuggestions(dialect: Dialect, text: string, wordStart: number, offset: number, range: monaco.IRange): monaco.languages.CompletionItem[] {
+/** The library's snippets for the tab's dialect (list.ts snippetRows). The library loads on first use. */
+function librarySnippets(dialect: Dialect, text: string, wordStart: number, offset: number): ListRow[] {
   const lib = useSnippets.getState();
   if (!lib.loaded) void lib.load();
-  if (offset <= wordStart || text[wordStart - 1] === ".") return [];
-  return snippetsFor(lib.snippets, dialect).map((s) => ({
-    label: { label: s.prefix, description: s.title },
-    kind: monaco.languages.CompletionItemKind.Snippet,
-    detail: s.builtIn ? `${s.title} (built-in snippet)` : `${s.title} (snippet)`,
-    documentation: { value: "```sql\n" + s.body + "\n```" },
-    insertText: s.body,
-    insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-    sortText: `9${s.prefix}`,
-    filterText: s.prefix,
-    range,
-  }));
+  return snippetRows(snippetsFor(lib.snippets, dialect), text, wordStart, offset);
 }
+
+/** A library snippet counts no use and replaces only what was typed. */
+const snippetItem = (row: ListRow, range: monaco.IRange): monaco.languages.CompletionItem => ({ ...toMonaco(row, range), command: undefined });
 
 function provideHover(model: monaco.editor.ITextModel, position: monaco.Position): monaco.languages.Hover | null {
   const ctx = docContext(model);
@@ -1060,9 +790,7 @@ export function installProviders() {
   for (const d of DIALECT_LIST) {
     const lang = DIALECTS[d].language;
     monaco.languages.registerCompletionItemProvider(lang, {
-      // `[` opens a bracketed name only where `[x]` is one (SQL Server, SQLite): elsewhere it is an array subscript or a
-      // JSON path (`arr[1]`), and a list opened there took the next Enter (completion audit 2026-11-25, H8).
-      triggerCharacters: BRACKET_NAMES.has(d) ? [".", " ", "@", "(", ",", "["] : [".", " ", "@", "(", ","],
+      triggerCharacters: triggerCharacters(d),
       provideCompletionItems: (model, position, context) => provideCompletion(model, position, context),
       resolveCompletionItem: (item) => resolveCompletionItem(item),
     });
