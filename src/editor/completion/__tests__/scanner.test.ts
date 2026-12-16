@@ -157,6 +157,27 @@ describe("scanner: CTEs, derived tables, subqueries", () => {
   });
 });
 
+describe("scanner: one table at several levels", () => {
+  const scope = (marked: string) => ctxOf(marked).tablesInScope;
+  it("is one entry, the inner one, which keeps where the others stand", () => {
+    const sql = "SELECT 1 FROM a, t WHERE EXISTS (SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t WHERE |))";
+    const t = scope(sql).filter((x) => x.name === "t");
+    expect(t).toHaveLength(1);
+    const at = [...sql.replace("|", "").matchAll(/\bt\b/g)].map((m) => m.index);
+    expect(t[0]).toMatchObject({ depth: 2, offset: at[2] });
+    expect(t[0].merged!.map((m) => m.offset).sort((x, y) => x - y)).toEqual([at[0], at[1]]);
+    expect(t[0].merged!.map((m) => m.depth).sort()).toEqual([0, 1]);
+    expect(scope("SELECT 1 FROM a, t WHERE |").every((x) => x.merged === undefined)).toBe(true);
+    expect(scope("SELECT 1 FROM t, t WHERE |")[0].merged).toBeUndefined(); // not further out
+  });
+  it("is another than a query called like it", () => {
+    const t = scope("SELECT 1 FROM (SELECT 1 AS id) t WHERE EXISTS (SELECT 1 FROM t t WHERE |)");
+    expect(t.map((x) => [x.name, x.alias, x.isDerived])).toEqual(expect.arrayContaining([["t", "t", false]]));
+    expect(t).toHaveLength(2);
+    expect(t.filter((x) => x.isDerived)).toHaveLength(1);
+  });
+});
+
 describe("scanner: identifiers", () => {
   it("bracketed qualifier and table", () => {
     const c = ctxOf("SELECT [o].| FROM [dbo].[Orders] [o]");

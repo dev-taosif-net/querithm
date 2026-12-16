@@ -1786,11 +1786,14 @@ class Analyzer {
     for (const r of refs) {
       if ((r.role === "update" || r.role === "delete") && r.schema === undefined && !r.alias && aliasSet.has(this.nameKey(r.name, r.quoted))) continue;
       const key = `${this.nameKey(r.database ?? "", r.databaseQuoted)}.${this.nameKey(r.schema ?? "", r.schemaQuoted)}.${this.nameKey(r.name, r.quoted)}|${this.nameKey(r.alias ?? "", r.aliasQuoted)}`
-        + (r.quoted ? `|"${r.name}` : "");
+        + (r.quoted ? `|"${r.name}` : "") + (r.isDerived ? "|d" : r.isCte ? "|c" : ""); // a query called like a table is another
       // The same table in a subquery and around it is one entry, the inner one: the nearest is what a name means.
       const at = r.scopeOpen !== undefined ? depth.get(r.scopeOpen) ?? 0 : undefined;
       const known = seen.get(key);
-      if (known !== undefined && (at ?? 0) <= (out[known].depth ?? 0)) continue;
+      if (known !== undefined && (at ?? 0) <= (out[known].depth ?? 0)) {
+        if ((at ?? 0) < (out[known].depth ?? 0)) (out[known].merged ??= []).push({ depth: at ?? 0, offset: r.offset });
+        continue;
+      }
       const t: TableInScope = { name: r.name, isCte: r.isCte, isDerived: r.isDerived, offset: r.offset };
       if (at !== undefined) t.depth = at;
       if (r.schema !== undefined) t.schema = r.schema;
@@ -1824,7 +1827,12 @@ class Analyzer {
         const extra = this.starExtra.get(star);
         if (extra) t.starExtra = extra;
       }
-      if (known !== undefined) { out[known] = t; continue; }
+      if (known !== undefined) {
+        const { depth: d = 0, offset = 0, merged = [] } = out[known];
+        t.merged = [...merged, { depth: d, offset }];
+        out[known] = t;
+        continue;
+      }
       seen.set(key, out.length);
       out.push(t);
     }

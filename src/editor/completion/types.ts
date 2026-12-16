@@ -54,6 +54,8 @@ export interface TableInScope {
    * resolved here.
    */
   remote?: boolean;
+  /** Where the same table stands further out, when this entry stands for those too (scanner.ts tables): each one's depth and offset. */
+  merged?: { depth: number; offset: number }[];
 }
 
 export interface CursorContext {
