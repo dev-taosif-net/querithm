@@ -502,6 +502,9 @@ sealed class PgDocument
             if (key.EndsWith(suffix, StringComparison.Ordinal)) Cache.TryRemove(key, out _);
     }
 
+    /// <summary>Drops every document (tests that need theirs to stay: the cache starts over past <see cref="MaxDocuments"/>).</summary>
+    internal static void ClearCache() => Cache.Clear();
+
     internal static bool IsCached(string docId) => Cache.Keys.Any(k => k.EndsWith("|" + docId, StringComparison.Ordinal));
 
     /// <summary>How many cached documents hold this docId (one per tokenization).</summary>

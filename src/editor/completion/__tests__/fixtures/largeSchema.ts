@@ -1,7 +1,7 @@
 // The §14 #4b schema: 5,000 tables of 21 columns and 3,000 foreign keys, per engine (Oracle folds names to upper case;
 // ClickHouse matches names exactly; TiDB completes with the MySQL dialect, so mySql covers it).
 // Shared by perf.test.ts and the bench's tier-1 metrics (scripts/bench/run.mjs --tier1), so both time the same thing.
-import type { Dialect, SchemaSnapshot } from "../../../../ipc/contract";
+import type { Dialect, SchemaSnapshot, SnapObject } from "../../../../ipc/contract";
 
 export const LARGE_SCHEMA_ENGINES = ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cockroachDb"] as const satisfies readonly Dialect[];
 
@@ -26,3 +26,29 @@ export function largeSchema(d: (typeof LARGE_SCHEMA_ENGINES)[number]): { snapsho
 
 /** The statements #4b completes at their end: object names after FROM (with and without a prefix) and after JOIN. */
 export const LARGE_SCHEMA_STATEMENTS = ["SELECT * FROM ", "SELECT * FROM Tab", "SELECT * FROM Table0001 a JOIN "] as const;
+
+const FIRST = ["customer", "order", "invoice", "payment", "shipment", "product", "supplier", "employee", "account", "ledger", "asset", "region", "store", "campaign", "ticket", "contract", "vendor", "stock", "budget", "audit"];
+const SECOND = ["header", "line", "detail", "history", "status", "type", "address", "contact", "note", "log", "map", "summary", "archive", "staging", "snapshot"];
+
+/**
+ * The §14 #4f schema: 100,000 objects in eight schemas (90,000 tables, 3,000 views, 5,000 procedures, 2,000 functions) and
+ * 30,000 foreign keys, as a schema of that size reaches the webview: names only, `detailCount` in place of the columns.
+ */
+export function hugeSchema(d: (typeof LARGE_SCHEMA_ENGINES)[number], objects = 100_000): { snapshot: SchemaSnapshot; loginSchema: string | null } {
+  const N = (s: string) => (d === "oracle" ? s.toUpperCase() : s);
+  const tables = objects * 0.9;
+  const schemas = [DEFAULT_SCHEMA[d], ...["sales", "hr", "finance", "ops", "archive", "staging", "ref"].map(N)];
+  const name = (i: number, kind = "") => N(`${kind}${FIRST[i % 20]}_${SECOND[Math.floor(i / 20) % 15]}_${String(i).padStart(5, "0")}`);
+  const list: SnapObject[] = [];
+  for (let t = 0; t < tables; t++) list.push({ id: t + 1, schema: schemas[t % 10 < 3 ? 0 : t % 8], name: name(t), kind: "table" });
+  for (let o = 0; o < objects - tables; o++) {
+    const kind = o % 10 < 3 ? "view" : o % 10 < 8 ? "proc" : "func";
+    list.push({ id: tables + o + 1, schema: schemas[o % 8], name: name(o, kind === "view" ? "v_" : kind === "proc" ? "usp_" : "fn_"), kind, ...(kind === "func" ? { returnType: "int" } : {}) });
+  }
+  const fks = Array.from({ length: objects * 0.3 }, (_, i) => ({ name: N(`fk_${i}`), parent: ((i * 3) % tables) + 1, referenced: ((i * 7 + 5) % tables) + 1, columns: [{ parent: N("customer_id"), referenced: N("id") }] }));
+  return { snapshot: { profileId: "p", database: "db", status: "fresh", objects: list, fks }, loginSchema: d === "oracle" ? "APP" : null };
+}
+
+/** The statements #4f completes at their end; `t` is the schema's first table. Lists of names, a JOIN, an expression, a schema's names. */
+export const hugeSchemaStatements = (t: string): string[] =>
+  ["SELECT * FROM ", "SELECT * FROM c", "SELECT * FROM cust", "SELECT * FROM cud", `SELECT * FROM ${t} a JOIN `, `SELECT * FROM ${t} a WHERE `, "SELECT * FROM sales."];

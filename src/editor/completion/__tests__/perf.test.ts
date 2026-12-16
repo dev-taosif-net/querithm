@@ -3,7 +3,7 @@ import { IDX } from "./fixture";
 import { complete } from "../complete";
 import { clearTokenCache, getStream, tokenize } from "../lexer";
 import { semanticSpans } from "../scanner";
-import { LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from "./fixtures/largeSchema";
+import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from "./fixtures/largeSchema";
 
 const BLOCK = (i: number) => `
   DECLARE @v${i} int = ${i};
@@ -178,6 +178,30 @@ describe("performance", () => {
           times.push(performance.now() - s);
           expect(res.items.length).toBe(500);
         }
+        const score = STRICT ? p95 : median;
+        if (!best.length || score(times) < score(best)) best = times;
+      }
+      within5ms(best, `${d}: ${sql}`);
+    }
+  }, 60_000);
+
+  // Completion Phase 2 slice 7, large-schema mode: the same 5 ms with 100,000 objects. 2026-12-16, this machine, esbuild
+  // bundle under node: FROM | median 48 ms before (every object ranked per key), 1.5-4 ms from the sorted names.
+  it.each(LARGE_SCHEMA_ENGINES)("tier-1 completion on a schema of 100,000 objects: %s (§14 #4f)", async (d) => {
+    const { buildSchemaIndex } = await import("../schemaIndex");
+    const { snapshot, loginSchema } = hugeSchema(d);
+    const idx = buildSchemaIndex(snapshot, d, ["db"], loginSchema);
+    for (const sql of hugeSchemaStatements(snapshot.objects[0].name)) {
+      const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
+      expect(run().items.length, `${d}: ${sql}`).toBe(sql.endsWith("cud") ? run().items.length : 500);
+      for (let w = 0; w < 10; w++) run();
+      let best: number[] = [];
+      for (let round = 0; round < 3; round++) {
+        const times = Array.from({ length: 30 }, () => {
+          const s = performance.now();
+          run();
+          return performance.now() - s;
+        });
         const score = STRICT ? p95 : median;
         if (!best.length || score(times) < score(best)) best = times;
       }

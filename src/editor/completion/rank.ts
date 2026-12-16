@@ -30,34 +30,52 @@ export function humpStarts(s: string): number[] {
   return out;
 }
 
-/** Camel/underscore hump match: `cId` → CustomerId, `usp_gco` → usp_GetCustomerOrders. First char must match. */
+/** Whether a hump starts at `i` (humpStarts). */
+function startsHump(s: string, i: number): boolean {
+  if (i === 0) return true;
+  const c = s.charCodeAt(i);
+  if (!isAlnum(c)) return false;
+  const p = s.charCodeAt(i - 1);
+  if (!isAlnum(p)) return true;
+  if (isUpper(c)) return isLower(p) || isDigit(p) || (isUpper(p) && i + 1 < s.length && isLower(s.charCodeAt(i + 1)));
+  return isDigit(c) && !isDigit(p);
+}
+
+/** Where in the candidate the characters matched so far can end (humpMatch), one flag per position; reused per call. */
+let REACHED = new Uint8Array(256);
+
+/**
+ * Camel/underscore hump match: `cId` → CustomerId, `usp_gco` → usp_GetCustomerOrders. First char must match; each later
+ * one continues the current hump or starts a later hump (or is a later separator typed literally).
+ */
 export function humpMatch(prefix: string, cand: string): boolean {
   const pl = prefix.length, cl = cand.length;
   if (pl === 0) return true;
   if (pl > cl) return false;
   if (lower(prefix.charCodeAt(0)) !== lower(cand.charCodeAt(0))) return false;
-  const humps = humpStarts(cand);
-  const isHump = new Uint8Array(cl);
-  for (const h of humps) isHump[h] = 1;
-  const failed = new Uint8Array((pl + 1) * (cl + 1));
-  const go = (pi: number, ci: number): boolean => {
-    if (pi === pl) return true;
-    if (ci >= cl) return false;
-    const key = pi * (cl + 1) + ci;
-    if (failed[key]) return false;
-    const pc = lower(prefix.charCodeAt(pi));
-    // continue the current hump
-    if (lower(cand.charCodeAt(ci)) === pc && go(pi + 1, ci + 1)) return true;
-    // jump to a later hump start (or a later separator char typed literally)
-    for (let h = ci + 1; h < cl; h++) {
-      if ((isHump[h] && lower(cand.charCodeAt(h)) === pc) || (!isAlnum(pc) && cand.charCodeAt(h) === pc)) {
-        if (go(pi + 1, h + 1)) return true;
-      }
+  if (REACHED.length <= cl) REACHED = new Uint8Array(cl * 2);
+  // reached[i]: the characters so far are matched and the last one is at i - 1. A jump may start after the first such i,
+  // so one pass over the candidate per typed character finds every way (no list, no recursion: this runs per name).
+  const reached = REACHED;
+  reached.fill(0, 0, cl + 1);
+  reached[1] = 1;
+  let first = 1;
+  for (let k = 1; k < pl; k++) {
+    const pc = lower(prefix.charCodeAt(k));
+    const separator = !isAlnum(pc);
+    let next = 0;
+    // From the end, so that reached[i - 1] still says where the characters before this one ended.
+    for (let i = cl; i >= first; i--) {
+      const c = cand.charCodeAt(i - 1);
+      const hit = i > first
+        && ((reached[i - 1] === 1 && lower(c) === pc) || (i - 1 > first && ((lower(c) === pc && startsHump(cand, i - 1)) || (separator && c === pc))));
+      reached[i] = hit ? 1 : 0;
+      if (hit) next = i;
     }
-    failed[key] = 1;
-    return false;
-  };
-  return go(1, 1);
+    if (next === 0) return false;
+    first = next;
+  }
+  return true;
 }
 
 /** Match rank of `prefix` against one candidate string (case-insensitive). */

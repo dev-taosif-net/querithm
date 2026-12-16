@@ -166,6 +166,8 @@ const TARGETS = {
   // Completion audit 2026-11-25 (H9): tier 1 on a 5,000-table schema, run here so the 20 % rule covers it (perf.test
   // asserts this p95 only under QUERITHM_PERF_STRICT=1).
   "4b": ["Tier-1 completion on a 5,000-table schema (21 columns, 3,000 FKs): FROM | / FROM Tab| / JOIN |, slowest engine and statement (p95, node)", "ms", 5],
+  // Completion Phase 2 slice 7: the same with 100,000 objects, the names alone (the large-schema mode).
+  "4f": ["Tier-1 completion on a schema of 100,000 objects: FROM | / FROM c| / FROM cust| / JOIN | / WHERE | / sales.|, slowest engine and statement (p95, node)", "ms", 5],
   // Completion Phase 2 slice 0 (scripts/bench/completion): a corpus of real-world queries on nine engines, typed one
   // character at a time. Each value is the bad part, so that "more" is worse; the targets are Phase 2's goals (§14). Held to
   // the committed bench/completion-baseline.json, not to the last run.
@@ -2421,21 +2423,21 @@ async function tier1Run(esbuild, dir) {
   writeFileSync(entry, [
     `import { complete } from ${src("complete")};`,
     `import { buildSchemaIndex } from ${src("schemaIndex")};`,
-    `import { LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from ${src("__tests__/fixtures/largeSchema")};`,
+    `import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from ${src("__tests__/fixtures/largeSchema")};`,
     "const out: Record<string, number[]> = {};",
-    "for (const d of LARGE_SCHEMA_ENGINES) {",
-    "  const { snapshot, loginSchema } = largeSchema(d);",
+    "for (const [size, make] of [[\"4b\", largeSchema], [\"4f\", hugeSchema]] as const) for (const d of LARGE_SCHEMA_ENGINES) {",
+    "  const { snapshot, loginSchema } = make(d);",
     "  const schema = buildSchemaIndex(snapshot, d, [\"db\"], loginSchema);",
-    "  for (const sql of LARGE_SCHEMA_STATEMENTS) {",
+    "  for (const sql of size === \"4b\" ? LARGE_SCHEMA_STATEMENTS : hugeSchemaStatements(snapshot.objects[0].name)) {",
     "    for (let w = 0; w < 20; w++) complete({ text: sql, offset: sql.length, dialect: d, schema });",
     "    const times: number[] = [];",
     "    for (let r = 0; r < 200; r++) {",
     "      const s = performance.now();",
     "      const res = complete({ text: sql, offset: sql.length, dialect: d, schema });",
     "      times.push(performance.now() - s);",
-    "      if (res.items.length !== 500) throw new Error(`${d} ${sql}: ${res.items.length} items, not 500`);",
+    "      if (res.items.length !== 500 && !sql.endsWith(\"cud\")) throw new Error(`${d} ${sql}: ${res.items.length} items, not 500`);",
     "    }",
-    "    out[`${d}|${sql}`] = times;",
+    "    out[`${size}|${d}|${sql}`] = times;",
     "  }",
     "}",
     "process.stdout.write(JSON.stringify(out));",
@@ -2446,9 +2448,11 @@ async function tier1Run(esbuild, dir) {
   const r = spawnSync(process.execPath, [outfile], { encoding: "utf8", maxBuffer: 64 * 2 ** 20, timeout: 300_000 });
   if (r.status !== 0) throw new Error(`tier-1 bench failed: ${r.stderr || r.error?.message || "exit " + r.status}`);
   const times = JSON.parse(r.stdout);
-  const perCase = Object.fromEntries(Object.entries(times).map(([k, t]) => [k, Math.round(p95(t) * 100) / 100]));
-  const worst = Object.entries(perCase).sort((a, b) => b[1] - a[1])[0];
-  record("4b", worst[1], { slowest: worst[0], p95: perCase, samplesPerCase: 200 });
+  for (const id of ["4b", "4f"]) {
+    const perCase = Object.fromEntries(Object.entries(times).filter(([k]) => k.startsWith(`${id}|`)).map(([k, t]) => [k.slice(id.length + 1), Math.round(p95(t) * 100) / 100]));
+    const worst = Object.entries(perCase).sort((a, b) => b[1] - a[1])[0];
+    record(id, worst[1], { slowest: worst[0], p95: perCase, samplesPerCase: 200 });
+  }
 }
 
 function compare(file) {
@@ -2508,7 +2512,7 @@ if (only === "engine" || only === "all") await capAndIdleMetrics().catch((e) => 
 });
 if (only === "all" || only === "tier1") await tier1Metrics().catch((e) => {
   stepErrors.push("tier-1");
-  results["4b"] = { metric: TARGETS["4b"][0], unit: TARGETS["4b"][1], target: TARGETS["4b"][2], value: null, error: String(e?.message ?? e), pass: false };
+  for (const k of ["4b", "4f"]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
   console.log(`  tier-1 metrics failed: ${e.message}`);
 });
 if (only === "all" || only === "completion") {

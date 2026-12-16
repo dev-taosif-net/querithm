@@ -5,6 +5,7 @@ import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, objectExtras, objectHeader } from "../hoverMarkdown";
+import { bestNames, NAME_INDEX_MIN, objectsOfKind, type NameSlot } from "./nameIndex";
 import { bestMatch, MATCH_NONE, MATCH_PREFIX, matchRankLower, sortText } from "./rank";
 import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
@@ -105,6 +106,12 @@ function objKeys(o: SnapObject): { name: string; qualified: string } {
 }
 
 /**
+ * The candidates of the schema's scalar functions, made once: an expression slot lists every one for each key typed, and
+ * a schema with 2,000 of them spent 8 ms a key writing their calls again (§14 #4f).
+ */
+const FUNCTION_CANDS = new WeakMap<SnapObject, { idx: SchemaIndex; bare: boolean; dialect: Dialect; params: SnapObject["params"]; cand: Omit<Cand, "group"> }>();
+
+/**
  * Items whose documentation finalize builds: the visible rows and a margin. The rest carry it as a thunk that the
  * provider's resolveCompletionItem runs when Monaco shows that item's details (completion audit 2026-11-25, H9).
  */
@@ -130,6 +137,9 @@ const KIND_SETS = {
   procs: new Set<ObjectKind>(["proc"]),
   callable: new Set<ObjectKind>(["proc", "func"]),
 };
+
+/** FROM and DML slots list tables and views first, then the rest. */
+const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind === "view" ? 2 : 3);
 
 const OBJECT_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", "exec", "insertColumns", "use"]);
 
@@ -642,13 +652,7 @@ class Builder {
         if (this.ctx.qualifier !== undefined && schema === undefined) break; // a qualifier that names no schema: nothing
         const kinds = new Set(sp.kinds);
         if (idx) {
-          for (const o of idx.objects) {
-            if (!kinds.has(o.kind)) continue;
-            if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
-            const m = this.objectMatch(o, schema !== undefined);
-            if (m === MATCH_NONE) continue;
-            this.cands.push(this.objectCand(o, schema !== undefined, 1, m));
-          }
+          this.eachObject(idx, kinds, schema, () => 1, (o, m) => this.cands.push(this.objectCand(o, schema !== undefined, 1, m)));
           if (schema === undefined) for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5, insertText: this.q(s) });
         }
         if (sp.words && schema === undefined) this.words(sp.words, 6);
@@ -678,8 +682,8 @@ class Builder {
         if (!hit) break;
         const o = hit.obj;
         const seen = new Set<string>();
-        for (const fk of hit.idx.fks) {
-          if (fk.parent !== o.id || !fk.name || seen.has(fk.name.toLowerCase())) continue;
+        for (const fk of fkLookup(hit.idx).byParent.get(o.id) ?? []) {
+          if (!fk.name || seen.has(fk.name.toLowerCase())) continue;
           seen.add(fk.name.toLowerCase());
           const ref = hit.idx.byId.get(fk.referenced);
           this.cands.push({ label: fk.name, kind: "constraint", detail: ref ? `foreign key → ${ref.name}` : "foreign key", group: 1, insertText: this.q(fk.name) });
@@ -929,6 +933,32 @@ class Builder {
     return byName === MATCH_NONE ? byLabel : byLabel === MATCH_NONE ? byName : Math.min(byName, byLabel);
   }
 
+  /**
+   * The objects of a name slot the typed word matches, with their match rank: every one of a small schema, the MAX_ITEMS
+   * best of a large one (nameIndex.ts), which are all finalize could keep. `group` must be the candidate's own.
+   */
+  private eachObject(
+    idx: SchemaIndex, kinds: ReadonlySet<ObjectKind>, schema: string | undefined, group: (o: SnapObject) => number,
+    add: (o: SnapObject, match: number) => void, usage = this.usage,
+  ): void {
+    const bare = schema !== undefined;
+    if (idx.objects.length < NAME_INDEX_MIN) {
+      for (const o of idx.objects) {
+        if (!kinds.has(o.kind) || (bare && !sameSchema(idx, o.schema, schema))) continue;
+        const m = this.objectMatch(o, bare);
+        if (m !== MATCH_NONE) add(o, m);
+      }
+      return;
+    }
+    // Inside an opened quote no call can follow (finalize drops table functions): they must not take the places of names.
+    const listed = this.typedOpenQuote && kinds.has("tvf") ? new Set([...kinds].filter((k) => k !== "tvf")) : kinds;
+    const slot: NameSlot = {
+      id: `${[...listed].join()}|${group === relationGroup ? "relations" : "one"}`, kinds: listed, schema,
+      unqualified: (o) => this.unqualified(o), group: group === relationGroup ? relationGroup : () => 0,
+    };
+    for (const hit of bestNames(idx, slot, this.ctx.prefix, usage, MAX_ITEMS)) add(hit.obj, hit.match);
+  }
+
   /** The detail, insert text and documentation of a kept object item (objectCand left them out). */
   private fillObject(c: Cand): void {
     const o = c.obj!;
@@ -955,14 +985,7 @@ class Builder {
     }
     const idx = this.idx;
     if (!idx) return;
-    const bare = schema !== undefined;
-    for (const o of idx.objects) {
-      if (!kinds.has(o.kind)) continue;
-      if (bare && !sameSchema(idx, o.schema, schema)) continue;
-      const m = this.objectMatch(o, bare);
-      if (m === MATCH_NONE) continue;
-      this.cands.push(this.withAlias(this.objectCand(o, bare, o.kind === "table" || o.kind === "view" ? 2 : 3, m), o.name));
-    }
+    this.eachObject(idx, kinds, schema, relationGroup, (o, m) => this.cands.push(this.withAlias(this.objectCand(o, schema !== undefined, relationGroup(o), m), o.name)));
     if (schema === undefined) {
       for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5, insertText: this.q(s) });
       // Oracle's one-row DUAL lives in SYS, which the snapshot does not load.
@@ -976,17 +999,13 @@ class Builder {
   private procs(schema?: string): void {
     const idx = this.idx;
     if (!idx) return;
-    for (const o of idx.objects) {
-      if (o.kind !== "proc") continue;
-      if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
-      const m = this.objectMatch(o, schema !== undefined);
-      if (m === MATCH_NONE) continue;
+    this.eachObject(idx, KIND_SETS.procs, schema, () => 1, (o, m) => {
       const c = this.objectCand(o, schema !== undefined, 1, m);
       const ps = (o.params ?? []).filter((p) => p.name).sort((a, b) => a.ordinal - b.ordinal);
       // Inline code: the names and types come from the server, and the details pane renders markdown (M17).
       if (ps.length) c.documentation = mdCode(ps.map((p) => `${p.name} ${p.type}${p.output ? " OUTPUT" : ""}`).join(", "));
       this.cands.push(c);
-    }
+    });
     if (schema === undefined) for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5 });
   }
 
@@ -1172,26 +1191,34 @@ class Builder {
     }
   }
 
+  /** A scalar function's candidate (its group aside), kept while its index, its naming and its parameters stay. */
+  private functionCand(idx: SchemaIndex, o: SnapObject, bare: boolean): Omit<Cand, "group"> {
+    const hit = FUNCTION_CANDS.get(o);
+    if (hit && hit.idx === idx && hit.bare === bare && hit.dialect === this.dialect && hit.params === o.params) return hit.cand;
+    // T-SQL calls a scalar function by its two-part name: the label is that name in every schema, dbo too, so the
+    // sidecar's item for it (always `schema.name`) merges with this one instead of listing the function twice.
+    const qualify = RULES[this.dialect].qualifyScalarFunctions;
+    const label = bare ? o.name : qualify ? `${o.schema}.${o.name}` : this.labelFor(o);
+    const base = bare ? this.q(o.name) : qualify ? this.insertFor(o, true) : this.insertFor(o);
+    const usageKeys = [label.toLowerCase(), `${o.schema}.${o.name}`.toLowerCase()];
+    // A T-SQL dbo function used to be listed by its bare name: uses counted under that name still count.
+    if (qualify && !bare && this.unqualified(o)) usageKeys.push(o.name.toLowerCase());
+    const cand: Omit<Cand, "group"> = {
+      label, display: label !== o.name ? o.name : undefined, kind: "func", detail: this.objectDetail(o, !bare),
+      isSnippet: true, insertText: `${escSnippet(base)}(${this.paramsSnippet(o)})`, match: [label, o.name], usageKeys, schemaObject: true,
+    };
+    FUNCTION_CANDS.set(o, { idx, bare, dialect: this.dialect, params: o.params, cand });
+    return cand;
+  }
+
   private scalarFunctions(group: number, schema?: string): void {
     const idx = this.idx;
     const prefix = this.ctx.prefix;
-    if (idx) {
-      for (const o of idx.objects) {
-        if (o.kind !== "func") continue;
+    if (idx && !this.typedOpenQuote) { // a call never follows an opened quote (finalize)
+      for (const o of objectsOfKind(idx, "func")) {
         if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
         if (prefix && bestMatch(prefix, [o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
-        // T-SQL calls a scalar function by its two-part name: the label is that name in every schema, dbo too, so the
-        // sidecar's item for it (always `schema.name`) merges with this one instead of listing the function twice.
-        const qualify = RULES[this.dialect].qualifyScalarFunctions;
-        const label = schema !== undefined ? o.name : qualify ? `${o.schema}.${o.name}` : this.labelFor(o);
-        const base = schema !== undefined ? this.q(o.name) : qualify ? this.insertFor(o, true) : this.insertFor(o);
-        const usageKeys = [label.toLowerCase(), `${o.schema}.${o.name}`.toLowerCase()];
-        // A T-SQL dbo function used to be listed by its bare name: uses counted under that name still count.
-        if (qualify && schema === undefined && this.unqualified(o)) usageKeys.push(o.name.toLowerCase());
-        this.cands.push({
-          label, display: label !== o.name ? o.name : undefined, kind: "func", detail: this.objectDetail(o, schema === undefined), group,
-          isSnippet: true, insertText: `${escSnippet(base)}(${this.paramsSnippet(o)})`, match: [label, o.name], usageKeys, schemaObject: true,
-        });
+        this.cands.push({ ...this.functionCand(idx, o, schema !== undefined), group });
       }
     }
     if (schema === undefined) {
@@ -1554,8 +1581,7 @@ class Builder {
     }
     const idx = this.idx;
     if (idx) {
-      for (const o of idx.objects) {
-        if (o.kind !== "type") continue;
+      for (const o of objectsOfKind(idx, "type")) {
         if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
         this.cands.push(this.objectCand(o, schema !== undefined, 2));
       }
@@ -1698,12 +1724,7 @@ class Builder {
       else if (clause === "declare") this.types(schema);
       else {
         this.scalarFunctions(1, schema);
-        for (const o of idx.objects) {
-          if (!KIND_SETS.from.has(o.kind) || !sameSchema(idx, o.schema, schema)) continue;
-          const m = this.objectMatch(o, true);
-          if (m === MATCH_NONE) continue;
-          this.cands.push(this.objectCand(o, true, 2, m));
-        }
+        this.eachObject(idx, KIND_SETS.from, schema, () => 2, (o, m) => this.cands.push(this.objectCand(o, true, 2, m)));
       }
       return;
     }
@@ -1747,15 +1768,14 @@ class Builder {
     if (this.dialect === "cockroachDb" && parts.length === 2 && !isTableCtx && !other.schemas.some((s) => sameSchema(other, s, parts[1]))) return false;
     const kinds = isTableCtx ? KIND_SETS.from : this.ctx.clause === "exec" ? KIND_SETS.procs : new Set<ObjectKind>([...KIND_SETS.from, "func"]);
     const list = (schema: string) => {
-      for (const o of other.objects) {
-        if (!kinds.has(o.kind) || !sameSchema(other, o.schema, schema)) continue;
-        const m = this.objectMatch(o, true);
-        if (m === MATCH_NONE) continue;
+      // Counted for that database's object, never for this one's of the same name.
+      const prefix = databaseIsSchema ? "" : `${db}.`.toLowerCase();
+      const usage = new Map([...(this.usage ?? [])].filter(([k]) => k.startsWith(prefix) && k.includes(".", prefix.length)).map(([k, n]) => [k.slice(prefix.length), n]));
+      this.eachObject(other, kinds, schema, () => 1, (o, m) => {
         const c = this.objectCand(o, true, 1, m);
-        // Counted for that database's object, never for this one's of the same name.
-        c.usageKeys = [`${databaseIsSchema ? "" : `${db}.`}${o.schema}.${o.name}`.toLowerCase()];
+        c.usageKeys = [`${prefix}${o.schema.toLowerCase()}.${o.name.toLowerCase()}`];
         this.cands.push(c);
-      }
+      }, usage);
     };
     if (databaseIsSchema) list(other.defaultSchema);
     else if (parts.length === 1) {

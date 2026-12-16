@@ -18,8 +18,17 @@ namespace Querithm.Tests;
 /// engine — also where state crosses statements (MySQL DELIMITER lines, executable comments).
 /// </summary>
 [Collection("timing")]
-public class IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper output)
+public class IncrementalDocumentTests
 {
+    readonly Xunit.Abstractions.ITestOutputHelper output;
+
+    /// <summary>The documents other tests left count to the 64 the cache holds before it starts over, the one under test with them.</summary>
+    public IncrementalDocumentTests(Xunit.Abstractions.ITestOutputHelper output)
+    {
+        this.output = output;
+        PgDocument.ClearCache();
+    }
+
     static PgCompletionRules Rules(string engine) => engine switch
     {
         "pg" => PgCompletionRules.Postgres, "cockroach" => PgCompletionRules.Cockroach, "clickhouse" => ClickHouseLanguageService.RulesFor("shop"),
