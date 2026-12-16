@@ -1,6 +1,6 @@
 {
  "corpus": "aba16d567dc0f1a6",
- "scorer": "8d20de59cef19948",
+ "scorer": "f2fad2d73932a333",
  "engines": {
   "mssql": {
    "common#1": "2:1 3:1 9:11 9e:11 12:8 12e:8",
