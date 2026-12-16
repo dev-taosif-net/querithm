@@ -23,7 +23,7 @@ before done, `/review-fix`, and open items written down.
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Planned |
 | 7 | Large-schema mode: 100k objects with an unchanged keystroke budget (§14 row) | Planned |
-| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | Planned; C5 partly done |
+| C3–C6 | Column suggestions: tests per engine, strict name resolution, column rows, tables of another database ([detail](#column-suggestions-what-is-left)) | C3 done 2026-12-16; C4 and C6 planned; C5 partly done |
 
 The benchmark (0) comes before ranking (2): CLAUDE.md §4 needs a measured number before a ranking change can claim
 anything.
@@ -49,11 +49,10 @@ line) and 2 (the list opens where an expression starts) and "primary key first" 
 wiring". Their leftovers are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata). C3 and C4 are independent; C6 is
 last.
 
-- **C3, tier-2 column tests per engine.** Sidecar tests only, unless one finds a bug. In `Tier2CorpusTests.cs`: a table
-  with an alias in a schema that is not the default (`FROM saas.t ebi`), bare slots `WHERE |`, `AND |`, `ON |`,
-  `GROUP BY |`, `ORDER BY |`, `SELECT |`, and names typed in upper case, for the six corpus engines. Run the same cases
-  once through `CompletionFilter.Apply` (the corpus skips it), so the 500-item cut is covered. ClickHouse, CockroachDB
-  and TiDB have no tier-2 column test at all: add their first ones, unit level with a fake snapshot.
+- **C3, tier-2 column tests per engine. Done 2026-12-16.** `Tier2ColumnTests` (beside the corpus, all nine engines with a
+  fake snapshot, 17 cases each): a table outside the default schema with and without an alias, the bare slots `SELECT |`,
+  `WHERE |`, `AND |`, `ON |`, `GROUP BY |`, `ORDER BY |`, and names typed in upper case. Each case runs a second time
+  through `CompletionFilter.Apply`, one beside a 600-column table so the 500-item cut is reached. No case found a bug.
 - **C4, resolve names as strictly as the server.** Tier 1's `findObject` (`src/editor/completion/schemaIndex.ts`) falls
   back to a case-folded match the server would refuse. ClickHouse (exact names): `SAAS.T` must not find `saas.t`; offer
   no columns, and the name as it is stored if it exists. PostgreSQL family: an unquoted `empEmployeeBasicInfo` is not the
