@@ -1398,7 +1398,8 @@ class Builder {
   }
 
   /**
-   * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first;
+   * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first
+   * (in a join's ON the join items say which that is);
    * then a column of the same name in another table, which is how SQL itself pairs columns (USING, NATURAL JOIN); then the
    * columns of other tables its type fits; then (with the names and the variables between, see COMPARED) those of its own table,
    * which compare two facts of one row; last what its type cannot be compared with, and the column itself, unless a number is
@@ -1412,11 +1413,13 @@ class Builder {
     const family = this.family(other.col);
     const proposed = this.ctx.setTarget === true || this.proposedRow; // VALUES(|, excluded.|
     if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.own : COMPARED.misfit;
-    if (!own && this.isKeyPair(other, c.name, obj, idx)) return COMPARED.partner;
+    if (!own && this.ctx.clause !== "on" && this.isKeyPair(other, c.name, obj, idx)) return COMPARED.partner;
     const fit = fits(this.family(c.col), family, this.dialect);
     if (fit === false) return COMPARED.misfit;
     if (upsert) return own ? COMPARED.fits : COMPARED.own;
     if (own) return COMPARED.own;
+    // Two tables' own keys are no pair, whatever they are called (every table has its `id`), but for a declared one above.
+    if (c.col?.pk && other.col?.pk) return COMPARED.unsure;
     if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
     return fit === undefined || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
   }
@@ -1434,28 +1437,6 @@ class Builder {
     const own = this.idx.byName.get(call.name.toLowerCase())?.find((o) => o.kind === "func" || o.kind === "tvf");
     const param = own?.params?.filter((p) => p.name && !p.output).sort((a, b) => a.ordinal - b.ordinal)[call.argument];
     return param && typeFamily(param.type, this.dialect);
-  }
-
-  /**
-   * The columns of a table in scope that are an end of a key to another one (declared, or by their names): what a join's
-   * condition is written with (`JOIN b ON |`, `ON b.|`).
-   */
-  private keyColumns(t: TableInScope): ReadonlySet<string> {
-    const { obj, idx, cols } = this.columnsOf(t);
-    const out = new Set<string>();
-    if (!obj || !idx) return out;
-    const key = (n: string) => nameKey(n, true, idx.dialect);
-    const others = new Set(this.ctx.tablesInScope.filter((x) => x !== t).map((x) => this.columnsOf(x)).filter((x) => x.obj && x.idx === idx).map((x) => x.obj!));
-    const ids = new Set([...others].map((o) => o.id));
-    const fks = fkLookup(idx);
-    for (const fk of fks.byParent.get(obj.id) ?? []) if (ids.has(fk.referenced)) for (const p of fk.columns ?? []) out.add(key(p.parent));
-    for (const fk of fks.byReferenced.get(obj.id) ?? []) if (ids.has(fk.parent)) for (const p of fk.columns ?? []) out.add(key(p.referenced || singleKey(obj) || ""));
-    if (out.size === 0) {
-      const names = nameJoinIndex(idx), own = singleKey(obj);
-      for (const c of cols) if (c.name !== own && names.keyFor(c.name).some((k) => ids.has(k.obj.id))) out.add(key(c.name));
-      if (own !== undefined) for (const o of others) if ((o.columns ?? []).some((c) => c.name !== singleKey(o) && names.keyFor(c.name).some((k) => k.obj.id === obj.id))) out.add(key(own));
-    }
-    return out;
   }
 
   /** A column's group as the argument of a call: one whose type the call cannot take goes last, a key below the quantities in a SUM. */
@@ -1498,11 +1479,8 @@ class Builder {
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
     const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
-    const keys = this.ctx.startsJoinCondition ? this.keyColumns(t) : undefined;
     const place = (c: ColInfo, references: boolean): number => {
       if (compared) return this.comparedGroup(t, c, obj, idx);
-      // No key is known to the new table (a CTE, a view): the condition still has to name it.
-      if (keys) return keys.has(nameKey(c.name, true, this.dialect)) || (keys.size === 0 && group === 1) ? group : group + 2;
       return this.argumentGroup(group, argument, c, references);
     };
     for (const c of cols) {
@@ -1566,7 +1544,7 @@ class Builder {
     }
   }
 
-  private fkSnippets(group: number): void {
+  private fkSnippets(): void {
     const idx = this.idx;
     if (!idx) return;
     const nearest = this.nearestTable();
@@ -1596,7 +1574,7 @@ class Builder {
         }
         if (!cond || seen.has(cond)) continue;
         seen.add(cond);
-        this.cands.push({ label: cond, kind: "snippet", detail: `FK ${fk.name}`, group, match: [cond, `${tq}.${cond}`] });
+        this.cands.push({ label: cond, kind: "snippet", detail: `FK ${fk.name}`, group: 0, match: [cond, `${tq}.${cond}`] });
       }
     }
   }
@@ -1725,8 +1703,7 @@ class Builder {
     const qualify = (t: TableInScope) => multi || (t.alias !== undefined && clause !== "set");
     const nearest = this.nearestTable();
     this.proposedValue();
-    // A whole condition starts one; after `a.x = |` the other column alone comes.
-    if (clause === "on") this.fkSnippets(this.other() ? COMPARED.misfit : 0);
+    if (clause === "on") this.fkSnippets();
     // GROUP BY: the select list's non-aggregated columns first. Each is one item — the column itself, ranked first —
     // not a second copy beside it (a column the tables in scope do not list still gets an item of its own).
     let grouped: Map<string, string> | undefined;
@@ -1791,7 +1768,7 @@ class Builder {
       if (this.hidden(t)) continue;
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
-        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : this.ctx.startsJoinCondition && t === nearest ? 2 : 3, insertText: this.refText(t) });
+        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       } else {
         this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", detail: t.isCte ? "CTE" : "table in scope", group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       }

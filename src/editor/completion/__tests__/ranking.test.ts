@@ -61,14 +61,15 @@ describe("a query after an opening parenthesis in FROM", () => {
 const columns = (e: E, marked: string, opts = {}) => items(e, marked, opts).filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
 
 describe("a value compared with a column", () => {
-  const both = "FROM visits v JOIN patients p ON";
+  // In a join's ON the join items say which column it is (joins.ts); here the places they do not cover.
+  const both = "FROM visits v, patients p WHERE";
   each("the other end of its foreign key first, both ways, in every kind of comparison", (e) => {
     for (const [sql, first] of [
       [`SELECT 1 ${both} v.patient_id = |`, "p.id"], [`SELECT 1 ${both} p.id = |`, "v.patient_id"], [`SELECT 1 ${both} p.id <> |`, "v.patient_id"],
       ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id = |", "d.id"], ["SELECT 1 FROM visits v, doctors d WHERE d.id IN (|)", "v.doctor_id"],
       ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id BETWEEN |", "d.id"], ["SELECT 1 FROM visits v, doctors d WHERE v.doctor_id BETWEEN 1 AND |", "d.id"],
       ["SELECT 1 FROM patients p WHERE EXISTS (SELECT 1 FROM visits v WHERE v.patient_id = |)", "p.id"],
-      ["SELECT 1 FROM doctors d JOIN doctors b ON d.boss_id = |", "b.id"],
+      ["SELECT 1 FROM doctors d, doctors b WHERE d.boss_id = |", "b.id"],
     ]) expect(items(e, sql)[0].label.toLowerCase(), sql).toBe(first);
     // With the other table's name typed, its columns in the same order.
     expect(columns(e, `SELECT 1 ${both} v.patient_id = p.|`)[0]).toBe("id");
@@ -78,6 +79,10 @@ describe("a value compared with a column", () => {
   each("without a declared key, the one the name says", (e) => {
     expect(items(e, `SELECT 1 ${both} v.patient_id = |`, { fks: false })[0].label.toLowerCase()).toBe("p.id");
     expect(items(e, `SELECT 1 ${both} p.id = |`, { fks: false })[0].label.toLowerCase()).toBe("v.patient_id");
+  });
+
+  each("two tables' own keys are no pair for their name", (e) => {
+    expect(columns(e, "SELECT 1 FROM wards w, visits v WHERE w.id = |", { fks: false })[0]).not.toBe("v.id");
   });
 
   each("then the same name in another table; never the column itself; a typed letter decides before all of it", (e) => {
@@ -170,26 +175,6 @@ describe("the row an upsert was to insert", () => {
 });
 
 describe("the table and the columns at hand", () => {
-  each("a join's condition: whole ones first, then the ends of the keys between the tables, the new table's before the others'", (e) => {
-    const sql = "SELECT 1 FROM patients p JOIN visits v ON |";
-    expect(items(e, sql)[0], e.name).toMatchObject({ kind: "snippet" });
-    expect(labels(e, sql)[0]).toMatch(/^v\.patient_id = p\.id$|^p\.id = v\.patient_id$/);
-    expect(columns(e, sql).slice(0, 2)).toEqual(["v.patient_id", "p.id"]);
-    expect(columns(e, sql, { fks: false }).slice(0, 2)).toEqual(["v.patient_id", "p.id"]);
-    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.|")[0]).toBe("patient_id");
-    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON p.|")[0]).toBe("id");
-    // Three tables: the last one's keys to what stands before it.
-    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id JOIN doctors d ON |")[0]).toBe("d.id");
-    // A joined CTE has no key we know: its columns and its name all the same, the condition has to name it.
-    const cte = `WITH seen AS (SELECT patient_id, MAX(began) AS latest FROM visits GROUP BY patient_id) SELECT 1 FROM patients p JOIN seen s ON |`;
-    expect(columns(e, cte).slice(0, 2).sort()).toEqual(["s.latest", "s.patient_id"]);
-    expect(labels(e, cte).indexOf("s")).toBeLessThan(labels(e, cte).indexOf("p.surname"));
-    // Once the key is written, what follows AND is another condition.
-    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id AND |")).toEqual(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id WHERE |"));
-    // The rest of the columns stay.
-    expect(columns(e, sql)).toEqual(expect.arrayContaining(["v.notes", "p.surname"]));
-  });
-
   each("GROUP BY: the plain columns of the select list that the list does not name yet", (e) => {
     const sql = "SELECT v.code, p.surname, COUNT(*) AS n FROM visits v JOIN patients p ON p.id = v.patient_id GROUP BY ";
     expect(columns(e, `${sql}|`).slice(0, 2).sort()).toEqual(["p.surname", "v.code"]);
@@ -224,7 +209,7 @@ describe("what was accepted before", () => {
     expect(columns(e, where, { usage: used("ended", "notes") }).slice(0, 3)).toEqual(["v.id", "v.ended", "v.notes"]); // the key first, as the owner asked
     expect(labels(e, "SELECT 1 FROM |", { usage: used("wards") })[0]).toBe("wards");
     // Not over the other end of the key, nor over a column whose type fits, nor over a prefix.
-    expect(columns(e, "SELECT 1 FROM visits v JOIN patients p ON v.patient_id = |", { usage: used("surname", "code", "notes") })[0]).toBe("p.id");
+    expect(columns(e, "SELECT 1 FROM visits v, patients p WHERE v.patient_id = |", { usage: used("surname", "code", "notes") })[0]).toBe("p.id");
     expect(columns(e, "SELECT SUM(|) FROM visits v", { usage: used("notes", "began") })[0]).toBe("v.cost");
     expect(columns(e, "SELECT 1 FROM visits v WHERE be|", { usage: used("number", "notes") })[0]).toBe("v.began");
     // More recent or more frequent use (usage.ts decays it) wins among equals.

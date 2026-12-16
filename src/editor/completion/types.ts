@@ -118,8 +118,6 @@ export interface CursorContext {
    * is not asked (it reads none of these slots).
    */
   special?: Special;
-  /** A join's condition starts here (`JOIN b ON |`, `ON b.|`). */
-  startsJoinCondition?: boolean;
   /** What kind of value the place wants, from the tokens before it (expected.ts). */
   expected?: Expected;
   /** A `(` was opened right before the word in a FROM clause (`FROM (|`, `JOIN (|`): a query comes there. */

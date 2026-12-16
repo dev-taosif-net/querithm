@@ -2295,7 +2295,6 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   }
   if (slot) ctx.slot = slot;
   if (qualifier === undefined && (clause === "from" || clause === "join") && isPunct(T[k], "(") && (["FROM", "JOIN", "APPLY", "LATERAL"].includes(W(T[k - 1])) || isPunct(T[k - 1], "(") || isPunct(T[k - 1], ","))) ctx.opensQuery = true;
-  if (clause === "on" && W(T[beforeQualifier]) === "ON") ctx.startsJoinCondition = true;
   if (EXPRESSION_CLAUSES.has(clause) || clause === "set") {
     const expected = expectedAt(T, loc.start, beforeQualifier, clause === "set");
     if (expected) ctx.expected = expected;
