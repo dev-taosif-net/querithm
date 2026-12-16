@@ -210,7 +210,8 @@ public sealed record ColumnsParams
     public string? Alias { get; init; }
     /// <summary>Only these tables (at most <c>MetadataService.MaxDetailIds</c>).</summary>
     public long[]? Ids { get; init; }
-    /// <summary>Columns the table should have too: those that have more of them come first (at most <c>MetadataService.MaxHaving</c>).</summary>
+    /// <summary>Columns the table should have too: those that have more of them come first (at most <c>MetadataService.MaxHaving</c>;
+    /// one of more than 256 characters is passed over).</summary>
     public string[]? Having { get; init; }
     /// <summary>At most this many, 1 to 200 (default 200).</summary>
     public int? Limit { get; init; }

@@ -4,8 +4,7 @@
 // as identifiers, never as SQL text (CLAUDE.md §2).
 import type { SnapColumn, SnapObject } from "../../ipc/contract";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
-import { inSlices } from "./slices";
-import { NAME_INDEX_MIN } from "./nameIndex";
+import { inSlices, smallSchema } from "./slices";
 import { fkLookup, isDefaultSchema } from "./schemaIndex";
 import type { SchemaIndex } from "./types";
 
@@ -31,7 +30,7 @@ const GRAPHS = new WeakMap<SchemaIndex["byId"], JoinGraph>();
 
 /**
  * The schema's join graph. Foreign keys answer at once. What the names say is worked out at the first question in a small
- * schema; in a large one (NAME_INDEX_MIN) a little at a time, begun when the schema arrives (store/snapshots.ts warmSoon):
+ * schema; in any other (slices.ts smallSchema) a little at a time, begun when the schema arrives (store/snapshots.ts warmSoon):
  * until it is done the graph says nothing by name, and no keystroke waits for it.
  */
 export function joinGraph(idx: SchemaIndex): JoinGraph {
@@ -69,8 +68,7 @@ export class JoinGraph {
   look(idx: SchemaIndex): void {
     this.idx = idx;
     if (this.links.fks !== idx.fks) this.links = { fks: idx.fks, from: new Map(), to: new Map() };
-    if (idx.objects.length < NAME_INDEX_MIN) this.names.finish();
-    else if (!this.names.ready) void this.warm();
+    if (!this.names.ready) { if (smallSchema(idx)) this.names.finish(); else void this.warm(); }
     this.names.take(idx);
   }
 

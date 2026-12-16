@@ -141,9 +141,16 @@ export interface DeclaredJoin { schema: string; table: string; columns: string[]
 
 export type NameMatch = "exact" | "exactTables" | "ignoreCase";
 
-/** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
 /** What accepting a row writes beside the word: a FROM or a JOIN. */
-export interface AddedTable { at: number; text: string; here: boolean }
+export interface AddedTable {
+  at: number;
+  text: string;
+  here: boolean;
+  /** The query's own names that get their table in the same edit (`id` → `o.id`): what is put where, first to last. */
+  also?: readonly { at: number; text: string }[];
+  /** It may be the list's first row: what is typed says whose column it is. */
+  leads: boolean;
+}
 
 /**
  * Columns asked for by the first letters of their names, of tables an alias may stand for, of these tables only, those that
@@ -166,6 +173,7 @@ export interface ObjectDetailsSource {
   load(objects: readonly SnapObject[]): Promise<string | undefined>;
 }
 
+/** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
 export interface SchemaIndex {
   /** Set for a schema sent by name: an object's columns, parameters and indexes are read when something asks (snapObject.ts detailsPending). */
   details?: ObjectDetailsSource;

@@ -85,8 +85,10 @@ export interface Count {
   empty: number;
   /** The word is typed right and the list holds names one typo away from it instead. */
   guessed: number;
+  /** The first row is a column of a table not in the query, and not the right one: a Tab takes it. */
+  foreign: number;
 }
-const count = (): Count => ({ positions: 0, first: 0, top5: 0, closed: 0, empty: 0, guessed: 0 });
+const count = (): Count => ({ positions: 0, first: 0, top5: 0, closed: 0, empty: 0, guessed: 0, foreign: 0 });
 const add = (a: Count, b: Count): void => { for (const k of Object.keys(a) as (keyof Count)[]) a[k] += b[k]; };
 
 export interface KindScore { start: Count; typed: Count }
@@ -213,13 +215,13 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
         const t1 = performance.now();
         const rows = a.open ? listAt(e, a, answerFor(given, s.text, k)) : [];
         if (a.called) { out.tier1Ms.push(t1 - t0); out.listMs.push(performance.now() - t1); }
-        const right: Offer[] = [];
+        const right: Offer[] = [], here = { text: a.text, start: p.head.length, offset: a.offset };
         offers.push(right);
         if (!a.open) { c.closed++; continue; }
         if (!rows.length) { c.empty++; continue; }
-        if (k > 0 && rows.some((r) => r.kind !== "snippet" && r.sortText?.[1] === GUESSED)) c.guessed++;
+        if (k > 0 && rows.some((r) => r.kind !== "snippet" && !r.adds && r.sortText?.[1] === GUESSED)) c.guessed++;
         rows.slice(0, 5).forEach((row, rank) => {
-          const match = judge.match(row, w);
+          const match = row.note ? null : judge.match(row, w, here);
           if (match) right.push({ rank, match });
         });
         if (right[0]?.rank === 0) c.first++;
@@ -227,10 +229,11 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
         // The two kinds of wrong insertion.
         const at = `${lineBefore(p.head)}${p.typed}|`;
         for (const row of rows.slice(0, VISIBLE_ROWS)) {
-          if (judge.intends(row, w) && !judge.match(row, w)) note("wrongIntended", `${q.id}|${w.at}|${rowText(row)}`, { query: q.id, at, row: rowText(row), why: `the query needs ${s.text}` });
+          if (!row.note && judge.intends(row, w) && !judge.match(row, w)) note("wrongIntended", `${q.id}|${w.at}|${rowText(row)}`, { query: q.id, at, row: rowText(row), why: `the query needs ${s.text}` });
         }
         out.topRows++;
-        const why = right[0]?.rank === 0 ? null : judge.problem(rows[0], w, s.tail === "");
+        if (rows[0].adds && right[0]?.rank !== 0) c.foreign++;
+        const why = right[0]?.rank === 0 || rows[0].note ? null : judge.problem(rows[0], w, s.tail === "", here);
         if (why) { out.wrongTopRows++; note("wrongTop", `${rowText(rows[0])}|${why}`, { query: q.id, at, row: rowText(rows[0]), why }); }
       }
       if (s.mode === "typing") typed.push({ start: w.start, end: w.end, offers });
@@ -316,6 +319,8 @@ export interface Summary {
   keys: number;
   wrongIntended: number;
   wrongTop: number;
+  /** Positions whose first row, which Tab takes, is the column of a table not in the query, and not the right one. */
+  wrongGuess: number;
   requests: number;
 }
 
@@ -323,13 +328,14 @@ const kinds = (m: ModeScore): [WordKind, KindScore][] => Object.entries(m) as [W
 
 export function summarize(scores: readonly EngineScore[]): Summary {
   const start = count(), typed = count(), before = count(), all = count();
-  let guessed = 0, keys = 0, characters = 0, intended = 0, wrongTop = 0, sent = 0, sentOver = 0;
+  let guessed = 0, keys = 0, characters = 0, intended = 0, wrongTop = 0, wrongGuess = 0, sent = 0, sentOver = 0;
   for (const s of scores) {
     for (const [kind, k] of [...kinds(s.modes.typing), ...kinds(s.modes.editing)]) {
       if (startsCounted(kind)) add(start, k.start);
       add(typed, k.typed);
       add(all, k.start); add(all, k.typed);
     }
+    for (const m of Object.values(s.modes)) for (const [, k] of kinds(m)) wrongGuess += k.start.foreign + k.typed.foreign;
     for (const [kind, k] of kinds(s.modes.before)) { if (guessable(kind)) add(before, k.typed); guessed += k.typed.guessed; }
     keys += s.keys.keys; characters += s.keys.characters;
     intended += s.wrongIntended.length; wrongTop += s.wrongTopRows;
@@ -339,7 +345,7 @@ export function summarize(scores: readonly EngineScore[]): Summary {
   return {
     startFirst: misses(start, "first"), startTop5: misses(start, "top5"), typedFirst: misses(typed, "first"), typedTop5: misses(typed, "top5"),
     beforeFirst: misses(before, "first"), beforeTop5: misses(before, "top5"),
-    empty: share(all.empty, all.positions - all.closed), guessed: all.guessed + guessed, keys: share(keys, characters), wrongIntended: intended, wrongTop,
+    empty: share(all.empty, all.positions - all.closed), guessed: all.guessed + guessed, keys: share(keys, characters), wrongIntended: intended, wrongTop, wrongGuess,
     requests: sentOver ? Math.round((1000 * sent) / sentOver) : 0,
   };
 }

@@ -241,7 +241,8 @@ export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordTe
     loadDocumentation: "loadDocumentation" in item && !item.documentation ? item.loadDocumentation : undefined,
     insertText: item.insertText ?? (item.kind === "keyword" ? keywordText(item.label) : item.label),
     isSnippet: !!item.isSnippet,
-    sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
+    // A guess at another table's column stands below every other row, the library's snippets (`9…`) too.
+    sortText: "adds" in item && item.adds && !item.adds.leads ? `:${item.sortText}` : item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
     filterText: "filterText" in item ? (item.filterText ?? undefined) : undefined,
     ...("replaceFrom" in item && item.replaceFrom !== undefined ? { replaceFrom: item.replaceFrom } : {}),
     ...("adds" in item && item.adds ? { adds: item.adds } : {}),
@@ -505,6 +506,25 @@ function shownText(snippet: string): string {
     } else out += c === "\n" ? " " : c;
   }
   return out;
+}
+
+/** The row above guesses at other tables' columns that are alone in the list (guessesOnTop). */
+export const GUESSES_ROW = { label: "Columns of tables not in the query", description: "arrow keys to choose one" };
+
+/**
+ * Whether the list's first row would be a guess at another table's column only because nothing else matches the word
+ * `typed`. Tab takes a list's first row, and a guess is not what the user asked for: the list starts with GUESSES_ROW then,
+ * which inserts nothing, and Tab closes the list as it does on the other rows that only say something (providers.ts).
+ */
+export function guessesOnTop(rows: Iterable<ListRow>, typed: string): boolean {
+  const low = typed.toLowerCase();
+  let guesses = false;
+  for (const r of rows) {
+    if (r.adds && !r.adds.leads) guesses = true;
+    // A row Monaco scores as high: its filter text, or its label, starts with the word. Postfix words stand below all.
+    else if (!r.sortText?.startsWith("~") && (r.filterText ?? r.label).toLowerCase().startsWith(low)) return false;
+  }
+  return guesses;
 }
 
 /** Monaco shows no snippet that matches only in the middle of a word (`plfn` for `fn`). */

@@ -238,26 +238,33 @@ Built in `src/editor/completion/columnFirst.ts` and `columnIndex.ts` (hook: `for
 Measured on the corpus, a column typed before its FROM, the right row first (in the first five), in percent; a row counts
 only when the FROM or JOIN it adds is the query's:
 
-| Letters typed | Positions | Before | After |
-|---|---|---|---|
-| 1 (nothing is guessed) | 718 | 3.2 (3.2) | 3.2 (3.2) |
-| 2 | 674 | – | 77.7 (86.4) |
-| 3 | 636 | – | 80.2 (89.2) |
-| 4 | 529 | – | 80.3 (88.5) |
-| 5 | 476 | – | 81.9 (88.9) |
-| 6 | 434 | – | 85.0 (88.5) |
-| 7 | 359 | – | 85.2 (87.2) |
-| 8 or more | 654 | – | 86.5 (87.8) |
-| **All** | 4,480 | 2.5 (2.5) | 69.5 (74.4) |
+| Letters typed | Positions | Before | After | A wrong guess first |
+|---|---|---|---|---|
+| 1 (nothing is guessed) | 718 | 3.2 (3.2) | 3.2 (3.2) | 0 |
+| 2 | 674 | – | 73.1 (84.0) | 6.8 |
+| 3 | 636 | – | 76.3 (87.7) | 6.6 |
+| 4 | 529 | – | 77.5 (87.5) | 6.0 |
+| 5 | 476 | – | 78.8 (87.8) | 5.5 |
+| 6 | 434 | – | 81.1 (87.3) | 3.5 |
+| 7 | 359 | – | 83.0 (86.1) | 2.2 |
+| 8 or more | 654 | – | 84.6 (86.1) | 1.2 |
+| **All** | 4,480 | 2.5 (2.5) | 66.7 (73.2) | 4.0 |
 
-With an alias typed (`o.st|`) 73.3 (76.6), without one 41.6 (58.7). Misses: 30.5 / 25.6 % against the targets 40 / 15 %. The
-second target cannot be met from two letters on: the first letter alone is 15.5 %. What else is missing: columns of derived
-tables, functions and CTEs written further on, and UPDATE … SET before its FROM. A wrong guess is the first row at 7.4 % of
-the positions (30.6 % of those without an alias). Keys per 100 characters 64.8 → 59.2.
+With an alias typed (`o.st|`) 72.6 (75.8), without one 23.9 (54.5): there a guess is first only when it is the only one. Misses:
+33.3 / 26.8 % against the targets 40 / 15 %. The second target cannot be met from two letters on: the first letter alone is
+15.5 %. What else is missing: columns of derived tables, functions and CTEs written further on, and UPDATE … SET before its
+FROM. Keys per 100 characters 64.8 → 59.4.
+
+The review of the first version (2026-12-16) changed what an accepted row does to the query: its own names are told apart
+from the new table's, no row of it goes, and a join that repeats rows says so and is not offered beside an aggregate. Before
+it, a wrong guess was first at 7.4 % of the positions (30.6 % of those without an alias, 3.1 % now), and 56 of 2,915
+SQL Server texts did not parse.
 
 Tests: `columnFirst.test.ts` (every engine), `columnSearch.test.ts`, `LargeSchemaModeTests` (`meta.columns`, every engine),
-cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. 1,008 rows accepted in 34 shapes of statements were
-run (EXPLAIN) on SQLite and on DuckDB without an error.
+cases in `providers.test.ts` and in the benchmark's `harness.test.ts`. Run outside the suite: 3,836 rows accepted over the
+corpus' foreign keys in 21 shapes of statements, in each engine's dialect, on SQLite with data (the query's own rows and values
+stayed the same in every one); 4,282 texts on SQLite and DuckDB (refused only what the shape itself gets wrong); 2,685 texts
+parsed by ScriptDom.
 
 ## Slice 1a — shared scope, scoped references
 

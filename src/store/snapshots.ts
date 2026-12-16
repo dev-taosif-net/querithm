@@ -15,6 +15,7 @@ import { useTabs, type TabState } from "./tabs";
 import { detailsError, detailsGaveUp, forgetDetails, loadDetails, resetFailedDetails, wantDetails } from "./objectDetails";
 import { searchColumns } from "./columnSearch";
 import { NAME_INDEX_MIN } from "../editor/completion/nameIndex";
+import { smallSchema } from "../editor/completion/slices";
 
 /**
  * Cached schema per (profile, database), used by tier-1 completion and the explorer (§9, §8 Lazy explorer). A tab on a
@@ -397,12 +398,9 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
   }
   if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), gaveUp: (o) => detailsGaveUp(key, o), load: (objects) => loadDetails(key, objects) };
   if (snap.namesOnly) idx.searchColumns = (query) => searchColumns(key, idx.byId, query);
-  if (idx.objects.length >= WARM_MIN) warmSoon(key, idx);
+  if (!smallSchema(idx)) warmSoon(key, idx);
   return idx;
 }
-
-/** Below this many objects, what is worked out ahead takes a millisecond or two at the first key that needs it. */
-const WARM_MIN = 100;
 
 /**
  * Sorts a large schema's names (about 100 ms for 100,000) a moment after they came, so the first key typed after FROM does

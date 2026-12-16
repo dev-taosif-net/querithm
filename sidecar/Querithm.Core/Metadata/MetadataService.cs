@@ -928,12 +928,11 @@ public sealed class MetadataService
         if (p.Prefix is not { Length: <= 256 } || (p.Prefix.Length == 0 && p.Alias == null && p.Ids is not { Length: > 0 }))
             throw QuerithmException.Invalid("meta.columns needs the first letters of a name (at most 256), an alias or the tables.");
         if (p.Alias is { Length: 0 or > 256 }) throw QuerithmException.Invalid("The alias must have 1 to 256 characters.");
-        if (p.Having is { Length: > MaxHaving } || p.Having?.Any(n => n is null or { Length: 0 or > 256 }) == true)
-            throw QuerithmException.Invalid($"At most {MaxHaving} other columns, each of 1 to 256 characters.");
+        if (p.Having is { Length: > MaxHaving }) throw QuerithmException.Invalid($"At most {MaxHaving} other columns.");
         var limit = Math.Clamp(p.Limit ?? MaxColumnMatches, 1, MaxColumnMatches);
         if (_cache.Get(p.ProfileId, p.Database, p.SessionId) is not { } snap) return [];
         var ids = p.Ids is { Length: > 0 } ? p.Ids.ToHashSet() : null;
-        var having = p.Having is { Length: > 0 } ? new HashSet<string>(p.Having, StringComparer.OrdinalIgnoreCase) : null;
+        var having = p.Having is { Length: > 0 } ? new HashSet<string>(p.Having.Where(n => n is { Length: > 0 and <= 256 }), StringComparer.OrdinalIgnoreCase) : null;
         // Every name once, with how many tables have it and the best of them only: a name may be in every table of the schema.
         var names = new Dictionary<string, SameName>(StringComparer.OrdinalIgnoreCase);
         foreach (var o in snap.Objects)

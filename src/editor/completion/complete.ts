@@ -4,8 +4,9 @@ import type { AddedTable, CompletionRequest, CompletionResult, CursorContext, Ro
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { betweenRows, joinReach, joinRows, joinWords, onAnswer, onPlace, onReach, wantedNames, writtenPairs, type OnSource } from "./joins";
 import { joinGraph } from "./joinGraph";
-import { bareColumns, cameOuter, FOREIGN_LETTERS, foreignColumns, type ForeignColumn, type ForeignPlace, namedTables, placeFor, plainAlias, startsCommonWord, valueStarts } from "./columnFirst";
-import { cteReadable, ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
+import { countsRows, joinSides, levelNames, placeFor, valueStarts } from "./addPlace";
+import { bareColumns, FOREIGN_LETTERS, foreignColumns, LEAD_LETTERS, type ForeignColumn, type ForeignPlace, type LevelSource, namedTables, plainAlias, startsCommonWord } from "./columnFirst";
+import { columnKey, cteReadable, ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
@@ -1626,6 +1627,8 @@ class Builder {
     let word = lastStartingBefore(T, start + 1);
     // Ctrl+Space right after `c.`: the word to come, so the place is read as with one.
     if (!ctx.prefix && !this.openQuote && T[word]?.start !== start) T = [...T.slice(0, ++word), { kind: "ident", start, end: start, upper: "", value: "" }, ...T.slice(word)];
+    // `full|(1)`, `full|.x`: the word is a function's or a table's name.
+    if (isPunct(T[word + 1], "(") || isPunct(T[word + 1], ".")) return;
     if (T[word]?.start !== start || (T[word].open && T[word].end > ctx.prefixStart - base + ctx.prefix.length)) return;
     let alias: { name: string; quoted: boolean } | undefined;
     let at = word - 1;
@@ -1639,18 +1642,27 @@ class Builder {
       at = word - 3;
     }
     if (!valueStarts(T, at, dialect)) return;
-    const place = placeFor(text, T, at, word, ctx.statementStart - base, ctx.statementEnd - base);
+    const place = placeFor(text, T, at, word, ctx.statementStart - base, ctx.statementEnd - base, dialect);
     if (!place) return;
     const wanted = wantedNames(T, ctx.statementStart - base, ctx.statementEnd - base, dialect, ctx.references ?? new Set(), word);
     // The list names its columns with aliases: a word without one is no column of another table. Ctrl+Space asks all the same.
     if (place.kind === "from" && !alias && wanted.length && this.foreign === "letters") return;
+    // What the joins do to the query's tables, and the names that a join would make mean two things.
+    const sides = place.kind === "join" ? joinSides(T, place) : [], names = place.kind === "join" ? levelNames(T, place, word, dialect) : undefined;
+    if (!sides || (place.kind === "join" && !names)) return;
     this.typedOpenQuote = false;
-    const from = place.from >= 0 ? T[place.from].start + base : -1, after = place.comma >= 0 ? T[place.comma].start + base : from;
-    const tables = place.kind === "from" ? [] : ctx.tablesInScope.filter((t) => (t.offset ?? -1) > after && (t.offset ?? 0) < T[place.after].end + base && !this.hidden(t)).sort((a, b) => a.offset! - b.offset!);
+    const level = this.nearestTable()?.depth ?? 0;
+    const all = place.kind === "from" ? [] : ctx.tablesInScope.filter((t) => (t.offset ?? -1) - base > T[place.from].start && (t.offset ?? 0) - base < T[place.after].end && !this.hidden(t)).sort((x, y) => x.offset! - y.offset!)
+      .map((t) => {
+        const source = this.joinSource(t), at = t.offset! - base;
+        const side = sides.find((x) => at >= T[x.from].start && at < (T[x.to]?.start ?? Infinity));
+        return { ...source, nullable: !!side?.nullable, known: source.obj ? !detailsPending(source.obj) : source.columns.length > 0, start: !!side && !side.gone };
+      });
     const ctes = place.kind === "from" ? ctx.ctes.filter((c) => c.columns?.length && cteReadable(T, c.bodyOpen, word)) : [];
     const asked: ForeignPlace = {
-      env: this.joinEnv, place, prefix: ctx.prefix, alias, sources: tables.map((t) => this.joinSource(t)),
-      outer: tables.map((t) => cameOuter(T, t, base, (o) => lastStartingBefore(T, o))),
+      env: this.joinEnv, place, prefix: ctx.prefix, alias, sources: all.filter((x) => x.start), all: all satisfies LevelSource[],
+      names, counts: place.kind === "join" && countsRows(T, place),
+      innerHas: (at, key) => this.innerHas(at, key, level),
       wanted,
       bare: place.kind === "from" ? bareColumns(T, word, place, dialect) : new Set(),
       taken: this.takenNames(), usage: this.usage,
@@ -1665,24 +1677,38 @@ class Builder {
     const rows = foreignColumns(asked);
     this.typedOpenQuote = this.openQuote !== "";
     this.searching = !!asked.searching;
+    const labelOf = (r: ForeignColumn, name = r.obj.name) => `${r.column.name} — ${name}${r.by ? ` (${r.by})` : ""}`;
     const labels = new Map<string, number>();
-    const labelOf = (r: ForeignColumn) => `${r.column.name} — ${r.obj.name}`;
     for (const r of rows) labels.set(labelOf(r).toLowerCase(), (labels.get(labelOf(r).toLowerCase()) ?? 0) + 1);
-    // Nothing is in scope: the best guess leads, unless the letters typed begin a common function or word, or nothing says
-    // whose column it is.
-    const guess = place.kind === "from" && !ctx.tablesInScope.length;
-    const common = !alias && startsCommonWord(ctx.prefix, builtinFunctions(dialect, this.engine));
+    // The first row is what Tab takes: only where an alias says the table, or there is one such column and its letters begin
+    // no function. Every other guess stands below all else, the surest first (list.ts).
+    const one = !alias && rows.length === 1 && !asked.searching && ctx.prefix.length >= LEAD_LETTERS && !startsCommonWord(ctx.prefix, builtinFunctions(dialect, this.engine));
     rows.forEach((r, order) => {
-      const cte = r.obj.id < 0, path = cte ? r.obj.name : `${r.obj.schema}.${r.obj.name}`;
+      const cte = r.obj.id < 0, path = cte ? r.obj.name : `${r.obj.schema}.${r.obj.name}`, leads = (!!alias || one) && !r.several;
       this.cands.push({
         // The list shows one row of a label: tables of one name say their schema.
-        label: labels.get(labelOf(r).toLowerCase())! > 1 ? `${r.column.name} — ${path}` : labelOf(r), kind: "column", detail: `${cte ? "CTE" : `${r.obj.schema} · ${r.column.type}`} · adds ${r.adds.split("\n")[0]}`,
-        insertText: r.text, match: [r.column.name], usageKeys: [path.toLowerCase()], order,
-        ...(guess ? { group: common || !r.sure ? 9 : 4 } : { group: 99, m: MATCH_SUBSTRING }),
+        label: labels.get(labelOf(r).toLowerCase())! > 1 ? labelOf(r, path) : labelOf(r), kind: "column",
+        detail: `${cte ? "CTE" : `${path} · ${r.column.type}`} · adds ${r.adds.replace(/\s*\n\s*/g, " ")}${r.several ? ` · several rows per ${r.several}` : ""}`,
+        insertText: r.text, match: [r.column.name], usageKeys: [path.toLowerCase()], order, group: leads ? 4 : 99, ...(leads ? {} : { m: MATCH_SUBSTRING }),
         ...(cte ? {} : { doc: columnDoc(`${path}.${r.column.name}`, r.column, fkReference(idx, r.obj.id, r.column.name)) }),
-        adds: { at: T[place.after].end + base, text: place.close + place.gap + r.adds, here: place.after === word },
+        adds: {
+          at: T[place.after].end + base, text: place.close + place.gap + r.adds, here: place.after === word, leads,
+          ...(r.also.length ? { also: r.also.map((x) => ({ at: x.at + base, text: x.text })) } : {}),
+        },
       });
     });
+  }
+
+  /** Whether the name at `at` is a column of a table of the query it is in, deeper than `level`; undefined when that is not known. */
+  private innerHas(at: number, key: string, level: number): boolean | undefined {
+    const env = this.joinEnv;
+    const inner = scan(env.text, at, this.dialect, this.idx).tablesInScope.filter((t) => (t.depth ?? 0) > level);
+    const columns = inner.map((t) => {
+      const hit = t.isCte || t.isDerived ? undefined : env.resolve(t);
+      return hit ? (detailsPending(hit.obj) ? undefined : ownColumns(hit, env)) : queryColumns(t, env);
+    });
+    if (columns.some((c) => c?.some((x) => columnKey(x, this.dialect) === key))) return true;
+    return columns.every((c) => c !== undefined) && inner.length > 0 ? false : undefined;
   }
 
   /** Names no generated alias may take: every table's and CTE's in scope (lower case). */
@@ -1693,7 +1719,9 @@ class Builder {
 
   /** A table as it is written after JOIN: with its schema where its name alone does not reach it. */
   private joinTarget(o: SnapObject): string {
-    return this.isDefault(o.schema) ? this.q(o.name) : `${this.q(o.schema)}.${this.q(o.name)}`;
+    // A CTE of the same name stands for it: with its schema it is the table.
+    const hidden = o.id >= 0 && this.ctx.ctes.some((c) => this.relKey(c.name, c.quoted) === this.relKey(o.name, true));
+    return this.isDefault(o.schema) && !hidden ? this.q(o.name) : `${this.q(o.schema)}.${this.q(o.name)}`;
   }
 
   /** The columns that come next in a join's condition (`ref.column`), before the rest of those listed since `from`. */

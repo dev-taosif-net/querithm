@@ -180,6 +180,7 @@ const TARGETS = {
   "43tab": ["Completion corpus: positions whose top row, taken with Tab, names nothing or cannot stand there", "positions", 0],
   "43before": ["Completion corpus: a column typed before its FROM: positions where the right row is not the first", "%", 40],
   "43before5": ["Completion corpus: a column typed before its FROM: positions where the right row is not among the first five", "%", 15],
+  "43foreign": ["Completion corpus: positions whose first row, taken with Tab, is a column of a table not in the query and not the right one", "positions", 90],
   "43empty": ["Completion corpus: lists asked for that have no row", "%", 2],
   "43used": ["Completion corpus, the file's earlier queries accepted before: positions inside a name where the right row is not the first", "%", 17],
   "43usedstart5": ["Completion corpus, the file's earlier queries accepted before: places where a name starts and the right row is not among the first five", "%", 35],

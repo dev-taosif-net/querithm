@@ -13,7 +13,7 @@ import { escapeSnippetText } from "./completion/surround";
 import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
-  offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
+  GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
 } from "./completion/list";
 import { prefixHash, tailHash } from "./prefixHash";
 import { lastStartingBefore } from "./completion/scanner";
@@ -497,7 +497,8 @@ export function useSchemaAt(ctx: DocContext, text: string, offset: number): { da
   const known = ctx.schema?.databases ?? [];
   const database = known.find((d) => same(d, named));
   // No objects of its own meanwhile, but the server's database list stays (USE |, Other.dbo.|: review 2026-12-02).
-  const empty = (db: string): SchemaIndex | null => (ctx.schema ? { ...ctx.schema, database: db, objects: [], byName: new Map(), byQualified: new Map(), byId: new Map(), schemas: [], fks: [] } : null);
+  // Nor the way to the tab's own details, columns and joins (SchemaIndex.details, searchColumns, declaredJoins).
+  const empty = (db: string): SchemaIndex | null => (ctx.schema ? { ...ctx.schema, details: undefined, searchColumns: undefined, declaredJoins: undefined, database: db, objects: [], byName: new Map(), byQualified: new Map(), byId: new Map(), schemas: [], fks: [] } : null);
   if (!database) return known.length ? { database: named, schema: empty(named) } : undefined;
   const store = useSnapshots.getState();
   store.ensure(ctx.profileId, database); // a no-op while loaded or loading; retries a failed load (its own backoff)
@@ -578,12 +579,14 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const item = (row: ListRow, usageScope?: [string, string]): monaco.languages.CompletionItem => {
     // A column of another table, with the FROM or JOIN it needs: one edit where that follows the word, the cursor between
     // them; else a second edit further on. Monaco makes one undo step of both.
-    if (row.adds?.here) return toMonaco({ ...row, isSnippet: true, insertText: `${escapeSnippetText(row.insertText)}$0${escapeSnippetText(row.adds.text)}`, keepWhitespace: true }, range, usageScope);
-    const out = toMonaco(row, range, usageScope);
     if (row.adds) {
-      const at = model.getPositionAt(row.adds.at);
-      return { ...out, additionalTextEdits: [{ range: new monaco.Range(at.lineNumber, at.column, at.lineNumber, at.column), text: row.adds.text }] };
+      const { at, text: added, here, also = [] } = row.adds;
+      const put = (offset: number, text: string) => { const p = model.getPositionAt(offset); return { range: new monaco.Range(p.lineNumber, p.column, p.lineNumber, p.column), text }; };
+      const edits = [...also.map((x) => put(x.at, x.text)), ...(here ? [] : [put(at, added)])];
+      const out = toMonaco(here ? { ...row, isSnippet: true, insertText: `${escapeSnippetText(row.insertText)}$0${escapeSnippetText(added)}`, keepWhitespace: true } : row, range, usageScope);
+      return edits.length ? { ...out, additionalTextEdits: edits } : out;
     }
+    const out = toMonaco(row, range, usageScope);
     if (row.replaceFrom === undefined) return out;
     const from = model.getPositionAt(row.replaceFrom);
     return { ...out, additionalTextEdits: [{ range: new monaco.Range(from.lineNumber, from.column, start.lineNumber, start.column), text: "" }] };
@@ -598,6 +601,12 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const words = settings.postfixCompletion && oneCursor ? postfixRows(result, ctx.dialect, keywordText) : [];
   const postfix = answers ? words : [];
   for (const row of postfix) merged.set(`postfix:${row.label}`, item(row));
+  // Guesses alone, in a list that opened by itself: a row above them says so, and Tab takes none (statusOnTop).
+  if (!manualList(model) && guessesOnTop([...rows.values(), ...snippets, ...postfix].filter((r) => !r.adds || oneCursor), typed)) {
+    const K = monaco.languages.CompletionItemKind;
+    merged.set("guesses:", { label: { ...GUESSES_ROW }, kind: K.Issue, detail: GUESSES_ROW.description, insertText: typed, filterText: typed, sortText: "!", range: insert });
+    statusOnTop.add(model);
+  }
   const status = schemaStatusItem(ctx, result.context, typed, insert);
   if (status) {
     merged.set("status:", status);

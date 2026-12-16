@@ -428,6 +428,15 @@ describe("where it stops", () => {
     for (let i = 0; i < 10; i++) texts("pg", `${sql}|${"x".repeat(i)}`, idx);
     expect([first < 500, (performance.now() - t1) / 10 < 100]).toEqual([true, true]); // seconds before
   });
+  it("a table with ten thousand children costs a JOIN no more than some of them do", () => {
+    const tables: Tables = { customers: "id*" }, fks: Fk[] = [];
+    for (let i = 0; i < 10_000; i++) { tables[`t${i}`] = "id* customer_id amount x y"; fks.push([`t${i}`, "customer_id", "customers", "id"]); }
+    const idx = schema("pg", tables, fks);
+    const sql = "SELECT q.amount, z.x FROM t5 c JOIN t6 b ON b.customer_id = c.customer_id JOIN t7 g ON true JOIN |";
+    texts("pg", sql, idx);
+    const ms = Array.from({ length: 9 }, (_, i) => { const t = performance.now(); texts("pg", sql + " ".repeat(i), idx); return performance.now() - t; }).sort((a, b) => a - b);
+    expect(ms[4]).toBeLessThan(60); // 160-180 ms before
+  }, 30_000);
   it("a table with thousands of children lists a bounded number, and the statement's own first", () => {
     const tables: Tables = { customers: "id*" }, fks: Fk[] = [];
     for (let i = 0; i < 3000; i++) { tables[`t${i}`] = "id* customer_id amount"; fks.push([`t${i}`, "customer_id", "customers", "id"]); }

@@ -85,6 +85,11 @@ const joins = (row: ListRow, T: Token[], next: number): boolean => row.kind === 
 const isWord = (t: Token): boolean => t.kind === "ident" || t.kind === "keyword" || t.kind === "qident";
 const signText = (t: Token): string => (t.kind === "punct" || t.kind === "operator" ? t.value : "");
 
+/** A text being typed: where its word starts, and the cursor. */
+export interface Typed { text: string; start: number; offset: number }
+const CLAUSES = new Set(["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT", "MINUS", "WINDOW", "QUALIFY", "PREWHERE", "OFFSET", "FETCH", "FOR", "RETURNING", "SETTINGS", "FORMAT", "OPTION"]);
+const AFTER_FROM = new Set(["ON", "WITH", "START", "CONNECT", "AS", "LOCK", "INTO"]);
+
 export class Judge {
   private readonly dialect: Dialect;
   /** The words by the token they are. */
@@ -141,10 +146,10 @@ export class Judge {
   }
 
   /** What the row gives the query at a word, or null when it is not what the query needs there. */
-  match(row: ListRow, w: Word): Match | null {
+  match(row: ListRow, w: Word, at?: Typed): Match | null {
     // One that rewrites what stands before the word gives the query another text than its own.
     if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
-    if (row.adds) return this.matchForeign(row, row.adds.text, w);
+    if (row.adds) return at && this.misplaced(row, at) ? null : this.matchForeign(row, row.adds.text, w);
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;
@@ -175,6 +180,42 @@ export class Judge {
     }
     const cond = this.matchCondition(T, 0, w.at, new Map());
     return cond >= 0 ? { end: this.endOf(cond), repair: 0, alias: false } : null;
+  }
+
+  /**
+   * Why the FROM or JOIN a row adds does not stand where the query of the word typed takes one, read on the text the row
+   * leaves: the first FROM of the word's own query, or a JOIN of it, before every other clause, with nothing left behind it.
+   */
+  private misplaced(row: ListRow, { text, start, offset }: Typed): string | null {
+    const { at, text: added, here, also = [] } = row.adds!;
+    if (!here && at < offset) return "its table goes before the word";
+    const shift = start + row.insertText.length - offset, place = here ? offset : at;
+    let out = text.slice(0, start) + row.insertText + text.slice(offset, place) + added + text.slice(place);
+    let word = start, from = place + shift;
+    // The last one first: the places before it stay.
+    for (const x of [...also].sort((a, b) => b.at - a.at)) {
+      const to = x.at < start ? x.at : x.at + shift + (x.at >= place ? added.length : 0);
+      out = out.slice(0, to) + x.text + out.slice(to);
+      if (to <= word) word += x.text.length;
+      if (to <= from) from += x.text.length;
+    }
+    const T = codeTokens(out, this.dialect);
+    const w = T.findIndex((t) => t.start >= word), a = T.findIndex((t) => t.start >= from && (t.upper === "FROM" || t.upper === "JOIN" || t.upper === "LEFT"));
+    let select = w;
+    for (let d = 0; select >= 0; select--) { if (isSign(T[select], ")")) d++; else if (isSign(T[select], "(")) { if (d > 0) d--; } else if (d === 0 && T[select].upper === "SELECT") break; }
+    if (select < 0 || a < 0) return "its table is in no query";
+    const join = T[a].upper !== "FROM", length = codeTokens(added.replace(/^[)\s]+/, ""), this.dialect).length;
+    let froms = 0;
+    for (let k = select + 1, d = 0; k < T.length; k++) {
+      if (isSign(T[k], "(")) d++;
+      else if (isSign(T[k], ")")) { if (d-- === 0) return "its table is in another query"; }
+      if (k === a) { if (d !== 0 || froms !== (join ? 1 : 0)) return "its table goes to the wrong place"; break; }
+      if (d !== 0 || !isWord(T[k]) || T[k].kind === "qident" || isSign(T[k - 1], ".")) continue;
+      if (T[k].upper === "FROM" && T[k - 1].upper !== "DISTINCT") froms++;
+      else if (CLAUSES.has(T[k].upper)) return `its table goes after ${T[k].upper}`;
+    }
+    const next = T[a + length];
+    return next && isWord(next) && !CLAUSES.has(next.upper) && !AFTER_FROM.has(next.upper) ? `${next.value} is left behind its table` : null;
   }
 
   /** What a row of column-first completion adds: each FROM's or JOIN's table, the name its columns go by, its condition. */
@@ -423,9 +464,9 @@ export class Judge {
    * no place for it. Null when nothing is wrong with it (it may still not be what the query needs). `atEnd`: nothing of
    * the statement stands after the cursor.
    */
-  problem(row: ListRow, w: Word, atEnd: boolean): string | null {
+  problem(row: ListRow, w: Word, atEnd: boolean, at?: Typed): string | null {
     if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
-    if (row.adds) return this.foreignProblem(row, row.adds.text, w);
+    if (row.adds) return this.foreignProblem(row, row.adds.text, w) ?? (at ? this.misplaced(row, at) : null);
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;

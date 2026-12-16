@@ -1380,11 +1380,35 @@ it("a column of a table not in the query brings its FROM or JOIN, the cursor beh
   // Further on: a second edit of the same undo step.
   const join = ask("SELECT full|, 1\nFROM orders o\nWHERE o.id = 1");
   expect(join.insertText).toBe("cus.full_name");
-  expect(join.additionalTextEdits).toEqual([{ text: "\nJOIN customers cus ON o.customer_id = cus.id", range: expect.objectContaining({ startLineNumber: 2, startColumn: 14, endLineNumber: 2, endColumn: 14 }) }]);
+  expect(join.additionalTextEdits).toEqual([{ text: "\nLEFT JOIN customers cus ON o.customer_id = cus.id", range: expect.objectContaining({ startLineNumber: 2, startColumn: 14, endLineNumber: 2, endColumn: 14 }) }]);
   expect(ask("SELECT full|", 2)).toBeUndefined();
   useSettings.setState({ foreignColumns: false });
   expect(ask("SELECT full|")).toBeUndefined();
   useSettings.setState({ foreignColumns: true });
+  fake.created.length = 0;
+});
+
+it("a list of nothing but guesses starts with a row that inserts nothing, and Tab takes none of them (completion Phase 2 slice 4 review)", () => {
+  useSettings.setState({ tier2: false });
+  const table = (id: number, name: string, columns: string[]) => ({ id, schema: "shop", name, kind: "table" as const,
+    columns: columns.map((c, i) => ({ name: c, type: "bigint", nullable: false, identity: false, computed: false, pk: i === 0, ordinal: i + 1 })) });
+  const index = buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", fks: [], objects: [table(1, "customers", ["id", "region_name"]), table(2, "shops", ["id", "region_name"])] }, "mySql", ["shop"]);
+  const editor = new FakeEditor(null, {});
+  fake.created.push(editor);
+  const ask = (sql: string, manual = false) => {
+    const m = mysqlDoc(sql), key = snapKey("my", "shop"), e = useSnapshots.getState().entries[key];
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index, version: e.version + 1 } } });
+    Object.assign(editor, { model: m, suggestVisible: true, suggestManual: manual, focus: true });
+    editor.triggered.length = 0;
+    const { suggestions } = completion(DIALECTS.mySql.language).provideCompletionItems(m, pos(m, sql.length));
+    P.acceptTopSuggestion(editor as never);
+    return { first: [...suggestions].sort((a: any, b: any) => (a.sortText < b.sortText ? -1 : 1))[0], guesses: suggestions.filter((s: any) => / — /.test(s.label.label)).length, tab: editor.triggered.map((t) => t.split(":")[1]) };
+  };
+  const two = ask("SELECT regi");
+  expect([two.first.label.label, two.first.insertText, two.guesses, two.tab]).toEqual(["Columns of tables not in the query", "regi", 2, ["hideSuggestWidget", "tab"]]);
+  // An alias says the table: its column is first, and Tab takes it. Ctrl+Space asked for the guesses: no row above them.
+  expect(ask("SELECT c.regi")).toMatchObject({ first: { label: { label: "region_name — customers" } }, tab: ["focusAndAcceptSuggestion"] });
+  expect(ask("SELECT regi", true).first.label.label).toContain("region_name");
   fake.created.length = 0;
 });
 
@@ -2902,6 +2926,14 @@ describe("useSchemaAt (completion audit M6, review 2026-12-02)", () => {
     expect(r.schema!.objects).toEqual([]);
     expect(r.schema!.databases).toEqual(IDX.databases);
     expect(ensure).toHaveBeenCalledWith("p1", "Archive");
+    ensure.mockRestore();
+  });
+
+  it("nothing of the tab's large schema answers for a database not read yet: not its columns, details or joins (completion Phase 2 slice 4)", () => {
+    const ensure = vi.spyOn(useSnapshots.getState(), "ensure").mockImplementation(() => {});
+    const searchColumns = vi.fn(() => []), large = { ...IDX, searchColumns, details: { want: vi.fn(), error: () => undefined, load: async () => undefined }, declaredJoins: () => [] };
+    const r = at("USE Archive;\nSELECT ", ctx(large))!.schema!;
+    expect([r.searchColumns, r.details, r.declaredJoins]).toEqual([undefined, undefined, undefined]);
     ensure.mockRestore();
   });
 

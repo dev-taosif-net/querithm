@@ -3,8 +3,7 @@
 import type { SnapColumn, SnapObject } from "../../ipc/contract";
 import { aliasReads } from "./joins";
 import { fkLookup } from "./schemaIndex";
-import { NAME_INDEX_MIN } from "./nameIndex";
-import { inSlices } from "./slices";
+import { inSlices, smallSchema } from "./slices";
 import { singulars, wordsOf } from "./joinGraph";
 import type { SchemaIndex } from "./types";
 
@@ -17,13 +16,13 @@ export interface ColumnName { name: string; tables: SnapObject[]; own: SnapObjec
 const INDEXES = new WeakMap<SchemaIndex["byId"], ColumnIndex>();
 
 /**
- * The schema's columns by name; undefined while a large schema's are still being worked out. None for a schema sent by
- * name, whose columns the sidecar has (SchemaIndex.searchColumns).
+ * The schema's columns by name; undefined while they are still being worked out (slices.ts smallSchema: a few are at once).
+ * None for a schema sent by name, whose columns the sidecar has (SchemaIndex.searchColumns).
  */
 export function columnIndex(idx: SchemaIndex): ColumnIndex | undefined {
   if (idx.details) return undefined;
   const c = indexOf(idx);
-  if (!c.ready && idx.objects.length < NAME_INDEX_MIN) c.finish();
+  if (!c.ready && smallSchema(idx)) c.finish();
   else if (!c.ready) void c.warm(() => true);
   return c.ready ? c : undefined;
 }
@@ -78,14 +77,23 @@ export class ColumnIndex {
     this.ready = true;
   }
 
-  /** The names that start with `prefix` (lower case), at most `limit`, the shortest first. */
+  /** The names that start with `prefix` (lower case), the shortest first, at most `limit`: no more of them are looked at. */
   starting(prefix: string, limit: number): ColumnName[] {
+    const key = prefix.slice(0, 2);
+    let names = this.sorted.get(key);
+    if (!names) {
+      names = [];
+      if (key.length > 1) names.push(...(this.byStart.get(key)?.values() ?? []));
+      else for (const [start, some] of this.byStart) if (start.startsWith(key)) names.push(...some.values());
+      names.sort((a, b) => a.name.length - b.name.length || (a.name < b.name ? -1 : 1));
+      this.sorted.set(key, names);
+    }
     const out: ColumnName[] = [];
-    const add = (names: Map<string, ColumnName> | undefined) => { for (const n of names?.values() ?? []) if (n.name.startsWith(prefix)) out.push(n); };
-    if (prefix.length > 1) add(this.byStart.get(prefix.slice(0, 2)));
-    else for (const [start, names] of this.byStart) if (start.startsWith(prefix)) add(names);
-    return out.sort((a, b) => a.name.length - b.name.length || (a.name < b.name ? -1 : 1)).slice(0, limit);
+    for (const n of names) if (n.name.startsWith(prefix) && out.push(n) >= limit) break;
+    return out;
   }
+  /** The names by their first letters, the shortest first: sorted when first asked. */
+  private readonly sorted = new Map<string, ColumnName[]>();
 
   /** The tables and views that have a column of this name (lower case). */
   tablesOf(name: string): readonly SnapObject[] { return this.byStart.get(name.slice(0, 2))?.get(name)?.tables ?? []; }

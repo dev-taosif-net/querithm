@@ -169,6 +169,19 @@ export function aliasReads(alias: string, name: string, role: readonly string[] 
   return 1;
 }
 
+/** Whether an alias can read for a name at all (aliasReads): a word of the name starts with its first letter. For thousands of names. */
+function mayRead(alias: string, name: string): boolean {
+  const a = alias.charCodeAt(0) | 32;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if ((c | 32) !== a) continue;
+    const before = i ? name.charCodeAt(i - 1) : 0;
+    const letter = (before | 32) >= 97 && (before | 32) <= 122;
+    if (!letter || (c < 97 && before >= 97)) return true;
+  }
+  return alias.charCodeAt(0) > 127;
+}
+
 /**
  * Which way round a table joins itself: the alias that reads as the pointing column's role is the one pointed at
  * (`employees e JOIN employees m ON m.id = e.manager_id`). 0 as it reads, 2 the other way, 1 nothing said.
@@ -194,10 +207,27 @@ export function writtenPairs(T: Token[], from: number, to: number, dialect: Dial
 }
 
 /** A table that joins to one of the sources: its condition, or over the link table `via` (whose own comes first). */
-export interface TableJoin { from: Source; to: Source; condition: Condition; via?: { source: Source; condition: Condition } }
+export interface TableJoin {
+  from: Source;
+  to: Source;
+  condition: Condition;
+  via?: { source: Source; condition: Condition };
+  /** A row of `from` may get several of `to`'s. */
+  several: boolean;
+}
 
-/** Every table one link, or one link table, away from the sources, by its best link; the direct ones first. */
-export function tableJoins(env: SourceEnv, sources: readonly Source[]): TableJoin[] {
+/** The columns tell a row of the table alone: its whole primary key, or a one-column unique key. */
+function tellsRow(o: SnapObject, columns: readonly string[]): boolean {
+  if (columns.length === 1 && singleKeys(o).some((c) => c.name === columns[0])) return true;
+  const pk = tableColumnsOf(o).filter((c) => c.pk);
+  return pk.length > 0 && pk.every((c) => columns.includes(c.name));
+}
+
+/**
+ * Every way to a `wanted` table one link, or one link table, away from the sources: the direct ones first, the surest first;
+ * of a table with thousands of children, some.
+ */
+export function tableJoins(env: SourceEnv, sources: readonly Source[], wanted: (o: SnapObject) => boolean): TableJoin[] {
   const { idx } = env, g = joinGraph(idx);
   const tables = new Map<SnapObject, Source>();
   const of = (o: SnapObject): Source => {
@@ -207,15 +237,21 @@ export function tableJoins(env: SourceEnv, sources: readonly Source[]): TableJoi
   };
   const found: TableJoin[] = [], over: TableJoin[] = [];
   for (const from of [...sources].reverse()) {
-    const near = new Set(shown(from).flatMap(({ idx: at, obj }) => (at === idx ? [...g.from(obj).map((l) => l.parent), ...g.to(obj).slice(0, MAX_NEAR).map((l) => l.child)] : [])));
+    const near = new Set(shown(from).flatMap(({ idx: at, obj }) => (at === idx ? [...g.from(obj).map((l) => l.parent), ...g.to(obj).slice(0, MAX_CHILDREN).map((l) => l.child)] : [])));
+    let seen = 0;
     for (const o of near) {
-      const condition = conditions(from, of(o)).find((c) => c.kind !== "same");
-      if (condition) found.push({ from, to: of(o), condition });
-      if (!condition || condition.up || !from.obj || !isLinkTable(o, g) || over.length >= MAX_THROUGH * MAX_BETWEEN) continue;
-      for (const l of g.from(o)) {
-        if (l.kind === "name" || l.parent === from.obj) continue;
-        const end = of(l.parent), next = linkCondition(l, of(o), end, true);
-        if (next) over.push({ from, to: end, condition, via: { source: of(o), condition: next } });
+      const link = !!from.obj && isLinkTable(o, g);
+      if (!link && (!wanted(o) || ++seen > MAX_WAYS)) continue;
+      const ways = conditions(from, of(o)).filter((c) => c.kind !== "same");
+      for (const condition of ways) {
+        const sure = condition.kind === "fk" && condition.up;
+        found.push({ from, to: of(o), condition, several: !sure && !tellsRow(o, condition.pairs.map(([, y]) => y.origin?.column ?? y.name)) });
+        if (condition.up || condition.kind === "name" || !link || over.length >= MAX_THROUGH * MAX_BETWEEN) continue;
+        for (const l of g.from(o)) {
+          if (l.kind === "name" || l.parent === from.obj || !wanted(l.parent)) continue;
+          const end = of(l.parent), next = linkCondition(l, of(o), end, true);
+          if (next) over.push({ from, to: end, condition, via: { source: of(o), condition: next }, several: true });
+        }
       }
     }
   }
@@ -342,8 +378,10 @@ export function onReach(T: readonly Token[], on: number, dialect: Dialect): Join
   return undefined;
 }
 
-/** Tables whose conditions with one source are worked out, and rows. */
-const MAX_NEAR = 300, MAX_ROWS = 120;
+/** Tables whose conditions with a JOIN's sources are worked out (shared by them, MIN_NEAR each at least), and rows. */
+const MAX_NEAR = 200, MIN_NEAR = 40, MAX_ROWS = 120;
+/** The same for one source of column-first completion, and how many of a table's children are read at all. */
+const MAX_WAYS = 40, MAX_CHILDREN = 1_000;
 /** Link tables looked at from one source, and rows over one of them. */
 const MAX_BETWEEN = 12, MAX_THROUGH = 20;
 
@@ -403,15 +441,16 @@ class JoinList {
     return this.ranked.slice(0, MAX_ROWS).map(({ row, over }, order) => ({ ...row, order, ...(over && labels.get(row.label)! > 1 ? { label: `${row.label} (${over})` } : {}) }));
   }
 
-  /** The ones that may be listed: of the typed schema and for the typed word; of more than MAX_NEAR, those the statement may mean. */
+  /** The ones that may be listed: of the typed schema and for the typed word; of more than `most`, those the statement may mean. */
   private kept(near: Set<SnapObject>): SnapObject[] {
     const out = [...near].filter((o) => (this.p.schema === undefined || o.schema === this.p.schema) && this.p.matches(o));
-    if (out.length <= MAX_NEAR) return out;
+    const most = Math.max(MIN_NEAR, Math.floor(MAX_NEAR / this.p.sources.length));
+    if (out.length <= most) return out;
     const { dialect } = this.p.env;
-    const meant = (o: SnapObject) => this.p.wanted.some((w) => aliasReads(w.alias, o.name) > 0 && !detailsPending(o) && [...w.columns].every((k) => tableColumnsOf(o).some((c) => nameKey(c.name, true, dialect) === k)));
+    const meant = (o: SnapObject) => this.p.wanted.some((w) => mayRead(w.alias, o.name) && aliasReads(w.alias, o.name) > 0 && !detailsPending(o) && [...w.columns].every((k) => tableColumnsOf(o).some((c) => nameKey(c.name, true, dialect) === k)));
     const named = (o: SnapObject) => this.p.wanted.some((w) => w.alias.toLowerCase() === o.name.toLowerCase());
     const first = this.p.wanted.length ? out.filter(meant) : [];
-    return [...new Set([...first.filter(named), ...first, ...out])].slice(0, MAX_NEAR);
+    return [...new Set([...first.filter(named), ...first.slice(0, most), ...out.slice(0, most)])].slice(0, most);
   }
 
   private table(o: SnapObject): Source {
@@ -436,7 +475,12 @@ class JoinList {
         const o = c.origin!;
         for (const l of this.graph.from(o.obj)) {
           if (o.idx !== this.idx || l.pairs[0][0] !== o.column) continue;
-          for (const x of this.graph.to(l.parent)) if (this.chosen(x.child.name, this.table(x.child))) out.add(x.child);
+          let read = 0;
+          for (const x of this.graph.to(l.parent)) {
+            if (!this.p.wanted.some((w) => mayRead(w.alias, x.child.name))) continue;
+            if (++read > MAX_CHILDREN) break;
+            if (this.chosen(x.child.name, this.table(x.child))) out.add(x.child);
+          }
         }
       }
     }

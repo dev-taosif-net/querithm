@@ -78,6 +78,7 @@ export function completionResults({ score, fixtures }) {
     exact("43keys", "keys", { detail: Object.fromEntries(score.engines.map((e) => [e.file, e.keys])) }),
     exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }, "count"),
     exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }, "count"),
+    exact("43foreign", "wrongGuess", {}, "count"),
     // extra.ts: percent of the positions whose right row is not the first (not in the first five where nothing is typed).
     ...(() => {
       const engines = Object.entries(score.extra);

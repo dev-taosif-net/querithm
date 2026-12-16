@@ -137,7 +137,7 @@ describe("the right row", () => {
 
   it("takes a column that brings its table only when the query reads it from that table, and what it adds can stand", () => {
     const sql = "SELECT c.email, o.total_amount FROM customers c JOIN orders o ON o.customer_id = c.id";
-    const adds = (insertText: string, text: string): ListRow => ({ ...row("column", "x", insertText), adds: { at: 0, text, here: true } });
+    const adds = (insertText: string, text: string): ListRow => ({ ...row("column", "x", insertText), adds: { at: 0, text, here: true, leads: true } });
     const q = at(sql, "email");
     expect(q.judge.match(adds("email", " FROM customers c"), q.w)).toEqual({ end: sql.indexOf(","), repair: 0, alias: false });
     expect(q.judge.match(adds("email", " FROM orders c"), q.w)).toBeNull(); // no such column there
