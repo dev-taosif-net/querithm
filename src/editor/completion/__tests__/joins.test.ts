@@ -9,7 +9,9 @@ import { aliasReads } from "../joins";
 import { mergeTiers } from "../list";
 import { buildSchemaIndex } from "../schemaIndex";
 import type { DeclaredJoin, SchemaIndex } from "../types";
+import { getStream } from "../lexer";
 import { at } from "./fixture";
+import { countReads } from "./fixtures/countReads";
 
 const DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"];
 const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public" };
@@ -423,42 +425,49 @@ describe("where it stops", () => {
     }
     expect(texts("tsql", "SELECT * FROM orders FOR SYSTEM_TIME FROM '2020' TO '2021' o JOIN |", idx)[0]).toBe("customers cus ON o.customer_id = cus.id");
   });
-  it("a schema whose every key has one name is worked out in time of its size", () => {
-    const tables: Tables = { }, wide: Tables = {};
-    for (let i = 0; i < 5000; i++) { tables[`entity${i}_rec`] = "row_id* parent_row_id a b"; wide[`entity${i}_rec`] = `row_id${i}* parent_x a b`; }
-    const ms = (t: Tables) => { const idx = schema("pg", t), g = new JoinGraph(idx), t0 = performance.now(); g.finish(); return performance.now() - t0; };
-    // 6-13 s before (review 2026-12-16): every table's column was compared with every table's key.
-    expect(ms(tables)).toBeLessThan(1500);
-    expect(ms(wide)).toBeLessThan(1500);
-  });
+  it("a schema whose every key has one name is worked out with a few looks at each table", () => {
+    // 6-13 s for 5,000 tables before (review 2026-12-16): every table's column was compared with every table's key.
+    const reads = (n: number, columns: (i: number) => string) => {
+      const tables: Tables = {};
+      for (let i = 0; i < n; i++) tables[`entity${i}_rec`] = columns(i);
+      const idx = schema("pg", tables), count = countReads(idx.objects, "columns"), g = new JoinGraph(idx);
+      g.finish();
+      return count.reads;
+    };
+    for (const columns of [() => "row_id* parent_row_id a b", (i: number) => `row_id${i}* parent_x a b`]) expect(reads(5000, columns)).toBeLessThan(10 * 5000); // 4; 5,003 before
+  }, 30_000);
   it.each([1, 2, 3])("forty CTEs that read one another %s times over are each read once", (refs) => {
     const ctes = ["c0 AS (SELECT o.id, o.customer_id FROM orders o)"];
     for (let i = 1; i < 40; i++) ctes.push(`c${i} AS (SELECT x0.id, x${Math.min(1, refs - 1)}.customer_id FROM ${Array.from({ length: refs }, (_, k) => `c${i - 1} x${k}${k ? " ON x0.id = x0.id" : ""}`).join(" JOIN ")})`);
-    const idx = schema("pg", SHOP, SHOP_FKS), sql = `WITH ${ctes.join(",\n")}\nSELECT * FROM c39 x JOIN `;
-    const t0 = performance.now();
-    expect(texts("pg", `${sql}|`, idx)).toContain("customers cus ON x.customer_id = cus.id"); // through all forty
-    const first = performance.now() - t0;
-    const t1 = performance.now();
-    for (let i = 0; i < 10; i++) texts("pg", `${sql}|${"x".repeat(i)}`, idx);
-    expect([first < 500, (performance.now() - t1) / 10 < 100]).toEqual([true, true]); // seconds before
+    // Seconds for forty before: each was read again for every one that names it. Twelve cost 3.6 times six here, 6 to 124 then.
+    const reads = (n: number) => {
+      const idx = schema("pg", SHOP, SHOP_FKS); // its own: what a query shows is kept with the schema
+      const sql = `WITH ${ctes.slice(0, n).join(",\n")}\nSELECT * FROM c${n - 1} x JOIN `;
+      const count = countReads(getStream(sql, "pg").code, "kind");
+      expect(texts("pg", `${sql}|`, idx)).toContain("customers cus ON x.customer_id = cus.id"); // through all of them
+      return count.reads;
+    };
+    expect(reads(12)).toBeLessThan(4.5 * reads(6));
+    reads(40);
   });
-  it("a table with ten thousand children costs a JOIN no more than some of them do", () => {
+  it("of a table with ten thousand children a JOIN reads the columns of some", () => {
     const tables: Tables = { customers: "id*" }, fks: Fk[] = [];
     for (let i = 0; i < 10_000; i++) { tables[`t${i}`] = "id* customer_id amount x y"; fks.push([`t${i}`, "customer_id", "customers", "id"]); }
     const idx = schema("pg", tables, fks);
     const sql = "SELECT q.amount, z.x FROM t5 c JOIN t6 b ON b.customer_id = c.customer_id JOIN t7 g ON true JOIN |";
     texts("pg", sql, idx);
-    const ms = Array.from({ length: 9 }, (_, i) => { const t = performance.now(); texts("pg", sql + " ".repeat(i), idx); return performance.now() - t; }).sort((a, b) => a - b);
-    expect(ms[4]).toBeLessThan(60); // 160-180 ms before
+    const count = countReads(idx.objects, "columns");
+    texts("pg", `${sql} `, idx);
+    expect(count.reads).toBeLessThan(1_500); // 1,092; 11,092 before, 160-180 ms
   }, 30_000);
   it("a table with thousands of children lists a bounded number, and the statement's own first", () => {
     const tables: Tables = { customers: "id*" }, fks: Fk[] = [];
     for (let i = 0; i < 3000; i++) { tables[`t${i}`] = "id* customer_id amount"; fks.push([`t${i}`, "customer_id", "customers", "id"]); }
     const idx = schema("pg", tables, fks);
-    const t0 = performance.now();
+    const count = countReads(idx.objects, "columns");
     const rows = texts("pg", "SELECT t2999.amount FROM customers c JOIN |", idx);
     expect(rows).toHaveLength(120);
     expect(rows[0]).toBe("t2999 ON c.id = t2999.customer_id");
-    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(count.reads).toBeLessThan(1_500); // 962
   });
 });
