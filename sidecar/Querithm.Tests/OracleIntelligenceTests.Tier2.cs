@@ -263,8 +263,14 @@ public partial class OracleIntelligenceTests
     public void Forget_drops_the_documents_tier_2_cached()
     {
         var at = "SELECT e. FROM emp e".IndexOf('.') + 1;
-        L.Complete(new CompleteParams { DocId = "ora-forget", Text = "SELECT e. FROM emp e", Offset = at, Dialect = Dialect.Oracle, Schema = "APP" }, new OneCatalog(Catalog), CancellationToken.None);
-        Assert.True(DocumentCaches.Holds("ora-forget"));
+        // The caches are the process's and start over past 64 documents, which a test beside this one may bring about in between.
+        var held = false;
+        for (var i = 0; i < 20 && !held; i++)
+        {
+            L.Complete(new CompleteParams { DocId = "ora-forget", Text = "SELECT e. FROM emp e", Offset = at, Dialect = Dialect.Oracle, Schema = "APP" }, new OneCatalog(Catalog), CancellationToken.None);
+            held = DocumentCaches.Holds("ora-forget");
+        }
+        Assert.True(held);
         L.Forget("ora-forget");
         Assert.False(DocumentCaches.Holds("ora-forget"));
     }
