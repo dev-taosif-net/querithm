@@ -104,7 +104,7 @@ describe("scanner: clauses (T-SQL)", () => {
 describe("scanner: CTEs, derived tables, subqueries", () => {
   it("CTE with an explicit column list", () => {
     const c = ctxOf("WITH recent (Id, Total) AS (SELECT OrderId, TotalAmount FROM dbo.Orders) SELECT r.| FROM recent r");
-    expect(c.ctes).toEqual([{ name: "recent", columns: ["Id", "Total"] }]);
+    expect(c.ctes).toEqual([{ name: "recent", columns: ["Id", "Total"], bodyOpen: 27 }]);
     const r = c.tablesInScope.find((t) => t.alias === "r")!;
     expect(r.isCte).toBe(true);
     expect(r.columns).toEqual(["Id", "Total"]);

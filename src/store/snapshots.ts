@@ -399,12 +399,17 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
 
 /**
  * Sorts a large schema's names (about 100 ms for 100,000) a moment after they came, so the first key typed after FROM does
- * not pay for it. Only for the index still held then: a schema that changes again meanwhile is sorted once.
+ * not pay for it, then works out what its names say of joins, a few milliseconds at a time. Only for the index still held then: a schema that changes again meanwhile is sorted once.
  */
 function warmSoon(key: string, idx: SchemaIndex): void {
   const held = () => useSnapshots.getState().entries[key]?.index?.byId === idx.byId;
   setTimeout(() => {
-    if (held()) void import("../editor/completion/complete").then((m) => { if (held()) m.warmNames(idx); }).catch(() => { /* the first key sorts them */ });
+    if (!held()) return;
+    void Promise.all([import("../editor/completion/complete"), import("../editor/completion/joinGraph")]).then(([names, joins]) => {
+      if (!held()) return;
+      names.warmNames(idx);
+      return joins.warmJoins(idx, held);
+    }).catch(() => { /* the first key sorts them; joins say what the foreign keys do */ });
   }, 200);
 }
 

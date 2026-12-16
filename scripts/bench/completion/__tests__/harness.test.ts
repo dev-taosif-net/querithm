@@ -117,6 +117,24 @@ describe("the right row", () => {
     expect(on.judge.match(row("snippet", "c.id = o.customer_id"), on.w)!.end).toBe(JOIN.length);
   });
 
+  it("takes a row of two joins only when the query's next join is that one, and none that rewrites what stands before", () => {
+    const sql = "SELECT 1 FROM customers c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN order_items oi ON oi.order_id = o.id WHERE c.id = 1";
+    const t = at(sql, "orders");
+    const two = (join: string, cond: string, alias = "oi") => row("snippet", "order_items through orders", `orders \${1:o} ON c.id = \${1:o}.customer_id\n${join} order_items \${2:${alias}} ON ${cond}`, true);
+    const end = sql.indexOf(" WHERE");
+    expect(t.judge.match(two("LEFT JOIN", "${1:o}.id = ${2:oi}.order_id"), t.w)).toEqual({ end, repair: 2, alias: false });
+    expect(t.judge.match(two("LEFT JOIN", "${1:o}.id = ${2:item}.order_id", "item"), t.w)).toEqual({ end, repair: 4, alias: true });
+    expect(t.judge.match(two("JOIN", "${1:o}.id = ${2:oi}.order_id"), t.w)).toBeNull();
+    expect(t.judge.match(two("LEFT JOIN", "${1:o}.id = ${2:oi}.id"), t.w)).toBeNull();
+    const before = { ...row("snippet", "customers ON …", "customers ${1:c} ON o.customer_id = ${1:c}.id", true), replaceFrom: 3 };
+    const j = at(JOIN, "customers");
+    expect([j.judge.match(before, j.w), j.judge.problem(before, j.w, true)]).toEqual([null, null]);
+    // None of them is wrong as a top row: the names each brings are its own.
+    expect(t.judge.problem(two("LEFT JOIN", "${1:o}.id = ${2:item}.order_id", "item"), t.w, true)).toBeNull();
+    expect(j.judge.problem(row("snippet", "customers ON …", "customers ON o.customer_id = customers.id", true), j.w, true)).toBeNull();
+    expect(j.judge.problem(row("snippet", "customers ON …", "customers ON o.customer_id = cus.id", true), j.w, true)).toBe("no source cus");
+  });
+
   it("takes a function up to its first argument, and a column named with its table", () => {
     const f = at("SELECT count(*) FROM orders o", "count");
     expect(f.judge.match(row("func", "COUNT", "COUNT($0)", true), f.w)!.end).toBe("SELECT count(".length);

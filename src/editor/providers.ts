@@ -563,20 +563,24 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const ask = !exact && fromTier2;
   const { rows, listed } = mergeTiers({ text, offset, result, range: word, tier2: exact ?? stale, schema: itemSchema, rowCounts, keywordText });
   const merged = new Map<string, monaco.languages.CompletionItem>();
-  for (const [k, row] of rows) merged.set(k, toMonaco(row, range, scope));
+  // With several cursors Monaco writes one item's edits at each: the text before the first is not the others'.
+  const oneCursor = (findEditor(model)?.getSelections()?.length ?? 1) < 2;
+  const item = (row: ListRow, usageScope?: [string, string]): monaco.languages.CompletionItem => {
+    const out = toMonaco(row, range, usageScope);
+    if (row.replaceFrom === undefined) return out;
+    const from = model.getPositionAt(row.replaceFrom);
+    return { ...out, additionalTextEdits: [{ range: new monaco.Range(from.lineNumber, from.column, start.lineNumber, start.column), text: "" }] };
+  };
+  for (const [k, row] of rows) if (row.replaceFrom === undefined || oneCursor) merged.set(k, item(row, scope));
   const answered = ask ? new Set(merged.keys()) : undefined; // without the snippets and the status row below
   const snippets = offersSnippets(result.context, word) ? librarySnippets(ctx.dialect, text, result.context.prefixStart, offset) : [];
   for (const row of snippets) merged.set(`snippet:${row.filterText}`, snippetItem(row, insert));
   const settings = useSettings.getState();
   // Tier 2's answer is here, or none comes.
   const answers = !ask || !settings.tier2 || tier2Failed.get(ctx.docId ?? ctx.tabId) === wordKey(baseKey, typed.toLowerCase());
-  // With several cursors Monaco writes one item's edits at each: the operand is the first cursor's, not the others'.
-  const words = settings.postfixCompletion && (findEditor(model)?.getSelections()?.length ?? 1) < 2 ? postfixRows(result, ctx.dialect, keywordText) : [];
+  const words = settings.postfixCompletion && oneCursor ? postfixRows(result, ctx.dialect, keywordText) : [];
   const postfix = answers ? words : [];
-  for (const row of postfix) {
-    const from = model.getPositionAt(row.replaceFrom!);
-    merged.set(`postfix:${row.label}`, { ...toMonaco(row, range), additionalTextEdits: [{ range: new monaco.Range(from.lineNumber, from.column, start.lineNumber, start.column), text: "" }] });
-  }
+  for (const row of postfix) merged.set(`postfix:${row.label}`, item(row));
   const status = schemaStatusItem(ctx, result.context, typed, insert);
   if (status) {
     merged.set("status:", status);

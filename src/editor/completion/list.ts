@@ -241,6 +241,7 @@ export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordTe
     isSnippet: !!item.isSnippet,
     sortText: item.sortText ?? (tier === 2 ? `5${item.label}` : undefined),
     filterText: "filterText" in item ? (item.filterText ?? undefined) : undefined,
+    ...("replaceFrom" in item && item.replaceFrom !== undefined ? { replaceFrom: item.replaceFrom } : {}),
     pickColumns: "action" in item && item.action === "pickColumns",
     usageKey: "usageKey" in item && item.usageKey ? item.usageKey : item.label,
   };

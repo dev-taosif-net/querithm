@@ -59,7 +59,7 @@ export function lastStartingBefore(arr: Token[], pos: number): number {
  * them as names.
  */
 const NEVER_ALIAS = new Set([
-  "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "USING", "ON",
+  "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "STRAIGHT_JOIN", "USING", "ON",
   "WHERE", "GROUP", "ORDER", "HAVING", "WINDOW", "UNION", "EXCEPT", "INTERSECT", "LIMIT", "OFFSET",
   "FETCH", "RETURNING", "LATERAL", "TABLESAMPLE", "SET", "VALUES", "WHEN", "FOR", "INTO",
 ]);
@@ -808,6 +808,8 @@ interface Ref extends TableInScope {
   /** A derived table: the token indexes of its "(" and ")" (inside them it is not a source of itself). */
   derivedOpen?: number;
   derivedClose?: number;
+  /** TableInScope.bodyOpen. */
+  bodyOpen?: number;
   /** A named reference: the token index of each written part of its name (`db..t` has two), for semantic colours. */
   partAt?: number[];
   /** The name is called: `dbo.f(1)`, `o.x.nodes(…)` (a column's method on T-SQL APPLY), Oracle `pkg.f(…)`. */
@@ -859,7 +861,7 @@ const statementPivots = (T: Token[], a: number): boolean => W(T[a]) === "PIVOT" 
 
 class Analyzer {
   readonly pm: Int32Array;
-  readonly ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean }[] = [];
+  readonly ctes: CursorContext["ctes"] = [];
   /** The token index of each CTE's name in its definition, in `ctes` order. */
   readonly cteAt: number[] = [];
   /** The last token of each CTE's definition, in `ctes` order; past the statement while its body is open. */
@@ -1209,13 +1211,15 @@ class Analyzer {
         i = e + 1;
       }
       let end = Infinity;
-      const push = () => { this.cteEnd.push(end); this.ctes.push({ name, columns: cols, ...(qcols.length ? { quotedColumns: qcols } : {}), ...(quoted ? { quoted } : {}) }); };
+      let bodyOpen: number | undefined;
+      const push = () => { this.cteEnd.push(end); this.ctes.push({ name, columns: cols, ...(qcols.length ? { quotedColumns: qcols } : {}), ...(quoted ? { quoted } : {}), ...(bodyOpen !== undefined ? { bodyOpen } : {}) }); };
       if (W(T[i]) !== "AS") { push(); return; }
       i++;
       if (W(T[i]) === "NOT") i++;
       if (W(T[i]) === "MATERIALIZED") i++;
       if (!isPunct(T[i], "(")) { push(); return; }
       this.sealed.add(i); // a CTE body never sees the statement it belongs to
+      bodyOpen = T[i].start;
       const m = this.match(i);
       const e = m < 0 ? this.b + 1 : m;
       if (!cols) {
@@ -1462,6 +1466,7 @@ class Analyzer {
         if (starExtra?.length) this.starExtra.set(j, starExtra);
       }
       ref.derivedOpen = j;
+      ref.bodyOpen = first.start;
       ref.derivedClose = m;
       this.tagScope(ref);
       this.refs.push(ref);
@@ -1607,7 +1612,9 @@ class Analyzer {
           frames[top] = "from";
           this.parseRefWithHints(i + 1, W(T[i - 1]) === "DELETE" ? "delete" : undefined);
           break;
-        case "JOIN": case "APPLY":
+        case "JOIN": case "APPLY": case "STRAIGHT_JOIN":
+          // MySQL's STRAIGHT_JOIN is also a modifier after SELECT (`SELECT STRAIGHT_JOIN a FROM t`).
+          if (u === "STRAIGHT_JOIN" && frames[top] !== "from") break;
           // ClickHouse `ARRAY JOIN Tags AS tag`: an array of the tables before it, no table; its aliases are columns.
           if (this.dialect === "clickHouse" && W(T[i - 1]) === "ARRAY") { frames[top] = "other"; this.collectArrayJoin(i + 1); break; }
           frames[top] = "from";
@@ -1680,7 +1687,7 @@ class Analyzer {
       for (const r of this.refs) {
         if (r.isDerived || r.schema !== undefined) continue;
         const c = this.ctes.find((x, n) => this.nameKey(x.name, x.quoted) === this.nameKey(r.name, r.quoted) && this.seesCte(n, r.partAt?.[0] ?? r.endIdx));
-        if (c) { r.isCte = true; if (!r.columns) { r.columns = c.columns; if (c.quotedColumns) r.quotedColumns = c.quotedColumns; } }
+        if (c) { r.isCte = true; r.bodyOpen = c.bodyOpen; if (!r.columns) { r.columns = c.columns; if (c.quotedColumns) r.quotedColumns = c.quotedColumns; } }
       }
     }
   }
@@ -1747,6 +1754,11 @@ class Analyzer {
     return out.reverse();
   }
 
+  /** What every table reference read goes by: its alias, else its name. */
+  referenceNames(): ReadonlySet<string> {
+    return new Set(this.refs.map((r) => (r.alias !== undefined ? this.nameKey(r.alias, r.aliasQuoted) : this.nameKey(r.name, r.quoted))));
+  }
+
   /**
    * Tables the cursor (after token `k`) can refer to. `exprClause`: the cursor is in an expression, where an INSERT /
    * SELECT INTO target is not a source (`INSERT INTO t (…) SELECT | FROM s` reads s).
@@ -1787,6 +1799,7 @@ class Analyzer {
       if (r.databaseQuoted) t.databaseQuoted = true;
       if (r.aliasQuoted) t.aliasQuoted = true;
       if (r.remote) t.remote = true;
+      if (r.bodyOpen !== undefined) t.bodyOpen = r.bodyOpen;
       // `SELECT *` in a derived table or CTE body: its columns are those of the tables that query reads.
       const star = r.starOpen ?? (r.isCte && !r.columns ? this.cteStar.get(this.nameKey(r.name, r.quoted)) : undefined);
       if (star !== undefined) {
@@ -1930,6 +1943,7 @@ class Analyzer {
           break;
         case "JOIN": case "APPLY": top.clause = this.dialect === "clickHouse" && W(T[i - 1]) === "ARRAY" ? "select" : "join"; break;
         case "PIVOT": case "UNPIVOT": if (i === this.a && this.dialect === "duckDb") top.clause = "from"; break;
+        case "STRAIGHT_JOIN": if (top.clause !== "select") top.clause = "join"; break;
         case "ON":
           if (this.dialect === "duckDb" && statementPivots(T, this.a)) { top.clause = "select"; break; }
           if (TABLE_CLAUSES.has(top.clause) || top.clause === "on" || merge) top.clause = W(next) === "CONFLICT" ? "unknown" : "on";
@@ -2136,6 +2150,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   an.parseCtes();
   an.collectRefs();
   ctx.ctes = an.ctes.filter((_, n) => an.seesCte(n, k));
+  ctx.references = an.referenceNames();
   ctx.tablesInScope = an.tables(k);
   const ins = an.insert;
   if (ins?.target) {

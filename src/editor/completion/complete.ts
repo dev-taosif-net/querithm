@@ -1,9 +1,12 @@
 // Tier-1 completion (§9 context table). Synchronous, from the cached SchemaIndex; never throws.
-import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapFk, SnapObject } from "../../ipc/contract";
+import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapObject } from "../../ipc/contract";
 import type { CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
+import { betweenRows, joinListStart, joinRows, joinWords, onAnswer, onPlace, wantedNames, writtenPairs, type OnSource } from "./joins";
+import { joinGraph } from "./joinGraph";
+import { ownColumns, queryColumns, type SourceColumn, type SourceEnv } from "./joinSources";
 import { operandBefore, usesOf, type Postfix } from "./postfix";
-import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
+import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestNames, NAME_INDEX_MIN, objectsOfKind, typoHits, type NameSlot } from "./nameIndex";
 import { bestMatch, keyRank, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, matchRankLower, sortText, wordRank } from "./rank";
@@ -58,6 +61,8 @@ interface Cand {
   detail?: string;
   insertText?: string;
   isSnippet?: boolean;
+  /** Tier1Item.replaceFrom. */
+  replaceFrom?: number;
   /** Tier1Item.action. */
   action?: "pickColumns";
   filterText?: string;
@@ -479,102 +484,10 @@ function builtinRowSource(dialect: Dialect, t: TableInScope): string[] | undefin
   return spec;
 }
 
-/**
- * A foreign key a JOIN condition can be written from: every column pair known on both sides. SQLite's
- * `REFERENCES customers` without a column list may arrive without the referenced column, which wrote
- * `o.customer_id = c.""` (completion audit 2026-11-25, M26).
- */
-function usableFk(fk: SnapFk): boolean {
-  return !!fk.columns?.length && fk.columns.every((p) => !!p.parent && !!p.referenced);
-}
-
 /** The one key column of a table with a single-column primary key. */
 function singleKey(o: SnapObject): string | undefined {
   const pks = (o.columns ?? []).filter((c) => c.pk);
   return pks.length === 1 ? pks[0].name : undefined;
-}
-
-/** Lower-case forms a table can be named for an entity (`customer` → customer, customers, tbl_customers …). */
-function entityNames(base: string): string[] {
-  const b = base.toLowerCase();
-  const plural = [b, `${b}s`, `${b}es`, b.endsWith("y") ? `${b.slice(0, -1)}ies` : ""].filter(Boolean);
-  return plural.flatMap((x) => [x, `tbl${x}`, `tbl_${x}`]);
-}
-
-/** Names (lower case) a column can have to refer to the key `key` of a table: keyFor's rules, read the other way. */
-function columnsNaming(table: string, key: string): ReadonlySet<string> {
-  const out = new Set([key.toLowerCase()]);
-  if (key.toLowerCase() !== "id") return out;
-  const name = table.toLowerCase();
-  for (const n of [name, name.replace(/^tbl_/, ""), name.replace(/^tbl/, "")]) {
-    for (const base of [n, n.replace(/s$/, ""), n.replace(/es$/, ""), n.replace(/ies$/, "y")]) { out.add(`${base}id`); out.add(`${base}_id`); }
-  }
-  return out;
-}
-
-interface NameJoins {
-  /** Tables whose key a column of this name refers to. */
-  keyFor(column: string): { obj: SnapObject; key: string }[];
-  /** Columns of other tables that refer to `o`'s key `pk`. */
-  referencing(o: SnapObject, pk: string): { obj: SnapObject; column: string }[];
-}
-
-/**
- * Lookups for name-based JOIN items, built once per schema snapshot: tables by their single key column's name and by
- * their (lower-case) name, and non-key columns by name. Tested on identifier strings only, never on SQL text.
- */
-const nameJoinCache = new WeakMap<SchemaIndex, NameJoins>();
-function nameJoinIndex(idx: SchemaIndex): NameJoins {
-  const hit = nameJoinCache.get(idx);
-  if (hit) return hit;
-  const byKey = new Map<string, { obj: SnapObject; key: string }[]>();
-  const byName = new Map<string, SnapObject>();
-  const nonKey = new Map<string, { obj: SnapObject; column: string }[]>();
-  // A schema sent by name: only the tables read so far are known by their columns. One a column names (`customer_id`) is
-  // found by its name below, and read for its key.
-  for (const o of idx.objects) {
-    if (o.kind !== "table") continue;
-    const key = singleKey(o);
-    if (key) {
-      const k = key.toLowerCase();
-      if (!byKey.has(k)) byKey.set(k, []);
-      byKey.get(k)!.push({ obj: o, key });
-      if (!byName.has(o.name.toLowerCase())) byName.set(o.name.toLowerCase(), o);
-    }
-    for (const c of o.columns ?? []) {
-      if (c.pk) continue;
-      const k = c.name.toLowerCase();
-      if (!nonKey.has(k)) nonKey.set(k, []);
-      nonKey.get(k)!.push({ obj: o, column: c.name });
-    }
-  }
-  const ID = /^(.+?)_?id$/i;
-  const result: NameJoins = {
-    keyFor(column) {
-      const out = [...(byKey.get(column.toLowerCase()) ?? [])];
-      const m = ID.exec(column);
-      if (m && m[1]) {
-        for (const n of entityNames(m[1])) {
-          const o = byName.get(n) ?? (idx.details && idx.byName.get(n)?.find((x) => x.kind === "table"));
-          if (o && detailsPending(o)) idx.details?.want([o]);
-          const key = o && singleKey(o);
-          if (o && key && /^id$/i.test(key) && !out.some((x) => x.obj.id === o.id)) out.push({ obj: o, key });
-        }
-      }
-      return out;
-    },
-    referencing(o, pk) {
-      const out = [...(nonKey.get(pk.toLowerCase()) ?? [])];
-      if (/^id$/i.test(pk)) {
-        // Customers.Id ← Orders.CustomerId / orders.customer_id
-        const singular = o.name.replace(/^tbl_?/i, "").replace(/ies$/i, "y").replace(/e?s$/i, "");
-        for (const form of [`${singular}id`, `${singular}_id`]) for (const x of nonKey.get(form.toLowerCase()) ?? []) out.push(x);
-      }
-      return out;
-    },
-  };
-  nameJoinCache.set(idx, result);
-  return result;
 }
 
 class Builder {
@@ -607,6 +520,7 @@ class Builder {
   private sameLine = false;
   /** SQL Server: a blank line stands before the word. */
   private blankLine = false;
+  private readonly region: { text: string; base: number };
 
   constructor(
     private readonly ctx: CursorContext,
@@ -623,6 +537,7 @@ class Builder {
     /** List what is one typo away from the word instead of what it matches. */
     private readonly typo = false,
   ) {
+    this.region = region;
     const { text, base } = region;
     this.openQuote = openQuoteAt(text, ctx.prefixStart - base, dialect);
     this.typedOpenQuote = this.openQuote !== "";
@@ -1203,11 +1118,11 @@ class Builder {
       // `FROM (|`, `JOIN (|`: a query nearly always, so above the tables (a join in parentheses may start with one); the
       // items that write a whole `t ON …` cannot stand there.
       if (this.ctx.opensQuery) this.cands.push({ label: "SELECT", kind: "keyword", group: 0, lead: true, match: ["SELECT"], usageKeys: ["select"] });
-      else if (clause === "join") this.joinSnippets();
       for (const c of this.ctx.ctes) this.cands.push(this.withAlias({ label: c.name, kind: "cte", detail: "CTE", group: 1, insertText: this.src(c.name, c.quoted) }, c.name));
     }
     const idx = this.idx;
     if (!idx) return;
+    if (clause === "join" && !this.ctx.opensQuery) this.joinItems(schema);
     this.eachObject(idx, kinds, schema, relationGroup, (o, m) => this.cands.push(this.withAlias(this.objectCand(o, schema !== undefined, relationGroup(o), m), o.name)));
     if (schema === undefined) {
       for (const s of idx.schemas) this.cands.push({ label: s, kind: "schema", detail: "schema", group: 5, insertText: this.q(s) });
@@ -1415,41 +1330,24 @@ class Builder {
   }
 
   /**
-   * The columns that are the other end of a foreign key of the column compared with, either way round, by their tables' ids:
-   * the declared ones, or (between tables no declared key of that column links) those their names say, as the JOIN items read
-   * them (`customer_id` is customers.id). Worked out once for the list, not for each of its columns.
+   * The columns of a table that are the other end of a link of the column compared with, either way round, as the JOIN items
+   * have them (joinGraph.ts): a declared key, a remembered join, or what the names say where no key does. Worked out once for
+   * the list, not for each of its columns.
    */
   private partnersOf(obj: SnapObject): ReadonlySet<string> {
     const a = this.other()!;
-    const none: ReadonlySet<string> = new Set();
-    if (!a.obj || !a.idx) return none;
-    const idx = a.idx, key = (n: string) => nameKey(n, true, idx.dialect), x = key(a.name);
-    const fks = fkLookup(idx);
-    /** The single column a pair's end is, where SQLite's `REFERENCES t` names none. */
-    const named = (o: SnapObject | undefined, column: string | null | undefined) => key(column || (o && singleKey(o)) || "");
-    if (!this.partners) {
-      this.partners = new Map();
-      const add = (id: number, column: string) => { const set = this.partners!.get(id); if (set) (set as Set<string>).add(column); else this.partners!.set(id, new Set([column])); };
-      for (const fk of fks.byParent.get(a.obj.id) ?? []) for (const p of fk.columns ?? []) if (key(p.parent) === x) add(fk.referenced, named(idx.byId.get(fk.referenced), p.referenced));
-      for (const fk of fks.byReferenced.get(a.obj.id) ?? []) for (const p of fk.columns ?? []) if (named(a.obj, p.referenced) === x) add(fk.parent, key(p.parent));
-    }
-    let of = this.partners.get(obj.id);
-    if (of) return of;
-    const declared = (o: SnapObject) => new Set((fks.byParent.get(o.id) ?? []).flatMap((fk) => (fk.columns ?? []).map((p) => key(p.parent))));
+    const known = (this.partners ??= new Map()).get(obj.id);
+    if (known) return known;
     const out = new Set<string>();
-    if (obj.id !== a.obj.id && !declared(a.obj).has(x)) {
-      const names = nameJoinIndex(idx), taken = declared(obj), own = singleKey(a.obj);
-      // A table's own key refers to nothing (`id` is every table's); what refers to it is another column of the other table.
-      if (own !== a.name) { for (const k of names.keyFor(a.name)) if (k.obj.id === obj.id && !taken.has(key(k.key))) out.add(key(k.key)); }
-      else {
-        const its = singleKey(obj), maybe = columnsNaming(a.obj.name, own);
-        for (const c of obj.columns ?? []) {
-          if (c.name !== its && maybe.has(c.name.toLowerCase()) && !taken.has(key(c.name)) && names.keyFor(c.name).some((k) => k.obj.id === a.obj!.id && key(k.key) === x)) out.add(key(c.name));
-        }
-      }
-    }
-    this.partners.set(obj.id, (of = out));
-    return of;
+    this.partners.set(obj.id, out);
+    if (!a.obj || !a.idx) return out;
+    const idx = a.idx, of = a.obj, g = joinGraph(idx), key = (n: string) => nameKey(n, true, idx.dialect), x = key(a.name);
+    // A large schema's: the tables whose keys the names may mean are read first.
+    if (idx.details) idx.details.want([of, ...g.waitsFor(of)].filter(detailsPending));
+    for (const l of g.from(of)) if (l.parent === obj) for (const [c, p] of l.pairs) if (key(c) === x) out.add(key(p));
+    // From the other table's side: it has few links of its own, and `of` may have thousands that point at it.
+    for (const l of g.from(obj)) if (l.parent === of) for (const [c, p] of l.pairs) if (key(p) === x) out.add(key(c));
+    return out;
   }
 
   /**
@@ -1614,123 +1512,108 @@ class Builder {
     }
   }
 
-  private fkSnippets(): void {
-    const idx = this.idx;
-    if (!idx) return;
-    const nearest = this.nearestTable();
-    if (!nearest || (nearest.offset ?? 0) >= this.ctx.prefixStart) return;
-    // Both tables in one database (this one, or the other one both name): foreign keys are read per database.
-    const n = this.table(nearest);
-    if (!n) return;
-    const nObj = n.obj;
-    const nq = this.refText(nearest);
-    const seen = new Set<string>();
-    const fks = fkLookup(n.idx);
-    const touching = [...(fks.byParent.get(nObj.id) ?? []), ...(fks.byReferenced.get(nObj.id) ?? [])];
-    for (const t of this.ctx.tablesInScope) {
-      if (t === nearest) continue;
-      const hit = this.table(t);
-      if (!hit || hit.idx !== n.idx) continue;
-      const tObj = hit.obj;
-      const tq = this.refText(t);
-      if (tq.toLowerCase() === nq.toLowerCase()) continue;
-      for (const fk of touching) {
-        if (!usableFk(fk)) continue;
-        let cond = "";
-        if (fk.parent === nObj.id && fk.referenced === tObj.id) {
-          cond = fk.columns.map((p) => `${nq}.${this.q(p.parent)} = ${tq}.${this.q(p.referenced)}`).join(" AND ");
-        } else if (fk.referenced === nObj.id && fk.parent === tObj.id) {
-          cond = fk.columns.map((p) => `${nq}.${this.q(p.referenced)} = ${tq}.${this.q(p.parent)}`).join(" AND ");
-        }
-        if (!cond || seen.has(cond)) continue;
-        seen.add(cond);
-        this.cands.push({ label: cond, kind: "snippet", detail: `FK ${fk.name}`, group: 0, match: [cond, `${tq}.${cond}`] });
-      }
-    }
+  /** What joins.ts reads of this statement. */
+  private get joinEnv(): SourceEnv {
+    return (this._joinEnv ??= {
+      text: this.region.text, dialect: this.dialect, idx: this.idx!,
+      resolve: (t) => {
+        // Not through table(): a database not read yet is the columns' news, where they belong (unread).
+        const hit = tableOf(this.idx, t, undefined, this.otherDatabase);
+        const target = hit && "obj" in hit ? synonymTarget(hit.idx, hit.obj) : undefined;
+        return hit && "obj" in hit && target ? { obj: target, idx: hit.idx } : undefined;
+      },
+      written: (name, quoted) => this.src(name, quoted), stored: (name) => this.q(name),
+    });
+  }
+  private _joinEnv?: SourceEnv;
+
+  /** A table in scope with its columns and what each shows (joinSources.ts); its name is what the statement calls it. */
+  private joinSource(t: TableInScope): OnSource {
+    const env = this.joinEnv;
+    const hit = t.isCte || t.isDerived ? undefined : env.resolve(t);
+    // A large schema's table: its columns, then the keys they may name, are read for the links by name.
+    if (hit?.idx.details) hit.idx.details.want(detailsPending(hit.obj) ? [hit.obj] : joinGraph(hit.idx).waitsFor(hit.obj));
+    // (Nothing of a database that is not read yet: columnsOf would note it for this list, wherever the cursor is.)
+    const unread = !hit && !t.isCte && !t.isDerived && "unread" in (tableOf(this.idx, t, undefined, this.otherDatabase) ?? {});
+    const columns = hit ? ownColumns(hit, env) : unread ? []
+      : queryColumns(t, env) ?? this.columnsOf(t).cols.map((c): SourceColumn => ({ name: c.name, text: this.colText(c), exact: !!c.col || !!c.quoted }));
+    return { ref: this.refText(t), columns, key: t.alias !== undefined ? this.relKey(t.alias, t.aliasQuoted) : this.relKey(t.name, t.quoted), ...(hit ? { obj: hit.obj } : {}) };
   }
 
-  /**
-   * Complete `JOIN <table> <alias> ON <condition>` items for the tables in scope: from declared foreign keys first, then
-   * (where no FK says so) from column names (`orders.customer_id` ↔ the `customers` key `customer_id`, or `CustomerId` ↔
-   * `Customers.Id`) — the only help on schemas without declared keys (most SQLite, MySQL and DuckDB files). Each is a
-   * snippet: the alias is one placeholder used in both places, so renaming it renames the ON condition too.
-   */
-  private joinSnippets(): void {
-    const idx = this.idx;
-    if (!idx || !this.ctx.tablesInScope.length) return;
-    const takenAliases = new Set(this.ctx.tablesInScope.map((t) => (t.alias ?? t.name).toLowerCase()));
-    const seen = new Set<string>();
-    const inScope = new Set<number>();
-    for (const x of this.ctx.tablesInScope) { const o = resolveTable(idx, x); if (o) inScope.add(o.id); }
+  /** The tables before the cursor in the FROM it is in, first to last. */
+  private joinLevel(at: number): TableInScope[] {
+    // Not the table an INSERT writes: what comes after its FROM (an UPDATE's and a MERGE's own table joins).
+    const from = joinListStart(getStream(this.region.text, this.dialect).code, at) + this.region.base;
+    const before = this.ctx.tablesInScope.filter((t) => (t.offset ?? 0) > from && (t.offset ?? 0) < this.ctx.prefixStart && !this.hidden(t));
+    const level = this.nearestTable()?.depth ?? 0;
+    return before.filter((t) => (t.depth ?? 0) === level).sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0));
+  }
 
-    const push = (tq: string, other: SnapObject, pairs: { mine: string; theirs: string }[], why: string, group: number) => {
-      const key = `${other.id}|${pairs.map((p) => `${tq}.${p.mine}=${p.theirs}`.toLowerCase()).join("&")}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      // A generated alias is a new unquoted name (suggestAlias never returns a keyword): never delimited.
-      const alias = suggestAlias(other.name, takenAliases, this.aliasMask);
-      const target = this.isDefault(other.schema) ? this.q(other.name) : `${this.q(other.schema)}.${this.q(other.name)}`;
-      const cond = pairs.map((p) => `${tq}.${this.q(p.mine)} = ${alias}.${this.q(p.theirs)}`).join(" AND ");
-      const ph = `\${1:${escSnippet(alias)}}`;
-      const snippetCond = pairs.map((p) => `${escSnippet(`${tq}.${this.q(p.mine)}`)} = ${ph}.${escSnippet(this.q(p.theirs))}`).join(" AND ");
-      const label = `${other.name} ON ${cond}`;
-      // A table already in the statement is still offered (a self-join, a second role) but below new ones.
-      const joined = inScope.has(other.id);
-      this.cands.push({
-        label, kind: "snippet", detail: joined ? `JOIN · ${why} · already joined` : `JOIN · ${why}`,
-        insertText: `${escSnippet(target)} ${ph} ON ${snippetCond}`, isSnippet: true,
-        group: joined ? 4 : group, match: [other.name, `${other.schema}.${other.name}`, label],
-        // Accepting it counts for the joined table, which ranks it (and the table itself) higher next time.
-        usageKeys: [other.name.toLowerCase(), `${other.schema}.${other.name}`.toLowerCase()],
-      });
-    };
+  /** `JOIN <table> <alias> ON <condition>` rows (joins.ts): the alias is one placeholder, so renaming it renames the condition too. */
+  private joinItems(schema?: string): void {
+    const { ctx, idx, dialect } = this;
+    if (!idx) return;
+    const T = getStream(this.region.text, dialect).code, { base } = this.region;
+    let at = lastStartingBefore(T, ctx.prefixStart - base);
+    while (isPunct(T[at], ".")) at -= 2; // `JOIN dbo.|`
+    const level = this.joinLevel(at);
+    if (!level.length) return;
+    const here = new Set(level.filter((t) => t.isCte).map((t) => this.relKey(t.name, t.quoted)));
+    const rows = joinRows({
+      env: this.joinEnv, sources: level.map((t) => this.joinSource(t)), words: joinWords(T, at), schema, aliasMask: this.aliasMask,
+      ctes: ctx.ctes.filter((c) => !here.has(this.relKey(c.name, c.quoted))).map((c) => ({ name: c.name, source: this.joinSource({ ...c, isCte: true, isDerived: false }) })),
+      taken: this.takenNames(),
+      written: writtenPairs(T, ctx.statementStart - base, ctx.statementEnd - base, dialect),
+      wanted: wantedNames(T, ctx.statementStart - base, ctx.statementEnd - base, dialect, ctx.references ?? new Set()),
+      matches: (o) => !ctx.prefix || bestMatch(ctx.prefix, [o.name, `${o.schema}.${o.name}`]) !== MATCH_NONE,
+      target: (o) => (schema !== undefined ? this.q(o.name) : this.joinTarget(o)),
+    });
+    for (const row of rows) this.cands.push({ ...row, kind: "snippet", group: 0 });
+  }
 
-    const fks = fkLookup(idx);
-    for (const t of this.ctx.tablesInScope) {
-      const tObj = resolveTable(idx, t);
-      if (!tObj) continue;
-      const tq = this.refText(t);
-      for (const fk of fks.byParent.get(tObj.id) ?? []) {
-        if (!usableFk(fk)) continue;
-        const other = idx.byId.get(fk.referenced);
-        if (other) push(tq, other, fk.columns.map((p) => ({ mine: p.parent, theirs: p.referenced })), `FK ${fk.name}`, 0);
-      }
-      for (const fk of fks.byReferenced.get(tObj.id) ?? []) {
-        if (!usableFk(fk) || fk.parent === tObj.id) continue; // a self-reference: listed once, from its holder above
-        const other = idx.byId.get(fk.parent);
-        if (other) push(tq, other, fk.columns.map((p) => ({ mine: p.referenced, theirs: p.parent })), `FK ${fk.name}`, 0);
-      }
+  /** After ON: the conditions that join the last table; after `a.x =` nothing but columns, the one it is equal to first. */
+  private onItems(): string[] {
+    const { ctx, idx, dialect } = this;
+    if (!idx) return [];
+    const T = getStream(this.region.text, dialect).code;
+    let at = lastStartingBefore(T, ctx.prefixStart - this.region.base);
+    while (isPunct(T[at], ".")) at -= 2; // `ON o.|`
+    const place = onPlace(T, at, dialect);
+    const level = this.joinLevel(at);
+    if (!place || level.length < 2) return [];
+    const sources = level.map((t) => this.joinSource(t));
+    const { rows, columns } = onAnswer(sources[sources.length - 1], sources.slice(0, -1), place, dialect);
+    if (ctx.qualifier === undefined) for (const row of rows) this.cands.push({ ...row, kind: "snippet", isSnippet: false, group: 0 });
+    // Nothing links the two, right after ON: a table between them.
+    const last = level[level.length - 1], { base } = this.region, target = (last.offset ?? 0) - base;
+    if (ctx.qualifier === undefined && !rows.length && at === place.on) {
+      for (const row of betweenRows(sources[sources.length - 1], sources.slice(0, -1), {
+        env: this.joinEnv, taken: this.takenNames(), aliasMask: this.aliasMask, words: joinWords(T, lastStartingBefore(T, target)), table: (o) => this.joinTarget(o), target, on: T[at].start,
+      })) this.cands.push({ ...row, kind: "snippet", group: 0, replaceFrom: row.replaceFrom! + base });
     }
-    // By column name, where no FK covers the pair.
-    const names = nameJoinIndex(idx);
-    let n = 0;
-    for (const t of this.ctx.tablesInScope) {
-      const tObj = resolveTable(idx, t);
-      if (tObj && detailsPending(tObj)) idx.details?.want([tObj]); // its items by column name join the list when they are read
-      if (!tObj?.columns) continue;
-      const tq = this.refText(t);
-      // A key whose columns are not known (no snippet from it) leaves the pair to the name match.
-      const fkTargets = new Set<number>();
-      for (const fk of fks.byParent.get(tObj.id) ?? []) if (usableFk(fk)) fkTargets.add(fk.referenced);
-      for (const fk of fks.byReferenced.get(tObj.id) ?? []) if (usableFk(fk) && fk.parent !== tObj.id) fkTargets.add(fk.parent);
-      // This table's column names another table's key: t.customer_id → customers.customer_id, t.CustomerId → Customers.Id.
-      for (const c of tObj.columns) {
-        if (c.pk) continue;
-        for (const hit of names.keyFor(c.name)) {
-          if (hit.obj.id === tObj.id || fkTargets.has(hit.obj.id) || n >= 40) continue;
-          push(tq, hit.obj, [{ mine: c.name, theirs: hit.key }], "by column name", 2);
-          n++;
-        }
-      }
-      // Another table's column names this table's key.
-      const pk = singleKey(tObj);
-      if (pk) {
-        for (const hit of names.referencing(tObj, pk)) {
-          if (hit.obj.id === tObj.id || fkTargets.has(hit.obj.id) || n >= 40) continue;
-          push(tq, hit.obj, [{ mine: pk, theirs: hit.column }], "by column name", 2);
-          n++;
-        }
-      }
+    return columns;
+  }
+
+  /** Names no generated alias may take: every table's and CTE's in scope (lower case). */
+  private takenNames(): Set<string> {
+    const { tablesInScope, ctes } = this.ctx;
+    return new Set([...tablesInScope.map((t) => (t.alias ?? t.name).toLowerCase()), ...ctes.map((c) => c.name.toLowerCase())]);
+  }
+
+  /** A table as it is written after JOIN: with its schema where its name alone does not reach it. */
+  private joinTarget(o: SnapObject): string {
+    return this.isDefault(o.schema) ? this.q(o.name) : `${this.q(o.schema)}.${this.q(o.name)}`;
+  }
+
+  /** The columns that come next in a join's condition (`ref.column`), before the rest of those listed since `from`. */
+  private columnsFirst(from: number, wanted: readonly string[], ref?: string): void {
+    if (!wanted.length) return;
+    const order = new Map(wanted.map((w, i) => [w, i]));
+    for (let i = from; i < this.cands.length; i++) {
+      const c = this.cands[i];
+      const at = c.kind === "column" ? order.get(ref === undefined ? c.insertText ?? c.label : `${ref}.${c.insertText ?? c.label}`) : undefined;
+      if (at !== undefined) Object.assign(c, { group: 0, order: 100 + at, pk: undefined });
+      else if (c.kind === "column" && c.group === 0) c.order = (c.order ?? 0) + 200;
     }
   }
 
@@ -1773,7 +1656,8 @@ class Builder {
     const qualify = (t: TableInScope) => multi || (t.alias !== undefined && clause !== "set");
     const nearest = this.nearestTable();
     this.proposedValue();
-    if (clause === "on" && !this.other()) this.fkSnippets(); // not after `a.x = |`
+    // The join graph knows the partner of a join's column (joins.ts); elsewhere comparedGroup asks it.
+    const next = clause === "on" ? this.onItems() : [];
     // GROUP BY: the select list's non-aggregated columns first. Each is one item — the column itself, ranked first —
     // not a second copy beside it (a column the tables in scope do not list still gets an item of its own).
     let grouped: Map<string, string> | undefined;
@@ -1796,6 +1680,7 @@ class Builder {
     const first = this.cands.length;
     // The query's own FROM first; the columns and names of the queries around it after all of that and the variables (OUTER).
     for (const t of tables) this.columnCands(t, t === nearest ? 1 : this.isOuter(t) ? OUTER : 2, qualify(t));
+    this.columnsFirst(first, next);
     if (grouped) {
       const promote = (c: Cand) => { c.group = 0; c.order = 1; };
       // A bare select-list column one table in scope has (`SELECT status … FROM orders o GROUP BY |`) is that table's
@@ -2087,7 +1972,9 @@ class Builder {
       const key = this.relKey(q, true); // already as the server reads it (CursorContext.qualifier)
       const t = this.sourceCalled(q);
       if (t) {
+        const first = this.cands.length;
         this.columnCands(t, 1);
+        if (clause === "on") this.columnsFirst(first, this.onItems(), this.refText(t));
         if (clause === "select") this.allColumnsCand(t, false, true);
         return;
       }
@@ -2293,6 +2180,7 @@ class Builder {
     if (c.insertText !== undefined) item.insertText = c.insertText;
     if (c.isSnippet) item.isSnippet = true;
     if (c.action) item.action = c.action;
+    if (c.replaceFrom !== undefined) item.replaceFrom = c.replaceFrom;
     if (c.aliasFor !== undefined && this.aliasTaken) {
       const alias = suggestAlias(c.aliasFor, this.aliasTaken, this.aliasMask);
       item.insertText = `${c.insertText ?? c.label} ${alias}`;

@@ -1315,6 +1315,28 @@ describe("postfix completion (completion Phase 2 slice 6)", () => {
   });
 });
 
+it("a join through a third table goes before the one being written, with one cursor only (completion Phase 2 slice 3)", () => {
+  useSettings.setState({ tier2: false });
+  const table = (id: number, name: string, columns: string[]) => ({ id, schema: "shop", name, kind: "table" as const,
+    columns: columns.map((c, i) => ({ name: c.replace("*", ""), type: "bigint", nullable: true, identity: false, computed: false, pk: c.endsWith("*"), ordinal: i + 1 })) });
+  const sql = "SELECT * FROM users u\nJOIN roles r ON ";
+  const m = mysqlDoc(sql);
+  const key = snapKey("my", "shop"), e = useSnapshots.getState().entries[key];
+  const index = buildSchemaIndex({ profileId: "my", database: "shop", status: "fresh", objects: [table(1, "users", ["id*"]), table(2, "user_roles", ["user_id*", "role_id*"]), table(3, "roles", ["id*"])],
+    fks: [{ name: "a", parent: 2, referenced: 1, columns: [{ parent: "user_id", referenced: "id" }] }, { name: "b", parent: 2, referenced: 3, columns: [{ parent: "role_id", referenced: "id" }] }] }, "mySql", ["shop"]);
+  useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [key]: { ...e, index, version: e.version + 1 } } });
+  const editor = new FakeEditor(null, {});
+  Object.assign(editor, { model: m });
+  fake.created.push(editor);
+  const through = () => completion(DIALECTS.mySql.language).provideCompletionItems(m, pos(m, sql.length)).suggestions.find((s: any) => s.label.label === "through user_roles");
+  const row = through();
+  expect(row.insertText).toBe("user_roles ${1:ur} ON u.id = ${1:ur}.user_id\nJOIN roles r ON ${1:ur}.role_id = r.id");
+  expect(row.additionalTextEdits).toEqual([{ text: "", range: expect.objectContaining({ startLineNumber: 2, startColumn: 6, endLineNumber: 2, endColumn: 17 }) }]);
+  editor.selections = 2;
+  expect(through()).toBeUndefined();
+  fake.created.length = 0;
+});
+
 describe("completion provider: merge, quoting, trigger and range (review regressions)", () => {
   // dbo.Events has columns named like a function (Count) and a reserved word (User).
   const EVENTS = { id: 950, schema: "dbo", name: "Events", kind: "table", columns: [

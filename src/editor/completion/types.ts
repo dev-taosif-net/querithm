@@ -45,6 +45,8 @@ export interface TableInScope {
    * written (OPEN-ITEMS 2026-12-08 (3): they were lost, only the star's columns were offered).
    */
   starExtra?: StarExtra[];
+  /** A derived table's or CTE's query: the offset of its `(` in the text the scanner read (a `$$` body's own). */
+  bodyOpen?: number;
   /** How deeply nested the query level that names it is (0: the statement's own); an inner name hides an outer one. */
   depth?: number;
   /**
@@ -60,7 +62,9 @@ export interface CursorContext {
   statementStart: number;
   statementEnd: number;
   tablesInScope: TableInScope[];
-  ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean }[];
+  ctes: { name: string; columns?: string[]; quotedColumns?: string[]; quoted?: boolean; bodyOpen?: number }[];
+  /** The name every table reference of the statement goes by, at any level, as a key (nameKey). */
+  references?: ReadonlySet<string>;
   /** DECLARE @x and proc params seen above the cursor (T-SQL), plpgsql DECLARE vars (pg). */
   variables: { name: string; type?: string; kind?: "variable" | "parameter" }[];
   /**
@@ -132,6 +136,9 @@ export interface CursorContext {
   afterOperand?: boolean;
 }
 
+/** "These columns hold the values of those", declared by the user; stored names. */
+export interface DeclaredJoin { schema: string; table: string; columns: string[]; refSchema: string; refTable: string; refColumns: string[] }
+
 export type NameMatch = "exact" | "exactTables" | "ignoreCase";
 
 /** O(1) lookups over one (profile, database) snapshot. Built once per snapshot version. */
@@ -174,6 +181,8 @@ export interface SchemaIndex {
   otherDatabase?: (database: string) => SchemaIndex | null | undefined;
   /** Says which other databases a statement names, before any of them is asked for: none makes room for another one. */
   namesDatabases?: (databases: readonly string[]) => void;
+  /** The joins the user declared for this database (completion Phase 2 slice 3); the same list until one changes. */
+  declaredJoins?: () => readonly DeclaredJoin[];
   /** Distinct schema names present in the snapshot. */
   schemas: string[];
   fks: SnapFk[];
@@ -217,6 +226,8 @@ export interface Tier1Item {
   isSnippet?: boolean;
   /** Completion audit Phase 1 item 8: an editor action run instead of inserting text ("Pick columns…"). */
   action?: "pickColumns";
+  /** Where the text it replaces starts in the document, when that is before the word typed. */
+  replaceFrom?: number;
   /** Alias appended to insertText for a FROM/JOIN reference (auto-alias). */
   alias?: string;
   /** What accepting it counts as for usage ranking (lower case): a JOIN item counts for the table it joins. */

@@ -18,7 +18,7 @@ before done, `/review-fix`, and open items written down.
 | 1d | Shallow expressions and clauses in the scope (select items, WHERE / GROUP BY / ORDER BY spans) for diagnostics | Planned |
 | 0 | Completion benchmark ([detail](#detail-from-the-audit)): accuracy (top 1 / top 5), keystrokes saved, wrong insertions, empty lists, latency; results in `bench/results/` | Done 2026-12-16: `pnpm bench -- --completion`, ARCHITECTURE §14 #43; [baseline](#slice-0--the-benchmark-and-its-baseline) |
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
-| 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables | Planned |
+| 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables ([detail](#slice-3--join-intelligence)) | Done 2026-12-16 |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) | Planned |
 | 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
@@ -200,6 +200,24 @@ typed right and made them look filled; `43guess` counts them, now 0. The benchma
 does (the fourth letter of a word its first answer has nothing for): 152 requests per 1,000 characters, 126 before.
 
 Not done on purpose: use counted per clause (0.01 and 0.5 points, for twice the stored rows). JOIN items are slice 3's.
+
+## Slice 3 — join intelligence
+
+Built in `src/editor/completion/joinGraph.ts`, `joinSources.ts` and `joins.ts`, with small hooks in `complete.ts`
+(ARCHITECTURE §9 and §16 "Join intelligence"). Measured on the corpus, nothing typed yet / inside the word, the right row
+first (in the first five), in percent:
+
+| Position | Before | After |
+|---|---|---|
+| join target | 12.9 (43.8) / 77.9 (96) | 73.8 (87.6) / 86.4 (96.7) |
+| join condition | 46.8 (76.5) / 89.9 (98.6) | 91.5 (96.5) / 97.5 (99.8) |
+
+The corpus writes the select list first, so most statements name the table they wait for (`c.first_name`): without that
+signal the join target is first in 40.0 (74.3) / 81.2 (96.4). The scorer learned to follow a row of two joins (7 of the
+210 join targets) and to judge a join row after a typed schema. All kinds together: keys per 100 characters 66.8 → 64.8,
+names that start 81.7 / 50.9 → 70.9 / 45.3 misses, wrong top rows 2,652 as before; no other kind changed.
+
+Tests: `joins.test.ts` (137 cases: every engine, and what the names say).
 
 ## Slice 1a — shared scope, scoped references
 

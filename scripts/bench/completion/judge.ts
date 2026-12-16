@@ -71,6 +71,8 @@ export interface Match {
   alias: boolean;
 }
 
+/** The words of a join before its table. */
+const JOIN_WORDS = new Set(["JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER"]);
 const OBJECT_KINDS = new Set(["table", "view", "cte", "tempTable", "synonym", "tableFunction"]);
 /** ClickHouse functions whose name any case finds (the SQL standard's); the others match exactly. */
 const ANY_CASE = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE", "NOW"]);
@@ -78,6 +80,8 @@ const ANY_CASE = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESC
 /** SQLite's PRAGMAs read as tables so far, one object a name. */
 const PRAGMAS = new Map<string, object>();
 
+/** A row that joins: a table, its alias if any, and ON. */
+const joins = (row: ListRow, T: Token[], next: number): boolean => row.kind === "snippet" && (T[next]?.upper === "ON" || T[next + 1]?.upper === "ON");
 const isWord = (t: Token): boolean => t.kind === "ident" || t.kind === "keyword" || t.kind === "qident";
 const signText = (t: Token): string => (t.kind === "punct" || t.kind === "operator" ? t.value : "");
 
@@ -138,7 +142,8 @@ export class Judge {
 
   /** What the row gives the query at a word, or null when it is not what the query needs there. */
   match(row: ListRow, w: Word): Match | null {
-    if (row.pickColumns || !row.insertText) return null;
+    // One that rewrites what stands before the word gives the query another text than its own.
+    if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;
@@ -260,7 +265,35 @@ export class Judge {
     if (own < 0 || T[a.next + 1].upper !== "ON" || q[own + 1]?.upper !== "ON") return null;
     const rename = new Map([[foldName(alias.value, false, this.dialect), foldName(q[own].value, q[own].kind === "qident", this.dialect)]]);
     next = this.matchCondition(T, a.next + 2, own + 2, rename);
-    return next < 0 ? null : { end: this.endOf(next), repair: ins.fields ? 1 + (same ? 0 : q[own].value.length) : 0, alias: !same };
+    if (next >= 0) return { end: this.endOf(next), repair: ins.fields ? 1 + (same ? 0 : q[own].value.length) : 0, alias: !same };
+    return this.matchJoins(T, a.next + 2, own + 2, rename, w, ins.fields, same ? 0 : q[own].value.length);
+  }
+
+  /**
+   * `user_roles ur ON u.id = ur.user_id JOIN roles r ON …` against the query's next joins: every join word, table and
+   * condition the query's. `repair`: the characters its aliases need so far.
+   */
+  private matchJoins(T: Token[], i: number, at: number, rename: Map<string, string>, w: Word, fields: number, repair: number): Match | null {
+    const q = this.st.tokens;
+    let alias = repair > 0;
+    for (;;) {
+      // The condition up to the next join's words, in `T`.
+      let end = i;
+      while (end < T.length && !JOIN_WORDS.has(T[end].upper)) end++;
+      const next = this.matchCondition(T.slice(i, end), 0, at, rename);
+      if (next < 0) return null;
+      if (end === T.length) return { end: this.endOf(next), repair: fields ? fields + repair : 0, alias };
+      let t = end, k = next;
+      while (T[t] && JOIN_WORDS.has(T[t].upper)) if (T[t++].upper !== q[k++]?.upper) return null;
+      const a = this.chain(T, t), b = this.chain(q, k);
+      const wanted = this.relation(b.parts, w);
+      if (!wanted || this.relation(a.parts, w) !== wanted || T[a.next + 1]?.upper !== "ON") return null;
+      const own = q[b.next]?.upper === "AS" ? b.next + 1 : b.next;
+      if (q[own + 1]?.upper !== "ON") return null;
+      if (!this.sameName(T[a.next], q[own])) { repair += q[own].value.length; alias = true; }
+      rename.set(foldName(T[a.next].value, false, this.dialect), foldName(q[own].value, q[own].kind === "qident", this.dialect));
+      i = a.next + 2; at = own + 2;
+    }
   }
 
   /** `a.x = b.y AND …` in `T` from `i` against the query's from `at`, each pair in either order; the query's next token, or -1. */
@@ -331,7 +364,7 @@ export class Judge {
    * the statement stands after the cursor.
    */
   problem(row: ListRow, w: Word, atEnd: boolean): string | null {
-    if (row.pickColumns || !row.insertText) return null;
+    if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
     const ins = inserted(row);
     const T = this.lex(ins.text);
     if (!T.length) return null;
@@ -342,7 +375,7 @@ export class Judge {
       const q = this.st.tokens[w.at - 2];
       if (findObject(this.schema, this.dialect, q, undefined, ["sequence"])) return null; // quote_seq.NEXTVAL
       if (row.kind === "keyword") return "a keyword after the dot";
-      if (w.kind === "table" || w.kind === "joinTarget") return OBJECT_KINDS.has(row.kind) ? this.tableProblem(row, T, w, [...this.chain(this.st.tokens, this.chainStart(w.at)).parts.slice(0, (w.at - this.chainStart(w.at)) / 2), ...a.parts], a.next) : "not a table";
+      if (w.kind === "table" || w.kind === "joinTarget") return OBJECT_KINDS.has(row.kind) || joins(row, T, a.next) ? this.tableProblem(row, T, w, [...this.chain(this.st.tokens, this.chainStart(w.at)).parts.slice(0, (w.at - this.chainStart(w.at)) / 2), ...a.parts], a.next) : "not a table";
       if (row.kind !== "column") return null;
       const s = findSource(w.level, q, this.st) ?? (w.level && dmlTarget(w.level));
       const cols = s && columnsOf(s, this.st);
@@ -402,6 +435,8 @@ export class Judge {
   private tableProblem(row: ListRow, T: Token[], w: Word, parts: Token[], next: number): string | null {
     if (!this.relation(parts, w)) return `no table ${parts.map((p) => p.value).join(".")}`;
     if (next >= T.length || isSign(T[next], "(")) return null;
+    // `roles ON …`: joined by its own name.
+    if (T[next].upper === "ON") return this.namesProblem(T.slice(next + 1), w, this.joinedNames(T));
     const start = this.chainStart(w.at);
     const verb = this.st.tokens[start - 1]?.upper, before = this.st.tokens[start - 2]?.upper;
     // SQL Server, SQLite (which wants AS) and ClickHouse take no bare alias after DELETE FROM; no engine's INSERT INTO does.
@@ -410,17 +445,30 @@ export class Judge {
     const alias = foldName(T[next].value, T[next].kind === "qident", this.dialect);
     const taken = w.level.sources.some((s) => s.at < start && foldName(s.alias ?? s.name ?? "", !!s.aliasQuoted, this.dialect) === alias);
     if (taken) return `the alias ${T[next].value} is taken`;
-    return row.kind === "snippet" || T.length > next + 1 ? this.namesProblem(T.slice(next + 1), w, alias) : null;
+    return row.kind === "snippet" || T.length > next + 1 ? this.namesProblem(T.slice(next + 1), w, this.joinedNames(T)) : null;
+  }
+
+  /** The names the tables a row joins go by: each alias, else the table's own. */
+  private joinedNames(T: Token[]): Set<string> {
+    const out = new Set<string>();
+    for (let i = 0; i < T.length; i++) {
+      if (i > 0 && T[i - 1].upper !== "JOIN") continue;
+      const c = this.chain(T, i);
+      const name = T[c.next] && T[c.next].upper !== "ON" ? T[c.next] : c.parts[c.parts.length - 1];
+      if (name) out.add(foldName(name.value, name.kind === "qident", this.dialect));
+    }
+    return out;
   }
 
   /** The first `a.b` in the text whose `a` names no source, or whose `b` is not its column. */
-  private namesProblem(T: Token[], w: Word, own = ""): string | null {
+  private namesProblem(T: Token[], w: Word, own: ReadonlySet<string> = new Set()): string | null {
     for (let i = 0; i < T.length; i++) {
       if (!isWord(T[i])) continue;
       const c = this.chain(T, i);
       if (c.parts.length >= 2) {
         const q = c.parts[c.parts.length - 2];
-        if (foldName(q.value, q.kind === "qident", this.dialect) !== own) {
+        // (A second join's table is named with its schema, `JOIN hr.roles r`: no column.)
+        if (T[i - 1]?.upper !== "JOIN" && !own.has(foldName(q.value, q.kind === "qident", this.dialect))) {
           const why = this.columnProblem(c.parts, w, "operand");
           if (why) return why;
         }
