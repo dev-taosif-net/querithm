@@ -365,7 +365,14 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
             try { older.Cancel(); } catch (ObjectDisposedException) { /* it finished meanwhile */ }
             return cts;
         });
-        try { return await Task.Run(() => work(cts.Token), cts.Token).ConfigureAwait(false); }
+        try
+        {
+            return await Task.Run(() =>
+            {
+                SchemaCache.Request.Value = cts.Token; // ends the wait for a schema still loading, with the request
+                return work(cts.Token);
+            }, cts.Token).ConfigureAwait(false);
+        }
         finally
         {
             running.TryRemove(new KeyValuePair<string, CancellationTokenSource>(docId, cts));

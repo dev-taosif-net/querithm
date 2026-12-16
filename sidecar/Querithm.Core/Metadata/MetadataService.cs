@@ -36,6 +36,8 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
     /// </summary>
     internal int MaxSnapshots { get; set; } = 16;
 
+    readonly ConcurrentDictionary<(bool Shared, string Key, long Epoch), Task<SchemaSnapshot>> _loading = new();
+
     /// <summary>When each shared snapshot was last read (Stopwatch ticks), for <see cref="MaxSnapshots"/>.</summary>
     readonly ConcurrentDictionary<string, long> _used = new();
 
@@ -53,20 +55,59 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
                         _used[key] = Stopwatch.GetTimestamp();
             return hit;
         }
+        var loading = Load(map, key, load);
+        // A request does not wait past its own end (a newer keystroke, the deadline): the load goes on without it, and the
+        // next one finds what it stored.
+        return loading.IsCompleted ? loading.GetAwaiter().GetResult() : loading.WaitAsync(Request.Value).GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// The token of the request that asks (<see cref="LanguageService"/>; none elsewhere): <see cref="ISchemaSource"/> takes
+    /// none, and a schema of 100,000 objects takes seconds to load the first time.
+    /// </summary>
+    internal static readonly AsyncLocal<CancellationToken> Request = new();
+
+    /// <summary>
+    /// One load for everyone who asks while it runs: in the seconds a large schema takes, each keystroke's request started a
+    /// read of its own. A load from before an invalidation is another one, whose answer is not the next reader's.
+    /// </summary>
+    Task<SchemaSnapshot> Load(ConcurrentDictionary<string, SchemaSnapshot> map, string key, Func<SchemaSnapshot> load)
+    {
+        var shared = ReferenceEquals(map, _snapshots);
         var epoch = Volatile.Read(ref _epoch);
-        var loaded = load();
-        AfterLoad?.Invoke(key);
-        lock (_fillGate)
+        var flight = (shared, key, epoch);
+        var mine = new TaskCompletionSource<SchemaSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = _loading.GetOrAdd(flight, mine.Task);
+        if (!ReferenceEquals(running, mine.Task)) return running;
+        void Run()
         {
-            if (_epoch != epoch) return loaded;
-            var cached = map.GetOrAdd(key, loaded);
-            if (shared)
+            try { mine.SetResult(Stored(load())); }
+            catch (Exception e)
             {
-                _used[key] = Stopwatch.GetTimestamp();
-                if (_snapshots.Count > MaxSnapshots) EvictLocked(key);
+                mine.SetException(e);
+                _ = mine.Task.Exception; // observed: the one who asked may be gone
             }
-            return cached;
+            finally { _loading.TryRemove(flight, out _); }
         }
+        SchemaSnapshot Stored(SchemaSnapshot loaded)
+        {
+            AfterLoad?.Invoke(key);
+            lock (_fillGate)
+            {
+                if (_epoch != epoch) return loaded;
+                var cached = map.GetOrAdd(key, loaded);
+                if (shared)
+                {
+                    _used[key] = Stopwatch.GetTimestamp();
+                    if (_snapshots.Count > MaxSnapshots) EvictLocked(key);
+                }
+                return cached;
+            }
+        }
+        // On the caller's thread when it waits for nothing else; on one of its own when the caller may leave.
+        if (Request.Value.CanBeCanceled) _ = Task.Factory.StartNew(Run, TaskCreationOptions.LongRunning);
+        else Run();
+        return mine.Task;
     }
 
     /// <summary>Under the fill gate: drops the least recently read shared snapshots (never <paramref name="keep"/>) down to the limit.</summary>
@@ -190,6 +231,57 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
         foreach (var k in _merged.Keys.Where(k => k.StartsWith(merged, StringComparison.Ordinal)).ToList()) _merged.TryRemove(k, out _);
     });
 
+    /// <summary>The most objects a refresh changes in the snapshot held; past it the next read loads it whole.</summary>
+    internal const int MaxPatched = 2_000;
+
+    /// <summary>
+    /// An incremental refresh was stored (under the caller's lock, so none is stored meanwhile): the snapshot held takes the
+    /// changed objects instead of being dropped and read again whole — seconds for a schema of 100,000 objects, after every
+    /// freshness check, changed or not. One nothing changed in stays the same instance, with what was indexed for it.
+    /// </summary>
+    public void Refreshed(string profileId, string database, IReadOnlyCollection<long> changed, IReadOnlyCollection<long> removed)
+    {
+        if (!_snapshots.TryGetValue(Key(profileId, database), out var held) || changed.Count + removed.Count > MaxPatched)
+        {
+            Invalidate(profileId, database);
+            return;
+        }
+        var part = store.Load(profileId, database, [.. changed]); // with the snapshot's own row: its search path, name rules, …
+        var next = held;
+        if (changed.Count + removed.Count > 0)
+        {
+            var gone = removed.ToHashSet();
+            var drop = new HashSet<long>(changed.Concat(removed));
+            // An FK belongs to the table it is declared on, as ApplyRefresh stores it; one that points at a removed table stays
+            // until that table is read again, as in the store.
+            var fks = held.Fks.Where(f => !drop.Contains(f.Parent)).Concat(store.ForeignKeysOf(profileId, database, [.. changed])).ToArray();
+            next = held with { Objects = Merged([.. held.Objects.Where(o => !drop.Contains(o.Id))], part.Objects), Fks = fks };
+        }
+        static bool Same(string[]? a, string[]? b) => (a ?? []).SequenceEqual(b ?? []);
+        if (!ReferenceEquals(next, held) || !Same(held.SearchPath, part.SearchPath) || held.NameRules != part.NameRules || held.ServerVersion != part.ServerVersion)
+            next = next with { Status = part.Status, RefreshedAt = part.RefreshedAt, ServerVersion = part.ServerVersion, Error = part.Error, Notes = part.Notes, SearchPath = part.SearchPath, NameRules = part.NameRules };
+        if (ReferenceEquals(next, held))
+        {
+            Drop(static () => { }); // a load still running read the store before this refresh
+            return;
+        }
+        Invalidate(profileId, database);
+        lock (_fillGate)
+        {
+            _snapshots[Key(profileId, database)] = next;
+            _used[Key(profileId, database)] = Stopwatch.GetTimestamp();
+        }
+    }
+
+    /// <summary>Two lists in the store's order (schema, name) as one.</summary>
+    static SnapObject[] Merged(SnapObject[] a, SnapObject[] b)
+    {
+        static int Order(SnapObject x, SnapObject y) => string.CompareOrdinal(x.Schema, y.Schema) is not 0 and var c ? c : string.CompareOrdinal(x.Name, y.Name);
+        var all = new SnapObject[a.Length + b.Length];
+        for (int i = 0, j = 0, k = 0; k < all.Length; k++) all[k] = j >= b.Length || (i < a.Length && Order(a[i], b[j]) <= 0) ? a[i++] : b[j++];
+        return all;
+    }
+
     public void InvalidateSession(string profileId, string database, string sessionId) => Drop(() =>
     {
         var key = Key(profileId, SessionDatabase(database, sessionId));
@@ -273,8 +365,8 @@ public sealed class MetadataService
     static string? Scrubbed(string? error) => error == null ? null : Logging.LogScrubber.Scrub(error);
 
     /// <summary>
-    /// The most object ids one meta.objects or meta.rowCounts call takes (§13 rule 7). The webview asks for at most 300
-    /// changed objects and the row counts of one schema's tables (up to 5,000); an ER diagram sends its tables.
+    /// The most object ids one meta.rowCounts call takes (§13 rule 7). The webview asks for the row counts of one schema's
+    /// tables (up to 5,000); an ER diagram sends its tables.
     /// </summary>
     public const int MaxObjectIds = 50_000;
 
@@ -632,7 +724,8 @@ public sealed class MetadataService
                     status = SnapshotStatus.Stale;
                 }
                 if (inMemory) _cache.InvalidateSession(p.ProfileId, p.Database, session!.Id);
-                else _cache.Invalidate(p.ProfileId, p.Database);
+                else if (p.Full) _cache.Invalidate(p.ProfileId, p.Database);
+                else _cache.Refreshed(p.ProfileId, p.Database, mainChanged.Select(c => c.Id).ToArray(), mainRemoved);
                 if (localDb != null && !inMemory)
                 {
                     _cache.Ephemeral.ApplyRefresh(p.ProfileId, localDb, p.Full, localChanged, localRemoved, Only(details, localChanged), version);

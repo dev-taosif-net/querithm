@@ -235,6 +235,8 @@ public sealed class MetadataStore(LocalStore store)
         var filter = onlyIds == null ? "" : " AND object_id IN (SELECT value FROM json_each($ids))";
         (string, object?)[] key = onlyIds == null ? [("$p", profileId), ("$d", database)] : [("$p", profileId), ("$d", database), ("$ids", IdsJson(onlyIds))];
 
+        var one = new Texts();
+
         // Phase 1 item 7: every index rides with its table (completion's index-name slots, the hover); the primary key's
         // columns mark the key columns as before.
         var pkCols = new Dictionary<long, HashSet<string>>();
@@ -244,7 +246,7 @@ public sealed class MetadataStore(LocalStore store)
             while (r.Read())
             {
                 var oid = r.GetInt64(0);
-                var cols = ColumnsOf(r.Str(4));
+                var cols = one.Of(ColumnsOf(r.Str(4)));
                 var primary = r.Bool(3);
                 if (primary) pkCols[oid] = new HashSet<string>(cols, StringComparer.OrdinalIgnoreCase);
                 if (!indexesOf.TryGetValue(oid, out var list)) indexesOf[oid] = list = [];
@@ -252,18 +254,23 @@ public sealed class MetadataStore(LocalStore store)
             }
 
         var columns = new Dictionary<long, List<SnapColumn>>();
+        var same = new HashSet<SnapColumn>();
         using (var cmd = c.Cmd($"SELECT object_id, name, type_name, nullable, is_identity, is_computed, default_expr, ordinal, comment FROM col WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
                 var oid = r.GetInt64(0);
                 if (!columns.TryGetValue(oid, out var list)) columns[oid] = list = [];
-                var name = r.GetString(1);
-                list.Add(new SnapColumn
+                var name = one.Of(r.GetString(1));
+                var column = new SnapColumn
                 {
-                    Name = name, Type = r.Str(2) ?? "", Nullable = r.Bool(3), Identity = r.Bool(4), Computed = r.Bool(5), Default = r.Str(6),
+                    Name = name, Type = one.Of(r.Str(2) ?? ""), Nullable = r.Bool(3), Identity = r.Bool(4), Computed = r.Bool(5), Default = r.Str(6),
                     Pk = pkCols.TryGetValue(oid, out var pks) && pks.Contains(name), Ordinal = r.GetInt32(7), Comment = r.Str(8),
-                });
+                };
+                // Equal columns of many tables are one record (it never changes): ids, names and audit columns repeat.
+                if (same.TryGetValue(column, out var kept)) column = kept;
+                else same.Add(column);
+                list.Add(column);
             }
 
         var parms = new Dictionary<long, List<SnapParam>>();
@@ -273,7 +280,7 @@ public sealed class MetadataStore(LocalStore store)
             {
                 var oid = r.GetInt64(0);
                 if (!parms.TryGetValue(oid, out var list)) parms[oid] = list = [];
-                list.Add(new SnapParam { Ordinal = r.GetInt32(1), Name = r.Str(2) ?? "", Type = r.Str(3) ?? "", Output = r.Bool(4), HasDefault = r.Bool(5), Default = r.Str(6) });
+                list.Add(new SnapParam { Ordinal = r.GetInt32(1), Name = one.Of(r.Str(2) ?? ""), Type = one.Of(r.Str(3) ?? ""), Output = r.Bool(4), HasDefault = r.Bool(5), Default = r.Str(6) });
             }
 
         var objects = new List<SnapObject>();
@@ -286,7 +293,7 @@ public sealed class MetadataStore(LocalStore store)
                 if (!EnumText.TryParse<ObjectKind>(r.Str(3), out var kind)) continue;
                 objects.Add(new SnapObject
                 {
-                    Id = oid, Schema = r.Str(1) ?? "", Name = r.Str(2) ?? "", Kind = kind, ReturnType = r.Str(4),
+                    Id = oid, Schema = one.Of(r.Str(1) ?? ""), Name = r.Str(2) ?? "", Kind = kind, ReturnType = r.Str(4),
                     ModifyDate = r.Long(5), ParentObjectId = r.Long(6),
                     NoRollbackEngine = r.Str(7), Note = r.Str(8), SpecObjectId = r.Long(9), Members = NotesOf(r.Str(10)), TargetObjectId = r.Long(11), RowAddress = r.Str(12),
                     Columns = columns.TryGetValue(oid, out var cl) ? cl.ToArray() : null,
@@ -318,6 +325,28 @@ public sealed class MetadataStore(LocalStore store)
             Objects = objects.ToArray(),
             Fks = fks.ToArray(),
         };
+    }
+
+    /// <summary>
+    /// One string for equal texts of a snapshot: a schema repeats its column names and types on every table, and each row read
+    /// gave a string of its own (100,000 objects of 20 columns: half of the memory their snapshot kept).
+    /// </summary>
+    sealed class Texts
+    {
+        readonly Dictionary<string, string> _kept = new(StringComparer.Ordinal);
+
+        public string Of(string text)
+        {
+            if (_kept.TryGetValue(text, out var kept)) return kept;
+            _kept[text] = text;
+            return text;
+        }
+
+        public string[] Of(string[] texts)
+        {
+            for (var i = 0; i < texts.Length; i++) texts[i] = Of(texts[i]);
+            return texts;
+        }
     }
 
     /// <summary>Object ids as a JSON array for <c>json_each</c>, whatever the current culture's negative sign (G#10).</summary>
